@@ -196,7 +196,7 @@ export function rounded(v: Float64Array, closed: boolean, r: number, cmd: number
 /** the polyline `v` as path commands, each corner a circular arc of radius up to `r` drawn as curves of at most 45
  * degrees each (T-3833: `rounded`'s single curve comes to a point at a 135-degree turn). Where two corners share a run
  * too short for both, the run is split between them in proportion to what each asks, so both get the same radius. */
-export function filleted(v0: ArrayLike<number>, closed: boolean, r: number, cmd: number[]): void {
+export function filleted(v0: ArrayLike<number>, closed: boolean, r: number, cmd: number[], rAt?: (x: number, y: number) => number): void {
   // vertices where the way goes straight on dropped first, so a run is whole between its two corners
   const v = joinStraight(Array.from(v0));
   let m = v.length / 2;
@@ -218,7 +218,8 @@ export function filleted(v0: ArrayLike<number>, closed: boolean, r: number, cmd:
     const ax = (X(k) - X(k - 1)) / la, ay = (Y(k) - Y(k - 1)) / la, bx = (X(k + 1) - X(k)) / lb, by = (Y(k + 1) - Y(k)) / lb;
     const th = Math.atan2(ax * by - ay * bx, ax * bx + ay * by);
     if (Math.abs(th) < 1e-9 || Math.abs(th) > Math.PI - 1e-6) continue;
-    (turn[k] = th), (ask[k] = r * Math.tan(Math.abs(th) / 2));
+    const rk = rAt ? rAt(X(k), Y(k)) : r;
+    (turn[k] = th), (ask[k] = rk * Math.tan(Math.abs(th) / 2));
   }
   const tan = new Float64Array(m);
   for (let k = 0; k < m; k++) {

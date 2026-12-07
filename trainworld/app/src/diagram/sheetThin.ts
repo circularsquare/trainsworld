@@ -54,10 +54,9 @@ export function thinPass(G: MapGrid, water: boolean, o: ThinOptions, stats: Thin
   const dPill = water ? chamfer(G.pill, W, H, true, CAP) : null;
   const can = (c: number) => G.D[c] !== G.OUT && !G.pill[c];
   const comp = new Int32Array(N).fill(-1);
-  const bands: { segs: number[]; w: number; label: number; me: number; ox: number; oy: number; ow: number; oh: number; dOther: Uint16Array }[] = [];
-  const cleared: number[] = [];
-  // each piece drawn again: its cells, and the cells of its kind it touches (T-3839)
-  const redrawn: { cells: number[]; vals: number[]; touch: number[]; i0: number; j0: number; i1: number; j1: number }[] = [];
+  interface Band { segs: number[]; w: number; label: number; me: number; ox: number; oy: number; ow: number; oh: number; dOther: Uint16Array }
+  interface PiecePlan { me: number; cells: number[]; cleared: number[]; bands: Band[]; i0: number; j0: number; i1: number; j1: number }
+  const plans: PiecePlan[] = [];
   const stack: number[] = [];
   let id = 0;
   for (let s0 = 0; s0 < N; s0++) {
@@ -125,15 +124,17 @@ export function thinPass(G: MapGrid, water: boolean, o: ThinOptions, stats: Thin
       for (let b = -r; b <= r; b++) for (let a = -r; a <= r; a++) { const ii = i + a, jj = j + b; if (ii < 0 || jj < 0 || ii >= W || jj >= H) continue; const u = jj * W + ii; if (M[u] === 1 && comp[u] !== me) return true; }
       return false;
     };
-    let drawn = 0;
+    const pBands: Band[] = [];
     // where a band meets the body it leaves from: the piece is kept there as it was, so no notch opens at the joint
     const joints: number[] = [];
     for (const ch of chains) {
       const n = ch.px.length;
-      const endA = ch.a === 1 ? (near(ch.px[0], 2) ? "body" : "free") : ch.a === 0 ? "loop" : "join"; // i18n-ignore: end kinds
-      const endB = ch.b === 1 ? (near(ch.px[n - 1], 2) ? "body" : "free") : ch.b === 0 ? "loop" : "join"; // i18n-ignore: end kinds
       const ws = ch.px.map((p) => wOf(toG(p))).sort((a, b) => a - b);
       const wc = Math.round(Math.max(o.minW, ws[ws.length >> 1]) * 4) / 4;
+      // Zhang-Suen erodes ends inward by ~half the width; scale body-search radius so wide necks still see their body
+      const rBody = Math.max(2, Math.ceil(wc / (2 * cell)) + 1);
+      const endA = ch.a === 1 ? (near(ch.px[0], rBody) ? "body" : "free") : ch.a === 0 ? "loop" : "join"; // i18n-ignore: end kinds
+      const endB = ch.b === 1 ? (near(ch.px[n - 1], rBody) ? "body" : "free") : ch.b === 0 ? "loop" : "join"; // i18n-ignore: end kinds
       if (((endA === "free" && endB === "join") || (endB === "free" && endA === "join")) && n * cell < Math.max(3, 2 * wc)) continue;
       const px: number[] = [], py: number[] = [], tol: number[] = [];
       for (const p of ch.px) {
@@ -146,86 +147,156 @@ export function thinPass(G: MapGrid, water: boolean, o: ThinOptions, stats: Thin
       if (ch.a === 0) (px.push(px[0]), py.push(py[0]), tol.push(tol[0]));
       const fit = px.length > 1 ? fitOcti(px, py, tol) : Float64Array.of(px[0], py[0], px[0] + 1e-6, py[0]);
       const ext = (e: string) => (e === "body" ? wc / 2 + 2 * cell : e === "join" ? wc / 2 + cell : e === "loop" ? wc / 2 : wc / 2);
-      bands.push({ segs: [...fit, ext(endA), ext(endB)], w: wc, label, me, ox, oy, ow, oh, dOther });
+      pBands.push({ segs: [...fit, ext(endA), ext(endB)], w: wc, label, me, ox, oy, ow, oh, dOther });
       if (endA === "body") joints.push(px[0], py[0], wc / 2 + 2 * cell);
       if (endB === "body") joints.push(px[px.length - 1], py[py.length - 1], wc / 2 + 2 * cell);
-      drawn++;
     }
-    if (!drawn && chains.length) { stats.skipped++; continue; }
-    stats.bands += drawn;
-    const touch: number[] = [];
-    for (const c of cells) {
-      const i = c % W, j = (c - i) / W;
-      for (const [a, b] of SIDES) { const ii = i + a, jj = j + b; if (ii >= 0 && jj >= 0 && ii < W && jj < H && M[jj * W + ii] === 1 && comp[jj * W + ii] !== me) touch.push(jj * W + ii); }
-    }
-    if (touch.length > 1) redrawn.push({ cells, vals: cells.map((c) => G.D[c]), touch, i0, j0, i1, j1 });
+    if (!pBands.length && chains.length) { stats.skipped++; continue; }
+    stats.bands += pBands.length;
+    const pCleared: number[] = [];
     for (const c of cells) {
       if (!can(c)) continue;
       const x = G.x0 + ((c % W) + 0.5) * cell, y = G.y0 + (Math.floor(c / W) + 0.5) * cell;
       let atJoint = false;
       for (let q = 0; q < joints.length && !atJoint; q += 3) atJoint = Math.hypot(x - joints[q], y - joints[q + 1]) <= joints[q + 2];
-      if (!atJoint) cleared.push(c);
+      if (!atJoint) pCleared.push(c);
     }
+    plans.push({ me, cells, cleared: pCleared, bands: pBands, i0, j0, i1, j1 });
   }
-  // cleared first, then every band drawn
+  // Apply each piece atomically with a LIVE owner guard (so opposing bands cannot both encroach into a 2-cell isthmus
+  // from opposite sides) and a DUAL connectivity rollback check (never splitting same-kind OR opposite-kind land/water).
+  const owner = new Int32Array(N).fill(-1);
+  for (let c = 0; c < N; c++) if (M[c] === 1) owner[c] = comp[c] >= 0 ? comp[c] : -2;
+  const preKind = Uint8Array.from(M);
   const fresh = new Uint8Array(N);
-  for (const c of cleared) { G.D[c] = water ? G.NOZ : 0; if (water) fresh[c] = 1; }
-  for (const b of bands) {
-    const v = b.segs, m = (v.length - 2) / 2, eA = v[v.length - 2], eB = v[v.length - 1], hw = b.w / 2;
-    for (let k = 0; k + 1 < m; k++) {
-      const ax = v[k * 2], ay = v[k * 2 + 1], bx = v[k * 2 + 2], by = v[k * 2 + 3], l = Math.hypot(bx - ax, by - ay);
-      const ux = l > 1e-9 ? (bx - ax) / l : 1, uy = l > 1e-9 ? (by - ay) / l : 0;
-      const s0 = -(k === 0 ? eA : hw), s1 = l + (k + 2 === m ? eB : hw);
-      const xs = [ax + ux * s0 - uy * hw, ax + ux * s0 + uy * hw, ax + ux * s1 - uy * hw, ax + ux * s1 + uy * hw], ys = [ay + uy * s0 + ux * hw, ay + uy * s0 - ux * hw, ay + uy * s1 + ux * hw, ay + uy * s1 - ux * hw];
-      const ci0 = Math.max(0, Math.floor((Math.min(...xs) - G.x0) / cell)), ci1 = Math.min(W - 1, Math.floor((Math.max(...xs) - G.x0) / cell));
-      const cj0 = Math.max(0, Math.floor((Math.min(...ys) - G.y0) / cell)), cj1 = Math.min(H - 1, Math.floor((Math.max(...ys) - G.y0) / cell));
-      for (let j = cj0; j <= cj1; j++) for (let i = ci0; i <= ci1; i++) {
-        const x = G.x0 + (i + 0.5) * cell - ax, y = G.y0 + (j + 0.5) * cell - ay, al = x * ux + y * uy, ac = -x * uy + y * ux;
-        if (al < s0 || al > s1 || Math.abs(ac) > hw) continue;
-        const c = j * W + i;
-        if (!can(c)) continue;
-        // never nearer another piece of its kind than GUARD, outside its own piece: so no strait closes, no island
-        // joins another, no isthmus is cut
-        if (comp[c] !== b.me) {
-          const li = i - b.ox, lj = j - b.oy;
-          if (li >= 0 && lj >= 0 && li < b.ow && lj < b.oh && b.dOther[lj * b.ow + li] < GUARD) continue;
-        }
-        G.D[c] = water ? 0 : b.label;
-        fresh[c] = 0;
-        G.band[c] = 1;
-      }
-    }
-  }
-  // a piece whose band leaves what it joined apart (a strait's band falling short of the water at one end, T-3839:
-  // Newark Bay cut off from the Passaic and the Hackensack, the East River at Roosevelt Island) is kept as it was
-  const was = (c: number) => M[c] === 1, now = (c: number) => (G.D[c] === 0 || G.D[c] === G.OUT) === water;
-  const lab0 = new Int32Array(N).fill(-1), lab1 = new Int32Array(N).fill(-1);
-  let mark = 0;
-  /** the cells of the kind (`is`) joined by sides to `c0` within the box, labelled `mark` */
-  const fill = (lab: Int32Array, is: (c: number) => boolean, c0: number, i0: number, j0: number, i1: number, j1: number) => {
+  const now = (c: number) => (G.D[c] === 0 || G.D[c] === G.OUT) === water;
+  const lab0 = new Int32Array(N).fill(-1), lab1 = new Int32Array(N).fill(-1), savedMark = new Int32Array(N);
+  let mark = 0, saveId = 0;
+  const fill = (lab: Int32Array, is: (c: number) => boolean, c0: number, bi0: number, bj0: number, bi1: number, bj1: number) => {
     stack.length = 0;
     stack.push(c0), (lab[c0] = mark);
+    let cells = 0, edge = false, hasPill = false;
     while (stack.length) {
       const c = stack.pop()!, i = c % W, j = (c - i) / W;
-      for (const [a, b] of SIDES) { const ii = i + a, jj = j + b, u = jj * W + ii; if (ii >= i0 && jj >= j0 && ii <= i1 && jj <= j1 && lab[u] !== mark && is(u)) (lab[u] = mark), stack.push(u); }
+      cells++;
+      if (i === bi0 || i === bi1 || j === bj0 || j === bj1) edge = true;
+      if (G.pill[c]) hasPill = true;
+      for (const [a, b] of SIDES) { const ii = i + a, jj = j + b, u = jj * W + ii; if (ii >= bi0 && jj >= bj0 && ii <= bi1 && jj <= bj1 && lab[u] !== mark && is(u)) (lab[u] = mark), stack.push(u); }
     }
+    return { cells, edge, hasPill };
   };
-  for (const p of redrawn) {
-    const pad = Math.ceil(o.thinW / cell) + 2, i0 = Math.max(0, p.i0 - pad), j0 = Math.max(0, p.j0 - pad), i1 = Math.min(W - 1, p.i1 + pad), j1 = Math.min(H - 1, p.j1 + pad);
-    // the touched cells by what joined them before, then whether each group is still joined
+  const oppMinCells = Math.max(4, Math.floor((water ? 25 : 35) / (cell * cell)));
+  const isSplit = (touch: number[], checkSame: boolean, bi0: number, bj0: number, bi1: number, bj1: number): boolean => {
+    if (touch.length < 2) return false;
+    const wasFn = checkSame ? (c: number) => preKind[c] === 1 : (c: number) => preKind[c] === 0;
+    const nowFn = checkSame ? now : (c: number) => !now(c);
     const first = mark + 1;
-    let split = false;
-    for (const c0 of p.touch) if (lab0[c0] < first) { mark++; fill(lab0, was, c0, i0, j0, i1, j1); }
-    for (let g = first, last = mark; g <= last && !split; g++) {
-      const at = p.touch.filter((c) => lab0[c] === g && now(c));
+    for (const c0 of touch) if (lab0[c0] < first && wasFn(c0)) { mark++; fill(lab0, wasFn, c0, bi0, bj0, bi1, bj1); }
+    for (let g = first, last = mark; g <= last; g++) {
+      const at = touch.filter((c) => lab0[c] === g && nowFn(c));
       if (at.length < 2) continue;
-      const m1 = ++mark;
-      fill(lab1, now, at[0], i0, j0, i1, j1);
-      split = at.some((c) => lab1[c] !== m1);
+      if (checkSame) {
+        const m1 = ++mark;
+        fill(lab1, nowFn, at[0], bi0, bj0, bi1, bj1);
+        if (at.some((c) => lab1[c] !== m1)) return true;
+      } else {
+        // For opposite-kind checks (e.g. a water band straightening a shore), ignore tiny coastal nibs/bumps
+        // clipped off: only roll back if 2+ substantial pieces (reaching the box boundary, >= oppMinCells, or a pill) split.
+        const subFirst = mark + 1;
+        let big = 0;
+        for (const c of at) {
+          if (lab1[c] >= subFirst) continue;
+          mark++;
+          const info = fill(lab1, nowFn, c, bi0, bj0, bi1, bj1);
+          if (info.edge || info.hasPill || info.cells >= oppMinCells) {
+            big++;
+            if (big >= 2) return true;
+          }
+        }
+      }
     }
-    if (!split) continue;
-    p.cells.forEach((c, k) => { if (can(c)) (G.D[c] = p.vals[k]), (fresh[c] = 0); });
-    stats.kept = (stats.kept ?? 0) + 1;
+    return false;
+  };
+  /** live chamfer < GUARD (5) check: any of the 8 immediate neighbors owned by another piece of this kind blocks painting */
+  const nearOtherLive = (i: number, j: number, me: number) => {
+    for (let b = -1; b <= 1; b++) for (let a = -1; a <= 1; a++) {
+      if (!a && !b) continue;
+      const ii = i + a, jj = j + b;
+      if (ii < 0 || jj < 0 || ii >= W || jj >= H) continue;
+      const ow = owner[jj * W + ii];
+      if (ow !== -1 && ow !== me) return true;
+    }
+    return false;
+  };
+  const savedC: number[] = [], savedD: number[] = [], savedBand: number[] = [], savedOwn: number[] = [], savedFresh: number[] = [];
+  const padBox = Math.ceil(o.thinW / cell) + 2;
+  for (const p of plans) {
+    const sid = ++saveId;
+    savedC.length = savedD.length = savedBand.length = savedOwn.length = savedFresh.length = 0;
+    const save = (c: number) => {
+      if (savedMark[c] === sid) return;
+      savedMark[c] = sid;
+      savedC.push(c); savedD.push(G.D[c]); savedBand.push(G.band[c]); savedOwn.push(owner[c]); savedFresh.push(fresh[c]);
+    };
+    let bi0 = p.i0, bj0 = p.j0, bi1 = p.i1, bj1 = p.j1;
+    for (const c of p.cleared) {
+      save(c);
+      G.D[c] = water ? G.NOZ : 0;
+      owner[c] = -1;
+      if (water) fresh[c] = 1;
+    }
+    for (const b of p.bands) {
+      const v = b.segs, m = (v.length - 2) / 2, eA = v[v.length - 2], eB = v[v.length - 1], hw = b.w / 2;
+      for (let k = 0; k + 1 < m; k++) {
+        const ax = v[k * 2], ay = v[k * 2 + 1], bx = v[k * 2 + 2], by = v[k * 2 + 3], l = Math.hypot(bx - ax, by - ay);
+        const ux = l > 1e-9 ? (bx - ax) / l : 1, uy = l > 1e-9 ? (by - ay) / l : 0;
+        const s0 = -(k === 0 ? eA : hw), s1 = l + (k + 2 === m ? eB : hw);
+        const xs = [ax + ux * s0 - uy * hw, ax + ux * s0 + uy * hw, ax + ux * s1 - uy * hw, ax + ux * s1 + uy * hw], ys = [ay + uy * s0 + ux * hw, ay + uy * s0 - ux * hw, ay + uy * s1 + ux * hw, ay + uy * s1 - ux * hw];
+        const ci0 = Math.max(0, Math.floor((Math.min(...xs) - G.x0) / cell)), ci1 = Math.min(W - 1, Math.floor((Math.max(...xs) - G.x0) / cell));
+        const cj0 = Math.max(0, Math.floor((Math.min(...ys) - G.y0) / cell)), cj1 = Math.min(H - 1, Math.floor((Math.max(...ys) - G.y0) / cell));
+        (bi0 = Math.min(bi0, ci0)), (bi1 = Math.max(bi1, ci1)), (bj0 = Math.min(bj0, cj0)), (bj1 = Math.max(bj1, cj1));
+        for (let j = cj0; j <= cj1; j++) for (let i = ci0; i <= ci1; i++) {
+          const x = G.x0 + (i + 0.5) * cell - ax, y = G.y0 + (j + 0.5) * cell - ay, al = x * ux + y * uy, ac = -x * uy + y * ux;
+          if (al < s0 || al > s1 || Math.abs(ac) > hw) continue;
+          const c = j * W + i;
+          if (!can(c)) continue;
+          if (comp[c] !== b.me) {
+            const li = i - b.ox, lj = j - b.oy;
+            if (li >= 0 && lj >= 0 && li < b.ow && lj < b.oh && b.dOther[lj * b.ow + li] < GUARD) continue;
+            if (nearOtherLive(i, j, b.me)) continue;
+          }
+          save(c);
+          G.D[c] = water ? 0 : b.label;
+          fresh[c] = 0;
+          G.band[c] = 1;
+          owner[c] = b.me;
+        }
+      }
+    }
+    const xb0 = Math.max(0, bi0 - padBox), yb0 = Math.max(0, bj0 - padBox), xb1 = Math.min(W - 1, bi1 + padBox), yb1 = Math.min(H - 1, bj1 + padBox);
+    // Collect boundary neighbors of cells whose kind actually flipped
+    const sameTouch: number[] = [], oppTouch: number[] = [];
+    for (let q = 0; q < savedC.length; q++) {
+      const c = savedC[q], wasS = preKind[c] === 1, nowS = now(c);
+      if (wasS === nowS) continue;
+      const i = c % W, j = (c - i) / W;
+      for (const [a, b] of SIDES) {
+        const ii = i + a, jj = j + b;
+        if (ii < xb0 || jj < yb0 || ii > xb1 || jj > yb1) continue;
+        const u = jj * W + ii;
+        if (wasS && !nowS && preKind[u] === 1 && now(u)) sameTouch.push(u);
+        else if (!wasS && nowS && preKind[u] === 0 && !now(u)) oppTouch.push(u);
+      }
+    }
+    if (isSplit(sameTouch, true, xb0, yb0, xb1, yb1) || isSplit(oppTouch, false, xb0, yb0, xb1, yb1)) {
+      for (let q = 0; q < savedC.length; q++) {
+        const c = savedC[q];
+        (G.D[c] = savedD[q]), (G.band[c] = savedBand[q]), (owner[c] = savedOwn[q]), (fresh[c] = savedFresh[q]);
+      }
+      stats.kept = (stats.kept ?? 0) + 1;
+    } else {
+      for (let q = 0; q < savedC.length; q++) { const c = savedC[q]; preKind[c] = now(c) ? 1 : 0; }
+    }
   }
   // land given back by the water's bands takes the zone beside it
   if (water) fillZones(G, fresh);
@@ -406,7 +477,8 @@ export function rejoinWater(G: MapGrid, wet0: Uint8Array, minCells: number, rad:
   const pad = Math.ceil(REJOIN_PAD / G.cell) + 1, r = Math.max(0, Math.ceil(rad / G.cell - 0.5));
   // ids and marks count from 1 (0 none); the way's costs and steps made the first time one is looked for
   const gap = new Int32Array(N), onTouch = new Int32Array(N), loc = new Int32Array(N);
-  let cost: Float64Array | null = null, from: Int32Array | null = null;
+  let cost: Float64Array | null = null, from: Int32Array | null = null, dryLoc: Int32Array | null = null;
+  let dryMark = 0;
   const hc: number[] = [], hk: number[] = [], touched: number[] = [];
   const push = (c: number, k: number) => {
     let i = hc.length;
@@ -471,47 +543,169 @@ export function rejoinWater(G: MapGrid, wet0: Uint8Array, minCells: number, rad:
       if (m === first && left === 0) break;
     }
     if (mark === first) continue;
-    // join them: from the first piece's touching cells to the nearest cell of another, then on from both
-    const joinedTo = new Map<number, number>();
-    const K: Float64Array = (cost ??= new Float64Array(N).fill(Infinity)), F: Int32Array = (from ??= new Int32Array(N).fill(-1));
-    const rootOf = (m: number): number => { let v = m; while (joinedTo.has(v)) v = joinedTo.get(v)!; return v; };
-    for (let guard = 0; guard < mark - first; guard++) {
-      const base = rootOf(loc[touch[0]]);
-      if (touch.every((c) => rootOf(loc[c]) === base)) break;
-      (hc.length = 0), (hk.length = 0);
-      for (const c of touch) if (rootOf(loc[c]) === base) { K[c] = 0; touched.push(c); push(c, 0); }
-      let hit = -1;
-      while (hc.length) {
-        const k0 = hk[0], c = pop();
-        if (k0 > K[c]) continue;
-        if (loc[c] >= first && rootOf(loc[c]) !== base) { hit = c; break; }
+    // Complete each D-water piece's flood-fill in the local box and label 4-connected wet0 components in the box.
+    // Only join D-water pieces that actually shared a wet0 component here: if thinPass shifted a narrow peninsula
+    // (e.g. Sandy Hook) sideways over wet0 water, the bay on its west and ocean on its east were NEVER connected
+    // in wet0 inside this box, so rejoinWater must not dig a canal through the shifted peninsula!
+    const bw = bi1 - bi0 + 1, bh = bj1 - bj0 + 1;
+    const doneM = new Set<number>();
+    for (const c of touch) {
+      const m = loc[c];
+      if (doneM.has(m)) continue;
+      doneM.add(m);
+      st.length = 0;
+      for (let j = bj0; j <= bj1; j++) for (let i = bi0; i <= bi1; i++) {
+        const u = j * W + i;
+        if (loc[u] === m) st.push(u);
+      }
+      for (let q = 0; q < st.length; q++) {
+        const v = st[q];
         for (let e = 0; e < 4; e++) {
-          const u = side(c, e);
-          if (u < 0 || !inBox(u) || G.pill[u] || (R && R[u] === 2)) continue;
-          const own = loc[u] >= first && rootOf(loc[u]) === base;
-          const k = K[c] + (own ? 0 : gap[u] === g || (loc[u] >= first) ? 1 : LAND_STEP);
-          if (k >= K[u]) continue;
-          (K[u] = k), (F[u] = c), touched.push(u), push(u, k);
+          const u = side(v, e);
+          if (u < 0 || loc[u] >= first || kind[u] !== 1 || !inBox(u)) continue;
+          (loc[u] = m), st.push(u);
         }
       }
-      if (hit < 0) {
+      st.length = 0;
+    }
+    const w0Lab = new Int32Array(bw * bh);
+    let nW0 = 0;
+    for (let bj = 0; bj < bh; bj++) for (let bi = 0; bi < bw; bi++) {
+      const li = bj * bw + bi, g0 = (bj0 + bj) * W + (bi0 + bi);
+      if (w0Lab[li] || wet0[g0] !== 1 || (R && R[g0] === 2)) continue;
+      const wid = ++nW0;
+      w0Lab[li] = wid;
+      st.length = 0;
+      st.push(li);
+      while (st.length) {
+        const p = st.pop()!, pi = p % bw, pj = (p - pi) / bw;
+        for (const [a, b] of SIDES) {
+          const ni = pi + a, nj = pj + b;
+          if (ni < 0 || nj < 0 || ni >= bw || nj >= bh) continue;
+          const np = nj * bw + ni, ng = (bj0 + nj) * W + (bi0 + ni);
+          if (!w0Lab[np] && wet0[ng] === 1 && !(R && R[ng] === 2)) (w0Lab[np] = wid), st.push(np);
+        }
+      }
+    }
+    // Union-find D-water pieces (0..nP-1 for first..mark) that share a wet0 component inside the local box
+    const nP = mark - first + 1;
+    const uf = Int32Array.from({ length: nP }, (_, i) => i);
+    const ufFind = (x: number): number => { while (uf[x] !== x) (uf[x] = uf[uf[x]]), (x = uf[x]); return x; };
+    const w0Owner = new Int32Array(nW0 + 1).fill(-1);
+    for (let bj = 0; bj < bh; bj++) for (let bi = 0; bi < bw; bi++) {
+      const wid = w0Lab[bj * bw + bi];
+      if (!wid) continue;
+      const m = loc[(bj0 + bj) * W + (bi0 + bi)];
+      if (m < first) continue;
+      const pid = m - first;
+      if (w0Owner[wid] < 0) w0Owner[wid] = pid;
+      else { const ra = ufFind(w0Owner[wid]), rb = ufFind(pid); if (ra !== rb) uf[ra] = rb; }
+    }
+    const wetGroups = new Map<number, number[]>();
+    for (const c of touch) {
+      const r0 = ufFind(loc[c] - first);
+      let l = wetGroups.get(r0);
+      if (!l) wetGroups.set(r0, (l = []));
+      l.push(c);
+    }
+    // join only pieces within each group that shared a wet0 component
+    const K: Float64Array = (cost ??= new Float64Array(N).fill(Infinity)), F: Int32Array = (from ??= new Int32Array(N).fill(-1));
+    for (const gTouch of wetGroups.values()) {
+      const firstPiece = loc[gTouch[0]];
+      if (gTouch.every((c) => loc[c] === firstPiece)) continue;
+      const joinedTo = new Map<number, number>();
+      const rootOf = (m: number): number => { let v = m; while (joinedTo.has(v)) v = joinedTo.get(v)!; return v; };
+      const groupSet = new Set(gTouch.map((c) => loc[c]));
+      for (let guard = 0; guard < groupSet.size - 1; guard++) {
+        const base = rootOf(loc[gTouch[0]]);
+        if (gTouch.every((c) => rootOf(loc[c]) === base)) break;
+        (hc.length = 0), (hk.length = 0);
+        for (const c of gTouch) if (rootOf(loc[c]) === base) { K[c] = 0; touched.push(c); push(c, 0); }
+        let hit = -1;
+        while (hc.length) {
+          const k0 = hk[0], c = pop();
+          if (k0 > K[c]) continue;
+          if (groupSet.has(loc[c]) && rootOf(loc[c]) !== base) { hit = c; break; }
+          for (let e = 0; e < 4; e++) {
+            const u = side(c, e);
+            if (u < 0 || !inBox(u) || G.pill[u] || (R && R[u] === 2)) continue;
+            const own = groupSet.has(loc[u]) && rootOf(loc[u]) === base;
+            const k = K[c] + (own ? 0 : gap[u] === g || groupSet.has(loc[u]) ? 1 : LAND_STEP);
+            if (k >= K[u]) continue;
+            (K[u] = k), (F[u] = c), touched.push(u), push(u, k);
+          }
+        }
+        if (hit < 0) {
+          for (const c of touched) (K[c] = Infinity), (F[c] = -1);
+          touched.length = 0;
+          break;
+        }
+        // Carve the bridge, but never by severing land that was connected across non-gap (LAND_STEP) cells:
+        // try full radius r first, fall back to r = 0 if needed, and skip if even r = 0 splits land across non-gap cells.
+        const carve = (radTry: number): boolean => {
+          const undoC: number[] = [], undoD: number[] = [], undoK: number[] = [];
+          let touchedLand = false;
+          for (let v = F[hit]; v >= 0 && !(groupSet.has(loc[v]) && rootOf(loc[v]) === base); v = F[v]) {
+            const i = v % W, j = (v - i) / W;
+            for (let b = -radTry; b <= radTry; b++) for (let a = -radTry; a <= radTry; a++) {
+              const ii = i + a, jj = j + b, u = jj * W + ii;
+              if (ii < 0 || jj < 0 || ii >= W || jj >= H || ((a || b) && radTry > 0 && (a * a + b * b) * G.cell * G.cell > rad * rad + 1e-9)) continue;
+              if (G.pill[u] || (R && R[u] === 2) || D[u] === 0 || D[u] === OUT) continue;
+              if (gap[u] !== g) touchedLand = true;
+              undoC.push(u); undoD.push(D[u]); undoK.push(kind[u]);
+              (D[u] = 0), (kind[u] = 1);
+            }
+          }
+          if (!touchedLand || !undoC.length) return true;
+          // Check if carving disconnected adjacent dry cells in the local box (bi0..bi1, bj0..bj1)
+          const dryTouch: number[] = [];
+          for (const u of undoC) for (let e = 0; e < 4; e++) {
+            const nb = side(u, e);
+            if (nb >= 0 && inBox(nb) && kind[nb] !== 1) dryTouch.push(nb);
+          }
+          if (dryTouch.length >= 2) {
+            const DL: Int32Array = (dryLoc ??= new Int32Array(N));
+            const undoSet = new Set(undoC), drySet = new Set(dryTouch);
+            const preDry = (c: number) => kind[c] !== 1 || undoSet.has(c);
+            const nowDry = (c: number) => kind[c] !== 1;
+            const m0 = ++dryMark;
+            st.length = 0;
+            const groups = new Map<number, number[]>();
+            for (const c0 of dryTouch) {
+              if (DL[c0] >= m0) continue;
+              const mg = ++dryMark;
+              const members: number[] = [];
+              (DL[c0] = mg), st.push(c0);
+              while (st.length) {
+                const c = st.pop()!;
+                if (nowDry(c) && drySet.has(c)) members.push(c);
+                for (let e = 0; e < 4; e++) { const nb = side(c, e); if (nb >= 0 && inBox(nb) && DL[nb] < m0 && preDry(nb)) (DL[nb] = mg), st.push(nb); }
+              }
+              if (members.length >= 2) groups.set(mg, members);
+            }
+            let split = false;
+            for (const members of groups.values()) {
+              const m1 = ++dryMark;
+              (DL[members[0]] = m1), st.push(members[0]);
+              while (st.length) {
+                const c = st.pop()!;
+                for (let e = 0; e < 4; e++) { const nb = side(c, e); if (nb >= 0 && inBox(nb) && DL[nb] !== m1 && nowDry(nb)) (DL[nb] = m1), st.push(nb); }
+              }
+              if (members.some((c) => DL[c] !== m1)) { split = true; break; }
+            }
+            if (split) {
+              for (let q = 0; q < undoC.length; q++) (D[undoC[q]] = undoD[q]), (kind[undoC[q]] = undoK[q]);
+              return false;
+            }
+          }
+          return true;
+        };
+        const didCarve = carve(r) || (r > 0 && carve(0));
         for (const c of touched) (K[c] = Infinity), (F[c] = -1);
         touched.length = 0;
-        break;
+        joinedTo.set(rootOf(loc[hit]), base);
+        if (didCarve) carved++;
       }
-      for (let v = F[hit]; v >= 0 && !(loc[v] >= first && rootOf(loc[v]) === base); v = F[v]) {
-        const i = v % W, j = (v - i) / W;
-        for (let b = -r; b <= r; b++) for (let a = -r; a <= r; a++) {
-          const ii = i + a, jj = j + b, u = jj * W + ii;
-          if (ii < 0 || jj < 0 || ii >= W || jj >= H || ((a || b) && (a * a + b * b) * G.cell * G.cell > rad * rad + 1e-9)) continue;
-          if (G.pill[u] || (R && R[u] === 2) || D[u] === 0 || D[u] === OUT) continue;
-          (D[u] = 0), (kind[u] = 1);
-        }
-      }
-      for (const c of touched) (K[c] = Infinity), (F[c] = -1);
-      touched.length = 0;
-      joinedTo.set(rootOf(loc[hit]), base);
-      carved++;
     }
   }
   return carved;
