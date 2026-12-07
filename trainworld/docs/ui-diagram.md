@@ -614,15 +614,22 @@ the sheet (a tenth), the lines and the carry (seven tenths) and the map.
   beside unmasked ones the ground's sea calls water run at least half its width (the square root of its area). That is
   another country's coast where its masks stop (Korea and China round all Japan), which would show as land ending in
   straight lines; land the masks hold whole stays, of any size and with or without a station (Pennsylvania past the
-  Delaware, Sado, Kunashir, Governors Island). Each station's pill and 1.5 pitches around it (at least half a pitch more than a cell) are land of its
+  Delaware, Sado, Kunashir, Governors Island). **Thin ground isthmuses stay joined** (`sheetLines.ts` `rejoinLand`):
+  before the water snapshot (`wet0`) is taken, any ground `SheetRaster` land mass that single-point sampling on the
+  carried grid broke into two or more substantial 4-connected pieces has its shortest ground path along its raster runs
+  bridged onto the grid. Each station's pill and 1.5 pitches around it (at least half a pitch more than a cell) are land of its
   own zone; a station still off its own land has its land carried to it a pill wide, from at most 8 pitches. Cleaned (water
-  meeting water only at a corner joined by a side; a 3 by 3 majority, which keeps a water cell joining water round it;
+  meeting water only at a corner joined by a side without cutting a diagonal land bridge; a 3 by 3 majority that flips
+  a cell only where it is a 2D simple point on the live grid, preserving connectivity for both water and land;
   water under 40 square pitches and land with no station under 30 dropped, before the bands below and again after them).
   **The water stays joined** (T-3839, `sheetThin.ts` `rejoinWater`): water as carried that the pills and the cleaning
   took out where it joined two pieces of water (a pill's land across a narrow river, a thin piece's band falling short)
-  is joined again where the water within 12 pitches round the gap is in two pieces of 40 square pitches or more: the
+  is joined again where the water within 12 pitches round the gap is in two pieces of 40 square pitches or more that
+  actually shared a 4-connected `wet0` component inside that local box (so a peninsula shifted sideways by `thinPass`
+  cannot have a canal carved through it): the
   cheapest way by sides through the gap (land round a pill 6 times dearer, never a pill or the water a routed river took
-  out), carved a pitch round. So a river reads as one water to its mouth (Newark Bay with the Passaic and the
+  out), carved a pitch round (falling back to a single cell or rolling back if a detour over non-gap land would split
+  adjacent land). So a river reads as one water to its mouth (Newark Bay with the Passaic and the
   Hackensack, the Harlem River into the East River).
 - **Narrow rivers** (with the water button on, on a city map; a map 600 km across or more draws only water wide enough
   to show as area; `riverRoute.ts`, T-3358, notes/T-3358.md): the river finder's arcs (Water above, a 25 m cell) joined
@@ -670,9 +677,13 @@ the sheet (a tenth), the lines and the carry (seven tenths) and the map.
   a band: its median width (at least 1.5 pitches, or a cell and a half), its middle fitted with runs at 0, 45 and 90
   degrees, straying up to 0.4 of the way to the next piece of its kind (at most 6 pitches, at least 0.85 of a cell), and
   on water clear of the pills. A band is never drawn within 1.7 cells of another piece of its kind outside its own
-  piece, so **no strait closes, no island joins another and no isthmus is cut**; a piece whose bands leave the water
-  (or land) it joined in two pieces within its box and 8 pitches and two cells round is kept as it was (T-3839). Where a band meets the water or land it
-  leaves from, the piece is kept as it was. A piece with a station on it, one at the map's edge and one under 3 pitches
+  piece, and each piece is applied atomically with a live 8-neighbour owner guard so opposing bands cannot encroach into
+  the same narrow neck from opposite sides, so **no strait closes, no island joins another and no isthmus is cut**; a
+  piece whose bands split the water (or land) it joined within its box and 8 pitches and two cells round — or split two
+  or more substantial opposite-kind pieces (reaching the local box edge, holding a pill, or meeting the minimum area) —
+  is rolled back as it was (T-3839). Where a band meets the water or land it
+  leaves from (checked within a radius scaled to half the band's width so Zhang-Suen end erosion does not miss a wide
+  body), the piece is kept as it was. A piece with a station on it, one at the map's edge and one under 3 pitches
   every way stay as they are. Two shores fitted apart could only follow a thin piece's own wiggles (Anita, 2026-11-06:
   "these peninsulas are very wiggly"); a band's edges are straight.
 - **Nibs and notches**: land and then water opened by a 3 by 3 square, a cell going only where its eight neighbours hold
@@ -696,8 +707,15 @@ the sheet (a tenth), the lines and the carry (seven tenths) and the map.
   over a station's centre or bringing the coast nearer one than 1.2 pitches (or than it already was); a ring left under
   6 square pitches with no station near goes. Then each corner is a circular arc of up to 3 pitches (drawn as curves of
   at most 45 degrees each, so a 135-degree tip is round too), a run too short for both its corners split between them
-  by what each asks, so both get the same radius. **Every edge of the water runs at 0, 45 or 90 degrees, with no stair
-  steps** (checks/t2580-sheet-water.mjs). The sea and rivers are drawn only with the water button on; the borders
+  by what each asks, so both get the same radius. **Pinch verification** (`sheetLines.ts`, `coastRound.ts` `cleanRing`
+  guard, `borders.ts` `filleted`): after the unconstrained pass, up to three rounds rasterise the filleted rings by
+  winding number (inverting illegal overlaps where winding is below 0 or above 1 against the grid) and check for any
+  substantial grid component split in two (a pinched isthmus or channel) or two substantial grid components merged into
+  one (a closed strait). Only where a pinch is found does a 0-1 BFS mark those exact cells and locally re-fit only the
+  affected ring(s) with per-cell pinch guards (`cleanRing` and `fitOcti` keep clear of marked cell centres, tolerances
+  stay at least 0.65 cells within 3 cells of a pinch so 45-degree diagonals remain valid, and corners within 2 cells of
+  a pinch cap their fillet radius at 0.8 pitches), leaving all other coastlines fully simplified. **Every edge of the
+  water runs at 0, 45 or 90 degrees, with no stair steps** (checks/t2580-sheet-water.mjs). The sea and rivers are drawn only with the water button on; the borders
   always.
 - **City names** take the towns' places through the sheet.
 
