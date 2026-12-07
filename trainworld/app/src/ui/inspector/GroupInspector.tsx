@@ -37,6 +37,7 @@ import { TwoRows } from "./LineInspector";
 import { GroupChartButton } from "./SchedulePanel";
 import { t, tSeries } from "../../i18n";
 import { mobileDevice } from "../../workers/deviceMemory";
+import { composing } from "../keys";
 
 /** A stop pill's height in a named row with no crossing bars, a tick's height, px. */
 const PILL = 9, TICK = 3;
