@@ -546,10 +546,13 @@ export function sheetMap(lines: SheetLines, g: DiagramGraph, shapes: ZoneShape[]
     for (let c = 0; c < NC; c++) if (D[c] === OUT) D[c] = wetO[c] ? 0 : NOZ;
   }
   const t1 = performance.now();
+  const cellOf = (x: number, y: number) => { const i = Math.floor((x - qx0) / hd), j = Math.floor((y - qy0) / hd); return i < 0 || j < 0 || i >= GW || j >= GH ? -1 : j * GW + i; };
+  // Restore thin ground isthmuses that single-point sampling on the carried grid broke into separate pieces
+  // (e.g. diagonal necks or narrow barrier spits like Sandy Hook), before wet0 is captured so rejoinWater respects them.
+  const rejoinedLand = withWater ? rejoinLand(D, DM, R, dropped, carryMap(C), zoneLab, GW, GH, qx0, qy0, hd, OUT, NOZ) : 0;
   // the water as carried, before the pills and the cleaning: what is one water here stays one (T-3839)
   let wet0: Uint8Array | null = null;
   if (withWater) { wet0 = new Uint8Array(NC); for (let c = 0; c < NC; c++) if (D[c] === 0) wet0[c] = 1; }
-  const cellOf = (x: number, y: number) => { const i = Math.floor((x - qx0) / hd), j = Math.floor((y - qy0) / hd); return i < 0 || j < 0 || i >= GW || j >= GH ? -1 : j * GW + i; };
   // stations whose drawn place is not on their own land in the carried map, and how far that land is
   const offLand: { s: number; dist: number }[] = [];
   for (let s = 0; s < n; s++) {
@@ -601,18 +604,46 @@ export function sheetMap(lines: SheetLines, g: DiagramGraph, shapes: ZoneShape[]
   }
   // T-3839: water meeting water only at a corner (a river a cell wide on a diagonal, as a narrow river carried onto a
   // coarse grid comes out) is joined by a side, so what goes by sides (the cleaning, the drop of small water, the coast)
-  // keeps it one water
+  // keeps it one water — but never by cutting a diagonal land bridge (isthmus) in two.
+  const RING = [-GW - 1, -GW, -GW + 1, 1, GW + 1, GW, GW - 1, -1];
+  const wetAtD = (c: number) => D[c] === 0 || D[c] === OUT;
+  /** true iff flipping cell `c` on live `D` preserves both 4-connected land and 4-connected water (2D simple point) */
+  const simplePoint = (c: number) => {
+    const i = c % GW, j = (c - i) / GW;
+    if (i <= 0 || j <= 0 || i >= GW - 1 || j >= GH - 1) return false;
+    let runs = 0;
+    for (let q = 0; q < 8; q++) if (wetAtD(c + RING[q]) !== wetAtD(c + RING[(q + 1) % 8])) runs++;
+    if (runs !== 2) return false;
+    const s4 = +wetAtD(c - 1) + +wetAtD(c + 1) + +wetAtD(c - GW) + +wetAtD(c + GW);
+    return s4 >= 1 && s4 <= 3;
+  };
   if (withWater) {
     const wetC = (v: number) => v === 0 || v === OUT, dryC = (c: number) => !pill[c] && D[c] !== 0 && D[c] !== OUT;
+    const canCutLand = (c: number) => dryC(c) && simplePoint(c);
+    const canFillWater = (c: number) => D[c] === 0 && simplePoint(c);
     for (let j = 0; j + 1 < GH; j++) for (let i = 0; i + 1 < GW; i++) {
       const a = j * GW + i, b = a + 1, c = a + GW, d = c + 1;
-      if (wetC(D[a]) && wetC(D[d]) && !wetC(D[b]) && !wetC(D[c])) { if (dryC(b)) D[b] = 0; else if (dryC(c)) D[c] = 0; }
-      else if (wetC(D[b]) && wetC(D[c]) && !wetC(D[a]) && !wetC(D[d])) { if (dryC(a)) D[a] = 0; else if (dryC(d)) D[d] = 0; }
+      if (wetC(D[a]) && wetC(D[d]) && !wetC(D[b]) && !wetC(D[c])) {
+        if (canCutLand(b)) (D[b] = 0), wet0 && (wet0[b] = 1);
+        else if (canCutLand(c)) (D[c] = 0), wet0 && (wet0[c] = 1);
+        else if (DM[b] > 0 && DM[b] === DM[c]) {
+          if (canFillWater(a)) (D[a] = D[b]), (DM[a] = DM[b]), wet0 && (wet0[a] = 0);
+          else if (canFillWater(d)) (D[d] = D[b]), (DM[d] = DM[b]), wet0 && (wet0[d] = 0);
+        }
+      } else if (wetC(D[b]) && wetC(D[c]) && !wetC(D[a]) && !wetC(D[d])) {
+        if (canCutLand(a)) (D[a] = 0), wet0 && (wet0[a] = 1);
+        else if (canCutLand(d)) (D[d] = 0), wet0 && (wet0[d] = 1);
+        else if (DM[a] > 0 && DM[a] === DM[d]) {
+          if (canFillWater(b)) (D[b] = D[a]), (DM[b] = DM[a]), wet0 && (wet0[b] = 0);
+          else if (canFillWater(c)) (D[c] = D[a]), (DM[c] = DM[a]), wet0 && (wet0[c] = 0);
+        }
+      }
     }
   }
-  // cleaned: a 3 by 3 majority; water joining water round it (a river a cell wide) is kept (T-3839)
+  // cleaned: a 3 by 3 majority; topology-preserving (simple point on live D) for BOTH water and land so neither
+  // 1-cell rivers nor 1-cell isthmuses are severed
   {
-    const old = D.slice(), RING = [-GW - 1, -GW, -GW + 1, 1, GW + 1, GW, GW - 1, -1];
+    const old = D.slice();
     // the labels round a cell in the order first met, with their counts (the first of the most wins)
     const lab = new Int32Array(9), cnt = new Int32Array(9);
     for (let j = 1; j + 1 < GH; j++) for (let i = 1; i + 1 < GW; i++) {
@@ -621,9 +652,7 @@ export function sheetMap(lines: SheetLines, g: DiagramGraph, shapes: ZoneShape[]
       let w = 0;
       for (let b = -GW; b <= GW; b += GW) for (let a = -1; a <= 1; a++) if (old[c + b + a] === 0) w++;
       if (o0 === 0 && w <= 3) {
-        let runs = 0;
-        for (let q = 0; q < 8; q++) if ((old[c + RING[q]] === 0) !== (old[c + RING[(q + 1) % 8]] === 0)) runs++;
-        if (runs >= 4) continue;
+        if (!simplePoint(c)) continue;
         let m = 0;
         for (let b = -GW; b <= GW; b += GW) for (let a = -1; a <= 1; a++) {
           const v = old[c + b + a];
@@ -634,7 +663,10 @@ export function sheetMap(lines: SheetLines, g: DiagramGraph, shapes: ZoneShape[]
           cnt[k]++;
         }
         if (m) { let bv = 0, bc = -1; for (let k = 0; k < m; k++) if (cnt[k] > bc) (bc = cnt[k]), (bv = lab[k]); D[c] = bv; }
-      } else if (o0 !== 0 && w >= 6) D[c] = 0;
+      } else if (o0 !== 0 && w >= 6) {
+        if (!simplePoint(c)) continue;
+        D[c] = 0;
+      }
     }
   }
   // narrow rivers a hop crosses routed as bands (with the water; riverRoute.ts), the grid's own water under them taken
@@ -746,6 +778,8 @@ export function sheetMap(lines: SheetLines, g: DiagramGraph, shapes: ZoneShape[]
     for (let j = -1; j < GH; j++) for (let i = 0; i < GW; i++) { const d = wet(i, j), u = wet(i, j + 1); if (d !== u) (u ? add(V(i, j + 1), V(i + 1, j + 1)) : add(V(i + 1, j + 1), V(i, j + 1))); }
     const used = new Uint8Array(eA.length);
     const run = (x: number, y: number, ux: number, uy: number, wetW: boolean) => { let t = 0; for (;;) { if (t >= 40) break; const c = cellOf(x + ux * t, y + uy * t); if (!(c >= 0 && (wm[c] === 1) === wetW)) break; t += 0.5 * hd; } return t; };
+    interface TracedRing { px: number[]; py: number[]; tolL: number[]; tolS: number[]; bx0: number; by0: number; bx1: number; by1: number }
+    const traced: TracedRing[] = [];
     for (let e0 = 0; e0 < eA.length; e0++) {
       if (used[e0]) continue;
       const ring = [eA[e0]];
@@ -763,21 +797,316 @@ export function sheetMap(lines: SheetLines, g: DiagramGraph, shapes: ZoneShape[]
       }
       if (ring.length < 5) continue;
       const px = ring.map(VX), py = ring.map(VY), m = ring.length - 1;
-      // landward, at most 0.35 of the land's width behind and clear of the pills; seaward, 0.35 of the water's ahead;
-      // at least a cell's step either way where that is narrow enough (water on the ring's left)
+      // Original generous schematic tolerances: landward up to 0.35 of land width behind (max 10p), seaward 0.35 of
+      // water ahead. Every normal coast keeps full simplification; only pinches detected below get local guards.
       const tolL: number[] = [], tolS: number[] = [];
+      let bx0 = Infinity, by0 = Infinity, bx1 = -Infinity, by1 = -Infinity;
       ring.forEach((v, k) => {
         const a2 = ring[(k - 3 + m) % m], b2 = ring[(k + 3) % m], tx = VX(b2) - VX(a2), ty = VY(b2) - VY(a2), tln = Math.hypot(tx, ty) || 1, nx = -ty / tln, ny = tx / tln;
         const x = VX(v), y = VY(v), ww = run(x + nx * 0.25 * hd, y + ny * 0.25 * hd, nx, ny, true), wl = run(x - nx * 0.25 * hd, y - ny * 0.25 * hd, -nx, -ny, false);
+        (bx0 = Math.min(bx0, x)), (bx1 = Math.max(bx1, x)), (by0 = Math.min(by0, y)), (by1 = Math.max(by1, y));
         const i = v % VW, j = Math.floor(v / VW), c = Math.min(GH - 1, j) * GW + Math.min(GW - 1, i), clear = (dS[c] / 3) * hd, step = th.tolCell * hd;
         tolL.push(Math.max(Math.min(Math.max(0.2, clear - (PR - 0.3)), Math.max(0.25 * hd, Math.min(step, 0.45 * wl))), Math.min(10, 0.35 * wl, clear - PR)));
         tolS.push(Math.max(0.25 * hd, Math.min(step, 0.45 * ww), Math.min(10, 0.35 * ww)));
       });
-      // its small features taken out, so each corner has room to round (T-3833)
-      const fit = scaled(cleanRing(fitOcti(px, py, tolL, undefined, { tol: tolS, left: true }), SX, SY));
-      if (!fit.length) continue;
-      filleted(fit, true, 3 * K, seaCmd);
-      seaRings.push(fit);
+      traced.push({ px, py, tolL, tolS, bx0, by0, bx1, by1 });
+    }
+    // Pass 0: unconstrained schematic fit (exact original simplification)
+    const fits: Float64Array[] = traced.map((tr) => cleanRing(fitOcti(tr.px, tr.py, tr.tolL, undefined, { tol: tr.tolS, left: true }), SX, SY));
+
+    // CEGAR topology verification: rasterize the fitted rings and check whether simplification pinched any substantial
+    // land neck or narrow strait that was connected in `wm`. Only where a pinch occurs do we guard those exact cells
+    // and re-fit only the ring(s) touching them, leaving all other coastlines 100% simplified.
+    if (traced.length) {
+      const wmComp = new Int32Array(NC).fill(-1), qq = new Int32Array(NC);
+      const wmWet: boolean[] = [], wmSize: number[] = [];
+      const minLand = Math.max(4, Math.floor(25 / (hd * hd))), minWater = Math.max(4, Math.floor(40 / (hd * hd)));
+      for (let s0 = 0; s0 < NC; s0++) {
+        if (wmComp[s0] >= 0) continue;
+        const w0 = wm[s0] === 1, id = wmSize.length;
+        let head = 0, tail = 0;
+        (qq[tail++] = s0), (wmComp[s0] = id);
+        while (head < tail) {
+          const v = qq[head++], i = v % GW;
+          if (i > 0 && wmComp[v - 1] < 0 && (wm[v - 1] === 1) === w0) (wmComp[v - 1] = id), (qq[tail++] = v - 1);
+          if (i + 1 < GW && wmComp[v + 1] < 0 && (wm[v + 1] === 1) === w0) (wmComp[v + 1] = id), (qq[tail++] = v + 1);
+          if (v >= GW && wmComp[v - GW] < 0 && (wm[v - GW] === 1) === w0) (wmComp[v - GW] = id), (qq[tail++] = v - GW);
+          if (v + GW < NC && wmComp[v + GW] < 0 && (wm[v + GW] === 1) === w0) (wmComp[v + GW] = id), (qq[tail++] = v + GW);
+        }
+        wmWet.push(w0); wmSize.push(tail);
+      }
+      const pinch = new Uint8Array(NC);
+      const pinchSafe = (old: number[], nw: number[]): boolean => {
+        let bx0 = Infinity, by0 = Infinity, bx1 = -Infinity, by1 = -Infinity;
+        for (const arr of [old, nw]) for (let k = 0; k < arr.length; k += 2) (bx0 = Math.min(bx0, arr[k])), (bx1 = Math.max(bx1, arr[k])), (by0 = Math.min(by0, arr[k + 1])), (by1 = Math.max(by1, arr[k + 1]));
+        const ci0 = Math.max(0, Math.floor((bx0 - qx0) / hd) - 1), ci1 = Math.min(GW - 1, Math.floor((bx1 - qx0) / hd) + 1);
+        const cj0 = Math.max(0, Math.floor((by0 - qy0) / hd) - 1), cj1 = Math.min(GH - 1, Math.floor((by1 - qy0) / hd) + 1);
+        const minClear = 0.35 * hd;
+        for (let gj = cj0; gj <= cj1; gj++) for (let gi = ci0; gi <= ci1; gi++) {
+          if (!pinch[gj * GW + gi]) continue;
+          const cx = qx0 + (gi + 0.5) * hd, cy = qy0 + (gj + 0.5) * hd;
+          let ins = false, ax = nw[0], ay = nw[1];
+          const step = (qx: number, qy: number) => { if (qy > cy !== ay > cy && cx < ((ax - qx) * (cy - qy)) / (ay - qy) + qx) ins = !ins; (ax = qx), (ay = qy); };
+          for (let k = 0; k < old.length; k += 2) step(old[k], old[k + 1]);
+          for (let k = nw.length - 2; k >= 0; k -= 2) step(nw[k], nw[k + 1]);
+          if (ins) return false;
+          let dw = Infinity;
+          for (let k = 0; k + 3 < nw.length; k += 2) dw = Math.min(dw, segD(cx, cy, nw[k], nw[k + 1], nw[k + 2], nw[k + 3]));
+          if (dw < minClear) {
+            let dr = Infinity;
+            for (let k = 0; k + 3 < old.length; k += 2) dr = Math.min(dr, segD(cx, cy, old[k], old[k + 1], old[k + 2], old[k + 3]));
+            if (dw < Math.min(minClear, dr) - 1e-9) return false;
+          }
+        }
+        return true;
+      };
+      const vecSea = new Uint8Array(NC), vecComp = new Int32Array(NC), dist = new Int32Array(NC), prev = new Int32Array(NC);
+      const rows: [number, number][][] = Array.from({ length: GH }, () => []);
+      let hasPinch = false;
+      /** true iff any actual pinched cell lies within `rad` grid cells of (x, y) — O(1), never creates giant bounding boxes */
+      const pinchNear = (x: number, y: number, rad: number): boolean => {
+        if (!hasPinch) return false;
+        const ci = Math.floor((x - qx0) / hd), cj = Math.floor((y - qy0) / hd);
+        const i0 = Math.max(0, ci - rad), i1 = Math.min(GW - 1, ci + rad);
+        const j0 = Math.max(0, cj - rad), j1 = Math.min(GH - 1, cj + rad);
+        for (let gj = j0; gj <= j1; gj++) for (let gi = i0; gi <= i1; gi++) if (pinch[gj * GW + gi]) return true;
+        return false;
+      };
+      const filletR = (x: number, y: number) => (pinchNear(x, y, 2) ? 0.8 : 3);
+      /** flatten a closed ring after filleting so CEGAR verifies the exact rounded geometry sent to the canvas */
+      const flattenFil = (f: Float64Array): number[] => {
+        if (f.length < 6) return [];
+        const tmp: number[] = [];
+        filleted(f, true, 3, tmp, hasPinch ? filletR : undefined);
+        const out: number[] = [];
+        for (let i = 0; i < tmp.length; ) {
+          if (tmp[i] === 0 || tmp[i] === 1) (out.push(tmp[i + 1], tmp[i + 2]), (i += 3));
+          else {
+            const ax = out[out.length - 2], ay = out[out.length - 1], cx = tmp[i + 1], cy = tmp[i + 2], bx = tmp[i + 3], by = tmp[i + 4];
+            for (let t = 1; t <= 3; t++) {
+              const u = t / 3;
+              out.push((1 - u) ** 2 * ax + 2 * u * (1 - u) * cx + u * u * bx, (1 - u) ** 2 * ay + 2 * u * (1 - u) * cy + u * u * by);
+            }
+            i += 5;
+          }
+        }
+        return out;
+      };
+      const filRings: number[][] = fits.map(flattenFil);
+      for (let round = 0; round < 3; round++) {
+        // Scanline rasterize current filleted rings using winding number:
+        // wind === 1 is valid water, wind === 0 is valid land; any illegal overlap/self-intersection
+        // (wind < 0 or wind > 1) is inverted against wm so BOTH evenodd self-overlap neck splits
+        // and overlapping-island strait merges are caught in a single pass.
+        vecSea.fill(0);
+        for (let j = 0; j < GH; j++) rows[j].length = 0;
+        for (const r of filRings) {
+          const m = r.length;
+          if (m < 6) continue;
+          for (let a = 0; a < m; a += 2) {
+            const b = (a + 2) % m;
+            const ax = r[a], ay = r[a + 1], bx = r[b], by = r[b + 1];
+            if (ay === by) continue;
+            const dir = by < ay ? 1 : -1;
+            const j0 = Math.max(0, Math.ceil((Math.min(ay, by) - qy0) / hd - 0.5));
+            const j1 = Math.min(GH - 1, Math.floor((Math.max(ay, by) - qy0) / hd - 0.5));
+            for (let j = j0; j <= j1; j++) { const y = qy0 + (j + 0.5) * hd; if ((ay > y) !== (by > y)) rows[j].push([ax + ((y - ay) * (bx - ax)) / (by - ay), dir]); }
+          }
+        }
+        for (let j = 0; j < GH; j++) {
+          const xs = rows[j];
+          if (xs.length < 2) continue;
+          xs.sort((a, b) => a[0] - b[0]);
+          let wind = 0;
+          for (let k = 0; k + 1 < xs.length; k++) {
+            wind += xs[k][1];
+            if (wind === 0) continue;
+            const i0 = Math.max(0, Math.ceil((xs[k][0] - qx0) / hd - 0.5)), i1 = Math.min(GW - 1, Math.floor((xs[k + 1][0] - qx0) / hd - 0.5));
+            if (wind === 1) {
+              for (let i = i0; i <= i1; i++) vecSea[j * GW + i] = 1;
+            } else {
+              for (let i = i0; i <= i1; i++) vecSea[j * GW + i] = wm[j * GW + i] === 0 ? 1 : 0;
+            }
+          }
+        }
+        // Find 4-connected components of vecSea (ignoring 1-cell border artifacts where fit stepped off grid edge)
+        vecComp.fill(-1);
+        const wmToVec = new Map<number, Map<number, { count: number; seed: number }>>();
+        const mergedVec: { vid: number; w0: boolean; parts: [number, { count: number; seed: number }][] }[] = [];
+        let nVec = 0;
+        for (let s0 = 0; s0 < NC; s0++) {
+          const i0 = s0 % GW, j0 = (s0 - i0) / GW;
+          if (vecComp[s0] >= 0 || i0 === 0 || j0 === 0 || i0 === GW - 1 || j0 === GH - 1) continue;
+          const w0 = vecSea[s0] === 1, vid = nVec++;
+          let head = 0, tail = 0;
+          (qq[tail++] = s0), (vecComp[s0] = vid);
+          const hitWm = new Map<number, { count: number; seed: number }>();
+          while (head < tail) {
+            const v = qq[head++], i = v % GW, j = (v - i) / GW;
+            if ((wm[v] === 1) === w0) {
+              const wid = wmComp[v];
+              const e = hitWm.get(wid);
+              if (e) e.count++; else hitWm.set(wid, { count: 1, seed: v });
+            }
+            if (i > 1 && vecComp[v - 1] < 0 && (vecSea[v - 1] === 1) === w0) (vecComp[v - 1] = vid), (qq[tail++] = v - 1);
+            if (i + 2 < GW && vecComp[v + 1] < 0 && (vecSea[v + 1] === 1) === w0) (vecComp[v + 1] = vid), (qq[tail++] = v + 1);
+            if (j > 1 && vecComp[v - GW] < 0 && (vecSea[v - GW] === 1) === w0) (vecComp[v - GW] = vid), (qq[tail++] = v - GW);
+            if (j + 2 < GH && vecComp[v + GW] < 0 && (vecSea[v + GW] === 1) === w0) (vecComp[v + GW] = vid), (qq[tail++] = v + GW);
+          }
+          const minPart = w0 ? minWater : minLand;
+          const bigWm: [number, { count: number; seed: number }][] = [];
+          for (const [wid, info] of hitWm) {
+            if (info.count < minPart) continue;
+            bigWm.push([wid, info]);
+            let m2 = wmToVec.get(wid);
+            if (!m2) wmToVec.set(wid, (m2 = new Map()));
+            m2.set(vid, info);
+          }
+          if (bigWm.length >= 2) mergedVec.push({ vid, w0, parts: bigWm });
+        }
+        // Extract counterexample pinch cells for (1) any split wm component (broken isthmus / channel)
+        // and (2) any merged vecSea component (closed strait between islands / merged lakes across land).
+        const roundPinchXY: [number, number][] = [];
+        for (const [wid, parts] of wmToVec) {
+          if (parts.size < 2) continue;
+          const w0 = wmWet[wid];
+          if (wmSize[wid] < (w0 ? minWater : minLand) * 2) continue;
+          const plist = [...parts.entries()].sort((a, b) => b[1].count - a[1].count);
+          const rootVid = plist[0][0];
+          const targets = new Set(plist.slice(1).map((p) => p[0]));
+          // 0-1 BFS inside `wid` (cost 0 on cells matching vecSea, cost 1 on pinched cells)
+          const deq: number[] = [], deq0: number[] = [], touched: number[] = [];
+          {
+            let head = 0, tail = 0;
+            const s = plist[0][1].seed;
+            dist[s] = 1; prev[s] = -1; qq[tail++] = s; touched.push(s); deq0.push(s);
+            while (head < tail) {
+              const v = qq[head++], i = v % GW;
+              for (const u of [i > 0 ? v - 1 : -1, i + 1 < GW ? v + 1 : -1, v >= GW ? v - GW : -1, v + GW < NC ? v + GW : -1]) {
+                if (u < 0 || dist[u] > 0 || wmComp[u] !== wid || vecComp[u] !== rootVid) continue;
+                dist[u] = 1; prev[u] = -1; qq[tail++] = u; touched.push(u); deq0.push(u);
+              }
+            }
+          }
+          let h0 = 0, h1 = 0;
+          const foundTargets = new Set<number>();
+          while ((h0 < deq0.length || h1 < deq.length) && foundTargets.size < targets.size) {
+            const u = h0 < deq0.length ? deq0[h0++] : deq[h1++];
+            const du = dist[u], i = u % GW;
+            if (targets.has(vecComp[u]) && !foundTargets.has(vecComp[u])) {
+              foundTargets.add(vecComp[u]);
+              for (let v = u; v >= 0; v = prev[v]) {
+                if ((vecSea[v] === 1) !== w0 || (prev[v] >= 0 && (vecSea[prev[v]] === 1) !== w0)) {
+                  const gi = v % GW, gj = (v - gi) / GW;
+                  pinch[v] = w0 ? 2 : 1;
+                  hasPinch = true;
+                  roundPinchXY.push([qx0 + (gi + 0.5) * hd, qy0 + (gj + 0.5) * hd]);
+                }
+                if (dist[v] === 1) break;
+              }
+              continue;
+            }
+            for (const v of [i > 0 ? u - 1 : -1, i + 1 < GW ? u + 1 : -1, u >= GW ? u - GW : -1, u + GW < NC ? u + GW : -1]) {
+              if (v < 0 || wmComp[v] !== wid) continue;
+              const cost = (vecSea[v] === 1) === w0 ? 0 : 1;
+              if (dist[v] === 0 || du + cost < dist[v]) {
+                if (dist[v] === 0) touched.push(v);
+                dist[v] = du + cost; prev[v] = u;
+                if (cost === 0) deq0.push(v); else deq.push(v);
+              }
+            }
+          }
+          for (const v of touched) (dist[v] = 0), (prev[v] = -1);
+        }
+        for (const { vid, w0, parts } of mergedVec) {
+          parts.sort((a, b) => b[1].count - a[1].count);
+          const rootWid = parts[0][0];
+          const targetWids = new Set(parts.slice(1).map((p) => p[0]));
+          // 0-1 BFS inside `vid` (cost 0 on cells matching wm kind w0, cost 1 on overwritten opposite-kind barrier cells)
+          const deq: number[] = [], deq0: number[] = [], touched: number[] = [];
+          {
+            let head = 0, tail = 0;
+            const s = parts[0][1].seed;
+            dist[s] = 1; prev[s] = -1; qq[tail++] = s; touched.push(s); deq0.push(s);
+            while (head < tail) {
+              const v = qq[head++], i = v % GW;
+              for (const u of [i > 0 ? v - 1 : -1, i + 1 < GW ? v + 1 : -1, v >= GW ? v - GW : -1, v + GW < NC ? v + GW : -1]) {
+                if (u < 0 || dist[u] > 0 || vecComp[u] !== vid || wmComp[u] !== rootWid) continue;
+                dist[u] = 1; prev[u] = -1; qq[tail++] = u; touched.push(u); deq0.push(u);
+              }
+            }
+          }
+          let h0 = 0, h1 = 0;
+          const foundTargets = new Set<number>();
+          while ((h0 < deq0.length || h1 < deq.length) && foundTargets.size < targetWids.size) {
+            const u = h0 < deq0.length ? deq0[h0++] : deq[h1++];
+            const du = dist[u], i = u % GW;
+            if (targetWids.has(wmComp[u]) && !foundTargets.has(wmComp[u])) {
+              foundTargets.add(wmComp[u]);
+              for (let v = u; v >= 0; v = prev[v]) {
+                if ((wm[v] === 1) !== w0 || (prev[v] >= 0 && (wm[prev[v]] === 1) !== w0)) {
+                  const gi = v % GW, gj = (v - gi) / GW;
+                  pinch[v] = w0 ? 1 : 2;
+                  hasPinch = true;
+                  roundPinchXY.push([qx0 + (gi + 0.5) * hd, qy0 + (gj + 0.5) * hd]);
+                }
+                if (dist[v] === 1) break;
+              }
+              continue;
+            }
+            for (const v of [i > 0 ? u - 1 : -1, i + 1 < GW ? u + 1 : -1, u >= GW ? u - GW : -1, u + GW < NC ? u + GW : -1]) {
+              if (v < 0 || vecComp[v] !== vid) continue;
+              const cost = (wm[v] === 1) === w0 ? 0 : 1;
+              if (dist[v] === 0 || du + cost < dist[v]) {
+                if (dist[v] === 0) touched.push(v);
+                dist[v] = du + cost; prev[v] = u;
+                if (cost === 0) deq0.push(v); else deq.push(v);
+              }
+            }
+          }
+          for (const v of touched) (dist[v] = 0), (prev[v] = -1);
+        }
+        if (!roundPinchXY.length) break;
+        // Keep pinchTol >= 0.65 * hd so 45-degree diagonals stay valid on grid staircases; pinchSafe guards the exact pinch cells.
+        const pinchTol = (round === 0 ? 0.85 : 0.65) * hd;
+        const padP = 4 * hd;
+        // Re-fit ONLY the rings that actually pass near a newly detected pinch cell, tightening tolerance only within 3 cells of a pinch
+        traced.forEach((tr, ri) => {
+          if (!roundPinchXY.some(([px, py]) => px >= tr.bx0 - padP && px <= tr.bx1 + padP && py >= tr.by0 - padP && py <= tr.by1 + padP)) return;
+          const tL = tr.tolL.slice(), tS = tr.tolS.slice();
+          let touchedRing = false;
+          for (let k = 0; k < tr.px.length; k++) {
+            if (pinchNear(tr.px[k], tr.py[k], 3)) {
+              tL[k] = Math.min(tL[k], pinchTol);
+              tS[k] = Math.min(tS[k], pinchTol);
+              touchedRing = true;
+            }
+          }
+          if (!touchedRing) return;
+          const coastKeeps = (i: number, j: number, bx: number, by: number) => {
+            const old: number[] = [];
+            for (let k = i; k <= j; k++) old.push(tr.px[k], tr.py[k]);
+            const nw = bx === bx ? [tr.px[i], tr.py[i], bx, by, tr.px[j], tr.py[j]] : [tr.px[i], tr.py[i], tr.px[j], tr.py[j]];
+            return pinchSafe(old, nw);
+          };
+          fits[ri] = cleanRing(fitOcti(tr.px, tr.py, tL, coastKeeps, { tol: tS, left: true }), SX, SY, undefined, pinchSafe);
+          filRings[ri] = flattenFil(fits[ri]);
+        });
+      }
+      const filletRK = hasPinch ? (x: number, y: number) => (pinchNear(x / K, y / K, 2) ? 0.8 * K : 3 * K) : undefined;
+      for (const f of fits) {
+        if (!f.length) continue;
+        const fit = scaled(f);
+        filleted(fit, true, 3 * K, seaCmd, filletRK);
+        seaRings.push(fit);
+      }
+    } else {
+      for (const f of fits) {
+        if (!f.length) continue;
+        const fit = scaled(f);
+        filleted(fit, true, 3 * K, seaCmd);
+        seaRings.push(fit);
+      }
     }
   }
   const t3 = performance.now();
@@ -917,11 +1246,223 @@ export function sheetMap(lines: SheetLines, g: DiagramGraph, shapes: ZoneShape[]
     riverFits: detail ? rivers?.fits : undefined,
     riverRoutes: detail ? rivers?.routed : undefined,
     riverSkipped: detail ? rivers?.skipped : undefined,
-    info: { cell: +hd.toFixed(2), cells: NC, rejoined, msRejoin, thinKept: thinStats.kept ?? 0, cutKm2: Math.round(cutKm2), offLand: offLand.length, bent, zoneFixed, wrongZone, wrongSide, bends, wholeZones, rings: seaRings.length, riverBands: rivers?.routed.length ?? 0, riverWrong: rivers?.wrong.length ?? 0, fillets, filletsTight, msFillets: Math.round(msFillets), msRivers: Math.round(rivers?.ms ?? 0), thinPieces: thinStats.pieces, thinBands: thinStats.bands, thinSkipped: thinStats.skipped, msThin: Math.round(thinStats.ms), msGrid: Math.round(t1 - t0), msClean: Math.round(t2 - t1), msCoast: Math.round(t3 - t2), msBorders: Math.round(t4 - t3) },
+    info: { cell: +hd.toFixed(2), cells: NC, rejoined, rejoinedLand, msRejoin, thinKept: thinStats.kept ?? 0, cutKm2: Math.round(cutKm2), offLand: offLand.length, bent, zoneFixed, wrongZone, wrongSide, bends, wholeZones, rings: seaRings.length, riverBands: rivers?.routed.length ?? 0, riverWrong: rivers?.wrong.length ?? 0, fillets, filletsTight, msFillets: Math.round(msFillets), msRivers: Math.round(rivers?.ms ?? 0), thinPieces: thinStats.pieces, thinBands: thinStats.bands, thinSkipped: thinStats.skipped, msThin: Math.round(thinStats.ms), msGrid: Math.round(t1 - t0), msClean: Math.round(t2 - t1), msCoast: Math.round(t3 - t2), msBorders: Math.round(t4 - t3) },
     grid: detail ? { d: D, w: GW, h: GH, x0: qx0, y0: qy0, cell: hd } : undefined,
     borderFits: detail ? borderFits : undefined,
     zoneShares: detail ? zoneShares : undefined,
   };
+}
+
+/** Restore thin ground isthmuses severed by single-point sampling on the carried grid: if a single SheetRaster landmass
+ * appears as 2+ substantial 4-connected land components on `D`, trace the shortest ground path along its raster runs
+ * and stamp a 4-connected land bridge onto `D` via `carryMap`. Returns the number of bridges stamped. */
+function rejoinLand(
+  D: Uint8Array | Uint16Array, DM: Int32Array, R: SheetRaster, dropped: Uint8Array, cm: CarryMap,
+  zoneLab: (x: number, y: number) => number, GW: number, GH: number, qx0: number, qy0: number, hd: number, OUT: number, NOZ: number,
+): number {
+  const NC = GW * GH;
+  const comp = new Int32Array(NC).fill(-1);
+  const qq = new Int32Array(NC);
+  const minCells = Math.max(4, Math.floor(15 / (hd * hd)));
+  // Map ground mass (>0) -> list of drawn 4-connected land components containing >= minCells of that mass
+  const massComps = new Map<number, number[]>();
+  let nextComp = 0;
+  const perMass = new Map<number, number>();
+  for (let s0 = 0; s0 < NC; s0++) {
+    if (comp[s0] >= 0 || D[s0] === 0 || D[s0] === OUT) continue;
+    const id = nextComp++;
+    let head = 0, tail = 0;
+    (qq[tail++] = s0), (comp[s0] = id);
+    perMass.clear();
+    while (head < tail) {
+      const v = qq[head++], i = v % GW, m = DM[v];
+      if (m > 0 && !dropped[m - 1]) perMass.set(m, (perMass.get(m) ?? 0) + 1);
+      if (i > 0 && comp[v - 1] < 0 && D[v - 1] !== 0 && D[v - 1] !== OUT) (comp[v - 1] = id), (qq[tail++] = v - 1);
+      if (i + 1 < GW && comp[v + 1] < 0 && D[v + 1] !== 0 && D[v + 1] !== OUT) (comp[v + 1] = id), (qq[tail++] = v + 1);
+      if (v >= GW && comp[v - GW] < 0 && D[v - GW] !== 0 && D[v - GW] !== OUT) (comp[v - GW] = id), (qq[tail++] = v - GW);
+      if (v + GW < NC && comp[v + GW] < 0 && D[v + GW] !== 0 && D[v + GW] !== OUT) (comp[v + GW] = id), (qq[tail++] = v + GW);
+    }
+    for (const [m, cnt] of perMass) {
+      if (cnt < minCells) continue;
+      let l = massComps.get(m);
+      if (!l) massComps.set(m, (l = []));
+      l.push(id);
+    }
+  }
+  const splitMasses: number[] = [];
+  for (const [m, cs] of massComps) if (cs.length >= 2) splitMasses.push(m);
+  if (!splitMasses.length) return 0;
+
+  const cellOf = (x: number, y: number) => {
+    const i = Math.floor((x - qx0) / hd), j = Math.floor((y - qy0) / hd);
+    return i < 0 || j < 0 || i >= GW || j >= GH ? -1 : j * GW + i;
+  };
+  /** stamp a 4-connected supercover segment in drawn pitches onto D */
+  const stampBridge = (ax: number, ay: number, bx: number, by: number, gx: number, gy: number, m: number) => {
+    const steps = Math.max(1, Math.ceil(Math.hypot(bx - ax, by - ay) / (0.45 * hd)));
+    let pi = -1, pj = -1;
+    const paint = (i: number, j: number) => {
+      if (i < 0 || j < 0 || i >= GW || j >= GH) return;
+      const c = j * GW + i;
+      if (D[c] === 0 || D[c] === OUT) {
+        const z = zoneLab(gx, gy);
+        D[c] = z === NOZ ? NOZ : z;
+        DM[c] = m;
+      }
+    };
+    for (let t = 0; t <= steps; t++) {
+      const u = t / steps;
+      const i = Math.floor((ax + (bx - ax) * u - qx0) / hd);
+      const j = Math.floor((ay + (by - ay) * u - qy0) / hd);
+      if (pi >= 0 && Math.abs(i - pi) + Math.abs(j - pj) === 2) paint(i, pj);
+      paint(i, j);
+      (pi = i), (pj = j);
+    }
+  };
+
+  // On a city map (50 m raster), ignore 1-cell-wide runs (potential 25-50m bridge decks) so rivers aren't dammed
+  const minRun = R.rr <= 75 ? 2 : 1;
+  let bridges = 0;
+  for (const m of splitMasses) {
+    const massId = m - 1;
+    const want = new Set(massComps.get(m)!);
+    // Collect runs of this mass (width >= minRun) grouped by row
+    const runIds: number[] = [], runRow: number[] = [], rowOff = new Int32Array(R.h + 1);
+    for (let j = 0; j < R.h; j++) {
+      rowOff[j] = runIds.length;
+      for (let r = R.rowStart[j]; r < R.rowStart[j + 1]; r++) {
+        if (R.mass[r] === massId && R.runB[r] - R.runA[r] >= minRun) {
+          runIds.push(r);
+          runRow.push(j);
+        }
+      }
+    }
+    rowOff[R.h] = runIds.length;
+    const NR = runIds.length;
+    if (NR < 2) continue;
+
+    // Classify each run by which wanted drawn component(s) it projects onto
+    const runComp = new Int32Array(NR).fill(-1);
+    const drawnAt = (x: number, y: number) => {
+      const [px, py] = cm.at(x, y), c = cellOf(px, py);
+      return c >= 0 && comp[c] >= 0 && want.has(comp[c]) ? comp[c] : -1;
+    };
+    const byComp = new Map<number, number[]>();
+    for (let k = 0; k < NR; k++) {
+      const r = runIds[k], j = runRow[k], y = R.y0 + (j + 0.5) * R.rr;
+      const xL = R.x0 + (R.runA[r] + 0.5) * R.rr, xR = R.x0 + (R.runB[r] - 0.5) * R.rr, xM = 0.5 * (xL + xR);
+      const cM = drawnAt(xM, y), cL = drawnAt(xL, y), cR = drawnAt(xR, y);
+      // If one single horizontal run directly spans two split components, bridge right along it!
+      if (cL >= 0 && cR >= 0 && cL !== cR) {
+        const samples = Math.max(2, Math.ceil((R.runB[r] - R.runA[r]) / 4));
+        let [px0, py0] = cm.at(xL, y);
+        for (let s = 1; s <= samples; s++) {
+          const x = xL + ((xR - xL) * s) / samples, [px1, py1] = cm.at(x, y);
+          stampBridge(px0, py0, px1, py1, x, y, m);
+          (px0 = px1), (py0 = py1);
+        }
+        bridges++;
+      }
+      const cBest = cM >= 0 ? cM : cL >= 0 ? cL : cR;
+      runComp[k] = cBest;
+      if (cBest >= 0) {
+        let l = byComp.get(cBest);
+        if (!l) byComp.set(cBest, (l = []));
+        l.push(k);
+      }
+    }
+    if (byComp.size < 2) continue;
+
+    // Build adjacency between runs on adjacent rows
+    const deg = new Int32Array(NR + 1);
+    for (let j = 0; j + 1 < R.h; j++) {
+      let q0 = rowOff[j + 1];
+      const q1 = rowOff[j + 2];
+      for (let p = rowOff[j]; p < rowOff[j + 1]; p++) {
+        const a = R.runA[runIds[p]], b = R.runB[runIds[p]];
+        while (q0 < q1 && R.runB[runIds[q0]] <= a) q0++;
+        for (let q = q0; q < q1 && R.runA[runIds[q]] < b; q++) deg[p + 1]++, deg[q + 1]++;
+      }
+    }
+    for (let k = 0; k < NR; k++) deg[k + 1] += deg[k];
+    const adj = new Int32Array(deg[NR]), cur = deg.slice();
+    for (let j = 0; j + 1 < R.h; j++) {
+      let q0 = rowOff[j + 1];
+      const q1 = rowOff[j + 2];
+      for (let p = rowOff[j]; p < rowOff[j + 1]; p++) {
+        const a = R.runA[runIds[p]], b = R.runB[runIds[p]];
+        while (q0 < q1 && R.runB[runIds[q0]] <= a) q0++;
+        for (let q = q0; q < q1 && R.runA[runIds[q]] < b; q++) (adj[cur[p]++] = q), (adj[cur[q]++] = p);
+      }
+    }
+
+    // Multi-source 0-1 BFS from the largest component of this mass to connect all other split components
+    const compList = [...byComp.entries()].sort((a, b) => b[1].length - a[1].length);
+    const joined = new Set<number>([compList[0][0]]);
+    const dist = new Int32Array(NR), prev = new Int32Array(NR);
+    const deq = new Int32Array(2 * NR + 4);
+    while (joined.size < compList.length) {
+      dist.fill(0x3fffffff);
+      prev.fill(-1);
+      let head = NR, tail = NR;
+      for (const cid of joined) {
+        for (const k of byComp.get(cid)!) {
+          if (dist[k] === 0) continue;
+          dist[k] = 0;
+          deq[tail++] = k;
+        }
+      }
+      let hit = -1;
+      while (head < tail) {
+        const u = deq[head++];
+        const du = dist[u];
+        if (runComp[u] >= 0 && !joined.has(runComp[u])) { hit = u; break; }
+        for (let e = deg[u]; e < deg[u + 1]; e++) {
+          const v = adj[e];
+          const w = runComp[v] >= 0 ? 0 : 1;
+          if (du + w < dist[v]) {
+            dist[v] = du + w;
+            prev[v] = u;
+            if (w === 0) deq[--head] = v;
+            else deq[tail++] = v;
+          }
+        }
+      }
+      if (hit < 0) break;
+      const targetComp = runComp[hit];
+      // Backtrack from `hit` to the first run already belonging to `joined`
+      const path: number[] = [];
+      for (let v = hit; v >= 0; v = prev[v]) {
+        path.push(v);
+        if (v !== hit && runComp[v] >= 0 && joined.has(runComp[v])) break;
+      }
+      if (path.length >= 2) {
+        const ptsX: number[] = [], ptsY: number[] = [];
+        for (let p = 0; p + 1 < path.length; p++) {
+          const r1 = runIds[path[p]], r2 = runIds[path[p + 1]];
+          const ovA = Math.max(R.runA[r1], R.runA[r2]), ovB = Math.min(R.runB[r1], R.runB[r2]);
+          const gx = R.x0 + 0.5 * (ovA + ovB) * R.rr;
+          const gy = R.y0 + (0.5 * (runRow[path[p]] + runRow[path[p + 1]]) + 0.5) * R.rr;
+          ptsX.push(gx); ptsY.push(gy);
+        }
+        // Start slightly inside the first/last run too so the bridge connects cleanly into both drawn components
+        const rFirst = runIds[path[0]], rLast = runIds[path[path.length - 1]];
+        const sx = R.x0 + 0.5 * (R.runA[rFirst] + R.runB[rFirst]) * R.rr, sy = R.y0 + (runRow[path[0]] + 0.5) * R.rr;
+        const ex = R.x0 + 0.5 * (R.runA[rLast] + R.runB[rLast]) * R.rr, ey = R.y0 + (runRow[path[path.length - 1]] + 0.5) * R.rr;
+        ptsX.unshift(sx); ptsY.unshift(sy);
+        ptsX.push(ex); ptsY.push(ey);
+        let [px0, py0] = cm.at(ptsX[0], ptsY[0]);
+        for (let p = 1; p < ptsX.length; p++) {
+          const [px1, py1] = cm.at(ptsX[p], ptsY[p]);
+          stampBridge(px0, py0, px1, py1, ptsX[p], ptsY[p], m);
+          (px0 = px1), (py0 = py1);
+        }
+        bridges++;
+      }
+      joined.add(targetComp);
+    }
+  }
+  return bridges;
 }
 
 /** the land masses (per `mass` number, 1) drawn as sea: no station on them and the masks' edge cutting them for at

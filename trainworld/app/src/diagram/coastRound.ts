@@ -19,7 +19,7 @@ export const COAST = { short: 3, move: 3, thin: 1.2, deep: 8, clear: 1.2, tiny: 
 /** A closed coast ring fitted at 0, 45 and 90 degrees (x, y pairs, pitches) with its small features taken out
  * (`COAST`), so each corner left has room to round (T-3833: a run of a pitch between two turns rounds to a radius of
  * half a pitch, which reads as a sharp step). Stations' centres `sx, sy`, pitches. Still at 0, 45 and 90 degrees. */
-export function cleanRing(v: ArrayLike<number>, sx: ArrayLike<number>, sy: ArrayLike<number>, o = COAST): Float64Array {
+export function cleanRing(v: ArrayLike<number>, sx: ArrayLike<number>, sy: ArrayLike<number>, o = COAST, guard?: (a: number[], b: number[]) => boolean): Float64Array {
   const X: number[] = [], Y: number[] = [];
   for (let k = 0; k < v.length; k += 2) X.push(v[k]), Y.push(v[k + 1]);
   if (X.length > 1 && hyp(X[0] - X[X.length - 1], Y[0] - Y[Y.length - 1]) < 1e-9) X.pop(), Y.pop();
@@ -124,7 +124,7 @@ export function cleanRing(v: ArrayLike<number>, sx: ArrayLike<number>, sy: Array
       const after = (from + n + 1) % m;
       old.push(X[after], Y[after]);
       nw.push(...put, X[after], Y[after]);
-      if (!may(old, nw)) continue;
+      if (!may(old, nw) || (guard && !guard(old, nw))) continue;
       // nor running over the rest of its own ring
       let over = false;
       const span = new Set<number>([from, after]);
