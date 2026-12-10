@@ -447,8 +447,7 @@ function TrainLength({ l, st }: { l: LineInput; st: LineStats }) {
 }
 
 /** T-751: under a train length refused for short platforms, the stops that cannot take `to` cars and
- * one button that lengthens their platforms (each a station edit, paid at once for a built station)
- * and then the trains. Refused for want of cash before anything is changed. */
+ * one button that lengthens their platforms in one edit and then the trains. */
 function LongerPlatforms({ l, st, stations, cars, to, onDone }: { l: LineInput; st: LineStats; stations: StationInput[]; cars: number; to: number; onDone: () => void }) {
   const metres = to * CAR_M;
   const short = [...new Map(stations.filter((s) => s.length < metres).map((s) => [s.id, s])).values()];
@@ -475,13 +474,10 @@ function LongerPlatforms({ l, st, stations, cars, to, onDone }: { l: LineInput; 
     }
     busy.current = true;
     try {
-      for (let i = 0; i < short.length; i++) {
-        const s = short[i];
-        const a = await edit({ op: "stationProps", node: s.num, platform: Math.max(s.length, metres), name: s.name }, false, i > 0);
-        if (!a.ok) return;
-      }
+      const a = await edit({ op: "lengthenPlatforms", nodes: short.map((s) => s.num), platform: metres });
+      if (!a.ok) return;
       // the cash was checked above, and the platform edits may have bought the cars already
-      stepLineCars(l.id, cars, to, 1, false);
+      stepLineCars(l.id, cars, to, to - cars, false);
       onDone();
     } finally {
       busy.current = false;

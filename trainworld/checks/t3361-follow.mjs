@@ -60,16 +60,19 @@ try {
   s = await state();
   check(s.following && s.on, 'the button starts following', JSON.stringify(s));
   // the train stays in the middle while it moves: its distance from the middle, read in each animation frame for 4 s
-  const track = (ms) => page.evaluate((ms) => new Promise((res) => {
+  const track = (ms, zoomOnly = false) => page.evaluate(({ ms, zoomOnly }) => new Promise((res) => {
     const tw = window.tw, r = tw.renderer, offs = [], t0 = performance.now();
     const f = () => {
       const s = tw.selection.value, i = s?.kind === 'train' ? r.tripIndex(s.profile, s.dep - r.tripsEpoch) : -1;
       const at = i >= 0 ? tw.tripAt(r.net, s.profile, s.dep + r.tripLag(i), tw.clock.now(), r.tripEnds ? r.tripEnds[i] + r.tripsEpoch : -Infinity) : null;
-      if (at) { const p = tw.map.project(tw.toLngLat(at.x, at.y)), b = tw.map.getCanvas().getBoundingClientRect(); offs.push(Math.hypot(p.x - b.width / 2, p.y - b.height / 2)); }
+      if (at && (!zoomOnly || tw.map.isZooming())) {
+        const p = tw.map.project(tw.toLngLat(at.x, at.y)), b = tw.map.getCanvas().getBoundingClientRect();
+        offs.push(Math.hypot(p.x - b.width / 2, p.y - b.height / 2));
+      }
       if (performance.now() - t0 < ms) requestAnimationFrame(f); else res(offs);
     };
     requestAnimationFrame(f);
-  }), ms);
+  }), { ms, zoomOnly });
   const stat = (o) => { const a = [...o].sort((x, y) => x - y); return { n: a.length, med: a[a.length >> 1], p95: a[Math.floor(a.length * 0.95)], max: a.at(-1) }; };
   const offs = stat(await track(4000));
   console.log('      offsets', JSON.stringify(offs));
@@ -82,14 +85,18 @@ try {
   // frame rate while following
   const fps = await page.evaluate(() => new Promise((res) => { let n = 0; const t0 = performance.now(); const f = () => { n++; if (performance.now() - t0 < 2000) requestAnimationFrame(f); else res(n / 2); }; requestAnimationFrame(f); }));
   console.log('      frames per second while following', fps);
-  // a wheel zoom keeps the train in the middle
+  // Sample during zooming, before the idle frame hook can recenter the train.
   const w0 = await where();
   await page.mouse.move(w0.left + 200, w0.top + 200);
+  const wheelTrack = track(1000, true);
   await page.mouse.wheel(0, -300);
-  await wait(1000);
+  const zo = stat(await wheelTrack);
   const z1 = (await state()).zoom;
-  const zo = stat(await track(2000));
-  check(z1 > w0.zoom + 0.1 && zo.p95 < 6, 'a wheel zoom keeps the train in the middle', `zoom ${w0.zoom.toFixed(2)} -> ${z1.toFixed(2)}, ${JSON.stringify(zo)}`);
+  check(z1 > w0.zoom + 0.1 && zo.n > 0 && zo.p95 < 6, 'a wheel zoom keeps the moving train in the middle', `zoom ${w0.zoom.toFixed(2)} -> ${z1.toFixed(2)}, ${JSON.stringify(zo)}`);
+  await page.evaluate(() => { window.tw.map.zoomOut({ duration: 1200, essential: true }); });
+  const zoomOut = stat(await track(1250, true));
+  const z2 = (await state()).zoom;
+  check(z2 < z1 - 0.9 && zoomOut.n > 5 && zoomOut.p95 < 6, 'an animated zoom out keeps the moving train in the middle', `zoom ${z1.toFixed(2)} -> ${z2.toFixed(2)}, ${JSON.stringify(zoomOut)}`);
   // a drag ends it
   await page.mouse.move(w0.left + 300, w0.top + 300);
   await page.mouse.down();

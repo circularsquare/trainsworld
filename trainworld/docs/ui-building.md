@@ -734,11 +734,13 @@ switch on, the track tool follows the real network the layer draws.
   clock worker tries the real edit
   (`TrackApi.preview_station`) and its answer replaces the guess; a refused spot stays where the
   guess put it. The worker's last answer for each track is kept for the network and platform
-  length it was given in: a refusal the layout cannot explain (water, a ramp, a crossing that is
-  not flat, a curve, cash) stands for spots on that track within 16 px of where it was tried, and
+  length it was given in: a refusal the layout cannot explain (water, a curve, cash) stands for
+  spots on that track within 16 px of where it was tried, and
   that track is not asked again there, so while the pointer moves each answer gets further down
-  the list. Where 7 or more candidates are under the pointer (a bundle of overlapping tracks) and
-  the worker has not yet confirmed the guess, the ghost stays as it was if it was within 10 px, else shows nothing, until the answer. The click
+  the list. A ramp or crossing warning stays visible during nearby moves on the same track while
+  the worker checks the new position. Where 7 or more candidates are under the pointer (a bundle of
+  overlapping tracks) and the worker has not yet confirmed the guess, the ghost stays as it was if
+  it was within 15 px, else shows nothing, until the answer. The click
   tries the ghost's spot first, so the ghost and the click cannot disagree.
 - **What is under the pointer** [T-469, T-671, T-1870]: the ghost and the click take the first spot the
   track model would accept (the same trial edit as above), each at the point on its track nearest

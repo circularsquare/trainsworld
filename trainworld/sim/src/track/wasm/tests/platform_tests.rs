@@ -66,6 +66,55 @@ fn a_platform_over_a_grade_separated_crossing_never_alerts() {
     expect_crossing(&crossing_scan(-1, -2, &[], 1300.0, 1700.0, 2.0), false);
 }
 
+#[test]
+fn a_new_track_cannot_cross_an_existing_platform_at_grade() {
+    for (level, built) in [(-2, false), (-2, true), (0, false), (0, true)] {
+        let mut a = api();
+        a.set_unlimited(true);
+        a.set_route_ramp(false);
+        piece(&mut a, Err((0.0, 0.0, level)), &[], (3000.0, 0.0, level));
+        let edge = edge_under(&a, 1500.0, 0.0);
+        assert_eq!(a.add_station(2, edge, 1500.0, 0.0, 200, "Existing".into()), 0, "{}", a.issues());
+        if built {
+            assert_eq!(a.construct_all(), 0, "{}", a.issues());
+        }
+        let before = live_edges(&a);
+        for x in [1450.0, 1550.0] {
+            let mut ends = free_at(x, -1000.0, level);
+            ends.extend(free_at(x, 1000.0, level));
+            assert_eq!(a.preview_route(&ends, &[], 2, false)[0], 0.0, "platform crossing preview at {x}");
+            assert_eq!(a.issue_kinds(), "PlatformCrossing");
+            assert_ne!(a.add_route(&ends, &[], 2, false), 0);
+            assert_eq!(a.issue_kinds(), "PlatformCrossing");
+            assert_eq!(live_edges(&a), before, "a refused route leaves the network intact");
+        }
+        piece(&mut a, Err((1550.0, -1000.0, level + 1)), &[], (1550.0, 1000.0, level + 1));
+        piece(&mut a, Err((1650.0, -1000.0, level)), &[], (1650.0, 1000.0, level));
+    }
+}
+
+#[test]
+fn a_legacy_flat_crossing_under_a_platform_does_not_block_track_edits() {
+    let mut a = api();
+    a.set_route_ramp(false);
+    piece(&mut a, Err((0.0, 0.0, -2)), &[], (3000.0, 0.0, -2));
+    let edge = edge_under(&a, 1500.0, 0.0);
+    assert_eq!(a.add_station(2, edge, 1500.0, 0.0, 60, "Existing".into()), 0, "{}", a.issues());
+    piece(&mut a, Err((1550.0, -1000.0, -2)), &[], (1550.0, 1000.0, -2));
+    let station = (0..a.w.net.node_count() as u32).find(|&n| a.w.net.is_station(n)).unwrap();
+    let old = a.w.net.station_data(station).unwrap();
+    a.w.sketch(Op::Station { node: station, data: Some(StationData { platform: 200, ..old }) }, false).unwrap();
+
+    let mut loaded = api();
+    assert!(loaded.load(&a.save()));
+    let crossing_edge = edge_under(&loaded, 1550.0, 500.0);
+    assert_eq!(loaded.set_edges_limit(&[crossing_edge], 100), 0, "{}", loaded.issues());
+    let mut ends = free_at(1450.0, -1000.0, -2);
+    ends.extend(free_at(1450.0, 1000.0, -2));
+    assert_ne!(loaded.add_route(&ends, &[], 2, false), 0);
+    assert_eq!(loaded.issue_kinds(), "PlatformCrossing");
+}
+
 /// A route of curved segments drawn through their ends (tangent arcs) in Tokyo's frame, a track
 /// crossing the fifth segment at 70 degrees on the same level: a 200 m platform every 3 m along
 /// the whole route alerts for the crossing exactly when it is within 101 m of it.

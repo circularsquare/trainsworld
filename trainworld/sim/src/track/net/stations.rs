@@ -149,6 +149,13 @@ impl Network {
         }
     }
 
+    /// Whether the platform at this end reaches the crossing, with the same metre of clearance
+    /// used when placing a platform. `s` is measured from the edge's A end.
+    pub(super) fn platform_reaches_crossing(&self, node: u32, edge: u32, which: u32, s: f64) -> bool {
+        let distance = if which == 0 { s } else { self.edge_len[edge as usize] - s };
+        (-1.0..=self.platform_reach(node) + 1.0).contains(&distance)
+    }
+
     pub(super) fn check_station(&self, n: u32, out: &mut Vec<Issue>) {
         let i = n as usize;
         if let Some(b) = self.node_berth[i] {
@@ -205,7 +212,7 @@ impl Network {
             }
             for x in &self.crossings {
                 let s = if x.e1 == e { x.s1 } else if x.e2 == e { x.s2 } else { continue };
-                if s >= a - 1.0 && s <= b + 1.0 {
+                if self.platform_reaches_crossing(n, e, which, s) {
                     out.push(Issue::PlatformCrossing { node: n });
                 }
             }

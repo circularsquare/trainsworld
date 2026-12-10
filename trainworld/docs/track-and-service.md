@@ -111,7 +111,8 @@ Full design, numbers and sources: `notes/T-008.md`.
   goes on the joint itself (T-1964), and within 5 m of a bare end of track on that end, its platform
   running back from it (T-3412); a junction stays refused. A platform may not reach a crossing
   with track on the same level (a flat crossing, 6.2), within 1 m of its ends, nor lie on a ramp
-  (a split on a ramp is refused as the platform's ramp).
+  (a split on a ramp is refused as the platform's ramp). A track edit that adds a flat crossing
+  within this reach of an existing platform is refused too.
 - **Reshaping blueprint track** (T-064, T-092, T-071): a selected stretch of blueprint track shows its PIs
   as squares on the map; dragging one previews the new shape with each curve's radius and speed
   (or why it cannot be built), letting go applies it as one undoable edit, Escape puts it back. The

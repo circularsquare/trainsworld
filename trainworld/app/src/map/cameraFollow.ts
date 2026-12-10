@@ -5,6 +5,7 @@
 // to the train's next trip (map/trainFollow.ts) keeps the selection's identity through `rebaseFollow`.
 
 import { signal } from "@preact/signals";
+import { LngLat, type CameraUpdateTransformFunction } from "maplibre-gl";
 import { clock } from "../game/clock";
 import { display, selection } from "../game/ui";
 import type { Selection } from "../game/types";
@@ -16,6 +17,7 @@ export const following = signal(false);
 
 type Train = Extract<Selection, { kind: "train" }>;
 let followed: Train | null = null;
+let zoomFollowFrame: number | null = null;
 // a pan by hand ends it (mouse or touch drag; the arrow keys)
 const onDrag = () => stopFollow();
 const onMoveStart = (e: { originalEvent?: Event }) => {
@@ -34,13 +36,43 @@ function whereIs(s: Train): [number, number] | null {
   return at ? toLngLat(at.x, at.y) : null;
 }
 
-/** Runs after each overlay draw while following: the map's centre onto the train. */
+/** Recenter inside MapLibre's zoom update so the animation can keep running. */
+const followZoom: CameraUpdateTransformFunction = ({ zoom }) => {
+  const map = live.map, s = followed;
+  if (!map || !s || (!map.isZooming() && zoom === map.getZoom())) return {};
+  const p = whereIs(s);
+  return p ? { center: new LngLat(...p) } : {};
+};
+
+/** Follow between MapLibre's zoom updates, before the map and train are drawn. */
+function recenterDuringZoom() {
+  zoomFollowFrame = null;
+  const map = live.map;
+  if (!map || !followed) return;
+  if (!map.isZooming()) {
+    frame();
+    return;
+  }
+  const before = map.getCenter();
+  map._camera.applyTransformChange(() => {});
+  const after = map.getCenter();
+  if (before.lng !== after.lng || before.lat !== after.lat) map.fire("move");
+}
+
+/** Recenters on each overlay draw when MapLibre is idle. */
 function frame() {
   const map = live.map, s = followed;
   if (!map || !s) return;
   const p = whereIs(s);
   if (!p) return stopFollow();
-  // a gesture's own easing (a scroll zoom) is left to finish; the centre is taken back after it
+  if (map.isZooming()) {
+    // MapLibre may keep a zoom gesture open after its last scale change. Keep sampling the
+    // train on the render queue as well, without jumpTo stopping the gesture.
+    if (clock.ticking && zoomFollowFrame === null) {
+      zoomFollowFrame = map._requestRenderFrame(recenterDuringZoom);
+    }
+    return;
+  }
   if (map.isMoving()) return;
   const c = map.project(p), size = map.getCanvas().getBoundingClientRect();
   if (Math.hypot(c.x - size.width / 2, c.y - size.height / 2) < 0.5) return;
@@ -57,6 +89,7 @@ export function startFollow() {
   if (!p) { followed = null; return; }
   following.value = true;
   ov.afterDraw = frame;
+  map.setTransformCameraUpdate(followZoom);
   map.on("dragstart", onDrag);
   map.on("movestart", onMoveStart);
   // zooming keeps the train in the middle
@@ -77,7 +110,10 @@ export function stopFollow() {
   followed = null;
   following.value = false;
   if (ov?.afterDraw === frame) ov.afterDraw = null;
+  if (zoomFollowFrame !== null) map?._cancelRenderFrame(zoomFollowFrame);
+  zoomFollowFrame = null;
   if (!map) return;
+  map.setTransformCameraUpdate(null);
   map.off("dragstart", onDrag);
   map.off("movestart", onMoveStart);
   map.scrollZoom.disable();

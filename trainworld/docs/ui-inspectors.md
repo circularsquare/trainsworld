@@ -393,9 +393,8 @@ shows an earlier edit's figures [T-1276]; each button's hover names the train
   8 cars"; the schedule's rows, Trains, Average speed and
   Train length are one run of rows with no rules between, their controls 4 px apart [T-1159]); stepping up to the cap stores the default (the most
   that fits, `cars` 0), so the trains follow the platforms again; a + at the cap (under 400 m, 20 cars) refuses (the stepper shakes and the refusal knock plays) and adds a row under
-  it, "2 stations are too short for 7-car trains." with a button "Expand all for US$15.0M" (`LongerPlatforms`; "Expand it" for one station, no price when they are still blueprint): it lengthens each short stop's platform to the wanted cars x 20 m with
-  `stationProps` (final for a built station, so it clears the undo history; blueprint ones are free and each its own undo step), then steps the trains up. The price is the worker's `platformCost` query
-  (`TrackApi::platform_cost`, each built station's own charge by trial); if the cash falls short of the platforms plus the cars the longer trains buy, the button shakes and knocks and nothing changes [T-751]. Any stepper refuses the same way when its `onStep` returns false (a limit: 1 car, 0 trains, headway ends,
+  it, "2 stations are too short for 7-car trains." with a button "Expand all for US$15.0M" (`LongerPlatforms`; "Expand it" for one station, no price when they are still blueprint): it lengthens the short platforms to the wanted cars x 20 m in one
+  `lengthenPlatforms` edit, then sets the trains to the wanted length. A refused platform leaves the batch unchanged. A batch including a built station is final and clears undo history; a blueprint-only batch is one undo step. The worker's `platformCost` query tries the same batch for its construction charge. If the cash falls short of the platforms plus the cars the longer trains buy, the button shakes and knocks and nothing changes [T-751]. Any stepper refuses the same way when its `onStep` returns false (a limit: 1 car, 0 trains, headway ends,
   platform 60-400 m, Build's target speed, panel size) or a promise of false (a worker refusal, whose notice knocked already); a train length or count the cash cannot cover is refused before it is sent [T-1844]; when full track holds trains back, an alert under the table names it ("Platform at
   Akabane is full", the station name a link that moves the camera there and selects the station [T-669, T-1393]) with the trains
   held per level beneath it ("Medium demand: 1 train held out of service"), one alert for each
@@ -801,7 +800,7 @@ station's panel once it is a station's stop).
   moves; a double click on a train on the map starts it too (no zoom, a finger's double tap included). It runs from
   the overlay's `afterDraw` hook, which is set only while following (no other per-frame cost), and every frame is
   drawn meanwhile, as while the camera moves. The first move is a 350 ms glide; after it the centre is set each draw.
-  Scroll and pinch zoom turn about the centre while following. It ends on a drag or arrow key, a second press,
+  Scroll, pinch and button zooms stay centred on the moving train throughout the animation. Following ends on a drag or arrow key, a second press,
   closing the panel or picking anything else, zooming out to where trains are not drawn, trains switched off, or the
   train leaving service; a hand-over to the next trip (above) keeps it.
 

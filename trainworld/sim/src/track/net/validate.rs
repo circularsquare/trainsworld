@@ -13,8 +13,22 @@ impl Network {
             }
         }
         for c in &self.crossings {
-            if !matches!(c.kind, CrossKind::Flat(_)) && (edges.binary_search(&c.e1).is_ok() || edges.binary_search(&c.e2).is_ok()) {
+            if edges.binary_search(&c.e1).is_err() && edges.binary_search(&c.e2).is_err() {
+                continue;
+            }
+            if !matches!(c.kind, CrossKind::Flat(_)) {
                 out.push(Issue::Crossing { e1: c.e1, e2: c.e2, x: c.x, y: c.y, overlap: c.kind == CrossKind::Overlap });
+                continue;
+            }
+            // New track can cross a platform without touching the station's node or its edges.
+            // Check those platforms too; edited stations get this check in check_station.
+            for (edge, s) in [(c.e1, c.s1), (c.e2, c.s2)] {
+                for which in 0..=1 {
+                    let node = self.end_node(edge, which);
+                    if self.is_station(node) && !nodes.contains(&node) && self.platform_reaches_crossing(node, edge, which, s) {
+                        out.push(Issue::PlatformCrossing { node });
+                    }
+                }
             }
         }
         for &n in nodes {

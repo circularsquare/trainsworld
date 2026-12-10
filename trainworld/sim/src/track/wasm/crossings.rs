@@ -395,6 +395,16 @@ impl TrackApi {
         }
     }
 
+    /// T-751: lengthen a line's short platforms in one edit, preserving their station data.
+    pub fn lengthen_platforms(&mut self, nodes: &[u32], platform: u16) -> u32 {
+        match self.plan_platforms(nodes, platform) {
+            Ok((Op::Batch(ops), _)) if ops.is_empty() => self.done(Err(vec![])),
+            Ok((op, true)) => self.run_charged(op),
+            Ok((op, false)) => self.run(op),
+            Err(issues) => self.done(Err(issues)),
+        }
+    }
+
     /// T-3288: set a station's name without marking it the player's own, so the stations of its
     /// complex that follow its name follow this one too (the complex's rename).
     pub fn set_station_name(&mut self, node: u32, name: String) -> u32 {
@@ -541,20 +551,43 @@ impl TrackApi {
         Op::Batch(ops)
     }
 
-    /// T-751: what lengthening these stations' platforms to `platform` m would charge now, US$M,
-    /// the sum of each constructed one's own `set_station_props` charge (a blueprint station's is
-    /// free). Nothing changes.
-    pub fn platform_cost(&mut self, nodes: &[u32], platform: u16) -> f64 {
-        let mut sum = 0.0;
+    fn plan_platforms(&mut self, nodes: &[u32], platform: u16) -> Result<(Op, bool), Vec<Issue>> {
+        let mut stations = Vec::new();
+        let mut seen = HashSet::new();
+        let mut built = false;
         for &node in nodes {
-            let Some(old) = self.w.net.station_data(node) else { continue };
-            if !old.built || old.platform >= platform {
+            if !seen.insert(node) {
                 continue;
             }
-            let op = self.lengthen_op(node, Op::Station { node, data: Some(StationData { platform, ..old.clone() }) });
-            sum +=self.w.trial(op).map_or(0.0, |r| r.charge);
+            let Some(old) = self.w.net.station_data(node) else { return Err(vec![Issue::NoSuchNode { node }]) };
+            if old.platform < platform {
+                built |= old.built;
+                stations.push((node, StationData { platform, ..old }));
+            }
         }
-        sum
+        let mut back = Vec::new();
+        let ops: Result<Vec<_>, _> = stations.into_iter().map(|(node, data)| {
+            let op = self.lengthen_op(node, Op::Station { node, data: Some(data) });
+            // Plan further joins on the revised track and line paths so two joins on the same
+            // line cannot overwrite each other. Sketches leave services and money alone.
+            if matches!(op, Op::Batch(_)) {
+                back.push(self.w.sketch(op.clone(), false)?);
+            }
+            Ok(op)
+        }).collect();
+        if !back.is_empty() {
+            back.reverse();
+            self.w.unsketch(Op::Batch(back));
+        }
+        ops.map(|ops| (Op::Batch(ops), built))
+    }
+
+    /// T-751: what the platform batch would charge for construction, US$M. Nothing changes.
+    pub fn platform_cost(&mut self, nodes: &[u32], platform: u16) -> f64 {
+        match self.plan_platforms(nodes, platform) {
+            Ok((op, true)) => self.w.trial(op).map_or(0.0, |r| r.charge),
+            _ => 0.0,
+        }
     }
 
     /// Remove a station (and its node if no track is left there), as `delete_pieces` does.

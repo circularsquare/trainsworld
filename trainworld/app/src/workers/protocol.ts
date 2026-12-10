@@ -114,6 +114,7 @@ export type EditOp =
   | { op: "pieceLimit"; edges: EdgeId[]; kmh: number }
   /** a station's platform; a `name` other than the one it shows renames it as `renameStation` does */
   | { op: "stationProps"; node: NodeId; platform: number; name: string }
+  | { op: "lengthenPlatforms"; nodes: NodeId[]; platform: number }
   /** T-3759: rename a station: an unbound one alone, a bound one renames its complex */
   | { op: "renameStation"; node: NodeId; name: string }
   /** the line panel's Rename stations: each of `nodes` renamed to `names[i]` as `renameStation` does, one undo */

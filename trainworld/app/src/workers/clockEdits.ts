@@ -235,6 +235,8 @@ function applyInner(op: EditOp): Applied {
       if (op.platform === stateRows.nodeRow(op.node)?.platform) return { r: renameStation(a, op.node, op.name) };
       return { r: a.set_station_props(op.node, op.platform, op.name) };
     }
+    case "lengthenPlatforms":
+      return { r: a.lengthen_platforms(new Uint32Array(op.nodes), op.platform) };
     case "renameStation":
       return { r: renameStation(a, op.node, op.name) };
     case "renameComplex":
@@ -555,7 +557,7 @@ export function paidFor(op: EditOp): PaidFor | undefined {
   if (typeof o.line === "number" && op.op !== "copyLine") paid.line = o.line;
   const nodes: number[] = [], edges: number[] = [];
   switch (op.op) {
-    case "stationUpgrade": case "moveNodes": nodes.push(...op.nodes); break;
+    case "stationUpgrade": case "lengthenPlatforms": case "moveNodes": nodes.push(...op.nodes); break;
     case "flying": case "stationTracks": case "stationWay": case "reverseStation": case "stationProps": case "moveNode": nodes.push(op.node); break;
     case "edgeLevel": case "doubleUp": case "edgePis": edges.push(op.edge); break;
     case "edgesLevel": case "edgesKind": case "edgesTracks": edges.push(...op.edges); break;

@@ -231,6 +231,54 @@ fn a_platform_lengthens_past_a_clicked_node() {
     assert_eq!(a.issue_kinds(), "PlatformTooLong");
 }
 
+#[test]
+fn lengthening_platforms_keeps_both_joins_and_refuses_the_batch_together() {
+    let mut a = api();
+    let ends: Vec<f64> = free(0.0, 0.0).into_iter().chain(free(1000.0, 0.0)).collect();
+    assert_eq!(a.add_route(&ends, &[], 2, false), 0, "{}", a.issues());
+    for x in [2000.0, 3000.0] {
+        let joint = a.route_end();
+        assert_eq!(a.add_route(&[1.0, joint as f64, 0.0, 0.0, 0.0, 0.0, 0.0, x, 0.0, 0.0], &[], 2, false), 0, "{}", a.issues());
+    }
+    let mut stops = Vec::new();
+    for (x, name) in [(100.0, "End"), (1100.0, "West"), (2100.0, "East")] {
+        let edge = edge_under(&a, x, 0.0);
+        assert_eq!(a.add_station(2, edge, x, 0.0, 60, name.into()), 0, "{}", a.issues());
+        let stop = a.nodes_info().chunks(10).find(|row| row[7] > 0.0 && (row[1] - x).abs() < 1.0).unwrap()[0] as u32;
+        stops.push(stop);
+    }
+    let [end, west, east] = stops[..] else { unreachable!() };
+    let line = a.new_line_id();
+    assert_eq!(a.set_line_with_trains(line, &stops, 0, 0, 0, 30.0, 60.0, 0, 0, "Line".into()), 0, "{}", a.issues());
+    let before = a.w.net.line_path(line).to_vec();
+    assert_ne!(a.lengthen_platforms(&[west, east, end], 400), 0);
+    assert_eq!(a.issue_kinds(), "PlatformTooLong");
+    assert!(stops.iter().all(|&n| a.w.net.node_platform[n as usize] == 60));
+    assert_eq!(a.w.net.line_path(line), before);
+
+    assert_eq!(a.lengthen_platforms(&[west, east, west], 400), 0, "{}", a.issues());
+    assert!(a.w.net.line_path(line).len() + 2 == before.len());
+    assert!(a.w.net.line_path(line).iter().all(|p| a.w.net.edge_ok(p >> 1)));
+    assert_eq!(a.w.net.node_platform[west as usize], 400);
+    assert_eq!(a.w.net.node_platform[east as usize], 400);
+    assert_eq!(a.undo(), 0);
+    assert_eq!(a.w.net.line_path(line), before);
+    assert!(stops.iter().all(|&n| a.w.net.node_platform[n as usize] == 60));
+
+    a.set_cash(1e6);
+    assert_eq!(a.construct_all(), 0, "{}", a.issues());
+    let quote = a.platform_cost(&[west, east], 400);
+    assert!(quote > 0.0);
+    a.set_cash(quote / 2.0);
+    assert_ne!(a.lengthen_platforms(&[west, east], 400), 0);
+    assert!(a.money_short.is_some());
+    assert!(stops.iter().all(|&n| a.w.net.node_platform[n as usize] == 60));
+    let cash = quote * 2.0;
+    a.set_cash(cash);
+    assert_eq!(a.lengthen_platforms(&[west, east], 400), 0, "{}", a.issues());
+    assert!((cash - a.cash() - quote).abs() < 1e-6);
+}
+
 /// T-3288: the complex's rename sets a name and leaves the flag as it was; a typed rename flags it.
 #[test]
 fn a_complex_rename_does_not_flag_the_station() {
