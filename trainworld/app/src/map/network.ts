@@ -157,6 +157,9 @@ export interface NetworkBuffers {
   meta: Float32Array;
   samples: Float32Array;
   lineTable: Float32Array;
+  /** Per lineTable row, the start and end platform: station index and signed stationLine steps per
+   * metre out past the stop. Zero steps where the track ends or there is no platform. */
+  runPlatforms?: Float32Array;
   /** T-4075: per sample, where the track bends between it and the next (`bendAt`): its first point in `bends` times
    * 32 plus how many (0 none, else 1, 3, 7, 15 or 31, cutting the interval in equal parts); absent: none */
   sampleBend?: Float32Array;
@@ -3339,6 +3342,18 @@ function* networkStepsFrom(s: ClockState, cache: NetCache, deferStrokes: boolean
     oneWayTrackRuns(runs, clear, oneWayTrack);
   }
   lap("rest.oneWayTrack");
+  const runPlatforms = new Float32Array(r.lineTable.length);
+  // A train can stand half its length beyond a through stop. The positive half of the
+  // platform follows the first way, so take the other half if the run uses that way.
+  const platformEnd = (offset: number, entry: number) => {
+    const edge = edgeEnds.get(entry >> 1);
+    if (!edge) return;
+    const node = (entry & 1) ? edge.b : edge.a;
+    const i = stIndex.get(node), ways = waysAt.get(node);
+    if (i === undefined || ways?.length !== 2) return;
+    runPlatforms[offset] = i;
+    runPlatforms[offset + 1] = (ways[0] === edge.id ? -1 : 1) * (PLATFORM_POINTS - 1) / st[i].platform;
+  };
   // per line its path, and per return run on its own way back (T-3250) that way, at its `backSlot`
   // (with its row key, which its samples are kept by)
   const runPaths: [number, number[], number][] = [];
@@ -3354,6 +3369,11 @@ function* networkStepsFrom(s: ClockState, cache: NetCache, deferStrokes: boolean
   const pathEntry = new Int32Array(pathN), pathFrom = new Float32Array(pathN), pathLen = new Float32Array(pathN);
   pathN = 0;
   for (const [id, path, key] of runPaths) {
+    if (path.length && lineCars[key >> 1] >= 1) {
+      // Both entries point from the stop into the run.
+      platformEnd(id * 4, path[0]);
+      platformEnd(id * 4 + 2, path[path.length - 1] ^ 1);
+    }
     pathTable[id * 2] = pathN;
     pathTable[id * 2 + 1] = path.length;
     // (its samples' lengths of the same path, when it has them)
@@ -3449,6 +3469,7 @@ function* networkStepsFrom(s: ClockState, cache: NetCache, deferStrokes: boolean
     meta: r.meta,
     samples: r.samples,
     lineTable: r.lineTable,
+    runPlatforms,
     ...(r.sampleBend ? { sampleBend: r.sampleBend, bends: r.bends } : {}),
     lineCars,
     stationShape,
@@ -3575,15 +3596,23 @@ export function bendAt(n: Pick<NetworkBuffers, "sampleBend" | "bends">, si: numb
   return [ax + (cx - ax) * g, ay + (cy - ay) * g];
 }
 
-/** `lineAt`, carried on straight past either end (the train shader's `lineAtX`, T-2980). */
+/** Past either end, follow the rest of the platform where the track continues (the train shader's lineAtX). */
 function lineAtX(n: NetworkBuffers, line: number, d: number): [number, number] {
-  const len = n.lineTable[line * 4 + 2], k = Math.min(20, len);
-  if (k > 1e-3 && (d > len || d < 0)) {
-    const at = d > len ? len : 0, [ax, ay] = lineAt(n, line, at), [bx, by] = lineAt(n, line, d > len ? len - k : k);
-    const f = (d > len ? d - len : -d) / k;
-    return [ax + (ax - bx) * f, ay + (ay - by) * f];
+  const len = n.lineTable[line * 4 + 2];
+  if (d >= 0 && d <= len) return lineAt(n, line, d);
+  const [ax, ay] = lineAt(n, line, d < 0 ? 0 : len);
+  const past = d < 0 ? -d : d - len;
+  const end = line * 4 + (d < 0 ? 0 : 2), platforms = n.runPlatforms, q = n.stationLine;
+  if (platforms && q && platforms[end + 1]) {
+    const t = (PLATFORM_POINTS >> 1) + past * platforms[end + 1];
+    const j = Math.max(0, Math.min(PLATFORM_POINTS - 2, Math.floor(t)));
+    const i = (platforms[end] * PLATFORM_POINTS + j) * 2;
+    return [ax + q[i] + (t - j) * (q[i + 2] - q[i]), ay + q[i + 1] + (t - j) * (q[i + 3] - q[i + 1])];
   }
-  return lineAt(n, line, d);
+  const k = Math.min(20, len);
+  if (k <= 1e-3) return [ax, ay];
+  const [bx, by] = lineAt(n, line, d < 0 ? k : len - k);
+  return [ax + (ax - bx) * past / k, ay + (ay - by) * past / k];
 }
 
 /** How far apart the two tracks are at offset `d` along run 0 of a line, 0-1 (`sampleLane`). */

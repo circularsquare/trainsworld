@@ -915,6 +915,10 @@ export function bindTrainTextures(rnd: NetworkRenderer, u: Record<string, WebGLU
   bind(5, rnd.tex.bendAt, u.u_bend_at);
   bind(14, rnd.tex.bends, u.u_bends);
   bind(1, rnd.tex.lines, u.u_lines);
+  if (u.u_run_platforms) {
+    bind(11, rnd.tex.stationLine, u.u_stline);
+    bind(12, rnd.tex.runPlatforms, u.u_run_platforms);
+  }
   gl.uniform1i(u.u_back_base, rnd.net ? backBaseOf(rnd.net.lineTable, rnd.net.meta) : 0);
   gl.activeTexture(gl.TEXTURE2);
   gl.bindTexture(gl.TEXTURE_2D, rnd.tex.colours);

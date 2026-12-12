@@ -12,6 +12,7 @@ import { world } from "../game/world";
 import type { Selection } from "../game/types";
 import { carsOf, F_BLUEPRINT, profileS, trainCarAt, trainFrame, tripAt, type NetworkBuffers } from "./network";
 import { BAY_STRIDE } from "./terminalBays";
+import { PLATFORM_POINTS } from "./stationGeometry";
 import type { Overlay } from "./overlay";
 import { CellLevels } from "./cellIndex";
 import { LOT_STRIDE } from "./facilityPlace";
@@ -282,6 +283,19 @@ function buildBlocks(n: NetworkBuffers): LineBlocks {
         if (x > x1) x1 = x;
         if (y < y0) y0 = y;
         if (y > y1) y1 = y;
+        // With stations hidden the cars beyond the stop must still be reachable in this block.
+        if ((j === 0 || j === count - 1) && n.runPlatforms && n.stationLine) {
+          const end = l * 4 + (j === 0 ? 0 : 2), dir = Math.sign(n.runPlatforms[end + 1]);
+          const mid = PLATFORM_POINTS >> 1;
+          for (let k = 1; dir && k <= mid; k++) {
+            const i = (n.runPlatforms[end] * PLATFORM_POINTS + mid + dir * k) * 2;
+            const px = x + n.stationLine[i], py = y + n.stationLine[i + 1];
+            x0 = Math.min(x0, px);
+            x1 = Math.max(x1, px);
+            y0 = Math.min(y0, py);
+            y1 = Math.max(y1, py);
+          }
+        }
         // (T-4075: and the points where the track bends before the next sample)
         const code = j < count - 1 ? n.sampleBend?.[s0 + j] ?? 0 : 0, m = code % 32, start = (code - m) / 32;
         for (let q = 1; q <= m && n.bends; q++) {

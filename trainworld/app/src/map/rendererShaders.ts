@@ -993,6 +993,8 @@ uniform vec2 u_min_px;      // minimum length, width in px
 uniform bool u_detail;
 uniform float u_dpr;
 uniform highp sampler2D u_cars;
+uniform highp sampler2D u_run_platforms; // RGBA32F per run: station and signed steps/m at either end
+uniform highp sampler2D u_stline; // the station shader's platform centre lines
 uniform highp sampler2D u_line_colours;
 uniform highp sampler2D u_fill;  // RG32F per sample: how full run 0's and run 1's trains are (T-084)
 uniform highp sampler2D u_loads;   // R32F: riders aboard each trip of the hour per stretch (T-164)
@@ -1049,8 +1051,9 @@ float shiftAt(vec4 lb, float side, float across) {
   return mix(base, side * u_passing.x, u_passing.y * (1.0 - smoothstep(0.0, ${PASS_LEAD_M.toFixed(1)}, lb.w)));
 }
 
-// T-2980, set in main: its run and that run's length, m
+// T-2980, set in main: its run, line table row and length in metres
 int g_run = 0;
+int g_geo = 0;
 float g_len = 0.0;
 
 /** A place distance of a_bay (terminalBays.ts bayP): below 0 is a through end's, \`-p - 1\` m. */
@@ -1058,12 +1061,22 @@ float bayP(float v) { return v < 0.0 ? -v - 1.0 : v; }
 /** The nearest its middle may be to a run's end (terminalBays.ts endClear, T-3053). */
 float endClear(float v, float trainM) { return v < 0.0 ? max(0.0, trainM * 0.5 + v + 1.0) : trainM * 0.5; }
 
-/** The point \`d\` m along run 0, carried on straight past either end (into a terminal's siding). */
+/** A car beyond a through stop follows the rest of the platform (network.ts lineAtX). */
 vec2 lineAtX(vec4 L, float d) {
+  if (d >= 0.0 && d <= L.z) return lineAt(L, d);
+  vec2 a = lineAt(L, d < 0.0 ? 0.0 : L.z);
+  float past = d < 0.0 ? -d : d - L.z;
+  vec4 ends = texelFetch(u_run_platforms, tc(g_geo, ${LINES_W}), 0);
+  vec2 platform = d < 0.0 ? ends.xy : ends.zw;
+  if (platform.y != 0.0) {
+    float t = ${(PLATFORM_POINTS >> 1).toFixed(1)} + past * platform.y;
+    int j = int(clamp(floor(t), 0.0, ${(PLATFORM_POINTS - 2).toFixed(1)}));
+    int i = int(platform.x) * ${PLATFORM_POINTS} + j;
+    return a + mix(texelFetch(u_stline, tc(i, ${TEX_W}), 0).xy,
+                   texelFetch(u_stline, tc(i + 1, ${TEX_W}), 0).xy, t - float(j));
+  }
   float k = min(20.0, L.z);
-  if (d > L.z && k > 1e-3) { vec2 a = lineAt(L, L.z); return a + (a - lineAt(L, L.z - k)) * (d - L.z) / k; }
-  if (d < 0.0 && k > 1e-3) { vec2 a = lineAt(L, 0.0); return a + (a - lineAt(L, k)) * -d / k; }
-  return lineAt(L, d);
+  return k > 1e-3 ? a + (a - lineAt(L, d < 0.0 ? k : L.z - k)) * past / k : a;
 }
 
 /** T-2980: how far across to its own track the point \`x\` m along run 0 of a train \`trainM\` long is
@@ -1114,6 +1127,7 @@ void main() {
   int prof = int(a_trip.x + 0.5);
   vec4 M = texelFetch(u_meta, tc(prof, ${TEX_W}), 0);
   g_run = g_own ? 0 : (prof / ${PROFILES_PER_RUN}) % 2;
+  g_geo = g_own ? u_back_base + line : line;
   g_len = M.w;
   // T-3053: at a through end it stands with its middle at the stop, so up to half its length past the line's end
   float cLo = endClear(g_run == 0 ? a_bay.y : a_bay.w, totalM);
