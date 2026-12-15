@@ -22,9 +22,9 @@ import { type TrackEdge } from "../game/types";
 import { circleOnScreen } from "./curveCircle";
 import { stationOutside } from "./stationSide";
 import { splitsAt } from "./terminalBays";
-import { PLATFORM_HALF_M, platformShape, reversed, stationPath, stationShape, waysFrom, type PlatformShape, type StationShape } from "./stationGeometry";
+import { PLATFORM_HALF_M, platformShape, reversed, stationPath, stationShape, type PlatformShape, type StationShape } from "./stationGeometry";
 import { placeAt } from "./screenPlace";
-import { firstAccepted, fractionAlong, layoutIssues, layoutOf, likelyFirst, nearestOn, pointAlong, roomNear, type Candidate } from "./stationSnap";
+import { firstAccepted, fractionAlong, layoutIssues, layoutOf, likelyFirst, nearestOn, pointAlong, previewWays, roomNear, type Candidate } from "./stationSnap";
 import { M_CROSSING, MARK_STRIDE } from "./markData";
 import { playBuild } from "./buildSound";
 import { SNAP_EDGE_PX, type Snap, type Spot, type Verdict, HOLD_AT, KNOWN_PX, LAYOUT_ISSUES, lengthOf } from "./toolParts";
@@ -448,14 +448,9 @@ function boxParts(tk: Tools, h: Exclude<Snap,{kind:"free"}>): { ways: ArrayLike<
     usage.get(edge)!.add(n.lines.colour[i]);
   }
   candidates.sort((a,b)=>(usage.get(b)?.size??0)-(usage.get(a)?.size??0)||a-b);
-  const edge=candidates[0];
   const [,lat]=toLngLat(h.lx,h.ly);
   const perM=1/Math.cos(lat*Math.PI/180);
-  // the track either way from the point, as network.ts lays out a built station's platform
-  const pts=n.edgePts.get(edge);
-  const ways:ArrayLike<number>[]=h.kind==="edge"
-    ? pts ? waysFrom(pts,h.lx,h.ly) : []
-    : candidates.map((id)=>{ const e=w.edges.find((x)=>x.id===id), p=n.edgePts.get(id); return !e||!p?new Float32Array(0):e.a===h.node?p:reversed(p); });
+  const ways=previewWays(h,candidates,tk.platFor(h),layout(tk,w),n.edgePts);
   // on quad track the pair clicked only (T-1687); T-3332: a one-track station's half on double track
   const double=candidates.some((id)=>w.edges.find((x)=>x.id===id)?.tracks===2);
   // network.ts's `single`: every track under the platform is single and not a crossover

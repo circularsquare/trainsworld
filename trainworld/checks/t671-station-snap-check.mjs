@@ -3,7 +3,8 @@
 // With a URL (a dev server) it also runs t671-ghost-hover.mjs there, about 5 minutes.
 import assert from 'node:assert/strict';
 import { loadApp } from './lib.mjs';
-const { orderOverlapping, firstAccepted, stationHere, onlyRoomIssues, fractionAlong, pointAlong, layoutIssues, layoutOf, likelyFirst, roomNear } = await loadApp('src/map/stationSnap.ts');
+const { orderOverlapping, firstAccepted, stationHere, onlyRoomIssues, fractionAlong, pointAlong, layoutIssues, layoutOf, likelyFirst, roomNear, previewWays } = await loadApp('src/map/stationSnap.ts');
+const { platformShape, platformPoints } = await loadApp('src/map/stationGeometry.ts');
 
 // track A: 1 - 9 - 2 - 5 (junction), edges 10, 12, 11 of 100 m, 100 m, 1000 m; track B: 3 - 4, edge 20 of 1000 m
 const E = (id, a, b, lengthM, built = true) => ({ id, a, b, lengthM, built });
@@ -80,6 +81,32 @@ r = await firstAccepted(['edge3'], ask, () => ['node7', 'node9'], never);
 assert.equal(r.spot, 'node9', 'T-1870: the room spots in turn');
 r = await firstAccepted(['node7', 'edge4'], ask, none2, () => true);
 assert.deepEqual(r, { spot: null, issues: [] }, 'stops when the pointer has moved on');
+
+// The preview crosses two plain joints into a bend. The short middle piece was drawn backwards.
+{
+  const edges = [E(10, 1, 9, 200), E(12, 2, 9, 30), E(11, 2, 5, 100)];
+  const end = { platform: 0, ports: 1 };
+  const nodes = new Map([[1, end], [9, plain], [2, plain], [5, end]]);
+  const pts = new Map([
+    [10, Float32Array.of(-200, 0, 0, 0, 0, 0)],
+    [12, Float32Array.of(30, 0, 0, 0, 0, 0)],
+    [11, Float32Array.of(30, 0, 0, 110, 60, 0)],
+  ]);
+  const lay = layoutOf(edges, nodes);
+  const shape = (edge, lx, ly, length) => platformPoints(platformShape(previewWays({ kind: 'edge', edge, lx, ly }, [edge], length, lay, pts), 0, length / 2));
+  assert.deepEqual(shape(10, -10, 0, 200).slice(-2), [88, 36], 'follows the bend past the joint');
+  assert.deepEqual(shape(12, 10, 0, 100).slice(0, 2), [44, 18], 'also towards the start of an edge');
+  assert.deepEqual(shape(10, -10, 0, 80).slice(-2), [40, 0], 'ends at the bend');
+  const terminal = previewWays({ kind: 'node', node: 1 }, [10], 280, lay, pts);
+  assert.deepEqual(platformPoints(platformShape(terminal, 0, 140)).slice(-2), [270, 30], 'full length from a loose end');
+  edges[2].built = false;
+  assert.deepEqual(shape(10, -10, 0, 200).slice(-2), [100, 0], 'no join from built track to blueprint');
+  edges[2].built = true;
+  nodes.set(2, { platform: 0, ports: 3 });
+  assert.deepEqual(shape(10, -10, 0, 200).slice(-2), [100, 0], 'stops at a junction');
+  nodes.set(2, { platform: 200, ports: 2 });
+  assert.deepEqual(shape(10, -10, 0, 200).slice(-2), [100, 0], 'stops at a station');
+}
 
 // T-695: the layout's guess. A dead end 41, a plain joint 42, a junction 44; 300 m pieces.
 {
