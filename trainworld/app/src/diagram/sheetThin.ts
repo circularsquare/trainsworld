@@ -450,7 +450,8 @@ export function rejoinWater(G: MapGrid, wet0: Uint8Array, minCells: number, rad:
   const pad = Math.ceil(REJOIN_PAD / G.cell) + 1, r = Math.max(0, Math.ceil(rad / G.cell - 0.5));
   // ids and marks count from 1 (0 none); the way's costs and steps made the first time one is looked for
   const gap = new Int32Array(N), onTouch = new Int32Array(N), loc = new Int32Array(N);
-  let cost: Float64Array | null = null, from: Int32Array | null = null;
+  let cost: Float64Array | null = null, from: Int32Array | null = null, dryLoc: Int32Array | null = null;
+  let dryMark = 0;
   const hc: number[] = [], hk: number[] = [], touched: number[] = [];
   const push = (c: number, k: number) => {
     let i = hc.length;
@@ -515,47 +516,220 @@ export function rejoinWater(G: MapGrid, wet0: Uint8Array, minCells: number, rad:
       if (m === first && left === 0) break;
     }
     if (mark === first) continue;
-    // join them: from the first piece's touching cells to the nearest cell of another, then on from both
-    const joinedTo = new Map<number, number>();
-    const K: Float64Array = (cost ??= new Float64Array(N).fill(Infinity)), F: Int32Array = (from ??= new Int32Array(N).fill(-1));
-    const rootOf = (m: number): number => { let v = m; while (joinedTo.has(v)) v = joinedTo.get(v)!; return v; };
-    for (let guard = 0; guard < mark - first; guard++) {
-      const base = rootOf(loc[touch[0]]);
-      if (touch.every((c) => rootOf(loc[c]) === base)) break;
-      (hc.length = 0), (hk.length = 0);
-      for (const c of touch) if (rootOf(loc[c]) === base) { K[c] = 0; touched.push(c); push(c, 0); }
-      let hit = -1;
-      while (hc.length) {
-        const k0 = hk[0], c = pop();
-        if (k0 > K[c]) continue;
-        if (loc[c] >= first && rootOf(loc[c]) !== base) { hit = c; break; }
+    // Complete each D-water piece's flood-fill in the local box and label 4-connected wet0 components in the box.
+    // Only join D-water pieces that actually shared a wet0 component here: if thinPass shifted a narrow peninsula
+    // (e.g. Sandy Hook) sideways over wet0 water, the bay on one side and ocean on the other were never connected
+    // in wet0 inside this box, so rejoinWater must not dig a canal through the shifted peninsula.
+    const bw = bi1 - bi0 + 1, bh = bj1 - bj0 + 1;
+    const doneM = new Set<number>();
+    for (const c of touch) {
+      const m = loc[c];
+      if (doneM.has(m)) continue;
+      doneM.add(m);
+      st.length = 0;
+      for (let j = bj0; j <= bj1; j++) for (let i = bi0; i <= bi1; i++) {
+        const u = j * W + i;
+        if (loc[u] === m) st.push(u);
+      }
+      for (let q = 0; q < st.length; q++) {
+        const v = st[q];
         for (let e = 0; e < 4; e++) {
-          const u = side(c, e);
-          if (u < 0 || !inBox(u) || G.pill[u] || (R && R[u] === 2)) continue;
-          const own = loc[u] >= first && rootOf(loc[u]) === base;
-          const k = K[c] + (own ? 0 : gap[u] === g || (loc[u] >= first) ? 1 : LAND_STEP);
-          if (k >= K[u]) continue;
-          (K[u] = k), (F[u] = c), touched.push(u), push(u, k);
+          const u = side(v, e);
+          if (u < 0 || loc[u] >= first || kind[u] !== 1 || !inBox(u)) continue;
+          (loc[u] = m), st.push(u);
         }
       }
-      if (hit < 0) {
+      st.length = 0;
+    }
+    const w0Lab = new Int32Array(bw * bh);
+    let nW0 = 0;
+    for (let bj = 0; bj < bh; bj++) for (let bi = 0; bi < bw; bi++) {
+      const li = bj * bw + bi, g0 = (bj0 + bj) * W + (bi0 + bi);
+      if (w0Lab[li] || wet0[g0] !== 1 || (R && R[g0] === 2)) continue;
+      const wid = ++nW0;
+      w0Lab[li] = wid;
+      st.length = 0;
+      st.push(li);
+      while (st.length) {
+        const p = st.pop()!, pi = p % bw, pj = (p - pi) / bw;
+        for (const [a, b] of SIDES) {
+          const ni = pi + a, nj = pj + b;
+          if (ni < 0 || nj < 0 || ni >= bw || nj >= bh) continue;
+          const np = nj * bw + ni, ng = (bj0 + nj) * W + (bi0 + ni);
+          if (!w0Lab[np] && wet0[ng] === 1 && !(R && R[ng] === 2)) (w0Lab[np] = wid), st.push(np);
+        }
+      }
+    }
+    // Union-find D-water pieces (0..nP-1 for first..mark) that share a wet0 component inside the local box
+    const nP = mark - first + 1;
+    const uf = Int32Array.from({ length: nP }, (_, i) => i);
+    const ufFind = (x: number): number => { while (uf[x] !== x) (uf[x] = uf[uf[x]]), (x = uf[x]); return x; };
+    const w0Owner = new Int32Array(nW0 + 1).fill(-1);
+    for (let bj = 0; bj < bh; bj++) for (let bi = 0; bi < bw; bi++) {
+      const wid = w0Lab[bj * bw + bi];
+      if (!wid) continue;
+      const m = loc[(bj0 + bj) * W + (bi0 + bi)];
+      if (m < first) continue;
+      const pid = m - first;
+      if (w0Owner[wid] < 0) w0Owner[wid] = pid;
+      else { const ra = ufFind(w0Owner[wid]), rb = ufFind(pid); if (ra !== rb) uf[ra] = rb; }
+    }
+    const wetGroups = new Map<number, number[]>();
+    for (const c of touch) {
+      const r0 = ufFind(loc[c] - first);
+      let l = wetGroups.get(r0);
+      if (!l) wetGroups.set(r0, (l = []));
+      l.push(c);
+    }
+    // Lazily label 4-connected wet0 === 0 (original land) components in the local box if a carve splits dry land
+    let w0DryLab: Int32Array | null = null;
+    const ensureW0Dry = (): Int32Array => {
+      if (w0DryLab) return w0DryLab;
+      w0DryLab = new Int32Array(bw * bh);
+      let nD0 = 0;
+      for (let bj = 0; bj < bh; bj++) for (let bi = 0; bi < bw; bi++) {
+        const li = bj * bw + bi, g0 = (bj0 + bj) * W + (bi0 + bi);
+        if (w0DryLab[li] || wet0[g0] !== 0 || D[g0] === OUT) continue;
+        const did = ++nD0;
+        w0DryLab[li] = did;
+        st.length = 0;
+        st.push(li);
+        while (st.length) {
+          const p = st.pop()!, pi = p % bw, pj = (p - pi) / bw;
+          for (const [a, b] of SIDES) {
+            const ni = pi + a, nj = pj + b;
+            if (ni < 0 || nj < 0 || ni >= bw || nj >= bh) continue;
+            const np = nj * bw + ni, ng = (bj0 + nj) * W + (bi0 + ni);
+            if (!w0DryLab[np] && wet0[ng] === 0 && D[ng] !== OUT) (w0DryLab[np] = did), st.push(np);
+          }
+        }
+      }
+      return w0DryLab;
+    };
+    // join only pieces within each group that shared a wet0 component
+    const K: Float64Array = (cost ??= new Float64Array(N).fill(Infinity)), F: Int32Array = (from ??= new Int32Array(N).fill(-1));
+    for (const gTouch of wetGroups.values()) {
+      const firstPiece = loc[gTouch[0]];
+      if (gTouch.every((c) => loc[c] === firstPiece)) continue;
+      const joinedTo = new Map<number, number>();
+      const rootOf = (m: number): number => { let v = m; while (joinedTo.has(v)) v = joinedTo.get(v)!; return v; };
+      const groupSet = new Set(gTouch.map((c) => loc[c]));
+      for (let guard = 0; guard < groupSet.size - 1; guard++) {
+        const base = rootOf(loc[gTouch[0]]);
+        if (gTouch.every((c) => rootOf(loc[c]) === base)) break;
+        (hc.length = 0), (hk.length = 0);
+        for (const c of gTouch) if (rootOf(loc[c]) === base) { K[c] = 0; touched.push(c); push(c, 0); }
+        let hit = -1;
+        while (hc.length) {
+          const k0 = hk[0], c = pop();
+          if (k0 > K[c]) continue;
+          if (groupSet.has(loc[c]) && rootOf(loc[c]) !== base) { hit = c; break; }
+          for (let e = 0; e < 4; e++) {
+            const u = side(c, e);
+            if (u < 0 || !inBox(u) || G.pill[u] || (R && R[u] === 2)) continue;
+            const own = groupSet.has(loc[u]) && rootOf(loc[u]) === base;
+            const k = K[c] + (own ? 0 : gap[u] === g || groupSet.has(loc[u]) ? 1 : LAND_STEP);
+            if (k >= K[u]) continue;
+            (K[u] = k), (F[u] = c), touched.push(u), push(u, k);
+          }
+        }
+        if (hit < 0) {
+          for (const c of touched) (K[c] = Infinity), (F[c] = -1);
+          touched.length = 0;
+          break;
+        }
+        // Carve the bridge, but never by severing land that was connected across non-gap (LAND_STEP) cells,
+        // nor by severing an original wet0 === 0 landmass (e.g. a narrow peninsula shifted sideways by thinPass):
+        // try full radius r first, fall back to r = 0 if needed, and skip if even r = 0 would sever original land.
+        const carve = (radTry: number): boolean => {
+          const undoC: number[] = [], undoD: number[] = [], undoK: number[] = [];
+          let touchedLand = false;
+          for (let v = F[hit]; v >= 0 && !(groupSet.has(loc[v]) && rootOf(loc[v]) === base); v = F[v]) {
+            const i = v % W, j = (v - i) / W;
+            for (let b = -radTry; b <= radTry; b++) for (let a = -radTry; a <= radTry; a++) {
+              const ii = i + a, jj = j + b, u = jj * W + ii;
+              if (ii < 0 || jj < 0 || ii >= W || jj >= H || ((a || b) && radTry > 0 && (a * a + b * b) * G.cell * G.cell > rad * rad + 1e-9)) continue;
+              if (G.pill[u] || (R && R[u] === 2) || D[u] === 0 || D[u] === OUT) continue;
+              if (gap[u] !== g) touchedLand = true;
+              undoC.push(u); undoD.push(D[u]); undoK.push(kind[u]);
+              (D[u] = 0), (kind[u] = 1);
+            }
+          }
+          if (!undoC.length) return true;
+          // Check if carving disconnected adjacent dry cells in the local box (bi0..bi1, bj0..bj1)
+          const dryTouch: number[] = [];
+          for (const u of undoC) for (let e = 0; e < 4; e++) {
+            const nb = side(u, e);
+            if (nb >= 0 && inBox(nb) && kind[nb] !== 1) dryTouch.push(nb);
+          }
+          if (dryTouch.length >= 2) {
+            const DL: Int32Array = (dryLoc ??= new Int32Array(N));
+            const undoSet = new Set(undoC), drySet = new Set(dryTouch);
+            const preDry = (c: number) => kind[c] !== 1 || undoSet.has(c);
+            const nowDry = (c: number) => kind[c] !== 1;
+            const m0 = ++dryMark;
+            st.length = 0;
+            const groups = new Map<number, number[]>();
+            for (const c0 of dryTouch) {
+              if (DL[c0] >= m0) continue;
+              const mg = ++dryMark;
+              const members: number[] = [];
+              (DL[c0] = mg), st.push(c0);
+              while (st.length) {
+                const c = st.pop()!;
+                if (nowDry(c) && drySet.has(c)) members.push(c);
+                for (let e = 0; e < 4; e++) { const nb = side(c, e); if (nb >= 0 && inBox(nb) && DL[nb] < m0 && preDry(nb)) (DL[nb] = mg), st.push(nb); }
+              }
+              if (members.length >= 2) groups.set(mg, members);
+            }
+            let split = false;
+            for (const members of groups.values()) {
+              const m1 = ++dryMark;
+              (DL[members[0]] = m1), st.push(members[0]);
+              while (st.length) {
+                const c = st.pop()!;
+                for (let e = 0; e < 4; e++) { const nb = side(c, e); if (nb >= 0 && inBox(nb) && DL[nb] !== m1 && nowDry(nb)) (DL[nb] = m1), st.push(nb); }
+              }
+              if (!members.some((c) => DL[c] !== m1)) continue;
+              if (touchedLand) { split = true; break; }
+              // Carving only gap cells still split dry land in D: allow only if the separated dry sides
+              // did NOT share a 4-connected wet0 === 0 land component inside the local box (e.g. a real
+              // river whose banks were bridged by a pill/thinPass has separate wet0 land on each bank,
+              // whereas a shifted peninsula shares one wet0 land component across the cut).
+              const d0 = ensureW0Dry();
+              const seenW0 = new Map<number, number>();
+              const mStart = ++dryMark;
+              for (const c0 of members) {
+                if (DL[c0] >= mStart) continue;
+                const mc = ++dryMark;
+                (DL[c0] = mc), st.push(c0);
+                while (st.length) {
+                  const c = st.pop()!, ci = c % W, cj = (c - ci) / W;
+                  const did = d0[(cj - bj0) * bw + (ci - bi0)];
+                  if (did) {
+                    const prev = seenW0.get(did);
+                    if (prev !== undefined && prev !== mc) { split = true; break; }
+                    seenW0.set(did, mc);
+                  }
+                  for (let e = 0; e < 4; e++) { const nb = side(c, e); if (nb >= 0 && inBox(nb) && DL[nb] < mStart && nowDry(nb)) (DL[nb] = mc), st.push(nb); }
+                }
+                if (split) { st.length = 0; break; }
+              }
+              if (split) break;
+            }
+            if (split) {
+              for (let q = 0; q < undoC.length; q++) (D[undoC[q]] = undoD[q]), (kind[undoC[q]] = undoK[q]);
+              return false;
+            }
+          }
+          return true;
+        };
+        const didCarve = carve(r) || (r > 0 && carve(0));
         for (const c of touched) (K[c] = Infinity), (F[c] = -1);
         touched.length = 0;
-        break;
+        joinedTo.set(rootOf(loc[hit]), base);
+        if (didCarve) carved++;
       }
-      for (let v = F[hit]; v >= 0 && !(loc[v] >= first && rootOf(loc[v]) === base); v = F[v]) {
-        const i = v % W, j = (v - i) / W;
-        for (let b = -r; b <= r; b++) for (let a = -r; a <= r; a++) {
-          const ii = i + a, jj = j + b, u = jj * W + ii;
-          if (ii < 0 || jj < 0 || ii >= W || jj >= H || ((a || b) && (a * a + b * b) * G.cell * G.cell > rad * rad + 1e-9)) continue;
-          if (G.pill[u] || (R && R[u] === 2) || D[u] === 0 || D[u] === OUT) continue;
-          (D[u] = 0), (kind[u] = 1);
-        }
-      }
-      for (const c of touched) (K[c] = Infinity), (F[c] = -1);
-      touched.length = 0;
-      joinedTo.set(rootOf(loc[hit]), base);
-      carved++;
     }
   }
   return carved;

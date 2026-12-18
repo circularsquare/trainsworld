@@ -656,10 +656,12 @@ the sheet (a tenth), the lines and the carry (seven tenths) and the map.
   water under 40 square pitches and land with no station under 30 dropped, before the bands below and again after them).
   **The water stays joined** (T-3839, `sheetThin.ts` `rejoinWater`): water as carried that the pills and the cleaning
   took out where it joined two pieces of water (a pill's land across a narrow river, a thin piece's band falling short)
-  is joined again where the water within 12 pitches round the gap is in two pieces of 40 square pitches or more: the
-  cheapest way by sides through the gap (land round a pill 6 times dearer, never a pill or the water a routed river took
-  out), carved a pitch round. So a river reads as one water to its mouth (Newark Bay with the Passaic and the
-  Hackensack, the Harlem River into the East River).
+  is joined again where the water within 12 pitches round the gap is in two pieces of 40 square pitches or more that
+  shared a 4-connected `wet0` component inside that local box: the cheapest way by sides through the gap (land round a
+  pill 6 times dearer, never a pill or the water a routed river took out), carved a pitch round, falling back to a
+  single cell or rolling back if carving would split adjacent land across non-gap cells or sever an original `wet0`
+  landmass (such as a narrow peninsula shifted sideways by `thinPass`). So a river reads as one water to its mouth
+  (Newark Bay with the Passaic and the Hackensack, the Harlem River into the East River).
 - **Narrow rivers** (with the water button on, on a city map; a map 600 km across or more draws only water wide enough
   to show as area; `riverRoute.ts`, T-3358, notes/T-3358.md): the river finder's arcs (Water above, a 25 m cell) joined
   into **courses**, the widest way at each junction. Each course some hop crosses is drawn after the layout as **one
