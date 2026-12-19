@@ -24,7 +24,7 @@ use super::roads::{self, RoadTile, Roads};
 use super::save;
 use super::streets::StreetGrid;
 use super::world::join::{concat_part_pis, vertices_of};
-use super::world::{auto_trains, ChargeError, EditResult, Local, Op, TrackWorld};
+use super::world::{auto_trains, ChargeError, EditResult, KeptTrial, Local, Op, TrackWorld};
 use std::collections::{HashMap, HashSet};
 use std::f64::consts::PI;
 use std::sync::Arc;
@@ -54,10 +54,9 @@ pub struct TrackApi {
     trip_memo: std::cell::RefCell<trip_memo::TripMemo>,
     /// T-4113: each line's stamp as `take_changed_lines` last took it (`TrackApi::stamped`)
     stamps: Vec<Option<u64>>,
+    stamped_rows: Vec<f64>,
     stamps_off: bool,
-    /// T-4299: the last stamps worked out for the noted lines (`peek_changed_lines`), at the kept money's model state:
-    /// `take_changed_lines` takes them again where nothing moved since (the edit's patch peeks, its state takes)
-    stamps_peeked: Option<(u64, Vec<u32>, (Vec<u32>, Vec<(u32, Option<u64>)>))>,
+    ahead: Option<touched::Ahead>,
     issues: Vec<Issue>,
     /// Set when the last refusal was for money: (need, have).
     money_short: Option<(f64, f64)>,
@@ -98,8 +97,7 @@ pub struct TrackApi {
     /// reused), holding any buffer-stop track ways and station pin changed when laid so cleanup restores them and
     /// never deletes a player-drawn two-way crossover.
     placed_turnbacks: HashMap<(u32, u32), crossovers::TurnbackRecord>,
-    /// T-3975: pending crossover offer when a line edit failed for want of crossovers.
-    crossover_offer: Option<crossovers::CrossoverOffer>,
+    crossover_offer: Option<crossovers::OfferState>,
     /// T-5475: active during a dry run (`edits::dry`), holding the rollback stack for trial commits.
     dry: Option<edits::DryRun>,
     /// T-3092: the crossing legs of the flyovers the last route asked about lays, each with its ramps.
@@ -283,7 +281,6 @@ pub struct TrackApi {
     run_factor: Vec<f64>,
     /// T-3647: the save level of the game the next `load` opens (`set_load_level`), else this build's.
     load_level: u32,
-    load_older: bool,
     /// What the last `load`'s one-time cycle mend did (`mend.rs`).
     pub(super) mend: mend::MendOut,
     /// T-3759: new stations start bound to their complex's name (the game's setting, sent by the app).
@@ -388,8 +385,9 @@ impl TrackApi {
             service_moved: true,
             trip_memo: Default::default(),
             stamps: vec![],
+            stamped_rows: vec![],
             stamps_off: false,
-            stamps_peeked: None,
+            ahead: None,
             issues: vec![],
             money_short: None,
             cash: 6000.0,
@@ -487,7 +485,6 @@ impl TrackApi {
             last_keep: u32::MAX,
             run_factor: vec![],
             load_level: save::LEVEL,
-            load_older: false,
             mend: Default::default(),
             bind_new: true,
             level_reach: BASE_REACH,
@@ -535,7 +532,7 @@ use saves::ERAS_TAG;
 #[cfg(test)]
 pub(crate) use platforms::{PlatReach, REACH_STRIDE};
 use stroke::*;
-pub use stroke::{ghost_tangent, QUAD_SPACING};
+pub use stroke::ghost_tangent;
 pub use edits::EDGE_PI_N;
 pub(crate) use edits::EditMode;
 #[cfg(any(test, not(target_arch = "wasm32")))]
@@ -555,10 +552,10 @@ mod groups;
 mod gap;
 mod invariants;
 mod snapshot;
+pub use snapshot::LINE_INFO_STRIDE;
 mod runrows;
 mod demand;
 mod stopchip;
-mod standin;
 mod platpic;
 mod joins;
 mod service;
@@ -574,8 +571,6 @@ pub(crate) mod stubturn_tests;
 #[cfg(test)]
 mod wrongway_tests;
 #[cfg(test)]
-mod scan_tests;
-#[cfg(test)]
 mod load_timing_tests;
 #[cfg(test)]
 mod real_start_tests;
@@ -590,7 +585,7 @@ mod touched;
 mod kept;
 mod copy;
 mod trip_memo;
-mod platforms;
+pub(super) mod platforms;
 mod vias;
 mod polylines;
 
@@ -606,11 +601,8 @@ fn issue_kind(_net: &Network, i: &Issue) -> String {
         Issue::Crossing { overlap: true, .. } => "CrossingOverlap".into(),
         Issue::Crossing { overlap: false, ramp, .. } => format!("Crossing:{ramp}"),
         Issue::TrackFull { kind, node, x, y, .. } => format!("TrackFull:{kind}:{}:{x}:{y}", if *node == u32::MAX { -1 } else { *node as i64 }),
-        Issue::OneWayNoWay { line } => format!("OneWayNoWay:{line}"),
         Issue::NeedCrossovers { line } => format!("NeedCrossovers:{line}"),
         Issue::NoRoomForCrossovers { line, from, to } => format!("NoRoomForCrossovers:{line}:{from}:{to}"),
-        Issue::CrossoverInUse { line } => format!("CrossoverInUse:{line}"),
-        Issue::ExactStopInUse { line, .. } => format!("ExactStopInUse:{line}"),
         // T-3964: the station panel names the line
         Issue::OneTrackStop { line, .. } => format!("OneTrackStop:{line}"),
         Issue::NoSingle { why, .. } => format!("NoSingle:{why}"),
@@ -680,15 +672,6 @@ impl TrackApi {
     pub fn set_station(&mut self, node: u32, platform: u16, name: String) -> u32 {
         self.run(Op::Station { node, data: Some(StationData { platform, name, named: false, built: false, off: false, upgrades: 0, berth: None, day: 0, one: 0, fare: 0, own: String::new(), road: None, at: Default::default(), id: None }) })
     }
-    /// What constructing these would cost now, US$M (junctions and crossings they complete
-    /// included), trialled as the very edit Construct makes (`construct_batch`).
-    fn construct_cost(&mut self, edges: &[u32], stations: &[u32], buses: &[u32]) -> f64 {
-        let ops = self.construct_ops(edges, stations, buses);
-        if ops.is_empty() {
-            return 0.0;
-        }
-        self.construct_batch(ops).ok().and_then(|op| self.w.trial(op).ok()).map_or(0.0, |r| r.charge)
-    }
     /// The most cars `line`'s shortest platform fits, and the station with that platform (T-733).
     pub fn line_cars_cap(&self, line: u32) -> Vec<u32> {
         let net = &self.w.net;
@@ -711,26 +694,21 @@ impl TrackApi {
         let (x, y) = self.w.svc.position(&self.w.net, line, run, s);
         vec![x, y]
     }
-    /// A line's dwell over a round trip at a level, s: the dwell at every intermediate stop both
-    /// ways (capacity holds at platforms are delay, not dwell), and the turnarounds: two at the
-    /// ends and two at each stop or bare track end where trains reverse partway (T-797). A circle
-    /// stands the dwell at its first stop and turns nowhere at its ends (T-798).
+    fn stop_seconds(&self, line: usize) -> f64 {
+        self.w.svc.lines[line].dwell_stops as f64 * self.w.net.line_dwell[line] as f64
+    }
+    /// Capacity holds are delay. A reversal covered by an end turnaround counts only once.
     pub fn line_dwell_split(&self, line: u32) -> Vec<f64> {
         let n = &self.w.net;
         let Some(ls) = self.svc_line(line) else { return vec![0.0, 0.0] };
-        let circle = ls.kind == LoopKind::Circle;
-        // T-2981: a one-way loop goes round once; T-3332: a run passing a stop stands nothing there
-        let (mut stops, mut turns) = (0.0, 0.0);
+        let mut turns = 0.0;
         for r in 0..ls.live_runs() {
             let run = &ls.runs[r];
-            stops += (1..run.stop_s.len().saturating_sub(1)).filter(|&j| !run.turn[j] && !run.passes(j)).count() as f64
-                + run.revisits.iter().filter(|v| !v.turn).count() as f64
-                + if circle { 1.0 } else { 0.0 };
             let mid_stops = run.turn.iter().filter(|&&t| t).count() + run.revisits.iter().filter(|v| v.turn).count();
             let mid_ends = run.ends.iter().filter(|x| !x.3).count();
-            turns += (mid_stops + mid_ends + usize::from(!circle)) as f64;
+            turns += (mid_stops + mid_ends + usize::from(!ls.carries_on[r])) as f64;
         }
-        vec![stops * n.line_dwell[line as usize] as f64, turns * n.line_turn[line as usize] as f64]
+        vec![self.stop_seconds(line as usize), turns * n.line_turn[line as usize] as f64]
     }
 }
 
@@ -751,7 +729,7 @@ impl TrackApi {
 
 #[cfg(any(test, not(target_arch = "wasm32")))]
 impl TrackApi {
-    /// The API over a world a test or the synthetic network built (T-4036: the twins of `derived_tests`), money no
+    /// The API over a world a test or the synthetic network built, money no
     /// object.
     pub(crate) fn of_world(w: TrackWorld) -> TrackApi {
         let mut a = TrackApi::new(0.0, 0.0, true);

@@ -36,7 +36,9 @@ fn line_real_cycle_cost(net: &Network, id: u32, d: &LineData) -> Option<f64> {
     } else {
         LoopKind::None
     };
-    Some(cr.real_cost_s(cost, kind))
+    // Each train makes one lap, while the cycle price includes all laps.
+    let trips = if kind == LoopKind::None { 1 } else { cr.runs.iter().filter(|r| !r.is_empty()).count() };
+    Some(cr.real_cost_s(cost, kind) / trips as f64)
 }
 
 /// Partway reversals of `d` per round trip (lap 0 for a closed loop, both runs for an open line).
@@ -98,11 +100,18 @@ pub(super) fn turn_data(net: &Network, line: u32, t: &Turn) -> Option<LineData> 
         return None;
     }
     let mut d = net.line_data(line)?;
+    let closing = !closed(&d.stops);
+    // Both of the open line's runs supply platform choices for the first lap.
     d.runs = crate::track::runs::autofill(net, &d.runs, &t.stops, true, None);
+    if !d.one_way {
+        d.runs[1] = crate::track::runs::return_lap(&d.runs[0]);
+    }
     d.path = t.lap.clone();
-    d.one_way = true;
     d.loop_kind = kind;
     d.back = None;
+    if closing {
+        super::lines::close_way(net, line, &mut d);
+    }
     Some(d)
 }
 
@@ -332,8 +341,8 @@ pub(super) fn reachable_from(net: &Network, stops: &[u32]) -> Vec<bool> {
         }
         // an anchor leaves along its piece either way (T-4037)
         match net.anchor_of(s) {
-            Some((e, _)) => seeds.extend([e << 1, e << 1 | 1]),
-            None => seeds.extend_from_slice(net.node_ports[s as usize].ends()),
+            Some((e, _)) => seeds.extend([(e << 1, s), (e << 1 | 1, s)]),
+            None => seeds.extend(net.ports_at(s).ends().iter().map(|&c| (c, s))),
         }
     }
     let (mut seen_node, _) = reach_from_ends(net, &seeds, true);
@@ -347,31 +356,45 @@ pub(super) fn reachable_from(net: &Network, stops: &[u32]) -> Vec<bool> {
 
 /// Nodes and edge end codes reached from `seeds` (`edge << 1 | end` left by), over valid moves and
 /// turning back at bare track ends when `turn_ends` is set.
-pub(super) fn reach_from_ends(net: &Network, seeds: &[u32], turn_ends: bool) -> (Vec<bool>, Vec<bool>) {
+pub(super) fn reach_from_ends(net: &Network, seeds: &[(u32, u32)], turn_ends: bool) -> (Vec<bool>, Vec<bool>) {
     let mut seen_node = vec![false; net.node_count()];
     let mut seen = vec![false; 2 * net.edge_count()];
-    let mut queue: Vec<u32> = vec![];
-    for &c in seeds {
+    let mut queue = vec![];
+    let mut from_cut = std::collections::HashSet::new();
+    for &(c, from) in seeds {
         if (c as usize) < seen.len() && !seen[c as usize] {
-            seen[c as usize] = true;
-            queue.push(c);
+            if net.anchor_of(from).is_some() {
+                from_cut.insert((from, c));
+            } else {
+                seen[c as usize] = true;
+            }
+            queue.push((c, from));
         }
     }
-    while let Some(st) = queue.pop() {
+    while let Some((st, from)) = queue.pop() {
         // `st` is the edge end code it left by: it arrives at the edge's other end
-        let node = net.end_node(st >> 1, 1 - (st & 1));
-        seen_node[node as usize] = true;
-        let p = &net.node_ports[node as usize];
-        let arr = p.find(st >> 1, 1 - (st & 1));
-        let on = arr.map_or(0, |i| net.port_links(node, i));
-        let link = if turn_ends && net.turn_end(node) { on | 1 << arr.unwrap_or(0) } else { on };
-        for k in crate::track::compile::ends_in(link) {
-            let c = p.end[k];
-            if !seen[c as usize] {
-                seen[c as usize] = true;
-                queue.push(c);
+        let e = st >> 1;
+        for node in net.nodes_ahead(from, st) {
+            seen_node[node as usize] = true;
+            let p = net.ports_at(node);
+            let arr = p.find(e, 1 - (st & 1));
+            let turn = (turn_ends && net.turn_end(node)).then_some(arr.unwrap_or(0));
+            let links = arr.into_iter().flat_map(|i| net.port_links(node, i));
+            for k in links.chain(turn) {
+                let c = p.end[k];
+                if net.host_at(node, c >> 1).is_some() {
+                    if c != st && from_cut.insert((node, c)) {
+                        queue.push((c, node));
+                    }
+                } else if !seen[c as usize] {
+                    seen[c as usize] = true;
+                    queue.push((c, node));
+                }
             }
         }
+    }
+    for (_, c) in from_cut {
+        seen[c as usize] = true;
     }
     // the anchors on the pieces reached are reached with them
     for e in 0..net.edge_count() as u32 {

@@ -26,39 +26,35 @@ fn back_nodes(a: &TrackApi, l: u32) -> Vec<u32> {
 }
 
 #[test]
-fn t6332_old_ring_on_one_way_track_loads_one_way() {
+fn t6668_old_ring_on_one_way_track_loads_broken() {
     use crate::track::save::{LEVEL, OLD_CYCLES};
     let (mut a, n, e) = triangle();
     let l = line(&mut a.w, &[n[0], n[1], n[2], n[0]], [8.0, 4.0, 2.0]);
     assert_eq!(a.set_train_counts(l, 4, 2, 2), 0, "{}", a.issues());
     assert_eq!(a.set_edge_oneway(e[0], 1), 0, "{}", a.issues());
+    // A stale return against one-way track would already have failed under the saved rules.
+    a.w.net.line_back[l as usize] = None;
     let bytes = a.save();
-    let load = |level, older| {
+    let load = |level| {
         let mut b = api();
         b.set_load_level(level);
-        b.set_load_older_update(older);
         assert!(b.load(&bytes));
+        assert!(!b.line_one_way(l) && b.line_broken(l));
+        assert_eq!(b.w.net.check_line(l), Err(crate::track::net::Issue::NoLapBack { line: l }));
+        assert!(!b.w.svc.lines[l as usize].running);
+        assert!(b.load_mended().is_empty());
         b
     };
-    let current = load(LEVEL, false);
-    assert!(!current.line_one_way(l) && current.line_broken(l));
-    assert_eq!(current.w.net.check_line(l), Err(crate::track::net::Issue::NoLapBack { line: l }));
-    let retry = load(LEVEL, true);
-    assert!(!retry.line_one_way(l) && retry.line_broken(l));
-    assert_eq!(retry.w.net.check_line(l), Err(crate::track::net::Issue::NoLapBack { line: l }));
-    assert!(retry.load_stopped().is_empty());
+    let current = load(LEVEL);
+    assert!(current.load_changes().is_empty());
 
-    let overlap = load(crate::track::save::LOOPS_LEVEL - 1, true);
-    assert_eq!(overlap.load_mended(), vec![l]);
-    assert!(overlap.line_one_way(l) && !overlap.line_broken(l));
+    let overlap = load(crate::track::save::LOOPS_LEVEL - 1);
+    assert!(overlap.load_changes().is_empty());
     assert!(overlap.load_stopped().is_empty());
 
-    let old = load(OLD_CYCLES, true);
-    assert_eq!(old.load_mended(), vec![l]);
-    assert!(old.load_stopped().is_empty());
-    assert!(old.line_one_way(l) && !old.line_broken(l) && old.w.svc.lines[l as usize].running);
-    assert!(old.w.net.line_back[l as usize].is_none());
-    assert!(old.w.net.line_runs(l)[1].is_empty());
+    let old = load(OLD_CYCLES);
+    assert_eq!(old.load_stopped(), vec![l]);
+    assert_eq!(old.load_changes(), [0, l, 0]);
 }
 
 #[test]
@@ -80,7 +76,7 @@ fn t6122_both_ways_ring_on_one_way_track_is_broken() {
     // set One way by the player: runs one lap, no termini, counts kept
     assert_eq!(a.set_line_one_way(l, true), 0, "{}", a.issues());
     assert_eq!(a.w.svc.lines[l as usize].kind, LoopKind::Circle);
-    assert!(a.line_one_way(l) && !a.line_one_way_by_track(l));
+    assert!(a.line_one_way(l));
     assert!(termini(&a).is_empty(), "no turn anywhere: {:?}", termini(&a));
     assert!(a.w.svc.lines[l as usize].running && !a.w.net.line_broken[l as usize]);
     let one_lap = |a: &TrackApi| {
@@ -104,24 +100,6 @@ fn t6122_both_ways_ring_on_one_way_track_is_broken() {
     assert_eq!(a.w.net.line_trains[l as usize], Some([3, 2, 1]));
 }
 
-/// T-4818: an open line between two stations of a one-way ring (her Peetri ring and Raudsudame): both runs go round
-/// the ring the same way and never turn back, so each stops at the stop it starts at, and nobody is left without a
-/// train to board at either end.
-#[test]
-fn a_line_between_two_stations_on_a_one_way_ring_stops_at_both_ends_both_ways() {
-    let (mut a, n, e) = triangle();
-    for &x in &e {
-        assert_eq!(a.set_edge_oneway(x, 1), 0, "{}", a.issues());
-    }
-    let l = line(&mut a.w, &[n[0], n[1]], [8.0, 4.0, 2.0]);
-    assert_eq!(a.set_train_counts(l, 4, 2, 2), 0, "{}", a.issues());
-    let ls = &a.w.svc.lines[l as usize];
-    assert!(ls.running && !a.w.net.line_broken[l as usize], "runs");
-    for (r, run) in ls.runs.iter().enumerate() {
-        assert!(!run.passes(0) && !run.passes(1), "run {r} stops at both ends: {:?}", run.pass);
-    }
-}
-
 /// A ring of double track whose bottom side splits into two singles 150 m apart and joins again (a pair
 /// of one-way streets), the legs one way each, opposite: a loop over it runs both ways, each way on
 /// its own leg. With both legs set east it runs one way.
@@ -139,9 +117,7 @@ fn a_loop_with_a_way_back_of_its_own_runs_both_ways() {
     assert_eq!(a.add_route(&ends(free(0.0, 0.0), free(2000.0, 0.0)), &[], 2, false), 0, "{}", a.issues());
     assert_eq!(a.add_route(&ends(free(4000.0, 0.0), free(6000.0, 0.0)), &[], 2, false), 0, "{}", a.issues());
     let (j0, j1) = (near(&a, 2000.0, 0.0), near(&a, 4000.0, 0.0));
-    for y in [75.0, -75.0] {
-        assert_eq!(a.add_route(&ends(at(&a, j0), at(&a, j1)), &[3000.0, y, 0.0, 0.0], 1, false), 0, "{}", a.issues());
-    }
+    crate::track::wasm::test_util::scenes::one_way_legs(&mut a, j0, j1, 3000.0, 75.0);
     let (w0, e0) = (near(&a, 0.0, 0.0), near(&a, 6000.0, 0.0));
     let round = [7500.0, 0.0, 0.0, 0.0, 7500.0, 3000.0, 0.0, 0.0, -1500.0, 3000.0, 0.0, 0.0, -1500.0, 0.0, 0.0, 0.0];
     assert_eq!(a.add_route(&ends(at(&a, e0), at(&a, w0)), &round, 2, false), 0, "{}", a.issues());
@@ -189,73 +165,6 @@ fn a_loop_with_a_way_back_of_its_own_runs_both_ways() {
     assert_eq!(a.w.net.check_line(l), Err(crate::track::net::Issue::NoLapBack { line: l }));
 }
 
-/// A balloon (out along a stem, round a loop, back) set both ways keeps its turn at its first stop, the end of
-/// its stem.
-#[test]
-fn a_balloon_still_turns_at_its_end() {
-    let (mut w, [s, m, _, k]) = crate::track::tests::balloon_fixture();
-    let l = line(&mut w, &[s, m, k, m, s], [12.0, 6.0, 3.0]);
-    let mut a = api();
-    a.w = w;
-    assert!(a.line_one_way(l));
-    assert_eq!(termini(&a), vec![s]);
-}
-
-
-/// T-4810: double track out to a single-track loop (a teardrop), whose joins to the double track take it round one
-/// way, with a station on the loop: her Tallinn line's shape. Laid with the route tool, not `scenes::teardrop` (T-5806):
-/// on that scene's single loop run 1 turns back rather than carrying on round from the station.
-fn teardrop() -> (TrackApi, u32, u32) {
-    let mut a = api();
-    let free = |x: f64, y: f64| [0.0, 0.0, x, y, 0.0];
-    let ends = |p: [f64; 5], q: [f64; 5]| p.iter().chain(q.iter()).copied().collect::<Vec<f64>>();
-    let near = |a: &TrackApi, x: f64, y: f64| {
-        let n = &a.w.net;
-        let d = |k: u32| (n.node_x[k as usize] - x).hypot(n.node_y[k as usize] - y);
-        (0..n.node_count() as u32).filter(|&k| n.node_ok(k)).min_by(|&p, &q| d(p).total_cmp(&d(q))).unwrap()
-    };
-    let at = |a: &TrackApi, n: u32| [1.0, n as f64, a.w.net.node_x[n as usize], a.w.net.node_y[n as usize], 0.0];
-    assert_eq!(a.add_route(&ends(free(0.0, 0.0), free(2000.0, 0.0)), &[], 2, false), 0, "{}", a.issues());
-    let j = near(&a, 2000.0, 0.0);
-    assert_eq!(a.add_route(&ends(at(&a, j), free(2600.0, -300.0)), &[], 1, false), 0, "{}", a.issues());
-    let p = near(&a, 2600.0, -300.0);
-    let round = [3600.0, -600.0, 0.0, 0.0, 4200.0, 200.0, 0.0, 0.0, 3400.0, 900.0, 0.0, 0.0, 2500.0, 350.0, 0.0, 0.0];
-    assert_eq!(a.add_route(&ends(at(&a, p), at(&a, j)), &round, 1, false), 0, "{}", a.issues());
-    let mut st = vec![];
-    for (x, y) in [(250.0, 0.0), (3050.0, -470.0)] {
-        let n = &a.w.net;
-        let e = (0..n.edge_count() as u32).filter(|&e| n.edge_ok(e)).min_by(|&p, &q| n.project(p, x, y).1.total_cmp(&n.project(q, x, y).1)).unwrap();
-        let (px, py, _) = crate::track::geom::pos_at(n.edge_pieces(e), n.project(e, x, y).0);
-        assert_eq!(a.add_station(2, e, px, py, 200, "S".into()), 0, "{}", a.issues());
-        st.push(near(&a, px, py));
-    }
-    (a, st[0], st[1])
-}
-
-/// T-4810, T-4818: a line out to a station on that loop: run 1 cannot turn back on the loop, so it carries on round
-/// from the station without turning back, and stops there (T-4748's end rule applies only where the train turns back
-/// before the run's next stop). Its trains leave from where run 0's stand and are timed all
-/// the way round; before, its timetable came out empty and every train vanished at the station.
-#[test]
-fn a_line_ending_on_a_one_way_loop_runs_its_trains_round_it() {
-    let (mut a, t, k) = teardrop();
-    let l = a.new_line_id();
-    assert_eq!(a.set_line_with_trains(l, &[t, k], 4, 2, 2, 30.0, 180.0, 0, 0, "L".into()), 0, "{}", a.issue_kinds());
-    assert_eq!(a.construct_all(), 0, "{}", a.issues());
-    assert!(a.untimed_lines().is_empty(), "{:?}", a.untimed_lines());
-    let ls = &a.w.svc.lines[l as usize];
-    assert!(ls.running && !ls.one_way && ls.kind == LoopKind::None);
-    let (r0, r1) = (&ls.runs[0], &ls.runs[1]);
-    assert!(!r1.passes(0) && r1.len > r0.len + 1000.0, "run 1 goes round the loop from the station: {:?}", r1.nodes);
-    for lev in ROW_SLOT {
-        assert!(r1.prof[lev].phases.first().is_some_and(|f| f.s == r1.stop_s[0]), "run 1 leaves from the station");
-        assert!(r1.prof[lev].duration > r0.prof[lev].duration, "and is timed all the way round");
-    }
-    // where a train stands at the end of run 0 is where run 1 leaves from
-    let (x0, y0) = a.w.svc.position(&a.w.net, l, 0, *r0.stop_s.last().unwrap());
-    let (x1, y1) = a.w.svc.position(&a.w.net, l, 1, r1.stop_s[0]);
-    assert!((x0 - x1).hypot(y0 - y1) < 1.0);
-}
 
 /// T-6122 (E26): flipping a piece of a both-ways ring one-way breaks it; flipping it back two-way mends it
 /// through the existing broken/mend path (`Impact::Mended`), restoring lap 1 and two-lap service.

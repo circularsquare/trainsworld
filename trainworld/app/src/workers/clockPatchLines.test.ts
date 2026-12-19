@@ -41,6 +41,9 @@ function makeLineRow(id: number, overrides: Partial<ClockLine> = {}): ClockLine 
     cars: 4,
     carsSet: 4,
     lengthM: 1000,
+    lapM: 2000,
+    turnEnds: 2,
+    stopDwellS: 0,
     roundTrip: [600, 600, 600],
     trains: [2, 2, 1],
     auto: [false, false, false],
@@ -59,7 +62,6 @@ function makeLineRow(id: number, overrides: Partial<ClockLine> = {}): ClockLine 
     passed: [],
     reversals: [],
     endTurns: [],
-    legacyEnds: [],
     ways: [],
     oneStops: [],
     exact: false,
@@ -78,10 +80,11 @@ function makeLineRow(id: number, overrides: Partial<ClockLine> = {}): ClockLine 
   } as ClockLine;
 }
 
-function makeFakeApi(opts: { noted: number[]; owes: boolean; live: FakeLine[] }): TrackApi {
+function makeFakeApi(opts: { noted: number[]; stamped?: number[]; owes: boolean; live: FakeLine[] }): TrackApi {
   const byId = new Map(opts.live.map((l) => [l.id, l]));
   return {
-    peek_changed_lines: () => Uint32Array.from(opts.noted),
+    peek_noted_lines: () => Uint32Array.from(opts.noted),
+    peek_changed_lines: () => Uint32Array.from(opts.stamped ?? opts.noted),
     owes: () => opts.owes,
     is_bus: (id: number) => !!byId.get(id)?.bus,
     is_ferry: () => false,
@@ -130,7 +133,7 @@ function makeFakeApi(opts: { noted: number[]; owes: boolean; live: FakeLine[] })
 {
   const l1 = makeLineRow(1, {
     path: [10, 12],
-    runRows: { mirror: false, runsOn: [false, false], spreads: [false, false], own: [5, 0, 0, 1, 0, 0, -1], back: [5, 0, 0, 1, 1, 0, -1] },
+    runRows: { mirror: false, runsOn: [false, false], spreads: [false, false], own: [5, 0, 0, 1, 0, 0, -1], back: [5, 0, 0, 1, 1, 0, -1], throat: [0, 0], alt: [], walks: [] },
   });
   const posted = new Map([[1, l1]]);
   const api = makeFakeApi({
@@ -174,15 +177,27 @@ function makeFakeApi(opts: { noted: number[]; owes: boolean; live: FakeLine[] })
     owes: true,
     live: [{ id: 1, ok: false, running: false, broken: false, path: [10, 12], stops: [1, 2] }],
   });
+  apiOwed.peek_changed_lines = () => { throw new Error("owed mended line should not read stamps"); };
   assert(movedPaths(apiOwed, new Map([[1, mended]])) === NEED_SETTLE, "mended line while owed must request settle");
 
   const backLine = makeLineRow(3, { path: [30], stops: [1, 2], backStops: [2, 1] });
-  const backApiOwed = makeFakeApi({
+  const backOpts = {
     noted: [3],
     owes: true,
     live: [{ id: 3, ok: true, running: true, broken: false, path: [30, 32], stops: [1, 2], backStops: [2, 1] }],
-  });
-  assert(movedPaths(backApiOwed, new Map([[3, backLine]])) === NEED_SETTLE, "backStops line while owed must request settle");
+  };
+  const posted = new Map([[3, backLine]]);
+  assert(movedPaths(makeFakeApi(backOpts), posted) === NEED_SETTLE, "backStops line while owed must request settle");
+  const skipped = movedPaths(makeFakeApi({ ...backOpts, stamped: [] }), posted);
+  assert(typeof skipped !== "string" && !skipped.lines.length, "unchanged return service should not settle or patch");
+}
+
+{
+  const api = makeFakeApi({ noted: [3], stamped: [], owes: true,
+    live: [{ id: 3, ok: true, running: true, broken: false, path: [30, 32], stops: [1, 2] }] });
+  const res = movedPaths(api, new Map([[3, makeLineRow(3)]]));
+  assert(typeof res !== "string" && res.lines.length === 1 && res.lines[0].path.join() === "30,32",
+    "a dropped state can leave the page behind even when the stamp did not change");
 }
 
 // 5. Already-broken line staying broken while owed does not trigger NEED_SETTLE
@@ -250,7 +265,7 @@ function makeFakeApi(opts: { noted: number[]; owes: boolean; live: FakeLine[] })
 {
   const l1 = makeLineRow(1, {
     path: [10, 12],
-    runRows: { mirror: false, runsOn: [false, false], spreads: [false, false], own: [5, 0, 0, 1, 0, 0, -1], back: [5, 0, 0, 1, 1, 0, -1] },
+    runRows: { mirror: false, runsOn: [false, false], spreads: [false, false], own: [5, 0, 0, 1, 0, 0, -1], back: [5, 0, 0, 1, 1, 0, -1], throat: [0, 0], alt: [], walks: [] },
   });
   const posted = new Map([[1, l1]]);
   const patchedLines = new Set<number>();
@@ -267,7 +282,7 @@ function makeFakeApi(opts: { noted: number[]; owes: boolean; live: FakeLine[] })
   const undoApi = makeFakeApi({
     noted: [1],
     owes: false,
-    live: [{ id: 1, ok: true, running: true, broken: false, path: [10, 12], stops: [1, 2], runRows: [5, 0, 0, 1, 0, 0, -1, -1, 5, 0, 0, 1, 1, 0, -1] }],
+    live: [{ id: 1, ok: true, running: true, broken: false, path: [10, 12], stops: [1, 2], runRows: [0, 1, 5, 0, 0, 1, 0, 0, -1, 1, 5, 0, 0, 1, 1, 0, -1, 0, 0, 0] }],
   });
   const undoRes = movedPaths(undoApi, posted, patchedLines);
   assert(typeof undoRes === "string" && undoRes !== NEED_SETTLE, `undo after fast breaking delete must refuse patch without NEED_SETTLE, got: ${JSON.stringify(undoRes)}`);
@@ -319,6 +334,7 @@ function makeFakeApi(opts: { noted: number[]; owes: boolean; live: FakeLine[] })
   assert(typeof res !== "string" && res.lines.length === 0 && res.goneLines.length === 0, `unchanged bus line should keep fast patch, got ${JSON.stringify(res)}`);
 
   const unchangedOwed = makeFakeApi({ noted: [12], owes: true, live: [{ id: 12, ok: true, running: true, broken: false, path: [], stops: [] }] });
+  unchangedOwed.peek_changed_lines = () => { throw new Error("owed bus should not read stamps"); };
   assert(movedPaths(unchangedOwed, new Map([[12, busLine]])) === NEED_SETTLE, "noted bus line while owed settles before deciding");
 
   const changedBus = makeFakeApi({ noted: [12], owes: false, live: [{ id: 12, ok: true, running: false, broken: false, path: [], stops: [] }] });

@@ -5,13 +5,14 @@
 // second it landed. Never taken back. A sandbox earns none. An older save works its out quietly
 // once its first final result is in: everything met then is recorded and nothing is toasted.
 
+import { run0Stop, runsOf, stretchIndex } from "./lineRuns";
 import { computed, effect, signal } from "@preact/signals";
 import { CITIES, cityById, type CityId } from "./cities";
 import { complexes } from "./complexView";
 import { continentLabel, continentOf } from "./continents";
 import { CROSSINGS, crossingsOnPath, type CrossingId } from "./crossings";
-import { AVERAGE_DAY, WEEKDAY_LONG } from "./days";
-import { mainDemandByDay, demandUpdating, lineFiguresIn, marketWaiting, zoneViews, type Corridors, type DayDemand, type DemandView } from "./demand";
+import { WEEKDAY_LONG } from "./days";
+import { settledDemand, demandUpdating, lineFiguresIn, marketWaiting, zoneViews, type Corridors, type DayDemand, type DemandView } from "./demand";
 import { bigDistance, clockTime, dayOf, millions, money, shorten, speed } from "./format";
 import { t, tCountry, tList, tNumber } from "../i18n";
 import { tPlace } from "../i18n/places";
@@ -31,6 +32,7 @@ import { complexChanges } from "./complexBuilder";
 import { checkPatches, freshly, freshNow, PerLine, sameBuilt, worldDiff } from "./worldDiff";
 import { gameStamp, postAchievements, queryClock } from "../workers/clockClient";
 import type { Achieved } from "../workers/saveFile";
+import { laterTask } from "../workers/yieldNow";
 
 export type Detail = Omit<Achieved, "at">;
 
@@ -158,7 +160,7 @@ export const FIRSTS: First[] = [
   { id: "bullet", get name() { return t("achievements.nameBullet"); }, rule: () => t("achievements.ruleBullet", { speed: speed(BULLET_KMH) }), text: (a) => t("achievements.textBullet", { of: a.of, speed: speed(a.v ?? 0) }) },
   { id: "circle", get name() { return t("achievements.nameCircle"); }, rule: () => t("achievements.ruleCircle", { n: CIRCLE_STOPS }), text: (a) => t("achievements.textCircle", { of: a.of, n: a.v ?? 0 }) },
   { id: "change", get name() { return t("achievements.nameChange"); }, rule: () => t("achievements.ruleChange", { trips: short(CHANGE_MIN_TRIPS) }), text: (a) => t("achievements.textChange", { n: decimals(a.v ?? 0, 2) }),
-    now: () => { const v = demandFigures.value?.transfersPerTrip; return v === undefined ? "" : t("achievements.nowChange", { n: decimals(v, 2) }); } },
+    now: () => { const v = shownDemandFigures.value?.transfersPerTrip; return v === undefined ? "" : t("achievements.nowChange", { n: decimals(v, 2) }); } },
   ...CITY_STEPS.map((c): First => ({ id: c.id, get name() { return c.name(); }, rule: () => t("achievements.ruleCity", { share: c.share }), text: (a) => t("achievements.textCity", { share: pct(a.v ?? 0), of: cityShown(a.of) }) })),
   { id: "busCity", get name() { return t("achievements.nameBusCity"); }, rule: () => t("achievements.ruleBusCity", { share: BUS_SHARE }), text: (a) => t("achievements.textBusCity", { share: pct(a.v ?? 0), of: cityShown(a.of) }) },
   { id: "tramCity", get name() { return t("achievements.nameTramCity"); }, rule: () => t("achievements.ruleTramCity", { share: TRAM_SHARE }), text: (a) => t("achievements.textTramCity", { share: pct(a.v ?? 0), of: cityShown(a.of) }) },
@@ -356,19 +358,23 @@ export const corridorFigures = computed(() => {
 function longestRide(l: LineInput, st: LineStats, loads: Float32Array[], board: Float32Array[] | undefined): number {
   const n = l.stops.length, t0 = st.fromStartS;
   if (!board || n < 2 || t0.length !== n || t0[n - 1] < SLEEPER_S) return 0;
-  if (loads.some((p) => p.length !== 2 * (n - 1)) || board.some((p) => p.length !== 2 * n) || board.length !== loads.length) return 0;
+  if (board.some((p) => p.length !== n + (st.backRun?.length ?? n)) || board.length !== loads.length) return 0;
   const T = t0[n - 1];
   let best = 0;
   for (let r = 0; r < 2; r++) {
-    const t = (k: number) => (r === 0 ? t0[k] : T - t0[n - 1 - k]);
+    const count = r === 0 ? n : st.backRun?.length ?? n;
+    const times = r === 0 ? t0 : Array.from({ length: count }, (_, m) => {
+      const k = run0Stop(l.stops, st.backRun, m);
+      return k < 0 ? NaN : T - t0[k];
+    });
     // boardings up to each stop of this run, per period
-    const upTo = board.map((p) => { const s = new Float64Array(n); let a = 0; for (let k = 0; k < n; k++) s[k] = a += p[r * n + k]; return s; });
-    for (let a = 0; a < n - 1; a++) {
-      for (let b = a; b < n - 1; b++) {
-        const dur = t(b + 1) - t(a);
-        if (dur < SLEEPER_S || dur <= best) continue;
+    const upTo = board.map((p) => { const s = new Float64Array(count); let a = 0; for (let k = 0; k < count; k++) s[k] = a += p[r * n + k]; return s; });
+    for (let a = 0; a < count - 1; a++) {
+      for (let b = a; b < count - 1; b++) {
+        const dur = times[b + 1] - times[a];
+        if (!(dur >= SLEEPER_S && dur > best)) continue;
         let sure = 0;
-        for (let p = 0; p < loads.length; p++) sure += Math.max(0, loads[p][r * (n - 1) + b] - (upTo[p][b] - upTo[p][a]));
+        for (let p = 0; p < loads.length; p++) sure += Math.max(0, loads[p][stretchIndex(n, r, b)] - (upTo[p][b] - upTo[p][a]));
         if (sure >= SLEEPER_RIDERS) best = dur;
       }
     }
@@ -410,18 +416,36 @@ function zoneViewsOf(d: DayDemand): Map<CityId, DemandView> {
 const sleeperParts = new PerLine<number>();
 let sleeperView: DemandView | null = null;
 
-/** The figures from demand: the main pool's final results only (T-4307), on the average day, coarse zones' too (T-4117). */
-export const demandFigures = computed(() => {
+/** Only whole finals count, including coarse zones (T-4117). */
+export const demandFigures = signal<ReturnType<typeof demandFiguresOf> | null>(null);
+effect(() => {
   const w = achWorld.value, net = networkFigures.value;
   void zonesLoaded.value;
-  const d = mainDemandByDay.value[AVERAGE_DAY];
+  const d = settledDemand.value;
   const v = d?.view;
   // (T-3509, T-3699: wait for the market's result while one is coming; fall back to local figures if none will)
-  if (!w || !net || !v?.final || marketWaiting(d)) return null;
+  if (!w || !net || !v || marketWaiting(d)) {
+    laterTask("demandFigures", null);
+    demandFigures.value = null;
+    return;
+  }
   const cx = complexes.value;
-  const out = demandFiguresOf(w, d, v, cx, net.zones);
-  if (checkPatches() && !sameBuilt(out, freshly(() => demandFiguresOf(w, d, v, cx, net.zones)))) console.error("T-4150 check: the demand achievement figures kept per line differ from a whole build");
-  return out;
+  const game = gameStamp.peek();
+  // Never leave previous-input figures in demandFigures while metNow reads newer inputs.
+  demandFigures.value = null;
+  laterTask("demandFigures", () => {
+    if (gameStamp.peek() !== game) return;
+    const out = demandFiguresOf(w, d, v, cx, net.zones);
+    if (checkPatches() && !sameBuilt(out, freshly(() => demandFiguresOf(w, d, v, cx, net.zones)))) console.error("T-4150 check: the demand achievement figures kept per line differ from a whole build");
+    demandFigures.value = out;
+  });
+});
+/** Rings and the Transfers hover keep their figures during an edit. Awards always read demandFigures. */
+export const shownDemandFigures = signal<typeof demandFigures.value>(null);
+effect(() => { gameStamp.value; laterTask("demandFigures", null); demandFigures.value = null; shownDemandFigures.value = null; });
+effect(() => {
+  const figures = demandFigures.value;
+  if (figures) shownDemandFigures.value = figures;
 });
 /** T-4284 stage 5: what the busiest station reads of each station of a view, one row each in the view's `stations` order (the
  * order its sums add in): boardings, changes, whether the world has the station, its name, and its complex as a group of
@@ -488,8 +512,9 @@ function boardingsByMode(w: AchWorld, v: DemandView): Map<CityId, Record<Mode, n
     if (!board) continue;
     if (st.bus) {
       if (board.length === st.bus.stops.length) st.bus.stops.forEach((s, k) => add(placeAt(s.lng, s.lat), m, board[k]));
-    } else if (board.length === l.stops.length) {
-      l.stops.forEach((id, k) => { const s = w.byId.get(id); if (s?.built) add(stationZone(s), m, board[k]); });
+    } else {
+      const stops = runsOf(l.stops, st);
+      if (board.length === stops.length) stops.forEach((id, k) => { const s = w.byId.get(id); if (s?.built) add(stationZone(s), m, board[k]); });
     }
   }
   return out;
@@ -532,7 +557,7 @@ function demandFiguresOf(w: AchWorld, d: DayDemand, v: DemandView, cx: Complexes
   if (!freshNow()) sleeperView = v;
   for (const { l, st } of run) {
     const dm = v.lines.get(l.id);
-    if (!dm || !lineFiguresIn(v, l.id, l.stops.length)) { covered = false; continue; }
+    if (!dm || !lineFiguresIn(v, l.id, l.stops.length, st.backRun?.length)) { covered = false; continue; }
     // T-3335: demandSums folds quad shares into their line, so dm.ridersPerDay is already the whole line
     if (!line || dm.ridersPerDay > line.v!) line = { of: l.name, v: dm.ridersPerDay };
     const s = sleeperParts.get(l.id, () => longestRide(l, st, dm.loads, dm.board));
@@ -600,7 +625,7 @@ export const bestFerry = signal<Detail | null>(null);
 let profitView: unknown = null;
 let profitHour = NaN, profitGame = -1, profitAsked: unknown = null;
 effect(() => {
-  const m = moneyState.value, g = gameStamp.value, dv = mainDemandByDay.value[AVERAGE_DAY]?.view ?? null;
+  const m = moneyState.value, g = gameStamp.value, dv = settledDemand.value?.view ?? null;
   if (g !== profitGame) { profitGame = g; profitHour = NaN; profitAsked = profitView = null; bestProfit.value = undefined; longProfitable.value = null; bestFerry.value = null; }
   const hour = m?.hours.at(-1)?.hour;
   if (!m || m.mode === "sandbox" || hour === undefined || (hour === profitHour && dv === profitAsked)) return;
@@ -659,9 +684,8 @@ export const metNow = computed(() => {
   if (longProfitable.value) out.pearls = longProfitable.value;
   if (bestFerry.value && bestFerry.value.v! >= YACHT_USD) out.yacht = bestFerry.value;
   if (trainsfanReached.value) out.trainsfan = { v: TRAINSFAN_HOURS };
-  // an older save's quiet working-out waits for the loaded game's own world, this network's own final
-  // (a cached result shown ahead of it is solved again, `demandUpdating`) and the profit asked after it
-  const settled = !!df?.covered && bp !== undefined && profitView === mainDemandByDay.value[AVERAGE_DAY]?.view;
+  // An older save waits for its own world, this network's whole final and the profit asked after it.
+  const settled = !!df?.covered && bp !== undefined && profitView === settledDemand.value?.view;
   return { met: out, ready: worldSinceLoad.value && !demandUpdating.value && (nf.running === 0 || settled) };
 });
 

@@ -96,8 +96,11 @@ export function runsAgainst(first: ArrayLike<number>, pts: ArrayLike<number>, at
 }
 
 /** A polyline of x, y, z triples turned round. */
-export function reversed(p: ArrayLike<number>): Float32Array {
-  const n = p.length / 3, out = new Float32Array(n * 3);
+export function reversed(p: Float64Array): Float64Array;
+export function reversed(p: Float32Array): Float32Array;
+export function reversed(p: ArrayLike<number>): Float32Array | Float64Array;
+export function reversed(p: ArrayLike<number>): Float32Array | Float64Array {
+  const n = p.length / 3, out = p instanceof Float64Array ? new Float64Array(p.length) : new Float32Array(p.length);
   for (let k = 0; k < n; k++) out.set([p[(n - 1 - k) * 3], p[(n - 1 - k) * 3 + 1], p[(n - 1 - k) * 3 + 2]], k * 3);
   return out;
 }
@@ -181,18 +184,47 @@ export function boxLineShape(way: ArrayLike<number> | undefined, ways: ArrayLike
 /** Packed row stride of `TrackApi::platform_way`: `[key, off_at_s, first_pt, pt_count]`. */
 export const PLATFORM_WAY_STRIDE = 4;
 
+export interface PlatformLine {
+  line: Float32Array;
+  /** Sorted rows of middle offset followed by the sampled offsets, in ground metres left of the line. */
+  lineOffs?: Float32Array;
+}
+
+export const LAYOUT_EPS_M = 0.01;
+const ROW = PLATFORM_POINTS + 1;
+
+export function offAlong(table: Float32Array, point: number, middle: number): number {
+  let r = 0;
+  while (r + ROW < table.length && table[r + ROW] <= middle) r += ROW;
+  const i = r + 1 + point;
+  if (middle <= table[r] || r + ROW === table.length) return table[i] + (middle - table[r]);
+  const t = (middle - table[r]) / (table[r + ROW] - table[r]);
+  return table[i] + t * (table[i + ROW] - table[i]);
+}
+
+function offRange(table: Float32Array, middle: number): [number, number] {
+  let lo = Infinity, hi = -Infinity;
+  for (let j = 0; j < PLATFORM_POINTS; j++) {
+    const v = offAlong(table, j, middle);
+    lo = Math.min(lo, v);
+    hi = Math.max(hi, v);
+  }
+  return [lo, hi];
+}
+
 /** Sample `TrackApi::platform_way`'s per-track polylines (world frame, x,y,z triples) at `PLATFORM_POINTS`
  * evenly spaced points along each track, average across tracks, and shift back by `-meanOff` (ground m,
  * `k` world units per ground m) along the world-frame left normal so the line passes through `(cx, cy)` on the
  * piece's centre line. Returns `2 * PLATFORM_POINTS` `(dx, dy)` offsets from `(cx, cy)` in world units, or undefined. */
-export function platformWayLine(way: ArrayLike<number>, cx: number, cy: number, k: number): Float32Array | undefined {
+export function platformWayLine(way: ArrayLike<number>, cx: number, cy: number, k: number): PlatformLine | undefined {
   if (way.length < 1) return undefined;
   const nTracks = Math.round(way[0]);
   if (nTracks <= 0) return undefined;
   const ptBase = 1 + nTracks * PLATFORM_WAY_STRIDE;
   const P = PLATFORM_POINTS;
   const sumX = new Float64Array(P), sumY = new Float64Array(P);
-  let offSum = 0, used = 0;
+  const tracks: { off: number; pts: Float64Array }[] = [];
+  let offSum = 0;
   for (let t = 0; t < nTracks; t++) {
     const r = 1 + t * PLATFORM_WAY_STRIDE;
     const off = way[r + 1], first = Math.round(way[r + 2]), count = Math.round(way[r + 3]);
@@ -204,6 +236,8 @@ export function platformWayLine(way: ArrayLike<number>, cx: number, cy: number, 
       len += Math.hypot(way[o + 3] - way[o], way[o + 4] - way[o + 1]);
     }
     if (len < 1e-9) continue;
+    const pts = new Float64Array(2 * P);
+    tracks.push({ off, pts });
     for (let i = 0; i < P; i++) {
       let left = (len * i) / (P - 1);
       let qx = way[base + (count - 1) * 3], qy = way[base + (count - 1) * 3 + 1];
@@ -214,12 +248,14 @@ export function platformWayLine(way: ArrayLike<number>, cx: number, cy: number, 
         if (left <= l) { qx = way[o] + (dx * left) / l; qy = way[o + 1] + (dy * left) / l; break; }
         left -= l;
       }
+      pts[2 * i] = qx - cx;
+      pts[2 * i + 1] = qy - cy;
       sumX[i] += qx;
       sumY[i] += qy;
     }
     offSum += off;
-    used++;
   }
+  const used = tracks.length;
   if (!used) return undefined;
   const meanOff = (offSum / used) * k;
   for (let i = 0; i < P; i++) { sumX[i] /= used; sumY[i] /= used; }
@@ -238,7 +274,21 @@ export function platformWayLine(way: ArrayLike<number>, cx: number, cy: number, 
     out[i * 2] = px - cx;
     out[i * 2 + 1] = py - cy;
   }
-  return out;
+  tracks.sort((a, b) => a.off - b.off);
+  const table = new Float32Array(used * ROW);
+  let varies = false;
+  for (let i = 0; i < P; i++) {
+    const a = 2 * Math.max(0, i - 1), b = 2 * Math.min(P - 1, i + 1);
+    const dx = out[b] - out[a], dy = out[b + 1] - out[a + 1], len = Math.hypot(dx, dy);
+    for (let t = 0; t < used; t++) {
+      const { off, pts } = tracks[t], j = 2 * i;
+      const v = len > 1e-9 ? ((pts[j + 1] - out[j + 1]) * dx - (pts[j] - out[j]) * dy) / (len * k) : off;
+      table[t * ROW] = off;
+      table[t * ROW + 1 + i] = v;
+      if (Math.abs(v - off) > LAYOUT_EPS_M) varies = true;
+    }
+  }
+  return varies ? { line: out, lineOffs: table } : { line: out };
 }
 
 /** Convert `2 * PLATFORM_POINTS` world-frame `(dx, dy)` offsets from `(nx, ny)` to local offsets from `(lx, ly)`. */
@@ -266,59 +316,69 @@ export function platformPoints(sh: PlatformShape): ArrayLike<number> {
   return out;
 }
 
-/** T-4857: where a station's box lies across a piece of 3 tracks or more (`platformSpan`): its middle's offset from the
- * piece's centre line and its true half width, m, left looking a to b as the tracks' offsets are. `hemmed` (T-5438):
- * a track of the piece it has no platform on lies next to it, so it keeps its true width (`boxHalfPx`). */
-export interface PlatformSpan { off: number; half: number; hemmed: boolean }
+/** Offset left of the piece and true half width in metres. Open sides (left 1, right 2)
+ * have room for the full drawn platform, even where two platforms overlap. */
+export interface PlatformSpan { off: number; half: number; open: number }
+
+export function mirrorSpan(s: PlatformSpan): PlatformSpan {
+  return { off: -s.off, half: s.half, open: ((s.open & 1) << 1) | (s.open >> 1) };
+}
 
 /** How far a box reaches past the centre of its outermost track, m (T-4874). */
 export const SPAN_RIM_M = 4;
-/** A hemmed box (ST_HEMMED) is never narrower on screen than its rim and this, CSS px: it has no fixed width floor
- * (T-4874), so zoomed out it stays a visible band. */
+/** A closed side needs a visible band inside its rim even when zoomed out. */
 export const SPAN_MIN_EXTRA_PX = 1;
 
-/** T-5891 (Anita: "its platform side can be like 70% thicker"): how far a one-platform station's box reaches past its
- * track on its platform's side, m; the other side keeps `SPAN_RIM_M`. */
-export const ONE_FACE_RIM_M = 1.7 * SPAN_RIM_M;
+export function facesBySlot(count: number, pairs: readonly number[]): Uint8Array {
+  const faces = new Uint8Array(count);
+  for (let i = 0; i + 1 < pairs.length; i += 2) faces[pairs[i]] |= pairs[i + 1];
+  return faces;
+}
 
-/** T-5191: one station box spanning contiguous slots `[a .. b]` of `bySlot` (m left of the piece's centre line,
- * ordered left to right). Outer sides keep the full `SPAN_RIM_M` margin; any side facing an adjacent track in
- * `bySlot` (bare or another box) is clamped to half the gap so bare tracks stay clear of the box edge. T-5891: a
- * one-platform station's box (`face`, its platform's `FACE_LEFT` 1 or `FACE_RIGHT` 2 side) reaches `ONE_FACE_RIM_M`
- * on that side, both rims times `k` (a tram stop's `TRAM_BOX`), and is always hemmed: its width is its own. */
-export function spanForRun(bySlot: readonly number[], a: number, b: number, face = 0, k = 1): PlatformSpan {
-  const rimHi = Math.min(k * (face === 1 ? ONE_FACE_RIM_M : SPAN_RIM_M), a > 0 ? Math.abs(bySlot[a - 1] - bySlot[a]) / 2 : Infinity);
-  const rimLo = Math.min(k * (face === 2 ? ONE_FACE_RIM_M : SPAN_RIM_M), b + 1 < bySlot.length ? Math.abs(bySlot[b] - bySlot[b + 1]) / 2 : Infinity);
-  let lo = bySlot[a], hi = lo;
-  for (let s = a + 1; s <= b; s++) {
+export function runFaces(faces: ArrayLike<number> | undefined, a: number, b: number): number {
+  return faces ? (faces[a] & 1) | (faces[b] & 2) : 0;
+}
+
+export function spanForRun(bySlot: readonly number[], a: number, b: number, faced: number, table?: Float32Array, oneScale?: number): PlatformSpan {
+  // A one-platform box keeps its back closed even on an outside track.
+  const open = faced | (oneScale === undefined ? (a === 0 ? 1 : 0) | (b === bySlot.length - 1 ? 2 : 0) : 0);
+  const rim = (side: number, slot: number, next: number) => open & side ? SPAN_RIM_M : Math.min(
+    (oneScale ?? 1) * SPAN_RIM_M,
+    bySlot[next] === undefined ? Infinity : Math.abs(bySlot[slot] - bySlot[next]) / 2,
+  );
+  let lo = Infinity, hi = -Infinity;
+  for (let s = a; s <= b; s++) {
     const o = bySlot[s];
-    if (o < lo) lo = o;
-    if (o > hi) hi = o;
+    const range = table && offRange(table, o);
+    lo = Math.min(lo, range ? range[0] : o);
+    hi = Math.max(hi, range ? range[1] : o);
   }
-  const top = hi + rimHi, bot = lo - rimLo;
-  return { off: (bot + top) / 2, half: (top - bot) / 2, hemmed: face !== 0 || a > 0 || b + 1 < bySlot.length };
+  const top = hi + rim(1, a, a - 1), bot = lo - rim(2, b, b + 1);
+  return { off: (bot + top) / 2, half: (top - bot) / 2, open };
 }
 
 /** T-4857, T-5063: boxes over the tracks `slots` (from the left looking a to b) of a piece whose tracks lie `bySlot` m
  * left of its centre line (`station_slot_offs`), one box per contiguous run of slots so uncovered middle tracks stay bare. */
-export function platformSpans(bySlot: readonly number[], slots: readonly number[] | undefined): PlatformSpan[] {
+export function platformSpans(bySlot: readonly number[], slots: readonly number[] | undefined, table?: Float32Array, faces?: readonly number[]): PlatformSpan[] {
   if (!slots?.length) return [];
   const valid: number[] = [];
   for (const s of slots) if (bySlot[s] !== undefined) valid.push(s);
   if (!valid.length) return [];
   valid.sort((a, b) => a - b);
+  const faceOf = faces && facesBySlot(bySlot.length, faces);
+  const span = (a: number, b: number) => spanForRun(bySlot, a, b, runFaces(faceOf, a, b), table);
   const out: PlatformSpan[] = [];
   let start = valid[0], prev = valid[0];
   for (let i = 1; i < valid.length; i++) {
     const s = valid[i];
     if (s === prev) continue;
     if (s !== prev + 1) {
-      out.push(spanForRun(bySlot, start, prev));
+      out.push(span(start, prev));
       start = s;
     }
     prev = s;
   }
-  out.push(spanForRun(bySlot, start, prev));
+  out.push(span(start, prev));
   return out;
 }
 
@@ -414,6 +474,7 @@ export interface StationStyle {
   /** a line's width and the rim at BOX_WIDTH_ZOOM: they fix every box's width on the ground (T-204) */
   boxLinePx: number;
   boxRingPx: number;
+  halfPitchPx: number;
   /** zoomed out below STATIONS_ZOOM: only selected stations are drawn and picked (T-205) */
   hidden?: boolean;
   /** T-5253: single-track drawn half width and unspread double-track outer edge (CSS px), matching PLATFORM_VS */
@@ -444,7 +505,7 @@ export const BOX_NARROW = 0.75 * 1.5;
 const PLAIN_COVER = 0.6;
 
 /** A box's half width at BOX_WIDTH_ZOOM, CSS px (T-239): one value for every station, in every
- * mode; the shader's `u_fixed` and the CPU twin read it. It is also the least a box is ever wide on
+ * mode; the shader's `u_fixed` and the CPU twin read it. It is also the least a plain box is ever wide on
  * screen (T-553), so one stays legible from STATION_BOX_ZOOM to BOX_WIDTH_ZOOM. */
 export function boxHalfPxAtBoxZoom(st: Pick<StationStyle, "boxLinePx" | "boxRingPx">) {
   return BOX_NARROW * (0.5 * PLAIN_COVER * st.boxLinePx + st.boxRingPx + 1);
@@ -462,15 +523,19 @@ export function plainBoxHalfPx(st: StationStyle, zoom: number) {
   return st.boxes ? Math.max((boxHalfLoc(st, 0) / BOX_UNIT) * 2 ** (zoom - BOX_WIDTH_ZOOM), boxHalfPxAtBoxZoom(st)) : 0;
 }
 
-/** T-5438: a box's half width on screen, CSS px, from its true half width there (`truePx`) and CSS px per local unit
- * (`perLoc`). Every box, a span's included (side-by-side, spread, shifted, 3+ tracks), is at least the normal box
- * (a tram stop's `TRAM_BOX` of it), so no box reads skinny; the one exception is a `hemmed` span, whose floor would
- * cover a track beside it with no platform, which keeps its true width and a visible rim (T-4874, T-5191).
- * BOX_HW_GLSL is its GPU twin. */
-export function boxHalfPx(truePx: number, perLoc: number, st: StationStyle, tram: boolean, hemmed: boolean): number {
+/** The drawn double's track pitch sets the reference, even where the tracks are drawn separately. */
+function openReachPx(normal: number, mPx: number, st: StationStyle): number {
+  return Math.max(SPAN_RIM_M * mPx, normal - st.halfPitchPx);
+}
+
+export function boxSidePx(truePx: number, perLoc: number, mPx: number, st: StationStyle, flags: number, side: number): number {
   const fixed = boxHalfPxAtBoxZoom(st);
-  const floor = hemmed ? (st.boxes ? st.ringPx + SPAN_MIN_EXTRA_PX : 0) : (tram ? TRAM_BOX : 1) * Math.max(fixed * BOX_UNIT * perLoc, st.boxes ? fixed : 0);
-  return Math.max(truePx, floor);
+  const floor = (flags & ST_TRAM ? TRAM_BOX : 1) * Math.max(fixed * BOX_UNIT * perLoc, st.boxes ? fixed : 0);
+  const normal = Math.max(flags & ST_SPAN ? PLATFORM_HALF_M * mPx : truePx, floor);
+  if (!(flags & ST_SPAN)) return normal;
+  if (!(flags & side)) return Math.max(truePx, st.boxes ? st.ringPx + SPAN_MIN_EXTRA_PX : 0);
+  const extent = truePx + openReachPx(normal, mPx, st) - SPAN_RIM_M * mPx;
+  return Math.max(extent, (flags & ST_OPEN_BOTH) === ST_OPEN_BOTH ? normal : 0);
 }
 
 /** A station on screen, CSS px: the CPU twin of STATION_VS. */
@@ -485,6 +550,8 @@ export interface StationShape {
   ny: number;
   halfLength: number;
   halfWidth: number;
+  /** Across offset baked into pts, so strips can still follow the tracks. */
+  shift: number;
   /** > 0: drawn as a dot of this radius at (x, y) */
   dot: number;
   /** the centre line (T-254): PLATFORM_POINTS points in the shape's own frame (along u, across n,
@@ -532,11 +599,9 @@ export function polyFrame(q: ArrayLike<number>, a: number, b: number): [number, 
 
 /**
  * A station on screen. `x, y`: the node; `sh`: its platform (`PlatformShape`) and `halfWidth`, the
- * platform's true half width in local units; `transfer`: served by more than one line. A box's
- * length and width are both fixed on the ground, so it has one shape at every zoom (T-204), and
- * the same width for every station (T-239).
+ * platform's true half width in local units; `transfer`: served by more than one line.
  */
-export function stationShape(x: number, y: number, sh: PlatformShape, halfWidth: number, project: Project, st: StationStyle, transfer: boolean, one = 0, kind: { tram?: boolean; hemmed?: boolean } = {}): StationShape {
+export function stationShape(x: number, y: number, sh: PlatformShape, halfWidth: number, project: Project, st: StationStyle, transfer: boolean, one = 0, kind = boxKind(0, 1)): StationShape {
   const mx = x + sh.mx, my = y + sh.my;
   const [cx, cy] = project(mx, my), [ex, ey] = project(mx + sh.ax, my + sh.ay), [qx, qy] = project(mx - sh.ay, my + sh.ax);
   const len = Math.hypot(ex - cx, ey - cy), nl = Math.hypot(qx - cx, qy - cy);
@@ -546,7 +611,10 @@ export function stationShape(x: number, y: number, sh: PlatformShape, halfWidth:
   const axisLoc = Math.hypot(sh.ax, sh.ay);
   const [ox, oy] = axisLoc > 1e-9 ? [0, 0] : project(mx + 1, my);
   const perLoc = axisLoc > 1e-9 ? len / axisLoc : Math.hypot(ox - cx, oy - cy);
-  const hw = boxHalfPx(halfWidth * perLoc, perLoc, st, !!kind.tram, !!kind.hemmed);
+  const truePx = halfWidth * perLoc, mPx = kind.perM * perLoc;
+  const neg = boxSidePx(truePx, perLoc, mPx, st, kind.flags, ST_OPEN_NEG);
+  const pos = boxSidePx(truePx, perLoc, mPx, st, kind.flags, ST_OPEN_POS);
+  const hw = (pos + neg) / 2, shift = (pos - neg) / 2;
   // T-5891: a one-platform station (`one` its platform's side, 1 or -1) has a bulge on that side, as STATION_VS draws it
   const depth = st.boxes && one ? 2 * ONE_BULGE_SHARE * halfWidth * perLoc : 0;
   // a dot covers a plain line through it as drawn now (not a wider traffic line, T-239)
@@ -558,14 +626,14 @@ export function stationShape(x: number, y: number, sh: PlatformShape, halfWidth:
   for (let i = 0; st.boxes && i < PLATFORM_POINTS; i++) {
     const [px, py] = project(x + line[i * 2], y + line[i * 2 + 1]);
     pts[i * 2] = (px - cx) * ux + (py - cy) * uy;
-    pts[i * 2 + 1] = (px - cx) * nx + (py - cy) * ny;
+    pts[i * 2 + 1] = (px - cx) * nx + (py - cy) * ny + shift;
     if (i) total += Math.hypot(pts[i * 2] - pts[i * 2 - 2], pts[i * 2 + 1] - pts[i * 2 - 1]);
   }
   const halfLength = Math.max(total / 2, hw);
   return {
     x: cx, y: cy, ux, uy, nx, ny,
     halfLength,
-    halfWidth: hw,
+    halfWidth: hw, shift,
     dot: st.boxes ? 0 : Math.max(st.radius[transfer ? 1 : 0], cover),
     ...(st.boxes ? { pts } : {}),
     ...(depth ? { bulge: { cy: one * 0.5 * depth, hl: ONE_BULGE_K * halfLength, hw: hw + 0.5 * depth } } : {}),
@@ -648,20 +716,25 @@ export const ST_TRAM = 4096;
 export const ST_ONE = 8192, ST_ONE_NEG = 16384;
 /** T-4857: a box over its own tracks (`PlatformSpan`), laid over them rather than on the piece's centre line. */
 export const ST_SPAN = 131072;
-/** T-5438: a span that is `hemmed`: its true width, no fixed width floor and no tram share (`boxHalfPx`). */
-export const ST_HEMMED = 262144;
-/** A box's flags for `span`: every builder of station flags takes them from here. */
-export const spanFlags = (span: PlatformSpan | null | undefined): number => (span ? ST_SPAN | (span.hemmed ? ST_HEMMED : 0) : 0);
-/** `stationShape`'s `kind` from a box's flags, as STATION_VS reads them. */
-export const boxKind = (flag: number) => ({ tram: (flag & ST_TRAM) !== 0, hemmed: (flag & ST_HEMMED) !== 0 });
+export const ST_OPEN_NEG = 262144, ST_OPEN_POS = 2 * ST_OPEN_NEG;
+const ST_OPEN_BOTH = ST_OPEN_NEG | ST_OPEN_POS;
 
-/** `boxHalfPx` for STATION_VS and the platforms' shader: needs `u_fixed` and `u_ring`. */
+export const spanFlags = (span: PlatformSpan | null | undefined): number => span ? ST_SPAN | (span.open * ST_OPEN_NEG) : 0;
+export const boxKind = (flags: number, perM: number) => ({ flags, perM });
+
 export const BOX_HW_GLSL = `
-float boxHalfPx(float truePx, float perLoc, int flags, bool boxes) {
+float kAt(float y) {
+  return cosh(6.28318530718 * (0.5 - u_globe_at.y - y * u_globe_at.z));
+}
+float boxSidePx(float truePx, float perLoc, float mPx, int flags, int side, bool boxes) {
   float fixedPx = max(u_fixed.x * u_fixed.y * perLoc, boxes ? u_fixed.x : 0.0);
-  float floorPx = (flags & ${ST_HEMMED}) != 0 ? (boxes ? u_ring + ${SPAN_MIN_EXTRA_PX.toFixed(1)} : 0.0)
-    : ((flags & ${ST_TRAM}) != 0 ? ${TRAM_BOX.toFixed(2)} : 1.0) * fixedPx;
-  return max(truePx, floorPx);
+  float floorPx = ((flags & ${ST_TRAM}) != 0 ? ${TRAM_BOX.toFixed(2)} : 1.0) * fixedPx;
+  float normal = max((flags & ${ST_SPAN}) != 0 ? ${PLATFORM_HALF_M.toFixed(1)} * mPx : truePx, floorPx);
+  if ((flags & ${ST_SPAN}) == 0) return normal;
+  if ((flags & side) == 0) return max(truePx, boxes ? u_ring + ${SPAN_MIN_EXTRA_PX.toFixed(1)} * u_pixel : 0.0);
+  float rim = ${SPAN_RIM_M.toFixed(1)} * mPx;
+  float openReachPx = max(rim, normal - u_fixed.z);
+  return max(truePx + openReachPx - rim, (flags & ${ST_OPEN_BOTH}) == ${ST_OPEN_BOTH} ? normal : 0.0);
 }
 `;
 /** The annex joined to a box (T-1416): the waiting room. */
@@ -710,7 +783,7 @@ export function stationAnnexes(s: StationShape, flags: number, ring: number): { 
     out.push({ kind, shape: {
       x: s.x + fx * s.ux + fy * s.nx, y: s.y + fx * s.uy + fy * s.ny,
       ux: dx * s.ux + dy * s.nx, uy: dx * s.uy + dy * s.ny, nx: nx * s.ux + ny * s.nx, ny: nx * s.uy + ny * s.ny,
-      halfLength: l, halfWidth: d, dot: 0,
+      halfLength: l, halfWidth: d, shift: 0, dot: 0,
     } });
   }
   return out;
@@ -819,7 +892,7 @@ export function bridgeShape(px: number, py: number, qx: number, qy: number, proj
   if (len < 1e-3) return null;
   const ux = (bx - ax) / len, uy = (by - ay) / len;
   const perLoc = Math.hypot(ox - ax, oy - ay);
-  return { x: (ax + bx) / 2, y: (ay + by) / 2, ux, uy, nx: -uy, ny: ux, halfLength: len / 2, halfWidth: BRIDGE_HALF_PX * BOX_UNIT * perLoc + st.ringPx, dot: 0 };
+  return { x: (ax + bx) / 2, y: (ay + by) / 2, ux, uy, nx: -uy, ny: ux, halfLength: len / 2, halfWidth: BRIDGE_HALF_PX * BOX_UNIT * perLoc + st.ringPx, shift: 0, dot: 0 };
 }
 
 /** An SVG path of a station's outline grown by `grow` px, relative to its middle (the placement

@@ -69,7 +69,7 @@ periods, weekends and fares run on its own `utcOffset`, a line on its first stop
 
 **Zones** [T-276, [docs/zones.md](docs/zones.md)]: the world is divided into **city zones** (the
 metro packs), **countryside zones** (the rest of a covered country in units grown to at least
-about 0.5M people, 1M in China and Taiwan, built as packs by the same pipeline, `kind: "zone"`) and **dead
+about 0.4-1.5M people by their land (less on bigger land; rows built before T-6927 keep 0.5M), 1M in China, Taiwan and India, built as packs by the same pipeline, `kind: "zone"`) and **dead
 space**, where no trip starts or ends. Only zones a
 built station reaches join the demand solves; a zone viewed or beside the view that no station
 reaches opens **bare** in one auxiliary worker, its figures, bubbles and clicks from a no-rail pass
@@ -114,16 +114,16 @@ outings drawn instead to dense centres, attraction times its density at a 6 km s
 **university** (IPEDS), **airport** ground trips (FAA boardings less connecting passengers),
 **medical** visits (OSM facilities) and visits to **attractions** (museums, zoos, theme parks,
 temples, castles and the like from one Wikidata world file, sized by their visitors a year, drawn
-from homes and leisure jobs at a 10 km half-distance, T-263). Private schools are not modelled yet. **Homes leave out
+from homes and leisure jobs at a 5 km half-distance, T-263). Private schools are not modelled yet. **Homes leave out
 institutions** (prisons, nursing homes and the like, T-234). **No trip under 500 m straight
 line** is counted inside a pack, commute or outing [T-5980].
 
 - **Commutes are one gravity over each group of zones that commute to each other** [T-276,
   T-463] (the Northeast; Japan's 45 packs), solved offline (`joint_gravity`); the cross-pack part
-  travels in the regional layer. Each pack carries its own distance curve (US
-  d^-0.8 exp(-d / 30 km), T-198) and border factor (US states 0.23, Washington 0.45).
-  On their next solve, packs in countries listed in `pipeline/borders.json` under `commute_reach_km`
-  take one national reach and no cut between domestic packs. Other pack lines default to 0.5.
+  travels in the regional layer. Each pack carries its own distance curve and border factor in its
+  header until re-solved. On their next solve or build, every country's packs take its commute reach
+  (`pipeline/borders.json` `commute_reach_km`, else `commute_reach_default_km` 10 km) with power 1,
+  no flat near end, and factor 1 between any two domestic regions, inside one pack or across packs.
   National borders default to 0.05, with 0.07 on open European land borders except Italy–Slovenia.
 - **Everyday outings cross zone lines** [T-1163, T-1175]: errands, social, school, university and
   medical are drawn offline over the neighbouring packs' zones too; each zone keeps its own pack's
@@ -359,7 +359,7 @@ no explanatory notes [T-253]. **Everything drawn that encodes a number has a hov
 game's own tag, never a browser tooltip [T-194, T-210]. **A click picks what is drawn on top**, stations first, then
 the small badges whatever lies under them (a flat junction's mark picks its junction, a bus stop its stop), then trains,
 lines, junctions and track [T-486, T-6167; docs/ui-map.md "Picking"]. Motion is allowed where it helps, never
-slowing a control (Anita 2026-10-29). A new normal game shows a **Tutorial card**, a post-it
+slowing a control (Anita 2026-10-29). A new game (normal or sandbox, not a real-network start) shows a **Tutorial card**, a post-it
 under the search button with steps ticked as the player does them (a zoom into a city on a world
 start, track, stations, construct, a line, stops, a train, the crowding dot, trains at every level, unpausing: a new game starts paused, T-2142),
 then a second card on reading demand (Homes, a bubble, a trip, a star), until the player has finished
@@ -405,8 +405,7 @@ near any more is forgotten at the next load [T-4080; docs/track-and-service.md 6
 worker writes it to IndexedDB in named browser slots (one writing tab per slot) and to files. New
 game, Open a file and opening a backup as a copy each start a new slot; no slot is ever written over with
 another game [T-743]. Beside the bytes, each stored record keeps its card's facts, among them the game version that
-wrote it, shown on the saves menu [T-5799]. The save header records that update too. On the first load in a newer
-update, stopped lines get one more repair attempt [T-6353]. The Select tool's pick can be copied into another saved game as blueprint, kept in this browser
+wrote it, shown on the saves menu [T-5799]. The save header records that update too. The Select tool's pick can be copied into another saved game as blueprint, kept in this browser
 and added when that game next opens here [T-1447]. A game is normal or a sandbox (nothing refused for money, the cash hidden;
 a normal game can become one once, never back), starts in a city or on the world map, and a sandbox
 in one of 37 cities can start from its real network [T-728, T-731, T-3225; docs/ui-panels.md "Saved

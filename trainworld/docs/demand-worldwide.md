@@ -71,9 +71,23 @@ of its proxies where it has them. Measured by building Toronto from tier 0 again
   "sometimes" (judgements, T-289), for 34 European countries and Turkey (France 0.115, Germany 0.101, Italy 0.027,
   Netherlands 0.150, Finland 0.165, Turkey 0.033); Britain from ONS 2022-23 (0.27, capped to 0.20, so England's metros
   go from 0.27 to 0.20); New Zealand 0.177 (census 2023) and Brazil 0.079 (PNAD 2024). The cap holds the table only: a
-  local figure above it stays. Canada's other rows and Australia have 0 (their 2021 censuses were in lockdown). A pack
-  built before takes the share at its next re-solve (`work_from_home.py`, docs/world-run.md), which leaves its
-  distance shares as they were.
+  local figure above it stays. Canada's other rows and Australia have 0 (their 2021 censuses were in lockdown).
+  **Farm and family workers** (T-7041, her 12-18): for a country listed in `borders.json` `vulnerable_at_home`, that
+  fraction (0.5) of ILO's vulnerable employment share (own-account and family workers, World Bank SL.EMP.VULN.ZS:
+  Cambodia 0.52, Mexico 0.25, India 0.72) works where it lives and is added to the share, spread over the country's
+  packs by rural people (her 12-18: farmers live in the countryside): a pack takes the country's figure x its rural
+  share / the country's. Rural is by a density cut per country: over the res-8 cells (about 0.74 km2) of its built
+  packs that take the share, the least dense are rural until they hold its rural share (World Bank SP.RUR.TOTL.ZS,
+  each country's own definition), a cell at the cut in part (Cambodia 59% rural, cut about 1,200 a km2; Mexico 20%,
+  about 940). One fixed cut fails where villages are dense (Bangladesh, Java, Bihar). A country with no rural
+  figure takes the figure evenly, as does a country's first build. A pack's whole share is at most
+  0.9 (`MAX_SHARE`; what it cuts off is not given to other packs) and is rounded to 0.001. Per pack, not per cell:
+  a solved pack is put at its share by one factor. Their other trips stay (errand and leisure places are sized by
+  jobs, not commuters). A local figure counts every worker
+  who does not travel, so it takes none on top. Only countries solved after T-7041 are listed (a country is added
+  when its next solve is prepared); the rest keep their commutes. A pack
+  built before takes the share at its next re-solve (`work_from_home.py`, docs/world-run.md); where every pack of a
+  country has one share, that leaves its distance shares as they were.
 - **Jobs** are a proxy: population x the World Bank employment rate, spread 30% by GHSL
   non-residential volume weighted by height^2, 50% by OSM job places, 20% by population (T-360,
   the best joint fit on Toronto's census and London's BRES). The height in that weight stops at 40 m (`HEIGHT_CAP_M`,
@@ -110,8 +124,8 @@ of its proxies where it has them. Measured by building Toronto from tier 0 again
   curves (`pipeline/fitted_curves.json`), the one that misplaces the fewest commuters beyond each
   city's own, averaged by country; today d^-1.8 exp(-d/80 km). Held out a country at a time it
   beat nearest by population and vehicles, by income group, a world median and a length scaled to
-  the city's size (T-314). Why it may not carry over: no fitted country has the US's flat d^-0.8
-  curve, so a sprawling car city would be served worst. A **non-city zone** with no flow table (a
+  the city's size (T-314). Why it may not carry over: no fitted country has a flat d^-0.8
+  curve like the US's before T-6814, so a sprawling car city would be served worst. A **non-city zone** with no flow table (a
   countryside zone of a covered country, T-723; Anita, T-719 decision 5) borrows by the same rule
   over the fitted Japanese prefecture zones only (`"curve": "borrowed_zone"`): today d^-1.4
   exp(-d/16 km), where the metros' curve would send rural commuters far too far. Why it may not carry over:
@@ -198,12 +212,16 @@ Tier 0 with district totals; notes/T-291.md has the tables.
   units or as the province's remainder. geoBoundaries' China ADM2 is too coarse (1:4M, 2017).
 - **Population**: the 2020 census by township (T-1150): helper1m's China table, the ASPECT 100 m
   grid (built on 40,718 townships' 2020 counts) summed over 2018 township outlines and scaled to
-  the census counties, copied to `data/raw/tier0/china_townships/townships.fgb`. Each township's
+  the census counties, copied to `data/raw/tier0/china_townships/townships.fgb`, then scaled
+  (T-4044) so each province, prefecture and district in `pipeline/china_totals.csv` sums to its
+  newest year-end resident total: a township takes the factor of the longest row holding its county
+  code, a row's factor being its total minus its child rows' over the 2020 count of the townships
+  no child covers (`china.newest_factors`; `china.py totals` checks the table). Each township's
   count is spread inside it by GHSL's residential volume (total less NRES; tier 0's bounded GHSL
   where a township has none); a township the outline cuts brings the share
   of its GHSL people inside; cells in no township keep GHSL's people at the pack's census-to-GHSL
-  ratio. Shanghai's result is then held to its bulletin's district totals. Every planned mainland
-  metro row takes the townships (`china.plan_hooks`); the countryside zones stay on GHSL alone.
+  ratio. Shanghai and every planned mainland metro row take the townships (`china.township_population`,
+  `china.plan_hooks`); the countryside zones stay on GHSL alone.
   GHSL has about a quarter too many people in Shanghai and puts them in blocks by its own older
   units, which district totals cannot fix. Packs built before T-1150 keep the district or GHSL
   figures until rebuilt (notes/T-1150.md "Rebuild").
@@ -437,13 +455,12 @@ notes/T-420.md has the tables.
 
 ## Commute flows (SPEC 4, docs/demand-kernel.md 4.4)
 
-- **Distance curve shape.** Work gravity uses a curve d^-a exp(-d/L) carried in each pack: in the
-  US d^-0.8 exp(-d/30 km) (T-198, from T-185), one value for the nine US packs, fitted on LODES
-  (notes/T-198.md). Elsewhere, use the national reach where listed, otherwise a fitted or borrowed curve
-  ("Tier 0" above). London uses the UK's 12 km reach. The US curve reflects that people living among many jobs still take
-  jobs about as far down the list of nearest ones as anyone else (two-earner households, matching
-  by skill). Why it may not carry over: centre-heavy cities fit steeper curves (Toronto d^-1.2
-  exp(-d/20 km)), and sprawling car cities (Los Angeles,
+- **Distance curve shape.** Work gravity uses a curve d^-a exp(-d/L) carried in each pack: in every
+  country with a commute reach (`commute_reach_km`, else `commute_reach_default_km`) d^-1 exp(-d/R km),
+  the US's R being 25 km (T-6814: Anita's round number near the sweep's 26 km, where California's commutes
+  between its 17 packs gave 3.10 per 100 residents against the ACS's 3.12, notes/T-6293-us.md; before it d^-0.8 exp(-d/30 km), T-198, from T-185,
+  notes/T-198.md). London uses the UK's 12 km reach. Why it may not carry over: centre-heavy cities fit
+  steeper curves (Toronto d^-1.2 exp(-d/20 km)), and sprawling car cities (Los Angeles,
   Houston) may need both parameters longer; informal-job cities have no workplace register to fit
   to. Check: one commuting-flow table per new country, fit the two parameters, compare with
   T-185's relative measures (local job ratio, nearest-job rank), not absolute density.
@@ -452,9 +469,9 @@ notes/T-420.md has the tables.
   everything under 4 km in one), so nothing fitted its near end; extended inward from there, the
   steep ones kept two to three times the census's walking commutes in the home square (London
   18.5% walking against the census's 9.4%, Tokyo 23.9% against 7.5%). So a job in the home square
-  weighs as one in the next square, f(d) = f(max(d, 2 km)), except on national reach curves
-  and the US curve. The US curve, fitted on LODES block pairs, matches short commutes
-  already (3.2% in the home square against LODES's 3.5%) and keeps its near end. Why it may not
+  weighs as one in the next square, f(d) = f(max(d, 2 km)), except on national reach curves.
+  The US's old curve, fitted on LODES block pairs, matched short commutes
+  already (3.2% in the home square against LODES's 3.5%) and kept its near end. Why it may not
   carry over: where the units are small enough to see the near end (Japan's municipalities, the
   Mumbai and Sao Paulo surveys' bands), the flows want more short commutes than the flat end gives
   (2-3 points more commuters misplaced in Japan, 4-8 in Mumbai and Sao Paulo, under 1 in Europe and
@@ -469,13 +486,13 @@ notes/T-420.md has the tables.
   counting short walks (some drop trips under a few hundred metres or a few minutes, some count
   every one), so a survey's mode shares may already hold or leave out what this cuts. Check: a
   survey's share of trips under 0.5 km, and whether its mode shares include them.
-- **Border factor.** Cross-state US commutes are multiplied by 0.23 (Washington 0.45), fitted to
-  LODES; outside the US the policy is national borders only, weaker inside Schengen (T-181). It
-  does not stop NJ to NYC commuting (Hudson to Manhattan stays near the real figure); it removes
-  the excess the plain gravity produced. Anita is unsure state lines matter much in practice; the factor goes when
-  the US is re-solved with no cut (her 12-12, notes/no-cut-plan.md).
-  Neither the distance curve, water or toll crossings nor a factor between metros explains the
-  gap, so in the US the effect is the state line itself, inside metros too (T-171, T-185, T-198).
+- **Border factor.** Commutes cross US state lines at factor 1 (her 12-12, notes/no-cut-plan.md; T-6814 put
+  the US on its fitted reach); the 0.23 (Washington 0.45) fitted to LODES before it is gone. The policy
+  everywhere is national borders only, weaker inside Schengen (T-181). Before the cut was removed the
+  factor kept NJ to NYC commuting (Hudson to Manhattan) near the real figure by removing the excess the
+  plain gravity produced; neither the distance curve, water or toll crossings nor a factor between metros
+  explained that gap, so in the US the effect was the state line itself, inside metros too (T-171,
+  T-185, T-198).
   Check: for each new country, whether its regional
   borders show any measurable effect in its flow data, and whether a city-state (Berlin, Vienna,
   Mexico City) behaves like DC (a weak factor) rather than a state.
@@ -1027,34 +1044,44 @@ notes/T-420.md has the tables.
   undercounts a city that holds its region's referral hospitals. Check: a national register of
   beds by hospital where one is open (Brazil's CNES, T-506).
 - **Attractions** (T-263, `pipeline/attractions_json.py`, docs/demand-sources.md 4.1). One Wikidata
-  list for the world: places of attraction classes with coordinates, sized by Wikidata's visitors a
+  list for the world: places of attraction classes with coordinates (5 Wikipedia editions or a figure, T-6922), sized by Wikidata's visitors a
   year (P1174) where given, else by a budget shared by Wikipedia page views (English plus the
   country's own editions, T-1766): 6 outings a year for each person within 25 km (GHSL), shared
   among the places within 25 km by views^1.3 with 0.03 views a resident for places not listed, a
   place's share s counting as s / (1 + s / 0.05), so the lone listed place of a town does not take
   most of its people's outings (T-1905), plus
-  one world pool of tourists (World Bank international arrivals plus one domestic trip a resident a
-  year, 0.6 listed places a trip) shared by views^0.5. Global constants, except where a country's
-  people hardly read Wikipedia: estimates in mainland China times 5 (blocked there) and South Korea
-  times 2.5 (Namuwiki), observation towers excepted (T-1935; Anita: per-country attraction factors
-  are fine). Kept
+  its country's tourists (World Bank international arrivals plus one domestic trip a resident a
+  year, each seeing 2 listed places times the square root of the country's listed weight a trip against
+  the world's) shared among that country's places by views^0.4, with 1 view a resident for places not
+  listed (T-7070: one world pool sent Rome 180M visits a year and Mecca's pilgrims elsewhere). Global
+  constants, except where a country's people hardly read Wikipedia: residents' outings and tourists'
+  views in mainland China times 5 (blocked there) and South Korea times 2.5 (Namuwiki), observation
+  towers excepted (T-1935; Anita: per-country attraction factors are fine). Masjid al-Haram and the
+  Prophet's Mosque come from the General Authority's monthly counts, halved (500,000 and 375,000 a day).
+  Places Wikidata has demolished, or closed with no ruin class, heritage designation or later figure,
+  are left out (T-6986). No area draws more than 21 visits a year a resident within 25 km (Anita 12-18:
+  attractions never really over 10% of the city trips panel, which read 25% in Rome at 54): a place is
+  scaled down by 21 over its area's figure, the two mosques excepted. Kept
   from 100,000; visits a day drawn half from homes and half from leisure jobs with the chance halving
-  every 10 km. An attraction's staff draw no social outings: within 1 km of it, a cell's leisure jobs
+  every 5 km. An attraction's staff draw no social outings: within 1 km of it, a cell's leisure jobs
   above 2,000, up to one per 1,000 visitors a year, leave social's weight (T-1932; a theme park's own
   jobs otherwise drew a city's social outings as if they were restaurants). A lake, hill or island that Wikidata also tags a tourist attraction counts (West Lake;
-  in practice China's AAAAA class); a presidential palace or headquarters counts only with a figure.
+  in practice China's AAAAA class), and so does a park that is also a museum, zoo, cave or other counted kind
+  (Park Güell, Jurong Bird Park; T-6922); a presidential palace or headquarters counts only with a figure.
   Waterfalls, caves, hot springs, opera houses, Ferris wheels and casinos (also hotels) count too
-  (T-2666), and an attraction takes the nearest cell within 2 km. Where Wikidata lists none, about 18,500
+  (T-2666), and an attraction takes the nearest cell within 2 km. Where Wikidata lists none, about 16,800
   OSM places (named `tourism` and `historic` sights within 2 km of a pack cell, 4,000 views a year for each language
-  named, residents' pool only; docs/demand-sources.md 4.1, T-2667) are added, so 19% of built people (from 50%) live
-  in a pack with no attraction. Of 13,304 Wikidata places, 1,295 carry a
-  figure (the US 275, Italy 193, France 156, China 21, Japan 25, Nigeria none); against them the
-  budget is within 3x for 75%, within 2x for 54%. Why it may not
+  named, residents' pool only; docs/demand-sources.md 4.1, T-2667) are added, so 13% of built people (from 31%) live
+  in a pack with no attraction. Of 33,746 Wikidata places in the file, 1,267 carry a figure; of the 1,303
+  counts before the area limit (the US 277, Italy 196, France 155, China 23, Japan 25, Nigeria none) the
+  budget is within 3x for 76%, within 2x for 54%. Why it may not
   carry over: the country factors rest on few figures (China 18, Korea 7), and another country
   where Wikipedia is little read would need its own; views follow fame abroad as well as visits, so a
   famous place with no figure runs high (the Oriental Pearl Tower 5.5M against about 3.4M, Delhi's
   Red Fort 7.4M); the staff rule's 2,000 and 1,000 are judgement, set on Disneyland and the Met; domestic
-  tourism is one trip a person everywhere, rich or poor; a figure can be a whole institution's or a
+  tourism is one trip a person everywhere, rich or poor; a country's tourists see only its own places
+  (a Belgian day trip to Paris counts at Belgium's places); the area limit cuts a resort far from town
+  under its counts (Walt Disney World's parks to about half); a figure can be a whole institution's or a
   slip (the build estimates any above 25M); a country whose places have few editions (Nigeria,
   Brazil) gets few attractions. Hotels are not in the packs, so leisure jobs stand for where
   visitors stay. Check: a national tourism board's visitor table for a country's top places,
@@ -1287,35 +1314,34 @@ notes/T-420.md has the tables.
 
 ## Intercity
 
-- **The world market's long trips** (T-377, rule T-376, docs/regional.md 5.1). Every zone joins one
+- **The world market's long trips** (T-377, rule T-376, T-6732, docs/regional.md 5.1). Every zone joins one
   market whose normalisers run over the world field: the NHTS ground curve (0.107 departures,
-  onset 25-50 km, max(d, 25)^-2.37, fading out over 300-700 km) and a long-haul tail (0.00473, from
-  300-700 km, d^-0.70, toward dense places), both scaled by GDP per head^0.7, a poorer destination damped by its income over
-  the origin's, a border factor `max(floor, 0.26 x origin income^1.5)` where `floor` comes from
-  `pipeline/longhaul.json` (`border_floors` per country pair if set, else `open_area_border` = 0.5
-  between two countries of `open_area`: the EU 27, Norway, Iceland, Switzerland, Liechtenstein and the UK;
-  T-809), and 0 across a border closed to crossings (those whose commute factor in `pipeline/borders.json`
-  is 0, including Finland-Russia; T-4634).
-  From the world rebuild after 2026-11-11 (T-3240, regional.md 5.1 "The long-trip pull"), a
-  destination's attraction is also times its pull, exp(0.6 x its Natural Earth rank above what its
-  people predict, at most 3), faded in over 300-700 km (the tail's window), 0.25 for trips from abroad,
-  China's at 0.6 of 0.6, within Poland also exp(0.2 x the same) at every distance (its big-city pairs
-  under 300 km, T-3254), none for residents of the US, Japan, the UK, Korea, Russia and Turkey: a local
-  factor (Anita, 2026-11-11), today fitted at or under published figures, the lower where sources disagree
-  (Anita, 2026-11-12: Madrid - Barcelona, Berlin - Munich, Paris - Lyon, Milan - Rome, Beijing - Shanghai
-  and the national 300 km+ rates of France, Spain, Italy, Germany; T-3254), FR24's airport pairs for the
-  border's. The refit (T-5960, its world pass pending) reads published counts as floors for long trips: gamma
-  on the all-mode fast-rail pairs the pull reaches (400 km and more today; Madrid - Valencia at 302 km is a
-  reported floor), the open area's floor as a soft minimum over its cross-border pairs
-  (regional.md 5.1). Fitted on NHTS 2017, US, UK, Japanese and Indian residents' trips abroad and flights pairs
-  (notes/T-376.md); the area's 0.5 checked on London - Paris, Paris - Brussels and Amsterdam -
-  Brussels (notes/T-809.md). Why it may not carry over: one factor for the whole area, island or
-  land pair alike, so the land pairs come out low; every other border, open or not (Mercosur, ASEAN, the US-Canada line), keeps the one
-  general rule; Japan's residents go abroad 6x too often; the ground curve comes from one dense, car-owning
-  region; attraction is people, so a giant metro takes most of a smaller neighbour's 80-300 km trips
-  (New York - Philadelphia about 2.5-6x plausible, notes/T-379.md, T-438). Check: each country's national travel survey by distance band (MiD Germany, ENTD France,
-  NTS England, Japan's Inter-Regional Travel Survey) and its cross-border counts; another open
-  area, or a factor per country pair, where they disagree (with country tailoring).
+  onset 25-50 km, max(d, 25)^-2.37, handing over smoothly via a log-distance smoothstep over 300-700 km)
+  and a long-haul tail (0.00473, rising over 300-700 km, d^-0.70, toward dense places), both scaled by
+  GDP per head^0.7, a poorer destination damped by its income over the origin's, per-country domestic
+  levels `[kR, kT]` multiplying domestic ground and far trips after the normalisers (US `[0.910, 2.001]`,
+  Japan `[0.802, 1.833]`, Europe's 32 open-area countries `[1.149, 3.899]`,
+  US-Japan blend `[0.856, 1.917]` everywhere else; `pipeline/longhaul.json`), a border factor
+  `max(floor, 0.26 x origin income^1.5)` where `floor` comes from `pipeline/longhaul.json`
+  (`border_floors` per country pair if set, else `open_area_border` = 0.5 between two countries of
+  `open_area`: the EU 27, Norway, Iceland, Switzerland, Liechtenstein and the UK; T-809), and 0 across
+  a border closed to crossings (those whose commute factor in `pipeline/borders.json` is 0, including
+  Finland-Russia; T-4634).
+  The big-city scalerank pull (T-3240) and Poland's near pull (T-3254) were dropped in T-6732; the
+  beach and resort factor stays on the far part only, unfaded (`pipeline/market_pull.json`, 319 places
+  from `pipeline/market_resorts.json`, excess `1.5 x min(1, resort share / 0.1)`, `exp(0.6 x px)`
+  domestic and `exp(0.25 x px)` abroad, off for residents of US, JP, GB, KR, RU, TR). Fitted on NHTS
+  2017, NextGen, Japan's Inter-Regional Travel Survey, France's EMP, European all-mode pairs,
+  and FR24 airport pairs (notes/T-376.md, notes/T-6732-plan.md); the area's 0.5 checked on
+  London - Paris, Paris - Brussels and Amsterdam - Brussels (notes/T-809.md). Why it may not carry over:
+  one factor for the whole area, island or land pair alike, so the land pairs come out low; every other
+  border, open or not (Mercosur, ASEAN, the US-Canada line), keeps the one general rule; Japan's
+  residents go abroad 6x too often (T-6730); the ground curve comes from one dense, car-owning region;
+  attraction is people, so a giant metro takes most of a smaller neighbour's 80-300 km trips (New York -
+  Philadelphia about 2.5-6x plausible, notes/T-379.md, T-438). Check: each country's national travel
+  survey by distance band (MiD Germany, ENTD/EMP France, NTS England, Japan's Inter-Regional Travel
+  Survey) and its cross-border counts; another open area, or a factor per country pair, where they
+  disagree (with country tailoring).
 - **Trips within one zone** (T-3509, Anita 2026-11-18: "yes, all trips within should count"). The
   market's trips between two 6 km zones of one zone, its longer trips (25 km and more apart) and the
   long commutes that stay in their own zone (T-1000), count in that zone's Trips within, so in its
@@ -1335,14 +1361,17 @@ notes/T-420.md has the tables.
   a pack counts as many people as the world field around it, its jobs only moving where in it trips
   end. Where Kontur and a pack's census differ (the Northeast's near pairs rose 2-7% on the switch
   from the zones' own normaliser) the pack's near pairs move by the gap.
-- **A zone's stations** (T-1506, T-1511, docs/regional.md 5.2 and 5.3). Each zone end keeps its 8
-  best-weighted stations, then up to 10 with a slot each for track none of those is on and for a
-  line longer than any of theirs (T-4567, first), and its rides take the 6 cheapest lines and then up to 2
-  more, the longest line's first (T-3483), then track those miss, so an inter-city station, linked to a big city's metro or not, is still
-  in the lists of the zones near it and of those that ride to it. Why it may not carry over: a city with
-  more than two unlinked rail networks near one zone (separate suburban, metro and high-speed
-  operators with no shared stations) still loses some. Check: the trip explorer's served share on
-  a country's main inter-city pairs, against the share of trips with a station in reach.
+- **A zone's stations** (T-6875, docs/regional.md 5.2 and 5.3). Each zone end keeps up to 8
+  stations: its 6 best-weighted stations, then up to 2 line slots for the best station of each of
+  the longest uncovered train lines (one station covering every line stopping there), then the next
+  best for any place left. Its rides take 6 lines the same way: the 4 cheapest, up to 2 line slots,
+  then the next cheapest for any place left. Which stations a zone keeps depends only on the lines
+  in its reach, never on how track far away joins them, so a ferry or inter-city station stays
+  listed whether linked to the metro or not. Why it may not carry over: a zone with more than two
+  uncovered long train lines each from its own separate terminus (London or Paris style) keeps the
+  two longest and can still crowd out a shorter ferry or regional line. Check: the trip explorer's
+  served share on a country's main inter-city pairs, against the share of trips with a station in
+  reach.
 - **An inter-city trip's planned wait** (T-1430, docs/regional.md 5.1). The market's inter-city
   trips wait at their first boarding the least of half the headway, 5 minutes plus a sixth of the
   headway, and 30 minutes, with no tolerance penalty: a planned trip leaves on average a quarter of
@@ -1404,19 +1433,15 @@ notes/T-420.md has the tables.
   zones' centres are within 10 km, walking takes its part of the logit with the local walk cost, weight and walk tier, at
   the centre distance (a local commute walks between six home and six job cells; the walking rule is not applied to
   them). Why that may not carry over: a straight line over water or a barrier between the zones walks more than it should,
-  as the outings' does. Check: the walking share of the commutes into a zone from across its line, against its census. One gravity over every zone pack, each
-  pack's own curve and border factor inside it, region pairs across packs from the pack holding
-  both, else 1 for a country listed in `pipeline/borders.json` under `commute_reach_km`, else
-  `admin1_default` (US 0.23), else `pack_line_default` 0.5. Every listed pack takes
-  d^-1 exp(-d/R) without a flat near end when built or jointly solved. R is 16 km for the Netherlands
-  and France, 12 km for Germany and the UK, 9 km for Italy and 10 km for Japan and the other 26 European
-  countries listed. Overseas packs follow their pack country. Existing packs keep their curve until solved.
+  as the outings' does. Check: the walking share of the commutes into a zone from across its line, against its census. One gravity over every
+  zone pack: each country takes its commute reach from `pipeline/borders.json` (`commute_reach_km`,
+  else `commute_reach_default_km` 10 km) as d^-1 exp(-d/R) without a flat near end and factor 1
+  between any two regions of its country, inside one pack or across packs, when built or jointly
+  solved. R is each country's entry in `borders.json`, and 10 km for every unlisted country. Overseas packs follow their pack country. Existing packs keep their header curve and border factor
+  until re-solved.
   National borders default to 0.05. Open-area land borders take 0.07 except Italy–Slovenia (0.05).
   Mexico-US takes 0.08 (T-2578), closed borders 0 (Ukraine with Russia and Belarus,
-  T-2344). A line through one continuous city (more than 5 km of it with GHS-POP 1 km
-  pixels of 1,500+ people on both sides in one urban centre, bridging 1-pixel non-urban gaps such as rivers,
-  excluding US and `domestic_taper_off`) eases up to 1 by a 5-10 km length ramp times the smaller-side people ramp,
-  50,000 to 200,000 (T-1192, `seamless`, `pipeline/seams.py`, keeping 10+ km pairs at full length lift).
+  T-2344).
   An optional near-line domestic commute taper (`borders.json` `domestic_taper_km`, 0 off by default until fitted;
   US and `domestic_taper_off` off) smoothly eases domestic pack-line pairs near the boundary via
   `base + (1 - base) * exp(-(d_g + d_h) / L)` and records `taper_km` in each solved pack's `gravity.joint`.

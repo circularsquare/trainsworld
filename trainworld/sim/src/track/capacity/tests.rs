@@ -1,3 +1,4 @@
+use crate::track::wasm::test_util::lay_piece;
 use crate::track::tracks::Tracks;
 use super::*;
 
@@ -328,7 +329,7 @@ fn blueprint_extension_does_not_change_dead_end_turnaround_capacity() {
     super::super::tests::terminals_at_dead_ends(&mut w);
     let c = node(&mut w, 6000.0, 0.0, 0);
     let id = w.net.alloc_edge();
-    w.apply(Op::Edge { id, data: Some(super::super::net::EdgeData { a: b, b: c, tracks: Tracks::new(2), pis: vec![], built: false, off: false, thru: vec![], kind: TrackKind::Regular, sep: false, day: 0, limit: 0, ramp: 0, bundle: Default::default() }) }).unwrap();
+    w.apply(lay_piece(&w.net, id, super::super::net::EdgeData { a: b, b: c, tracks: Tracks::new(2), pis: vec![], built: false, off: false, thru: vec![], kind: TrackKind::Regular, sep: false, day: 0, limit: 0, ramp: 0, bundle: Default::default() })).unwrap();
     assert_eq!(w.net.built_ports(b), 1);
     let cap = &w.svc.cap;
     let term = cap.res.iter().position(|r| r.node == b && r.kind == ResKind::Terminus).unwrap();
@@ -381,7 +382,7 @@ fn double_track_blueprint_cannot_double_single_track_terminal_capacity() {
     single(&mut w, a, b, &[], 0).unwrap();
     station(&mut w, a, 200); station(&mut w, b, 200); line(&mut w, &[a,b], [8.0,4.0,2.0]);
     let c = node(&mut w, 6000.0, 0.0, 0); let extension = w.net.alloc_edge();
-    w.apply(Op::Edge { id: extension, data: Some(super::super::net::EdgeData { a:b,b:c,tracks: Tracks::new(2),pis:vec![],built:false,off:false,thru:vec![],kind: crate::track::params::TrackKind::Regular, sep: false, day: 0, limit: 0, ramp: 0, bundle: Default::default() }) }).unwrap();
+    w.apply(lay_piece(&w.net, extension, super::super::net::EdgeData { a:b,b:c,tracks: Tracks::new(2),pis:vec![],built:false,off:false,thru:vec![],kind: crate::track::params::TrackKind::Regular, sep: false, day: 0, limit: 0, ramp: 0, bundle: Default::default() })).unwrap();
     assert_eq!(w.net.node_tracks(b), 1, "the station stays on its single home piece beside the proposed double track");
     assert_eq!(active_node_tracks(&w.net,b),1, "active capacity sees only constructed track");
     let r = w.svc.cap.res.iter().position(|r|r.node==b&&r.kind==ResKind::Terminus).unwrap();
@@ -424,7 +425,7 @@ fn random_op(w: &mut TrackWorld, rng: &mut Rng) -> Option<Op> {
             }
             let k = rng.below(d.pis.len());
             d.pis[k].x = quant(d.pis[k].x + rng.unit() * 40.0 - 20.0);
-            Op::Edge { id: e, data: Some(d) }
+            lay_piece(&w.net, e, d)
         }
         1 | 2 => {
             let l = *lines.get(rng.below(lines.len()))?;
@@ -452,7 +453,8 @@ fn random_op(w: &mut TrackWorld, rng: &mut Rng) -> Option<Op> {
             let mut d = n.edge_data(e)?;
             // (as Add track and Remove track do it, each kept track where it lies)
             let rh = n.right_hand;
-            d.tracks = if d.tracks.n() == 1 { d.tracks.widened(0, 1, rh) } else { d.tracks.without(&[d.tracks.recs()[1].key], rh) };
+            d.tracks = if d.tracks.n() == 1 { d.tracks.widened(0, 1, n, e) } else { d.tracks.without(&[d.tracks.recs()[1].key], rh) };
+            // T-6583: Narrowing materializes a retained offset.
             Op::Edge { id: e, data: Some(d) }
         }
         7 => {
@@ -615,14 +617,15 @@ fn a_reversal_limits_its_line_only_when_tighter_than_its_ends() {
     assert!(partway_limits(&w).is_empty(), "6 an hour is far from full");
     set_rate(&mut w, l, [12.0, 6.0, 3.0]);
     set_terminal(&mut w, t, true);
-    assert!(partway_limits(&w).is_empty(), "a terminal at T: 20 an hour, as at its ends, and the stem is tighter");
+    let got = partway_limits(&w);
+    assert_eq!(got.len(), 1, "E30: partway reversal at a Terminal stays on 1 platform (10/h): {got:?}");
+    assert_eq!((got[0].0, got[0].1), (l, t));
+    assert!((got[0].2 - 10.0).abs() < 1e-9, "E30: partway reversal at a Terminal stays at 10/h: {got:?}");
 }
 
-/// Give station `n` a terminal (T-1281), or take it away.
+/// Give station `n` a terminal (T-1281), or take it away, laying its scissors as the game does.
 fn set_terminal(w: &mut TrackWorld, n: u32, on: bool) {
-    let mut d = w.net.station_data(n).unwrap();
-    d.upgrades = if on { d.upgrades | upgrades::TERMINAL } else { d.upgrades & !upgrades::TERMINAL };
-    w.apply(Op::Station { node: n, data: Some(d) }).unwrap();
+    crate::track::wasm::TrackApi::apply_terminal_with_scissors(w, n, on);
 }
 
 /// T-1281, T-3107, T-5800: a terminal at a through station pools its turns over two platforms and pays `CROSS_TURN_S`
@@ -684,7 +687,7 @@ fn a_tram_section_takes_about_40_trains_an_hour() {
     for (x, y) in [(a, b), (b, c)] {
         let e = w.net.alloc_edge();
         let d = super::super::net::EdgeData { a: x, b: y, tracks: Tracks::new(2), pis: vec![], built: true, off: false, thru: vec![], kind: super::super::params::TrackKind::StreetTram, sep: false, day: 0, limit: 0, ramp: 0, bundle: Default::default() };
-        w.apply(Op::Edge { id: e, data: Some(d) }).unwrap();
+        w.apply(lay_piece(&w.net, e, d)).unwrap();
     }
     for n in [a, b, c] { station(&mut w, n, 40); }
     let l = line(&mut w, &[a, b, c], [6.0, 0.0, 0.0]);
@@ -956,7 +959,7 @@ fn high_speed_behind_ordinary_trains() {
     let a = node(&mut w, 0.0, 0.0, 0);
     let b = node(&mut w, 60000.0, 0.0, 0);
     let id = w.net.alloc_edge();
-    w.apply(Op::Edge { id, data: Some(super::super::net::EdgeData { a, b, tracks: Tracks::new(2), pis: vec![], built: true, off: false, thru: vec![], kind: TrackKind::HighSpeed, sep: false, day: 0, limit: 0, ramp: 0, bundle: Default::default() }) }).unwrap();
+    w.apply(lay_piece(&w.net, id, super::super::net::EdgeData { a, b, tracks: Tracks::new(2), pis: vec![], built: true, off: false, thru: vec![], kind: TrackKind::HighSpeed, sep: false, day: 0, limit: 0, ramp: 0, bundle: Default::default() })).unwrap();
     station(&mut w, a, 200);
     station(&mut w, b, 200);
     let slow = line(&mut w, &[a, b], [8.0, 0.0, 0.0]);
@@ -981,58 +984,41 @@ fn high_speed_behind_ordinary_trains() {
 #[test]
 fn a_flat_crossing_is_held_per_track_on_a_wide_piece() {
     use super::super::compile::{WAY_AB, WAY_BA};
-    use super::super::net::{entry, path_dir, path_edge, Join};
-    use super::super::tests::{edge, edge_with, node, station, world};
-    use super::super::tracks::TrackRec;
-    let mut w = world();
-    let (s1, a, b, s2) = (node(&mut w, -1000.0, 0.0, 0), node(&mut w, 0.0, 0.0, 0), node(&mut w, 4000.0, 0.0, 0), node(&mut w, 5000.0, 0.0, 0));
-    let (c, d) = (node(&mut w, 2000.0, -2000.0, 0), node(&mut w, 2000.0, 2000.0, 0));
-    // T-6150: align double approaches with `wide`'s left-hand [AB, AB, BA, BA] so Auto's 4x2 fan connects each way.
-    // Number the placed approaches so the new middle piece meets a fan at each end.
-    let mut next = w.net.next_end;
-    let mut approach = |end: usize| {
-        let mut tracks = Tracks::new(2);
-        for (r, way) in tracks.recs_mut().iter_mut().zip([WAY_AB, WAY_BA]) {
-            r.way = way;
-            r.set = true;
-            r.end[end] = next;
-            next += 1;
-        }
-        tracks
-    };
-    let west = edge_with(&mut w, s1, a, &[], 0, approach(1), true).unwrap();
-    edge_with(&mut w, b, s2, &[], 0, approach(0), true).unwrap();
-    let four = Tracks::from_recs((0..4).map(|s| TrackRec { key: s as u8, way: [WAY_AB, WAY_AB, WAY_BA, WAY_BA][s], partner: None, join: [Join::Auto; 2], end: [0; 2], planned: false, held: false, set: true, opened: 0, off: None }).collect());
-    let wide = w.net.alloc_edge();
-    let data = super::super::net::EdgeData { a, b, tracks: four, ..w.net.edge_data(west).unwrap() };
-    w.apply(Op::Batch(Op::lay(wide, data).into())).unwrap();
-    let cross = edge(&mut w, c, d, &[], 0).unwrap();
-    for n in [s1, s2, c, d] {
-        station(&mut w, n, 200);
+    use super::super::net::{path_edge, path_key, PathEntry};
+    use super::super::tests::{line, station};
+    use super::super::wasm::test_util::{api_rich, at_node, ends, free, node_near, scenes::piece_between};
+    let mut api = api_rich();
+    // Bridge the two doubles so each end of the quad fans onto a placed approach.
+    let [[s1, a], [b, s2]] = [[-1000.0, 0.0], [4000.0, 5000.0]].map(|[from, to]| {
+        assert_eq!(api.add_route(&ends(free(from, 0.0), free(to, 0.0)), &[], 2, false), 0, "{}", api.issue_text());
+        [from, to].map(|x| node_near(&api, x, 0.0))
+    });
+    assert_eq!(api.add_route(&ends(at_node(&api, a), at_node(&api, b)), &[], 4, false), 0, "{}", api.issue_text());
+    let wide = piece_between(&api, a, b);
+    for p in [piece_between(&api, s1, a), piece_between(&api, b, s2)] {
+        assert_eq!(api.set_tracks_way(&[p; 2], &[0, 1], &[WAY_AB, WAY_BA]), 0, "{}", api.issue_text());
     }
-    // e0 lays the turnbacks at s1 and s2 and runs on wide's first east/west pair (keys 0/2); e1 copies its cycle
-    // onto wide's second east/west pair (keys 1/3).
-    let e0 = super::super::tests::line(&mut w, &[s1, s2], [2.0, 2.0, 2.0]);
-    let mut ld0 = w.net.line_data(e0).unwrap();
-    let mut bk0 = w.net.back_path(e0).unwrap();
-    let wide_keys = |p: &mut [super::super::net::PathEntry], east_k: u8, west_k: u8| {
-        for e in p.iter_mut().filter(|e| path_edge(**e) == wide) {
-            let d = path_dir(*e);
-            *e = entry(wide, if d == 0 { east_k } else { west_k }, d);
+    assert_eq!(api.set_tracks_way(&[wide; 4], &[0, 1, 2, 3], &[WAY_AB, WAY_AB, WAY_BA, WAY_BA]), 0, "{}", api.issue_text());
+    assert_eq!(api.add_route(&ends(free(2000.0, -2000.0), free(2000.0, 2000.0)), &[], 2, false), 0, "{}", api.issue_text());
+    let [c, d] = [-2000.0, 2000.0].map(|y| node_near(&api, 2000.0, y));
+    let cross = piece_between(&api, c, d);
+    assert_eq!(api.construct_all(), 0, "{}", api.issue_text());
+    for n in [s1, s2, c, d] {
+        station(api.world_mut(), n, 200);
+    }
+    let [e0, e1] = [[0, 2], [1, 3]].map(|[east, west]| {
+        let l = line(api.world_mut(), &[s1, s2], [2.0; 3]);
+        for (run, slot) in [(0, east), (1, west)] {
+            assert_eq!(api.add_line_via_at(l, wide, slot.into(), 0.5, run, 0, -1, -1, None), 0, "{}", api.issue_text());
         }
-    };
-    wide_keys(&mut ld0.path, 0, 2);
-    wide_keys(&mut bk0, 0, 2);
-    ld0.back = Some(super::super::net::RoutedBack { stops: vec![s2, s1], path: bk0.clone() });
-    w.apply(Op::Line { id: e0, data: Some(ld0.clone()) }).unwrap();
-    let e1 = w.net.alloc_line();
-    let mut ld1 = ld0;
-    let mut bk1 = bk0;
-    wide_keys(&mut ld1.path, 1, 3);
-    wide_keys(&mut bk1, 1, 3);
-    ld1.back = Some(super::super::net::RoutedBack { stops: vec![s2, s1], path: bk1 });
-    w.apply(Op::Line { id: e1, data: Some(ld1) }).unwrap();
-    let north = super::super::tests::line(&mut w, &[c, d], [6.0, 6.0, 6.0]);
+        api.settle_owed();
+        let key = |path: &[PathEntry]| path.iter().copied().find(|&p| path_edge(p) == wide).map(path_key);
+        let net = &api.w.net;
+        assert_eq!([key(net.line_path(l)), key(&net.back_path(l).unwrap())], [Some(east), Some(west)]);
+        l
+    });
+    let mut w = api.into_world();
+    let north = line(&mut w, &[c, d], [6.0; 3]);
     let cap = &w.svc.cap;
     let held = |edge: u32| -> Vec<Vec<u32>> {
         let mut v: Vec<Vec<u32>> = (0..cap.res.len()).filter(|&r| cap.res[r].kind == ResKind::Crossing && cap.res[r].edge == edge)
@@ -1372,4 +1358,69 @@ fn t6542_update_scissors_diamond_run1_parity() {
     a.w.settle_owed();
     assert!(a.w.svc.cap.res.iter().any(|r| r.kind == ResKind::Crossing), "scissors diamond Crossings built incrementally");
     same_as_global(&a.w, "scissors diamond run 1 parity");
+}
+
+/// T-7005 (L2): a line ending unpicked at a non-Terminal quad station gets a 1-place turning resource while the
+/// whole-station pool stays 2; at a 4-track Terminal, an unpicked line's 2-place pair pools a picked line whose
+/// platform is a subset of that pair.
+#[test]
+fn t7000_quad_end_counts_its_own_platforms() {
+    use crate::track::wasm::test_util::scenes;
+    use crate::track::wasm::TrackApi;
+    let terms_at = |a: &TrackApi, st: u32| -> Vec<Vec<(u32, f64)>> {
+        let cap = &a.w.svc.cap;
+        let mut out: Vec<Vec<(u32, f64)>> = (0..cap.res.len())
+            .filter(|&r| cap.res[r].node == st && cap.res[r].kind == ResKind::Terminus)
+            .map(|r| {
+                let mut us: Vec<(u32, f64)> = cap.users_of(r).iter().map(|u| (u.line, u.occ)).collect();
+                us.sort_by_key(|x| x.0);
+                us
+            })
+            .collect();
+        out.sort_by(|a, b| a.len().cmp(&b.len()).then(b[0].1.total_cmp(&a[0].1)));
+        out
+    };
+    let eq_occ = |got: &[(u32, f64)], want: &[(u32, f64)]| {
+        got.len() == want.len() && got.iter().zip(want).all(|(g, w)| g.0 == w.0 && (g.1 - w.1).abs() < 1e-9)
+    };
+
+    let mut s = scenes::four_track();
+    assert_eq!(s.a.remove_line(s.express), 0, "{}", s.a.issue_text());
+    s.a.w.settle_owed();
+
+    let occ_1 = upgrades::pooled_turn_s(180.0, TERMINUS_MARGIN_S, 1.0);
+    let occ_2 = upgrades::pooled_turn_s(180.0, TERMINUS_MARGIN_S, 2.0);
+    let occ_4 = upgrades::pooled_turn_s(180.0, TERMINUS_MARGIN_S, 4.0);
+
+    // Non-Terminal quad: whole-station pool is 2, but the one unpicked line gets its own 1-place turning resource.
+    assert_eq!(turn_places(&s.a.w.net, s.st_c), 2);
+    let ts = terms_at(&s.a, s.st_c);
+    assert_eq!(ts.len(), 2, "1-place arrival resource + 2-place pool: {ts:?}");
+    assert!(eq_occ(&ts[0], &[(s.local, occ_1)]), "1-place resource: {:?}", ts[0]);
+    assert!(eq_occ(&ts[1], &[(s.local, occ_2)]), "2-place pool: {:?}", ts[1]);
+
+    // 4-track Terminal: unpicked Local uses its 2-place pair; a second line picked on Local's arrival platform
+    // gets its own 1-place resource and also counts toward Local's 2-place pair (subset pooling) and the 4-place pool.
+    assert_eq!(s.a.set_station_upgrade(&[s.st_c], upgrades::TERMINAL, true), 0, "{}", s.a.issue_text());
+    let picked = s.a.new_line_id();
+    assert_eq!(s.a.set_line_with_trains(picked, &[s.st_a, s.st_c], 4, 2, 1, 30.0, 180.0, 0, 0, "Picked".into()), 0, "{}", s.a.issue_text());
+    assert_eq!(s.a.set_line_exact(picked, true), 0, "{}", s.a.issue_text());
+    let local_arr_key = s.a.w.svc.lines[s.local as usize].ends[0].arrival_key.expect("Local arrival key at C");
+    let end_p = *s.a.w.net.line_runs(picked)[0].last().unwrap();
+    if end_p.place != Some(local_arr_key) {
+        assert_eq!(s.a.platform_stop(picked, s.st_c, end_p.side as u32, local_arr_key as u32), 0, "{}", s.a.issue_text());
+    }
+    s.a.w.settle_owed();
+
+    assert_eq!(turn_places(&s.a.w.net, s.st_c), 4);
+    let mut pair = vec![(s.local, occ_2), (picked, occ_2)];
+    pair.sort_by_key(|x| x.0);
+    let mut pool = vec![(s.local, occ_4), (picked, occ_4)];
+    pool.sort_by_key(|x| x.0);
+    let ts = terms_at(&s.a, s.st_c);
+    assert_eq!(ts.len(), 3, "1-place picked + 2-place pair + 4-place pool: {ts:?}");
+    assert!(eq_occ(&ts[0], &[(picked, occ_1)]), "1-place picked: {:?}", ts[0]);
+    assert!(eq_occ(&ts[1], &pair), "2-place pair pools picked subset: {:?}", ts[1]);
+    assert!(eq_occ(&ts[2], &pool), "4-place whole station pool: {:?}", ts[2]);
+    same_as_global(&s.a.w, "quad terminal subset pooling");
 }

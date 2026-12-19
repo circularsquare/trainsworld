@@ -293,28 +293,46 @@ One world file, `app/src/game/attractions.json` from `pipeline/attractions_json.
 through QLever: those classes and their subclasses, with coordinates; squares, streets, bridges,
 settlements, districts, parks and nature, stadiums and arenas, stations, airports, universities,
 libraries, hospitals, hotels, shops and offices left out; a tower or skyscraper only with a visitor
-figure; a lake, hill or island that Wikidata also tags a tourist attraction, as West Lake is, counts).
-Each has its visitors a year: its latest Wikidata figure (P1174; a 2020 or 2021 figure only
+figure; a lake, hill or island that Wikidata also tags a tourist attraction, as West Lake is, counts, and so
+does a park or protected area that is also one of the kinds above, as Park Güell, a museum, and Jurong Bird Park are).
+A place is a candidate with a visitor figure or 5 or more Wikipedia editions (sitelinks; T-6922: Leeds's Royal
+Armouries has 8). Each has its visitors a year: its latest Wikidata figure (P1174; a 2020 or 2021 figure only
 when there is no other, and none above 25M, which is an institution's or a slip), else its share of
 a budget by its Wikipedia page views (English plus its country's own editions, a month of the
 monthly dump times 12; notes/T-1766.md): 6 outings a year for each person within 25 km (GHSL),
 shared among the places within 25 km by views^1.3 with 0.03 views a resident standing for places
 not listed, a place's share s counting as s / (1 + s / 0.05) so no place takes much over 5% of
-them (T-1905); and one world pool of tourists, the World Bank's international arrivals (2019) plus one
-domestic trip a resident a year, each seeing 0.6 listed places, shared among all places by
-views^0.5; times 5 in mainland China and 2.5 in South Korea, where Wikipedia is little read, but
-not for an observation tower, a Ferris wheel or an opera house (T-1935, T-2666); at most 25M. A presidential palace or headquarters counts only with a figure. Kept from
-100,000. One that lies in another (location or part of, within 500 m) or within 100 m of
+them (T-1905), times 5 in mainland China and 2.5 in South Korea, where Wikipedia is little read, but
+not for an observation tower, a Ferris wheel or an opera house (T-1935, T-2666); and its country's tourists
+(T-7070): the World Bank's international arrivals (2019) plus one domestic trip a resident a year, each seeing
+2 listed places times the square root of the country's listed weight a trip against the world's (more in
+Italy and Britain, which list many), shared among the country's places by views^0.4 (China's and Korea's
+views times the same 5 and 2.5) beside 1 view a resident for places not listed. Hong Kong and Macau have
+their own; San Marino's are Italy's and Monaco's France's; a place with no World Bank country (none in
+Wikidata, the Vatican, Western Sahara, the Soviet Union) takes the nearest place's. At most 25M. Masjid
+al-Haram and the Prophet's Mosque are set past that from the General Authority for the Care of the Grand
+Mosque and the Prophet's Mosque's monthly worshipper counts, halved since each prayer is counted: 500,000
+and 375,000 visits a day. A presidential palace or headquarters counts only with a figure. A place that is
+no longer there is left out (T-6986): Wikidata has it demolished or destroyed (state of use, P5817), or
+dissolved (P576) and it is no ruin or archaeological site, has no heritage designation and no visitor
+figure from after that date (P576 is also a closed prison's or a castle's last lord's: Alcatraz, Osaka
+Castle). Kept from 100,000. One that lies in another (location or part of, within 500 m) or within 100 m of
 a larger one is left to the larger, and a few the build names (passers-by, a resort beside its own
-parks) are left out. About 13,300 from Wikidata worldwide.
+parks, gone places with no end date) are left out. Last, no area draws more than 21 visits a year a
+resident within 25 km (Anita 12-18: attractions never really over 10% of the city trips panel, which read
+25% in Rome at 54): each place, the two mosques excepted, is scaled down by 21 over its area's visits a
+resident where those are over 21, and one left under 100,000 is dropped. Each row ends
+with the place's map icon group (`ICONS` in the build: mosque, church, synagogue, temple, casino,
+amusement, theatre, tower, castle, ruins, museum, monument, nature, other).
 Plus places OpenStreetMap has and Wikidata lacks (T-2667, `pipeline/attractions_osm.py`, rows with a negative id and source 2):
 each shipped pack's Geofabrik extract is read once for a named `tourism` attraction, museum, theme park, zoo or aquarium,
-or a named `historic` castle, fort or archaeological site (not a settlement, street, station, park, stadium, hotel, shop or office)
+or a named `historic` castle, fort or archaeological site (not a settlement, street, station, park, stadium, hotel, shop or office;
+a park or protected-area tag drops only a `tourism` attraction, which is then the park itself)
 within 2 km of a pack cell, with no Wikidata place within 300 m and not a Wikidata candidate by its `wikidata` tag;
 two within 100 m keep the one named in more languages. It has no article to count, so it stands for 4,000 views
 a year for each language it is named in (`name:xx` tags, 1 to 4), then shares the same residents' pool as above. It has no share of the
-tourists pool, and Wikidata's places are sized without it. Kept from 100,000: about 18,500, mostly China, India, Southeast Asia,
-Brazil and Africa. Packs with no attraction within reach: 50% to 19% of built people; Nigeria, China, India,
+tourists pool, and Wikidata's places are sized without it. Kept from 100,000: about 16,800, mostly China, India, Southeast Asia,
+Brazil and Africa. Packs with no attraction within reach: 31% to 13% of built people; Nigeria, China, India,
 Brazil, the Philippines and Vietnam reach 1 to 7 a million people (notes/T-2667.md). The 41 Japan packs and a few
 hand-built ones have no extract in the world plan and add nothing (Japan is at 1% without already). At a pack's opening the demand worker hands its
 everyday layer the attractions in its box (`EverydayApi.beside_with`); each goes to the nearest cell
@@ -322,8 +340,8 @@ within 2 km (`ATTRACTION_REACH_M`, trip.rs; a mountain's point is its summit, a 
 built-up cells; T-2666), so an attraction off every cell (in water, outside the zones) draws nobody. Visits a
 weekday are the year's over 365 days, set so the weekend's factors (social's, below) bring a week
 back to them; each visit is an outward and a return leg. The other end is half residents and half
-leisure jobs (where visitors eat and stay), each normalised, drawn with a 14.4 km exponential decay
-(the chance halves every 10 km) and normalised per attraction, as airports are, so each keeps its
+leisure jobs (where visitors eat and stay), each normalised, drawn with a 7.2 km exponential decay
+(the chance halves every 5 km) and normalised per attraction, as airports are, so each keeps its
 visits before the 500 m exclusion and the 40-80 km taper; two destination samples a home cell. No
 clearance as round a terminal: with dozens of attractions in a centre it would take the centre's
 hotels out. Visits come on top of social outings, not out of them (0.1-0.5% of a city's trips).

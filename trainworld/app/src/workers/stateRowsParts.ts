@@ -1,5 +1,6 @@
 // Pure row types, list patchers, model-set readers, and edge/node/line row builders
 // extracted from workers/stateRows.ts (T-5109).
+import type { PlatformLine } from "../map/stationGeometry";
 import type { TrackApi } from "../wasm/track/sim";
 import type { ClockEdge, ClockLine, ClockNode } from "./protocol";
 import type { OuterGroup } from "../game/types";
@@ -97,9 +98,9 @@ export interface RowEnv {
   /** a bus line's row, and the nodes for its stops that are no station (`nodes` is the list so far) */
   busRow(a: TrackApi, id: number, nodes: ClockNode[]): NonNullable<ClockLine["bus"]>;
   /** a station's platform line, the same array while unchanged (T-1859, workers/platformLines.ts) */
-  platformLine?(a: TrackApi, id: number, x: number, y: number, platform: number): Float32Array | undefined;
+  platformLine?(a: TrackApi, id: number, x: number, y: number, platform: number): PlatformLine | undefined;
   /** T-4214: the same right after an edit, with the edges it `changed` (their ends, null when gone), keeping nothing */
-  platformLineNow?(a: TrackApi, id: number, x: number, y: number, platform: number, changed: ReadonlyMap<number, readonly [number, number] | null>): Float32Array | undefined;
+  platformLineNow?(a: TrackApi, id: number, x: number, y: number, platform: number, changed: ReadonlyMap<number, readonly [number, number] | null>): PlatformLine | undefined;
   /** T-3288, T-4300: what the complexes of the station rows are made of besides them, for the one name their untyped
    * members show (absent: every station is its own) */
   complexInputs?(a: TrackApi): ComplexInputs;
@@ -123,6 +124,7 @@ export interface Heavy {
   path: number[];
   /** T-3348: the return run's stations where one differs from `stops` (`TrackApi.line_back_stops`), else empty */
   backStops: number[];
+  backRun?: number[];
   /** T-4811: `ClockLine.runRows` */
   runRows: RunRows | undefined;
   fromStart: number[][];
@@ -132,7 +134,6 @@ export interface Heavy {
   passed: number[];
   reversals: number[];
   endTurns: number[];
-  legacyEnds: number[];
   ways: number[];
   oneStops: number[];
   /** T-4929: `TrackApi.line_vias` */
@@ -163,7 +164,7 @@ export interface LineKept {
 export type LineOwn = Omit<LineRead, "i" | "id" | "ok" | "running" | "bus" | "prev" | "fresh" | "heavy" | "upkeep">;
 
 /** a node's own calls (`nodeOwnOf`); `anchor`: the piece a station stands inside (T-4037) */
-export type NodeOwn = { port: boolean; brtStation: boolean; kind: number; oneHeading: number | undefined; anchor: number | undefined; anchorM: number | undefined; slotsOn: number | undefined; placeSlots: number[] | undefined; slots: number[] | undefined; slotOffs: number[] | undefined; plannedSlots: number[] | undefined; faces: number[] | undefined; legacy: boolean; line: Float32Array | undefined };
+export type NodeOwn = { port: boolean; brtStation: boolean; kind: number; oneHeading: number | undefined; anchor: number | undefined; anchorM: number | undefined; slotsOn: number | undefined; placeSlots: number[] | undefined; slots: number[] | undefined; slotOffs: number[] | undefined; plannedSlots: number[] | undefined; faces: number[] | undefined; legacy: boolean; line: Float32Array | undefined; lineOffs?: Float32Array };
 /** what a node row is made of beyond its `nodes_info` numbers and its own calls */
 export type NodeFields = { stationOff: boolean; upgrades: number; name: string; named: boolean; own: string; one: 0 | 1 | 2; onePlatform: boolean; fare: number; upgradeUpkeep: number };
 
@@ -216,8 +217,8 @@ export interface LineRead {
   fast: boolean;
   tram: boolean;
   loopKind: number;
+  runsOn: [number, number] | undefined;
   oneWay: boolean;
-  oneWayByTrack: boolean;
   limit: number;
   fareDist: boolean;
   weekend: number[];
@@ -269,13 +270,15 @@ export function upgradesOf(a: TrackApi): Map<number, number> {
 export const NO_TABLE = new Float32Array(0);
 
 /** a deep line's own calls before they are made (`StateRows.lines` makes them for every deep line after its first pass) */
-export const NO_OWN: Omit<LineOwn, "busRow"> = { auto: new Float64Array(0), fast: false, tram: false, loopKind: 0, oneWay: false, oneWayByTrack: false, limit: 0, fareDist: false, weekend: [], restTph: [], shift: 0,
+export const NO_OWN: Omit<LineOwn, "busRow"> = { auto: new Float64Array(0), fast: false, tram: false, loopKind: 0, runsOn: undefined, oneWay: false, limit: 0, fareDist: false, weekend: [], restTph: [], shift: 0,
   tphP: [], periods: 0, periodsOwn: 0, hours: [], hoursOwn: false, rows: { figs: [], weekend: [] } };
 
 /** a deep line's own calls, `w` its `weekendsOf` entry */
 export function lineOwnOf(a: TrackApi, id: number, w: [Float64Array, Float64Array]): Omit<LineOwn, "busRow"> {
+  const ro = a.line_runs_on(id);
+  const runsOn: [number, number] | undefined = ro.length >= 2 && (ro[0] >= 0 || ro[1] >= 0) ? [ro[0], ro[1]] : undefined;
   return {
-    auto: a.line_auto(id), fast: a.line_fast(id), tram: a.line_tram(id), loopKind: a.line_loop(id), oneWay: a.line_one_way(id), oneWayByTrack: a.line_one_way_by_track(id), limit: a.line_limit(id), fareDist: a.line_fare_dist(id), weekend: weekendOf(w[0]), restTph: [...a.line_tph_rest(id)], shift: a.line_shift(id),
+    auto: a.line_auto(id), fast: a.line_fast(id), tram: a.line_tram(id), loopKind: a.line_loop(id), runsOn, oneWay: a.line_one_way(id), limit: a.line_limit(id), fareDist: a.line_fare_dist(id), weekend: weekendOf(w[0]), restTph: [...a.line_tph_rest(id)], shift: a.line_shift(id),
     ...periodsOf(a, id, w[1]),
   };
 }
@@ -287,18 +290,21 @@ export function lineIssue(a: TrackApi, li: ArrayLike<number>, i: number): string
 
 /** a line's row from its `lines_info` entry at `i` and what was read of it (the state read's, and a patch's line new to the page) */
 export function lineRowOf(li: ArrayLike<number>, i: number, r: Omit<LineRead, "i" | "bus" | "prev" | "fresh">, issue: string | undefined): ClockLine {
-  const { id, ok, running, heavy, upkeep, auto, fast, tram, loopKind, oneWay, oneWayByTrack, limit, fareDist, weekend, restTph, shift, tphP, periods, periodsOwn, hours, hoursOwn, rows, busRow } = r;
+  const { id, ok, running, heavy, upkeep, auto, fast, tram, loopKind, runsOn, oneWay, limit, fareDist, weekend, restTph, shift, tphP, periods, periodsOwn, hours, hoursOwn, rows, busRow } = r;
   const broken = li[i + LINE_COL.broken] === 1;
   const t3 = (k: number) => [li[i + k], li[i + k + 1], li[i + k + 2]] as [number, number, number];
   return {
     upkeep,
     id, name: heavy.name, letter: heavy.letter, group: heavy.group, groupName: heavy.groupName, groupSymbol: heavy.groupSymbol, groupColour: heavy.groupColour, outer: heavy.outer, colour: hexOf(li[i + LINE_COL.colour]), ok, running, broken, issue, tph: t3(LINE_COL.tph), cars: li[i + LINE_COL.carsFit] || li[i + LINE_COL.cars], carsSet: li[i + LINE_COL.cars],
-    lengthM: li[i + LINE_COL.length], roundTrip: t3(LINE_COL.roundTrip), trains: t3(LINE_COL.trains), auto: autoOf(auto), delay: t3(LINE_COL.delay), dwell: li[i + LINE_COL.dwell], turnaround: li[i + LINE_COL.turn],
+    lengthM: li[i + LINE_COL.length], lapM: li[i + LINE_COL.lapM], turnEnds: li[i + LINE_COL.turnEnds],
+    stopDwellS: li[i + LINE_COL.stopDwellS],
+    roundTrip: t3(LINE_COL.roundTrip), trains: t3(LINE_COL.trains), auto: autoOf(auto), delay: t3(LINE_COL.delay), dwell: li[i + LINE_COL.dwell], turnaround: li[i + LINE_COL.turn],
     stops: heavy.stops, path: heavy.path,
     ...(heavy.backStops.length ? { backStops: heavy.backStops } : {}),
     ...(heavy.runRows ? { runRows: heavy.runRows } : {}),
     fromStart: heavy.fromStart,
     stopS: heavy.stopS,
+    ...(heavy.backRun && { backRun: heavy.backRun }),
     fast,
     tram,
     stretchSpeeds: heavy.stretchSpeeds,
@@ -307,7 +313,6 @@ export function lineRowOf(li: ArrayLike<number>, i: number, r: Omit<LineRead, "i
     passed: heavy.passed,
     reversals: heavy.reversals,
     endTurns: heavy.endTurns,
-    legacyEnds: heavy.legacyEnds,
     ways: heavy.ways,
     oneStops: heavy.oneStops,
     ...(heavy.vias.length ? { vias: heavy.vias } : {}),
@@ -317,8 +322,8 @@ export function lineRowOf(li: ArrayLike<number>, i: number, r: Omit<LineRead, "i
     ...(heavy.exact ? { exact: true as const } : {}),
     ...(heavy.visits.length ? { visits: heavy.visits } : {}),
     loopKind,
+    ...(runsOn ? { runsOn } : {}),
     oneWay,
-    oneWayByTrack,
     limit,
     ...(fareDist ? { fareDist: true as const } : {}),
     ...(weekend.length ? { weekend } : {}),
@@ -426,7 +431,7 @@ export function trackSets(a: TrackApi, ids?: Uint32Array) {
     if (!v) setSlots.set(st[k], (v = []));
     v.push(st[k + 1]);
   }
-  // T-5789: peer edge across ends [a, b] a platform continues onto (`TrackApi::platform_continues`, R41/R42)
+  // Keep stop codes as well as peer ids (ClockEdge.platNext).
   const pc = ids ? a.platform_continues_of(ids) : a.platform_continues(), platNext = new Map<number, [number, number]>();
   for (let k = 0; k + 2 < pc.length; k += 3) platNext.set(pc[k], [pc[k + 1], pc[k + 2]]);
   const width = new TrackWidth();
@@ -565,16 +570,16 @@ export function nodeOwnOf(a: TrackApi, env: RowEnv, id: number, ni: ArrayLike<nu
   const fc = place !== undefined ? a.station_faces(id) : undefined, faces = fc?.length ? Array.from(fc) : undefined;
   const legacy = anchor !== undefined && a.station_legacy(id);
   const line = platform > 0 && !port ? (changed ? env.platformLineNow?.(a, id, ni[i + NODE_COL.x], ni[i + NODE_COL.y], platform, changed) : env.platformLine?.(a, id, ni[i + NODE_COL.x], ni[i + NODE_COL.y], platform)) : undefined;
-  return { port, brtStation, kind, oneHeading, anchor, anchorM, slotsOn, placeSlots, slots, slotOffs, plannedSlots, faces, legacy, line };
+  return { port, brtStation, kind, oneHeading, anchor, anchorM, slotsOn, placeSlots, slots, slotOffs, plannedSlots, faces, legacy, line: line?.line, lineOffs: line?.lineOffs };
 }
 
 /** a node's row from its `nodes_info` numbers at `ni[i]`, before names are folded (T-4214: the one place a row is made) */
 export function nodeRow(a: TrackApi, env: RowEnv, id: number, ni: ArrayLike<number>, i: number, f: NodeFields, o: NodeOwn): ClockNode {
   const flying = (ni[i + NODE_COL.flags] & 1) === 1, crosses = (ni[i + NODE_COL.flags] & 2) === 2, geomCrosses = (ni[i + NODE_COL.flags] & 16) === 16, unusable = ((ni[i + NODE_COL.flags] >> 2) & 3) as 0 | 1 | 2 | 3;
-  const { stationOff, upgrades, name, named, own, one, onePlatform, fare, upgradeUpkeep } = f, { port, brtStation, kind, oneHeading, anchor, anchorM, slotsOn, placeSlots, slots, slotOffs, plannedSlots, faces, legacy, line } = o;
+  const { stationOff, upgrades, name, named, own, one, onePlatform, fare, upgradeUpkeep } = f, { port, brtStation, kind, oneHeading, anchor, anchorM, slotsOn, placeSlots, slots, slotOffs, plannedSlots, faces, legacy, line, lineOffs } = o;
   const [lng, lat] = env.lngLat(ni[i + NODE_COL.x], ni[i + NODE_COL.y]);
   const berth = port ? a.port_berth(id) : null;
-  return { id, x: ni[i + NODE_COL.x], y: ni[i + NODE_COL.y], lng, lat, level: ni[i + NODE_COL.level], ports: ni[i + NODE_COL.ports], builtPorts: ni[i + NODE_COL.builtPorts], flying, ...(crosses ? { crosses: true as const } : {}), ...(geomCrosses ? { geomCrosses: true as const } : {}), ...(unusable ? { unusable } : {}), platform: ni[i + NODE_COL.platform], stationBuilt: ni[i + NODE_COL.built] === 1, stationOff, upgrades, ...(fare ? { fare } : {}), name, heading: ni[i + NODE_COL.heading], ...(named ? { named: true as const } : {}), ...(own ? { own } : {}), ...(line ? { line } : {}), ...(kind ? { kind } : {}),
+  return { id, x: ni[i + NODE_COL.x], y: ni[i + NODE_COL.y], lng, lat, level: ni[i + NODE_COL.level], ports: ni[i + NODE_COL.ports], builtPorts: ni[i + NODE_COL.builtPorts], flying, ...(crosses ? { crosses: true as const } : {}), ...(geomCrosses ? { geomCrosses: true as const } : {}), ...(unusable ? { unusable } : {}), platform: ni[i + NODE_COL.platform], stationBuilt: ni[i + NODE_COL.built] === 1, stationOff, upgrades, ...(fare ? { fare } : {}), name, heading: ni[i + NODE_COL.heading], ...(named ? { named: true as const } : {}), ...(own ? { own } : {}), ...(line ? { line } : {}), ...(lineOffs ? { lineOffs } : {}), ...(kind ? { kind } : {}),
     ...(one ? { one } : {}), ...(oneHeading !== undefined ? { oneHeading } : {}), ...(onePlatform ? { onePlatform: true as const } : {}), ...(anchor !== undefined ? { anchor, anchorM } : {}), ...(slotsOn !== undefined ? { slotsOn } : {}), ...(placeSlots ? { placeSlots } : {}), ...(slots ? { slots } : {}), ...(slotOffs ? { slotOffs } : {}), ...(plannedSlots ? { plannedSlots } : {}), ...(faces ? { faces } : {}), ...(legacy ? { legacy: true as const } : {}), ...(upgradeUpkeep ? { upgradeUpkeep } : {}),
     ...(berth && berth.length === 2 ? { port: env.lngLat(berth[0], berth[1]) } : {}), ...(brtStation ? { brtStation: true as const } : {}) };
 }
@@ -584,7 +589,7 @@ export function nodeSame(r: ClockNode, ni: ArrayLike<number>, i: number, f: Node
   const flags = ni[i + NODE_COL.flags];
   return r.x === ni[i + NODE_COL.x] && r.y === ni[i + NODE_COL.y] && r.level === ni[i + NODE_COL.level] && r.ports === ni[i + NODE_COL.ports] && r.builtPorts === ni[i + NODE_COL.builtPorts] && r.flying === ((flags & 1) === 1) && !!r.crosses === ((flags & 2) === 2) && !!r.geomCrosses === ((flags & 16) === 16)
     && (r.unusable ?? 0) === ((flags >> 2) & 3) && r.platform === ni[i + NODE_COL.platform] && r.stationBuilt === (ni[i + NODE_COL.built] === 1) && r.stationOff === f.stationOff && r.upgrades === f.upgrades && r.name === f.name && !!r.named === f.named
-    && (r.own ?? "") === f.own && Object.is(r.heading, ni[i + NODE_COL.heading]) && r.line === o.line && !!r.port === o.port && !!r.brtStation === o.brtStation && (r.kind ?? 0) === o.kind && (r.one ?? 0) === f.one
+    && (r.own ?? "") === f.own && Object.is(r.heading, ni[i + NODE_COL.heading]) && r.line === o.line && r.lineOffs === o.lineOffs && !!r.port === o.port && !!r.brtStation === o.brtStation && (r.kind ?? 0) === o.kind && (r.one ?? 0) === f.one
     && r.oneHeading === o.oneHeading && r.anchor === o.anchor && r.anchorM === o.anchorM && r.slotsOn === o.slotsOn && sameNumbers(r.placeSlots ?? NO_OFFSETS, o.placeSlots ?? NO_OFFSETS) && sameNumbers(r.slots ?? NO_OFFSETS, o.slots ?? NO_OFFSETS) && sameNumbers(r.slotOffs ?? NO_OFFSETS, o.slotOffs ?? NO_OFFSETS) && sameNumbers(r.plannedSlots ?? NO_OFFSETS, o.plannedSlots ?? NO_OFFSETS) && sameNumbers(r.faces ?? NO_OFFSETS, o.faces ?? NO_OFFSETS) && !!r.legacy === o.legacy && !!r.onePlatform === f.onePlatform && (r.fare ?? 0) === f.fare && (r.upgradeUpkeep ?? 0) === f.upgradeUpkeep;
 }
 
@@ -662,6 +667,7 @@ export function readHeavy(a: TrackApi, id: number, ok: boolean): Heavy {
     groupColour: ((c) => (c < 0 ? "" : hexOf(c)))(a.line_group_colour(id)),
     outer: [...a.line_group_outer(id)].map((group, k) => ({ group, name: a.line_group_outer_name(id, k), symbol: a.line_group_outer_symbol(id, k), colour: ((c) => (c < 0 ? "" : hexOf(c)))(a.line_group_outer_colour(id, k)) })),
     backStops: [...a.line_back_stops(id)],
+    backRun: a.line_exact_asymmetric(id) ? [...a.line_back_run_stops(id)] : undefined,
     runRows: runRowsOf(a.line_run_rows(id)),
     fromStart: [0, 1, 2].map((lev) => [...a.stop_times(id, 0, lev)]),
     stopS: [[...a.line_stop_s(id, 0)], [...a.line_stop_s(id, 1)]],
@@ -670,7 +676,6 @@ export function readHeavy(a: TrackApi, id: number, ok: boolean): Heavy {
     passed: [...a.passed_stations(id)],
     reversals: [...a.line_reversals(id)],
     endTurns: [...a.line_end_turns(id)],
-    legacyEnds: [...a.line_legacy_ends(id)],
     ways: [...a.line_stop_ways(id)],
     oneStops: [...a.line_one_stops(id)],
     vias: [...a.line_vias(id)],

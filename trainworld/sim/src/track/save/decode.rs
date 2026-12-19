@@ -11,7 +11,7 @@ use super::blocks::{self, DecodeCtx};
 use super::{
     file_tracks, is_newer_magic, is_old_model, join_in, tracks_in, where_on, BLOCKS, R, BODY_LEVEL,
     CONNS_BODY_LEVEL, CONNS_ID_BIT, FIFTHS_BODY, LAID_BODY_LEVEL, LEVEL, MAGIC_TWT7, NEWER_FORMAT, OFFSET_BODY_LEVEL,
-    OLD_CROSSOVER_KMH, OPEN_BIT, OPEN_BODY_LEVEL, PART_STEP, PURPOSE_BODY_LEVEL, SET_BIT, SET_BODY_LEVEL, WAYS_BODY_LEVEL,
+    OLD_CROSSOVER_KMH, OPEN_BIT, OPEN_BODY_LEVEL, PART_STEP, PURPOSE_BODY_LEVEL, SET_BIT, SET_BODY_LEVEL, WAYS_BODY_LEVEL, XO_BODY_LEVEL,
 };
 
 /// Decode into a fresh network (dense ids). Derive with `TrackWorld::new`.
@@ -63,8 +63,10 @@ pub(super) fn decode_read_at(bytes: &[u8], level: u32) -> Result<(Network, usize
     net.axes_old = level < super::AXIS_LEVEL;
     net.faces_old = level < super::FACE_LEVEL;
     net.balloons_old = level < super::BALLOON_LEVEL;
+    net.single_balloons_old = level > super::LEGACY_04_LEVEL && level < super::TWO_WAY_END_LEVEL;
     net.legacy_old = level < super::LEGACY_LEVEL;
     net.conns_old = level < super::STORED_JOINS_LEVEL;
+    net.links_old = level < super::LINKED_ENDS_LEVEL;
     let n_lines = r.ux()?;
     let (mut dead_node, mut dead_edge) = (None, None);
     for _ in 0..n_lines {
@@ -151,7 +153,6 @@ pub(super) fn decode_read_at(bytes: &[u8], level: u32) -> Result<(Network, usize
                 exact: false,
                 runs: [vec![], vec![]],
                 vias: vec![],
-                legacy_ends: vec![],
                 xo_drops: vec![],
                 back,
             }),
@@ -339,6 +340,7 @@ fn read_body(bytes: &[u8], r: &mut R, unknown: &mut usize, body: &mut u32) -> Re
     let fifths = level >= FIFTHS_BODY as u64;
     let kind = FrameKind::from_u8(r.u()? as u8).ok_or("bad frame")?;
     let mut net = Network::new_in(kind, f(4), f(12), false);
+    net.unmarked_crossovers = level < XO_BODY_LEVEL;
     net.right_hand = r.u()? == 1;
     let n_nodes = r.ux()?;
     let (mut px, mut py) = (0.0, 0.0);
@@ -526,22 +528,18 @@ fn read_body(bytes: &[u8], r: &mut R, unknown: &mut usize, body: &mut u32) -> Re
         if n == 1 && read != file_tracks(&tracks, net.right_hand) {
             *unknown += 1;
         }
+        let crossover = level >= XO_BODY_LEVEL && n == 1 && fl >> 10 & 1 != 0;
         if level < 4 && n == 1 {
             joins = vec![[join_in(fl >> 8 & 3, unknown), join_in(fl >> 10 & 3, unknown)]];
-        } else if level >= 4 && fl >> 10 & 3 != 0 {
+        } else if level >= 4 && fl >> 10 & 3 != crossover as u64 {
             *unknown += 1;
         }
-        for (s, ((((((t, j), &p), &h), i), &st), &op)) in tracks.recs_mut().iter_mut().zip(&joins).zip(&planned).zip(&held).zip(&ids).zip(&sets).zip(&opens).enumerate() {
+        for (s, (((((t, j), &p), &h), i), &st)) in tracks.recs_mut().iter_mut().zip(&joins).zip(&planned).zip(&held).zip(&ids).zip(&sets).enumerate() {
             t.set = st && n >= 2 || level < WAYS_BODY_LEVEL && n == 2 && t.way != 0 && t.way != super::super::compile::default_way(2, s, net.right_hand);
             t.join = *j;
             t.end = *i;
             t.planned = p;
             t.held = h;
-            if op != 0 && (n < 2 || t.set) {
-                *unknown += 1;
-            } else {
-                t.opened = op;
-            }
         }
         // a held track with no planned track beside it (or itself planned) is no state the model holds
         for s in 0..tracks.n() as usize {
@@ -549,6 +547,23 @@ fn read_body(bytes: &[u8], r: &mut R, unknown: &mut usize, body: &mut u32) -> Re
                 *unknown += 1;
                 tracks.recs_mut()[s].held = false;
             }
+        }
+        // Level 15-16 saves may carry dropped D5 opening bits: promote valid ones to player-set ways.
+        let mut opened_any = false;
+        for (s, &op) in opens.iter().take(tracks.n() as usize).enumerate() {
+            if op == 0 {
+                continue;
+            }
+            if n < 2 || tracks.recs()[s].set {
+                *unknown += 1;
+            } else if !tracks.holds(s) {
+                let way = tracks.ways(net.right_hand)[s] | op;
+                tracks.set_slot_way(s, way, net.right_hand);
+                opened_any = true;
+            }
+        }
+        if opened_any {
+            tracks.repair(net.right_hand);
         }
         // T-4727, T-4865, T-5091: each track's base offset (`TrackRec::off`), if stored
         for (t, &o) in tracks.recs_mut().iter_mut().zip(&offs) {
@@ -558,6 +573,9 @@ fn read_body(bytes: &[u8], r: &mut R, unknown: &mut usize, body: &mut u32) -> Re
             // a join this build cannot hold (left or right on a bundle): kept as the old rule's
             *unknown += 1;
             tracks = if n == 1 { Tracks::single(oneway, [Join::Auto; 2]) } else { Tracks::new(n) };
+        }
+        if crossover {
+            tracks.mark_crossover();
         }
         if a < 0 || b < 0 || a as usize >= n_nodes || b as usize >= n_nodes {
             return Err("bad edge".into());

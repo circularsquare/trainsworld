@@ -18,15 +18,15 @@ but tasks, asks or releases. agent-tree.mjs finish --left calls it.
 upnext add <ids> [--at N] [--trivial "<why>"] / remove <ids> / list: the board's "Up next" queue (board-live.json "upnext"); start, done
 and close drop their ids from it. Every reader orders it by chain_first: the task most open tasks wait on first, and --at places a
 task only among those with as many waiting. add refuses a task with {waits:Anita}, a pending wait or an unfinished rebuild job,
-and (T-5763) one with no plan: notes/T-<id>-plan.md, -check.md or -design* (a file or folder), or a "Plan: <path>" in its
-block. A plan never expires (her 12-08); add and launch print a caution over one older than PLAN_OLD_DAYS. --trivial "<why>"
+and (T-5763) one with no checked plan. Set "Plan: <path>" in the task when several plans or designs share its id.
+A plan never expires (her 12-08); add and launch print a caution over one older than PLAN_OLD_DAYS. --trivial "<why>"
 passes a simple task.
 upnext short "<reason>": when every other open task waits (an {after:...} tag or an agent), lets Up next hold under UPNEXT_MIN
 startable tasks; stored as board-live.json "upnext_short" with the ready tasks, and ends when a task not in Up next becomes startable
 (the Stop hook then speaks again). Refuses a reason under 5 characters, or when Up next already holds UPNEXT_MIN.
 set --orchestrator "<id> (<name>)" / --build 8800=<hash>: the board header (the takeover and snap8800.py call it).
 launch <name> [--task T-1,T-2 | --no-task "<why>"] [--tree t] [--files a,b#fn1#fn2] [--model m] [--trivial "<why>"] [--design | --review | --bench-only "<why>"] [--diagnosis "..."]: the orchestrator's one call when it
-starts an agent: puts it on the board and, with --task, marks those tasks as start does. Any {after:} must name tasks,
+starts an agent: puts it on the board and takes all requested tasks unless --bench-only. Any {after:} must name tasks,
 asks or releases. A writing launch with --tree is refused when
 a task has no passing plan check (plan_problem, same rule as upnext add; --trivial "<why>" passes and is stored on the row) or its plan is not committed at HEAD (uncommitted_plan_error), or when
 checks/overlap.mjs finds its --files (stored on the board row; code files must be `path#fn1#fn2` / `#use` or `path#*` for a whole file, no folders, other files as paths) meet another open tree's changed or declared parts or the main tree's
@@ -108,11 +108,11 @@ RETRY_RUNS, DIAGNOSIS_MIN_CHARS = 2, 40
 HARD_RETRY_RUNS = 6
 PIECES_WARN = 2   # launch warns once this many landings have left the task open
 PLAN_OLD_DAYS = 2   # upnext add and launch caution over a plan older than this
-HANDOFF_LINES = 80   # check flags a longer notes/handoff.md (Anita 12-10)
+HANDOFF_LINES = 70   # check flags a longer notes/handoff.md (Anita 12-16)
 HANDOFF_WORLD_LINES = 60   # check flags a longer notes/handoff-world.md (Anita 12-10)
 FIELD_WORDS = {"Need from Anita": 30, "Context": 60, "Goal": 30}   # CLAUDE.md Tasks rules
 # The lines whose tasks the world-data orchestrator owns (docs/orchestrator-world.md "What you own" names them)
-WORLD_LINES = ("world-tooling", "world-rebuild", "new-countries")
+WORLD_LINES = ("world-tooling", "world-rebuild", "new-countries", "borders")
 
 
 def plain_title(rest):
@@ -265,18 +265,21 @@ def ends_of(r, queue_rows=None, *, heads=None, ask_rows=None):
                 published=max(filter(None, versions), default=()))
 
 
+def wait_item(item, ends):
+    if PURE_ID.fullmatch(item):
+        return "task", item in ends["heads"]
+    if asks.ID.fullmatch(item) and item in ends["known_asks"]:
+        return "ask", item in ends["asks"]
+    if version := release_number(item):
+        return "release", version > ends["published"]
+    return "phrase", True
+
+
 def wait_items(tid, rest, ends):
     out = []
     for body in AFTER_TAG.findall(rest):
         for item in after_items(body) or [""]:
-            if PURE_ID.fullmatch(item):
-                kind, pending = "task", item in ends["heads"]
-            elif asks.ID.fullmatch(item) and item in ends["known_asks"]:
-                kind, pending = "ask", item in ends["asks"]
-            elif version := release_number(item):
-                kind, pending = "release", version > ends["published"]
-            else:
-                kind, pending = "phrase", True
+            kind, pending = wait_item(item, ends)
             out.append(dict(kind=kind, item=item, pending=pending))
     return out + ends["jobs"].get(tid, [])
 
@@ -398,37 +401,115 @@ def start_candidates(r, ends=None):
     return agents, upnext, others, titles
 
 
-PLAN_NAMES = ("{}-plan.md", "{}-check.md", "{}-design*")
+PLAN_CALL = "**Call made mid-build, "
 PLAN_VERDICT = re.compile(r"\A(?!.*simpler\s+exists).*VERDICT:\s*simplest", re.S | re.I)
 PLAN_FIELD = re.compile(r"\bPlan: *(\S+?)[.,;)]*(?=\s|$)")
 
 
+class PlanError(ValueError):
+    pass
+
+
+def plan_path(r, tid, block=None):
+    """An explicit plan wins. Only a task with no candidates gets a new default on its first call."""
+    root = Path(r.root)
+    named = set(PLAN_FIELD.findall(task_block(r, tid) if block is None else block))
+    if named:
+        if len(named) != 1:
+            raise PlanError(f"{tid}: keep one Plan: <path> in the task: {', '.join(sorted(named))}")
+        name = named.pop()
+        for base in (root, root.parent):
+            path = base / name
+            if path.exists() and path.resolve().is_relative_to(root.parent.resolve()):
+                return str(path)
+        raise PlanError(f"{tid}: Plan: {name} not found in the project, correct the task's Plan: <path>")
+    notes = root / "notes"
+    candidates = sorted(p for p in notes.glob(f"{tid}-*")
+                        if re.fullmatch(r"-plan\d*\.md|-design.*", p.name[len(tid):]))
+    if len(candidates) > 1:
+        names = ", ".join(p.name for p in candidates)
+        raise PlanError(f"{tid}: multiple plans ({names}), add Plan: <path> to the task")
+    return str(candidates[0] if candidates else notes / f"{tid}-plan.md")
+
+
+def plan_check(plan):
+    return plan.removesuffix(".md").removesuffix("-plan") + "-check.md"
+
+
+def _plan_git(root, *args):
+    for attempt in range(6):
+        result = subprocess.run(["git", "-C", root, *args], capture_output=True, text=True, encoding="utf-8",
+                                errors="replace", timeout=60, creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0))
+        if not result.returncode:
+            return
+        if "index.lock" not in result.stderr or attempt == 5:
+            raise RuntimeError((result.stderr or result.stdout).strip()[-300:])
+        time.sleep(2)
+
+
+def add_plan_call(r, tid, line, msg):
+    if not PURE_ID.fullmatch(tid):
+        return f"plan: invalid task id {tid!r}"
+    rel = tid
+    written = False
+    try:
+        with FileLock(r.lock):
+            path = plan_path(r, tid)
+            if not path.endswith(".md") or os.path.isdir(path):
+                return f"plan: {tid}: add Plan: <path> naming a Markdown file to the task, add the message by hand"
+            rel = Path(os.path.relpath(path, r.root)).as_posix()
+            text, eol = read(path) if os.path.exists(path) else (f"# {tid} plan\n", "\n")
+            head = ""
+            if text.startswith("# "):
+                title, _, text = text.partition("\n")
+                head = title + "\n\n"
+            # A handwritten call can span several lines. Keep its paragraph intact.
+            text = text.lstrip("\n")
+            while text.startswith(PLAN_CALL):
+                call, _, text = text.partition("\n\n")
+                head += call + "\n\n"
+                text = text.lstrip("\n")
+            write(path, head + line + "\n\n" + text, eol)
+            written = True
+        branch = git_out(r.root, "rev-parse", "--abbrev-ref", "HEAD").strip()
+        if branch != "master":
+            return f"plan: wrote {rel}, not on master ({branch or 'no Git branch'}), commit it by hand"
+        if not git_out(r.root, "ls-files", "--", rel):
+            _plan_git(r.root, "add", "--", rel)
+        _plan_git(r.root, "commit", "-m", msg, "--", rel)
+        commit = git_out(r.root, "rev-parse", "--short", "HEAD").strip()
+        return f"plan: committed {commit} {rel}"
+    except (OSError, RuntimeError, UnicodeError, PlanError, subprocess.SubprocessError) as exc:
+        action = "commit it by hand" if written else "add the message by hand"
+        return f"plan: {rel}: {' '.join(str(exc).splitlines())}, {action}"
+
+
 def task_block(r, tid):
     """The head line and fields of open task tid, or ""."""
+    if not os.path.exists(r.tasks):
+        return ""
     lines = read(r.tasks)[0].split("\n")
     hits = find_head(lines, tid)
     return "\n".join(lines[hits[0]:block_end(lines, hits[0])]) if len(hits) == 1 else ""
 
 
 def plan_files(r, tid, block):
-    """The files of tid's plan: notes/T-<id>-plan.md, -check.md, -design* (a folder gives its files), and each "Plan: <path>"
-    in its block (from trainworld/, else the maps folder)."""
-    maps = os.path.dirname(os.path.abspath(r.root))
-    found = [p for pat in PLAN_NAMES for p in glob.glob(os.path.join(r.root, "notes", pat.format(tid)))]
-    for m in PLAN_FIELD.finditer(block):
-        found += [p for p in (os.path.join(r.root, m.group(1)), os.path.join(maps, m.group(1))) if os.path.exists(p)][:1]
-    out = []
-    for p in found:
-        out += [os.path.join(d, f) for d, _, fs in os.walk(p) for f in fs] if os.path.isdir(p) else [p]
-    return out
+    plan = plan_path(r, tid, block)
+    if os.path.isdir(plan):
+        return [os.path.join(d, f) for d, _, fs in os.walk(plan) for f in fs]
+    return [p for p in (plan, plan_check(plan)) if os.path.isfile(p)]
 
 
 def plan_problem(r, tid):
     """Why tid has no checked plan, or None: a plan file, and VERDICT: simplest (without simpler exists) in one of them."""
-    if not plan_files(r, tid, task_block(r, tid)):
-        return f"no plan (notes/{tid}-plan.md, -check.md, -design*, or \"Plan: <path>\" in its block)"
-    if not any(PLAN_VERDICT.search(text) for text in plan_texts(r, tid)):
-        return f"plan not checked: no \"VERDICT: simplest\" (the plan check, --out notes/{tid}-check.md)"
+    try:
+        files = plan_files(r, tid, task_block(r, tid))
+    except PlanError as exc:
+        return str(exc)
+    if not files:
+        return f"no plan (notes/{tid}-plan.md or \"Plan: <path>\" in its block)"
+    if not any(PLAN_VERDICT.search(text) for text in plan_texts(files)):
+        return 'plan not checked: no "VERDICT: simplest"'
     return None
 
 
@@ -486,7 +567,11 @@ def warn_old_plan(r, ids):
     """A caution, never a refusal (her 12-08): a plan whose newest file was last saved over PLAN_OLD_DAYS ago may
     no longer fit the code."""
     for tid in ids:
-        files = plan_files(r, tid, task_block(r, tid))
+        try:
+            files = plan_files(r, tid, task_block(r, tid))
+        except PlanError as exc:
+            print(exc)
+            continue
         days = (time.time() - max(map(os.path.getmtime, files))) / 86400 if files else 0
         if days > PLAN_OLD_DAYS:
             print(f"caution: {tid}'s plan is {days:.0f} days old; re-check it against the current code before launch")
@@ -498,9 +583,9 @@ def world_task(rest):
     return bool(tags) and all(t.strip() in WORLD_LINES for t in tags)
 
 
-def plan_texts(r, tid):
-    """The text of each readable file of tid's plan."""
-    for p in plan_files(r, tid, task_block(r, tid)):
+def plan_texts(files):
+    """The text of each readable plan file."""
+    for p in files:
         try:
             with open(p, encoding="utf-8", errors="replace") as f:
                 yield f.read()
@@ -606,9 +691,9 @@ def cmd_upnext(r, a):
 
 def mark_heads(lines, ids, agent):
     """Add the taking mark for agent to each id's head line in lines (edited in place). Returns (held, changed): the ids
-    agent holds now (an id it already holds counts) and whether any line changed."""
+    agent holds now (an id it already holds counts) and the ids whose lines changed."""
     today = date.today().isoformat()
-    held, changed = [], False
+    held, changed = [], []
     for tid in ids:
         hits = find_head(lines, tid)
         if len(hits) != 1:
@@ -632,8 +717,7 @@ def mark_heads(lines, ids, agent):
             l = l[: -len(" Open.")]
         lines[hits[0]] = f"{l} (taking, {today}, agent {agent})"
         held.append(tid)
-        changed = True
-        print(f"{tid}: marked")
+        changed.append(tid)
     return held, changed
 
 
@@ -659,15 +743,17 @@ def put_on_board(b, agent, held, model=None, tree=None, no_task=None):
 
 
 def take(r, ids, agent, model=None, tree=None, launch=False, readonly=None, files=None, no_task=None):
-    """Mark ids for agent in TASKS.md and put agent on the board; the one path start and launch share. A start with
-    nothing marked changes nothing (exit 1); a launch still puts the agent on the board, and exits 1 when a task was refused."""
+    """A launch needs every requested claim. A start can pick up any available subset."""
     text, eol = read(r.tasks)
     lines = text.split("\n")
     held, changed = mark_heads(lines, ids, agent)
+    required = len(ids) if launch else 1
+    if len(held) < required:
+        return 1
     if changed:
         write(r.tasks, "\n".join(lines), eol)
-    if not held and not launch:
-        return 1
+        for tid in changed:
+            print(f"{tid}: marked")
     b = r.board()
     mine = put_on_board(b, agent, held, model=model, tree=tree, no_task=no_task)
     if launch:
@@ -682,7 +768,7 @@ def take(r, ids, agent, model=None, tree=None, launch=False, readonly=None, file
     if gone:
         print(f"up next: dropped {', '.join(gone)}")
     print(f"board: {agent} on {mine['task'] or 'no task'}")
-    return 0 if len(held) == len(ids) or (held and not launch) else 1
+    return 0
 
 
 def cmd_start(r, a):
@@ -702,8 +788,28 @@ def retire_stale_on_tree(r, tree, exclude=None):
     return gone
 
 
+def launch_refusal(r, ids, tree, files, readonly=None, trivial=None):
+    """Ordered refusals shared by launch and the watch, which can suggest fixing a lone commit refusal."""
+    problems = []
+    if ids:
+        ends = ends_of(r, [])
+        for tid in ids:
+            if why := next(wait_problems(tid, ends["heads"].get(tid, ""), ends, single=False), None):
+                problems.append(("wait", f"Not launched: {tid}: {why}"))
+    if tree and not readonly:
+        if not trivial:
+            for t in ids:
+                if why := plan_problem(r, t):
+                    problems.append(("plan", f"Not launched: {t}: {why} (run the plan check first, or relaunch with --trivial \"<why>\" for a simple task)"))
+                elif why := uncommitted_plan_error(r.root, plan_files(r, t, task_block(r, t))):
+                    problems.append(("commit", f"Not launched: {t}: {why}"))
+        if why := overlap_refusal(r, tree, files):
+            problems.append(("overlap", why))
+    return problems
+
+
 def cmd_launch(r, a):
-    """The orchestrator's one call when it starts an agent: the board entry and, with --task, the taking marks."""
+    """Record only accepted launches. Bench tasks identify the run without reserving the work."""
     ids = [t.strip() for t in (a.task or "").split(",") if t.strip()]
     if len(a.names) > 1 and (ids or a.tree):
         print("--task and --tree go with one agent name")
@@ -723,45 +829,31 @@ def cmd_launch(r, a):
         ids = task_in_names(r, a.names + [a.tree or ""]) if len(a.names) == 1 else []
         print(f"launch: --task {ids[0]}, from the name or tree" if ids else
               "warning: a launch with no task: writing runs count by tree only (--task, or --no-task \"<why>\" to say why)")
-    if ids:
-        ends = ends_of(r, [])
-        for tid in ids:
-            if why := next(wait_problems(tid, ends["heads"].get(tid, ""), ends, single=False), None):
-                print(f"Not launched: {tid}: {why}")
-                return 2
     trivial = option_reason(a, "trivial", "Not launched")
     if trivial is None:
         return 2
-    if ids and a.tree and not readonly and not trivial:
-        for t in ids:
-            if why := plan_problem(r, t):
-                print(f"Not launched: {t}: {why} (run the plan check first, or relaunch with --trivial \"<why>\" for a simple task)")
-                return 2
-            if why := uncommitted_plan_error(r.root, plan_files(r, t, task_block(r, t))):
-                print(f"Not launched: {t}: {why}")
-                return 2
+    files = [] if bench_only else [f.strip() for f in (getattr(a, "files", None) or "").split(",") if f.strip()]
+    if problems := launch_refusal(r, ids, a.tree, files, readonly, trivial):
+        print(problems[0][1])
+        return 2
     if (ids or a.tree) and not readonly:
         warn_landed_in_pieces(r, ids)
         warn_old_plan(r, ids)
         if not retry_gate(r, ids, a.tree or a.names[0], a.diagnosis, getattr(a, "anita_ok", None)):
             return 2
-    files = [] if bench_only else [f.strip() for f in (getattr(a, "files", None) or "").split(",") if f.strip()]
-    if a.tree and not readonly:
-        why = overlap_refusal(r, a.tree, files)
-        if why:
-            print(why)
-            return 2
-    code = 0
+    claims = [] if bench_only else ids
     for name in a.names:
         if a.tree:
             retire_stale_on_tree(r, a.tree, exclude=name)
         if not ids and any(x["name"] == name for x in r.board()["agents"]):
             print(f"board: {name} already there")
             continue
-        code = take(r, ids, name, model=a.model, tree=a.tree, launch=True, readonly=readonly, files=files, no_task=no_task) or code
+        code = take(r, claims, name, model=a.model, tree=a.tree, launch=True, readonly=readonly, files=files, no_task=no_task)
+        if code:
+            return code
         run_history.record_launch(r.root, name, ids, a.tree, a.diagnosis, readonly, getattr(a, "anita_ok", None),
                                   no_task, trivial, bench_only=bench_only)
-    return code
+    return 0
 
 
 def overlap_refusal(r, tree, files):
@@ -1073,21 +1165,54 @@ def bare(line):
     return re.sub(r"[*`]", "", line).lstrip("#->  \t").strip().lower()
 
 
-def newest_report(r, tid):
-    """(record, its path under r.root) of the newest worker report for task tid, or (None, None); a "Code written"
-    progress report doesn't count."""
-    sys.path.insert(0, HERE)
+WORKER_KINDS = {kind for kind, _ in run_history.RUNNER_DIRS}
+
+
+def is_code_written(rec):
     import reports
-    import run_history
+    return bare(reports.first_line(rec)).startswith("code written")
+
+
+def closing_reports(r, tid):
+    """Newest worker report and subsequent agent reports in time order, each paired with its relative path."""
+    import reports
     box = reports.Box(r.root)
-    kinds = {k for k, _ in run_history.RUNNER_DIRS}
-    recs = [x for x in box.all() if x.get("task") == tid and x.get("kind") in kinds
-            and not str(x.get("text", "")).lstrip().startswith("Code written")]
-    if not recs:
-        return None, None
-    rec = recs[-1]
-    return rec, os.path.join("notes", "agent-reports", "" if os.path.exists(os.path.join(box.dir, rec["id"] + ".json")) else "read",
-                             rec["id"] + ".json")
+
+    def located(rec):
+        name = rec["id"] + ".json"
+        path = os.path.join(box.dir, name)
+        if not os.path.exists(path):
+            path = os.path.join(box.readdir, name)
+        return rec, os.path.relpath(path, r.root)
+
+    later = []
+    for rec in reversed(box.all()):
+        if rec.get("task") != tid or rec.get("kind") == "message" or is_code_written(rec):
+            continue
+        if rec.get("kind") in WORKER_KINDS:
+            return located(rec), later[::-1]
+        later.append(located(rec))
+    return (None, None), later[::-1]
+
+
+def newest_report(r, tid):
+    """Only the worker decides Fate, even when a builder reports later."""
+    worker, _ = closing_reports(r, tid)
+    return worker
+
+
+def fate_of(text):
+    """Last Fate line with its one-based report line number."""
+    lines = text.split("\n")
+    for n in range(len(lines), 0, -1):
+        line = bare(lines[n - 1])
+        if line.startswith("fate:"):
+            return n, line
+
+
+def fate_done(text):
+    fate = fate_of(text)
+    return fate is not None and fate[1][5:].strip() == "done"
 
 
 def open_work(r, tid, notes=None, tree=None):
@@ -1097,14 +1222,14 @@ def open_work(r, tid, notes=None, tree=None):
     rec, where = newest_report(r, tid)
     out = []
     if rec:
-        ls = [(n, bare(l)) for n, l in enumerate(str(rec.get("text", "")).split("\n"), 1)]
-        fates = [(n, l) for n, l in ls if l.startswith("fate:")]
-        if fates:
-            n, l = fates[-1]
+        text = str(rec.get("text", ""))
+        if fate := fate_of(text):
+            n, l = fate
             if l[5:].strip().startswith("left"):
                 out.append(f"the newest report ({where}, report line {n}) says {l!r}")
         else:
-            out += [f"the newest report ({where}, report line {n}) says {l[:80]!r}" for n, l in ls if l.startswith("not done")]
+            out += [f"the newest report ({where}, report line {n}) says {l[:80]!r}"
+                    for n, l in enumerate(map(bare, text.split("\n")), 1) if l.startswith("not done")]
     names = {os.path.join("notes", f"{tid}.md")} | ({os.path.normpath(notes)} if notes else set())
     roots = [r.root] + ([os.path.join(tree, "trainworld")] if tree else [])
     for p in sorted({os.path.normpath(os.path.join(root, nm)) for root in roots for nm in names}):
@@ -1146,6 +1271,11 @@ def finish(r, a, how):
     if err:
         print(err)
         return 1
+    if jobs := unfinished_jobs(None).get(a.id):
+        ids = " ".join(j["item"] for j in jobs)
+        print(f"{a.id} has unfinished jobs {ids}. Use rebuildq.py drop {ids} or rebuildq.py set <id> task "
+              '"T-..." to move each to an open task.')
+        return 1
     if how == "done":
         err = done_refusal(r, a, lines)
         if err:
@@ -1185,6 +1315,8 @@ def finish(r, a, how):
     write(r.archive, atext[:k] + entry + "\n" + atext[k:], aeol)
     del lines[i:j]
     freed = []
+    mentions = []
+    closed_id = re.compile(rf"\b{re.escape(a.id)}\b")
     for n, l in enumerate(lines):
         hm = HEAD.match(l)
         if hm:
@@ -1192,10 +1324,14 @@ def finish(r, a, how):
             if new != hm.group(3):
                 lines[n] = f"- {hm.group(1)} [{hm.group(2)}] {new}"
                 freed.append(hm.group(1))
+            if closed_id.search(new) or any(closed_id.search(field) for field in lines[n + 1:block_end(lines, n)]):
+                mentions.append(hm.group(1))
     write(r.tasks, "\n".join(lines), eol)
     print(f"{a.id}: archived")
     if freed:
         print(f"{{after:{a.id}}} dropped from {', '.join(freed)}")
+    if mentions:
+        print(f"Open tasks mentioning {a.id}: {', '.join(mentions)}")
 
     if slug:
         still = [l for l in lines if HEAD.match(l) and LTAG.search(l) and LTAG.search(l).group(1) == slug]
@@ -1245,7 +1381,7 @@ def finish(r, a, how):
         spec.loader.exec_module(req)
         hit = req.dismiss(os.path.join(r.root, "notes", "board-requests.json"), f"Anita declined {a.id}: {a.reason}", task=a.id)
         print(f"player requests: {', '.join(hit)} dismissed" if hit else f"player requests: no group matched to {a.id}")
-    print(f"Still to do by hand: grep TASKS.md for {a.id}; close a parent whose last stage this was; "
+    print("Still to do by hand: close a parent whose last stage this was; "
           "name other open tasks it also did; DECISIONS.md if a choice was made.")
     return 0
 
@@ -1504,7 +1640,7 @@ def cmd_check(r, a):
         if os.path.exists(path):
             n = len(read(path)[0].split("\n"))
             if n > cap:
-                problems.append(f"{name} is {n} lines (keep it to about 80-{cap})")
+                problems.append(f"{name} is {n} lines (keep it to at most {cap})")
     legacy = 0
     if os.path.exists(r.decisions):
         for n, l in enumerate(read(r.decisions)[0].split("\n"), 1):

@@ -4,7 +4,7 @@
 import { groundScale, packToLngLat } from "../game/coords";
 import type { MovePlanAnchor, MovePlanEdge, MovePlanNode, MovePlanView, TrackEdge, TrackNode, WorldView } from "../game/types";
 import { railsByPiece } from "../workers/railPolylines";
-import { toLocal } from "./geo";
+import { kAtY, toLocal } from "./geo";
 import type { RawStations } from "./lineAhead";
 import { drawnEdge } from "./networkEdges";
 import { platformShapeAt } from "./networkEval";
@@ -282,11 +282,13 @@ export function buildMovePlanDraw(w: WorldView | null, net: NetworkBuffers | nul
     const laidEdge = slotPiece !== undefined ? edgeById.get(slotPiece) : undefined;
     const edgePts = slotPiece !== undefined ? (localEdgePts.get(slotPiece) ?? net?.edgePts.get(slotPiece)) : undefined;
 
+    const way = anchor && platformWayLine(anchor.way, x, y, groundScale(y));
+    const lineOffs = way?.lineOffs;
     let sh0: PlatformShape;
     const ways: number[][] = [];
     if (anchor) {
       // (the sim's platform way, as an anchor of the drawn network takes its box line, platformLines.ts)
-      const line = platformWayLine(anchor.way, x, y, groundScale(y));
+      const line = way?.line;
       sh0 = line
         ? shapeFromPoints(worldLineToLocal(line, x, y, lx, ly, toLocalPt), halfM)
         : { mx: 0, my: 0, ax: Math.cos(heading) * halfM, ay: -Math.sin(heading) * halfM, phi: 0 };
@@ -308,8 +310,8 @@ export function buildMovePlanDraw(w: WorldView | null, net: NetworkBuffers | nul
     const end = !anchor && ways.length && laidEdge && edgePts ? { first: ways[0], pts: edgePts, atA: laidEdge.a === id } : undefined;
     // (T-5891: one box where the laid station is drawn as one, on its laid face, else the side it is drawn on)
     const drawnSide = (oldFlag & ST_ONE) === 0 ? 0 : (oldFlag & ST_ONE_NEG) !== 0 ? -1 : 1;
-    const one = drawnSide ? oneBox({ slotOffs, slots: laidNode?.slots, faces: laidNode?.faces }, () => drawnSide, (oldFlag & ST_TRAM) !== 0, end) : null;
-    const spans = one ? [one.span] : stationSpans(slotOffs, laidNode?.slots, (oldFlag & ST_SPAN) !== 0, end);
+    const one = drawnSide ? oneBox({ slotOffs, lineOffs, slots: laidNode?.slots, faces: laidNode?.faces }, () => drawnSide, (oldFlag & ST_TRAM) !== 0, end) : null;
+    const spans = one ? [one.span] : stationSpans(slotOffs, laidNode?.slots, (oldFlag & ST_SPAN) !== 0, end, lineOffs, laidNode?.faces);
     const sideFlag = one ? ST_ONE | (one.side < 0 ? ST_ONE_NEG : 0) : 0;
     for (const span of spans.length ? spans : [null]) {
       const { sh, half } = spanBox(sh0, perM, span);
@@ -352,7 +354,8 @@ export function movePlanStationShapeOf(raw: RawStations, i: number, project: Pro
   const flag = Math.round(raw.st[i * 3 + 2]);
   const one = (flag & ST_ONE) === 0 ? 0 : (flag & ST_ONE_NEG) !== 0 ? -1 : 1;
   const buf = { stationShape: raw.shape, stationAxis: raw.axis, stationLine: raw.line };
-  return stationShape(raw.st[i * 3], raw.st[i * 3 + 1], platformShapeAt(buf, i), raw.shape[i * 4 + 3] ?? 0, project, style, (flag & 1) !== 0, one, boxKind(flag));
+  const sh = platformShapeAt(buf, i), y = raw.st[i * 3 + 1];
+  return stationShape(raw.st[i * 3], y, sh, raw.shape[i * 4 + 3] ?? 0, project, style, (flag & 1) !== 0, one, boxKind(flag, kAtY(y + sh.my)));
 }
 
 /** Hit-test planned station boxes in `raw`, returning the station node id or -1. */

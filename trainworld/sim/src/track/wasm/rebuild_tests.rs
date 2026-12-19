@@ -2,7 +2,7 @@
 
 use super::*;
 use crate::track::lv::Lv;
-use crate::track::wasm::test_util::{api_bare as api, live};
+use crate::track::wasm::test_util::{api_bare as api, live, tool_station};
 
 /// A built 8 km run with a station 1 km from each end and a line over it, 3 pieces of track.
 fn run() -> (TrackApi, [u32; 2], u32) {
@@ -299,13 +299,13 @@ fn ramps_beyond_a_rebuilt_part() {
     route(&mut a, [1.0, n3000 as f64, 0.0, 0.0, 0.0], 3150.0);
     let joint = node_at(&a, 3150.0);
     route(&mut a, [1.0, joint as f64, 0.0, 0.0, 0.0], 6000.0);
-    assert_eq!(a.add_station(1, n3000, 0.0, 0.0, 200, "S0".into()), 0, "{}", a.issue_kinds());
+    let s0 = tool_station(&mut a, n3000, 200, "S0");
     let e0 = live(&a).into_iter().find(|&e| ends_of(&a, e).contains(&n3000) && !ends_of(&a, e).contains(&joint)).unwrap();
     assert_eq!(a.add_station(3, e0, 500.0, 0.0, 200, "S1".into()), 0, "{}", a.issue_kinds());
     let s1 = node_at(&a, 500.0);
     assert_eq!(a.set_tracks_way(&[e0, e0], &[0, 1], &[3, 3]), 0, "{}", a.issue_kinds());
     let line = a.new_line_id();
-    assert_eq!(a.set_line_with_trains(line, &[s1, n3000], 2, 1, 0, 30.0, 180.0, 0, 0, "Test".into()), 0, "{}", a.issue_kinds());
+    assert_eq!(a.set_line_with_trains(line, &[s1, s0], 2, 1, 0, 30.0, 180.0, 0, 0, "Test".into()), 0, "{}", a.issue_kinds());
     assert_eq!(a.construct_all(), 0, "{}", a.issue_kinds());
     assert_eq!(a.w.net.node_ports[joint as usize].n, 2, "a plain joint");
     // T-4518: S1 on e0, the part between it and S0 at e0's end picked
@@ -394,13 +394,13 @@ fn ramps_beyond_a_rebuilt_part() {
     assert_eq!(a.add_route(&ends, &[], 2, false), 0, "{}", a.issues());
     let node_at = |a: &TrackApi, x: f64| (0..a.w.net.node_count() as u32).find(|&n| a.w.net.node_ok(n) && (a.w.net.node_x[n as usize] - x).abs() < 0.5).unwrap();
     let t = node_at(&a, 0.0);
-    assert_eq!(a.add_station(1, t, 0.0, 0.0, 200, "T".into()), 0, "{}", a.issues());
+    let st_t = tool_station(&mut a, t, 200, "T");
     let e = live(&a)[0];
     assert_eq!(a.set_tracks_way(&[e, e], &[0, 1], &[3, 3]), 0, "{}", a.issues());
     assert_eq!(a.add_station(3, e, 3850.0, 0.0, 200, "S".into()), 0, "{}", a.issues());
     let s = node_at(&a, 3850.0);
     let line = a.new_line_id();
-    assert_eq!(a.set_line_with_trains(line, &[t, s], 2, 1, 0, 30.0, 180.0, 0, 0, "Test".into()), 0, "{}", a.issue_kinds());
+    assert_eq!(a.set_line_with_trains(line, &[st_t, s], 2, 1, 0, 30.0, 180.0, 0, 0, "Test".into()), 0, "{}", a.issue_kinds());
     assert_eq!(a.construct_all(), 0, "{}", a.issue_kinds());
     // T-4518: S on the track, the part from T to it picked; past S, 48 m to the loose end
     let (mid, k) = between(&a, 2000.0);
@@ -530,11 +530,15 @@ fn a_run_at_ground_and_on_bridges_goes_down_whole() {
 fn one_refused_piece_does_not_leave_the_rest_ramping_at_every_node() {
     let (mut a, st, line) = wet_run(true);
     let edges = run_edges(&a);
+    let _ = crate::track::scans::take_steps();
     let q = a.rebuild_quote(&edges, &st, -1.0, 0, 0);
+    let dry_calls = crate::track::scans::take_steps().into_iter().find(|s| s.name == "tw.dry").map_or(0, |s| s.calls);
     let refused: Vec<u32> = q[5..5 + q[3] as usize].iter().map(|&e| e as u32).collect();
     let x = |n: u32| a.w.net.node_x[n as usize] - a.from_lonlat(-73.985, 40.758)[0];
     let crossing = |e: u32| x(a.w.net.edge_a[e as usize]) < 2500.0 && x(a.w.net.edge_b[e as usize]) > 2500.0;
     assert!(refused.len() == 1 && crossing(refused[0]), "only the piece over the tunnel: {refused:?} {}", a.issue_kinds());
+    let has_corners = a.w.net.edge_data(refused[0]).is_some_and(|d| !d.pis.is_empty() || !d.thru.is_empty());
+    assert_eq!(dry_calls, 2 + u64::from(has_corners) + 1, "rounds + solo pass 1 (corners={has_corners}) + price, no pass-2 retry");
     let before: Vec<Vec<i8>> = edges.iter().map(|&e| levels(&a, e)).collect();
     assert_eq!(a.rebuild_pieces(&edges, &st, -1.0, 0, 0), 0, "{}", a.issue_kinds());
     assert_eq!(a.last_skipped() as usize, refused.len());
@@ -703,7 +707,8 @@ fn rebuilds_between_rail_and_tram() {
     let k0 = a.part_at(e0, 500.0, 0.0);
     assert_eq!(a.set_parts_kind(&[e0], &[k0], 3), 0, "{}", a.issue_kinds());
     let west = live(&a).into_iter().find(|&e| a.w.net.edge_kind[e as usize] == TrackKind::Tram).unwrap();
-    assert!((a.w.net.edge_len[west as usize] - 880.0).abs() < 2.5, "to 20 m short of the platform: {}", a.w.net.edge_len[west as usize]);
+    let run = crate::track::loops::loop_run_out(TrackKind::Regular);
+    assert!((a.w.net.edge_len[west as usize] - (900.0 - run)).abs() < 2.5, "to {run} m short of the platform: {}", a.w.net.edge_len[west as usize]);
     assert_eq!(live(&a).len(), edges.len() + 1);
     assert!(!a.w.net.tram_stop(st[0]) && a.w.net.platform_len(st[0]) == 200 && !a.line_tram(line));
     assert_eq!(a.undo(), 0);
@@ -773,7 +778,8 @@ fn t4518_parts_between_stations_go_single_and_up_in_one_undo() {
     assert!((own[3] - own[2] - a.w.net.edge_len[single as usize]).abs() < 0.5, "{own:?}");
     assert_eq!(ends_of(&a, single), [own[4] as u32, own[5] as u32]);
     assert_eq!(a.part_marks(single), vec![a.w.net.edge_len[single as usize]]);
-    assert!((a.w.net.edge_len[single as usize] - (3000.0 - 2.0 * 120.0)).abs() < 2.5, "{}", a.w.net.edge_len[single as usize]);
+    let run = crate::track::loops::loop_run_out(TrackKind::Regular);
+    assert!((a.w.net.edge_len[single as usize] - (3000.0 - 2.0 * (100.0 + run))).abs() < 2.5, "{}", a.w.net.edge_len[single as usize]);
     assert_eq!(live(&a).len(), whole.len() + 2);
     assert!(st.iter().all(|&n| a.w.net.node_tracks(n) == 2), "every station keeps its double track");
     assert!(!a.w.net.line_broken[line as usize]);
@@ -812,12 +818,12 @@ fn t5009_wider_track_to_double_and_single() {
 
     // 1. Blueprint 4-track piece with two anchor stations and a rail line -> Double, undo, then Single, undo
     let mut a = api();
-    let ends = [0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 6000.0, 0.0, 0.0];
-    assert_eq!(a.add_route(&ends, &[], 4, false), 0, "{}", a.issues());
+    assert_eq!(a.add_route(&[0.0, 0.0, -500.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0], &[], 1, false), 0, "{}", a.issues());
+    assert_eq!(a.add_route(&[0.0, 0.0, 6000.0, 0.0, 0.0, 0.0, 0.0, 6500.0, 0.0, 0.0], &[], 1, false), 0, "{}", a.issues());
     let n0 = (0..a.w.net.node_count() as u32).find(|&n| a.w.net.node_ok(n) && a.w.net.node_x[n as usize].abs() < 1.0).unwrap();
     let n1 = (0..a.w.net.node_count() as u32).find(|&n| a.w.net.node_ok(n) && (a.w.net.node_x[n as usize] - 6000.0).abs() < 1.0).unwrap();
-    assert_eq!(a.add_route(&[1.0, n0 as f64, 0.0, 0.0, 0.0, 0.0, 0.0, -500.0, 0.0, 0.0], &[], 1, false), 0, "{}", a.issues());
-    assert_eq!(a.add_route(&[1.0, n1 as f64, 6000.0, 0.0, 0.0, 0.0, 0.0, 6500.0, 0.0, 0.0], &[], 1, false), 0, "{}", a.issues());
+    let ends = [1.0, n0 as f64, 0.0, 0.0, 0.0, 1.0, n1 as f64, 6000.0, 0.0, 0.0];
+    assert_eq!(a.add_route(&ends, &[], 4, false), 0, "{}", a.issues());
     let e = piece_at(&a, 3000.0, 0.0);
     for n in [n0, n1] {
         let mut conns = a.w.net.conns_at(n).to_vec();
@@ -885,7 +891,8 @@ fn t5009_wider_track_to_double_and_single() {
     let (e1, e2) = (piece_at(&b, 1000.0, 0.0), piece_at(&b, 3000.0, 0.0));
     for e in [e1, e2] {
         let mut d = b.w.net.edge_data(e).unwrap();
-        d.tracks = Tracks::from_recs((0..4).map(|s| TrackRec { key: s as u8, way: [WAY_BA, WAY_BA, WAY_AB, WAY_AB][s], partner: None, join: [Join::Auto; 2], end: [0; 2], planned: false, held: false, set: true, opened: 0, off: None }).collect());
+        d.tracks = Tracks::from_recs((0..4).map(|s| TrackRec { key: s as u8, way: [WAY_BA, WAY_BA, WAY_AB, WAY_AB][s], partner: None, join: [Join::Auto; 2], end: [0; 2], planned: false, held: false, set: true, off: None }).collect());
+        // T-6583: The rebuild fixture replaces the four track records.
         assert_eq!(b.run(Op::Edge { id: e, data: Some(d) }), 0, "{}", b.issues());
     }
     let at = PlatformsAt([0, 3, 1, 2].into_iter().map(|key| PlatformAt::On { piece: e1, key, along: crate::track::net::Where::End(1), face: 0 }).collect());

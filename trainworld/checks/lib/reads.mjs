@@ -4,6 +4,7 @@
 //   SEE:   what a player can see on screen, as shown (strings verbatim, keyed by their visible label)
 //   STATE: named reads of game state for asserts where the screen is not enough; never for outside agents
 // The map's own projection (window.tw.map, MapLibre) converts lon/lat and page pixels, so both are exact.
+// Game functions come from window.tw so reads also work on production builds without /src imports.
 
 /** @typedef {[number, number]} LngLat */
 
@@ -63,7 +64,8 @@ export const SEE = {
     const bar = document.querySelector('.tool-bar');
     const pressed = {};
     for (const b of bar ? bar.querySelectorAll('button[aria-pressed]') : []) pressed[b.getAttribute('aria-label')] = b.getAttribute('aria-pressed') === 'true';
-    const seg = bar ? [...bar.querySelectorAll('.group:not(.levels):not(.tb-count):not(.tb-kind) > button.on')].map((b) => b.innerText.trim()) : [];
+    const typeBtn = bar?.matches('.track-bar') ? bar.querySelector('.tb-types > button[aria-pressed="true"]') : null;
+    const seg = typeBtn ? [typeBtn.getAttribute('aria-label') ?? ''] : bar ? [...bar.querySelectorAll('.group:not(.levels):not(.tb-count):not(.tb-kind):not(.tb-types) > button.on')].map((b) => b.innerText.trim()) : [];
     const advBtn = bar?.querySelector('button.tb-advanced');
     const steppers = {};
     for (const st of bar ? bar.querySelectorAll('.stepper') : []) {
@@ -115,17 +117,15 @@ export const SEE = {
       on: lim.querySelector('button[aria-pressed]')?.getAttribute('aria-pressed') === 'true',
       value: txt(lim.querySelector('.stepper .v')) || null,
     } : null;
-    const addTrack = buttons.find((b) => b.label === 'Add a track') ?? null;
     const rebuild = buttons.find((b) => b.label === 'Rebuild') ?? null;
     return {
       count: txt(bar.querySelector('.count')),
-      length: txt(bar.querySelector(':scope > .num')),
+      length: txt(bar.querySelector('.bp-row > .num')),
       pressed,
       buttons,
       tracks,
       addSide,
       limit,
-      addTrack: addTrack ? { disabled: addTrack.disabled, tip: addTrack.tip } : null,
       rebuild: rebuild ? { disabled: rebuild.disabled, tip: rebuild.tip } : null,
     };
   },
@@ -249,6 +249,16 @@ export function formatInvariant(b) {
 }
 
 export const STATE = {
+  // A panel refusal can precede navigation or return to the menu. A posted refusal also sets lastLoad to file.
+  fileReady: ({ started, post }) => {
+    const tw = window.tw;
+    const file = tw?.client?.lastLoad?.from === 'file';
+    if (file && tw.world.value?.save.lines.length > 0 && tw.tools) return true;
+    const refused = (!post && document.querySelector('.start-menu .start-refused')?.textContent)
+      || ((!post || file) && tw?.noticeLog?.findLast(n => n.bad && n.at >= started)?.text);
+    if (refused) throw new Error(`Save refused: ${refused}`);
+    return false;
+  },
   /** the page is up: the world, the tools and the demand client exist (`?nodemand=1` starts no client) */
   ready: () => !!(window.tw?.world?.value && window.tw.tools && (window.twDemand?.client || /[?&]nodemand=1/.test(location.search))),
   /** the camera */
@@ -320,19 +330,16 @@ export const STATE = {
   },
   /** the selection */
   selection: () => window.tw.selection.value ?? null,
-  /** T-5151: current blueprint/track selection (bpPicked) on dev Vite; null if unavailable */
-  picked: async () => {
-    try {
-      const bp = await import('/src/game/blueprintPick.ts');
-      const p = bp.bpPicked.peek();
-      return {
-        edges: [...(p.edges ?? [])],
-        stations: [...(p.stations ?? [])],
-        nodes: p.nodes ? [...p.nodes] : null,
-        built: !!p.built,
-        tracks: p.tracks ? p.tracks.map((t) => ({ edge: t.edge, slot: t.slot })) : null,
-      };
-    } catch { return null; }
+  /** T-5151: current blueprint/track selection (bpPicked) */
+  picked: () => {
+    const p = window.tw.bpPicked.peek();
+    return {
+      edges: [...(p.edges ?? [])],
+      stations: [...(p.stations ?? [])],
+      nodes: p.nodes ? [...p.nodes] : null,
+      built: !!p.built,
+      tracks: p.tracks ? p.tracks.map((t) => ({ edge: t.edge, slot: t.slot })) : null,
+    };
   },
   /** T-5151: pending built moves (MovePlan), or null when none */
   movePlan: () => {
@@ -364,10 +371,9 @@ export const STATE = {
    * an underground piece), the map's pick with Select. The passing point nearest `frac`, within 0.3 of it, is returned
    * with the `frac` it is at. When none passes: the point at `frac` with `onMap` false and `cover` naming what is there
    * (lib/actions pans to it). */
-  trackPoint: async (arg) => {
+  trackPoint: (arg) => {
     const { edge, slot = null, frac = 0.5 } = arg ?? {};
-    const [{ slotLines }, { pointAlong }, { trackAt, SLOP_PX }, { trackUnder }, { tool }] = await Promise.all(
-      ['/src/map/trackStrokes.ts', '/src/map/stationSnap.ts', '/src/map/pick.ts', '/src/map/trackPick.ts', '/src/game/ui.ts'].map((u) => import(u)));
+    const { slotLines, pointAlong, trackAt, SLOP_PX, trackUnder, tool } = window.tw;
     const tw = window.tw, ov = tw.overlay, m = tw.map, w = tw.world.value, tk = tw.tools, n = tk?.pickNet ?? tw.renderer?.net;
     // (snap sets the tool's alternatives as a pointer move would; a read leaves them as they were)
     const taken = tool.peek() === 'select' ? (px, py) => trackAt(ov, px, py) : (px, py, [lng, lat]) => {
@@ -408,9 +414,9 @@ export const STATE = {
   },
   /** T-5151: read-only snap-target lngLat aim hints for nodes and edges (including per-slot coordinates for multi-track
    * bundles, 2-click crossovers, rail waypoints, and splits), on track as drawn (as trackPoint, without its hit-tests). */
-  snapTargets: async (arg) => {
+  snapTargets: (arg) => {
     const { edge = null, near = null, frac = 0.5, limit = 30 } = arg ?? {};
-    const [{ slotLines }, { pointAlong }] = await Promise.all(['/src/map/trackStrokes.ts', '/src/map/stationSnap.ts'].map((u) => import(u)));
+    const { slotLines, pointAlong } = window.tw;
     const tw = window.tw, w = tw.world.value, n = tw.tools?.pickNet ?? tw.renderer?.net;
     if (!w) return { nodes: [], edges: [] };
     const stByNum = new Map(w.save.stations.map((s) => [s.num, s]));
@@ -530,10 +536,10 @@ export const STATE = {
    * and the riders demand's hold turned away at its stops over the day (`arrive` less `board`, every period).
    * T-5910: demand is read for the kind of day the panel counted (`kinds`: yesterday's and today's at the line, as
    * `dayNote` works it out), not the day shown in the top bar; null when the 24 hours span two kinds of day */
-  ridersVsDemand: async () => {
+  ridersVsDemand: () => {
     const d = window.twDemand, w = window.tw.world.value;
     if (!d?.days || !w) return null;
-    const [{ today }, { kindIn, lineCountry }, { lineSeconds }] = await Promise.all([import('/src/game/today.ts'), import('/src/game/holidays.ts'), import('/src/game/clock.ts')]);
+    const { today, kindIn, lineCountry, lineSeconds } = window.tw;
     const shown = today.value, days = d.days();
     const out = {};
     for (const l of w.save.lines) {
@@ -583,52 +589,48 @@ export const STATE = {
     if (typeof b[method] !== 'function') throw new Error(`Unknown bridge method: ${method}`);
     return arg === undefined ? b[method]() : b[method](arg);
   },
-  /** T-4542, T-5507: Add a track's price on the selection bar for a pick of the save's `n` longest runs of double track
-   * (`addTrackPieces` filters them), timed: the `addTrack` question (`side: 0`) from its post to its answer, its own time
-   * in the worker (`work`: the answer's `ms`; the rest of its time is waiting behind the worker's other messages), and
-   * the pick to the answer (the bar's 300 ms rest included). Sets the pick; the Select tool must be in hand (`act.tool('select')`). */
-  doubleUpPricing: async ({ n = 20, waitMs = 120000 } = {}) => {
+  /** T-6959: the Rebuild quote of a big pick, timed: the `n` built pieces whose middles are nearest (`lng`, `lat`) and the
+   * built stations on them are picked, level +1 is chosen on the selection bar as a player does, and the `rebuildQuote`
+   * question is timed from its post to its answer (`work`: the answer's `ms`, its own time in the worker; the rest is
+   * waiting behind the worker's other messages) with the answer's price, pieces changed and pieces refused. Sets the
+   * pick; the Select tool must be in hand (`act.tool('select')`). */
+  rebuildQuotePricing: async ({ n = 500, lng = 139.75, lat = 35.65, waitMs = 300000 } = {}) => {
     const tw = window.tw, w = tw.world.value, c = tw.client;
-    const bp = await import('/src/game/blueprintPick.ts');
-    const ok = (e) => e.tracks === 2 && e.kind !== 4;
-    const family = (e) => (e.hsr ? 1 : e.kind === 4 ? 3 : e.kind ? 2 : 0);
-    const at = new Map();
-    for (const e of w.edges) for (const k of [e.a, e.b]) { if (!at.has(k)) at.set(k, []); at.get(k).push(e); }
-    const seen = new Set(), runs = [];
-    for (const e0 of w.edges) {
-      if (!ok(e0) || seen.has(e0.id)) continue;
-      const run = [e0];
-      seen.add(e0.id);
-      for (let i = 0; i < run.length; i++) for (const k of [run[i].a, run[i].b]) {
-        const here = at.get(k) ?? [];
-        const o = here.length === 2 ? here.find((x) => x !== run[i]) : undefined;
-        if (o && ok(o) && family(o) === family(run[i]) && !seen.has(o.id)) { seen.add(o.id); run.push(o); }
-      }
-      runs.push({ edges: run.map((e) => e.id), m: run.reduce((s, e) => s + (e.lengthM ?? 0), 0), built: run.every((e) => e.built) });
-    }
-    runs.sort((a, b) => b.m - a.m || a.edges[0] - b.edges[0]);
-    const pick = runs.slice(0, n);
-    const asked = new Map(), times = [], work = [];
+    const k = Math.cos((lat * Math.PI) / 180);
+    const mid = (e) => { const a = w.nodes.get(e.a), b = w.nodes.get(e.b); return a && b ? Math.hypot(((a.lng + b.lng) / 2 - lng) * k, (a.lat + b.lat) / 2 - lat) : Infinity; };
+    const pick = w.edges.filter((e) => e.built).map((e) => ({ id: e.id, a: e.a, b: e.b, d: mid(e) })).filter((e) => e.d < Infinity)
+      .sort((x, y) => x.d - y.d || x.id - y.id).slice(0, n);
+    const nodes = new Set(pick.flatMap((e) => [e.a, e.b]));
+    const stations = w.save.stations.filter((s) => s.built && nodes.has(Number(s.num))).map((s) => Number(s.num));
+    const asked = [], times = [], work = [], answers = [];
     const post = c.post, arrive = c.arrive;
-    c.post = function (msg, tr) { if (msg.kind === 'query' && msg.q?.what === 'addTrack' && msg.q?.side === 0) asked.set(msg.seq, performance.now()); return post.call(this, msg, tr); };
-    c.arrive = function (msg) { if (msg.kind === 'answer' && asked.has(msg.seq)) { times.push(performance.now() - asked.get(msg.seq)); work.push(msg.ms ?? NaN); } return arrive.call(this, msg); };
-    const p = { edges: pick.flatMap((r) => r.edges), stations: [], ...(pick.every((r) => r.built) ? { built: true } : {}) };
-    const t0 = performance.now();
-    bp.bpPicked.value = p;
-    const want = bp.addTrackPieces(p).length ? 1 : 0;
-    try {
-      while (times.length < want && performance.now() - t0 < waitMs) await new Promise((r) => setTimeout(r, 50));
-    } finally { c.post = post; c.arrive = arrive; }
-    const wallMs = performance.now() - t0;
-    await new Promise((r) => setTimeout(r, 100));
-    const btn = document.querySelector('.blueprint-bar path[d^="M1.5 3h13M1.5 6h13M8 9v6"]')?.closest('button');
-    const r0 = (x) => Math.round(x * 10) / 10;
-    return {
-      stations: w.save.stations.length, edges: w.edges.length, doubleRuns: runs.length,
-      runs: pick.map((r) => ({ km: r0(r.m / 1000), pieces: r.edges.length })), asked: want, answered: times.length,
-      sumMs: r0(times.reduce((s, x) => s + x, 0)), maxMs: r0(Math.max(0, ...times)), wallMs: r0(wallMs), each: times.map(r0),
-      workSumMs: r0(work.reduce((s, x) => s + x, 0)), workMaxMs: r0(Math.max(0, ...work)), work: work.map(r0),
-      button: btn ? { disabled: btn.disabled, tip: btn.dataset.tip ?? null } : null,
+    c.post = function (msg, tr) { if (msg.kind === 'query' && msg.q?.what === 'rebuildQuote') asked.push([msg.seq, performance.now()]); return post.call(this, msg, tr); };
+    c.arrive = function (msg) {
+      const at = msg.kind === 'answer' ? asked.find(([s]) => s === msg.seq) : null;
+      if (at) {
+        times.push(performance.now() - at[1]); work.push(msg.ms ?? NaN);
+        const d = msg.data && msg.data.length ? msg.data.subarray(1, 1 + msg.data[0]) : null;
+        answers.push(d ? { price: d[0], changed: d[1], stations: d[2], refused: d[3] } : null);
+      }
+      return arrive.call(this, msg);
     };
+    const t0 = performance.now();
+    try {
+      tw.bpPicked.value = { edges: pick.map((e) => e.id), stations, built: true };
+      const levelBtn = '.blueprint-bar .bp-levels button[aria-label="Level +1"]';
+      while (!document.querySelector(levelBtn) && performance.now() - t0 < 10000) await new Promise((r) => setTimeout(r, 50));
+      const btn = document.querySelector(levelBtn);
+      if (!btn) throw new Error('the selection bar has no Level +1 button');
+      const t1 = performance.now();
+      btn.click();
+      while (!answers.length && performance.now() - t1 < waitMs) await new Promise((r) => setTimeout(r, 50));
+      const wallMs = performance.now() - t1;
+      const r0 = (x) => Math.round(x * 10) / 10;
+      return {
+        stations: w.save.stations.length, edges: w.edges.length, picked: pick.length, pickedStations: stations.length,
+        asked: asked.length, answered: answers.length, answer: answers[0] ?? null,
+        questionMs: r0(times[0] ?? NaN), workMs: r0(work[0] ?? NaN), wallMs: r0(wallMs),
+      };
+    } finally { c.post = post; c.arrive = arrive; }
   },
 };

@@ -231,13 +231,13 @@ pub const MEDICAL_ROW: Purpose = Purpose {
     ..OUTING
 };
 /// T-263: each attraction's visits (`beside_with`), at social's timing, any day (notes/T-263.md);
-/// the chance halves every 10 km. An away day has visitors in town.
+/// the chance halves every 5 km. An away day has visitors in town.
 pub const ATTRACTIONS_ROW: Purpose = Purpose {
     key: "attractions",
     out: SOCIAL_ROW.out,
     ret: SOCIAL_ROW.ret,
     rate: 1.0,
-    decay_m: 14427.0,
+    decay_m: 7213.0,
     draw: Draw::Spread,
     few: true,
     day_rate: SOCIAL_ROW.day_rate,
@@ -250,7 +250,7 @@ pub const ATTRACTIONS_ROW: Purpose = Purpose {
 /// The regional market's longer trips (`intercity.rs`): one share for both ways.
 pub const LONGER_ROW: Purpose = Purpose {
     key: "longer",
-    out: [0.20, 0.35, 0.25, 0.15, 0.05],
+    out: [0.30, 0.35, 0.20, 0.10, 0.05],
     fan_share: 0.0,
     day_rate: [1.69, 1.48],
     away: 1.0,

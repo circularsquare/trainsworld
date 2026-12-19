@@ -26,19 +26,28 @@ Generate **total** all-mode trips, then let the player's network earn rail's sha
   landmass), never over the zone list, so adding a zone moves only the trips that went where it now
   is:
   - *ground*: `0.107 x s` departures, weight
-    `a_j x b x onset(25-50 km) x (1 - onset(300-700 km)) x max(d, 25)^-2.37` (T-1603: the tail's
-    window, so the ground is gone past 700 km; its normaliser is the plain curve, so the
-    dropped trips are not given back to nearer places);
+    `a_j x b_g x onset(25-50 km) x (1 - handover(300-700 km)) x max(d, 25)^-2.37` (T-1603 / T-6732:
+    `handover` is a smoothstep `3x^2 - 2x^3` in log distance over `tail_onset_km`, so the ground is
+    gone past 700 km; its normaliser is the plain curve, so the dropped trips are not given back to
+    nearer places);
   - *tail*: `0.00473 x s x u^0.503 / 1.2413` departures, weight
-    `a_j x u_j^0.75 x min(y_j / y_i, 1) x b x onset(300-700 km) x max(d, 171)^-0.703`;
+    `a_j x u_j^0.75 x min(y_j / y_i, 1) x b_t x handover(300-700 km) x max(d, 171)^-0.703`;
 
   with `s = min(y / y_US, 1)^0.7` (GDP per head at PPP), `u` the people of the site's H3 r5 cell
   over 100,000, `a_j` people times `s_j` (inside a pack its `population + 2 x jobs`, rescaled to
-  the pack's people), and `b` 1 within a country, else `max(floor, 0.26 x min(y_i / y_US, 1)^1.5)`
-  where `floor` is `border_floors["A|B"]` if listed in `pipeline/longhaul.json`, else `open_area_border`
-  (0.5) between two countries of `open_area` (the EU 27, Norway, Iceland, Switzerland, Liechtenstein
-  and the UK, by the rows' `country`; all 32 codes in `pipeline/longhaul.json`, copied into
-  `registry.market.rule`), else 0. Each 6 km zone's two normalisers are computed offline at its centre.
+  the pack's people), and pair factors `(b_g, b_t)`:
+  - **within a country** (T-6732, `domestic` in `pipeline/longhaul.json`, flattened into
+    `registry.market.rule` as `domestic` and `domestic_by_country`): the origin country's `[kR, kT]`
+    multiplies the ground and far parts after the normalisers (US `[0.910, 2.001]`, Japan
+    `[0.802, 1.833]`, Europe's 32 `open_area` countries `[1.149, 3.899]`,
+    and the US-Japan blend `[0.856, 1.917]` everywhere else). Each zone file stores the domestic share
+    of its ground and far normalisers (`zone_dg`, `zone_dt`) so its total departures (`dep`) and
+    "elsewhere" residual scale by the same domestic levels;
+  - **across a border**: `b_g = b_t = max(floor, 0.26 x min(y_i / y_US, 1)^1.5)`
+    where `floor` is `border_floors["A|B"]` if listed in `pipeline/longhaul.json`, else `open_area_border`
+    (0.5) between two countries of `open_area` (the EU 27, Norway, Iceland, Switzerland, Liechtenstein
+    and the UK, by the rows' `country`; all 32 codes in `pipeline/longhaul.json`, copied into
+    `registry.market.rule`), else 0. Each 6 km zone's two normalisers are computed offline at its centre.
 - **Closed borders** (T-4634): `b` is 0 between two countries `pipeline/borders.json` gives a commute factor of
   0 (the two Koreas, India and Pakistan, Ukraine with Russia and Belarus, Armenia with Azerbaijan and Turkey,
   Azerbaijan with Georgia and Russia, Algeria and Morocco, Finland and Russia), which reach the market as the world's `closed`
@@ -59,40 +68,17 @@ Generate **total** all-mode trips, then let the player's network earn rail's sha
   takes them 5x, not 100x; the table carries those factors as a third part of the pair's entry. A change composes
   every part again, so every network's trips are calculated again, as after a fare change; one during that starts them
   again at once.
-- **The long-trip pull** (T-3240, `pipeline/market_pull.json`, `"on": true` from the 2026-11-12 world
-  rebuild, which rebuilt every pack's market file with it, so packs, rows and registry rule never mix
-  with and without it): a destination place's
-  attraction, ground and tail alike, is times `1 + (exp(gamma x px) - 1) x fade(300-700 km)`, the tail's own
-  window: the pull fills the 300-700 km valley between the two curves and leaves trips under 300 km as they
-  are (Berlin - Hamburg, Rome - Naples, Madrid - Valencia, Istanbul - Ankara were at or over their
-  published figures without it; Warsaw - Kraków and Warsaw - Tricity stay under theirs). A local factor,
-  `near_gamma` (T-3254, Anita 2026-11-12, "a very slight poland-only pull"): within Poland a place's
-  attraction is also times `1 + (exp(0.2 x px) - 1)` at every distance, unfaded, for its own residents
-  (Warsaw 1.7x), added to the pull above: Warsaw - Kraków 3.6k -> 5.1k a weekday both ways, under its
-  7.2k by rail alone in H1 2019. `px`, its
-  *excess*, is how much more important the place is than its people say: the best Natural Earth 10m
-  populated-places `scalerank` inside its zone's outline against the rank a place of its people has
-  (`19.76 - 1.00 ln(people)` since T-4065's rewrite of the table on 2026-11-29, over 4,915 zones; it was `20.80 - 1.08`), clipped to 0-3. Trimmed for map balance: the cap of 3 shrinks on a log
-  scale from 5M people within 300 km of the centre (own included) to none at 0.5M (Darwin, Anchorage,
-  Reykjavík go to 0, Auckland to 2.3); Leh and Magong (Penghu) are set to 0 by hand. Beach and resort towns
-  (`pipeline/market_resorts.json`: Wikidata's seaside resorts and resort towns and Wikipedia's
-  seaside-resorts categories) give their place at least `1.5 x min(1, their people's share / 0.1)`.
-  `gamma` is 0.6 within a country (China's 0.6 of that, 0.36), 0.25 across a border (FR24 airport
-  pairs); residents of the US, Japan, the UK and Korea see no pull (their pairs fit without), nor do
-  Russia's and Turkey's (their 300 km+ trips are over the published figures without it). Today's values are
-  T-3240's fit, every checked pair and national 300 km+ rate at or under its published figure (Anita,
-  2026-11-12; notes/T-3240.md section 7), until the refit's world pass. The refit (T-5960,
-  `pipeline/longtrip_fit.py`; Anita 2026-12-09 and 12-12) reads every published count as a floor for long trips,
-  never a ceiling (the pair rows of `pipeline/survey_targets.json`): `gamma` is the least value at which every
-  anchor is met, on the 300-700 km window, whose start moves (never under 250 km) only when that would need a gamma
-  over 3. An anchor is an all-mode pair row within a country with the pull that the pull reaches: at least a quarter
-  of its fade (400 km on today's window). An all-mode row nearer than that, and a row of fewer modes, is a floor the
-  fit reports, never an anchor (Madrid - Valencia at 302 km gets 0.5% of the pull and would take gamma to 2.6,
-  Madrid - Barcelona to 13 times its count; Anita 2026-12-12). `open_area_border` is then the least value at which at least 3 in 4 of the open area's cross-border
-  pair rows (partial-mode counts included) are met, a soft minimum so one outlier does not set it for all of
-  Europe, and never under today's; `gamma` is fitted once more under it, with no third pass. The normalisers carry it over the world field (each r5 cell its place's excess, by
-  outline), so each origin's departures are kept and only where they go changes. `pipeline/market_pull.py`
-  rebuilds the excess table, `pipeline/market_resorts.py` the resort list.
+- **The resort factor** (T-6732, replacing T-3240's big-city pull and T-3254's Poland near pull;
+  `pipeline/market_pull.json`, `"on": true`): beach and resort towns (`pipeline/market_resorts.json`:
+  Wikidata's seaside resorts and resort towns and Wikipedia's seaside-resorts categories) give their
+  place an excess `px = 1.5 x min(1, resort towns' people / its people / 0.1)` (319 places in 64
+  countries). On the far (tail) part only, unfaded, a resort destination's attraction is times
+  `exp(gamma x px)`: `gamma` is `0.6` within a country and `0.25` across a border; residents of the
+  US, Japan, the UK, Korea, Russia and Turkey see none (`off`). The tail normaliser carries it over
+  the world field (each r5 cell its place's excess, by outline), so each origin's departures are
+  kept and only where far trips go changes. `pipeline/market_pull.py` rebuilds the excess table,
+  `pipeline/market_resorts.py` the resort list, and `pipeline/longtrip_fit.py` checks the domestic
+  levels and survey targets (`--check`, `--fit --levels`).
 - **Resort towns** (T-3280, Anita 2026-11-12, a local factor for Japan): 79 Japanese resort municipalities
   (hot spring, mountain, lake and heritage towns: Hakone, Atami, Ito, Kusatsu, Karuizawa, Nikko, Beppu,
   Noboribetsu and the like) carry their published visitors a year (`pipeline/market_tourism.csv`, each row its
@@ -221,7 +207,7 @@ gives them) [T-1286]. Commutes and outings between zones keep one group, the car
 minutes a dollar and the fare at their home's weight in mode choice, but share the longer trips'
 route search, so they too pick routes at 0.4 (the lie; notes/T-3239.md). Rail's cost covers the
 whole rail trip, access included, and is chosen as in the local layers (T-718, demand-mode.md
-4.3, T-710): the pair's riders spread over its station pairs (up to 10 access stations at each end, 5.2)
+4.3, T-710): the pair's riders spread over its station pairs (up to 8 access stations at each end, 5.2)
 by their whole cost, access and egress included, at the station choice's scale for the zones'
 distance (0.33 a perceived minute from 12 km, so nearly every pair), softened past 60 minutes by
 sqrt(60 / T) with T the car's perceived minutes (`rel_soft`: 0.19 at 3 hours by car, 0.12 at 8),
@@ -303,7 +289,7 @@ longer trips': its fitted 24 minutes at the ends are what the street speeds stan
 over its 6 km zone's sites, each at its 2 km zone's homes and jobs per km² of land (a 600 m site counting 0.36 km²),
 weighed as the access lists weigh the sites: people at the home end, jobs at the work end, people plus twice the jobs
 at an outing's activity end (`Streets`). Inter-city trips' period
-shares are 20/35/25/15/5%; their weekend factor 1.58.
+shares are 30/35/20/10/5%; their weekend factor 1.58.
 
 Not modelled yet: coach, a car carried by ferry between landmasses (car ferries count as no road,
 T-2216), flights within a place (Naha - Ishigaki is Okinawa's own: boat only), induced travel, traffic
@@ -313,13 +299,12 @@ on routed drives.
 
 Origin access is population-weighted; destination access uses population and jobs. Each site offers
 nearby stations through the local layer's walk and, where it applies, rides (5.3). Each zone end
-keeps its 8 best-weighted stations, then up to 10 in all: first the best station of the line longest
-along its stops, if longer than any line the list has (an inter-city line the metro does reach, whose
-own station a zone of many metro stops would otherwise drop, sending every long trip by metro to it)
-[T-4567, T-3483], then the best station of each track component none of those is on (an inter-city
-line not linked to a city's metro) [T-1506]; a station only bus routes or lines with no trains stop at
-takes neither slot. The long line goes first so a city's small separate lines (a monorail, a tram)
-cannot take every spare slot. The longer trips, commutes and outings between zones and the trip explorer use the same
+keeps up to 8 stations (`ACCESS_MAX`): its 6 best-weighted stations, then up to 2 line slots
+(`LINE_SLOTS`) for the best station of each of the longest train lines none of the kept stations is
+on (one station covering every line stopping there), then the next best stations for any place left
+[T-6875]; a station only bus routes or lines with no trains stop at takes no line slot. Because
+slots are per line rather than per track component, joining track far away never drops a ferry or
+inter-city station from a zone's list. The longer trips, commutes and outings between zones and the trip explorer use the same
 lists. They feed the common strategy graph. Local feeder lines, transfers and the
 intercity service receive actual loads and boardings. No express-only route or station-city
 affiliation bypasses the player's local network.
@@ -342,11 +327,12 @@ loads the lines, so they add up to its entries and exits.
 The regional layer rides to stations as the local layer does ([demand-mode.md](demand-mode.md) 4.3, T-371),
 through the same `kernel::access_options` [T-373]: from each 2 km zone of the market's sites
 (their homes and jobs, as a local zone's, give the drive's speeds and the parking), the cheapest
-station of each of the 6 cheapest lines within 15 km, then up to 2 more, the cheapest line of each
-track component none of those 6 is on, its station needing a line with trains [T-1511], the first of
-the 2 going to the cheapest station of the line longest along its stops, if longer than any of the 6's
-[T-3483]: so a zone in a city of many metro lines still rides to an inter-city station, linked to the
-metro or not, and that station can take its slot in the access list (5.2). The local layers keep the 6 alone. Each ride
+station of each of 6 lines (`ride_lines`) within 15 km: the 4 cheapest lines, then up to 2 line
+slots (`LINE_SLOTS`) for the cheapest station of each of the longest train lines none of the kept
+stations is on (never a bus line or a line with no trains), then the next cheapest lines for any
+place left [T-6875]: so a zone in a city of many metro lines still rides to a ferry or inter-city
+station, linked to the metro or not, and that station can take its slot in the access list (5.2).
+The local layers keep the 6 cheapest alone. Each ride
 costs `p_ride` 15 + 2.66 x the drive (T-916) + at the station a cost that depends on the end:
 
 - **Commutes between zones**: at the home end, the cheaper of parking at the station and a

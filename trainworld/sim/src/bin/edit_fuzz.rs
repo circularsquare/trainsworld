@@ -39,7 +39,7 @@ fn watchdog() {
         }
     });
 }
-use trainworld_sim::track::wasm::TrackApi;
+use trainworld_sim::track::wasm::{TrackApi, LINE_INFO_STRIDE};
 
 thread_local! {
     static LAST: RefCell<String> = const { RefCell::new(String::new()) };
@@ -99,7 +99,7 @@ fn view(a: &TrackApi) -> View {
     let nodes: Vec<_> = ni.chunks(10).map(|c| (c[0] as u32, c[1], c[2], c[3])).collect();
     let stations = ni.chunks(10).filter(|c| c[7] > 0.0).map(|c| (c[0] as u32, c[1], c[2])).collect();
     let edges = a.edges_info().chunks(10).map(|c| (c[0] as u32, c[1] as u32, c[2] as u32, c[3] as u32, c[4] > 0.0)).collect();
-    let lines = a.lines_info().chunks(22).map(|c| c[0] as u32).collect();
+    let lines = a.lines_info().chunks(LINE_INFO_STRIDE).map(|c| c[0] as u32).collect();
     View { nodes, stations, edges, lines }
 }
 
@@ -245,11 +245,14 @@ fn gen(a: &TrackApi, vw: &View, r: &mut Rng) -> Option<Op> {
             let (dx, dy) = ((r.f() - 0.5) * 200.0, (r.f() - 0.5) * 200.0);
             Op::new(if r.below(2) == 0 { "previewMove" } else { "moveNode" }, vec![f(n.0), n.1 + dx, n.2 + dy])
         }
-        84 => Op::new("addPoint", vec![f(ed?.0)]),
+        84 | 88..=89 => {
+            let e = ed?;
+            let (x, y) = on_edge(a, e.0, 0.1 + 0.8 * r.f())?;
+            Op::new("addPoint", vec![f(e.0), x, y])
+        }
         85 => Op::new("stationTracks", vec![f(st?.0), r.below(2) as f64]),
         86 => Op::new("reverseStation", vec![f(st?.0)]),
         87 => Op::new("stationWay", vec![f(st?.0), r.f() * std::f64::consts::TAU]),
-        88..=89 => Op::new("addPoint", vec![f(ed?.0)]),
         91 => Op::new("lineOneWay", vec![f(ln?), r.below(2) as f64]),
         92 => Op::new("fast", vec![f(ln?), r.below(2) as f64]),
         93 => Op::new("trains", vec![f(ln?), r.below(6) as f64, r.below(6) as f64, r.below(4) as f64]),
@@ -302,7 +305,17 @@ fn apply(a: &mut TrackApi, op: &Op, now: f64) {
         }
         "stationNode" => {
             a.set_station_one(&[]);
-            a.add_station(1, u(0), 0.0, 0.0, v[1] as u16, String::new());
+            let n = u(0);
+            let (nx, ny, tpl, cnt) = {
+                let net = &a.world().net;
+                if net.node_ok(n) {
+                    let tr = net.node_ports[n as usize].ends().first().map_or(2, |&c| net.edge_tracks[(c >> 1) as usize]);
+                    (net.node_x[n as usize], net.node_y[n as usize], if tr >= 3 { 3 } else { 0 }, if tr >= 3 { tr } else { 2 })
+                } else {
+                    (0.0, 0.0, 0, 2)
+                }
+            };
+            a.add_station_as(1, n, nx, ny, v[1] as u16, String::new(), tpl, cnt, nx, ny);
         }
         "freeStation" | "previewFree" => {
             a.set_route_kind(0);
@@ -425,7 +438,7 @@ fn apply(a: &mut TrackApi, op: &Op, now: f64) {
             a.preview_move_node(u(0), v[1], v[2]);
         }
         "addPoint" => {
-            a.add_point_middle(u(0));
+            a.add_point(u(0), v[1], v[2]);
         }
         "stationTracks" => {
             a.station_tracks_cost(u(0));
@@ -478,7 +491,7 @@ fn reads(a: &mut TrackApi, now: f64, all: bool) {
         assert!(untimed.is_empty(), "T-4810: lines whose trains no timetable places: {untimed:?}");
     }
     let changed = a.take_changed_lines();
-    let live: Vec<u32> = a.lines_info().chunks(22).map(|c| c[0] as u32).collect();
+    let live: Vec<u32> = a.lines_info().chunks(LINE_INFO_STRIDE).map(|c| c[0] as u32).collect();
     let lines: Vec<u32> = if all || changed.first() == Some(&u32::MAX) {
         live
     } else {
@@ -513,7 +526,7 @@ fn line_reads(a: &mut TrackApi, l: u32, now: f64) {
     let _ = a.passed_stations(l);
     // stop_tiers is left out: tens of seconds a line on Vienna's longest lines natively (T-4116 notes), which
     // would stall the run; the line tool's single-station read (click_path) is an op of its own
-    let _ = (a.line_loop(l), a.line_one_way(l), a.line_one_way_by_track(l), a.line_limit(l), a.line_fare_dist(l));
+    let _ = (a.line_loop(l), a.line_one_way(l), a.line_limit(l), a.line_fare_dist(l));
     let _ = (a.line_reversals(l), a.line_stop_ways(l), a.line_stop_runs(l), a.line_end_turns(l), a.line_phases(l), a.line_held(l), a.line_row_held(l), a.line_marks(l));
     let _ = (a.line_group(l), a.line_one_stops(l), a.line_stop_only(l), a.line_weekend(l), a.line_tph_rest(l), a.line_period_count(l), a.line_periods_own(l));
     let _ = (a.line_row_trains(l), a.line_row_headways(l), a.line_tph_by_period(l), a.line_demand_tph(l), a.line_hours(l), a.line_hours_own(l), a.line_rows(l), a.line_row_weekend(l));

@@ -125,6 +125,30 @@ impl<'a> Search<'a> {
 
 
 impl Network {
+    /// Cuts join their station to both ends of the host piece. Keep dead seeds too
+    /// because a line may still refer to a stop just removed.
+    pub(crate) fn track_part(&self, seeds: impl Iterator<Item = u32>) -> (Vec<u32>, Vec<u32>) {
+        use std::collections::HashSet;
+        let mut nodes = HashSet::new();
+        let mut pieces = HashSet::new();
+        let mut todo: Vec<_> = seeds.collect();
+        while let Some(n) = todo.pop() {
+            if !nodes.insert(n) || !self.node_ok(n) {
+                continue;
+            }
+            let ends = self.node_ports[n as usize].ends().iter().map(|c| c >> 1);
+            for e in ends.chain(self.anchor_of(n).map(|x| x.0)).chain(self.dedges.bp_hosts.get(&n).copied()) {
+                if self.edge_ok(e) && pieces.insert(e) {
+                    todo.extend(self.piece_nodes(e));
+                    todo.extend(self.stops_cut_on(e));
+                }
+            }
+        }
+        let mut nodes: Vec<_> = nodes.into_iter().collect();
+        nodes.sort_unstable();
+        (nodes, pieces.into_iter().collect())
+    }
+
     pub fn bus_busways(&self, l: u32, ways: impl FnOnce() -> std::sync::Arc<bus::busway::Busways>) -> Vec<u32> {
         let Some(r) = self.line_bus.get(l as usize).and_then(|b| b.as_ref()) else { return vec![] };
         if !r.kinds.iter().any(|k| k & bus::K_BUSWAY != 0) {
@@ -259,17 +283,16 @@ impl Network {
         self.entry_track(p).is_some()
     }
 
-    /// A rail line whose trains run its path once round, one way: a loop set to run one way (T-2981)
-    /// or a balloon (`runs_once`).
+    /// A rail line whose trains run its path once round, one way: a loop set to run one way.
     pub fn line_runs_once(&self, l: u32) -> bool {
         self.runs_once(l, self.line_stops(l), self.line_path(l))
     }
 
-    /// Whether line `l` run over `stops` and `path` is a loop set to run once round, one way (one way or balloon).
+    /// Whether line `l` run over `stops` and `path` is a loop set to run once round, one way.
     pub fn runs_once(&self, l: u32, stops: &[u32], path: &[PathEntry]) -> bool {
         stops_closed(stops)
             && !path.is_empty()
-            && (self.line_one_way.get(l as usize).copied().unwrap_or(false) || self.line_balloon(l))
+            && self.line_one_way.get(l as usize).copied().unwrap_or(false)
     }
 
     /// Line `l`'s stored return path (`back_run`).
@@ -305,6 +328,15 @@ impl Network {
             .collect()
     }
 
+    /// Lines whose forward path (`lines_on_edge`) or kept return run (`line_back`) runs over any of `edges` (sorted).
+    pub fn lines_over(&self, edges: &[u32]) -> Vec<u32> {
+        let mut lines = self.back_over(edges);
+        for &e in edges.iter().filter(|&&e| self.edge_ok(e)) {
+            lines.extend_from_slice(self.lines_on_edge(e));
+        }
+        lines
+    }
+
     /// T-3954: the rail lines an edit of the pieces `edges` (sorted) may change the return run of, beyond the lines
     /// whose own path runs over them: those keeping a routed return over one of them (`line_back`), and those stopping
     /// beside a one-way platform (`way_beside`).
@@ -316,7 +348,7 @@ impl Network {
                 self.line_ok(l)
                     && self.line_bus.get(l as usize).map_or(true, |b| b.is_none())
                     && self.line_ferry.get(l as usize).map_or(true, |f| f.is_none())
-                    && (over(l) || (any_one_way && self.way_beside(l)))
+                    && (over(l) || (any_one_way && self.line_beside[l as usize]))
             })
             .collect()
     }
@@ -420,14 +452,15 @@ impl Network {
             if to.contains(&n) {
                 return true;
             }
-            for &c in self.node_ports[n as usize].ends() {
+            for &c in self.ports_at(n).ends() {
                 if self.edge_barred(c >> 1, tram) {
                     continue;
                 }
-                let m = self.end_node(c >> 1, 1 - (c & 1));
-                if !seen[m as usize] {
-                    seen[m as usize] = true;
-                    queue.push(m);
+                for m in self.piece_nodes(c >> 1) {
+                    if !seen[m as usize] {
+                        seen[m as usize] = true;
+                        queue.push(m);
+                    }
                 }
             }
         }
@@ -522,24 +555,32 @@ impl Network {
     /// arc stores each half's radius at its own midpoint scale. Kept corners retain their fitted
     /// radii except where the millimetre grid leaves too little room (T-1895).
     pub fn split_plan(&self, e: u32, s: f64) -> Result<(NodeData, EdgeData, EdgeData), Issue> {
+        self.split_plan_at(e, s).map(|(nd, a, b, _)| (nd, a, b))
+    }
+
+    pub(crate) fn split_plan_at(&self, e: u32, s: f64) -> Result<(NodeData, EdgeData, EdgeData, f64), Issue> {
         if !self.edge_ok(e) {
             return Err(Issue::NoSuchEdge { edge: e });
         }
         geom::with_ramps(self.edge_ramps(e), || self.split_plan_in(e, s))
     }
 
-    pub(super) fn split_plan_in(&self, e: u32, s: f64) -> Result<(NodeData, EdgeData, EdgeData), Issue> {
+    pub(super) fn split_plan_in(&self, e: u32, s: f64) -> Result<(NodeData, EdgeData, EdgeData, f64), Issue> {
+        use crate::track::lateral::q64;
         let v = self.edge_vertices(e);
         let f = self.fit(&v);
-        let mut s = s;
+        let nodes = self.edge_recs[e as usize].blueprint_nodes();
+        let planned = nodes.iter().find(|b| b.s == q64(s));
+        let mut s = planned.map_or(s, |b| b.chainage());
         let room = SPLIT_ROOM..=f.len - SPLIT_ROOM;
         if !room.contains(&s) {
             return Err(Issue::SplitPoint { edge: e });
         }
-        // Snap to a piece boundary within 2 m, so new PIs are never a hair from the node.
+        // An existing plan already chose its boundary. Recover that exact boundary from
+        // fixed point without moving the cut to another one on a reshaped host.
         for p in &f.pieces {
             for b in [p.s0, p.s0 + p.len] {
-                if (s - b).abs() < 2.0 {
+                if planned.map_or_else(|| (s - b).abs() < 2.0, |n| n.s == q64(b)) {
                     s = b;
                 }
             }
@@ -582,8 +623,8 @@ impl Network {
             let r1 = fits((v[m - 1].x, v[m - 1].y), &pi1, (node.x, node.y), to_node(&pi1));
             let r2 = fits((node.x, node.y), &pi2, (v[m + 1].x, v[m + 1].y), to_node(&pi2));
             let end = if s - piece.s0 < piece.s0 + piece.len - s { piece.s0 } else { piece.s0 + piece.len };
-            if r1.min(r2) < 0.99 * rt && room.contains(&end) {
-                return self.split_plan(e, end);
+            if planned.is_none() && r1.min(r2) < 0.99 * rt && room.contains(&end) {
+                return self.split_plan_in(e, end);
             }
             let radius = |fit: f64, a, b| floor_mm(rt.min(fit) / piece.scale_mid(a, b, scaled));
             pi1.radius = radius(r1, 0.0, ds);
@@ -682,8 +723,20 @@ impl Network {
             }
         }
         let (tracks, limit, ramp) = (&self.edge_recs[i], self.edge_limit[i], self.edge_ramp[i]);
-        let a = EdgeData { a: self.edge_a[i], b: u32::MAX, tracks: tracks.cleared_at(1), pis: p1[1..p1.len() - 1].to_vec(), built, off, thru: t1, kind, sep, day: self.edge_day[i], limit, ramp, bundle: self.edge_bundle[i] };
-        let b = EdgeData { a: u32::MAX, b: self.edge_b[i], tracks: tracks.cleared_at(0), pis: p2[1..p2.len() - 1].to_vec(), built, off, thru: t2, kind, sep, day: self.edge_day[i], limit, ramp, bundle: self.edge_bundle[i] };
-        Ok((node, a, b))
+        let mut a = EdgeData { a: self.edge_a[i], b: u32::MAX, tracks: tracks.cleared_at(1), pis: p1[1..p1.len() - 1].to_vec(), built, off, thru: t1, kind, sep, day: self.edge_day[i], limit, ramp, bundle: self.edge_bundle[i] };
+        let mut b = EdgeData { a: u32::MAX, b: self.edge_b[i], tracks: tracks.cleared_at(0), pis: p2[1..p2.len() - 1].to_vec(), built, off, thru: t2, kind, sep, day: self.edge_day[i], limit, ramp, bundle: self.edge_bundle[i] };
+        if let Some(bp) = nodes.iter().find(|x| x.s == q64(s)) {
+            a.b = bp.node;
+            b.a = bp.node;
+            // An edit can widen the host in the same batch that materialises this junction.
+            let mut next = self.next_end;
+            for (left, right) in a.tracks.recs_mut().iter_mut().zip(b.tracks.recs_mut()) {
+                let ids = bp.ends.iter().find(|r| r.0 == left.key).map_or_else(
+                    || crate::track::tracks::BlueprintNode::fresh_ends(&mut next), |r| r.1);
+                left.end[1] = ids[0];
+                right.end[0] = ids[1];
+            }
+        }
+        Ok((node, a, b, s))
     }
 }

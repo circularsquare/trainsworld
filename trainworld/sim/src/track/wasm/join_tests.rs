@@ -1,0 +1,39 @@
+use super::*;
+use crate::track::ends::MEET_M;
+
+fn assert_meet(a: &TrackApi, node: u32) {
+    let net = &a.w.net;
+    let ends = net.node_ends(node);
+    let pos = |id| net.end_pos_m(node, ends.iter().find(|e| e.at.id == id).unwrap());
+    assert!(!net.conns_at(node).is_empty());
+    for &(x, y) in net.conns_at(node) {
+        assert!((pos(x) - pos(y)).abs() <= MEET_M, "{node}: {x} at {} vs {y} at {}", pos(x), pos(y));
+    }
+}
+
+fn three_to_two() -> (TrackApi, u32, u32, u32) {
+    let mut a = api();
+    assert_eq!(a.add_route(&ends(free(0.0, 0.0), free(2000.0, 0.0)), &[], 3, false), 0, "{}", a.issues());
+    let n = node_near(&a, 2000.0, 0.0);
+    a.set_route_join(&[2000.0, 0.0, f64::NAN, f64::NAN]);
+    assert_eq!(a.add_route(&ends(at_node(&a, n), free(4000.0, 0.0)), &[], 2, false), 0, "{}", a.issues());
+    let wide = piece(&a, node_near(&a, 0.0, 0.0), n);
+    let narrow = piece_to(&a, n, 4000.0, 0.0);
+    (a, n, wide, narrow)
+}
+
+#[test]
+fn t6726_an_unmarked_join_gets_its_ramp() {
+    let (mut a, n, wide, narrow) = three_to_two();
+    let free = (0..3).find(|&s| mates(&a, wide, s, n).is_empty()).unwrap();
+    let w = id_of(&a, wide, free, n);
+    let thin = id_of(&a, narrow, if free == 0 { 0 } else { 1 }, n);
+    let mut conns = a.w.net.conns_at(n).to_vec();
+    conns.retain(|&(x, y)| x != thin && y != thin);
+    assert_eq!(a.run(Op::Conns { node: n, conns: conns.clone() }), 0, "{}", a.issues());
+    let pair = (thin.min(w), thin.max(w));
+    conns.push(pair);
+    assert_eq!(a.run(Op::Conns { node: n, conns }), 0, "{}", a.issues());
+    assert!(a.w.net.conns_at(n).contains(&pair));
+    assert_meet(&a, n);
+}

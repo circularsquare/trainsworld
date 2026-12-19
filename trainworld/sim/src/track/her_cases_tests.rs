@@ -9,12 +9,8 @@
 //! - R1 running past Bastioni despite a crossover: `t5348_nearby_crossover_turnback_invariant`
 //! - R2 weird routes in edge cases: the loop tests ignored under T-5619 (`agent_cargo.py test -- --ignored` lists them)
 //! - R4 a 2-stop line lays crossovers and still loops: `t5233_terminus_crossover_beats_far_end_loop`, the `t5208_` tests
-//! - P2 station ghost not aligned: `t5126_unjoined_pick_preserves_existing_spread`
-//! - P3 island at a double track's end doesn't part the tracks: `t5127_dead_end_double_track_island_station_spreads_tracks`
-//! - P4 platforms swap sides on nearby edits: `t5861_swinging_a_terminus_across_north_south_keeps_its_tracks` (the
-//!   `node_station` scene), `t5656_a_reshape_across_north_south_keeps_platform_edges`
-//! - P5 12-02 playtest: `t5229_add_platform_on_third_track`, the `t5232_` and `t5226_` tests
-//! - D1 placed track moved: `t5401_immutable_existing_rails_invariant`, and rule check I3 on in every scene's build
+//! - P5 12-02 playtest: `t5229_add_platform_on_third_track`, the `t5232_` tests
+//! - D1 placed track moved: rule check I3 on in every scene's build
 
 use super::geom;
 use super::params::PLATFORM_MIN;
@@ -66,8 +62,8 @@ fn her_s1_stop_clicks_respected() {
                 let s = scenes::single_curve();
                 (s.a, vec![s.line])
             }),
-            ("node_station", || {
-                let s = scenes::node_station();
+            ("joint_station", || {
+                let s = scenes::joint_station();
                 (s.a, vec![s.line])
             }),
             ("four_track", || {
@@ -122,6 +118,7 @@ fn her_r3_reverse_right_past_a_switch() {
     let (_, to_west) = build_line(&mut a, &[spur, s.west], "Spur - West");
     let (l_east, to_east) = build_line(&mut a, &[spur, s.east], "Spur - East");
     assert!(to_east < to_west + 3000.0, "Spur - East runs {to_east:.0} m, Spur - West {to_west:.0} m: out to West and back");
+    assert!(build_line(&mut a, &[s.east, spur], "East - Spur").1 < to_west + 3000.0, "East - Spur must shunt past the switch");
     // (it runs onto the main past the switch, reverses there, and is drawn and booked on it: no jump at the switch)
     let net = &a.w.net;
     let path = net.line_path(l_east);
@@ -169,12 +166,9 @@ fn her_r5_a_taken_waypoint_is_placed() {
 fn her_p1_station_stays_where_clicked_near_a_joint() {
     let s = scenes::eased_joint();
     let mut a = s.a;
-    // premise: the 12 m to 4 m jog at the taper stops a platform's walk (R42), so a platform reaching it is refused
     let which = if a.w.net.end_node(s.wide_piece, 0) == s.taper { 0 } else { 1 };
     assert_eq!(a.w.net.end_node(s.wide_piece, which), s.taper);
-    assert_eq!(a.w.net.platform_continues_across(s.wide_piece, which), None, "the taper is a joint a platform cannot cross");
-    // T-6067: and the walk names it: the tracks shift sideways there
-    assert_eq!(a.w.net.platform_stop_reason(s.wide_piece, which), Some(super::net::Meets::Shift));
+    assert_eq!(a.w.net.platform_continues_across(s.wide_piece, which), Ok(s.narrow_piece));
     // (the first click is far from any joint, so a miss there is the reading's, not the case's)
     let x = 1000.0;
     let e = scenes::piece_near(&a, x, 0.0);
@@ -182,15 +176,11 @@ fn her_p1_station_stays_where_clicked_near_a_joint() {
     let m = scenes::station_named(&a, "Far");
     let (sx, sy) = (a.w.net.node_x[m as usize], a.w.net.node_y[m as usize]);
     assert!((sx - x).hypot(sy) < 0.5, "Far: clicked at ({x}, 0), the station's middle is at ({sx:.1}, {sy:.1})");
-    let stations = |a: &TrackApi| (0..a.w.net.node_count() as u32).filter(|&k| a.w.net.node_ok(k) && a.w.net.platform_len(k) > 0).count();
-    let before = stations(&a);
     let x = a.w.net.node_x[s.taper as usize] + 1.0;
     let e = scenes::piece_near(&a, x, 0.0);
-    assert_ne!(a.add_station_as(3, e, x, 0.0, 120, "Near".into(), TEMPLATE_SIDE, 2, x, 0.0), 0, "Near: 1 m past the taper is refused, not moved");
-    // T-6067: refused for the shift at the taper, which it names
-    let (meets, at, _) = super::wasm::test_util::room_kind(&a.issue_kinds()).expect("a room refusal");
-    assert_eq!((meets.as_str(), at, a.issue_kinds().lines().count()), ("Shift", s.taper as i64, 1), "{}", a.issue_kinds());
-    assert_eq!(stations(&a), before, "Near: placed nowhere");
+    assert_eq!(a.add_station_as(3, e, x, 0.0, 120, "Near".into(), TEMPLATE_SIDE, 2, x, 0.0), 0, "{}", a.issue_text());
+    let m = scenes::station_named(&a, "Near") as usize;
+    assert!((a.w.net.node_x[m] - x).hypot(a.w.net.node_y[m]) < 0.5);
 }
 
 /// T-5348 (her 12-08 Cromakill): a terminus on double track with a crossover past the platform and track continuing

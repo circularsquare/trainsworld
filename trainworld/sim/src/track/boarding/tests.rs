@@ -115,7 +115,7 @@ fn setup(tph: f32) -> (crate::track::world::TrackWorld, u32) {
 /// period.
 fn riders(l: u32, per_hour: [f32; PERIODS]) -> Vec<f32> {
     let mut v = vec![1.0; PERIODS]; // flat: the peak factor 1
-    v.extend([l as f32, 3.0]);
+    v.extend([l as f32, 3.0, 3.0]);
     for p in 0..PERIODS {
         let (h0, h1) = PERIOD_HOURS[p];
         let x = per_hour[p] * (h1 - h0) as f32;
@@ -171,9 +171,9 @@ fn kinds_of_day_running_the_same_trains_hold_them_once() {
     b.ensure(&w.net, &w.svc);
     let trains = |b: &Boarding, d: usize, r: usize| b.accounts[d][li].as_ref().unwrap().runs[r].trains.clone();
     let alone = |b: &Boarding, w: &crate::track::world::TrackWorld, d: usize, r: usize| {
-        let (lr, masks) = (b.riders[d][li].as_ref().unwrap(), line_masks(&w.net, &w.svc, li, r));
-        let a = simulate_with(&w.net, &w.svc, li, r, lr, &b.peak, false, masks.as_deref(), Some(Boarding::kind_row(d)), w.svc.eras_of(li));
-        if a.leftover > 0.5 { simulate_with(&w.net, &w.svc, li, r, lr, &b.peak, true, masks.as_deref(), Some(Boarding::kind_row(d)), w.svc.eras_of(li)) } else { a }
+        let lr = b.riders[d][li].as_ref().unwrap();
+        let masks = [0, 1].map(|k| line_masks(&w.net, &w.svc, li, k));
+        simulate_line(&w.net, &w.svc, li, lr, &b.peak, &masks, Some(Boarding::kind_row(d)), w.svc.eras_of(li)).into_iter().nth(r).unwrap()
     };
     for r in 0..2 {
         assert!(Arc::ptr_eq(&trains(&b, 0, r), &trains(&b, 1, r)) && Arc::ptr_eq(&trains(&b, 0, r), &trains(&b, 2, r)), "run {r}");
@@ -220,7 +220,7 @@ fn a_holiday_hour_reads_the_sunday_account_on_its_line_only() {
     assert_eq!(arriving(&b.hour(&w.net, &w.svc, mon)), arriving(&h_sun));
     assert_eq!(arriving(&b.hour(&w.net, &w.svc, tue)), arriving(&h_tue));
     // the day's account is Sunday's: today at Monday's end equals Sunday's
-    assert_eq!(b.today(&w.svc, mon + 15.0 * 3600.0), b.today(&w.svc, sun + 15.0 * 3600.0));
+    assert_eq!(b.today(&w.net, &w.svc, mon + 15.0 * 3600.0), b.today(&w.net, &w.svc, sun + 15.0 * 3600.0));
     b.set_holidays(&[]);
     assert_eq!(arriving(&b.hour(&w.net, &w.svc, mon)), arriving(&h_mon));
     // a one-day weekend: Saturday listed as a weekday reads the weekday's account; Friday and
@@ -279,7 +279,7 @@ fn a_circle_carries_its_riders_round_through_the_first_stop() {
     let l = line(&mut w, &stops, [10.0, 5.0, 2.5]);
     let n = 7;
     let mut v = vec![1.0; PERIODS];
-    v.extend([l as f32, n as f32]);
+    v.extend([l as f32, n as f32, n as f32]);
     for p in 0..PERIODS {
         let (h0, h1) = PERIOD_HOURS[p];
         let x = 100.0 * (h1 - h0) as f32;
@@ -307,11 +307,71 @@ fn a_circle_carries_its_riders_round_through_the_first_stop() {
     // demand's riders board once at 4 and once more, staying aboard, at the first stop
     let day = 100.0 * 24.0;
     assert!((ra.boarded - 2.0 * day).abs() < 0.02 * day, "{}", ra.boarded);
-    let v = b.past_day(&w.svc, 2.0 * DAY + 12.0 * 3600.0);
+    let v = b.past_day(&w.net, &w.svc, 2.0 * DAY + 12.0 * 3600.0);
     assert!((v[3] - day).abs() < 0.02 * day, "{} {day}", v[3]);
     let spans = v[7] as usize;
     let stops = &v[8 + 2 * spans..8 + 2 * spans + n];
     assert!((stops[4] - day).abs() < 0.02 * day && stops[0].abs() < 0.02 * day, "{stops:?}");
+}
+
+/// T-6855 (R95): on an open line whose run 0 carries on into run 1 and whose run 1 turns back,
+/// riders boarding run 0 and alighting on run 1 stay aboard onto run 1's first stretch, nobody is
+/// carried past the turn-back end, and the line's past-day riders count each once.
+#[test]
+fn t6855_an_open_line_carries_riders_through_a_carry_on_end_only() {
+    let mut s = crate::track::wasm::test_util::scenes::teardrop_tail();
+    crate::track::wasm::test_util::auto_off(&mut s.a);
+    let l = s.a.new_line_id();
+    assert_eq!(s.a.set_line_with_trains(l, &[s.first, s.mid, s.k], 6, 4, 2, 30.0, 180.0, 0, 0, "Tail".into()), 0, "{}", s.a.issue_text());
+    let w = &s.a.w;
+    let ls = &w.svc.lines[l as usize];
+    assert_eq!(ls.carries_on, [true, false], "run 0 carries on, run 1 turns back");
+    let n = ls.stops.len();
+    assert_eq!(n, 3);
+    assert_eq!([ls.runs[0].stop_s.len(), ls.runs[1].stop_s.len()], [n, n]);
+    // 100/h boarding run 0 at 0 (first) and alighting on run 1 at 1 (mid); also 50/h boarding
+    // run 1 at 1 (mid) with no alighting listed at run 1's last stop (first), which turns back
+    // and must let everyone off rather than carrying into run 0.
+    let mut v = vec![1.0; PERIODS];
+    v.extend([l as f32, n as f32, n as f32]);
+    for p in 0..PERIODS {
+        let (h0, h1) = PERIOD_HOURS[p];
+        let x = 100.0 * (h1 - h0) as f32;
+        let y = 50.0 * (h1 - h0) as f32;
+        let mut board = vec![0.0; 2 * n];
+        let mut alight = vec![0.0; 2 * n];
+        board[0] = x;
+        alight[n + 1] = x;
+        board[n + 1] = y;
+        v.extend(board);
+        v.extend(alight);
+    }
+    let mut b = Boarding::default();
+    b.set_riders(&v);
+    b.ensure(&w.net, &w.svc);
+    let acc = b.accounts[0][l as usize].as_ref().unwrap();
+    let (ra0, ra1) = (&acc.runs[0], &acc.runs[1]);
+    let i0 = ra0.trains.deps.iter().position(|&d| d > 8.0 * 3600.0).unwrap();
+    let i1 = ra1.trains.deps.iter().position(|&d| d > 8.0 * 3600.0).unwrap();
+    let tph = w.net.line_tph[l as usize][0] as f32;
+    let want0 = 100.0 / tph;
+    let want1_end = 50.0 / tph;
+    // run 0 carries its 100/h across both stretches and stays aboard into run 1's first stretch,
+    // with nobody carried back into run 0 from run 1's turning end
+    assert!((ra0.load[i0 * n] - want0).abs() < 0.2 * want0, "run 0 stop 0: {} (want {want0})", ra0.load[i0 * n]);
+    assert!((ra0.load[i0 * n + 1] - want0).abs() < 0.2 * want0, "run 0 stop 1: {} (want {want0})", ra0.load[i0 * n + 1]);
+    assert!((ra1.load[i1 * n] - want0).abs() < 0.2 * want0, "run 1 stop 0 (carried from run 0): {} (want {want0})", ra1.load[i1 * n]);
+    assert!((ra1.load[i1 * n + 1] - want1_end).abs() < 0.2 * want1_end, "run 1 stop 1: {} (want {want1_end})", ra1.load[i1 * n + 1]);
+    assert_eq!(ra0.load[i0 * n + 2], 0.0);
+    assert_eq!(ra1.load[i1 * n + 2], 0.0);
+    // run 0 boards 100/h; run 1 boards 100/h carried from run 0 plus 50/h of its own
+    let day_x = 100.0 * 24.0;
+    let day_y = 50.0 * 24.0;
+    assert!((ra0.boarded - day_x).abs() < 0.02 * day_x, "ra0.boarded {} (no carry from run 1)", ra0.boarded);
+    assert!((ra1.boarded - (day_x + day_y)).abs() < 0.02 * (day_x + day_y), "ra1.boarded {}", ra1.boarded);
+    // past_day counts each rider once
+    let pd = b.past_day(&w.net, &w.svc, 2.0 * DAY + 12.0 * 3600.0);
+    assert!((pd[3] - (day_x + day_y)).abs() < 0.02 * (day_x + day_y), "past_day {} vs {}", pd[3], day_x + day_y);
 }
 
 #[test]
@@ -346,7 +406,7 @@ fn today_counts_up_to_the_days_riders() {
     b.ensure(&w.net, &w.svc);
     let day = 500.0 * 8.0 + 200.0 * 10.0 + 50.0 * 6.0;
     let at = |h: f64| {
-        let v = b.today(&w.svc, 2.0 * DAY + h * 3600.0);
+        let v = b.today(&w.net, &w.svc, 2.0 * DAY + h * 3600.0);
         assert_eq!(v[0], 1.0);
         assert_eq!(v[1], l as f64);
         v[3]
@@ -358,7 +418,7 @@ fn today_counts_up_to_the_days_riders() {
     // both directions, everyone who arrived by the last train has boarded
     assert!((end - 2.0 * day).abs() < 0.02 * day, "{end} {}", 2.0 * day);
     // stops: A and C board, B nobody
-    let v = b.today(&w.svc, 2.0 * DAY + 23.999 * 3600.0);
+    let v = b.today(&w.net, &w.svc, 2.0 * DAY + 23.999 * 3600.0);
     let spans = v[7] as usize;
     let stops = &v[8 + 2 * spans..8 + 2 * spans + 3];
     assert!(stops[1] < 1e-6 && (stops[0] - day).abs() < 0.02 * day, "{stops:?}");
@@ -373,7 +433,7 @@ fn past_day_holds_a_whole_day_at_any_hour() {
     b.ensure(&w.net, &w.svc);
     let day = 2.0 * (500.0 * 8.0 + 200.0 * 10.0 + 50.0 * 6.0);
     for h in [0.0, 0.5, 7.25, 12.0, 18.9, 23.999] {
-        let v = b.past_day(&w.svc, 2.0 * DAY + h * 3600.0);
+        let v = b.past_day(&w.net, &w.svc, 2.0 * DAY + h * 3600.0);
         assert_eq!(v[0], 1.0);
         assert!((v[3] - day).abs() < 0.02 * day, "{h}: {} {day}", v[3]);
     }
@@ -383,14 +443,14 @@ fn past_day_holds_a_whole_day_at_any_hour() {
 /// moves, the service changes ahead of its account, the account is worked out again and the riders change.
 #[test]
 fn past_day_kept_blocks_equal_a_fresh_read() {
-    fn fresh(b: &Boarding, svc: &Service, t: f64) -> Vec<f64> {
+    fn fresh(b: &Boarding, net: &Network, svc: &Service, t: f64) -> Vec<f64> {
         let c = b.clone();
         *c.day_memo.borrow_mut() = Default::default();
-        c.past_day(svc, t)
+        c.past_day(net, svc, t)
     }
-    fn same(b: &Boarding, svc: &Service, t: f64, what: &str) {
-        let (got, want) = (b.past_day(svc, t), fresh(b, svc, t));
-        assert_eq!(b.past_day_whole(svc, t).iter().map(|v| v.to_bits()).collect::<Vec<_>>(), want.iter().map(|v| v.to_bits()).collect::<Vec<_>>(), "{what}, whole");
+    fn same(b: &Boarding, net: &Network, svc: &Service, t: f64, what: &str) {
+        let (got, want) = (b.past_day(net, svc, t), fresh(b, net, svc, t));
+        assert_eq!(b.past_day_whole(net, svc, t).iter().map(|v| v.to_bits()).collect::<Vec<_>>(), want.iter().map(|v| v.to_bits()).collect::<Vec<_>>(), "{what}, whole");
         assert_eq!(got.iter().map(|v| v.to_bits()).collect::<Vec<_>>(), want.iter().map(|v| v.to_bits()).collect::<Vec<_>>(), "{what}");
     }
     let (mut w, l) = setup(10.0);
@@ -398,18 +458,18 @@ fn past_day_kept_blocks_equal_a_fresh_read() {
     b.set_riders(&riders(l, [500.0, 200.0, 500.0, 200.0, 50.0]));
     b.ensure(&w.net, &w.svc);
     let t = 2.0 * DAY + 9.5 * 3600.0;
-    same(&b, &w.svc, t, "first read");
-    same(&b, &w.svc, t, "read again");
-    same(&b, &w.svc, t + 600.0, "ten minutes on");
+    same(&b, &w.net, &w.svc, t, "first read");
+    same(&b, &w.net, &w.svc, t, "read again");
+    same(&b, &w.net, &w.svc, t + 600.0, "ten minutes on");
     set_headway(&mut w, l, [20.0, 10.0, 5.0]);
-    same(&b, &w.svc, t + 600.0, "the service changed, its account not yet");
+    same(&b, &w.net, &w.svc, t + 600.0, "the service changed, its account not yet");
     b.ensure(&w.net, &w.svc);
-    same(&b, &w.svc, t + 600.0, "the account worked out again");
+    same(&b, &w.net, &w.svc, t + 600.0, "the account worked out again");
     b.set_riders(&riders(l, [900.0, 300.0, 700.0, 300.0, 80.0]));
     b.ensure(&w.net, &w.svc);
-    same(&b, &w.svc, t + 600.0, "new riders");
+    same(&b, &w.net, &w.svc, t + 600.0, "new riders");
     b.clear();
-    same(&b, &w.svc, t + 600.0, "cleared");
+    same(&b, &w.net, &w.svc, t + 600.0, "cleared");
 }
 
 /// T-4149: `line_periods` read again, kept, gives what a whole read gives as the service and the riders change.
@@ -567,7 +627,7 @@ fn an_overloaded_line_leaves_people_behind_and_the_queue_clears() {
     // once it has cleared, the longest wait is a headway (10 trains an hour at midday)
     assert!(ra.wait_h[15] < 730.0, "{}", ra.wait_h[15]);
     // the day's boardings in `today` leave out those turned away
-    let v = b.today(&w.svc, 2.0 * DAY + 23.999 * 3600.0);
+    let v = b.today(&w.net, &w.svc, 2.0 * DAY + 23.999 * 3600.0);
     let boarded: f64 = b.accounts[0][l as usize].as_ref().unwrap().runs.iter().map(|r| r.boarded).sum();
     assert!((v[3] - boarded).abs() < 0.01 * boarded, "{} {boarded}", v[3]);
 }
@@ -614,7 +674,7 @@ fn riders_come_and_wait_only_for_a_train_with_room_soon() {
     b.set_riders(&riders(l, per_hour));
     b.ensure(&w.net, &w.svc);
     let calm = b.line_periods(&w.svc, l as usize, 0);
-    let mut come = vec![l as f32, 3.0];
+    let mut come = vec![l as f32, 3.0, 3.0];
     for p in 0..PERIODS {
         let (h0, h1) = PERIOD_HOURS[p];
         let x = per_hour[p] * (h1 - h0) as f32 * if p == 0 { 3.0 } else { 1.0 };
@@ -695,7 +755,7 @@ fn the_line_summary_names_the_full_trains_and_when() {
     let by_hour = &v[v.len() - 24..];
     assert!(by_hour[6..10].iter().any(|&x| (x - morning).abs() < 1e-9) && by_hour.iter().all(|&x| x <= morning + 1e-9), "{by_hour:?}");
     // T-472: at 08:00 the trains in service are about the line's peak trains, every one full
-    let v = b.past_day(&w.svc, 2.0 * DAY + 8.0 * 3600.0);
+    let v = b.past_day(&w.net, &w.svc, 2.0 * DAY + 8.0 * 3600.0);
     // T-491: the period now's wait, arrivals and ride end the block, then T-818's two (T-1255: the
     // wait and arrivals at the platforms where trains come full, here every one)
     let (wait, arrived) = (v[v.len() - 5], v[v.len() - 4]);
@@ -839,7 +899,7 @@ fn a_london_line_runs_on_londons_hours() {
     assert!((arriving(&h, lon) - 20.0).abs() < 0.5, "{}", arriving(&h, lon)); // Saturday 01:00
     assert!((arriving(&h, nyc) - 400.0).abs() < 1.0, "{}", arriving(&h, nyc)); // Friday 20:00
     // fares follow: today's boardings count from London's midnight
-    let v = b.today(&w.svc, day + 3.0 * 3600.0);
+    let v = b.today(&w.net, &w.svc, day + 3.0 * 3600.0);
     assert_eq!(v[0], 2.0);
 }
 
@@ -889,7 +949,7 @@ fn t309_real_save_runs_as_before() {
         let mut v = vec![1.4, 1.15, 1.4, 1.3, 1.5];
         for &l in &running {
             let n = b.svc.lines[l].stops.len();
-            v.extend([l as f32, n as f32]);
+            v.extend([l as f32, n as f32, n as f32]);
             for p in 0..PERIODS {
                 let x = scale * (p as f32 + 1.0) * 37.0;
                 v.extend((0..2 * n).map(|k| if k % n + 1 < n { x } else { 0.0 }));
@@ -907,7 +967,7 @@ fn t309_real_save_runs_as_before() {
         let t = day + h as f64 * 3600.0;
         let (x, y) = (ba.hour(&a.net, &a.svc, t), bb.hour(&b.net, &b.svc, t));
         assert!(x.len() == y.len() && x.iter().zip(&y).all(|(p, q)| p.to_bits() == q.to_bits()), "hour {h}");
-        let (x, y) = (ba.today(&a.svc, t + 1234.5), bb.today(&b.svc, t + 1234.5));
+        let (x, y) = (ba.today(&a.net, &a.svc, t + 1234.5), bb.today(&b.net, &b.svc, t + 1234.5));
         assert!(x.len() == y.len() && x.iter().zip(&y).all(|(p, q)| p.to_bits() == q.to_bits()), "today {h}");
     }
     for &l in &running {
@@ -936,12 +996,12 @@ fn riders_changing_lines_arrive_with_their_train() {
     let l2 = line(&mut w, &[e, f, g], [4.0, 2.0, 1.0]);
     let mut v = vec![1.0; PERIODS];
     let hours = |p: usize| (PERIOD_HOURS[p].1 - PERIOD_HOURS[p].0) as f32;
-    v.extend([l1 as f32, 3.0]);
+    v.extend([l1 as f32, 3.0, 3.0]);
     for p in 0..PERIODS {
         let (x, y) = (300.0 * hours(p), 200.0 * hours(p));
         v.extend([x, y, 0.0, x, y, 0.0, 0.0, 0.0, x + y, 0.0, 0.0, x + y]);
     }
-    v.extend([l2 as f32, 3.0]);
+    v.extend([l2 as f32, 3.0, 3.0]);
     for p in 0..PERIODS {
         let z = 200.0 * hours(p);
         v.extend([z, z, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 2.0 * z, 0.0, 0.0, 0.0]);
@@ -1111,7 +1171,7 @@ fn a_new_lines_platforms_fill_from_when_its_trains_start() {
         assert!((q[7] - 3000.0 * 40.0 / 60.0).abs() < 1.0, "{}", q[7]);
     }
     // the line's riders today: those since 08:20 at most
-    let today = b.today(&w.svc, now + 1800.0);
+    let today = b.today(&w.net, &w.svc, now + 1800.0);
     assert!(today[3] <= 2.0 * 3000.0 * 0.5 + 1.0, "{} riders today", today[3]);
     assert!(today[3] > 0.0);
 }
@@ -1170,7 +1230,7 @@ fn a_long_lines_opening_day_runs_as_full_as_the_next() {
     let l = line(&mut w, &s, [0.0, 0.0, 0.0]);
     let rate = 0.5 * 4.0 * (CRUSH_PER_CAR * w.svc.lines[l as usize].cars.max(1) as f64) as f32;
     let mut v = vec![1.0; PERIODS];
-    v.extend([l as f32, n as f32]);
+    v.extend([l as f32, n as f32, n as f32]);
     for p in 0..PERIODS {
         let x = rate * (PERIOD_HOURS[p].1 - PERIOD_HOURS[p].0) as f32;
         let board: Vec<f32> = (0..2 * n).map(|k| if k % n + 1 < n { x } else { 0.0 }).collect();
@@ -1190,7 +1250,7 @@ fn a_long_lines_opening_day_runs_as_full_as_the_next() {
     // the stop before the far end opens with its first train, about 50 minutes on
     let ra = &b.accounts[0][l as usize].as_ref().unwrap().runs[0];
     assert!(ra.stop_open[n - 2] > now + 2400.0 && ra.stop_open[n - 2] - ra.stop_open[0] > 2400.0, "{:?}", ra.stop_open);
-    let today = b.today(&w.svc, now + 2.0 * 3600.0);
+    let today = b.today(&w.net, &w.svc, now + 2.0 * 3600.0);
     let later = now + DAY + 3600.0;
     w.svc.prune_eras(&w.net, later);
     b.ensure(&w.net, &w.svc);
@@ -1415,10 +1475,10 @@ fn old_window(b: &Boarding, svc: &Service, t: f64, past: bool) -> Vec<f64> {
 /// ask moves each line's kept block on from the last ask), and with `old`, the reads before T-4281 to rounding. Those
 /// placed a train's stop by `(deps + o).rem_euclid(DAY)` where the stops' own order (and now the trains too) has
 /// `RunAccount::leaves`, which can differ in the last bit: at a departure's exact time the two can count it apart.
-fn moved_along_equals_whole(b: &Boarding, svc: &Service, t: f64, what: &str, old: bool) {
+fn moved_along_equals_whole(b: &Boarding, net: &Network, svc: &Service, t: f64, what: &str, old: bool) {
     let bits = |v: &[f64]| v.iter().map(|x| x.to_bits()).collect::<Vec<_>>();
     for past in [true, false] {
-        let (got, whole) = (b.window(svc, t, past, true), b.window(svc, t, past, false));
+        let (got, whole) = (b.window(net, svc, t, past, true), b.window(net, svc, t, past, false));
         assert_eq!(bits(&got), bits(&whole), "{what}, t {t:?}, past {past}: kept against whole");
         if !old {
             continue;
@@ -1433,12 +1493,12 @@ fn moved_along_equals_whole(b: &Boarding, svc: &Service, t: f64, what: &str, old
 
 /// `moved_along_equals_whole` at each of `tods` on the day starting at game time `day` (in order, as the clock runs),
 /// and midway to the next one a millisecond or more on, with the reads before T-4281 too.
-fn sweep(b: &Boarding, svc: &Service, day: f64, tods: &[f64], what: &str) {
+fn sweep(b: &Boarding, net: &Network, svc: &Service, day: f64, tods: &[f64], what: &str) {
     for (i, &s) in tods.iter().enumerate() {
-        moved_along_equals_whole(b, svc, day + s, what, false);
+        moved_along_equals_whole(b, net, svc, day + s, what, false);
         let next = tods.get(i + 1).copied().unwrap_or(DAY);
         if next - s > 1e-3 {
-            moved_along_equals_whole(b, svc, day + (s + next) / 2.0, what, true);
+            moved_along_equals_whole(b, net, svc, day + (s + next) / 2.0, what, true);
         }
     }
 }
@@ -1492,17 +1552,17 @@ fn past_day_moved_along_equals_a_whole_read() {
     let fri = 5.0 * DAY;
     assert_eq!((day_kind_at(fri + 3600.0), day_kind_at(fri + DAY + 3600.0)), (0, 1));
     for d in [fri, fri + DAY] {
-        sweep(&b, &w.svc, d, &tods, "Friday into Saturday");
+        sweep(&b, &w.net, &w.svc, d, &tods, "Friday into Saturday");
     }
     let t = fri + 9.0 * 3600.0;
-    moved_along_equals_whole(&b, &w.svc, t, "the clock back a day", true);
-    moved_along_equals_whole(&b, &w.svc, t - 60.0, "the clock back a minute", true);
+    moved_along_equals_whole(&b, &w.net, &w.svc, t, "the clock back a day", true);
+    moved_along_equals_whole(&b, &w.net, &w.svc, t - 60.0, "the clock back a minute", true);
     set_headway(&mut w, l, [20.0, 10.0, 5.0]);
-    moved_along_equals_whole(&b, &w.svc, t + 60.0, "the service changed, its account not yet", true);
+    moved_along_equals_whole(&b, &w.net, &w.svc, t + 60.0, "the service changed, its account not yet", true);
     b.ensure(&w.net, &w.svc);
-    moved_along_equals_whole(&b, &w.svc, t + 120.0, "the account worked out again", true);
+    moved_along_equals_whole(&b, &w.net, &w.svc, t + 120.0, "the account worked out again", true);
     let after: Vec<f64> = every_change(&b, &w.svc, l).into_iter().filter(|&s| s > 9.0 * 3600.0 + 120.0).collect();
-    sweep(&b, &w.svc, fri, &after, "after the account was worked out again");
+    sweep(&b, &w.net, &w.svc, fri, &after, "after the account was worked out again");
 }
 
 /// T-4281: a line on London's time (five hours ahead of the game clock) moved along through its own midnight, and a
@@ -1534,7 +1594,7 @@ fn past_day_moved_along_through_local_midnight_and_an_opening() {
     // London's midnight is 19:00 on the game clock: every change from 15:00 to 23:00 game time
     let mut game: Vec<f64> = every_change(&b, &w.svc, lon).iter().map(|&s| s - 5.0 * 3600.0).map(|g| if g < 0.0 { g + DAY } else { g }).filter(|g| (15.0 * 3600.0..23.0 * 3600.0).contains(g)).collect();
     game.sort_by(f64::total_cmp);
-    sweep(&b, &w.svc, 3.0 * DAY, &game, "London's midnight");
+    sweep(&b, &w.net, &w.svc, 3.0 * DAY, &game, "London's midnight");
 
     // T-848's line: 11 stops 10 km apart, its trains set at 07:20 on day 2
     let mut w = world();
@@ -1548,7 +1608,7 @@ fn past_day_moved_along_through_local_midnight_and_an_opening() {
     }
     let l = line(&mut w, &s, [0.0, 0.0, 0.0]);
     let mut v = vec![1.0; PERIODS];
-    v.extend([l as f32, n as f32]);
+    v.extend([l as f32, n as f32, n as f32]);
     // full trains at every stop all day: a trip over midnight takes in its stops after midnight first, and its fullest
     // is the first of the full ones by stop (the tie rule in `Run::advance`)
     for p in 0..PERIODS {
@@ -1581,7 +1641,7 @@ fn past_day_moved_along_through_local_midnight_and_an_opening() {
     let tods = every_change(&b, &w.svc, l);
     // the opening is within a day of the window until day 5
     for d in [2.0, 3.0, 4.0, 5.0] {
-        sweep(&b, &w.svc, d * DAY, &tods, "an opening");
+        sweep(&b, &w.net, &w.svc, d * DAY, &tods, "an opening");
     }
     // a later change shows the last whole day until its own is in
     w.svc.prune_eras(&w.net, now + DAY);
@@ -1592,4 +1652,202 @@ fn past_day_moved_along_through_local_midnight_and_an_opening() {
     assert_eq!(b.line_periods(&w.svc, l as usize, 0), shown, "the last whole day stands");
     assert!(b.typical_step(&w.net, &w.svc, f64::INFINITY));
     assert_ne!(b.line_periods(&w.svc, l as usize, 0), shown);
+}
+
+fn set_exact_runs_for(t: &mut crate::track::wasm::TrackApi, id: u32, fwd_stops: &[u32], back_stops: &[u32]) -> u32 {
+    let net = &t.w.net;
+    let Some(mut d) = net.line_data(id) else { return 1 };
+    if !d.exact || d.bus.is_some() || d.ferry.is_some() || fwd_stops.len() < 2 || back_stops.len() < 2 {
+        return 1;
+    }
+    d.runs[0] = fwd_stops.iter().map(|&s| crate::track::runs::RunStop::auto(s)).collect();
+    d.runs[1] = back_stops.iter().map(|&s| crate::track::runs::RunStop::auto(s)).collect();
+    if !crate::track::net::CycleInput::on_track(net, id, &mut d) {
+        return 1;
+    }
+    for run in &mut d.runs {
+        for rs in run {
+            rs.pin = crate::track::runs::Pin::Pinned;
+        }
+    }
+    t.run(crate::track::world::Op::Line { id, data: Some(d) })
+}
+
+/// T-6957 (docs/track-and-service.md "6.6 Boarding: each train's load, each platform's crowd"):
+/// an asymmetric exact line whose two runs stop at different counts boards on each run's own stops,
+/// counts both runs in `today`, places run 1's boardings at the matching run-0 station, and reports
+/// run 1's queues in `boarding_hour` with run 0's station offset (-1 when unshared).
+#[test]
+fn t6957_the_way_back_boards_on_its_own_stops() {
+    use crate::track::wasm::test_util::scenes::double_line;
+
+    for (label, fwd_kind) in [("n1 < n0", true), ("n1 > n0", false)] {
+        let mut s = double_line();
+        let l = s.line;
+        assert_eq!(
+            s.a.set_line_with_trains(l, &[s.west, s.mid, s.east], 4, 2, 1, 30.0, 180.0, 0, 0, "L".into()),
+            0,
+            "{label}: {}",
+            s.a.issue_text()
+        );
+        assert_eq!(s.a.set_line_exact(l, true), 0, "{label}: {}", s.a.issue_text());
+        let (fwd, back): (Vec<u32>, Vec<u32>) = if fwd_kind {
+            (vec![s.west, s.mid, s.east], vec![s.east, s.west])
+        } else {
+            (vec![s.west, s.east], vec![s.east, s.mid, s.west])
+        };
+        assert_eq!(set_exact_runs_for(&mut s.a, l, &fwd, &back), 0, "{label}: {}", s.a.issue_text());
+        let (n0, n1) = (fwd.len(), back.len());
+
+        let r1_mid = if fwd_kind { 0.0f32 } else { 100.0f32 };
+        let mut packed = vec![1.0f32; PERIODS];
+        packed.extend([l as f32, n0 as f32, n1 as f32]);
+        for &(h0, h1) in PERIOD_HOURS.iter() {
+            let dur = (h1 - h0) as f32;
+            let (r0, r1, rm) = (200.0 * dur, 300.0 * dur, r1_mid * dur);
+            let mut board = vec![0.0f32; n0 + n1];
+            let mut alight = vec![0.0f32; n0 + n1];
+            board[0] = r0;
+            alight[n0 - 1] = r0;
+            board[n0] = r1;
+            if !fwd_kind {
+                board[n0 + 1] = rm;
+            }
+            alight[n0 + n1 - 1] = r1 + rm;
+            packed.extend(board);
+            packed.extend(alight);
+        }
+        let mut b = Boarding::default();
+        b.set_riders(&packed);
+        b.ensure(&s.a.w.net, &s.a.w.svc);
+        s.a.set_riders(packed, 0);
+        while s.a.boarding_step(16) {}
+
+        let acc = b.accounts[0][l as usize].as_ref().expect("asymmetric exact line has an account");
+        let (ra0, ra1) = (&acc.runs[0], &acc.runs[1]);
+        assert_eq!((ra0.n, ra1.n), (n0, n1), "{label}: per-run stop counts");
+        assert!(ra0.boarded > 0.0 && ra1.boarded > 0.0, "{label}: both runs board ({}, {})", ra0.boarded, ra1.boarded);
+
+        let v = s.a.today(2.0 * DAY + 23.999 * 3600.0);
+        assert_eq!(v[0], 1.0, "{label}: one line in today");
+        assert_eq!(v[1], l as f64);
+        let want_n = if fwd_kind { n0 } else { n0 + 1 };
+        assert_eq!(v[2], want_n as f64, "{label}: slot count includes way-back-only stops");
+        let sum = ra0.boarded + ra1.boarded;
+        assert!((v[3] - sum).abs() < 0.02 * sum, "{label}: today riders {} != sum {sum}", v[3]);
+        let spans = v[7] as usize;
+        let stops = &v[8 + 2 * spans..8 + 2 * spans + want_n];
+        let slots_sum: f64 = stops.iter().sum();
+        assert!((slots_sum - v[3]).abs() < 0.02 * v[3], "{label}: slot sum {slots_sum} != riders {}", v[3]);
+        assert!((stops[0] - ra0.boarded).abs() < 0.02 * ra0.boarded, "{label}: West boardings {} != {}", stops[0], ra0.boarded);
+        let east_want = ra1.boarded * (300.0 / (300.0 + r1_mid as f64));
+        assert!((stops[n0 - 1] - east_want).abs() < 0.02 * east_want, "{label}: East boardings {} != {east_want}", stops[n0 - 1]);
+        if !fwd_kind {
+            let mid_want = ra1.boarded * (r1_mid as f64 / (300.0 + r1_mid as f64));
+            assert!((stops[n0] - mid_want).abs() < 0.02 * mid_want, "{label}: Mid boardings {} != {mid_want}", stops[n0]);
+        }
+        let visits = s.a.line_visits(l);
+        let visit_r1_places: Vec<Option<usize>> = visits
+            .chunks_exact(7)
+            .filter(|c| c[0] == 1.0)
+            .map(|c| (c[1] >= 0.0).then_some(c[1] as usize))
+            .collect();
+        let (svc_slots, svc_n) = s.a.w.svc.lines[l as usize].back_slots(n0, n1);
+        assert_eq!(svc_n, want_n, "{label}: back_slots total");
+        assert_eq!(visit_r1_places, svc_slots, "{label}: line_visits run-1 places match back_slots");
+
+        let h = s.a.boarding_hour(2.0 * DAY + 8.0 * 3600.0);
+        let (nt, nl, nq) = (h[0] as usize, h[1] as usize, h[2] as usize);
+        let q0 = 5 + 2 * nt + nl;
+        let east_s = s.a.w.svc.lines[l as usize].runs[0].stop_s[n0 - 1] as f32;
+        let r1_queues: Vec<(u32, f32)> = (0..nq)
+            .map(|k| &h[q0 + k * QUEUE_STRIDE..q0 + (k + 1) * QUEUE_STRIDE])
+            .filter(|q| q[1] as u32 == l && q[2] as u32 == 1)
+            .map(|q| (q[0] as u32, q[3]))
+            .collect();
+        let want_queues = if fwd_kind { vec![(s.east, east_s)] } else { vec![(s.east, east_s), (s.mid, -1.0)] };
+        assert_eq!(r1_queues, want_queues, "{label}: run 1 queue offsets match run 0's station offsets (-1 when unshared)");
+        assert!(!s.a.line_periods(l, 0).is_empty(), "{label}: line_periods present");
+        assert!(!s.a.line_crowding_detail(l, 0).is_empty(), "{label}: line_crowding_detail present");
+    }
+}
+
+/// T-6957 / T-6960 (docs/track-and-service.md "6.6 Boarding: each train's load, each platform's crowd"):
+/// `stretch_cover`, `trip_loads`, `stretch_hours` and `line_crowding_detail` fill every run-0 stretch
+/// covered by a return stretch when run 1 skips or splits a run-0 stretch, and match `n - 2 - j` when mirrored.
+#[test]
+fn t6957_return_trip_loads_cover_skipped_and_split_stretches() {
+    use crate::track::wasm::test_util::scenes::double_line;
+
+    for (label, fwd_kind) in [("skip (n1 < n0)", true), ("split (n1 > n0)", false)] {
+        let mut s = double_line();
+        let l = s.line;
+        assert_eq!(
+            s.a.set_line_with_trains(l, &[s.west, s.mid, s.east], 4, 2, 1, 30.0, 180.0, 0, 0, "L".into()),
+            0,
+            "{label}: {}",
+            s.a.issue_text()
+        );
+        // Before making it asymmetric, mirrored stretch_cover matches n - 2 - j.
+        assert_eq!(s.a.w.svc.lines[l as usize].stretch_cover(1, 3), vec![1..2, 0..1]);
+        assert_eq!(s.a.set_line_exact(l, true), 0, "{label}: {}", s.a.issue_text());
+        let (fwd, back): (Vec<u32>, Vec<u32>) = if fwd_kind {
+            (vec![s.west, s.mid, s.east], vec![s.east, s.west])
+        } else {
+            (vec![s.west, s.east], vec![s.east, s.mid, s.west])
+        };
+        assert_eq!(set_exact_runs_for(&mut s.a, l, &fwd, &back), 0, "{label}: {}", s.a.issue_text());
+        let (n0, n1) = (fwd.len(), back.len());
+        let s0 = n0 - 1;
+        let cover = s.a.w.svc.lines[l as usize].stretch_cover(1, n1);
+        if fwd_kind {
+            assert_eq!(cover, vec![0..2], "{label}: East->West covers both run-0 stretches");
+        } else {
+            assert_eq!(cover, vec![0..1, 0..1], "{label}: East->Mid and Mid->West both cover run-0 stretch 0");
+        }
+
+        let mut packed = vec![1.0f32; PERIODS];
+        packed.extend([l as f32, n0 as f32, n1 as f32]);
+        for &(h0, h1) in PERIOD_HOURS.iter() {
+            let dur = (h1 - h0) as f32;
+            let (r0, r1) = (200.0 * dur, 300.0 * dur);
+            let mut board = vec![0.0f32; n0 + n1];
+            let mut alight = vec![0.0f32; n0 + n1];
+            board[0] = r0;
+            alight[n0 - 1] = r0;
+            board[n0] = r1;
+            alight[n0 + n1 - 1] = r1;
+            packed.extend(board);
+            packed.extend(alight);
+        }
+        s.a.set_riders(packed, 0);
+        while s.a.boarding_step(16) {}
+
+        let epoch = 2.0 * DAY + 8.0 * 3600.0;
+        let trips = s.a.w.svc.trips(&s.a.w.net, epoch, epoch + 3600.0);
+        let h = s.a.boarding_hour(epoch);
+        let nt = h[0] as usize;
+        assert_eq!(nt, trips.len(), "{label}: trip count matches");
+        let loads0 = 5 + 2 * nt;
+        let mut r1_trips = 0usize;
+        for (idx, tr) in trips.iter().enumerate() {
+            if tr.line != l || tr.run != 1 {
+                continue;
+            }
+            let off = h[5 + 2 * idx] as i32;
+            assert!(off >= 0, "{label}: run 1 trip {idx} has loads");
+            let slice = &h[loads0 + off as usize..loads0 + off as usize + s0];
+            assert!(slice.iter().all(|&v| v > 0.0), "{label}: run 1 trip {idx} loads {slice:?} should be > 0 on every covered run-0 stretch");
+            r1_trips += 1;
+        }
+        assert!(r1_trips > 0, "{label}: expected at least one run 1 trip in hour");
+
+        // Crowding detail uses the same stretch cover: run 1 carries load on every covered run-0 stretch.
+        let cd = s.a.line_crowding_detail(l, 0);
+        assert_eq!(cd.len(), 4 + 2 * s0 * 48, "{label}: crowding detail length");
+        for t in 0..s0 {
+            let v = cd[4 + s0 * 48 + t * 24 + 8];
+            assert!(v > 0.0, "{label}: run 1 crowding detail at stretch {t} hour 8 should be > 0, got {v}");
+        }
+    }
 }

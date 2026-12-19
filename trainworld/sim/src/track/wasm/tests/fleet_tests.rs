@@ -56,11 +56,11 @@ fn four_minute_line() -> (TrackApi, u32) {
     assert_eq!(a.add_route(&ends, &[], 2, false), 0, "{}", a.issues());
     let nodes = a.nodes_info();
     let (n0, n1) = (nodes[0] as u32, nodes[10] as u32);
-    assert_eq!(a.add_station(1, n0, 0.0, 0.0, 200, "West".into()), 0);
-    assert_eq!(a.add_station(1, n1, 0.0, 0.0, 200, "East".into()), 0);
+    let s0 = tool_station(&mut a, n0, 200, "West");
+    let s1 = tool_station(&mut a, n1, 200, "East");
     crate::track::tests::terminals_at_dead_ends(&mut a.w); // both platforms at each end (T-2986)
     let id = a.new_line_id();
-    assert_eq!(a.set_line_with_trains(id, &[n0, n1], 2, 2, 2, 30.0, 420.0, 0, 0xd7263d, "Line".into()), 0, "{}", a.issues());
+    assert_eq!(a.set_line_with_trains(id, &[s0, s1], 2, 2, 2, 30.0, 420.0, 0, 0xd7263d, "Line".into()), 0, "{}", a.issues());
     assert_eq!(a.construct_all(), 0, "{}", a.issues());
     (a, id)
 }
@@ -75,11 +75,11 @@ fn full_track_lists_the_edges_of_full_sections() {
     assert_eq!(a.add_route(&ends, &[], 2, false), 0, "{}", a.issues());
     let nodes = a.nodes_info();
     let (n0, n1) = (nodes[0] as u32, nodes[10] as u32);
-    assert_eq!(a.add_station(1, n0, 0.0, 0.0, 200, "West".into()), 0);
-    assert_eq!(a.add_station(1, n1, 0.0, 0.0, 200, "East".into()), 0);
+    let s0 = tool_station(&mut a, n0, 200, "West");
+    let s1 = tool_station(&mut a, n1, 200, "East");
     crate::track::tests::terminals_at_dead_ends(&mut a.w); // both platforms at each end (T-2986)
     let id = a.new_line_id();
-    assert_eq!(a.set_line_with_trains(id, &[n0, n1], 60, 2, 2, 30.0, 0.0, 0, 0xd7263d, "Line".into()), 0, "{}", a.issues());
+    assert_eq!(a.set_line_with_trains(id, &[s0, s1], 60, 2, 2, 30.0, 0.0, 0, 0xd7263d, "Line".into()), 0, "{}", a.issues());
     assert_eq!(a.construct_all(), 0, "{}", a.issues());
     let full = a.full_track(0);
     assert!(!full.is_empty() && full.chunks(3).all(|c| c[1] >= FULL_RHO && c[2] > 20.0), "{full:?}");
@@ -143,13 +143,13 @@ fn headway_lines_follow_their_round_trip() {
     let nodes = a.nodes_info();
     let (n0, n1) = (nodes[0] as u32, nodes[10] as u32);
     let e = a.edges_info()[0] as u32;
-    assert_eq!(a.add_station(1, n0, 0.0, 0.0, 200, "West".into()), 0);
-    assert_eq!(a.add_station(1, n1, 0.0, 0.0, 200, "East".into()), 0);
+    let s0 = tool_station(&mut a, n0, 200, "West");
+    let s1 = tool_station(&mut a, n1, 200, "East");
     crate::track::tests::terminals_at_dead_ends(&mut a.w); // both platforms at each end (T-2986)
     assert_eq!(a.add_station(2, e, 3000.0, 30.0, 200, "Middle".into()), 0, "{}", a.issues());
     let mid = a.nodes_info().chunks(10).find(|c| (c[1] - 3000.0).abs() < 1.0).unwrap()[0] as u32;
     let id = a.new_line_id();
-    assert_eq!(a.set_line_with_trains(id, &[n0, n1], 2, 2, 2, 30.0, 180.0, 0, 0xd7263d, "Line".into()), 0, "{}", a.issues());
+    assert_eq!(a.set_line_with_trains(id, &[s0, s1], 2, 2, 2, 30.0, 180.0, 0, 0xd7263d, "Line".into()), 0, "{}", a.issues());
     assert_eq!(a.construct_all(), 0, "{}", a.issues());
     assert!(a.line_auto(id).is_empty());
     let manual = slots_to_rows(a.w.svc.lines[id as usize].trains);
@@ -171,7 +171,7 @@ fn headway_lines_follow_their_round_trip() {
     // a stop in the middle lengthens the round trip, and the count follows it
     let cash = a.cash();
     let cars = a.w.svc.lines[id as usize].cars;
-    assert_eq!(a.set_stops(id, &[n0, mid, n1]), 0, "{}", a.issues());
+    assert_eq!(a.set_stops(id, &[s0, mid, s1]), 0, "{}", a.issues());
     a.settle_owed();
     let s = &a.w.svc.lines[id as usize];
     assert!(s.round_trip[0] > rt0);
@@ -224,10 +224,10 @@ fn high_speed_trains_are_a_fleet_of_their_own() {
     assert_eq!(a.add_route(&ends, &[], 2, false), 0, "{}", a.issues());
     let nodes = a.nodes_info();
     let (n0, n1) = (nodes[0] as u32, nodes[10] as u32);
-    assert_eq!(a.add_station(1, n0, 0.0, 0.0, 200, "West".into()), 0, "{}", a.issues());
-    assert_eq!(a.add_station(1, n1, 0.0, 0.0, 200, "East".into()), 0, "{}", a.issues());
+    let s0 = tool_station(&mut a, n0, 200, "West");
+    let s1 = tool_station(&mut a, n1, 200, "East");
     let id = a.new_line_id();
-    assert_eq!(a.set_line_with_trains(id, &[n0, n1], 4, 4, 2, 30.0, 180.0, 0, 0xd7263d, "Line 1".into()), 0, "{}", a.issues());
+    assert_eq!(a.set_line_with_trains(id, &[s0, s1], 4, 4, 2, 30.0, 180.0, 0, 0xd7263d, "Line 1".into()), 0, "{}", a.issues());
     assert!(!a.line_fast(id));
     // a planned line's train quote follows its kind
     let ordinary_quote = a.line_train_cost(id);
@@ -298,8 +298,8 @@ fn a_new_count_or_headway_on_full_track_takes_its_share() {
     a.set_load_level(0);
     assert!(a.load(&bytes));
     a.set_unlimited(true);
-    let medium_all = |a: &TrackApi| -> Vec<(u32, f64)> { a.lines_info().chunks(22).map(|c| (c[0] as u32, c[6])).collect() };
-    let line = a.lines_info().chunks(22).max_by_key(|c| c[14] as u32).map(|c| c[0] as u32).unwrap();
+    let medium_all = |a: &TrackApi| -> Vec<(u32, f64)> { a.lines_info().chunks(LINE_INFO_STRIDE).map(|c| (c[0] as u32, c[6])).collect() };
+    let line = a.lines_info().chunks(LINE_INFO_STRIDE).max_by_key(|c| c[14] as u32).map(|c| c[0] as u32).unwrap();
     let medium = |a: &TrackApi| medium_all(a).iter().find(|r| r.0 == line).unwrap().1;
     let state = |a: &TrackApi| crate::track::save::encode(&a.world().net);
     let mut now = 111600.0;

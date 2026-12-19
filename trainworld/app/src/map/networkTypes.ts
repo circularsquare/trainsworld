@@ -3,7 +3,7 @@
 // pull the network builder or `lineBands.ts` into the UI bundle.
 
 import type { BuildingDraw } from "./buildingNet";
-import type { Anchor } from "./geo";
+import type { Anchor, Pts } from "./geo";
 import type { BendRange, StrokeKind, StrokeMode, StrokePiece } from "./strokePost";
 
 export { levelAtStart, levelCode } from "./levelCode";
@@ -15,6 +15,9 @@ export const BUS_CAR = [0.6, 0.9] as const;
 /** T-2194: a ferry line's: below 0, a boat of this many train cars' 20 m, drawn as one pointed hull; T-3892: per
  * boat size, Small 25 m, Medium 35 m, Large 90 m (`ferry::Boat::len_m`). The shader tells the size by it. */
 export const BOAT_CAR = [-1.25, -1.75, -4.5] as const;
+
+/** One 4 m pitch in a stroke byte. A double spread around an island needs up to 26 m. */
+export const LANE_ONE = 36;
 
 /** Colour index of bare track (not a line). */
 export const TRACK = 0xffffff;
@@ -33,6 +36,8 @@ export const F_HSR = 256;
 /** A line segment inside an ease or where its band's knots differ (T-1799): strokeLod
  * never merges it with segments either side, whose Traffic view shift may differ. */
 export const F_EASE = 512;
+/** A crossover drawn over its pair, shown as the pair's middle opens (T-7087). */
+export const F_PAIR_XO = 1024;
 /** Tram track (T-2926), both kinds alike, and lines over it: thinner than rail, with two wires along it (T-2927). */
 export const F_TRAM = 4096;
 /** Single track splitting through a station (T-3212), and lines over it: its lanes widen the stroke
@@ -69,9 +74,9 @@ export const MIN_SEG_M = 8;
  * built track segment's middle, km/h. */
 export const SPEED_LEVEL = 1;
 
-export interface Strokes {
+export interface Strokes<P extends Pts = Float32Array> {
   /** per segment: x0, y0, x1, y1 */
-  seg: Float32Array;
+  seg: P;
   /** per segment: line id (colour, selection), or TRACK */
   colour: Uint32Array;
   /** per segment: edge id */
@@ -94,7 +99,7 @@ export interface Strokes {
   /** a preview only (T-3137): the chevrons of the one-way track it would lay, `CHEVRON_STRIDE` numbers each */
   chevrons?: Float32Array;
   /** 2 per segment (T-658): how far apart its two tracks are drawn at its start and end, 0 (single
-   * track, one track on the centre line) to 255 (double track); absent: all double */
+   * track, one track on the centre line) to LANE_ONE (4 m), wider at islands; absent: all double */
   lane?: Uint8Array;
   /** Two end blocks per segment (bandConstants.ts), shared with Direction-view track tangents. */
   band?: Int16Array;
@@ -111,18 +116,18 @@ export interface Strokes {
 /** T-4187: a kept piece of track's strokes (`EdgeEntry.strokes`): no `colour`, `edge` or `flags`, which are TRACK, its
  * edge and its flags at every segment (`EdgeEntry.colour`, `edge`, `flags`), filled in as it is posted; T-4085: `flags`
  * per segment where its tracks' differ (a track still in the blueprint on constructed track) */
-export type TrackStrokes = Omit<Strokes, "colour" | "edge" | "flags"> & { flags?: Float32Array };
+export type TrackStrokes = Omit<Strokes, "seg" | "colour" | "edge" | "flags"> & { seg: Float64Array; flags?: Float32Array };
 /** T-4187: a kept line's strokes (`LineEntry.strokes`): no `colour` (all the line's id, `LineEntry.colour`) */
-export type LineStrokes = Omit<Strokes, "colour"> & { colour?: Uint32Array };
+export type LineStrokes = Omit<Strokes, "colour" | "seg"> & { seg: Float64Array; colour?: Uint32Array };
 
-export interface WedgeDraw {
+export interface WedgeDraw<P extends Pts = Float32Array> {
   /** station indices of the two anchors in `stations` */
   a: number;
   b: number;
   /** 26 local (x, y) vertices: 13 along leg A's centreline + 13 reversed along leg B's centreline */
-  outer: Float32Array;
+  outer: P;
   /** 26 local (x, y) vertices: 13 along leg A's inner platform edge + 13 reversed along leg B's inner platform edge */
-  inner: Float32Array;
+  inner: P;
   /** station flags of anchor A (blueprint / off state) */
   flags: number;
 }
@@ -130,24 +135,61 @@ export interface WedgeDraw {
 /** T-5146, T-5837: an edge's sim rails in slot order, slot-to-id `order`, and single-stroke `lane`, kept on
  * `NetworkBuffers.edgeDraw` for every piece with more than one track or with a rail off its centre line (shifted,
  * eased, or single-track split). Plain singles and busways use `edgePts` alone. */
-export interface DrawnEdge {
+export interface DrawnEdge<P extends Pts = Float32Array> {
   /** Sim rail polylines (x, y, z triples) in slot order (left to right looking a->b), or `[lpts]` for a shifted/split single. */
-  rails: Float32Array[];
+  rails: P[];
   /** Per slot from the left looking a->b (the sim's), its track's index in `ClockEdge.offsets` / `loose` (id order). */
   order: number[];
-  /** Per-vertex or uniform lane width (0 single track to 255 double) for a single-stroke double or split single; 0 when track-by-track or plain shifted single. */
+  /** Per-vertex or uniform lane width (0 single track, LANE_ONE per pitch) for a single-stroke double or split single; 0 when track-by-track or plain shifted single. */
   lane: number | Uint8Array;
+}
+
+/** An upper bound stays valid across deletions because published point maps are immutable. */
+const lastIds = new WeakMap<Map<number, Pts>, number>();
+function lastId(m: Map<number, Pts>): number {
+  let id = lastIds.get(m);
+  if (id === undefined) {
+    id = -Infinity;
+    for (const k of m.keys()) if (k > id) id = k;
+    lastIds.set(m, id);
+  }
+  return id;
+}
+
+/** New edges normally append in id order, but undo can restore an earlier id. */
+export function patchEdgeMap<P extends Pts>(base: Map<number, P>, set: ReadonlyMap<number, P>, gone: ReadonlySet<number>): Map<number, P> {
+  if (!set.size && !gone.size) return base;
+  const fresh = [...set.keys()].filter((id) => !base.has(id)).sort((a, b) => a - b);
+  let pts: Map<number, P>;
+  if (!fresh.length || fresh[0] > lastId(base)) {
+    pts = new Map(base);
+    for (const id of gone) pts.delete(id);
+    for (const [id, p] of set) if (base.has(id)) pts.set(id, p);
+    for (const id of fresh) pts.set(id, set.get(id)!);
+  } else {
+    pts = new Map<number, P>();
+    let f = 0;
+    for (const [id, p] of base) {
+      while (f < fresh.length && fresh[f] < id) { pts.set(fresh[f], set.get(fresh[f])!); f++; }
+      if (gone.has(id)) continue;
+      pts.set(id, set.get(id) ?? p);
+    }
+    for (; f < fresh.length; f++) pts.set(fresh[f], set.get(fresh[f])!);
+  }
+  if (fresh.length) lastIds.set(pts, Math.max(lastId(base), fresh[fresh.length - 1]));
+  else if (lastIds.has(base)) lastIds.set(pts, lastIds.get(base)!);
+  return pts;
 }
 
 /** T-5837: O(|delta|) read-only overlay over a base `edgeDraw` map, avoiding whole-map copies on every edit.
  * `delta` maps changed edge ids to their new `DrawnEdge` and removed/plain ids to `undefined`. */
-export class DrawMap implements ReadonlyMap<number, DrawnEdge> {
+export class DrawMap<P extends Pts = Float32Array> implements ReadonlyMap<number, DrawnEdge<P>> {
   constructor(
-    readonly base: ReadonlyMap<number, DrawnEdge> | undefined,
-    private readonly delta: Map<number, DrawnEdge | undefined>,
+    readonly base: ReadonlyMap<number, DrawnEdge<P>> | undefined,
+    private readonly delta: Map<number, DrawnEdge<P> | undefined>,
   ) {}
   get hasDelta(): boolean { return this.delta.size > 0; }
-  get(id: number): DrawnEdge | undefined {
+  get(id: number): DrawnEdge<P> | undefined {
     return this.delta.has(id) ? this.delta.get(id) : this.base?.get(id);
   }
   has(id: number): boolean {
@@ -163,8 +205,8 @@ export class DrawMap implements ReadonlyMap<number, DrawnEdge> {
     return n;
   }
   /** Fold this overlay's delta into its underlying mutable `Map` in O(|delta|) once the prior snapshot is retired. */
-  commit(): Map<number, DrawnEdge> {
-    const target = this.base instanceof DrawMap ? this.base.commit() : this.base instanceof Map ? this.base : new Map<number, DrawnEdge>();
+  commit(): Map<number, DrawnEdge<P>> {
+    const target = this.base instanceof DrawMap ? this.base.commit() : this.base instanceof Map ? this.base : new Map<number, DrawnEdge<P>>();
     for (const [id, v] of this.delta) {
       if (v !== undefined) target.set(id, v);
       else target.delete(id);
@@ -172,14 +214,14 @@ export class DrawMap implements ReadonlyMap<number, DrawnEdge> {
     this.delta.clear();
     return target;
   }
-  *entries(): MapIterator<[number, DrawnEdge]> {
+  *entries(): MapIterator<[number, DrawnEdge<P>]> {
     if (this.base) for (const [id, v] of this.base) if (!this.delta.has(id)) yield [id, v];
     for (const [id, v] of this.delta) if (v !== undefined) yield [id, v];
   }
   *keys(): MapIterator<number> { for (const [id] of this.entries()) yield id; }
-  *values(): MapIterator<DrawnEdge> { for (const [, v] of this.entries()) yield v; }
-  [Symbol.iterator](): MapIterator<[number, DrawnEdge]> { return this.entries(); }
-  forEach(fn: (v: DrawnEdge, k: number, m: ReadonlyMap<number, DrawnEdge>) => void) {
+  *values(): MapIterator<DrawnEdge<P>> { for (const [, v] of this.entries()) yield v; }
+  [Symbol.iterator](): MapIterator<[number, DrawnEdge<P>]> { return this.entries(); }
+  forEach(fn: (v: DrawnEdge<P>, k: number, m: ReadonlyMap<number, DrawnEdge<P>>) => void) {
     for (const [k, v] of this.entries()) fn(v, k, this);
   }
 }
@@ -187,10 +229,10 @@ export class DrawMap implements ReadonlyMap<number, DrawnEdge> {
 /** T-5063: additional platform boxes for stations whose platforms span non-adjacent slot runs (`spans.slice(1)`):
  * same per-instance layout as `stations`, plus `owner[k]` = canonical station index `0..stationCount-1` so drawing,
  * selection, hover, hiding, and picking stay tied to that one station. */
-export interface ExtraStationBoxes {
+export interface ExtraStationBoxes<P extends Pts = Float32Array> {
   count: number;
   owner: Int32Array;
-  st: Float32Array;
+  st: P;
   axis: Float32Array;
   shape: Float32Array;
   line: Float32Array;
@@ -198,7 +240,7 @@ export interface ExtraStationBoxes {
   plats?: Float32Array;
 }
 
-export interface NetworkBuffers {
+export interface NetworkBuffers<P extends Pts = Float32Array> {
   track: Strokes;
   lines: Strokes;
   /** line ids drawn (line strokes), for picking */
@@ -209,7 +251,7 @@ export interface NetworkBuffers {
    * on double track or single track that splits there (T-3212): a platform each side close in, T-658; ST_ROOM and ST_FLIP the complex's waiting
    * room drawn on this box, T-1528; ST_PARK park and ride here; ST_TERMINAL, T-1416; ST_BUFFER a
    * terminal at a track end, T-1527) */
-  stations: Float32Array;
+  stations: P;
   /** Per station: half the platform along its track at the platform's middle, local units (T-144). */
   stationAxis?: Float32Array;
   /** Per station, 4 each (T-189, `PlatformShape`): the platform's middle from the node (x, y; away
@@ -225,34 +267,36 @@ export interface NetworkBuffers {
    * (`p0` track offset, `p1` side +-1), 4 outer side platform on an unspread 1/2-track piece (`p0` 1 single / 0 double,
    * `p1` side +-1); `use0`/`use1` are the `y0`/`y1` edge uses (0 both/none, 1 boarding only, 2 disembarking only). */
   stationPlatforms?: Float32Array;
+  /** Packed strip bits 7 and above select a one-based row of PLATFORM_POINTS edge shifts shared by all boxes. */
+  platformOffsets?: Float32Array;
   /** T-3979: derived tapering wedge polygons connecting diverging anchors of one station */
-  stationWedges?: WedgeDraw[];
+  stationWedges?: WedgeDraw<P>[];
   stationIds: string[];
   stationCount: number;
   /** T-5066: blueprint boxes for platforms added beside a constructed station (`ClockNode.plannedSlots`), drawn with `stationProg`. */
-  plannedStations?: { count: number; st: Float32Array; axis: Float32Array; shape: Float32Array; line: Float32Array };
+  plannedStations?: { count: number; st: P; axis: Float32Array; shape: Float32Array; line: Float32Array };
   /** T-5063: additional boxes for stations whose platforms span non-adjacent slot runs (`spans.slice(1)`). */
-  extraBoxes?: ExtraStationBoxes;
+  extraBoxes?: ExtraStationBoxes<P>;
   /** Per station: its platform's length, m (the room riders have to wait on it, T-219). */
   stationLength?: Float32Array;
   /** The player's links (T-197) drawn as bridges (T-217): per link its two stations' indices here. */
   stationLinkIdx?: Int32Array;
   /** Per link: the bridge's two ends, local units (`bridgeEnds` in stationGeometry.ts). */
-  stationLinks?: Float32Array;
+  stationLinks?: P;
   /** The complexes' car parks (T-1528, map/facilityPlace.ts), LOT_STRIDE numbers each. */
-  lots?: Float32Array;
+  lots?: P;
   /** The station buildings as drawn (T-2219, map/buildingNet.ts); their members have ST_BUILDING. */
-  buildings?: BuildingDraw[];
+  buildings?: BuildingDraw<P>[];
   /** junction nodes (3+ edge ends, no station): x, y per node, for picking */
-  junctions: Float32Array;
+  junctions: P;
   junctionIds: number[];
   /** the marks for flat crossings, flat junctions, ramps and portals (T-629, T-655), `MARK_STRIDE`
    * numbers each (map/markData.ts) */
-  marks?: Float32Array;
+  marks?: P;
   // keyframes
   phases: Float32Array;
   meta: Float32Array;
-  samples: Float32Array;
+  samples: P;
   lineTable: Float32Array;
   /** T-4075: per sample, where the track bends between it and the next (`bendAt`): its first point in `bends` times
    * 32 plus how many (0 none, else 1, 3, 7, 15 or 31, cutting the interval in equal parts); absent: none */
@@ -261,8 +305,8 @@ export interface NetworkBuffers {
   bends?: Float32Array;
   /** Actual 20 m cars per train, indexed by line id; absent in old synthetic fixtures. */
   lineCars?: Float32Array;
-  /** T-5459: per row of `lineTable`, `TAIL_ROW` x, y pairs: the track it carries on along past either end (lineTails.ts);
-   * absent: straight on */
+  /** T-7086, T-6477: per-line `WAY_HDR` header (throats, partner ways, past-stop walks) then way/walk offsets from
+   * each row's end sample (lineTails.ts); absent: none */
   lineTail?: Float32Array;
   /** per sample of `samples`: a line stroke segment of the same stretch of path, numbered within its own line's strokes
    * (with its slot's `sampleStrokeBase` added, its index in `lines`: `strokeSpans`), -1 if none (T-084: its stretch gives
@@ -284,18 +328,18 @@ export interface NetworkBuffers {
   /** T-6077: the Traffic view's ribbons and each line's knots (bandConstants.ts `SlotTable`, map/ribbonSlots.ts) */
   corridor?: Float32Array;
   /** single-lead junction crossovers, drawn close in only (T-3161, `leadStrokes`) */
-  turnbacks?: Strokes;
+  turnbacks?: Strokes<P>;
   /** T-2991: one-way loops' chevrons, `CHEVRON_STRIDE` numbers each (map/oneWayMarks.ts) */
-  oneWay?: Float32Array;
+  oneWay?: P;
   /** T-3094: chevrons along one-way single track, the same layout */
-  oneWayTrack?: Float32Array;
-  /** per edge id: local polyline (x, y, z triples), for snapping and picking */
-  edgePts: Map<number, Float32Array>;
+  oneWayTrack?: P;
+  /** ascending by edge id: polyline (x, y, z triples), world until posted for snapping and picking */
+  edgePts: Map<number, P>;
   /** T-5146, T-5837: per edge id with >1 track or a rail off its centre line: its `DrawnEdge` (sim rails in slot
    * order). Absent for plain singles and busways. */
-  edgeDraw?: ReadonlyMap<number, DrawnEdge>;
+  edgeDraw?: ReadonlyMap<number, DrawnEdge<P>>;
   /** The draw anchor every position here is relative to (T-307, geo.ts): the clock worker's when
-   * it built them. Absent (a synthetic network): the current one. */
+   * it posted them. Absent (a synthetic network): the current one. */
   anchor?: Anchor;
   /** per train sample, its stop-to-stop stretch (`Strokes.stretch` of its stroke, -1 none) */
   sampleStretch?: Float32Array;
@@ -316,7 +360,7 @@ export interface NetworkBuffers {
   platforms?: Float64Array;
   /** T-3297: the side trains keep to, 1 right of their travel, -1 left (`ClockState.rightHand`); absent: 1 */
   keep?: number;
-  /** T-1029: the clock worker's number for this build, and `patch` when it was posted as changes to
+  /** T-1029: the clock worker's number for this post, and `patch` when it was posted as changes to
    * the build numbered `patch.base` (`NetPatch`) */
   serial?: number;
   patch?: NetPatch;
@@ -335,7 +379,7 @@ export interface NetworkBuffers {
  * How a build differs from the one before it (T-1029, T-1028). `track` and `lines`: runs of
  * (start, count, start in the old strokes or -1 where the segments are new), covering the new
  * strokes in order. `same`: the fields left out of the message as identical to the old build's
- * (the client puts them back, `mergeNet`). `edgeIds`: the edges in `edgePts` order, with `edgePts`
+ * (the client puts them back, `mergeNet`). `edgeIds`: all edge ids in ascending order, with `edgePts`
  * then holding only the edges whose points changed.
  */
 export interface NetPatch {

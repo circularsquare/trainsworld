@@ -24,7 +24,6 @@ pub(crate) enum EditPrice {
     Paid,
     Fixed(f64),
     Replacement(f64),
-    FreeAll,
 }
 
 /// Mode for `TrackApi::commit`: history, pricing, and whether a pending crossover offer is cleared.
@@ -54,9 +53,6 @@ impl EditMode {
     }
     pub(crate) fn off_history(with_edit: bool) -> Self {
         Self { history: EditHistory::Off { with_edit }, price: EditPrice::Paid, clear_offer: false }
-    }
-    pub(crate) fn free_off_history() -> Self {
-        Self { history: EditHistory::Off { with_edit: false }, price: EditPrice::FreeAll, clear_offer: false }
     }
 }
 
@@ -99,6 +95,8 @@ impl TrackApi {
     pub(crate) fn commit(&mut self, op: Op, mode: EditMode) -> u32 {
         if mode.clear_offer {
             self.crossover_offer = None;
+        } else {
+            self.resolved_offer();
         }
         if self.dry.is_some() {
             return self.dry_commit(op);
@@ -118,7 +116,6 @@ impl TrackApi {
             EditPrice::Paid => self.w.commit_edit(op, history, cash, &|w| trains_to_buy(w, fleet), None),
             EditPrice::Fixed(charge) => self.w.commit_edit(op, history, cash, &|w| trains_to_buy(w, fleet), Some(&|_, _| charge)),
             EditPrice::Replacement(moved) => self.w.commit_edit(op, history, cash, &|w| trains_to_buy(w, fleet), Some(&|_, r| r.replacement_charge(moved))),
-            EditPrice::FreeAll => self.w.commit_edit(op, history, cash, &|_| 0.0, Some(&|_, _| 0.0)),
         };
         // Off-history edits buying nothing must not fill a pre-existing fleet shortfall for free (f1fc40b25).
         let restore_fleet = matches!(mode.history, EditHistory::Off { .. }) && matches!(r, Ok((_, t)) if t <= 0.0);
@@ -325,10 +322,6 @@ impl TrackApi {
         self.service_moved |= !(d.lines.is_empty() && s.rebuilt.is_empty() && s.recomputed.is_empty() && s.shared.is_empty() && s.demand.is_empty());
     }
 
-    pub(super) fn run_free_off_history(&mut self, op: Op) -> u32 {
-        self.commit(op, EditMode::free_off_history())
-    }
-
     /// The game time now, from the clock worker (T-206): an edit that changes a line's departures
     /// takes effect from here, trains already running keep their places, and patterns from before
     /// are forgotten once their trains are no longer drawn.
@@ -460,20 +453,7 @@ impl TrackApi {
             return self.add_point_move_plan(id, x, y);
         }
         let s = self.w.net.project(id, x, y).0;
-        self.add_point_at(id, s)
-    }
-
-    pub fn add_point_middle(&mut self, id: u32) -> u32 {
-        if !self.w.net.edge_ok(id) {
-            return self.refuse(Issue::NoSuchEdge { edge: id });
-        }
-        let (x, y, _) = crate::track::geom::pos_at(self.w.net.edge_pieces(id), self.w.net.edge_len[id as usize] / 2.0);
-        self.add_point(id, x, y)
-    }
-
-    fn add_point_at(&mut self, id: u32, s: f64) -> u32 {
-        let net = &self.w.net;
-        if let Err(i) = net.split_plan(id, s) {
+        if let Err(i) = self.w.net.split_plan(id, s) {
             return self.refuse(i);
         }
         let node = self.w.net.alloc_node();
@@ -615,7 +595,7 @@ impl TrackApi {
         let net = &self.w.net;
         let i = node as usize;
         let p = &net.node_ports[i];
-        if p.n != 2 || net.platform_len(i as u32) > 0 || (!built_ok && net.built_ports(node) > 0) {
+        if net.port_count(node) != 2 || net.platform_len(i as u32) > 0 || (!built_ok && net.built_ports(node) > 0) {
             return None;
         }
         let (o, which) = p.ends().iter().map(|&c| (c >> 1, c & 1)).find(|&(o, _)| o != e)?;
@@ -641,15 +621,8 @@ impl TrackApi {
         (t > 0.0 && t < 1.0 && off < 0.05).then_some((o, which, od, far, t))
     }
 
-    /// An edge as an edit starts from it. One drawn while the track ran through the clicked
-    /// points (T-079) has those points as its PIs, auto radius, instead of the PIs that were
-    /// fitted through them: its first reshape cuts the corners at its clicks, like any track.
     pub(super) fn editable(&self, id: u32) -> Option<EdgeData> {
-        let mut d = self.w.net.edge_data(id)?;
-        if !d.thru.is_empty() {
-            d.pis = std::mem::take(&mut d.thru);
-        }
-        Some(d)
+        self.w.net.editable_edge(id)
     }
 
     /// An edge's PIs for editing (T-064): `[drawn through its points (T-079: 1, else 0), then per
@@ -998,10 +971,10 @@ impl TrackApi {
         let mut done: Vec<u32> = vec![];
         for &(node, x, y) in &moves {
             let i = node as usize;
-            let ports = net.node_ports[i];
+            let ports = &net.node_ports[i];
             let h = net.node_heading[i];
             // A node where two or more edge ends meet keeps its heading; a track end's follows.
-            let keep = ports.n >= 2;
+            let keep = net.port_count(node) >= 2;
             for (k, &c) in ports.ends().iter().enumerate() {
                 let (e, which) = (c >> 1, c & 1);
                 if done.contains(&e) {
@@ -1024,7 +997,7 @@ impl TrackApi {
                 let far = net.end_node(e, 1 - which);
                 let fi = far as usize;
                 let (fx, fy) = (net.node_x[fi], net.node_y[fi]);
-                let far_keep = net.node_ports[fi].n >= 2;
+                let far_keep = net.port_count(far) >= 2;
                 let old_radii = net.fit(&vertices_of(net, &d, &[])).radius;
                 // PIs from the moved node outwards
                 let mut v = std::mem::take(&mut d.pis);
@@ -1201,7 +1174,10 @@ impl TrackApi {
         self.crossover_offer = None;
         if let Some(d) = self.dry.as_mut() {
             debug_assert!(!redo);
-            if let Some(inv) = d.undo.pop() { self.w.unsketch(inv); }
+            if let Some(inv) = d.undo.pop() {
+                d.ops.pop();
+                self.w.unsketch(inv);
+            }
             return 0;
         }
         self.pay_owed();
@@ -1239,8 +1215,13 @@ pub(super) fn lane_of(tracks: u8) -> u8 {
     if tracks <= 1 { 0 } else { 255 }
 }
 
-/// Active state for a dry run (`TrackApi::dry`): each trial commit pushes its inverse here.
-pub(super) struct DryRun { mend: bool, tried: bool, undo: Vec<Op> }
+/// Active state for a dry run (`TrackApi::dry`): each trial commit pushes its inverse, op, replayable mark, and placed turnbacks here.
+pub(super) struct DryRun {
+    mend: bool,
+    tried: bool,
+    undo: Vec<Op>,
+    ops: Vec<(Op, bool, Vec<((u32, u32), super::crossovers::TurnbackRecord)>)>,
+}
 
 /// What a dry run (`TrackApi::dry`) returned and observed before rolling back.
 pub(crate) struct DryOut<T> {
@@ -1264,13 +1245,12 @@ impl TrackApi {
             self.placed_turnbacks.clone(),
             self.w.net.line_broken.clone(),
         );
-        self.dry = Some(DryRun { mend, tried: false, undo: vec![] });
+        self.dry = Some(DryRun { mend, tried: false, undo: vec![], ops: vec![] });
         let value = f(self);
         let (out_issues, rows, offer) = (std::mem::take(&mut self.issues), std::mem::take(&mut self.impact), self.crossover_offer.is_some());
-        for inv in self.dry.take().unwrap().undo.into_iter().rev() { self.w.unsketch(inv); }
+        self.w.roll_back(self.dry.take().unwrap().undo.into_iter().rev(), &saved.6);
         (self.issues, self.impact, self.money_short, self.crossover_offer, self.removal_done, self.placed_turnbacks) =
             (saved.0, saved.1, saved.2, saved.3, saved.4, saved.5);
-        for (slot, was) in self.w.net.line_broken.iter_mut().zip(saved.6) { *slot = was; }
         DryOut { value, issues: out_issues, rows, offer }
     }
 
@@ -1282,12 +1262,30 @@ impl TrackApi {
         self.dry.as_ref().is_none_or(|d| !d.tried)
     }
 
+    pub(super) fn note_dry_replayable(&mut self) {
+        if let Some(last) = self.dry.as_mut().and_then(|d| d.ops.last_mut()) {
+            last.1 = true;
+        }
+    }
+
+    pub(super) fn note_dry_placed(&mut self, placed: &[((u32, u32), super::crossovers::TurnbackRecord)]) {
+        if let Some(last) = self.dry.as_mut().and_then(|d| d.ops.last_mut()) {
+            last.2.extend(placed.iter().cloned());
+        }
+    }
+
+    pub(super) fn dry_single_op(&self) -> Option<(Op, Vec<((u32, u32), super::crossovers::TurnbackRecord)>)> {
+        let d = self.dry.as_ref()?;
+        (d.ops.len() == 1 && d.ops[0].1).then(|| (d.ops[0].0.clone(), d.ops[0].2.clone()))
+    }
+
     fn dry_commit(&mut self, op: Op) -> u32 {
         let dry = self.dry.as_mut().unwrap();
         dry.tried = true;
-        match self.w.dry_apply(op, dry.mend) {
+        match self.w.dry_apply(op.clone(), dry.mend) {
             Ok((inv, rows)) => {
                 dry.undo.push(inv);
+                dry.ops.push((op, false, vec![]));
                 self.issues.clear();
                 self.impact = rows;
                 self.money_short = None;

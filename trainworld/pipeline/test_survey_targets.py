@@ -31,8 +31,8 @@ FIXTURE = {"day": "average", "bands": ["0-2", "2-5", "5-10", "10-20", "20-50", "
 
 class Refusals(unittest.TestCase):
     def test_scope(self):
-        with self.assertRaisesRegex(ST.Mismatch, r"scope: .*fr-emp-300-up .* is both"):
-            ST.rows("FR", "domestic", edges=GAME_EDGES)
+        with self.assertRaisesRegex(ST.Mismatch, r"scope: .*de-mid-0-2 .* is both"):
+            ST.rows("DE", "domestic", edges=GAME_EDGES)
 
     def test_modes_on_a_non_floor(self):
         with self.assertRaisesRegex(ST.Mismatch, r"modes: jp-pt-0-2"):
@@ -76,6 +76,74 @@ class File(unittest.TestCase):
                 self.assertEqual(r["bound"], "floor", r["id"])
 
 
+class Purposes(unittest.TestCase):
+    """T-6742: purpose rows and shares cite full cards and name purposes; rows() keeps them apart from the all-purpose
+    rows unless a purpose is asked for."""
+
+    US = [0.0, 25.0, 50.0, 100.0, 150.0, 200.0, 300.0, 500.0, 1000.0, None]
+
+    def test_ids_are_unique_across_every_list(self):
+        data = ST.load()
+        ids = [r["id"] for r in data["targets"] + data["by_purpose"] + data["purpose_shares"] + ST.every_pair(data)]
+        self.assertEqual(len(ids), len(set(ids)))
+
+    def test_every_purpose_row_is_a_cited_count_of_named_purposes(self):
+        data = ST.load()
+        for r in data["by_purpose"]:
+            self.assertIn(r["source"], data["sources"], r["id"])
+            self.assertIn(r["scope"], ST.SCOPES, r["id"])
+            ST.purpose_key(r["purpose"])
+            lo, hi = r["band"]
+            self.assertTrue(hi is None or lo < hi, r["id"])
+            self.assertGreater(r["value"], 0, r["id"])
+            self.assertTrue(r["steps"], r["id"])
+            self.assertIn(r["bound"], ("floor", "within"), r["id"])
+            if lo >= 100 or r["modes"] != "all":
+                self.assertEqual(r["bound"], "floor", r["id"])
+
+    def test_every_share_row_is_a_cited_split_summing_to_one(self):
+        data = ST.load()
+        for r in data["purpose_shares"]:
+            self.assertIn(r["source"], data["sources"], r["id"])
+            self.assertIn(r["scope"], ST.SCOPES, r["id"])
+            self.assertTrue(r["steps"], r["id"])
+            for k, v in r["shares"].items():
+                ST.purpose_key(k, extra=("other",))
+                self.assertGreater(v, 0, (r["id"], k))
+            self.assertAlmostEqual(sum(r["shares"].values()), 1, delta=0.005, msg=r["id"])
+
+    def test_without_a_purpose_rows_reads_only_the_all_purpose_rows(self):
+        data = ST.load()
+        for cc, scope in sorted({(r["country"], r["scope"]) for r in data["targets"] if not r.get("region")}):
+            for r in ST.rows(cc, scope, edges=GAME_EDGES, by_dest=True, data=data):
+                self.assertNotIn("purpose", r, r["id"])
+
+    def test_a_purpose_reads_its_own_rows(self):
+        social = ST.rows("US", "domestic", edges=self.US, purpose="social")
+        self.assertEqual([r["band"][0] for r in social], [25, 50, 100, 150, 200, 300, 500, 1000])
+        self.assertEqual({r["purpose"] for r in social}, {"social"})
+        self.assertEqual(len(ST.rows("GB", "domestic", edges=GAME_EDGES, purpose="social+tourism")), 2)
+        with self.assertRaisesRegex(ST.Mismatch, "scope: no JP social rows"):
+            ST.rows("JP", "domestic", edges=GAME_EDGES, purpose="social")
+
+    def test_a_bad_purpose_key_is_refused_before_any_row_is_read(self):
+        for bad in ("visits", "tourism+social", "social+social", ""):
+            with self.assertRaises(ValueError, msg=bad):
+                ST.purpose_key(bad)
+        with self.assertRaisesRegex(ValueError, "purpose 'visits'"):
+            ST.rows("US", "domestic", edges=self.US, purpose="visits", data={"targets": [], "by_purpose": []})
+
+    def test_shares_are_read_by_scope(self):
+        (jp,) = ST.shares("JP", "domestic")
+        self.assertEqual(sorted(jp["shares"]), ["business", "social+outings", "tourism"])
+        with self.assertRaisesRegex(ST.Mismatch, r"scope: no BR share rows in scope domestic \(br-pnad-shares is both\)"):
+            ST.shares("BR", "domestic")
+        with self.assertRaisesRegex(ST.Mismatch, "scope: no XX share rows"):
+            ST.shares("XX", "both")
+        with self.assertRaisesRegex(ValueError, "scope 'abroad'"):
+            ST.shares("JP", "abroad")
+
+
 class Pairs(unittest.TestCase):
     """T-5960: a pair row of fewer modes is a floor and never an anchor; every pair row cites full cards and names
     game places in the countries it says."""
@@ -102,9 +170,10 @@ class Pairs(unittest.TestCase):
         import json
         data = ST.load()
         places = json.loads((Path(__file__).parents[1] / "app/src/game/market-rows.json").read_text(encoding="utf-8"))
-        ids = [r["id"] for r in data["pairs"]] + [r["id"] for r in data["targets"]]
+        every = ST.every_pair(data)
+        ids = [r["id"] for r in every] + [r["id"] for r in data["targets"]]
         self.assertEqual(len(ids), len(set(ids)))
-        for r in data["pairs"]:
+        for r in every:
             for s in r["source"]:
                 self.assertIn(s, data["sources"], r["id"])
                 self.assertEqual([f for f in FIELDS if f not in data["sources"][s]], [], s)
@@ -116,13 +185,60 @@ class Pairs(unittest.TestCase):
             self.assertGreater(r["value"], 0, r["id"])
             self.assertTrue(r["steps"], r["id"])
 
+    def test_a_set_row_cites_its_sets_card_and_anchors(self):
+        data = ST.load()
+        for s in data["pair_sets"]:
+            rows = [r for r in ST.every_pair(data) if r.get("set") == s["id"]]
+            self.assertTrue(rows, s["id"])
+            self.assertEqual({tuple(r["source"]) for r in rows}, {(s["source"],)})
+        (r,) = ST.pairs("domestic", anchor=True, ids=["jp-mlit-osa-tyo"])
+        self.assertEqual(r["modes"], "all")
+
+
+class PairCounts(unittest.TestCase):
+    """T-5960: the JP converter on MLIT's raw prefecture file gives the research note's Kanto 4 - Kinki 4."""
+
+    def test_kanto_kinki(self):
+        import pair_counts as PC
+        raw = PC.SETS["jp"][2]
+        if not raw.exists():
+            self.skipTest(f"the raw MLIT file is not in {raw.parent}")
+        t = PC.jp_pair(PC.jp_flows(raw), [11, 12, 13, 14], [26, 27, 28, 29])
+        self.assertEqual(round(t[5] * 1000 / 365), 135400)
+
+    def test_a_us_zone_joins_the_place_holding_over_half_its_people(self):
+        import numpy as np
+        import pair_counts as PC
+        # zone Z1: 60 people in place a, 40 in b; zone Z2: 40 in a, 30 in b, 30 in no place; Z3 empty
+        zone_of = np.array([0, 0, 1, 1, 1])
+        place_of = np.array([0, 1, 0, 1, -1])
+        pop = np.array([60.0, 40.0, 40.0, 30.0, 30.0])
+        unit, people, left = PC.join_zones(zone_of, place_of, pop, ["Z1", "Z2", "Z3"], ["a", "b"])
+        self.assertEqual(unit, {"Z1": "a"})
+        self.assertEqual(people, {"Z1": (100.0, 60.0)})
+        self.assertEqual(left, [["Z2", 100, 0.4]])
+
+    def test_a_us_row_counts_only_trips_over_150_miles(self):
+        import pair_counts as PC
+        cols = {"annual_total_trips": "1000", "distance_150_300": "30", "distance_gt300": "20"}
+        for m, (mid, far) in zip(PC.US_MODES, ((5, 15), (10, 0), (15, 5), ("", ""))):
+            cols[f"{m}_150_300mi"], cols[f"{m}_gt300mi"] = str(mid), str(far)
+        self.assertEqual(PC.us_flow(cols), [1000.0, 50.0, 20.0, 10.0, 20.0, 0.0])
+
+    def test_every_mlit_zone_in_one_pack(self):
+        import pair_counts as PC
+        zones = PC.jp_zones()
+        self.assertEqual(zones["tyo"], [8, 11, 12, 13, 14])
+        self.assertEqual(sum(len(v) for v in zones.values()), 50)
+
 
 class Tiling(unittest.TestCase):
     def test_distance_classes(self):
         for cc, scope, edges in [("JP", "domestic", [0, 2, 5, 10, None]),
                                  ("FR", "both", [0, 10, 100, None]),
                                  ("GB", "domestic", GAME_EDGES[:-2] + [None]),
-                                 ("IT", "both", [0, 10, None])]:
+                                 ("IT", "both", [0, 10, None]),
+                                 ("US", "domestic", GAME_EDGES)]:
             tiles = ST.tiling(ST.rows(cc, scope, edges=GAME_EDGES))
             self.assertEqual([r["band"] for r in tiles], [list(pair) for pair in zip(edges, edges[1:])])
 

@@ -23,6 +23,7 @@ Tests: `cargo test --manifest-path sim/Cargo.toml` (or `agent_cargo.py test`: in
 
 - `mod.rs`: track module root
 - `bench.rs`: synthetic 2,000 km network for `track_bench.rs`
+- `addtrack.rs` lays added tracks along a segment or station stretch and checks the inside curve radius.
 - `boarding.rs`, `boarding/day.rs`, `boarding/hour.rs`: train loads, crowds, rolling 24h and hourly cache
 - `bridge.rs`: ground segments over water -> bridges
 - `building.rs`: station building outlines, members, refusals
@@ -61,7 +62,7 @@ Tests: `cargo test --manifest-path sim/Cargo.toml` (or `agent_cargo.py test`: in
 - `nudge.rs`: departure phase nudges (weekday/weekend)
 - `overtake.rs`: passing-track overtakes and following losses
 - `params.rs`: track model tuning constants
-- `passing.rs`: passing tracks as real track (cuts, extra tracks, old-save conversion)
+- `passing.rs`: passing tracks as real track (sides, cuts, platforms, old-save conversion)
 - `perdir.rs`: per-direction stops (one-track/one-way)
 - `platgoal.rs`: platform places, picks and the cycle router's platform lean
 - `profile.rs`: run-time speed profiles along paths
@@ -102,7 +103,7 @@ Tests: `cargo test --manifest-path sim/Cargo.toml` (or `agent_cargo.py test`: in
 - `ferry.rs`: ferry line exports
 - `flip.rs`: switching running side
 - `flyover.rs`: flyover placement at junctions
-- `gap.rs`: missing track between neighboring stops of broken lines and refused stop additions
+- `gap.rs`: route fault places (missing track, one-way track, can't turn back, bypassed gaps) for broken lines, refused stop additions, and running lines using automatic crossovers or reversals
 - `groups.rs`: line groups and manual order
 - `joins.rs`: joining and splitting stations
 - `keeps.rs`: kept bus stop exports
@@ -126,7 +127,6 @@ Tests: `cargo test --manifest-path sim/Cargo.toml` (or `agent_cargo.py test`: in
 - `schedule.rs`: trains, headways, weekends, periods, nudges, moves
 - `service.rs`: service status and timetable exports
 - `snapshot.rs`: packed edge/node/station/line exports
-- `standin.rs`: stand-in stop nodes in a station
 - `stations.rs`: station placement, templates, naming, removal
 - `stopchip.rs`: stop-list track chip data
 - `stroke.rs`: stroke cutting, tram splits, quad offsets
@@ -232,7 +232,7 @@ Generated WASM glue: `src/wasm/track/`, `src/wasm/demand/`.
 - `editLeft.ts`: time-left estimate for solves
 - `busy.ts`: busy tag and frame-holding estimates
 - `stepTimes.ts`: DEV per-step edit timing log
-- `invariants.ts`: track, station, line, pack and edit rules checked at state, pack and edit boundaries; each break logged once as `[invariant] <rule> <id>: <cause>`, on dev servers and localhost only (`invariantsOn`)
+- `invariants.ts`: track, station, line, pack and edit rules checked at state, pack and edit boundaries; each break logged once as `[invariant] <rule> <id>: <cause>`, on dev servers and localhost only (`invariantsOn()`). `?published=1` skips these checks, runtime track checks and experimental line packing on the page and in the clock worker. Explicit `invariants=1` still requests runtime track checks.
 - `patchMode.ts`: `?patch=` verification mode
 - `saveState.ts`, `saveSafety.ts`, `openFailures.ts`: save slot, persistent storage, open errors
 - `memoryCheck.ts`, `memoryEstimate.ts`, `oomRetry.ts`: memory estimate, refusal, OOM retry
@@ -481,7 +481,7 @@ Network diagram (docs/ui-diagram.md).
 - `realRoute.worker.ts`: real-network A* router and fitter
 - `diagram.worker.ts`, `ferryWater.worker.ts`, `placeSearch.worker.ts`: diagram layout, ferry water, sharded place search
 - `outlineTopo.worker.ts`, `shade.worker.ts`, `focusShade.worker.ts`, `countryNear.worker.ts`: outline topology, shade triangulation, nearby countries
-- `demFlat.worker.ts`, `freezeTrace.worker.ts`: flat-ground hillshade blur and freeze trace
+- `demFlat.worker.ts`, `freezeTrace.worker.ts`: flat-ground hillshade mask and blur, and freeze trace
 - `gzip.ts`, `gzip.worker.ts`, `gzipCore.ts`, `packZip.ts`, `rangeFetch.ts`, `patientFetch.ts`: gzip inflate, multi-member Range fetches, retries
 - `wasmInit.ts`, `workerWarm.ts`: shared WASM loader and worker warm-up
 
@@ -516,7 +516,7 @@ Run from maps root (`node trainworld/checks/<file>`). Retired one-offs are delet
 - `memory-breakdown.mjs`: memory by process, context and worker role on a save, a focus city alone against a big save (`compare`); what it measures and what it found: `docs/memory-breakdown.md`
 - `play.mjs`, `wait.mjs`, `cores.mjs`: persistent probe, log waiter, core claiming
 - `lib/progress.mjs`: progress lines (elapsed, item counts) for long runs, and `runChild`, which forwards a child's progress to the parent's log; `tools/progress.py` is the Python twin (`Progress`, `run_child`)
-- `agent-tree.mjs`, `dev-nowatch.mjs`, `static-serve.mjs`: worktrees and per-agent Vite/static servers (`static-serve.mjs` also exports the server perf_bench and `load-invariants.mjs` use)
+- `agent-tree.mjs`, `dev-nowatch.mjs`, `static-serve.mjs`: worktrees and per-agent Vite/static servers (`static-serve.mjs` also exports `serveStatic`, `safePath`, and `assertPortFree`, with optional `fallbackDir` and `127.0.0.1` URL output)
 - `overlap.mjs`: which open tree or the main tree holds each changed file (or named function/item/`use` of `.rs`/`.ts`/`.tsx`/`.mjs`/`.js` via `path#fn`, T-6061); the launch refusal, the watch's `clash:` lines and a landing's main-tree blockers (T-5761); `work` names the trees a landing would take something from, for the watch's `land together:` line (T-5841)
 - `snapbuild.cmd`, `snapbuild-frozen.cmd`: rebuilds 8800 keeping recent asset hashes (`tools/keep_assets.py`)
 - `t3297-mirror.mjs`: left/right running-side parity check
@@ -530,18 +530,18 @@ Run Python tools with `venv\Scripts\python.exe` from the maps root.
 
 - `tasks.py`, `handoff.py`, `asks.py`, `reports.py`, `brief.py`: task ledger, board, asks, reports, briefs
 - `recurring.py`: the table of recurring checks (rule-file prune, code health review, settings matrix), filed as tasks when due by `ops/orch_watchdog.py`
-- `close_check.py`: the done / not done check of a task's goal, report, notes and diff (Neon, Opus when Neon fails) that `agent-tree.mjs finish` runs before archiving
+- `close_check.py`: the done / not done check of a task's goal, report, notes and diff (Neon, Opus when Neon fails) that `agent-tree.mjs finish` runs before archiving. Worker runners also ask the other model once per task on the run's first `Fate: done` draft.
 - `changelog.py`, `checks_index.py`, `agent_tokens.py`, `code_health.py`, `verdict.py`: changelog, checks index, tokens, health metrics, verdicts
-- `agent_cargo.py`, `snap_wasm.py`, `win_pin.py`: per-tree Cargo/WASM runner, the full (shipped) WASM builder that marks `app/src/wasm/full.json` (landings build light), Windows spawn-time core/IO pinning (sessions, detached runs, and tools)
+- `agent_cargo.py`, `snap_wasm.py`, `win_pin.py`: per-tree Cargo/WASM runner, full WASM builder and prebuild runner sharing shipped builds in `.tw-snap-target/wasm-store` and marking `app/src/wasm/full.json`, Windows spawn-time core/IO pinning (sessions, detached runs, and tools)
 - `gemini_agent.py`, `worker_messages.py`, `question.py`, `gemini_audit.py`, `claude_agent.py`, `claude_audit.py`, `codex_agent.py`, `codex_audit.py`, `claude_play.py`, `agy_session.py`: unattended Gemini/Claude/Astra agents, messages and questions between workers and the orchestrator, cross-model audits, and MCP playtest runner
-- `rebuildq.py`, `inbox.py`, `chain.py`, `filelock.py`, `scratch_sweep.py`, `test_quiet.py`: rebuild queue, orchestrator pipe inbox, chained jobs, locks, scratch sweep, quiet tests
+- `rebuildq.py`, `inbox.py`, `filelock.py`, `scratch_sweep.py`, `test_quiet.py`: rebuild queue, orchestrator pipe inbox, locks, scratch sweep, quiet tests
 - `stalled.py`: queue jobs Anita asked for that failed or waited over a day, in her words (the world-data orchestrator runs it)
 - `twpaths.py` (`checks/twpaths.mjs` its twin), `testroot.py`: the maps root, main tree, shared data and own tree, asked at each use (refused to a test without its own root, and the main tree to a worker run); a test's own root
 - `mcp_server.mjs`: local stdio MCP server for `window.trainsworld.bridge`
 
 ### Benches, deploy and tables
 
-- `perf_bench.mjs`, `edit_bench.mjs`, `bench_gate.mjs`, `perf_threads.ps1`: load/memory/edit benchmarks and their shared core claim and NOISY stamp
+- `perf_bench.mjs`, `edit_bench.mjs`, `fps_bench.mjs`, `bench_gate.mjs`, `perf_threads.ps1`: load/memory/edit/fps benchmarks and their shared core claim, NOISY stamp, dist identity/serving/page verification (`readDistIdentity`, `serveBenchDist`, `verifyBenchPage`), and hidden source-map decoder (`createSourceMapper`)
 - `diag_report.mjs`: reads player diagnostics downloads
 - `frontier.py`, `frontier_chart.py`, `frontier_fares.ts`, `frontier_shim.js`: mode frontier runner and chart
 - `deploy.py`, `packzip.py`, `keep_assets.py`, `r2_purge.py`: R2/website publish, pack gzip, asset retention, R2 cleanup
@@ -583,9 +583,11 @@ Playbooks: `docs/adding-a-country.md`, `docs/world-run.md`, `docs/adding-a-city-
 - `enrich_medical.py`, `hospital_beds.py`, `hospital_beds.json`: medical POIs and pooled hospital beds
 - `enrich_parks.py`, `enrich_schools.py`, `enrich_universities.py`, `education_sources.py`: parks, schools, universities
 - `campus_outlines.py`, `campus_pools.py`, `ca_campuses.csv`, `wikidata_prefill.py`, `light_pass.py`: light-pass university/Wikidata enrichment
-- `overpass.py`, `arcgis.py`, `geofabrik.py`, `osm_features.py`, `osm_units.py`: cached Overpass, ArcGIS, Geofabrik readers
+- `arcgis.py`, `geofabrik.py`, `osm_features.py`, `osm_units.py` read cached ArcGIS and Geofabrik data.
+- `osm_elements.py` caches terminals, medical sites, hospital buildings and parks from extracts.
+- `overpass.py` handles element caches, polygons and requests for campus outlines and extra ferry ways.
 - `osm_water.py`, `water.py`, `world_water.py`, `zone_water.py`: pack and global water masks
-- `kept.py` supplies input stamps and atomic cache files for zone water, seamless pairs and realm land.
+- `kept.py` supplies input stamps and atomic cache files for zone water and realm land.
 - `terrain_fine.py`, `world_terrain.py`, `zone_terrain.py`: fine terrain intermediate and degree-block terrain classes
 - `places.py`, `place_index.py`: per-zone OSM place lists and sharded world name index
 - `attractions_json.py`, `attractions_osm.py`: world attractions JSON (Wikidata + OSM)
@@ -594,19 +596,22 @@ Playbooks: `docs/adding-a-country.md`, `docs/world-run.md`, `docs/adding-a-city-
 
 ### World plan, runner and market
 
-- `world_plan.py`, `world_plan.json`, `plan_sources.py`, `plan_zones.py`, `plan_config.py`: global metro/zone plan and `build_city.py` configs
+- `world_plan.py`, `world_plan.json`, `plan_sources.py`, `plan_zones.py` (with `zone_size.py`: floor and cap by land; `zone_travel.py`: commuting and gravity travel), `plan_config.py`: global metro/zone plan and `build_city.py` configs
 - `country_rules.py`, `ground_detour.py`: per-country zoning/`admin_totals.py` tables and mountain-gate detour
-- `world_run.py`, `solve_stage.py`, `run_redirect.py`, `built_dirs.py`: region-by-region pipeline runner (`plan`, `run`, `join`, `status`), staged joint solves, scratch-tree path redirection, and `data/built/res9` / `data/built/pairs` paths
+- `world_run.py`, `solve_stage.py`, `run_redirect.py`, `built_dirs.py`: region-by-region pipeline runner (`build`, `solve`, `rebuild`, `stop`, `status`), staged joint solves, scratch-tree path redirection, and `data/built/res9` / `data/built/pairs` paths
 - `register.py`, `zones.py`, `zone_boxes.py`, `zone_outlines.py`, `zone_aliases.py`, `zone_successors.py`, `realms.py`: registry, boxes, outlines, aliases, successors, realms
-- `intercity.py`, `cross_everyday.py`, `seams.py`, `seam_record.py`, `borders.json`, `border_pairs.json`: joint gravity, cross-border outings, seamless pairs
+- `intercity.py`, `cross_everyday.py`, `borders.json`, `border_pairs.json`: joint gravity, cross-border outings and border factors
 - `world_field_build.py`, `world_field.py`, `longhaul_fit.py`, `longhaul.json`: global H3 r5 market field and long-trip tail fit
 - `census_targets/` stores raw home-to-work counts between registered packs. `write.py <cc>` remaps a download after the pack set changes. `between(cc, packs)` counts both ends in the requested area and applies the work pack’s solved share only for sources that include home workers.
 - `fit_board.py` measures the survey and census comparisons for live packs and candidate solves. `tools/fitboard/index.html` reads its `fit.json` at `/twfit/`. See [Commute fit board](world-run.md#commute-fit-board).
-- `survey_targets.json`, `survey_targets.py`: every survey figure a fit or check uses, stored once as the game's trip; the reader refuses a mismatched scope, mode, day or band, and `compare` checks `trip_bands --json` against it, elsewhere by scope beside its over-counted and no-country parts
+- `survey_targets.json`, `survey_targets.py`: every survey figure a fit or check uses, stored once as the game's trip, all purposes together or one long-trip purpose (`rows(purpose=)`, and `shares()` for sources with only a purpose split; T-6742); the reader refuses a mismatched scope, mode, day or band, and `compare` checks `trip_bands --json` against it, elsewhere by scope beside its over-counted and no-country parts
+- `purpose_fit.py`: read-only, long trips by purpose (T-6742 stage 1): the four purposes' rule on the world field with jobs and visitors as draws, fitted to survey_targets' purpose rows with four curve shapes and two stay-home forms (notes/T-6753.md); `tests` reads the best fits on the market's places against stage 1b's tests, four purposes against three (notes/T-6754.md)
 - `country_parts.py`: each pack's zone normalisers split by world field country, the cells with no country in a bin of their own that trip_bands counts as unknown (`data/work/country_parts`), for `trip_bands --country-parts`
 - `market_zones.py`, `market_rows.py`, `pair_files.py`, `market_drives.py`: market packs, `market-rows.json`, routed drives (`market-drives.bin`)
-- `market_pull.py`, `market_resorts.py`, `market_tourism.py`: market attraction/resort/tourism tables (with `.json`/`.csv`)
-- `longtrip_fit.py`: the long-trip pull's gamma and window and the open area's border floor fitted on survey_targets' pair rows as floors (`--check` the stop rule, `--fit --out` the before/after table, `--write` the values); a scenario is master's rows times each place's normaliser ratio (`market_zones.Field.with_rule`)
+- `market_pull.py`, `market_resorts.py`, `market_tourism.py`: market resort-factor and Japanese tourism tables (with `.json`/`.csv`)
+- `longtrip_fit.py`: per-country domestic levels (`[kR, kT]`), US-Japan blend and Europe fit on survey_targets (`--check` the stop rule, `--fit --levels --out` the read-only table); a scenario is master's rows times each place's normaliser ratio (`market_zones.Field.with_rule`)
+- `tools/demandview/index.html` maps longer trips and real counts at `/twdemand/`. Root `serve.py` forwards `_ask` requests to `tools/demandview/helper.py`, which shares `Scenario.legs` with national rates and matches FR24 airports at startup.
+- `tools/gtmdview/build.py` builds `data.json` with 2019 trips abroad per million residents per day and ISO2 codes for the visitor map and demand explorer. `tools/gtmdview_plan.py` builds its `plan-countries.json` and `plan-places.json` (the T-6730 plan's before and after, airport catchments and visitors tabs) from that design round's scratch outputs.
 - `start_difficulty.py`, `freeze.py`, `run_commit.py`: start tiers, pack freezes (`freeze.py moved` compares zones with the latest publish), committing tracked game JSONs
 
 ### Real networks, calibration and adapters
@@ -624,8 +629,8 @@ Playbooks: `docs/adding-a-country.md`, `docs/world-run.md`, `docs/adding-a-city-
 
 ### Pack build order
 
-1. Build packs (`build_city.py` or `world_run.py run`).
+1. Build packs (`build_city.py` or `world_run.py build`).
 2. `zones.py` (register zones + `zone_boxes.py`).
-3. `seams.py`, then `intercity.py --group auto` (joint gravity + `cross_everyday.py`).
+3. `intercity.py --group auto` (joint gravity + `cross_everyday.py`).
 4. `market_zones.py` (market packs + `market-rows.json`), then `market_drives.py build`.
 5. `zones.py --trips`, `routes.py`, `merge_cells.py --all`, then `freeze.py`.

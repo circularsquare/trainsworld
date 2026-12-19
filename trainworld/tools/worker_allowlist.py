@@ -52,32 +52,37 @@ PIPELINE_READS = {
     "everyday_rates.py": ("show",),
     "parts_run.py": ("--status",),
     "realauto.py": ("report",),
+    "border_fit.py": ("--dry",),   # her 12-17 yes
     "market_pull.py": ("--dry",),
     "market_tourism.py": ("--dry",),
-    "seams.py": ("--dry",),
     "zone_successors.py": ("--dry",),
-    "seam_record.py": ("",),
     "longtrip_fit.py": ("--check", "--fit"),   # her 12-12 yes; --write stays the orchestrator's (T-5960)
 }
 # A worker runs any script directly in tools/ and under board/ and checks/ (but the refused names); not tools/ subfolders,
 # whose country scripts download into data/raw with curl, outside the write guard.
 PY_DIRS = ("board", "checks")
 PY_MODULES = ("unittest", "pytest")   # python -m with any args; ruff check and py_compile use tree-path forms below
+# Both runners must keep test execution on the path that counts diagnosis runs.
+DIAGNOSIS_OTHER_TESTS = (
+    r"(npm run test:ts|node (--test|trainworld[/\\]checks[/\\]\S+|\S+\.test\.mjs)"
+    r"|(\S*[/\\])?(python[0-9.]*|py|pythonw)(\.exe)?( -[A-Za-z]+)* "
+    r"(-m (%s)|\S*[/\\]test_\S+\.py|trainworld[/\\]checks[/\\]\S+\.py))( .*)?" % "|".join(PY_MODULES)
+)
 # A worker times its own tree with these, under the core hold (T-5809); every other form of them is refused (bench_forms).
-BENCHES = ("edit_bench.mjs", "perf_bench.mjs")
+BENCHES = ("edit_bench.mjs", "perf_bench.mjs", "fps_bench.mjs")
 BENCH_HOLD = "bench_hold.ps1"
 _BENCH_WORD = r"[A-Za-z0-9_.,:=/\\+@-]+"   # nothing that cmd /c, which runs bench_hold's -Run, reads as more than text
 # What no bench run takes: --baseline and --published set the numbers every tree is judged against, --shots writes into
 # any folder, and ".." in a label would put a run's files elsewhere.
-BENCH_DENY = r'(.*[ "])?node .*(edit|perf)_bench\.mjs.*( --(baseline|published|shots)\b|\.\.).*'
+BENCH_DENY = r'(.*[ "])?node .*(%s).*( --(baseline|published|shots)\b|\.\.).*' % "|".join(map(re.escape, BENCHES))
 # The board, inbox, agents and handoff are the orchestrator's; deploy, queue and cleanup scripts act outside the tree, and
 # the benchmarks and the save converter write the shared ledgers, baselines and saves.
 REFUSED_SCRIPTS = ("tasks.py", "handoff.py", "reports.py", "asks.py", "tell.py", "agent_tokens.py",
                    "run_history.py", "gemini_agent.py", "gemini_audit.py", "claude_agent.py", "claude_audit.py",
                    "codex_agent.py", "codex_audit.py", "claude_play.py", "chain.py", "rebuildq.py", "inbox.py", "watch.py", "scratch_sweep.py", "deploy.py", "r2_purge.py",
                    "restart_serve.py", "serve.py", "brief.py", "verdict.py", "packzip.py", "keep_assets.py",
-                   "snap_wasm.py", "setbuilt.py", "restore.py", "export.py", "builder.py",
-                   *BENCHES, "fps_bench.mjs", "convert_legacy_saves.mjs")
+                   "snap_wasm.py", "setbuilt.py", "restore.py", "export.py", "builder.py", "close_check.py",
+                   *BENCHES, "convert_legacy_saves.mjs")
 REFUSED_DIRS = ("ops", "aws")
 # Shared deny data rendered per runner (agy_deny_rules, claude_deny_rules).
 # Git subcommands denied by backstop rules; `apply` is allowed for Claude (applies patches from artifacts/, checked by _git_refusal).
@@ -225,7 +230,7 @@ def sandbox_roots(tree, run_dir):
     """Folders outside the tree a sandboxed Astra worker command may write (Codex permissions.astra)."""
     return (
         Path(scratch_dir(tree)),                                               # screenshots, notes, scratch scripts
-        Path(run_dir),                                                         # play.mjs call count, warned.flag
+        Path(run_dir),                                                         # warned.flag
         twpaths.maps() / "trainworld" / "app" / "node_modules" / ".vite-temp", # Vite bundled-config temp file (test:ts)
     )
 
@@ -324,17 +329,21 @@ def agy_allow(sep, arg, tree=None):
 
 
 def bench_forms(sep, tree):
-    """The whole timing commands as regexes, less BENCH_DENY. Under the core hold: an own scratch script, edit_bench, or
+    """The whole timing commands as regexes, less BENCH_DENY. Under the core hold: an own scratch script, edit_bench,
+    fps_bench on a dist built under the tree's label, or
     perf_bench run, compare or a build of the own tree. A build empties its label's dist folder, which every tree shares,
     so the label starts with the tree's name. Without the hold: edit_bench --show, which only prints (--compare starts a
     run). None with no tree: the paths are from a tree's root."""
     if not tree:
         return []
     tools = "trainworld%stools%s" % (sep, sep)
-    perf = r"perf_bench\.mjs ((run|compare)( %s)+|build \. --label %s(-[A-Za-z0-9_-]+)?)" % (_BENCH_WORD, _lit(tree))
-    bench = r"node %s(edit_bench\.mjs( %s)*|%s)" % (tools, _BENCH_WORD, perf)
     # cmd /c needs Windows paths, without the Bash spellings or shell syntax.
     win = agy_session.SEP
+    label = _lit(tree) + r"(-[A-Za-z0-9_-]+)?"
+    dists = _path_lit(f"{twpaths.maps().as_posix()}/artifacts/trainworld/perfbench/dist/", win)
+    perf = rf"perf_bench\.mjs ((run|compare)( {_BENCH_WORD})+|build \. --label {label})"
+    fps = rf"fps_bench\.mjs {dists}{label} --save {_BENCH_WORD}( {_BENCH_WORD})*"
+    bench = rf"node {tools}(edit_bench\.mjs( {_BENCH_WORD})*|{perf}|{fps})"
     script = _path_lit(scratch_dir(tree), win) + rf"({win}{_SEG})+"
     py = "|".join(_path_lit(s, win) for s in py_spellings() if not s.startswith(("/", "'")))
     scratch = rf"(node {script}\.mjs|({py})( -I)? {script}\.py)( {_BENCH_WORD})*"
@@ -533,8 +542,8 @@ def agy_deny():
     node = r"(.*[/\\])?node(\.exe)?['\"]?( -[^ ]+)* [^ ]*"
     return (_agy_run_deny(names)
             + _agy_run_deny(ops_target, suffix="")
-            + [r"command(regex:%sperf_bench\.mjs.*)" % node,
-               r"command(regex:%sedit_bench\.mjs['\"]?( %s)?)" % (node, agy_session.other_than("--show")),
+            + [rf"command(regex:{node}{_lit(s)}.*)" for s in BENCHES if s != "edit_bench.mjs"]
+            + [r"command(regex:%sedit_bench\.mjs['\"]?( %s)?)" % (node, agy_session.other_than("--show")),
                "command(regex:%s)" % BENCH_DENY,
                r"command(regex:.*agent_cargo\.py +%s(%s)\b.*)" % (_QUOTES, words),
                r"command(regex:%s)" % _PY_NO_SITE])
@@ -566,7 +575,7 @@ def prompt_lines(tree=None):
     out = [
         f"{py} trainworld/tools/agent_cargo.py test | wasm | check | figures"
         + "   (filtered run: test <name> [--ignored] [--nocapture] [--save <path>] [--secs N], never a bare --)"
-        + "   (never raw cargo; test runs check first, then the tests of the modules you changed (the landing runs them all); "
+        + "   (never raw cargo; test checks its suites first, then runs the tests of the modules you changed (the landing runs them all); "
         + "wasm only when app/ or game checks need it)",
         f"{py} trainworld/tools/agent_cargo.py cargo " + " | ".join(agent_cargo.WORKER_VERBS)
         + " ...   (compile only: test needs --no-run before --; no --release, other --profile or --target-dir)",
@@ -574,6 +583,7 @@ def prompt_lines(tree=None):
         f"...; {py} -m " + " | ".join(PY_MODULES) + f" ...; {py} -m py_compile [-q] trainworld/<path>.py ...; "
         f"{py} -m ruff check [options] [trainworld/<path> ...]; "
         "your python writes only in your tree, your scratch folder and the temp folder",
+        f"{py} trainworld/tools/worker_copy.py SOURCE NEW_DEST   (file or folder from maps or temp, existing parent, no overwrite or merge)",
         f"{py} trainworld/pipeline/<script>.py, read-only forms only: " + reads,
         "  (not tools/ops, tools/aws or the orchestrator's " + ", ".join(REFUSED_SCRIPTS[:3]) + " and the like)",
         "node --check trainworld/<file>.mjs; node [--test] trainworld/<tools|board|checks>/<name>.test.mjs ...; "
@@ -587,7 +597,8 @@ def prompt_lines(tree=None):
                    "reproduction of a failing build step on real data")
         hold = f"powershell -NoProfile -ExecutionPolicy Bypass -File trainworld/tools/ops/{BENCH_HOLD}"
         out += [f'{hold} [-Cores 4] -Run "node trainworld/tools/edit_bench.mjs ..." (or perf_bench.mjs run | compare ..., '
-                f"or perf_bench.mjs build . --label {tree}[-name], or either read-only scratch command above "
+                f"perf_bench.mjs build . --label {tree}[-name], fps_bench.mjs <absolute dist from that build> --save <save> ..., "
+                "or either read-only scratch command above "
                 r"with simple arguments, using venv\Scripts\python.exe for Python), only the timings your brief asks for; never "
                 "--baseline, --published or --shots",
                 "node trainworld/tools/edit_bench.mjs --show [run id]   (prints a stored run)"]
@@ -679,7 +690,7 @@ def _node_refusal(part, tree):
 _KEPT_REDIRECT = re.compile(r"&?>>?[ \t]*(&\d+|/dev/null(?=[\s;&|]|$))")
 
 
-def _split(cmd):
+def _split(cmd, diagnosis=False):
     """(the parts of a command as bash runs them, None) or (None, why the hook won't read it). Parts end at &&, ||, ;, |,
     & and newlines outside quotes; a backslash keeps the next character (outside single quotes). Refused: $( and
     backticks (also in double quotes, where bash still runs them), <( and >(, an unquoted # (a comment hides the rest from
@@ -711,7 +722,12 @@ def _split(cmd):
             continue
         cur += kept or c
         i += len(kept or c)
-    return [p.strip() for p in parts + [cur] if p.strip()], None
+    parts = [p.strip() for p in parts + [cur] if p.strip()]
+    if diagnosis:
+        for raw in parts:
+            if re.fullmatch(DIAGNOSIS_OTHER_TESTS, re.sub(_WRAPPERS, "", _shell_form(raw))):
+                return None, "a test outside agent_cargo.py test during diagnosis"
+    return parts, None
 
 
 def _git_refusal(part, tree):
@@ -782,7 +798,7 @@ def claude_refusal(cmd, deny, tree=None):
     programs (claude_allow); per part as bash splits the command (_split, which also refuses writes into files,
     substitutions and comments), this refuses a program the settings don't name (acceptEdits may approve rm, mv or cp
     itself), a deny rule matching the part in lower case and without quotes, and what the module doc lists."""
-    parts, why = _split(cmd)
+    parts, why = _split(cmd, diagnosis=twpaths.worker_diagnosis())
     if why:
         return f"refused: {why} in a worker command ({cmd})"
     rules = [_claude_rule_regex(_shell_form(r[5:-1])) for r in deny if r.startswith("Bash(") and not r.startswith("Bash(git")]
@@ -826,11 +842,11 @@ def _part_refusal(raw, full, part, tree, rules):
 _CLAUDE_WRAPPERS = r"^(((timeout|time|nice|nohup|stdbuf|command|builtin|noglob)( -\S+| [0-9.]+[a-z]?)*) )+"
 
 
-def claude_rules_refusal(cmd, allow, deny):
+def claude_rules_refusal(cmd, allow, deny, diagnosis=False):
     """Why Claude Code's own match of a worker's Bash rules refuses cmd, or None: as Claude Code splits a compound
     command, every part must match an allow rule (wrappers stripped) and none a deny rule (a deny beats an allow), case
     and quotes as typed. builder.py applies it for a tw-builder, where no settings file holds the worker's rules."""
-    parts, why = _split(cmd)
+    parts, why = _split(cmd, diagnosis)
     if why:
         return f"refused: {why} in a worker command ({cmd})"
     allowed = [_claude_rule_regex(r[5:-1]) for r in allow if r.startswith("Bash(")]

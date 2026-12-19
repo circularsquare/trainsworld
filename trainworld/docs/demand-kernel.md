@@ -15,16 +15,16 @@ notes/demand-measurements.md; how this design was reached: notes/demand-kernel-h
 levels:
 
 1. **Gravity between 2 km square zones, once per city.** Doubly constrained, commuting residents to
-   commuting jobs (4.1), decay by distance: **f(d) = d^-0.8 x exp(-d / 30 km), x k between zones in
-   different first-level regions** (the US packs' curve, carried in each pack's gravity block). The regions are US states (a cell's state is the one holding
-   most of its census blocks' people and jobs); a square a state line cuts is one zone per state,
-   both at the square's position. k is the pack's `border_factor`: **0.23 for the US packs**,
-   fitted with the decay length on New York and Philadelphia LODES OD (T-162, T-198), and **0.45
-   for Washington**, its own fit, since DC is a city counted as a state (T-181; `build_city.py`
-   `CITIES[...]["border_factor"]` overrides `BORDER_FACTOR_US`). It stands for everything that
-   keeps people working in their own state (separate labour markets, residency rules, tolls;
-   T-159). A pack with no factor has 1. The fits and the alternatives tested (T-171): notes/T-159.md,
-   T-162.md, T-171.md, T-181.md, T-198.md.
+   commuting jobs (4.1), decay by distance: **f(d) = d^-1 x exp(-d / R km), x k between zones in
+   different first-level regions** (the pack's curve, carried in its gravity block). R is the country's
+   commute reach (`commute_reach_km`, else `commute_reach_default_km`); the US's is 25 km, Anita's round number near the sweep's 26 km (California's 17 packs'
+   commutes between packs: 3.10 per 100 residents at 26 km against the ACS's 3.12; T-6814,
+   notes/T-6293-us.md). k is the pack's `border_factor`, **1 for every US pack**: state lines weigh
+   nothing (her 12-12; the 0.23 fitted on New York and Philadelphia LODES OD, T-162, T-198, and
+   Washington's 0.45, T-181, are gone). The pack's regions are still its states (a cell's state is the
+   one holding most of its census blocks' people and jobs), and a square a state line cuts is still one
+   zone per state, both at the square's position. The fits and the alternatives tested before
+   (T-171): notes/T-159.md, T-162.md, T-171.md, T-181.md, T-198.md.
 
    **Borders outside the US**. National borders default to 0.05. Open European land borders
    take 0.07 except Italy–Slovenia, which keeps the default (see
@@ -35,8 +35,9 @@ levels:
    a hand list of named pairs of packs (T-2984: Gaza with each West Bank pack 0, West Jerusalem and
    the Ramallah pack 0.2; it also sets those packs' everyday outings and airport trips in
    `demand/cross.rs`), else from `pipeline/borders.json`:
-   the pack's own where one pack holds both regions, else 1 within a country listed in
-   `commute_reach_km`, else `admin1_default` (US 0.23), else `pack_line_default` 0.5.
+   the pack's own where a fixed pack holds both regions, else 1 within any country (every country has a
+   commute reach in `commute_reach_km` or `commute_reach_default_km` 10 km; solved packs also take
+   factor 1 inside the pack and write it to their header).
    National borders take `national` for the pair or `national_default`.
 
    **4 km blocks in thin country** (T-852, `zone_size`). A pack may join an aligned 2x2 block of
@@ -53,14 +54,12 @@ levels:
    between cells, walking with no rail) are those with squares within reach of each other; the
    routes' windows go by each zone's lower-left square. A pack without `zone_size` is all squares.
 
-   **The curve** (T-198, from T-185's diagnosis): d^-0.8 exp(-d / 30 km), one value for every US
-   pack, flatter at the near end so residents of job-rich places commute out to suburban jobs as
-   LODES has them, undershooting as Anita asked (how it was fitted and its effect per pack:
-   notes/T-185.md, notes/T-198.md). It does not depend on the network, so edits never rerun it.
-   **The flat near end**. The US curve and the national curves in `commute_reach_km`
-   keep their near end. Other curves are held flat inside
-   2 km, f(d) = f(max(d, 2 km)) (`kernel::Curve`, `FLAT_NEAR_KM`), so a job in the home square (its
-   own pair 1.04 km) weighs as one in the next square. Pairs 2 km apart and more are unchanged.
+   **The curve** (T-6814; before it T-198's d^-0.8 exp(-d / 30 km), notes/T-185.md, notes/T-198.md): d^-1
+   exp(-d / R km), one value for every US pack. It does not depend on the network, so edits never rerun it.
+   **The flat near end**. Every country's commute reach (`commute_reach_km`, else
+   `commute_reach_default_km` 10 km) keeps its near end. Older packs built before
+   a country's reach solve may still carry a 2 km flat near end (`kernel::Curve`, `FLAT_NEAR_KM`),
+   so a job in the home square (its own pair 1.04 km) weighs as one in the next square. Pairs 2 km apart and more are unchanged.
    A pack carries its value in its gravity block (`decay_flat_km`,
    absent, none), and every reader of the curve takes it from there: the runtime's table
    (`DemandApi::new` copies it into `Params::decay_flat_km`; `kernel::gravity` with no shipped
@@ -122,11 +121,12 @@ levels:
    are in no subzone: their commuters drive or walk. Access and subzones together are rebuilt on
    every edit (counts and timings: notes/T-720.md, notes/T-090.md).
 4. **Station-to-station times**: one reverse strategy search per destination station over station
-   nodes plus one node per stop per direction per line (T-069). On a circle line (T-798,
-   `Network::line_wrap`) each direction's last node rides on to its first, costing the stand at
-   the first stop, and nobody boards at the last: a rider rides through the first stop the short
-   way around without changing; on a one-way loop (T-2981) run 1 has no train due anywhere (its span is
-   0), so the long way around is the only ride. **At each station riders take whichever of its
+   nodes plus one node per stop per direction per line (T-069). Where the train carries on at an
+   end without turning back (T-6632, `Network::line_on`, set via `set_runs_on`; a circle line,
+   T-798, carries on into its own first stop), that direction's last node rides on to the first
+   node of the run it carries on into, costing the stand at that end, and nobody boards at the
+   last: a rider stays aboard through the end without changing; on a one-way loop (T-2981) run 1
+   has no train due anywhere (its span is 0), so the long way around is the only ride. **At each station riders take whichever of its
    useful lines gets them to their stop first, or the first train that comes** (Anita 2026-11-22,
    T-4041: "evenly distribute the passengers by when they arrive", then "some people would probably
    just take the first train that comes ... take us like 75% of the way"): a rider turns up at a
@@ -147,7 +147,8 @@ levels:
    an express every 40 against a local every 10 that is 25 minutes slower: the local 41%.
    **Lines on one track and stops are one service** (Anita 2026-11-22, T-4050: "lines like the 4
    and 5 trains that are on the same track and same stops, no passing rails ... assumed as evenly
-   spaced. but the 4 and 6 should be independent"). Departures of two or more lines whose trains
+   spaced. but the 4 and 6 should be independent"). Departures of two or more runs (different lines,
+   or both laps of one line on a shared stem, R106) whose trains
    leave one platform (station and platform position) for one platform at the next stop, rides
    within 0.5 minutes (`EVEN_RIDE_MIN`, the track side's one pattern), neither a bus nor a ferry
    (`Graph::rn_even`), share that track with no stop between to pass at, and the timetable spaces

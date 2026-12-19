@@ -406,7 +406,7 @@ fn headway_locals_make_their_next_departure() {
         // what 30/10 did before the floor: a train missing its next departure and standing at the
         // end for the one after (half a headway more than the slot's timetable stands there)
         let ls = &w.svc.lines[local as usize];
-        let most = |r: u8| ls.close_stand(&w.net, local) + w.svc.spare(&w.net, local as usize, 0) + ls.end_wait[0][r as usize] + 0.5 * hl as f64;
+        let most = |r: u8| ls.close_stand(&w.net, local, r as usize) + w.svc.spare(&w.net, local as usize, 0) + ls.end_wait[0][r as usize] + 0.5 * hl as f64;
         let long = trips.iter().filter(|t| t.next.is_some() && t.end - (t.draw + ls.prof_of(t.run as usize, t.level as usize, t.var).duration) > most(t.run)).count();
         let fleet = w.net.line_trains[local as usize].unwrap()[0];
         eprintln!("{}/{}: stands at the ends {ends:.0?}, a headway more {:?}, {fleet} trains, round trip {:.0} s, trips timed per run {timed:?} of {}, {lost} leave service, {long} stand longer than {:.0?} s", hl / 60, hx / 60, ls.end_wait[0], ls.round_trip[0], trips.len(), [most(0), most(1)]);
@@ -756,9 +756,9 @@ fn t4858_different_destinations_two_locals_on_trunk_timed_cleanly() {
     let a_n = node_near(&api, 0.0, 0.0);
     let d2 = node_near(&api, 70_000.0, 0.0);
     let d1 = node_near(&api, 70_000.0, 5_000.0);
-    assert_eq!(api.add_station(1, a_n, 0.0, 0.0, 200, "A".into()), 0, "{}", api.issue_text());
-    assert_eq!(api.add_station(1, d1, 70_000.0, 5_000.0, 200, "D1".into()), 0, "{}", api.issue_text());
-    assert_eq!(api.add_station(1, d2, 70_000.0, 0.0, 200, "D2".into()), 0, "{}", api.issue_text());
+    let a_n = crate::track::wasm::test_util::tool_station(&mut api, a_n, 200, "A");
+    let d1 = crate::track::wasm::test_util::tool_station(&mut api, d1, 200, "D1");
+    let d2 = crate::track::wasm::test_util::tool_station(&mut api, d2, 200, "D2");
     let mut trunk = vec![a_n];
     for (i, x) in [11_000.0, 22_000.0, 33_000.0, 44_000.0].into_iter().enumerate() {
         let e = edge_at(&api, x, 0.0);

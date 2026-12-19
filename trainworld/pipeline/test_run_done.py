@@ -7,6 +7,8 @@ import contextlib
 import io
 import json
 import sys
+import threading
+import time
 import unittest
 from pathlib import Path
 from unittest import mock
@@ -42,6 +44,69 @@ class RunEnd(unittest.TestCase):
                 code = e.code
         return code, out.getvalue()
 
+    def test_forced_stop_recognizes_only_world_jobs(self):
+        report = world_run.run_report
+        for cmd in (*world_run.KINDS, "status"):
+            with self.subTest(cmd=cmd), mock.patch.object(report.subprocess, "run") as invoke:
+                invoke.return_value.stdout = json.dumps(dict(Name="python.exe", started="2026-12-14",
+                                                            CommandLine=f"python.exe -I world_run.py {cmd} T-1 aa"))
+                if cmd == "status":
+                    with self.assertRaises(SystemExit):
+                        report.kill_tree(100, "2026-12-15")
+                    invoke.assert_called_once()
+                else:
+                    report.kill_tree(100, "2026-12-15")
+                    self.assertEqual(invoke.call_args.args[0], ["taskkill", "/PID", "100", "/T", "/F"])
+
+    def test_stop_between_solve_units_skips_market_and_freeze(self):
+        run = self.run
+        run.places = dict.fromkeys(("khd", "adj"))
+        run.registry = lambda: {"cities": []}
+        units = [{"members": [i]} for i in run.places]
+
+        def solve(*args):
+            world_run.run_report.stop([run.batch, "--root", str(run.root)], world_run.REAL)
+            return True
+
+        with run.start(), \
+                mock.patch.object(run, "groups", return_value=units), \
+                mock.patch.object(run, "live_unit", side_effect=lambda u: u), \
+                mock.patch.object(run, "solve", side_effect=solve) as solved, \
+                mock.patch.object(run, "market_step") as market, mock.patch.object(run, "step") as step:
+            run.solve_places(["khd", "adj"], run.logs / "join")
+            run.freeze()
+            run.write_report(time.time())
+        solved.assert_called_once()
+        market.assert_not_called()
+        step.assert_not_called()
+        self.assertEqual(self.end(["khd"])[0], world_run.STOPPED)
+        self.assertIn("stopped by ", (run.logs / "report.txt").read_text(encoding="utf-8"))
+
+    def test_stop_between_fit_countries(self):
+        import fit_board
+        run = self.run
+
+        def measure(cc, root):
+            run.logs.mkdir(parents=True)
+            (run.logs / "STOP").write_text("operator", encoding="utf-8")
+            return {"country": cc}
+
+        with mock.patch.dict(fit_board.os.environ, TW_BATCH_STOP=str(run.logs / "STOP")), \
+                mock.patch.object(fit_board, "records", return_value=[]), \
+                mock.patch.object(fit_board, "measure", side_effect=measure) as measured, \
+                self.assertRaises(SystemExit) as exc:
+            fit_board.measure_stale(run.root, only={"IT", "JP"})
+        measured.assert_called_once_with("IT", run.root)
+        self.assertEqual(exc.exception.code, world_run.STOPPED)
+
+    def test_stop_at_start(self):
+        self.run.stop_file.parent.mkdir(parents=True, exist_ok=True)
+        self.run.stop_file.write_text("operator", encoding="utf-8")
+        with self.assertRaises(SystemExit) as exc:
+            self.run.may_start()
+        self.assertEqual(exc.exception.code, world_run.STOPPED)
+        self.assertIn("stopped by operator", world_run.run_report.end_body(self.run.report, self.run.logs, exc.exception.code))
+
     def test_every_row_asked_shipped_is_done(self):
         self.run.problem("a sim copy unlike HEAD", note=True)
         self.assertEqual(self.end(["tas"]), (0, ""))
@@ -57,7 +122,7 @@ class RunEnd(unittest.TestCase):
         self.assertEqual(code, 1)
         self.assertIn("1 problems", out)
 
-    def test_no_join_wants_gated_or_further(self):
+    def test_build_wants_gated_or_further(self):
         self.assertEqual(self.end(["tas", "khd"], "gated")[0], 0)
         self.assertEqual(self.end(["khd", "adj"], "gated")[0], 1)
 
@@ -74,13 +139,13 @@ class RunEnd(unittest.TestCase):
     def test_light_pass_forwards_only_its_fit_step(self):
         import light_pass
         run = light_pass.Run.__new__(light_pass.Run)
-        run.logs = self.run.root
+        run.logs, run.jobs = self.run.root, 1
         before = run.logs / "fit-before.json"
         before.write_text("{}")
         log = run.logs / "fit.log"
         log.write_text(world_run.run_report.fit_line(["CH"]) + "\n", encoding="utf-8")
 
-        def step(name, cmd):
+        def step(name, cmd, env=None):
             self.assertEqual(name, "fit")
             self.assertIn("settle", cmd)
             with log.open("a", encoding="utf-8") as f:
@@ -124,33 +189,41 @@ class RunEnd(unittest.TestCase):
 
     def test_a_freeze_carrying_zones_is_a_note(self):
         mock.patch.object(self.run, "commit_outputs").start()
-        mock.patch.object(self.run, "step", side_effect=[(True, 1, {"fit_held_job": []}),
+        mock.patch.object(self.run, "step", side_effect=[(True, 1, {"fit_held_job": []}), (True, 1, {"fit_held": []}),
                                                               (True, 1, {"carried": "carried 2 (oldest 0 days)"})]).start()
         self.addCleanup(mock.patch.stopall)
         with contextlib.redirect_stdout(io.StringIO()):
             self.run.freeze()
         self.assertEqual((self.end(["tas"])[0], len(self.run.report["notes"])), (0, 1))
 
-    def test_reseam_ids_not_registered_is_a_problem(self):
-        mock.patch.object(self.run, "registry", return_value={"cities": [{"id": "tas"}]}).start()
-        self.addCleanup(mock.patch.stopall)
-        self.assertEqual(self.run.reseam_ids(["tas", "zzz"], None), ["tas"])
-        self.assertEqual(self.end()[0], 1)
+    def test_stale_countries_are_refreshed_outside_the_freeze_step(self):
+        with mock.patch.object(self.run, "step", side_effect=[(True, 1, {"fit_held_job": []}),
+                                                              (False, 7200, "stopped after 120 minutes")]) as step:
+            self.run.freeze()
+        self.assertEqual([c.args[:2] for c in step.call_args_list], [("fit_board", step.call_args_list[0].args[1]),
+                                                                     ("fit_board", ["refresh"])])
+        self.assertIn("fit refresh failed", self.run.report["problems"][-1])
 
-    def test_countries_rows_another_run_claims_are_asked(self):
-        self.run.o["countries"] = "UZ"
-        for r in (rows := self.run.rows()):
-            r["iso2"] = "UZ"
-        mock.patch.object(self.run, "rows", return_value=rows).start()
-        mock.patch.object(self.run, "claimed", side_effect=lambda r: "other" if r["id"] == "adj" else None).start()
-        self.addCleanup(mock.patch.stopall)
-        with contextlib.redirect_stdout(io.StringIO()):
-            self.assertEqual([r["id"] for r in self.run.select()], ["khd"])  # gated: to the run's join (T-5883)
-        self.assertEqual(self.run.left_out, ["adj"])
+    def test_a_failed_step_never_takes_an_earlier_steps_result_from_a_shared_log(self):
+        log = self.run.logs / "shared.log"
+        log.parent.mkdir(parents=True, exist_ok=True)
+        log.write_text('RESULT {"fit_held_job": []}\n', encoding="utf-8")
+
+        def crash(timeout=None):
+            with log.open("a", encoding="utf-8") as f:
+                f.write("Traceback (most recent call last):\nValueError: boom\n")
+            return 1
+        child = mock.Mock(wait=mock.Mock(side_effect=crash))
+        with mock.patch.object(world_run.subprocess, "Popen", return_value=child), \
+                contextlib.redirect_stdout(io.StringIO()):
+            ok, _, res = self.run.step("fit_board", ["refresh"], log)
+        self.assertFalse(ok)
+        self.assertIn("ValueError: boom", res)
+
 
 
 class RunTellEnd(unittest.TestCase):
-    """T-6037: run/join end messages via inbox.send (every kind once; skipped for REBUILDQ_JOB, --dry, --root)."""
+    """T-6037: run end messages via inbox.send (every kind once; skipped for REBUILDQ_JOB, --dry, --root)."""
 
     def setUp(self):
         self.root = testroot.make(self)
@@ -227,20 +300,48 @@ class RunTellEnd(unittest.TestCase):
                 self._run().tell_end(0)
             self.assertEqual(len(sent), 5)
 
+    def test_queue_gate_fault_alerts_before_region_join(self):
+        import inbox
+        import twpaths
+        r = self._run()
+        done = threading.Event()
+        done.set()
+        fault = world_run.RunFault("no result for Kauai\ngate crashed")
+        with mock.patch.dict("os.environ", {"REBUILDQ_JOB": "job-1"}), \
+                mock.patch.object(twpaths, "is_main", return_value=True), \
+                mock.patch.object(inbox, "send") as send, \
+                mock.patch.object(r, "gate", side_effect=fault), \
+                self.assertRaises(world_run.RunFault) as caught:
+            r.gate_chunks(3, ["kauai"], ["kauai"], done, threading.Event(), {"seconds": {}})
+        self.assertIs(caught.exception, fault)
+        self.assertTrue(r.stopping)
+        send.assert_called_once_with(f"[world_run, automatic] batch {r.batch} (rq job-1): "
+                                     f"region 3 gate fault: no result for Kauai gate crashed | logs {r.logs}")
+
+    def test_queue_refusal_prints_its_own_end(self):
+        r = self._run()
+        with mock.patch.dict("os.environ", {"REBUILDQ_JOB": "job-1"}), \
+                mock.patch.object(world_run, "Run", return_value=r), \
+                mock.patch.object(r, "named", side_effect=SystemExit("unknown place")), \
+                mock.patch.object(r, "tell") as tell, contextlib.redirect_stdout(io.StringIO()) as out:
+            with self.assertRaises(SystemExit):
+                world_run.run_cli(r.o)
+        tell.assert_not_called()
+        self.assertEqual(world_run.run_report.last_end(out.getvalue().splitlines()), "refused: unknown place")
+
     def test_dry_run_sends_no_end_message(self):
-        """Check fix 3: join --reseam --dry returns early and sends no run-end message."""
         import inbox
         import twpaths
         sent = []
-        r = self._run(reseam=True, dry=True)
+        r = self._run(kind="solve", dry=True)
         with mock.patch.object(twpaths, "is_main", return_value=True), \
                 mock.patch.object(inbox, "send", side_effect=sent.append), \
                 mock.patch.object(world_run, "Run", return_value=r), \
-                mock.patch.object(r, "join_only", return_value=None), \
+                mock.patch.object(r, "named", return_value=None), \
                 mock.patch.dict("os.environ", {}, clear=False):
             import os
             os.environ.pop("REBUILDQ_JOB", None)
-            world_run.run_cli("join", {"reseam": True, "dry": True, "root": str(self.root)})
+            world_run.run_cli(r.o)
         self.assertEqual(sent, [])
 
     def test_early_refusal_calls_shared_before_inbox_import(self):
@@ -257,21 +358,21 @@ class RunTellEnd(unittest.TestCase):
         def track_send(msg, **kw):
             order.append(("send", msg))
 
-        r = self._run(market_only=True)
+        r = self._run(kind="build")
         with mock.patch.object(twpaths, "is_main", return_value=True), \
                 mock.patch.object(world_run, "shared", side_effect=track_shared), \
                 mock.patch.object(inbox, "send", side_effect=track_send), \
                 mock.patch.object(world_run, "Run", return_value=r), \
-                mock.patch.object(r, "join_only", side_effect=SystemExit("no join.market.log")), \
+                mock.patch.object(r, "named", side_effect=SystemExit("unknown place")), \
                 mock.patch.dict("os.environ", {}, clear=False):
             import os
             os.environ.pop("REBUILDQ_JOB", None)
             with self.assertRaises(SystemExit):
-                world_run.run_cli("join", {"market_only": True, "root": str(self.root)})
+                world_run.run_cli(r.o)
         self.assertEqual(len(order), 2)
         self.assertEqual(order[0], "shared")
         self.assertEqual(order[1][0], "send")
-        self.assertIn("refused: no join.market.log", order[1][1])
+        self.assertIn("refused: unknown place", order[1][1])
 
     def test_messaging_error_never_masks_exit_code(self):
         """Review fix 1: a raising formatter or inbox import in tell_end prints to stderr and keeps the run's exit code."""
@@ -281,23 +382,23 @@ class RunTellEnd(unittest.TestCase):
         with mock.patch.object(twpaths, "is_main", return_value=True), \
                 mock.patch.object(world_run.run_report, "end_body", side_effect=RuntimeError("fmt broke")), \
                 mock.patch.object(world_run, "Run", return_value=r), \
-                mock.patch.object(r, "go", return_value=None), \
+                mock.patch.object(r, "named", return_value=None), \
                 mock.patch.dict("os.environ", {}, clear=False), \
                 contextlib.redirect_stderr(err_io):
             import os
             os.environ.pop("REBUILDQ_JOB", None)
-            world_run.run_cli("run", {"root": str(self.root)})
+            world_run.run_cli(r.o)
         self.assertIn("world_run.tell_end failed", err_io.getvalue())
 
         err_io2 = io.StringIO()
         with mock.patch.object(twpaths, "is_main", return_value=True), \
                 mock.patch.object(world_run.run_report, "end_body", side_effect=RuntimeError("fmt broke")), \
                 mock.patch.object(world_run, "Run", return_value=r), \
-                mock.patch.object(r, "go", side_effect=SystemExit(2)), \
+                mock.patch.object(r, "named", side_effect=SystemExit(2)), \
                 mock.patch.dict("os.environ", {}, clear=False), \
                 contextlib.redirect_stderr(err_io2):
             with self.assertRaises(SystemExit) as ctx:
-                world_run.run_cli("run", {"root": str(self.root)})
+                world_run.run_cli(r.o)
         self.assertEqual(ctx.exception.code, 2)
         self.assertIn("world_run.tell_end failed", err_io2.getvalue())
 

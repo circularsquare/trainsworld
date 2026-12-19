@@ -44,38 +44,45 @@ pub(super) fn slots_of(mask: u32) -> Vec<usize> {
 }
 
 impl TrackApi {
-    fn pick_spread_inputs(&self, joined: Option<u32>, new: &[PlatformAt], platform: u16) -> (Vec<u32>, Vec<(u32, u8, f64, u8)>, f64) {
+    fn pick_spread_inputs(&self, joined: Option<u32>, new: &[PlatformAt], platform: u16) -> (Vec<u32>, Vec<(u32, u8, f64, f64, u8)>) {
         let net = &self.w.net;
         let mut nodes: Vec<u32> = joined.map(|m| net.station_of(m).map_or(vec![m], |s| net.station_nodes(s).to_vec())).unwrap_or_default();
         let mut plats = vec![];
-        let mut push_plat = |p: PlatformAt| {
+        let mut push_plat = |p: PlatformAt, half: f64| {
             if let PlatformAt::On { piece, key, along: Where::Mid(m), face } = p {
                 if net.edge_ok(piece) {
-                    plats.push((piece, key, m, (face_planned(face) & FACE_SIDES) as u8));
+                    plats.push((piece, key, m, half, (face_planned(face) & FACE_SIDES) as u8));
                 }
             }
         };
         for &m in &nodes {
+            let half = net.platform_len(m) as f64 / 2.0;
             if net.is_unfaced_station(m) {
                 if let Some(d) = net.legacy_upgrade_data(m) {
                     for &p in d.at.all() {
-                        push_plat(p);
+                        push_plat(p, half);
                     }
                     continue;
                 }
             }
             for (_, p) in net.node_platforms(m) {
                 if let Some(at) = p.at() {
-                    push_plat(at);
+                    push_plat(at, half);
                 }
             }
         }
         let mut spans: Vec<(u32, f64, f64)> = vec![];
-        let plen = joined.map(|m| net.platform_len(m)).filter(|&l| l > 0).unwrap_or(platform) as f64;
         for &p in new {
-            push_plat(p);
+            let PlatformAt::On { piece, .. } = p;
+            let p_len = nodes
+                .iter()
+                .find(|&&m| net.anchor_of(m).is_some_and(|(e, _)| e == piece))
+                .map(|&m| net.platform_len(m))
+                .filter(|&l| l > 0)
+                .unwrap_or(platform) as f64;
+            push_plat(p, p_len / 2.0);
             if let PlatformAt::On { piece, along: Where::Mid(m), .. } = p {
-                spans.push((piece, m, plen));
+                spans.push((piece, m, p_len));
             }
         }
         // Preview with overlapping unfaced stations upgraded so the spread matches `station_ops_with`.
@@ -84,21 +91,22 @@ impl TrackApi {
                 continue;
             }
             nodes.push(lm);
+            let half = net.platform_len(lm) as f64 / 2.0;
             if let Some(d) = net.legacy_upgrade_data(lm) {
                 for &p in d.at.all() {
-                    push_plat(p);
+                    push_plat(p, half);
                 }
             }
         }
-        (nodes, plats, plen)
+        (nodes, plats)
     }
 
     /// T-4991: the tracks the platforms of a station tool pick (`new`, what `pick_plan` gives) would push apart, with the
     /// station `joined` they are added to (its own platforms count too): the spread `station_spread` gives once placed; none
     /// where there is no room (the ghost shows the refusal itself).
     pub(super) fn pick_pushes(&self, joined: Option<u32>, new: &[PlatformAt], platform: u16) -> (Vec<Push>, Vec<u32>) {
-        let (nodes, plats, plen) = self.pick_spread_inputs(joined, new, platform);
-        match self.w.net.spread_of_with_nodes(&nodes, &plats, plen) {
+        let (nodes, plats) = self.pick_spread_inputs(joined, new, platform);
+        match self.w.net.spread_of_with_nodes(&nodes, &plats) {
             (cluster_nodes, Ok(pushes)) => (pushes, cluster_nodes),
             (_, Err(_)) => (vec![], nodes),
         }
@@ -108,8 +116,8 @@ impl TrackApi {
     /// (caller already validated the placement via `trial_check`).
     pub(super) fn pick_shifts(&self, joined: Option<u32>, new: &[PlatformAt], platform: u16, fast: bool) -> (Vec<(u32, u8, f64)>, Vec<u32>) {
         if fast {
-            let (nodes, plats, plen) = self.pick_spread_inputs(joined, new, platform);
-            let (cluster_nodes, shifts) = self.w.net.spread_shifts_with_nodes(&nodes, &plats, plen);
+            let (nodes, plats) = self.pick_spread_inputs(joined, new, platform);
+            let (cluster_nodes, shifts) = self.w.net.spread_shifts_with_nodes(&nodes, &plats);
             (shifts, cluster_nodes)
         } else {
             let (pushes, cluster_nodes) = self.pick_pushes(joined, new, platform);
@@ -117,13 +125,21 @@ impl TrackApi {
         }
     }
 
-    /// The tracks side by side at chainage `s` of piece `e` for a platform `platform` m long (`Network::lanes_around`).
+    /// The unbroken run of tracks of `e`'s family side by side at chainage `s` of piece `e` for a platform `platform` m
+    /// long: a click lays platforms of one kind at that kind's length (`Network::lanes_around` still sees every track).
     pub(super) fn lanes_at(&self, e: u32, s: f64, platform: u16) -> Vec<Lane> {
-        self.w.net.lanes_around(e, s, platform as f64).0
+        let net = &self.w.net;
+        let lanes = net.lanes_around(e, s, platform as f64).0;
+        let fam = net.edge_kind[e as usize].spec().family;
+        let same = |l: &Lane| net.edge_kind[l.piece as usize].spec().family == fam;
+        let Some(at) = lanes.iter().position(|l| l.piece == e) else { return lanes };
+        let lo = (0..at).rev().take_while(|&i| same(&lanes[i])).last().unwrap_or(at);
+        let hi = (at + 1..lanes.len()).take_while(|&i| same(&lanes[i])).last().map_or(at + 1, |i| i + 1);
+        lanes[lo..hi].to_vec()
     }
 
     /// Only piece `e`'s own tracks at chainage `s` as `Lane`s (left to right looking a to b), for picks that stay on `e`
-    /// (`old_pick`, `free_station`, `anchor_clear_of`).
+    /// (`old_pick`, `free_station`).
     pub(super) fn own_lanes(&self, e: u32, s: f64) -> Vec<Lane> {
         let net = &self.w.net;
         if !net.edge_ok(e) {
@@ -287,14 +303,28 @@ impl TrackApi {
         if !self.w.net.edge_ok(e) {
             return Err(Issue::NoSuchEdge { edge: e });
         }
-        let lanes = if pick.room && pick.pt.is_some() {
-            self.lanes_at(e, s, platform)
+        let (pick_e, pick_s, slid, lanes) = if let Some((at_b, _, dist)) = self.bare_end_at(e, s, platform) {
+            let keys: Vec<_> = self.w.net.edge_recs[e as usize].recs().iter().map(|t| t.key).collect();
+            let (he, hs) = self.end_slide(e, s, at_b, dist, &keys, platform).map_or((e, s), |sl| (sl.home, sl.s));
+            let lanes = if pick.room && pick.pt.is_some() { self.lanes_at(he, hs, platform) } else { self.own_lanes(he, hs) };
+            (he, hs, true, lanes)
+        } else if pick.room && pick.pt.is_some() {
+            (e, s, false, self.lanes_at(e, s, platform))
         } else {
-            self.own_lanes(e, s)
+            (e, s, false, self.own_lanes(e, s))
         };
-        let plan = self.pick_plan(e, s, &lanes, pick);
+        let mut plan = self.pick_plan(pick_e, pick_s, &lanes, pick);
+        if slid && pick_e == e {
+            if let Ok(parts) = &mut plan {
+                for part in parts.iter_mut() {
+                    if part.0 == e {
+                        part.1 = s;
+                    }
+                }
+            }
+        }
         let stays_on_e = match &plan {
-            Ok(parts) => parts.len() == 1 && parts[0].0 == e,
+            Ok(parts) => parts.len() == 1 && parts[0].0 == pick_e,
             Err(Issue::IslandHere { .. }) => true,
             Err(_) => false,
         };
@@ -316,7 +346,7 @@ impl TrackApi {
     /// (`joins_into`), else form a station of their own named alike. One undoable edit.
     pub(super) fn place_planned(&mut self, parts: &[PlannedPiece], st: &StationData, dry: bool, fast_check: bool, pick: Pick) -> u32 {
         if parts.len() <= 1 {
-            return self.station_ops_with(None, parts, st, dry, true, fast_check, pick, &[]);
+            return self.station_ops_with(None, parts, st, dry, fast_check, pick, &[]);
         }
         let net = &self.w.net;
         let mut parts_in: Vec<PlannedPiece> = vec![];
@@ -342,7 +372,7 @@ impl TrackApi {
             Some(m) => self.joining(m, &st),
             None => st,
         };
-        self.station_ops_with(None, &parts_in, &st, dry, true, fast_check, pick, &[])
+        self.station_ops_with(None, &parts_in, &st, dry, fast_check, pick, &[])
     }
 
     /// T-4827, T-5034: whether new platforms joining station `m`'s go in that station: while it is a blueprint with no
@@ -429,9 +459,8 @@ impl TrackApi {
                 }
             }
         }
-        let wholly_on_e = planned.len() == 1 && planned[0].0 == e;
-        let rows_lanes: Vec<Lane> = if wholly_on_e {
-            lanes.iter().copied().filter(|l| l.piece == e).collect()
+        let rows_lanes: Vec<Lane> = if planned.len() == 1 && lanes.iter().any(|l| l.piece == planned[0].0) {
+            lanes.iter().copied().filter(|l| l.piece == planned[0].0).collect()
         } else {
             lanes.to_vec()
         };

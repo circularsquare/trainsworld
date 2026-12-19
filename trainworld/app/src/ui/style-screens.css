@@ -259,7 +259,7 @@
   .guide { width: 184px; }
   .guide-title { cursor: pointer; }
   .guide:not(.open) .guide-steps li:not(.now) { display: none; }
-  .guide:not(.open) .guide-steps:not(:has(.now)) li:last-child { display: grid; }
+  .guide:not(.open) .guide-steps:not(:has(.now)) [data-step]:last-child { display: grid; }
 }
 /* T-1433: the trouble list in the map's lower right corner, as far in from the bottom as from the right (T-2571); quiet when shut */
 .trouble { position: absolute; right: 10px; bottom: 10px; z-index: 4; zoom: var(--ui, 1);
@@ -327,10 +327,9 @@
     display: flex; flex-direction: column; align-items: center; gap: inherit; }
   /* T-2284: 10 px in from the map's edges, clear of the mode aura */
   .blueprint-bar, .tool-bar { position: absolute; top: auto; bottom: 10px; left: 10px; right: 10px; transform: none; z-index: 7; width: auto; max-width: none;
-    flex-wrap: nowrap; justify-content: flex-start; gap: 4px; overflow-x: auto; scrollbar-width: none; padding: 4px 6px; }
+    flex-direction: row; flex-wrap: nowrap; align-items: center; justify-content: flex-start; gap: 4px; overflow-x: auto; scrollbar-width: none; padding: 4px 6px; }
   /* T-2282: the track bar in one row; the level, track type and target speed one button each, opening their choices above it */
-  .tool-bar { flex-direction: row; align-items: center; }
-  .tool-bar .tb-row { display: contents; }
+  .tool-bar .tb-row, .tool-bar-pop .tb-row, .blueprint-bar .bp-row { display: contents; }
   .tool-bar .tb-row > *, .tool-bar .build-toggles { flex: none; }
   .tool-bar .tb-wide { display: none; }
   .tool-bar .btn.tb-narrow { display: inline-grid; place-items: center; }
@@ -363,14 +362,14 @@
     #main:has(.track-bar) #tools, #main:has(.track-bar) .tool-bar-pop { bottom: calc(76px / var(--ui, 1) + 30px); }
   }
   #main:has(.tool-bar-pop, .blueprint-levels, .directions-toggle[aria-expanded="true"]) #tools { visibility: hidden; }
-  .blueprint-bar > * { flex: none; }
+  .blueprint-bar .bp-row > * { flex: none; }
   .blueprint-bar .bp-label, .blueprint-bar .bp-levels { display: none; }
   .blueprint-bar .bp-short { display: inline; }
   .blueprint-bar .count { min-width: 0; display: inline-flex; align-items: center; gap: 4px; margin-right: 6px; }
   .blueprint-bar .bp-ico { display: inline-flex; }
   .blueprint-bar .btn, .blueprint-bar .btn.bp-level { height: calc(36px / var(--ui, 1)); min-width: calc(36px / var(--ui, 1)); padding: 0; }
   /* T-3746: the bar is the track's only controls, the speed limit included, so the row scrolls; buttons that are only words keep their padding */
-  .blueprint-bar > .btn.text:not(:has(svg)), .blueprint-bar > .group > .btn:not(:has(svg)), .blueprint-bar .bp-limit > .btn { padding: 0 8px; }
+  .blueprint-bar .bp-row > .btn.text:not(:has(svg)), .blueprint-bar .bp-row > .group > .btn:not(:has(svg)) { padding: 0 8px; }
   .blueprint-bar .btn.bp-level { display: inline-grid; }
   .blueprint-levels .btn.lv { min-width: calc(40px / var(--ui, 1)); }
   .blueprint-levels { display: block; position: absolute; left: 50%; transform: translateX(-50%); z-index: 8; }
@@ -458,8 +457,9 @@ html.ui-hidden .ui-hint.on { display: block; }
 /* T-3963, T-5069, T-5253: the station ghost's preview of the tracks and faint platforms it covers (stationTool.ts) */
 .station-ghost.ok .box-have { fill: #7aa8f059; stroke: #6490d8; }
 .station-ghost.bad .box-have { fill: #e03c3c40; stroke: #b91f1f88; }
-.station-ghost .ghost-platforms path { fill: #d8dde6; fill-opacity: .55; stroke: none; }
-.station-ghost.bad .ghost-platforms path { fill-opacity: .45; }
+.station-ghost .ghost-platforms { opacity: .55; }
+.station-ghost.bad .ghost-platforms { opacity: .45; }
+.station-ghost .ghost-platforms path { fill: #d8dde6; stroke: none; }
 .station-ghost .pick-preview path { fill: none; stroke-linecap: round; stroke-linejoin: round; }
 .station-ghost .pick-preview .pv-on { stroke: #1c4fb8; stroke-width: 2.5px; }
 .station-ghost .pick-preview .pv-have { stroke: #6490d8; stroke-width: 2px; opacity: .75; }
@@ -554,7 +554,7 @@ svg { direction: ltr; }
 :root[dir="rtl"] .find-icon { left: auto; right: 8px; }
 :root[dir="rtl"] .find-box.with-icon > input { padding-left: 24px; padding-right: 28px; }
 :root[dir="rtl"] .acct-start { right: auto; left: 10px; }
-:root[dir="rtl"] .start-box:has(.acct-start) h1 { padding-right: 0; padding-left: 32px; }
+:root[dir="rtl"] .start-box:has(.acct-start) #start-title { padding-right: 0; padding-left: 32px; }
 :root[dir="rtl"] .fb-dot { right: auto; left: 3px; }
 :root[dir="rtl"] .fb-thumb-x { right: auto; left: 2px; }
 :root[dir="rtl"] .cm-note { left: auto; right: 8px; }

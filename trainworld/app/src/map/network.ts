@@ -3,15 +3,15 @@
 // `trackStrokes.ts`, and `networkEval.ts`, never pulling worker-only modules (`lineBands`,
 // `corridors`, `facilityPlace`, `buildingNet`, `terminalBays`) into the UI bundle.
 
-import type { ClockState, EdgeRails, LineRails } from "../workers/protocol";
-import { newEdgeBoxes, type EdgeBoxes } from "./buildingNet";
-import { newFacilityCache, type FacilityCache } from "./facilityPlace";
-import { anchor } from "./geo";
-import { bandWork, newBandState, shiftKept, type BandLine, type BandState } from "./lineBands";
-import { newSlotState, type SlotState } from "./ribbonSlots";
+import type { ClockState, LineRails } from "../workers/protocol";
 import { MARK_STRIDE } from "./markData";
+import { CHEVRON_STRIDE } from "./oneWayMarks";
+import { CELL_STRIDE, SHOP_STRIDE, newEdgeBoxes, type EdgeBoxes } from "./buildingNet";
+import { LOT_STRIDE, newFacilityCache, type FacilityCache } from "./facilityPlace";
+import { anchor, anchorShift, WORLD_ANCHOR, writeLocal, worldToLocal } from "./geo";
+import { bandWork, newBandState, type BandLine, type BandState } from "./lineBands";
+import { newSlotState, type SlotState, type SlotStroke } from "./ribbonSlots";
 import {
-  NO_RAMPS,
   buildEdges,
   drawFrom,
   drawSetSince,
@@ -25,6 +25,7 @@ import {
   pointsSetSince,
   ptsFrom,
   stationSelfTest,
+  type EdgesBuildResult,
   type EdgeEntry,
   type EdgeSide,
   type LoopKept,
@@ -34,6 +35,7 @@ import { strokeRuns } from "./networkEval";
 import {
   buildLines,
   buildSpeeds,
+  countsOf,
   drawnRailsOf,
   writesOf,
   type LineCounts,
@@ -48,16 +50,16 @@ import {
   buildStationsRest,
   nodeChanges,
   type PassageEntry,
+  type StationsBuildResult,
   type StationArrCache,
   type StationCacheEntry,
   type StationOutsideCache,
 } from "./networkStations";
-import type { LineStrokes, NetPatch, NetworkBuffers, Strokes, TrackStrokes } from "./networkTypes";
+import type { DrawnEdge, LineStrokes, NetPatch, NetworkBuffers, Strokes } from "./networkTypes";
 import { backPathOf } from "./runRows";
 import { fault } from "./selfTest";
 import { strokesOfPieces } from "./strokePost";
 import { patchSplits, splitsWhole, type SplitState } from "./terminalBays";
-import { repacked } from "./trackStrokes";
 
 export {
   bandWork,
@@ -71,6 +73,12 @@ export {
   stationSelfTest,
   writesOf,
 };
+
+interface IndexedLine {
+  row: ClockState["lines"][number];
+  key: Float64Array | undefined;
+  pieces: Set<number>;
+}
 
 /**
  * What the last build made, per edge, line and station, so an edit rebuilds only the pieces whose
@@ -97,9 +105,8 @@ export interface NetCache {
   slots: SlotState;
   /** T-4153: what the last build read of the edges alone, and of its nodes (`EdgeSide`) */
   side: EdgeSide | null;
-  /** the line rows the pieces in `lines` stand for */
-  lineRows: Map<number, ClockState["lines"][number]>;
   bandIn: Map<number, BandLine>;
+  plans: Map<number, SlotStroke[]>;
   counts: LineCounts | null;
   /** each node's edges in the order stations take them (`waysAt`), and the edges and counts of lines that order is from */
   ways: { side: EdgeSide; counts: Map<number, number>; ways: Map<number, number[]> } | null;
@@ -108,7 +115,7 @@ export interface NetCache {
   /** T-4153: the station buildings' index of the edges' boxes (map/buildingNet.ts) */
   bldBoxes: EdgeBoxes;
   /** T-4153: the last build's single-lead crossovers' strokes and the calls they were made from */
-  turnStrokes: { calls: StrokeAdd[]; strokes: Strokes } | null;
+  turnStrokes: { calls: StrokeAdd[]; strokes: Strokes<Float64Array> } | null;
   /** per single-track station, the side its one platform is on (`stationOutside`) and what it was worked out from */
   outside: Map<number, StationOutsideCache>;
   /** T-4153: the stations' arrays as the last finished build's loop left them (before the buildings and facilities mark
@@ -119,7 +126,7 @@ export interface NetCache {
   /** T-4153: per edge the lines whose rows (`edgeRows`, those of the last build, and T-5854 the drawn rows they were
    * indexed with) use it, plan, run, way back or a drawn row's piece */
   edgeLines: Map<number, Set<number>>;
-  edgeRows: Map<number, { row: ClockState["lines"][number]; rails: LineRails | undefined }>;
+  edgeRows: Map<number, IndexedLine>;
   /** the nodes a line's edge ends at, and the edges and counts they are from */
   lined: { side: EdgeSide; counts: Map<number, number>; lined: Set<number> } | null;
   nodes: { rows: readonly ClockState["nodes"][number][]; idx?: Int32Array; st?: ClockState["nodes"][number][]; jn?: ClockState["nodes"][number][]; stationIds?: string[] } | null;
@@ -130,80 +137,48 @@ export interface NetCache {
   /** T-3966: per line, the piece its run goes over twice (`repeatedEdge`) and the row it is of */
   repeats: Map<number, RepeatCacheEntry>;
   serial: number;
-  last: { serial: number; track: EdgeEntry[]; lines: { strokes: Strokes | LineStrokes }[]; trackCount: number; lineCount: number; pts: Map<number, Float32Array> } | null;
+  last: { serial: number; track: EdgeEntry[]; lines: { strokes: Strokes | LineStrokes }[]; trackCount: number; lineCount: number } | null;
 }
 
-export const newNetCache = (): NetCache => ({ edges: new Map(), lines: new Map(), stations: new Map(), speeds: new Map(), trains: new Map(), samples: new Map(), passages: new Map(), facilities: newFacilityCache(), bands: newBandState(), slots: newSlotState(), side: null, lineRows: new Map(), bandIn: new Map(), counts: null, ways: null, lined: null, nodeSlots: new Map(), bldBoxes: newEdgeBoxes(), turnStrokes: null, outside: new Map(), stArr: null, tables: null, edgeLines: new Map(), edgeRows: new Map(), nodes: null, loop: null, oneWay: null, repeats: new Map(), serial: 0, last: null });
+export const newNetCache = (): NetCache => ({
+  lines: new Map(), samples: new Map(), tables: null,
+  edges: new Map(), speeds: new Map(), trains: new Map(),
+  stations: new Map(), passages: new Map(), facilities: newFacilityCache(), bldBoxes: newEdgeBoxes(),
+  turnStrokes: null, outside: new Map(), stArr: null, oneWay: null, last: null,
+  bands: newBandState(), slots: newSlotState(), side: null, bandIn: new Map(), plans: new Map(),
+  counts: null, ways: null, lined: null, nodeSlots: new Map(), edgeLines: new Map(), edgeRows: new Map(),
+  nodes: null, loop: null, repeats: new Map(), serial: 0,
+});
 
-/** Below this distance in local units on each axis, Float32 steps are at most 0.25.
- * Farther anchor moves need an exact rebuild and distant stroke ends lose sub-metre precision. */
-export const SHIFT_REACH = 2 ** 22;
-
-/**
- * T-1170: the cache's pieces moved to a new draw anchor, so the next build reuses them rather than
- * laying every stroke again. `given` is each edge's points at the new anchor (the clock worker's,
- * exact); the strokes' and ramps' positions are the old ones plus (dx, dy) local units, rounded to
- * float32 again, which can put a point off its exact place by half a float32 step at its distance
- * from the old anchor (about 3 cm at 1,000 km, 15 cm at 4,000 km). Stations keep their pieces: their
- * shapes are measured from their node. An edge whose piece was not made from `was`'s points (the
- * clock worker's at the old anchor) is left out and built anew.
- */
-export function shiftNetCache(cache: NetCache, was: ReadonlyMap<number, Float32Array>, given: ReadonlyMap<number, Float32Array>, rails: ReadonlyMap<number, EdgeRails>, dx: number, dy: number) {
-  cache.oneWay = null;
-  cache.bandIn.clear();
-  const moved = new Map<TrackStrokes, TrackStrokes>();
-  // (T-4187: packed again, so the moved segments do not leave the old ones held in the piece's buffer)
-  const strokes = <S extends TrackStrokes>(s: S): S => {
-    let t = moved.get(s) as S | undefined;
-    if (!t) {
-      moved.set(s, (t = repacked(s)));
-      const seg = t.seg;
-      for (let k = 0; k + 1 < seg.length; k += 2) { seg[k] = s.seg[k] + dx; seg[k + 1] = s.seg[k + 1] + dy; }
+export function localEdges(n: NetworkBuffers<Float64Array>): Pick<NetworkBuffers, "edgePts" | "edgeDraw"> {
+  const pts = n.edgePts;
+  let total = 0;
+  for (const p of pts.values()) total += p.length;
+  const all = new Float32Array(total), mine = new Map<number, Float32Array>();
+  let at = 0;
+  for (const [id, p] of pts) {
+    writeLocal(all, at, p, 3);
+    mine.set(id, all.subarray(at, at + p.length));
+    at += p.length;
+  }
+  if (n.edgeDraw?.size) {
+    let ptsLen = 0, laneLen = 0;
+    for (const d of n.edgeDraw.values()) {
+      for (const p of d.rails) ptsLen += p.length;
+      if (typeof d.lane !== "number") laneLen += d.lane.length;
     }
-    return t;
-  };
-  const movedPts = new Map<Float32Array, Float32Array>();
-  const shift = (p: Float32Array) => {
-    const q = new Float32Array(p.length);
-    for (let k = 0; k + 2 < q.length; k += 3) { q[k] = p[k] + dx; q[k + 1] = p[k + 1] + dy; q[k + 2] = p[k + 2]; }
-    return q;
-  };
-  for (const [id, c] of cache.edges) {
-    const g = given.get(id), rg = rails.get(id);
-    if (!g || g.length !== c.pts.length || c.given !== was.get(id) || !c.railsGiven !== !rg) { cache.edges.delete(id); continue; }
-    const pts = g;
-    movedPts.set(c.pts, pts);
-    const lpts = c.lpts !== c.pts ? shift(c.lpts) : pts;
-    // T-5473: the sim's rails as read at the new anchor where they are the ones the piece was made from
-    const railsNow = rg && rg.tracks.length === c.rails.length ? rg.tracks : c.rails.map((p) => (p === c.pts ? pts : shift(p)));
-    const order = rg && rg.order.length === c.order.length ? rg.order : c.order;
-    const ramps = c.ramps.length ? c.ramps.slice() : NO_RAMPS;
-    for (let k = 0; k + 1 < ramps.length; k += MARK_STRIDE) { ramps[k] = Math.fround(ramps[k] + dx); ramps[k + 1] = Math.fround(ramps[k + 1] + dy); }
-    // (its speeds out of the old strokes' buffer, `keepTrack`, so that is let go)
-    const speed = c.speed.buffer === c.strokes.seg.buffer ? c.speed.slice() : c.speed;
-    // T-4034: a piece drawn track by track has its other tracks' points moved too (a line's ribbon is laid along them)
-    const more = c.more?.map((m) => ({ ...m, pts: shift(m.pts) }));
-    cache.edges.set(id, { ...c, given: g, pts, lpts, ...(more ? { more } : {}), railsGiven: rg, rails: railsNow, order, sides: undefined, strokes: strokes(c.strokes), ramps, speed });
+    const allPts = new Float32Array(ptsLen), allLane = laneLen ? new Uint8Array(laneLen) : null;
+    const mineDraw = new Map<number, DrawnEdge>();
+    let pa = 0, la = 0;
+    for (const [id, d] of n.edgeDraw) {
+      const dp = d.rails.map((p) => { writeLocal(allPts, pa, p, 3); const s = allPts.subarray(pa, pa + p.length); pa += p.length; return s; });
+      let dl: number | Uint8Array = d.lane;
+      if (typeof d.lane !== "number") { allLane!.set(d.lane, la); dl = allLane!.subarray(la, la + d.lane.length); la += d.lane.length; }
+      mineDraw.set(id, { rails: dp, order: d.order.slice(), lane: dl });
+    }
+    return { edgePts: mine, edgeDraw: mineDraw };
   }
-  const lines = new Map<LineEntry, LineEntry>();
-  for (const [id, c] of cache.lines) {
-    const n = { ...c, strokes: strokes(c.strokes) };
-    lines.set(c, n);
-    cache.lines.set(id, n);
-  }
-  for (const [id, sm] of cache.samples) {
-    const c = lines.get(sm.c);
-    if (c) cache.samples.set(id, { ...sm, c });
-    else cache.samples.delete(id);
-  }
-  for (const [id, sp] of cache.speeds) cache.speeds.set(id, { ...sp, strokes: sp.strokes.map((s) => (s ? moved.get(s) ?? s : s)) });
-  cache.last = null;
-  cache.side = null;
-  cache.loop = null;
-  cache.stArr = null;
-  cache.turnStrokes = null;
-  cache.bldBoxes = newEdgeBoxes();
-  shiftKept(movedPts, cache.bands);
+  return { edgePts: mine };
 }
 
 /** The renderer's buffers from a state. With `cache` (the clock worker's), pieces whose inputs are
@@ -214,7 +189,9 @@ export function networkFromState(s: ClockState, cache: NetCache = newNetCache(),
   const g = networkSteps(s, cache, deferStrokes);
   for (;;) {
     const r = g.next();
-    if (r.done) return r.value;
+    if (r.done) {
+      return localNetwork(r.value, localEdges(r.value));
+    }
   }
 }
 
@@ -224,9 +201,9 @@ const lap = (k: string) => { const t = performance.now(); netLaps[k] = (netLaps[
 /** `networkFromState` in pieces (T-3803): the clock worker runs one a task, so an edit can come between them. The
  * cache is written only in the last piece, so one dropped at a yield leaves it as the last finished build left it
  * (the waiting rooms' placement and the passages, kept against their own last inputs, are in the last piece too). */
-export function* networkSteps(s: ClockState, cache: NetCache = newNetCache(), deferStrokes = false): Generator<void, NetworkBuffers, void> {
+export function* networkSteps(s: ClockState, cache: NetCache = newNetCache(), deferStrokes = false, ahead?: TrackAhead): Generator<void, NetworkBuffers<Float64Array>, void> {
   try {
-    return yield* networkStepsFrom(s, cache, deferStrokes);
+    return yield* networkStepsFrom(s, cache, deferStrokes, ahead);
   } catch (e) {
     // (T-4153: a kept structure a patch left half made, as a broken invariant does, would throw again at every build)
     console.warn("network build threw; the kept state is dropped and the next build is whole", e);
@@ -235,7 +212,7 @@ export function* networkSteps(s: ClockState, cache: NetCache = newNetCache(), de
   }
 }
 
-function* networkStepsFrom(s: ClockState, cache: NetCache, deferStrokes: boolean): Generator<void, NetworkBuffers, void> {
+function* networkStepsFrom(s: ClockState, cache: NetCache, deferStrokes: boolean, ahead?: TrackAhead): Generator<void, NetworkBuffers<Float64Array>, void> {
   for (const k in netLaps) delete netLaps[k];
   netWork.edges = netWork.lines = netWork.entries = netWork.samples = netWork.kept = netWork.stations = netWork.speeds = netWork.passMade = netWork.passKept = netWork.tables = 0;
   lapT = performance.now();
@@ -277,18 +254,21 @@ function* networkStepsFrom(s: ClockState, cache: NetCache, deferStrokes: boolean
   yield;
   lapT = performance.now();
 
-  const lb = buildLines(s, cache, side, prevSide, kept0, diff, edgesSame, eb, lap);
+  const counts = { countsWas: cache.counts?.counts, counted: countsOf(cache.counts, s.lines) };
+  const sb = buildStations(s, cache, side, prevSide, kept0, diff, nodeDiff, nodesSame, splits, eb, counts, lap);
+  lap("stations.loop");
+  if (ahead?.wants()) ahead.post(trackAheadOf(s, cache, eb, sb));
+  yield;
+  ahead?.late();
+  lapT = performance.now();
+
+  const lb = buildLines(s, cache, side, prevSide, kept0, diff, edgesSame, eb, counts, lap);
   lap("lines.loop");
   yield;
   lapT = performance.now();
 
   const spb = buildSpeeds(s, cache, side, diff, eb, lb);
   lap("speeds");
-  yield;
-  lapT = performance.now();
-
-  const sb = buildStations(s, cache, side, prevSide, kept0, diff, nodeDiff, nodesSame, splits, eb, lb, lap);
-  lap("stations.loop");
   yield;
   lapT = performance.now();
 
@@ -303,16 +283,18 @@ function* networkStepsFrom(s: ClockState, cache: NetCache, deferStrokes: boolean
   cache.speeds = spb.speedsSeen;
   for (const [e, t] of spb.trainNew) if (t) cache.trains.set(e, t); else cache.trains.delete(e);
   cache.stations = sb.stationsSeen;
-  cache.lineRows = lb.lineRows;
   cache.bandIn = lb.bandInSeen;
+  cache.plans = lb.plansSeen;
   cache.side = side;
   side.input = { rows: s.edges, parts, speedParts, rails: r.edgeRails, idx: diff?.idx ?? edgeIndex(s.edges) };
   cache.nodes = { rows: s.nodes, idx: nodesNow.idx, st: sb.st, jn: mb.jn, stationIds: sb.stationIds };
   cache.nodeSlots = nodesNow.slots;
   // (a patched split state is kept even when no piece changed: its read lists are of the walks as just made)
-  cache.loop = eb.loopSame
-    ? (splitState === kept0!.split ? kept0 : { ...kept0!, splits, split: splitState })
-    : { side, splits, split: splitState, rightHand: s.rightHand !== false, edgePts: eb.edgePts, edgeDraw: eb.edgeDraw, splitEdge: eb.splitEdge, trackOrder: eb.trackOrder, ramps: eb.ramps };
+  cache.loop = {
+    side, splits, split: splitState, rightHand: s.rightHand !== false,
+    splitEdge: eb.splitEdge, trackOrder: eb.trackOrder,
+    edgePts: eb.edgePts, edgeDraw: eb.edgeDraw, ramps: eb.ramps,
+  };
   cache.counts = { rows: lb.allLines, counts: lb.counted.counts, served: lb.counted.served };
   cache.stArr = sb.stArr;
   cache.ways = { side, counts: lb.counted.counts, ways: sb.waysAt };
@@ -321,7 +303,7 @@ function* networkStepsFrom(s: ClockState, cache: NetCache, deferStrokes: boolean
   cache.oneWay = mb.oneWaySeen;
   cache.repeats = mb.repeatsSeen;
   cache.outside = sb.outsideSeen;
-  cache.tables = { table: r.lineTable.slice(), stroke: lb.sampleStroke.t, lane: lb.sampleLane.t, band: lb.sampleBand.t, curve: lb.sampleCurve.t, stretch: lb.sampleStretch.t, base: lb.sampleStrokeBase, slots: lb.slotsSeen };
+  cache.tables = { table: r.lineTable, stroke: lb.sampleStroke.t, lane: lb.sampleLane.t, band: lb.sampleBand.t, curve: lb.sampleCurve.t, stretch: lb.sampleStretch.t, base: lb.sampleStrokeBase, slots: lb.slotsSeen };
   // (over the builds from a kept cache alone, not `?patch=check`'s from scratch)
   if (diff) {
     netWork.passMadeAll += netWork.passMade;
@@ -330,7 +312,7 @@ function* networkStepsFrom(s: ClockState, cache: NetCache, deferStrokes: boolean
     if (lb.laid) netWork.laidAll++;
   }
   // T-4153: each edge's lines, patched where a line's row changed
-  const el = diff ? cache.edgeLines : new Map<number, Set<number>>(), er = diff ? cache.edgeRows : new Map<number, { row: ClockState["lines"][number]; rails: LineRails | undefined }>();
+  const el = diff ? cache.edgeLines : new Map<number, Set<number>>(), er: NetCache["edgeRows"] = diff ? cache.edgeRows : new Map();
   const rowEdges = ({ row: l, rails }: { row: ClockState["lines"][number]; rails: LineRails | undefined }) => {
     const out = new Set<number>();
     for (const p of l.path) out.add(p >> 1);
@@ -339,14 +321,13 @@ function* networkStepsFrom(s: ClockState, cache: NetCache, deferStrokes: boolean
     if (rails) for (const q of rails.rows) out.add(q.piece);
     return out;
   };
-  type Indexed = { row: ClockState["lines"][number]; rails: LineRails | undefined };
-  const unput = (id: number, was: Indexed) => { for (const e of rowEdges(was)) { const v = el.get(e); if (v) { v.delete(id); if (!v.size) el.delete(e); } } };
-  const put = (id: number, now: Indexed) => { for (const e of rowEdges(now)) { let v = el.get(e); if (!v) el.set(e, (v = new Set())); v.add(id); } };
+  const unput = (id: number, was: IndexedLine) => { for (const e of was.pieces) { const v = el.get(e); if (v) { v.delete(id); if (!v.size) el.delete(e); } } };
+  const put = (id: number, now: IndexedLine) => { for (const e of now.pieces) { let v = el.get(e); if (!v) el.set(e, (v = new Set())); v.add(id); } };
   for (const l of lb.allLines) {
     const was = er.get(l.id), rails = drawnRailsOf(s.render, l);
-    if (was && was.row === l && was.rails === rails) continue;
+    if (was && was.row === l && was.key === rails?.key) continue;
     if (was) unput(l.id, was);
-    const now = { row: l, rails };
+    const now = { row: l, key: rails?.key, pieces: rowEdges({ row: l, rails }) };
     put(l.id, now);
     er.set(l.id, now);
   }
@@ -362,32 +343,26 @@ function* networkStepsFrom(s: ClockState, cache: NetCache, deferStrokes: boolean
     base: last.serial,
     track: strokeRuns(spb.trackParts, (p) => p.strokes.count, last.track),
     lines: strokeRuns(lineParts, (p) => p.strokes.count, last.lines),
-    oldTrack: last.trackCount, oldLines: last.lineCount, same: [], edgeIds: Uint32Array.from(eb.trackOrder), modes: { track: "whole", lines: "whole" }, ranges: { track: new Int32Array(0), lines: new Int32Array(0) },
+    oldTrack: last.trackCount, oldLines: last.lineCount, same: [], edgeIds: Uint32Array.from(eb.edgePts.keys()), modes: { track: "whole", lines: "whole" }, ranges: { track: new Int32Array(0), lines: new Int32Array(0) },
     stretches: [...lb.stretchesNew],
     lanes: [...lb.lanesNew],
     ...(sb.stPatch ? { stations: sb.stPatch } : {}),
   } : undefined;
-  cache.last = { serial, track: spb.trackParts, lines: lineParts, trackCount: spb.trackCount, lineCount, pts: eb.edgePts };
+  cache.last = { serial, track: spb.trackParts, lines: lineParts, trackCount: spb.trackCount, lineCount };
   return {
     track: deferStrokes ? { count: spb.trackCount } as Strokes : strokesOfPieces("track", spb.trackParts),
     lines: deferStrokes ? { count: lineCount } as Strokes : strokesOfPieces("lines", lineParts),
     ...(deferStrokes ? { strokePieces: { track: spb.trackParts, lines: lineParts } } : {}),
     lineIds: lb.lineIds,
     lineColours: lb.lineColours,
-    stations: sb.stations,
-    stationAxis: sb.stationAxis,
-    stationIds: sb.stationIds,
-    stationCount: sb.st.length,
-    ...(sb.plannedStations ? { plannedStations: sb.plannedStations } : {}),
-    ...(sb.extraBoxes ? { extraBoxes: sb.extraBoxes } : {}),
-    stationLength: new Float32Array(sb.st.map((n) => n.platform)),
+    ...stationBoxes(sb),
     stationLinkIdx: new Int32Array(srb.linkIdx),
-    stationLinks: new Float32Array(srb.linkEnds),
+    stationLinks: new Float64Array(srb.linkEnds),
     lots: srb.lots,
     ...(srb.buildings.length ? { buildings: srb.buildings } : {}),
     junctions: mb.junctions,
     junctionIds: mb.jn.map((n) => n.id),
-    marks: new Float32Array(mb.marks),
+    marks: new Float64Array(mb.marks),
     phases: r.phases,
     meta: r.meta,
     samples: r.samples,
@@ -395,16 +370,13 @@ function* networkStepsFrom(s: ClockState, cache: NetCache, deferStrokes: boolean
     ...(r.sampleBend ? { sampleBend: r.sampleBend, bends: r.bends } : {}),
     lineCars: lb.lineCars,
     lineTail: lb.lineTail,
-    stationShape: sb.stationShape,
-    stationLine: sb.stationLine,
-    stationPlatforms: sb.stationPlatforms,
-    ...(sb.stationWedges.length ? { stationWedges: sb.stationWedges } : {}),
+    ...stationShapes(sb),
     sampleStroke: lb.sampleStroke.t,
     sampleStrokeBase: lb.sampleStrokeBase,
     sampleLane: lb.sampleLane.t,
     sampleBand: lb.sampleBand.t,
     sampleCurve: lb.sampleCurve.t,
-    sampleSide: r.sampleSide,
+    sampleSide: lb.sampleSide,
     corridor: lb.corridor,
     sampleStretch: lb.sampleStretch.t,
     pathTable: mb.pathTable,
@@ -412,17 +384,98 @@ function* networkStepsFrom(s: ClockState, cache: NetCache, deferStrokes: boolean
     pathTrack: mb.pathTrack,
     pathFrom: mb.pathFrom,
     pathLen: mb.pathLen,
+    ...trackDetails(s, sb),
+    ...(mb.oneWay.length ? { oneWay: new Float64Array(mb.oneWay) } : {}),
+    ...(mb.oneWayTrack?.length ? { oneWayTrack: mb.oneWayTrack } : {}),
+    edgePts: eb.edgePts,
+    ...(eb.edgeDraw.size ? { edgeDraw: eb.edgeDraw } : {}),
+    serial,
+    ...(patch ? { patch } : {}),
+  };
+}
+
+interface TrackAhead {
+  wants(): boolean;
+  post(net: NetworkBuffers): void;
+  late(): void;
+}
+
+function stationBoxes(sb: StationsBuildResult) {
+  return {
+    stations: sb.stations,
+    stationAxis: sb.stationAxis,
+    stationIds: sb.stationIds,
+    stationCount: sb.st.length,
+    ...(sb.plannedStations ? { plannedStations: sb.plannedStations } : {}),
+    ...(sb.extraBoxes ? { extraBoxes: sb.extraBoxes } : {}),
+    stationLength: new Float32Array(sb.st.map((n) => n.platform)),
+  };
+}
+
+function stationShapes(sb: StationsBuildResult) {
+  return {
+    stationShape: sb.stationShape,
+    stationLine: sb.stationLine,
+    stationPlatforms: sb.stationPlatforms,
+    platformOffsets: sb.platformOffsets,
+    ...(sb.stationWedges.length ? { stationWedges: sb.stationWedges } : {}),
+  };
+}
+
+function trackDetails(s: ClockState, sb: StationsBuildResult) {
+  return {
     conflicts: s.conflicts,
     singles: s.singles,
     platforms: s.platforms,
     keep: s.rightHand === false ? -1 : 1,
     turnbacks: sb.turnbacks,
-    ...(mb.oneWay.length ? { oneWay: new Float32Array(mb.oneWay) } : {}),
-    ...(mb.oneWayTrack?.length ? { oneWayTrack: mb.oneWayTrack } : {}),
-    edgePts: eb.edgePts,
-    ...(eb.edgeDraw.size ? { edgeDraw: eb.edgeDraw } : {}),
-    anchor: anchor(),
-    serial,
-    ...(patch ? { patch } : {}),
   };
+}
+
+/** The worker, direct builds and early track all project the same fields. Omitted patch fields
+ * must skip projection too, especially the full table of train samples. */
+export function localNetwork(n: NetworkBuffers<Float64Array>, edges: Pick<NetworkBuffers, "edgePts" | "edgeDraw">, same: readonly (keyof NetworkBuffers)[] = []): NetworkBuffers {
+  const { edgePts, edgeDraw, strokePieces, plannedStations, extraBoxes, stationWedges, buildings, turnbacks, ...rest } = n;
+  const at = anchor(), [dx, dy] = anchorShift(WORLD_ANCHOR, at);
+  const local = (p: Float64Array, stride = 2) => worldToLocal(p, at, stride);
+  for (const k of same) Reflect.deleteProperty(rest, k);
+  return {
+    ...rest, ...edges, anchor: at,
+    stations: rest.stations && local(rest.stations, 3),
+    junctions: rest.junctions && local(rest.junctions),
+    samples: rest.samples && local(rest.samples),
+    stationLinks: rest.stationLinks && local(rest.stationLinks),
+    lots: rest.lots && local(rest.lots, LOT_STRIDE),
+    marks: rest.marks && local(rest.marks, MARK_STRIDE),
+    oneWay: rest.oneWay && local(rest.oneWay, CHEVRON_STRIDE),
+    oneWayTrack: rest.oneWayTrack && local(rest.oneWayTrack, CHEVRON_STRIDE),
+    plannedStations: plannedStations && { ...plannedStations, st: local(plannedStations.st, 3) },
+    extraBoxes: extraBoxes && { ...extraBoxes, st: local(extraBoxes.st, 3) },
+    stationWedges: stationWedges?.map(w => ({ ...w, outer: local(w.outer), inner: local(w.inner) })),
+    turnbacks: turnbacks && { ...turnbacks, seg: local(turnbacks.seg) },
+    buildings: buildings?.map(b => ({
+      ...b, corners: local(b.corners), shops: local(b.shops, SHOP_STRIDE), cells: local(b.cells, CELL_STRIDE),
+      hall: [b.hall[0] + dx, b.hall[1] + dy],
+    })),
+  };
+}
+
+function trackAheadOf(s: ClockState, cache: NetCache, eb: EdgesBuildResult, sb: StationsBuildResult): NetworkBuffers {
+  return localNetwork({
+    track: strokesOfPieces("track", eb.trackOrder.map(id => eb.edgesSeen.get(id)!)),
+    lines: strokesOfPieces("lines", []),
+    lineIds: [],
+    lineColours: new Uint8Array(4),
+    ...stationBoxes(sb),
+    ...stationShapes(sb),
+    ...trackDetails(s, sb),
+    junctions: new Float64Array(0),
+    junctionIds: [],
+    phases: new Float32Array(0),
+    meta: new Float32Array(0),
+    samples: new Float64Array(0),
+    lineTable: new Float32Array(0),
+    edgePts: new Map(),
+    serial: ++cache.serial,
+  }, { edgePts: new Map() });
 }

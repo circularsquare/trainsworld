@@ -44,6 +44,7 @@ import numpy as np
 HERE = os.path.dirname(os.path.abspath(__file__))
 ROOT = os.path.dirname(HERE)
 sys.path.insert(0, os.path.join(ROOT, "pipeline"))
+import checkout  # noqa: E402
 import shared_lock  # noqa: E402
 import simbin  # noqa: E402
 PACKS = os.path.join(ROOT, "data", "packs")
@@ -52,7 +53,7 @@ REGISTRY = os.path.join(ROOT, "app", "src", "game", "registry.json")
 PLAN = os.path.join(ROOT, "pipeline", "world_plan.json")
 FUA = os.path.join(ROOT, "data", "raw", "worldplan", "GHS_FUA_UCDB2015_GLOBE_R2019A_54009_1K_V1_0.gpkg")
 FLEET = os.path.join(HERE, "pack_gate_fleet.json")
-OUT = os.path.join(os.path.dirname(ROOT), "artifacts", "trainworld", "pack_gate")
+OUT = os.path.join(checkout.MAPS, "artifacts", "trainworld", "pack_gate")
 R_EARTH = 6371008.8
 
 # Every threshold the gate uses. `fail`/`warn`: (low, high), None for an open side; a figure outside
@@ -80,8 +81,9 @@ THRESHOLDS = {
     "top_cell_jobs": {"fail": (None, 80000)},
     # tier 0 proxy jobs: the densest cell's jobs over the square root of the pack's jobs in thousands.
     # Real packs of 38 thousand to 18 million jobs run 100-575 (Birmingham 575, Liverpool 514, Belfast and
-    # Cardiff 283 and 290); a proxy with thin OSM and GHSL signals reached 850-2,600 (T-583, T-611).
-    "top_cell_jobs_vs_size": {"fail": (None, 600)},
+    # Cardiff 283 and 290); a proxy with thin OSM and GHSL signals reached 850-2,600 (T-583, T-611). 48 rows
+    # were relaxed at 600, mostly small one-town zones (Tahuna 616), so 800 (her 12-15: "these are just kinda hard to catch").
+    "top_cell_jobs_vs_size": {"fail": (None, 800)},
     "top_cell_jobs_share_other": {"warn": (None, 0.03)},         # jobs from a table: one employer can be 5%
     # one town's centre holding a fifth to a third of its zone's jobs is ordinary (178 relaxed at 0.2, none a fault);
     # the fail is for a jobs table joined to one place (her 12-10)
@@ -1048,7 +1050,7 @@ BROWSER_SESSIONS = int(os.environ.get("BROWSER_SESSIONS", 3))  # T-965: a zone's
 BIG_ZONE_PEOPLE = 20e6
 # T-2040: a session whose log has not grown this long is stopped (its zone retried alone, or failed
 # if it was alone) and its other zones go on in a fresh one. city-browser.mjs prints before each
-# wait, and no wait there is over 300 s.
+# wait and reports progress during the longer new-game wait.
 BROWSER_STALL_S = int(os.environ.get("BROWSER_STALL_S", 600))
 
 
@@ -1092,10 +1094,9 @@ def _kill_tree(p):
 
 def browser_run(rows, out_dir, stall_s=None, script=None):
     """city-browser.mjs on the rows, BROWSER_SESSIONS sessions at once (T-928, T-965; browser_parts):
-    {id: its result}. city-browser.mjs tries a zone whose wait timed out once more in a fresh page
-    (the machine busy, T-788); a session silent for BROWSER_STALL_S is stopped (T-2040)."""
+    {id: its result}. A session silent for BROWSER_STALL_S is stopped (T-2040)."""
     stall_s = BROWSER_STALL_S if stall_s is None else stall_s
-    maps = os.path.dirname(ROOT)
+    maps = checkout.MAPS
     for r in rows:
         if os.path.exists(r["json"]):
             os.remove(r["json"])

@@ -1,5 +1,7 @@
 // T-5701: the source gates of a landing (2,000-line limit, no window on her screen, no raw shapely set operation in
-// pipeline/, no raw file swap in pipeline/, tools/ or checks/ Python, doc state when SPEC.md or docs/ change, track rules when track/app/rules change, ## Deletes when given), one copy for agent-tree.mjs and for a worker's run in its own tree before it reports.
+// pipeline/, no raw file swap in pipeline/, tools/ or checks/ Python, no raw track writes in sim tests,
+// doc state when SPEC.md or docs/ change, test rules when sim/app/rules change, ## Deletes when given),
+// one copy for agent-tree.mjs and for a worker's run in its own tree before it reports.
 // In a worker's tree, the CLI also lists non-doc files changed outside its launch's --files (T-6087; informs only, never blocks).
 // Reads only. --change only labels the landing's ledger row.
 // Run: node trainworld/checks/gates.mjs [--change fix|feature|delete|refactor|docs|tooling] [--deletes <file with ## Deletes>]
@@ -8,9 +10,9 @@ import { spawnSync } from 'node:child_process';
 import fs from 'node:fs';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
-import { changedFiles, lineLimitIn, lineLimitMessage, sourcePairs } from './line-limit.mjs';
+import { changedFiles, isTest, lineLimitIn, lineLimitMessage, sourcePairs } from './line-limit.mjs';
 import { deletesIn } from './deletes.mjs';
-import { checkDoc, wordCount } from './track-rules.mjs';
+import { checkDoc, MAX_TESTS, parseDoc, pointerFile, RUST_QUOTED, unnamedNewTests, unpointedNewTests, wordCount } from './track-rules.mjs';
 import { pythonExe } from './cores.mjs';
 import { owners, unplanned } from './overlap.mjs';
 import { maps } from './twpaths.mjs';
@@ -103,6 +105,42 @@ function swapGate(dir, files, into) {
   }
 }
 
+export function rawTrackWrites(text) {
+  const code = text.replace(RUST_QUOTED, ' ');
+  let count = code.match(/\bTrackRec\s*\{|\bTracks\s*::\s*from_recs\s*\(/g)?.length ?? 0;
+  for (const m of code.matchAll(/\bOp\s*::\s*Edge\s*\{|\.\s*net\s*\.\s*(?:set_edge\s*\(|edge_recs\s*\[)/g)) {
+    const start = m.index + m[0].length;
+    const open = m[0].at(-1);
+    const close = { '{': '}', '[': ']', '(': ')' }[open];
+    let end = start;
+    for (let depth = 1; depth && end < code.length; end++) depth += code[end] === open ? 1 : code[end] === close ? -1 : 0;
+    const body = code.slice(start, end - 1);
+    if (open === '[') {
+      if (/^\s*=(?!=|>)/.test(code.slice(end))) count++;
+      continue;
+    }
+    if (open === '(') {
+      if (/,\s*Some\s*\(/.test(body)) count++;
+      continue;
+    }
+    if (!/\bdata\s*:\s*Some\s*\(/.test(body) || /\bSome\s*\(\s*_\s*\)|\bref\b/.test(body)) continue;
+    if (/(?:\blet|\bmatches!\s*\([^;)]*,)\s*$/.test(code.slice(0, m.index))) continue;
+    if (/^\s*(?:=(?!=)|if\b|\|)/.test(code.slice(end))) continue;
+    count++;
+  }
+  return count;
+}
+
+function trackWriteGate(dir, files, into) {
+  const test = (f) => /^trainworld\/sim\/src\/.*\.rs$/.test(f) && isTest(f) && f !== 'trainworld/sim/src/track/wasm/tests/util.rs';
+  const bad = sourcePairs(dir, files, into, test).filter((p) => rawTrackWrites(p.after) > rawTrackWrites(p.before));
+  if (bad.length) {
+    throw new Error('New raw track write in ' + bad.map((p) => p.file).join(', ')
+      + '. Lay track with test_util::lay_piece(&net, id, data) or the player tools (add_route, set_tracks_way, set_parts_tracks, add_track).'
+      + ' For an older save shape use test_util::from_old_save(id, data).');
+  }
+}
+
 // -> whether SPEC.md or docs/ changed (and passed)
 function docGate(dir, files, into) {
   if (!files.some((f) => /^trainworld\/(SPEC\.md|docs\/[^/]*\.md)$/.test(f))) return false;
@@ -114,8 +152,8 @@ function docGate(dir, files, into) {
   return true;
 }
 
-function trackRulesGate(dir, files) {
-  if (!files.some((f) => /^trainworld\/(sim\/src\/track\/|app\/src\/|docs\/track-rules\.md$)/.test(f))) return false;
+function trackRulesGate(dir, files, into) {
+  if (!files.some((f) => /^trainworld\/(sim\/src\/|app\/src\/|docs\/track-rules\.md$)/.test(f))) return false;
   const root = path.join(dir, 'trainworld');
   const docFile = path.join(root, 'docs', 'track-rules.md');
   const text = fs.existsSync(docFile) ? fs.readFileSync(docFile, 'utf8') : null;
@@ -124,7 +162,40 @@ function trackRulesGate(dir, files) {
     throw new Error(`the track rules check failed, so nothing was landed or changed:\n${bad.map((m) => `  ${m}`).join('\n')}\n`
       + 'A row is one sentence of at most 30 words with at most one condition, and its Code and Check name files and symbols that exist.');
   }
+  const track = f => /^trainworld\/sim\/src\/track\/.*\.rs$/.test(f);
+  const rows = parseDoc(text);
+  if (files.some(track)) {
+    const missing = unnamedNewTests(sourcePairs(dir, files, into, track), rows);
+    if (missing.length) throw new Error(`New track tests no rule row names: ${missing.map(t => t.file + ' ' + t.name).join(', ')}. `
+      + `Name each in the Check cell of the docs/track-rules.md row it proves (at most ${MAX_TESTS} per row), or fold its claim into a test that row already names. `
+      + 'Service, capacity, boarding and bus tests are exempt for now.');
+  }
+  if (files.some(pointerFile)) {
+    const missing = unpointedNewTests(sourcePairs(dir, files, into, pointerFile), rows, root);
+    if (missing.length) throw new Error(`New tests with no rule pointer: ${missing.map(t => t.file === t.name ? t.file : t.file + ' ' + t.name).join(', ')}. `
+      + 'In the comment directly above each test (the top comment for an app test file), name the section whose rule it checks '
+      + 'as docs/<file>.md "<Heading>" or SPEC.md "<Heading>". Track tests go in a docs/track-rules.md row’s Check cell instead.');
+  }
   return wordCount(text);
+}
+
+// Broad targets after :has() can make a tool-tag insertion restyle every station label.
+function cssGate(dir, files, into) {
+  for (const { file, after } of sourcePairs(dir, files, into, (f) => f.endsWith('.css'))) {
+    const css = after.replace(/\/\*[\s\S]*?\*\//g, '');
+    for (const match of css.matchAll(/:has\(/gi)) {
+      let end = match.index + match[0].length;
+      for (let depth = 1; depth && end < css.length; end++) {
+        if (css[end] === '(') depth++;
+        if (css[end] === ')') depth--;
+      }
+      const tail = css.slice(end).split(/[,{}]/, 1)[0];
+      if (/(?:\s|[>+~])(?:\*|:first-child|[a-z][\w-]*)(?=[:\s>+~]|$)/i.test(tail)) {
+        throw new Error(file + ': broad selector after :has() in ' + css.slice(match.index, end) + tail.trimEnd()
+          + '. Put a class on the target and select it directly to avoid page-wide restyles.');
+      }
+    }
+  }
 }
 
 // -> the summary line; throws on a failed gate. gate: GATE_FLAGS' options, or null (no ## Deletes check).
@@ -132,17 +203,19 @@ export function sourceGates(dir, files, into, gate) {
   const long = lineLimitIn(dir, files, into);
   if (long.length) throw new Error(lineLimitMessage(long));
   windowGate(dir, files, into);
+  cssGate(dir, files, into);
   shapeOpGate(dir, files, into);
   swapGate(dir, files, into);
+  trackWriteGate(dir, files, into);
   const docs = docGate(dir, files, into);
-  const trackRules = trackRulesGate(dir, files);
+  const trackRules = trackRulesGate(dir, files, into);
   if (gate?.deletes) {
     const file = [path.resolve(dir, gate.deletes), path.resolve(gate.deletes)].find((f) => fs.existsSync(f));
     if (!file) throw new Error(`--deletes ${gate.deletes}: no such file`);
     const dbad = deletesIn(dir, files, into, fs.readFileSync(file, 'utf8'));
     if (dbad.length) throw new Error(`the deletes check failed, so nothing was landed or changed:\n${dbad.map((b) => `  ${b}`).join('\n')}`);
   }
-  return `line limit ok, no new windows, no raw shape ops, no raw swaps${docs ? ', docs ok' : ''}${trackRules ? `, track rules ok (${trackRules} words)` : ''}${gate?.deletes ? ', deletes ok' : ''}`;
+  return `line limit ok, no new windows, no raw shape ops, no raw swaps, no raw track writes${docs ? ', docs ok' : ''}${trackRules ? `, track rules ok (${trackRules} words)` : ''}${gate?.deletes ? ', deletes ok' : ''}`;
 }
 
 // -> worker-facing lines listing non-doc files changed outside this tree's launch --files, or [] outside a tree / with no row.

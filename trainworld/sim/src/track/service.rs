@@ -27,11 +27,9 @@ mod lattice;
 pub use eras::{Before, Era, InFlight};
 pub use lattice::{Cal, Hours, Lattice, TimingKey, CAL_DAYS, CAL_WEEK, HANDOVER_MAX_S, NO_PLACE};
 
-pub(crate) use build::{hold_plan, profile_with_plan};
+pub(crate) use build::{build_line, hold_plan, profile_with_plan};
 #[cfg(test)]
 pub(crate) use build::{laid_afresh, PROFILES_TAKEN};
-#[cfg(test)]
-pub(crate) use eras::{ground_at, offset_at};
 pub(crate) use lattice::{
     lattice_deps, lattice_deps_local, lattice_deps_local_moved, lattice_deps_moved, move_dep, Dep, HANDOVER_TOL_S,
 };
@@ -173,7 +171,7 @@ impl Run {
             net.stop_point_as(n, side_in, net.d_track(q.edge()), running)?;
         }
         let s = self.node_s[k];
-        let ports = if running { net.built_ports(n) } else { net.node_ports[n as usize].n as usize };
+        let ports = if running { net.built_ports(n) } else { net.port_count(n) as usize };
         let (from, to) = if ports == 1 {
             if k == 0 { (s, s + plen) } else { (s - plen, s) }
         } else {
@@ -205,6 +203,12 @@ pub struct LineSvc {
     /// A loop (T-798): each run goes from the first stop round to it again, and its trains take
     /// that run's next departure there.
     pub kind: LoopKind,
+    /// Indexed by the arriving run. A reversal past the platform can still use this end's turnaround.
+    pub carries_on: [bool; 2],
+    /// T-7000: which platforms each run's turning end uses, decided once when service is built (`Network::end_turn`).
+    pub ends: [super::net::EndTurn; 2],
+    /// Cached at build time so packed snapshots need no scan of either run's stops.
+    pub dwell_stops: usize,
     /// T-2981: a loop run one way: run 1 carries no trains (`Lattice::off` infinite).
     pub one_way: bool,
     /// T-4897: a rail line whose two runs share no common stop order (`Network::exact_asymmetric`),
@@ -216,6 +220,10 @@ pub struct LineSvc {
     /// Per slot: both runs with dwell, holds and their closing stands (`LineSvc::lap`);
     /// for a loop, twice the longer lap.
     pub round_trip: [f64; SLOTS],
+    /// Two-way loop only: run offsets `[s0, s1]` (m) at the exit of the first derived track entry
+    /// both laps traverse in the same direction, used to space lap 1 half a headway after lap 0
+    /// there. `None` for circles (no shared same-direction track) and open/one-way lines.
+    pub loop_meet: Option<[f64; 2]>,
     /// T-3931: per slot and run, whole headways more its trains stand at the end of that run, so
     /// the one whose own timetable runs longest still makes its next departure there (headway lines,
     /// `timing::own_ends`). In the round trip and each trip's length, never in the departure
@@ -288,6 +296,39 @@ impl Run {
     }
 }
 
+/// Offset of lap 1 from lap 0 so lap 1 passes their first shared same-direction track entry
+/// (`meet = [t0, t1]`) half a headway after lap 0, within `[0, headway)`.
+pub fn loop_meet_offset(meet: [f64; 2], headway: f64) -> f64 {
+    (meet[0] + headway / 2.0 - meet[1]).rem_euclid(headway)
+}
+
+/// Flat index for period `q`, run `r`, stop `k` in a per-run array of `n0` then `n1` stops per period
+/// (`line_span`, `shared_gaps`, `LineRiders`). Equals `(q * 2 + r) * n + k` whenever `n0 == n1 == n`.
+#[inline]
+pub fn run_slot(n0: usize, n1: usize, q: usize, r: usize, k: usize) -> usize {
+    q * (n0 + n1) + if r == 0 { 0 } else { n0 } + k
+}
+
+/// Run-1 stop slots in the per-stop boardings array for an asymmetric line, and the total slot count:
+/// each stop's index in `stops`, or a fresh slot from `extra_from.max(stops.len())` in run-1 order
+/// for a station only the way back stops at.
+pub fn back_slots(stops: &[u32], extra_from: usize, r1: impl IntoIterator<Item = Option<u32>>) -> (Vec<Option<usize>>, usize) {
+    let mut next = extra_from.max(stops.len());
+    let slots = r1
+        .into_iter()
+        .map(|s| {
+            s.map(|s| {
+                stops.iter().position(|&x| x == s).unwrap_or_else(|| {
+                    let i = next;
+                    next += 1;
+                    i
+                })
+            })
+        })
+        .collect();
+    (slots, next)
+}
+
 impl LineSvc {
     /// Whether a run names track an edit took away since it was built (an answered edit's owed services, T-4272). The
     /// readers that look up the piece under each entry answer such a line as one not running until it is built again.
@@ -313,9 +354,7 @@ impl LineSvc {
     /// Equals `(q * 2 + r) * n + k` whenever both runs have `n` stops.
     #[inline]
     pub fn span_slot(&self, q: usize, r: usize, k: usize) -> usize {
-        let n0 = self.run_stop_count(0);
-        let n1 = self.run_stop_count(1);
-        q * (n0 + n1) + if r == 0 { 0 } else { n0 } + k
+        run_slot(self.run_stop_count(0), self.run_stop_count(1), q, r, k)
     }
     /// T-4897: total entries in `line_span` across all periods (`PERIOD_HOURS.len() * (n0 + n1)`).
     #[inline]
@@ -332,6 +371,55 @@ impl LineSvc {
         } else {
             self.stops.len().checked_sub(1 + k)
         }
+    }
+    /// Run `r`'s stop indices mapped to run 0's `stops` (`stop_index`), built once per line.
+    pub fn run0_stops(&self, r: usize, n: usize) -> Vec<Option<usize>> {
+        (0..n).map(|k| self.stop_index(r, k)).collect()
+    }
+    /// Run 1's slots in the per-stop boardings array and the total slot count on an asymmetric line:
+    /// each stop's index in `stops`, or a fresh slot from `n0.max(stops.len())` in run-1 order.
+    pub fn back_slots(&self, n0: usize, n1: usize) -> (Vec<Option<usize>>, usize) {
+        back_slots(&self.stops, n0, (0..n1).map(|k| self.stop_node(1, k)))
+    }
+    /// Per stretch of run `r` (`0..n.saturating_sub(1)`), the run-0 stretch range it lies over
+    /// between the nearest stops both runs share (empty when either side has no shared stop), built
+    /// once per line. For a mirrored line (`r == 1`), stretch `j` is `(n - 2 - j)..(n - 1 - j)`.
+    pub fn stretch_cover(&self, r: usize, n: usize) -> Vec<std::ops::Range<usize>> {
+        let ns = n.saturating_sub(1);
+        if r == 0 {
+            return (0..ns).map(|j| if j + 1 < self.stops.len() { j..j + 1 } else { 0..0 }).collect();
+        }
+        if !self.asymmetric {
+            return (0..ns)
+                .map(|j| match self.stops.len().checked_sub(2 + j) {
+                    Some(s) => s..s + 1,
+                    None => 0..0,
+                })
+                .collect();
+        }
+        let stops = self.run0_stops(1, n);
+        let mut prev = vec![None; n];
+        let mut cur = None;
+        for k in 0..n {
+            if stops[k].is_some() {
+                cur = stops[k];
+            }
+            prev[k] = cur;
+        }
+        let mut next = vec![None; n];
+        cur = None;
+        for k in (0..n).rev() {
+            if stops[k].is_some() {
+                cur = stops[k];
+            }
+            next[k] = cur;
+        }
+        (0..ns)
+            .map(|j| match (prev[j], next[j + 1]) {
+                (Some(a), Some(b)) if a != b => a.min(b)..a.max(b),
+                _ => 0..0,
+            })
+            .collect()
     }
     /// Bitmask of runs (`1 << r`) whose trains stop at `s`; 3 when `s` is not in `stops`.
     pub fn runs_at(&self, s: u32) -> u8 {
@@ -406,7 +494,7 @@ impl LineSvc {
     }
     /// Seconds a trip of this direction is drawn: run, then the closing stand.
     pub fn trip_len(&self, net: &Network, line: u32, run: usize, level: usize) -> f64 {
-        self.runs[run].prof[level].duration + self.close_stand(net, line)
+        self.runs[run].prof[level].duration + self.close_stand(net, line, run)
     }
     /// An exact daily line's `Lattice::lead`: a quarter of its Medium round trip's running, at most
     /// `LEAD_MAX_S`.
@@ -439,29 +527,57 @@ impl LineSvc {
         if var == 0 {
             return mean;
         }
-        let stand = self.close_stand(net, line).min(super::params::TURN_MIN_S);
+        let stand = self.close_stand(net, line, run).min(super::params::TURN_MIN_S);
         mean.max(self.prof_of(run, level, var).duration + stand)
     }
     /// `round_trip_of` at slot `lev`, with its ends' `end_wait`.
-    pub fn round_trip_at(&self, lev: usize, a: f64, b: f64, stand: f64) -> f64 {
+    pub fn round_trip_at(&self, lev: usize, a: f64, b: f64, stand: [f64; 2]) -> f64 {
         self.round_trip_of(a, b, stand) + self.end_wait[lev][0] + self.end_wait[lev][1]
     }
-    /// What a train stands at the end of a run: the turnaround, or the dwell where a circle carries
-    /// on round (T-798).
-    pub fn close_stand(&self, net: &Network, line: u32) -> f64 {
-        if self.kind == LoopKind::Circle { net.line_dwell[line as usize] as f64 } else { net.line_turn[line as usize] as f64 }
+    pub fn after(&self, r: usize) -> usize {
+        if self.is_loop() { r } else { 1 - r }
+    }
+    pub fn runs_on(&self, net: &Network, r: usize) -> bool {
+        let (from, to) = (&self.runs[r], &self.runs[self.after(r)]);
+        match (from.segs.last(), to.segs.first()) {
+            (Some(&x), Some(&y)) => from.nodes.last() == to.nodes.first() && !net.d_turns_back(x, y),
+            _ => false,
+        }
+    }
+    pub fn lap_m(&self) -> f64 {
+        self.runs[..self.live_runs()].iter().map(|run| run.len).sum()
+    }
+    pub fn close_stands(&self, net: &Network, line: u32) -> [f64; 2] {
+        [0, 1].map(|r| self.close_stand(net, line, r))
+    }
+    pub fn close_stand(&self, net: &Network, line: u32, r: usize) -> f64 {
+        if self.carries_on[r] { net.line_dwell[line as usize] as f64 } else { net.line_turn[line as usize] as f64 }
     }
     pub fn is_loop(&self) -> bool {
         self.kind != LoopKind::None
     }
-    /// T-5535: the trains that can stand waiting at the end of each run (`capacity::turn_places`); 1 on a circle or
+    /// Times `[t0, t1]` from each lap's departure to `loop_meet` in slot `lev` (falling back to
+    /// `free` when `prof[lev]` is unworked).
+    pub fn loop_meet_times(&self, lev: usize) -> Option<[f64; 2]> {
+        let [s0, s1] = self.loop_meet?;
+        let at = |r: usize, s: f64| {
+            let ph = &self.runs[r].prof[lev].phases;
+            let ph = if ph.is_empty() { &self.runs[r].free.phases } else { ph };
+            profile::time_at(ph, s)
+        };
+        Some([at(0, s0), at(1, s1)])
+    }
+    /// Run 1's departure offset from run 0 for a two-way loop whose laps share track in the same direction.
+    pub fn loop_offset(&self, lev: usize, headway: f64) -> f64 {
+        self.loop_meet_times(lev).map_or(0.0, |t| loop_meet_offset(t, headway))
+    }
+    /// T-5535, T-7000: the trains that can stand waiting at the end of each run (`LineSvc::ends`); 1 on a circle or
     /// with no track.
-    pub(crate) fn end_places(&self, net: &Network, l: usize) -> [u8; 2] {
-        if self.kind == LoopKind::Circle || self.is_bus() {
+    pub(crate) fn end_places(&self, _net: &Network, _l: usize) -> [u8; 2] {
+        if self.is_bus() {
             return [1, 1];
         }
-        let runs = net.line_runs(l as u32);
-        std::array::from_fn(|r| self.runs[r].nodes.last().map_or(1, |&n| super::capacity::turn_places(net, n, super::runs::end_platform_set(runs, r, n)).max(1)))
+        std::array::from_fn(|r| if self.carries_on[r] { 1 } else { self.ends[r].places() })
     }
     /// A loop run both ways: its trains are half each way, so its count is even (T-798).
     pub fn paired(&self) -> bool {
@@ -487,8 +603,8 @@ impl LineSvc {
     }
     /// The round trip from each run's duration: a one-way loop's lap, twice a two-way loop's
     /// longer lap, or both runs and their turnarounds.
-    fn round_trip_of(&self, a: f64, b: f64, stand: f64) -> f64 {
-        if self.one_way { a + stand } else if self.is_loop() { 2.0 * (a.max(b) + stand) } else { a + b + 2.0 * stand }
+    fn round_trip_of(&self, a: f64, b: f64, stand: [f64; 2]) -> f64 {
+        if self.one_way { a + stand[0] } else if self.is_loop() { 2.0 * (a + stand[0]).max(b + stand[1]) } else { a + b + (stand[0] + stand[1]) }
     }
     /// Trains a round trip needs at `tph` each way; a two-way loop's count is even, the same each way.
     pub fn fleet(&self, round_trip: f64, tph: f64) -> u32 {
@@ -963,7 +1079,7 @@ impl Service {
                         // a train moved later stands less at the far end, down to `TURN_MIN_S`; moved earlier it stands longer and is
                         // ready when it was
                         let ready = draw - moved + len;
-                        let stand = ls.close_stand(net, l as u32).min(super::params::TURN_MIN_S);
+                        let stand = ls.close_stand(net, l as u32, r).min(super::params::TURN_MIN_S);
                         (ready.max(draw + ls.prof_of(r, lev as usize, var).duration + stand), ready)
                     };
                     out.push(Trip { row: lattice::row_of_place(place), line: l as u32, run: r as u8, level: lev, dep: d, draw, end, hw, next: None, var, moved: moved as f32, ready });

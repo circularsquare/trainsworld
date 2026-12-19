@@ -72,6 +72,42 @@ class DeliveryTests(unittest.TestCase):
             reported, self.run_dir, self.state, self.state_path, sess, self.root, self.said.append
         )
 
+    def gate(self, text, **state):
+        return gemini_agent.report_held(self.root, self.said.append, {"task": "T-1", **state},
+                                        text=text, run_dir=self.run_dir, kind="gemini")
+
+    def test_first_done_draft_only_after_resume(self):
+        marker = self.run_dir / "close-check-draft.txt"
+        passed = subprocess.CompletedProcess([], 0, "", "")
+        refusal = subprocess.CompletedProcess([], 1, "not done: missing test\n", "")
+        with mock.patch.object(subprocess, "run", side_effect=[passed, passed, passed, refusal, passed]) as run:
+            self.assertIsNone(self.gate("Code written"))
+            self.assertIsNone(self.gate("Fate: left: tests"))
+            self.assertEqual(run.call_count, 2)
+            self.assertFalse(marker.exists())
+            self.assertIn("not done: missing test", self.gate("**Fate:** done", task="T-1, T-2"))
+            cmd = run.call_args.args[0]
+            self.assertEqual(cmd[2], "T-1")
+            self.assertEqual(cmd[cmd.index("--builder") + 1], "gemini")
+            draft = Path(cmd[cmd.index("--draft") + 1])
+            self.assertEqual(draft.read_text(encoding="utf-8"), "**Fate:** done")
+            self.assertIn("missing test", marker.read_text(encoding="utf-8"))
+            self.assertIsNone(self.gate("Fate: done"))
+            self.assertEqual(run.call_count, 5)
+
+    def test_draft_failures_do_not_hold(self):
+        passed = subprocess.CompletedProcess([], 0, "", "")
+        failed = subprocess.CompletedProcess([], 2, "quota", "")
+        with mock.patch.object(subprocess, "run", side_effect=[passed, failed, subprocess.TimeoutExpired("check", 660)]):
+            self.assertIsNone(self.gate("Fate: done", task="T-1, T-2"))
+        self.assertIn("quota", self.said)
+        self.assertIn("timed out", self.said[-1])
+
+    def test_diagnosis_skips_draft(self):
+        with mock.patch.object(gemini_agent.run_history, "changed_since", return_value=[]), mock.patch.object(subprocess, "run") as run:
+            self.assertIsNone(self.gate("Fate: done", diagnosis={}))
+            run.assert_not_called()
+
     def test_between_turns_delivers_message_with_carry_on_without_nudge(self):
         self.append_msg("use the cheaper fixture")
         sess = FakeSession(["still working", "done\n" + gemini_agent.MARK])
@@ -102,7 +138,7 @@ class DeliveryTests(unittest.TestCase):
     def test_at_report_with_held_and_message_carries_both_in_one_turn(self):
         calls = []
 
-        def fake_held(_tree, _say):
+        def fake_held(_tree, _say, _state=None, **_kw):
             calls.append(1)
             if len(calls) == 1:
                 # Message arriving while agent_cargo.py checked runs rides along in the same turn.
@@ -248,6 +284,7 @@ class HostedGameTests(unittest.TestCase):
                 return gemini_agent.open_game(tree, "nyc", 30, tree, lambda _m: None)
 
             game, prompt = launch(0, slow)
+            self.assertNotIn("--cores", start.call_args.args[0])
             self.assertEqual(game["port"], 6150)
             self.assertIn("still loading", prompt)
             self.assertIn("first play.mjs do or reload call waits", prompt)
@@ -286,6 +323,63 @@ class PrepareRunTreeTests(unittest.TestCase):
                                brief=str(self.brief), game=None, timeout=30)
         return gemini_agent.prepare_run(a, self.maps / ".tw-trees" / tree_name, self.run_dir,
                                         self.state, self.state_path, lambda _m: None)
+
+    def test_diagnosis_start_and_report(self):
+        tree = self.maps / ".tw-trees" / "wt1"
+        self.git("worktree", "add", "-q", "-b", "tw/wt1", str(tree), "master")
+        (self.maps / ".git" / "worktrees" / "wt1" / gemini_agent.TREE_MARKER).write_text("{}", encoding="utf-8")
+        source = tree / "a.txt"
+        source.write_bytes(b"builder")
+        argv = ["agent", "start", "w1", "--tree", "wt1", "--task", "T-1", "--brief", str(self.brief), "--diagnosis"]
+        with mock.patch.object(sys, "argv", argv):
+            a = gemini_agent.parse_agent_cli("", "neon")
+        self.assertIn("--diagnosis", gemini_agent.run_args(__file__, a, self.run_dir))
+        self.state.update(model="opus", started="2026-12-15 10:00:00")
+        gemini_agent.save_json(self.state_path, self.state)
+
+        def start():
+            alias = self.run_dir / ".." / self.run_dir.name
+            return gemini_agent.prepare_run(a, tree, alias, self.state.copy(), self.state_path, self.fail)
+
+        build = self.run_dir.parent / "build"
+        build.mkdir()
+        with mock.patch.object(gemini_agent, "sh") as board:
+            with self.assertRaisesRegex(RuntimeError, "No build"):
+                start()
+            for builder, model, expected in [("opus", "astra", "neon"), ("neon", "neon", "opus")]:
+                gemini_agent.save_json(build / "state.json", dict(self.state, tree="WT1", model=builder, started="2026-12-15 09:00:00"))
+                a.model = model
+                with self.assertRaisesRegex(RuntimeError, expected):
+                    start()
+            a.model = "opus"
+            with mock.patch.object(gemini_agent.run_history, "tree_snapshot", return_value=None), \
+                    self.assertRaisesRegex(RuntimeError, "snapshot"):
+                start()
+            board.assert_not_called()
+        a.task = None
+        brief, _ = start()
+        self.assertTrue(brief.endswith(gemini_agent.DIAGNOSIS_RULES))
+        self.assertEqual((self.run_dir / "brief.md").read_text(encoding="utf-8"), brief)
+        state = gemini_agent.load_json(self.state_path, {})
+        self.assertEqual(state["diagnosis"], {"builder": "neon", "start": gemini_agent.run_history.tree_snapshot(tree)})
+        note = tree / "trainworld" / "notes" / "T-1.md"
+        note.parent.mkdir(parents=True)
+        note.write_text("evidence", encoding="utf-8")
+        self.assertIsNone(gemini_agent.report_held(tree, self.fail, state))
+        source.write_bytes(b"print")
+        resumed = gemini_agent.continued(state, "more", gemini_agent.now())
+        self.assertIn("a.txt", gemini_agent.report_held(tree, self.fail, resumed))
+        report, status = gemini_agent.runner_report("wrap-up", "timeout", "foot", [], tree, "T-1", "w1", resumed, self.fail)
+        self.assertEqual(status, "timeout")
+        self.assertIn("a.txt", report)
+        self.assertIn("wrap-up", report)
+        source.write_bytes(b"builder")
+        self.assertIsNone(gemini_agent.report_held(tree, self.fail, resumed))
+        with mock.patch.object(gemini_agent.run_history, "tree_snapshot", return_value=None):
+            self.assertIn("could not compare", gemini_agent.report_held(tree, self.fail, resumed))
+        env = gemini_agent.worker_env(self.run_dir, tree, base={}, diagnosis=True)
+        self.assertEqual(env["TW_WORKER_DIAGNOSIS"], "1")
+        self.assertNotIn("TW_WORKER_DIAGNOSIS", gemini_agent.worker_env(self.run_dir, tree, base=env))
 
     def test_refuses_missing_and_half_made_worktree_and_accepts_finished(self):
         with self.assertRaisesRegex(RuntimeError, "no tree at"):
@@ -354,6 +448,26 @@ class SayAndListTests(unittest.TestCase):
                 mock.patch.object(sys, "stderr", io.StringIO()):
             with self.assertRaises(SystemExit):
                 gemini_agent.parse_agent_cli("", "opus")
+
+    def test_wrong_runner_cannot_diagnose(self):
+        import codex_agent
+        for runner, model in ((codex_agent, "neon"), (codex_agent, "opus"), (gemini_agent, "opus")):
+            for cmd in ("start", "run"):
+                argv = ["worker", cmd, "w1", "--brief", __file__, "--model", model, "--diagnosis"]
+                with self.subTest(argv=argv), mock.patch.object(sys, "argv", argv), \
+                        mock.patch.object(sys, "stderr", io.StringIO()) as err, \
+                        mock.patch.object(runner, cmd) as launch, self.assertRaises(SystemExit):
+                    runner.main()
+                self.assertIn("cannot diagnose", err.getvalue())
+                launch.assert_not_called()
+
+    def test_direct_worker_model_names(self):
+        for cmd in ("start", "run"):
+            for name, expected in (("astra", "gpt-6.3-astra"), ("carbon", "gemini-4-carbon-medium"),
+                                   ("fable", "claude-fable-5-2"), ("gemini-4-carbon-high", "gemini-4-carbon-high")):
+                argv = ["worker", cmd, "w1", "--brief", __file__, "--model", name]
+                with self.subTest(cmd=cmd, model=name), mock.patch.object(sys, "argv", argv):
+                    self.assertEqual(gemini_agent.parse_agent_cli("", expected).model, expected)
 
     def test_parse_agent_cli_defaults_game_by_brief_kind(self):
         with tempfile.TemporaryDirectory() as td:
@@ -542,9 +656,9 @@ class QuestionTests(unittest.TestCase):
 
     def test_worker_env_question_only_for_gemini_run(self):
         q_path = self.run_dir / question.QUESTION
-        env_with = gemini_agent.worker_env(self.run_dir, self.root / "t1", None, base={}, question=q_path)
+        env_with = gemini_agent.worker_env(self.run_dir, self.root / "t1", base={}, question=q_path)
         self.assertEqual(env_with.get(twpaths.WORKER_QUESTION), str(q_path))
-        env_without = gemini_agent.worker_env(self.run_dir, self.root / "t1", None,
+        env_without = gemini_agent.worker_env(self.run_dir, self.root / "t1",
                                               base={twpaths.WORKER_QUESTION: str(q_path)})
         self.assertNotIn(twpaths.WORKER_QUESTION, env_without)
 

@@ -17,44 +17,53 @@ export const accountVersion = signal(0);
 export const QUEUE_STRIDE = 13;
 
 /** Demand's riders as `TrackApi.set_riders` reads them: the busiest-hour factors, then per line
- * its id, stop count and, per period, boardings then alightings at each route node. Null while a
- * result has no per-node riders. */
+ * its id, run 0 and run 1 stop counts (`n0`, `n1`) and, per period, boardings then alightings
+ * at each route node (`n0 + n1`). Null while a result has no per-node riders. */
 export function packRiders(dv: DemandView): Float32Array | null {
   let size = 5;
-  for (const [, l] of dv.lines) if (l.board && l.alight) size += 2 + l.board.reduce((a, b) => a + b.length * 2, 0);
+  for (const [, l] of dv.lines) if (l.board && l.alight) size += 3 + 2 * (l.board[0]?.length ?? 0) * l.board.length;
   if (size === 5) return null;
   const out = new Float32Array(size);
   for (let p = 0; p < 5; p++) out[p] = dv.peakHourFactor[p] ?? 1;
   let i = 5;
   for (const [id, l] of dv.lines) {
     if (!l.board || !l.alight) continue;
+    const nodes = l.board[0]?.length ?? 0;
+    const n1 = l.backCount ?? nodes / 2;
+    const n0 = nodes - n1;
     out[i++] = Number(id);
-    out[i++] = (l.board[0]?.length ?? 0) / 2;
+    out[i++] = n0;
+    out[i++] = n1;
     for (let p = 0; p < l.board.length; p++) {
       out.set(l.board[p], i);
-      i += l.board[p].length;
+      i += nodes;
       out.set(l.alight[p], i);
-      i += l.alight[p].length;
+      i += nodes;
     }
   }
   return out;
 }
 
 /** The riders coming to each platform (T-1255) as `TrackApi.set_arrivals` reads them: per line its
- * id, stop count and, per period, the riders at each route node. Null while a result has none. */
+ * id, run 0 and run 1 stop counts (`n0`, `n1`) and, per period, the riders at each route node
+ * (`n0 + n1`). Null while a result has none. */
 export function packArrivals(dv: DemandView): Float32Array | null {
   let size = 0;
-  for (const [, l] of dv.lines) if (l.board && l.alight && l.arrive) size += 2 + l.arrive.reduce((a, b) => a + b.length, 0);
+  for (const [, l] of dv.lines) if (l.board && l.alight && l.arrive) size += 3 + (l.arrive[0]?.length ?? 0) * l.arrive.length;
   if (size === 0) return null;
   const out = new Float32Array(size);
   let i = 0;
   for (const [id, l] of dv.lines) {
     if (!l.board || !l.alight || !l.arrive) continue;
+    const nodes = l.arrive[0]?.length ?? 0;
+    const n1 = l.backCount ?? nodes / 2;
+    const n0 = nodes - n1;
     out[i++] = Number(id);
-    out[i++] = (l.arrive[0]?.length ?? 0) / 2;
+    out[i++] = n0;
+    out[i++] = n1;
     for (const v of l.arrive) {
       out.set(v, i);
-      i += v.length;
+      i += nodes;
     }
   }
   return out;
@@ -328,5 +337,5 @@ export function trainStands(h: BoardHour, trips: Float32Array, nexts: Float32Arr
 export function tripLoad(h: BoardHour, i: number, s: number): number | null {
   const o = h.offs[i * 2];
   if (!(o >= 0)) return null;
-  return h.loads[o + s] ?? null;
+  return s < 0 ? 0 : h.loads[o + s] ?? null;
 }

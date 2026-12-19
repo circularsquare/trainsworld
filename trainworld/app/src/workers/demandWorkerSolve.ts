@@ -12,7 +12,7 @@ import { answerWaiting } from "./demandWorkerQuery";
 import { sideJob, snapPops } from "./demandWorkerAside";
 import { planJob, prepareJob, setupWork, type RunState } from "./demandWorkerPlan";
 import { layoutKeep } from "./demandLayoutSpan";
-import { addPass, asF32, boardsOf, boxes, capRatio, cities, cityOn, dead, deal, everyday, factsIn, failed, goAllows, heap, held, heldOn, heldQ, heldSum, inbox, keepCapRatio, keepSums, keepTrail, keepTrails, LOCAL, marketOn, marketSt, maskOf, newSum, onSide, oomNow, passMs, ready, roundsHeld, sendMessage, sharedMkt, sharedParts, sharedTrail, shownIntact, state, termOf, trail, unitMsLast, viewOf, waitWake, WHOLE_WAIT_MS, windowShown, yieldNow, type HeldLocal, type JobCluster, type PartSum, type Population, type Reader, type Side } from "./demandWorkerState";
+import { addPass, asF32, boardsOf, boxes, capRatio, cities, cityOn, dead, deal, everyday, factsIn, failed, goAllows, heap, held, heldOn, heldQ, holdFinal, heldSum, inbox, keepCapRatio, keepSums, keepTrail, keepTrails, LOCAL, marketOn, marketSt, maskOf, newSum, onSide, oomNow, passMs, ready, roundsHeld, sendMessage, sharedMkt, sharedParts, sharedTrail, shownIntact, state, termOf, trail, unitMsLast, viewOf, waitWake, WHOLE_WAIT_MS, windowShown, yieldNow, type HeldLocal, type JobCluster, type PartSum, type Population, type Reader, type Side } from "./demandWorkerState";
 
 function setUp(r: RunState, c: JobCluster) {
   const { job, sp, ctx, allP, marketQs, solvesQ, sideOf, tools: { setUpOrder, setUpPops } } = r;
@@ -78,7 +78,7 @@ function solved(r: RunState, c: JobCluster) {
   const shown = inOf(c);
   for (const p of c.pops) {
     shownIntact.set(p, shown);
-    held.set(p, c.sig);
+    holdFinal(p, c.sig);
     const h = heldQ.get(p)!;
     for (const q of state.units) if (solvesQ(p, q)) h[q] = c.psig[q];
     heldOn.set(p, { sig: c.sig, psig: c.psig, shape: c.shape, net: c.net });
@@ -375,7 +375,7 @@ async function runEditLocal(r: RunState) {
     if (hl ? !hl.locals.length : !e.fresh.length) { localKeep.set(c, keptOf(c)); continue; }
     const t0 = performance.now();
     const newPart = c.part, prevPart = e.prev ?? null, mPart = prevPart ?? newPart;
-    const whole = newPart ? viewOf(c, newPart) : null, shared = mPart ? sharedMkt.get(mPart) : undefined;
+    const shared = mPart ? sharedMkt.get(mPart) : undefined;
     // T-4220 stage 8: with several solving workers this local result may never be shown (`whole` sent as the plans came
     // in, `wholeEarly`), and the set-up below puts the touched populations on this network: what they hold of the
     // figures on screen is copied first. With one solving worker it is always shown
@@ -392,7 +392,6 @@ async function runEditLocal(r: RunState) {
       swapPop(newPart, prevPart);
       aliasPopMask(newPart, prevPart);
     }
-    if (mPart && e.market) c.views.set(mPart, { ...whole!, nodeGlobal: e.market, pads: new Uint32Array(0) });
     // T-1735: the market's pairs with an end in a zone a station changed since the market's last
     // whole solve serves, solved with the touched cities on the window's stations alone; the
     // frozen market less those pairs' old loads (`less`)
@@ -401,7 +400,6 @@ async function runEditLocal(r: RunState) {
     const cross = !!(w && sub && !sub.same_market(w.part));
     let newBoxes: Float64Array | null = null, oldIdxOfGid: Map<number, number> | null = null;
     if (w && sub) {
-      c.views.set(sub, whole!);
       const nowMask = localStationMask(w.ed.now, c.stLocal, c.net.stXY.length / 2);
       const wasSt = marketSt.get(w.part);
       const wasMask = wasSt ? localStationMask(w.ed.was, wasSt.stLocal, wasSt.n) : w.ed.was;
@@ -437,7 +435,7 @@ async function runEditLocal(r: RunState) {
           }
           zones = Uint32Array.from(mapped);
         }
-        const blocks = toWhole(w.part.window_loads(q, zones), w.market);
+        const blocks = toWhole(w.part.window_loads(q, zones), viewOf(c, w.part).nodeGlobal);
         if (!blocks.length) return null;
         lessOf.set(q, blocks);
         return blocks[0];
@@ -497,7 +495,6 @@ async function runEditLocal(r: RunState) {
         swapPop(prevPart, newPart);
         unaliasPopMask(prevPart);
       }
-      if (whole && newPart) c.views.set(newPart, whole);
       if (sub) { c.views.delete(sub); held.delete(sub); heldQ.delete(sub); disturbed(sub); sub.free(); }
     }
   }
@@ -536,14 +533,13 @@ async function runEditLocal(r: RunState) {
   if (r.endHere) for (const [c, e] of editOf) {
     const keep = localKeep.get(c) ?? 0;
     for (const p of c.pops) {
-      held.set(p, c.sig);
+      holdFinal(p, c.sig);
       const h = heldQ.get(p) ?? [];
       for (const q of state.mine) if (solvesQ(p, q) && !(keep & (1 << q))) h[q] = c.psig[q] + LOCAL;
       heldQ.set(p, h);
     }
     const ratio = e.sig === undefined ? undefined : capRatio.get(e.sig);
     if (ratio) capRatio.set(c.sig, ratio);
-    if (c.part && e.market) c.views.set(c.part, { ...viewOf(c, c.part), nodeGlobal: e.market, pads: new Uint32Array(0) });
   }
   else if (ends && !r.stale) {
     // (T-2188: `whole` came instead, as when another worker solves nothing locally)
@@ -572,7 +568,7 @@ async function runEarly(r: RunState) {
       if ((!hl || state.mine.some((q) => hl.localsQ(q).includes(sp!.me))) && fresh.length && !(await localSolve(c, fresh, { ratioSig: c.sig, shared, books, hl }))) { r.stale = true; break; }
       if (c.part) windowShown.delete(c.part); // (T-4220: its result shown with no window)
       for (const p of c.pops) {
-        held.set(p, c.sig);
+        holdFinal(p, c.sig);
         if (!fresh.includes(p)) continue;
         cityOn.set(p, viewOf(c, p));
         shownIntact.set(p, inOf(c));

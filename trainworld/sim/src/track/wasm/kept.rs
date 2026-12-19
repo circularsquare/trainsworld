@@ -94,7 +94,7 @@ struct LineMoney {
     /// floats as their bits, so a comparison is exact
     round_trip: [u64; SLOTS],
     /// (not its local time: the kept running costs are every line's, `running_cost_period`)
-    run_len: u64,
+    lap_m: u64,
     run_factor: u64,
     /// a line in the network: its ok and fleet-kind bits, `trains_of` and `line_tph` (as bits)
     net: Option<(u64, Option<[u32; 5]>, [u32; SLOTS])>,
@@ -285,7 +285,7 @@ fn line_money(w: &TrackWorld, run_factor: &[f64], slot_hours: &[f64; SLOTS], l: 
         cars: s.cars,
         trains: s.trains,
         round_trip: s.round_trip.map(f64::to_bits),
-        run_len: s.runs[0].len.to_bits(),
+        lap_m: s.lap_m().to_bits(),
         run_factor: run_factor.get(l).copied().unwrap_or(1.0).to_bits(),
         net: in_net.then(|| (n.line_ok(l as u32) as u64 | (fleet_kind(n, l) as u64) << 1, n.trains_of(l), n.line_tph[l].map(f32::to_bits))),
         weight: if !s.running || !in_net { 0.0 } else { n.slots().map(|k| n.line_tph[l][k] as f64 * slot_hours[k]).sum() },
@@ -352,30 +352,18 @@ pub(super) fn edge_flags(n: &Network, e: u32) -> [u32; 6] {
         return [0; 6];
     }
     let i = e as usize;
-    let counted = |which: u32| {
-        let c = e << 1 | which;
-        if n.side_join_applies(c) {
-            n.end_join(c).code() as u32
-        } else if n.end_join(c) == Join::Link && n.join_applies(c) {
-            3
-        } else {
-            0
-        }
-    };
-    let join = if n.edge_tracks[i] == 1 { counted(0) | counted(1) << 2 } else { 0 };
-    [n.edge_off[i] as u32, n.edge_hsr(e) as u32, n.edge_way(e) as u32, join, n.edge_limit[i] as u32, n.edge_ramp[i] as u32]
+    [n.edge_off[i] as u32, n.edge_hsr(e) as u32, n.edge_way(e) as u32, n.edge_join_code(e), n.edge_limit[i] as u32, n.edge_ramp[i] as u32]
 }
 
 /// T-4299: a node's list flags as the rows read them (`off_stations`, `named_stations`, `unbound_stations`,
 /// `one_track_stations`, `one_platform_stations`, `station_fares`, `station_upgrades`): off, named, unbound, one track (0,
-/// 1, 2: `station_one`), one platform, fare zone, upgrades; a gone node's all 0
+/// 1, 2: `station_one_code`), one platform, fare zone, upgrades; a gone node's all 0
 pub(super) fn node_flags(n: &Network, v: u32) -> [u32; 7] {
     if !n.node_ok(v) {
         return [0; 7];
     }
     let station = n.is_station(v);
-    let one = if !n.one_track(v) { 0 } else if n.one_side(v).is_some() { 1 } else { 2 };
-    [(n.platform_len(v) > 0 && n.station_off(v)) as u32, (station && n.station_named(v)) as u32, (station && !n.station_own(v).is_empty()) as u32, one, n.one_platform(v) as u32, if station { n.station_fare(v) } else { 0 }, if station { n.station_upgrades(v) as u32 } else { 0 }]
+    [(n.platform_len(v) > 0 && n.station_off(v)) as u32, (station && n.station_named(v)) as u32, (station && !n.station_own(v).is_empty()) as u32, n.station_one_code(v) as u32, n.one_platform(v) as u32, if station { n.station_fare(v) } else { 0 }, if station { n.station_upgrades(v) as u32 } else { 0 }]
 }
 
 /// what is in one of two ascending lists and not the other, into `out`
@@ -495,7 +483,10 @@ pub(super) enum ModelChange<'a> {
 impl TrackApi {
     // Passages and buildings can change the available stand-ins without touching a track record.
     pub(super) fn note_model_change(&mut self, change: ModelChange<'_>) {
-        self.w.stop_pick = None;
+        self.w.stop_memo = Default::default();
+        if !matches!(change, ModelChange::Refused) && matches!(self.crossover_offer, Some(crossovers::OfferState::Detour { .. })) {
+            self.clear_crossover_offer();
+        }
         match change {
             ModelChange::Edit(d) => {
                 if !d.edges.is_empty() || !d.nodes.is_empty() {
@@ -796,7 +787,7 @@ impl Kept {
                 }
                 continue;
             };
-            if !n.node_ok(v) || n.node_ports[v as usize].n < 3 || n.node_flying[v as usize] {
+            if !n.node_ok(v) || n.port_count(v) < 3 || n.node_flying[v as usize] {
                 if was_busy {
                     self.flag_nodes.push(v);
                 }
@@ -887,6 +878,34 @@ impl Kept {
         let nn = self.nf.len().max(whole.nf.len());
         let v: Vec<usize> = (0..nn).filter(|&i| self.nf.get(i).copied().unwrap_or([0; 7]) != whole.nf.get(i).copied().unwrap_or([0; 7]) || self.up_of(i as u32).to_bits() != whole.up_of(i as u32).to_bits()).take(6).collect();
         if e.is_empty() && v.is_empty() { String::new() } else { format!("list flags of edges {e:?} and nodes {v:?}") }
+    }
+
+    /// One kept edge-flag column in the format emitted by the WASM list getters (`[id, ...]` or `[id, val, ...]`).
+    pub(super) fn edge_flag_list(&self, col: usize, paired: bool) -> Vec<u32> {
+        let mut out = vec![];
+        for (i, f) in self.ef.iter().enumerate() {
+            if f[col] != 0 {
+                out.push(i as u32);
+                if paired {
+                    out.push(f[col]);
+                }
+            }
+        }
+        out
+    }
+
+    /// One kept node-flag column in the format emitted by the WASM list getters (`[id, ...]` or `[id, val, ...]`).
+    pub(super) fn node_flag_list(&self, col: usize, paired: bool) -> Vec<u32> {
+        let mut out = vec![];
+        for (i, f) in self.nf.iter().enumerate() {
+            if f[col] != 0 {
+                out.push(i as u32);
+                if paired {
+                    out.push(f[col]);
+                }
+            }
+        }
+        out
     }
 
     /// a node's upgrade upkeep a game day as kept (`upgrade_upkeep`'s figure, 0 for none)

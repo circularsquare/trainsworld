@@ -1,9 +1,9 @@
 // Save encoding, memory-pressure retries, slot thumbnails, save opening, new game, and
 // import/export whole-game handlers extracted from workers/clock.worker.ts (T-5109).
 import { TrackApi } from "../wasm/track/sim";
-import { toLocal } from "../map/geo";
+import { anchor, anchorGrid, makeAnchor, setAnchor, toLocal } from "../map/geo";
 import { CITIES, cityWithin, isCity, NEW_GAME_FRAME, WORLD_ID } from "../game/cities";
-import { frameKindName, frameKindNumber } from "../game/frame";
+import { frameKindName, frameKindNumber, makeFrame, type FrameSpec } from "../game/frame";
 import { hexOf } from "../game/palette";
 import { loanFromSave, loanToSave } from "../game/loan";
 import { shapesFrom } from "../game/lineShape";
@@ -12,7 +12,7 @@ import { foldLedger } from "./ledgerFold";
 import { shiftAt } from "../game/localTime";
 import { canvasReadsTrue } from "../map/canvasRead";
 import { saveNetKey } from "./demandCache";
-import { cleanLineage, currentZones, decodeSave, encodeSave, savedBorders, encodeSaveParts, isThisWorld, isRetiredTrackFormat, isOldTrackModel, newGameId, SAVE_NEWER, trackFrameKind, SAVE_FORMAT, START_CASH, NEW_LINE_CARS, START_CLOCK, listSlots, NO_CITIES, newGameName, WHOLE_PANEL, type NewGameSpec, type SlotSummary, type SaveHeader, type LoadConverted, cleanNewHeadways } from "./saveFile";
+import { LEGACY_SAVE_CITY as city, cleanLineage, currentZones, decodeSave, encodeSave, savedBorders, encodeSaveParts, isThisWorld, isRetiredTrackFormat, isOldTrackModel, newGameId, SAVE_NEWER, trackFrameKind, SAVE_FORMAT, START_CASH, NEW_LINE_CARS, START_CLOCK, listSlots, NO_CITIES, newGameName, WHOLE_PANEL, type NewGameSpec, type SlotSummary, type SaveHeader, type LoadConverted, cleanNewHeadways } from "./saveFile";
 import type { ToClock } from "./protocol";
 import { isMemoryFailure } from "../game/loadText";
 import { intoNewSlot, newClipBox, NO_MEMORY_TO_SAVE, saves } from "./slots";
@@ -23,9 +23,9 @@ import { openNetwork } from "./clockGround";
 import { drawnEdge, drawnLine, game, mainState, restart } from "./clockMain";
 import { gameNow, lineDays, loadLineDays, loadRegions, mergeLedger, regions, rounded, savedLineDays, savedRegions, settle, todayState, unsettleAfter } from "./clockMoney";
 import { afterRebuild, isPanic, kept, loadedLineIds, MODEL_RESTORED, panicNow, panicState, panicWhy, recover, SAVE_PANIC } from "./clockPanic";
-import { city, copyOf, cs, dayPinned, dayShift, frameSpec, ledgerDay, lineage, mode, packLngLat, putLineage, send, setMode, setStartZone, startZone, withModded } from "./clockState";
+import { copyOf, cs, dayPinned, dayShift, frameSpec, ledgerDay, lineage, mode, packLngLat, putLineage, send, setMode, setStartZone, startZone, withModded } from "./clockState";
 import { EDGE_INFO_STRIDE, LINE_COL, LINE_INFO_STRIDE, NODE_COL, NODE_INFO_STRIDE } from "./infoRows";
-import { isOlderRelease, runningRelease } from "../game/release";
+import { runningRelease } from "../game/release";
 import { LEGACY_04_LEVEL } from "./cloud";
 
 /** `m`: the network and counts kept after the last edit, for a model that has stopped (a download still works) */
@@ -302,6 +302,22 @@ export async function loadGame(bytes: Uint8Array, from: "autosave" | "file" | "n
     cs.midLoad = false;
   }
 }
+function busiestAnchorCell(frame: FrameSpec, st: Float64Array): [number, number] | null {
+  const f = makeFrame(frame);
+  const counts = new Map<string, { n: number; lng: number; lat: number }>();
+  let best: { n: number; lng: number; lat: number } | null = null;
+  for (let k = 3; k + 1 < st.length; k += 2) {
+    const [lng, lat] = f.toLonLat(st[k], st[k + 1]);
+    const cell = anchorGrid(lng, lat);
+    if (!cell) continue;
+    const key = `${cell[0]},${cell[1]}`;
+    let entry = counts.get(key);
+    if (!entry) counts.set(key, (entry = { n: 0, lng: cell[0], lat: cell[1] }));
+    if (++entry.n > (best?.n ?? 0)) best = entry;
+  }
+  return best ? [best.lng, best.lat] : null;
+}
+
 async function openSave(bytes: Uint8Array, from: "autosave" | "file" | "new", fresh?: NewGameSpec): Promise<LoadConverted> {
   todayState.todayGen++;
   todayState.todayLast = null;
@@ -329,7 +345,14 @@ async function openSave(bytes: Uint8Array, from: "autosave" | "file" | "new", fr
   cs.demandFine = h.demandFine;
   cs.demandBuilt = h.demandBuilt;
   cs.demandCosts = h.demandCosts;
-  if (st.length > 3) send({ kind: "stationsAhead", frame: { kind: frameKindName(st[0]), lon: st[1], lat: st[2] }, xy: st.slice(3), fine: cs.demandFine ?? null, built: cs.demandBuilt ?? null, home: h.home, costs: cs.demandCosts ?? null });
+  if (st.length > 3) {
+    const frame: FrameSpec = { kind: frameKindName(st[0]), lon: st[1], lat: st[2] };
+    // Start the first network on the busiest station cell so the first deep zoom avoids a full re-anchor.
+    const at = busiestAnchorCell(frame, st);
+    const cur = anchor();
+    if (at && (at[0] !== cur.lng || at[1] !== cur.lat)) setAnchor(makeAnchor(at[0], at[1], cur.version + 1));
+    send({ kind: "stationsAhead", frame, xy: st.slice(3), fine: cs.demandFine ?? null, built: cs.demandBuilt ?? null, home: h.home, costs: cs.demandCosts ?? null });
+  }
   // T-1539: the demand result kept for this save's network can show while the network is worked out
   // (China's 17-42 s); awaited here, since the load below holds the worker
   if (st.length > 3) {
@@ -338,7 +361,7 @@ async function openSave(bytes: Uint8Array, from: "autosave" | "file" | "new", fr
   }
   if (import.meta.env.DEV && panicState.panicOnLoad) { panicState.panicOnLoad = false; panicNow(); }
   // The network bytes determine which repairs apply, even when a new game resets the clock and finances.
-  await openNetwork(net, decoded.header.level ?? 0, isOlderRelease(decoded.header.release));
+  await openNetwork(net, decoded.header.level ?? 0);
   // T-3297: a real network started on the other side than its save keeps to
   const a = cs.api!;
   if (fresh?.rightHand !== undefined && fresh.rightHand !== a.right_hand()) a.flip_right_hand();
@@ -372,7 +395,7 @@ async function openSave(bytes: Uint8Array, from: "autosave" | "file" | "new", fr
   cs.newLineCars = h.newCars ?? NEW_LINE_CARS;
   cs.newLineWeekendShare = typeof h.newWeekendShare === "number" && Number.isFinite(h.newWeekendShare) ? h.newWeekendShare : null;
   cs.newLineHeadway = cleanNewHeadways(h.newHeadway);
-  cs.guide = h.mode === "sandbox" ? undefined : h.guide;
+  cs.guide = h.guide;
   cs.home = h.home;
   cs.legacyAsked = h.legacyAsked === true;
   putLineage(fresh ? { origin: newGameId(), ...(fresh.start ? { real: fresh.start } : {}) } : cleanLineage(h.lineage, h.copy), fresh ? undefined : typeof h.copy === "string" && h.copy ? h.copy : undefined);
@@ -408,7 +431,7 @@ export function setNewGame(spec?: NewGameSpec) {
   cs.demandFine = undefined;
   cs.demandBuilt = undefined;
   cs.demandCosts = undefined;
-  cs.guide = cs.guideWanted && g.mode === "normal" && !saves.testPage ? { done: 0, ...(g.start ? {} : { zoom: true as const }) } : undefined;
+  cs.guide = cs.guideWanted && !saves.testPage ? { done: 0, ...(g.start ? {} : { zoom: true as const }) } : undefined;
   cs.home = undefined;
   cs.legacyAsked = false;
   putLineage({ origin: newGameId(), ...(spec?.real && spec.start ? { real: spec.start } : {}) });

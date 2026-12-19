@@ -7,11 +7,10 @@
 // window draws the same; the renderer moves the train across to it (`TRAIN_VS`), and the train guard
 // holds one whose place is still taken.
 import type { ClockEdge, ClockLine, ClockNode } from "../workers/protocol";
+import { WAY_HDR, wayAt, wayHeader, waysGlsl } from "./lineTails";
 import { META_PER_LINE, PROFILES_PER_LINE, profileLine, profileRun } from "./profiles";
 import { ROW, type RunRows } from "./runRows";
 
-/** Length of a turn-back crossover's diagonal, m (T-658d). */
-export const TURNBACK_M = 50;
 /** T-3202, T-3212: a station on single track is drawn as two tracks along its platform, parting
  * from the single track over this far either side, m (`singleSplitEnds`). */
 export const SINGLE_SPLIT_LEAD_M = 60;
@@ -193,10 +192,10 @@ export function patchSplits(prev: SplitState, redo: Iterable<number>, rowOf: (id
   }
   return st;
 }
-/** Places at a line's end: the arriving train's own track, or the other track (it crosses the
- * scissors on the way in). */
+/** Places at a line's end, in one frame for arrival and the next trip's departure alike: the arriving
+ * train's own platform track (`BAY_OWN`) or its partner (`BAY_OTHER`). */
 export const BAY_OWN = 0, BAY_OTHER = 1;
-/** T-4816: negative bay code marking an end where trains carry on forward into the other run (not a bay, ignored by `acrossAt` and the guard). */
+/** T-4816: negative bay code marking an end where trains carry on forward into the other run (not a bay, ignored by `trainRowAt` and the guard). */
 export const BAY_RUNS_ON = -2;
 /** A trip's place distance (the 2nd and 4th number of its `BAY_STRIDE`) at a through station is
  * written as `-p - 1`, so below 0 marks an end the track runs on past, where the train stands with
@@ -208,98 +207,97 @@ export const bayP = (v: number) => (v < 0 ? -v - 1 : v);
  * platform of a through end it may overhang. */
 export const endClear = (v: number, trainM: number) => (v < 0 ? Math.max(0, trainM / 2 + v + 1) : trainM / 2);
 /** Floats per trip in `assignBays`'s result: where it starts (code + 4 x (group + 1), -1 for no
- * place), the metres from its first stop to where it crosses over, where it ends (the same), and
- * the metres from its last stop to the crossing (each of the two distances `bayThru` at a through end). */
+ * place), the metres from its first stop to the platform end, where it ends (the same), and
+ * the metres from its last stop to the platform end (each of the two distances `bayThru` at a through end). */
 export const BAY_STRIDE = 4;
-/** A place is free once the train leaving it is this far past the platform's end, m (its own length,
- * a long train's, and the crossover), or, where its next trip is not known, this long after it
- * leaves, s. */
-const CLEAR_M = 200 + TURNBACK_M, CLEAR_S = 60;
+/** A place is free once the train leaving it is this far past `max(platform, throat)`, m (a long
+ * train's length), or, where its next trip is not known, this long after it leaves, s. */
+const CLEAR_OUT_M = 200, CLEAR_S = 60;
 /** How far before the window the pick starts, s: past the longest a train stands at an end (an hour,
  * `HANDOVER_MAX_S`), so a train standing as the window opens has the place it was given before. */
 export const BAY_LOOKBACK_S = 3600;
 
-/** A line end's places: `group` is shared by the lines arriving there along the same track. */
+/** A line end's places, as decided by the sim (`runRows.spreads` / `runsOn` / `walks`): `group` is shared by the lines arriving there along the same track. */
 export interface TerminalEnd {
   group: number;
   /** 0 one place at a through station (no pick), 1 two platforms, 3 a dead end's one platform (no
    * terminal, T-2986: the arrival track's, held as a place) */
   kind: 0 | 1 | 3;
-  /** m from the stop to the crossover (a dead end's platform, half a through station's) */
+  /** m from the stop to the platform end (a dead end's platform, half a through station's) */
   p: number;
-  /** the track runs on past the stop, which stands mid-platform */
+  /** the track runs on past the stop (the sim sent a walk or `runsOn`) */
   thru: boolean;
-  /** The departing row starts on the other track from the arriving row's last track. */
-  cross: boolean;
-  /** T-3202: a station on single track that splits (`splitsAt`), its two places the two tracks: each
-   * arriving train takes the one free longest, so the one it meets there is on the other */
-  single?: boolean;
+  /** m from the stop back to the outermost divergence/join node (`runRows.throat`), 0 where not turning */
+  throat: number;
+  /** m of sim-sent walk past this stop for `[own, other]` arriving on this run (`end = 1`) */
+  walkIn?: [number, number];
+  /** m of sim-sent walk past this stop for `[own, other]` departing on the next run (`end = 0`) */
+  walkOut?: [number, number];
   /** T-4816: trains carry on forward into the other run here (no bay; the train shader continues past the end along the other run's row) */
   runsOn?: boolean;
+  loop?: boolean;
 }
 
-function changesTrack(rows: RunRows | undefined, run: 0 | 1): boolean {
-  if (!rows?.own.length) return false;
-  const { own, back, mirror } = rows;
-  if (mirror) return own[(run ? 0 : own.length - ROW) + 6] >= 0;
-  if (!back.length) return false;
-  const arrival = run ? back : own, departure = run ? own : back, last = arrival.length - ROW;
-  return arrival[last] !== departure[0] || arrival[last + 1] !== departure[1];
+export function adjacentRun(run: number, loop = false) {
+  return loop ? run : 1 - run;
 }
 
 /** T-4291: the rows `terminalEnds` reads, by id (the clock worker's kept ones), in place of going over every edge and node:
- * an edge's and a node's row, and how many edge ends a node has */
+ * an edge's and a node's row */
 export interface EndLook {
   edgeOf: { get(id: number): ClockEdge | undefined };
   nodeOf: { get(id: number): ClockNode | undefined };
-  endCount: { get(node: number): number | undefined };
+}
+
+function walkLen(rr: RunRows | undefined, run: 0 | 1, end: 0 | 1, place: 0 | 1): number {
+  const w = rr?.walks.find((x) => x.run === run && x.end === end && (x.place ?? 0) === place);
+  return w ? Math.max(0, w.s1 - w.s0) : 0;
 }
 
 /**
  * Per line, the end of each run (run 0 ends at its last stop, run 1 at its first), null where
- * nothing is drawn differently (a bus, no platform, a loop).
+ * nothing is drawn differently (a bus, no platform, a circle).
  */
 export function terminalEnds(edges: readonly ClockEdge[], nodes: readonly ClockNode[], lines: readonly ClockLine[], look?: EndLook): Map<number, [TerminalEnd | null, TerminalEnd | null]> {
-  let endCount: { get(node: number): number | undefined }, edgeOf: { get(id: number): ClockEdge | undefined }, nodeOf: { get(id: number): ClockNode | undefined };
-  if (look) ({ endCount, edgeOf, nodeOf } = look);
+  let edgeOf: { get(id: number): ClockEdge | undefined }, nodeOf: { get(id: number): ClockNode | undefined };
+  if (look) ({ edgeOf, nodeOf } = look);
   else {
-    const ends = new Map<number, number>(), byId = new Map<number, ClockEdge>();
-    for (const e of edges) {
-      ends.set(e.a, (ends.get(e.a) ?? 0) + 1).set(e.b, (ends.get(e.b) ?? 0) + 1);
-      byId.set(e.id, e);
-    }
+    const byId = new Map<number, ClockEdge>();
+    for (const e of edges) byId.set(e.id, e);
     const nodeRows = new Map<number, ClockNode>();
     for (const n of nodes) nodeRows.set(n.id, n);
-    [endCount, edgeOf, nodeOf] = [ends, byId, nodeRows];
+    [edgeOf, nodeOf] = [byId, nodeRows];
   }
   const groups = new Map<string, number>();
   const out = new Map<number, [TerminalEnd | null, TerminalEnd | null]>();
-  const addLine = (l: Pick<ClockLine, "id" | "ok" | "stops" | "path" | "runRows"> & { bus?: ClockLine["bus"] }) => {
+  const addLine = (l: ClockLine) => {
+    const loop = l.loopKind === 2;
     const last = l.stops.length - 1;
-    if (!l.ok || last < 1 || !l.path.length || l.stops[0] === l.stops[last]) return;
+    if (!l.ok || last < 1 || !l.path.length || (!loop && l.stops[0] === l.stops[last])) return;
     const at = (run: 0 | 1): TerminalEnd | null => {
       // (T-4811: where the trains carry on round into the other run, none stands in a bay;
       // T-4816: still mark the end so the train shader continues the consist along the other run's row)
-      if (l.runRows?.runsOn[run]) return { group: -1, kind: 0, p: 1e6, thru: true, cross: false, runsOn: true };
+      if (l.runRows?.runsOn[run]) return { group: -1, kind: 0, p: 1e6, thru: true, throat: 0, runsOn: true };
       const node = nodeOf.get(run === 0 ? l.stops[last] : l.stops[0]);
-      const entry = run === 0 ? l.path[l.path.length - 1] : l.path[0];
-      const edge = edgeOf.get(entry >> 1);
+      const rows = run ? l.runRows?.back : l.runRows?.own;
+      const edge = edgeOf.get(loop && rows?.length ? rows[rows.length - ROW] : l.path[run === 0 ? l.path.length - 1 : 0] >> 1);
       if (!node || !node.platform || !edge) return null;
-      const dead = endCount.get(node.id) === 1;
-      if (edge.tracks < 2 && (l.bus || !splitsAt(edge, edge.a === node.id ? 0 : 1, node))) return dead ? null : { group: -1, kind: 0, p: node.platform / 2, thru: true, cross: false };
+      const nextRun = adjacentRun(run, loop) as 0 | 1;
+      const walkIn: [number, number] = [walkLen(l.runRows, run, 1, 0), walkLen(l.runRows, run, 1, 1)];
+      const walkOut: [number, number] = [walkLen(l.runRows, nextRun, 0, 0), walkLen(l.runRows, nextRun, 0, 1)];
+      const thru = walkIn[0] > 0 || walkIn[1] > 0 || walkOut[0] > 0 || walkOut[1] > 0;
+      // The sim decides whether an end spreads (`runRows.spreads`); a single-track end never spreads.
+      if (edge.tracks < 2) return thru ? { group: -1, kind: 0, p: node.platform / 2, thru: true, throat: 0, walkIn, walkOut } : null;
       const key = `${node.id}|${edge.id}`;
       let group = groups.get(key);
       if (group === undefined) groups.set(key, (group = groups.size));
-      // (the crossover past where the split joins the single track, so a train for the other side
-      // eases straight across to it)
-      if (edge.tracks === 1) return { group, kind: 1, p: (dead ? node.platform : node.platform / 2) + SINGLE_SPLIT_LEAD_M, thru: !dead, cross: true, single: true };
-      const cross = changesTrack(l.runRows, run), terminal = !!l.runRows?.spreads[run];
-      // (both platforms of a dead end only where the turn spreads, as the sim's `capacity::turn_spreads`)
-      if (dead) return { group, kind: terminal ? 1 : 3, p: node.platform, thru: false, cross };
-      if (terminal) return { group, kind: 1, p: node.platform / 2, thru: true, cross };
-      return { group, kind: 0, p: node.platform / 2, thru: true, cross };
+      const terminal = !!l.runRows?.spreads[run], throat = l.runRows?.throat[run] ?? 0;
+      // (both platforms of a dead end only where the turn spreads, as the sim's `LineSvc::ends`)
+      if (!thru) return { group, kind: terminal ? 1 : 3, p: node.platform, thru: false, throat, walkIn, walkOut };
+      return { group, kind: terminal ? 1 : 0, p: node.platform / 2, thru: true, throat, walkIn, walkOut };
     };
-    const ends: [TerminalEnd | null, TerminalEnd | null] = [at(0), at(1)];
+    const ends: [TerminalEnd | null, TerminalEnd | null] = [at(0), loop && l.oneWay ? null : at(1)];
+    if (loop) for (const end of ends) if (end) end.loop = true;
     if (ends[0] || ends[1]) out.set(l.id, ends);
   };
   for (const l of lines) addLine(l);
@@ -395,7 +393,7 @@ export function assignBays(cur: Float32Array, epoch: number, prev: Float32Array 
   // a trip by line, run and departure (its next trip can be of another level)
   const byRun = new Map<number, Map<number, Trip>>();
   for (const t of trips) at2(byRun, profileLine(t.profile) * 2 + profileRun(t.profile)).set(Math.round(t.draw * 100), t);
-  const nextOf = (t: Trip) => (Number.isFinite(t.next) ? byRun.get(profileLine(t.profile) * 2 + 1 - profileRun(t.profile))?.get(Math.round(t.next * 100)) : undefined);
+  const nextOf = (t: Trip) => (Number.isFinite(t.next) ? byRun.get(profileLine(t.profile) * 2 + adjacentRun(profileRun(t.profile), endOf(t)?.loop))?.get(Math.round(t.next * 100)) : undefined);
   const arrivals = trips.map((t) => ({ t, at: t.draw + (times(t.profile)?.arrive ?? 0) })).sort((a, b) => a.at - b.at || a.t.profile - b.t.profile);
   const free = new Map<number, [number, number]>();
   const endCode = new Map<Trip, number>();
@@ -405,16 +403,16 @@ export function assignBays(cur: Float32Array, epoch: number, prev: Float32Array 
     let f = free.get(end.group);
     if (!f) free.set(end.group, (f = [-Infinity, -Infinity]));
     // (wanted from when it comes up to the crossover, some 30 s before it stops)
-    const k = end.kind === 3 || (!end.single && f[0] <= at - 30) ? 0 : !end.single && f[1] <= at - 30 ? 1 : f[0] <= f[1] ? 0 : 1;
-    // taken until its train on its next trip is off the platform (a hold there first included)
+    const k = end.kind === 3 || f[0] <= at - 30 ? 0 : f[1] <= at - 30 ? 1 : f[0] <= f[1] ? 0 : 1;
+    // taken until its train on its next trip is clear of the platform and throat (a hold there first included)
     const nt = nextOf(t), nx = nt && times(nt.profile);
-    f[k] = Math.max(at, nt && nx ? nt.draw + nx.at(end.p + CLEAR_M) : t.end + CLEAR_S);
+    f[k] = Math.max(at, nt && nx ? nt.draw + nx.at(Math.max(end.p, end.throat) + CLEAR_OUT_M) : t.end + CLEAR_S);
     endCode.set(t, BAY_OWN + k);
   }
   for (const t of trips) {
     const line = profileLine(t.profile), run = profileRun(t.profile);
     const pair = ends.get(line)!;
-    const prevEnd = pair[1 - run];
+    const prevEnd = pair[adjacentRun(run, pair[run]?.loop)];
     if (t.i >= 0 && prevEnd?.runsOn) {
       out[t.i * BAY_STRIDE] = BAY_RUNS_ON;
       out[t.i * BAY_STRIDE + 1] = -prevEnd.p - 1;
@@ -422,21 +420,23 @@ export function assignBays(cur: Float32Array, epoch: number, prev: Float32Array 
     const end = pair[run];
     if (!end) continue;
     const code = endCode.get(t);
-    const pEnc = end.thru ? -end.p - 1 : end.p;
+    const place: 0 | 1 = code === BAY_OTHER ? 1 : 0;
+    const wIn = end.walkIn ? end.walkIn[place] : (end.thru ? end.p : 0);
+    const pIn = end.runsOn ? -end.p - 1 : wIn > 0 ? -wIn - 1 : end.p;
     if (t.i >= 0) {
       if (end.runsOn) out[t.i * BAY_STRIDE + 2] = BAY_RUNS_ON;
       else if (code !== undefined) out[t.i * BAY_STRIDE + 2] = code + 4 * (end.group + 1);
-      out[t.i * BAY_STRIDE + 3] = pEnc;
+      out[t.i * BAY_STRIDE + 3] = pIn;
     }
-    // The bay is relative to each row's own track.
+    // One frame for place codes: arrival and the next trip's departure share `BAY_OWN` / `BAY_OTHER`.
     if (end.runsOn) continue;
     const nt = nextOf(t);
     if (!nt || nt.i < 0) continue;
-    out[nt.i * BAY_STRIDE + 1] = pEnc;
-    const start = end.cross ? (code === BAY_OTHER ? BAY_OWN : BAY_OTHER) : (code ?? -1);
-    if (start < 0) continue;
+    const wOut = end.walkOut ? end.walkOut[place] : (end.thru ? end.p : 0);
+    out[nt.i * BAY_STRIDE + 1] = wOut > 0 ? -wOut - 1 : end.p;
+    if (code === undefined) continue;
     // (the group goes with it: the guard keeps the platform it leaves from taken until it is clear)
-    out[nt.i * BAY_STRIDE] = start + (code !== undefined ? 4 * (end.group + 1) : 0);
+    out[nt.i * BAY_STRIDE] = code + 4 * (end.group + 1);
   }
   return out;
 }
@@ -446,24 +446,136 @@ export const bayCode = (v: number) => (v < 0 ? -1 : v % 4);
 /** A place code's group, -1 for none. */
 export const bayGroup = (v: number) => (v < 4 ? -1 : Math.floor(v / 4) - 1);
 
-const smooth = (a: number, b: number, x: number) => {
-  const t = Math.max(0, Math.min(1, (x - a) / (b - a)));
-  return t * t * (3 - 2 * t);
-};
-
-/** The train shader's `acrossAt`: how far across to its own track the point `x` m along run 0 is
- * drawn, for a trip with places `bay` (BAY_STRIDE numbers from `o`) on run `run` of length `len`. */
-export function acrossAt(bay: ArrayLike<number>, o: number, run: number, len: number, x: number, trainM: number): number {
-  const q = run === 0 ? len - x : x, r = run === 0 ? x : len - x;
-  const sc = bayCode(bay[o]), ec = bayCode(bay[o + 2]);
-  if (r < q) {
-    if (sc !== BAY_OTHER) return 1;
-    const p = Math.max(bayP(bay[o + 1]), trainM + 5);
-    return -1 + 2 * smooth(p, p + TURNBACK_M, r);
-  }
-  if (ec === BAY_OTHER) {
-    const p = Math.max(bayP(bay[o + 3]), trainM + 5);
-    return -1 + 2 * smooth(p, p + TURNBACK_M, q);
-  }
-  return 1;
+export interface TrainRowPoint {
+  pos: [number, number, number];
+  row: number;
+  d: number;
+  way: boolean;
 }
+
+/** Where a point `d` m along a trip's row `rowL` sits: on `other`'s row past a runs-on end, on a partner way slot
+ * inside its window when the trip's place at that end is `BAY_OTHER` (side 0, lane/level read from `rowL` at `d`),
+ * else on `rowL`. TS twin of `TRAIN_ROW_GLSL`'s `trainRowAt`. */
+export function trainRowAt(
+  lineTable: ArrayLike<number>,
+  lineTail: ArrayLike<number> | undefined,
+  line: number,
+  run: number,
+  rowL: number,
+  gr: number,
+  runLen: number,
+  other: number,
+  bay: ArrayLike<number> | undefined,
+  bayAt: number,
+  d: number,
+  evalRow: (row: number, d: number) => [number, number, number],
+): TrainRowPoint {
+  const rowLen = lineTable[rowL * 4 + 2];
+  if (other >= 0 && bay && gr === 0) {
+    if (d > rowLen && bay[bayAt + 2] === BAY_RUNS_ON) {
+      const rd = d - rowLen;
+      return { pos: evalRow(other, rd), row: other, d: rd, way: false };
+    }
+    if (d < 0 && bay[bayAt] === BAY_RUNS_ON) {
+      const rd = lineTable[other * 4 + 2] + d;
+      return { pos: evalRow(other, rd), row: other, d: rd, way: false };
+    }
+  }
+  const h = wayHeader(line);
+  if (lineTail && (h + WAY_HDR) * 2 <= lineTail.length) {
+    const s = gr === 0 ? d : runLen - d;
+    const sc = bay ? bayCode(bay[bayAt]) : -1, ec = bay ? bayCode(bay[bayAt + 2]) : -1;
+    if (s < 0 || s > runLen) {
+      const end = s > runLen ? 1 : 0;
+      const kind = (end ? ec : sc) === BAY_OTHER ? 2 : 1;
+      const slot = h + 1 + (kind * 4 + run * 2 + end) * 2;
+      const s0 = lineTail[slot * 2], s1 = lineTail[slot * 2 + 1];
+      const first = Math.round(lineTail[(slot + 1) * 2]), count = Math.round(lineTail[(slot + 1) * 2 + 1]);
+      if (count >= 2) {
+        const refD = ((end === 1) === (gr === 0)) ? rowLen : 0;
+        const [rx, ry] = evalRow(rowL, refD);
+        const [ox, oy] = wayAt(lineTail, first, count, s0, s1, s);
+        return { pos: [rx + ox, ry + oy, 0], row: rowL, d, way: true };
+      }
+    }
+    if (sc === BAY_OTHER || ec === BAY_OTHER) {
+      const wh = h + 1 + run * 4;
+      let h0 = false, s0_0 = 0, s1_0 = 0, f0 = 0, n0 = 0;
+      if (sc === BAY_OTHER) {
+        s0_0 = lineTail[wh * 2]; s1_0 = lineTail[wh * 2 + 1];
+        f0 = Math.round(lineTail[(wh + 1) * 2]); n0 = Math.round(lineTail[(wh + 1) * 2 + 1]);
+        h0 = n0 >= 2 && s >= s0_0 && s <= s1_0;
+      }
+      let h1 = false, s0_1 = 0, s1_1 = 0, f1 = 0, n1 = 0;
+      if (ec === BAY_OTHER) {
+        s0_1 = lineTail[(wh + 2) * 2]; s1_1 = lineTail[(wh + 2) * 2 + 1];
+        f1 = Math.round(lineTail[(wh + 3) * 2]); n1 = Math.round(lineTail[(wh + 3) * 2 + 1]);
+        h1 = n1 >= 2 && s >= s0_1 && s <= s1_1;
+      }
+      if (h0 || h1) {
+        const pick1 = h1 && (!h0 || s >= runLen - s);
+        const first = pick1 ? f1 : f0, count = pick1 ? n1 : n0;
+        const s0 = pick1 ? s0_1 : s0_0, s1 = pick1 ? s1_1 : s1_0;
+        const refD = (pick1 === (gr === 0)) ? rowLen : 0;
+        const [rx, ry] = evalRow(rowL, refD);
+        const [ox, oy] = wayAt(lineTail, first, count, s0, s1, s);
+        return { pos: [rx + ox, ry + oy, 0], row: rowL, d, way: true };
+      }
+    }
+  }
+  return { pos: evalRow(rowL, d), row: rowL, d, way: false };
+}
+
+/** GLSL twin of `bayP`, `endClear` and `trainRowAt` (`TRAIN_VS` and `PROBE_VS`). */
+export const TRAIN_ROW_GLSL = (texW: number) => `
+float bayP(float v) { return v < 0.0 ? -v - 1.0 : v; }
+float endClear(float v, float trainM) { return v < 0.0 ? max(0.0, trainM * 0.5 + v + 1.0) : trainM * 0.5; }
+${waysGlsl(texW)}
+vec3 trainRowAt(vec4 L, int rowL, vec4 O, int rowO, bool cs, bool ce, int line, int run, int gr, float runLen, vec4 bay, float d, out vec4 R, out int rr, out float rd) {
+  if (d > L.z && ce) { R = O; rr = rowO; rd = d - L.z; return lineAt(R, rd); }
+  if (d < 0.0 && cs) { R = O; rr = rowO; rd = O.z + d; return lineAt(R, rd); }
+  R = L; rr = rowL; rd = d;
+  if (line < u_tail_rows) {
+    float s = gr == 0 ? d : runLen - d;
+    float sc = bay.x < 0.0 ? -1.0 : mod(bay.x, 4.0);
+    float ec = bay.z < 0.0 ? -1.0 : mod(bay.z, 4.0);
+    int h = line * ${WAY_HDR};
+    if (s < 0.0 || s > runLen) {
+      int end = s > runLen ? 1 : 0;
+      float code = end == 1 ? ec : sc;
+      int kind = (code > 0.5 && code < 1.5) ? 2 : 1;
+      int slot = h + 1 + (kind * 4 + run * 2 + end) * 2;
+      vec2 win = texelFetch(u_tail, tc(slot, ${texW}), 0).xy;
+      vec2 cnt = texelFetch(u_tail, tc(slot + 1, ${texW}), 0).xy;
+      if (cnt.y >= 1.5) {
+        float refD = ((end == 1) == (gr == 0)) ? L.z : 0.0;
+        vec2 off = wayAt(int(cnt.x + 0.5), int(cnt.y + 0.5), win.x, win.y, s);
+        return vec3(lineAt(L, refD).xy + off, 0.0);
+      }
+    }
+    if ((sc > 0.5 && sc < 1.5) || (ec > 0.5 && ec < 1.5)) {
+      int wh = h + 1 + run * 4;
+      vec2 w0 = vec2(0.0), c0 = vec2(0.0), w1 = vec2(0.0), c1 = vec2(0.0);
+      bool h0 = false, h1 = false;
+      if (sc > 0.5 && sc < 1.5) {
+        w0 = texelFetch(u_tail, tc(wh, ${texW}), 0).xy;
+        c0 = texelFetch(u_tail, tc(wh + 1, ${texW}), 0).xy;
+        h0 = c0.y >= 1.5 && s >= w0.x && s <= w0.y;
+      }
+      if (ec > 0.5 && ec < 1.5) {
+        w1 = texelFetch(u_tail, tc(wh + 2, ${texW}), 0).xy;
+        c1 = texelFetch(u_tail, tc(wh + 3, ${texW}), 0).xy;
+        h1 = c1.y >= 1.5 && s >= w1.x && s <= w1.y;
+      }
+      if (h0 || h1) {
+        bool pick1 = h1 && (!h0 || s >= runLen - s);
+        vec2 win = pick1 ? w1 : w0;
+        vec2 cnt = pick1 ? c1 : c0;
+        float refD = (pick1 == (gr == 0)) ? L.z : 0.0;
+        vec2 off = wayAt(int(cnt.x + 0.5), int(cnt.y + 0.5), win.x, win.y, s);
+        return vec3(lineAt(L, refD).xy + off, 0.0);
+      }
+    }
+  }
+  return lineAt(R, rd);
+}`;

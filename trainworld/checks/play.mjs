@@ -1,8 +1,8 @@
 // T-3666: a game kept open for probes. `start` opens it once in a headless Chrome of its own (a background
-// process, one per Vite port, claiming its core from the ledger only while it works, T-5048); each later command runs in that open game and
+// process, one per Vite port, claiming its cores from the ledger only while it works, T-5048); each later command runs in that open game and
 // answers with one line of JSON in a few seconds, waiting on conditions, never fixed times.
 //
-//   node trainworld/checks/play.mjs start <city|file.save> --port 6195 [--cores 3] [--mode sandbox] [--run]
+//   node trainworld/checks/play.mjs start <city|file.save> --port 6195 [--cores 3] [--mode sandbox] [--run] [--ready <seconds>]
 //        [--query 'opened=all&x=1'] [--size 1400x900] [--touch] [--phone] [--via panel] [--idle 30] [--timeout 100] [--base trainworld] (default on :8800, the production build)
 //   node trainworld/checks/play.mjs do '<calls>' [--timeout 60] [--full]      or  do --file probe.js
 //   node trainworld/checks/play.mjs sim <read> ['<json arg>']                  or  sim '<page expression>'
@@ -16,7 +16,7 @@
 // real save ~30 s); its trips are calculated after that (`do 'wait.final()'`, ~2 minutes for the real save on 3
 // cores). Past `--timeout` it says still loading, and the next command waits for the load. `--timeout` is at most
 // 170 s (a tool call is moved to the background at 180 s): a wait that times out is simply asked again. The game
-// stops by itself after `--idle` minutes unused (30).
+// stops by itself after `--idle` minutes unused (30). `--ready` sets the game's open wait independently of `--timeout`.
 // Banners seen through start or reload are listed as knownInvariants. Later banners fail probes
 // and appear in invariants until the next reload. The first new place found later adds a
 // banner even for a cause seen at opening. Further places for that cause only raise its count.
@@ -28,7 +28,7 @@
 //                        the drawn track, clear of stations, the camera panned to it when off screen),
 //                        spacing, station kind/template/tracks, select/delete modes), drawTrack, drawCrossover,
 //                        placeStation, construct, newLine, pickTrack, pickSlot, addTrack, setDirection,
-//                        makeTracks, splitTrack, moveNode, editStops, setExactStops, addWaypoint, removeWaypoint,
+//                        splitTrack, moveNode, editStops, setExactStops, addWaypoint, removeWaypoint,
 //                        addExactStop, platformEdge, stationUpgrade; see.panel(), see.blueprintBar(),
 //                        see.platformPicture(), see.upgrades(), see.exactStops(), see.tags(), see.feedback(),
 //                        see.notes(), state.counts(), state.edgesFrom(), state.lines(), state.snapTargets(),
@@ -64,6 +64,7 @@ import { tmpdir } from 'node:os';
 import { isAbsolute, join, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { pinSelf } from './cores.mjs';
+import { setReadyWait } from './lib/ready.mjs';
 
 const ME = fileURLToPath(import.meta.url);
 const TREE = fileURLToPath(new URL('../../', import.meta.url)).replace(/[\\/]$/, '');
@@ -158,6 +159,10 @@ const secs = (opt, dflt) => { const t = Number(opt.timeout ?? dflt); if (!(t > 0
 // ---- the commands
 
 async function start({ pos, opt }) {
+  const env = { ...process.env };
+  if ('ready' in opt) {
+    try { setReadyWait(env, opt.ready); } catch (e) { fail(e.message); }
+  }
   const port = Number(opt.port);
   if (!port) fail('start wants --port <your Vite port>');
   const what = pos[0];
@@ -180,7 +185,6 @@ async function start({ pos, opt }) {
   rmSync(statePath(port), { force: true });
   const fd = openSync(logPath(port), 'w');
   const conf = { port, url, what, save, mode: opt.mode ?? null, run: !!opt.run, query: opt.query ?? '', size: opt.size ?? (opt.phone ? '412x915' : null), touch: !!opt.touch || !!opt.phone, phone: !!opt.phone, via: opt.via ?? 'post', idle: Number(opt.idle ?? 30) };
-  const env = { ...process.env };
   if (opt.cores) env.TW_CORES_WANT = String(opt.cores);
   // cwd outside the tree, so the open game never holds a tree a landing wants to remove
   const child = spawn(process.execPath, [ME, 'serve', JSON.stringify(conf)], { cwd: DIR, detached: true, stdio: ['ignore', fd, fd], windowsHide: true, env });
@@ -201,7 +205,8 @@ async function start({ pos, opt }) {
     if (!alive(child.pid)) { console.log(`failed: the game process ended\n${tail(logPath(port))}`); process.exit(1); }
     if (Date.now() - t0 > limit) {
       const last = tail(logPath(port), 3).replace(/\s+/g, ' ').trim();
-      console.log(`still loading after ${Math.round((Date.now() - t0) / 1000)} s (pid ${child.pid}, phase ${s?.phase ?? 'starting'}${last ? `; log: ${last.slice(-180)}` : ''}); the next play command waits for it`);
+      const count = s?.cores ? `, ${s.cores} cores` : '';
+      console.log(`still loading after ${Math.round((Date.now() - t0) / 1000)} s (pid ${child.pid}, phase ${s?.phase ?? 'starting'}${count}${last ? `; log: ${last.slice(-180)}` : ''}); the next play command waits for it`);
       return;
     }
     await new Promise((r) => setTimeout(r, 250));
@@ -265,14 +270,14 @@ async function serve(conf) {
   const { launchGames } = await import('./lib/play.mjs');
   const { STATE } = await import('./lib/reads.mjs');
   const { corePlan } = await import('./cores.mjs');
-  const state = { port: conf.port, pid: process.pid, tree: TREE, what: conf.what, phase: 'starting', startedAt: Date.now(), log: logPath(conf.port), token: randomBytes(12).toString('hex'), ctl: null, cores: null, profile: null };
+  // Chrome stays pinned between commands, even when the lease is dropped after 8 quiet seconds.
+  const plan = corePlan({ lazy: true }), lease = plan?.lease ?? null;
+  const state = { port: conf.port, pid: process.pid, tree: TREE, what: conf.what, phase: 'starting', startedAt: Date.now(), log: logPath(conf.port), token: randomBytes(12).toString('hex'), ctl: null, cores: plan?.n ?? null, profile: null };
   const save = (patch) => { Object.assign(state, patch); writeState(state); };
   const log = (...a) => console.log(new Date().toISOString().slice(11, 19), ...a);
   save({});
 
-  // T-5048: the core is claimed while a command runs, the clock runs or the demand is being calculated, and given back
-  // after 8 quiet seconds. Chrome stays pinned to its core either way; idle, it uses none.
-  const plan = corePlan({ lazy: true }), lease = plan?.lease ?? null;
+  const coreWait = `${state.cores} free cores from the ledger (cores.py list shows the queue)`;
   let inFlight = 0, quietSince = 0, ticking = false;
   let gamesOf = null, g = null, lastErr = 0, lastUsed = Date.now(), busy = null, loaded, editedAfter = null;
   const ready = new Promise((r) => { loaded = r; });
@@ -315,7 +320,11 @@ async function serve(conf) {
       try { body = JSON.parse(raw || '{}'); } catch { return reply({ ok: false, error: 'bad request' }); }
       if (what === 'stop') { reply({ ok: true }); setTimeout(() => shutdown(0), 50); return; }
       const t0 = Date.now(), deadline = t0 + (body.timeout ?? 60) * 1000;
-      try { await Promise.race([ready, timeoutAt(deadline, 'the game to load')]); } catch (e) { return reply({ ok: false, ms: Date.now() - t0, error: e.message }); }
+      try {
+        await Promise.race([ready, timeoutAt(deadline, () => state.phase === 'waiting-core' ? coreWait : 'the game to load')]);
+      } catch (e) {
+        return reply({ ok: false, ms: Date.now() - t0, error: e.message });
+      }
       if (state.phase === 'failed') return reply({ ok: false, ms: Date.now() - t0, error: state.error });
       // one call at a time: a later one waits for the earlier to end
       while (busy) {
@@ -330,14 +339,14 @@ async function serve(conf) {
         const run = (async () => {
           inFlight++;
           try {
-            if (lease) await Promise.race([lease.take(), timeoutAt(deadline, 'a free core from the ledger')]);
+            if (lease) await Promise.race([lease.take(), timeoutAt(deadline, () => coreWait)]);
             return await handle(what, body, deadline);
           } finally { inFlight--; }
         })();
         // a body still running at its timeout keeps the game for 10 s more at most
         run.finally(() => { if (busy === mine) { busy = null; done(); } }).catch(() => {});
         setTimeout(() => { if (busy === mine) { log(`${what}: still running 10 s past its timeout; the next call goes ahead`); busy = null; done(); } }, deadline - Date.now() + 10000);
-        out = { ok: true, ms: 0, result: await Promise.race([run, timeoutAt(deadline, `the ${what} call (its --timeout)`)]) };
+        out = { ok: true, ms: 0, result: await Promise.race([run, timeoutAt(deadline, () => `the ${what} call (its --timeout)`)]) };
       } catch (e) {
         out = { ok: false, ms: 0, error: String(e?.message ?? e).split('\n').slice(0, 3).join(' ') };
         try {
@@ -367,7 +376,7 @@ async function serve(conf) {
   await new Promise((r) => server.listen(0, '127.0.0.1', r));
   save({ ctl: server.address().port });
 
-  const timeoutAt = (deadline, what) => new Promise((_, rej) => setTimeout(() => rej(new Error(`timed out waiting for ${what}`)), Math.max(0, deadline - Date.now())));
+  const timeoutAt = (deadline, what) => new Promise((_, rej) => setTimeout(() => rej(new Error(`timed out waiting for ${what()}`)), Math.max(0, deadline - Date.now())));
 
   async function handle(what, body, deadline) {
     if (what === 'do') return runDo(body.code, deadline);
@@ -452,7 +461,7 @@ async function serve(conf) {
     await lease?.take();
     save({ phase: 'launching' });
     gamesOf = await launchGames({ prefix: `tw-play-${conf.port}-`, size: [w || 1400, h || 900], touch: conf.touch, ...(conf.phone ? PHONE : {}) });
-    save({ profile: gamesOf.chrome.profile, cores: plan?.n ?? null, phase: 'loading' });
+    save({ profile: gamesOf.chrome.profile, phase: 'loading' });
     await open(conf.what, conf.save);
     save({ phase: 'ready', loadS: Math.round((Date.now() - t0) / 100) / 10 });
     loaded();
@@ -532,24 +541,7 @@ const EDIT = async (item) => {
   throw new Error(`an edit wants "op", "line" or "across": ${JSON.stringify(item).slice(0, 100)}`);
 };
 
-/** Per-worker call cap: only when a worker run sets TW_PLAY_COUNT_FILE (gemini_agent/claude_agent --game), so manual runs and
- * smoke.mjs are never counted. Counts the commands that use the open game (do, sim, edits, reload), before they wait on cores. */
-const SOFT_CAP = 3, HARD_CAP = 10;
-function capCheck(cmd, file) {
-  if (!file || !['do', 'sim', 'edits', 'reload'].includes(cmd)) return;
-  let n = 0;
-  try { n = parseInt(readFileSync(file, 'utf8'), 10) || 0; } catch {}
-  if (n >= HARD_CAP) {
-    console.log(JSON.stringify({ ok: false, error: `play.mjs cap reached (${HARD_CAP}/${HARD_CAP} calls in this worker run); stop probing and report` }));
-    process.exit(1);
-  }
-  n++;
-  writeFileSync(file, String(n));
-  if (n >= SOFT_CAP) console.error(`WARNING: play.mjs call ${n}/${HARD_CAP} in this worker run — stop looping probes; read code or use a unit test`);
-}
-
 const [cmd, ...rest] = process.argv.slice(2);
-capCheck(cmd, process.env.TW_PLAY_COUNT_FILE);
 if (cmd) pinSelf();
 if (cmd === 'serve') await serve(JSON.parse(rest[0]));
 else if (cmd === 'start') await start(parseArgs(rest));

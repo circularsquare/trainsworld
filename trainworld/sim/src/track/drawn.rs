@@ -1,6 +1,5 @@
-//! Where each track is drawn (R4, E16, notes/T-5474.md): `Rail` sums its own offset from its piece's centre line,
-//! its stored profile (`TrackEase`, laid when it was placed: `ends.rs`), its station's spread push (E1), and on a
-//! 1-track piece with a `Join::Link` end onto a wider piece the end ramp following that track (`linked_end_offs`).
+//! Where each track is drawn (R4, notes/T-5474.md): `Rail` sums its own offset from its piece's centre line,
+//! its stored profile (`TrackEase`, laid when it was placed: `ends.rs`) and its station's spread push (E1).
 //!
 //! Offsets are metres, positive to the left looking from the piece's a to its b, as `Track::off`.
 
@@ -53,12 +52,16 @@ fn laid_off(net: &Network, e: u32, key: u8, own: f64, s: f64) -> f64 {
 
 /// One track's drawn lateral offset along its piece, with its station pushes looked up once.
 /// Every reader of where a rail sits (drawing, previews, simulation) sums the layers through `Rail`.
+/// Distance over which a 1-track piece's shared-middle shift eases out from a joint with a 2-track piece, m.
+pub(crate) const SHARED_MID_FADE_M: f64 = 30.0;
+
+#[derive(Clone)]
 pub struct Rail<'a> {
     pub(crate) net: &'a Network,
     pub(crate) e: u32,
     pub(crate) key: u8,
     pub(crate) own: f64,
-    /// Where it is drawn at its piece's a and b instead of its own profile's ends (E16 linked ends, or a lead's moved end).
+    /// Where it is drawn at its piece's a and b instead of its own profile's ends (a lead's moved end).
     ends: [Option<f64>; 2],
     spreads: Option<Arc<Spreads>>,
     pushes: Vec<usize>,
@@ -85,6 +88,28 @@ impl<'a> Rail<'a> {
             }
         }
         spaced(a, b, ss)
+    }
+
+    /// Chainages for line sampling (`sample_into::<LINE_PT_STRIDE>` and `mid_chainages`): `chainages` plus the
+    /// 30 m fade-out knots on a 1-track piece meeting a double (kept out of `chainages` so `chords` stay unchanged).
+    pub(super) fn line_chainages(&self, a: f64, b: f64) -> Vec<f64> {
+        let mut ss = self.chainages(a, b);
+        if self.net.edge_tracks[self.e as usize] == 1 {
+            let len = self.len();
+            let mut extra = false;
+            if self.end_meets_double(0) && SHARED_MID_FADE_M > a && SHARED_MID_FADE_M < b {
+                ss.push(SHARED_MID_FADE_M);
+                extra = true;
+            }
+            if self.end_meets_double(1) && len - SHARED_MID_FADE_M > a && len - SHARED_MID_FADE_M < b {
+                ss.push(len - SHARED_MID_FADE_M);
+                extra = true;
+            }
+            if extra {
+                return spaced(a, b, ss);
+            }
+        }
+        ss
     }
 
     // The chord's ground distance is the centre-line chainage span, so hits interpolate
@@ -163,12 +188,50 @@ impl<'a> Rail<'a> {
         self.off_at(s) - self.push_at(s)
     }
 
+    pub(crate) fn end_meets_double(&self, end: usize) -> bool {
+        let n = self.net.end_node(self.e, end as u32);
+        self.net.node_ok(n)
+            && self.net.node_ports[n as usize]
+                .ends()
+                .iter()
+                .map(|&c| c >> 1)
+                .any(|o| o != self.e && self.net.edge_ok(o) && self.net.edge_tracks[o as usize] == 2)
+    }
+
+    /// Metres left of this rail toward its double's middle (`-off_at` on a 2-track piece or a crossover
+    /// between two tracks of a double; faded over `SHARED_MID_FADE_M` from any end of another 1-track piece
+    /// that meets a double; 0 on 3+ tracks).
+    pub fn shared_mid_at(&self, s: f64) -> f64 {
+        let tracks = self.net.edge_tracks[self.e as usize];
+        if tracks == 2 {
+            return -self.off_at(s);
+        }
+        if tracks != 1 {
+            return 0.0;
+        }
+        let len = self.len();
+        let sc = s.clamp(0.0, len);
+        if self.net.edge_recs[self.e as usize].is_crossover()
+            && self.net.crossover(self.e).is_some_and(|r| !r.chain.is_empty() && r.chain.iter().all(|&(h, _)| self.net.edge_tracks[h as usize] == 2))
+        {
+            return -self.off_at(sc);
+        }
+        let fa = if self.end_meets_double(0) { (1.0 - sc / SHARED_MID_FADE_M).clamp(0.0, 1.0) } else { 0.0 };
+        let fb = if self.end_meets_double(1) { (1.0 - (len - sc) / SHARED_MID_FADE_M).clamp(0.0, 1.0) } else { 0.0 };
+        let f = (fa + fb).min(1.0);
+        if f > 0.0 { -self.off_at(sc) * f } else { 0.0 }
+    }
+
+    /// Piece centre at already-clamped chainage `sc`, with heading trig and Mercator scale.
+    pub fn centre_at(&self, sc: f64) -> RailCentre {
+        let (x, y, th) = geom::pos_at(self.net.edge_pieces(self.e), sc);
+        RailCentre { x, y, th, sin: th.sin(), cos: th.cos(), k: self.net.k_at(y) }
+    }
+
     /// World plane position `(x, y, heading)` at chainage `s`, offset laterally by `off_at(s)`.
     pub fn pos_at(&self, s: f64) -> (f64, f64, f64) {
         let sc = s.clamp(0.0, self.len());
-        let (x, y, th) = geom::pos_at(self.net.edge_pieces(self.e), sc);
-        let o = self.off_at(sc) * self.net.k_at(y);
-        (x - th.sin() * o, y + th.cos() * o, th)
+        self.centre_at(sc).at_off(self.off_at(sc))
     }
 
     /// World plane point `[x, y, height]` at chainage `s`.
@@ -176,6 +239,25 @@ impl<'a> Rail<'a> {
         let sc = s.clamp(0.0, self.len());
         let (x, y, _) = self.pos_at(sc);
         [x, y, geom::height_at(self.net.edge_vert(self.e), sc)]
+    }
+}
+
+/// Piece centre at a clamped chainage, shared when placing paired rails on the same piece.
+#[derive(Clone, Copy)]
+pub struct RailCentre {
+    pub x: f64,
+    pub y: f64,
+    pub th: f64,
+    pub sin: f64,
+    pub cos: f64,
+    pub k: f64,
+}
+
+impl RailCentre {
+    /// World plane position `(x, y, heading)` at lateral offset `off` (m left looking a to b).
+    pub fn at_off(self, off: f64) -> (f64, f64, f64) {
+        let o = off * self.k;
+        (self.x - self.sin * o, self.y + self.cos * o, self.th)
     }
 }
 
@@ -233,8 +315,7 @@ impl Network {
         } else {
             vec![]
         };
-        let ends = self.linked_end_offs(e);
-        let mut rail = self.rail_without_pushes(e, key, own, ends);
+        let mut rail = self.rail_without_pushes(e, key, own);
         if !pushes.is_empty() {
             rail.plain = false;
             rail.spreads = Some(spreads);
@@ -269,7 +350,7 @@ impl Network {
         laid_off(self, e, key, self.track_own(e, key), s)
     }
 
-    pub(super) fn linked_rail_source(&self, c: u32) -> Option<(u32, usize)> {
+    pub(super) fn linked_rail_source(&self, c: u32) -> Option<(u32, u8)> {
         let e = c >> 1;
         if !self.edge_ok(e) {
             return None;
@@ -285,44 +366,66 @@ impl Network {
                 recs.len() >= 2 && slot < recs.len()
             }
         });
-        let only = wide.next()?;
-        wide.next().is_none().then_some(only)
+        let (o, slot) = wide.next()?;
+        wide.next().is_none().then(|| (o, self.edge_recs[(o >> 1) as usize].recs()[slot].key))
     }
 
-    /// E16: for a 1-track piece `e`, each end (`0` a, `1` b) whose `Join::Link` reaches a single track of a wider piece
-    /// (`2+` tracks), as that track's drawn offset (`Rail::stored_at`, without its own ramp) in `e`'s
-    /// frame (m, left looking a to b). None on wider pieces or unlinked ends, so the lookup cannot recurse.
-    pub fn linked_end_offs(&self, e: u32) -> [Option<f64>; 2] {
-        self.linked_offsets(e, |o, key, s| self.rail(o, key).stored_at(s))
-    }
-
-    fn linked_offsets(&self, e: u32, offset: impl Fn(u32, u8, f64) -> f64) -> [Option<f64>; 2] {
+    /// Old saves drew a single's linked ends over its existing profile and station pushes.
+    pub(super) fn old_link_targets(&self, e: u32) -> [Option<f64>; 2] {
         [0, 1].map(|w| {
-            let (o, slot) = self.linked_rail_source(e << 1 | w)?;
+            let (o, okey) = self.linked_rail_source(e << 1 | w)?;
             let (oe, ow) = (o >> 1, o & 1);
-            let okey = self.edge_recs[oe as usize].recs()[slot].key;
-            let os = if ow == 0 { 0.0 } else { self.edge_len[oe as usize] };
-            let off = offset(oe, okey, os);
+            let os = self.port_s(self.end_node(e, w), o);
+            let off = self.rail(oe, okey).stored_at(os);
             Some(if (ow == 1) == (w == 0) { off } else { -off })
         })
     }
 
-    /// Node order excludes station pushes on both the rail and its link targets. Looking up spreads
+    pub(super) fn store_linked_ends(&mut self) {
+        use super::lateral::TrackEase;
+
+        for e in 0..self.edge_count() as u32 {
+            let i = e as usize;
+            if !self.edge_ok(e) || self.edge_tracks[i] != 1 {
+                continue;
+            }
+            let targets = self.old_link_targets(e);
+            if targets == [None; 2] {
+                continue;
+            }
+            let key = self.edge_recs[i].recs()[0].key;
+            let rail = self.rail(e, key);
+            let len = rail.len();
+            let d = [0, 1].map(|k| targets[k].map_or(0.0, |v| v - rail.stored_at(k as f64 * len)));
+            let (shape, reach) = old_ramp(1, d, len);
+            let ramp = TrackEase::from_m(key, d, [0.0, len], reach, shape);
+            if !ramp.is_zero() {
+                let mut records = self.edge_recs[i].eases().to_vec();
+                records.push(ramp);
+                self.edge_recs[i].set_eases(records);
+                self.touch.edges.push(e);
+            }
+        }
+        let touched = self.take_touch();
+        if !touched.is_empty() {
+            self.derive(&touched);
+        }
+        self.links_old = false;
+    }
+
+    /// Node order excludes station pushes. Looking up spreads
     /// here would also rebuild the whole spread index during trial edits.
     pub(super) fn node_rail(&self, t: TrackId) -> Rail<'_> {
         let tr = self.track(t);
-        let (e, key) = (tr.piece, tr.key);
-        let ends = self.linked_offsets(e, |o, key, s| self.track_laid_at(o, key, s));
-        self.rail_without_pushes(e, key, tr.off as f64, ends)
+        self.rail_without_pushes(tr.piece, tr.key, tr.off as f64)
     }
 
-    fn rail_without_pushes(&self, e: u32, key: u8, own: f64, ends: [Option<f64>; 2]) -> Rail<'_> {
-        let plain = !self.edge_recs[e as usize].has_ease(key) && !ends.iter().any(Option::is_some);
-        Rail { net: self, e, key, own, ends, spreads: None, pushes: vec![], plain }
+    fn rail_without_pushes(&self, e: u32, key: u8, own: f64) -> Rail<'_> {
+        let plain = !self.edge_recs[e as usize].has_ease(key);
+        Rail { net: self, e, key, own, ends: [None; 2], spreads: None, pushes: vec![], plain }
     }
 
-    /// Compiled track `t`'s unpushed end offsets at its piece's a and b (E16 linked ends follow their target track;
-    /// other ends are stored profile without station spreads); NaN for an id no live piece holds.
+    /// Compiled track `t`'s unpushed end offsets at its piece's a and b; NaN for an id no live piece holds.
     pub fn track_end_offs(&self, t: TrackId) -> [f64; 2] {
         let tr = self.track(t);
         if !self.edge_ok(tr.piece) {
@@ -344,7 +447,7 @@ impl Network {
     }
 
     /// T-5168: the drawn lateral offset (ground m, left looking a to b) of track `key` on piece `e` at chainage `s`:
-    /// base offset + stored profile + station spread + E16 linked-end ramp, as `rail_polylines` draws it.
+    /// base offset + stored profile + station spread, as `rail_polylines` draws it.
     pub fn track_off_at(&self, e: u32, key: u8, s: f64) -> f64 {
         self.rail(e, key).off_at(s)
     }

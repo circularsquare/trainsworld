@@ -2,14 +2,13 @@
 // lookups, platform shapes, line sampling, stroke spans) plus client-side `mergeNet`/`netIn`.
 // Kept free of worker-only network builder and `lineBands.ts` imports.
 
-import { FIXED_PITCH, bandAt as strokeBand, bandShiftAt, sameBands } from "./bandConstants";
+import { FIXED_PITCH, bandAt as strokeBand, lineShiftPx, sameBands } from "./bandConstants";
 import { anchor, kAtY } from "./geo";
-import { TAIL_N, tailAt, tailBase } from "./lineTails";
 import { carsOf, DrawMap, SPEED_LEVEL, type DrawnEdge, type NetworkBuffers, type Strokes } from "./networkTypes";
 import { META_PER_LINE, PHASE_EPS_S, profileLine, profileRun, tripDrawn } from "./profiles";
 import { PLATFORM_POINTS, type PlatformShape } from "./stationGeometry";
 import { planStrokes } from "./strokePost";
-import { BAY_RUNS_ON, acrossAt, endClear } from "./terminalBays";
+import { BAY_RUNS_ON, endClear, trainRowAt } from "./terminalBays";
 import { putShownNet } from "./trackStrokes";
 
 export { SPEED_LEVEL };
@@ -92,7 +91,7 @@ export function mergeNet(prev: NetworkBuffers | null, n: NetworkBuffers, service
   } else {
     n.edgeDraw = prev.edgeDraw;
   }
-  // (the last build's ids out of order: not known, and `gone` cannot be trusted)
+  // (The walk finding removed edges requires both id sequences to ascend.)
   if (ordered && prev.serial !== undefined && gone.length + pts.size === prev.edgePts.size + set.filter((id) => !prev.edgePts.has(id)).length) n.edgeStep = { base: prev.serial, set, gone };
   n.track = track.strokes;
   n.lines = lines.strokes;
@@ -184,7 +183,7 @@ export function profileS(n: NetworkBuffers, profile: number, tau: number): numbe
   const t = n.phases[lo * 4], s = n.phases[lo * 4 + 1], v = n.phases[lo * 4 + 2], a = n.phases[lo * 4 + 3];
   let tt = Math.max(0, tau - t);
   if (a < 0) tt = Math.min(tt, v / -a);
-  return s + v * tt + 0.5 * a * tt * tt;
+  return Math.max(0, Math.min(n.meta[profile * 4 + 3], s + v * tt + 0.5 * a * tt * tt));
 }
 
 /** T-4243: a profile's speed at trip time `tau`, m/s, as `profileS` moves it: none before it leaves or once at its last stop. */
@@ -268,23 +267,6 @@ export function bendAt(n: Pick<NetworkBuffers, "sampleBend" | "bends">, si: numb
   return [offset(0), offset(1), offset(2)];
 }
 
-/** `lineAt` of row `line`, carried on past either end along the track beyond it (T-5459, `lineTail`), else straight on
- * (the train shader's `lineAtX`, T-2980). */
-export function lineAtX(n: NetworkBuffers, line: number, d: number): [number, number, number] {
-  const len = n.lineTable[line * 4 + 2], k = Math.min(20, len);
-  if (k > 1e-3 && (d > len || d < 0)) {
-    const past = d > len, [ax, ay, side] = lineAt(n, line, past ? len : 0), e = past ? d - len : -d;
-    const t = n.lineTail, o = tailBase(line, past ? 1 : 0);
-    if (t && (o + TAIL_N + 1) * 2 <= t.length && t[o * 2] > 0.5) {
-      const [tx, ty] = tailAt(t, o, e);
-      return [ax + tx, ay + ty, side];
-    }
-    const [bx, by] = lineAt(n, line, past ? len - k : k), f = e / k;
-    return [ax + (ax - bx) * f, ay + (ay - by) * f, side];
-  }
-  return lineAt(n, line, d);
-}
-
 /** T-4153: the line table's slots that have samples, in the order of their first sample: (first, count, base) triples, `base`
  * what that slot's `sampleStroke` values other than -1 add up with to their segment in `lines` (0 with no `sampleStrokeBase`) */
 export function strokeSpans(n: Pick<NetworkBuffers, "lineTable" | "sampleStrokeBase">): Int32Array {
@@ -318,21 +300,13 @@ export function tripAt(n: NetworkBuffers, profile: number, dep: number, t: numbe
   const { geo, gr, d } = trainFrame(n, profile, s);
   const rowLen = n.lineTable[geo * 4 + 2];
   const trainM = Math.min(count * (cars < 0 ? -cars * 20 : cars < 1 ? cars * 20 : 20), rowLen);
-  const across = (x: number) => (bay ? acrossAt(bay, bayAt, gr, len, x, trainM) : 1);
   const [pa, pb] = bay ? [bay[bayAt + 1], bay[bayAt + 3]] : [-1, -1];
   // the nearest its middle may come to either end of run 0 (T-3053), as the train shader clamps it
   const lo = endClear(gr === 0 ? pa : pb, trainM), hi = rowLen - endClear(gr === 0 ? pb : pa, trainM);
   const other = bay && !gr && (bay[bayAt] === BAY_RUNS_ON || bay[bayAt + 2] === BAY_RUNS_ON)
     ? (geo === line ? backSlotOf(n.lineTable, n.meta, line) : line) : -1;
-  const point = (x: number) => {
-    let row = geo, offset = x;
-    if (other >= 0 && bay) {
-      if (x < 0 && bay[bayAt] === BAY_RUNS_ON) { row = other; offset += n.lineTable[row * 4 + 2]; }
-      if (x > rowLen && bay[bayAt + 2] === BAY_RUNS_ON) { row = other; offset -= rowLen; }
-    }
-    return pointAt(n, row, offset, gr, across(x), bandM, band, bandOn, pitch);
-  };
-  return { ...point(d), s, run, line, geo, gr, bandM, band, bandOn, pitch, ex: 0, lo, hi, across, point, trainM, count };
+  const point = (x: number) => pointAt(n, line, run, geo, gr, len, other, bay, bayAt, x, bandM, band, bandOn, pitch);
+  return { ...point(d), s, run, line, geo, gr, bandM, band, bandOn, pitch, ex: 0, lo, hi, point, trainM, count };
 }
 
 /** T-3250: the line table's slot of a line's return run where it takes its own way back (the clock
@@ -363,21 +337,34 @@ export function trainFrameInto<T extends { geo: number; gr: number; d: number }>
   return out;
 }
 
-function pointAt(n: NetworkBuffers, line: number, d: number, run: number, across: number, bandM: number, band: Float32Array | undefined, bandOn: number, pitch: number) {
-  const row = lineAtX(n, line, d), [x, y, side] = row;
-  const [bx, by] = lineAtX(n, line, d - 5), [fx, fy] = lineAtX(n, line, d + 5);
-  const dx = fx - bx, dy = fy - by;
+function pointAt(n: NetworkBuffers, line: number, run: number, rowL: number, gr: number, runLen: number, other: number, bay: ArrayLike<number> | undefined, bayAt: number, d: number, bandM: number, band: Float32Array | undefined, bandOn: number, pitch: number) {
+  const evalRow = (r: number, x: number) => lineAt(n, r, x);
+  const atAt = (x: number) => trainRowAt(n.lineTable, n.lineTail, line, run, rowL, gr, runLen, other, bay, bayAt, x, evalRow);
+  const at = atAt(d), atB = atAt(d - 5), atF = atAt(d + 5);
+  const row = at.pos, [x, y] = row;
+  let dx = atF.pos[0] - atB.pos[0], dy = atF.pos[1] - atB.pos[1];
   let ox = 0, oy = 0;
-  const len = Math.hypot(dx, dy);
+  let len = Math.hypot(dx, dy);
   if (len > 1e-9) {
+    const shiftOf = (p: ReturnType<typeof atAt>) => {
+      const [lw, m] = bandM && band ? bandAt(n, band, p.row, p.d, pitch) : [0, 0];
+      return (gr === 0 ? p.pos[2] : -p.pos[2]) + lineShiftPx(bandOn > 0 ? 1 : 0, lw * bandM, m * bandOn, bandM, 0, 1, 0, 1, bandM, 0);
+    };
+    const kM = kAtY(y, n.anchor ?? anchor());
+    const shift = shiftOf(at), shB = shiftOf(atB), shF = shiftOf(atF);
     // left of run 0's direction (local y points south, so left of (dx, dy) is (dy, -dx)), as the train shader's `shiftAt`
-    const [lw, m] = bandM && band ? bandAt(n, band, line, d, pitch) : [0, 0];
-    const shift = (run === 0 ? side : -side) * across + bandShiftAt(lw, m, bandM, bandOn);
-    const k = shift * kAtY(y, n.anchor ?? anchor()) / len;
+    if (shB !== shift || shF !== shift) {
+      const nx = dy / len, ny = -dx / len;
+      const sx = (atF.pos[0] + nx * shF * kM) - (atB.pos[0] + nx * shB * kM);
+      const sy = (atF.pos[1] + ny * shF * kM) - (atB.pos[1] + ny * shB * kM);
+      const sl = Math.hypot(sx, sy);
+      if (sl > 1e-9) { dx = sx; dy = sy; len = sl; }
+    }
+    const k = shift * kM / len;
     ox += dy * k;
     oy -= dx * k;
   }
-  return { x: x + ox, y: y + oy, dx, dy, row };
+  return { x: x + ox, y: y + oy, dx, dy, row, way: at.way };
 }
 
 /** A per-sample value of a line at offset `d` along run 0, between its samples. */
@@ -411,5 +398,5 @@ export function trainCarAt(n: NetworkBuffers, at: NonNullable<ReturnType<typeof 
   const carD = centre + (car + 0.5) * total / cars - total / 2;
   const half = Math.max(total / cars / 2, 1);
   const p = at.point(carD), b = at.point(carD - half), f = at.point(carD + half);
-  return { ...p, carD, half, back: [b.x, b.y] as [number, number], front: [f.x, f.y] as [number, number] };
+  return { ...p, carD, half, back: [b.x, b.y] as [number, number], front: [f.x, f.y] as [number, number], backWay: b.way, frontWay: f.way };
 }

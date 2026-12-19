@@ -4,13 +4,13 @@
 
 use crate::track::net::PathEntry;
 use super::capacity::ResKind;
-use super::net::{path_edge, EdgeData, Extra, Issue, LineData, Network, NodeData, PlatformAt, StationData, Weekend, Where};
+use super::net::{path_edge, EdgeData, Extra, Issue, LineData, Network, NodeData, PlatformAt, StationData, Weekend};
 #[cfg(test)]
 use super::net::RoutedBack;
 use super::lv::Lv;
 use super::moves::Move;
 use super::params::*;
-use super::service::{Service, ServiceDirty};
+use super::service::{LineSvc, Service, ServiceDirty};
 
 // the track-level modules the methods name as `super::x`, now one level down
 use super::{
@@ -28,6 +28,7 @@ mod reroute;
 mod settle;
 
 pub use history::HistoryMode;
+pub(crate) use history::KeptTrial;
 pub use impact::{to_triples as impact_triples, Impact, LineImpact};
 pub(crate) use ops::{cluster_spread_ops, edge_set_in, merge_dirty};
 #[cfg(test)]
@@ -56,6 +57,8 @@ pub enum Op {
     Edge { id: u32, data: Option<EdgeData> },
     Station { node: u32, data: Option<StationData> },
     Line { id: u32, data: Option<LineData> },
+    /// An inverse's line, put back verbatim as stored (R102).
+    RestoreLine { id: u32, data: Option<LineData> },
     TrainCounts { id: u32, trains: Option<[u32; ROWS]>, tph: [f32; ROWS] },
     /// T-625: set a line's headways in seconds per level (`None`: counts set by hand) with the
     /// counts it starts from; the settle then keeps the counts to the headways.
@@ -222,6 +225,7 @@ fn rates_print(r: &Option<LineRates>) -> u64 {
 /// of clicks is worked out as one edit; `later` counts the clicks after the first, `run` is on each one's undo entry.
 struct Owed {
     t: super::net::Touch,
+    stored_stops: Vec<std::sync::OnceLock<Option<Box<LineSvc>>>>,
     der: super::net::Derived,
     first: usize,
     trains: bool,
@@ -384,11 +388,19 @@ pub struct EditResult {
     pub charge: f64,
 }
 
+#[derive(Default)]
+pub(super) struct StopMemo {
+    pub(super) pick: Option<((u32, u32, bool, bool), Result<super::wasm::platforms::StopPick, Option<(u32, u32)>>)>,
+    pub(super) outcome: Option<(super::wasm::platforms::CommitKey, super::wasm::platforms::CommitOutcome)>,
+}
+
 pub struct TrackWorld {
     /// Returns to retry once the load's mend has laid its crossovers.
     pub(super) load_routed: Vec<u32>,
+    /// Stations to report once the load's repairs finish.
+    pub(super) load_no_passing: Vec<u32>,
     pub(super) order_table: Option<Box<super::wasm::order_table::HopTable>>,
-    pub(super) stop_pick: Option<((u32, u32, bool, bool), Option<super::runs::Runs>)>,
+    pub(super) stop_memo: StopMemo,
     pub net: Network,
     pub svc: Service,
     /// T-4552: the 90 s gap between lines at shared stops (`gap_pass`), and the waits from real gaps (`span::gaps`), run. On

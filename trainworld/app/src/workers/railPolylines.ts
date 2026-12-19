@@ -1,14 +1,15 @@
 // T-5473: the sim's drawn geometry (`TrackApi.rail_polylines`, `line_polylines`, `stop_stand_points`; the layouts in
 // notes/T-5473-s5a.md) read for the clock worker: every rail, a line's entries over single-lead crossovers, and the
 // rows the I5 invariant checks.
+import { LANE_ONE } from "../map/networkTypes";
 import type { Frame } from "../game/frame";
 import type { InvariantBreak } from "./protocolState";
 import { axisAngle } from "../map/bandConstants";
-import { sameBytes } from "../same";
+import { sameBytes, sameNumbers } from "../same";
 import type { DrawnLineRow, LineRails } from "./protocol";
 
 /** Numbers per rail row, line entry row and stand row, and per point (`TrackApi.polyline_strides`). */
-export const RAIL_STRIDE = 11, LINE_STRIDE = 17, STAND_STRIDE = 16, PT_STRIDE = 3, LINE_PT_STRIDE = 6;
+export const RAIL_STRIDE = 11, LINE_STRIDE = 17, STAND_STRIDE = 16, PT_STRIDE = 3, LINE_PT_STRIDE = 7;
 /** `line_polylines` row flags (the sim's `LINE_*`): faded (no train runs it yet), blueprint, a turn leg off the spines, a
  * terminal platform past a spine's end, an alt end, on the middle of a double's two rails, and (T-6004, track-rules E19)
  * a stroke row, drawing the routed rows that name it */
@@ -28,10 +29,68 @@ export function packed(buf: Float64Array, stride: number, pointStride = PT_STRID
   return { n, row: (k: number) => 1 + k * stride, pt: (i: number) => p0 + i * pointStride };
 }
 
+/** T-6966: `[n, edges(n), rows...]` tail appended by `dry_click` (`put_tail`) after `prefix` numbers, or null. */
+export function pathTail(data: Float64Array, prefix: number): { edges: Float64Array; rows: Float64Array } | null {
+  if (data.length <= prefix) return null;
+  const n = data[prefix], rowStart = prefix + 1 + n;
+  if (rowStart > data.length) return null;
+  return { edges: data.subarray(prefix + 1, rowStart), rows: data.subarray(rowStart) };
+}
+
+/** The rows a line is drawn with: ungrouped routed rows (`drawnBy < 0`), then its E19 stroke rows. */
+export function drawnRows(lr: LineRails): DrawnLineRow[] {
+  return [...lr.rows.filter((q) => q.drawnBy < 0), ...lr.strokes];
+}
+
+export interface PairCrossover { row: DrawnLineRow; flip: boolean }
+
+/** Per `LINE_PAIR` stroke of `lr`, its member rows on another piece (crossovers folded into the pair),
+ * one per piece (running over `LINE_FADED`), with whether the row's points run opposite to the pair's. */
+export function pairCrossovers(lr: LineRails): Map<DrawnLineRow, PairCrossover[]> {
+  const out = new Map<DrawnLineRow, PairCrossover[]>();
+  const byPair = new Map<DrawnLineRow, Map<number, PairCrossover>>();
+  for (const row of lr.rows) {
+    const pair = lr.strokes[row.drawnBy];
+    if (!pair || !(pair.flags & LINE_PAIR) || row.piece === pair.piece) continue;
+    let seen = byPair.get(pair);
+    if (!seen) byPair.set(pair, (seen = new Map()));
+    const prev = seen.get(row.piece);
+    if (prev && (!(prev.row.flags & LINE_FADED) || (row.flags & LINE_FADED))) continue;
+    let flip = false;
+    if (row.pts.length >= 6 && pair.pts.length >= 6) {
+      const pn = pair.pts.length - 3, rn = row.pts.length - 3;
+      const ax = pair.pts[0], ay = pair.pts[1], bx = pair.pts[pn], by = pair.pts[pn + 1];
+      const r0x = row.pts[0], r0y = row.pts[1], r1x = row.pts[rn], r1y = row.pts[rn + 1];
+      flip = Math.hypot(r0x - ax, r0y - ay) + Math.hypot(r1x - bx, r1y - by)
+        > Math.hypot(r1x - ax, r1y - ay) + Math.hypot(r0x - bx, r0y - by);
+    }
+    const entry: PairCrossover = { row, flip };
+    if (prev) {
+      const list = out.get(pair)!;
+      list[list.indexOf(prev)] = entry;
+    } else {
+      let list = out.get(pair);
+      if (!list) out.set(pair, (list = []));
+      list.push(entry);
+    }
+    seen.set(row.piece, entry);
+  }
+  return out;
+}
+
 /** A piece's rails in the sim's plane (x, y, height each, a to b): its tracks in id order (`ClockEdge.offsets`' order)
  * and their keys, `order`: per slot from the left looking a to b (the sim's), its track's index in them, and its
  * single-lead links, each with whether it is built (both its pieces are). */
 export interface PlaneRails { tracks: Float64Array[]; keys: number[]; order: number[]; leads: Float64Array[]; leadBuilt: boolean[] }
+
+const samePaths = (a: Float64Array[], b: Float64Array[]) =>
+  a.length === b.length && a.every((p, i) => sameBytes(p, b[i]));
+
+export function sameRails(a: PlaneRails, b: PlaneRails): boolean {
+  return sameNumbers(a.keys, b.keys) && sameNumbers(a.order, b.order) &&
+    a.leadBuilt.length === b.leadBuilt.length && a.leadBuilt.every((built, i) => built === b.leadBuilt[i]) &&
+    samePaths(a.tracks, b.tracks) && samePaths(a.leads, b.leads);
+}
 
 /** `rail_polylines` by piece. */
 export function railsByPiece(buf: Float64Array): Map<number, PlaneRails> {
@@ -127,22 +186,20 @@ export function linesById(buf: Float64Array): Map<number, Float64Array> {
   return out;
 }
 
-/** Line ids whose packed rows differ between `kept` and `fresh` under `sameBytes` (missing on either side counts as different). */
-export function linesDiffer(kept: ReadonlyMap<number, Float64Array>, fresh: ReadonlyMap<number, Float64Array>): number[] {
+export function linesDiffer(kept: ReadonlyMap<number, LineRails>, fresh: ReadonlyMap<number, Float64Array>, ids: Uint32Array): number[] {
   const out: number[] = [];
-  for (const [id, b] of fresh) if (!sameBytes(kept.get(id), b)) out.push(id);
-  for (const id of kept.keys()) if (!fresh.has(id)) out.push(id);
+  for (const id of ids) if (!sameBytes(kept.get(id)?.key, fresh.get(id))) out.push(id);
   return out;
 }
 
-/** T-5854: one line's packed rows (`linesById`) as the map draws them, each row's points made local by `local` and laid a
+/** T-5854: one line's packed rows (`linesById`) as the map draws them, each row's points in world units and laid a
  * to b (the sim sends them in travel order); T-6004: its routed rows and its stroke rows apart. */
-export function lineRailsOf(buf: Float64Array, local: (p: Float64Array) => Float32Array): LineRails {
+export function lineRailsOf(buf: Float64Array, world: (p: Float64Array) => Float64Array): LineRails {
   const rows: DrawnLineRow[] = [], strokes: DrawnLineRow[] = [];
   for (const { pts, run, entry, piece, key, dir, from, to, flags, appEntry, stretch, branch, drawnBy } of lineEntryRows(buf)) {
     const n = pts.length / LINE_PT_STRIDE, ab = new Float64Array(n * PT_STRIDE);
     const across = new Float32Array(n);
-    let lane: number | Uint8Array = 0;
+    let lane: number | Uint8Array = 0, mid: Float32Array | undefined;
     for (let i = 0; i < n; i++) {
       const j = (dir === 1 ? n - 1 - i : i) * LINE_PT_STRIDE;
       ab[i * PT_STRIDE] = pts[j];
@@ -150,13 +207,14 @@ export function lineRailsOf(buf: Float64Array, local: (p: Float64Array) => Float
       ab[i * PT_STRIDE + 2] = pts[j + 2];
       // Local Mercator flips y. Subtracting local Float32 positions loses the normal far from the anchor.
       across[i] = axisAngle(pts[j + 4], -pts[j + 5]);
-      const v = Math.round(255 * pts[j + 3]);
+      const m = pts[j + 6];
+      if (m) (mid ??= new Float32Array(n))[i] = m;
+      const v = Math.min(255, Math.round(LANE_ONE * pts[j + 3]));
       if (!i) lane = v;
       else if (typeof lane === "number" && lane !== v) lane = new Uint8Array(n).fill(lane, 0, i);
       if (typeof lane !== "number") lane[i] = v;
     }
-    const points = local(ab);
-    (flags & LINE_STROKE ? strokes : rows).push({ run, entry, piece, key, dir, from, to, flags, appEntry, stretch, branch, drawnBy, lane, across, pts: points });
+    (flags & LINE_STROKE ? strokes : rows).push({ run, entry, piece, key, dir, from, to, flags, appEntry, stretch, branch, drawnBy, lane, across, mid, pts: world(ab) });
   }
   return { key: buf, rows, strokes };
 }
@@ -193,17 +251,18 @@ function distTo(x: number, y: number, pts: Float64Array): number {
 /** One I5 break, as `TrackApi.check_invariants_*` reports them (`InvariantBreak` but for its line's name). */
 export interface I5Break extends Omit<InvariantBreak, "name"> { inv: "I5"; line: number; cause: string }
 
-type ChainRow = Pick<DrawnLineRow, "run" | "branch" | "entry">;
+type ChainRow = Pick<DrawnLineRow, "run" | "branch" | "entry" | "piece">;
 export function consecutiveRows(p: ChainRow, q: ChainRow) {
-  return p.run === q.run && p.branch === q.branch && q.entry === p.entry + 1;
+  return p.run === q.run && p.branch === q.branch && (q.entry === p.entry + 1 || (q.entry === p.entry && q.piece === p.piece));
 }
 
 /** I5 over `line_polylines` (`lines`) and `stop_stand_points` (`stands`), on the routed rows (T-6004: stroke rows left
  * out): consecutive entries of one chain (same line, run and branch) that end and start more than `I5_JOIN_M` apart,
- * branches with neither end node on a spine of their line, and stand points more than `I5_STAND_M` off every polyline of
- * their line. */
+ * branches with neither end node on a spine of their line, and stand points more than `I5_STAND_M` off their line's
+ * routed rows on their own piece. */
 export function i5Breaks(lines: Float64Array, stands: Float64Array, frame: Frame): I5Break[] {
-  const rows = lineEntryRows(lines).filter((q) => !(q.flags & LINE_STROKE)), out: I5Break[] = [], byLine = new Map<number, LineEntryRow[]>();
+  const rows = lineEntryRows(lines).filter((q) => !(q.flags & LINE_STROKE)), out: I5Break[] = [];
+  const byLine = new Map<number, Map<number, LineEntryRow[]>>();
   // a row's first and last point
   const ends = (q: LineEntryRow): [number, number, number, number] | null => {
     if (q.pts.length < LINE_PT_STRIDE) return null;
@@ -213,9 +272,12 @@ export function i5Breaks(lines: Float64Array, stands: Float64Array, frame: Frame
   const spineNodes = new Map<number, Set<number>>();
   const branches: { line: number; run: number; branch: number; first: LineEntryRow; lastB: number }[] = [];
   for (let k = 0; k < rows.length; k++) {
-    const q = rows[k], v = byLine.get(q.line);
+    const q = rows[k];
+    let pieces = byLine.get(q.line);
+    if (!pieces) byLine.set(q.line, (pieces = new Map()));
+    const v = pieces.get(q.piece);
     if (v) v.push(q);
-    else byLine.set(q.line, [q]);
+    else pieces.set(q.piece, [q]);
     if (q.branch === -1) {
       let s = spineNodes.get(q.line);
       if (!s) spineNodes.set(q.line, (s = new Set()));
@@ -242,7 +304,8 @@ export function i5Breaks(lines: Float64Array, stands: Float64Array, frame: Frame
     }
   }
   for (const s of standRows(stands)) {
-    const d = Math.min(...(byLine.get(s.line) ?? []).map((r) => distTo(s.x, s.y, r.pts)));
+    let d = Infinity;
+    for (const r of byLine.get(s.line)?.get(s.piece) ?? []) d = Math.min(d, distTo(s.x, s.y, r.pts));
     if (!(d <= I5_STAND_M)) out.push({ inv: "I5", line: s.line, node: s.node, cause: "stand off its line", at: frame.toLonLat(s.x, s.y),
       size: Number.isFinite(d) ? { value: d, unit: "m" } : undefined, detail: `run ${s.run} stop ${s.stop} stands ${Number.isFinite(d) ? d.toFixed(1) : "?"} m off its line (piece ${s.piece})` }); // i18n-ignore: dev only
   }

@@ -1,7 +1,7 @@
 """Run a GPT-6.3 Astra (Codex CLI) dev agent on a brief in its own worktree, mirroring claude_agent.py (T-6231).
 
     venv\\Scripts\\python.exe trainworld/tools/codex_agent.py run <name> --brief <file> [--task T-1234]
-        [--tree <tree>] [--new-tree] [--model gpt-6.3-astra] [--effort low|medium|high]
+        [--tree <tree>] [--new-tree] [--model astra] [--effort low|medium|high]
         [--game <city|file.save>] [--timeout MIN] [--dry-run]
     venv\\Scripts\\python.exe trainworld/tools/codex_agent.py start <name> --brief <file> ...
     venv\\Scripts\\python.exe trainworld/tools/codex_agent.py resume <name> [--note "what changed"] [--timeout MIN]
@@ -284,7 +284,6 @@ def run(a):
             ("codex.jsonl", "codex-stderr.txt", "last.md", "codex-wrapup.jsonl", "codex-wrapup-last.md",
              "codex-wrapup-stderr.txt", "codex-perm.jsonl", "codex-perm-stderr.txt", "codex-perm-last.md",
              "report.md", question.QUESTION, question.REPLY),
-            a.note,
         )
     state["hook"] = True
     gemini_agent.save_json(state_path, state)
@@ -320,7 +319,7 @@ def run(a):
 
         warn_at, until, stop = worker_clock.times(t0, a.timeout)
         run_env = gemini_agent.worker_env(
-            run_dir, tree, a.game, task=a.task, pool=getattr(a, "pool", None), question=run_dir / question.QUESTION,
+            run_dir, tree, task=a.task, pool=getattr(a, "pool", None), question=run_dir / question.QUESTION,
         )
         run_env["TW_WORKER_WARN_AT"] = str(warn_at)
         run_env["TW_WORKER_DEADLINE"] = str(until)
@@ -396,7 +395,8 @@ def run(a):
                 break
             raw = last_path.read_text(encoding="utf-8", errors="replace") if last_path.is_file() else ""
             done, text = parse_result(rc, raw, events_info, stderr_text)
-            held = done and (reports.report_refusal(text) or gemini_agent.report_held(tree, say))
+            held = done and (reports.report_refusal(text) or gemini_agent.report_held(
+                tree, say, state, text=text, run_dir=run_dir, kind="codex"))
             if held:
                 say("report held: %s" % held.splitlines()[0])
                 holds.append(held)
@@ -536,7 +536,7 @@ def _add_codex_args(s):
 
 def main():
     a = gemini_agent.parse_agent_cli(
-        __doc__, default_model=codex_audit.DEFAULT_MODEL, add_extra=_add_codex_args, say=True,
+        __doc__, default_model=codex_audit.DEFAULT_MODEL, add_extra=_add_codex_args, say=True, diagnosis_models=(),
     )
     if a.cmd in ("start", "run"):
         return start(a) if a.cmd == "start" else run(a)

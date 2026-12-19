@@ -5,11 +5,12 @@ import { STATIONS_ZOOM } from "../map/stationGeometry";
 import { locatePoints } from "../ui/locate";
 import { gameStamp, queryClock, SKIPPED_QUERY } from "../workers/clockClient";
 import { display, lineDraft, selection, stopEditing, tool, troubleOpen } from "./ui";
-import { stopLabel, world } from "./world";
+import { greatCircleM } from "./frame";
+import { stationsByNum, stopLabel, world } from "./world";
 import type { WorldView } from "./types";
 
 type Point = { lng: number; lat: number };
-export type RouteFault = { reason: number; from: number; to: number; metres: number; ends: Point[] };
+export type RouteFault = { line: number; reason: number; from: number; to: number; metres: number; ends: Point[] };
 type RefusedStop = { line: number; station: number };
 type Answer = { lines: Map<number, RouteFault>; refusal?: { stop: RefusedStop; fault: RouteFault } };
 const empty: Answer = { lines: new Map() };
@@ -39,8 +40,28 @@ export function showFault(f: RouteFault) {
   locatePoints(f.ends, 15, STATIONS_ZOOM);
 }
 
+export const REASON = { gap: 1, oneWay: 2, noTurn: 3, byCrossover: 4, byReversal: 5 } as const;
+
+export function brokenIssueText(issue: string | undefined, tram?: boolean) {
+  if (issue === "NoLapBack") return t("lineInspector.brokenNoLap");
+  if (issue === "NoWayBack") return t("lineInspector.brokenNoTurn", { vehicle: tram ? "tram" : "train" });
+  return t("lineInspector.brokenNoRoute");
+}
+
 export function faultText(w: WorldView, f: RouteFault) {
-  return t("routeFault.between", { from: stopLabel(w, String(f.from)), to: stopLabel(w, String(f.to)) });
+  const stations = stationsByNum(w);
+  function distance(id: number, end: Point) {
+    const stop = stations.get(id);
+    return stop ? greatCircleM(stop.lng, stop.lat, end.lng, end.lat) : Infinity;
+  }
+  const nearest = f.from === f.to || distance(f.from, f.ends[0]) <= distance(f.to, f.ends[1]) ? f.from : f.to;
+  const station = stopLabel(w, String(nearest));
+  if (f.reason === REASON.oneWay) return t("routeFault.wrongWayNear", { station });
+  if (f.reason === REASON.noTurn) {
+    const vehicle = w.lineStats[String(f.line)]?.tram ? "tram" : "train";
+    return t("routeFault.noTurnNear", { station, vehicle });
+  }
+  return t("routeFault.near", { station });
 }
 
 // A later stop click can arrive before the worker refuses the first.
@@ -92,14 +113,13 @@ export function startRouteFaults() {
   let framed: typeof refusedStop.value = null;
   effect(() => {
     const open = troubleOpen.value, refused = refusedStop.value;
-    // While Issues is open the selection is already covered by the batch.
-    const line = open ? refused?.line ?? null : markedLine.value;
+    const line = refused?.line ?? markedLine.value;
     const w = (open || line !== null) && version.value !== undefined ? world.peek() : null;
     const lines: number[] = [];
     if (w && open) {
       for (const l of w.save.lines) if (w.lineStats[l.id]?.status === "broken") lines.push(l.num);
     }
-    if (w && line !== null && (refused || w.lineStats[String(line)]?.status === "broken") && !lines.includes(line)) lines.push(line);
+    if (w && line !== null && !lines.includes(line)) lines.push(line);
     if (!lines.length) {
       answer.value = empty;
       return;
@@ -112,10 +132,10 @@ export function startRouteFaults() {
       for (let i = 0; i < d.length; i += 9) {
         const line = d[i];
         const fault: RouteFault = {
-          reason: d[i + 1], from: d[i + 2], to: d[i + 3], metres: d[i + 4],
+          line, reason: d[i + 1], from: d[i + 2], to: d[i + 3], metres: d[i + 4],
           ends: [{ lng: d[i + 5], lat: d[i + 6] }, { lng: d[i + 7], lat: d[i + 8] }],
         };
-        // A trial can find an existing gap first. Only a gap to the refused stop is map-only.
+        // A trial can find an existing fault first. Only a fault on the refused stop is map-only.
         if (refused?.line === line && (fault.from === refused.station || fault.to === refused.station)) {
           next.refusal = { stop: refused, fault };
         } else next.lines.set(line, fault);

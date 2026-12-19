@@ -1,6 +1,5 @@
-"""One cached Overpass request (T-142: airport terminals, medical facilities). The answer is kept
-in `data/raw/<name>.json.gz` (older caches: `.json`, read as they are); delete it to refetch. Data
-(c) OpenStreetMap contributors, ODbL."""
+"""OSM element caches and polygon geometry. Campus outlines and extra car ferry ways
+also use the Overpass request helpers. Data (c) OpenStreetMap contributors, ODbL."""
 import gzip
 import json
 import os
@@ -17,12 +16,6 @@ UA = {"User-Agent": "trainworld-pipeline/0.1 (rail game data build; python-reque
 OVERPASS = ["https://overpass.private.coffee/api/interpreter", "https://overpass-api.de/api/interpreter",
             "https://overpass.kumi.systems/api/interpreter", "https://maps.mail.ru/osm/tools/overpass/api/interpreter"]
 STATUS = "https://overpass-api.de/api/status"
-
-
-def bbox_of(geom, pad=0.0):
-    """Overpass's (south, west, north, east) for a lon/lat geometry."""
-    w, s, e, n = geom.bounds
-    return (round(s - pad, 4), round(w - pad, 4), round(n + pad, 4), round(e + pad, 4))
 
 
 def cache_path(name):
@@ -60,19 +53,24 @@ def write_cache(name, data):
         os.remove(plain)
 
 
+def post_query(url, q, timeout):
+    # Requests raises RequestException for invalid JSON too, so decoding belongs inside the attempt.
+    r = requests.post(url, data={"data": q}, headers=UA, timeout=timeout)
+    return r, r.json() if r.status_code == 200 else None
+
+
 def query(name, q):
     """The answer to one Overpass query, from the first server in OVERPASS that gives one (up to 6 tries, each
     server in turn); `name` labels the messages."""
     for attempt in range(6):
         url = OVERPASS[attempt % len(OVERPASS)]
         try:
-            r = requests.post(url, data={"data": q}, headers=UA, timeout=600)
+            r, data = post_query(url, q, timeout=600)
         except requests.RequestException as ex:
             print(f"  {name}: {url} failed ({ex}); retrying", flush=True)
             time.sleep(10)
             continue
         if r.status_code == 200:
-            data = r.json()
             if data.get("remark", "").lower().startswith("runtime error"):
                 print(f"  {name}: {data['remark']}", flush=True)
                 time.sleep(30)
@@ -87,14 +85,6 @@ def query(name, q):
         # a 504 is the server's gateway giving up, not a rate limit: try the next server soon
         time.sleep(30 if r.status_code == 429 else 10)
     raise SystemExit(f"{name}: Overpass failed")
-
-
-def fetch(name, q):
-    if cache_path(name):
-        return read_cache(name)
-    data = query(name, q)
-    write_cache(name, data)
-    return data
 
 
 def polygon(el):

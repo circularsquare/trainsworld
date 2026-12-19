@@ -38,7 +38,7 @@ import { fractionAlong, pointAlong } from "./stationSnap";
 import { editsSentCount } from "../game/pending";
 import { gameStamp, queryClock, SKIPPED_QUERY } from "../workers/clockClient";
 import { stopClick } from "../game/routeFaults";
-import { hoverStop, hoverTier } from "./lineToolAhead";
+import { hasHoverPlatform, hoverPlatform, hoverStop, hoverTier, hoverVia, type PathTarget } from "./lineToolAhead";
 import { pointerRead } from "../workers/oneRead";
 import { tagLines } from "./labelLayout";
 import type { Overlay } from "./overlay";
@@ -65,6 +65,8 @@ export type StopTier =
   | "port"
   /** track joins it to the line, but one-way track direction blocks it (T-5193) */
   | "oneWay"
+  /** no room for the crossovers needed to reach it (T-6932) */
+  | "room"
   /** adding it makes the line's trains reverse at a station where they did not (T-797) */
   | "reverse"
   /** the first stop, where a right click closes the line into a loop (T-798) */
@@ -92,7 +94,7 @@ const REASON_MS = 4000;
 const LONG_PRESS_MS = 500;
 const PRESS_SLOP_PX = 8;
 /** the tiers a plain click refuses */
-const NO_CLICK_TIERS: ReadonlySet<StopTier> = new Set(["cut", "tram", "port", "oneWay"]);
+const NO_CLICK_TIERS: ReadonlySet<StopTier> = new Set(["cut", "tram", "port", "oneWay", "room"]);
 /** the tiers whose right click does something */
 const LOOP_TIERS: ReadonlySet<StopTier> = new Set(["close", "open", "turn", "unturn"]);
 
@@ -107,12 +109,12 @@ export function sizeAt(zoom: number): number {
   return SIZE[SIZE.length - 1][1];
 }
 
-const TIER_NAMES: StopTier[] = ["on", "route", "reroute", "cut", "reverse", "close", "open", "turn", "unturn", "tram", "port", "oneWay"];
+const TIER_NAMES: StopTier[] = ["on", "route", "reroute", "cut", "reverse", "close", "open", "turn", "unturn", "tram", "port", "oneWay", "room"];
 
 /**
  * Bulk tiers from the clock worker (`TrackApi::marker_tiers` + `TrackApi::loop_tiers`, T-237, T-5794): per station node
- * `[node, tier, -1]`, tier 0 on, 1 route, 2 reroute, 3 cut, 5 close, 6 open, 7 turn, 8 unturn, 10 port (4 reverse, 9 tram
- * and 11 oneWay come from `clickPath` on hover). Passing `into` overlays `loop_tiers` onto an existing map.
+ * `[node, tier, -1]`, tier 0 on, 1 route, 2 reroute, 3 cut, 5 close, 6 open, 7 turn, 8 unturn, 10 port (4 reverse, 9 tram,
+ * 11 oneWay and 12 room come from `clickPath` on hover). Passing `into` overlays `loop_tiers` onto an existing map.
  */
 function tiersFrom(d: Float64Array, w: WorldView, into?: Map<string, StopTier>): Map<string, StopTier> {
   const byNum = new Map(w.save.stations.map((s) => [s.num, s.id]));
@@ -154,15 +156,19 @@ type Plat = CirclePlat;
 
 /** T-4773: `place` the platform's key (255: it names no track), `across` where it lies across the station in tracks,
  * growing to the right of the way side 0 runs; a side with several platforms has a button each, one on at most */
-function platsFrom(d: Float64Array, w: WorldView, nums?: ReadonlyMap<string, string>): Map<string, Plat[]> {
+function platsFrom(rows: Float64Array, dim: Float64Array | null, w: WorldView, nums?: ReadonlyMap<string, string>): Map<string, Plat[]> {
   const byNum = new Map(w.save.stations.map((s) => [s.num, s.id]));
   const out = new Map<string, Plat[]>();
-  for (let i = 0; i + 6 < d.length; i += 7) {
-    const id = byNum.get(d[i]);
-    if (id === undefined) continue;
-    const on = d[i + 3] === 1;
-    const num = on ? nums?.get(`${d[i]}/${d[i + 1]}/${d[i + 4]}`) : undefined;
-    (out.get(id) ?? out.set(id, []).get(id)!).push({ side: d[i + 1], heading: d[i + 2], on, place: d[i + 4], across: d[i + 5], pin: d[i + 6], num });
+  for (const d of [rows, dim]) {
+    if (!d) continue;
+    for (let i = 0; i + 6 < d.length; i += 7) {
+      const id = byNum.get(d[i]);
+      if (id === undefined) continue;
+      const on = d[i + 3] === 1;
+      const side = d[i + 1], place = d[i + 4], pin = d[i + 6];
+      const num = on || pin === 2 ? nums?.get(`${d[i]}/${side}/${pin === 2 ? ANY_PLACE : place}`) : undefined;
+      (out.get(id) ?? out.set(id, []).get(id)!).push({ side, heading: d[i + 2], on, place, across: d[i + 5], pin, num, against: d === dim });
+    }
   }
   return out;
 }
@@ -183,7 +189,7 @@ function platUsersFrom(d: Float64Array, w: WorldView): Map<string, number[]> {
 }
 
 /** In the order a click prefers when markers overlap: the stops, then the ones that can be added. */
-const RANK: Record<StopTier, number> = { on: 3, close: 3, open: 3, turn: 3, unturn: 3, route: 2, reroute: 1, reverse: 1, cut: 0, tram: 0, port: 0, oneWay: 0 };
+const RANK: Record<StopTier, number> = { on: 3, close: 3, open: 3, turn: 3, unturn: 3, route: 2, reroute: 1, reverse: 1, cut: 0, tram: 0, port: 0, oneWay: 0, room: 0 };
 
 export class StopMarkers {
   private box: HTMLDivElement;
@@ -237,7 +243,7 @@ export class StopMarkers {
   private platReach = new Map<string, [number, number, number, number]>();
   private platReachAsked = new Set<string>();
   private platReachStamp = "";
-  private hoverPlat: { id: string; side: number; place: number; px: number; py: number } | null = null;
+  private hoverPlat: { id: string; side: number; place: number; px: number; py: number; ghost: boolean } | null = null;
   /** T-5237: where the pointer last was on the map (CSS px), for a refused waypoint's reason */
   private pointer: { px: number; py: number } | null = null;
 
@@ -259,6 +265,7 @@ export class StopMarkers {
   private swallow = false;
   /** T-4984: mouse or touch press/drag on a waypoint dot, and active touch pointers */
   private viaPress: { via: LineVia; k: number; x: number; y: number; touch: boolean; pointerId: number } | null = null;
+  private clicked: string | null = null;
   private viaDrag: { via: LineVia; k: number; px: number; py: number; target: ViaHit | null } | null = null;
   private swallowVia = false;
   private fingers = new Set<number>();
@@ -300,6 +307,7 @@ export class StopMarkers {
       this.box.style.display = on ? "" : "none";
       if (!on || id === null || !w) {
         this.cancelViaDrag();
+        this.clicked = null;
         this.line = null;
         this.exact = false;
         this.visits = [];
@@ -320,6 +328,7 @@ export class StopMarkers {
       // lineDraft is set again after every stop edit with the same line: nothing to do then
       if (w === this.seenWorld && id === this.seenLine && this.line) return;
       const sameLine = id === this.seenLine && this.line !== null;
+      if (!sameLine) this.clicked = null;
       this.seenWorld = w;
       this.seenLine = id;
       this.line = w.save.lines.find((l) => l.num === id) ?? null;
@@ -442,12 +451,13 @@ export class StopMarkers {
       queryClock({ what: "linePlatforms", line }),
       exact ? queryClock({ what: "linePlatformUsers", line }) : Promise.resolve(null),
       exact ? queryClock({ what: "linePlatformVisits", line }) : Promise.resolve(null),
-    ]).then(([d, u, pv]) => {
+      exact ? queryClock({ what: "linePlatformsAgainst", line }) : Promise.resolve(null),
+    ]).then(([d, u, pv, dim]) => {
       if (!d || asked !== this.platAsked || world.peek() !== w || this.line?.num !== line) return;
       const st = w.lineStats[lineId];
       const flip = exact && lineDrawnReversed(stops, w, !!st?.loop);
       const nums = exact && pv && st?.visits?.length ? platNumbers(exactRows(st.visits, flip), pv) : undefined;
-      this.plats = platsFrom(d, w, nums);
+      this.plats = platsFrom(d, dim, w, nums);
       this.platUsers = u ? platUsersFrom(u, w) : new Map();
       for (const [k, g] of this.platGuess) if (k.startsWith(`${line}:`) && g.n === 0 && g.asked <= asked) this.platGuess.delete(k);
       this.place();
@@ -459,11 +469,12 @@ export class StopMarkers {
   private buttonsFor(id: string, tier: StopTier): Plat[] | null {
     if ((!this.exact && !platformButtons.peek()) || NO_CLICK_TIERS.has(tier)) return null;
     const rows = this.plats.get(id);
-    if (rows && (viaTap.peek() || stopRowAdd.peek())) return rows.filter(p => p.place !== ANY_PLACE);
+    if (rows && (viaTap.peek() || stopRowAdd.peek())) return rows.filter(p => !p.against && p.place !== ANY_PLACE);
     return rows ?? null;
   }
 
   private platOn(id: string, p: Plat): boolean {
+    if (p.against) return false;
     return this.line ? this.platGuess.get(`${this.line.num}:${id}/${p.side}/${p.place}`)?.on ?? p.on : p.on;
   }
 
@@ -500,7 +511,9 @@ export class StopMarkers {
     return stamp;
   }
 
-  private platReachOf(id: string, side: number, place: number): boolean | undefined {
+  private platReachOf(id: string, p: Plat): boolean | undefined {
+    if (p.against) return false;
+    const { side, place } = p;
     this.syncPlatReach();
     const r = this.platReach.get(`${id}/${side}/${place}`);
     return r && r[0] === 1;
@@ -512,38 +525,71 @@ export class StopMarkers {
   }
 
   /** T-5237: a refused platform's hover gives the same reason as the click. */
-  private platWhy(id: string, side: number, place: number): string {
+  private platWhy(id: string, p: Plat): string {
+    if (p.against) return t("stopMarkers.wrongWay");
+    const { side, place } = p;
     const r = this.platReach.get(`${id}/${side}/${place}`);
     return r?.[0] === 2 ? noRoomForCrossovers(r[1], r[2]) : r?.[0] === 3 ? t("issues.tramTrack") : t("stopMarkers.platNoRoute");
   }
 
-  /** Give the hovered button priority and let edits through between the other buttons' dry clicks. */
+  private recordPlatReach(id: string, side: number, place: number, key: string, line: number, stamp: string, d: Float64Array | null | undefined) {
+    if (!d || this.line?.num !== line || this.syncPlatReach() !== stamp) return;
+    this.platReachAsked.add(key);
+    if (d.length >= 6) {
+      this.platReach.set(key, [d[2], d[3], d[4], d[5]]);
+      if (d[2] !== 1) this.place();
+      const hp = this.hoverPlat;
+      if (hp?.id === id && hp.side === side && hp.place === place && this.reasonFor === null) {
+        this.showTag(this.words(hp.id, hp.side, hp.place), hp.px, hp.py);
+      }
+    }
+    this.askPlatReach(id);
+  }
+
+  /** One owner for platform circle reads: hovered button first (with `path` when it can show a ghost), then the rest. */
   private askPlatReach(id: string) {
     if (!this.line || this.hoverPlat?.id !== id) return;
-    this.syncPlatReach();
+    const stamp = this.syncPlatReach();
+    const line = this.line.num;
     const keyOf = (p: Pick<Plat, "side" | "place">) => `${id}/${p.side}/${p.place}`;
-    const button = this.plats.get(id)?.find((p) => !this.platReachAsked.has(keyOf(p)));
-    if (!button) return;
+    const h = this.hoverPlat;
+    const rows = this.plats.get(id);
+    const hovered = rows?.find((p) => p.side === h.side && p.place === h.place);
+    if (!hovered || hovered.against) return;
+    if (h.ghost && !hasHoverPlatform(line, Number(id), h.side, h.place)) {
+      const key = keyOf(hovered);
+      hoverPlatform(line, Number(id), h.side, h.place, (d) =>
+        this.recordPlatReach(id, h.side, h.place, key, line, stamp, d),
+      );
+      return;
+    }
+    const nextButton = () => {
+      const hp = this.hoverPlat;
+      if (!hp || hp.id !== id) return;
+      const rs = this.plats.get(id);
+      const cur = rs?.find((p) => p.side === hp.side && p.place === hp.place);
+      if (!cur || cur.against) return;
+      const unasked = (p: Plat) => !p.against && !this.platReachAsked.has(keyOf(p));
+      return unasked(cur) ? cur : rs?.find(unasked);
+    };
+    if (!nextButton()) return;
     pointerRead.ask(() => {
       if (!this.line || this.hoverPlat?.id !== id) return;
-      const stamp = this.syncPlatReach();
+      const curStamp = this.syncPlatReach();
+      const curLine = this.line.num;
+      const hp = this.hoverPlat;
+      if (hp.ghost && !hasHoverPlatform(curLine, Number(id), hp.side, hp.place)) {
+        this.askPlatReach(id);
+        return;
+      }
       // An edit can clear the answers while we wait for the pointer slot.
-      const next = this.platReachAsked.has(keyOf(this.hoverPlat)) ? button : this.hoverPlat;
+      const next = nextButton();
+      if (!next) return;
       const { side, place } = next;
       const key = keyOf(next);
       this.platReachAsked.add(key);
-      const line = this.line.num;
-      return queryClock({ what: "platformReach", line, station: Number(id), side, place }).then((d) => {
-        if (!d || this.line?.num !== line || this.syncPlatReach() !== stamp) return;
-        if (d.length === 6) {
-          this.platReach.set(key, [d[2], d[3], d[4], d[5]]);
-          if (d[2] !== 1) this.place();
-          const hp = this.hoverPlat;
-          if (hp?.id === id && hp.side === side && hp.place === place && this.reasonFor === null) {
-            this.showTag(this.words(hp.id, hp.side, hp.place), hp.px, hp.py);
-          }
-        }
-        this.askPlatReach(id);
+      return queryClock({ what: "platformReach", line: curLine, station: Number(id), side, place }).then((d) => {
+        this.recordPlatReach(id, side, place, key, curLine, curStamp, d);
       });
     }, "map");
   }
@@ -847,17 +893,18 @@ export class StopMarkers {
       }
       const isOn = this.platOn(id, p);
       const any = p.place === ANY_PLACE;
-      const label = any ? t("stopMarkers.anyLetter") : isOn && this.exact ? p.num : undefined;
+      const via = p.pin === 2 && this.plats.get(id)?.some(q => q.side === p.side && q.place === ANY_PLACE && this.platOn(id, q));
+      const picked = isOn || via;
+      const label = any ? t("stopMarkers.anyLetter") : picked && this.exact ? p.num : undefined;
       const sameUsers = this.exact ? (this.platUsers.get(item.key) ?? []) : [];
       const oppUsers = this.exact && p.side < 2 ? (this.platUsers.get(`${id}/${1 - p.side}/${p.place}`) ?? []) : [];
-      const discouraged = this.exact && !isOn && oppUsers.length > 0 && sameUsers.length === 0;
+      const discouraged = this.exact && !picked && oppUsers.length > 0 && sameUsers.length === 0;
       // Highlight only the hovered circle when hovering on the map, or all circles of a station hovered from the list
       const isHot = this.hotPlat !== null ? this.hotPlat === item.key : lit.has(id);
-      const reach = isOn ? true : this.platReachOf(id, p.side, p.place);
-      const unreachable = reach === false;
-      const tierCls = isOn ? "" : unreachable ? " cut" : tier === "reroute" || tier === "reverse" ? " " + tier : "";
+      const unreachable = !picked && this.platReachOf(id, p) === false;
+      const tierCls = picked ? " on" : unreachable ? " cut" : tier === "reroute" || tier === "reverse" ? " " + tier : "";
       const auto = isOn && (any || p.pin === 0);
-      const cls = "plat-btn" + (isOn ? " on" : "") + (auto ? " auto" : "") + (discouraged && !unreachable ? " discouraged" : "") + tierCls + (any ? " any" : label ? " numbered" : "") + (isHot ? " hot" : "");
+      const cls = "plat-btn" + tierCls + (via ? " via" : "") + (auto ? " auto" : "") + (discouraged && !unreachable ? " discouraged" : "") + (any ? " any" : label ? " numbered" : "") + (isHot ? " hot" : "");
       if (pm.cls !== cls) pm.el.className = pm.cls = cls;
       if (!pm.shown) {
         pm.el.style.display = "";
@@ -869,7 +916,7 @@ export class StopMarkers {
       pm.y = item.y;
       pm.d = item.d;
       pm.z = baseZ;
-      pm.el.style.zIndex = String(isHot ? 999 : baseZ + (isOn ? 1 : 0));
+      pm.el.style.zIndex = String(isHot ? 999 : baseZ + (picked ? 1 : 0));
       pm.el.style.setProperty("--pd", item.d.toFixed(1) + "px");
       pm.el.style.setProperty("--lv", levelColour(item.level));
       pm.el.style.transform = `translate(${item.x}px, ${item.y}px)`;
@@ -1104,14 +1151,14 @@ export class StopMarkers {
       const sameUsers = this.exact ? (this.platUsers.get(key) ?? []) : [];
       const oppUsers = this.exact && p.side < 2 ? (this.platUsers.get(`${id}/${1 - p.side}/${p.place}`) ?? []) : [];
       const isOn = this.platOn(id, p);
-      const reach = isOn ? true : this.platReachOf(id, p.side, p.place);
+      const reach = isOn ? true : this.platReachOf(id, p);
       const oppNote = this.exact && !isOn && reach !== false && oppUsers.length > 0 && sameUsers.length === 0 ? [t("stopMarkers.oppositeUsed")] : [];
       const pin = isOn ? (p.pin ?? -1) : -1;
       const pinNote = pin === 1 ? [t("exactStops.pinnedTip")] : pin === 0 ? [t("exactStops.autoTip")] : [];
       const action = isOn
         ? [...pinNote, t("stopMarkers.platformOff")]
         : reach === false
-          ? [this.platWhy(id, p.side, p.place)]
+          ? [this.platWhy(id, p)]
           : reach === true
             ? [t(this.platMoves(id, p.side, p.place) ? "stopMarkers.platformMove" : "stopMarkers.platformOn")]
             : [];
@@ -1140,6 +1187,7 @@ export class StopMarkers {
       case "tram": return [name, t("issues.tramTrack")];
       case "port": return [name, t("issues.portStop")];
       case "oneWay": return [name, t("stopMarkers.wrongWay")];
+      case "room": return [name, noRoomForCrossovers(hv?.[1] ?? -1, hv?.[2] ?? -1)];
       default: return [name, t("stopMarkers.noTrack")];
     }
   }
@@ -1168,12 +1216,21 @@ export class StopMarkers {
     say(notice, true);
   }
 
-  /** The pointer moved over the map: the hover tag, and the pointer cursor over a marker. Returns true when a marker, waypoint, or refusal tag claimed the pointer. */
-  hover(px: number, py: number, shift = false, onTrack: () => boolean = () => false): boolean {
+  leaveMap() {
+    this.clicked = null;
+    this.pointer = null;
+    pointerRead.drop("map");
+  }
+
+  /** A claimed pointer suppresses crossover hover, even when there is no path to draw. */
+  hover(px: number, py: number, shift = false): boolean | PathTarget {
     pointerRead.drop("map");
     this.hoverPlat = null;
     this.pointer = { px, py };
     const h = this.hit(px, py), id = h?.id ?? null;
+    const hitKey = h ? (h.side !== null ? `${h.id}/${h.side}/${h.place}` : h.id) : null;
+    if (hitKey !== this.clicked) this.clicked = null;
+    let target: PathTarget | null = null;
     // T-3981: hovering a pushed platform circle lights its station on the map and highlights only that circle
     const refusedHere = id !== null && this.reasonFor === id;
     const nextPlat = !refusedHere && h && h.side !== null ? `${h.id}/${h.side}/${h.place}` : null;
@@ -1185,11 +1242,11 @@ export class StopMarkers {
       this.place();
     }
     // T-4929, T-5143: over a waypoint's dot, its click; Shift held over track (or a circle in exact mode), or an armed
-    // exact-row waypoint button over any track, the click that adds one
-    const add = this.line && this.exact ? stopRowAdd.peek() : null;
+    // row waypoint button over any track, the click that adds one
+    const add = stopRowAdd.peek();
     const rowAdd = add?.mode === "rail" && add.line === this.line?.num ? add : null;
     if (rowAdd?.kind === "waypoint") {
-      const overTrack = onTrack();
+      const overTrack = this.viaTrack(px, py);
       this.map.getCanvas().style.cursor = overTrack ? "pointer" : "crosshair";
       if (this.reasonFor !== null) this.hideTag();
       if (overTrack) this.showTag(id !== null ? [this.names.get(id) ?? t("stopMarkers.station"), t("ferryDraw.addWay")] : [t("ferryDraw.addWay")], px, py);
@@ -1201,19 +1258,24 @@ export class StopMarkers {
       return true;
     }
     const via = id === null && this.line ? this.viaAt(px, py)?.via ?? null : null;
-    const shiftVia = shift && h?.place !== ANY_PLACE && !touchInput.peek() && this.line !== null && ((id === null && !via && onTrack()) || (id !== null && this.exact));
+    const shiftVia = shift && h?.place !== ANY_PLACE && !touchInput.peek() && this.line !== null;
+    const spot = shiftVia && id === null && !via ? this.viaTrack(px, py) : null;
     this.map.getCanvas().style.cursor = via ? "grab" : id ? "pointer" : "crosshair";
     if (id === null) {
       if (this.reasonFor !== null) return true;
       if (via) { this.showTag([t("stopMarkers.removeWaypoint"), t("ferryDraw.dragMove")], px, py); return true; }
-      if (shiftVia) { this.showTag([t("ferryDraw.addWay")], px, py); return true; }
+      if (spot && this.line) {
+        this.showTag([t("ferryDraw.addWay")], px, py);
+        return rowAdd ? true : hoverVia(this.line.num, spot);
+      }
       this.hideTag();
       return false;
     }
-    if (shiftVia) {
+    if (shiftVia && this.exact) {
       if (this.reasonFor !== null) this.hideTag();
       this.showTag([this.names.get(id) ?? t("stopMarkers.station"), t("ferryDraw.addWay")], px, py);
-      return true;
+      const viaSpot = this.viaTrack(px, py);
+      return viaSpot && this.line && !rowAdd ? hoverVia(this.line.num, viaSpot) : true;
     }
     if (rowAdd?.kind === "stop" && !NO_CLICK_TIERS.has(this.tierOf(id))) {
       if (this.reasonFor !== null && this.reasonFor !== id) this.hideTag();
@@ -1223,34 +1285,47 @@ export class StopMarkers {
     // (a click there adds or takes out a stop: its path and insert tier are read from a dry run, T-4147, T-4097, T-5875)
     if (this.line && h?.side === null && !NO_CLICK_TIERS.has(this.tierOf(id))) {
       const lineNum = this.line.num;
-      hoverStop(lineNum, Number(id), () => {
+      const stop = hoverStop(lineNum, Number(id), () => {
         if (this.line?.num !== lineNum || this.reasonFor !== null || this.tag.style.display === "none") return;
         const p = this.pointer;
         if (!p) return;
         const cur = this.hit(p.px, p.py);
         if (cur?.id === id && cur.side === null) this.showTag(this.words(id, null, 0), p.px, p.py);
       });
+      if (!shift && !touchInput.peek() && this.clicked !== id) target = stop;
     }
     if (this.reasonFor !== null && this.reasonFor !== id) this.hideTag();
-    this.hoverPlat = h && h.side !== null ? { id, side: h.side, place: h.place, px, py } : null;
-    if (this.line && h && h.side !== null) this.askPlatReach(id);
+    const platGhost = !shift && !touchInput.peek() && !refusedHere && this.clicked !== hitKey;
+    this.hoverPlat = h && h.side !== null ? { id, side: h.side, place: h.place, px, py, ghost: platGhost } : null;
+    if (this.line && h && h.side !== null) {
+      const platRow = this.plats.get(id)?.find((p) => p.side === h.side && p.place === h.place);
+      if (platGhost && platRow && !platRow.against) {
+        target = { what: "platformReach", line: this.line.num, station: Number(id), side: h.side, place: h.place, path: true };
+      }
+      this.askPlatReach(id);
+    }
     if (this.reasonFor === null) this.showTag(this.words(id, h?.side ?? null, h?.place ?? 0), px, py);
-    return true;
+    return target ?? true;
   }
 
   /** A click on the marker of station `id`: the stop added or taken out; with Shift held (T-3711) added as a stop
    * served one way, or a stop made one way or both ways again. */
   activate(id: string, px: number, py: number, shift = false) {
     if (this.swallow) return void (this.swallow = false);
+    const h = this.hit(px, py);
+    const platHit = h?.id === id && h.side !== null;
+    // The read behind this click describes the next click, not the one the player is waiting for.
+    this.clicked = platHit ? `${id}/${h.side}/${h.place}` : id;
     const refusedAt = stopClick();
     // T-3118: the touch Loop button was on
     if (loopTap.peek()) {
       loopTap.value = false;
       return this.loopAt(id, px, py);
     }
-    const hv = this.line ? hoverTier(this.line.num, Number(id))?.[0] : undefined;
+    const hv = !platHit && this.line ? hoverTier(this.line.num, Number(id)) : null;
+    const hvTier = hv?.[0];
     const bulk = this.tierOf(id);
-    const refused: StopTier = hv === 9 ? "tram" : hv === 11 ? "oneWay" : bulk;
+    const refused: StopTier = hvTier === 9 ? "tram" : hvTier === 11 ? "oneWay" : !shift && hvTier === 12 ? "room" : bulk;
     if (refused === "tram" || refused === "port") {
       this.refuseMark(id, [t(refused === "port" ? "issues.portStop" : "issues.tramTrack")], px, py);
       return;
@@ -1258,6 +1333,12 @@ export class StopMarkers {
     if (refused === "oneWay") {
       const name = this.names.get(id) ?? t("stopMarkers.thatStation");
       this.refuseMark(id, [t("stopMarkers.oneWayBlocked", { name }), t("stopMarkers.oneWayHint")], px, py);
+      if (this.line?.stops.length) refusedAt(this.line.num, Number(id));
+      return;
+    }
+    if (refused === "room") {
+      const msg = noRoomForCrossovers(hv![1], hv![2]);
+      this.refuseMark(id, [this.names.get(id) ?? t("stopMarkers.station"), msg], px, py, msg);
       return;
     }
     if (refused === "cut") {
@@ -1268,11 +1349,10 @@ export class StopMarkers {
     }
     this.hideTag();
     // T-4749: a platform button turns its platform alone
-    const h = this.hit(px, py);
     if (h?.id === id && h.side !== null) {
       const p = this.plats.get(id)?.find((q) => q.side === h.side && q.place === h.place);
-      if (p && !this.platOn(id, p) && this.platReachOf(id, h.side, h.place) === false) {
-        const msg = this.platWhy(id, h.side, h.place);
+      if (p && !this.platOn(id, p) && this.platReachOf(id, p) === false) {
+        const msg = this.platWhy(id, p);
         this.refuseMark(id, [this.names.get(id) ?? t("stopMarkers.station"), msg], px, py, msg);
         return;
       }
@@ -1281,7 +1361,7 @@ export class StopMarkers {
       return;
     }
     // a shift-click on a stop keeps it a stop; a hovered refusal (3) waits for the worker's words without flashing
-    if (hv !== 3 && !(shift && bulk === "on")) this.guessClick(id);
+    if (hvTier !== 3 && !(shift && bulk === "on")) this.guessClick(id);
     this.toggle(Number(id), shift);
     // T-4097: what a second click here would draw, read behind this one
     if (this.line) hoverStop(this.line.num, Number(id));

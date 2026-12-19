@@ -5,15 +5,15 @@ use super::*;
 #[wasm_bindgen]
 impl TrackApi {
     /// Demand's riders for the boarding account (T-164), as `Boarding::set_riders` reads them:
-    /// 5 busiest-hour factors, then per line its id, stop count `n`, and per period boardings
-    /// then alightings at each of its `2n` route nodes. One kind of day's (T-260, T-262: 0
-    /// weekday, 1 Saturday, 2 Sunday; each hour reads its own day's, `params::day_kind_at`).
+    /// 5 busiest-hour factors, then per line its id, run 0 and run 1 stop counts `n0`, `n1`, and
+    /// per period boardings then alightings at each of its `n0 + n1` route nodes. One kind of day's
+    /// (T-260, T-262: 0 weekday, 1 Saturday, 2 Sunday; each hour reads its own day's, `params::day_kind_at`).
     pub fn set_riders(&mut self, packed: Vec<f32>, day: u32) {
         self.boarding.set_riders_day(&packed, day as usize);
     }
     /// The riders coming to each platform (T-1255, `Boarding::set_arrivals_day`), after
-    /// `set_riders` for the same kind of day: per line its id, stop count `n`, and per period the
-    /// riders at each of its `2n` route nodes.
+    /// `set_riders` for the same kind of day: per line its id, run 0 and run 1 stop counts `n0`,
+    /// `n1`, and per period the riders at each of its `n0 + n1` route nodes.
     pub fn set_arrivals(&mut self, packed: Vec<f32>, day: u32) {
         self.boarding.set_arrivals_day(&packed, day as usize);
     }
@@ -64,15 +64,15 @@ impl TrackApi {
     }
     /// Every line's day so far at game time `t` (T-293, `Boarding::today` has the layout).
     pub fn today(&self, t: f64) -> Vec<f64> {
-        self.boarding.today(&self.w.svc, t)
+        self.boarding.today(&self.w.net, &self.w.svc, t)
     }
     /// Every line's past 24 hours at game time `t` (T-446, `Boarding::past_day`).
     pub fn past_day(&self, t: f64) -> Vec<f64> {
-        self.boarding.past_day(&self.w.svc, t)
+        self.boarding.past_day(&self.w.net, &self.w.svc, t)
     }
     /// T-4149: `past_day` with no line's block kept from an earlier read (`Boarding::past_day_whole`), for `?patch=check`.
     pub fn past_day_whole(&self, t: f64) -> Vec<f64> {
-        self.boarding.past_day_whole(&self.w.svc, t)
+        self.boarding.past_day_whole(&self.w.net, &self.w.svc, t)
     }
     /// Forget the riders (a game was loaded: its demand comes later).
     pub fn clear_riders(&mut self) {

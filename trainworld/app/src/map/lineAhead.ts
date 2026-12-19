@@ -7,7 +7,8 @@
 
 import { BAND_STRIDE, copyBands } from "./bandConstants";
 import { levelsCode } from "./levelCode";
-import { F_BLUEPRINT, F_BUSWAY, F_FADED, F_HSR, F_OFF, F_PLACEMENT, F_SPLIT, F_TRAM, type NetworkBuffers, type Strokes } from "./networkTypes";
+import { movedTriples } from "./trackStrokes";
+import { LANE_ONE, F_BLUEPRINT, F_BUSWAY, F_FADED, F_HSR, F_OFF, F_PLACEMENT, F_SPLIT, F_TRAM, type NetworkBuffers, type Strokes } from "./networkTypes";
 import { CHEVRON_STRIDE, oneWayTrackRuns, type OneWayEdge } from "./oneWayMarks";
 import { fractionAlong } from "./stationSnap";
 import { boxLineShape, platformPoints, PLATFORM_POINTS, spanBox, spanFlags, ST_ONE, ST_ONE_NEG, ST_TRAM } from "./stationGeometry";
@@ -70,7 +71,7 @@ export function aheadStrokes(n: NetworkBuffers, ahead: ReadonlyMap<number, Ahead
   const add: number[] = [];
   if (need.size) for (let j = 0; j < T.count; j++) for (const line of need.get(T.edge[j]) ?? []) add.push(j, line);
   const m = keep.length + add.length / 2;
-  const lane = new Uint8Array(2 * m).fill(255), band = new Int16Array(BAND_STRIDE * m);
+  const lane = new Uint8Array(2 * m).fill(LANE_ONE), band = new Int16Array(BAND_STRIDE * m);
   const out: Strokes = { seg: new Float32Array(4 * m), colour: new Uint32Array(m), edge: new Uint32Array(m), level: new Float32Array(m), flags: new Float32Array(m), dist: new Float32Array(m), lane, band, bends: L.bends, count: m };
   let k = 0;
   for (const i of keep) {
@@ -153,7 +154,7 @@ function withLook(out: Strokes, k: number, look: EdgeLook, line: boolean, at: nu
     const [a, b] = look.level, t0 = of ? at / of : 0, t1 = of ? (at + 1) / of : 1;
     out.level[k] = levelsCode(Math.round(a + (b - a) * t0), Math.round(a + (b - a) * t1));
   }
-  if (look.tracks) out.lane![2 * k] = out.lane![2 * k + 1] = look.tracks >= 2 ? 255 : 0;
+  if (look.tracks) out.lane![2 * k] = out.lane![2 * k + 1] = look.tracks >= 2 ? LANE_ONE : 0;
 }
 
 /** T-5816: the look stroke `k` of `s` takes where its edge's look has stretches (`spans`): in one, its track count over the
@@ -206,7 +207,7 @@ export function aheadChevrons(n: NetworkBuffers, edges: ReadonlyMap<number, Edge
 
 /** Strokes `idx` of `s` copied out (lane and band where it has them). */
 function pick(s: Strokes, idx: number[]): Strokes {
-  const m = idx.length, lane = new Uint8Array(2 * m).fill(255), band = new Int16Array(BAND_STRIDE * m);
+  const m = idx.length, lane = new Uint8Array(2 * m).fill(LANE_ONE), band = new Int16Array(BAND_STRIDE * m);
   const out: Strokes = { seg: new Float32Array(4 * m), colour: new Uint32Array(m), edge: new Uint32Array(m), level: new Float32Array(m), flags: new Float32Array(m), dist: new Float32Array(m), lane, band, bends: s.bends, count: m };
   idx.forEach((i, k) => {
     out.seg.set(s.seg.subarray(4 * i, 4 * i + 4), 4 * k);
@@ -224,7 +225,7 @@ function pick(s: Strokes, idx: number[]): Strokes {
 /** Strokes joined into one set. */
 export function joinStrokes(parts: Strokes[]): Strokes {
   const m = parts.reduce((a, p) => a + p.count, 0);
-  const out: Strokes = { seg: new Float32Array(4 * m), colour: new Uint32Array(m), edge: new Uint32Array(m), level: new Float32Array(m), flags: new Float32Array(m), dist: new Float32Array(m), lane: new Uint8Array(2 * m).fill(255), band: new Int16Array(BAND_STRIDE * m), count: m };
+  const out: Strokes = { seg: new Float32Array(4 * m), colour: new Uint32Array(m), edge: new Uint32Array(m), level: new Float32Array(m), flags: new Float32Array(m), dist: new Float32Array(m), lane: new Uint8Array(2 * m).fill(LANE_ONE), band: new Int16Array(BAND_STRIDE * m), count: m };
   // Several subsets can reference the same network. Only undo can bring another table.
   const offsets = new Map<Float32Array, number>();
   let size = 0;
@@ -317,6 +318,16 @@ export function standInStations(boxes: readonly StationBox[]): RawStations {
 
 /** T-4145: stations in the buffers' form, drawn as they are (an undo's, from the network before the edit) */
 export interface RawStations { st: Float32Array; axis: Float32Array; shape: Float32Array; line: Float32Array; count: number }
+
+export function movedRawStations(r: RawStations, dx: number, dy: number): RawStations {
+  // The shader adds shape and line offsets to the station origin.
+  return { ...r, st: movedTriples(r.st, dx, dy) };
+}
+
+export function movedBox(b: StationBox, dx: number, dy: number): StationBox {
+  // Unlike the platform offsets in way, ways are absolute track positions.
+  return { ...b, lx: b.lx + dx, ly: b.ly + dy, ways: b.ways.map((p) => movedTriples(p, dx, dy)) };
+}
 
 /** Stations `idx` of network `n` in the buffers' form. */
 function stationsOf(n: NetworkBuffers, idx: number[]): RawStations {

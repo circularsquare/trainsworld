@@ -8,7 +8,7 @@
 //! (`RunAccount::stop_times`), so each stop keeps its bounds in that order and the sums over them, and each trip keeps
 //! its stops in the window and the first of them (by stop) with its most riders aboard.
 
-use super::{period_at, Boarding, LineAccount, RunAccount, DAY, PERIODS};
+use super::{period_at, Network, Boarding, LineAccount, RunAccount, DAY, PERIODS};
 use crate::track::service::{LineSvc, Service};
 
 /// A trip with no stop in the window carrying riders.
@@ -99,9 +99,11 @@ pub(super) struct DayKept {
 
 /// What line `ls`'s block reads besides the time of day (T-4149: the service's parts `tally`, `under_way`, `crowding`
 /// and `period_peaks` read, as their bits) and the accounts, on the local day starting at `day0`.
-pub(super) fn day_key(ls: &LineSvc, day0: f64, acc: u64, ya: u64) -> Vec<u64> {
+pub(super) fn day_key(ls: &LineSvc, stands: [f64; 2], day0: f64, acc: u64, ya: u64) -> Vec<u64> {
     let mut k = vec![day0.to_bits(), acc, ya, ls.shift.to_bits(), ls.crush().to_bits(), ls.rated().to_bits(), ls.is_loop() as u64, ls.live_runs() as u64];
+    k.extend(stands.map(f64::to_bits));
     k.extend(ls.round_trip.iter().map(|v| v.to_bits()));
+    k.extend(ls.end_wait.iter().flatten().map(|v| v.to_bits()));
     for r in &ls.runs {
         k.extend(r.prof.iter().map(|p| p.duration.to_bits()));
     }
@@ -111,14 +113,13 @@ pub(super) fn day_key(ls: &LineSvc, day0: f64, acc: u64, ya: u64) -> Vec<u64> {
 impl DayKept {
     /// Line `l`'s block read whole at its local time `t` (time of day `tod`) from today's account `acc` and, for the past
     /// 24 hours, yesterday's `ya`. `was`: the line's last, whose crowding is taken over if read from the same.
-    pub(super) fn read(l: usize, ls: &LineSvc, acc: &LineAccount, ya: Option<&LineAccount>, t: f64, tod: f64, key: Vec<u64>, was: Option<DayKept>) -> DayKept {
-        let n = acc.runs[0].n;
+    pub(super) fn read(l: usize, ls: &LineSvc, stands: [f64; 2], acc: &LineAccount, ya: Option<&LineAccount>, t: f64, tod: f64, key: Vec<u64>, was: Option<DayKept>) -> DayKept {
         let day0 = t - tod;
         let mut parts = vec![];
-        if let Some(ya) = ya.filter(|ya| ya.runs[0].n == n) {
-            parts.push(Part::read(ya, n, tod, DAY, day0 - DAY, true));
+        if let Some(ya) = ya.filter(|ya| ya.runs[0].n == acc.runs[0].n && ya.runs[1].n == acc.runs[1].n) {
+            parts.push(Part::read(ya, tod, DAY, day0 - DAY, true));
         }
-        parts.push(Part::read(acc, n, f64::NEG_INFINITY, tod, day0, false));
+        parts.push(Part::read(acc, f64::NEG_INFINITY, tod, day0, false));
         // an opening counts only within a day before the window's (`tally`'s `prev` is never before -DAY)
         let far = |a: &LineAccount, d0: f64| a.runs.iter().all(|ra| ra.open - d0 < -DAY && ra.stop_open.iter().all(|&o| o - d0 < -DAY));
         let simple = far(acc, day0) && ya.is_none_or(|ya| far(ya, day0 - DAY));
@@ -136,7 +137,7 @@ impl DayKept {
                 span[r][lv] = if ls.is_loop() {
                     ls.round_trip[lv] / ls.live_runs() as f64
                 } else {
-                    ls.runs[r].prof[lv].duration + ((ls.round_trip[lv] - ls.runs[0].prof[lv].duration - ls.runs[1].prof[lv].duration) / 2.0).max(0.0)
+                    ls.runs[r].prof[lv].duration + stands[r] + ls.end_wait[lv][r]
                 };
             }
             packed[r] = (0..ra.trains.deps.len()).map(|j| ra.load[j * n..(j + 1) * n].iter().any(|&v| v as f64 >= cap - 0.5)).collect();
@@ -152,7 +153,7 @@ impl DayKept {
             }
         };
         let mut d = DayKept { key, tod, simple, parts, span, packed, crowd, crowd_key, block: vec![] };
-        d.block = d.block(l, n, acc, ya, cap);
+        d.block = d.block(l, ls, acc, ya, cap);
         d
     }
 
@@ -179,7 +180,6 @@ impl DayKept {
         if tod.to_bits() == self.tod.to_bits() {
             return true;
         }
-        let n = acc.runs[0].n;
         for part in &mut self.parts {
             let a = if part.past { ya.expect("yesterday's part reads yesterday's account") } else { acc };
             for run in &mut part.runs {
@@ -187,12 +187,19 @@ impl DayKept {
             }
         }
         self.tod = tod;
-        self.block = self.block(l, n, acc, ya, ls.crush());
+        self.block = self.block(l, ls, acc, ya, ls.crush());
         true
     }
 
     /// The block (`Boarding::today` has the layout).
-    fn block(&self, l: usize, n: usize, acc: &LineAccount, ya: Option<&LineAccount>, cap: f64) -> Vec<f64> {
+    fn block(&self, l: usize, ls: &LineSvc, acc: &LineAccount, ya: Option<&LineAccount>, cap: f64) -> Vec<f64> {
+        let n0 = acc.runs[0].n;
+        let (r1_slots, n) = if ls.asymmetric {
+            let (slots, total) = ls.back_slots(n0, acc.runs[1].n);
+            (Some(slots), total)
+        } else {
+            (None, n0)
+        };
         let mut stops = vec![0.0f64; n];
         let (mut boarded, mut left, mut came, mut fullest, mut trains) = (0.0f64, 0.0f64, 0.0f64, 0.0f64, 0.0f64);
         let mut full: Vec<f64> = vec![];
@@ -204,7 +211,10 @@ impl DayKept {
                         continue;
                     }
                     let b = st.boarded();
-                    stops[if run.r == 0 { k } else { n - 1 - k }] += b;
+                    let idx = if run.r == 0 { Some(k) } else if let Some(m) = &r1_slots { m.get(k).copied().flatten() } else { ls.stop_index(1, k) };
+                    if let Some(i) = idx.filter(|&i| i < n) {
+                        stops[i] += b;
+                    }
                     boarded += b;
                     left += st.left;
                     came += st.came();
@@ -275,11 +285,11 @@ impl DayKept {
 impl Part {
     /// One account's departures with time of day in (`from`, `to`] (`day0` the local time of the window's midnight), as
     /// `tally` counted them.
-    fn read(acc: &LineAccount, n: usize, from: f64, to: f64, day0: f64, past: bool) -> Part {
+    fn read(acc: &LineAccount, from: f64, to: f64, day0: f64, past: bool) -> Part {
         let mut runs = vec![];
         for (r, ra) in acc.runs.iter().enumerate() {
-            let m = ra.trains.deps.len();
-            if m == 0 || ra.n != n {
+            let (m, n) = (ra.trains.deps.len(), ra.n);
+            if m == 0 {
                 continue;
             }
             // T-680: nothing ran before the line's trains started
@@ -442,7 +452,7 @@ impl Boarding {
     /// Every line's block at game time `t`: the past 24 hours (`past`) or today so far. `keep`: each line's block is
     /// kept and moved along while its accounts, service and local day stand (T-4149, T-4281); otherwise each is read
     /// whole, nothing kept used (`?patch=check`'s whole read).
-    pub(super) fn window(&self, svc: &Service, t: f64, past: bool, keep: bool) -> Vec<f64> {
+    pub(super) fn window(&self, net: &Network, svc: &Service, t: f64, past: bool, keep: bool) -> Vec<f64> {
         let mut out = vec![0.0];
         let mut count = 0;
         let nl = self.accounts.iter().map(|a| a.len()).max().unwrap_or(0);
@@ -456,10 +466,11 @@ impl Boarding {
             let tod = t.rem_euclid(DAY);
             let Some(Some(acc)) = self.accounts[self.kind_at(t, l)].get(l) else { continue };
             let ya = if past { self.accounts[self.kind_at(t - DAY, l)].get(l).and_then(|a| a.as_ref()) } else { None };
-            let key = day_key(ls, t - tod, acc.id, ya.map_or(0, |a| a.id));
+            let stands = ls.close_stands(net, l as u32);
+            let key = day_key(ls, stands, t - tod, acc.id, ya.map_or(0, |a| a.id));
             count += 1;
             if !keep {
-                out.extend(DayKept::read(l, ls, acc, ya, t, tod, key, None).block);
+                out.extend(DayKept::read(l, ls, stands, acc, ya, t, tod, key, None).block);
                 continue;
             }
             if let Some(k) = memo[l].as_mut().filter(|k| k.key() == key.as_slice()) {
@@ -468,7 +479,7 @@ impl Boarding {
                     continue;
                 }
             }
-            let k = DayKept::read(l, ls, acc, ya, t, tod, key, memo[l].take());
+            let k = DayKept::read(l, ls, stands, acc, ya, t, tod, key, memo[l].take());
             out.extend_from_slice(&k.block);
             memo[l] = Some(k);
         }

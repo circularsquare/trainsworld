@@ -139,15 +139,11 @@ export const keepLegacyButton = (page) => page.locator('dialog.confirmation[open
 export async function dismissLoadDialogs(page, { timeout = 30000 } = {}) {
   const deadline = Date.now() + timeout;
   while (Date.now() < deadline) {
-    const state = await page.evaluate(async () => {
+    const state = await page.evaluate(() => {
+      const { startup, legacyPromptPending, loadChanges } = window.tw;
+      if (startup.value === 'failed') throw new Error('startup failed while waiting for load dialogs');
       if (document.querySelector('dialog.confirmation[open]')) return 'open';
-      try {
-        const [{ legacyPromptPending, loadChanges }, { startup }] = await Promise.all([
-          import('/src/game/ui.ts'),
-          import('/src/game/loading.ts'),
-        ]);
-        if (startup.value !== 'ready' || legacyPromptPending.value || loadChanges.value.length > 0) return 'pending';
-      } catch { /* built bundle: no /src modules */ }
+      if (startup.value !== 'ready' || legacyPromptPending.value || loadChanges.value.length > 0) return 'pending';
       return 'clear';
     });
     if (state === 'clear') return;
@@ -155,12 +151,19 @@ export async function dismissLoadDialogs(page, { timeout = 30000 } = {}) {
       const keep = keepLegacyButton(page);
       const btn = (await keep.count()) > 0 ? keep.first() : page.locator('dialog.confirmation[open] .confirmation-actions button').first();
       await btn.click();
-      await page.waitForFunction(() => !document.querySelector('dialog.confirmation[open]'), undefined, { timeout: Math.max(1000, deadline - Date.now()) });
+      try {
+        await page.waitForFunction(() => window.tw.startup.value === 'failed' || !document.querySelector('dialog.confirmation[open]'),
+          undefined, { timeout: Math.max(1000, deadline - Date.now()) });
+      } catch (error) {
+        if (error.name !== 'TimeoutError') throw error;
+        break;
+      }
     } else {
       await page.waitForTimeout(100);
     }
   }
-  throw new Error('load dialogs did not clear before timeout');
+  const startup = await page.evaluate(() => window.tw.startup.value);
+  throw new Error(`load dialogs did not clear before timeout (startup=${startup})`);
 }
 
 /**
@@ -227,7 +230,8 @@ function portFree(port) {
     const s = createServer();
     s.once('error', () => resolve(false));
     s.once('listening', () => s.close(() => resolve(true)));
-    s.listen(port, '127.0.0.1');
+    // Match Vite's bind address even when localhost resolves to IPv6 first.
+    s.listen(port, 'localhost');
   });
 }
 
@@ -251,7 +255,7 @@ export async function startVite(port) {
   while (!/localhost:/.test(out)) {
     if (child.exitCode !== null || Date.now() > deadline) {
       child.kill();   // a hung server's pipes would keep the caller alive
-      throw new Error('Vite did not start: ' + out.slice(-500));
+      throw new Error('Vite did not start: ' + out.trim());
     }
     await new Promise((r) => setTimeout(r, 200));
   }

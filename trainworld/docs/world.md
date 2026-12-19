@@ -25,9 +25,9 @@ follows the view.**
    ground length**, and every metre figure (a radius, a platform, a ramp) is turned into plane units
    with `k` at that place. Nothing depends on how far a place is from an origin, so there is no
    origin and no seam.
-2. **The renderer draws relative to an anchor near the view.** Float32 offsets from the anchor stay
-   small, so precision is the same everywhere. The anchor moves when the view travels far, which
-   rebuilds the draw buffers (a subtraction in Mercator, not trigonometry).
+2. **The renderer draws relative to an anchor.** The farther out the view, the larger a Float32
+   offset can be for the same precision on screen. When the anchor moves, the worker posts
+   the same network relative to the new anchor by subtraction in Mercator.
 
 Mercator is also MapLibre's own plane, so the track's straight lines are straight on the basemap,
 the render tiles are plain arithmetic, and the globe takes the same coordinates.
@@ -118,7 +118,6 @@ the render tiles are plain arithmetic, and the globe takes the same coordinates.
   autosave or a slot, or imports from a file, then writes the slot again (as TWT7 since T-3953); the old bytes are
   kept under the hidden key `old-frame-<slot>`. Money, fleet, fares and the ledger are copied. No
   curve is newly refused: a set radius, which `fit_in` reads as ground metres, behaves as before.
-  The check is the ignored test `merc_tests::t308_real_save_conversion_report`.
 
 ### Demand packs and the market
 
@@ -145,27 +144,24 @@ selection) is built relative to the anchor in force and carries it; `DemandOverl
 with its own anchor's matrix, so an old set stays put while its replacement is built; the hover
 finders get the pointer as longitude and latitude (`discAt(discs, pointer, anchor)`); the bubble
 workers keep each cell's longitude and latitude, are told the anchor with their cells and again
-whenever `anchorVersion` (`map/anchorVersion.ts`, set by the clock client when the new state
+whenever `anchorVersion` (`map/anchorVersion.ts`, set by the clock client when the new network
 arrives) changes, and every answer names its anchor. Disc sizes use k at the disc.
 
 - **One draw anchor, following the view.** `geo.ts`'s `anchor()` is the current anchor, with a
-  version number (`HOME_ANCHOR`, New York, until the first move). The main thread moves it when the view centre is more than about
-  100 km of ground from it at zoom 10 or deeper (shallower zooms do not need it: a metre is under
-  a pixel there). Every vertex on screen is then within a few hundred km of the anchor, which is
-  centimetre-exact in Float32. The anchor snaps to a coarse grid so small pans never move it.
-- **What follows the anchor.** The clock worker gets the anchor in a message and builds its draw
-  buffers relative to it (`packLocal` becomes a subtraction and one constant multiply, from 174 ns
-  of trigonometry per point today). An anchor change keeps the state's rows (they hold no local
-  units) and re-expresses the points from the float64 mercator it keeps per edge and line; the
-  stroke pieces built from them are shifted by the anchor's move in float32 (within a few cm near the
-  view; laid exactly after a move over 2^22 local units and every 8th move), and the network is posted
-  whole (T-1170). On such a shift the lines' bands and the corridors beside each edge (metres along and across
-  edges) carry over to the moved points rather than being worked out again (`shiftKept`, T-4103), so their line
-  strokes are shifted copies too, off a fresh build by the same float32 rounding. Every main-thread Float32 cache in view units (demand discs,
-  bubbles, the trip view, labels' positions, station shapes) rebuilds on the anchor's version,
-  the way they already rebuild when the frame or the focused city changes (T-125). Workers never
-  send anchored units; they send world positions or pack positions, and the main thread anchors
-  them.
+  version number. A game's first network is posted at the grid point of its busiest degree of built
+  stations (`HOME_ANCHOR`, New York, for a game with none), then the anchor follows the view. At
+  the end of a pan or zoom, the main thread moves it only if the view centre is more than 2^20 CSS
+  pixels away in Mercator and more than 100 km away on the ground. At the pixel limit a Float32
+  offset rounds by at most 1/16 pixel. At close zooms the ground minimum takes precedence so the
+  anchor can snap to the nearest degree without flipping back and forth on small pans across a grid
+  boundary.
+- **What follows the anchor.** The clock worker keeps network positions in float64 world units,
+  measured from the equator and prime meridian (`WORLD_ANCHOR`). Only the post subtracts the draw
+  anchor and rounds positions to float32. This covers strokes, train samples, picking geometry,
+  stations, marks, buildings and facilities [T-6774, T-6784, T-6785, T-6786].
+  A far pan posts the kept network whole at the new anchor. The rows and trips stay in place.
+  An edit can still wait for the post and the page's upload. Main-thread caches in view units (demand discs, bubbles,
+  the trip view, label positions and station shapes) rebuild on the anchor version.
 - **`k` is per vertex.** Shaders and views that turn ground metres into view units (train and car
   lengths, disc sizes, catchments) use `k` at the vertex, from a `u_anchor_y` uniform plus the
   vertex's offset, not one constant: a constant would draw a train at London 18% short.

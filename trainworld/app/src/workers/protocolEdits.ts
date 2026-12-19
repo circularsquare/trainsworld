@@ -134,16 +134,16 @@ export type EditOp =
   | { op: "addPort"; x: number; y: number; bx: number; by: number; name: string; ticket?: number }
   /** T-4024: one more track on each segment of the picked pieces, on `side` of the first (1 left, -1 right looking a to b, 0 the side with more room); loose at the segments' ends; on constructed track paid at once */
   | { op: "addTrack"; edges: EdgeId[]; side: -1 | 0 | 1 }
-  /** single track run one way (`dir` 1 a to b, 2 b to a) or both (0), the lines that ran against it taking another way in the same edit (T-3094); refused with "OneWayNoWay:<line>" */
+  /** single track run one way (`dir` 1 a to b, 2 b to a) or both (0), the lines that ran against it taking another way in the same edit (T-3094), or showing broken when they have none */
   | { op: "oneWay"; edge: EdgeId; dir: 0 | 1 | 2 | 3 }
   | { op: "oneWays"; edges: EdgeId[]; dirs: (0 | 1 | 2 | 3)[] }
   /** T-3956, T-3957, T-5123: the track in slot `slots[k]` (from the left looking a to b) of each piece removed in
-   * one edit; with `parts`, only those parts between stations. Lines are rerouted, refused as "oneWay" is */
+   * one edit; with `parts`, only those parts between stations. Lines are moved, or shown broken, as "oneWay" is */
   /** T-5430: `at`, the station clicked at, whose stretch the tracks go through (`TrackApi::delete_station_track`) */
   | { op: "deleteTracks"; edges: EdgeId[]; slots: number[]; parts?: number[]; at?: NodeId; take?: undefined }
   | { op: "deleteTracks"; edges: EdgeId[]; slots: number[]; take: true; stations?: NodeId[] }
   /** T-4038: track `slots[k]` of piece `edges[k]` run `ways[k]` (1 a to b, 2 b to a, 3 both, 0 its default), spread
-   * to the junctions as "oneWays" is, refused as it is */
+   * to the junctions as "oneWays" is; lines are moved, or shown broken, as it is */
   | { op: "trackWays"; edges: EdgeId[]; slots: number[]; ways: (0 | 1 | 2 | 3)[] }
   /** T-3405: a speed limit on pieces of track, km/h, 0 for none; free */
   | { op: "pieceLimit"; edges: EdgeId[]; kmh: number }
@@ -250,20 +250,19 @@ export type EditOp =
   | { op: "lineExact"; line: number; on: boolean }
   /** T-5263 / T-5244 Stage 3: remove a single exact stop at `(run, index)` (`TrackApi::remove_exact_stop`) */
   | { op: "dropExactStop"; line: number; run: number; index: number }
-  /** T-5263 / T-5244 Stage 3: insert `(station, side, place)` after `(run, after)` (`TrackApi::add_exact_stop_after`) */
-  | { op: "addExactStopAfter"; line: number; run: number; after: number; station: NodeId; side: number; place: number }
+  /** A waypoint row fixes the insertion slot within the hop so the route cannot reorder the new stop. */
+  | { op: "addExactStopAfter"; insert?: number; line: number; run: number; after: number; station: NodeId; side: number; place: number }
   /** T-5049: finalize auto-placed blueprint crossovers on exiting Edit stops (promotes built-host crossovers and cleans up stale blueprints) */
   | { op: "finalizeLineCrossovers"; line: number }
-  | { op: "retryLegacy"; line: number }
   /** T-5054: accept the pending manual crossover offer and apply its line edit in one undoable edit (`TrackApi::accept_crossover_offer`) */
   | { op: "acceptCrossoverOffer" }
   /** T-6127 / T-5834: drop whichever proposed blueprint auto crossover of `line` passes through plane spot `at` so the game never lays one through that spot for `line` again (`TrackApi::drop_auto_crossover`) */
   | { op: "dropCrossover"; line: number; at: [number, number] }
-  /** T-4929, T-4984, T-5175: a shift click on track in the line tool (or Exact stops "Add waypoint after"): a waypoint on
+  /** T-4929, T-4984, T-5175: a shift click on track in the line tool (or "Add waypoint after" on a row): a waypoint on
    * the track in `slot` of piece `edge`, `at` its share of the way along it, optionally pinned to exact `(run, after)` hop
    * (`TrackApi::add_line_via` / `add_line_via_at`); refused with "ViaRoute" where no route passes it. `dropVia`: the
    * waypoint at `index` among the line's (`line_vias`) taken out; `moveVia`: moved as one edit */
-  | { op: "lineVia"; line: number; edge: number; slot: number; at: number; run?: number; after?: number; from?: number; to?: number }
+  | { op: "lineVia"; insert?: number; line: number; edge: number; slot: number; at: number; run?: number; after?: number; from?: number; to?: number }
   | { op: "dropVia"; line: number; index: number }
   | { op: "moveVia"; line: number; index: number; edge: number; slot: number; at: number }
   /** T-3021: the line's end turned round the loop past `station`, the stop before the branch, run one way (`TrackApi::turn_end`); `openLoop` makes a loop line open again: a circle less its closing stop, a turned line less its way back (`open_loop`). Refused with "LinePath" */
@@ -417,6 +416,7 @@ export type ToClock =
       heapStep?: number;
       /** T-5215: true when the page is running the beta channel (BETA_BUILD in trackBuild.ts), which a worker can't read from its own URL */
       beta?: boolean;
+      published?: boolean;
       /** T-5477: the track model's runtime invariants checked (`INVARIANTS_ON` in game/runtimeInvariants.ts) */
       invariants?: boolean }
   /** T-3869: the page has replaced its demand workers for a save that found no memory (answering "room"), outside
@@ -572,15 +572,17 @@ export type ToClock =
       kind: "query";
       seq: number;
       q:
-        /** T-5875: dry run of `toggle_stop`, returning `[tier, reversalNode, ...existingEdgeIds]` (`tier = -1` keeps bulk tier). */
+        /** Both dry clicks return `[tier, a, b, ...existingEdgeIds]` so the tag and path share one answer. */
         | { what: "clickPath"; line: number; station: number }
+        | { what: "viaPath"; line: number; edge: number; slot: number; at: number }
         | { what: "stopTiers"; line: number }
         | { what: "markerTiers"; line: number }
         | { what: "loopTiers"; line: number }
+        | { what: "linePlatformsAgainst"; line: number }
         | { what: "linePlatforms"; line: number }
         | { what: "linePlatformUsers"; line: number }
         | { what: "linePlatformVisits"; line: number }
-        | { what: "platformReach"; line: number; station: number; side: number; place: number }
+        | { what: "platformReach"; line: number; station: number; side: number; place: number; path?: boolean }
         | { what: "routeFaults"; lines: number[]; stations: number[] }
         | { what: "passedStations"; line: number }
         | { what: "droppableCrossovers"; line: number }
@@ -630,7 +632,6 @@ export type ToClock =
         | { what: "blueprintQuote" }
         | { what: "blueprintPieces" }
         | { what: "movePlanGroups" }
-        | { what: "movePlanGroupCost"; root: number }
-        | { what: "lineCost"; line: number }
+        | { what: "constructCost"; target: "line" | "piece" | "move"; id: number }
         | { what: "buildingQuote"; id: number | null; corners: number[] };
     };

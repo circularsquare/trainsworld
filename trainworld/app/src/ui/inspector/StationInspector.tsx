@@ -22,7 +22,7 @@ import { copyStationLayout } from "../../game/stationLayout";
 import { display, selection, TRAM_PLATFORM } from "../../game/ui";
 import { TRAM_STOP_UPKEEP } from "../../game/trackKinds";
 import { vehicleOf } from "../../game/vehicle";
-import { edit, linesAt, say, stationNames, stationsById, stopLabel, world } from "../../game/world";
+import { edit, linesAt, linesAtMap, say, stationNames, stationsById, stopLabel, world } from "../../game/world";
 import { platformRefusal } from "../../game/issues";
 import { live } from "../../map/live";
 import { removeThing } from "../../game/remove";
@@ -48,7 +48,7 @@ import { PurposeSplit } from "./PurposeSplit";
 import { StationUpgrades, TerminalButton } from "./StationUpgrades";
 import { PlatformPicture, pictureHeld, pictureStations, usePicture, type Picture } from "./PlatformPicture";
 import { scheduleShown } from "./SchedulePanel";
-import { DeparturesToday, timetableNodes } from "./StationTimetable";
+import { DeparturesToday, hasRunningAt, linesAt as timetableLinesAt, timetableNodes } from "./StationTimetable";
 import { FareZoneRow } from "../FareZoneParts";
 import { fareAreas } from "../../game/fareZonePaint";
 import { movePlanRootForNodes } from "../../map/movePlan";
@@ -79,7 +79,7 @@ interface ComplexRow {
 /** Bullets a station's row shows before the "+" (as the line view's stop rows do). */
 const ROW_CHIPS = 3;
 
-function complexRows(members: string[], lines: LineInput[], byId: Map<string, StationInput>, now: ComplexNow | null, today: Map<string, LineToday>, sortLines: (ls: readonly LineInput[]) => LineInput[]): ComplexRow[] {
+function complexRows(members: string[], atMap: Map<string, LineInput[]> | null, byId: Map<string, StationInput>, now: ComplexNow | null, today: Map<string, LineToday>, sortLines: (ls: readonly LineInput[]) => LineInput[]): ComplexRow[] {
   const rows: ComplexRow[] = [];
   for (const m of members) {
     const station = byId.get(m);
@@ -87,14 +87,13 @@ function complexRows(members: string[], lines: LineInput[], byId: Map<string, St
     const byName = new Map<string, LineInput>(), seen = new Set<string>();
     const boardings = stationDemand(m)?.boardings ?? 0;
     let todayB: number | null = null;
-    for (const l of lines) {
-      if (!l.stops.includes(m)) continue;
+    for (const l of atMap?.get(m) ?? []) {
       const p = l;
       if (!byName.has(p.name)) byName.set(p.name, p);
       if (seen.has(p.id)) continue;
       seen.add(p.id);
       const t = today.get(p.id);
-      if (t) todayB = (todayB ?? 0) + lineBoardingsAt(p, t, m);
+      if (t) todayB = (todayB ?? 0) + lineBoardingsAt(t, m);
     }
     const own = sortLines([...byName.values()]);
     const first = own[0] && world.peek()?.lineStats[own[0].id];
@@ -147,13 +146,13 @@ function ComplexSummary({ id, members, title, shift }: { id: string; members: st
   const w = world.value;
   if (!w) return null;
   const inside = new Set(members);
-  const lines = w.save.lines.filter((l) => l.stops.some((st) => inside.has(st)));
+  const lines = [...timetableLinesAt(w, inside)];
   const byId = stationsById(w);
   const shown = lines;
   const now = useComplexNow(members);
   return (
     <>
-      <ComplexStations id={id} members={members} lines={lines} byId={byId} now={now} />
+      <ComplexStations id={id} members={members} byId={byId} now={now} />
       <ComplexMap id={id} members={members} stations={byId} lines={lines} now={now} onOpen={openStation} />
       {shown.length > 0 && <BoardingsToday lines={shown} stations={members} />}
       {shown.length > 0 && <DeparturesToday nodes={timetableNodes(w, id, true)} stationName={title} shift={shift} />}
@@ -165,10 +164,10 @@ function ComplexSummary({ id, members, title, shift }: { id: string; members: st
  * name, the chips of its lines, riders waiting now and boardings in the past 24 hours (T-293, T-446), and
  * the station's terminal button. A click on the row opens the station alone; a chip selects its line. Its
  * own component, re-rendered as today's counts move. */
-function ComplexStations({ id, members, lines, byId, now }: { id: string; members: string[]; lines: LineInput[]; byId: Map<string, StationInput>; now: ComplexNow | null }) {
+function ComplexStations({ id, members, byId, now }: { id: string; members: string[]; byId: Map<string, StationInput>; now: ComplexNow | null }) {
   const w = world.value, tod = today.value;
   const order = w ? stationLineOrder(w) : null;
-  const rows = complexRows(members, lines, byId, now, tod, (ls) => order ? order.sortLines(ls, (l) => tod.get(l.id)?.riders ?? 0) : [...ls]);
+  const rows = complexRows(members, w ? linesAtMap(w) : null, byId, now, tod, (ls) => order ? order.sortLines(ls, (l) => tod.get(l.id)?.riders ?? 0) : [...ls]);
   return (
     <ul class="rows pick complex-stations">
       <li class="cols muted small">
@@ -194,22 +193,18 @@ function ComplexStations({ id, members, lines, byId, now }: { id: string; member
   );
 }
 
-/** A station's or complex's boardings in the past 24 hours (T-446), with the purpose
- * shares; `stations`: station ids counted (T-3335, handles quad shares at other stations), or `at`: the
- * stops of each line counted. Its own component, re-rendered as counts move. */
-export function BoardingsToday({ lines, at, stations }: { lines: LineInput[]; at?: (l: LineInput) => number[]; stations?: string[] }) {
+/** A station's, complex's or bus place's boardings in the past 24 hours (T-446), with the purpose
+ * shares. Its own component, re-rendered as counts move. */
+export function BoardingsToday({ lines, stations }: { lines: LineInput[]; stations: string[] }) {
   const t = today.value;
   const known = lines.some((l) => t.has(l.id));
-  const total = stations
-    ? lines.reduce((a, l) => a + stations.reduce((b, s) => b + lineBoardingsAt(l, t.get(l.id), s), 0), 0)
-    : lines.reduce((a, l) => a + (at ? at(l) : []).reduce((b, k) => b + (t.get(l.id)?.stops[k] ?? 0), 0), 0);
-  const scope = stations ? [{ stations }] : lines.map((l) => ({ line: l.id, at: at?.(l) }));
+  const total = lines.reduce((a, l) => a + stations.reduce((b, s) => b + lineBoardingsAt(t.get(l.id), s), 0), 0);
   return (
       <ul class="rows pick">
         <Row label={tr("stationInspector.boardingsToday")} bold>
           {known ? count(total) : ""}
         </Row>
-        <PurposeSplit scope={scope} unit={tr("stationInspector.boardingsUnit")} />
+        <PurposeSplit scope={[{ stations }]} unit={tr("stationInspector.boardingsUnit")} />
       </ul>
   );
 }
@@ -306,7 +301,7 @@ export function StationInspector({ id }: { id: string }) {
   };
   // T-3780: timetable button shown whenever at least one running line stops here (or in the complex)
   const scopeIds = new Set((asComplex ? members : [id]).flatMap((m) => stationNodes(m)));
-  const hasRunning = w.save.lines.some((l) => l.stops.some((stId) => scopeIds.has(stId)) && w.lineStats[l.id]?.status === "running");
+  const hasRunning = hasRunningAt(w, scopeIds);
   const shift = shiftAt(s.lng, s.lat);
   // T-4864: pending geometry move touching this station (or any of its stop nodes)
   const nodeNums = nodes.map((m) => byId.get(m)?.num).filter((n): n is number => n !== undefined);
@@ -482,9 +477,9 @@ function StationDetails({ s, lines, props, pic }: {
 }) {
   // T-446: each line's boardings here in the past 24 hours (re-rendered as they move: a small part of the panel)
   const t = today.value;
-  // a line may stop here twice (T-797: on both sides of a reversal) or via a quad share (T-3335): all visits count
+  // a line may stop here more than once (e.g. both sides of a reversal, or only on its way back): all visits count
   const nodes = stationNodes(s.id);
-  const here = sortByLine(lines.map((l) => [l, nodes.reduce((n, m) => n + lineBoardingsAt(l, t.get(l.id), m), 0)] as const), (x) => x[0], (x) => x[1]);
+  const here = sortByLine(lines.map((l) => [l, nodes.reduce((n, m) => n + lineBoardingsAt(t.get(l.id), m), 0)] as const), (x) => x[0], (x) => x[1]);
   const m = moneyState.value;
   return (
     <>

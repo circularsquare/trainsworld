@@ -26,7 +26,7 @@ import {
   CACHE_VERSION,
   DEMAND_KEY,
   cacheAvailable,
-  canonical,
+  canonical, withCounts,
   coarseOf,
   fromStored,
   holdsAhead,
@@ -188,7 +188,7 @@ export class DemandClientCache {
       if (differs) log.standIn = differs;
       // (T-1533: a rough solve's estimate gives way to it)
       if (late() || this.h.failed) return void (log.miss = "late");
-      this.applyCache(svc, stored.standIn ? { ...canon, lineStops: svc.lines.map((l) => l.stops.length) } : canon, { ...stored, modes: keptModes(stored, key) }, hash, cities, !!differs);
+      this.applyCache(svc, stored.standIn ? withCounts(canon, svc) : canon, { ...stored, modes: keptModes(stored, key) }, hash, cities, !!differs);
       if (ahead && this.early) this.early.shown = true;
       log.shownAt = performance.now();
     } catch (err) {
@@ -229,7 +229,7 @@ export class DemandClientCache {
     this.cachedLocal = !!stored.local;
     if (stored.local) this.h.pub.noteCachedLocal();
     if (this.h.cur?.svc === svc) this.h.cur.showEstimates = false;
-    // T-2045: every zone has its final figures; T-2533: the focus pool stays for the zone in view's questions
+    // A stand-in can lack zones already shown by the focus pool.
     this.h.asides.hideFocus();
     // T-1533: a rough solve under way gives way, so the packs it holds back open at once (a rough
     // solve of no zone, without the barrier, ends the worker's at its next look)
@@ -238,7 +238,7 @@ export class DemandClientCache {
       for (const w of this.h.workers) w.postMessage({ kind: "solve", version, ...(({ net, ids }) => ({ net, ids }))(packService(this.h.cur.svc)), rounds: ROUNDS, only: [] } satisfies ToDemand);
     }
     demandUpdating.value = true;
-    this.h.pub.days = days;
+    this.h.pub.days = this.h.asides.withFocus(days, this.h.log[0], 0);
     // T-5453: the levels its figures were solved at, which a stand-in's may not be this solve's
     this.cachedCoarse = coarseOf(stored.packs ?? {}).filter((id) => own.has(id));
     this.h.levels.lodShown(cities, this.cachedCoarse);
@@ -334,7 +334,7 @@ export class DemandClientCache {
     this.standInAt = performance.now();
     const t0 = performance.now();
     const sent = s.sent ?? s;
-    const stored = toStored(days, sent.cities, { ...canon, lineStops: svc.lines.map((l) => l.stops.length) });
+    const stored = toStored(days, sent.cities, withCounts(canon, svc));
     const key = await this.keyFor(sent.cities, sent.markets, s.version === CACHE_VERSION ? this.cachedCoarse : s.coarse ?? []);
     // (a final asked meanwhile is newer)
     if (seq !== this.cacheSeq || this.finalsInFlight) return;

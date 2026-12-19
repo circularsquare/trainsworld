@@ -158,7 +158,7 @@ export interface TrackEdge {
   loose?: number[];
   /** T-4775, T-6082: on 2+ tracks, the slots whose way the player set (`ClockEdge.setSlots`); absent none */
   setSlots?: number[];
-  /** T-5789: peer edge across ends [a, b] a platform continues onto (`ClockEdge.platNext`, R41/R42); -1 stops. Absent: none */
+  /** Platform walk at both ends, as in ClockEdge.platNext. */
   platNext?: readonly [number, number];
   /** its tracks' offsets as drawn (`ClockEdge.offsets`), absent where drawn as by default; by slot: the sim's rails (`pieceDrawn`) */
   offsets?: number[];
@@ -207,6 +207,7 @@ export interface TrackNode {
   slots?: number[];
   /** Drawn lateral offsets (m, left looking a to b) of every slot of `anchor` / `slotsOn` at the station (`ClockNode.slotOffs`) */
   slotOffs?: number[];
+  lineOffs?: Float32Array;
   /** Laid platform faces `(slot, faces)` pairs on `anchor` / `slotsOn` (`ClockNode.faces`) */
   faces?: number[];
 }
@@ -284,6 +285,9 @@ export interface LineStats {
   /** T-5414: sim `check_line` failure variant name (e.g. `"NoWayBack"`) when broken, absent otherwise */
   issue?: string;
   km: number;
+  lapKm: number;
+  turnEnds: number;
+  stopDwellS: number;
   /** time from the start of the line to each stop, s, dwells included (the first is 0), at the
    * demand level now in force */
   fromStartS: number[];
@@ -330,14 +334,13 @@ export interface LineStats {
   reversals: number[];
   /** the bare track ends (node ids) where its trains reverse between stops, standing the turnaround (T-797 B3) */
   endTurns: number[];
-  /** Station ids, separate from endTurns because a legacy turn adds no wait. */
-  legacyEnds: number[];
   /** T-3122: the stations it serves one way only (station id to the heading of its trains there, radians, world
    * frame, `TrackApi::line_stop_ways`): the half dots, the stop list and the hover chevrons all read this */
   oneWayAt: Record<string, number>;
   /** T-3348: the stations the return run stops at, first stop to last, where one is a platform beside
    * the listed stop (`TrackApi::line_back_stops`) */
   backStops?: string[];
+  backRun?: string[];
   /** T-3711: the stops the player made one way with a shift-click; absent for none */
   oneStops?: string[];
   /** T-4929: the waypoints a rail line passes without stopping, in running order; absent for none. `edge` the piece,
@@ -358,10 +361,10 @@ export interface LineStats {
   /** a loop (T-798): its last stop is its first; a circle carries on round there, a balloon turns
    * back. Run both ways, each way has its own trains, half the line's (`loopHalves`). */
   loop: "circle" | "balloon" | null;
+  /** T-6855: per run, the run it carries on into (`TrackApi::line_runs_on`), or -1; absent when neither carries on */
+  runsOn?: [number, number];
   /** T-2981: a loop that runs one way, round in the direction it was drawn, with all its trains */
   oneWay: boolean;
-  /** T-3835: set both ways, it runs one way, as one-way track takes it round only one way */
-  oneWayByTrack?: true;
   /** T-2987: the player's speed limit for the line's trains, km/h; 0 for none */
   limit: number;
   /** T-3758: its rides pay the distance fare where the game has fare zones; absent: zone fares */

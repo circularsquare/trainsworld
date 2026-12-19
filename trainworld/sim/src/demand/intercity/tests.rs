@@ -733,8 +733,9 @@ fn zpack(place: usize, (lon0, lat0): (f64, f64), country: &str, inc: f64, road: 
     let nz = keys.len();
     let ng: Vec<String> = (0..nz).map(|z| format!("{}", 2e4 + 1e3 * z as f64)).collect();
     let nt: Vec<String> = (0..nz).map(|z| format!("{}", 3e5 + 1e4 * z as f64)).collect();
+    let dom = vec!["1.0"; nz].join(",");
     format!(
-        r#"{{"place":{place},"zone":"p{place}","frame":{{"kind":"equirect","lon":{lon0},"lat":{lat0}}},"country":"{country}","inc":{inc},"road":{road},"zones":{},"zone_ng":[{}],"zone_nt":[{}],"sites":[{}],"cell_pop":[{}]}}"#,
+        r#"{{"place":{place},"zone":"p{place}","frame":{{"kind":"equirect","lon":{lon0},"lat":{lat0}}},"country":"{country}","inc":{inc},"road":{road},"zones":{},"zone_ng":[{}],"zone_nt":[{}],"zone_dg":[{dom}],"zone_dt":[{dom}],"sites":[{}],"cell_pop":[{}]}}"#,
         serde_json::to_string(&keys.iter().map(|k| [k.0, k.1]).collect::<Vec<_>>()).unwrap(),
         ng.join(","),
         nt.join(","),
@@ -862,7 +863,7 @@ fn world_rows_add_up_and_open_as_the_game_opens_them() {
     }
     // the border: place 2's residents abroad are fewer than at home in proportion
     let r = m.pr(2, 0);
-    assert!((r.b - 0.26 * 0.6f64.powf(1.503)).abs() < 1e-12 && m.pr(0, 1).b == 1.);
+    assert!((r.bg - 0.26 * 0.6f64.powf(1.503)).abs() < 1e-12 && r.bg == r.bt && m.pr(0, 1).bg == 1. && m.pr(0, 1).bt == 1.);
     // a stale row (other zone count) does not open
     let mut bad: Vec<serde_json::Value> = serde_json::from_str(&rows).unwrap();
     bad[1]["zones"] = 9.into();
@@ -875,7 +876,7 @@ fn open_border_area_takes_its_own_factor() {
     let b = |aa: &str, bb: &str| {
         let packs: Vec<String> = world_packs().iter().map(|p| p.replace("\"AA\"", &format!("\"{aa}\"")).replace("\"BB\"", &format!("\"{bb}\""))).collect();
         let w = IntercityApi::new(&composition(&packs, None)).unwrap();
-        (w.m.pr(2, 0).b, w.m.pr(0, 2).b, w.m.pr(0, 1).b)
+        (w.m.pr(2, 0).bg, w.m.pr(0, 2).bg, w.m.pr(0, 1).bg)
     };
     let general = (0.26 * 0.6f64.powf(1.503), 0.26);
     assert_eq!(b("FR", "GB"), (0.5, 0.5, 1.));
@@ -898,20 +899,37 @@ fn border_floors_override_open_area_in_rule_and_trip_prep() {
     };
     // DE|FR takes its per-pair floor in both border_factor and TripPrep (corridor_trips)
     let df = comp("DE", "FR");
-    assert_eq!((df.m.pr(2, 0).b, df.m.pr(0, 2).b, df.m.pr(0, 1).b), (0.75, 0.75, 1.));
+    assert_eq!((df.m.pr(2, 0).bg, df.m.pr(0, 2).bg, df.m.pr(0, 1).bg), (0.75, 0.75, 1.));
     let prep = corridor_file::TripPrep::of(&df.m);
     assert!((prep.trip(&df.m, 0, 2) - df.m.place_eachway(0, 2)).abs() < 1e-9);
     // FR|GB keeps open_area_border = 0.5; US|GB keeps general
     let fg = comp("FR", "GB");
-    assert_eq!((fg.m.pr(2, 0).b, fg.m.pr(0, 2).b), (0.5, 0.5));
+    assert_eq!((fg.m.pr(2, 0).bg, fg.m.pr(0, 2).bg), (0.5, 0.5));
     let ug = comp("US", "GB");
-    assert!((ug.m.pr(0, 2).b - 0.26).abs() < 1e-12);
-    assert!((ug.m.pr(2, 0).b - 0.26 * 0.6f64.powf(1.503)).abs() < 1e-12);
+    assert!((ug.m.pr(0, 2).bg - 0.26).abs() < 1e-12);
+    assert!((ug.m.pr(2, 0).bg - 0.26 * 0.6f64.powf(1.503)).abs() < 1e-12);
 }
 #[test]
 fn pipeline_longhaul_and_borders_json_zero_drift_and_fi_ru_closed() {
     let root = format!("{}/..", env!("CARGO_MANIFEST_DIR"));
     let mut lh: serde_json::Value = serde_json::from_str(&std::fs::read_to_string(format!("{root}/pipeline/longhaul.json")).unwrap()).unwrap();
+    if let Some(dom) = lh.get("domestic").and_then(|v| v.as_object()).cloned() {
+        let mut by = serde_json::Map::new();
+        if let (Some(oa_val), Some(oa)) = (dom.get("open_area"), lh.get("open_area").and_then(|v| v.as_array())) {
+            for c in oa {
+                if let Some(code) = c.as_str() {
+                    by.insert(code.to_owned(), oa_val.clone());
+                }
+            }
+        }
+        for (k, v) in &dom {
+            if k != "default" && k != "open_area" {
+                by.insert(k.clone(), v.clone());
+            }
+        }
+        lh["domestic"] = dom["default"].clone();
+        lh["domestic_by_country"] = serde_json::Value::Object(by);
+    }
     lh["near_km"] = serde_json::json!(250.0);
     lh["min_trips"] = serde_json::json!(0.01);
     let rule: Rule = serde_json::from_value(lh.clone()).unwrap();
@@ -946,8 +964,8 @@ fn pipeline_longhaul_and_borders_json_zero_drift_and_fi_ru_closed() {
     let rows = serde_json::to_string(&world_rows(&format!(r#"{{"world":{{"frame":{{"kind":"equirect","lon":0,"lat":50}},"rule":{rule_str},"places":5}},"zones":[{}]}}"#, packs.join(","))).unwrap()).unwrap();
     let closed_str = serde_json::to_string(&closed).unwrap();
     let w = IntercityApi::new(&format!(r#"{{"world":{{"frame":{{"kind":"equirect","lon":0,"lat":50}},"rule":{rule_str},"places":5,"rows":{rows},"closed":{closed_str}}},"zones":[{}]}}"#, packs.join(","))).unwrap();
-    assert_eq!(w.m.pr(0, 2).b, 0.0);
-    assert_eq!(w.m.pr(2, 0).b, 0.0);
+    assert_eq!(w.m.pr(0, 2).bg, 0.0);
+    assert_eq!(w.m.pr(2, 0).bg, 0.0);
     assert_eq!(w.m.place_eachway(0, 2), 0.0);
     assert_eq!(corridor_file::TripPrep::of(&w.m).trip(&w.m, 0, 2), 0.0);
 }
@@ -976,14 +994,18 @@ fn legacy_registry_rule_without_open_area_keeps_eu_floor() {
 /// Lines in place 0 and place 1 (joined) and in place 2 (apart); stations as longitude and
 /// latitude, each place in its own frame.
 fn world_lines(a: &mut IntercityApi, with_far: bool, across_sea: bool) {
+    world_lines_timed(a, with_far, across_sea, 2400.);
+}
+
+fn world_lines_timed(a: &mut IntercityApi, with_far: bool, across_sea: bool, time: f32) {
     let mut ll = vec![0., 50., 0.15, 50., 1.4, 50., 1.5, 50.04];
     let mut n = vec![4u32];
     let mut stops = vec![0u32, 1, 2, 3];
     let mut times = vec![0f32; 24];
     for lev in 0..3 {
         for k in 0..3 {
-            times[lev * 4 + k] = if k == 1 { 2400. } else { 300. };
-            times[(3 + lev) * 4 + k + 1] = if k == 1 { 2400. } else { 300. };
+            times[lev * 4 + k] = if k == 1 { time } else { 300. };
+            times[(3 + lev) * 4 + k + 1] = if k == 1 { time } else { 300. };
         }
     }
     let mut tph = vec![6f32, 6., 6.];
@@ -2441,49 +2463,52 @@ fn sampled_selection_rail_stays_within_trips() {
     }
     assert!(any > 0., "the lines carry some of the selections");
 }
-/// T-1506: past the best `ACCESS_TOP`, an access list keeps a slot for each track component none of
-/// those is on, best first, up to `ACCESS_MAX`; a station with no train line takes none.
+/// T-6875 (docs/regional.md "5.2 Where a long-distance trip starts and ends"): an access list keeps
+/// up to `ACCESS_MAX` stations: the `ACCESS_MAX - LINE_SLOTS` best, then up to `LINE_SLOTS`
+/// stations of the longest uncovered train lines (one station covering all its lines), then the
+/// next best to `ACCESS_MAX`, with the tail sorted by weight; a bus-only station never takes a slot.
 #[test]
-fn access_lists_reserve_slots_for_unlinked_track() {
-    // stations 0-10 metro on one track; 11 a bus stop on its own; 12, 13 and 14 three unlinked
-    // inter-city lines, 14 at two stations (14 and 15)
-    let comp: Vec<u32> = (0..16).map(|s| if s >= 11 { s.min(14) as u32 } else { 0 }).collect();
-    let mut on_train = vec![true; 16];
-    on_train[11] = false;
+fn access_lists_keep_a_station_per_line() {
+    // stations 0-9 on metro line 0 (len 5); 10 bus-only; 11 on line 1 (len 20); 12 on line 2
+    // (len 80); 13 and 14 on line 3 (len 50); 15 a terminus serving both lines 2 and 3
+    let slots = LineSlots::from_parts(
+        vec![5., 20., 80., 50.],
+        &[&[0], &[0], &[0], &[0], &[0], &[0], &[0], &[0], &[0], &[0], &[], &[1], &[2], &[3], &[3], &[2, 3]],
+    );
     let w = |s: usize| match s {
-        11 => 5.,
+        10 => 5.,
+        11 => 0.4,
         12 => 0.3,
         13 => 0.2,
-        14 => 0.1,
-        15 => 0.25,
+        14 => 0.25,
+        15 => 0.15,
         _ => 10. - 0.5 * s as f32,
     };
-    let all: BTreeMap<usize, f32> = (0..16).map(|s| (s, w(s))).collect();
-    let flat = vec![1f32; 16];
-    let got: Vec<usize> = access_list(all.clone(), false, &comp, &on_train, &flat).into_iter().map(|e| e.0).collect();
-    assert_eq!(got, vec![0, 1, 2, 3, 4, 5, 6, 7, 12, 15]);
-    // track already listed takes no slot
-    let some: BTreeMap<usize, f32> = [0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 13].into_iter().map(|s| (s, w(s))).collect();
-    let got: Vec<usize> = access_list(some.clone(), false, &comp, &on_train, &flat).into_iter().map(|e| e.0).collect();
-    assert_eq!(got, vec![0, 1, 2, 3, 4, 5, 6, 7, 13]);
-    // T-4567: past those, the best station of a line reaching farther than any listed one's, on
-    // track already listed: 10 (its line longer than the metro's), not 9 (as long as 8's), and the
-    // bus stop 11 never (no train)
-    let mut reach = flat.clone();
-    reach[10] = 50.;
-    reach[11] = 90.;
-    let got: Vec<usize> = access_list(some, false, &comp, &on_train, &reach).into_iter().map(|e| e.0).collect();
-    assert_eq!(got, vec![0, 1, 2, 3, 4, 5, 6, 7, 13]);
-    let more: BTreeMap<usize, f32> = (0..12).map(|s| (s, w(s))).collect();
-    let got: Vec<usize> = access_list(more, false, &comp, &on_train, &reach).into_iter().map(|e| e.0).collect();
-    assert_eq!(got, vec![0, 1, 2, 3, 4, 5, 6, 7, 10]);
-    // T-3483: the long line's slot comes before the unlinked tracks', which take only what is left
-    let got: Vec<usize> = access_list(all, false, &comp, &on_train, &reach).into_iter().map(|e| e.0).collect();
-    assert_eq!(got, vec![0, 1, 2, 3, 4, 5, 6, 7, 10, 12]);
-    // up to `ACCESS_TOP` the list is the best stations, as before
-    let few: BTreeMap<usize, f32> = [(12, 0.1), (3, 2.), (11, 1.), (5, 0.)].into_iter().collect();
-    let got: Vec<usize> = access_list(few, true, &comp, &on_train, &flat).into_iter().map(|e| e.0).collect();
-    assert_eq!(got, vec![3, 11, 12]);
+    let map = |xs: &[usize]| -> BTreeMap<usize, f32> { xs.iter().map(|&s| (s, w(s))).collect() };
+    // the 6 best, then the best station of each of the two longest uncovered train lines (2 and 3)
+    let all = map(&[0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14]);
+    let got: Vec<usize> = access_list(all, false, &slots).into_iter().map(|e| e.0).collect();
+    assert_eq!(got, vec![0, 1, 2, 3, 4, 5, 12, 14]);
+    // no uncovered train line (only line 0 and bus stop 10): the 7th and 8th best fill in
+    let metro_only = map(&[0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10]);
+    let got: Vec<usize> = access_list(metro_only, false, &slots).into_iter().map(|e| e.0).collect();
+    assert_eq!(got, vec![0, 1, 2, 3, 4, 5, 6, 7]);
+    // one uncovered train line takes one slot, the 7th best fills the other
+    let one = map(&[0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 13]);
+    let got: Vec<usize> = access_list(one, false, &slots).into_iter().map(|e| e.0).collect();
+    assert_eq!(got, vec![0, 1, 2, 3, 4, 5, 6, 13]);
+    // one station serving two uncovered lines (15: lines 2 and 3) takes one slot, leaving the
+    // second for line 1 (station 11), tail sorted by weight
+    let shared = map(&[0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 13, 15]);
+    let got: Vec<usize> = access_list(shared, false, &slots).into_iter().map(|e| e.0).collect();
+    assert_eq!(got, vec![0, 1, 2, 3, 4, 5, 11, 15]);
+    // at most `ACCESS_MAX` candidates come back as they are (filtering non-positive when asked)
+    let few: BTreeMap<usize, f32> = [(12, 0.1), (3, 2.), (10, 1.), (5, 0.)].into_iter().collect();
+    let got: Vec<usize> = access_list(few, true, &slots).into_iter().map(|e| e.0).collect();
+    assert_eq!(got, vec![3, 10, 12]);
+    let eight = map(&[0, 1, 2, 3, 4, 5, 6, 10]);
+    let got: Vec<usize> = access_list(eight, false, &slots).into_iter().map(|e| e.0).collect();
+    assert_eq!(got, vec![0, 1, 2, 3, 4, 5, 6, 10]);
 }
 /// T-1506: a zone among nine metro lines reaches an inter-city station that no metro line links to,
 /// so the inter-city line carries its trips (with the best 8 stations alone it carried none).
@@ -2520,8 +2545,8 @@ fn an_unlinked_inter_city_station_gets_a_slot() {
     let svc = a.svc.as_ref().unwrap();
     let h = svc.st_map[10] as usize;
     let list = &a.access[z];
-    assert!(list.len() > ACCESS_TOP && list.len() <= ACCESS_MAX);
-    assert!(list[..ACCESS_TOP].iter().all(|e| e.0 != h), "the metro fills the best 8: {list:?}");
+    assert_eq!(list.len(), ACCESS_MAX);
+    assert!(list[..ACCESS_MAX - LINE_SLOTS].iter().all(|e| e.0 != h), "the metro fills the best 6: {list:?}");
     assert!(list.iter().any(|e| e.0 == h), "the inter-city station has a slot: {list:?}");
     a.solve(0);
     assert!(a.summary(0)[2] > 0., "rail between the zones");
@@ -2564,8 +2589,8 @@ fn a_linked_inter_city_station_keeps_its_slot() {
     let svc = a.svc.as_ref().unwrap();
     let h = svc.st_map[10] as usize;
     let list = &a.access[z];
-    assert!(list[..ACCESS_TOP].iter().all(|e| e.0 != h), "the metro fills the best 8: {list:?}");
-    assert!(list.len() <= ACCESS_MAX && list.iter().any(|e| e.0 == h), "the inter-city station has a slot: {list:?}");
+    assert!(list[..ACCESS_MAX - LINE_SLOTS].iter().all(|e| e.0 != h), "the metro fills the best 6: {list:?}");
+    assert!(list.len() == ACCESS_MAX && list.iter().any(|e| e.0 == h), "the inter-city station has a slot: {list:?}");
     a.solve(0);
     let e = a.entries(0);
     let all: f32 = e.iter().sum();
@@ -2639,17 +2664,78 @@ fn a_ride_reaches_a_linked_inter_city_station_past_the_cheapest_lines() {
     let list = &a.access[z];
     assert!(list.iter().any(|e| e.0 == h), "the inter-city station has a slot: {list:?}");
 }
-/// T-1511: past the `ride_lines` cheapest lines, a place's rides add the cheapest station of each
-/// track component those miss, at most `RIDE_TRACK_MAX`, never one without a train line; without
-/// `track` they are the cheapest lines' alone.
+/// T-6875 (docs/regional.md "5.2 Where a long-distance trip starts and ends",
+/// docs/regional.md "5.3 Park-and-ride"): closing a long rail loop from a metro to the ferry's far
+/// port puts the port on the metro's track component; the port stays in the zone's rides and access
+/// list and the ferry keeps carrying more A-B rail trips than the loop's first line.
 #[test]
-fn rides_reserve_track_components() {
-    // one place at the origin; lines 0-11 start 1-12 km east of it and run 50 km north; lines 0-7
-    // are taken as one track, lines 8-11 each its own, line 9 as without trains
+fn a_ferry_keeps_its_slot_once_rail_joins_the_long_way_around() {
+    let run = |with_loop: bool| {
+        let mut sites: Vec<String> = (0..10).map(|k| format!("[{},200,20000,10000,0]", 500 * k)).collect();
+        sites.push("[82500,5000,200000,100000,1]".into());
+        let mut a = IntercityApi::new(&format!(r#"{{"zone_m":6000,"trip_rate":0.015,"sites":[{}]}}"#, sites.join(","))).unwrap();
+        let mut xy: Vec<f32> = (0..10).flat_map(|k| [500. * k as f32, 0.]).collect();
+        xy.extend([2500., 5000., 82500., 5000.]);
+        let mut segs: Vec<(usize, usize, f32)> = (0..9).map(|k| (k, k + 1, 90f32)).collect();
+        let ferry_line = segs.len();
+        segs.push((10, 11, 2400.));
+        let loop_line = segs.len();
+        if with_loop {
+            xy.extend([154500., 0.]);
+            segs.push((9, 12, 5400.));
+            segs.push((12, 11, 3600.));
+        }
+        let (mut n, mut stops, mut times) = (vec![], vec![], vec![]);
+        for (s0, s1, sec) in segs {
+            n.push(2u32);
+            stops.extend([s0 as u32, s1 as u32]);
+            let mut t = [0f32; 12];
+            for lev in 0..3 {
+                t[lev * 2] = sec;
+                t[(3 + lev) * 2 + 1] = sec;
+            }
+            times.extend(t);
+        }
+        let tph = vec![12f32; 3 * n.len()];
+        let cars = vec![6f32; n.len()];
+        a.set_network(&xy, &n, &stops, &times, &tph, &cars).unwrap();
+        let svc = a.svc.as_ref().unwrap();
+        let port = svc.st_map[10] as usize;
+        let g = &a.m.groups[0];
+        let c = (0..g.city.len()).min_by(|&i, &j| (g.city.x[i].powi(2) + (g.city.y[i] - 200.).powi(2)).total_cmp(&(g.city.x[j].powi(2) + (g.city.y[j] - 200.).powi(2)))).unwrap();
+        let z = a.m.cell_zone[g.lo + c];
+        let net = DemandApi::period_net(svc, 0);
+        let slots = LineSlots::new(&net);
+        let (r_off, rides) = access_options(&g.kz, &net, &a.base, &g.kplace, End::Home, Some(&slots));
+        let kz = g.kz.cell_zone[c] as usize;
+        let zone_rides = &rides[r_off[kz] as usize..r_off[kz + 1] as usize];
+        assert!(zone_rides.iter().any(|r| r.0 as usize == port), "loop={with_loop}: port P in A's rides: {zone_rides:?}");
+        let list = &a.access[z];
+        assert!(list.iter().any(|e| e.0 == port), "loop={with_loop}: port P in A's access list: {list:?}");
+        a.solve(0);
+        if with_loop {
+            let b = a.board(0);
+            let on_line = |l: usize| b[4 * l..4 * (l + 1)].iter().sum::<f32>();
+            let (ferry, loop1) = (on_line(ferry_line), on_line(loop_line));
+            assert!(ferry > loop1, "ferry ({ferry}) should carry more A-B trips than loop's first line ({loop1})");
+        }
+    };
+    run(false);
+    run(true);
+}
+/// T-6875 (docs/regional.md "5.3 Park-and-ride"): with `LineSlots`, a place's rides take the
+/// `ride_lines - LINE_SLOTS` cheapest lines, then up to `LINE_SLOTS` stations of the longest
+/// uncovered train lines (never one without trains), then the next cheapest to `ride_lines`;
+/// without `LineSlots`, the `ride_lines` cheapest alone.
+#[test]
+fn rides_keep_a_line_past_the_cheapest() {
+    // one place at the origin; lines 0-11 start 1-12 km east and run north by differing lengths,
+    // line 9 without trains
     let mut a = IntercityApi::new(r#"{"zone_m":6000,"trip_rate":0.015,"sites":[[0,0,20000,10000,0],[100000,0,200000,100000,1]]}"#).unwrap();
+    let lengths = [10_000., 10_000., 10_000., 10_000., 10_000., 10_000., 20_000., 80_000., 50_000., 90_000., 60_000., 30_000.];
     let mut xy: Vec<f32> = vec![];
-    for k in 0..12 {
-        xy.extend([1000. * (k + 1) as f32, 0., 1000. * (k + 1) as f32, 50000.]);
+    for (k, &len) in lengths.iter().enumerate() {
+        xy.extend([1000. * (k + 1) as f32, 0., 1000. * (k + 1) as f32, len]);
     }
     let n = vec![2u32; 12];
     let stops: Vec<u32> = (0..24).collect();
@@ -2662,36 +2748,30 @@ fn rides_reserve_track_components() {
         }
         times.extend(t);
     }
-    let tph = vec![12f32; 36];
+    let mut tph = vec![12f32; 36];
+    for q in 0..3 {
+        tph[9 * 3 + q] = 0.;
+    }
     let cars = vec![6f32; 12];
     a.set_network(&xy, &n, &stops, &times, &tph, &cars).unwrap();
     let svc = a.svc.as_ref().unwrap();
     let net = DemandApi::period_net(svc, 0);
     let first = |line: usize| svc.st_map[2 * line];
-    let mut comp = vec![0u32; net.n_stations()];
-    let mut on_train = vec![true; net.n_stations()];
-    for line in 8..12 {
-        comp[first(line) as usize] = line as u32;
-    }
-    on_train[first(9) as usize] = false;
     let p = a.base.clone();
     let g = &a.m.groups[0];
     let place = [(g.kz.cell_zone[0] as usize, 0f32, 0f32)];
     let st = |rides: &[Ride]| rides.iter().map(|r| r.0).collect::<Vec<_>>();
     let (_, plain) = access_options(&g.kz, &net, &p, &place, End::Home, None);
     assert_eq!(st(&plain), (0..p.ride_lines).map(first).collect::<Vec<_>>());
-    let flat = vec![1f32; net.n_stations()];
-    let (_, with) = access_options(&g.kz, &net, &p, &place, End::Home, Some((&comp, &on_train, &flat)));
-    assert_eq!(st(&with[..p.ride_lines]), st(&plain));
-    assert_eq!(st(&with[p.ride_lines..]), vec![first(8), first(10)], "the next unlinked lines, the one without trains passed over");
-    // T-3483: a line on the cheapest lines' track reaching farther than any of theirs takes the
-    // first extra ride, ahead of the unlinked track; the farthest of two such, not the cheaper
-    let mut reach = flat.clone();
-    reach[first(6) as usize] = 20.;
-    reach[first(7) as usize] = 50.;
-    let (_, long) = access_options(&g.kz, &net, &p, &place, End::Home, Some((&comp, &on_train, &reach)));
-    assert_eq!(st(&long[..p.ride_lines]), st(&plain));
-    assert_eq!(st(&long[p.ride_lines..]), vec![first(7), first(8)]);
+    let slots = LineSlots::new(&net);
+    let (_, with) = access_options(&g.kz, &net, &p, &place, End::Home, Some(&slots));
+    let base = p.ride_lines - LINE_SLOTS;
+    assert_eq!(st(&with[..base]), (0..base).map(first).collect::<Vec<_>>());
+    assert_eq!(st(&with[base..]), vec![first(7), first(10)], "the two longest train lines past the 4 cheapest, line 9 (no trains) passed over");
+    // with no uncovered train line, the 6 cheapest fill in
+    let no_trains = LineSlots::from_parts(vec![], &vec![&[][..]; net.n_stations()]);
+    let (_, filled) = access_options(&g.kz, &net, &p, &place, End::Home, Some(&no_trains));
+    assert_eq!(st(&filled), st(&plain));
 }
 #[test]
 fn compact_columns_give_back_the_numbers_they_were_given() {
@@ -2798,9 +2878,10 @@ fn corridor_mode_two_ways(m: &Market, a: usize, b: usize) -> [f32; 2] {
     let air = 0.5 * (x + y);
     [air, if car { 1. - air } else { 0. }]
 }/// This process's working set and its peak, in bytes (T-2653), 0 off Windows.
-/// T-3240: the long-trip pull. Place 1 (100 km from 0, its country) and place 2 (abroad) have an
-/// excess of 1; a destination's attraction is times `exp(gamma x 1)` faded in over 50-150 km, the
-/// border's gamma abroad, none for residents of an `off` country, and nothing changes without the rule.
+/// T-6732: the resort factor. Place 1 (100 km from 0, its country) and place 2 (abroad, 500 km) have an
+/// excess of 1; a resort destination's far-part attraction is times `exp(gamma x 1)` with no distance fade,
+/// the ground part untouched, the border's gamma abroad, none for residents of an `off` country, and nothing
+/// changes without the rule.
 #[test]
 fn long_trip_pull_by_destination_excess() {
     let packs: Vec<String> = world_packs().iter().enumerate().map(|(p, s)| if p == 1 || p == 2 { s.replacen(r#""zone":"#, r#""px":1.0,"zone":"#, 1) } else { s.clone() }).collect();
@@ -2809,7 +2890,7 @@ fn long_trip_pull_by_destination_excess() {
         let rows = rows.map_or(String::new(), |r| format!(r#","rows":{r}"#));
         format!(r#"{{"world":{{"frame":{{"kind":"equirect","lon":0,"lat":50}},"rule":{rule},"places":5{rows}}},"zones":[{}]}}"#, packs.join(","))
     };
-    let pull = r#","pull_gamma":0.8,"pull_gamma_x":0.25,"pull_phase_km":[50,150],"pull_off":["CC"],"pull_country_gamma":{"DD":0.5}"#;
+    let pull = r#","pull_gamma":0.8,"pull_gamma_x":0.25,"pull_off":["CC"]"#;
     let none = IntercityApi::new(&with("", None)).unwrap();
     let on = IntercityApi::new(&with(pull, None)).unwrap();
     let (m0, m) = (&none.m, &on.m);
@@ -2817,38 +2898,29 @@ fn long_trip_pull_by_destination_excess() {
     let plain = IntercityApi::new(&composition(&world_packs(), None)).unwrap();
     assert_eq!(none.corridor_trips().iter().map(|v| v.to_bits()).collect::<Vec<_>>(), plain.corridor_trips().iter().map(|v| v.to_bits()).collect::<Vec<_>>());
     assert_eq!((m.pr(0, 1).pull, m.pr(0, 2).pull, m.pr(1, 0).pull, m.pr(2, 0).pull), (0.8f64.exp_m1(), 0.25f64.exp_m1(), 0., 0.));
-    // a zone pair at its own distance: the pull's share of the window
+    // under 300 km (ground only): the resort factor touches only the far part, so 0 -> 1 is unchanged to the bit
     for (za, zb) in m.zones.iter().filter(|z| z.place == 0).flat_map(|a| m.zones.iter().filter(|z| z.place == 1).map(move |b| (a, b))) {
         let d = m.zone_km(za, zb);
-        let w = 1. + 0.8f64.exp_m1() * ((d - 50.) / 100.).clamp(0., 1.);
-        let (x, y) = (m.directed(0, 1, za.g, za.t, zb.a, zb.ta, d), m0.directed(0, 1, za.g, za.t, zb.a, zb.ta, d));
-        assert!(y > 0. && (x / y - w).abs() < 1e-12, "{d} km: {x} {y} {w}");
-        // the way back has no pull (place 0 has no excess)
+        assert!(d < 300.);
+        assert_eq!(m.directed(0, 1, za.g, za.t, zb.a, zb.ta, d).to_bits(), m0.directed(0, 1, za.g, za.t, zb.a, zb.ta, d).to_bits());
         assert_eq!(m.directed(1, 0, zb.g, zb.t, za.a, za.ta, d).to_bits(), m0.directed(1, 0, zb.g, zb.t, za.a, za.ta, d).to_bits());
     }
-    // far places at full strength, abroad at the border's gamma
+    // at 500 km (in the handover): ground unchanged, far part times exp(gamma) with no fade
     let (p, q) = (&m.places[0], &m.places[2]);
+    let gr0 = m0.directed(0, 2, p.g, 0., q.a, 0., 500.);
+    let tl0 = m0.directed(0, 2, 0., p.t, 0., q.ta, 500.);
+    assert!(gr0 > 0. && tl0 > 0.);
+    assert_eq!(m.directed(0, 2, p.g, 0., q.a, 0., 500.).to_bits(), gr0.to_bits());
+    assert!((m.directed(0, 2, 0., p.t, 0., q.ta, 500.) / tl0 - 0.25f64.exp()).abs() < 1e-12);
+    // at place 2's actual distance (~787 km, past 700 km): tail only, times exp(gamma_x)
     let km = m.pr(0, 2).km;
+    assert_eq!(m0.directed(0, 2, p.g, 0., q.a, 0., km), 0.);
     assert!((m.directed(0, 2, p.g, p.t, q.a, q.ta, km) / m0.directed(0, 2, p.g, p.t, q.a, q.ta, km) - 0.25f64.exp()).abs() < 1e-12);
-    // a country's own gamma, and residents of an `off` country see none
-    let dd = IntercityApi::new(&with(&pull.replace(r#""DD":0.5"#, r#""AA":0.5"#), None)).unwrap();
-    assert!((dd.m.pr(0, 1).pull - 0.4f64.exp_m1()).abs() < 1e-15 && dd.m.pr(0, 2).pull == 0.25f64.exp_m1());
+    // domestic far trip (place 0 to place 1 at 500 km): full domestic gamma on the far part only
+    assert!((m.directed(0, 1, 0., p.t, 0., m.places[1].ta, 500.) / m0.directed(0, 1, 0., p.t, 0., m.places[1].ta, 500.) - 0.8f64.exp()).abs() < 1e-12);
+    // residents of an `off` country see none
     let off = IntercityApi::new(&with(&pull.replace(r#"["CC"]"#, r#"["AA"]"#), None)).unwrap();
     assert_eq!((off.m.pr(0, 1).pull, off.m.pr(0, 2).pull, off.m.pr(2, 1).pull), (0., 0., 0.25f64.exp_m1()));
-    // T-3254: a country's unfaded local pull, within it only, added at every distance; none for `off`
-    let local = format!(r#"{pull},"pull_near_gamma":{{"AA":0.3}}"#);
-    let nr = IntercityApi::new(&with(&local, None)).unwrap();
-    let n = &nr.m;
-    assert_eq!((n.pr(0, 1).pull_near, n.pr(0, 2).pull_near, n.pr(1, 0).pull_near, n.pr(0, 1).pull), (0.3f64.exp_m1(), 0., 0., 0.8f64.exp_m1()));
-    for (za, zb) in n.zones.iter().filter(|z| z.place == 0).flat_map(|a| n.zones.iter().filter(|z| z.place == 1).map(move |b| (a, b))) {
-        let d = n.zone_km(za, zb);
-        let w = 1. + 0.8f64.exp_m1() * ((d - 50.) / 100.).clamp(0., 1.) + 0.3f64.exp_m1();
-        let (x, y) = (n.directed(0, 1, za.g, za.t, zb.a, zb.ta, d), m0.directed(0, 1, za.g, za.t, zb.a, zb.ta, d));
-        assert!((x / y - w).abs() < 1e-12, "{d} km: {x} {y} {w}");
-    }
-    let local_off = IntercityApi::new(&with(&local.replace(r#"["CC"]"#, r#"["AA"]"#), None)).unwrap();
-    assert_eq!(local_off.m.pr(0, 1).pull_near, 0.);
-    assert!(IntercityApi::new(&with(&local.replace("0.3", "-0.3"), None)).is_err());
     // the rows carry the excess, and open as the same market
     let rows = serde_json::to_string(&world_rows(&with(pull, None)).unwrap()).unwrap();
     assert!(rows.contains(r#""px":1.0"#));
@@ -2858,7 +2930,51 @@ fn long_trip_pull_by_destination_excess() {
     }
     assert!(on.m.cw.daily > none.m.cw.daily);
     // a bad rule does not open
-    assert!(IntercityApi::new(&with(&pull.replace("[50,150]", "[150,50]"), None)).is_err());
+    assert!(IntercityApi::new(&with(&pull.replace("0.8", "-0.8"), None)).is_err());
+}
+/// T-6732: the S-curve handover and per-country domestic levels `[kR, kT]` move only that country's
+/// residents' domestic trips (ground by `kR`, far by `kT`), leaving trips abroad and other countries untouched.
+#[test]
+fn domestic_levels_move_only_own_residents_domestic_trips() {
+    let packs = world_packs();
+    let with = |extra: &str, rows: Option<&str>| {
+        let rule = RULE.replace(r#""min_trips":0.01}"#, &format!(r#""min_trips":0.01{extra}}}"#));
+        let rows = rows.map_or(String::new(), |r| format!(r#","rows":{r}"#));
+        format!(r#"{{"world":{{"frame":{{"kind":"equirect","lon":0,"lat":50}},"rule":{rule},"places":5{rows}}},"zones":[{}]}}"#, packs.join(","))
+    };
+    let base = IntercityApi::new(&with("", None)).unwrap();
+    let lv = r#","domestic":[0.85,1.9],"domestic_by_country":{"AA":[1.2,3.5]}"#;
+    let on = IntercityApi::new(&with(lv, None)).unwrap();
+    let (m0, m) = (&base.m, &on.m);
+    // S-curve handover: 0 at 300, 0.5 at geometric midpoint sqrt(300*700), 1 at 700
+    assert_eq!(m.rule.tail_on(300.), 0.);
+    assert_eq!(m.rule.tail_on(700.), 1.);
+    assert!((m.rule.tail_on((300.0f64 * 700.0).sqrt()) - 0.5).abs() < 1e-12);
+    // AA domestic (0 <-> 1) takes [1.2, 3.5]; BB domestic (2 <-> 2) takes default [0.85, 1.9]; AA <-> BB abroad untouched
+    assert_eq!((m.pr(0, 1).bg, m.pr(0, 1).bt), (1.2, 3.5));
+    assert_eq!((m.pr(2, 2).bg, m.pr(2, 2).bt), (0.85, 1.9));
+    assert_eq!((m.pr(0, 2).bg, m.pr(0, 2).bt), (m0.pr(0, 2).bg, m0.pr(0, 2).bt));
+    assert_eq!((m.pr(2, 0).bg, m.pr(2, 0).bt), (m0.pr(2, 0).bg, m0.pr(2, 0).bt));
+    // ground scaled by kR, far by kT, abroad untouched to the bit
+    let (p0, p1) = (&m.places[0], &m.places[1]);
+    assert!((m.directed(0, 1, p0.g, 0., p1.a, 0., 100.) / m0.directed(0, 1, p0.g, 0., p1.a, 0., 100.) - 1.2).abs() < 1e-12);
+    assert!((m.directed(0, 1, 0., p0.t, 0., p1.ta, 500.) / m0.directed(0, 1, 0., p0.t, 0., p1.ta, 500.) - 3.5).abs() < 1e-12);
+    assert_eq!(m.place_eachway(0, 2).to_bits(), m0.place_eachway(0, 2).to_bits());
+    // TripPrep and world_rows agree
+    let prep = corridor_file::TripPrep::of(m);
+    for (i, j) in [(0, 1), (0, 2), (1, 2)] {
+        assert!((prep.trip(m, i, j) - m.place_eachway(i, j)).abs() <= 1e-9 * m.place_eachway(i, j).max(1.));
+    }
+    let rows = serde_json::to_string(&world_rows(&with(lv, None)).unwrap()).unwrap();
+    let w = IntercityApi::new(&with(lv, Some(&rows))).unwrap();
+    for (a, b) in w.corridor_trips().iter().zip(on.corridor_trips()) {
+        assert!((a - b).abs() <= 1e-9 * b.max(1.), "{a} {b}");
+    }
+    assert!(IntercityApi::new(&with(r#","domestic":[-0.5,1.0]"#, None)).is_err());
+    // a world pack missing domestic shares is refused when its country has non-unit levels
+    let stale: Vec<String> = packs.iter().map(|p| p.replace(r#""zone_dg":"#, r#""_dg":"#).replace(r#""zone_dg":["#, r#""_dg":["#)).collect();
+    let stale_comp = format!(r#"{{"world":{{"frame":{{"kind":"equirect","lon":0,"lat":50}},"rule":{},"places":5}},"zones":[{}]}}"#, RULE.replace(r#""min_trips":0.01}"#, &format!(r#""min_trips":0.01{lv}}}"#)), stale.join(","));
+    assert!(IntercityApi::new(&stale_comp).is_err());
 }
 /// T-3919: the market, given the tram flags as the worker gives every population, holds a tram as the commutes do
 /// (`DemandApi::set_network`): three quarters of a car a section, and its stops tram stops, so a cell walks to at
@@ -2973,6 +3089,34 @@ fn commutes_and_outings_across_a_zone_line_take_the_local_car() {
     let uw = p.mode_beta(c.car) * (c.car - km * p.walk_detour * 1000. / p.walk_mps / 60. * p.walk_trip_w) + p.asc_walk();
     assert!((c.walk_e - uw.exp()).abs() < 1e-3 * uw.exp() && c.tiered, "walk weight {} against {}", c.walk_e, uw.exp());
     assert_eq!(walk_odds(&p, WALK_REACH_KM + 0.1, c.car), (0., false));
+}
+
+/// docs/demand-runtime.md "Warm-up and the worker pool" — a rebuild must preserve the final on screen.
+#[test]
+fn shown_rail_selection_survives_a_new_network() {
+    let packs = world_packs();
+    let rows = rows_json(&packs);
+    for chunk in [0., MARKET_CHUNK] {
+        let mut a = IntercityApi::new(&composition(&packs, Some(&rows))).unwrap();
+        a.set_chunk(chunk);
+        world_lines(&mut a, false, true);
+        solve_all(&mut a);
+        let before = a.selection_rail_day(0, &[0., 0.], &[1.], &[], 0);
+        assert!(a.unpack_rail(&before).iter().any(|&v| v > 0.));
+        a.keep_shown("first".into());
+        for (far, sampling) in [(false, chunk), (true, chunk), (true, MARKET_CHUNK - chunk)] {
+            a.set_chunk(sampling);
+            world_lines_timed(&mut a, far, true, 1800.);
+            assert!(a.solve(0));
+            assert_eq!(a.shown_sig(), "first");
+            assert_eq!(a.shown_mask(), 31);
+            let shown = a.shown_selection_rail_day(0, &[0., 0.], &[1.], &[], 0);
+            assert!(shown.iter().map(|v| v.to_bits()).eq(before.iter().map(|v| v.to_bits())));
+        }
+        a.drop_shown();
+        assert_eq!(a.shown_mask(), 0);
+        assert!(a.shown_selection_rail_day(0, &[0., 0.], &[1.], &[], 0).is_empty());
+    }
 }
 
 /// T-2762: `selection_all_day` + `selection_rail_day` match `selection_flows_day` across exact and chunked

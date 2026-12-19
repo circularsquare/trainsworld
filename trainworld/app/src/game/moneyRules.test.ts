@@ -1,7 +1,9 @@
 // T-6525: the clock worker's paid base on a one-way 1x to 19.9x line (through `fedLine` -> `lineBaseScale`)
 // equals the mean base that riders weigh (`meanScale`), in both directions and on a one-fare line.
 // Run with: npm run test:ts --prefix trainworld/app src/game/moneyRules.test.ts
-import type { LineDemand } from "./demand";
+import type { DemandView, LineDemand } from "./demand";
+import type { WorldView } from "./types";
+import type { Fares } from "./fareCurve";
 
 (globalThis as { location?: unknown }).location ??= { search: "", hash: "", href: "http://localhost/" };
 (globalThis as { localStorage?: unknown }).localStorage ??= { getItem: () => null, setItem() {}, removeItem() {} };
@@ -10,8 +12,9 @@ import type { LineDemand } from "./demand";
 (globalThis as { addEventListener?: unknown }).addEventListener ??= () => {};
 
 const { meanScale } = await import("./fareDefault");
+const { EVERY } = await import("./income");
 const { fedLine } = await import("./demandFeed");
-const { lineBaseScale } = await import("./moneyRules");
+const { baseTrips, incomeFor, lineBaseScale, lineGeo } = await import("./moneyRules");
 
 function assert(cond: unknown, msg: string): asserts cond {
   if (!cond) throw new Error(msg);
@@ -50,4 +53,75 @@ assert(paidRev === want, `reverse 19.9x->1x paid base ${paidRev}, want ${want}`)
 // One-fare line: exact 1
 assert(lineBaseScale(fedFwd.boardings, [1, 1], fedFwd.alight) === 1, "one-fare line must be exact 1");
 
+// A hundred trips change at Windsor. Supply the stop scales directly so this fixture
+// exercises the fare pool without downloading zone boundaries.
+const fares: Fares = { base: 2.5, perKm: 0.2, nodes: [[0, 2.5], [20, 6.5]] };
+const lines = [
+  { id: "west", stops: ["Detroit", "Windsor"] },
+  { id: "east", stops: ["Windsor", "East"] },
+  { id: "paused", stops: ["Detroit", "East"] },
+  { id: "empty", stops: ["Detroit", "East"] },
+];
+const world = {
+  save: { lines, stations: [] },
+  lineStats: Object.fromEntries(lines.map(({ id }) => [id, {
+    status: id === "paused" ? "planned" : "running", stopS: [[0, 1000], [0, 1000]],
+  }])),
+} as unknown as WorldView;
+const terms = { fares, economy: 1 } as NonNullable<Parameters<typeof incomeFor>[1]>;
+const even = [50, 50, 0.00003625, 0.00003625];
+const mixed = [83.33333333333334, 116.66666666666667, 0.00005708333333333334, 0.00007791666666666667];
+const fallback = [125, 125, 0.000083125, 0.000083125];
+const pins = [even, mixed, even, even, fallback, even, fallback, mixed];
+const first = (n: number) => [new Float32Array([n, 0])];
+function shares(windsor: number, east: number, starts?: Float32Array[], skipped = false, west = first(100)) {
+  const stopScales = [[1, windsor], [windsor, east], [1, east], [1, east]];
+  world.save.lines.forEach((line, i) => {
+    lineGeo(world, line, new Map()).scales = { of: fares, sc: stopScales[i], from: [1, 1] };
+  });
+  const demand = new Map<string, LineDemand>();
+  function add(id: string, tripStarts?: Float32Array[], loads = fwd.loads) {
+    const line = { ...fwd, tripStarts, loads };
+    demand.set(id, { ...line, ...fedLine(line) });
+  }
+  add("west", starts && west);
+  add("east", starts);
+  if (skipped) {
+    add("paused", starts && first(60));
+    add("empty", starts && first(40), first(0));
+  }
+  const view = { lines: demand, railTripsPerDay: skipped ? 200 : 100 } as DemandView;
+  const pool = baseTrips(world, view, fares, Symbol());
+  const paid = incomeFor(world, terms, view, undefined, 0);
+  const got = [pool.get("west"), pool.get("east"), paid.lines.get("west")!.perHour[0], paid.lines.get("east")!.perHour[0]];
+  const pin = pins.shift()!;
+  assert(got.every((x, i) => x === pin[i]), `symmetric base and hourly income ${got}, want ${pin}`);
+  assert(pool.size === 2, "only running lines with passenger-km earn base fares");
+  return [pool.get("west")!, pool.get("east")!];
+}
+const income = ([a, b]: number[]) => (a + b) * fares.base;
+assert(income(shares(4, 1, first(0))) === 100 * fares.base, "a change in Windsor adds no base");
+assert(income(shares(4, 3, first(0))) === 100 * fares.base * meanScale(1, 3), "only the endpoint multiples count");
+const uniform = shares(1, 1, first(0)), oldUniform = shares(1, 1);
+assert(uniform.every((v, i) => Object.is(v, oldUniform[i]) && v === 50), "one multiple preserves each share exactly");
+assert(shares(4, 1, undefined, true).every(v => v === 125), "without trip starts keep the old boarding share");
+assert(income(shares(4, 1, first(0), true)) === 100 * fares.base, "skipped lines keep their starts in the denominator");
+assert(income(shares(4, 1, [new Float32Array(1)])) === 250 * fares.base, "short rows fall back to boardings");
+assert(income(shares(4, 3, first(0), false, first(100.00001))) === 200 * fares.base, "rounded starts cannot imply negative transfers");
+
+const exact = { id: "express", stops: ["A", "B", "C", "D", "E"] };
+const express = {
+  save: { lines: [exact], stations: [] },
+  lineStats: { express: { status: "running", backRun: ["E", "D", "B", "A"], stopS: [[0, 1000, 2000, 3000, 4000], [0, 1000, 4000, 5000]] } },
+} as unknown as WorldView;
+const figures: LineDemand = {
+  backCount: 4, ridersPerDay: 30, fullestPct: 10, boardings: [10, 0, 0, 0, 0, 20, 0, 0, 0],
+  loads: [new Float32Array([10, 10, 10, 10, 20, 20, 20])],
+  alight: [new Float32Array([0, 0, 0, 0, 10, 0, 0, 0, 20])],
+};
+const view = { lines: new Map([[exact.id, figures]]), railTripsPerDay: 30 } as DemandView;
+const unitFares = { ...fares, scales: { [EVERY]: 1 } };
+const hourly = incomeFor(express, { ...terms, fares: unitFares }, view, undefined, 1).lines.get(exact.id)!.perHour[0];
+const expected = (30 * fares.base + (10 * 4 + 20 * 5) * fares.perKm) / 4 / 1e6;
+assert(hourly === expected, `express hourly income ${hourly}, want ${expected}`);
 console.log("moneyRules.test: ok");

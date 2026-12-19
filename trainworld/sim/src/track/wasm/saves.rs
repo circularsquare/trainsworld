@@ -87,10 +87,10 @@ pub(super) fn has_auto_off_track_step(net: &Network, path: &[crate::track::net::
         }
         let node = if d1 == 0 { net.edge_b[e1 as usize] } else { net.edge_a[e1 as usize] };
         let node2 = if d2 == 0 { net.edge_a[e2 as usize] } else { net.edge_b[e2 as usize] };
-        if node != node2 || !net.node_ok(node) || !net.conns_at(node).is_empty() || net.node_ports[node as usize].n < 2 {
+        if node != node2 || !net.node_ok(node) || !net.conns_at(node).is_empty() || net.port_count(node) < 2 {
             continue;
         }
-        let p = &net.node_ports[node as usize];
+        let p = &net.ports_at(node);
         let (w1, w2) = (if d1 == 0 { 1 } else { 0 }, if d2 == 0 { 0 } else { 1 });
         let (Some(p1), Some(p2)) = (p.find(e1, w1), p.find(e2, w2)) else { continue };
         if p.side[p1] == p.side[p2] {
@@ -139,16 +139,11 @@ impl TrackApi {
         self.load_level = level;
     }
 
-    pub fn set_load_older_update(&mut self, older: bool) {
-        self.load_older = older;
-    }
-
     /// Replace the network with a saved one. False if the bytes are not a save.
     pub fn load(&mut self, bytes: &[u8]) -> bool {
         let _posting = crate::progress::during_load();
         crate::progress::step("decoding the network");
         let level = std::mem::replace(&mut self.load_level, save::LEVEL);
-        let older = std::mem::take(&mut self.load_older);
         let (bytes, eras) = split_eras(bytes);
         match save::decode_at(bytes, level) {
             Ok(mut net) => {
@@ -181,15 +176,12 @@ impl TrackApi {
                 net.cycle_lenient = level <= save::OLD_CYCLES;
                 self.mend = Default::default();
                 // T-3961: a save from before stations were anchors has its station nodes joined into anchors
-                self.w = TrackWorld::loaded(net, level <= save::OLD_NODE_STATIONS);
+                self.w = TrackWorld::opened(net, level <= save::OLD_NODE_STATIONS);
                 let ran = if level < save::LOOPS_LEVEL || self.w.net.conns_old {
                     self.running_before_repairs()
                 } else {
                     Vec::new()
                 };
-                if older {
-                    self.mend.retries = self.rail_lines().filter(|&l| !self.w.net.line_legacy_ends(l).is_empty()).collect();
-                }
                 self.impact.clear();
                 self.touched.everything();
                 self.kept.everything();
@@ -218,12 +210,8 @@ impl TrackApi {
                     link_broken.dedup();
                 }
                 // (before `reroute_against_ways`, so mid-run reversals at headshunts and switchbacks keep their crossovers)
-                let mut retry = vec![];
-                if level > save::OLD_CYCLES && older {
-                    retry.extend(self.rail_lines().filter(|&l| self.w.net.line_broken[l as usize]));
-                }
-                if self.w.net.cycle_lenient || level < save::LOOPS_LEVEL || !link_broken.is_empty() || !retry.is_empty() {
-                    self.mend_old_cycles(level < save::LOOPS_LEVEL, &link_broken, &retry);
+                if self.w.net.cycle_lenient || level < save::LOOPS_LEVEL || !link_broken.is_empty() {
+                    self.mend_old_cycles(level < save::LOOPS_LEVEL, &link_broken);
                 }
                 crate::progress::step("line repairs");
                 let was = self.lines_before_repairs();
@@ -231,7 +219,7 @@ impl TrackApi {
                 reroute_against_ways(&mut self.w.net, &mut changed);
                 stop_every_pass(&mut self.w.net, &mut changed);
                 if !changed.is_empty() {
-                    self.w.resettle();
+                    self.w.settle_net();
                     changed.sort_unstable();
                     changed.dedup();
                     // T-5420: only a line a repair moved has its runs joined again, each on its own so one
@@ -239,34 +227,47 @@ impl TrackApi {
                     // saved (rule 2; a two-way line saved without a return gets the load fill).
                     let mut joined = false;
                     for &l in &changed {
-                        joined |= self.write_cycle_runs(l, false, None, None);
+                        joined |= self.write_cycle_runs(l, false, None);
                     }
                     if joined {
-                        self.w.resettle();
+                        self.w.settle_net();
                     }
                     let restored = self.undo_worse(&was, &changed);
                     if !restored.is_empty() {
                         changed.retain(|l| restored.binary_search(l).is_err());
-                        self.w.resettle();
+                        self.w.settle_net();
                     }
                 }
+                self.mend.no_passing = std::mem::take(&mut self.w.load_no_passing);
+                self.mend.no_passing.sort_unstable();
+                self.mend.no_passing.dedup();
                 let mut routed = std::mem::take(&mut self.w.load_routed);
                 routed.extend(changed);
+                if level <= save::OLD_CYCLES && self.turnbacks_enabled() {
+                    routed.extend(self.far_end_lines());
+                }
                 self.relay_load_lines(routed);
                 // Both old cycles and relayed lines need their original joins to place turnbacks.
                 if self.w.net.conns_old {
                     let broken = self.broken_by_joins(Network::settle_old_joins);
                     if !broken.is_empty() {
-                        self.mend_old_cycles(false, &broken, &[]);
+                        self.mend_old_cycles(false, &broken);
                         link_broken.extend(broken);
                         link_broken.sort_unstable();
                         link_broken.dedup();
                     }
                 }
+                if level < save::MEETING_JOINS_LEVEL {
+                    self.w.net.meet_old_joins();
+                }
+                self.w.rebuild_service();
                 crate::progress::step("trains and stops");
                 // T-2669: the last game's lines' prices are not this one's; the app sends them again
                 self.run_factor.clear();
                 self.placed_turnbacks.clear();
+                if std::mem::take(&mut self.w.net.unmarked_crossovers) {
+                    self.w.net.mark_laid_crossovers();
+                }
                 for xo in std::mem::take(&mut self.w.net.auto_turnbacks) {
                     if self.w.net.edge_ok(xo) && self.w.net.edge_tracks[xo as usize] == 1 {
                         let end0 = self.w.net.edge_recs[xo as usize].recs()[0].end[0];
@@ -305,16 +306,20 @@ impl TrackApi {
         }
     }
 
-    /// [kind, line, value] triples in display order. Kind 1 is reserved for growth in per mille.
+    /// [kind, id, value] triples in display order. Kind 5 uses a station node, all others a line.
+    /// Kind 1 is reserved for growth in per mille.
     pub fn load_changes(&self) -> Vec<u32> {
         let m = &self.mend;
         let mut out = Vec::new();
         for &(line, _) in &m.stopped {
             out.extend([0, line, 0]);
         }
-        for (kind, lines) in [(2, &m.legacy), (3, &m.one_way), (4, &m.laid)] {
-            for &line in lines {
-                out.extend([kind, line, 0]);
+        for &line in &m.laid {
+            out.extend([4, line, 0]);
+        }
+        for &n in &m.no_passing {
+            if self.w.net.node_ok(n) && self.w.net.is_station(n) {
+                out.extend([5, n, 0]);
             }
         }
         out

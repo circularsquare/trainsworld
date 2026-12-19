@@ -3,18 +3,21 @@
 Run from the maps root:
     venv\\Scripts\\python.exe -m unittest trainworld/tools/test_close_check.py
 """
+import json
 import os
 import subprocess
 import sys
 import unittest
 from datetime import date, datetime, timezone
 from pathlib import Path
+from unittest import mock
 
 TOOLS = Path(__file__).resolve().parent
 if str(TOOLS) not in sys.path:
     sys.path.insert(0, str(TOOLS))
 
 import testroot  # noqa: E402
+import asks  # noqa: E402
 import close_check  # noqa: E402
 import reports  # noqa: E402
 import tasks  # noqa: E402
@@ -53,8 +56,6 @@ class CloseCheck(unittest.TestCase):
         game = self.tree / "trainworld" / "app" / "src" / "game"
         game.mkdir(parents=True)
         (self.tree / "trainworld" / "a.py").write_text("x = 1\n", encoding="utf-8")
-        self.drawing = game.parent / "draw.ts"
-        self.drawing.write_text("", encoding="utf-8")
         (game / "registry.json").write_text("{}\n", encoding="utf-8")
         self.git("init", "-q", "-b", "master")
         self.git("add", ".")
@@ -74,9 +75,82 @@ class CloseCheck(unittest.TestCase):
         self.git("add", ".")
         self.git("-c", "user.name=t", "-c", "user.email=t@t", "commit", "-q", "-m", msg, env=env)
 
-    def check(self, reviewers=None, rest=None, skip=None, notes=None):
+    def check(self, reviewers=None, rest=None, skip=None, notes=None, goal_ok=None, **kwargs):
         return close_check.check(self.r, "T-7", str(self.tree), notes=notes, rest=rest, skip=skip, reviewers=reviewers,
-                                 maps=str(self.maps), today=date(2026, 12, 8))
+                                 maps=str(self.maps), today=date(2026, 12, 8), goal_ok=goal_ok, **kwargs)
+
+    def test_result_reports_readiness_then_printed_answer_or_early_exit(self):
+        result = self.maps / "close-result.json"
+
+        def run(brief, patch, out):
+            self.assertEqual(json.loads(result.read_text()), {"state": "asking"})
+            answering(answer, self.log)(brief, patch, out)
+
+        for answer, args, expected in [
+            ("done", [], 0), ("not done: missing link", [], 1),
+            (None, ["--skip", "test"], 0), (None, ["--goal-ok", "unanswered"], 1),
+        ]:
+            with mock.patch.object(close_check, "REVIEWERS", [("Neon", run)]), \
+                    mock.patch.object(close_check, "write_json", wraps=close_check.write_json) as write, \
+                    mock.patch("builtins.print") as printed:
+                code = close_check.main(["T-7", "--tree", str(self.tree), "--result", str(result), *args])
+                self.assertEqual(code, expected)
+                self.assertEqual(write.call_count, 2 if answer else 1)
+                self.assertEqual(json.loads(result.read_text()), {"code": code, "message": printed.call_args.args[0]})
+        self.assertEqual(len(self.log), 2)
+
+    def test_done_draft_only_covers_same_tree_and_question(self):
+        draft = self.maps / "report-draft.md"
+        draft.write_text("Fate: done", encoding="utf-8")
+        reviewers = [("Neon", answering("done", self.log))]
+        code, message = self.check(reviewers, draft=draft, builder="codex")
+        self.assertEqual(code, 0)
+        root = self.tree / "trainworld"
+        (root / "app/src/game/registry.json").write_text("{}")
+        self.assertEqual(self.check(reviewers), (0, message + " (on the worker's report; tree unchanged)"))
+        self.assertEqual(len(self.log), 1)
+        self.check(reviewers, rest="T-8")
+        self.assertEqual(len(self.log), 2)
+        (root / "a.py").write_text("x = 3\n")
+        self.check(reviewers)
+        self.assertEqual(len(self.log), 3)
+        (root / "a.py").write_text("x = 2\n")
+        (root / "extra.py").write_text("pass\n")
+        self.check(reviewers)
+        self.assertEqual(len(self.log), 4)
+
+    def test_draft_skips_left_and_does_not_retry_failed_reviewer(self):
+        draft = self.maps / "report-draft.md"
+        reviewers = [("Neon", failing(self.log)), ("Claude Opus", answering("done", self.log))]
+        with mock.patch.object(close_check, "REVIEWERS", reviewers):
+            draft.write_text("Fate: done\nFate: left: tests", encoding="utf-8")
+            self.assertEqual(self.check(draft=draft, builder="codex")[0], 0)
+            self.assertFalse(self.log)
+            draft.write_text("**Fate:** done", encoding="utf-8")
+            code, msg = self.check(draft=draft, builder="codex")
+            self.assertEqual(code, 2)
+            self.assertIn("quota", msg)
+            self.assertEqual(len(self.log), 1)
+
+    def test_goal_trade_needs_a_recorded_answer_and_only_covers_regressions(self):
+        store = asks.Store(self.tw)
+        aid = "a-2026-12-16-22"
+        finding = "further away: P2 station removal takes longer"
+        review = [("Neon", answering(f"{finding}\nnot done: {finding}", self.log))]
+        store.append(dict(event="add", id=aid))
+        for bad in (aid, "a-2026-12-16-23"):
+            code, msg = self.check(review, goal_ok=bad)
+            self.assertEqual(code, 1)
+            self.assertIn(bad, msg)
+        store.append(dict(event="answer", id=aid, note="  "))
+        self.assertEqual(self.check(review, goal_ok=aid)[0], 1)
+        store.append(dict(event="answer", id=aid, note="I approve this trade."))
+        self.assertEqual(self.check(review, goal_ok=aid), (0, f"Close check (Neon): goal trade approved: {aid}."))
+        self.assertEqual(self.check(review)[0], 1)
+        for verdict in ("not done: missing link", "not done: further away: none"):
+            code, msg = self.check([("Neon", answering(f"{finding}\n{verdict}", self.log))], goal_ok=aid)
+            self.assertEqual(code, 1)
+            self.assertIn(verdict, msg)
 
     def test_unserved_goal_does_not_refuse_task(self):
         (self.tw / "GOALS.md").write_text("## Track\n5. Stay put.\n", encoding="utf-8")
@@ -98,38 +172,22 @@ class CloseCheck(unittest.TestCase):
         for want in ("Goal T5: Stay put.", "Goal L2: No gaps.", "further away:"):
             self.assertIn(want, text)
 
-    def test_rules_omission_refuses_even_with_rest(self):
-        for root, text in [(self.tw, "Old rule here"), (self.tree / "trainworld", "New rule")]:
-            (root / "docs").mkdir(exist_ok=True)
-            (root / "docs" / "track-rules.md").write_text(text, encoding="utf-8")
+    def test_track_rules_never_refuse_or_hide_another_regression(self):
+        (self.tw / "GOALS.md").write_text("## Track\n8. Fewer rules.\n9. Keep links.\n", encoding="utf-8")
+        (self.tw / "TASKS.md").write_text(TASKS_MD.replace("{L:checks}", "{L:checks} {goal:T8}"), encoding="utf-8")
         finding = "further away: T8 missing turn, runs.rs#turn"
-        code, msg = self.check([("Neon", answering(finding + "\ndone", self.log))], rest="T-8")
-        self.assertEqual(code, 1)
-        self.assertIn(finding, msg)
+        for verdict in ("done", "not done: " + finding, "not done: Track 8 regressed", "not done: T8 grew"):
+            code, msg = self.check([("Neon", answering(finding + "\n" + verdict, self.log))], rest="T-8")
+            self.assertEqual((code, msg), (0, "Close check (Neon): done."))
         brief = Path(self.log[0][0]).read_text(encoding="utf-8")
-        for part in ("3 words on master, 2 in the tree", "removed or reworded", "further away: T8"):
-            self.assertIn(part, brief)
-
-    def test_rules_question_for_linked_app_diff(self):
-        for root in (self.tw, self.tree / "trainworld"):
-            (root / "docs").mkdir(exist_ok=True)
-            (root / "docs" / "track-rules.md").write_text('| R1 | x | rule | `app/draw.ts` | none yet |', encoding="utf-8")
-        self.git("add", "trainworld/docs/track-rules.md")
-        self.git("-c", "user.name=t", "-c", "user.email=t@t", "commit", "-q", "-m", "page")
-        for changed in (False, True):
-            if changed:
-                self.drawing.write_text("draw()", encoding="utf-8")
-            self.check([("Neon", answering("done", self.log))])
-            brief = Path(self.log[-1][0]).read_text(encoding="utf-8")
-            self.assertEqual("further away: T8" in brief, changed)
-
-    def test_missing_pages_still_ask_for_track_code_or_page(self):
-        for name in ("wasm/tests/util.rs", "tests.rs", "runs_tests.rs", "runs.rs"):
-            question = close_check.rules_question(self.tree, self.tw, {"trainworld/sim/src/track/" + name})
-            self.assertEqual(bool(question), name == "runs.rs")
-        question = close_check.rules_question(self.tree, self.tw, {"trainworld/docs/track-rules.md"})
-        self.assertTrue(question)
-        self.assertNotIn("words", "".join(question))
+        self.assertNotIn("Fewer rules.", brief)
+        self.assertIn("Goal T9: Keep links.", brief)
+        self.assertIn("Never refuse over track rules", brief)
+        for other in ("further away: T80 lost links", "not done: missing link", "further away: T9 lost links"):
+            last = "\nnot done: " + finding if other.startswith("further away:") else ""
+            code, msg = self.check([("Neon", answering(f"{finding}\n{other}{last}", self.log))])
+            self.assertEqual(code, 1)
+            self.assertIn(other, msg)
 
     def test_done_writes_patch_and_brief(self):
         code, msg = self.check([("Neon", answering("**done**", self.log))])
@@ -144,6 +202,32 @@ class CloseCheck(unittest.TestCase):
         for want in ("- T-7 [P2] {L:checks} Some task", "- Goal: The thing works.", "trainworld/new.py", patch,
                      str(self.tree / "trainworld" / "notes" / "T-7.md"), "\ndone\nnot done: <"):
             self.assertIn(want, text)
+
+    def test_brief_keeps_worker_and_later_agent_reports_in_order(self):
+        box = reports.Box(str(self.tw))
+
+        def add(n, name, kind, text, task="T-7"):
+            rec = {"id": f"r-{n}", "at": f"2026-12-08T10:00:0{n}Z", "task": task,
+                   "name": name, "kind": kind, "text": text}
+            box.write(rec)
+            return rec
+
+        add(1, "old", "gemini", "First attempt")
+        add(2, "oldbench", "handback", "Old figures")
+        add(3, "t7", "codex", "Fate: left: tests")
+        box.mark_read(add(4, "b7", "handback", "Bench results"), "orch")
+        add(5, "b7b", "final-text", "Follow-up figures")
+        add(6, "b7b", "message", "Still running")
+        add(7, "t7", "codex", "**Code written**")
+        add(8, "b8", "handback", "Other task", "T-8")
+        self.check([("Neon", answering("done", self.log))])
+        brief = Path(self.log[0][0]).read_text(encoding="utf-8")
+        self.assertEqual([line for line in brief.splitlines() if "agent-reports" in line], [
+            f"Newest worker report (t7): {Path(box.dir) / 'r-3.json'}",
+            f"Agent report (b7): {Path(box.readdir) / 'r-4.json'}",
+            f"Agent report (b7b): {Path(box.dir) / 'r-5.json'}",
+        ])
+        self.assertIn("fate: left: tests", tasks.open_work(self.r, "T-7")[0])
 
     def test_not_done_refuses_even_with_rest(self):
         nd = answering("not done: the y half", self.log)
@@ -207,6 +291,27 @@ class CloseCheck(unittest.TestCase):
         after_diff = after.read_text(encoding="utf-8")
         self.assertIn("+x = 3", after_diff)
         self.assertNotIn("+x = 1", after_diff)
+
+        draft = self.maps / "report-draft.md"
+        draft.write_text("Fate: done", encoding="utf-8")
+        reports.Box(str(self.tw)).write({"id": "r-2", "at": "2026-12-08T10:01:00Z", "name": "other", "task": "T-7",
+                                         "kind": "codex", "text": "Old report"})
+        reports.Box(str(self.tw)).write({"id": "r-3", "at": "2026-12-08T10:02:00Z", "name": "later", "task": "T-7",
+                                         "kind": "review", "text": "Later report"})
+        self.log.clear()
+        reviewers = [("Neon", failing(self.log)), ("Claude Opus", answering("not done: new rule", self.log))]
+        with mock.patch.object(close_check, "REVIEWERS", reviewers):
+            self.assertEqual(self.check(draft=draft, builder="gemini"),
+                             (1, "T-7: the close check (Claude Opus) on the draft says not done: new rule"))
+        self.assertEqual(len(self.log), 1)
+        for path in self.log[0]:
+            self.assertTrue(Path(path).stem.endswith("-draft"), path)
+        brief = Path(self.log[0][0]).read_text(encoding="utf-8")
+        self.assertIn(f"Newest worker report (draft): {draft}", brief)
+        self.assertNotIn("Agent report (", brief)
+        draft_after = after.with_name("close-t7-T-7-after-draft.patch")
+        self.assertIn(str(draft_after), brief)
+        self.assertEqual(draft_after.read_text(encoding="utf-8"), after_diff)
 
     def test_brief_names_only_masters_plan(self):
         (self.tw / "notes").mkdir(exist_ok=True)

@@ -252,7 +252,7 @@ impl Capacity {
         let single = self.res[r].kind == ResKind::SingleTrack;
         for lev in net.slots() {
             own.clear();
-            let on = sides(self.users_of(r), self.res[r].kind, |l| tph[l as usize][lev] as f64);
+            let on = sides(self.users_of(r), self.res[r].kind, |u| tph[u.line as usize][lev] as f64);
             for u in self.users_of(r) {
                 let occ = if lone { occ_at(net, self.users_of(r), single, u, lev) } else { u.occ } / 3600.0;
                 // held back only by a train on the other side (T-3894)
@@ -322,68 +322,6 @@ impl Capacity {
         out.sort_by_key(|o| (o.0, o.1));
         out
     }
-
-    /// T-517: the rates `want` (line, trains an hour) at one level, cut so that no limiting
-    /// resource exceeds its capacity. Progressive filling: every line's rate grows in proportion
-    /// to its wanted rate until a resource it uses fills; its lines then stop there. Lines not in
-    /// `want` keep their rates and only take room. A rate that fits comes back unchanged.
-    pub fn fill(&self, net: &Network, want: &[(u32, f64)], lev: usize) -> Vec<f64> {
-        let mut slot = vec![u32::MAX; net.line_count()];
-        for (i, w) in want.iter().enumerate() {
-            slot[w.0 as usize] = i as u32;
-        }
-        // per limiting resource: utilisation from fixed lines, and per wanted line its share per train an hour
-        let mut res: Vec<(f64, Vec<(u32, f64)>)> = vec![];
-        for r in (0..self.res.len()).filter(|&r| self.limits(r)) {
-            let (mut fixed, mut coef) = (0.0, vec![]);
-            let single = self.res[r].kind == ResKind::SingleTrack;
-            let rate = |l: u32| match slot[l as usize] {
-                u32::MAX => net.line_tph[l as usize][lev] as f64,
-                s => want[s as usize].1,
-            };
-            if !sides(self.users_of(r), self.res[r].kind, rate).iter().all(|&s| s) {
-                continue;
-            }
-            for u in self.users_of(r) {
-                let occ = occ_at(net, self.users_of(r), single, u, lev);
-                match if self.caps(r, u) { slot[u.line as usize] } else { u32::MAX } {
-                    u32::MAX => fixed += net.line_tph[u.line as usize][lev] as f64 * occ / 3600.0,
-                    s => match coef.iter_mut().find(|c: &&mut (u32, f64)| c.0 == s) {
-                        Some(c) => c.1 += occ / 3600.0,
-                        None => coef.push((s, occ / 3600.0)),
-                    },
-                }
-            }
-            if !coef.is_empty() { res.push((fixed, coef)); }
-        }
-        let mut scale: Vec<Option<f64>> = vec![None; want.len()];
-        loop {
-            // the common scale at which each resource fills
-            let at: Vec<f64> = res.iter().map(|(fixed, coef)| {
-                let (mut used, mut grow) = (*fixed, 0.0);
-                for &(s, a) in coef {
-                    match scale[s as usize] {
-                        Some(x) => used += want[s as usize].1 * a * x,
-                        None => grow += want[s as usize].1 * a,
-                    }
-                }
-                if grow > 0.0 { ((1.0 - used) / grow).max(0.0) } else { f64::INFINITY }
-            }).collect();
-            let first = at.iter().copied().fold(f64::INFINITY, f64::min);
-            if first >= 1.0 { break; }
-            for (k, (_, coef)) in res.iter().enumerate() {
-                if at[k] <= first { for &(s, _) in coef { scale[s as usize].get_or_insert(first); } }
-            }
-        }
-        // Floor cut rates to the largest f32 <= w.1 * s so callers storing `got as f32` never round rho above 1.0.
-        want.iter().zip(&scale).map(|(w, x)| match *x {
-            None => w.1,
-            Some(s) => {
-                let (raw, f) = (w.1 * s, (w.1 * s) as f32);
-                (if f > 0.0 && (f as f64) > raw * (1.0 + 1e-12) { f32::from_bits(f.to_bits() - 1) } else { f }) as f64
-            }
-        }).collect()
-    }
 }
 
 /// Delay per train in seconds (SPEC 6.2): Kingman with a small variability term, a straight line
@@ -422,8 +360,7 @@ impl Uf {
 /// `build_nodes` holds them to, over every move in its table (run by a line or not, T-3137). The
 /// map's flat-junction badge; a flying junction has none.
 pub fn junction_crosses(net: &Network, n: u32) -> bool {
-    let p = &net.node_ports[n as usize];
-    if p.n < 3 || net.node_flying[n as usize] {
+    if net.port_count(n) < 3 || net.node_flying[n as usize] {
         return false;
     }
     let moves = net.node_move_places(n);
@@ -456,12 +393,12 @@ fn push_res(cap: &mut Capacity, kind: ResKind, x: f64, y: f64, node: u32, edge: 
 /// while a loop was only drawn and its station cut the single track. `entry`, `exit` as the section's entries give them;
 /// `directed` is the sections' own rule for a key held one way.
 fn loop_reach(net: &Network, run: &super::service::Run, i0: usize, i1: usize, entry: f64, exit: f64, directed: &dyn Fn(u32) -> bool) -> (f64, f64) {
-    let near = |n: u32, len: f64| net.platform_len(n) > 0 && len <= net.platform_reach(n) + super::loops::RUN_OUT_M + super::loops::CUT_ROOM_M;
+    let near = |n: u32, piece: u32, len: f64| net.platform_len(n) > 0 && len <= net.platform_reach(n) + super::loops::loop_run_out(net.edge_kind[piece as usize]) + super::loops::CUT_ROOM_M;
     let mut out = (entry, exit);
-    if i0 > 0 && near(run.nodes[i0 - 1], run.seg_off[i0] - run.seg_off[i0 - 1]) && directed(key_of(run.segs[i0 - 1])) {
+    if i0 > 0 && near(run.nodes[i0 - 1], net.d_piece(run.segs[i0 - 1].edge()), run.seg_off[i0] - run.seg_off[i0 - 1]) && directed(key_of(run.segs[i0 - 1])) {
         out.0 = out.0.min(run.seg_off[i0 - 1]);
     }
-    if i1 + 2 < run.nodes.len() && near(run.nodes[i1 + 2], run.node_s[i1 + 2] - run.node_s[i1 + 1]) && directed(key_of(run.segs[i1 + 1])) {
+    if i1 + 2 < run.nodes.len() && near(run.nodes[i1 + 2], net.d_piece(run.segs[i1 + 1].edge()), run.node_s[i1 + 2] - run.node_s[i1 + 1]) && directed(key_of(run.segs[i1 + 1])) {
         out.1 = out.1.max(run.node_s[i1 + 2]);
     }
     out
@@ -551,7 +488,7 @@ fn build_sections(net: &Network, lines: &[LineSvc], cand: &[u32], in_k: &dyn Fn(
                 let node = run.nodes[i + 1] as usize;
                 let (p, q) = (run.segs[i], run.segs[(i + 1) % ns]);
                 // (a cut inside a piece is a node of two ends: the track runs straight on)
-                let parts = !net.d_inner_to(p) && net.node_ports[node].n != 2 && live_ports(net, lines, node as u32) != 2;
+                let parts = !net.d_inner_to(p) && net.port_count(node as u32) != 2 && live_ports(net, lines, node as u32) != 2;
                 if net.d_turns_back(p, q) || turn_holds(net, p) || turn_holds(net, q) {
                     continue;
                 }
@@ -630,13 +567,11 @@ fn build_sections(net: &Network, lines: &[LineSvc], cand: &[u32], in_k: &dyn Fn(
             if single {
                 (entry, exit) = loop_reach(net, run, i0, i1, entry, exit, &is_directed);
             }
-            let from = match (i0, run.segs.last()) {
-                (0, Some(&p)) if ls.kind == LoopKind::Circle => net.d_piece(p.edge()),
-                (0, _) => u32::MAX,
-                _ => net.d_piece(run.segs[i0 - 1].edge()),
-            };
-            // (arriving on the track it leaves on: it turns back there, no join; past a cut it runs straight on)
-            let on = i0 > 0 && net.d_inner_to(run.segs[i0 - 1]) && !net.d_turns_back(run.segs[i0 - 1], run.segs[i0]);
+            let prev = ls.after(r as usize);
+            let incoming = if i0 > 0 { Some(run.segs[i0 - 1]) } else if ls.carries_on[prev] { ls.runs[prev].segs.last().copied() } else { None };
+            let from = incoming.map_or(u32::MAX, |p| net.d_piece(p.edge()));
+            // At a cut on the same piece, the train continues straight through.
+            let on = incoming.is_some_and(|p| net.d_inner_to(p) && !net.d_turns_back(p, run.segs[i0]));
             joins.push((run.nodes[i0], if from == net.d_piece(run.segs[i0].edge()) && !on { u32::MAX } else { from }));
             let ph = &run.free.phases;
             let occ_s = if single {
@@ -685,22 +620,22 @@ pub(super) fn active_node_tracks(net: &Network, node: u32) -> u8 {
     }).max().unwrap_or(1)
 }
 
-/// E7, E30: whether a turn at `n` spreads across every platform track of a Terminal (only where left to the game).
-pub(super) fn turn_spreads(net: &Network, n: u32, set: bool) -> bool {
-    !set && net.station_upgrades(n) & upgrades::TERMINAL != 0
-}
-/// E7, E30: places a turning train can stand at `n`: every platform track where `turn_spreads`, 1 where `set` or one track, else half.
-pub(super) fn turn_places(net: &Network, n: u32, set: bool) -> u8 {
+/// E7: whole-station turning places at `n` (every platform track at a Terminal, half elsewhere, at least 1).
+pub(super) fn turn_places(net: &Network, n: u32) -> u8 {
     let tracks = net.platform_tracks(n);
-    if tracks <= 1 || set { 1 } else if turn_spreads(net, n, set) { tracks } else { tracks.div_ceil(2) }
+    if tracks <= 1 { 1 } else if net.station_upgrades(n) & upgrades::TERMINAL != 0 { tracks } else { tracks.div_ceil(2) }
 }
 
 type PlatUse = (u32, u8, u32, u8, i32, f64, f64);
-type TermUse = (u32, u32, u8, f64, Option<u8>, bool, bool); // node, line, run, at, arrival track, picked, partway
-/// Record a turn of line `l`'s run `r` at `n`: arrival platform track, whether picked, and whether partway.
-fn turn_at(net: &Network, n: u32, l: usize, r: u8, at: f64, arrive: Option<DEntry>, running: bool, set: bool, partway: bool, term: &mut Vec<TermUse>) {
-    let track = arrive.and_then(|p| net.stop_point_as(n, net.d_arrive_side(p).unwrap_or(0), net.d_track(p.edge()), running)).map(|sp| sp.key);
-    term.push((n, l as u32, r, at, track, set, partway));
+type TermUse = (u32, u32, u8, f64, u32, bool); // node, line, run, at, platform key bitmask, partway
+/// Record a turn of line `l`'s run `r` at `n`: platform key bitmask (arrival track, plus `alt` where the end spreads) and whether partway.
+fn turn_at(net: &Network, n: u32, l: usize, r: u8, at: f64, arrive: Option<DEntry>, alt: Option<TrackId>, running: bool, partway: bool, term: &mut Vec<TermUse>) {
+    let side = arrive.and_then(|p| net.d_arrive_side(p)).unwrap_or(0);
+    let arr_key = arrive.and_then(|p| net.stop_point_as(n, side, net.d_track(p.edge()), running)).map(|sp| sp.key);
+    let alt_key = alt.and_then(|t| net.stop_point_as(n, 1 - side, t, running)).map(|sp| sp.key);
+    debug_assert!(alt.is_none() || (alt_key.is_some() && alt_key != arr_key), "alt track {alt:?} at station {n} disagreed with arrival key {arr_key:?} -> {alt_key:?}");
+    let mask = arr_key.map_or(0, |k| 1u32 << k) | alt_key.map_or(0, |k| 1u32 << k);
+    term.push((n, l as u32, r, at, mask, partway));
 }
 
 /// Platforms, termini and junction moves at the nodes `in_n` accepts, from the runs of `cand`
@@ -721,12 +656,12 @@ fn build_nodes(net: &Network, lines: &[LineSvc], cand: &[u32], in_n: &dyn Fn(u32
                 let inner = net.d_inner_to(run.segs[k - 1]);
                 if !in_n(n) || (inner && net.anchor_of(n).is_none()) { continue; }
                 if net.d_turns_back(run.segs[k - 1], run.segs[k]) {
-                    // T-797: reversing partway turns as a line's end does, a run end's turn at the run end, a shunt on `h` (`throat::SHUNT`).
-                    let stand = run.stop_at(k).map(|(j, offset)| (offset, super::runs::platform_set(net.line_runs(l as u32), net.line_stops(l as u32), r, j, n)))
-                        .or_else(|| run.ends.iter().find(|x| x.0 as usize == k && !x.3 && !run.shunts.contains(&x.0)).map(|x| (x.1, false)));
-                    if let Some((stand, set)) = stand {
+                    // T-797: reversing partway turns on its arrival platform track; a run end's turn at the run end, a shunt on `h` (`throat::SHUNT`).
+                    let stand = run.stop_at(k).map(|(_, offset)| offset)
+                        .or_else(|| run.ends.iter().find(|x| x.0 as usize == k && !x.3 && !run.shunts.contains(&x.0)).map(|x| x.1));
+                    if let Some(stand) = stand {
                         let at = stand - (net.platform_len(n) as f64).max(ls.train_len) - HOLD_MARGIN_M;
-                        turn_at(net, n, l, r as u8, at, Some(run.segs[k - 1]), ls.running, set, true, &mut term);
+                        turn_at(net, n, l, r as u8, at, Some(run.segs[k - 1]), None, ls.running, true, &mut term);
                     }
                     continue;
                 }
@@ -748,28 +683,26 @@ fn build_nodes(net: &Network, lines: &[LineSvc], cand: &[u32], in_n: &dyn Fn(u32
                         plat.push((n, sp.key, l as u32, r as u8, stop, at, occ));
                     }
                 }
-                if net.node_ports[n as usize].n >= 3 && !net.node_flying[n as usize] {
+                if net.port_count(n) >= 3 && !net.node_flying[n as usize] {
                     let (pa, pb) = net.d_move_at(n, run.segs[k - 1], run.segs[k]);
                     moves.push((n, pa, pb, l as u32, r as u8, hold_at(k)));
                 }
             }
             let n = run.nodes[k_last];
-            if in_n(n) && ls.kind == LoopKind::Circle {
-                // T-798: a circle's first stop is a stop on the way round, and the move from the
-                // last entry into the first a junction move; the timing hold there is not counted
-                let (p, q) = (run.segs[k_last - 1], run.segs[0]);
+            if in_n(n) && ls.carries_on[r] {
+                let (p, q) = (run.segs[k_last - 1], ls.runs[ls.after(r)].segs[0]);
                 let side_in = net.d_arrive_side(p).unwrap_or(0);
                 let at = hold_at(k_last);
                 if let Some(sp) = net.stop_point_as(n, side_in, net.d_track(p.edge()), ls.running) {
                     plat.push((n, sp.key, l as u32, r as u8, -1, at, dwell + net.node_margin_s(n as u32)));
                 }
-                if net.node_ports[n as usize].n >= 3 && !net.node_flying[n as usize] {
+                if net.port_count(n) >= 3 && !net.node_flying[n as usize] {
                     let (pa, pb) = net.d_move_at(n, p, q);
                     moves.push((n, pa, pb, l as u32, r as u8, at));
                 }
             } else if in_n(n) {
                 let at = run.stop_s.last().unwrap() - (net.platform_len(n) as f64).max(ls.train_len) - HOLD_MARGIN_M;
-                turn_at(net, n, l, r as u8, at, run.segs.last().copied(), ls.running, super::runs::end_platform_set(net.line_runs(l as u32), r, n), false, &mut term);
+                turn_at(net, n, l, r as u8, at, run.segs.last().copied(), ls.ends[r].alt.map(|a| a.alt_track), ls.running, false, &mut term);
             }
         }
     }
@@ -783,33 +716,31 @@ fn build_nodes(net: &Network, lines: &[LineSvc], cand: &[u32], in_n: &dyn Fn(u32
         i = end;
     }
     term.sort_by(|a, b| (a.0, a.1, a.2).cmp(&(b.0, b.1, b.2)));
-    // One turning resource per distinct platform set at a station: whole station always, plus each picked platform
-    // when it is tighter than the whole station (E7, E30); partway reversals divide by their count per line (T-4178).
+    // One turning resource per distinct platform set at a station: whole station always, plus each smaller
+    // platform set a turn uses (E7, E30); partway reversals divide by their count per line (T-4178).
     let mut i = 0;
     while i < term.len() {
         let end = term[i..].partition_point(|x| x.0 == term[i].0) + i;
         let (n, at) = (term[i].0, &term[i..end]);
         let here = &plat[plat.partition_point(|x| x.0 < n)..plat.partition_point(|x| x.0 <= n)];
-        let (whole, one) = (turn_places(net, n, false), turn_places(net, n, true));
-        let push_turn = |cap: &mut Capacity, sel: Option<u8>| {
+        let whole = turn_places(net, n);
+        let push_turn = |cap: &mut Capacity, sel: Option<u32>| {
             let (mut cross, mut users) = (false, vec![]);
+            let places = sel.map_or(whole, |m| m.count_ones() as u8);
             for t in at {
-                if sel.is_some() && !(t.5 && t.4 == sel) { continue; }
-                let places = if sel.is_some() || (t.5 && t.4.is_none()) { one } else { whole };
+                if sel.is_some_and(|m| t.4 == 0 || (t.4 & !m) != 0) { continue; }
                 let mut occ = upgrades::pooled_turn_s(net.line_turn[t.1 as usize] as f64, TERMINUS_MARGIN_S, places as f64);
-                if here.iter().any(|x| x.2 != t.1 && (turn_spreads(net, n, t.5) || t.4 == Some(x.1))) { occ += CROSS_TURN_S; cross = true; }
-                if t.6 { occ /= at.iter().filter(|u| u.1 == t.1 && u.6).count() as f64; }
+                if here.iter().any(|x| x.2 != t.1 && (t.4 & (1u32 << x.1)) != 0) { occ += CROSS_TURN_S; cross = true; }
+                if t.5 { occ /= at.iter().filter(|u| u.1 == t.1 && u.5).count() as f64; }
                 users.push(User { line: t.1, run: t.2, owner: true, occ, at: t.3, stop: -1 });
             }
             push_res(cap, ResKind::Terminus, net.node_x[n as usize], net.node_y[n as usize], n, u32::MAX, &users, Tag::Terminus { cross });
         };
         push_turn(cap, None);
-        if one < whole {
-            let mut keys: Vec<u8> = at.iter().filter_map(|t| t.5.then_some(t.4).flatten()).collect();
-            keys.sort_unstable();
-            keys.dedup();
-            for k in keys { push_turn(cap, Some(k)); }
-        }
+        let mut sets: Vec<u32> = at.iter().map(|t| t.4).filter(|&m| m != 0 && (m.count_ones() as u8) < whole).collect();
+        sets.sort_unstable();
+        sets.dedup();
+        for s in sets { push_turn(cap, Some(s)); }
         i = end;
     }
     moves.sort_by(|a, b| a.0.cmp(&b.0).then(a.1.total_cmp(&b.1)).then(a.2.total_cmp(&b.2)).then((a.3, a.4).cmp(&(b.3, b.4))));
@@ -933,12 +864,6 @@ fn inv_smooth_unit(target: f64) -> f64 {
 /// Adjacent non-scissors crossovers return nothing; networks without `Join::Link` singles return
 /// immediately after an O(edges) scan.
 pub fn crossover_diamonds(net: &Network) -> Vec<CrossoverDiamond> {
-    struct Span {
-        m: u32,
-        same_dir: bool,
-        s0: f64,
-        s1: f64,
-    }
     struct Xover {
         e: u32,
         track: TrackId,
@@ -946,24 +871,18 @@ pub fn crossover_diamonds(net: &Network) -> Vec<CrossoverDiamond> {
         off_a: f64,
         off_b: f64,
         chain_len: f64,
-        spans: Vec<Span>,
+        spans: Vec<super::compile::HostSpan>,
     }
 
     let mut xovers: Vec<Xover> = vec![];
     for e in 0..net.edge_count() as u32 {
         let Some(run) = net.crossover(e) else { continue };
         let Some(track) = net.piece_tracks(e).next() else { continue };
-        let mut cum = 0.0;
-        let mut spans = Vec::with_capacity(run.chain.len());
-        for (m, same_dir) in run.chain {
-            let ml = net.edge_len[m as usize];
-            spans.push(Span { m, same_dir, s0: cum, s1: cum + ml });
-            cum += ml;
-        }
-        if cum <= 0.0 || net.edge_len[e as usize] <= 0.0 {
+        let (spans, chain_len) = run.spans(net);
+        if chain_len <= 0.0 || net.edge_len[e as usize] <= 0.0 {
             continue;
         }
-        xovers.push(Xover { e, track, e_len: net.edge_len[e as usize], off_a: run.offs[0], off_b: run.offs[1], chain_len: cum, spans });
+        xovers.push(Xover { e, track, e_len: net.edge_len[e as usize], off_a: run.offs[0], off_b: run.offs[1], chain_len, spans });
     }
     if xovers.is_empty() {
         return vec![];
@@ -988,9 +907,8 @@ pub fn crossover_diamonds(net: &Network) -> Vec<CrossoverDiamond> {
             continue;
         }
         for (idx, h) in c.spans.iter().enumerate() {
-            let recs = &net.edge_recs[h.m as usize];
-            let m_len = net.edge_len[h.m as usize];
-            for t in net.piece_tracks(h.m) {
+            let recs = &net.edge_recs[h.piece as usize];
+            for t in net.piece_tracks(h.piece) {
                 let Some(slot) = recs.slot_of(net.track(t).key) else { continue };
                 let raw = recs.slot_off_m(slot as usize);
                 let off_t = if h.same_dir { raw } else { -raw };
@@ -1005,10 +923,9 @@ pub fn crossover_diamonds(net: &Network) -> Vec<CrossoverDiamond> {
                     continue;
                 }
                 let s1 = u * c.e_len;
-                let d = (s_chain - h.s0).clamp(0.0, m_len);
-                let s2 = if h.same_dir { d } else { m_len - d };
+                let s2 = h.to_host(s1, c.e_len, c.chain_len);
                 let (x, y, level) = point_at(c.e, s1, off_t);
-                out.push(CrossoverDiamond { e1: c.e, s1, track1: c.track, e2: h.m, s2, track2: t, x, y, level });
+                out.push(CrossoverDiamond { e1: c.e, s1, track1: c.track, e2: h.piece, s2, track2: t, x, y, level });
             }
         }
     }
@@ -1017,7 +934,7 @@ pub fn crossover_diamonds(net: &Network) -> Vec<CrossoverDiamond> {
     for i in 0..xovers.len() {
         let c1 = &xovers[i];
         for c2 in &xovers[i + 1..] {
-            let shared = c1.spans.iter().find_map(|h1| c2.spans.iter().find(|h2| h2.m == h1.m).map(|h2| (h1, h2)));
+            let shared = c1.spans.iter().find_map(|h1| c2.spans.iter().find(|h2| h2.piece == h1.piece).map(|h2| (h1, h2)));
             let Some((h1, h2)) = shared else { continue };
             let same_dir = h1.same_dir == h2.same_dir;
             let c2_start = if same_dir { h1.s0 - h2.s0 } else { h1.s0 - (c2.chain_len - h2.s1) };
@@ -1177,7 +1094,7 @@ pub fn move_conflicts(net: &Network, lines: &[LineSvc]) -> Vec<(u32, [PathEntry;
                 let n = run.nodes[k];
                 let (p, q) = (run.segs[k - 1], run.segs[k]);
                 // (a run left on track an edit took away until its services are built again holds no move: `d_live`)
-                if net.d_inner_to(p) || net.node_ports[n as usize].n < 3 || net.node_flying[n as usize] || !net.d_live(p.edge()) || !net.d_live(q.edge()) || net.d_turns_back(p, q) {
+                if net.d_inner_to(p) || net.port_count(n) < 3 || net.node_flying[n as usize] || !net.d_live(p.edge()) || !net.d_live(q.edge()) || net.d_turns_back(p, q) {
                     continue;
                 }
                 let (pa, pb) = net.d_move_at(n, p, q);
@@ -1718,16 +1635,16 @@ pub fn build(net: &Network, lines: &[LineSvc]) -> Capacity {
     cap
 }
 
-/// T-3894: whether, with each line running `rate(line)` trains an hour, a train runs on each side of a flat crossing or
+/// T-3894: whether, with each user running `rate(user)` trains an hour, a train runs on each side of a flat crossing or
 /// junction (the owners' move, and the moves crossing it). With no train on one side the other has nothing to cross: the
 /// resource holds no load, delay or limit, as one with no line on its other side is never made. A line with no trains
 /// in the period is no one's other side. Resources of other kinds have no sides: [true, true].
-fn sides(us: &[User], kind: ResKind, rate: impl Fn(u32) -> f64) -> [bool; 2] {
+fn sides(us: &[User], kind: ResKind, rate: impl Fn(&User) -> f64) -> [bool; 2] {
     if !matches!(kind, ResKind::Crossing | ResKind::Junction) {
         return [true; 2];
     }
     let mut on = [false; 2];
-    for u in us.iter().filter(|u| rate(u.line) > 0.0) {
+    for u in us.iter().filter(|u| rate(u) > 0.0) {
         on[!u.owner as usize] = true;
     }
     on
@@ -1780,7 +1697,7 @@ fn solve_one(us: &[User], net: &Network, streams: &mut Vec<((u32, u8), f64)>, ta
                 None => streams.push((key, tph)),
             }
         }
-        if trains <= 0.0 || !sides(us, kind, |l| net.line_tph[l as usize][lev] as f64).iter().all(|&s| s) {
+        if trains <= 0.0 || !sides(us, kind, |u| net.line_tph[u.line as usize][lev] as f64).iter().all(|&s| s) {
             continue;
         }
         let rho = load / 3600.0;
@@ -2183,6 +2100,7 @@ pub fn holds_with(cap: &Capacity, delay: &[[f64; SLOTS]], lines: &[LineSvc], wan
     out
 }
 
+mod fill;
 mod limits;
 mod places;
 #[cfg(test)]

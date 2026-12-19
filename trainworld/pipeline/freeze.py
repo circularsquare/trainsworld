@@ -66,11 +66,12 @@ from pathlib import Path
 from typing import NamedTuple, Optional
 
 sys.path.insert(0, str(Path(__file__).parent))
+import checkout  # noqa: E402
 import fit_board  # noqa: E402
 import shared_lock  # noqa: E402
 
 ROOT = Path(__file__).resolve().parents[1]
-MAPS = ROOT.parent
+MAPS = checkout.MAPS
 WEBSITE = MAPS.parent / "website"
 SITE_DIR = "trainsworld"
 CHANNELS = {"live": SITE_DIR, "beta": f"{SITE_DIR}/beta"}
@@ -451,7 +452,7 @@ def _freeze(root, label, force, forced_live, fit_held):
         if not force:
             shutil.rmtree(tmp, ignore_errors=True)
             sys.exit(f"not frozen: game json does not fit its packs ({fit.short()}):\n" + "\n".join(fit.lines()) +
-                     "\nFinish the join or run world_run.py join --market-only (--force freezes anyway)")
+                     "\nRetry the same solve or rebuild to finish the market step (--force freezes anyway)")
         print(f"forced: pack integrity mismatch: {'; '.join(fit.lines())}", flush=True)
     cities = json.loads((tmp / "game/registry.json").read_text(encoding="utf-8"))["cities"]
     why = publishable(man, cities)
@@ -908,7 +909,8 @@ def main(argv):
     pos = [a for i, a in enumerate(argv) if not a.startswith("--") and i not in valued]
     cmd = pos[0] if pos else "freeze"
     if cmd == "freeze":
-        freeze(root, opt("--label", ""), "--force" in argv, "--locked" in argv)
+        freeze(root, opt("--label", ""), "--force" in argv, "--locked" in argv,
+               sim=os.environ.get("TW_SIM_DIR"), target=os.environ.get("TW_CARGO_TARGET_DIR"))
     elif cmd == "list":
         channels, _, _ = published(root)
         for p in freezes(root):

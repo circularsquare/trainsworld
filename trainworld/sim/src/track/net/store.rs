@@ -65,6 +65,7 @@ impl Network {
             dg: Default::default(),
             dedges: Default::default(),
             stubs: Default::default(),
+            stub_parts: Default::default(),
             node_heading: vec![],
             node_free: vec![],
             edge_alive: vec![],
@@ -89,6 +90,7 @@ impl Network {
             loaded_crossovers: vec![],
             auto_turnbacks: vec![],
             cycle_lenient: false,
+            unmarked_crossovers: false,
             edge_infer: vec![],
             edge_len: vec![],
             edge_pieces: vec![],
@@ -111,8 +113,8 @@ impl Network {
             line_runs: vec![],
             line_vias: vec![],
             line_xo_drops: vec![],
-            line_legacy_ends: vec![],
             line_ones: vec![],
+            line_beside: vec![],
             line_plats: vec![],
             load_table: LoadTable::default(),
             line_only: vec![],
@@ -212,10 +214,12 @@ impl Network {
             ends_state: EndsState::PushFree,
             axes_old: false,
             balloons_old: false,
+            single_balloons_old: false,
             legacy_old: false,
             axes_turned: [0; 2],
             faces_old: false,
             conns_old: false,
+            links_old: false,
             move_plan: MovePlan::default(),
         }
     }
@@ -413,6 +417,12 @@ impl Network {
             self.edge_alive.len() as u32 - 1
         })
     }
+
+    pub(crate) fn spare_edge_ids(&self) -> impl Iterator<Item = u32> {
+        let mut free = self.edge_free.clone();
+        let mut next = self.edge_count() as u32..;
+        std::iter::from_fn(move || lowest_free(&mut free).or_else(|| next.next()))
+    }
     pub fn alloc_line(&mut self) -> u32 {
         self.line_free.pop().unwrap_or_else(|| {
             self.grow_lines();
@@ -509,8 +519,8 @@ impl Network {
         self.line_runs.push([vec![], vec![]]);
         self.line_vias.push(vec![]);
         self.line_xo_drops.push(vec![]);
-        self.line_legacy_ends.push(vec![]);
         self.line_ones.push(vec![]);
+        self.line_beside.push(false);
         self.line_plats.push(vec![]);
         self.line_only.push(vec![]);
         self.line_back.push(None);
@@ -566,6 +576,17 @@ impl Network {
             let i = e as usize;
             EdgeData { a: self.edge_a[i], b: self.edge_b[i], tracks: self.edge_recs[i].clone(), pis: self.pis.get(self.edge_pis[i]).to_vec(), built: self.edge_built[i], off: self.edge_off[i], thru: self.edge_thru[i].clone(), kind: self.edge_kind[i], sep: self.edge_sep[i], day: self.edge_day[i], limit: self.edge_limit[i], ramp: self.edge_ramp[i], bundle: self.edge_bundle[i] }
         })
+    }
+
+    /// An edge as an edit starts from it. One drawn while the track ran through the clicked
+    /// points (T-079) has those points as its PIs, auto radius, instead of the PIs that were
+    /// fitted through them: its first reshape cuts the corners at its clicks, like any track.
+    pub(crate) fn editable_edge(&self, id: u32) -> Option<EdgeData> {
+        let mut d = self.edge_data(id)?;
+        if !d.thru.is_empty() {
+            d.pis = std::mem::take(&mut d.thru);
+        }
+        Some(d)
     }
 
     /// T-3949: a new bundle's id.
@@ -629,7 +650,6 @@ impl Network {
                 runs: self.line_runs[i].clone(),
                 vias: self.line_vias[i].clone(),
                 xo_drops: self.line_xo_drops[i].clone(),
-                legacy_ends: self.line_legacy_ends[i].clone(),
                 back: self.line_back[i].clone(),
                 only: self.line_only[i].clone(),
                 one_way: self.line_one_way[i],
@@ -642,10 +662,7 @@ impl Network {
             }
         })
     }
-    pub fn line_legacy_ends(&self, l: u32) -> &[u32] {
-        self.line_legacy_ends.get(l as usize).map_or(&[], Vec::as_slice)
-    }
-    /// T-5834: plane midpoints of auto-laid crossovers the player removed from line `l`.
+    /// T-5834: a point on each auto-laid crossover the player removed from line `l`.
     pub fn line_xo_drops(&self, l: u32) -> &[[f64; 2]] {
         self.line_xo_drops.get(l as usize).map_or(&[], |v| &v[..])
     }
@@ -806,11 +823,16 @@ impl Network {
 
     /// `bus_cost` with each bus line's road metres from `road` (T-4299: the kept money's, `bus_road_m` as last read).
     pub(super) fn bus_cost_by(&self, built: bool, road: &dyn Fn(u32) -> f64) -> f64 {
+        let (routes, lanes) = self.bus_cost_parts(built, road);
+        routes + lanes
+    }
+
+    pub(super) fn bus_cost_parts(&self, built: bool, road: &dyn Fn(u32) -> f64) -> (f64, f64) {
         let road: f64 = (0..self.line_count() as u32)
             .filter(|&l| self.line_bus.get(l as usize).and_then(|b| b.as_ref()).is_some_and(|r| self.line_ok(l) && (!built || r.built)))
             .map(|l| road(l) / 1000.0 * BUS_ROUTE_COST_PER_KM)
             .sum();
-        road + self.brt_lane_m(built) / 1000.0 * BRT_COST_PER_KM
+        (road, self.brt_lane_m(built) / 1000.0 * BRT_COST_PER_KM)
     }
     /// T-3378: the BRT lines, those with constructed lanes first, each part by id; only those with `built`. T-3944:
     /// a constructed route with its lanes in the blueprint is among the planned ones.
@@ -1014,7 +1036,11 @@ impl Network {
     /// Entry and exit node of a path entry: its part's (`part_nodes`), an anchor where it is cut.
     #[inline]
     pub fn path_nodes(&self, p: PathEntry) -> (u32, u32) {
-        let (a, b) = self.part_nodes(path_edge(p), path_part(p));
+        let (a, b) = if part_field(p) >= 256 {
+            self.window_nodes(p).unwrap_or_else(|| self.part_nodes(path_edge(p), path_part(p)))
+        } else {
+            self.part_nodes(path_edge(p), path_part(p))
+        };
         if path_dir(p) == 0 { (a, b) } else { (b, a) }
     }
     /// Side (0 = A, 1 = B) of an edge end at its node.

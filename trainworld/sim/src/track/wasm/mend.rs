@@ -1,4 +1,4 @@
-//! Saves do not record which lines ran. On an old save or an update retry, every strict failure gets one free
+//! Saves do not record which lines ran. On an old save, every strict failure gets one free
 //! mend off the undo history. After repairs, the edit's writer
 //! retries running lines whose returns failed the fill or whose routes changed, except those already mended.
 
@@ -12,12 +12,10 @@ pub(crate) struct MendOut {
     /// The lines mended, in id order.
     pub mended: Vec<u32>,
     pub laid: Vec<u32>,
-    pub one_way: Vec<u32>,
-    pub legacy: Vec<u32>,
     pub stopped: Vec<(u32, Option<Issue>)>,
     /// T-6111: lines broken by dropping old cross-track links that could not be mended with crossovers, which stop.
     pub stopped_links: Vec<u32>,
-    pub retries: std::collections::BTreeSet<u32>,
+    pub no_passing: Vec<u32>,
 }
 
 /// Every line's trains, rates and departures as loaded, put back after the mend so each line runs what it was saved
@@ -97,10 +95,10 @@ impl TrackApi {
 
     pub(super) fn running_before_repairs(&self) -> Vec<u32> {
         let net = &self.w.net;
-        self.w.svc.lines.iter().enumerate().filter_map(|(i, line)| {
-            let l = i as u32;
-            (line.running || ((net.cycle_lenient || net.conns_old) && net.line_ok(l) && net.line_broken[i]
-                && !net.is_bus(l) && !net.is_ferry(l) && self.ran_under_saved_rules(l))).then_some(l)
+        (0..net.line_count() as u32).filter(|&l| {
+            crate::track::service::build_line(net, l).running
+                || ((net.cycle_lenient || net.conns_old) && net.line_ok(l) && net.line_broken[l as usize]
+                    && !net.is_bus(l) && !net.is_ferry(l) && self.ran_under_saved_rules(l))
         }).collect()
     }
 
@@ -116,24 +114,18 @@ impl TrackApi {
     }
 
     /// Close the lenient window first so a missing cycle counts as a failure too.
-    pub(super) fn mend_old_cycles(&mut self, mend_loops: bool, link_broken: &[u32], retry: &[u32]) {
+    pub(super) fn mend_old_cycles(&mut self, mend_loops: bool, link_broken: &[u32]) {
         let net = &mut self.w.net;
         let lenient = std::mem::replace(&mut net.cycle_lenient, false);
         let net = &self.w.net;
         let open_lap = |l: u32| mend_loops && crate::track::net::stops_closed(net.line_stops(l))
             && self.no_return(l) && !self.runs_join(l);
-        // A wider repair attempt must not switch a ring to One way.
-        let mut old = Vec::new();
         let mut m = Vec::new();
         let mut partway = Vec::new();
         for l in self.rail_lines() {
-            let fails = (lenient || retry.binary_search(&l).is_ok()) && net.check_line(l).is_err();
+            let fails = lenient && net.check_line(l).is_err();
             let dropped = link_broken.binary_search(&l).is_ok();
-            let old_rule = (lenient && fails && (!net.line_broken[l as usize] || self.no_return(l))) || open_lap(l) || dropped;
-            if old_rule {
-                old.push(l);
-            }
-            if old_rule || fails {
+            if fails || open_lap(l) || dropped {
                 m.push(l);
                 if dropped || !self.stored_paths_run(l) {
                     partway.push(l);
@@ -145,51 +137,20 @@ impl TrackApi {
         }
         let fleet = SavedFleet::of(net);
         let mended = self.mend_cycles(&m, &partway);
-        // Try One way only after the mend has had its chance to save both laps.
-        let one_way = self.one_way_old_rings(&old);
         // A line that loses a join after its first mend keeps only the final result.
         self.mend.mended.retain(|l| m.binary_search(l).is_err());
         self.mend.mended.extend(mended);
-        self.mend.mended.extend_from_slice(&one_way);
         self.mend.mended.sort_unstable();
-        self.mend.one_way.extend(one_way);
-        self.mend.one_way.sort_unstable();
         self.mend.laid.sort_unstable();
         self.mend.laid.dedup();
         fleet.restore(&mut self.w.net);
-        self.reload_as_saved(&m);
-        let net = &self.w.net;
-        self.mend.legacy = self.mend.mended.iter().copied().filter(|&l| !net.line_legacy_ends(l).is_empty()).collect();
+        self.settle_mended(&m);
     }
 
-    fn one_way_old_rings(&mut self, lines: &[u32]) -> Vec<u32> {
-        let mut changed = Vec::new();
-        for &id in lines {
-            let net = &self.w.net;
-            if !crate::track::net::stops_closed(net.line_stops(id)) || !matches!(net.check_line(id), Err(Issue::NoLapBack { .. })) {
-                continue;
-            }
-            let Some(mut d) = net.line_data(id) else { continue };
-            super::lines::close_way(net, id, &mut d);
-            if d.one_way {
-                if let Ok(undo) = self.w.sketch(Op::Line { id, data: Some(d) }, false) {
-                    if self.w.net.check_line(id).is_ok() {
-                        changed.push(id);
-                    } else {
-                        self.w.unsketch(undo);
-                    }
-                }
-            }
-        }
-        changed
-    }
-
-    fn reload_as_saved(&mut self, lines: &[u32]) {
+    fn settle_mended(&mut self, lines: &[u32]) {
         // Closing the lenient window can stop even a line whose mend made no edit.
         self.w.net.touch_lines(lines);
-        let settled = self.w.net.rates_settled;
-        (self.w.net.rates_from_save, self.w.net.pace_from_save, self.w.net.phases_placed) = (settled, settled, true);
-        self.w.resettle();
+        self.w.settle_net();
     }
 
     /// Mend `lines` in id order (a crossover laid for one is existing track for the next): each line's cycle crossovers
@@ -206,7 +167,7 @@ impl TrackApi {
             .filter(|&(k, l)| {
                 crate::progress::step_of("mending old lines", crate::progress::Unit::Lines, k, lines.len());
                 let mid = if partway.binary_search(&l).is_ok() { MidRun::OwnTrack } else { MidRun::Never };
-                let added = self.mend_one(l, &ok, mid, self.legacy_trials(l));
+                let added = self.mend_one(l, &ok, mid);
                 if added.is_some_and(|n| n > 0) {
                     self.mend.laid.push(l);
                 }
@@ -215,6 +176,14 @@ impl TrackApi {
             })
             .map(|(_, l)| l)
             .collect()
+    }
+
+    pub(super) fn far_end_lines(&self) -> Vec<u32> {
+        let net = &self.w.net;
+        self.rail_lines().filter(|&l| {
+            !net.line_broken[l as usize] && crate::track::net::CycleInput::line(net, l)
+                .is_some_and(|inp| !net.far_end_turns(&inp.runs(), self.stored_paths(l)).is_empty())
+        }).collect()
     }
 
     pub(super) fn relay_load_lines(&mut self, mut lines: Vec<u32>) {
@@ -232,68 +201,56 @@ impl TrackApi {
             // Even a rejected relay leaves a running line to protect from later splits.
             let kept: Vec<_> = lines.iter().enumerate().filter_map(|(k, &l)| {
                 crate::progress::step_of("line repairs", crate::progress::Unit::Lines, k, lines.len());
-                let sets = vec![self.line_legacy_ends(l)];
                 let keep = if enabled {
-                    self.mend_one(l, &ok, MidRun::UntilClosed, Some(sets)).is_some()
+                    self.mend_one(l, &ok, MidRun::UntilClosed).is_some()
                 } else {
-                    self.mend_on_track(l, &sets, &ok)
+                    self.mend_on_track(l, &ok)
                 };
                 keep.then_some(l)
             }).collect();
             fleet.restore(&mut self.w.net);
             if !kept.is_empty() {
-                self.reload_as_saved(&kept);
+                self.settle_mended(&kept);
             }
         }
     }
 
-    fn mend_on_track(&mut self, l: u32, sets: &[Vec<u32>], ok: &[bool]) -> bool {
-        self.try_turns(l, sets, None, &mut Laid::default(), |api, plan| api.keeps_mend(l, plan, ok))
+    fn mend_on_track(&mut self, l: u32, ok: &[bool]) -> bool {
+        self.try_turns(l, None, &mut Laid::default(), |api, plan| api.keeps_mend(l, plan, ok))
     }
 
     fn keeps_mend(&self, l: u32, laid: &Laid, ok: &[bool]) -> bool {
         let net = &self.w.net;
         let on_new = |x| self.stored_paths(x).into_iter().flatten().any(|&p| laid.edges.contains(&path_edge(p)));
         !laid.sketched.is_empty()
-            && {
-                let (carried, refused) = net.opened_spreads(&crate::track::ends::LaidEnds::of(&laid.edges));
-                carried.iter().all(|b| b.one_to_one) && refused.is_empty()
-            }
             && net.check_line(l).is_ok()
             && (laid.edges.is_empty() || self.rail_lines().filter(|&x| x != l && ok[x as usize] && on_new(x)).all(|x| net.check_line(x).is_ok()))
     }
 
     /// A kept mend can add zero pieces when a new route works on existing track.
-    fn mend_one(&mut self, l: u32, ok: &[bool], mid: MidRun, trials: Option<Vec<Vec<u32>>>) -> Option<usize> {
+    fn mend_one(&mut self, l: u32, ok: &[bool], mid: MidRun) -> Option<usize> {
         let mut laid = Laid::default();
         let mark = laid.mark();
         let mut sketched = false;
-        let mut accept = |api: &Self, plan: &Laid| {
+        let mut keep = self.try_turns(l, Some((true, mid)), &mut laid, |api, plan| {
             sketched |= !plan.sketched.is_empty();
             api.keeps_mend(l, plan, ok)
-        };
-        let mut keep = if let Some(sets) = &trials {
-            self.try_turns(l, sets, Some((true, mid)), &mut laid, accept)
-        } else {
-            let _ = self.lay_line(l, true, mid, false, None, &mut laid);
-            accept(self, &laid)
-        };
+        });
         if keep {
             let laid_ends = crate::track::ends::LaidEnds::of(&laid.edges);
-            laid.sketched.clear();
             // The first mend must leave Auto ends alone until all lines have placed their turns.
+            let mut nodes = vec![];
             if !self.w.net.conns_old {
-                let join_nodes: Vec<u32> = laid.edges.iter().filter(|&&e| self.w.net.edge_ok(e)).flat_map(|&e| [self.w.net.edge_a[e as usize], self.w.net.edge_b[e as usize]]).collect();
-                let joins = self.w.store_joins_ops(&join_nodes);
-                if !joins.is_empty() {
-                    let _ = self.w.sketch(Op::Batch(joins), false);
-                }
+                nodes.extend(laid.edges.iter().filter(|&&e| self.w.net.edge_ok(e)).flat_map(|&e| [self.w.net.edge_a[e as usize], self.w.net.edge_b[e as usize]]));
             }
-            // R4: the sketches are kept as laid, so the ends an edit stores on what it lays (`end_ops`) are stored here
-            let ends = self.w.end_ops(&laid_ends, crate::track::ends::EndFrame::Laid);
-            if !ends.is_empty() {
-                let _ = self.w.sketch(Op::Batch(ends), false);
+            let mut inv = Op::Batch(vec![]);
+            if self.w.lay_joins(&nodes, &laid_ends, false, false, &mut inv, &mut Default::default(), &mut Default::default()).is_err() {
+                self.w.unsketch(inv);
+                keep = false;
             }
+        }
+        if keep {
+            laid.sketched.clear();
             for &x in &laid.singles {
                 if self.w.net.edge_ok(x) {
                     self.w.net.auto_turnbacks.push(x);
@@ -303,17 +260,7 @@ impl TrackApi {
             self.unlay_to(&mut laid, mark);
             // A crossover can break a neighbour even when this cycle needs no new track.
             if sketched {
-                if let Some(sets) = trials {
-                    keep = self.mend_on_track(l, &sets, ok);
-                } else {
-                    let data = self.w.net.line_data(l);
-                    if self.write_cycle_runs(l, false, None, None) {
-                        keep = self.w.net.check_line(l).is_ok();
-                        if !keep {
-                            self.w.unsketch(Op::Line { id: l, data });
-                        }
-                    }
-                }
+                keep = self.mend_on_track(l, ok);
             }
         }
         keep.then_some(laid.edges.len())
@@ -351,7 +298,7 @@ pub fn cycle_line(w: &mut TrackWorld, id: u32, mut d: LineData) -> Op {
         d.runs = crate::track::runs::autofill(&w.net, &d.runs, &d.stops, d.one_way, Some(crate::track::runs::PathHint::Run0(&d.path)));
         d.back = None;
     }
-    if !d.one_way && !d.balloon() && d.back.is_none() {
+    if !d.one_way && d.back.is_none() {
         let _ = crate::track::net::CycleInput::on_track(&w.net, id, &mut d);
     }
     let mut api = TrackApi::of_world(std::mem::replace(w, TrackWorld::new(Network::new(0.0, 0.0, true))));
@@ -359,37 +306,13 @@ pub fn cycle_line(w: &mut TrackWorld, id: u32, mut d: LineData) -> Op {
     let mut ops = vec![line.clone()];
     if let Ok(inv) = api.w.sketch(line, false) {
         let mut laid = Laid::default();
-        let _ = api.lay_line(id, true, MidRun::Never, false, None, &mut laid);
+        let _ = api.lay_line(id, true, MidRun::Never, false, false, &mut laid, None);
         api.unsketch_laid(&mut laid);
         api.w.unsketch(inv);
         ops.extend(laid.ops);
     }
     *w = api.into_world();
     if ops.len() == 1 { ops.pop().unwrap() } else { Op::Batch(ops) }
-}
-
-#[wasm_bindgen]
-impl TrackApi {
-    pub fn retry_legacy(&mut self, l: u32) -> u32 {
-        if !self.mend.retries.remove(&l) || self.w.net.line_legacy_ends(l).is_empty() {
-            return 1;
-        }
-        // A sketch already updates line_broken, including neighbours it would stop.
-        let ok: Vec<_> = self.w.net.line_broken.iter().map(|&broken| !broken).collect();
-        let mut laid = Laid::default();
-        // One commit reports all changed track even when both ends now fit.
-        for s in self.line_legacy_ends(l) {
-            let mut remaining = self.line_legacy_ends(l);
-            remaining.retain(|&x| x != s);
-            self.try_turns(l, &[remaining], Some((true, MidRun::Never)), &mut laid, |api, plan| api.keeps_mend(l, plan, &ok));
-        }
-        self.unsketch_laid(&mut laid);
-        let result = if laid.ops.is_empty() { 1 } else { self.run_free_off_history(Op::Batch(laid.ops)) };
-        if result != 0 {
-            self.release(&laid.nodes, &laid.edges);
-        }
-        result
-    }
 }
 
 #[cfg(test)]

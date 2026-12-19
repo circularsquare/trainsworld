@@ -2,14 +2,23 @@
 started one at a time when the core ledger has room, so free compute does queued work.
 
     venv\Scripts\python.exe trainworld/tools/rebuildq.py status [--json]   every job and why it is or isn't starting
+    venv\Scripts\python.exe trainworld/tools/rebuildq.py busy              refuse a landing while job code is in use (one path per stdin line)
     venv\Scripts\python.exe trainworld/tools/rebuildq.py tick              start the top ready job if it may start now (hand tick does not reap spawn faults or .err files; use run)
     venv\Scripts\python.exe trainworld/tools/rebuildq.py run [--why W]     tick every minute until nothing is left to start
-    venv\Scripts\python.exe trainworld/tools/rebuildq.py stop              the runner starts nothing more and ends (a job running finishes)
+    venv\Scripts\python.exe trainworld/tools/rebuildq.py pause             the runner starts nothing more and ends (a job running finishes)
     venv\Scripts\python.exe trainworld/tools/rebuildq.py again <id> [--why W]
-                                                                           forget a job's done or failed record so it can run again
+                                                                           retry a job still in the queue
     venv\Scripts\python.exe trainworld/tools/rebuildq.py check             the queue file's format, that each command's script is there and does not refuse a flag it is given (--go), and that no two unfinished jobs build the same rows
 
-The queue is notes/rebuildq.json in the main tree, edited by hand, top job first:
+Only rebuildq.py edits notes/rebuildq.json in the main tree, top job first:
+
+    add <file.json> [--before <id>]     one job or a list, each with a fresh id and open task
+    set <id> <field> <json>             null removes a field (except id and hold)
+    hold <id...> --until T-1,a-2026-12-15-3,v0.6 [--why text]
+    hold <id...> --her "words" [--on YYYY-MM-DD]
+    lift <id...>                        even an expired hold needs review before lifting
+    drop <id...>                        include jobs that depend on the ones dropped
+    cores <n>                           set world_cores
 
     {"world_cores": 6,                   cores (1..POOLS["world"]) for every {cores} job with no "cores" of its own
      "jobs": [{
@@ -17,7 +26,8 @@ The queue is notes/rebuildq.json in the main tree, edited by hand, top job first
       "task": "T-1988",
       "what": "every market pack's airports and direct routes refreshed",
       "cmd": ["{py}", "-I", "trainworld/pipeline/market_zones.py", "--air"],
-                                         run from the maps root; {py} the venv's python, {cores} the cores granted
+                                         run from the maps root; {py} the venv's python, {cores} the cores granted;
+                                         a .cmd file runs as ["cmd", "/c", "path\\to.cmd"]
       "cores": 2, "min": 2,              optional when cmd uses {cores} (then wants world_cores, starts with min(min or 4, world_cores));
                                          a job with its own "cores" keeps it (default min: cores)
       "writes": ["packs", "registry"],   what it writes; two jobs sharing a tag never run at once ("packs" meets
@@ -31,10 +41,10 @@ The queue is notes/rebuildq.json in the main tree, edited by hand, top job first
       "kind": "rebuild",                 rebuild | check | country (runs like rebuild)
       "after": ["other-id"],             jobs that must have ended clean first
       "folded_into": "other-id",         never runs: its rows ride along other-id and it ends done when other-id does
-      "again_after": "other-id",         builds the same rows again after other-id (in after chain, different --rebuild tag)
+      "again_after": "other-id",         builds the same rows again after other-id (in after chain, different task id)
       "rows": ["abc", "def"],            required on unreadable packs writers (build_city.py, .ps1/.cmd); refused on readable commands
       "not_before": "2026-11-29T09:00",  local time
-      "hold": "Anita: ...",              set: never started (waits on her word, or on something named here)
+      "hold": {"until": ["T-1"], "why": "..."}, or {"her": {"on": "2026-12-15", "words": "..."}}
       "need_gb": 3,                      disk the job takes before it ends (a rebuild's backup); it starts only when free disk
                                          stays at or above MIN_FREE_GB (40; FLOOR_GB, 5, for a job that writes no packs) after it
       "asked": {"on": "2026-11-28", "words": "..."},
@@ -42,7 +52,7 @@ The queue is notes/rebuildq.json in the main tree, edited by hand, top job first
                                          it her way if it fails or waits over a day (without it, the task's Context)
       "est_min": 5}]}
 
-A job is ready when it is not held, its after jobs are done, it is past any not_before, and its task is not marked taking in
+A job is ready when it is not held, its after jobs are done, it is past any not_before, and its task is open and not marked taking in
 TASKS.md (an agent is still on the task's code: a job run before that code is in does nothing, T-5708).
 A job starts only when all of these hold (status prints the first that doesn't):
   - no STOP file (data/work/rebuildq/STOP), no landing under way (data/work/landing.lock, held until its commit is in; the
@@ -75,6 +85,7 @@ job's log, so a state.json lost or corrupt is read back from the logs and a fail
 by itself: the orchestrator starts it (tools/country/start_hidden.ps1 on a .cmd) and it ends when nothing is left to
 start. Every path is asked of tools/twpaths.py at its use (the main tree's, or a test's own from tools/testroot.py).
 """
+import argparse
 import contextlib
 import datetime
 import json
@@ -102,7 +113,7 @@ FAULT = re.compile(r"RUN FAULT|did not compile|could not compile")
 EXIT_RE = re.compile(r" exit (-?\d+)\s*$")
 KINDS = ("rebuild", "check", "country")
 ENDED = ("done", "failed", "not frozen")
-FINISHED = (*ENDED, "fit held")
+FINISHED = (*ENDED, "fit held", "stopped")
 FIELDS = {"id", "task", "what", "cmd", "cores", "min", "writes", "locks", "backup", "kind", "after",
           "not_before", "hold", "est_min", "need_gb", "note", "asked", "folded_into", "again_after", "rows"}
 NO_WINDOW = 0x08000000
@@ -120,7 +131,6 @@ sys.path.insert(0, str(_maps))
 import cores as ledger  # noqa: E402
 
 sys.path.insert(0, str(HERE))
-import chain  # noqa: E402
 import inbox  # noqa: E402
 import tasks  # noqa: E402
 import twpaths  # noqa: E402
@@ -209,7 +219,7 @@ def end_record(line):
 
 
 def ended_from_logs():
-    """{id: record} of each job whose newest log ends without a clean result (its END line), for a state.json lost or broken."""
+    """Recover the newest END records, including done jobs that dependencies may still name."""
     newest = {}
     for p in sorted(paths().LOGS.glob("*.log")) if paths().LOGS.is_dir() else []:
         m = LOG_NAME.match(p.name)
@@ -219,25 +229,58 @@ def ended_from_logs():
     for jid, p in newest.items():
         line = next((ln for ln in reversed(p.read_text(encoding="utf-8", errors="replace").splitlines()) if END in ln), "")
         rec = end_record(line)
-        if rec.get("status") in (*FINISHED, "faulted") and rec["status"] != "done":
+        if rec.get("status") in (*FINISHED, "faulted"):
             out[jid] = rec
     return out
 
 
-def job_entries(job):
-    """What a job runs on besides the code (simbin.ran_on): its queue entry and the world plan rows its --rows names."""
-    cmd = [str(a) for a in job.get("cmd", [])]
-    ids = set(cmd[cmd.index("--rows") + 1].split(",")) if "--rows" in cmd[:-1] else set()
+class InvalidPlaces(ValueError):
+    """A job's selection can become invalid between queue validation and launch."""
+
+
+def command(cmd):
+    """The queue's executable script and its arguments, ignoring Python interpreter options."""
+    if cmd and Path(cmd[0]).name.lower() in ("{py}", "python", "python3", "python.exe", "python3.exe"):
+        cmd = cmd[1:]
+        while cmd and cmd[0] in ("-I", "-u", "-B"):
+            cmd = cmd[1:]
+    return (Path(cmd[0]).name.lower(), cmd[1:]) if cmd else ("", [])
+
+
+def named_job(args):
+    if not args or args[0] not in world_run.KINDS:
+        raise InvalidPlaces(f"bad world_run args: expected one of {', '.join(world_run.KINDS)}")
     try:
-        rows = [r for r in shared_lock.read_json(paths().TW / "pipeline" / "world_plan.json")["metros"] if r.get("id") in ids]
-    except (FileNotFoundError, ValueError, KeyError):
-        rows = []
-    return [job, *rows]
+        opts = world_run.parse_kind(args[0], args[1:])
+        root = Path(opts["root"].replace("{maps}", str(paths().MAPS))) if opts["root"] else paths().TW
+        return opts, world_run.places(args[0], opts["names"], root)
+    except (SystemExit, OSError, ValueError, KeyError) as e:
+        raise InvalidPlaces(f"bad world_run args: {e}") from e
+
+
+def job_entries(job, launch=None):
+    """Stamp the queue entry and selected inputs. Pin a launching command to those same ids."""
+    cmd = [str(a) for a in job.get("cmd", [])]
+    script, args = command(cmd)
+    if script == "world_run.py":
+        opts, selected = named_job(args)
+        if launch is not None:
+            pos = next(i for i in range(len(cmd) - len(args) + 1, len(cmd))
+                       if cmd[i] == opts["names"] and cmd[i - 1] not in ("--root", "--jobs", "--why"))
+            launch[pos] = ",".join(selected)
+        return [job, *selected.values()]
+    return [job]
 
 
 def unchanged(job, rec):
     """Why a retry of a failed or faulted job is refused (nothing changed since), or None."""
-    if rec.get("status") not in ("failed", "faulted") or not simbin.unchanged(paths().TW, rec, *job_entries(job)):
+    if rec.get("status") not in ("failed", "faulted"):
+        return None
+    try:
+        entries = job_entries(job)
+    except InvalidPlaces as e:
+        return f"{job['id']}: {e}"
+    if not simbin.unchanged(paths().TW, rec, *entries):
         return None
     return (f"{job['id']}: nothing changed since {rec.get('ended')}: {rec.get('why')} (see {rec.get('log')}); land a fix "
             f"or change its entry or rows, or say why with --why \"<diagnosis or T-id>\" ({simbin.WHY_MIN} characters or more)")
@@ -252,18 +295,19 @@ def flag_value(argv, flag):
 
 
 def log_reason(path):
-    """The line of a failed try's log that says why, shortened: a parked row, a problem world_run named, a refusal, a
-    server that did not start, an exception; else the last line before the exit."""
+    """Prefer the run's own summary over individual rows, which can predate this attempt."""
     try:
         with open(path, encoding="utf-8", errors="replace") as f:
             lines = [l.strip() for l in f if l.strip()]
     except OSError:
         return "its log is gone"
-    tests = (lambda l: ": PARKED: " in l, lambda l: ": FAILED (" in l, lambda l: l.startswith("problem: "),
+    if reason := run_report.last_end(lines):
+        return reason[:140]
+    tests = (lambda l: l.startswith("problem: "),
              lambda l: "refused" in l, lambda l: "did not start" in l, lambda l: re.match(r"\w*(Error|Exception)\b", l))
     body = [l for l in lines if not EXIT_RE.search(l) and END not in l]
     hit = next((l for t in tests for l in body if t(l)), body[-1] if body else "no output")
-    hit = re.sub(r"\([^()]{30,}\)", "(...)", hit.replace(": PARKED: ", " parked: ").replace(": FAILED (", " failed ("))
+    hit = re.sub(r"\([^()]{30,}\)", "(...)", hit)
     return hit[:140]
 
 
@@ -272,18 +316,41 @@ def retry_why(argv):
     return simbin.why_given(flag_value(argv, "--why"), "--why")
 
 
-def change_state(fn):
-    """Read, change and write the state under its lock, writing only when the serialised state changes."""
+def change(fn, *, edit=False):
+    """Publish state first so a removed dependency already has its done record."""
     q = paths()
     q.STATE_DIR.mkdir(parents=True, exist_ok=True)
-    with shared_lock.held("rebuildq", "rebuildq state", root=q.TW):
+    with shared_lock.held("rebuildq", "rebuild queue", root=q.TW):
+        try:
+            data = load_queue_data()
+        except (OSError, ValueError):
+            if edit:
+                raise
+            # A broken queue must not prevent recording the end of a live process.
+            data = {}
         st = load_state()
+        original = json.dumps(data, indent=2, ensure_ascii=False)
         before = json.dumps(st, indent=1, ensure_ascii=False)
-        out = fn(st)
+        if edit:
+            view = task_view()
+            old = set(problems(data=data, st=st, view=view))
+            out = fn(data, st, view)
+            new = [p for p in problems(data=data, st=st, view=view) if p not in old]
+            if new:
+                raise ValueError("\n".join(new))
+        else:
+            out = fn(data, st)
         after = json.dumps(st, indent=1, ensure_ascii=False)
         if after != before:
             shared_lock.write_atomic(q.STATE, after + "\n")
+        updated = json.dumps(data, indent=2, ensure_ascii=False)
+        if updated != original:
+            shared_lock.write_atomic(q.QUEUE, updated + "\n")
     return out
+
+
+def change_state(fn):
+    return change(lambda data, st: fn(st))
 
 
 def writes_packs(job):
@@ -300,6 +367,24 @@ def pid_alive(pid):
     return bool(pid) and ledger.alive(int(pid))
 
 
+def busy(files):
+    paths_in_tree = (f.replace("\\", "/").removeprefix("trainworld/") for f in files)
+    if not any(p.startswith(("pipeline/", "checks/")) and not p.endswith((".mjs", ".md"))
+               and p not in run_commit.OUTPUTS for p in paths_in_tree):
+        return None
+    live = {jid: rec for jid, rec in load_state()["jobs"].items()
+            if rec.get("status") == "running" and pid_alive(rec.get("pid"))}
+    reasons = [f"{jid} started {rec.get('started')} (log {rec.get('log')})" for jid, rec in live.items()]
+    root = paths().TW
+    for batch in freeze.live_runs(root):
+        owner = shared_lock.who(batch, root) or {}
+        if run_report.batch_job(owner) not in live:
+            reasons.append(f"{batch} held by pid {owner.get('pid')} ({owner.get('what')}) since {owner.get('since')}")
+    if reasons:
+        return "; ".join(reasons) + ". Pipeline code can't land while it runs: rebuildq.py pause, then finish again once it has ended"
+    return None
+
+
 def run_owns_packs():
     """Why a world run, light pass or freeze owns data/packs now, or None."""
     q = paths()
@@ -311,14 +396,48 @@ def run_owns_packs():
     return None
 
 
-def taken_tasks():
-    """The task ids marked taking in TASKS.md: an agent is still on them."""
+def task_view():
     tw = paths().TW
+    root = tasks.Root(str(tw))
     try:
         text = (tw / "TASKS.md").read_text(encoding="utf-8")
     except FileNotFoundError:
-        return set()
-    return {t for ids in tasks.Root(str(tw)).taken_by(text).values() for t in ids}
+        text = None
+    view = tasks.ends_of(root, queue_rows=[], heads=tasks.heads_of(text or ""))
+    view["taking"] = {t for ids in root.taken_by(text or "").values() for t in ids}
+    view["known"] = text is not None
+    return view
+
+
+def her_words(value):
+    if not isinstance(value, dict) or set(value) != {"on", "words"}:
+        return False
+    try:
+        return (datetime.date.fromisoformat(value["on"]).isoformat() == value["on"]
+                and isinstance(value["words"], str) and bool(value["words"].strip()))
+    except (TypeError, ValueError):
+        return False
+
+
+def hold_reason(hold, view, *, fresh=False):
+    if isinstance(hold, dict):
+        if set(hold) == {"her"} and her_words(hold["her"]):
+            return f"her {hold['her']['on'][5:]}: {hold['her']['words']}"
+        ids = hold.get("until")
+        if (set(hold) == {"until", "why"} and isinstance(hold["why"], str)
+                and isinstance(ids, list) and ids and all(isinstance(i, str) for i in ids)):
+            pending = []
+            for item in ids:
+                kind, waits = tasks.wait_item(item, view)
+                if kind == "phrase" or (fresh and not waits):
+                    raise ValueError(f"{item!r}: expected {tasks.WAIT_FORMS}")
+                if waits:
+                    pending.append(item)
+            why = ": " + hold["why"] if hold["why"] else ""
+            if pending:
+                return "until " + ", ".join(pending) + why
+            return f"hold over, {', '.join(ids)} closed: lift or hold again{why}"
+    raise ValueError("hold needs until and why, or her dated words")
 
 
 def recorded_status(st, jid):
@@ -330,18 +449,24 @@ def recorded_status(st, jid):
     return status, rec.get("why", "")
 
 
-def job_status(job, st, taken=frozenset()):
+def job_status(job, st, view=None):
     """A job a run fault stopped (status faulted) is ready again."""
     s, why = recorded_status(st, job["id"])
     if s == "running":
         return ("running", "") if pid_alive(st["jobs"][job["id"]].get("pid")) else ("failed", "its process died")
     if s in FINISHED:
         return s, why
+    view = view or task_view()
+    if view["known"] and job.get("task") and job["task"] not in view["heads"]:
+        return "waits", f"its task {job['task']} is closed: drop it or set its task"
     if job.get("folded_into"):
         return "waits", f"folded into {job['folded_into']}"
-    if job.get("hold"):
-        return "waits", job["hold"]
-    if job.get("task") in taken:
+    if "hold" in job:
+        try:
+            return "waits", hold_reason(job["hold"], view)
+        except ValueError as e:
+            return "waits", str(e)
+    if job.get("task") in view["taking"]:
         return "blocked", f"{job['task']} is taking in TASKS.md: its code is not in yet"
     for a in job.get("after", []):
         if recorded_status(st, a)[0] != "done":
@@ -351,18 +476,27 @@ def job_status(job, st, taken=frozenset()):
     return "ready", ""
 
 
-def snapshot():
+def snapshot(data=None, st=None, view=None):
     """Jobs with their status, and what is running."""
-    jobs, st, taken = load_queue(), load_state(), taken_tasks()
-    rows = [(j, *job_status(j, st, taken)) for j in jobs]
+    jobs = load_queue() if data is None else data.get("jobs", [])
+    st = st or load_state()
+    view = view or task_view()
+    rows = [(j, *job_status(j, st, view)) for j in jobs]
     return rows, st
+
+
+def pause_reason(q):
+    try:
+        return q.STOP.read_text(encoding="utf-8", errors="replace").strip()
+    except FileNotFoundError:
+        return None
 
 
 def why_not(job, rows, world_cores=None):
     """None if the job may start now, else the first rule that stops it; the claim is the exec's."""
     q = paths()
-    if q.STOP.exists():
-        return "STOP file: " + q.STOP.read_text(encoding="utf-8", errors="replace").strip()
+    if (reason := pause_reason(q)) is not None:
+        return "STOP file: " + reason
     if shared_lock.lock_file_live(q.WORK / "landing.lock"):
         return "a landing is under way"
     free_gb = shutil.disk_usage(q.TW).free / 1e9
@@ -450,12 +584,17 @@ def mark_dead(st):
     return dead
 
 
-def release_fits(st):
+def remove_done(data, st):
+    if "jobs" in data:
+        data["jobs"] = [j for j in data["jobs"] if st["jobs"].get(j["id"], {}).get("status") != "done"]
+
+
+def release_fits(data, st):
     released = {jid for jid, rec in st["jobs"].items()
                 if rec.get("status") == "fit held" and recorded_status(st, jid)[0] == "done"}
     if not released:
         return
-    jobs = load_queue()
+    jobs = data.get("jobs", [])
     for jid in released:
         rec = st["jobs"][jid]
         rec.update(status="done", why="")
@@ -467,10 +606,11 @@ def release_fits(st):
 
 def sweep_dead():
     """Reconcile ended jobs under the state lock before the next start or handoff."""
-    def sweep(st):
-        release_fits(st)
+    def sweep(data, st):
+        release_fits(data, st)
+        remove_done(data, st)
         return mark_dead(st)
-    dead = change_state(sweep)
+    dead = change(sweep)
     for jid, rec in dead:
         inbox.send(_job_msg(jid, {"task": _task_of(jid)}, rec))
     return dead
@@ -570,22 +710,21 @@ def run(why=None):
     q = paths()
     verb, reason = "runner ended", None
     try:
-        if shared_lock.is_held("rebuildq-runner", root=q.TW):
-            print("a runner is already running")
-            verb, reason = "runner not started", "refused: a runner is already running"
-            return 1
-        if q.STOP.exists() and not retry(load_queue(), why):
+        if q.STOP.exists() and not retry(why):
             verb, reason = "runner not started", "refused: STOP file present and unchanged fault without --why"
             return 1
         q.STOP.unlink(missing_ok=True)
+        if shared_lock.is_held("rebuildq-runner", root=q.TW):
+            print("live runner carries on")
+            verb, reason = "live runner carries on", "no second runner needed"
+            return 0
         with shared_lock.held("rebuildq-runner", "rebuildq run", root=q.TW):
             spawned = []
             while True:
                 print(stamp(), tick(spawned=spawned), flush=True)
                 rows, _ = snapshot()
-                if q.STOP.exists():
+                if (stop_text := pause_reason(q)) is not None:
                     if not any(s == "running" for _, s, _ in rows):
-                        stop_text = q.STOP.read_text(encoding="utf-8", errors="replace").strip()
                         reason = f"stopped: {stop_text}" if stop_text else "stopped"
                         print(stamp(), "stopped")
                         return 0
@@ -602,10 +741,16 @@ def run(why=None):
             inbox.send(f'{MSG_PREFIX} {verb}: "{_clip_reason(reason)}"')
 
 
-def retry(jobs, why, forget=False):
-    """Let `jobs` run again: "again" forgets their records (forget), "run" clears STOP over its faulted ones. Refused,
+def retry(why, forget=None):
+    """'again' forgets one record, 'run' clears STOP over faulted jobs. Refused,
     saying so, while one failed unchanged and no why is given; a why is kept on the record. True when allowed."""
-    def go(st):
+    def go(data, st):
+        jobs = data.get("jobs", [])
+        if forget is not None:
+            jobs = [j for j in jobs if j["id"] == forget]
+            if not jobs or st["jobs"].get(forget, {}).get("status") in ("running", "done"):
+                print(f"{forget}: no retryable job in the queue")
+                return False
         recs = {j["id"]: st["jobs"].get(j["id"]) or {} for j in jobs}
         if not forget:
             recs = {jid: r for jid, r in recs.items() if r.get("status") == "faulted"}
@@ -622,7 +767,7 @@ def retry(jobs, why, forget=False):
             elif why:
                 rec["again"] = why
         return True
-    return change_state(go)
+    return change(go)
 
 
 def backup(job):
@@ -674,6 +819,29 @@ def prune_backup(job, jobs, st, keep=KEEP_BACKUPS):
     return f"{dest.name} deleted"
 
 
+def log_end(rec):
+    with open(rec["log"], "a", encoding="utf-8") as out:
+        out.write(f"{stamp()}{END}{json.dumps(rec, ensure_ascii=False)}\n")
+
+
+def job_stop(log, pid):
+    return Path(log).with_suffix(f".{pid}.stop")
+
+
+def stop_job(jid, who, force):
+    def request(st):
+        rec = st["jobs"].get(jid, {})
+        if rec.get("status") != "running" or not pid_alive(rec["pid"]):
+            raise SystemExit(f"no live batch or job named {jid}")
+        shared_lock.write_atomic(job_stop(rec["log"], rec["pid"]), who)
+        if force:
+            run_report.kill_tree(rec["pid"], rec["started"], jid)
+            rec.update(status="stopped", why=run_report.stop_message(who), rc=run_report.STOPPED, ended=stamp())
+            log_end(rec)
+    change_state(request)
+    print(f"{jid}: stop requested by {who}")
+
+
 def exec_job(jid, spawn=None):
     job = next((j for j in load_queue() if j["id"] == jid), None)
     if job is None:
@@ -685,16 +853,20 @@ def exec_job(jid, spawn=None):
     q.LOGS.mkdir(parents=True, exist_ok=True)
     log = q.LOGS / f"{jid}-{now().strftime('%Y%m%d-%H%M%S')}.log"
 
-    def begin(st):
+    def begin(data, st):
         old = st["jobs"].get(jid) or {}
+        if spawn and job not in data.get("jobs", []):
+            return False
+        if job_status(job, st)[0] in ("waits", "blocked") or (spawn and old.get("status") in FINISHED):
+            return False
         if old.get("status") == "running" and pid_alive(old.get("pid")):
             return False
         st["jobs"][jid] = {"status": "running", "pid": os.getpid(), "started": stamp(), "log": str(log),
                            **({"spawn": spawn} if spawn else {}),
                            **({"again": old["again"]} if old.get("again") else {})}
         return True
-    if not change_state(begin):
-        return f"{jid} is already running"
+    if not change(begin):
+        return f"{jid} is already running or no longer ready"
 
     def unstart(st):
         st["jobs"].pop(jid, None)
@@ -709,14 +881,23 @@ def exec_job(jid, spawn=None):
         return f"{jid}: no cores ({r.stderr.strip()})"
     granted = int(r.stdout.strip().splitlines()[-1])
     rc, why, on, freeze_err, fit_held = None, "", None, None, []
+    invalid = None
+    request = job_stop(log, os.getpid())
     before = log.with_suffix(".fit-before.json")
     owned = writes_packs(job) and job.get("locks", "packs") == "packs"
     try:
         with open(log, "w", encoding="utf-8", errors="replace") as out, contextlib.ExitStack() as hold:
             out.write(f"{stamp()} rebuildq {jid} ({job.get('task', '')}): {job['what']}; {granted} cores\n")
-            env = {**pool_env, "TW_CORES": str(granted), "REBUILDQ_JOB": jid, "PYTHONUNBUFFERED": "1"}
+            env = {**pool_env, "TW_CORES": str(granted), "REBUILDQ_JOB": jid, "PYTHONUNBUFFERED": "1",
+                   "TW_JOB_STOP": str(request)}
+
+            def say(s):
+                out.write(f"{stamp()} {s.strip()}\n")
+
+            # A landing can take the lock after tick but before begin records this job.
+            shared_lock.wait_landing(q.TW, say=say)
             if not env.get("TW_SIM_DIR"):
-                sim = hold.enter_context(simbin.frozen_sim(q.TW, say=lambda s: out.write(f"{stamp()} {s.strip()}\n")))
+                sim = hold.enter_context(simbin.frozen_sim(q.TW, say=say))
                 if sim is not None:
                     env["TW_SIM_DIR"] = str(sim)
                     env["TW_CARGO_TARGET_DIR"] = str(sim.parent / "target")
@@ -731,15 +912,15 @@ def exec_job(jid, spawn=None):
                     change_state(unstart)
                     return f"{jid}: {owner}"
                 freeze.wait_gates(q.TW)
-                fit_board.write_stamps(q.TW, before)
+                data_step(out, env, "fit_board", "stamps", str(before))
             if has_backup(job):
                 dest, what = backup(job)
                 out.write(f"{stamp()} backup {dest}: {what}\n")
             cmd = [str(a).replace("{py}", str(q.PY)).replace("{cores}", str(granted)).replace("{maps}", str(q.MAPS))
                    for a in job["cmd"]]
+            on = simbin.ran_on(q.TW, *job_entries(job, cmd))
             out.write(f"{stamp()} {subprocess.list2cmdline(cmd)}\n")
             out.flush()
-            on = simbin.ran_on(q.TW, *job_entries(job))   # at the start: a fix landing mid-run was not tried
             rc = run_logged(cmd, out, env)
             out.write(f"{stamp()} exit {rc}\n")
             if rc == 0 and job.get("writes") and job.get("kind") != "check":
@@ -754,6 +935,8 @@ def exec_job(jid, spawn=None):
                 what = prune_backup(job, load_queue(), load_state())
                 if what:
                     out.write(f"{stamp()} backup: {what}\n")
+    except InvalidPlaces as e:
+        invalid = str(e)
     except subprocess.CalledProcessError as e:
         rc = e.returncode
     except Exception as e:  # noqa: BLE001 (the record must say why whatever went wrong)
@@ -762,12 +945,17 @@ def exec_job(jid, spawn=None):
         subprocess.run([sys.executable, str(CORES), "release", name], capture_output=True,
                        creationflags=NO_WINDOW if os.name == "nt" else 0)
 
-    why = why or (run_fault(log) if rc else "")
-    if why:
+    who = run_report.stop_by(request)
+    if who or rc == run_report.STOPPED:
+        status, rc = "stopped", run_report.STOPPED
+        why = run_report.stop_message(who or "STOP file")
+    elif invalid:
+        status, rc, why = "failed", 1, invalid
+    elif why or (rc and (why := run_fault(log))):
         status = "faulted"
         q.STOP.write_text(f"{stamp()} {jid}: {why} (see {log})", encoding="utf-8")
     elif rc:
-        status, why = "failed", f"exit {rc}"
+        status, why = "failed", log_reason(log)
     elif freeze_err:
         status, why = "not frozen", freeze_err
     elif fit_held:
@@ -781,26 +969,22 @@ def exec_job(jid, spawn=None):
     elif status != "done" and on:
         fields["ran_on"] = on
 
-    folded = []
-    if status in ("done", "fit held"):
-        try:
-            folded = [j["id"] for j in load_queue() if j.get("folded_into") == jid]
-        except (OSError, ValueError):
-            folded = []
-
-    def end(st):
+    def end(data, st):
         if (st["jobs"].get(jid) or {}).get("pid") != os.getpid():
             return None
         st["jobs"][jid].update(fields)
-        for fid in folded:
+        for other in data.get("jobs", []):
+            if status not in ("done", "fit held") or other.get("folded_into") != jid:
+                continue
+            fid = other["id"]
             if (st["jobs"].get(fid) or {}).get("status") not in FINISHED:
                 st["jobs"][fid] = {"status": status, "why": f"folded into {jid}", "ended": fields["ended"]}
                 if status == "fit held":
                     st["jobs"][fid]["fit_held"] = fields["fit_held"]
-        with open(log, "a", encoding="utf-8") as out:
-            out.write(f"{stamp()}{END}{json.dumps(st['jobs'][jid], ensure_ascii=False)}\n")
+        remove_done(data, st)
+        log_end(st["jobs"][jid])
         return dict(st["jobs"][jid])
-    rec = change_state(end)
+    rec = change(end)
     if rec is not None:
         extra = ""
         try:
@@ -827,32 +1011,43 @@ def run_fault(log):
 
 def run_logged(cmd, out, env):
     out.flush()
-    return subprocess.run(cmd, cwd=str(paths().MAPS), stdout=out, stderr=subprocess.STDOUT, stdin=subprocess.DEVNULL,
-                          env=env, creationflags=NO_WINDOW if os.name == "nt" else 0).returncode
+    if run_report.stop_by(env=env):
+        return run_report.STOPPED
+    rc = subprocess.run(cmd, cwd=str(paths().MAPS), stdout=out, stderr=subprocess.STDOUT, stdin=subprocess.DEVNULL,
+                        env=env, creationflags=NO_WINDOW if os.name == "nt" else 0).returncode
+    return run_report.STOPPED if run_report.stop_by(env=env) else rc
+
+
+def data_step(out, env, *args):
+    q = paths()
+    cmd = [str(q.PY), "-I", str(q.TW / "pipeline/world_run.py"), "step", *args]
+    if rc := run_logged(cmd, out, env):
+        if rc != run_report.STOPPED and args[0] == "fit_board":
+            out.write(f"{stamp()} fit {args[1]} failed, exit {rc}\n")
+        raise subprocess.CalledProcessError(rc, cmd)
 
 
 def finish_data(job, out, env, before):
-    """Settle and freeze under the same packs lock and sim lease as the writer."""
-    def say(s):
-        out.write(f"{stamp()} {s.strip()}\n")
-    tw = paths().TW
-    cmd = [str(paths().PY), "-I", str(tw / "pipeline/world_run.py"), "step", "fit_board", "settle", "--before", str(before)]
-    if rc := run_logged(cmd, out, env):
-        say(f"fit settle failed, exit {rc}")
-        raise subprocess.CalledProcessError(rc, cmd)
-    freeze_err = None
+    """Settle and freeze under the same packs lock and code and sim leases as the writer."""
+    data_step(out, env, "fit_board", "settle", "--before", str(before))
     try:
-        if not freeze.live_runs(tw):
-            with contextlib.redirect_stdout(out):
-                freeze.freeze(tw, f"rebuildq {job['id']}", locked=True,
-                              sim=env.get("TW_SIM_DIR"), target=env.get("TW_CARGO_TARGET_DIR"))
-    except SystemExit as x:
-        freeze_err = str(x)[:300]
-        say(f"not frozen: {x}")
-    except Exception as e:  # noqa: BLE001
-        freeze_err = f"{type(e).__name__}: {e}"[:300]
-        say(f"freeze failed: {freeze_err}")
-    return freeze_err
+        if freeze.live_runs(paths().TW):
+            return None
+        start = out.tell()
+        data_step(out, env, "freeze", "--locked", "--label", f"rebuildq {job['id']}")
+        return None
+    except subprocess.CalledProcessError as exc:
+        if exc.returncode == run_report.STOPPED:
+            raise
+        # Keep the refusal itself in the job record, even when the writer logged an earlier error.
+        with open(out.name, "rb") as log:
+            log.seek(start)
+            lines = log.read().decode("utf-8", errors="replace").strip().splitlines()
+        why = lines[-1][:300] if lines else f"freeze exited {exc.returncode}"
+    except Exception as exc:  # noqa: BLE001
+        why = f"{type(exc).__name__}: {exc}"[:300]
+    out.write(f"{stamp()} not frozen: {why}\n")
+    return why
 
 
 def sync_data(job, out):
@@ -966,56 +1161,46 @@ def check_command(jid, cmd):
     return bad
 
 
-def job_rows(job, plan_rows=None):
-    """(row_ids, rebuild_tags, fold_rows, unreadable, errors) for one queue job, read from its command.
-    `fold_rows` is the subset guaranteed to build (explicit --rows --rebuild steps, or an unreadable job's `rows`).
-    `plan_rows` is a zero-arg callable returning the world plan's metros (loaded only for --countries or bare --limit)."""
+def job_rows(job, zone_counts=None):
+    """Only builds and kits with declared rows guarantee coverage for a folded job."""
     if not isinstance(job.get("cmd"), list):
-        return set(), set(), set(), False, []
+        return set(), None, set(), False, []
     cmd = [str(a) for a in job["cmd"]]
-    script, args = chain.command(cmd)
-    steps = chain.steps(args) if script == "chain.py" else [cmd]
-    rows, tags, fold_rows, unreadable, errs = set(), set(), set(), False, []
+    script, args = command(cmd)
+    rows, task, fold_rows, errs = set(), None, set(), []
     jid = job.get("id", "?")
-    for step in steps:
-        script, args = chain.command(step)
-        if script == "world_run.py":
-            if args[:1] == ["run"]:
-                try:
-                    opts = world_run.parse(args[1:])
-                except (SystemExit, IndexError) as e:
-                    msg = (str(e).splitlines() or [type(e).__name__])[0]
-                    errs.append(f"{jid}: bad world_run args: {msg}")
-                    continue
-                if opts.get("rows"):
-                    named = world_run.named_rows(opts)
-                    rows.update(named)
-                    if opts.get("rebuild"):
-                        fold_rows.update(named)
-                else:
-                    rows.update(world_run.named_rows(opts, plan_rows() if plan_rows else ()))
-                if opts.get("rebuild"):
-                    tags.add(opts["rebuild"])
-            continue
-        for a in step:
-            if a.startswith("-") or a.startswith("{"):
-                continue
-            p = Path(a)
-            if p.name.lower() == "build_city.py" or p.suffix.lower() in (".ps1", ".cmd"):
-                unreadable = True
-                break
+    unreadable = False
+    if script == "world_run.py":
+        try:
+            opts, selected = named_job(args)
+        except InvalidPlaces as e:
+            errs.append(f"{jid}: {e}")
+        else:
+            if writes_packs(job) and job.get("locks") != "own":
+                errs.append(f"{jid}: world_run takes its own locks, set locks to own")
+            if zone_counts is not None:
+                zone_counts[jid] = len(selected)
+            rows.update(selected)
+            task = opts["task"]
+            if opts["kind"] != "solve":
+                fold_rows.update(selected)
+    else:
+        unreadable = any(Path(a).name.lower() == "build_city.py" or Path(a).suffix.lower() in (".ps1", ".cmd")
+                         for a in cmd if not a.startswith(("-", "{")))
     if isinstance(job.get("rows"), list):
         explicit = [r for r in job["rows"] if isinstance(r, str) and r]
         rows.update(explicit)
         if unreadable:
             fold_rows.update(explicit)
-    return rows, tags, fold_rows, unreadable, errs
+    return rows, task, fold_rows, unreadable, errs
 
 
-def problems():
+def problems(zone_counts=None, *, data=None, st=None, view=None):
     """Every problem with the queue file and its unfinished jobs (format, commands, row overlaps, opt-outs)."""
-    wc = load_world_cores()
-    snap_rows, _ = snapshot()
+    wc = load_world_cores() if data is None else data.get("world_cores")
+    view = view or task_view()
+    snap_rows, st = snapshot(data, st, view)
+    done = {jid for jid, rec in st["jobs"].items() if rec.get("status") == "done"}
     jobs = [j for j, _, _ in snap_rows]
     bad, seen = [], set()
     world_cap = ledger.POOLS[WORLD_POOL]
@@ -1033,23 +1218,20 @@ def problems():
         if not re.fullmatch(r"[a-z0-9-]+", str(jid)):
             bad.append(f"{jid}: an id is lowercase letters, digits and dashes")
     for j in jobs:
+        if "hold" in j:
+            try:
+                hold_reason(j["hold"], view)
+            except ValueError as e:
+                bad.append(f"{j['id']}: {e}")
+        if not isinstance(j.get("after", []), list):
+            bad.append(f"{j['id']}: after must be a list of job ids")
+            continue
         for a in j.get("after", []):
-            if a not in seen:
+            if a not in seen and a not in done:
                 bad.append(f"{j.get('id', '?')}: after {a}, which is not in the queue")
 
     by_id = {j["id"]: (j, s) for j, s, _ in snap_rows if "id" in j}
     unfinished = [(j, s) for j, s, _ in snap_rows if "id" in j and s not in FINISHED]
-    plan_cache = [None]
-
-    def plan_rows():
-        if plan_cache[0] is None:
-            try:
-                doc = shared_lock.read_json(paths().TW / "pipeline" / "world_plan.json")
-                plan_cache[0] = [r for r in doc.get("metros", []) if r.get("units")]
-            except (FileNotFoundError, ValueError, KeyError) as e:
-                bad.append(f"world_plan.json could not be read for --countries/--limit check: {e}")
-                plan_cache[0] = []
-        return plan_cache[0]
 
     def after_chain(jid):
         out, stack = set(), list((by_id.get(jid, ({}, ""))[0]).get("after", []))
@@ -1075,12 +1257,11 @@ def problems():
             bad.append(f"{jid}: kind {j.get('kind')}")
         if j.get("locks", "packs") not in ("packs", "own"):
             bad.append(f"{jid}: locks {j.get('locks')}")
-        if not isinstance(j.get("cmd"), list):
+        if not isinstance(j.get("cmd"), list) or not j["cmd"]:
             bad.append(f"{jid}: cmd is a list of arguments")
         else:
             bad.extend(check_command(jid, j["cmd"]))
-        if "asked" in j and not (isinstance(j["asked"], dict) and re.fullmatch(r"\d{4}-\d\d-\d\d", str(j["asked"].get("on")))
-                                 and str(j["asked"].get("words") or "").strip()):
+        if "asked" in j and not her_words(j["asked"]):
             bad.append(f"{jid}: asked is {{\"on\": \"YYYY-MM-DD\", \"words\": \"her words\"}}")
         want, low = job_cores(j, wc)
         if "cores" in j and (not _is_int(j["cores"]) or j["cores"] < 1):
@@ -1099,8 +1280,8 @@ def problems():
             bad.append(f"{jid}: cannot set both folded_into and again_after")
         if "rows" in j and not (isinstance(j["rows"], list) and all(isinstance(r, str) and r for r in j["rows"])):
             bad.append(f"{jid}: rows must be a list of row ids")
-        rset, tags, frows, unreadable, errs = job_rows(j, plan_rows)
-        info[jid] = (rset, tags, frows)
+        rset, task, frows, unreadable, errs = job_rows(j, zone_counts)
+        info[jid] = (rset, task, frows)
         bad.extend(errs)
         if unreadable and writes_packs(j) and "rows" not in j:
             bad.append(f"{jid}: unreadable packs writer needs a rows list")
@@ -1126,27 +1307,29 @@ def problems():
                 if target in info:
                     t_frows = info[target][2]
                     if not t_frows and info[jid][0]:
-                        bad.append(f"{jid}: folded_into {target}, which is not a --rows --rebuild job or an unreadable job with rows")
+                        bad.append(f"{jid}: folded_into {target}, which is not a build, rebuild or kit with declared rows")
                     elif (missing := sorted(info[jid][0] - t_frows)):
-                        bad.append(f"{jid}: folded_into {target}, which does not build {', '.join(missing)} (add them to {target}'s --rows)")
+                        bad.append(f"{jid}: folded_into {target}, which does not build {', '.join(missing)}")
                 t_after = after_chain(target)
                 for a in j.get("after", []):
-                    if a != target and by_id.get(a, (None, None))[1] != "done" and a not in t_after:
+                    if a != target and a not in done and by_id.get(a, (None, None))[1] != "done" and a not in t_after:
                         bad.append(f"{jid}: folded_into {target}, but after {a} is not done or in {target}'s after chain")
         again = j.get("again_after")
         if isinstance(again, str) and again:
             if again == jid:
                 bad.append(f"{jid}: again_after itself")
+            elif again in done and again not in by_id:
+                continue
             elif again not in by_id:
                 bad.append(f"{jid}: again_after {again}, which is not in the queue")
             else:
                 if again not in after_chain(jid):
                     bad.append(f"{jid}: again_after {again}, which is not in {jid}'s after chain")
-                t_tags = info[again][1] if again in info else job_rows(by_id[again][0], plan_rows)[1]
+                previous_task = info[again][1] if again in info else job_rows(by_id[again][0])[1]
                 if not info[jid][1]:
-                    bad.append(f"{jid}: again_after {again} needs a --rebuild tag")
-                elif info[jid][1] & t_tags:
-                    bad.append(f"{jid}: again_after {again} has the same --rebuild tag (use a different --rebuild tag)")
+                    bad.append(f"{jid}: again_after {again} needs a task id")
+                elif info[jid][1] == previous_task:
+                    bad.append(f"{jid}: again_after {again} has the same task id (use a different task id)")
 
     for i, (ja, sa) in enumerate(unfinished):
         if sa == "running" or ja.get("folded_into"):
@@ -1161,14 +1344,100 @@ def problems():
             shared = sorted(info[aid][0] & info[bid][0])
             if shared:
                 head = ", ".join(shared[:10]) + (f", ... ({len(shared)} total)" if len(shared) > 10 else f" ({len(shared)})")
-                bad.append(f"{aid} and {bid} both build {head}; set folded_into on one or again_after with a different --rebuild tag")
+                bad.append(f"{aid} and {bid} both build {head}; set folded_into on one or again_after with a different task id")
     return bad
 
 
 def check():
-    bad = problems()
+    zone_counts = {}
+    bad = problems(zone_counts)
+    for jid, count in zone_counts.items():
+        print(f"{jid}: {count} zones")
     print("\n".join(bad) or f"{len(load_queue())} jobs, all well formed")
     return 1 if bad else 0
+
+
+def edit_queue(args, data, st, view):
+    jobs = data.setdefault("jobs", [])
+    by_id = {j["id"]: j for j in jobs}
+
+    def require_open(job):
+        task = job.get("task")
+        if not isinstance(task, str) or task not in view["heads"]:
+            raise ValueError(f"{job['id']}: expected an open task, got {task!r}")
+
+    if args.cmd == "cores":
+        data["world_cores"] = args.n
+        return
+    if args.cmd == "add":
+        new = shared_lock.read_json(Path(args.file))
+        batch = new if isinstance(new, list) else [new]
+        for j in batch:
+            if not isinstance(j, dict) or not isinstance(j.get("id"), str):
+                raise ValueError("each job needs a string id")
+            jid = j["id"]
+            if jid in by_id or jid in st["jobs"]:
+                raise ValueError(f"{jid}: id already used")
+            require_open(j)
+            if "hold" in j:
+                hold_reason(j["hold"], view, fresh=True)
+        pos = jobs.index(by_id[args.before]) if args.before else len(jobs)
+        jobs[pos:pos] = batch
+        return
+    selected = [by_id[i] for i in args.ids]
+    if args.cmd == "drop":
+        for jid in args.ids:
+            if st["jobs"].get(jid, {}).get("status") == "running":
+                raise ValueError(f"{jid} is running")
+        data["jobs"] = [j for j in jobs if j["id"] not in args.ids]
+        return
+    if args.cmd == "set":
+        job, = selected
+        value = json.loads(args.value)
+        if value is None:
+            job.pop(args.field, None)
+        else:
+            job[args.field] = value
+        if args.field == "task":
+            require_open(job)
+        return
+    if args.cmd == "hold":
+        if args.until is not None:
+            if args.on:
+                raise ValueError("--on goes with --her")
+            hold = dict(until=[i.strip() for i in args.until.split(",")], why=args.why or "")
+        else:
+            if args.why:
+                raise ValueError("--why goes with --until")
+            hold = dict(her=dict(on=args.on or now().date().isoformat(), words=args.her))
+        hold_reason(hold, view, fresh=True)
+        for job in selected:
+            job["hold"] = hold
+    elif args.cmd == "lift":
+        for job in selected:
+            job.pop("hold", None)
+
+
+def edit_parser():
+    parser = argparse.ArgumentParser(prog="rebuildq.py")
+    sub = parser.add_subparsers(dest="cmd")
+    add = sub.add_parser("add")
+    add.add_argument("file")
+    add.add_argument("--before")
+    update = sub.add_parser("set")
+    update.add_argument("ids", nargs=1)
+    update.add_argument("field", choices=sorted(FIELDS - {"id", "hold"}))
+    update.add_argument("value")
+    hold = sub.add_parser("hold")
+    for p in (hold, sub.add_parser("lift"), sub.add_parser("drop")):
+        p.add_argument("ids", nargs="+")
+    wait = hold.add_mutually_exclusive_group(required=True)
+    wait.add_argument("--until")
+    wait.add_argument("--her")
+    hold.add_argument("--on")
+    hold.add_argument("--why")
+    sub.add_parser("cores").add_argument("n", type=int)
+    return parser, sub.choices
 
 
 def main(argv):
@@ -1177,22 +1446,35 @@ def main(argv):
     if hasattr(sys.stderr, "reconfigure"):
         sys.stderr.reconfigure(encoding="utf-8", errors="replace")
     cmd = argv[0] if argv else ""
+    parser, edits = edit_parser()
+    if cmd in edits:
+        args = parser.parse_args(argv)
+        try:
+            change(lambda *a: edit_queue(args, *a), edit=True)
+        except (ValueError, OSError, TypeError, KeyError, AttributeError) as e:
+            print(f"{cmd} refused: {e}")
+            return 1
+        return 0
     if cmd == "status":
         return status("--json" in argv)
+    if cmd == "busy":
+        if reason := busy(sys.stdin.read().splitlines()):
+            print(reason)
+            return 1
+        return 0
     if cmd == "tick":
         print(tick())
         return 0
     if cmd == "run":
         return run(retry_why(argv))
-    if cmd == "stop":
+    if cmd == "pause" and len(argv) == 1:
         q = paths()
         q.STATE_DIR.mkdir(parents=True, exist_ok=True)
         q.STOP.write_text(stamp(), encoding="utf-8")
         print("the runner starts nothing more; a job running finishes")
         return 0
     if cmd == "again" and (len(argv) == 2 or len(argv) == 4 and argv[2] == "--why"):
-        job = next((j for j in load_queue() if j["id"] == argv[1]), {"id": argv[1]})
-        return 0 if retry([job], retry_why(argv), forget=True) else 1
+        return 0 if retry(retry_why(argv), forget=argv[1]) else 1
     if cmd == "check":
         return check()
     if cmd == "exec" and len(argv) >= 2:

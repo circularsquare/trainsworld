@@ -12,12 +12,14 @@ import { clock } from "../game/clock";
 import { world } from "../game/world";
 import type { Selection } from "../game/types";
 import { profileS, trainCarAt, trainFrame, tripAt } from "./networkEval";
-import { carsOf, LANE_HALF_M, F_BLUEPRINT, type NetworkBuffers } from "./networkTypes";
+import { LANE_ONE, carsOf, LANE_HALF_M, F_BLUEPRINT, F_TRAM, type NetworkBuffers } from "./networkTypes";
 import { BAY_STRIDE } from "./terminalBays";
 import type { Overlay } from "./overlay";
 import { CellLevels } from "./cellIndex";
+import { unitPerPxAt } from "./geo";
 import { LOT_STRIDE } from "./facilityPlace";
-import { acrossAt, bandBounds, bandAt, bandCount, ribbonPull } from "./bandConstants";
+import { acrossAt, bandBounds, bandAt, bandCount, lineShiftPx, readRailOff } from "./bandConstants";
+import { LINE_K, lineGrowth, lineWidthEased, TRAM_WIDTH } from "./strokeWidth";
 import { floorAt } from "./buildingFloors";
 import { buildingMembersById } from "../game/buildingView";
 import { hidden, nodeOff, pickSkip } from "./visibility";
@@ -29,6 +31,12 @@ import { markAt } from "./gradeMarks";
 import { live } from "./live";
 
 export const SLOP_PX = 7;
+
+// topSeg already shifts the line to each rail, so only the rail's own half-width adds to the slop.
+export function lineSlop2(ov: Overlay) {
+  const reach = SLOP_PX + Math.max(0, ov.renderer.laneReachPx - ov.renderer.stationStyle.halfPitchPx);
+  return reach * reach + 1;
+}
 /** projected points, reused (topSeg runs over every segment on each pointer move) */
 const SCRATCH = new Float64Array(6);
 
@@ -62,8 +70,7 @@ export function pointerLocal(ov: Overlay, px: number, py: number): [number, numb
 }
 
 
-/** A stroke set's grid (T-724); until it is built in idle time, queries scan every segment. */
-const grids = new WeakMap<Float32Array, { count: number; levels: CellLevels }>();
+const grids = new WeakMap<Float32Array, CellLevels>();
 /** the candidate indices of the last `segsNear`, highest first */
 let NEAR = new Int32Array(1024);
 /** per stroke set, its last query and answer: a pointer move asks the same set at the same point
@@ -77,15 +84,18 @@ const widest = new WeakMap<Float32Array, number>();
 /** T-1030: the grids built for the network drawn before an edit, carried over to the one after it
  * (posted as changes to it, `NetPatch`) instead of built again. */
 export function carryGrids(was: NetworkBuffers | null, n: NetworkBuffers, check = false) {
-  const p = n.patch;
-  if (!was || !p || was.serial !== p.base) return;
-  for (const [name, a, b, runs] of [["track", was.track, n.track, p.track], ["lines", was.lines, n.lines, p.lines]] as const) timed("net.grids." + name, () => {
-    const g = grids.get(a.seg);
-    if (!g || g.count !== a.count || grids.has(b.seg)) return;
-    const seg = b.seg;
-    const levels = CellLevels.carried(g.levels, runs, () => seg, b.count);
-    grids.set(seg, { count: b.count, levels });
-    const bad = check ? levels.verify() : [];
+  const patch = was && was.serial === n.patch?.base ? n.patch : null;
+  const zoom = live.map?.getZoom();
+  const reach = zoom !== undefined ? (SLOP_PX + 1) * 1.25 * unitPerPxAt(zoom) : undefined;
+  for (const name of ["track", "lines"] as const) timed("net.grids." + name, () => {
+    const a = was?.[name], { seg, count } = n[name];
+    if (grids.has(seg)) return;
+    const old = a && grids.get(a.seg);
+    const levels = patch && old && old.count === a?.count
+      ? CellLevels.carried(old, patch[name], () => seg, count)
+      : CellLevels.after(old, () => seg, count, reach);
+    grids.set(seg, levels);
+    const bad = check && patch ? levels.verify() : [];
     if (bad.length) console.error(`T-1030 check: the ${name} pick grid carried over differs from one built anew at ${bad.join(", ")}`);
   });
 }
@@ -99,9 +109,8 @@ function segsNear(seg: Float32Array, count: number, lx: number, ly: number, reac
     NEAR.set(was.idx.subarray(0, was.m));
     return was.m;
   }
-  let g = grids.get(seg);
-  if (!g || g.count !== count) grids.set(seg, (g = { count, levels: new CellLevels(() => seg, count) }));
-  const lv = g.levels;
+  let lv = grids.get(seg);
+  if (!lv || lv.count !== count) grids.set(seg, (lv = new CellLevels(() => seg, count)));
   const grid = timed("pick.level", () => lv.for(reach));
   if (!grid) return -1;
   let n = 0;
@@ -148,16 +157,21 @@ export function topSeg(ov: Overlay, seg: Float32Array, count: number, px: number
   // off the globe nothing is under the pointer
   if (!at && ov.globe) return [-1, best];
   const lx = at ? at[0] : 0, ly = at ? at[1] : 0, perPx = at ? at[2] : 0;
-  const bands = band?.band && slot > 0 && bandCount(band.band) >= count ? band.band : null;
-  // T-5460: the network's track with double track drawn apart: near by its nearer drawn track
-  const T = ov.renderer.net?.track, own = !bands && T?.seg === seg, rails = own ? ov.renderer.laneOffPx : 0, lane = rails ? T!.lane : undefined;
-  // CSS px a band's metre to its ribbon's middle is drawn (T-2132)
-  const mPx = bands ? ov.renderer.bandMPx : 0, linePx = ov.renderer.bandPx;
+  const net = ov.renderer.net, line = net?.lines.seg === seg;
+  const bands = band?.band && (slot > 0 || line) && bandCount(band.band) >= count ? band.band : null;
+  const source = line ? net.lines : !bands && net?.track.seg === seg ? net.track : undefined;
+  const rails = line ? ov.renderer.stationStyle.halfPitchPx : source ? ov.renderer.laneOffPx : 0;
+  const lane = source?.lane;
+  const bandOn = ov.renderer.bandOn ?? 0;
+  const G = line ? 2 * (ov.renderer.stationStyle?.halfPitchPx ?? 0) : 0;
+  const rawMPx = G > 0 ? G / (2 * LANE_HALF_M) : (bandOn > 0 ? ov.renderer.bandMPx / bandOn : 0);
+  const slotUnit = bandOn > 0 ? slot / bandOn : 0;
+  const lineW = ov.renderer.slotPx;
   // the most any segment is moved across, CSS px
   let maxShift = 0;
   if (bands) {
     const had = bandBounds(bands, band?.bends);
-    maxShift = had[0] * slot + had[1] * mPx;
+    maxShift = had[0] * slot + had[1] * (bandOn * rawMPx) + had[2] * rawMPx;
   }
   let near: Int32Array | null = null, nearCount = 0;
   // T-3420: what the player hid is passed over
@@ -176,6 +190,7 @@ export function topSeg(ov: Overlay, seg: Float32Array, count: number, px: number
         widest.set(wide, maxWide);
       }
     }
+    if (line && lane) maxShift += rails * 255 / LANE_ONE;
     const reachMax = (Math.max(slop, 0.5 * maxWide * widePx) + maxShift + 1) * perPx;
     nearCount = segsNear(seg, count, lx, ly, reachMax);
     if (nearCount >= 0) near = NEAR;
@@ -186,10 +201,22 @@ export function topSeg(ov: Overlay, seg: Float32Array, count: number, px: number
     if (skip?.(i)) continue;
     // a line drawn wider than the slop is hit anywhere on it (T-227)
     const half = wide && widePx ? Math.max(slop, 0.5 * wide[i] * widePx) : slop;
-    const reach = half + 1;
+    const a = rails && lane ? rails * lane[2 * i] / LANE_ONE : rails;
+    const b = rails && lane ? rails * lane[2 * i + 1] / LANE_ONE : rails;
+    const reach = half + 1 + (line ? Math.max(a, b) : 0);
     const start = bands && bandAt(bands, i, 0, band?.bends, ov.renderer.bandPitch), finish = bands && bandAt(bands, i, 1, band?.bends, ov.renderer.bandPitch);
-    const o0 = start ? start.slot * slot + ribbonPull(start.metres * mPx, linePx) : 0;
-    const o1 = finish ? finish.slot * slot + ribbonPull(finish.metres * mPx, linePx) : 0;
+    const flags = line ? net.lines.flags[i] : 0;
+    const pe = ov.renderer.pickEase;
+    const tw = !ov.renderer.trafficBands && (flags & F_TRAM) !== 0 ? TRAM_WIDTH : 1;
+    const lineK = ov.renderer.trafficBands ? 1 : LINE_K * tw;
+    const col = line ? net.lines.colour[i] : -1;
+    const isSel = !!pe && (col === pe.selLine || !!pe.selLines?.includes(col));
+    const baseW = lineW * (wide ? wide[i] : 1) * lineK;
+    const loneW = pe ? lineWidthEased(baseW, pe.lt * tw, isSel ? 1 : pe.muteW, isSel ? pe.extra : 0, pe.t, 0) : baseW;
+    const growth = !line || (flags & F_BLUEPRINT) !== 0 ? 1 : lineGrowth(G, loneW);
+    const d0 = bands ? readRailOff(bands, i, 0) * rawMPx : 0, d1 = bands ? readRailOff(bands, i, 1) * rawMPx : 0;
+    const o0 = start ? lineShiftPx(bandOn, start.slot * slotUnit, start.metres * rawMPx, lineW, 0, 1, d0, growth, loneW, start.n > 1 ? 1 : 0) : 0;
+    const o1 = finish ? lineShiftPx(bandOn, finish.slot * slotUnit, finish.metres * rawMPx, lineW, 0, 1, d1, growth, loneW, finish.n > 1 ? 1 : 0) : 0;
     const om = Math.max(Math.abs(o0), Math.abs(o1));
     if (at) {
       const rl = (reach + om) * perPx;
@@ -207,17 +234,17 @@ export function topSeg(ov: Overlay, seg: Float32Array, count: number, px: number
       x0 += u.x * o0, y0 += u.y * o0, x1 += v.x * o1, y1 += v.y * o1;
     }
     const d = segD2(px, py, x0, y0, x1, y1);
-    if (!(d < Math.max(best, half * half))) continue;
+    if (!line && !(d < Math.max(best, half * half))) continue;
     // T-5460: parted double track is still hit anywhere across its pair, but ranks by its nearer drawn track, so a
     // crossover drawn between the two is picked where it is the nearer
     let near2 = d;
-    const l0 = rails && lane ? lane[i * 2] / 255 : 1, l1 = rails && lane ? lane[i * 2 + 1] / 255 : 1;
-    if (rails && (l0 > 0 || l1 > 0)) {
-      const u = acrossAt(T!.band, i, 0, seg, dx, dy), v = acrossAt(T!.band, i, 1, seg, dx, dy);
-      const a = rails * l0, b = rails * l1;
+    const ribbon = start && finish && (start.widthLoss > 0 || finish.widthLoss > 0);
+    if ((a || b) && !(line && ribbon && ov.renderer.bandOn === 1)) {
+      const u = acrossAt(source!.band, i, 0, seg, dx, dy), v = acrossAt(source!.band, i, 1, seg, dx, dy);
       near2 = Math.min(segD2(px, py, x0 + u.x * a, y0 + u.y * a, x1 + v.x * b, y1 + v.y * b),
         segD2(px, py, x0 - u.x * a, y0 - u.y * a, x1 - v.x * b, y1 - v.y * b));
     }
+    if (line && !(near2 < Math.max(best, half * half))) continue;
     // the stroke drawn under the pointer, topmost first; else the nearest (the third value: under it). Bare track's
     // drawn width is not known here, so it goes by its centre line: raised track clicked on is not lost to a tunnel
     // drawn after it a few px off (T-5823)
@@ -241,8 +268,7 @@ function segD2(px: number, py: number, x0: number, y0: number, x1: number, y1: n
 export function linesAt(ov: Overlay, px: number, py: number, current: Selection, max: number): string[] {
   const n = ov.renderer.net;
   if (!n || !ov.camMatrix || !ov.renderer.slotPx) return [];
-  const reach = Math.max(SLOP_PX, ov.renderer.laneReachPx);
-  const slop = reach * reach + 1;
+  const slop = lineSlop2(ov);
   const L = n.lines, wide = ov.renderer.lineWidths, widePx = ov.renderer.slotPx;
   const tiers: ((i: number) => boolean)[] = [];
   if (current?.kind === "line") tiers.push((i) => String(L.colour[i]) === current.line);
@@ -427,6 +453,8 @@ function cycleShared(ov: Overlay, n: NetworkBuffers, px: number, py: number, slo
  * `map/trackPick.ts` `narrowsAt`), so a line on it is not picked yet. A click again on the track selected, where it
  * does not narrow, steps on to the next track under the pointer (`trackTake`). */
 export function pick(ov: Overlay, px: number, py: number, trainsShown: boolean, current: Selection = null, chooseShared = false, size?: (num: number, seg: number) => number, narrows?: (edge: number) => boolean): Selection {
+  // Only the live map can show track before its state has arrived.
+  if (ov === live.overlay && ov.renderer.netVersion < 0) return null;
   const sel = pickHere(ov, px, py, trainsShown, current, chooseShared, size, narrows);
   if (chooseShared) noteTrackClick(ov, px, py, sel?.kind === "track" ? sel.edge : -1);
   return sel;
@@ -518,15 +546,16 @@ function pickHere(ov: Overlay, px: number, py: number, trainsShown: boolean, cur
   // lines sharing track side by side (T-1799): the band under the pointer, the selected line's only
   // when its own band is
   const bandPx = ov.renderer.pickBandPx, B = ov.renderer.pickBand;
+  const lineBest = ov.renderer.slotPx ? lineSlop2(ov) : best;
   const [selectedLi, , selectedUnder] = ov.renderer.slotPx && current?.kind === "line"
-    ? topSeg(ov, n.lines.seg, n.lines.count, px, py, slop, B, bandPx, (i) => String(n.lines.colour[i]) === current.line, wide, widePx)
+    ? topSeg(ov, n.lines.seg, n.lines.count, px, py, lineBest, B, bandPx, (i) => String(n.lines.colour[i]) === current.line, wide, widePx)
     : [-1, 0];
   // blueprint track and the lines planned on it are drawn over built track and its lines (T-695)
   const bp = ov.renderer.hasBlueprint;
   let li = bandPx > 0 && !selectedUnder ? -1 : selectedLi;
-  if (li < 0 && bp && ov.renderer.slotPx) [li] = topSeg(ov, n.lines.seg, n.lines.count, px, py, slop, B, bandPx, undefined, wide, widePx, blueprintOf(n.lines));
+  if (li < 0 && bp && ov.renderer.slotPx) [li] = topSeg(ov, n.lines.seg, n.lines.count, px, py, lineBest, B, bandPx, undefined, wide, widePx, blueprintOf(n.lines));
   if (li < 0 && (bp || (!hidden.blueprints && ov.renderer.movePlanSrc)) && track().over) return { kind: "track", edge: track().edge };
-  if (li < 0 && ov.renderer.slotPx) [li] = topSeg(ov, n.lines.seg, n.lines.count, px, py, slop, B, bandPx, undefined, wide, widePx);
+  if (li < 0 && ov.renderer.slotPx) [li] = topSeg(ov, n.lines.seg, n.lines.count, px, py, lineBest, B, bandPx, undefined, wide, widePx);
   const lineHit = li >= 0 ? String(n.lines.colour[li]) : null;
   // T-3950: 4 tracks picked whole under a line: a click on them again is the second click on track, which narrows the
   // pick to the double under the pointer (main.ts), before the line is picked again
@@ -535,7 +564,7 @@ function pickHere(ov: Overlay, px: number, py: number, trainsShown: boolean, cur
     if (ti >= 0 && narrows(n.track.edge[ti])) return { kind: "track", edge: n.track.edge[ti] };
   }
   if (lineHit && chooseShared) {
-    const shared = cycleShared(ov, n, px, py, slop, current, size);
+    const shared = cycleShared(ov, n, px, py, lineBest, current, size);
     if (shared) return shared;
   }
   if (lineHit && !(current?.kind === "line" && current.line === lineHit)) return { kind: "line", line: lineHit };

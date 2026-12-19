@@ -1,14 +1,13 @@
 // Coordinates. "Local units" are web mercator metres (mercator 0..1 times the earth's
 // circumference) relative to the draw anchor; a metre on the ground is `k` local units, where
-// k = 1 / cos(lat) (`kAtY`, `kAtLat`). Keeping them small and relative is what lets float32 hold
-// them to a centimetre at street zoom.
+// k = 1 / cos(lat) (`kAtY`, `kAtLat`). Float32 precision depends on the size of the offset.
 //
 // The draw anchor follows the view (T-307, docs/world.md "Clock worker, renderer and pick"): when
-// the view centre is more than ANCHOR_REACH_M of ground from it at ANCHOR_ZOOM or deeper, the
-// anchor moves to the view, snapped to an ANCHOR_GRID_DEG grid so small pans never move it. The
+// the view centre exceeds both the pixel reach and the ground minimum, the anchor moves to
+// the nearest grid point so the worker can restore precision near the view. The
 // main thread asks the clock worker for the new anchor (workers/clockClient.ts `followView`); the
-// worker rebuilds its draw buffers relative to it, and the main thread switches `anchor()` when that
-// state arrives, so the network drawn and every local-unit conversion change together. Caches in
+// worker posts the kept network relative to it, and the main thread switches `anchor()` when that
+// post arrives, so the network drawn and every local-unit conversion change together. Caches in
 // local units rebuild with the world it comes with, or key on `anchor().version`.
 //
 // The demand views follow it too (T-317): every disc set (bubbles, a selection's ends, longer
@@ -45,6 +44,41 @@ export function makeAnchor(lng: number, lat: number, version: number): Anchor {
   return { lng, lat, merc: [(lng + 180) / 360, mercY(lat)], version };
 }
 
+/** Layout measures from the equator so its distances and cache keys survive a camera move. */
+export const WORLD_ANCHOR = makeAnchor(0, 0, 0);
+export type Pts = Float32Array | Float64Array;
+export type PointsById = Pick<ReadonlyMap<number, Pts>, "get">;
+
+export function edgeBox(p: Pts): Float64Array {
+  let a = Infinity, b = Infinity, c = -Infinity, d = -Infinity;
+  for (let j = 0; j + 2 < p.length; j += 3) {
+    a = Math.min(a, p[j]); c = Math.max(c, p[j]);
+    b = Math.min(b, p[j + 1]); d = Math.max(d, p[j + 1]);
+  }
+  return Float64Array.of(a, b, c, d);
+}
+
+export function writeLocal(d: Float32Array, offset: number, w: ArrayLike<number>, stride: number, at = anchor(), width = stride) {
+  const [dx, dy] = anchorShift(WORLD_ANCHOR, at);
+  for (let k = 0; k < w.length; k += stride, offset += width) {
+    d[offset] = w[k] + dx;
+    d[offset + 1] = w[k + 1] + dy;
+    for (let j = 2; j < width; j++) d[offset + j] = w[k + j];
+  }
+}
+
+export function worldToLocal(w: Float64Array, at = anchor(), stride = 3): Float32Array {
+  const d = new Float32Array(w.length);
+  writeLocal(d, 0, w, stride, at);
+  return d;
+}
+
+export function worldSegments(p: Float64Array, visit: (ax: number, ay: number, bx: number, by: number) => void) {
+  for (let k = 0; k + 5 < p.length; k += 3) {
+    visit(p[k], p[k + 1], p[k + 3], p[k + 4]);
+  }
+}
+
 /** New York's anchor, for the first view. */
 export const HOME_ANCHOR = makeAnchor(-73.98, 40.73, 0);
 
@@ -57,19 +91,29 @@ export function setAnchor(a: Anchor) {
   current = a;
 }
 
-/** The anchor moves when the view centre is farther than this from it, metres of ground... */
+/** A float32 offset rounds by at most 2^-24 of its size, or 1/16 CSS px at this reach. */
+const ANCHOR_REACH_PX = 2 ** 20;
+/** Keep the minimum reach beyond the grid's half-diagonal so tiny pans can't flip anchors. */
 export const ANCHOR_REACH_M = 100_000;
-/** ...at this zoom or deeper (further out a metre is under a pixel) */
-export const ANCHOR_ZOOM = 10;
-/** and goes to the nearest point of this grid, degrees: at most about 80 km from the centre */
+/** Degrees, leaving at most about 80 km of ground to the nearest grid point. */
 export const ANCHOR_GRID_DEG = 1;
+
+/** Nearest anchor grid point for (lng, lat), clamped away from the poles, or null for non-finite coords. */
+export function anchorGrid(lng: number, lat: number): [number, number] | null {
+  if (!Number.isFinite(lng) || !Number.isFinite(lat)) return null;
+  const g = ANCHOR_GRID_DEG;
+  return [
+    Math.max(-180, Math.min(180, Math.round(lng / g) * g)),
+    Math.max(-80, Math.min(80, Math.round(lat / g) * g)),
+  ];
+}
 
 /** Where the anchor should go for a view centred at (lng, lat) at `zoom`, or null to stay at `a`. */
 export function anchorWanted(lng: number, lat: number, zoom: number, a: Anchor): [number, number] | null {
-  if (zoom < ANCHOR_ZOOM || !Number.isFinite(lng) || !Number.isFinite(lat)) return null;
+  const to = anchorGrid(lng, lat);
+  if (!to) return null;
+  if (Math.hypot(...toLocal(lng, lat, a)) * pxPerUnitAt(zoom) <= ANCHOR_REACH_PX) return null;
   if (greatCircleM(lng, lat, a.lng, a.lat) <= ANCHOR_REACH_M) return null;
-  const g = ANCHOR_GRID_DEG;
-  const to: [number, number] = [Math.max(-180, Math.min(180, Math.round(lng / g) * g)), Math.max(-80, Math.min(80, Math.round(lat / g) * g))];
   return to[0] === a.lng && to[1] === a.lat ? null : to;
 }
 

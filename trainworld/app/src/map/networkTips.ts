@@ -13,6 +13,7 @@
 import { t, tNumber } from "../i18n";
 import { capacity, crowdAt, QUEUE_STRIDE, tripLoad } from "../game/boarding";
 import { clock } from "../game/clock";
+import { run0Stretch, runStops } from "../game/lineRuns";
 import { complexes } from "../game/complexView";
 import { membersOf } from "../game/complexes";
 import { demandView } from "../game/demand";
@@ -26,6 +27,7 @@ import type { Overlay } from "./overlay";
 import { circleColour, circleColours, circleList, stationCircles, type Circle } from "./stationCircles";
 import { factRow, lineBullet, lineBullets } from "./trackTagRows";
 import { shapeOf } from "../game/lineShapeState";
+import { linesAtMap } from "../game/world";
 import { headingOnScreen } from "./stopHeading";
 import { profileRun } from "./profiles";
 
@@ -77,12 +79,13 @@ export function trainTip(ov: Overlay, w: WorldView, line: string, profile: numbe
   if (!at || !st) return [name];
   const dv = demandView.peek();
   if (!dv) return [name, t("networkTips.calculating")];
-  const n = l.stops.length, run = profileRun(profile);
+  const run = profileRun(profile);
   const stopS = st.stopS[run] ?? [];
+  const n = stopS.length;
   let seg = 0;
   while (seg + 1 < n - 1 && stopS[seg + 1] <= at.s + 1) seg++;
   const atEnd = at.s >= (stopS[n - 1] ?? Infinity) - 1;
-  const own = r.board && i >= 0 ? tripLoad(r.board, i, run === 0 ? seg : n - 2 - seg) : null;
+  const own = r.board && i >= 0 ? tripLoad(r.board, i, run0Stretch(l.stops, st.backRun, run, seg)) : null;
   const { crush } = capacity(vehicleCars(st));
   // full: drawn with a red edge (T-207)
   // T-324: a new or changed line's first figures, from an estimate the solve is still refining
@@ -130,7 +133,8 @@ function crowdLines(ov: Overlay, w: WorldView, id: string, i: number): TipLine[]
     if (waiting < 1) continue;
     const l = w.save.lines.find((x) => x.id === String(b.queues[base + 1]));
     if (!l) continue;
-    const to = names.get(b.queues[base + 2] === 0 ? l.stops[l.stops.length - 1] : l.stops[0]) ?? "";
+    const stops = runStops(l.stops, w.lineStats[l.id]?.backRun, b.queues[base + 2]);
+    const to = names.get(stops[stops.length - 1]) ?? "";
     out.push(waitRow(lineBullet(l, true), to ? t("networkTips.toStation", { name: to }) : t("networkTips.toEnd"), t("networkTips.waiting", { n: exact(waiting) }),(r.queueShare(q) ?? 0) >= 1));
   }
   return out.length ? out : [t("networkTips.nobody", { tram: !!w.save.stations.find((x) => x.id === id)?.tram })];
@@ -154,7 +158,7 @@ export function stationTip(ov: Overlay, w: WorldView, i: number): TipLine[] | nu
   const out: TipLine[] = [s.name];
   // T-305: the lines serving the station (zoomed out too, where every station is its own dot since
   // T-313), as bullets (T-559)
-  const serving = [...new Map(w.save.lines.filter((l) => l.stops.includes(id) || w.lineStats[l.id]?.backStops?.includes(id)).map((l) => [l.letter + l.colour + shapeOf(l.id), l])).values()];
+  const serving = [...new Map((linesAtMap(w).get(id) ?? []).map((l) => [l.letter + l.colour + shapeOf(l.id), l])).values()];
   if (serving.length) out.push(lineBullets(serving, (l) => stopHeading(ov, w, l, id)));
   if (!s.built) out.push(t("networkTips.blueprint"));
   else if (display.peek().stationUse !== "none") {
@@ -169,8 +173,8 @@ export function stationTip(ov: Overlay, w: WorldView, i: number): TipLine[] | nu
  * its name, the lines stopping at any of them, and its ridership circle's riders (the platforms' crowds
  * are each station's, so none). */
 export function complexTip(ov: Overlay, w: WorldView, ids: readonly string[], name: string): TipLine[] {
-  const at = new Set(ids), out: TipLine[] = [name];
-  const serving = [...new Map(w.save.lines.filter((l) => l.stops.some((s) => at.has(s)) || w.lineStats[l.id]?.backStops?.some((s) => at.has(s))).map((l) => [l.letter + l.colour + shapeOf(l.id), l])).values()];
+  const at = new Set(ids), atMap = linesAtMap(w), out: TipLine[] = [name];
+  const serving = [...new Map(ids.flatMap((id) => atMap.get(id) ?? []).map((l) => [l.letter + l.colour + shapeOf(l.id), l])).values()];
   if (serving.length) out.push(lineBullets(serving));
   if (!w.save.stations.some((s) => at.has(s.id) && s.built)) out.push(t("networkTips.blueprint"));
   else if (display.peek().stationUse !== "none") {

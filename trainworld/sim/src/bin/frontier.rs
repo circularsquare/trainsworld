@@ -20,7 +20,7 @@ use trainworld_sim::demand::api::DemandApi;
 use trainworld_sim::demand::everyday::EverydayApi;
 use trainworld_sim::demand::network::{BUS_SIZE_CARS, PERIODS};
 use trainworld_sim::track::params::{ECONOMY, PERIOD_HOURS};
-use trainworld_sim::track::wasm::TrackApi;
+use trainworld_sim::track::wasm::{TrackApi, LINE_INFO_STRIDE};
 
 /// A cell: the H3 resolution 9 mean area as a square (`demand::synth::CELL_M`).
 const CELL_M: f64 = 324.0;
@@ -168,10 +168,13 @@ fn build(city: &City, run: &Value, line_km: f64) -> Result<(TrackApi, u32, f64),
             nodes.push(a.route_end());
         }
         let platform = num(run, "platform") as u16;
+        let mut stations = Vec::with_capacity(nodes.len());
         for (k, &nd) in nodes.iter().enumerate() {
-            if a.add_station(1, nd, 0.0, 0.0, platform, format!("S{k}")) != 0 {
+            let nx = x(k);
+            if a.add_station_as(1, nd, nx, 0.0, platform, format!("S{k}"), 0, 2, nx, 0.0) != 0 {
                 return Err(format!("station {k}: {}", a.issue_kinds()));
             }
+            stations.push(a.last_stations()[0]);
         }
         if a.construct_all() != 0 {
             return Err(format!("construct: {}", a.issue_kinds()));
@@ -185,7 +188,7 @@ fn build(city: &City, run: &Value, line_km: f64) -> Result<(TrackApi, u32, f64),
         // a run may set its own dwell (a what-if, as a player can per line)
         let dwell = run["dwell_s"].as_f64().map_or(dwell, |v| v as f32);
         let cars = num(run, "cars") as u8;
-        if a.set_line_with_trains(line, &nodes, 0, 0, 0, dwell, turn, cars, 0x0a7d3b, "Line".into()) != 0 {
+        if a.set_line_with_trains(line, &stations, 0, 0, 0, dwell, turn, cars, 0x0a7d3b, "Line".into()) != 0 {
             return Err(format!("line: {}", a.issue_kinds()));
         }
         if run["fast"].as_bool().unwrap_or(false) && a.set_line_fast(line, true) != 0 {
@@ -273,7 +276,7 @@ fn snapshot(a: &TrackApi, id: u32) -> Snap {
         }
     }
     let li = a.lines_info();
-    let row = li.chunks_exact(22).find(|r| r[0] as u32 == id).unwrap();
+    let row = li.chunks_exact(LINE_INFO_STRIDE).find(|r| r[0] as u32 == id).unwrap();
     let tram = !bus && a.line_tram(id);
     let fast = !bus && a.line_fast(id);
     let grade = stops.iter().map(|&s| (level[s as usize] == 0.0) as u8).collect();
@@ -392,7 +395,7 @@ fn main() {
         let running_day: f64 = (0..PERIODS).map(|q| a.running_cost_period(q) * (PERIOD_HOURS[q].1 - PERIOD_HOURS[q].0)).sum::<f64>() * 1e6;
         let upkeep_day = a.upkeep()[0] * 1e6;
         let li = a.lines_info();
-        let row: Vec<f64> = li.chunks_exact(22).find(|r| r[0] as u32 == id).unwrap().to_vec();
+        let row: Vec<f64> = li.chunks_exact(LINE_INFO_STRIDE).find(|r| r[0] as u32 == id).unwrap().to_vec();
 
         // the trip explorer, the morning peak's commutes: trips of each length along the line, both ends `offset` m to
         // one side of it (a row of cells), starts spread over one stop spacing about the line's middle

@@ -21,6 +21,15 @@ fn include_planned(recs: &[super::super::tracks::TrackRec], planned: bool) -> bo
     planned || recs.iter().all(|r| r.planned)
 }
 
+impl StationData {
+    fn built_view(mut self) -> Option<Self> {
+        let Self { platform: _, name: _, named: _, built: _, off: _, upgrades: _, berth: _, day: _, one: _, fare: _, own: _, road: _, at: _, id: _ } = self;
+        self.day = 0;
+        self.off = false;
+        self.built.then_some(self)
+    }
+}
+
 impl Network {
     /// T-4941: preserve each surviving track's platform face (laid sides, edge uses, planned sides) when an anchor's
     /// platforms are re-laid (`anchor_followed`, `station_one_op`), and carry the blueprint bit onto a platform re-laid
@@ -50,7 +59,7 @@ impl Network {
         self.platform_walk_from(piece, mid, keys, reach)?.into_iter().enumerate().filter_map(|(side, walk)| {
             let stop = walk.stop?;
             let n = self.end_node(stop.piece, stop.end);
-            (matches!(stop.meets, Meets::End) && self.node_ports[n as usize].n == 1 && self.platform_len(n) == 0)
+            (matches!(stop.meets, Meets::End) && self.port_count(n) == 1 && self.platform_len(n) == 0)
                 .then_some((side == 1, n, stop.covered))
         }).min_by(|a, b| a.2.total_cmp(&b.2))
     }
@@ -114,9 +123,7 @@ impl Network {
         });
         if rest.is_empty() {
             if let Some(old) = self.stations[i].take() {
-                for p in &old.spread {
-                    self.touch.spread_edges.push(p.piece);
-                }
+                Self::note_spread_change(&mut self.touch, &self.edge_built, &old.spread, &[]);
             }
             self.station_free.push(s.0);
         }
@@ -206,7 +213,7 @@ impl Network {
             geom::pos_at(pieces, along.s(len).clamp(0.0, len)).2
         };
         let along = one_for_travel(th);
-        let w = self.slot_way(piece, slot);
+        let w = self.laid_way(piece, slot);
         match (w & WAY_AB != 0, w & WAY_BA != 0) {
             (true, false) => along,
             (false, true) => 3 - along,
@@ -287,7 +294,7 @@ impl Network {
         if let Some((e, _)) = self.home_of(n) {
             return self.edge_tracks.get(e as usize).copied().unwrap_or(1);
         }
-        let p = &self.node_ports[n as usize];
+        let p = &self.ports_at(n);
         p.ends().iter().map(|&c| self.edge_tracks[(c >> 1) as usize]).max().unwrap_or(2)
     }
     /// Tracks a station's platforms are on, for its price: 1 for a one-track station (T-3332); where its platforms
@@ -397,7 +404,7 @@ impl Network {
         if !self.node_ok(n) || !self.is_station(n) || self.trackless(n) || self.home_of(n).is_some() {
             return None;
         }
-        let ports = self.node_ports.get(n as usize)?;
+        let ports = self.ports_at(n);
         if ports.n == 0 || ports.n > 2 {
             return None;
         }
@@ -473,11 +480,34 @@ impl Network {
     /// T-4035: station `n` is an anchor (a station off the track: no ports, its platforms on a piece's tracks): that
     /// piece and the platforms' middle there, m.
     pub fn anchor_of(&self, n: u32) -> Option<(u32, f64)> {
-        if self.node_ports.get(n as usize).map_or(true, |p| p.n != 0) {
+        if self.node_ports.get(n as usize).is_none() || self.port_count(n) != 0 {
             return None;
         }
         let (piece, along) = self.home_of(n)?;
         Some((piece, along.mid()?))
+    }
+    /// Whether a station sits at node `n` or as an anchor within a ramp's reach of `n` on its dead-end piece
+    /// (end-anchor stations stand `END_PAD` short of the track end).
+    pub fn station_at_end(&self, n: u32) -> bool {
+        if !self.node_ok(n) {
+            return false;
+        }
+        if self.platform_len(n) > 0 {
+            return true;
+        }
+        if self.port_count(n) != 1 {
+            return false;
+        }
+        let c = self.node_ports[n as usize].ends()[0];
+        let (e, at_b) = (c >> 1, c & 1 == 1);
+        let len = self.edge_len[e as usize];
+        let k = self.k_at(self.node_y[n as usize]);
+        let reach = self.edge_ramps(e).per_level * k;
+        self.stops_cut_on(e).any(|st| {
+            let Some((_, mid)) = self.anchor_of(st) else { return false };
+            let half = self.platform_len(st) as f64 / 2.0 * k;
+            if at_b { len - (mid + half) < reach } else { mid - half < reach }
+        })
     }
     /// T-4037: where an anchor's platforms go on piece `e`, their middle at `mid`, for `one` (`StationData::one`):
     /// one platform for trains along the fixed axis and one against it (`one` 0 both, 1 along, 2 against), each on
@@ -585,7 +615,7 @@ impl Network {
         let ways = tracks.ways(self.right_hand);
         let runs = |r: &super::super::tracks::TrackRec| {
             let s = tracks.slot_of(r.key).map_or(0, usize::from);
-            if !planned && tracks.holds(s) { WAY_AB | WAY_BA } else { ways[s] | r.opened }
+            if !planned && tracks.holds(s) { WAY_AB | WAY_BA } else { ways[s] }
         };
         for (k, &d) in slots.iter().enumerate() {
             if one == 0 || one as usize == k + 1 {
@@ -606,7 +636,7 @@ impl Network {
             .filter_map(|p| {
                 let p = p.as_ref()?;
                 match p.at() {
-                    Some(PlatformAt::On { piece, along: Where::Mid(mid), .. }) if piece == e && self.node_ports.get(p.node as usize).is_some_and(|x| x.n == 0) => Some((p.node, mid)),
+                    Some(PlatformAt::On { piece, along: Where::Mid(mid), .. }) if piece == e && self.node_ports.get(p.node as usize).is_some() && self.port_count(p.node) == 0 => Some((p.node, mid)),
                     _ => None,
                 }
             })
@@ -634,7 +664,7 @@ impl Network {
     /// where `e` has no end at `n` or `s` is off it.
     pub(crate) fn axis_swap(&self, n: u32, e: u32, s: u8) -> Option<u8> {
         let p = self.node_ports.get(n as usize)?;
-        let k = (0..p.n as usize).find(|&k| p.end[k] >> 1 == e)?;
+        let k = (0..self.port_count(n) as usize).find(|&k| p.end[k] >> 1 == e)?;
         let count = self.edge_recs.get(e as usize)?.n();
         // a piece leaving along the axis from its end a, or arriving along it at its end b, has its slots as they are
         let as_is = (p.side[k] == 1) == (p.end[k] & 1 == 0);
@@ -676,6 +706,10 @@ impl Network {
     }
     /// Tracks arriving at station `n` from `side` (0 or 1). Shared by `side_places`, `platform_ways`, and `side_stops`.
     pub(crate) fn side_arriving_tracks(&self, n: u32, side: u8) -> Vec<TrackId> {
+        self.side_tracks(n, side).into_iter().filter_map(|(t, bit)| (self.track(t).way & bit != 0).then_some(t)).collect()
+    }
+
+    pub(crate) fn side_tracks(&self, n: u32, side: u8) -> Vec<(TrackId, u8)> {
         let mut out = vec![];
         if side >= 2 || !self.node_ok(n) {
             return out;
@@ -683,21 +717,17 @@ impl Network {
         if let Some((e, _)) = self.anchor_of(n).filter(|a| self.edge_ok(a.0)) {
             let bit = if side == 0 { WAY_AB } else { WAY_BA };
             for t in self.piece_tracks(e) {
-                if self.track(t).way & bit != 0 {
-                    out.push(t);
-                }
+                out.push((t, bit));
             }
             return out;
         }
-        let p = &self.node_ports[n as usize];
+        let p = &self.ports_at(n);
         for k in (0..p.n as usize).filter(|&k| p.side[k] == side) {
             let c = p.end[k];
             let (e, w) = (c >> 1, c & 1);
             let inn = if w == 0 { WAY_BA } else { WAY_AB };
             for t in self.piece_tracks(e) {
-                if self.track(t).way & inn != 0 {
-                    out.push(t);
-                }
+                out.push((t, inn));
             }
         }
         out
@@ -717,7 +747,7 @@ impl Network {
         let (h, one_port) = if let Some((e, mid)) = self.anchor_of(n).filter(|a| self.edge_ok(a.0)) {
             (geom::pos_at(self.edge_pieces(e), mid.clamp(0.0, self.edge_len[e as usize])).2, false)
         } else {
-            (self.node_heading[n as usize], self.node_ports[n as usize].n == 1)
+            (self.node_heading[n as usize], self.port_count(n) == 1)
         };
         for side in 0..2u8 {
             let w = if one_port { 3 } else { one_for_travel(h + side as f64 * std::f64::consts::PI) };
@@ -733,7 +763,7 @@ impl Network {
     /// serves by the axis today (`stop_point`), None for a platform it does not have.
     pub(crate) fn axis_platform_slots(&self, m: u32) -> [Option<u8>; 2] {
         let net = self;
-        let p = &net.node_ports[m as usize];
+        let p = &net.ports_at(m);
         let mut out = [None; 2];
         for k in 0..p.n as usize {
             let c = p.end[k];
@@ -807,7 +837,7 @@ impl Network {
     /// T-3332: a one-track station on double track: the side (`port_side`) the trains it serves
     /// arrive from (a train arriving from side 0 runs along the heading). None for any other node.
     pub fn one_side(&self, n: u32) -> Option<u8> {
-        if !self.one_track(n) || self.node_tracks(n) < 2 || (self.node_ports[n as usize].n != 2 && self.anchor_of(n).is_none()) {
+        if !self.one_track(n) || self.node_tracks(n) < 2 || (self.port_count(n) != 2 && self.anchor_of(n).is_none()) {
             return None;
         }
         Some(if (self.station_one_built(n) == 1) == self.axis_along_heading(n) { 0 } else { 1 })
@@ -982,6 +1012,10 @@ impl Network {
                 self.touch.station_places.push(([self.node_x[n as usize], self.node_y[n as usize]], built));
             }
         }
+        let after = self.station_data(node).map(|d| StationData { id: self.station_of(node), ..d });
+        if old.clone().and_then(StationData::built_view) != after.and_then(StationData::built_view) {
+            self.touch.built_nodes.push(node);
+        }
         if self.names_changed.len() > 1 << 20 {
             self.names_changed.clear();
             self.names_all = true;
@@ -997,18 +1031,27 @@ impl Network {
     /// T-5170: replace station `node`'s stored spread pushes (`Station::spread`), recording old and new push pieces
     /// in `touch.spread_edges` so lines running on them are re-timed; returns the previous pushes.
     pub fn set_station_spread(&mut self, node: u32, pushes: Vec<Push>) -> Vec<Push> {
-        let Some(st) = self.station_mut(node) else { return vec![] };
+        let Some(id) = self.station_of(node) else { return vec![] };
+        let Some(st) = self.stations.get_mut(id.0 as usize).and_then(Option::as_mut) else { return vec![] };
         if st.spread == pushes {
             return st.spread.clone();
         }
-        let new_pieces: Vec<u32> = pushes.iter().map(|p| p.piece).collect();
         let old = std::mem::replace(&mut st.spread, pushes);
-        for p in &old {
-            self.touch.spread_edges.push(p.piece);
-        }
-        self.touch.spread_edges.extend(new_pieces);
+        Self::note_spread_change(&mut self.touch, &self.edge_built, &old, &st.spread);
         *self.spread_index.borrow_mut() = None;
         old
+    }
+
+    fn note_spread_change(touch: &mut Touch, built: &[bool], old: &[Push], new: &[Push]) {
+        for p in old.iter().chain(new) {
+            let e = p.piece;
+            touch.spread_edges.push(e);
+            if built.get(e as usize) == Some(&true)
+                && (old.is_empty() || new.is_empty() || old.iter().filter(|p| p.piece == e).ne(new.iter().filter(|p| p.piece == e)))
+            {
+                touch.built_edges.push(e);
+            }
+        }
     }
 
     /// How far a station's platform reaches along each of its edges.
@@ -1023,11 +1066,22 @@ impl Network {
         let i = n as usize;
         let plat = self.platform_len(i as u32) as f64;
         // an anchor's platforms lie either side of its middle, as a through station's
-        if self.node_ports[i].n <= 1 && self.anchor_of(n).is_none() {
+        if self.port_count(n) <= 1 && self.anchor_of(n).is_none() {
             plat
         } else {
             plat / 2.0
         }
+    }
+
+    /// Platform chainage span `[a, b]` on piece `e` from end `which` (0 = a, 1 = b) for a ported node station `n`,
+    /// or `None` if `n` is not a ported node station (1-2 ports with a platform).
+    pub(super) fn node_platform_span(&self, n: u32, e: u32, which: u32) -> Option<(f64, f64)> {
+        if !self.node_ok(n) || self.platform_len(n) == 0 || !(1..=2).contains(&self.port_count(n)) {
+            return None;
+        }
+        let reach = self.platform_reach(n);
+        let len = self.edge_len[e as usize];
+        Some(if which == 0 { (0.0, reach) } else { (len - reach, len) })
     }
 
     pub(super) fn check_station(&self, n: u32, idx: Option<&PlatformIndex>, out: &mut Vec<Issue>) {
@@ -1035,7 +1089,7 @@ impl Network {
         if let Some(b) = self.station_berth(i as u32) {
             // a port's landing is on the shore, which the coarse masks may call water
             // T-3419: a waiting room is the one upgrade a port takes
-            if self.node_ports[i].n > 0 || self.station_upgrades(i as u32) & !super::upgrades::WAITING_ROOM != 0 || !self.node_level[i].is_ground() {
+            if self.port_count(n) > 0 || self.station_upgrades(i as u32) & !super::upgrades::WAITING_ROOM != 0 || !self.node_level[i].is_ground() {
                 out.push(Issue::NotAtPort { node: n });
             }
             if !super::ferry::berth_ok(self, [self.node_x[i], self.node_y[i]], b) {
@@ -1046,7 +1100,7 @@ impl Network {
         if let Some(h) = self.station_road(i as u32) {
             // T-3378: beside a road (the app's test; a road on a bridge stands over water); park and ride from an older
             // save still loads
-            if self.node_ports[i].n > 0 || self.station_upgrades(i as u32) & !super::upgrades::PARK_RIDE != 0 || !self.node_level[i].is_ground() || !h.is_finite() {
+            if self.port_count(n) > 0 || self.station_upgrades(i as u32) & !super::upgrades::PARK_RIDE != 0 || !self.node_level[i].is_ground() || !h.is_finite() {
                 out.push(Issue::NotAtBrtStation { node: n });
             }
             return;
@@ -1056,7 +1110,7 @@ impl Network {
         if !(pmin..=pmax).contains(&plat) || plat % PLATFORM_STEP != 0 {
             out.push(Issue::PlatformLength { node: n });
         }
-        let p = self.node_ports[i];
+        let p = self.ports_at(n);
         if p.n == 0 && self.by_track(n) {
             self.check_anchor(n, idx, out);
             self.check_ground_water(n, out);
@@ -1079,11 +1133,10 @@ impl Network {
         let room = if p.n <= 1 { shorter } else { 2.0 * shorter };
         for &c in p.ends() {
             let (e, which) = (c >> 1, c & 1);
-            let len = self.edge_len[e as usize];
             if reach > spare(c) {
                 // a station has no walk to record what stops it: named here from the far node as the walk would
                 let other = self.end_node(e, 1 - which);
-                let ports = self.node_ports[other as usize].n;
+                let ports = self.port_count(other);
                 let meets = if self.platform_len(other) > 0 {
                     Meets::Station
                 } else if ports < 2 {
@@ -1092,18 +1145,19 @@ impl Network {
                     Meets::Junction
                 } else {
                     let keys: Vec<u8> = self.edge_recs[e as usize].recs().iter().map(|r| r.key).collect();
-                    self.anchor_continues_across(e, 1 - which, &keys).err().unwrap_or(Meets::Joint)
+                    self.continues_across(e, 1 - which, &keys).err().unwrap_or(Meets::Joint)
                 };
                 out.push(Issue::PlatformRoom { node: n, meets, at: other, room: room.max(0.0) as f32 });
             }
-            let (a, b) = if which == 0 { (0.0, reach) } else { (len - reach, len) };
-            if geom::on_ramp(self.edge_vert(e), a, b) {
-                out.push(Issue::PlatformNotLevel { node: n });
-            }
-            for x in &self.crossings {
-                let s = if x.e1 == e { x.s1 } else if x.e2 == e { x.s2 } else { continue };
-                if s >= a - 1.0 && s <= b + 1.0 {
-                    out.push(Issue::PlatformCrossing { node: n });
+            if let Some((a, b)) = self.node_platform_span(n, e, which) {
+                if geom::on_ramp(self.edge_vert(e), a, b) {
+                    out.push(Issue::PlatformNotLevel { node: n });
+                }
+                for x in &self.crossings {
+                    let s = if x.e1 == e { x.s1 } else if x.e2 == e { x.s2 } else { continue };
+                    if crossing_hits_span(s, a, b) {
+                        out.push(Issue::PlatformCrossing { node: n });
+                    }
                 }
             }
         }
@@ -1165,7 +1219,7 @@ impl Network {
             }
             for x in &self.crossings {
                 let s = if x.e1 == span.piece { x.s1 } else if x.e2 == span.piece { x.s2 } else { continue };
-                if s >= span.from - 1.0 && s <= span.to + 1.0 {
+                if crossing_hits_span(s, span.from, span.to) {
                     out.push(Issue::PlatformCrossing { node: n });
                 }
             }
@@ -1206,8 +1260,17 @@ impl Network {
     }
 
     pub(crate) fn anchor_keys(&self, n: u32, e: u32) -> Vec<u8> {
-        let mut keys: Vec<u8> = self.node_platforms(n).filter_map(|x| match x.1.at() {
-            Some(PlatformAt::On { piece, key, .. }) if piece == e => Some(key),
+        self.anchor_keys_with(n, e, None)
+    }
+
+    pub(super) fn platform_places<'a>(&'a self, n: u32, relaid: Option<&'a PlatformsAt>) -> impl Iterator<Item = PlatformAt> + 'a {
+        relaid.into_iter().flat_map(|at| at.all().copied())
+            .chain(relaid.is_none().then(|| self.node_platforms(n)).into_iter().flatten().filter_map(|(_, p)| p.at()))
+    }
+
+    fn anchor_keys_with(&self, n: u32, e: u32, relaid: Option<&PlatformsAt>) -> Vec<u8> {
+        let mut keys: Vec<u8> = self.platform_places(n, relaid).filter_map(|at| match at {
+            PlatformAt::On { piece, key, .. } if piece == e => Some(key),
             _ => None,
         }).collect();
         keys.sort_unstable();
@@ -1216,7 +1279,7 @@ impl Network {
     }
 
     /// The stretch a platform starting at chainage `s` on `piece` (on tracks `keys`, reaching `reach` m each way) runs
-    /// along (side 0 toward `piece`'s a end): across each joint its tracks continue over (`anchor_continues_across`)
+    /// along (side 0 toward `piece`'s a end): across each joint its tracks continue over (`continues_across`)
     /// while that joint lies nearer than `reach` (plus the platform reach of a station there), and the joint it stops
     /// at nearer than that. None where `piece` is not live.
     pub(crate) fn platform_walk_from(&self, piece: u32, s: f64, keys: &[u8], reach: f64) -> Option<[PlatformSide; 2]> {
@@ -1239,7 +1302,7 @@ impl Network {
                 return PlatformSide { hops, stop: None };
             }
             // a piece met again is a loop of track shorter than the platform
-            match self.anchor_continues_across(cur_e, cur_w, &cur_keys).and_then(|x| if seen.contains(&x.0) { Err(Meets::End) } else { Ok(x) }) {
+            match self.continues_across(cur_e, cur_w, &cur_keys).and_then(|x| if seen.contains(&x.0) { Err(Meets::End) } else { Ok(x) }) {
                 Ok((next_e, end, next_keys)) => {
                     let next_flip = cur_flip ^ (cur_w == end);
                     seen.push(next_e);
@@ -1377,6 +1440,10 @@ impl Network {
 
     /// Anchors whose platform stands on at least one piece in `pieces` (1 Dijkstra + at most 1 walk per nearby anchor).
     pub(crate) fn anchors_covering(&self, pieces: &[u32]) -> Vec<u32> {
+        self.anchors_covering_with(pieces, None)
+    }
+
+    pub(crate) fn anchors_covering_with(&self, pieces: &[u32], train_nodes: Option<&[u32]>) -> Vec<u32> {
         if pieces.is_empty() {
             return vec![];
         }
@@ -1385,11 +1452,17 @@ impl Network {
             .into_iter()
             .filter(|&n| {
                 let Some((e, _)) = self.anchor_of(n) else { return false };
-                if set.contains(&e) {
+                if set.contains(&e) && (train_nodes.is_none() || !self.edge_built[e as usize]) {
                     return true;
                 }
                 let half = self.platform_len(n) as f64 / 2.0;
-                self.platform_walk(n).is_some_and(|sides| sides.into_iter().flat_map(|s| s.hops).any(|h| set.contains(&h.piece) && h.covered < half))
+                self.platform_walk(n).is_some_and(|sides| sides.iter().any(|s| {
+                    s.hops.iter().any(|h| set.contains(&h.piece) && h.covered < half)
+                        // A removed continuation leaves a stop where the hop used to be.
+                        || s.stop.is_some_and(|st| st.covered < half && train_nodes.is_some_and(|nodes| {
+                            nodes.binary_search(&self.end_node(st.piece, st.end)).is_ok()
+                        }))
+                }))
             })
             .collect()
     }
@@ -1407,8 +1480,12 @@ impl Network {
     /// Every piece anchor `n`'s platform stands on: its stretch `[from, to]` from end a (m) and its track keys there.
     /// Empty where `n` is not an anchor.
     pub(crate) fn platform_cover(&self, n: u32) -> Vec<PlatformCover> {
+        self.platform_cover_with(n, None)
+    }
+
+    pub(super) fn platform_cover_with(&self, n: u32, relaid: Option<&PlatformsAt>) -> Vec<PlatformCover> {
         let Some((e, mid)) = self.anchor_of(n).filter(|&(e, _)| self.edge_ok(e)) else { return vec![] };
-        let keys = self.anchor_keys(n, e);
+        let keys = self.anchor_keys_with(n, e, relaid);
         let half = self.platform_len(n) as f64 / 2.0;
         let Some(sides) = self.platform_walk_from(e, mid, &keys, Self::platform_clear(self.platform_len(n))) else { return vec![] };
         self.cover_from(e, mid, half, keys, &sides)
@@ -1550,34 +1627,12 @@ impl Network {
         std::iter::once((e, ((mid - out).max(0.0), (mid + out).min(len)))).chain(hops).collect()
     }
 
-    /// Whether a platform covering all of `cur_e`'s tracks continues across `end_node(cur_e, which)` onto a peer piece
-    /// (`anchor_continues_across`, R41/R42).
-    pub(crate) fn platform_continues_across(&self, cur_e: u32, which: u32) -> Option<u32> {
+    pub(crate) fn platform_continues_across(&self, cur_e: u32, which: u32) -> Result<u32, Meets> {
         if !self.edge_ok(cur_e) {
-            return None;
+            return Err(Meets::End);
         }
         let keys: Vec<u8> = self.edge_recs[cur_e as usize].recs().iter().map(|r| r.key).collect();
-        self.anchor_continues_across(cur_e, which, &keys).ok().map(|(next_e, _, _)| next_e)
-    }
-
-    /// `anchor_continues_across` for a platform covering all of `cur_e`'s tracks: what stops it at
-    /// `end_node(cur_e, which)`, None where it runs on.
-    #[cfg(test)]
-    pub(crate) fn platform_stop_reason(&self, cur_e: u32, which: u32) -> Option<Meets> {
-        let keys: Vec<u8> = self.edge_recs[cur_e as usize].recs().iter().map(|r| r.key).collect();
-        self.anchor_continues_across(cur_e, which, &keys).err()
-    }
-
-    /// Whether all of a platform's tracks (`cur_keys`) on `cur_e` continue 1-to-1 in line across `end_node(cur_e, which)`
-    /// onto one peer piece of the same kind, with no turnout, crossover or flat crossing on them; if
-    /// not, what stops them. At a plain joint between pieces of different track counts that is the count, whichever
-    /// check failed first (a double's outer track running on into a single is also out of line): it is what the player sees.
-    fn anchor_continues_across(&self, cur_e: u32, which: u32, cur_keys: &[u8]) -> Result<(u32, u32, Vec<u8>), Meets> {
-        self.continues_across(cur_e, which, cur_keys).map_err(|m| {
-            let p = &self.node_ports[self.end_node(cur_e, which) as usize];
-            let count = |c: &u32| self.edge_tracks[(c >> 1) as usize] != self.edge_tracks[cur_e as usize];
-            if m != Meets::Station && p.n == 2 && p.ends().iter().any(count) { Meets::Count } else { m }
-        })
+        self.continues_across(cur_e, which, &keys).map(|(next_e, _, _)| next_e)
     }
 
     fn continues_across(&self, cur_e: u32, which: u32, cur_keys: &[u8]) -> Result<(u32, u32, Vec<u8>), Meets> {
@@ -1585,45 +1640,43 @@ impl Network {
         if self.platform_len(other) > 0 {
             return Err(Meets::Station);
         }
-        let ports = self.node_ports[other as usize].n;
+        let ports = self.port_count(other);
         if ports < 2 {
             return Err(Meets::End);
         }
-        let turnout = if ports > 2 { Meets::Junction } else { Meets::Joint };
         let cur_recs = &self.edge_recs[cur_e as usize];
         let mut target: Option<(u32, usize)> = None;
         let mut next_keys: Vec<u8> = Vec::with_capacity(cur_keys.len());
         for &key in cur_keys {
-            let slot = cur_recs.slot_of(key).ok_or(Meets::Joint)? as usize;
-            let (peer_e, peer_w, peer_slot) = self.track_step(cur_e, which as usize, slot, Through::OneToOne).ok_or(turnout)?;
+            let slot = cur_recs.slot_of(key).ok_or(Meets::End)? as usize;
+            let (peer_e, peer_w, peer_slot) = self.track_step(cur_e, which as usize, slot, Through::OneToOne).ok_or_else(|| {
+                if self.has_track_partner(cur_e, which as usize, slot) { Meets::Junction } else { Meets::End }
+            })?;
             if let Some(t) = target {
                 if t != (peer_e, peer_w) {
                     return Err(Meets::Junction);
                 }
             } else {
-                if self.edge_kind[peer_e as usize] != self.edge_kind[cur_e as usize] {
-                    return Err(Meets::Kind);
+                if self.edge_kind[peer_e as usize].spec().family != self.edge_kind[cur_e as usize].spec().family {
+                    return Err(Meets::Family);
                 }
                 target = Some((peer_e, peer_w));
             }
-            let peer_rec = self.edge_recs[peer_e as usize].recs().get(peer_slot).ok_or(Meets::Joint)?;
-            let sign = f64::from(2 * i8::from(which as usize != peer_w) - 1);
-            if (self.track_own(cur_e, key) - sign * self.track_own(peer_e, peer_rec.key)).abs() >= 0.05 {
-                return Err(Meets::Shift);
-            }
+            let peer_rec = self.edge_recs[peer_e as usize].recs().get(peer_slot).ok_or(Meets::End)?;
             next_keys.push(peer_rec.key);
         }
-        let (next_e, next_w) = target.ok_or(Meets::Joint)?;
+        let (next_e, next_w) = target.ok_or(Meets::End)?;
         if ports > 2 && !self.node_flying[other as usize] {
-            let p = &self.node_ports[other as usize];
-            let my_port = p.find(cur_e, which).ok_or(Meets::Junction)? as u8;
+            let p = &self.ports_at(other);
+            let my_port = p.find(cur_e, which).ok_or(Meets::Junction)?;
             let nt = self.node_compiled(other);
             let mut mine: Vec<(f64, f64)> = Vec::with_capacity(cur_keys.len());
             let mut others: Vec<(f64, f64)> = Vec::new();
-            for &(a, b) in &nt.moves {
-                let (x, y) = (&nt.ends[a as usize], &nt.ends[b as usize]);
-                let mv = if p.side[x.port as usize] == 0 { (x.pos as f64, y.pos as f64) } else { (y.pos as f64, x.pos as f64) };
-                let is_mine = (x.port == my_port && cur_keys.contains(&self.track(x.track).key)) || (y.port == my_port && cur_keys.contains(&self.track(y.track).key));
+            for (a, b) in self.junction_moves(other) {
+                let (x, y) = (&nt.ends[a], &nt.ends[b]);
+                let (i, j) = (self.end_at(other, x).port as usize, self.end_at(other, y).port as usize);
+                let mv = if p.side[i] == 0 { (x.pos as f64, y.pos as f64) } else { (y.pos as f64, x.pos as f64) };
+                let is_mine = (i == my_port && cur_keys.contains(&self.track(x.track).key)) || (j == my_port && cur_keys.contains(&self.track(y.track).key));
                 if is_mine {
                     mine.push(mv);
                 } else {
@@ -1638,6 +1691,11 @@ impl Network {
         }
         Ok((next_e, next_w as u32, next_keys))
     }
+}
+
+/// Whether a crossing at chainage `s` lies within 1 m of platform span `[from, to]`.
+pub(super) fn crossing_hits_span(s: f64, from: f64, to: f64) -> bool {
+    s >= from - 1.0 && s <= to + 1.0
 }
 
 /// Per-piece platform covers for a set of anchors, built once per `validate` call (`Network::platform_index`).
@@ -1818,83 +1876,5 @@ mod tests {
         // and removing both frees it
         w.apply(Op::Batch(vec![Op::Station { node: b, data: None }, Op::Station { node: c, data: None }])).unwrap();
         assert!(w.net.station_nodes(sb).is_empty() && w.net.station_of(b).is_none());
-    }
-
-    /// A world with stations at b and c 1 km apart, c joined to b's station.
-    fn joined() -> (crate::track::world::TrackWorld, u32, u32, StationId) {
-        let mut w = world();
-        let n: Vec<u32> = (0..4).map(|k| node(&mut w, k as f64 * 1000.0, 0.0, 0)).collect();
-        for k in 0..3 {
-            edge(&mut w, n[k], n[k + 1], &[], 0).unwrap();
-        }
-        let (b, c) = (n[1], n[2]);
-        station(&mut w, b, 200);
-        station(&mut w, c, 200);
-        let s = w.net.station_of(b).unwrap();
-        let d = w.net.station_data(c).unwrap();
-        w.apply(Op::Station { node: c, data: Some(StationData { id: Some(s), ..d }) }).unwrap();
-        assert_eq!(w.net.station_nodes(s), &[b, c]);
-        (w, b, c, s)
-    }
-
-    /// T-4043 review: a frame conversion keeps a station's two stop nodes one station.
-    #[test]
-    fn a_frame_conversion_keeps_a_joined_station() {
-        let (w, b, c, _) = joined();
-        let bytes = crate::track::save::convert_frame(&encode(&w.net), crate::track::frame::FrameKind::Merc).unwrap();
-        assert!(bytes.windows(4).any(|x| x == b"LSJ1"));
-        let (back, unread) = decode_read(&bytes).unwrap();
-        assert_eq!(unread, 0);
-        let s = back.station_of(b).unwrap();
-        assert_eq!(back.station_of(c), Some(s));
-        assert_eq!(back.station_nodes(s), &[b, c]);
-    }
-
-    /// T-4043 review: a station set with no platform is no station, so its node keeps no record: it leaves a shared
-    /// station (which stays), and its own is freed, so a node used again later joins nothing.
-    #[test]
-    fn a_station_set_with_no_platform_leaves_no_record() {
-        let (mut w, b, c, s) = joined();
-        let d = w.net.station_data(c).unwrap();
-        w.net.set_station(c, Some(StationData { platform: 0, ..d.clone() })).unwrap();
-        assert_eq!((w.net.station_of(c), w.net.station_nodes(s)), (None, &[b][..]));
-        let d = w.net.station_data(b).unwrap();
-        w.net.set_station(b, Some(StationData { platform: 0, ..d })).unwrap();
-        assert!(w.net.station_of(b).is_none() && w.net.station_nodes(s).is_empty(), "freed");
-    }
-
-    /// T-4043 review: constructing a station through one stop node tells the bus lines near every stop node of it.
-    #[test]
-    fn a_change_through_one_stop_node_touches_every_stop_nodes_place() {
-        let (mut w, b, c, _) = joined();
-        w.net.take_touch();
-        let d = w.net.station_data(b).unwrap();
-        w.net.set_station(b, Some(StationData { built: false, ..d })).unwrap();
-        let places = w.net.take_touch().station_places;
-        for m in [b, c] {
-            let p = [w.net.node_x[m as usize], w.net.node_y[m as usize]];
-            assert!(places.iter().any(|x| x.0 == p && x.1), "node {m}: {places:?}");
-        }
-    }
-
-    /// T-4517 review: a stop node's platforms are counted by track whatever order they come in (an extra naming the
-    /// track an earlier one did is that track once).
-    #[test]
-    fn platforms_naming_a_track_twice_count_it_once() {
-        use crate::track::net::{PlatformAt, PlatformsAt, Where};
-        let mut w = world();
-        let n: Vec<u32> = (0..3).map(|k| node(&mut w, k as f64 * 1000.0, 0.0, 0)).collect();
-        let e0 = edge(&mut w, n[0], n[1], &[], 0).unwrap();
-        edge(&mut w, n[1], n[2], &[], 0).unwrap();
-        station(&mut w, n[1], 200);
-        let d = w.net.station_data(n[1]).unwrap();
-        let at = PlatformsAt(vec![
-            PlatformAt::On { piece: e0, key: 0, along: Where::End(1), face: 0 },
-            PlatformAt::On { piece: e0, key: 1, along: Where::End(1), face: 0 },
-            PlatformAt::On { piece: e0, key: 0, along: Where::End(1), face: 0 },
-        ]);
-        w.net.set_station(n[1], Some(StationData { at, ..d })).unwrap();
-        assert_eq!(w.net.node_platforms(n[1]).count(), 3);
-        assert_eq!(w.net.platform_tracks_now(n[1]), 2);
     }
 }

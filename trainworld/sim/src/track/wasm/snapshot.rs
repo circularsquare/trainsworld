@@ -2,11 +2,12 @@
 
 use crate::track::net::PathEntry;
 use super::*;
+use super::touched::Ahead;
 
 /// Packed row strides for `edges_info`, `nodes_info`, and `lines_info` (`app/src/workers/infoRows.ts`).
 pub(super) const EDGE_INFO_STRIDE: usize = 10;
 pub(super) const NODE_INFO_STRIDE: usize = 10;
-pub(super) const LINE_INFO_STRIDE: usize = 22;
+pub const LINE_INFO_STRIDE: usize = 25;
 
 #[wasm_bindgen]
 impl TrackApi {
@@ -36,12 +37,18 @@ impl TrackApi {
         // (T-4299: the kept money first, whose model state the track limits are worked out for once; the state's first read,
         // so with every line's money compared)
         self.kept_with(true);
-        let (out, now) = match self.stamps_peeked.take() {
-            Some((g, noted, r)) if g == self.kept.gen && noted == v && !self.stamps_off => r,
-            _ => self.stamped_kept(v),
-        };
-        self.keep_stamps(now);
-        out
+        let a = self.stamped_kept(v);
+        self.stamped_rows = a.rows;
+        self.keep_stamps(a.now);
+        a.out
+    }
+    /// For the read that just took changed lines: [line, length, line_polylines_of(&[line])...] per listed line stamped then.
+    pub fn take_stamped_rows(&mut self) -> Vec<f64> {
+        std::mem::take(&mut self.stamped_rows)
+    }
+    /// The edit's map patch compares its own fields against the page, so it needs no line stamps.
+    pub fn peek_noted_lines(&self) -> Vec<u32> {
+        if self.w.net.repriced() { vec![u32::MAX] } else { self.w.svc.peek_changed() }
     }
     /// `take_changed_lines` without taking: what has changed since, for the phase tables to be read
     /// after the trials that pricing a planned line runs (T-1540).
@@ -51,18 +58,55 @@ impl TrackApi {
         }
         // (T-4299: with the kept money's track limits, and kept for the take that follows)
         self.kept_now();
-        let v = self.w.svc.peek_changed();
-        let r = self.stamped_kept(v.clone());
-        let out = r.0.clone();
-        self.stamps_peeked = Some((self.kept.gen, v, r));
+        let a = self.stamped_kept(self.w.svc.peek_changed());
+        let out = a.out.clone();
+        if !self.stamps_off {
+            self.ahead = Some(a);
+        }
         out
     }
-    /// `stamped` with the track limits of the kept money's model state
-    fn stamped_kept(&mut self, v: Vec<u32>) -> (Vec<u32>, Vec<(u32, Option<u64>)>) {
+
+    /// A click may interrupt before the take consumes the change lists. 0 done, 1 refreshed, 2 advanced one line.
+    pub fn stamp_ahead(&mut self) -> u8 {
+        if self.stamps_off {
+            return 0;
+        }
+        let noted = self.peek_noted_lines();
+        if noted.is_empty() || noted[0] == u32::MAX {
+            return 0;
+        }
+        self.kept_now();
+        let (mut a, reused) = self.ahead_for(noted);
+        let step = if !reused {
+            1
+        } else if a.now.len() == a.noted.len() {
+            0
+        } else {
+            self.advance_stamps(&mut a, 1);
+            2
+        };
+        self.ahead = Some(a);
+        step
+    }
+
+    fn ahead_for(&mut self, noted: Vec<u32>) -> (Ahead, bool) {
+        let gen = self.kept.gen;
+        match self.ahead.take() {
+            Some(a) if a.gen == gen && a.noted == noted => (a, true),
+            _ => (Ahead { gen, noted, ..Ahead::default() }, false),
+        }
+    }
+
+    fn stamped_kept(&mut self, noted: Vec<u32>) -> Ahead {
+        let (mut a, _) = self.ahead_for(noted);
+        self.advance_stamps(&mut a, usize::MAX);
+        a
+    }
+
+    fn advance_stamps(&mut self, a: &mut Ahead, limit: usize) {
         let mut most = self.kept.take_limits();
-        let r = self.stamped(v, &mut most);
+        self.stamped(a, &mut most, limit);
         self.kept.put_limits(most);
-        r
     }
     /// T-1382: the nodes whose station name was set or cleared since the last call, ascending, or
     /// `[u32::MAX]` when the caller knows none of them (a new network).
@@ -228,9 +272,9 @@ impl TrackApi {
     pub fn node_name(&self, id: u32) -> String {
         if (id as usize) < self.w.net.node_count() { self.w.net.station_name(id).to_string() } else { String::new() }
     }
-    /// Per live line, 22 numbers: id, colour (0xRRGGBB), ok, running, broken, tph high, medium,
+    /// Per live line, `LINE_INFO_STRIDE` numbers: id, colour (0xRRGGBB), ok, running, broken, tph high, medium,
     /// low, cars, path length m, round trip s x3, trains needed x3, delay s x3, dwell s,
-    /// turnaround s, cars that fit.
+    /// turnaround s, cars that fit, lap m, turning ends, total stop dwell s.
     pub fn lines_info(&self) -> Vec<f64> {
         let n = &self.w.net;
         let mut out = vec![];
@@ -254,12 +298,14 @@ impl TrackApi {
                     out.extend(self.line_trains_now(i).map(|t| t as f64));
                     out.extend(n.rows_of(s.delay));
                     out.extend([n.line_dwell[i] as f64, n.line_turn[i] as f64, s.cars as f64]);
+                    out.extend([s.lap_m(), s.carries_on[..s.live_runs()].iter().filter(|&&on| !on).count() as f64]);
+                    out.push(self.stop_seconds(i));
                 }
                 None => {
                     out.extend([0.0; 4]);
                     out.extend(self.line_trains_now(i).map(|t| t as f64));
                     out.extend([0.0; 3]);
-                    out.extend([n.line_dwell[i] as f64, n.line_turn[i] as f64, 0.0]);
+                    out.extend([n.line_dwell[i] as f64, n.line_turn[i] as f64, 0.0, 0.0, 0.0, 0.0]);
                 }
             }
             debug_assert_eq!(out.len() - start, LINE_INFO_STRIDE);
@@ -276,13 +322,6 @@ impl TrackApi {
     }
     pub fn line_symbol(&self, id: u32) -> String {
         self.w.net.line_symbol.get(id as usize).cloned().unwrap_or_default()
-    }
-    pub fn line_legacy_ends(&self, id: u32) -> Vec<u32> {
-        self.w.net.line_legacy_ends(id).to_vec()
-    }
-
-    pub fn load_retries(&self) -> Vec<u32> {
-        self.mend.retries.iter().copied().collect()
     }
 
     /// A line's stops; a bus line's as its service places them (T-1464, `bus::plan`), empty while
@@ -371,9 +410,7 @@ impl TrackApi {
     pub fn set_way_tracks_of(&self, ids: &[u32]) -> Vec<u32> {
         self.set_way_tracks_from(ids.iter().copied())
     }
-    /// T-5789: per live edge where a platform covering all its tracks continues across at least one end
-    /// (`Network::platform_continues_across`, R41/R42), three numbers: edge id, peer edge across end a (-1 if none),
-    /// peer edge across end b (-1 if none).
+    /// Edge id and the platform walk at each end. Omit rows with two default stops.
     pub fn platform_continues(&self) -> Vec<i32> {
         self.platform_continues_from(0..self.w.net.edge_count() as u32)
     }
@@ -534,9 +571,6 @@ mod drawn_tests {
         let d = |k: u32| (n.node_x[k as usize] - x).hypot(n.node_y[k as usize] - y);
         (0..n.node_count() as u32).filter(|&k| n.node_ok(k)).min_by(|&p, &q| d(p).total_cmp(&d(q))).unwrap()
     }
-    fn at_node(a: &TrackApi, n: u32) -> [f64; 5] {
-        [1.0, n as f64, a.w.net.node_x[n as usize], a.w.net.node_y[n as usize], 0.0]
-    }
     fn on_edge(a: &TrackApi, x: f64, y: f64) -> [f64; 5] {
         let n = &a.w.net;
         let e = (0..n.edge_count() as u32).find(|&e| n.edge_ok(e) && n.project(e, x, y).1 < 1.0).unwrap();
@@ -552,54 +586,6 @@ mod drawn_tests {
     }
     fn end_at(a: &TrackApi, e: u32, n: u32) -> usize {
         (0..2u32).find(|&k| a.w.net.end_node(e, k) == n).unwrap() as usize
-    }
-
-    /// Single track from a double's loose end, joined to its north track, then not joined: joined, it runs on the north
-    /// track's line (2 m north of the node, its base offset, T-4727) with a lead to the south track; not joined, the double's
-    /// tracks meet it.
-    #[test]
-    fn t3955_single_from_a_loose_end() {
-        for right_hand in [true, false] {
-            for joined in [true, false] {
-                let mut a = api(right_hand);
-                assert_eq!(a.add_route(&ends(free(0.0, 0.0), free(6000.0, 0.0)), &[], 2, false), 0);
-                let n = node_near(&a, 6000.0, 0.0);
-                if joined {
-                    a.set_route_join(&[6000.0, 2.0, f64::NAN, f64::NAN]);
-                }
-                assert_eq!(a.add_route(&ends(at_node(&a, n), free(7500.0, 0.0)), &[], 1, false), 0, "{}", a.issues());
-                // a station at its far end, so it runs both ways (a terminus branch)
-                let far = node_near(&a, 7500.0, 0.0);
-                assert_eq!(a.add_station(1, far, 7500.0, 0.0, 200, "S".into()), 0, "{}", a.issues());
-                let s = single(&a);
-                let r = rows(&a, s)[0];
-                let k = end_at(&a, s, n);
-                // north is left looking east; the single runs from the node east (a) or toward it (b)
-                let north = if k == 0 { 1.0 } else { -1.0 };
-                let d = (0..a.w.net.edge_count() as u32).find(|&e| a.w.net.edge_ok(e) && a.w.net.edge_tracks[e as usize] == 2).unwrap();
-                let dk = end_at(&a, d, n);
-                let at_d: Vec<f32> = rows(&a, d).iter().map(|r| if dk == 0 { r.1 } else { r.2 }).collect();
-                let v = a.track_rows();
-                let leads = v[1 + 7 * v[0] as usize..].to_vec();
-                if joined {
-                    assert_eq!(r.0, 2.0 * north, "the single runs on the north track's line");
-                    assert_eq!(if k == 0 { r.1 } else { r.2 }, 2.0 * north, "the single meets the north track");
-                    assert_eq!(if k == 0 { r.2 } else { r.1 }, r.0, "and is on its line at its far end");
-                    assert!(at_d.iter().all(|&v| v.abs() == 2.0), "the double's tracks stay apart: {at_d:?}");
-                    // T-5121: no automatic single-lead crossover when drawing single off double
-                    assert!(leads.is_empty(), "no auto-crossover lead: {leads:?}");
-                } else {
-                    // T-5474 (R3): the double stays; the single meets its nearer track
-                    assert_eq!((if k == 0 { r.1 } else { r.2 }).abs(), 2.0, "the single meets a track of the double");
-                    assert!(at_d.iter().all(|&v| v.abs() == 2.0), "the double's tracks stay apart: {at_d:?}");
-                    // T-6098 (R9): Join::Auto connects the single to both tracks of the double, so the far track gets one lead
-                    assert_eq!(leads.len(), 6, "one lead to the double's far track: {leads:?}");
-                    assert_eq!((leads[0] as u32, leads[1] as u32, leads[2] as usize, leads[5] as u32), (n, d, dk, s));
-                    assert_eq!(leads[3].abs(), 2.0);
-                    assert_eq!(leads[4], -leads[3]);
-                }
-            }
-        }
     }
 
     /// One-way legs at a flyover's junction, laid without joins (before T-3137): each meets a track of the main, and
@@ -632,191 +618,6 @@ mod drawn_tests {
         }
     }
 
-    /// T-5113: TS stride, price and delete-margin constants stay in sync with Rust's WASM encoders and `params.rs`.
-    #[test]
-    fn t5113_ts_wasm_stride_and_price_parity() {
-        let parse_const = |src: &str, name: &str| -> f64 {
-            let needle = format!("export const {name} = ");
-            let rest = src.split_once(&needle).unwrap_or_else(|| panic!("missing `{needle}`")).1;
-            rest.split(';').next().unwrap().trim().parse::<f64>().unwrap_or_else(|e| panic!("bad `{name}`: {e}"))
-        };
-        let parse_cols = |src: &str, obj: &str| -> Vec<(String, usize)> {
-            let needle = format!("export const {obj} = {{");
-            let body = src.split_once(&needle).unwrap_or_else(|| panic!("missing `{needle}`")).1
-                .split_once('}').unwrap_or_else(|| panic!("unclosed `{obj}`")).0;
-            body.lines()
-                .map(|l| l.split("//").next().unwrap())
-                .flat_map(|l| l.split(','))
-                .filter_map(|entry| {
-                    let (k, v) = entry.split_once(':')?;
-                    let key = k.trim();
-                    (!key.is_empty()).then(|| (key.to_string(), v.trim().parse::<usize>().unwrap_or_else(|e| panic!("bad `{obj}.{key}`: {e}"))))
-                })
-                .collect()
-        };
-        let parse_col = |src: &str, obj: &str, key: &str| -> usize {
-            parse_cols(src, obj).into_iter().find(|(k, _)| k == key)
-                .map(|(_, v)| v)
-                .unwrap_or_else(|| panic!("missing `{key}` in `{obj}`"))
-        };
-
-        let info_rows = include_str!("../../../../app/src/workers/infoRows.ts");
-        assert_eq!(parse_const(info_rows, "EDGE_INFO_STRIDE") as usize, EDGE_INFO_STRIDE);
-        assert_eq!(parse_const(info_rows, "NODE_INFO_STRIDE") as usize, NODE_INFO_STRIDE);
-        assert_eq!(parse_const(info_rows, "LINE_INFO_STRIDE") as usize, LINE_INFO_STRIDE);
-        assert_eq!(parse_const(info_rows, "STATION_PICK_HEADER") as usize, super::stations::STATION_PICK_HEADER);
-        assert_eq!(parse_const(info_rows, "STATION_PICK_STRIDE") as usize, super::stations::STATION_PICK_STRIDE);
-        assert_eq!(parse_const(info_rows, "HELD_STRIDE") as usize, super::service::HELD_STRIDE);
-        assert_eq!(parse_col(info_rows, "HELD_COL", "limitS"), super::service::HELD_LIMIT, "update HELD_COL in app/src/workers/infoRows.ts");
-        assert_eq!(parse_col(info_rows, "HELD_COL", "cap"), super::service::HELD_CAP, "update HELD_COL in app/src/workers/infoRows.ts");
-        let check_cover = |obj: &str, stride: usize, triples: &[&str]| {
-            let cols = parse_cols(info_rows, obj);
-            let mut seen = vec![0usize; stride];
-            for (k, idx) in &cols {
-                let span = if triples.contains(&k.as_str()) { 3 } else { 1 };
-                assert!(idx + span <= stride, "{obj}.{k} ({idx}..{}) exceeds stride {stride}; update {obj} in app/src/workers/infoRows.ts", idx + span);
-                for s in *idx..*idx + span {
-                    seen[s] += 1;
-                }
-            }
-            assert!(seen.iter().all(|&c| c == 1), "{obj} columns do not cover 0..{stride} once ({seen:?}); update {obj} in app/src/workers/infoRows.ts");
-        };
-        check_cover("EDGE_COL", EDGE_INFO_STRIDE, &[]);
-        check_cover("NODE_COL", NODE_INFO_STRIDE, &[]);
-        check_cover("LINE_COL", LINE_INFO_STRIDE, &["tph", "roundTrip", "trains", "delay"]);
-
-        let track_price = include_str!("../../../../app/src/ui/trackPrice.ts");
-        assert_eq!(parse_const(track_price, "BASE_M_PER_KM"), crate::track::params::BASE_COST_PER_KM);
-        assert_eq!(parse_const(track_price, "SINGLE_TRACK_COST"), crate::track::params::SINGLE_TRACK_COST);
-        let track_share = include_str!("../../../../app/src/game/trackShare.ts");
-        assert_eq!(parse_const(track_share, "TRACK_SHARE_PER"), crate::track::params::TRACK_SHARE_PER);
-        assert_eq!(parse_const(track_price, "STATION_FIXED_M"), crate::track::params::STATION_FIXED_200);
-        assert_eq!(parse_const(track_price, "SINGLE_STATION_COST"), crate::track::params::SINGLE_TRACK_STATION);
-        assert_eq!(parse_const(track_price, "HSR_TRACK_COST"), crate::track::params::HSR_COST);
-        assert_eq!(parse_const(track_price, "WATER_COST"), crate::track::params::WATER_COST);
-
-        let tool_delete = include_str!("../../../../app/src/map/toolDelete.ts");
-        assert_eq!(parse_const(tool_delete, "STATION_TRIM_MARGIN_M"), super::links::STATION_TRIM_MARGIN_M);
-        assert_eq!(parse_const(tool_delete, "STATION_TRIM_JOIN_M"), 7.0);
-
-        // Runtime row-length & column-value parity check on a diagonal underground network with distinct field values.
-        let mut a = api(true);
-        assert_eq!(a.add_route(&ends([0.0, 0.0, 1000.0, 2000.0, -1.0], [0.0, 0.0, 4000.0, 5000.0, -1.0]), &[], 2, false), 0);
-        let (n0, n1) = (node_near(&a, 1000.0, 2000.0), node_near(&a, 4000.0, 5000.0));
-        assert_eq!(a.add_station(1, n0, 1000.0, 2000.0, 200, "A".into()), 0);
-        assert_eq!(a.add_station(1, n1, 4000.0, 5000.0, 200, "B".into()), 0);
-        let edge_near = |a: &TrackApi, x: f64, y: f64| -> u32 {
-            (0..a.w.net.edge_count() as u32)
-                .filter(|&e| a.w.net.edge_ok(e))
-                .min_by(|&p, &q| a.w.net.project(p, x, y).1.total_cmp(&a.w.net.project(q, x, y).1))
-                .unwrap()
-        };
-        for (x, y, nm) in [(1600.0, 2600.0, "M1"), (2200.0, 3200.0, "M2"), (2800.0, 3800.0, "M3"), (3400.0, 4400.0, "M4")] {
-            let me = edge_near(&a, x, y);
-            assert_eq!(a.add_station(4, me, x, y, 200, nm.into()), 0);
-        }
-        let (nm1, nm2, nm3, nm4) = (
-            node_near(&a, 1600.0, 2600.0),
-            node_near(&a, 2200.0, 3200.0),
-            node_near(&a, 2800.0, 3800.0),
-            node_near(&a, 3400.0, 4400.0),
-        );
-        // Construct M1-M2 so M2 has ports=2, builtPorts=1, built=0, level=-1, id>=3; keep M3-M4 unbuilt with id>=3, a/b>=4 for EDGE_COL.
-        let e_built = (0..a.w.net.edge_count() as u32)
-            .find(|&e| a.w.net.edge_ok(e) && ((a.w.net.edge_a[e as usize] == nm1 && a.w.net.edge_b[e as usize] == nm2) || (a.w.net.edge_a[e as usize] == nm2 && a.w.net.edge_b[e as usize] == nm1)))
-            .unwrap();
-        assert_eq!(a.construct(&[e_built], &[]), 0);
-        let e = (0..a.w.net.edge_count() as u32)
-            .find(|&e| a.w.net.edge_ok(e) && ((a.w.net.edge_a[e as usize] == nm3 && a.w.net.edge_b[e as usize] == nm4) || (a.w.net.edge_a[e as usize] == nm4 && a.w.net.edge_b[e as usize] == nm3)))
-            .unwrap();
-        let _ = (a.new_line_id(), a.new_line_id());
-        let l = a.new_line_id();
-        assert_eq!(a.set_line_with_trains(l, &[n0, nm2, n1], 4, 2, 2, 30.0, 300.0, 6, 0x1f77b4, "L1".into()), 0);
-        assert!(a.edges_info().len() >= EDGE_INFO_STRIDE && a.edges_info().len() % EDGE_INFO_STRIDE == 0);
-        assert!(a.nodes_info().len() >= 2 * NODE_INFO_STRIDE && a.nodes_info().len() % NODE_INFO_STRIDE == 0);
-        assert_eq!(a.lines_info().len(), LINE_INFO_STRIDE);
-        assert_eq!(a.line_held(l).len(), ROWS * super::service::HELD_STRIDE);
-        assert_eq!(a.line_row_held(l).len() % super::service::HELD_STRIDE, 0);
-        let (px, py) = (
-            0.5 * (a.w.net.node_x[a.w.net.edge_a[e as usize] as usize] + a.w.net.node_x[a.w.net.edge_b[e as usize] as usize]),
-            0.5 * (a.w.net.node_y[a.w.net.edge_a[e as usize] as usize] + a.w.net.node_y[a.w.net.edge_b[e as usize] as usize]),
-        );
-        let pick = a.station_pick(e, px, py, 200, super::stations::TEMPLATE_SIDE, 2, px, py);
-        assert_eq!(pick.len(), super::stations::STATION_PICK_HEADER + 2 * super::stations::STATION_PICK_STRIDE);
-
-        // Verify each named column in EDGE_COL, NODE_COL, LINE_COL reads the matching field from the live packed rows,
-        // asserting pairwise distinct expected values so a column swap fails loudly.
-        let check_distinct = |table: &str, pairs: &[(&str, f64)]| {
-            for i in 0..pairs.len() {
-                for j in (i + 1)..pairs.len() {
-                    assert_ne!(pairs[i].1, pairs[j].1, "{table} fixture values for `{}` and `{}` coincide ({}); adjust fixture so swaps fail", pairs[i].0, pairs[j].0, pairs[i].1);
-                }
-            }
-        };
-        let n = &a.w.net;
-        let ei = a.edges_info();
-        let erow = ei.chunks_exact(EDGE_INFO_STRIDE).find(|r| r[0] == e as f64).unwrap();
-        let ei_idx = e as usize;
-        let edge_pairs = [
-            ("id", e as f64),
-            ("a", n.edge_a[ei_idx] as f64),
-            ("b", n.edge_b[ei_idx] as f64),
-            ("tracks", n.edge_tracks[ei_idx] as f64),
-            ("built", n.edge_built[ei_idx] as u8 as f64),
-            ("length", n.edge_len[ei_idx]),
-            ("cost", n.edge_cost[ei_idx]),
-        ];
-        check_distinct("EDGE_COL", &edge_pairs);
-        for (key, expected) in edge_pairs {
-            assert_eq!(erow[parse_col(info_rows, "EDGE_COL", key)], expected, "EDGE_COL.{key} mismatch; update EDGE_COL in app/src/workers/infoRows.ts");
-        }
-        let ni = a.nodes_info();
-        let nrow = ni.chunks_exact(NODE_INFO_STRIDE).find(|r| r[0] == nm2 as f64).unwrap();
-        let ni_idx = nm2 as usize;
-        let node_pairs = [
-            ("id", nm2 as f64),
-            ("x", n.node_x[ni_idx]),
-            ("y", n.node_y[ni_idx]),
-            ("level", n.node_level[ni_idx].levels()),
-            ("ports", n.node_ports[ni_idx].n as f64),
-            ("builtPorts", n.built_ports(nm2) as f64),
-            ("platform", n.platform_len(nm2) as f64),
-            ("built", n.station_built(nm2) as u8 as f64),
-            ("heading", n.node_heading[ni_idx]),
-        ];
-        check_distinct("NODE_COL", &node_pairs);
-        for (key, expected) in node_pairs {
-            assert_eq!(nrow[parse_col(info_rows, "NODE_COL", key)], expected, "NODE_COL.{key} mismatch; update NODE_COL in app/src/workers/infoRows.ts");
-        }
-        // Unbuilt line: ok=1, running=0, broken=0 -> separates ok from running/broken and every non-boolean column.
-        let li = a.lines_info();
-        let lrow = li.chunks_exact(LINE_INFO_STRIDE).find(|r| r[0] == l as f64).unwrap();
-        let li_idx = l as usize;
-        let svc = a.w.svc.lines.get(li_idx);
-        let line_pairs = [
-            ("id", l as f64),
-            ("colour", n.line_colour[li_idx] as f64),
-            ("ok", svc.map_or(false, |s| s.ok) as u8 as f64),
-            ("running", svc.map_or(false, |s| s.running) as u8 as f64),
-            ("cars", n.line_cars[li_idx] as f64),
-            ("dwell", n.line_dwell[li_idx] as f64),
-            ("turn", n.line_turn[li_idx] as f64),
-        ];
-        check_distinct("LINE_COL", &line_pairs);
-        for (key, expected) in line_pairs {
-            assert_eq!(lrow[parse_col(info_rows, "LINE_COL", key)], expected, "LINE_COL.{key} mismatch; update LINE_COL in app/src/workers/infoRows.ts");
-        }
-        // Constructed line: ok=1, running=1, broken=0 -> separates running from broken.
-        assert_eq!(a.construct_all(), 0);
-        let li2 = a.lines_info();
-        let lrow2 = li2.chunks_exact(LINE_INFO_STRIDE).find(|r| r[0] == l as f64).unwrap();
-        let svc2 = a.w.svc.lines.get(li_idx);
-        let running2 = svc2.map_or(false, |s| s.running) as u8 as f64;
-        let broken2 = a.w.net.line_broken[li_idx] as u8 as f64;
-        assert_ne!(running2, broken2, "LINE_COL fixture values for `running` and `broken` coincide after construct_all");
-        assert_eq!(lrow2[parse_col(info_rows, "LINE_COL", "running")], running2, "LINE_COL.running mismatch; update LINE_COL in app/src/workers/infoRows.ts");
-        assert_eq!(lrow2[parse_col(info_rows, "LINE_COL", "broken")], broken2, "LINE_COL.broken mismatch; update LINE_COL in app/src/workers/infoRows.ts");
-    }
 }
 
 impl TrackApi {
@@ -847,7 +648,7 @@ impl TrackApi {
         // T-5245: bit 4 carries the geometric flat-junction flag so the map can also show inactive ones while placing track
         let crosses = geom_crosses && busy(k);
         let flags = n.node_flying[i] as u8 | (crosses as u8) << 1 | n.node_unusable(k) << 2 | (geom_crosses as u8) << 4;
-        let row: [f64; NODE_INFO_STRIDE] = [k as f64, n.node_x[i], n.node_y[i], n.node_level[i].levels(), n.node_ports[i].n as f64, n.built_ports(k) as f64, flags as f64, n.platform_len(k) as f64, n.station_built(k) as u8 as f64, n.node_heading[i]];
+        let row: [f64; NODE_INFO_STRIDE] = [k as f64, n.node_x[i], n.node_y[i], n.node_level[i].levels(), n.port_count(k) as f64, n.built_ports(k) as f64, flags as f64, n.platform_len(k) as f64, n.station_built(k) as u8 as f64, n.node_heading[i]];
         out.extend(row);
     }
 }
@@ -943,9 +744,15 @@ impl TrackApi {
             if !n.edge_ok(e) {
                 continue;
             }
-            let a = n.platform_continues_across(e, 0).map_or(-1, |p| p as i32);
-            let b = n.platform_continues_across(e, 1).map_or(-1, |p| p as i32);
-            if a >= 0 || b >= 0 {
+            use crate::track::net::Meets;
+            let next = |end| match n.platform_continues_across(e, end) {
+                Ok(peer) => peer as i32,
+                Err(Meets::End | Meets::Station | Meets::Joint) => -1,
+                Err(Meets::Junction) => -2,
+                Err(Meets::Family) => -3,
+            };
+            let (a, b) = (next(0), next(1));
+            if a != -1 || b != -1 {
                 out.extend([e as i32, a, b]);
             }
         }

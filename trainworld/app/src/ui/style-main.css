@@ -216,10 +216,8 @@ body:has(.guide.open) .install-banner { display: none; }
   border-color: transparent; background: none; }
 .btn.icon.loading-card-close:hover { background: var(--shade); }
 .loading-card-close svg { width: 12px; height: 12px; }
-.loading-card p + p { margin-top: 2px; }
 /* T-1479: the share done at the bar's left end, the time left at its right */
 .loading-card .load-left { display: flex; justify-content: space-between; gap: 12px; margin-top: 0; }
-.loading-card .load-version { margin-top: 6px; }
 /* T-677: the start menu, over the bare map until the player picks a game; the game's own chrome
    waits under it */
 .start-menu { position: fixed; inset: 0; z-index: 100; display: grid; place-items: center; padding: 16px;
@@ -450,10 +448,14 @@ button.save-add:hover { color: var(--text); }
 .blueprint-construct { width: 100%; }
 .blueprint-pick { margin-top: 14px; }
 /* T-353: the Select and tool bars inside .map-top-center */
-.blueprint-bar, .tool-bar { position: relative; z-index: 7; display: flex; align-items: center; gap: 6px 8px;
-  padding: 6px 8px 6px 12px; background: var(--bg); border: 1px solid var(--rule); white-space: nowrap;
-  /* T-841: 260 px kept clear each side (the tool panel, the debug panel); a narrower map wraps the bar's groups onto more rows */
-  flex-wrap: wrap; justify-content: center; width: max-content; max-width: min(100%, max(300px, 100% - 600px)); }
+.blueprint-bar, .tool-bar { position: relative; z-index: 7; display: flex; flex-direction: column; align-items: stretch; gap: 6px;
+  padding: 6px 10px; background: var(--bg); border: 1px solid var(--rule); white-space: nowrap;
+  /* T-841: 260 px kept clear each side (the tool panel, the debug panel); capped at 640 px in general */
+  width: max-content; max-width: min(100%, 640px, max(300px, 100% - 600px)); }
+.blueprint-bar { align-items: center; }
+.blueprint-bar .bp-row { display: flex; flex-wrap: wrap; align-items: center; justify-content: center; gap: 6px 8px; }
+.blueprint-bar .bp-row.bp-actions { flex-wrap: nowrap; }
+.blueprint-bar .bp-type .btn.icon svg { width: 19px; height: 19px; }
 .blueprint-bar .count { min-width: 58px; }
 /* T-3956: the track picture, one stroke per track, a click on one picks it */
 .blueprint-bar .track-picture { display: inline-flex; align-items: center; }
@@ -483,17 +485,16 @@ button.save-add:hover { color: var(--text); }
 /* T-2282: track/station tool bars (in the selection bar's box/place); T-2600: 12 px bar text, bigger level numbers */
 .tool-bar, .tool-bar-pop, .tool-chip { font: 12px/1.45 var(--font); }
 .tool-bar .btn.lv, .tool-bar-pop .btn.lv { font-size: 15px; }
-.tool-bar { flex-direction: column; align-items: stretch; padding: 6px 10px; border-top: 2px solid var(--mode); } /* T-2446: the mode's colour, 2 px */
+.tool-bar { border-top: 2px solid var(--mode); } /* T-2446: the mode's colour, 2 px */
 .tool-bar .tb-row { display: flex; flex-wrap: wrap; align-items: center; gap: 6px 8px; }
-.tool-bar .tb-speed, .tool-bar-pop .tb-speed { display: inline-flex; align-items: center; gap: 8px; }
-/* T-3169: the Advanced expander at the bottom right; its row, the two target speeds, right-aligned under it */
+.tool-bar .tb-speed, .tool-bar-pop .tb-speed { display: inline-flex; align-items: center; gap: 4px; }
 .tool-bar .btn.tb-advanced { margin-left: auto; gap: 4px; padding: 0 6px 0 4px; }
 .tool-bar .btn.tb-advanced svg { width: 12px; height: 12px; }
 .tool-bar .btn.tb-advanced.open svg { transform: rotate(90deg); }
-.tool-bar .tb-adv-row { justify-content: flex-end; column-gap: 16px; }
+.tool-bar .tb-adv-row { justify-content: flex-end; column-gap: 10px; }
 .tool-bar .price { margin: 0; }
-/* T-2664: Regular / High speed sat about 1 px high in their buttons (descenders count in the centring); the level digits are fine */
-.tool-bar .group .btn:not(.lv) { padding-top: 2px; }
+/* T-2664: text buttons in a group sat about 1 px high (descenders count in the centring); level digits and icons are centred */
+.tool-bar .group .btn:not(.lv):not(.icon) { padding-top: 2px; }
 .tool-bar .stepper.wide .v { min-width: 72px; }
 /* T-5033: a control that does not apply to what the station tool is over stays in place, greyed */
 .tool-bar .dim, .tool-bar .stepper.dim .v { color: var(--rule); }
@@ -743,7 +744,7 @@ html.no-blueprints .stn-label.plan { display: none; }
 .alert-body .detail { margin-top: 2px; color: var(--muted); }
 .btn.icon.mini { width: 20px; min-width: 20px; height: 20px; border: 0; background: transparent; }
 .btn.icon.mini svg { width: 12px; height: 12px; }
-.btn.icon.mini.fault-locate { float: inline-end; margin-inline-start: 4px; outline: 1px solid var(--muted); outline-offset: -1px; }
+.btn.icon.mini.fault-locate { float: inline-end; margin-inline-start: 4px; height: 1lh; }
 /* T-4726: a right-to-left name (Arabic, Hebrew) is its own bidi run, so the time and icons beside it keep their place */
 .stop-name, .stop-name .name { unicode-bidi: plaintext; }
 .stop-name { cursor: pointer; }
@@ -805,7 +806,8 @@ html.no-blueprints .stn-label.plan { display: none; }
 .plat-btn.reverse { border: var(--ring) dashed var(--mk-reroute-ring); opacity: 0.85; }
 .plat-btn.discouraged { background: var(--mk-cut-fill); border-color: var(--mk-cut-ring); opacity: 0.62; }
 .plat-btn.discouraged > .heading-chevron { color: var(--mk-reroute-ring); }
-.plat-btn.discouraged.hot { opacity: 0.92; }
+.plat-btn.via { opacity: 0.7; }
+.plat-btn.discouraged.hot, .plat-btn.via.hot { opacity: 0.92; }
 .plat-btn.cut { background: var(--mk-cut-fill); border-color: var(--mk-cut-ring); opacity: 0.5; }
 .plat-btn.cut > .heading-chevron { color: var(--mk-cut-ring); }
 .plat-btn.cut.hot { box-shadow: 0 0 0 3px var(--map-casing, #fff), 0 0 0 5px var(--mk-cut-ring); opacity: 0.85; }

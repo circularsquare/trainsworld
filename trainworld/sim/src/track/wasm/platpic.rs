@@ -107,14 +107,9 @@ impl TrackApi {
         if let Some((e, s)) = self.station_place(first).filter(|_| alone) {
             if self.station_beside(e, s).is_none() {
                 if let Some((f, fs)) = self.pair_beside(e, s) {
-                    let rows = if f == u32::MAX {
-                        let m = fs as u32;
-                        self.node_place(m).map_or(vec![], |(g, gs)| self.piece_rows(g, gs, right, &lat))
-                    } else {
-                        self.piece_rows(f, fs, right, &lat)
-                    };
+                    let rows = self.piece_rows(f, fs, right, &lat);
                     if !rows.is_empty() {
-                        groups.push((-1.0, if f == u32::MAX { 1.0 } else { 2.0 }, if f == u32::MAX { fs } else { f as f64 }, rows));
+                        groups.push((-1.0, 2.0, f as f64, rows));
                     }
                 }
             }
@@ -423,7 +418,7 @@ impl TrackApi {
     }
 
     /// The heading of the trains that stop beside row `r` of by-axis node station `n` (of two or more tracks): its way,
-    /// or on a two-way track its side of the axis, as the station tool places one (`one_at`).
+    /// or on a two-way track its side of the axis.
     fn axis_heading(&self, n: u32, r: &Row, right: f64) -> f64 {
         let net = &self.w.net;
         match r.way {
@@ -490,7 +485,7 @@ impl TrackApi {
         // the lines stopping here, each beside the platform it stops at (its stop point, found as `run_passes` finds
         // it); in a passing loop, on the loop track its way takes; at a track end, on the track it arrives on or
         // leaves by
-        let through = net.by_track(n) || net.node_ports[n as usize].n == 2;
+        let through = net.by_track(n) || net.port_count(n) == 2;
         for (l, ls) in self.w.svc.lines.iter().enumerate() {
             if !self.svc_live(l as u32, ls) || !net.line_ok(l as u32) {
                 continue;
@@ -533,8 +528,8 @@ impl TrackApi {
                     }
                 }
             }
-            // T-5350: a line terminating at a 2-platform Terminal with a two-way (scissors) crossover can stop on both platforms.
-            if !looped && net.station_upgrades(n) & crate::track::upgrades::TERMINAL != 0 {
+            // T-5350, T-7000: alternate platform from `LineSvc::ends` (`terminal_alt_ends`).
+            if !looped {
                 for alt in self.terminal_alt_ends(l as u32) {
                     if alt.station == n {
                         if let Some(r) = rows.iter_mut().find(|r| r.t == alt.alt_track) {

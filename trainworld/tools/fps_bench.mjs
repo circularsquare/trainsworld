@@ -2,7 +2,8 @@
 //
 // Usage:
 //   node trainworld/tools/fps_bench.mjs <distDir> --save <path|name> [--label <name>]
-//        [--wait-playable] [--workers <n>] [--timeout <sec>]
+//        [--wait-playable] [--workers <n>] [--tool station|track] [--timeout <sec>]
+// --workers 0 selects Auto. --tool adds a mouse drag before the sweep and keeps the tool armed.
 //
 // Serves <distDir> (falling back to trainworld/data/ for packs/terrain/water) on an ephemeral
 // 127.0.0.1 port, launches a fresh headless Chrome pinned via checks/cores.mjs (honouring
@@ -10,16 +11,11 @@
 // and track draw (or full playable demand solve with --wait-playable), then runs a deterministic
 // multi-zoom pan & zoom sweep while recording requestAnimationFrame deltas and MapLibre renders.
 
-import { createServer } from 'node:http';
-import { createReadStream, existsSync, readFileSync, statSync } from 'node:fs';
-import { pipeline } from 'node:stream';
-import { basename, extname, join, resolve, sep } from 'node:path';
-import { fileURLToPath } from 'node:url';
+import { existsSync, readFileSync, statSync } from 'node:fs';
+import { basename, join, resolve } from 'node:path';
 import { GAME_NAVIGATION, collectErrors, GL, launchChrome } from '../checks/lib.mjs';
+import { TREE, MAPS, serveBenchDist, createSourceMapper } from './bench_gate.mjs';
 
-const HERE = fileURLToPath(new URL('.', import.meta.url));
-const TREE = resolve(HERE, '../..');
-const MAPS = TREE.replace(/[\\/]\.tw-trees[\\/][^\\/]+$/, '');
 const DATA_DIR = join(MAPS, 'trainworld', 'data');
 const PERFBENCH_SAVES = join(MAPS, 'artifacts', 'trainworld', 'perfbench', 'saves');
 
@@ -29,27 +25,11 @@ const NAMED_SAVES = {
   belgrade: join(PERFBENCH_SAVES, 'belgrade-df9whrkk-r1.save'),
 };
 
-const TYPES = {
-  '.html': 'text/html',
-  '.js': 'text/javascript',
-  '.mjs': 'text/javascript',
-  '.css': 'text/css',
-  '.json': 'application/json',
-  '.geojson': 'application/geo+json',
-  '.wasm': 'application/wasm',
-  '.png': 'image/png',
-  '.svg': 'image/svg+xml',
-  '.pbf': 'application/x-protobuf',
-  '.woff2': 'font/woff2',
-  '.ttf': 'font/ttf',
-  '.webmanifest': 'application/manifest+json',
-};
-
 const r1 = (x) => (typeof x === 'number' && Number.isFinite(x) ? Math.round(x * 10) / 10 : null);
 
 function usage() {
   console.log(
-    'Usage: node trainworld/tools/fps_bench.mjs <distDir> --save <path|name> [--label <name>] [--wait-playable] [--workers <n>] [--timeout <sec>]'
+    'Usage: node trainworld/tools/fps_bench.mjs <distDir> --save <path|name> [--label <name>] [--wait-playable] [--workers <n> (0 for Auto)] [--tool station|track] [--timeout <sec>]'
   );
 }
 
@@ -59,6 +39,7 @@ function parseArgs(argv) {
   let label = null;
   let waitPlayable = false;
   let workers = 3;
+  let tool = null;
   let timeoutS = null;
   for (let i = 0; i < argv.length; i++) {
     const a = argv[i];
@@ -74,7 +55,11 @@ function parseArgs(argv) {
     } else if (a === '--wait-playable') {
       waitPlayable = true;
     } else if (a === '--workers') {
-      workers = Math.max(1, Number(argv[++i]) || 3);
+      workers = Number(argv[++i]);
+      if (!Number.isInteger(workers) || workers < 0) throw new Error('--workers requires a nonnegative integer');
+    } else if (a === '--tool') {
+      tool = argv[++i];
+      if (!['station', 'track'].includes(tool)) throw new Error('--tool requires station or track');
     } else if (a === '--timeout') {
       timeoutS = Math.max(10, Number(argv[++i]) || 600);
     } else if (a.startsWith('-')) {
@@ -101,6 +86,7 @@ function parseArgs(argv) {
     label: label ?? basename(absDist),
     waitPlayable,
     workers,
+    tool,
     timeoutMs: (timeoutS ?? (waitPlayable ? 1800 : 300)) * 1000,
   };
 }
@@ -112,51 +98,6 @@ function resolveSave(spec) {
   const inSaves = join(PERFBENCH_SAVES, spec.endsWith('.save') ? spec : `${spec}.save`);
   if (existsSync(inSaves) && statSync(inSaves).isFile()) return inSaves;
   throw new Error(`save not found: ${spec}`);
-}
-
-function safePath(root, rel) {
-  const absRoot = resolve(root);
-  const target = resolve(absRoot, rel.replace(/^\/+/, ''));
-  if (target !== absRoot && !target.startsWith(absRoot + sep)) return null;
-  if (!existsSync(target) || statSync(target).isDirectory()) return null;
-  return target;
-}
-
-/** Static server for <distDir> with fallback to trainworld/data/ for packs, terrain, and water. */
-function serveDist(distDir) {
-  const server = createServer((req, res) => {
-    let p = decodeURIComponent((req.url ?? '/').split('?')[0]);
-    if (p.endsWith('/')) p += 'index.html';
-    const f = safePath(distDir, p) ?? safePath(DATA_DIR, p);
-    if (!f) {
-      res.statusCode = 404;
-      return res.end();
-    }
-    const size = statSync(f).size;
-    res.setHeader('Accept-Ranges', 'bytes');
-    res.setHeader('Cache-Control', p.startsWith('/assets/') ? 'public, max-age=14400' : 'no-store');
-    res.setHeader('Content-Type', TYPES[extname(f)] ?? 'application/octet-stream');
-    const m = /bytes=(\d+)-(\d*)/.exec(req.headers.range ?? '');
-    let a = 0;
-    let b = size - 1;
-    if (m) {
-      a = Number(m[1]);
-      b = m[2] ? Math.min(Number(m[2]), size - 1) : size - 1;
-      res.statusCode = 206;
-      res.setHeader('Content-Range', `bytes ${a}-${b}/${size}`);
-    }
-    res.setHeader('Content-Length', b - a + 1);
-    if (req.method === 'HEAD') return res.end();
-    pipeline(createReadStream(f, { start: a, end: b }), res, () => {});
-  });
-  return new Promise((done) =>
-    server.listen(0, '127.0.0.1', () =>
-      done({
-        url: `http://127.0.0.1:${server.address().port}/`,
-        close: () => server.close(),
-      })
-    )
-  );
 }
 
 function summarizeDeltas(deltas, renders) {
@@ -199,8 +140,28 @@ function summarizeDeltas(deltas, renders) {
 }
 
 /** Deterministic multi-zoom pan & zoom sweep executed inside the page. */
-async function runSweepInPage(page) {
-  return page.evaluate(async () => {
+async function runSweepInPage(page, tool) {
+  if (tool) {
+    await page.exposeFunction('aimTool', async (x, y) => {
+      await page.mouse.move(x, y);
+      if (tool === 'track') {
+        await page.mouse.click(x, y);
+        x += 150;
+        await page.mouse.move(x, y);
+      }
+      return { x, y };
+    });
+    await page.exposeFunction('dragPan', async ({ x, y }) => {
+      await page.mouse.down();
+      for (let i = 1; i <= 150; i++) {
+        const a = 2 * Math.PI * i / 150;
+        await page.mouse.move(x + 150 * Math.sin(a), y + 75 * Math.sin(2 * a));
+        await page.waitForTimeout(16);
+      }
+      await page.mouse.up();
+    });
+  }
+  return page.evaluate(async (tool) => {
     const map = window.tw.map;
     const stations = window.tw.world.value?.save?.stations ?? [];
 
@@ -264,6 +225,7 @@ async function runSweepInPage(page) {
 
     const raf = () => new Promise((go) => requestAnimationFrame(go));
     const phaseResults = [];
+    if (tool) phases.unshift({ name: 'drag_pan', pose: phases[0].pose });
 
     for (const phase of phases) {
       const startPose = phase.pose(0);
@@ -273,20 +235,63 @@ async function runSweepInPage(page) {
       await raf();
       await raf();
 
+      let dragFrom;
+      if (phase.name === 'drag_pan') {
+        window.tw.tool.value = tool;
+        const distance = (s) => Math.hypot(s.lng - cLng, s.lat - cLat);
+        const nearest = stations.reduce((a, b) => distance(a) < distance(b) ? a : b);
+        const p = map.project(nearest);
+        const rect = map.getContainer().getBoundingClientRect();
+        dragFrom = await window.aimTool(rect.left + p.x, rect.top + p.y);
+        await raf();
+        const tk = window.tw.tools;
+        if (!tk.hover || (tool === 'track' && !tk.start)) throw new Error(`Could not arm ${tool} hover`);
+      }
+      const drawMs = window.tw.overlay.drawMs;
+      drawMs.clear();
       let renders = 0;
       const onRender = () => { renders++; };
       map.on('render', onRender);
 
-      const deltas = await new Promise((done) => {
+      const loaf = [];
+      const pushLoaf = (entries) => {
+        for (const e of entries) {
+          if (e.duration <= 50) continue;
+          loaf.push({
+            duration: Math.round(e.duration * 10) / 10,
+            blockingDuration: Math.round((e.blockingDuration ?? 0) * 10) / 10,
+            startTime: Math.round(e.startTime * 10) / 10,
+            scripts: (e.scripts ?? []).map((s) => ({
+              sourceURL: s.sourceURL ?? '',
+              sourceFunctionName: s.sourceFunctionName ?? '',
+              sourceCharPosition: typeof s.sourceCharPosition === 'number' ? s.sourceCharPosition : -1,
+              invoker: s.invoker ?? '',
+              duration: Math.round((s.duration ?? 0) * 10) / 10,
+            })),
+          });
+        }
+      };
+      let loafObs = null;
+      if (typeof PerformanceObserver !== 'undefined') {
+        try {
+          loafObs = new PerformanceObserver((list) => pushLoaf(list.getEntries()));
+          loafObs.observe({ type: 'long-animation-frame', buffered: false });
+        } catch {
+          loafObs = null;
+        }
+      }
+
+      const deltas = await new Promise((done, reject) => {
         const times = [];
         let t0 = null;
+        let dragging = !!dragFrom;
+        if (dragFrom) window.dragPan(dragFrom).then(() => { dragging = false; }, reject);
         const step = (now) => {
           if (t0 === null) t0 = now;
           times.push(now);
-          const f = Math.min(1, (now - t0) / phase.durationMs);
-          const p = phase.pose(f);
-          map.jumpTo({ center: p.center, zoom: p.zoom, bearing: 0, pitch: 0 });
-          if (f < 1) {
+          const f = dragFrom ? 1 : Math.min(1, (now - t0) / phase.durationMs);
+          if (!dragFrom) map.jumpTo({ ...phase.pose(f), bearing: 0, pitch: 0 });
+          if (dragging || f < 1) {
             requestAnimationFrame(step);
           } else {
             const ds = [];
@@ -298,7 +303,11 @@ async function runSweepInPage(page) {
       });
 
       map.off('render', onRender);
-      phaseResults.push({ name: phase.name, deltas, renders });
+      if (loafObs) {
+        pushLoaf(loafObs.takeRecords());
+        loafObs.disconnect();
+      }
+      phaseResults.push({ name: phase.name, deltas, renders, overlayDrawMs: drawMs.avg(), loaf });
     }
 
     return {
@@ -311,7 +320,7 @@ async function runSweepInPage(page) {
         window.tw?.clock?.held?.peek?.() === false,
       phaseResults,
     };
-  });
+  }, tool);
 }
 
 async function main() {
@@ -321,7 +330,7 @@ async function main() {
     process.env.TW_CORES = process.env.TW_CORE_HOLD;
   }
 
-  const srv = await serveDist(cfg.distDir);
+  const srv = await serveBenchDist(cfg.distDir, { fallbackDir: DATA_DIR });
   let chrome = null;
   const errors = [];
 
@@ -344,6 +353,7 @@ async function main() {
       undefined,
       { timeout: 180000, polling: 100 }
     );
+    const verified = await srv.verifyPage(page);
 
     const bytes = readFileSync(cfg.savePath);
     const loadStart = Date.now();
@@ -395,21 +405,29 @@ async function main() {
     await page.waitForTimeout(500);
 
     const loadMs = Date.now() - loadStart;
-    const raw = await runSweepInPage(page);
+    const raw = await runSweepInPage(page, cfg.tool);
 
+    const mapper = createSourceMapper(cfg.distDir);
     const allDeltas = [];
     let totalRenders = 0;
     const phases = {};
     for (const pr of raw.phaseResults) {
       allDeltas.push(...pr.deltas);
       totalRenders += pr.renders;
-      phases[pr.name] = summarizeDeltas(pr.deltas, pr.renders);
+      const longFrames = pr.loaf?.length ? mapper.resolveLoaf(pr.loaf) : [];
+      phases[pr.name] = {
+        ...summarizeDeltas(pr.deltas, pr.renders),
+        overlayDrawMs: pr.overlayDrawMs,
+        ...(longFrames.length ? { longFrames } : {}),
+      };
     }
     const overall = summarizeDeltas(allDeltas, totalRenders);
     const out = {
       label: cfg.label,
       save: cfg.saveName,
       dist: cfg.distDir,
+      build: verified.build,
+      bundle: verified.bundle,
       waitPlayable: cfg.waitPlayable,
       playable: raw.playable,
       loadMs,

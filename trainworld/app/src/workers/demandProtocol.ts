@@ -47,6 +47,9 @@ export interface DemandNetwork {
   /** T-3348 (`DemandApi.set_back_stops`): parallel to `stops`, the station run 1 stops at there (the
    * stop's own where it is the same); absent where every line stops alike both ways */
   back?: Uint32Array;
+  /** T-6632 (`DemandApi.set_runs_on`): two entries per line (dir 0, dir 1), each `2 * line + dir`
+   * whose first stop trains carry on into from this direction's last stop, or `0xFFFFFFFF`; absent when none */
+  on?: Uint32Array;
   /**
    * Riding seconds, 6 per stop: for each line, per run (0 = stops in order, 1 = reversed) and
    * demand level (high, medium, low), `n` values indexed by stop k in the line's own order.
@@ -201,8 +204,11 @@ export interface SelSquares { xy: Float32Array; share: Float32Array; air?: Float
 /** Bit q set for every period q: a question answered for the whole day */
 export const ALL_PERIODS = (1 << PERIODS.length) - 1;
 
+const LOCAL_SELECTION = ["flowRail", "flows", "purposes"] as const;
+const KEPT_SELECTION = [...LOCAL_SELECTION, "icSel", "bareSquares"] as const;
+export const isKeptSelection = <T extends { kind: QueryKind }>(m: T): m is Extract<T, { kind: typeof KEPT_SELECTION[number] }> => KEPT_SELECTION.some(k => k === m.kind);
 /** The questions for the demand views, `ToDemand`'s and `FromDemand`'s kinds alike */
-const QUERY_KIND_LIST = ["cells", "subSums", "cellModes", "station", "flowRail", "flows", "purposes", "icSel", "icStation", "purposeModes", "transfers", "trip", "icTrip", "bare", "bareFlows", "bareSquares", "tripLengths", "airLegs", "zoneSquares", "regLegs", "icEveryday", "icZone"] as const;
+const QUERY_KIND_LIST = ["cells", "subSums", "cellModes", "station", ...LOCAL_SELECTION, "icSel", "icStation", "purposeModes", "transfers", "trip", "icTrip", "bare", "bareFlows", "bareSquares", "tripLengths", "airLegs", "zoneSquares", "regLegs", "icEveryday", "icZone"] as const;
 export type QueryKind = (typeof QUERY_KIND_LIST)[number];
 const QUERY_KINDS: ReadonlySet<string> = new Set(QUERY_KIND_LIST);
 export const isQuery = <T extends { kind: string }>(m: T): m is Extract<T, { kind: QueryKind }> => QUERY_KINDS.has(m.kind);
@@ -212,7 +218,7 @@ export const isQuery = <T extends { kind: string }>(m: T): m is Extract<T, { kin
  * market's to the market's holder; `transfers` to every solving worker, whose answers add. The rest, and any
  * question the page names a worker for (the aux worker's), go as without the split.
  */
-export const ZONE_QUERIES: ReadonlySet<QueryKind> = new Set<QueryKind>(["subSums", "station", "flowRail", "purposes", "flows", "purposeModes", "trip", "tripLengths", "bareSquares"]);
+export const ZONE_QUERIES: ReadonlySet<QueryKind> = new Set<QueryKind>(["subSums", "station", ...LOCAL_SELECTION, "purposeModes", "trip", "tripLengths", "bareSquares"]);
 export const MARKET_QUERIES: ReadonlySet<QueryKind> = new Set<QueryKind>(["icSel", "icStation", "icTrip", "airLegs", "regLegs", "icEveryday", "icZone"]);
 /** T-3373 B: an answer about a split solve lists the populations it covers (`pops`): zone ids, and this for the
  * market (every cluster's part), each over the periods of the answer's `mask` */

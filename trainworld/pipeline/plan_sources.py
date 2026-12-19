@@ -47,7 +47,8 @@ from country_rules import (  # noqa: E402
     SOLVE_REGIONS,
     ZONE_RULES,
 )
-sys.path.append(str(Path(__file__).resolve().parents[1] / "tools"))
+import checkout  # noqa: E402
+import shared_lock  # noqa: E402,F401  (puts tools/ on the path)
 import twpaths  # noqa: E402  (the main checkout: an agent tree lacks citybrowser/)
 
 ROOT = Path(__file__).resolve().parents[1]
@@ -90,7 +91,7 @@ UNIT_SHARE = 0.5         # a unit is in when this share of its people live insid
 FUA_SHARE = 0.5          # a FUA joins an urban centre holding this share of its people
 MEDIAN_UNIT = 20_000     # the finest level where the median person's unit has this many people
 GAP_MIN_KM2 = 5.0        # land of the country no unit covers, from this size, joins a unit (T-897)
-GB_CACHE = "t897e"       # bump when gb_units' rules change: the cache beside each file is then rebuilt
+GB_CACHE = "t6853"     # bump when gb_units' rules change: the cache beside each file is then rebuilt
 FAR_PART_KM = 50.0
 ABSORB_STEP_M = 500.0    # spacing of the boundary points the nearest unit is found from
 NUTS_STRAY_KM = 20.0
@@ -610,11 +611,33 @@ def gb_level(meta, iso, adm):
     return max(rows, key=lambda r: int(r["admUnitCount"])) if rows else None
 
 
+def nearest_split(z, geoms, box=None):
+    """Shape z cut among `geoms`: for each, the part of z nearer it than the others (Voronoi cells of their borders'
+    points every ABSORB_STEP_M), or None; `box` (xmin, ymin, xmax, ymax): only the borders inside it count."""
+    from scipy.spatial import cKDTree
+    lines = [g.boundary if box is None else clip(g.boundary, *box) for g in geoms]
+    pts = [shapely.get_coordinates(shapely.segmentize(ln, ABSORB_STEP_M)) for ln in lines]
+    lab = np.concatenate([np.full(len(c), j) for j, c in enumerate(pts)])
+    pts, first = np.unique(np.round(np.concatenate(pts)), axis=0, return_index=True)  # shared borders repeat points
+    lab = lab[first]
+    if len(pts) < 2:  # no Voronoi cells
+        return [z if j in lab else None for j in range(len(geoms))]
+    sites = shapely.multipoints(pts)
+    try:
+        cells = shapely.voronoi_polygons(sites, tolerance=1.0, extend_to=z.envelope)
+    except shapely.errors.GEOSException:  # GEOS's snapping fails on some valid point sets (Egypt, T-5766)
+        cells = shapely.voronoi_polygons(sites, tolerance=0.0, extend_to=z.envelope)
+    cells = shapely.get_parts(cells)
+    # a cell's every point is nearest its own point, so its centroid (cells are convex) finds it
+    owner = lab[cKDTree(pts).query(shapely.get_coordinates(shapely.centroid(cells)))[1]]
+    return [overlay(unite(cells[owner == j], coverage=True), "intersection", z) if (owner == j).any() else None
+            for j in range(len(geoms))]
+
+
 def absorb(iso, units):
     """[(unit id, name, Mollweide geometry)] with ABSORB's units of `iso` split among the others."""
     if iso not in ABSORB:
         return units
-    from scipy.spatial import cKDTree
     name, km = ABSORB[iso]
     gone = {k for k, u in enumerate(units) if u[1] == name}
     if not gone:
@@ -628,25 +651,10 @@ def absorb(iso, units):
         if not near:
             left += z.area
             continue
-        pts = [shapely.get_coordinates(shapely.segmentize(units[j][2].boundary, ABSORB_STEP_M)) for j in near]
-        lab = np.concatenate([np.full(len(c), j) for j, c in zip(near, pts)])
-        pts, first = np.unique(np.round(np.concatenate(pts)), axis=0, return_index=True)  # shared borders repeat points
-        lab = lab[first]
-        sites = shapely.multipoints(pts)
-        try:
-            cells = shapely.voronoi_polygons(sites, tolerance=1.0, extend_to=z.envelope)
-        except shapely.errors.GEOSException:  # GEOS's snapping fails on some valid point sets (Egypt, T-5766)
-            cells = shapely.voronoi_polygons(sites, tolerance=0.0, extend_to=z.envelope)
-        cells = shapely.get_parts(cells)
-        # a cell's every point is nearest its own point, so its centroid (cells are convex) finds it
-        owner = lab[cKDTree(pts).query(shapely.get_coordinates(shapely.centroid(cells)))[1]]
         got = 0.0
-        for j in near:
-            mine = cells[owner == j]
-            if not len(mine):
-                continue
-            piece = polygonal(overlay(overlay(unite(mine, coverage=True), "intersection", z), "intersection", units[j][2].buffer(km * 1e3)))
-            if not piece.is_empty:
+        for j, part in zip(near, nearest_split(z, [units[j][2] for j in near])):
+            piece = polygonal(overlay(part, "intersection", units[j][2].buffer(km * 1e3))) if part is not None else None
+            if piece is not None and not piece.is_empty:
                 add[j].append(piece)
                 got += piece.area
         left += max(z.area - got, 0.0)
@@ -679,7 +687,7 @@ def far_parts(g, pop=None):
 def gb_units(meta, iso, adm):
     """[(shapeID, name, Mollweide geometry)] of a geoBoundaries level: each unit on its own side of
     the de facto lines (de_facto), and the country's land the file leaves out (Qingdao's and Nanshan's
-    old centres in China's ADM3) added to the unit it shares the longest border with; after them, as
+    old centres in China's ADM3) split among the units beside it (fill_gaps); after them, as
     drawn, the units de_facto gives a side that takes them (DE_FACTO_TAKE), so the state holds them for
     taken_units (T-5776: Crimea's councils, which Russia's rows hold). Cached beside the file."""
     r = gb_level(meta, iso, adm)
@@ -821,7 +829,8 @@ def corridor_units(iso, units):
 
 def fill_gaps(iso, units):
     """Units with the pieces of their country's land (Natural Earth) that no unit covers, from
-    GAP_MIN_KM2, each added to the unit it shares the longest border with."""
+    GAP_MIN_KM2, each split among the units within 100 m of it, every part to its nearest unit (T-6853: a coastal
+    sliver runs past many units, and Lebanon's whole coast went to Tyre)."""
     ne = ne_cached()[0]
     own = [h for c, h in ne if c == iso]
     if not own or not units:
@@ -832,26 +841,25 @@ def fill_gaps(iso, units):
         return units
     tree = STRtree([g for _, _, g in units])
     add = collections.defaultdict(list)
-    halo = {}
-
-    def border(k):
-        # one buffer per unit, cut to near the piece: Nunavut's buffer takes 6 minutes and borders 1,283 pieces
-        # (T-5756); p.boundary lies inside its own box, so the cut leaves the measured length the same. clip_by_rect
-        # may return an invalid shape, which intersection could refuse: then the whole buffer.
-        if k not in halo:
-            halo[k] = units[k][2].buffer(100)
-        c = clip(halo[k], *(np.array(p.bounds) + [-1e3, -1e3, 1e3, 1e3]))
-        return overlay(p.boundary, "intersection", c if c.is_valid else halo[k]).length
-
+    n = 0
     for p in pieces:
-        near = tree.query(p, predicate="dwithin", distance=100.0)
-        if not len(near):
+        # in file order: the first of two units wins their shared border points, so STRtree's order would move ties
+        near = sorted(int(k) for k in tree.query(p, predicate="dwithin", distance=100.0))
+        if not near:
             continue
-        k = near[0] if len(near) == 1 else max(near, key=border)
-        add[int(k)].append(p)
+        n += 1
+        # only borders near the piece count: Nunavut borders 1,283 pieces (T-5756)
+        box = tuple(np.array(p.bounds) + [-1e3, -1e3, 1e3, 1e3])
+        parts = [p] if len(near) == 1 else nearest_split(p, [units[k][2] for k in near], box)
+        took = []
+        for k, part in zip(near, parts):
+            part = polygonal(part) if part is not None else None
+            if part is not None and not part.is_empty:
+                add[k].append(part)
+                took.append(units[k][1])
         if p.area >= 500e6:
-            log(f"  {iso}: {p.area / 1e6:,.0f} km2 no unit covers, added to {units[k][1]}")
-    log(f"  {iso}: {sum(len(v) for v in add.values())} pieces of land no unit covers ({sum(p.area for v in add.values() for p in v) / 1e6:,.0f} km2) "
+            log(f"  {iso}: {p.area / 1e6:,.0f} km2 no unit covers, added to {', '.join(took)}")
+    log(f"  {iso}: {n} pieces of land no unit covers ({sum(p.area for v in add.values() for p in v) / 1e6:,.0f} km2) "
         f"added to {len(add)} units")
     out = list(units)
     for k, ps in add.items():
@@ -1174,7 +1182,7 @@ def retired_ids():
     row dropped, a new row taking its id would inherit the old zones' saves). A new row never takes one."""
     out = set()
     try:
-        head = subprocess.run(["git", "show", "HEAD:trainworld/app/src/game/registry.json"], cwd=ROOT.parent,
+        head = subprocess.run(["git", "show", "HEAD:trainworld/app/src/game/registry.json"], cwd=checkout.MAPS,
                               capture_output=True, text=True, encoding="utf-8", check=True,
                               creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0)).stdout
         out |= {c["id"] for c in json.loads(head)["cities"]}
@@ -1228,6 +1236,10 @@ def geofabrik():
 
 
 _GROUPS = {}  # Geofabrik id: whether it holds another extract of its parent (extracts)
+
+# An extract named for a pack whose land in it is all in a smaller one (qie's corner of Vietnam: asia/sea is 3.7 GB
+# and its read passes the 30-minute step limit). The coverage rule ties the two on the same share and picks the group.
+SUBSTITUTE = {"asia/sea": "asia/vietnam"}
 
 
 def extracts(outline, ex, kids, tol=0.005):
@@ -1286,7 +1298,7 @@ def extracts(outline, ex, kids, tol=0.005):
            and e["geom"].bounds[3] >= b[3] and covers([c], outline)]
     if one:
         keep = [min(one, key=lambda c: ex[c]["geom"].area)]
-    return [ex[a]["path"] for a in keep]
+    return list(dict.fromkeys(SUBSTITUTE.get(ex[a]["path"], ex[a]["path"]) for a in keep))
 
 
 def held_row(r):

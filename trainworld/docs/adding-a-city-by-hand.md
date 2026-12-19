@@ -96,19 +96,17 @@ counties with their water out to the state and county lines at sea, simplified t
 `pipeline/tiger_counties.py`, T-352; `build_city.py --boundary-only [ids]` rewrites only these files
 and each pack header's boundary source line) and intermediates in `data/work/<id>.*`, and runs every
 non-work purpose (schools, universities, everyday sectors, airports, medical visits, parks), so
-`enrich_all.py` is not needed for a new pack. Tier 0 and Canada read every OSM point and area input
-(job places, schools and universities, terminals, medical, hospital buildings, parks, tier 0's place
-list) from the region's Geofabrik extract, read once by `pipeline/osm_features.py` into
-`data/raw/osm/<extract>.points.fgb` and `.areas.fgb` (T-363). Each script still keeps its own small
+`enrich_all.py` is not needed for a new pack. Every pack reads terminals, medical places, hospital
+buildings, parks and search places from the region's Geofabrik extracts. Tier 0 and Canada use the
+same feature cache for job places. `pipeline/osm_features.py` reads each extract once into
+`data/raw/osm/<extract>.points.fgb` and `.areas.fgb` (T-363). Enrichment scripts keep a small
 per-city file (`osm_jobs_<id>.csv.gz`, `osm_medical_<id>.json.gz` and the like; tier 0's
 `data/work/<id>.tier0_signals.npz` holds the job places too); delete those to reread a city from the
-cache. The US path queries Overpass for parks, medical and airport terminals, which can be slow or
-down.
+cache.
 
 Then the place list for search and station names (T-177): `venv\Scripts\python.exe
 trainworld\pipeline\places.py wor` → `data/packs/wor.places.json` (it prints the count by kind).
-A tier 0 city takes it from the extract's cached features; any other city makes one Overpass
-request, cached in `data/raw/osm_places_wor.json` (used whenever it exists). Where the local names are not
+The place list reads the feature cache directly. Where the local names are not
 Latin (`"latin_names"`, or a planned city whose units or places are mostly non-Latin) a place shows `name:en`, else
 the Latin tag of its own script (pinyin for Han, `ja-Latn` for kana, `ko-Latn` for Hangul), else Revised
 Romanization of Hangul (`pipeline/hangul.py`, T-4723); a tag for another script is never used.
@@ -169,7 +167,7 @@ section and section 7's market and local-trips steps in one call, with no need t
 registry (T-441). A zone registered by hand also needs `python pipeline/realms.py` (its realm,
 T-975; a country in no realm of `app/src/game/realms.json` gets a line there first) and `python pipeline/zone_outlines.py`, which
 rewrites `data/packs/outlines.json`, the coarse outline of every registered zone the map draws
-before the zone's own boundary has loaded (T-800); `world_run.py join` runs it, then
+before the zone's own boundary has loaded (T-800); `world_run.py solve` runs it, then
 `pipeline/zone_aliases.py` (T-836) and `pipeline/place_index.py` (T-4004, search's world name index), which a
 zone registered by hand needs too.
 
@@ -187,9 +185,9 @@ zone registered by hand needs too.
 
 Every registered zone is in the world market (docs/regional.md 5.1, T-377). Its pack header
 should name its country (`"country"`, ISO 3166 alpha-2; absent means US), which the joint commute
-gravity reads for border factors. In `pipeline/borders.json`, a country in `commute_reach_km`
-uses its national reach and no cut between packs. Only unlisted countries use `admin1_default`
-or the default 0.5. Set exceptions for national pairs in `national`. The market takes the
+gravity reads for border factors. In `pipeline/borders.json`, every country uses its
+`commute_reach_km` entry (else `commute_reach_default_km` 10 km) and factor 1 within the country
+(inside a pack and across packs) on build or solve. Set exceptions for national pairs in `national`. The market takes the
 country from the world field. Then, in order:
 
     venv\Scripts\python.exe trainworld\pipeline\zones.py             (non-city zones: registers built ones)
@@ -326,14 +324,14 @@ real pack in notes/T-287.md):
 | Home end | LODES RAC x ACS work from home | commuters by tract of residence (98-10-0480-01) plus at-home workers commuting again | population x commuters a resident |
 | Work from home | ACS 2019-2023 by tract and industry | Labour Force Survey May 2024 (24.7%, Toronto CMA), at both ends | the country's share from `pipeline/work_from_home.json` (0 with no entry; a `wfh` in the config wins) |
 | Everyday destinations | LODES retail, service, food, leisure sectors | the same sectors by census tract of work (98-10-0492-01) | each 2 km zone's jobs (errands also 25% residents) blended with its OSM shops and services, or restaurants, bars, venues and hotels, as far as the pack's OSM is complete; or a country's jobs by sector by small area that pass the plausibility check (`everyday` hook: Japan's mesh, England's BRES); set after the gravity (`tier0.everyday_pack`, T-453) |
-| Gravity curve | fitted on LODES OD (T-198) | fitted on census flows between municipalities (98-10-0459-01; `pipeline/curves/t277_fit.py`) | national reach if listed, otherwise power 1.4 with the length fitted to a published median or mean commute (`tier0.fit_curve`), or with none, `"curve": "borrowed"` (`tier0.borrowed_curve`, T-314); both parameters fitted to commuters by distance band (`tier0.fit_curve_bands`, Mumbai; a travel survey's home-to-job distances, Sao Paulo) |
-| Regions, border | states, 0.23 | provinces, factor 1 | one region, factor 1; or a module's `regions` hook with its factor (`usa`: the states, 0.23) |
+| Gravity curve | national reach, 25 km (T-6814: her round number near the sweep's 26; California 3.10 at 26 km against the census 3.12) | fitted on census flows between municipalities (98-10-0459-01; `pipeline/curves/t277_fit.py`) | national reach if listed, otherwise power 1.4 with the length fitted to a published median or mean commute (`tier0.fit_curve`), or with none, `"curve": "borrowed"` (`tier0.borrowed_curve`, T-314); both parameters fitted to commuters by distance band (`tier0.fit_curve_bands`, Mumbai; a travel survey's home-to-job distances, Sao Paulo) |
+| Regions, border | states, factor 1 | provinces, factor 1 | one region, factor 1; or a module's `regions` hook (`usa`: the states, factor 1) |
 | Drawn boundary | TIGER/Line counties, water included (T-352) | cartographic census subdivisions, clipped at the shore (hugs Lake Ontario) | the config's district polygons (a GeoJSON, or a callable that writes one: London's whole ITL3 units, `england.itl3_boundary`) |
-| Water | TIGER AREAWATER and states | StatCan lakes and rivers; land = cartographic municipalities plus US states | OSM: `osm_water.source([extracts])` as the config's `water_source` (below) |
+| Water | OSM: `osm_water.source(extracts)` as the config's `water_source`, the extracts read from the world plan row (the nine hand metros, T-3568) | StatCan lakes and rivers; land = cartographic municipalities plus US states | OSM: `osm_water.source([extracts])` as the config's `water_source` (below) |
 | Schools | NCES | Ontario school information file (provincial; other provinces need their own) | OSM `amenity=school` sites; pupils = population x share aged 0-14 (World Bank) x 0.9, by the square root of site area; or a national register with pupils (`schools` hook, England's GIAS) |
 | Universities | IPEDS | Council of Ontario Universities headcounts and Ontario's college campus file, at points in `pipeline/ca_campuses.csv` | OSM `amenity=university|college`; Wikidata P2196 students by institution, split by site area; other sites by area at the median density; the total scaled to population x the national tertiary students a resident (World Bank SE.TER.ENRL, T-288) |
 | Airports | FAA enplanements, DB1B connecting share | StatCan 23-10-0253-01 enplaned; connecting share by judgement (Pearson 0.75) | OurAirports + a national count (pipeline/airport_passengers.csv) or Wikidata patronage / 2; connecting share by judgement; pack share from GHSL population, the rest across the zone line (T-2896) |
-| Medical, parks, places | OSM (Overpass) | the same scripts, OSM from the extract | the same, from the extract |
+| Medical, parks, places | OSM from Geofabrik extracts | same | same |
 
 **Land use in the OSM signal and the `osm_signal` line (T-460).** Every tier 0 build counts OSM
 industrial, commercial and retail land as job places (one per 5,000 m²), each area's weight capped
@@ -423,9 +421,9 @@ timings: `notes/adding-a-city-history.md`; the notes of each task have the sourc
   from memory.
 - **Shanghai** (`sha`, T-291, `pipeline/china.py`): districts are the extract's OSM admin_level 6
   relations clipped to land; relations GDAL cannot assemble (Jing'an, Baoshan) are rebuilt from
-  admin_level 8 units or as the province's remainder. Population and jobs scaled to district tables
-  from the statistics bureau's census bulletins (the economic census's bulletin no. 1 has employment
-  by district): look for both before the first build. Places show `name:en` or pinyin
+  admin_level 8 units or as the province's remainder. Population comes from the township census scaled
+  to `china_totals.csv` (T-4044); jobs are scaled to district tables from the economic census's
+  bulletin no. 1: look for both before the first build. Places show `name:en` or pinyin
   (`"latin_names"`).
 - **Mumbai** (`mum`, T-292, `pipeline/india.py`): units are OSM district and taluka relations by
   name; the census tables (Primary Census Abstract per district, A-2, B-28) are on
@@ -475,5 +473,4 @@ timings: `notes/adding-a-city-history.md`; the notes of each task have the sourc
 
 For a new country (Toronto's lessons, `notes/adding-a-city-history.md`): look early for mirrors of
 a statistics office behind a bot check and list the official URLs for Anita; put back the at-home
-workers of a census taken in a lockdown; reading the Geofabrik extract is the fallback for every
-OSM input when Overpass is down.
+workers of a census taken in a lockdown.

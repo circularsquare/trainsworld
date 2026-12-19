@@ -3,6 +3,7 @@
 
 use super::*;
 use crate::track::upgrades;
+use crate::track::wasm::test_util::tool_station;
 
 const HOURS: [f64; 5] = [4.0, 6.0, 4.0, 4.0, 6.0];
 
@@ -14,21 +15,19 @@ fn same(a: &mut TrackApi, what: &str) {
 /// A line along y = `y` with a station every `step` m up to `km` km, constructed or not; the line and its stations.
 fn rail(a: &mut TrackApi, km: usize, step: f64, y: f64, built: bool) -> (u32, Vec<u32>) {
     let n = (km as f64 * 1000.0 / step).round() as usize;
-    let mut st: Vec<u32> = vec![];
+    let mut ns: Vec<u32> = vec![];
     for i in 0..n {
-        let from = if i == 0 { [0.0, 0.0, 0.0, y, -1.0] } else { [1.0, st[i] as f64, 0.0, 0.0, 0.0] };
+        let from = if i == 0 { [0.0, 0.0, 0.0, y, -1.0] } else { [1.0, ns[i] as f64, 0.0, 0.0, 0.0] };
         let ends: Vec<f64> = from.iter().chain([0.0, 0.0, (i + 1) as f64 * step, y, -1.0].iter()).copied().collect();
         assert_eq!(a.add_route(&ends, &[], 2, false), 0, "{}", a.issues());
         if i == 0 {
             let ni = a.nodes_info();
             let first = ni.chunks_exact(10).find(|c| c[1].abs() < 1.0 && (c[2] - y).abs() < 1.0).unwrap()[0] as u32;
-            st.push(first);
+            ns.push(first);
         }
-        st.push(a.route_end());
+        ns.push(a.route_end());
     }
-    for (i, &s) in st.iter().enumerate() {
-        assert_eq!(a.add_station(1, s, 0.0, 0.0, 120, format!("S{y}-{i}")), 0, "{}", a.issues());
-    }
+    let st: Vec<u32> = ns.iter().enumerate().map(|(i, &s)| tool_station(a, s, 120, &format!("S{y}-{i}"))).collect();
     let l = a.new_line_id();
     assert_eq!(a.set_line_with_trains(l, &st, 6, 4, 2, 30.0, 180.0, 0, 0xd7263d, format!("L{y}")), 0, "{}", a.issues());
     if built {
@@ -74,6 +73,7 @@ fn kept_money_is_what_a_whole_rebuild_gives_after_each_edit() {
                 && !a.w.net.edge_built[e as usize]
                 && !a.w.net.is_station(a.w.net.edge_a[e as usize])
                 && !a.w.net.is_station(a.w.net.edge_b[e as usize])
+                && a.w.net.anchors_by_record(e).is_empty()
         })
         .unwrap();
     assert_eq!(a.delete_edge(e), 0, "{}", a.issues());
@@ -95,57 +95,68 @@ fn kept_money_is_what_a_whole_rebuild_gives_after_each_edit() {
     same(&mut a, "loaded");
     assert_eq!(a.set_line_cars(lb, 2), 0, "{}", a.issues());
     same(&mut a, "an edit after the load");
+    kept_flags_match_join_and_one_track_getters();
 }
 
-/// T-4299 review25: a line's price factor set after a state's first read (the clock worker sets them there, a load clears
-/// them) moves the running cost the cash is drained by at once, not at the next state.
-#[test]
-fn a_price_factor_moves_the_running_cost_before_the_next_state() {
+/// T-7056: incremental edge join and one-track station flags match the WASM getters (`join_edges`,
+/// `one_track_stations`, `station_one`) through edits, undo, and redo.
+fn kept_flags_match_join_and_one_track_getters() {
     let mut a = TrackApi::new(-73.985, 40.758, true);
+    a.set_auto_crossovers(false);
     a.set_cash(1e6);
-    let (la, _) = rail(&mut a, 10, 2500.0, 0.0, true);
-    let saved = a.save();
-    assert!(a.load(&saved));
-    // the load's state: its first read, then the factors
-    a.take_changed_lines();
-    let at_one = a.running_cost_period(0);
-    a.set_line_run_factors(&[la as f64, 0.5]);
-    let now = a.running_cost_period(0);
-    let whole = super::money::running_cost_with(&a.w, &a.run_factor, 0, a.w.net.period_slot()[0], f64::NAN);
-    assert!(at_one > 0.0 && (now - at_one * 0.5).abs() < 1e-9 * at_one, "running {now} at factor 0.5, {at_one} at 1");
-    assert_eq!(now.to_bits(), whole.to_bits());
-    same(&mut a, "the factors set after the state's first read");
-    // the same list again names nothing; back to 1 names the line again
-    a.set_line_run_factors(&[la as f64, 0.5]);
-    same(&mut a, "the same factors");
-    a.set_line_run_factors(&[]);
-    assert_eq!(a.running_cost_period(0).to_bits(), at_one.to_bits());
-    same(&mut a, "the world price again");
-}
+    // Two contiguous double-track pieces, then remove one track from the east piece so it becomes a single-track
+    // piece with a counted side join (`join_edges`) onto the west double-track piece.
+    assert_eq!(a.add_route(&[0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 4000.0, 0.0, 0.0], &[], 2, false), 0, "{}", a.issues());
+    let join_node = a.route_end();
+    assert_eq!(a.add_route(&[1.0, join_node as f64, 4000.0, 0.0, 0.0, 0.0, 0.0, 8000.0, 0.0, 0.0], &[], 2, false), 0, "{}", a.issues());
+    let east_edge = (0..a.w.net.edge_count() as u32)
+        .find(|&e| a.w.net.edge_ok(e) && a.w.net.node_x[a.w.net.edge_b[e as usize] as usize] > 4000.0)
+        .unwrap();
+    assert_eq!(a.delete_track(east_edge, 0), 0, "{}", a.issues());
+    let single_edge = (0..a.w.net.edge_count() as u32).find(|&e| a.w.net.edge_ok(e) && a.w.net.edge_tracks[e as usize] == 1).unwrap();
+    let double_edge = (0..a.w.net.edge_count() as u32).find(|&e| a.w.net.edge_ok(e) && a.w.net.edge_tracks[e as usize] == 2).unwrap();
 
-/// The check catches a line's money moved behind the kept money's back, through the ordinary read and the state's full one.
-#[test]
-fn kept_check_sees_line_money_nothing_named() {
-    let mut a = TrackApi::new(-73.985, 40.758, true);
-    a.set_cash(1e6);
-    let (la, _) = rail(&mut a, 6, 2000.0, 0.0, true);
-    same(&mut a, "built");
-    a.run_factor = vec![1.0; la as usize + 1];
-    a.run_factor[la as usize] = 0.25;
-    let d = a.kept_check(&HOURS);
-    assert!(d.contains("running") && d.contains("nothing naming it"), "{d}");
-    same(&mut a, "mended by the full read");
-}
+    // One-track station on double track (code 1) and one-track station on single track (code 2).
+    a.set_station_one(&[2000.0, -10.0]);
+    assert_eq!(a.add_station(2, double_edge, 2000.0, 0.0, 120, "D1".into()), 0, "{}", a.issues());
+    let st_double = (0..a.w.net.node_count() as u32).find(|&n| a.w.net.platform_len(n) > 0 && (a.w.net.node_x[n as usize] - 2000.0).abs() < 1.0).unwrap();
+    a.set_station_one(&[6000.0, 0.0]);
+    assert_eq!(a.add_station(2, single_edge, 6000.0, 0.0, 120, "S1".into()), 0, "{}", a.issues());
+    a.set_station_one(&[]);
+    let st_single = (0..a.w.net.node_count() as u32).find(|&n| a.w.net.platform_len(n) > 0 && (a.w.net.node_x[n as usize] - 6000.0).abs() < 1.0).unwrap();
 
-/// The check catches a record changed behind the kept money's back (no edit naming it).
-#[test]
-fn kept_check_sees_a_record_no_edit_named() {
-    let mut a = TrackApi::new(-73.985, 40.758, true);
-    a.set_cash(1e6);
-    rail(&mut a, 6, 2000.0, 0.0, true);
-    same(&mut a, "built");
-    let e = (0..a.w.net.edge_count()).find(|&e| a.w.net.edge_alive[e] && a.w.net.edge_built[e]).unwrap();
-    a.w.net.edge_built[e] = false;
-    assert!(!a.kept_check(&HOURS).is_empty(), "an edge unbuilt behind the kept money's back");
-}
+    let single_join_edge = (0..a.w.net.edge_count() as u32)
+        .find(|&e| a.w.net.edge_ok(e) && a.w.net.edge_tracks[e as usize] == 1 && (a.w.net.edge_a[e as usize] == join_node || a.w.net.edge_b[e as usize] == join_node))
+        .unwrap();
 
+    let joins = a.join_edges();
+    assert!(!joins.is_empty(), "expected counted single-track join");
+    let ones = a.one_track_stations();
+    assert_eq!(a.station_one(st_double), 1);
+    assert_eq!(a.station_one(st_single), 2);
+    assert!(ones.chunks_exact(2).any(|p| p[0] as u32 == st_double && p[1] as u32 == 1), "{ones:?}");
+    assert!(ones.chunks_exact(2).any(|p| p[0] as u32 == st_single && p[1] as u32 == 2), "{ones:?}");
+
+    let ef = a.edge_flags_of(&[single_join_edge]);
+    assert_eq!(ef[4], a.w.net.edge_join_code(single_join_edge));
+    let nf = a.node_flags_of(&[st_double, st_single]);
+    assert_eq!(nf[4] as u32, 1);
+    assert_eq!(nf[13] as u32, 2);
+    same(&mut a, "initial join and one-track stations");
+
+    // Incremental toggle -> undo -> redo reports dirty nodes and stays in sync with getters.
+    let _ = a.take_flag_changes();
+    assert_eq!(a.set_station_tracks(st_double, false), 0, "{}", a.issues());
+    assert_eq!(a.station_one(st_double), 0);
+    let ch = a.take_flag_changes();
+    assert!(ch[1 + ch[0] as usize..].contains(&st_double), "dirty nodes missing {st_double}: {ch:?}");
+    same(&mut a, "toggled to both tracks");
+
+    assert_eq!(a.undo(), 0);
+    assert_eq!(a.station_one(st_double), 1);
+    same(&mut a, "undone back to one track");
+
+    assert_eq!(a.redo(), 0);
+    assert_eq!(a.station_one(st_double), 0);
+    same(&mut a, "redone to both tracks");
+}

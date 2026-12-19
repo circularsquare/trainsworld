@@ -9,7 +9,7 @@ import { shownDay } from "../game/ui";
 import { demandUpdating, demandView, type CellModes, type CellRiders, type CityCells, type ComplexTransfers, type TransferPair, type Flows, type IntercitySelection, type IntercityStation, INTERCITY_PLACES, type StationRiders, type ZoneRiders, type CorridorBook, type CorridorRows, NO_CORRIDORS, rowsNow } from "../game/demand";
 import { PERIODS } from "../game/periods";
 import { AIRPORT_KIND, EVERYDAY_KEYS, membersOf, type PurposeFilter } from "../game/purposes";
-import { ALL_PERIODS, MARKET_POP, MARKET_QUERIES, ZONE_QUERIES, type Answer, type SelSquares, type FromDemand, type QueryKind, type ToDemand } from "./demandProtocol";
+import { ALL_PERIODS, isKeptSelection, MARKET_POP, MARKET_QUERIES, ZONE_QUERIES, type Answer, type SelSquares, type FromDemand, type QueryKind, type ToDemand } from "./demandProtocol";
 import { flowsBody, selectionFlows, signature, stationFlows, sumParts, type FlowsAnswer, type FromSums, type PurposePart, type SumsAsk, type SumsCtx, type ToSums } from "./demandSums";
 import { SUM_FLAGS } from "./exactSum";
 import { MARKET_UNIT } from "./demandPlan";
@@ -301,8 +301,10 @@ export class DemandQueries {
     const workers = pool?.workers ?? this.h.workers;
     return new Promise((done) => {
       this.pendingQueries.set(id, { left: which.length, replies: [], done: replies => {
-        if (t?.late) t.late.n += replies.filter((r) => (r as { stale?: boolean }).stale).length;
-        done(zone !== undefined || epoch === this.focusEpoch ? (route ? covered(replies, route.need) : replies) : []);
+        const result = route ? covered(replies, route.need) : replies;
+        // Even nonempty replies can leave a period uncovered when the holders change.
+        if (t?.late) t.late.n += route && !result.length && isKeptSelection(q) ? 1 : replies.filter((r) => (r as { stale?: boolean }).stale).length;
+        done(zone !== undefined || epoch === this.focusEpoch ? result : []);
       }, focus: !!pool });
       this.qlog.push({ id, kind: q.kind, sent: performance.timeOrigin + performance.now(), replies: [] });
       if (this.qlog.length > 200) this.qlog.shift();
@@ -329,7 +331,7 @@ export class DemandQueries {
     const one = (w: number | null | undefined) => (w !== null && w !== undefined && w < n ? [w] : []);
     const all = (sv: number[] | undefined, primary: number | null | undefined) =>
       sv ? [...new Set(sv)].filter((w) => w < n).sort((a, b) => a - b) : one(primary);
-    // static / single-holder questions (`flows` transfers `sums`, `bareSquares` and `icZone` are geometric): primary holder only
+    // static / single-holder questions (`flows` transfers `sums`, `bareSquares` needs one zone holder, `icZone` is geometric): primary holder only
     if (q.kind === "flows" || q.kind === "bareSquares") return { to: one(plan.cities.find((c) => c.id === city)?.by), need: [city] };
     if (q.kind === "icZone") return { to: one(plan.market), need: [MARKET_POP] };
     if (zoneQ) { const c = plan.cities.find((x) => x.id === city); return { to: all(c?.solver, c?.by), need: [city] }; }
@@ -347,7 +349,7 @@ export class DemandQueries {
   private target(zone: CityId = activeCity.peek(), anyShown = false): Target | null {
     const dv = demandView.peek();
     // T-2045: a zone shown from the focus pool is asked about there, as a solve stepping through rounds
-    const f = this.h.asides.fpool?.alive ? this.h.asides.fshown.get(zone) : undefined;
+    const f = this.h.asides.shownFocus(zone);
     if (f) {
       const view = dv?.version ?? f.s.version;
       return f.round >= ROUNDS ? { version: f.s.version, round: ROUNDS, view, wait: false, solve: f.s } : { version: f.s.version, round: f.round + 1, view, wait: true, solve: f.s, shown: f.round };
@@ -385,7 +387,7 @@ export class DemandQueries {
   /** The answer asked for at `t` still goes with what is shown. */
   private still(t: Target): boolean {
     const v = demandView.peek()?.version;
-    if (this.h.asides.fversions.has(t.version)) return (this.h.asides.fshown.get(activeCity.peek())?.s ?? this.h.asides.focusAsked(activeCity.peek()))?.version === t.version;
+    if (this.h.asides.fversions.has(t.version)) return (this.h.asides.focusSource(activeCity.peek())?.s ?? this.h.asides.focusAsked(activeCity.peek()))?.version === t.version;
     return t.wait ? this.h.cur?.version === t.version && (v === undefined || v === t.view || v === t.version) : v === t.view;
   }
 
@@ -841,7 +843,7 @@ export class DemandQueries {
     // cached per solve and crowding round (T-084: the dot map asks again for the refined result)
     const day = shownDay.peek();
     // T-2045: a zone shown from the focus pool is asked about there, at the round shown
-    const f = this.h.asides.fpool?.alive ? this.h.asides.fshown.get(other ?? activeCity.peek()) : undefined;
+    const f = this.h.asides.focusSource(other ?? activeCity.peek());
     const round = f ? f.round : demandView.peek()?.round ?? 0;
     // T-392: a zone shown from a cluster solved ahead of its solve's final is asked about there
     const src = f ? f.s.version : this.h.pub.cityVersion.get(other ?? activeCity.peek());

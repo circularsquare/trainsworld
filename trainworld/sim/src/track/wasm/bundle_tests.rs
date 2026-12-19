@@ -28,165 +28,13 @@ fn grouping(a: &TrackApi) -> Vec<Vec<Vec<u32>>> {
     out.sort();
     out
 }
-/// The save as a build from before bundles wrote it: no `LBN1`.
-fn old_save(a: &mut TrackApi) -> Vec<u8> {
-    a.w.net.bundles_known = false;
-    let bytes = a.save();
-    a.w.net.bundles_known = true;
-    assert!(!bytes.windows(4).any(|w| w == b"LBN1"));
-    bytes
-}
 fn loaded(bytes: &[u8]) -> TrackApi {
     let mut b = TrackApi::new(-73.985, 40.758, true);
     assert!(b.load(bytes));
     b
 }
 
-/// Quad drawn in one stroke is one bundle, the drawn pair in one slot and the express pair in the other; a station on
-/// one pair splits a piece and both halves stay; the save carries it all, loads it as it was and writes the same bytes;
-/// undo puts back the bundles each step had.
-#[test]
-fn drawn_quad_is_one_saved_bundle() {
-    let mut a = TrackApi::new(-73.985, 40.758, true);
-    a.old_quads = true;
-    a.set_route_tangent(true);
-    route(&mut a, [0.0, 0.0, 0.0, 0.0, 0.0], 3000.0, 0.0, 4);
-    let g = grouping(&a);
-    assert_eq!(g.len(), 1, "{g:?}");
-    assert_eq!(g[0].len(), 2, "two slots");
-    let drawn = a.route_pieces.clone();
-    assert!(drawn.iter().all(|&e| g[0].iter().any(|s| s.contains(&e))));
-    let first = bundles(&a);
-    let e = drawn[0];
-    let (x, y, _) = geom::pos_at(a.w.net.edge_pieces(e), a.w.net.edge_len[e as usize] / 2.0);
-    assert_eq!(a.add_station(2, e, x, y, 200, "Mid".into()), 0, "{}", a.issues());
-    let g2 = grouping(&a);
-    assert_eq!((g2.len(), g2[0].len()), (1, 2), "{g2:?}");
-    assert_eq!(g2[0].iter().map(|s| s.len()).sum::<usize>(), live(&a).len(), "every piece in it");
-    let bytes = a.save();
-    let b = loaded(&bytes);
-    assert_eq!(bundles(&b), bundles(&a));
-    assert_eq!(b.save(), bytes);
-    assert_eq!(a.undo(), 0);
-    assert_eq!(bundles(&a), first);
-    assert_eq!(a.undo(), 0);
-    assert!(live(&a).is_empty());
-}
-
-/// The beside piece at a point is the other slot's, level with it: from the drawn pair the express pair, never the
-/// drawn pair's own next piece (the geometry rule before bundles could take that one within 8 m of a joint).
-#[test]
-fn the_pair_beside_is_the_bundles_other_slot() {
-    let mut a = TrackApi::new(-73.985, 40.758, true);
-    a.old_quads = true;
-    a.set_route_tangent(true);
-    let j = route(&mut a, [0.0, 0.0, 0.0, 0.0, 0.0], 1000.0, 0.0, 4);
-    route(&mut a, [1.0, j as f64, 0.0, 0.0, 0.0], 2000.0, 0.0, 4);
-    let at = |a: &TrackApi, x: f64, y: f64| live(a).into_iter().find(|&e| a.w.net.project(e, x, y).1 < 0.5).unwrap();
-    let e = at(&a, 500.0, 0.0);
-    let (f, _) = a.pair_beside(e, 500.0).unwrap();
-    assert!((a.w.net.project(f, 500.0, 0.0).1 - QUAD_SPACING).abs() < 0.1);
-    assert_ne!(a.w.net.edge_bundle[f as usize].slot, a.w.net.edge_bundle[e as usize].slot);
-    // carried on from the loose quad end: one bundle, each pair in its own slot on
-    let g = grouping(&a);
-    assert_eq!((g.len(), g[0].len()), (1, 2), "{g:?}");
-    // 6 m from the joint at 1000 m, on the first piece
-    let e = at(&a, 994.0, 0.0);
-    let beside = a.pair_beside(e, a.w.net.project(e, 994.0, 0.0).0);
-    assert!(beside.is_some_and(|(f, _)| f == u32::MAX || a.w.net.edge_bundle[f as usize].slot != a.w.net.edge_bundle[e as usize].slot), "{beside:?}");
-}
-
-/// Two doubles drawn apart 8 m off each other are no bundle, and load as none. The same bytes without `LBN1` (a save
-/// from before bundles) find them as one by the old rule; that save written again carries the bundle.
-#[test]
-fn old_saves_find_bundles_once() {
-    let mut a = TrackApi::new(-73.985, 40.758, true);
-    route(&mut a, [0.0, 0.0, 0.0, 0.0, 0.0], 2000.0, 0.0, 2);
-    route(&mut a, [0.0, 0.0, 0.0, QUAD_SPACING, 0.0], 2000.0, QUAD_SPACING, 2);
-    assert!(grouping(&a).is_empty());
-    let b = loaded(&a.save());
-    assert!(grouping(&b).is_empty(), "the save's none stand");
-    let old = old_save(&mut a);
-    let c = loaded(&old);
-    let g = grouping(&c);
-    assert_eq!(g, vec![vec![vec![live(&c)[0]], vec![live(&c)[1]]]]);
-    assert!(c.save().windows(4).any(|w| w == b"LBN1"));
-    assert_eq!(grouping(&loaded(&c.save())), g);
-    // drawn quad loses nothing through a save from before bundles
-    let mut q = TrackApi::new(-73.985, 40.758, true);
-    q.old_quads = true;
-    q.set_route_tangent(true);
-    let j = route(&mut q, [0.0, 0.0, 0.0, 0.0, 0.0], 1500.0, 0.0, 4);
-    route(&mut q, [1.0, j as f64, 0.0, 0.0, 0.0], 2500.0, 600.0, 4);
-    let old = old_save(&mut q);
-    assert_eq!(grouping(&loaded(&old)), grouping(&q));
-    // and quad drawn as by default, its pairs meeting at both ends' nodes: a node of the two pairs' ends is no joint of
-    // one pair (the twin links are joined first, and that link would put both in one slot)
-    let mut d = TrackApi::new(-73.985, 40.758, true);
-    d.old_quads = true;
-    let j = route(&mut d, [0.0, 0.0, 0.0, 0.0, 0.0], 2000.0, 0.0, 4);
-    route(&mut d, [1.0, j as f64, 0.0, 0.0, 0.0], 4000.0, 500.0, 4);
-    let g = grouping(&d);
-    assert_eq!(g.len(), 2, "a stroke each: {g:?}");
-    let old = old_save(&mut d);
-    assert_eq!(grouping(&loaded(&old)), g);
-}
-
-/// Doubling up puts the run and its new pair in one bundle, in an edit that undoes; a second time is refused from the
-/// bundle, and the pair's removal lets the run double up again.
-#[test]
-fn doubling_up_makes_a_bundle() {
-    let mut a = TrackApi::new(-73.985, 40.758, true);
-    a.set_route_tangent(true);
-    let j = route(&mut a, [0.0, 0.0, 0.0, 0.0, 0.0], 1000.0, 0.0, 2);
-    route(&mut a, [1.0, j as f64, 0.0, 0.0, 0.0], 2000.0, 0.0, 2);
-    let run = live(&a);
-    assert_eq!(a.double_up(run[0]), 0, "{}", a.issues());
-    let g = grouping(&a);
-    assert_eq!(g.len(), 1, "{g:?}");
-    assert!(g[0].contains(&run), "the run in one slot: {g:?}");
-    assert_eq!(g[0].iter().map(|s| s.len()).sum::<usize>(), live(&a).len());
-    assert_ne!(a.double_up(run[1]), 0);
-    assert!(a.issue_kinds().contains("Alongside"), "{}", a.issue_kinds());
-    assert_eq!(grouping(&loaded(&a.save())), g);
-    assert_eq!(a.undo(), 0);
-    assert!(grouping(&a).is_empty(), "undo takes the bundle off the run too");
-    assert_eq!(a.double_up(run[0]), 0, "{}", a.issues());
-    let ex: Vec<u32> = live(&a).into_iter().filter(|e| !run.contains(e)).collect();
-    assert_eq!(a.delete_pieces(&ex, &[]), 0, "{}", a.issues());
-    assert_eq!(a.double_up(run[0]), 0, "nothing beside it any more: {}", a.issues());
-}
-
-/// Doubling up constructed track under a settled line puts the run in a bundle with an op per piece: the line's path,
-/// rates and runs are the same to the bit after it and after its undo.
-#[test]
-fn doubling_up_under_a_line_moves_nothing() {
-    let mut a = TrackApi::new(-73.985, 40.758, true);
-    a.set_route_tangent(true);
-    let j = route(&mut a, [0.0, 0.0, 0.0, 0.0, 0.0], 1500.0, 0.0, 2);
-    let end = route(&mut a, [1.0, j as f64, 0.0, 0.0, 0.0], 3000.0, 0.0, 2);
-    let start = (0..a.w.net.node_count() as u32).find(|&n| a.w.net.node_ok(n) && n != j && n != end).unwrap();
-    for (n, name) in [(start, "W"), (end, "E")] {
-        assert_eq!(a.add_station(1, n, 0.0, 0.0, 160, name.into()), 0, "{}", a.issues());
-    }
-    let l = a.new_line_id();
-    assert_eq!(a.set_line_with_trains(l, &[start, end], 6, 4, 2, 30.0, 180.0, 0, 0xd7263d, "Rail".into()), 0, "{}", a.issues());
-    assert_eq!(a.construct_all(), 0, "{}", a.issues());
-    let figures = |a: &TrackApi| {
-        let (n, s) = (&a.w.net, &a.w.svc.lines[l as usize]);
-        format!("{:?} {:?} {:?} {:?} {:?}", n.line_data(l), n.line_tph[l as usize], s.round_trip, s.trains, s.running)
-    };
-    let before = figures(&a);
-    let run = live(&a);
-    assert_eq!(a.double_up(run[0]), 0, "{}", a.issues());
-    assert_eq!(grouping(&a).len(), 1);
-    assert_eq!(figures(&a), before, "the line as it was");
-    assert_eq!(a.undo(), 0);
-    assert!(grouping(&a).is_empty());
-    assert_eq!(figures(&a), before, "and after the undo");
-}
-
-/// Track drawn beside double track 12 m off shares a bundle with the piece it runs along, in the other slot: a station
+/// Track drawn beside double track shares a bundle with the piece it runs along, in the other slot: a station
 /// on it takes the name of the one level with it on the first, and the first no longer doubles up (its pair would lie
 /// on the beside track). The save keeps it.
 #[test]
@@ -202,7 +50,7 @@ fn track_drawn_beside_shares_a_bundle() {
     assert_eq!(a.add_route(&[0.0, 0.0, 200.0, 14.0, 0.0, 0.0, 0.0, 2800.0, 14.0, 0.0], &[], 2, false), 0, "{}", a.issues());
     a.set_route_beside(u32::MAX, u32::MAX);
     let beside: Vec<u32> = live(&a).into_iter().filter(|e| !local.contains(e)).collect();
-    assert!((a.w.net.project(beside[0], 1000.0, 0.0).1 - beside::BESIDE_SPACING).abs() < 0.01);
+    assert!((a.w.net.project(beside[0], 1000.0, 0.0).1 - a.beside_gap(local[0], local[0], 1.0, 2)).abs() < 0.01);
     let g = grouping(&a);
     assert_eq!(g, vec![{ let mut s = vec![local.clone(), beside.clone()]; s.sort(); s }], "both pieces of the run and the route");
     assert_ne!(a.double_up(local[0]), 0);
@@ -214,4 +62,50 @@ fn track_drawn_beside_shares_a_bundle() {
     let named = (0..a.w.net.node_count() as u32).filter(|&n| a.w.net.is_station(n) && a.w.net.station_name(n) == "Mid").count();
     assert_eq!(named, 2, "the station beside takes its name");
     assert_eq!(grouping(&loaded(&a.save())), grouping(&a));
+}
+
+/// T-6318: 3 tracks drawn beside a double share its bundle.
+#[test]
+fn t6318_three_tracks_beside_double_shares_bundle() {
+    let mut a = TrackApi::new(-73.985, 40.758, true);
+    a.set_route_tangent(true);
+    route(&mut a, [0.0, 0.0, 0.0, 0.0, 0.0], 3000.0, 0.0, 2);
+    let local = live(&a);
+    a.set_route_beside(local[0], local[0]);
+    assert_eq!(a.add_route(&[0.0, 0.0, 200.0, 18.0, 0.0, 0.0, 0.0, 2800.0, 18.0, 0.0], &[], 3, false), 0, "{}", a.issues());
+    a.set_route_beside(u32::MAX, u32::MAX);
+    let beside: Vec<u32> = live(&a).into_iter().filter(|e| !local.contains(e)).collect();
+    assert_eq!(beside.len(), 1);
+    let (b0, b1) = (a.w.net.edge_bundle[local[0] as usize], a.w.net.edge_bundle[beside[0] as usize]);
+    assert!(b0.is_some() && b0.id == b1.id && b0.slot != b1.slot, "one bundle: {b0:?} vs {b1:?}");
+}
+
+/// T-6318: a tram double bundled beside a train double is not treated as a quad twin: the 4-track tool from the train
+/// end lays one 4-track piece (not two pairs from the tram end), and Express pair on the train double is not refused `Alongside`.
+#[test]
+fn t6318_other_kind_is_no_quad_twin() {
+    let mut a = TrackApi::new(-73.985, 40.758, true);
+    a.set_route_tangent(true);
+    let train_end = route(&mut a, [0.0, 0.0, 0.0, 0.0, 0.0], 2000.0, 0.0, 2);
+    let train = live(&a)[0];
+    a.set_route_kind(3);
+    a.set_route_beside(train, train);
+    assert_eq!(a.add_route(&[0.0, 0.0, 0.0, 14.0, 0.0, 0.0, 0.0, 2000.0, 14.0, 0.0], &[], 2, false), 0, "{}", a.issues());
+    a.set_route_beside(u32::MAX, u32::MAX);
+    a.set_route_kind(0);
+    let tram = live(&a).into_iter().find(|&e| e != train).unwrap();
+    let tram_end = a.w.net.edge_b[tram as usize];
+    assert_eq!(a.w.net.edge_bundle[train as usize].id, a.w.net.edge_bundle[tram as usize].id);
+
+    // 4-track tool from train's loose end lays one 4-track piece; tram's loose end stays untouched (port_count == 1).
+    let (tx, ty) = (a.w.net.node_x[train_end as usize], a.w.net.node_y[train_end as usize]);
+    assert_eq!(a.add_route(&[1.0, train_end as f64, tx, ty, 0.0, 0.0, 0.0, 3500.0, 0.0, 0.0], &[], 4, false), 0, "{}", a.issues());
+    let added: Vec<u32> = live(&a).into_iter().filter(|&e| e != train && e != tram).collect();
+    assert_eq!(added.len(), 1, "one 4-track piece, not two pairs: {added:?}");
+    assert_eq!(a.w.net.edge_recs[added[0] as usize].n(), 4);
+    assert_eq!(a.w.net.port_count(tram_end), 1, "tram end untouched");
+
+    // Express pair (double_up) on the train double is not refused `Alongside`.
+    assert_eq!(a.undo(), 0);
+    assert_eq!(a.double_up(train), 0, "double_up not refused Alongside: {}", a.issues());
 }

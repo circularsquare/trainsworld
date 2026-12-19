@@ -121,7 +121,7 @@ impl TrackApi {
                 if !net.edge_recs[g as usize].recs().iter().any(|r| r.join[which as usize].is_link()) {
                     continue;
                 }
-                let p = &net.node_ports[net.end_node(g, which) as usize];
+                let p = &net.ports_at(net.end_node(g, which));
                 let left: Vec<usize> = (0..p.n as usize).filter(|&j| !gone.contains(&(p.end[j] >> 1))).collect();
                 let &[i, j] = &left[..] else { continue };
                 let (ci, cj) = (p.end[i], p.end[j]);
@@ -187,9 +187,6 @@ impl TrackApi {
     }
 
     fn construct_run_ops(&mut self, ops: Vec<Op>) -> u32 {
-        if ops.is_empty() {
-            return self.refuse(Issue::NothingToConstruct);
-        }
         match self.construct_batch(ops) {
             Ok(op) => self.commit(op, EditMode::charged()),
             Err(i) => self.refuse(i),
@@ -199,10 +196,10 @@ impl TrackApi {
     /// The one edit Construct makes of `ops`, or the issue refusing it. T-5441: the blueprint quote trials this same
     /// edit, so it prices every op Construct adds here.
     pub(super) fn construct_batch(&mut self, mut ops: Vec<Op>) -> Result<Op, Issue> {
-        // T-4520: a track held running both ways takes its own way as its partner is built: the lines on it move as a
-        // way change moves them, or Construct is refused naming one left with no way
+        if ops.is_empty() {
+            return Err(Issue::NothingToConstruct);
+        }
         let net = &self.w.net;
-        let held: Vec<u32> = ops.iter().filter_map(|o| match o { Op::Edge { id, .. } if net.edge_recs[*id as usize].any_held() => Some(*id), _ => None }).collect();
         // T-3972: stations whose planned passing tracks are being built now move unpicked stopping lines onto their
         // outer platforms when a through line passes them (respecting T-4772 platform picks and leaving Add-a-track
         // stations without through lines untouched)
@@ -217,10 +214,6 @@ impl TrackApi {
         }
         pass_st.sort_unstable();
         pass_st.dedup();
-        if !held.is_empty() {
-            let conns = self.way_conns(&ops);
-            ops.extend(conns);
-        }
         if !pass_st.is_empty() {
             ops.push(Op::Outer { stations: pass_st, through: true });
         }
@@ -229,8 +222,7 @@ impl TrackApi {
 
     /// What a line still needs constructed costs, US$M.
     pub fn line_build_cost(&mut self, line: u32) -> f64 {
-        let Some((edges, stops, buses)) = self.line_parts(line) else { return 0.0 };
-        self.construct_cost(&edges, &stops, &buses)
+        self.line_costs(line)[0]
     }
 
     /// What a line needs constructed to run: its path's edges, its stations, and itself when it is a
@@ -389,17 +381,26 @@ impl TrackApi {
             }
         }
         for &l in buses {
+            if !net.line_ok(l) || (net.route_built(l) && !net.brt_bp(l)) {
+                continue;
+            }
             if let Some(mut d) = net.line_data(l) {
                 // T-3944: a constructed route's BRT lanes in the blueprint are built here too
-                if let Some(r) = d.bus.as_mut().filter(|r| !r.built || r.brt_bp) {
+                if let Some(r) = d.bus.as_mut() {
                     r.built = true;
                     (r.brt, r.brt_bp) = (r.brt_any(), false);
                     ops.push(Op::Line { id: l, data: Some(d) });
-                } else if let Some(r) = d.ferry.as_mut().filter(|r| !r.built) {
+                } else if let Some(r) = d.ferry.as_mut() {
                     r.built = true;
                     ops.push(Op::Line { id: l, data: Some(d) });
                 }
             }
+        }
+        // Split the updated records so the host and its stations keep their new halves.
+        if !net.dedges.bp_hosts.is_empty() {
+            let nodes = edges.iter().copied().filter(|&e| net.edge_ok(e) && !net.edge_built[e as usize])
+                .flat_map(|e| [net.edge_a[e as usize], net.edge_b[e as usize]]);
+            ops.extend(net.planned_splits(nodes));
         }
         if !applying.is_empty() {
             ops.push(Op::MovePlan(remaining));
@@ -775,7 +776,7 @@ impl TrackApi {
         let mut used: Vec<u32> = vec![];
         for &n in st {
             let net = &self.w.net;
-            if !net.node_ok(n) || net.node_ports[n as usize].n != 2 || net.platform_len(n) > 0 {
+            if !net.node_ok(n) || net.port_count(n) != 2 || net.platform_len(n) > 0 {
                 continue;
             }
             let ends: Vec<u32> = net.node_ports[n as usize].ends().iter().map(|&c| c >> 1).collect();
@@ -939,7 +940,7 @@ impl TrackApi {
                 continue;
             }
             let p = parts.get(k).copied().unwrap_or(super::rebuild::WHOLE);
-            let n_anc = net.anchors_by_record(e).len() as u32;
+            let n_anc = net.pick_cuts(e).len() as u32;
             match targets.iter_mut().find(|t| t.edge == e) {
                 Some(t) => {
                     if p == super::rebuild::WHOLE {
@@ -969,7 +970,7 @@ impl TrackApi {
             if let Some(ks) = &mut t.parts {
                 ks.sort_unstable();
                 ks.dedup();
-                let n_anc = net.anchors_by_record(t.edge).len() as u32;
+                let n_anc = net.pick_cuts(t.edge).len() as u32;
                 if ks.len() as u32 > n_anc {
                     t.parts = None;
                 }
@@ -1004,7 +1005,7 @@ impl TrackApi {
                 return Err(Issue::Tracks { edge: e });
             }
             seen.push((e, slot, p));
-            let n_anc = net.anchors_by_record(e).len() as u32;
+            let n_anc = net.pick_cuts(e).len() as u32;
             match targets.iter_mut().find(|t| t.edge == e) {
                 Some(t) => {
                     if !t.slots.contains(&slot) {
@@ -1041,7 +1042,7 @@ impl TrackApi {
             if let Some(ks) = &mut t.parts {
                 ks.sort_unstable();
                 ks.dedup();
-                let n_anc = net.anchors_by_record(t.edge).len() as u32;
+                let n_anc = net.pick_cuts(t.edge).len() as u32;
                 if ks.len() as u32 > n_anc {
                     t.parts = None;
                 }
@@ -1077,7 +1078,7 @@ impl TrackApi {
         for t in targets {
             let e = t.edge;
             let len = net.edge_len[e as usize];
-            let anchors = net.anchors_by_record(e);
+            let anchors = net.pick_cuts(e);
             let req = requested_intervals(net, e, len, &anchors, t.parts.as_deref());
             let base_keep = complement_intervals(&req, len);
 
@@ -1205,8 +1206,8 @@ impl TrackApi {
             let mut cut_nodes = vec![0u32; k.saturating_sub(1)];
             // Split from far end so every cut chainage stays on `e`
             for i in (1..k).rev() {
-                let (node, new_edge) = (self.w.net.alloc_node(), self.w.net.alloc_edge());
-                nn.push(node);
+                let node = self.w.net.pick_split_node(e, subs[i].s0, &mut nn);
+                let new_edge = self.w.net.alloc_edge();
                 ne.push(new_edge);
                 splits.push(Op::Split { edge: e, s: subs[i].s0, node, new_edge });
                 ids[i] = new_edge;
@@ -1276,7 +1277,6 @@ impl TrackApi {
         let net = &self.w.net;
         let rh = net.right_hand;
         let mut edge_edits: Vec<(u32, EdgeData)> = vec![];
-        let mut reduced_edges: Vec<u32> = vec![];
         for (edge, drop) in &reduced {
             let mut d = net.edge_data(*edge).ok_or(Issue::NoSuchEdge { edge: *edge })?;
             let n = d.tracks.n() as usize;
@@ -1294,7 +1294,6 @@ impl TrackApi {
                 d.tracks = d.tracks.without(drop, rh);
             }
             edge_edits.push((*edge, d));
-            reduced_edges.push(*edge);
         }
 
         // At every split node where track count changes across the cut, pair only surviving tracks by key so the
@@ -1312,31 +1311,8 @@ impl TrackApi {
             let li = edge_edits.iter().position(|x| x.0 == left_e);
             let ri = edge_edits.iter().position(|x| x.0 == right_e);
             let (Some(li), Some(ri)) = (li, ri) else { continue };
-            let mut left_ids: Vec<(u8, u32)> = vec![];
-            for r in edge_edits[li].1.tracks.recs_mut() {
-                if r.end[1] == 0 {
-                    r.end[1] = next_end;
-                    next_end += 1;
-                }
-                left_ids.push((r.key, r.end[1]));
-            }
-            let mut right_ids: Vec<(u8, u32)> = vec![];
-            for r in edge_edits[ri].1.tracks.recs_mut() {
-                if r.end[0] == 0 {
-                    r.end[0] = next_end;
-                    next_end += 1;
-                }
-                right_ids.push((r.key, r.end[0]));
-            }
-            let mut conns: Vec<(u32, u32)> = vec![];
-            for &(lk, lid) in &left_ids {
-                if let Some(&(_, rid)) = right_ids.iter().find(|&&(rk, _)| rk == lk) {
-                    conns.push((lid.min(rid), lid.max(rid)));
-                }
-            }
-            conns.sort_unstable();
-            conns.dedup();
-            conn_ops.push(Op::Conns { node, conns });
+            let [left, right] = edge_edits.get_disjoint_mut([li, ri]).unwrap();
+            conn_ops.push(net.pick_pairs(node, [left_e, right_e], [&mut left.1.tracks, &mut right.1.tracks], &mut next_end, false));
         }
 
         ops.extend(edge_edits.into_iter().map(|(id, d)| Op::Edge { id, data: Some(d) }));
@@ -1394,12 +1370,6 @@ impl TrackApi {
         ops.extend(uncut);
         ops.extend(st.iter().map(|&node| Op::Station { node, data: None }));
         ops.extend(tail);
-
-        // T-5417: partial-track reductions keep their connection updates; lines are left to the single pass.
-        if !reduced_edges.is_empty() {
-            let conns = self.way_conns(&ops);
-            ops.extend(conns);
-        }
 
         if !plain && !st.is_empty() {
             let joins = self.station_joins(&ops, st);
@@ -1476,7 +1446,8 @@ fn node_station_has_slot(net: &Network, m: u32, e: u32, which: u32, slot: u8) ->
     if matches(slot as usize) { true } else { !(0..n).any(matches) }
 }
 
-fn requested_intervals(net: &Network, _e: u32, len: f64, anchors: &[(u32, f64)], parts: Option<&[u32]>) -> Vec<(f64, f64)> {
+fn requested_intervals(net: &Network, e: u32, len: f64, anchors: &[(u32, f64)], parts: Option<&[u32]>) -> Vec<(f64, f64)> {
+    let margin = |m| if net.host_at(m, e).is_some() { 0.0 } else { net.platform_len(m) as f64 / 2.0 + STATION_TRIM_MARGIN_M };
     let Some(ks) = parts else { return vec![(0.0, len)] };
     let n = anchors.len() as u32;
     let mut out = vec![];
@@ -1486,13 +1457,13 @@ fn requested_intervals(net: &Network, _e: u32, len: f64, anchors: &[(u32, f64)],
             0.0
         } else {
             let (m, mid) = anchors[k0 as usize - 1];
-            (mid + net.platform_len(m) as f64 / 2.0 + STATION_TRIM_MARGIN_M).min(len)
+            (mid + margin(m)).min(len)
         };
         let b = if k1 >= n {
             len
         } else {
             let (m, mid) = anchors[k1 as usize];
-            (mid - net.platform_len(m) as f64 / 2.0 - STATION_TRIM_MARGIN_M).max(0.0)
+            (mid - margin(m)).max(0.0)
         };
         if a < b {
             out.push((a, b));

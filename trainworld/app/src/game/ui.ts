@@ -11,7 +11,7 @@ import { loadNunito } from "./fonts";
 import { mobileDevice } from "../workers/deviceMemory";
 import { DEFAULT_RAMP, setBubbleColours, setBubbleShade, type BubbleScheme } from "./palette";
 import type { PurposeFilter } from "./purposes";
-import { BASE_LEVELS, BASE_REACH, fifths, LEVEL_CAP, LEVEL_MAX, LEVELS, type BubbleEnd, type Level, type Selection } from "./types";
+import { BASE_LEVELS, BASE_REACH, fifths, LEVEL_CAP, LEVEL_MAX, LEVELS, type BubbleEnd, type Level, type Selection, type LineVia } from "./types";
 import { TRACK_SPECS } from "./trackKinds";
 import { isLineShape, MODE_SHAPES, type LineShape } from "./lineShape";
 import type { GearMode } from "./modes";
@@ -130,6 +130,8 @@ export interface DisplaySettings {
   basemapContrast: number;
   /** T-1270: hills and mountains shaded on the basemap (map/basemap.ts `setHillshade`) */
   hillshade: boolean;
+  /** T-7063: attraction and airport marks on the map (map/attractionMarks.ts, map/airportMarks.ts); on by default */
+  attractionsAndAirports: boolean;
   /** T-2031: a right-button drag turns the map (map/mapView.ts `followRotation`) */
   rotateMap: boolean;
   /** T-3480: a bus route drives a one-way street only the way it runs (map/busRoads.ts, map/roadGraph.ts); off, any
@@ -217,6 +219,7 @@ const DEFAULT_DISPLAY: DisplaySettings = {
   lineWidth: 1,
   basemapContrast: 1,
   hillshade: true,
+  attractionsAndAirports: true,
   rotateMap: false,
   zoomButtons: !mobileDevice(),
   legacyTime: false,
@@ -380,7 +383,7 @@ const NETWORK_VIEWS = new Set(["line", "group", "busStop", "station", "track", "
 export function closeNetworkView() {
   if (NETWORK_VIEWS.has(selection.peek()?.kind ?? "")) selection.value = null;
 }
-export type AskRow = { icon: keyof typeof Icon; text: string; tip?: string; lines: number[] };
+export type AskRow = { icon: keyof typeof Icon; text: string; lines: number[]; stations?: number[] };
 /** A question waiting in a centered modal (T-096/T-113: removing something
  * constructed): `run` on the yes button, `stay` (if any) on the no button or Esc. `lines`: a row each
  * under the text, after the line's bullet (T-859: what a removal does to lines). */
@@ -402,8 +405,11 @@ export const loadChanges = signal<number[]>([]);
 /** The selected line whose stops the map tool is editing. */
 export const lineDraft = signal<{ line: number | null; stops: number[] }>({ line: null, stops: [] });
 /** Display order can be reversed, so keep the target in running order alongside the visible row. */
+export type RailAddPosition =
+  | { afterRun: number; afterHop: number; afterFrom: number; afterTo: number }
+  | { via: LineVia; insert: number };
 type StopRowAdd = { line: number; index: number; n: number } & (
-  | { mode: "rail"; kind: "stop" | "waypoint"; place: number; run: number; node: number; afterRun: number; afterHop: number; afterFrom: number; afterTo: number }
+  | ({ mode: "rail"; kind: "stop" | "waypoint" } & RailAddPosition)
   | { mode: "ferry"; kind: "stop"; port: number }
 );
 export const stopRowAdd = signal<StopRowAdd | null>(null);

@@ -29,7 +29,7 @@ import { buildMode } from "../game/buildMode";
 import { activeCity, worldFrameEpoch } from "../game/cities";
 import { demandView } from "../game/demand";
 import { metresBetween } from "../game/frame";
-import { ask, autoRamp, buildLevel, buildPlatform, buildTramPlatform, buildWays, designSpeed, stopRowAdd, flyoverSpeed, highSpeed, inClickOrder, lineDraft, moreTracks, newLine, quadTrack, selection, singleTrack, besideOn, snapMode, snapRealTram, snapRoads, snapStreets, stationChoice, stationKind, stationOnTram, stationTemplate, stationTracks, TEMPLATE_CODE, tool, trackSpacing, tramTrack, type Tool } from "../game/ui";
+import { ask, autoRamp, buildLevel, buildPlatform, buildTramPlatform, buildWays, designSpeed, stopRowAdd, flyoverSpeed, highSpeed, inClickOrder, lineDraft, moreTracks, newLine, quadTrack, selection, singleTrack, besideOn, snapMode, snapRealTram, snapRoads, snapStreets, stationChoice, stationKind, stationOnTram, stationTemplate, stationTracks, TEMPLATE_CODE, tool, trackSpacing, tramTrack, type RailAddPosition, type Tool } from "../game/ui";
 import { type Removable } from "../game/remove";
 import { loadPlacesAt } from "../game/placeList";
 import { warmStreetNames } from "./stationNames";
@@ -67,6 +67,7 @@ import { checkGhost, nameAhead, stationClick, placePending, layout } from "./sta
 import { askLegs, onLegsReady } from "./cellLegs";
 import { freeCancel, freeStarted } from "./stationFree";
 import { clearDelHover, deleteHover, deleteClick } from "./toolDelete";
+import { hoverPath } from "./lineToolAhead";
 import { clearXoHover, hasXoHover, xoHover, xoHoverVersion } from "./xoDrop";
 import { dropClicks, startClickWait, tryClicks, waitClick, waitSpin, type WaitingClick } from "./toolWait";
 import { drawBand, placeMarks } from "./toolMarks";
@@ -201,6 +202,8 @@ export class Tools {
     // T-1777: a pointer gone off the map leaves no ghost, ring or tag where it was; T-3130: a segment being
     // drawn keeps its ghost, and so its tag with the price or why it can't be built
     map.getContainer().addEventListener("mouseleave", () => {
+      if (tool.peek() === "line") this.stops?.leaveMap();
+      hoverPath(null);
       if (touchInput.peek() || (!this.hover && !this.hoverBeside && !this.delHover && tool.peek() !== "point" && !hasXoHover())) return;
       if (tool.peek() === "track" && this.start) return;
       this.hover = this.hoverBeside = null;
@@ -210,7 +213,12 @@ export class Tools {
       clearXoHover(this);
       this.place();
     });
-    effect(() => { buildPlatform.value; buildTramPlatform.value; stationKind.value; stationTemplate.value; stationTracks.value; if (tool.value === "station") this.place(); });
+    effect(() => {
+      buildPlatform.value; buildTramPlatform.value; stationKind.value; stationTemplate.value; stationTracks.value;
+      this.hoverInput = null;
+      this.stationKept = null;
+      if (tool.value === "station") this.place();
+    });
     // T-3999: an open-ground station's first end goes with the tool or the kind; Auto never starts one
     effect(() => { if (tool.value !== "station" || (stationChoice.value !== "rail" && stationChoice.value !== "tram")) this.cancelFreeStation(); });
     // the place lists name stations where the tiles have no streets (T-065); the view's zones' are
@@ -311,7 +319,10 @@ export class Tools {
       this.ghostSpent = false;
       if (tool.value !== "delete") clearDelHover(this);
       if (tool.value !== "point" || touchInput.peek()) this.pointSpot = null;
-      if (tool.value !== "line") clearXoHover(this);
+      if (tool.value !== "line") {
+        clearXoHover(this);
+        hoverPath(null);
+      }
       this.place();
     });
     // T-1039: a run ends with the track tool however it is left (a game loaded sets the tool directly)
@@ -319,6 +330,8 @@ export class Tools {
     effect(() => {
       const active = tool.value === "line" ? lineDraft.value.line : null;
       const w = world.value;
+      if (active !== this.editingLine || !w) hoverPath(null);
+      else hoverPath();
       if (active !== this.editingLine) {
         clearXoHover(this);
         const prev = this.editingLine;
@@ -518,18 +531,20 @@ export class Tools {
     if (d) return d.move(e);
     if (e.originalEvent) this.noSnap = e.originalEvent.ctrlKey || e.originalEvent.metaKey;
     if (t === "line") {
-      if (this.busStops?.active) {
-        clearXoHover(this);
-        this.busStops.hover(e.point.x, e.point.y, this.noSnap);
-      } else if (this.stops?.hover(e.point.x, e.point.y, !!e.originalEvent?.shiftKey, () => !!this.viaTrack(e.point.x, e.point.y))) {
-        clearXoHover(this);
-      } else {
-        xoHover(this, e.point.x, e.point.y);
-      }
+      const bus = this.busStops?.active;
+      const hit = !bus && this.stops?.hover(e.point.x, e.point.y, !!e.originalEvent?.shiftKey);
+      if (bus || hit) clearXoHover(this);
+      hoverPath(typeof hit === "object" ? hit : null);
+      if (bus) this.busStops!.hover(e.point.x, e.point.y, this.noSnap);
+      else if (!hit) xoHover(this, e.point.x, e.point.y);
     }
     this.streetSwitch();
     this.ghostSpent = false;
     this.pointer = { px: e.point.x, py: e.point.y, lng: e.lngLat.lng, lat: e.lngLat.lat };
+    this.hoverInput = {
+      lng: e.lngLat.lng, lat: e.lngLat.lat, tool: t, world: clickWorld(),
+      zoom: this.map.getZoom(), pitch: this.map.getPitch(), bearing: this.map.getBearing(),
+    };
     if (t === "point") {
       this.pointSpot = pointHover(this, e.point.x, e.point.y);
       return schedulePaint(this, false);
@@ -549,9 +564,11 @@ export class Tools {
       if (this.lastPreview && this.previewKey !== this.wantKey) ghost = true;
     }
     if (t === "station") {
-      // T-5163: start the worker station check immediately on mousemove instead of waiting for the next animation frame
-      const k = stationKind.peek();
-      if ((k === "rail" || k === "tram") && !freeStarted()) checkGhost(this);
+      // Let input delivered with the move start its edit before the hover check.
+      setTimeout(() => {
+        const k = stationKind.peek();
+        if (tool.peek() === "station" && (k === "rail" || k === "tram") && !freeStarted()) checkGhost(this);
+      }, 0);
       nameAhead(this, e.point.x, e.point.y);
     }
     schedulePaint(this, ghost);
@@ -621,12 +638,21 @@ export class Tools {
     }
   }
 
+  clickOnWay(): boolean {
+    return this.waitingClicks.length > 0 || this.clicksOut > 0;
+  }
+
   /** T-4214: a click is being carried out until `p` settles (its edit sent, or none): the clicks after it wait. */
   carrying(p: Promise<unknown> | undefined) {
     if (!p) return;
     this.clicksOut++;
     void p.finally(() => {
       this.clicksOut--;
+      if (!this.clickOnWay() && tool.peek() === "station") {
+        // A refusal leaves the same key on a guess that still needs a worker verdict.
+        this.guess = null;
+        this.place();
+      }
       tryClicks(this);
     });
   }
@@ -749,13 +775,14 @@ export class Tools {
   named: { key: string; name: Promise<string> } | null = null;
   namedTimer = 0;
   nearKept: { legs: object; lng: number; lat: number; r: number; out: { text: string; legs: number } | null } | null = null;
+  lastKept: { at: [number, number]; world: ReturnType<typeof clickWorld>; out: { name: string; lng: number; lat: number } | null } | null = null;
 
   // ---------------------------------------------------------------- delete (T-096)
 
   // ---------------------------------------------------------------- lines
 
   viaTrack(px: number, py: number): { edge: number; slot: number; at: number } | null { return viaTrack(this, px, py); }
-  addVia(at: { edge: number; slot: number; at: number }, afterRun?: number, afterHop?: number, afterFrom?: number, afterTo?: number) { addVia(this, at, afterRun, afterHop, afterFrom, afterTo); }
+  addVia(at: { edge: number; slot: number; at: number }, after?: RailAddPosition) { addVia(this, at, after); }
   dropVia(index: number) { dropVia(this, index); }
   moveVia(index: number, at: { edge: number; slot: number; at: number }) { moveVia(this, index, at); }
   toggleStop(station: number, oneWay = false) { toggleStop(this, station, oneWay); }
@@ -779,6 +806,10 @@ export class Tools {
   ghost: SVGSVGElement | null = null;
   /** the last pointer position, in screen px and degrees */
   pointer: { px: number; py: number; lng: number; lat: number } | null = null;
+  stationKept: { key: unknown[]; lx: number; ly: number; x: number; y: number } | null = null;
+  // Free station clicks can replace the pointer without computing a hover.
+  hoverInput: { lng: number; lat: number; tool: Tool; world: ReturnType<typeof clickWorld>;
+    zoom: number; pitch: number; bearing: number } | null = null;
 
   /** Faint rings 1 and 2 km, or miles in US units (ground distance), round the station being placed (T-312), under the
    * ghost, labelled at their tops; 0.5 and 1 for a tram stop, spaced closer (T-3001). */

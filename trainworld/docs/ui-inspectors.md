@@ -190,8 +190,10 @@ purpose filter the purpose drawn is ringed in the bar.
   orange and red colour the count (`crowdClass`). The hover is the line panel's dot hover for the same level on
   the line's own kind of day without the level's hours [T-1672, T-1677, T-2334]: "Peak load 132%", the bar of
   intervals (west to east, as the dot's), then one line per period of the level; one function (`crowdLevel` in `game/today.ts`) builds both,
-  from the `line_periods` numbers the tab asks for every running train line in one clock query per kind of day
-  (`linesPeriods`, each line's numbers after their count). A bus line's hover is its bus count.
+  from the `line_periods` numbers for running lines. The tab asks once per kind of day
+  (`linesPeriods`, each line's numbers after their count), only for lines whose row, figures, kind of day,
+  pending status or boarding account changed since the last answer. Compatible numbers stay visible
+  while the account refreshes. A bus line's hover is its bus count.
 - **Scope and Near** [T-332; `game/listScope.ts`, `ScopeToggle` in `ui/listParts.tsx`]: beside New line
   (and above the Stations list) a toggle between the viewed place (a pin and its name, hover "Only
   <name>") and the whole world (a globe); one setting for both tabs, kept while the page is open, the
@@ -203,7 +205,7 @@ purpose filter the purpose drawn is ringed in the bar.
   is used); sorted by it, each row ends with its distance from the centre of the screen (a line's is
   its nearest stop's, hover "1.4 km from the centre of the screen"), rows without one last, and the
   column's width is given back to the names under any other sort. The centre is taken at each move end (`viewCentre`, set in
-  `map/zoneFocus.ts`), so the order follows the view without moving while it is dragged.
+  `map/zoneFocus.ts`), so the order follows the view without moving while it is dragged. Both tabs draw the first 80 rows when opened and 160 more each time the list's end comes within 400 px of view as it scrolls; a change of scope starts again at the first 80 [T-1200, T-7019].
 - **City column** [T-670]: with the whole world listed and the lines' first stops in two or more cities, a
   City column follows Name (the first stop's city, named as the Cities list names it, `stationZone`;
   hover "The first stop is in Toronto"). It sorts like the others and takes room from the Riders and
@@ -240,8 +242,9 @@ purpose filter the purpose drawn is ringed in the bar.
   for that group's own members and outside for any other. While dragging, the row's bullet and name follow
   the pointer, the dragged row is faded, the row it would join is outlined (and the group it joins) and a gap is a 2 px
   line in the accent colour; a drop that would change nothing shows nothing; Esc cancels. A group
-  left with one member is no group: that member moves to the group around it, so a group in the
-  middle gone keeps its contents one level up. **The hand order**: a drop into a gap that moves a row puts the
+  stays listed with one line or one nested group. Drag the last member above the group's row to
+  remove the group, even if the order of the lines stays the same.
+  **The hand order**: a drop into a gap that moves a row puts the
   whole list, every line in every place, in the player's own order (the order shown, then the
   move), saved with the game; while it holds, no column header is lit and new lines go last. A
   click on a header sorts by it and drops the hand order. Inside a group, the hand order is also
@@ -421,7 +424,8 @@ shows an earlier edit's figures [T-1276]; each button's hover names the train
   option's hover giving its top speed ("High speed trains run up to 320 km/h on high speed track
   or 160 km/h on normal track", "Normal trains run up to 160 km/h") and, on a running line, what
   switching buys ("Buys 270 cars for US$x", or "Uses N cars from the depot"), nothing else; then
-  **Average speed**, both ways over the round trip less the turning at the ends, so stops and
+  **Average speed**, the sum of the distances actually run over the round trip less the turnaround
+  time at ends where the train turns back, so stops and
   waiting at busy track count (no hover, T-1893) [T-549, T-1159]; then a **Train length** stepper in cars [T-733], 1 up to what the line's
   shortest platform fits (platform / 20 m; a click on the number types it, and a typed length past
   the cap goes to the cap and offers the platforms' expansion below for the length typed, at most 20
@@ -441,8 +445,16 @@ shows an earlier edit's figures [T-1276]; each button's hover names the train
   held per level beneath it ("Medium demand: 1 train held out of service"), one alert for each
   full place. Alerts are a plain list, each with a red (bad) or yellow (warning) circled
   exclamation point (`Alert` in `ui/widgets.tsx`, `--bad`, `--yellow`), no box [T-748]; a broken
-  line's "Track this line ran on is gone" is one too. With a gap (T-6515, ui-building.md, Stops),
-  the alert reads "No route near {from} and {to}". The target button ("Show on the map") frames the gap and restores a dismissed mark when Track issues is on.
+  line's alert is one too. With a marked fault (`route_faults`, T-6515, T-6517, ui-building.md, Stops),
+  the alert reads "No route near {station}" (gap), "One-way track runs the wrong way near {station}"
+  (one-way), or "Trains can't turn back near {station}" (can't turn back), with the target icon
+  ("Show on the map") to frame the place and restore a dismissed mark when Track issues is on; with no
+  row it reads the line's issue (`NoLapBack` with the `LoopDirection` row, `NoWayBack` as "Trains can't
+  turn back at the end of this line", else "No route between these stops"). The line panel alerts only
+  on what is certainly wrong (the line can't run, or full track holds trains back). A hint the game
+  may be misreading, such as a gap an automatic crossover gets around, is a mark on the map, never an
+  alert in the panel (her 12-18: "its not necessarily a broken line, we might be misinterpreting
+  something so we shouldnt show very prominent unsilenceable alerts").
 
 #### Today on a running line
 
@@ -596,7 +608,13 @@ SVG over and under it.
 
 #### The round trip
 
-The round trip split into running, dwell, turning and waiting,
+The line length shows half the distance traveled out and back, or the whole lap on an open line
+where neither end turns back. A loop shows one lap, averaging the two distances when run both ways.
+Dwell at stops includes stops served only on the return and ends where trains carry on.
+Turning at the ends counts only the ends
+where trains turn back and disappears when there are none.
+
+The round trip splits into running, dwell, turning and waiting,
   naming where it waits most [T-031]. Time following slower trains on shared track is its own row,
   "Behind slower trains", apart from "Waiting at busy track", and its places name the line ahead
   ("Behind J trains") [T-1924]. Time standing at passing tracks for faster trains is
@@ -605,11 +623,9 @@ The round trip split into running, dwell, turning and waiting,
   largest three; places under 0.5 s are left out. Station upgrades for the whole line (passing
   tracks, parking and the rest) are bought in the line's crowding and upgrades panel (its Crowding button); the line view has no
   buttons of its own for them [T-5326]. A **loop** [T-798] has a Direction row first, a segmented
-  One way (hover "The way the route was drawn") or Both ways [T-2981], Both ways greyed out with the hover "Part of this
-  loop's track runs one way" while one-way track lets it around only one way [T-3835], then its lap (one way around, both ways the longer way's)
+  One way (hover "The way the route was drawn") or Both ways [T-2981], then its lap (one way around, both ways the longer way's)
   in place of the round trip, split the same way, with no turning row for a circle and "Turning at
-  the end" for a balloon; its average speed is once round over the lap (a balloon's less its
-  turning); run both ways, its trains steppers move by 2 and the count's hover says how many run each way; the
+  the end" for a balloon. Run both ways, its trains steppers move by 2 and the count's hover says how many run each way; the
   stop count under the name counts the first stop once.
   **Top speed** [T-2987]: a rail line's panel has, under the round trip block, a
   "Top speed" row with the fastest its trains reach on the route (the most of `line_stretch_speeds`' reached
@@ -666,7 +682,7 @@ check `checks/t1791-layout.mjs`; notes/T-1809.md] A line group's panel, opened f
 row and the group name in a line panel. Stops are edited in its diagram (below); the
 line panel's own remove button works as before.
 
-- **Title**: the group's bullet, large, its name and Show on the map (all its lines' stops). A
+- **Title**: the group's large bullet, its name, the rename pencil (R) and Show on the map (all its lines' stops). A
   click on the bullet (hover "Edit the name, bullet and colour (double click also opens it)") opens
   the editor as a line's badge does: the name box (the oldest line's name typed back clears it),
   a Bullet box (its placeholder the text from the name; blank gives the name's text back; Enter or
@@ -885,8 +901,7 @@ order, kept and dropped as the Lines tab's is [T-1813]. Riders follows the rider
   is boardings in the past 24 hours. Its hovers, header and footer say which. The scope
   toggle, distance column and name filter are the Lines tab's (above), a row kept when its complex's name or a
   member's holds what is typed ("No stations match." when none does); the footer reads "N of M stations" when
-  only the viewed place is listed. The first 80 rows are drawn when the tab opens, and 160 more each
-  time the list's end comes within 400 px of view as it scrolls [T-1200]. A row is a station complex [T-530] (the button "Show stations separately" beside the place toggle, off at each load, gives each station its own row, T-2788): the name of its member with
+  only the viewed place is listed. A row is a station complex [T-530] (the button "Show stations separately" beside the place toggle, off at each load, gives each station its own row, T-2788): the name of its member with
   the most lines, every line stopping at any member, riders summed over the members, and a
   click selects the complex as a click on the map does and a double click also moves the map to
   that member, to zoom 14 or closer so its platform boxes show [T-569]; a station on its own is its own row, and
@@ -968,7 +983,7 @@ order, kept and dropped as the Lines tab's is [T-1813]. Riders follows the rider
   track", "Two way track"), each track's stopping lines as bullets at its right end. A mouse click selects the
   track. Both strokes of a passing loop select the same single track [T-6448]. On other tracks,
   tap a stroke on a phone to open the directions box. With a mouse, right-click to flip, Shift-click to switch
-  between one-way and two-way, or Shift-right-click to restore automatic direction where available [T-6389, T-6429]. If a track
+  between one-way and two-way, or Alt-click (Option-click on Mac) to restore automatic direction where available [T-6389, T-6429]. If a track
   runs both ways until Construct, its stroke stays grey and the box edits its planned direction.
   A platform is a grey block
   beside its track (hover "Click to remove the platform"), a place one could go a dashed box ("Click to add a

@@ -39,7 +39,7 @@ def target_data(cc):
 
 def load(cc, root=ROOT):
     target = target_data(cc)
-    if set(target["packs"]) != set(registered(cc, root)):
+    if "pairs" in target and set(target["packs"]) != set(registered(cc, root)):
         raise ValueError(f"{cc} registered packs changed, run census_targets/write.py {cc.lower()} again")
     return target
 
@@ -52,6 +52,10 @@ def away_share(pid):
     if cfg.get("at_home"):
         # Japan's table already separates workers whose workplace is home.
         return 1 - cfg["telework"]
+    if work_from_home.listed(cfg.get("iso2")):
+        # this census places home workers at their workplace, but a farm or family worker's workplace is home, so the
+        # pack's share would take them out of a figure that never had them
+        raise ValueError(f"{pid}: a census counting home workers needs the pack's farm and family share stored apart")
     commute = read(Path(build_city.PACKS) / f"{pid}.json")["commute"]
     share = commute.get("region_share")
     return 1 - (work_from_home.share(cfg) if share is None else share)

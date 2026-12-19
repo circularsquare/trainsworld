@@ -8,7 +8,7 @@
 
 import init, { set_heap_step, TrackApi } from "../wasm/track/sim"; // the track model only (T-051)
 import { initWasm } from "./wasmInit";
-import { anchor, anchorShift, makeAnchor, setAnchor } from "../map/geo";
+import { anchor, makeAnchor, setAnchor } from "../map/geo";
 import { isCity, zonesTouching } from "../game/cities";
 import { setDataBase } from "../game/dataBase";
 import { dataFilesFrom } from "../game/dataFiles";
@@ -29,6 +29,7 @@ import { stampAll } from "./cloud";
 import { loadFailKey } from "../game/loadText";
 import { autosave, bindSlots, CLOUD_RETRY_MS, initSlotChannel, notePasted, stay, cloudFlush, cloudKick, cloudUp, heldFrom, heldNew, hold, intoNewSlot, intoView, leave, letGoSlot, manageSlot, markEdited, noteUnsaved, pendingGame, pendingName, publishSlots, saveConverted, saves } from "./slots";
 import { setBetaChannel } from "../game/trackBuild";
+import { setPublished } from "../game/localExtras";
 import { rowsFirst } from "./clockWordLines";
 import { TRAITS } from "./editTraits";
 import { bookCharge, buildSnapshot, demandState, editSteps, groundK, nameOnly, scheduleSnapshot, sendTrips, stationsMoved, stepBoarding, turnHour } from "./clockDemand";
@@ -37,15 +38,15 @@ import { newLineFare, pinFareRef, tidyLineFares, tidyStationFares } from "./cloc
 import { dropKeptSuperseded, EARLY_WAIT_MS, followUp, followUpState, goesAhead, guardedFollowUp, HOLD_MS, holdCapped, holdLimitMs, isPreview, isServiceOp, jumpsAhead, keepUntilState, later, passesFollowUp, rowsOwed, sendStale, settleOwedNow, stale, standAside, startNow, takeForced, waitForState, waitsFollowUp, Waiting, whenStateWent } from "./clockFollowUp";
 import { blocksIn, blueprintPolylines, ensureBlocks, ensureMasks, ensureStreets, fetchWater, groundForBlueprint, groundState, masksComplete, masksForClip, masksIn, nodePoints, pumpBlocks, retryGroundNow, roadFeed, roadsUnder, routePoints, terrainIndexIntoModel, tintSent, VIEW_MARGIN_M, VIEW_SPAN_M, wakeStale, withMasks, worldWaterIntoModel, zonesOfPoints } from "./clockGround";
 import { STATION_PICK_HEADER, STATION_PICK_STRIDE } from "./infoRows";
-import { edgeDrawn, forget, forgetDrawn, game, mainState, planeToLocal, previewMarkRows, restart, rowsCanGo, sendHome, sendOpened, sendRows, sendState, SHIFT_REACH, SHIFTS_EXACT } from "./clockMain";
+import { forget, game, mainState, planeToLocal, previewMarkRows, redrawNetwork, restart, rowsCanGo, sendHome, sendOpened, sendRows, sendState } from "./clockMain";
 import { bookTrains, canSettle, gameNow, regionEntries, sendCash, sendMoney,serviceLeadS, settle, todayState } from "./clockMoney";
 import { afterLoadPanic, EDIT_UNDONE, failInPlace, kept, keepIfDue, noteApplied, noteUnjournalled, quiet, isPanic, keep, MODEL_DOWN, MODEL_RESTORED, newModel, openFailReason, panicDetail, panicLater, panicNow, panicState, panicWhy, recover, repairPending, SAVE_PANIC, stopModel } from "./clockPanic";
 import { wordAfter, wordBefore } from "./clockWord";
-import { mapPatch, patchesBuilt, patchMiss, touchedSinceRead } from "./clockPatch";
+import { mapPatch, namePatch, patchMiss, sendOutside } from "./clockPatch";
 import { routeEnded, runEnds } from "./clockRunEnds";
 import { nameArrived, nameOwed, nameOwedStations, placedNameless, withName } from "./clockNames";
-import { postCfg, postDiagram, posted, postWhole, sender } from "./clockPost";
-import { AUTOSAVE_MS, cs, lapped, lappedAsync, waitedFor, wallNow, frameSpec, freezeCheckpoint, heldCharges, loadHolidays, loanOp, mode, outlinesGot, outlinesIn, packLocal, peakC, placeLineCountries, pricesOf, queueStop, send, setMode, type StopClick, syncHolidays, withModded } from "./clockState";
+import { postCfg, postDiagram, posted, postWhole } from "./clockPost";
+import { AUTOSAVE_MS, cs, editWaitsBehind, lapped, lappedAsync, waitedFor, wallNow, frameSpec, freezeCheckpoint, heldCharges, loadHolidays, loanOp, mode, outlinesGot, outlinesIn, packLocal, peakC, placeLineCountries, pricesOf, queueStop, send, setMode, type StopClick, syncHolidays, withModded } from "./clockState";
 import { isRoomMade, loadGame, newGame, outOfRoom, roomFor, roomIsMade, saveBytes, setNewGame, setThumbShade, slotSummary, startClock, whole } from "./clockSaveOpen";
 import { handleQuery } from "./clockQueries";
 import { startInvariants } from "./clockInvariants";
@@ -114,17 +115,6 @@ let rowsGen = 0;
 function rowsSoon() {
   const gen = ++rowsGen;
   setTimeout(() => { cs.messages = cs.messages.then(() => { if (gen === rowsGen) rowsOwed(); }).catch((err) => queueError(err, "edit follow-up")); }, 0); // i18n-ignore
-}
-/** T-4442: a station name's patch for the tools' map, a task later through the queue: an edit sent meanwhile (the next
- * click, often right behind the name) goes first instead of waiting for the patch, which reads the model's sets whole; its
- * own patch carries the name (an edit's holds everything touched since the last state read), so this one is then not
- * sent, nor when a state read since holds it */
-function namePatchSoon() {
-  const g = game, at = patchesBuilt();
-  setTimeout(() => { cs.messages = cs.messages.then(() => {
-    if (g !== game || !cs.api || patchesBuilt() !== at || !touchedSinceRead(cs.api)) return;
-    lapped("name patch", () => { const patch = mapPatch(cs.api!); send({ kind: "outside", ...(patch ? { patch } : {}) }); }); // i18n-ignore: diagnostics, not shown to players
-  }).catch((err) => queueError(err, "edit follow-up")); }, 0); // i18n-ignore
 }
 // T-4272: demand's results kept while a follow-up waited go into the queue, in order, once none waits; one from a game no
 // longer in hand is dropped (the message that ran the follow-up may open another, whose restart clears riders)
@@ -205,7 +195,9 @@ onmessage = (e: MessageEvent<ToClock>) => {
   if (msg.kind === "stationName") nameArrived(msg.ticket, msg.name, msg.game);
   enqueue(msg);
 };
-function enqueue(msg: ToClock, keptGame?: number) {
+// trackVersion also advances on refusal, when a stationary ghost still needs its verdict.
+let successfulEdits = 0;
+function enqueue(msg: ToClock, keptGame?: number, previewAtEdit?: number) {
   let clicks: StopClick[] | undefined;
   if (msg.kind === "edit") {
     if (msg.rows && msg.op.op === "toggleStop") {
@@ -214,11 +206,13 @@ function enqueue(msg: ToClock, keptGame?: number) {
     } else cs.waitingStop = undefined;
     cs.editsQueued++;
   }
-  cs.messages = cs.messages.then(() => {
+  cs.messages = cs.messages.then(async () => {
     if (msg.kind === "edit") cs.editsQueued--;
     if (clicks && clicks === cs.waitingStop) cs.waitingStop = undefined;
     if (clicks && clicks.length > 1) return processStops(clicks);
-    if (keptGame !== undefined && keptGame !== game) return failAnswer(msg, []);
+    if ((keptGame !== undefined && keptGame !== game) ||
+        (previewAtEdit !== undefined && previewAtEdit !== successfulEdits)) return failAnswer(msg, []);
+    if (msg.kind === "previewStation" && await editWaitsBehind()) return enqueue(msg, game, successfulEdits);
     return lappedAsync(msgLap(msg), () => processMessage(msg));
   }).then(pumpBlocks).catch(err => queueError(err, msgLap(msg)));
 }
@@ -256,6 +250,7 @@ async function processMessage(msg: ToClock) {
 async function dispatch(msg: ToClock) {
   msgBegan = wallNow();
   if (msg.kind === "init") {
+    setPublished(!!msg.published);
     if (msg.beta !== undefined) setBetaChannel(msg.beta);
     initSlotChannel();
     if (msg.patch) postCfg.patchMode = msg.patch;
@@ -628,12 +623,16 @@ function runSetting(op: EditOp): Setting {
 /** An edit with `ownState`: it posts its own money or state and answers at once, after any follow-up */
 function settingEdit(seq: number, op: EditOp) {
   const t = TRAITS[op.op], s = runSetting(op);
+  cs.changes++;
   if (s.ok) {
     plainWord(seq, !s.drawn);
     markEdited();
     if (s.charge > 0) bookCharge(seq, s.charge, 0);
     if (s.tidied) forget();
-    if (s.drawn) sendState();
+    if (s.drawn) {
+      successfulEdits++;
+      sendState();
+    }
     if (!s.drawn || s.tidied) sendMoney();
     if (t.snapshot) scheduleSnapshot("edit " + op.op);
     if (t.journal === "kept") keep();
@@ -706,6 +705,7 @@ async function handleEdit(msg: Extract<ToClock, { kind: "edit" }>) {
     return;
   }
   const applyN = noteApplied(), appliedAt = gameNow();
+  cs.changes++;
   // T-4272: trains owed services needed, bought as the edit began (their services worked out first)
   bookTrains(a.take_trains_bought());
   const moved = a.take_service_moved();
@@ -736,17 +736,21 @@ async function handleEdit(msg: Extract<ToClock, { kind: "edit" }>) {
   // Capture refusal issues synchronously before `later()` yields so a preview in between cannot clobber them.
   const editIssues = r === 0 ? why ?? [] : r === INSERT_REFUSED ? ["InsertStop"] : r === DROP_REFUSED ? ["DropStop"] : r === VIA_REFUSED ? viaWhy() : r === MOVE_REFUSED && why ? why : r === CLIP_NEWER ? ["ClipNewer"] : r === CLIP_UNREADABLE ? ["ClipUnreadable"] : r === CLIP_GONE ? ["ClipGone"] : issues(); // i18n-ignore
   for (const v of editViolations(msg.op.op, msg.seq, r, editIssues, skipped)) invariants.event(v);
-  // T-5054 / T-5055: capture pending crossover offer synchronously (manual unreachable offer when r !== 0, or detour offer when r === 0)
-  let crossoverOffer: { line: number; count: number; price: number; verts: number[]; savedS?: number } | undefined;
-  if ((r !== 0 && editIssues.some((k) => k.startsWith("NeedCrossovers:"))) || r === 0) {
+  // The first read can search for a shorter route. Post the line first, but read before yielding to another edit.
+  const readOffer = () => {
+    if (r !== 0 && !editIssues.some((k) => k.startsWith("NeedCrossovers:"))) return;
     const info = a.crossover_offer_info();
     const savedS = a.crossover_offer_saved_s();
-    if (info.length >= 3 && (r !== 0 || savedS > 0)) {
-      crossoverOffer = { line: info[0], count: info[1], price: info[2], verts: Array.from(a.crossover_offer_verts()), ...(savedS > 0 ? { savedS } : {}) };
-    }
-  }
+    if (info.length < 3 || (r === 0 && !(savedS > 0))) return;
+    return { line: info[0], count: info[1], price: info[2], verts: Array.from(a.crossover_offer_verts()), ...(savedS > 0 ? { savedS } : {}) };
+  };
+  let crossoverOffer: ReturnType<typeof readOffer>;
   const answer = (early?: boolean) => send({ kind: "edited", seq, ok: r === 0, issues: editIssues, charge, line, node, paid: paidFor(op), skipped, pasted, crossovers, crossoverOffer, autoSpaceWhy, ms: { apply: tB - tA, ...cs.timing, ...forced, ...waited, total: performance.now() - tA }, early }); // i18n-ignore
-  if (r !== 0 && !dirty) return answer();
+  if (r !== 0 && !dirty) {
+    crossoverOffer = readOffer();
+    return answer();
+  }
+  if (r === 0) successfulEdits++;
   placedNameless(a, msg.op, game);
   // T-4145: what the page can show of the edit, before its rows and network (a stop click's line path, T-4114)
   // T-4170: and whether a network follows (`later`'s `net` below: none for a service edit or a rename sent as rows)
@@ -757,11 +761,12 @@ async function handleEdit(msg: Extract<ToClock, { kind: "edit" }>) {
   // follow at once)
   const tP = performance.now();
   let settled = false;
-  const patch = service || named || msg.rows ? undefined : mapPatch(a, [], TRAITS[op.op].lineStops ? undefined : () => { settled = settleOwedNow(); });
+  const patch = service || named || msg.rows ? undefined : mapPatch(a, [], TRAITS[op.op].lineStops ? undefined : () => { settled = settleOwedNow(); }, cs.timing);
   cs.timing.patch = performance.now() - tP;
   if (!patch) cs.timing.noPatch = 1;
   if (import.meta.env.DEV && !patch && !service && !named && !msg.rows) console.debug(`T-4214: no patch for ${op.op}: ${patchMiss}`);
   send({ kind: "applied", seq, word, ...(noNet ? { noNet: true as const } : {}), ...(patch ? { patch } : {}) });
+  crossoverOffer = readOffer();
   markEdited();
   if (line !== undefined) { newLineShape(op, line); newLineFare(op, line); }
   // T-3581: a line deleted or brought back by an undo or redo has its fare multiple dropped or given back in the
@@ -819,7 +824,12 @@ async function handleEdit(msg: Extract<ToClock, { kind: "edit" }>) {
     if (charge > 0) saves.due = true;
   };
   const waiting: Waiting = { shareRows, owes: () => !answered || shares, worldSent: () => { shares = false; if (!answered) { answered = true; answer(); } } };
-  later({ net: !service && !(renamed && named), name: renamed && named, service, effectiveAt, trips, early, at: tA }, rest, () => { if (!answered) { answered = true; failAnswer(msg); } }, waiting, early ? EARLY_WAIT_MS : 0,
+  const fail = () => {
+    // An early answer can still leave clicks waiting for this edit's network.
+    if (answered) send({ kind: "networkAbandoned", seq: msg.seq });
+    else { answered = true; failAnswer(msg); }
+  };
+  later({ net: !service && !(renamed && named), name: renamed && named, service, effectiveAt, trips, path: !!msg.rows || shareRows, early, at: tA }, rest, fail, waiting, early ? EARLY_WAIT_MS : 0,
   // the boarding account's lines the edit moved (~1.5 ms a line; a train count on New York's
   // real save moves ~90 of them), a few a task, so a ghost asked meanwhile waits for one step;
   // a service edit's first step only before its state (T-3655)
@@ -957,7 +967,6 @@ const MESSAGE_HANDLERS: MessageHandlers = {
   sandbox: () => {
     if (mode === "sandbox") return;
     setMode("sandbox");
-    cs.guide = undefined;
     markEdited();
     sendMoney();
     void autosave(); // the slot's card shows the mark at once
@@ -971,13 +980,13 @@ const MESSAGE_HANDLERS: MessageHandlers = {
     send({ kind: "copied", seq: msg.seq, ok, left, why });
   },
   stationName: (msg) => {
-    // T-4214: stations placed before their name came take it now, in the state their edit's follow-up sends (it goes ahead
-    // of that state, `goesAhead`), or in a rows state of its own once that state went; the tools' map a task later
-    // (`namePatchSoon`)
-    if (msg.game !== game || !nameOwedStations(cs.api!, msg.ticket, msg.name, game)) return;
+    const api = cs.api!;
+    if (msg.game !== game || !nameOwedStations(api, msg.ticket, msg.name, game).length) return;
     markEdited();
-    namePatchSoon();
-    later({ net: false, name: true, service: false, trips: false, early: false, at: performance.now() }, keep, () => {}, null, 0);
+    lapped("name patch", () => { // i18n-ignore: diagnostics, not shown to players
+      sendOutside(namePatch(api));
+    });
+    later({ net: false, name: true, service: false, trips: false, path: false, early: false, at: performance.now() }, keep, () => {}, null, 0);
   },
   demandFeed: takeFeed,
   achieve: (msg) => {
@@ -993,11 +1002,10 @@ const MESSAGE_HANDLERS: MessageHandlers = {
     }
   },
   guide: (msg) => {
-    if (mode !== "sandbox") { // T-1835: Settings can start the guide in a game saved without one
-      cs.guide = msg.guide;
-      saves.dirty = true;
-      sendMoney();
-    }
+    // T-1835: Settings can start the guide in a game saved without one
+    cs.guide = msg.guide;
+    saves.dirty = true;
+    sendMoney();
   },
   home: (msg) => {
     cs.home = msg.home ?? undefined;
@@ -1141,21 +1149,10 @@ const MESSAGE_HANDLERS: MessageHandlers = {
   },
   anchor: (msg) => {
     // the view travelled far (T-307): every drawn position again, relative to the new anchor
-    if (msg.version !== anchor().version) {
-      // T-1170: the drawn pieces move over, unless the move is too far for float32 to keep them
-      // within a few centimetres there; laid exactly again every SHIFTS_EXACT moves
-      const to = makeAnchor(msg.lng, msg.lat, msg.version), [dx, dy] = anchorShift(anchor(), to);
-      // (`?patch=check` keeps every build exact, as its T-1029 check compares them with fresh ones)
-      if (postCfg.patchMode !== "check" && (++mainState.anchorMoves) % SHIFTS_EXACT && Math.max(Math.abs(dx), Math.abs(dy)) < SHIFT_REACH) mainState.shiftFrom ??= anchor();
-      else mainState.shiftFrom = null;
-      setAnchor(to);
-      // T-1170: only positions are in local units; the rows hold none, so they stay as posted and
-      // the page keeps its world's rows (labels, complexes and the rest are not rebuilt)
-      mainState.shiftWas = mainState.shiftFrom ? new Map(edgeDrawn) : new Map();
-      forgetDrawn();
-      posted.net = null;
-      sender.forget();
-      sendState();
+    if (msg.version > anchor().version) {
+      cs.timing = {};
+      setAnchor(makeAnchor(msg.lng, msg.lat, msg.version));
+      redrawNetwork();
     }
   },
 };
@@ -1212,7 +1209,7 @@ function platformWayLocal(raw: Float64Array): Float32Array | undefined {
   if (raw.length <= ptBase + 1) return undefined;
   // T-5827: offsets from a point of the way itself, as world positions (millions of m) lose 0.5 m in float32
   const cx = raw[ptBase], cy = raw[ptBase + 1];
-  const wl = platformWayLine(raw, cx, cy, groundK(cy));
+  const wl = platformWayLine(raw, cx, cy, groundK(cy))?.line;
   if (!wl) return undefined;
   const midIdx = ((PLATFORM_POINTS - 1) >> 1) * 2;
   const [mx, my] = packLocal(cx + wl[midIdx], cy + wl[midIdx + 1]);

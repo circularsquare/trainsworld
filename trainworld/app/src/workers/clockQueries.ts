@@ -7,7 +7,8 @@ import { busQuoteLL, complexOfNodes } from "./clockDemand";
 import { addTrackAnswer, buildingQuoteAnswer, rebuildQuoteAnswer, removalSpansAnswer } from "./clockEdits";
 import { fetchWater, fetchWaterDepth, quoteGroundIn, WaterRaster, zonesOfPoints } from "./clockGround";
 import { linesPeriods, today } from "./clockMoney";
-import { cs, packLngLat, send } from "./clockState";
+import { cs, editWaitsBehind, packLngLat, send, worldXY } from "./clockState";
+import { LINE_PT_STRIDE, LINE_STRIDE, packed, pathTail } from "./railPolylines";
 
 type QueryMsg = Extract<ToClock, { kind: "query" }>;
 type SyncQuery = Exclude<QueryMsg["q"], { what: "lineProfile" }>;
@@ -15,15 +16,32 @@ type QueryHandlers = {
   [W in SyncQuery["what"]]: (a: TrackApi, q: Extract<SyncQuery, { what: W }>) => Float64Array;
 };
 
+function tailToWorld(data: Float64Array, prefix: number): Float64Array {
+  const tail = pathTail(data, prefix);
+  if (!tail || !tail.rows.length) return data;
+  const rows = tail.rows, p = packed(rows, LINE_STRIDE, LINE_PT_STRIDE);
+  for (let i = p.pt(0); i + 1 < rows.length; i += LINE_PT_STRIDE) {
+    const [x, y] = worldXY(rows[i], rows[i + 1]);
+    rows[i] = x;
+    rows[i + 1] = y;
+  }
+  return data;
+}
+
 const QUERY_HANDLERS: QueryHandlers = {
-  clickPath: (a, q) => a.click_path(q.line, q.station),
+  viaPath: (a, q) => tailToWorld(a.via_path(q.line, q.edge, q.slot, q.at), 3),
+  clickPath: (a, q) => tailToWorld(a.click_path(q.line, q.station), 3),
   stopTiers: (a, q) => a.stop_tiers(q.line),
   markerTiers: (a, q) => a.marker_tiers(q.line),
   loopTiers: (a, q) => a.loop_tiers(q.line),
+  linePlatformsAgainst: (a, q) => a.line_platforms_against(q.line),
   linePlatforms: (a, q) => a.line_platforms(q.line),
   linePlatformUsers: (a, q) => new Float64Array(a.line_platform_users(q.line)),
   linePlatformVisits: (a, q) => new Float64Array(a.line_platform_visits(q.line)),
-  platformReach: (a, q) => a.platform_reach_at(q.line, q.station, q.side, q.place),
+  platformReach: (a, q) => {
+    const d = a.platform_reach_at(q.line, q.station, q.side, q.place, !!q.path);
+    return q.path ? tailToWorld(d, 6) : d;
+  },
   routeFaults: (a, q) => a.route_faults(new Uint32Array(q.lines), new Uint32Array(q.stations)),
   passedStations: (a, q) => a.passed_stations(q.line),
   droppableCrossovers: (a, q) => new Float64Array(a.droppable_crossovers(q.line)),
@@ -85,8 +103,14 @@ const QUERY_HANDLERS: QueryHandlers = {
   blueprintQuote: (a) => new Float64Array([+quoteGroundIn(), ...a.blueprint_cost_items()]),
   blueprintPieces: (a) => Float64Array.from(a.blueprint_piece_costs()),
   movePlanGroups: (a) => Float64Array.from(a.move_plan_groups()),
-  movePlanGroupCost: (a, q) => Float64Array.of(a.move_plan_group_cost(q.root)),
-  lineCost: (a, q) => new Float64Array([+quoteGroundIn(), a.line_build_cost(q.line), a.line_train_cost(q.line), ...a.line_plan_info(q.line)]),
+  constructCost: (a, { target, id }) => {
+    const ready = +quoteGroundIn();
+    switch (target) {
+      case "line": return Float64Array.of(ready, ...a.line_costs(id), ...a.line_plan_info(id));
+      case "piece": return Float64Array.of(ready, a.piece_construct_cost(id));
+      case "move": return Float64Array.of(ready, a.move_plan_group_cost(id));
+    }
+  },
   buildingQuote: (_a, q) => buildingQuoteAnswer(q.id, q.corners),
   lineWaits: (a, q) => a.line_waits_in(q.line, q.period),
   lineDelays: (a, q) => a.line_delays_in(q.line, q.period),
@@ -95,10 +119,8 @@ const QUERY_HANDLERS: QueryHandlers = {
 
 export async function handleQuery(msg: QueryMsg) {
   const q = msg.q;
-  if (q.what === "loopTiers") {
-    // The promise queue can drain before onmessage gets the next click already posted by the page.
-    if (!cs.editsQueued) await new Promise<void>((resolve) => setTimeout(resolve, 0));
-    if (cs.editsQueued) return send({ kind: "answer", seq: msg.seq, skipped: true, data: new Float64Array(0) });
+  if (q.what === "loopTiers" && await editWaitsBehind()) {
+    return send({ kind: "answer", seq: msg.seq, skipped: true, data: new Float64Array(0) });
   }
   const a = cs.api!;
   if (q.what === "lineProfile") {

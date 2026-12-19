@@ -4,6 +4,12 @@ use super::*;
 use crate::track::compile::{WAY_AB, WAY_BA};
 use crate::track::net::PlatformAt;
 
+/// Default running way (`compile::default_way`: 1 a to b, 2 b to a, 3 both) for slot `slot` of an `n`-track bundle.
+#[wasm_bindgen]
+pub fn default_track_way(n: usize, slot: usize, right_hand: bool) -> u8 {
+    crate::track::compile::default_way(n, slot, right_hand)
+}
+
 #[wasm_bindgen]
 impl TrackApi {
     /// An edge's one-way flag as the player set it: 0 not set, 1 a to b only, 2 b to a only, 3 both
@@ -33,27 +39,16 @@ impl TrackApi {
         (0..n.edge_count() as u32).filter(|&e| n.edge_ok(e) && n.edge_way(e) != 0).flat_map(|e| [e, n.edge_way(e) as u32]).collect()
     }
 
-    /// T-3137 / T-5172: single track's joins that count (`Network::join_away`, or `Join::Link` meeting 2+ tracks),
+    /// T-3137 / T-5172: single track's joins that count (`Network::edge_join_code`),
     /// as pairs: edge, its end a's code plus 4 x its end b's (1 left, 2 right, 3 linked).
     pub fn join_edges(&self) -> Vec<u32> {
         let n = &self.w.net;
-        let counted = |e: u32, which: u32| {
-            let c = e << 1 | which;
-            if n.side_join_applies(c) {
-                n.end_join(c).code() as u32
-            } else if n.end_join(c) == Join::Link && n.join_applies(c) {
-                3
-            } else {
-                0
-            }
-        };
-        (0..n.edge_count() as u32).filter(|&e| n.edge_ok(e) && n.edge_tracks[e as usize] == 1).map(|e| (e, counted(e, 0) | counted(e, 1) << 2)).filter(|x| x.1 != 0).flat_map(|(e, j)| [e, j]).collect()
+        (0..n.edge_count() as u32).map(|e| (e, n.edge_join_code(e))).filter(|x| x.1 != 0).flat_map(|(e, j)| [e, j]).collect()
     }
 
     /// Set single track to run one way (`dir` 1 a to b, 2 b to a), both ways (3), or the way its run
-    /// takes by itself (0). Free and one undoable edit: the lines that ran the other way through it
-    /// take another way through the same stops in the same edit, and it is refused (`OneWayNoWay`)
-    /// when one has none.
+    /// takes by itself (0). Joins stay as laid. Free and one undoable edit: the lines that ran the other way through it
+    /// take another way through the same stops in the same edit, or show broken when they have none.
     pub fn set_edge_oneway(&mut self, edge: u32, dir: u8) -> u32 {
         self.set_edges_oneway(&[edge], &[dir])
     }
@@ -68,7 +63,7 @@ impl TrackApi {
     /// T-4038: track `slots[k]` (from the left looking a to b) of piece `edges[k]` set to run `ways[k]` (1 a to b, 2 b
     /// to a, 3 both, 0 its default: single track's automatic way, a bundle's by the running side), the way spread
     /// along that track to the nearest branch points as single track's is (`spread_ways`). One undoable edit; lines
-    /// are moved or the edit refused as `set_edges_oneway`'s are; a station where pieces of two track counts meet that
+    /// reroute or show broken as `set_edges_oneway`'s are; a station where pieces of two track counts meet that
     /// would have two tracks running one way moves onto the piece with more tracks (T-4877). Free, as any way (T-4520).
     pub fn set_tracks_way(&mut self, edges: &[u32], slots: &[u8], ways: &[u8]) -> u32 {
         let set = zip3(edges, slots, ways);
@@ -106,7 +101,7 @@ impl TrackApi {
 
     /// T-3957: the track in slot `slots[k]` of each double track piece `edges[k]` removed, in one undoable edit: each
     /// piece is single track after, running its other track's way. The lines on a removed track take another way
-    /// through their stops, and it is refused (`OneWayNoWay`) when one has none. Constructed track gives nothing back,
+    /// through their stops, or show broken when they have none. Constructed track gives nothing back,
     /// as any removal. T-4038: by slot, since two tracks of a piece may run one way.
     pub fn delete_tracks(&mut self, edges: &[u32], slots: &[u8]) -> u32 {
         self.delete_track_parts(edges, slots, &[])
@@ -198,7 +193,7 @@ impl TrackApi {
             if anchor != Some(e) || !t.slots.iter().all(|&s| place(e, s).map_or(true, |q| drop && gone.contains(&q))) {
                 continue;
             }
-            let i = net.anchors_by_record(e).iter().position(|x| x.0 == at).unwrap_or(0) as u32;
+            let i = net.pick_cuts(e).iter().position(|x| x.0 == at).unwrap_or(0) as u32;
             if let Some(ks) = t.parts.as_mut().filter(|ks| ks.iter().any(|&k| k == i || k == i + 1)) {
                 ks.extend([i, i + 1]);
                 ks.sort_unstable();
@@ -283,18 +278,9 @@ pub(super) fn effect_rows(rows: &[crate::track::world::LineImpact]) -> Vec<f64> 
 }
 
 impl TrackApi {
-    /// T-4949, T-4914, T-6111, T-6146, T-6150: the pairs a way change needs at the junctions it reaches.
-    /// - Bundles: each track of `ops`' pieces whose way changes is paired at each of its ends with the ends across that
-    ///   `Auto` connects there (ways aside, as `convert_node` pairs: `pair_window` — rank to rank onto a same-count 2+
-    ///   piece, flush 1-to-1 window onto a branch beside a continuing wider piece, and centred fan at a taper, none
-    ///   beside stored pairs between different-count 2+ pieces).
-    /// - Singles (T-4914, T-6146): where One way moves a single track's join to the other track of a 2+ track piece across a
-    ///   converted node, move that end's pair to the partner/matching-way track on that piece too, except a non-linked
-    ///   single beside a piece that carries on (R12, R13: `beside_through`), which stays on its drawn track.
+    /// A single laid with a picked direction joins the track carrying it.
     pub(super) fn way_conns(&self, ops: &[Op]) -> Vec<Op> {
         let net = &self.w.net;
-        let rh = net.right_hand;
-        let mut changed: Vec<(u32, u32)> = vec![];
         let mut moved_singles: Vec<(u32, u32, usize, u32, bool, bool)> = vec![];
         for op in ops {
             let Op::Edge { id, data: Some(d) } = op else { continue };
@@ -312,52 +298,17 @@ impl TrackApi {
                         }
                     }
                 }
-                continue;
-            }
-            let recs = net.edge_recs[*id as usize].recs();
-            let (was, now) = (net.edge_recs[*id as usize].run_ways(rh), d.tracks.run_ways(rh));
-            for slot in (0..recs.len()).filter(|&s| was[s] != now[s] && recs[s].key == d.tracks.recs()[s].key) {
-                for w in 0..2usize {
-                    if recs[slot].end[w] != 0 {
-                        changed.push((net.end_node(*id, w as u32), recs[slot].end[w]));
-                    }
-                }
             }
         }
-        changed.sort_unstable();
-        changed.dedup();
-        let mut nodes: Vec<u32> = changed.iter().map(|x| x.0).chain(moved_singles.iter().map(|x| x.0)).collect();
+        let mut nodes: Vec<u32> = moved_singles.iter().map(|x| x.0).collect();
         nodes.sort_unstable();
         nodes.dedup();
-        let ways_of = |e: u32| -> Vec<u8> {
-            ops.iter()
-                .rev()
-                .find_map(|o| match o {
-                    Op::Edge { id, data: Some(d) } if *id == e && d.tracks.n() >= 2 => Some(d.tracks.run_ways(rh)),
-                    _ => None,
-                })
-                .unwrap_or_else(|| net.slot_ways(e))
-        };
         let mut out = vec![];
         for node in nodes {
             let orig = net.conns_at(node);
             let mut conns = orig.to_vec();
             let ends = net.node_ends(node);
-            let at: Vec<_> = ends.iter().map(|x| x.at).collect();
             let p = &net.node_ports[node as usize];
-            let mine: Vec<u32> = changed.iter().filter(|x| x.0 == node).map(|x| x.1).collect();
-            if !mine.is_empty() {
-                let auto = net.connector(node, p, &at, false);
-                for a in (0..at.len()).filter(|&a| mine.contains(&at[a].id)) {
-                    for b in (0..at.len()).filter(|&b| at[b].id != 0 && auto(a, b)) {
-                        // T-6551 (R13): never add Auto pairs between two 2+ pieces when changing direction.
-                        if net.edge_tracks[ends[a].edge as usize] >= 2 && net.edge_tracks[ends[b].edge as usize] >= 2 {
-                            continue;
-                        }
-                        conns.push((at[a].id.min(at[b].id), at[a].id.max(at[b].id)));
-                    }
-                }
-            }
             for &(_, edge, w, end_id, away, is_link) in moved_singles.iter().filter(|x| x.0 == node) {
                 if is_link && net.is_crossover_single(edge) {
                     continue;
@@ -381,7 +332,7 @@ impl TrackApi {
                 pieces.sort_unstable();
                 pieces.dedup();
                 for pe in pieces {
-                    let ways = ways_of(pe);
+                    let ways = net.slot_ways(pe);
                     let fits = |x: &crate::track::net::conns::NodeEnd| {
                         if x.at.loose || x.at.id == 0 {
                             return false;
@@ -453,20 +404,12 @@ impl TrackApi {
             };
             let d = &mut pieces[k].1;
             if d.tracks.n() == 1 || !tracks {
-                set_way(net, edge, d, way);
+                d.tracks.set_way(way);
             } else {
                 d.tracks.set_slot_way(slot as usize, way, net.right_hand);
             }
         }
-        let ops: Vec<Op> = pieces.into_iter().map(|(id, d)| Op::Edge { id, data: Some(d) }).collect();
-        Ok(self.way_op(ops))
-    }
-
-    /// Build the way-change op (`ops` + `way_conns`) without running a trial; the edit's own pass computes impact.
-    pub(super) fn way_op(&self, mut ops: Vec<Op>) -> Op {
-        let conns = self.way_conns(&ops);
-        ops.extend(conns);
-        if ops.len() == 1 { ops.remove(0) } else { Op::Batch(ops) }
+        Ok(Op::Batch(pieces.into_iter().map(|(id, d)| Op::Edge { id, data: Some(d) }).collect()))
     }
 }
 
@@ -502,8 +445,7 @@ pub(super) fn spread_ways(net: &crate::track::net::Network, set: &[(u32, u8, u8)
     Ok(out)
 }
 
-/// Single track `edge`'s data `d` set to run `dir` (`TrackRec::way`); the ends joined to a double's track move to
-/// the track that carries the set way (T-3137 C4), except beside a piece that carries on (R12, R13).
+/// At laying or when a piece is cut to one track, match its side joins to the chosen direction.
 pub(super) fn set_way(net: &crate::track::net::Network, edge: u32, d: &mut EdgeData, dir: u8) {
     d.tracks.set_way(dir);
     if dir == 1 || dir == 2 {
@@ -514,6 +456,27 @@ pub(super) fn set_way(net: &crate::track::net::Network, edge: u32, d: &mut EdgeD
                 d.tracks.set_join(end as usize, net.join_for_end(edge << 1 | end, away));
             }
         }
+    }
+}
+
+impl Network {
+    /// Packed counted single-track join code for edge `e`: end `a` + 4 * end `b` (1 left, 2 right, 3 linked),
+    /// or 0 when `e` is gone or not single track.
+    pub(super) fn edge_join_code(&self, e: u32) -> u32 {
+        if !self.edge_ok(e) || self.edge_tracks[e as usize] != 1 {
+            return 0;
+        }
+        let counted = |which: u32| {
+            let c = e << 1 | which;
+            if self.side_join_applies(c) {
+                self.end_join(c).code() as u32
+            } else if self.end_join(c) == Join::Link && self.join_applies(c) {
+                3
+            } else {
+                0
+            }
+        };
+        counted(0) | counted(1) << 2
     }
 }
 

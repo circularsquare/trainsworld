@@ -46,7 +46,6 @@ import {
   setEverydaySource,
   setZoneSource,
   demandSolving,
-  focusZones,
   editsSettling,
   demandHeld,
 } from "../game/demand";
@@ -173,6 +172,8 @@ export class DemandClient {
   }
 
   version = 0;
+  /** A previous game's final can stay on screen after the new game's load hold ends. */
+  versionBeforeGame = 0;
   cur: Solve | null = null;
   /** a service waiting for the pool to start */
   waiting: { svc: Service; arrivedAt: number } | null = null;
@@ -305,6 +306,12 @@ export class DemandClient {
     effect(() => { trackZones.value; this.packs.ensure(); });
     // T-351: a building tool picked in a game with no station readies the viewed zone for its solve
     effect(() => { tool.value; this.packs.prefetchViewed(); });
+    effect(() => {
+      gameStamp.value;
+      // A failed pool skips the load hold and never takes the new game's network.
+      if (this.failed) this.pub.settled = null;
+      this.pub.showSettled();
+    });
     // T-1373: a superholiday's rush days near or gone redo the shown views with them or without
     effect(() => { rushRun.value; this.pub.refreshDays(); });
     // T-4632: a new border table solves the network in hand again (the table is in the service); a game loading
@@ -426,8 +433,7 @@ export class DemandClient {
     // T-4359: a city with figures shown (its bare ones: a zone opens bare first) is loaded once its packs are open. The solve
     // that takes it in is then an edit's, which publishes nothing before its final, so waiting on it would keep "Loading
     // data" up, its bar full, for a whole re-solve; the status tag says that wait is calculating trips.
-    const shown = cityDemandViews.peek();
-    return !need || job.cities.some((id) => need.has(id) && !shown.has(id));
+    return !need || job.cities.some((id) => need.has(id) && this.pub.unsettledZone(id));
   }
 
   newJob(atStartup: boolean): LoadJob {
@@ -456,7 +462,7 @@ export class DemandClient {
     const a = s.ahead, c = a && s.clusterRes?.get(a.key);
     // T-2459: with the city view's zone's cluster ahead of the zone in view's, the zone in view's
     // focus figures settled
-    if (this.selectedAhead(s) && [...this.packs.viewedSet()].every((id) => focusZones.peek().get(id) && this.asides.fshown.get(id)?.s.svc === s.svc)) return true;
+    if (this.selectedAhead(s) && [...this.packs.viewedSet()].every((id) => this.asides.focusFinal(id, s.svc))) return true;
     return !!c && c.published >= HOLD_ROUND && [...this.packs.viewedSet()].every((id) => a.cities.includes(id));
   }
 
@@ -637,6 +643,7 @@ export class DemandClient {
       // (a game load of the network in hand: also what opened ahead of it, which `flush` left while it was on its way)
       if ((held && held !== svc && this.setAlone(held, svc.alone)) || gameLoad) this.packs.ensure();
       if (this.hold && !this.waiting) this.hold.version = this.cur?.version;
+      this.pub.showSettled();
       if (gameLoad) figuresKept.value++;
       this.checkHold();
       return;
@@ -652,10 +659,14 @@ export class DemandClient {
     else this.pub.uncovered.push({ svc, minute: clock.minute.peek() });
     if (this.pub.uncovered.length > 50) this.pub.uncovered.splice(1, 1); // (the oldest's minute is what counts)
     demandBehindFrom.value = this.pub.uncovered[0]?.minute ?? null;
-    // T-2045: the focus pool is a game load's; an edit's network ends it (T-4220: the side pool stays for the edit)
+    // Edits invalidate focus figures. A game load can reuse its prewarmed pool.
     if (!gameLoad) this.asides.endFocus();
     else { this.asides.endAside(); this.asides.dropSide(); if (svc.stations.length) this.asides.startFocus(); }
-    if (gameLoad) { this.shownSnap.clear(this.version); this.pub.pushed.clear(); } // (T-4220, T-4265: another game's figures)
+    if (gameLoad) {
+      this.versionBeforeGame = this.version;
+      this.shownSnap.clear(this.version);
+      this.pub.pushed.clear();
+    }
     demandUpdating.value = true;
     demandStep.value = { done: 0, of: 1 }; // T-1790: no count until the solve's own steps are known
     // T-1223: a game loaded with no stations ahead makes its fine set afresh; an edit marks its zones
@@ -672,6 +683,7 @@ export class DemandClient {
       this.bars.job = { ...this.newJob(startup.peek() === "loading"), ...(same ? { best: job.best, anchor: job.anchor, since: job.since } : {}) };
     }
     this.send(svc, performance.now());
+    this.pub.showSettled();
     this.asides.focusSoon();
     // T-328: a whole game's network: its last final result may be kept beside the save (shown
     // already if it was found ahead of the network, T-1539)

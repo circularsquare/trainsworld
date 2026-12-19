@@ -2,10 +2,82 @@
 
 use super::*;
 
+impl EdgeData {
+    pub(crate) fn built_view(self) -> Option<Self> {
+        let Self { built: _, tracks: _, a: _, b: _, pis: _, kind: _, sep: _, limit: _, ramp: _, bundle: _, off: _, day: _, thru: _ } = self;
+        if !self.built {
+            return None;
+        }
+        let mut laid = Tracks::from_recs(self.tracks.recs().iter().copied().filter(|t| !t.planned).map(|mut t| {
+            t.end = [0; 2];
+            t
+        }).collect());
+        if self.tracks.is_crossover() {
+            laid.mark_crossover();
+        }
+        laid.set_eases(self.tracks.eases().iter().filter(|e| laid.recs().iter().any(|r| r.key == e.key)).cloned().collect());
+        #[cfg(test)]
+        assert!(laid.blueprint_nodes().is_empty());
+        Some(Self { tracks: laid, bundle: Bundle::NONE, off: false, day: 0, thru: vec![], ..self })
+    }
+}
+
+impl NodeData {
+    fn built_view(self, net: &Network, id: u32) -> Option<Self> {
+        let Self { x: _, y: _, level: _, flying: _ } = self;
+        // A planned junction owns no part of the running host.
+        let built = net.node_ports[id as usize].ends().iter().any(|&c| net.edge_built[(c >> 1) as usize]);
+        (built || net.station_built(id)).then_some(self)
+    }
+}
+
+impl LineData {
+    fn built_view(mut self, net: &Network, id: u32, running: bool) -> Option<Self> {
+        let Self {
+            name: _, symbol: _, colour: _, stops: _, path: _, tph: _, trains: _, auto: _, dwell_s: _, turnaround_s: _,
+            cars: _, fast: _, bus: _, ferry: _, group: _, group_name: _, group_look: _, outer: _, day: _, only: _,
+            one_way: _, loop_kind: _, limit: _, weekend: _, rows: _, x: _, fare_dist: _, exact: _, runs: _, vias: _,
+            xo_drops: _, back: _,
+        } = self;
+        self.day = 0;
+        (running || net.line_constructed(id)).then_some(self)
+    }
+}
+
 impl Network {
+    pub(crate) fn port_count(&self, n: u32) -> u16 {
+        self.node_ports[n as usize].n + 2 * self.dedges.bp_hosts.contains_key(&n) as u16
+    }
+
+    /// Host sides follow physical ends so their indices stay stable for the compiled table.
+    pub(crate) fn ports_at(&self, n: u32) -> std::borrow::Cow<'_, Ports> {
+        if let Some(&e) = self.dedges.bp_hosts.get(&n) {
+            let mut p = self.node_ports[n as usize].clone();
+            let real = p.n as usize;
+            p.end[real] = e << 1 | 1;
+            p.end[real + 1] = e << 1;
+            p.n = self.port_count(n);
+            std::borrow::Cow::Owned(p)
+        } else {
+            std::borrow::Cow::Borrowed(&self.node_ports[n as usize])
+        }
+    }
+
+    pub(crate) fn host_at(&self, n: u32, e: u32) -> Option<&crate::track::tracks::BlueprintNode> {
+        self.blueprint_host(n).filter(|h| h.0 == e).map(|h| h.2)
+    }
+
+    pub(crate) fn port_s(&self, n: u32, c: u32) -> f64 {
+        let e = c >> 1;
+        self.host_at(n, e).map_or_else(
+            || if c & 1 == 0 { 0.0 } else { self.edge_len[e as usize] },
+            |b| b.chainage(),
+        )
+    }
+
     /// High-speed track meets the node (T-2231: passing tracks there are priced as it).
     pub fn node_hsr(&self, n: u32) -> bool {
-        self.node_ports[n as usize].ends().iter().any(|&c| self.edge_kind[(c >> 1) as usize].is_hsr())
+        self.ports_at(n).ends().iter().any(|&c| self.edge_kind[(c >> 1) as usize].is_hsr())
     }
     /// The kind of track at a node: its first rail edge end's where rail meets tram (T-3889: a
     /// station there is a rail station, a junction there has rail's conflict time), else its first
@@ -15,7 +87,8 @@ impl Network {
         if let Some((e, _)) = self.anchor_of(n) {
             return self.edge_kind.get(e as usize).copied().unwrap_or(TrackKind::Regular);
         }
-        let ends = self.node_ports[n as usize].ends();
+        let ports = self.ports_at(n);
+        let ends = ports.ends();
         let kind = |c: &u32| self.edge_kind[(c >> 1) as usize];
         ends.iter().map(kind).find(|k| k.spec().family == 0).or_else(|| ends.first().map(kind)).unwrap_or(TrackKind::Regular)
     }
@@ -113,7 +186,7 @@ impl Network {
             }
             let key = self.edge_recs[oe as usize].recs()[slot].key;
             let t = self.piece_tracks(oe).find(|&t| self.track(t).key == key)?;
-            let s_end = if o & 1 == 0 { 0.0 } else { self.edge_len[oe as usize] };
+            let s_end = self.port_s(self.end_node(e, w), o);
             let left = self.track_rail(t).stored_at(s_end);
             // left of this piece's a to b: the same where the track runs on into it in its own a to b
             off[w as usize] = if (o & 1 == 1) == (w == 0) { left } else { -left };
@@ -135,7 +208,7 @@ impl Network {
     }
     /// Edge ends at a node that pass `keep`.
     pub(crate) fn priced_ends(&self, n: u32, keep: impl Fn(usize) -> bool) -> usize {
-        self.node_ports[n as usize].ends().iter().map(|&c| (c >> 1) as usize).filter(|&e| keep(e)).count()
+        self.ports_at(n).ends().iter().map(|&c| (c >> 1) as usize).filter(|&e| keep(e)).count()
     }
 
     // ---------------------------------------------------------------- raw setters
@@ -146,13 +219,14 @@ impl Network {
 
     pub fn set_node(&mut self, id: u32, data: Option<NodeData>) -> Result<Option<NodeData>, Issue> {
         let old = self.node_data(id);
+        let before = old.clone().and_then(|d| d.built_view(self, id));
         match data {
             None => {
                 if old.is_none() {
                     return Ok(None);
                 }
                 let i = id as usize;
-                if self.node_ports[i].n > 0 || self.platform_len(i as u32) > 0 {
+                if self.port_count(id) > 0 || self.platform_len(i as u32) > 0 {
                     return Err(Issue::NodeInUse { node: id });
                 }
                 self.node_alive[i] = false;
@@ -181,6 +255,9 @@ impl Network {
                     self.touch.edges.push(c >> 1);
                 }
             }
+        }
+        if before != self.node_data(id).and_then(|d| d.built_view(self, id)) {
+            self.touch.built_nodes.push(id);
         }
         self.touch_node(id);
         Ok(old)
@@ -223,23 +300,22 @@ impl Network {
             if !d.tracks.valid() {
                 return Err(Issue::Tracks { edge: id });
             }
-            for (node, which) in [(d.a, 0u32), (d.b, 1u32)] {
-                let p = &self.node_ports[node as usize];
-                let mine = old.as_ref().map_or(false, |o| (if which == 0 { o.a } else { o.b }) == node);
-                if p.n as usize >= MAX_PORTS && !mine {
-                    return Err(Issue::TooManyPorts { node });
-                }
-            }
         }
-        for n in old.as_ref().map(|o| [o.a, o.b]).into_iter().chain(data.as_ref().map(|d| [d.a, d.b])).flatten() {
+        for n in old.iter().chain(data.iter()).flat_map(|d| [d.a, d.b].into_iter().chain(d.tracks.blueprint_nodes().iter().map(|b| b.node))) {
             if !self.touch.ports_before.contains_key(&n) {
-                let seen = (self.node_ports[n as usize], self.built_ports(n));
+                let seen = (self.ports_at(n).into_owned(), self.built_ports(n));
                 self.touch.ports_before.insert(n, seen);
             }
         }
         // an end staying at its node keeps its side and rank; one returning takes its touch-window start (`ports_before`); a new one gets (0, 0)
         let mut was = [(u32::MAX, None); 2];
         if let Some(o) = &old {
+            for b in o.tracks.blueprint_nodes() {
+                if self.dedges.bp_hosts.get(&b.node) == Some(&id) {
+                    self.dedges.bp_hosts.remove(&b.node);
+                    self.touch_node(b.node);
+                }
+            }
             was = [(o.a, self.node_ports[o.a as usize].remove(id << 1)), (o.b, self.node_ports[o.b as usize].remove(id << 1 | 1))];
             self.touch_node(o.a);
             self.touch_node(o.b);
@@ -273,6 +349,9 @@ impl Network {
                 self.edge_sep[i] = d.sep;
                 self.edge_recs[i] = d.tracks;
                 self.note_ends(id);
+                for b in self.edge_recs[i].blueprint_nodes() {
+                    self.dedges.bp_hosts.insert(b.node, id);
+                }
                 self.edge_limit[i] = piece_limit(d.limit, d.kind);
                 self.edge_ramp[i] = d.ramp;
                 self.set_bundle_of(id, d.bundle);
@@ -305,8 +384,12 @@ impl Network {
         }
         self.touch.edges.push(id);
         *self.spread_index.borrow_mut() = None;
-        if old.as_ref().is_some_and(|o| o.kind.is_busway()) || self.edge_alive[id as usize] && self.edge_kind[id as usize].is_busway() {
-            self.touch.busways = true;
+        self.touch.busways |= old.as_ref().is_some_and(|e| e.kind.is_busway())
+            || self.edge_alive[id as usize] && self.edge_kind[id as usize].is_busway();
+        let before = old.as_ref().filter(|e| e.built).cloned().and_then(EdgeData::built_view);
+        let after = self.edge_built[id as usize].then(|| self.edge_data(id)).flatten().and_then(EdgeData::built_view);
+        if before != after {
+            self.touch.built_edges.push(id);
         }
         Ok(old)
     }
@@ -356,32 +439,49 @@ impl Network {
     }
 
     pub fn set_line(&mut self, id: u32, data: Option<LineData>) -> Result<Option<LineData>, Issue> {
+        self.set_line_with_service(id, data, false)
+    }
+
+    pub(crate) fn set_line_with_service(&mut self, id: u32, mut data: Option<LineData>, running: bool) -> Result<Option<LineData>, Issue> {
         let old = self.line_data(id);
+        if let Some(d) = &mut data {
+            if d.bus.is_none() && d.ferry.is_none() {
+                // Populate `runs` via `autofill` if a legacy test/builder sets `stops` without touching `runs`.
+                if old.is_none() && !d.stops.is_empty() {
+                    let empty = d.runs[0].is_empty() && d.runs[1].is_empty();
+                    let stale_clone = !d.exact
+                        && !crate::track::runs::any_pinned(&d.runs)
+                        && d.runs[0].iter().map(|s| s.serves).ne(d.stops.iter().copied());
+                    if empty || stale_clone {
+                        d.runs = crate::track::runs::autofill(self, &[vec![], vec![]], &d.stops, d.one_way, None);
+                    }
+                } else if let Some(o) = &old {
+                    if d.runs == o.runs && d.stops != o.stops {
+                        d.runs = crate::track::runs::autofill(self, &d.runs, &d.stops, d.one_way, None);
+                    }
+                }
+                d.sync_stops(self);
+            }
+        }
+        self.write_line_with_service(id, data, old, running)
+    }
+
+    /// Put a stored line back verbatim without re-deriving `runs` or `stops` (R102).
+    pub(crate) fn put_line_with_service(&mut self, id: u32, data: Option<LineData>, running: bool) -> Result<Option<LineData>, Issue> {
+        let old = self.line_data(id);
+        self.write_line_with_service(id, data, old, running)
+    }
+
+    fn write_line_with_service(&mut self, id: u32, data: Option<LineData>, old: Option<LineData>, running: bool) -> Result<Option<LineData>, Issue> {
+        let before = old.clone().and_then(|d| d.built_view(self, id, running));
         // T-4249: a bus route as other bus lines' stops read it (`bus::plan_by`'s crossings), as it was and as it is
         let (was, now) = (old.as_ref().and_then(|o| o.bus.as_ref()), data.as_ref().and_then(|d| d.bus.as_ref()));
         let routes: Vec<Vec<[f64; 2]>> = if was != now { [was, now].into_iter().flatten().map(|r| r.points.clone()).collect() } else { vec![] };
         match data {
             Some(mut d) => {
                 let is_rail = d.bus.is_none() && d.ferry.is_none();
-                if is_rail {
-                    // Populate `runs` via `autofill` if a legacy test/builder sets `stops` without touching `runs`.
-                    if old.is_none() && !d.stops.is_empty() {
-                        let empty = d.runs[0].is_empty() && d.runs[1].is_empty();
-                        let stale_clone = !d.exact
-                            && !crate::track::runs::any_pinned(&d.runs)
-                            && d.runs[0].iter().map(|s| s.serves).ne(d.stops.iter().copied());
-                        if empty || stale_clone {
-                            d.runs = crate::track::runs::autofill(self, &[vec![], vec![]], &d.stops, d.one_way, None);
-                        }
-                    } else if let Some(o) = &old {
-                        if d.runs == o.runs && d.stops != o.stops {
-                            d.runs = crate::track::runs::autofill(self, &d.runs, &d.stops, d.one_way, None);
-                        }
-                    }
-                    d.sync_stops(self);
-                }
                 let kind = if is_rail && stops_closed(&d.stops) { d.loop_kind } else { LoopKind::None };
-                if kind == LoopKind::Balloon {
+                if is_rail && super::line_runs_once(&d) {
                     d.runs[1].clear();
                     d.back = None;
                 }
@@ -419,7 +519,6 @@ impl Network {
                 self.line_fast[i] = d.fast;
                 self.line_exact[i] = is_exact;
                 self.line_runs[i] = if is_rail { d.runs } else { [vec![], vec![]] };
-                self.line_legacy_ends[i] = crate::track::runs::legacy_kept(&self.line_runs[i], d.legacy_ends);
                 self.line_vias[i] = if !is_rail { vec![] } else { d.vias };
                 self.line_xo_drops[i] = if !is_rail { vec![] } else { d.xo_drops };
                 self.line_only[i] = if d.ferry.is_some() {
@@ -435,6 +534,7 @@ impl Network {
                 } else {
                     self.line_ones[i].clear();
                     self.line_plats[i].clear();
+                    self.line_beside[i] = false;
                 }
                 self.line_kind[i] = kind;
                 self.line_limit[i] = d.limit;
@@ -469,9 +569,9 @@ impl Network {
                 self.line_runs[i] = [vec![], vec![]];
                 self.line_vias[i].clear();
                 self.line_xo_drops[i].clear();
-                self.line_legacy_ends[i].clear();
                 self.line_ones[i].clear();
                 self.line_plats[i].clear();
+                self.line_beside[i] = false;
                 self.line_only[i].clear();
                 if self.line_back[i].take().is_some() {
                     self.touch.backs.push(id);
@@ -496,6 +596,9 @@ impl Network {
                 self.line_path[i] = Span::default();
                 self.line_free.push(id);
             }
+        }
+        if before != self.line_data(id).and_then(|d| d.built_view(self, id, running)) {
+            self.touch.built_lines.push(id);
         }
         self.touch.lines.push(id);
         self.touch.bus_routes.extend(routes);

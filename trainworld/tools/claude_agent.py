@@ -1,7 +1,7 @@
 """Run a Claude Code (Opus/Sonnet) dev agent on a brief in its own worktree, mirroring gemini_agent.py (T-5236).
 
     venv\\Scripts\\python.exe trainworld/tools/claude_agent.py run <name> --brief <file> [--task T-1234]
-        [--tree <tree>] [--new-tree] [--model opus|sonnet] [--account 1|2] [--effort low|medium|high]
+        [--tree <tree>] [--new-tree] [--model opus|sonnet|fable] [--account 1|2] [--effort low|medium|high]
         [--game <city|file.save>] [--timeout MIN] [--dry-run]
     venv\\Scripts\\python.exe trainworld/tools/claude_agent.py start <name> --brief <file> ...
     venv\\Scripts\\python.exe trainworld/tools/claude_agent.py resume <name> [--note "what changed"] [--timeout MIN]
@@ -23,7 +23,7 @@ the `aws/guard.py` hook; with
 default -> ~/.claude-2) and `gemini_agent` game hosting (--game starts Vite + play.mjs outside claude and stops
 them in finally). Saves state and logs under `artifacts/trainworld/claude/agents/` and posts the final reply via
 `reports.py add` (kind "claude"). A refusal is the refused call's answer and the session goes on (T-5754); a report that
-arrives while sim/ changed since its last passing compile check goes back to the session (--resume) as the next prompt
+arrives with unchecked sim/ changes or a draft close-check refusal goes back to the session (--resume) as the next prompt
 (gemini_agent.report_held, T-5755). Only the time limit or `stop` ends it: warned first, then at the limit the session
 (started with its own --session-id) is ended and resumed with Read, Edit and Write for notes/<task>.md only, no Bash,
 for its notes and report until the hard stop (worker_clock.py).
@@ -55,6 +55,7 @@ import win_pin  # noqa: E402
 import worker_allowlist  # noqa: E402
 import worker_clock  # noqa: E402
 import worker_messages  # noqa: E402
+import worker_models  # noqa: E402
 
 
 def trees_dir():
@@ -414,7 +415,7 @@ def run(a):
         state = {**gemini_agent.continued(old, a.note, gemini_agent.now()), "timeout": a.timeout}
         gemini_agent.set_aside(run_dir, len(state["continued"]),
                                ("claude.json", "claude-stderr.txt", "claude-wrapup.json", "claude-perm.json",
-                                "claude-perm-stderr.txt", "report.md", question.QUESTION, question.REPLY), a.note)
+                                "claude-perm-stderr.txt", "report.md", question.QUESTION, question.REPLY))
     state["hook"] = True
     gemini_agent.save_json(state_path, state)
     runner_log = open(run_dir / "runner.txt", "a", encoding="utf-8")
@@ -448,8 +449,9 @@ def run(a):
             "resuming" if a.resume else "starting", a.model, a.account, a.timeout))
 
         warn_at, until, stop = worker_clock.times(t0, a.timeout)
-        run_env = gemini_agent.worker_env(run_dir, tree, a.game, base=claude_audit.clean_env(a.account),
-                                          task=a.task, pool=getattr(a, "pool", None), question=run_dir / question.QUESTION)
+        run_env = gemini_agent.worker_env(run_dir, tree, base=claude_audit.clean_env(a.account),
+                                          task=a.task, pool=getattr(a, "pool", None), question=run_dir / question.QUESTION,
+                                          diagnosis="diagnosis" in state)
         timeout_ms = str((question.WAIT_MIN + 3) * 60 * 1000)
         run_env["BASH_MAX_TIMEOUT_MS"] = timeout_ms
         prompt += "\n" + worker_messages.QUESTION_LINE + f"  Give that Bash call a timeout of {timeout_ms} ms.\n"
@@ -483,7 +485,8 @@ def run(a):
             out = log_path.read_text(encoding="utf-8", errors="replace")
             err = (run_dir / "claude-stderr.txt").read_text(encoding="utf-8", errors="replace")
             done, text = result(rc, out, err)
-            held = done and (reports.report_refusal(text) or gemini_agent.report_held(tree, say))
+            held = done and (reports.report_refusal(text) or gemini_agent.report_held(
+                tree, say, state, text=text, run_dir=run_dir, kind="claude"))
             if held:
                 say("report held: %s" % held.splitlines()[0])
                 holds.append(held)
@@ -551,7 +554,7 @@ def run(a):
                      state.get("questions")),
             log_path,
         )
-        report, status = gemini_agent.runner_report(text, status, foot, notes_before, tree, a.task, a.name)
+        report, status = gemini_agent.runner_report(text, status, foot, notes_before, tree, a.task, a.name, state, say)
         claude_audit.write_utf8(run_dir / "report.md", report + "\n")
         box = reports.Box(str(twpaths.main()))
         rec = box.add(
@@ -628,7 +631,7 @@ def _add_claude_args(s):
 
 def main():
     a = gemini_agent.parse_agent_cli(
-        __doc__, default_model="opus", model_choices=("opus", "sonnet", "claude-fable-5-2"), add_extra=_add_claude_args,
+        __doc__, default_model="opus", model_choices=worker_models.MODELS["claude"].values(), add_extra=_add_claude_args,
         say=True,
     )
     if a.cmd in ("start", "run"):

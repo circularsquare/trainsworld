@@ -1,6 +1,14 @@
 use super::*;
 use crate::demand::api::per_period;
 
+pub(super) fn cpair_of(pairs: &[CPair], c: usize) -> u32 {
+    pairs.binary_search_by_key(&(c as u32), |p| p.c).map_or(u32::MAX, |i| i as u32)
+}
+
+pub(super) fn epair_of(pairs: &[EPairOn], e: usize) -> u32 {
+    pairs.binary_search_by_key(&(e as u32), |p| p.e).map_or(u32::MAX, |i| i as u32)
+}
+
 /// T-1175: an everyday pair's home zone and activity zone (open zones).
 fn ep_zone(m: &Market, ep: &EPairOn) -> (u32, u32) {
     let pair = &m.everyday[ep.e as usize];
@@ -154,6 +162,7 @@ impl IntercityApi {
     /// The pairs between the `served` zones (ascending) joined by track, in the whole market's order
     /// (T-174, T-409, T-377). `comp` is `served_comp`.
     pub(super) fn set_served(&mut self, served: Vec<usize>, comp: Vec<Vec<u32>>) {
+        self.displace_pairs();
         let m = self.m.clone();
         // T-1735: with a window, only the pairs with an end in it
         let win = std::mem::take(&mut self.win);
@@ -246,6 +255,7 @@ impl IntercityApi {
     /// T-2878: `set_served` from the tables of `part` (`same_pairs_as`): `part`'s pairs with an end
     /// in the window, in their order.
     fn set_served_from(&mut self, part: &IntercityApi, served: Vec<usize>, comp: Vec<Vec<u32>>) {
+        self.displace_pairs();
         let win = std::mem::take(&mut self.win);
         let inw = |z: u32| win.is_empty() || win[z as usize];
         let keeps = |p: &&[Pair]| inw(p[0].a) || inw(p[0].b);
@@ -372,11 +382,11 @@ impl IntercityApi {
     /// The index in `cpairs` of the market's commute `c`, `u32::MAX` if none (`cpairs` are in
     /// commute order: a search, not a table the size of every commute a cluster's part would hold).
     pub(crate) fn cpair_of(&self, c: usize) -> u32 {
-        self.cpairs.binary_search_by_key(&(c as u32), |p| p.c).map_or(u32::MAX, |i| i as u32)
+        cpair_of(&self.cpairs, c)
     }
     /// The same for the market's everyday pairs in `epairs`.
     pub(crate) fn epair_of(&self, e: usize) -> u32 {
-        self.epairs.binary_search_by_key(&(e as u32), |p| p.e).map_or(u32::MAX, |i| i as u32)
+        epair_of(&self.epairs, e)
     }
     /// Every pair of the market, as the served pairs would be with every zone served.
     #[cfg(test)]
@@ -406,8 +416,7 @@ impl IntercityApi {
         let theta = self.base.band_unsoftened(self.base.n_bands() - 1);
         let mut walks: Vec<(usize, f32)> = Vec::with_capacity(K);
         let comp = station_components(&build_graph(&net0, &self.base));
-        let on_train = on_train(&net0);
-        let reach = train_reach(&net0);
+        let slots = LineSlots::new(&net0);
         // T-2216 stage 2: a zone's sites walk and ride only to stations on its land (`zone_land`; a
         // station's is its nearest site's), as the local layer between land parts
         let st_land = zone_lands_on().then(|| m.station_lands(&net0));
@@ -433,11 +442,9 @@ impl IntercityApi {
                 }
             }
             let acc = build_access(&g.city, &net, &self.base);
-            // T-373: rides from each site's 2 km zone
-            // T-1511, T-3483: and rides to the farthest-reaching line and each track component the cheapest lines miss
-            let track = Some((&comp[..], &on_train[..], &reach[..]));
-            let (h_off, h_rides) = access_options(&g.kz, &net, &self.base, &g.kplace, End::Home, track);
-            let (f_off, f_rides) = access_options(&g.kz, &net, &self.base, &g.kplace, End::Far, track);
+            // T-373, T-6875: rides from each site's 2 km zone, reserving `LINE_SLOTS` for the longest uncovered train lines
+            let (h_off, h_rides) = access_options(&g.kz, &net, &self.base, &g.kplace, End::Home, Some(&slots));
+            let (f_off, f_rides) = access_options(&g.kz, &net, &self.base, &g.kplace, End::Far, Some(&slots));
             for c in 0..g.city.len() {
                 let z = m.cell_zone[g.lo + c];
                 let zz = &m.zones[z];
@@ -484,7 +491,7 @@ impl IntercityApi {
         for mm in cw_home.iter_mut().chain(cw_walk.iter_mut()).chain(cw_work.iter_mut()).chain(ew.iter_mut()) {
             at_beta(mm, beta_c, theta);
         }
-        let lists = |maps: Vec<BTreeMap<usize, f32>>, positive: bool| -> Vec<Vec<(usize, f32)>> { maps.into_iter().map(|mm| access_list(mm, positive, &comp, &on_train, &reach)).collect() };
+        let lists = |maps: Vec<BTreeMap<usize, f32>>, positive: bool| -> Vec<Vec<(usize, f32)>> { maps.into_iter().map(|mm| access_list(mm, positive, &slots)).collect() };
         self.access = lists(weights, false);
         self.access_work = lists(work, false);
         self.access_c = if commuting { lists(cw_home, true) } else { vec![] };
@@ -606,9 +613,9 @@ impl IntercityApi {
         let Some((times, tph)) = per.filter(|_| st_xy.len() % 2 == 0 && stops.len() == *off.last().unwrap() as usize && cars.len() == line_n.len() && stops.iter().all(|&s| (s as usize) < st_xy.len() / 2)) else {
             return Err("intercity network arrays disagree".into());
         };
-        crate::demand::api::NetInputs { stations: st_xy.len() / 2, lines: line_n.len(), stops: stops.len(), complex: &self.complex_in, ups: &self.ups_in, bus_n: &self.bus_in.0, tram: &self.tram_in, pier: &self.pier_in, back: &self.back_in, span: &self.span_in, gaps: &self.gaps_in, islands: &self.islands_in }.check()?;
+        crate::demand::api::NetInputs { stations: st_xy.len() / 2, lines: line_n.len(), stops: stops.len(), complex: &self.complex_in, ups: &self.ups_in, bus_n: &self.bus_in.0, tram: &self.tram_in, pier: &self.pier_in, back: &self.back_in, on: &self.on_in, span: &self.span_in, gaps: &self.gaps_in, islands: &self.islands_in }.check()?;
         let tram_line: Vec<bool> = if self.tram_in.len() == line_n.len() { self.tram_in.iter().map(|&f| f != 0).collect() } else { vec![] };
-        let inp = crate::demand::api::SvcInputs { complex: &self.complex_in, ups: &self.ups_in, passages: &self.passages_in, apart: &self.apart_in, bus: (&self.bus_in.0, &self.bus_in.1), tram: &tram_line, pier: &self.pier_in, back: &self.back_in, span: &self.span_in, gaps: &self.gaps_in, islands: &self.islands_in };
+        let inp = crate::demand::api::SvcInputs { complex: &self.complex_in, ups: &self.ups_in, passages: &self.passages_in, apart: &self.apart_in, bus: (&self.bus_in.0, &self.bus_in.1), tram: &tram_line, pier: &self.pier_in, back: &self.back_in, on: &self.on_in, span: &self.span_in, gaps: &self.gaps_in, islands: &self.islands_in };
         // T-4094: the market has no cells, so a run's stops share its figures equally
         let svc = Service::build(st_xy, off, stops, times, tph, cars, &inp, (self.base.station_merge_m, self.base.bus_merge_m));
         // T-124: as `DemandApi::set_network`, access is kept with the layout and a period with

@@ -1,13 +1,39 @@
-//! T-4067: an added track connected manually. A double made 4 tracks (Add a track twice on its left, the new pair
-//! loose at the junctions X and Y); a single drawn from each new track's end there, the pointer on that track, to the
-//! double beyond is linked to that track alone (`Join::Link`), so lines set on the new tracks run, each way on its
-//! own new track. Saved and loaded the same, undone exactly; a deleted single leaves its track connected to nothing;
-//! a second single drawn from a linked end shares its link; the pointer on a connected track links nothing.
-
 use super::*;
 use crate::track::compile::{WAY_AB, WAY_BA};
 use crate::track::net::{path_edge, path_key, PathEntry};
 use crate::track::wasm::test_util::{api_rich_side as api, at_node, dist_to, ends, free, node_near, plat_of};
+
+fn outer_single() -> (TrackApi, u32, u32) {
+    let mut a = api(true);
+    assert_eq!(a.add_route(&ends(free(0.0, 0.0), free(6000.0, 0.0)), &[], 2, false), 0, "{}", a.issues());
+    let host = a.route_pieces[0];
+    let joint = node_near(&a, 6000.0, 0.0);
+    a.set_route_join(&[6000.0, 2.0, f64::NAN, f64::NAN]);
+    assert_eq!(a.add_route(&ends(at_node(&a, joint), free(8000.0, 800.0)), &[], 1, false), 0, "{}", a.issues());
+    let single = a.route_pieces[0];
+    assert_eq!(a.w.net.linked_ends(single << 1, 0), vec![(host << 1 | 1, 0)]);
+    (a, host, single)
+}
+
+#[test]
+fn t6580_a_single_keeps_its_end_when_its_track_goes() {
+    let (mut a, host, single) = outer_single();
+    let key = a.w.net.edge_recs[single as usize].recs()[0].key;
+    let sample = |a: &TrackApi| {
+        let rail = a.w.net.rail(single, key);
+        let steps = (rail.len() / 5.0).ceil() as usize;
+        (0..=steps).map(|i| rail.point(rail.len() * i as f64 / steps as f64)).collect::<Vec<_>>()
+    };
+    let before = sample(&a);
+    assert_eq!(a.delete_tracks(&[host], &[0]), 0, "{}", a.issues());
+    assert!(a.w.net.linked_ends(single << 1, 0).is_empty());
+    assert!(a.loose_track_ends().chunks_exact(3).any(|c| c == [single, 0, 0]));
+    let after = sample(&a);
+    assert_eq!(before.len(), after.len());
+    for (p, q) in before.iter().zip(after) {
+        assert!((p[0] - q[0]).hypot(p[1] - q[1]) / a.w.net.k_at(p[1]) <= 1e-3, "{p:?} -> {q:?}");
+    }
+}
 
 #[test]
 fn t6416_four_singles_between_quads_cross_nothing() {
@@ -395,35 +421,14 @@ fn t6452_a_stroke_lays_each_track_as_a_single_would() {
     }
 }
 
-pub(super) struct Scene {
-    pub(super) a: TrackApi,
-    pub(super) nodes: [u32; 5],
-    pub(super) xm: u32,
-    pub(super) my: u32,
-}
+pub(super) use super::addtrack_tests::Scene;
 
-/// Doubles W (0, 0) - X - M - Y - E (8000, 0), 2 km each, stations at W, M and E, single track X - Y bowed 400 m
-/// north, and X - M - Y given two tracks on its left (north): from the north the new pair then the old, W E W E.
-pub(super) fn scene(right_hand: bool) -> Scene {
-    let mut a = api(right_hand);
-    assert_eq!(a.add_route(&ends(free(0.0, 0.0), free(2000.0, 0.0)), &[], 2, false), 0, "{}", a.issues());
-    for k in 1..4 {
-        let from = node_near(&a, 2000.0 * k as f64, 0.0);
-        assert_eq!(a.add_route(&ends(at_node(&a, from), free(2000.0 * (k + 1) as f64, 0.0)), &[], 2, false), 0, "{}", a.issues());
-    }
-    let nodes = [0, 1, 2, 3, 4].map(|k| node_near(&a, 2000.0 * k as f64, 0.0));
-    let [w, x, m, y, e] = nodes;
-    assert_eq!(a.add_route(&ends(at_node(&a, x), at_node(&a, y)), &[4000.0, 400.0, 0.0, 0.0], 1, false), 0, "{}", a.issues());
-    for n in [w, m, e] {
-        let (px, py) = (a.w.net.node_x[n as usize], a.w.net.node_y[n as usize]);
-        assert_eq!(a.add_station(1, n, px, py, 200, "S".into()), 0, "{}", a.issues());
-    }
-    let xm = piece(&a, x, m);
+pub(super) fn scene(right_hand: bool) -> (Scene, u32) {
+    let (mut s, st_m) = super::addtrack_tests::scene(right_hand);
     for _ in 0..2 {
-        assert_eq!(a.add_track(&[xm], 1), 0, "{}", a.issue_kinds());
+        assert_eq!(s.a.add_track(&[s.xm], 1), 0, "{}", s.a.issue_kinds());
     }
-    let my = piece(&a, m, y);
-    Scene { a, nodes, xm, my }
+    (s, st_m)
 }
 
 /// The key of the new track (key 2 or 3) of piece `p` running `way`.
@@ -472,14 +477,6 @@ fn path_to(a: &TrackApi, from: u32, p: u32, key: u8, dir: u32) -> Option<Vec<Pat
     reach(a, start, |q| path_edge(q) == p && path_key(q) == key && crate::track::net::path_dir(q) == dir)
 }
 
-/// `path_to`, then on to station `to`.
-fn path_on(a: &TrackApi, from: u32, to: u32, p: u32, key: u8, dir: u32) -> Option<Vec<PathEntry>> {
-    let mut path = path_to(a, from, p, key, dir)?;
-    let rest = reach(a, *path.last().unwrap(), |q| a.w.net.path_nodes(q).1 == to)?;
-    path.extend(&rest[1..]);
-    Some(path)
-}
-
 fn line(a: &mut TrackApi, stops: &[u32]) -> u32 {
     let l = a.new_line_id();
     assert_eq!(a.set_line_with_trains(l, stops, 4, 2, 0, 30.0, 180.0, 0, 0, "L".into()), 0, "{}", a.issues());
@@ -504,9 +501,9 @@ pub(super) fn connect(a: &mut TrackApi, j: u32, lift: f64, tx: f64, ty: f64, cx:
 #[test]
 fn t4067_four_tracks_connected_by_singles() {
     for rh in [true, false] {
-        let Scene { mut a, nodes, xm, my } = scene(rh);
-        let [w, x, m, y, e] = nodes;
-        let l = line(&mut a, &[w, m, e]);
+        let (Scene { mut a, nodes, stations: [st_w, st_e], xm, my }, st_m) = scene(rh);
+        let [w, x, _, y, _] = nodes;
+        let l = line(&mut a, &[st_w, st_m, st_e]);
         let (east, west) = (new_key(&a, xm, WAY_AB), new_key(&a, xm, WAY_BA));
         assert_eq!((new_key(&a, my, WAY_AB), new_key(&a, my, WAY_BA)), (east, west), "the segment's new tracks carry on at M");
         // (the pair's slots from the north: on the right-hand side the new eastbound one is the inner, slot 1)
@@ -573,7 +570,7 @@ fn t4067_four_tracks_connected_by_singles() {
         };
         let east_path = via(&l_fwd, xm, east, 0).expect("eastbound on the new track");
         let west_path = via(&l_bwd, my, west, 1).expect("westbound on the new track");
-        for (stops, p, back, key) in [([w, e], east_path.clone(), west_path.clone(), east), ([e, w], west_path, east_path, west)] {
+        for (stops, p, back, key) in [([st_w, st_e], east_path.clone(), west_path.clone(), east), ([st_e, st_w], west_path, east_path, west)] {
             let l2 = line(&mut a, &stops);
             let mut d = a.w.net.line_data(l2).unwrap();
             d.path = p;
@@ -609,67 +606,14 @@ fn t4067_four_tracks_connected_by_singles() {
     }
 }
 
-/// A single deleted leaves the track it was linked to connected to nothing; a second single drawn from a linked end
-/// shares its link (a turnout); the pointer on a track already connected (an old one) links nothing.
-#[test]
-fn t4067_delete_share_and_old_tracks() {
-    let Scene { mut a, nodes, xm, .. } = scene(true);
-    let [w, x, ..] = nodes;
-    let east = new_key(&a, xm, WAY_AB);
-    let k = kk(a.w.net.frame().scaled(), a.w.net.node_y[x as usize]);
-    let net = &a.w.net;
-    let oe = net.piece_tracks(xm).map(|t| net.track(t)).find(|t| t.key == east).unwrap().off as f64 * k;
-    let ids_at = |a: &TrackApi, n| {
-        let ends = a.w.net.node_ends(n);
-        let ids: std::collections::HashSet<_> = ends.iter().map(|e| e.at.id).collect();
-        assert!(!ids.contains(&0) && ids.len() == ends.len(), "unique end ids at {n}: {ids:?}");
-        ids
-    };
-    let before = ids_at(&a, x);
-    let single = connect(&mut a, x, oe, 1300.0, -2.0, 1700.0, 60.0);
-    let after = ids_at(&a, x);
-    let end = usize::from(a.w.net.edge_a[single as usize] != x);
-    let new_id = a.w.net.edge_recs[single as usize].recs()[0].end[end];
-    assert_eq!(after.difference(&before).copied().collect::<Vec<_>>(), [new_id]);
-    assert!(before.is_subset(&after));
-    let cut = a.w.net.end_node(single, 1 - end as u32);
-    assert_eq!(ids_at(&a, cut).len(), 5);
-    let link = join_at(&a, xm, east, x);
-    assert!(link.is_link());
-    assert_eq!(a.w.net.edge_recs[single as usize].single_join(if a.w.net.edge_a[single as usize] == x { 0 } else { 1 }), link);
-    // a second single from the same end: the same link
-    connect(&mut a, x, oe, 1000.0, -2.0, 1500.0, 30.0);
-    let second = a.route_pieces[0];
-    assert_eq!(a.w.net.edge_recs[second as usize].single_join(if a.w.net.edge_a[second as usize] == x { 0 } else { 1 }), link, "a turnout");
-    assert_eq!(join_at(&a, xm, east, x), link);
-    // (and the first single is not linked to the second, which leaves X on the same side)
-    let first_end = single << 1 | (a.w.net.edge_a[single as usize] != x) as u32;
-    assert!(a.w.net.linked_ends(first_end, 0).iter().all(|e| e.0 >> 1 == xm), "{:?}", a.w.net.linked_ends(first_end, 0));
-    // T-5121: the pointer on an already-connected track of a 3+ bundle links to that track too (merging onto it),
-    // leaving the bundle's own records unchanged
-    let before: Vec<_> = a.w.net.edge_recs[xm as usize].recs().to_vec();
-    let old = a.w.net.piece_tracks(xm).map(|t| a.w.net.track(t)).find(|t| t.key < 2 && t.way == WAY_AB).unwrap().off as f64 * k;
-    connect(&mut a, x, old, 700.0, -2.0, 1200.0, -120.0);
-    let third = a.route_pieces[0];
-    assert!(a.w.net.edge_recs[third as usize].single_join(if a.w.net.edge_a[third as usize] == x { 0 } else { 1 }).is_link());
-    assert_eq!(a.w.net.edge_recs[xm as usize].recs(), &before[..]);
-    // both singles deleted: the track's end holds its link, which no other end at X holds, so nothing reaches it
-    assert!(path_to(&a, w, xm, east, 0).is_some());
-    for p in [single, second] {
-        assert_eq!(a.delete_edge(p), 0, "{}", a.issues());
-    }
-    assert_eq!(join_at(&a, xm, east, x), link);
-    assert!(path_to(&a, w, xm, east, 0).is_none(), "connected to nothing");
-}
-
 /// T-4772 (notes/T-4758.md, "A feeder removed"): an anchor S on X - M with a platform on each of its four tracks, the new
 /// eastbound track fed by singles linked at X and Y. Two lines W - S - E stop on the two eastbound platforms, the second
 /// on the new track (no line uses it); the single at X deleted, the second line can no longer reach its pick, so it stops
 /// on the platform it reaches, still runs, and its pick follows.
 #[test]
 fn t4772_a_feeder_deleted_moves_a_line_to_the_platform_it_reaches() {
-    let Scene { mut a, nodes, xm, .. } = scene(true);
-    let [w, x, _, y, e] = nodes;
+    let (Scene { mut a, nodes, stations: [st_w, st_e], xm, .. }, _) = scene(true);
+    let [_, x, _, y, _] = nodes;
     let east = new_key(&a, xm, WAY_AB);
     let k = kk(a.w.net.frame().scaled(), a.w.net.node_y[x as usize]);
     let oe = {
@@ -681,8 +625,8 @@ fn t4772_a_feeder_deleted_moves_a_line_to_the_platform_it_reaches() {
     let s = super::plats_tests::anchor_on_every_track(&mut a, xm, 1000.0);
     let old = a.w.net.edge_recs[xm as usize].recs().iter().zip(a.w.net.slot_ways(xm)).find(|(r, w)| r.key < 2 && *w == WAY_AB).unwrap().0.key;
     let pick = |a: &TrackApi, l: u32| plat_of(&a.w.net,l).iter().find(|p| p.0 == s && p.1 == 0).map(|p| p.2);
-    let l1 = line(&mut a, &[w, s, e]);
-    let l2 = line(&mut a, &[w, s, e]);
+    let l1 = line(&mut a, &[st_w, s, st_e]);
+    let l2 = line(&mut a, &[st_w, s, st_e]);
     assert_eq!(a.platform_stop(l2, s, 0, east as u32), 0, "{}", a.issues());
     assert_eq!(a.set_line_exact(l2, true), 0, "{}", a.issues());
     assert_eq!(a.set_line_exact(l2, false), 0, "{}", a.issues());

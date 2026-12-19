@@ -237,6 +237,21 @@ class ResumeTests(unittest.TestCase):
                 mock.patch.object(claude_agent.win_pin, "pin_self"), redirect_stdout(self.out):
             return claude_agent.resume(a), spawn
 
+    def test_resume_records_every_note_and_identifies_unanswered_questions(self):
+        plan = self.root / "notes" / "T-1-plan.md"
+        wm.save_json(self.dir / "question.json", {"n": 2, "text": "Which fruit?"})
+        for reply in ("answer", "none", None):
+            self.save({**self.state, "questions": [{"n": 2, "reply": reply}]})
+            self.assertEqual(self.resume(note="PEAR")[0], 0)
+            self.assertIn("commit it by hand", self.out.getvalue())
+            text = plan.read_text(encoding="utf-8")
+            if reply == "answer":
+                self.assertIn("to fix-a):** PEAR", text)
+                self.assertNotIn("Question:", text)
+            else:
+                self.assertIn('answering fix-a\'s question 2):** PEAR Question: "Which fruit?"', text)
+            plan.unlink()
+
     def test_resume_spawns_the_same_run(self):
         self.save(self.state)
         rc, spawn = self.resume(note="--list is allowed now")

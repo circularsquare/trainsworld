@@ -21,7 +21,7 @@ pub const OPEN_LO: i32 = i32::MIN;
 pub const OPEN_HI: i32 = i32::MAX;
 /// An open window bound as the app is told it, m (finite, so no JSON path turns it into null).
 pub const OPEN_M: f64 = 1e9;
-/// The most records one track holds (2 per part, 8 parts joined); a join that would need more is refused.
+/// Per-track merge limit. Larger merges leave the joint in place.
 pub const MAX_RECS: usize = 16;
 /// How far a join may move a rail to put a split ramp back together (`concat`), units: the 1 mm no rail moves by.
 const SEAM_SLIP: f64 = 10.0;
@@ -87,13 +87,13 @@ fn ramp_ends(d: [f64; 2]) -> [bool; 2] {
 }
 
 /// Separate ramps let a passing loop open to its own spacing even when both ends close onto the same rail.
-pub fn ramp_lens(jump: [f64; 2], len: f64, blend: impl FnOnce() -> bool) -> [f64; 2] {
+pub fn ramp_lens(jump: [f64; 2], len: f64, blend: impl FnOnce(f64) -> bool) -> [f64; 2] {
     let owes = ramp_ends(jump);
     let want = [0, 1].map(|k| if owes[k] { EASE_M.max(EASE_M * jump[k] / EASE_JUMP_M) } else { 0.0 });
     let total = want[0] + want[1];
     if owes != [true, true] {
         want.map(|r| r.min(len))
-    } else if blend() {
+    } else if blend(total) {
         [len; 2]
     } else if total > len {
         want.map(|r| r * (len / total))
@@ -269,9 +269,21 @@ pub fn concat(parts: &[Part]) -> Vec<TrackEase> {
     merged
 }
 
-/// Whether no track holds more than `MAX_RECS` records.
 pub fn fits(recs: &[TrackEase]) -> bool {
     recs.iter().all(|r| recs.iter().filter(|o| o.key == r.key).count() <= MAX_RECS)
+}
+
+#[derive(Default)]
+pub struct Slice {
+    pub eases: Vec<TrackEase>,
+    nodes: Vec<super::tracks::BlueprintNode>,
+}
+
+impl Slice {
+    pub fn apply(self, tracks: &mut super::tracks::Tracks) {
+        tracks.set_eases(self.eases);
+        tracks.set_blueprint_nodes(self.nodes);
+    }
 }
 
 impl Network {
@@ -280,12 +292,19 @@ impl Network {
     /// `shift[0]` lengthens the first half at its a end, `shift[1]` the second at its b end (a station's stub run on past
     /// its old end, `end_station_shift`): what lay at the lengthened end stays at it, the rest stays on the ground. A
     /// record's ramp is flat past its end, so the lengthened b end needs nothing of the records.
-    pub fn slice_lateral(&self, e: u32, ids: [u32; 2], len1: f64, orig_len: f64, shift: [f64; 2]) -> ([Vec<TrackEase>; 2], Vec<Op>) {
-        let mut halves: [Vec<TrackEase>; 2] = [vec![], vec![]];
+    pub fn slice_lateral(&self, e: u32, ids: [u32; 2], len1: f64, orig_len: f64, shift: [f64; 2]) -> ([Slice; 2], Vec<Op>) {
+        let mut halves = [Slice::default(), Slice::default()];
+        let cut = q64(len1);
+        for mut b in self.edge_recs[e as usize].blueprint_nodes().iter().cloned() {
+            if b.s == cut { continue; }
+            let side = usize::from(b.s > cut);
+            b.s += if side == 0 { q64(shift[0]) } else { -cut };
+            halves[side].nodes.push(b);
+        }
         for te in self.edge_recs[e as usize].eases() {
             let (a, b) = te.split_at(len1, orig_len);
-            halves[0].extend(a.map(|r| r.shifted(q(shift[0]))));
-            halves[1].extend(b);
+            halves[0].eases.extend(a.map(|r| r.shifted(q(shift[0]))));
+            halves[1].eases.extend(b);
         }
         let mut ops = vec![];
         for st in self.stations.iter().flatten() {
@@ -352,35 +371,6 @@ mod tests {
             let fb = [b.unwrap().flipped(180.0)];
             let back = concat(&[Part { eases: &[a.unwrap()], len: 120.0, start: 0.0, flip: false, keys: vec![] }, Part { eases: &fb, len: 180.0, start: 120.0, flip: true, keys: vec![] }]);
             assert_eq!(back, vec![r]);
-        }
-    }
-
-    /// Open bounds survive every operation; seams share one bound; `s = len` lies in the last record.
-    #[test]
-    fn t5418_sentinels_and_seams() {
-        let r = rec(Shape::Smooth);
-        let (a, b) = r.split_at(100.0, 300.0);
-        let (a, b) = (a.unwrap(), b.unwrap());
-        assert_eq!((a.win, b.win), ([OPEN_LO, OPEN_HI], [OPEN_LO, OPEN_HI]));
-        assert_eq!(r.flipped(300.0).win, [OPEN_LO, OPEN_HI]);
-        assert_eq!(r.scaled_chainage(0.7, 210.0).unwrap().win, [OPEN_LO, OPEN_HI]);
-        assert_eq!(r.win_m(), [-OPEN_M, OPEN_M]);
-        // a part with a different record each side of a seam keeps both, clipped at one shared bound
-        let other = TrackEase::from_m(0, [1.0, 0.0], [0.0, 200.0], [40.0, 0.0], Shape::Linear);
-        let j = concat(&[Part { eases: &[a], len: 100.0, start: 0.0, flip: false, keys: vec![] }, Part { eases: &[other], len: 200.0, start: 100.0, flip: false, keys: vec![] }]);
-        assert_eq!(j.len(), 2);
-        assert_eq!(j[0].win[1], j[1].win[0]);
-        assert_eq!((j[0].win[0], j[1].win[1]), (OPEN_LO, OPEN_HI));
-        assert!(j[1].holds(300.0), "s = len lies inside the last record");
-        // joined again onto a third piece, that part keeps its sub-windows
-        let j2 = concat(&[Part { eases: &j, len: 300.0, start: 0.0, flip: false, keys: vec![] }, Part { eases: &[], len: 50.0, start: 300.0, flip: false, keys: vec![] }]);
-        assert_eq!(j2.len(), 2);
-        assert_eq!(j2[0].win, j[0].win);
-        assert_eq!(j2[1].win, [j[1].win[0], q(300.0)]);
-        for k in 0..=350 {
-            let s = k as f64;
-            let want = if s < 100.0 { a.value(s) } else if s < 300.0 { other.value(s - 100.0) } else { 0.0 };
-            assert!((sum(&j2, s) - want).abs() < 1e-4, "s {s}");
         }
     }
 

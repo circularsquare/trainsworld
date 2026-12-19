@@ -7,6 +7,7 @@
 // tool's own tag. Trains, stations, platform crowds and station demand circles have tags of their
 // own (T-194, networkTips.ts).
 
+import { backLoadAt } from "../game/lineRuns";
 import { effect } from "@preact/signals";
 import type { Map as MlMap } from "maplibre-gl";
 import { clock } from "../game/clock";
@@ -28,7 +29,7 @@ import { circleTip, stationTip, trainTip, upgradeTip, type TipLine } from "./net
 import { busLineTip, busStopTip } from "./busLayer";
 import { busPlaceOf } from "../game/busLinks";
 import type { Overlay } from "./overlay";
-import { pick, SLOP_PX, topSeg } from "./pick";
+import { lineSlop2, pick, SLOP_PX, topSeg } from "./pick";
 import { tracksAt, trackUnder } from "./trackPick";
 import { nearestPoint } from "./trackStrokes";
 import { fractionAlong } from "./stationSnap";
@@ -61,13 +62,12 @@ import type { BuildingInput } from "../game/types";
  * `purpose`: the map's purpose filter (T-158), that purpose's riders only. */
 export function dailyRiders(dv: DemandView | null, lineId: string, stopIds: readonly string[], k: number, purpose: PurposeFilter = "all"): number | null {
   const stops = stopIds.length;
-  const loads = lineLoadsFor(dv, lineId, purpose, stopIds, stopKey);
+  const back = world.peek()?.lineStats[lineId]?.backRun;
+  const loads = lineLoadsFor(dv, lineId, purpose, stopIds, stopKey, back?.length);
   if (!loads?.length || stops < 2 || k < 0 || k > stops - 2) return null;
   let sum = 0;
   for (const p of loads) {
-    if (p.length !== 2 * (stops - 1)) return null;
-    // run 1 runs the stops backwards: its stretch j covers run 0's stretch n - 2 - j
-    sum += p[k] + p[stops - 1 + (stops - 2 - k)];
+    sum += p[k] + backLoadAt(p, stopIds, back, k);
   }
   return sum;
 }
@@ -231,15 +231,15 @@ export function trackTip(ov: Overlay, px: number, py: number, zoom = 12, out?: {
   const reach = Math.max(SLOP_PX, ov.renderer.laneReachPx);
   const slop = reach * reach + 1;
   if (hit.kind === "line") {
-    const L = n.lines;
+    const L = n.lines, lineBest = lineSlop2(ov);
     // a selected line's highlight is drawn above the others (pick.ts)
     const sel = selection.peek();
     // as wide as drawn (traffic thickness, T-227), as pick() takes it
     const wide = ov.renderer.lineWidths, widePx = ov.renderer.slotPx;
     // side by side (T-1799) the band pick() hit, the selected line's only when that is it
     const bandPx = ov.renderer.pickBandPx, B = ov.renderer.pickBand;
-    let [i] = sel?.kind === "line" && (!(bandPx > 0) || sel.line === hit.line) ? topSeg(ov, L.seg, L.count, px, py, slop, B, bandPx, (j) => String(L.colour[j]) === sel.line, wide, widePx) : [-1];
-    if (i < 0) [i] = topSeg(ov, L.seg, L.count, px, py, slop, B, bandPx, (j) => String(L.colour[j]) === hit.line, wide, widePx);
+    let [i] = sel?.kind === "line" && (!(bandPx > 0) || sel.line === hit.line) ? topSeg(ov, L.seg, L.count, px, py, lineBest, B, bandPx, (j) => String(L.colour[j]) === sel.line, wide, widePx) : [-1];
+    if (i < 0) [i] = topSeg(ov, L.seg, L.count, px, py, lineBest, B, bandPx, (j) => String(L.colour[j]) === hit.line, wide, widePx);
     if (i < 0) return null;
     if (out) out.hot = { line: L.colour[i] };
     // T-473: the track under the line says its elevation and speed too; T-2387: the other lines on it
@@ -260,14 +260,22 @@ export function trackTip(ov: Overlay, px: number, py: number, zoom = 12, out?: {
   return !w && lineOnEdge(n, hit.edge) ? [...facts, t("trackHover.lineRuns")] : [...money, ...facts];
 }
 
+function edgeFamily(kind?: number): number {
+  return kind === 4 ? 2 : kind === 2 || kind === 3 ? 1 : 0;
+}
+
 /** T-3727: the track count's icon in the track type's colour, for the front of the elevation row: the piece's count
- * (T-3968), or the sum of the bundle's tracks at the pointer `at` where the shared pick takes other slots with it
- * (T-3950); none on a crossover or without the save. */
+ * (T-3968), or the sum of the bundle's tracks of the hovered piece's family at the pointer `at` where the shared pick
+ * takes other slots with it (T-3950); none on a crossover or without the save. */
 function countIcon(w: WorldView | null, edge: number, at: [number, number] | null): SVGSVGElement | null {
   const e = w ? edgeOf(w, edge) : undefined;
   if (!e) return null;
+  const fam = edgeFamily(e.kind);
   const count = e.bundle
-    ? tracksAt(edge, at, "whole").reduce((sum, f) => sum + (edgeOf(w!, f)?.tracks ?? 0), 0)
+    ? tracksAt(edge, at, "whole").reduce((sum, f) => {
+        const fe = edgeOf(w!, f);
+        return sum + (fe && edgeFamily(fe.kind) === fam ? fe.tracks : 0);
+      }, 0)
     : e.tracks;
   return trackCountIcon(e.kind ? "tram" : e.hsr ? "hsr" : "rail", count);
 }

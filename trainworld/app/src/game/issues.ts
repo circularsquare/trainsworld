@@ -30,15 +30,12 @@ const TEXT: Record<string, () => string> = {
   WaterTooLong: () => t("issues.waterTooLong", { distance: roughDistance(30000) }),
   CrossingOverlap: () => t("issues.crossingOverlap"),
   FlatCrossing: () => t("issues.flatCrossing"), // T-5439: `plan_edges` in sim/src/track/wasm/rebuild.rs
-  BesideNoRoom: () => t("issues.besideNoRoom"), // T-1916
   NodeHeading: () => t("issues.nodeHeading"),
   NodeOneSided: () => t("issues.nodeOneSided"),
-  TooManyPorts: () => t("issues.tooManyPorts"),
   StationPorts: () => t("issues.stationHere"),
   // T-3963: the station tool's templates
   IslandHere: () => t("issues.islandHere"),
   NoRoomToSpread: () => t("issues.noRoomToSpread"),
-  StationCurve: () => t("issues.stationCurve"),
   StrokeTooShort: () => t("issues.strokeTooShort"),
   PlatformsThere: () => t("issues.platformsThere"),
   StationJunction: () => t("issues.stationOnJunction"),
@@ -46,6 +43,7 @@ const TEXT: Record<string, () => string> = {
   PlatformOffTrack: () => t("issues.platformOffTrack", { tram: onTram() }),
   PlatformNotLevel: () => t("issues.platformNotLevel", { tram: onTram() }),
   PlatformCrossing: () => t("issues.platformCrossing", { tram: onTram() }),
+  TrackPlatformBlock: () => t("issues.trackPlatformBlock"),
   StationGroundOverWater: () => t("issues.stationInWater"),
   StationInUse: () => t("issues.stationInUse"),
   LineStops: () => t("issues.lineStops"),
@@ -77,6 +75,7 @@ const TEXT: Record<string, () => string> = {
   "AddTrack:NoFit": () => t("blueprintPick.addNone"),
   // T-5439: what keeps a piece from a new track count (`unfit` in sim/src/track/wasm/rebuild.rs)
   "AddTrack:OneWay": () => t("issues.addTrackOneWay"),
+  "AddTrack:Crossover": () => t("issues.addTrackCrossover"),
   "AddTrack:Planned": () => t("issues.addTrackPlanned"),
   // T-3321: what keeps double track from being rebuilt as single (`single_refusal` in sim/src/track/wasm/rebuild.rs)
   "NoSingle:OneWay": () => t("issues.singleOneWay"),
@@ -85,7 +84,6 @@ const TEXT: Record<string, () => string> = {
   // T-3332: one-track stations
   NoWayBack: () => t("issues.noWayBack"),
   NoLapBack: () => t("issues.noLapBack"),
-  TurnbackNeeded: () => t("issues.turnbackNeeded"),
   OneWayReach: () => t("issues.oneWayReach"),
   OneTrackStop: () => t("issues.oneTrackStop"),
   OneTrackHere: () => t("issues.oneTrackHere"),
@@ -123,11 +121,6 @@ export function shownLine(line: number): LineInput | undefined {
   return w ? linesByNum(w).get(line) : undefined;
 }
 
-/** T-3094: one-way track a line cannot go round; `line` is the line's number */
-export function noWay(line: number): string {
-  return t("issues.oneWayNoWay", { line: shownLine(line)?.name ?? "" });
-}
-
 /** T-3964: a platform change from the station panel refused: the line that needs the platform named, else as any
  * refusal. */
 export function platformRefusal(kinds: string[]): string {
@@ -156,9 +149,7 @@ const MEETS: Record<string, (tram: boolean) => string> = {
   End: (tram) => t("issues.platformTooLong", { tram }),
   Station: (tram) => t("issues.platformStation", { tram }),
   Junction: (tram) => t("issues.platformJunction", { tram }),
-  Count: (tram) => t("issues.platformCount", { tram }),
-  Kind: (tram) => t("issues.platformKind", { tram }),
-  Shift: (tram) => t("issues.platformShift", { tram }),
+  Family: () => t("issues.stationFamily"),
 };
 
 /** A platform short of room (`parseRoom`): what it meets, and for a station trial (`station`) how long a platform fits
@@ -188,10 +179,7 @@ export function describeIssue(kind: string, buys?: Buys, vehicle: Vehicle = "tra
     if (buys === "construction") return t("issues.moneyBuild", { cost });
     return t("issues.moneyOther", { cost });
   }
-  // T-3094: the line that has no other way round one-way track, by its number
-  if (kind.startsWith("OneWayNoWay:")) return noWay(Number(kind.split(":")[1]));
   // T-5049: deleting a crossover still needed by a line, or no room for auto-crossovers
-  if (kind.startsWith("CrossoverInUse:")) return t("issues.crossoverInUse", { line: shownLine(Number(kind.split(":")[1]))?.name ?? "" });
   if (kind.startsWith("NeedCrossovers:")) return t("issues.needCrossovers", { line: shownLine(Number(kind.split(":")[1]))?.name ?? "" });
   if (kind.startsWith("NoRoomForCrossovers:")) {
     const [, , fromId, toId] = kind.split(":").map(Number);

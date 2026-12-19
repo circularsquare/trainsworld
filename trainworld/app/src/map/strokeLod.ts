@@ -20,41 +20,63 @@ export type ChunkBoxes = Float32Array[];
 
 /** `from` (T-4262): an earlier set's boxes, whose chunks wholly before segment `upTo` are these segments' too. */
 export function chunkBoxes(seg: Float32Array, count: number, from?: { boxes: ChunkBoxes; upTo: number }): ChunkBoxes {
+  const job = chunkBoxesLater(seg, count, from);
+  while (!job.step(Infinity));
+  return job.boxes;
+}
+
+/** `chunkBoxes` built in slices until `deadline` (performance.now ms), so a large set is not built in a draw frame (T-6946). */
+export function chunkBoxesLater(seg: Float32Array, count: number, from?: { boxes: ChunkBoxes; upTo: number }): { boxes: ChunkBoxes; step: (deadline: number) => boolean } {
   const chunks = Math.max(1, Math.ceil(count / CHUNK));
-  const levels = [new Float32Array(chunks * 4)];
-  const l0 = levels[0];
+  const l0 = new Float32Array(chunks * 4);
+  const levels: ChunkBoxes = [l0];
   const kept = from ? Math.max(0, Math.min(Math.floor(Math.min(from.upTo, count) / CHUNK), from.boxes[0].length / 4, chunks)) : 0;
   if (kept) l0.set(from!.boxes[0].subarray(0, kept * 4));
-  for (let c = kept; c < chunks; c++) {
-    let x0 = Infinity, y0 = Infinity, x1 = -Infinity, y1 = -Infinity;
-    for (let i = c * CHUNK, e = Math.min(count, i + CHUNK) * 4; i * 4 < e; i++) {
-      const o = i * 4;
-      x0 = Math.min(x0, seg[o], seg[o + 2]);
-      x1 = Math.max(x1, seg[o], seg[o + 2]);
-      y0 = Math.min(y0, seg[o + 1], seg[o + 3]);
-      y1 = Math.max(y1, seg[o + 1], seg[o + 3]);
-    }
-    l0[c * 4] = x0;
-    l0[c * 4 + 1] = y0;
-    l0[c * 4 + 2] = x1;
-    l0[c * 4 + 3] = y1;
-  }
-  for (let below = l0; below.length / 4 > FAN; ) {
-    const n = Math.ceil(below.length / 4 / FAN), up = new Float32Array(n * 4);
-    for (let g = 0; g < n; g++) {
-      let x0 = Infinity, y0 = Infinity, x1 = -Infinity, y1 = -Infinity;
-      for (let k = g * FAN; k < Math.min(below.length / 4, (g + 1) * FAN); k++) {
-        x0 = Math.min(x0, below[k * 4]);
-        y0 = Math.min(y0, below[k * 4 + 1]);
-        x1 = Math.max(x1, below[k * 4 + 2]);
-        y1 = Math.max(y1, below[k * 4 + 3]);
+  let c = kept;
+  let below: Float32Array | null = null, up: Float32Array | null = null, g = 0;
+  const step = (deadline: number): boolean => {
+    if (!below) {
+      for (; c < chunks; c++) {
+        if (((c - kept) & 255) === 255 && performance.now() > deadline) return false;
+        let x0 = Infinity, y0 = Infinity, x1 = -Infinity, y1 = -Infinity;
+        for (let i = c * CHUNK, e = Math.min(count, i + CHUNK) * 4; i * 4 < e; i++) {
+          const o = i * 4;
+          x0 = Math.min(x0, seg[o], seg[o + 2]);
+          x1 = Math.max(x1, seg[o], seg[o + 2]);
+          y0 = Math.min(y0, seg[o + 1], seg[o + 3]);
+          y1 = Math.max(y1, seg[o + 1], seg[o + 3]);
+        }
+        l0[c * 4] = x0;
+        l0[c * 4 + 1] = y0;
+        l0[c * 4 + 2] = x1;
+        l0[c * 4 + 3] = y1;
       }
-      up.set([x0, y0, x1, y1], g * 4);
+      below = l0;
     }
-    levels.push(up);
-    below = up;
-  }
-  return levels;
+    while (below.length / 4 > FAN) {
+      const n = Math.ceil(below.length / 4 / FAN);
+      if (!up) { up = new Float32Array(n * 4); g = 0; }
+      for (; g < n; g++) {
+        if ((g & 255) === 255 && performance.now() > deadline) return false;
+        let x0 = Infinity, y0 = Infinity, x1 = -Infinity, y1 = -Infinity;
+        for (let k = g * FAN; k < Math.min(below.length / 4, (g + 1) * FAN); k++) {
+          x0 = Math.min(x0, below[k * 4]);
+          y0 = Math.min(y0, below[k * 4 + 1]);
+          x1 = Math.max(x1, below[k * 4 + 2]);
+          y1 = Math.max(y1, below[k * 4 + 3]);
+        }
+        up[g * 4] = x0;
+        up[g * 4 + 1] = y0;
+        up[g * 4 + 2] = x1;
+        up[g * 4 + 3] = y1;
+      }
+      levels.push(up);
+      below = up;
+      up = null;
+    }
+    return true;
+  };
+  return { boxes: levels, step };
 }
 
 /** Ranges (start, count, ...) with each gap of `gap` instances or fewer drawn through, as one range */
@@ -66,6 +88,21 @@ export function mergeRanges(r: number[], gap: number): number[] {
     else out.push(r[i], r[i + 1]);
   }
   return out;
+}
+
+export function boxVisibility(b: ArrayLike<number>, k: number, project: (x: number, y: number) => [number, number], w: number, h: number, margin: number) {
+  let l = 0, r = 0, t = 0, d = 0, inside = 0;
+  for (let j = 0; j < 4; j++) {
+    const [px, py] = project(b[k * 4 + (j & 1 ? 2 : 0)], b[k * 4 + (j & 2 ? 3 : 1)]);
+    if (!(px === px && py === py)) return "partial";
+    if (px < -margin) l++;
+    if (px > w + margin) r++;
+    if (py < -margin) t++;
+    if (py > h + margin) d++;
+    if (px >= -margin && px <= w + margin && py >= -margin && py <= h + margin) inside++;
+  }
+  if (l === 4 || r === 4 || t === 4 || d === 4) return "outside";
+  return inside === 4 ? "inside" : "partial";
 }
 
 /** The instance ranges (start, count, ...) whose chunks may show on a `w` x `h` CSS px view, a box
@@ -82,18 +119,9 @@ export function visibleRanges(levels: ChunkBoxes, count: number, project: (x: nu
   const visit = (level: number, k: number) => {
     const b = levels[level], span = CHUNK * FAN ** level, start = k * span, end = Math.min(count, start + span);
     if (start >= end) return;
-    let l = 0, r = 0, t = 0, d = 0, inside = 0;
-    for (let j = 0; j < 4; j++) {
-      const [px, py] = project(b[k * 4 + (j & 1 ? 2 : 0)], b[k * 4 + (j & 2 ? 3 : 1)]);
-      if (!(px === px && py === py)) { l = r = t = d = 0; inside = -1; break; }
-      if (px < -margin) l++;
-      if (px > w + margin) r++;
-      if (py < -margin) t++;
-      if (py > h + margin) d++;
-      if (px >= -margin && px <= w + margin && py >= -margin && py <= h + margin) inside++;
-    }
-    if (l === 4 || r === 4 || t === 4 || d === 4) { all = false; return; }
-    if (level <= minLevel || inside === 4) emit(start, end);
+    const visibility = boxVisibility(b, k, project, w, h, margin);
+    if (visibility === "outside") { all = false; return; }
+    if (level <= minLevel || visibility === "inside") emit(start, end);
     else for (let c = k * FAN; c < Math.min(levels[level - 1].length / 4, (k + 1) * FAN); c++) visit(level - 1, c);
   };
   const top = levels.length - 1;

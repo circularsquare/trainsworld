@@ -22,6 +22,7 @@ import { demandFares, tidyLineFares } from "./clockFares";
 import { followUp, followUpState, whenNoneWaits } from "./clockFollowUp";
 import { platformLineOf, stateRows, termEnds, version } from "./clockMain";
 import { dayEntry, gameNow, hourEntry, moneyNow, regionEntries, shapeHour, todayState } from "./clockMoney";
+import { quiet } from "./clockPanic";
 import { postCfg } from "./clockPost";
 import { city, cs, frameSpec, heldCharges, lapped, ledgerDay, packLngLat, send, SNAPSHOT_DEBOUNCE_MS, syncHolidays } from "./clockState";
 import { LINE_COL, LINE_INFO_STRIDE, NODE_COL, NODE_INFO_STRIDE } from "./infoRows";
@@ -39,7 +40,7 @@ export const demandState = { xferSet: null as Float32Array | null, previewAt: -I
 let boardingTimer = 0;
 /** T-3655: steps a task until this many ms of work: a timer between tasks waits at least 4 ms once nested (the
  * browsers' clamp), as long as a 3-line step's work on London's real save */
-const STEP_SLICE_MS = 8;
+export const STEP_SLICE_MS = 8;
 /** time spent stepping since the last hour sent, and its longest task of steps (`?debug=1`) */
 let prep = { ms: 0, max: 0 };
 const BOARD_REST_MS = 220;
@@ -330,7 +331,7 @@ const DEMAND_ROW = 7, ROW_IN_BUILDING = 1;
 export const groundK = (y: number) => (cs.frame.kind === "merc" ? mercK(y) : 1);
 export type { StationGeo };
 function stationGeo(a: TrackApi, ni: ArrayLike<number>, i: number): StationGeo {
-  const line = platformLineOf(a, ni[i], ni[i + NODE_COL.x], ni[i + NODE_COL.y], ni[i + NODE_COL.platform]);
+  const line = platformLineOf(a, ni[i], ni[i + NODE_COL.x], ni[i + NODE_COL.y], ni[i + NODE_COL.platform])?.line;
   return { id: String(ni[i]), x: ni[i + NODE_COL.x], y: ni[i + NODE_COL.y], heading: ni[i + NODE_COL.heading], length: ni[i + NODE_COL.platform], ...(line ? { line } : {}) };
 }
 /** T-2217: the station buildings as the track model lists them; "" for a name nobody gave (T-3750) */
@@ -586,6 +587,8 @@ export function buildSnapshot(): NetworkSnapshot {
         ...(bIsl?.some((v) => v !== 0) ? { islands: bIsl } : {}),
       };
     }
+    const ro = a.line_runs_on(id);
+    const runsOn: [number, number] | undefined = ro.length >= 2 && (ro[0] >= 0 || ro[1] >= 0) ? [ro[0], ro[1]] : undefined;
     lines.push({
       id, name: a.line_name(id), stops: runStops, ...(!asymBackStops && back.length ? { backStops: [...back] } : {}), tph: Array.from(a.line_demand_tph(id)), hopS, dwellS,
       hopKm,
@@ -600,8 +603,8 @@ export function buildSnapshot(): NetworkSnapshot {
       ...passFaresObj,
       turnaroundS: li[i + LINE_COL.turn], cars: bus ? BUSES[a.bus_size(id) as BusSize].cars : ferry ? BOATS[boat].cars : li[i + LINE_COL.carsFit],
       ...(bus ? { catches: bus } : {}),
-      // T-798: a circle's riders ride on round through its first stop, standing the dwell there
-      ...(a.line_loop(id) === 1 ? { wrapS: Math.max(1, li[i + LINE_COL.dwell]) } : {}),
+      // T-6632: runs whose trains carry on past their last stop into another run (or the same run on a circle), standing the dwell there
+      ...(runsOn ? { runsOn, onS: Math.max(1, li[i + LINE_COL.dwell]) } : {}),
       ...(spanOut ? { span: spanOut } : {}),
       ...(gapsOut ? { gaps: gapsOut } : {}),
       ...(islandsOut ? { islands: islandsOut } : {}),
@@ -973,7 +976,14 @@ export function scheduleSnapshot(why = "edit") {
   clearTimeout(snapTimer);
   if (cs.midLoad) return;
   snapWhy.add(why);
-  snapTimer = setTimeout(() => { if (cs.api && !cs.midLoad) lapped("demand's snapshot", () => send({ kind: "snapshot", snapshot: buildSnapshot(), why: takeSnapWhy() })); }, SNAPSHOT_DEBOUNCE_MS) as unknown as number; // i18n-ignore: diagnostics, not shown to players
+  armSnapshot();
+}
+function armSnapshot() {
+  snapTimer = setTimeout(() => {
+    if (!cs.api || cs.midLoad) return;
+    if (!quiet(SNAPSHOT_DEBOUNCE_MS)) return armSnapshot();
+    lapped("demand's snapshot", () => send({ kind: "snapshot", snapshot: buildSnapshot(), why: takeSnapWhy() })); // i18n-ignore: diagnostics, not shown to players
+  }, SNAPSHOT_DEBOUNCE_MS) as unknown as number;
 }
 /** what asked for the snapshot since the last one went, and none from then on */
 export function takeSnapWhy(): string {

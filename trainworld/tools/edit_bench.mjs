@@ -3,11 +3,13 @@
 // pinned, so two builds can be compared and two runs of one build agree. Every edit-speed task reports its numbers
 // before and after. How to read it: notes/T-4139.md.
 //
-//   node trainworld/tools/edit_bench.mjs [--url http://localhost:PORT/] [--save asia|nyc|<file>[,..]] [--runs 3]
-//        [--calculating] [--no-ledger] [--label L] [--compare <hash or run id>] [--only a,b] [--cores 4]
-//        [--baseline] [--dist <perf build folder>] [--steps]
+//   node trainworld/tools/edit_bench.mjs [--url http://127.0.0.1:PORT/] [--save asia|nyc|<file>[,..]] [--runs 3]
+//        [--calculating] [--no-ledger] [--label L] [--compare <hash or run id>] [--only a,b] [--cores 4] [--list lines|stations]
+//        [--baseline] [--dist <perf build folder>] [--steps] [--ready <seconds>]
+//   --ready sets the wait for a game to open, independently of the wait for final trips.
 //   --only stop,burst   single stops then running-clock bursts with a step split (also for singles with --steps)
-//   --dist serves a perf build instead of starting Vite. --build overrides its label and commit.
+//   --only rebuildquote   the Rebuild quote of the 500 built pieces nearest Tokyo at level +1 (T-6959; run it on the Asia save)
+//   --dist requires a perf build with T-6758 and serves it instead of starting Vite. --build overrides its label and commit.
 //
 //   Without --url it times this tree's own app, on a Vite it starts on a free port and stops at the end.
 //   Inside .tw-trees/<name>/ --runs defaults to 1, the save to nyc, and a run is diffed against master's stored lines
@@ -37,17 +39,16 @@
 // after a stop click (--only undo or reorder), deleting a line, and a click run (T-4267: four stations pressed 0.3 s apart on a line's track, 0.2-0.8 of a stretch clear of stations; each
 // click's confirm is its press to the worker's word or refusal in the page, a press that tries several spots timed by
 // the try that decided it (its edits found by the press's naming ticket), the first click apart from the later ones,
-// which wait on the ones before), and Double up's price on the selection bar for a pick of the save's 20 longest runs of
-// double track (doubleprice, T-4542: its questions to the worker timed post to answer, summed and the slowest, and the
-// pick to the last answer). The ledger is the main tree's notes/edit-ledger.jsonl, from any tree.
+// which wait on the ones before). The ledger is the main tree's notes/edit-ledger.jsonl, from any tree.
 //
 // Steady numbers: it claims cores in the root ledger (cores.py) and pins the Chrome and its workers to them, holds
 // a lock so two benches never run together, and records how busy those cores were before it started (`loaded`).
 import { spawn, spawnSync } from 'node:child_process';
 import { appendFileSync, existsSync, mkdirSync, readFileSync, writeFileSync, unlinkSync } from 'node:fs';
 import { cpus } from 'node:os';
+import { setReadyWait } from '../checks/lib/ready.mjs';
 import { join, resolve } from 'node:path';
-import { TREE, MAPS, TREE_NAME, refuseReferenceInTree,noiseWatch, claim, release, median, r1, sleep } from './bench_gate.mjs';
+import { TREE, MAPS, TREE_NAME, refuseReferenceInTree, noiseWatch, claim, release, median, r1, sleep, readDistIdentity, serveBenchDist } from './bench_gate.mjs';
 
 const LEDGER = join(MAPS, 'trainworld', 'notes', 'edit-ledger.jsonl');
 const HOME = join(MAPS, 'artifacts', 'trainworld', 'editbench');
@@ -122,15 +123,38 @@ function INSTALL() {
   const now = () => performance.now();
   const push = (k, o = {}) => { eb.ev.push({ t: now(), k, ...o }); eb.dirty = true; };
   const tw = window.tw, c = tw.client, r = tw.renderer;
+  const edits = new Map();
+  eb.mark = (step) => {
+    eb.step = step;
+    eb.requests = [];
+    return eb.ev.length;
+  };
+  eb.mark('setup');
   if (typeof c.post === 'function') {
     const post = c.post.bind(c);
-    c.post = (msg, tr) => { if (msg.kind !== 'epoch') push('post', { kind: msg.kind, op: msg.op?.op, seq: msg.seq, q: msg.q?.what, ticket: msg.op?.ticket, station: msg.op?.station }); return post(msg, tr); };
+    c.post = (msg, tr) => {
+      if (msg.kind !== 'epoch') push('post', { kind: msg.kind, op: msg.op?.op, seq: msg.seq, q: msg.q?.what, ticket: msg.op?.ticket, station: msg.op?.station });
+      if (msg.kind === 'edit') {
+        edits.set(msg.seq, { step: eb.step, seq: msg.seq, edit: msg.op });
+        eb.requests.push(msg);
+      }
+      // Price queries can trial a rail change without ever posting an edit.
+      else if (msg.kind === 'query' || (msg.kind.startsWith('preview') && msg.kind !== 'previewStale')) eb.requests.push(msg);
+      return post(msg, tr);
+    };
   }
   if (typeof c.arrive === 'function') {
     const arrive = c.arrive.bind(c);
     c.arrive = (msg) => {
       if (msg.kind === 'edited') push('arrive', { kind: 'edited', seq: msg.seq, ok: msg.ok, ms: msg.ms, issues: msg.ok ? undefined : msg.issues });
       else if (msg.kind === 'applied') push('arrive', { kind: 'applied', seq: msg.seq, noNet: msg.noNet });
+      // The client can defer these breaks until a paint, and play polls even later. Keep the
+      // context on each example so the banner's worst still points to its own edit.
+      else if (msg.kind === 'invariants') {
+        const applied = edits.get(eb.ev.findLast((e) => e.kind === 'applied')?.seq);
+        const context = { step: eb.step, applied, requests: eb.requests.slice() };
+        for (const b of msg.breaks) if (!b.opening) b.bench = context;
+      }
       else if (msg.kind === 'state') { const s = msg.state; push('arrive', { kind: 'state', rows: !!s.rows, net: !!s.net, service: !!s.service, ms: s.ms, timing: msg.timing }); }
       // (--steps: no frame is owed for these)
       else if (msg.kind === 'trips') eb.ev.push({ t: now(), k: 'trips', boardMs: msg.boardMs, timing: msg.timing });
@@ -180,7 +204,12 @@ function INSTALL() {
     c.preview = (req, cb) => { const t = now(); return pv(req, (a) => { eb.answers.push({ t, ms: now() - t }); return cb(a); }); };
   }
   // T-4147: an edit's guess drawn in a panel or the bus layer is a show too (game/pending.ts bumps its version for each)
-  import('/src/game/pending.ts').then((m) => { let first = true; m.pendingVersion.subscribe(() => { if (first) { first = false; return; } push('r.setAhead', { ms: 0 }); requestAnimationFrame(() => eb.ev.push({ t: now(), k: 'draw', ms: 0 })); }); }).catch(() => {});
+  let first = true;
+  tw.pendingVersion.subscribe(() => {
+    if (first) { first = false; return; }
+    push('r.setAhead', { ms: 0 });
+    requestAnimationFrame(() => eb.ev.push({ t: now(), k: 'draw', ms: 0 }));
+  });
   eb.trailStart = () => {
     eb.trail = []; eb.answers = []; eb.ghost = null; eb.ghostDrawn = null; eb.trailOn = true;
     const loop = () => {
@@ -402,7 +431,9 @@ function clickRunOf(ev, presses, long = []) {
     const pageLong = long.filter((l) => l.t + l.ms >= t0 && l.t <= t9).map((l) => at(l.t) + '+' + Math.round(l.ms));
     const page = ev.filter((e) => e.t >= t0 && e.t <= t9 && ((e.k === 'post' && e.kind !== 'edit') || e.k === 'arrive' || ((e.k === 'take' || e.k.startsWith('r.')) && e.ms >= 5)))
       .map((e) => e.k === 'post' ? at(e.t) + ' sent ' + e.kind : e.k === 'arrive' ? at(e.t) + ' ' + e.kind : at(e.t - e.ms) + '+' + Math.round(e.ms) + ' ' + e.k);
-    return { post: tries[0].t - t0, confirm: confirm ? confirm.t - t0 : null, answer: ans ? ans.t - t0 : null, ok: ans?.ok ?? null, tries: tries.length, refusedTries, issues: ans?.ok ? undefined : ans?.issues, queued: ans?.ms?.queued ?? null, behind, apply: ans?.ms?.apply ?? null, forced, asked, pageLong, page };
+    return { post: tries[0].t - t0, confirm: confirm ? confirm.t - t0 : null, answer: ans ? ans.t - t0 : null, ok: ans?.ok ?? null, tries: tries.length, refusedTries, issues: ans?.ok ? undefined : ans?.issues, queued: ans?.ms?.queued ?? null, behind, apply: ans?.ms?.apply ?? null, patch: ans?.ms?.patch ?? null,
+      patchLines: ans?.ms?.patchLines ?? null, patchSettle: ans?.ms?.patchSettle ?? null, noPatch: ans?.ms?.noPatch ?? 0,
+      forced, asked, pageLong, page };
   });
 }
 
@@ -470,7 +501,7 @@ async function paced(n, fn) {
 // ------------------------------------------------------------------------------------------ one game, all actions
 
 /** Plays every action on `g` (an open game), pushing samples into `acc` as `acc[name] = [ms, ...]`. */
-async function play(g, runs, only, acc, note, records) {
+async function play(g, runs, only, acc, note, records, list) {
   const page = g.page;
   const add = (name, v) => { if (typeof v === 'number') (acc[name] ??= []).push(v); };
   const want = (a) => !only || only.includes(a);
@@ -478,13 +509,13 @@ async function play(g, runs, only, acc, note, records) {
   const C = await page.evaluate(PLACES, only?.includes('burst'));
   note('places: line ' + C.line.name + ' (' + C.line.n + ' stops), ' + Math.min(runs, C.sites.length) + ' sites, top rail stop counts ' + C.top.join('/') + ', stations ' + C.stations);
   const quiet = (ms = 25000, q = 1500, burstStart) => page.evaluate((args) => window.__eb.quiet(...args), [ms, q, burstStart]);
-  const mark = () => page.evaluate(() => window.__eb.ev.length);
+  const mark = (label) => page.evaluate((label) => window.__eb.mark(label), label);
   const events = (m) => page.evaluate((m) => ({ ev: window.__eb.ev.slice(m), long: window.__eb.long }), m);
   const since = async (m) => { const { ev, long } = await events(m); return editsOf(ev, long); };
   const stopOps = ['toggleStop', 'insertStop', 'dropStop', 'setStops', 'stopPassed'];
   const sample = async (fn, ops, keys, label) => {
     await quiet(20000, 1000);
-    const m = await mark();
+    const m = await mark(label);
     let err = null;
     try { await fn(); } catch (e) { err = e.message.split('\n')[0]; }
     await quiet(40000, 1500);
@@ -514,6 +545,7 @@ async function play(g, runs, only, acc, note, records) {
 
   // ghost: a fixed path at a steady speed over open ground
   if (want('ghost')) for (let k = 0; k < runs; k++) {
+    await mark('ghost ' + (k + 1));
     await g.act.key('Escape');
     await g.act.camera(C.ghost, 15);
     await setTrack();
@@ -553,8 +585,10 @@ async function play(g, runs, only, acc, note, records) {
     await g.act.camera(site.pts[1], 14.5);
     if (want('track') || want('station') || want('construct') || want('delete')) {
       await setTrack();
+      if (list) await g.act.tab(list);
       await sample(() => g.act.drawTrack([a, b]), ['route'], { standIn: 'track piece: stand-in', built: 'track piece: built' }, 'track piece ' + (k + 1));
       await quiet(20000, 1000);
+      await mark('track piece ' + (k + 1) + 'b');
       await g.act.drawTrack([b, c]);
       await quiet(20000, 1000);
       await g.act.tool('station');
@@ -562,10 +596,14 @@ async function play(g, runs, only, acc, note, records) {
       await quiet(20000, 1000);
       // (--steps: the second station's steps are logged too, not counted)
       if (STEPS) await sample(() => g.act.placeStation(site.st[1]), ['addStation', 'addBrtStation'], {}, 'station ' + (k + 1) + 'b');
-      else await g.act.placeStation(site.st[1]);
+      else {
+        await mark('station ' + (k + 1) + 'b');
+        await g.act.placeStation(site.st[1]);
+      }
       await quiet(20000, 1000);
       await g.act.key('Escape');
       const name = 'EB' + (k + 1);
+      await mark('new line ' + name);
       await g.act.newLine(site.st, { name, zoom: 15 });
       await quiet(20000, 1000);
       names.push(name);
@@ -576,18 +614,19 @@ async function play(g, runs, only, acc, note, records) {
   }
 
   // T-4148: the select tool's edits that change how track and stations look, on blueprint laid at the later sites
-  const doEdit = (op) => page.evaluate(async (op) => {
-    let edit;
-    try { edit = (await import('/src/game/world.ts')).edit; } catch { edit = (o) => window.tw.client.edit(o); }
-    return edit(op, true);
-  }, op);
+  const doEdit = (op) => page.evaluate((op) => window.tw.edit(op, true), op);
   const settle = async () => { await quiet(20000, 1000); };
+  const undo = async () => {
+    await page.evaluate(() => window.__eb.mark('undo after ' + window.__eb.step));
+    await g.act.key('Control+Z');
+    await settle();
+  };
   // --shots <dir>: a picture before an edit, just after its message (before the network), and once it settled
   const SHOTS = opt('shots', false) ? String(opt('shots')) : null;
   const shot = async (name) => { if (SHOTS) await page.screenshot({ path: join(SHOTS, name + '.png'), clip: { x: 250, y: 150, width: 900, height: 600 } }); };
   const shotEdit = async (op, name) => {
     await shot(name + '-0');
-    const done = page.evaluate(async (op) => { const { edit } = await import('/src/game/world.ts'); return edit(op, true); }, op);
+    const done = doEdit(op);
     await sleep(Number(opt('shot-wait', 60)));
     await shot(name + '-1');
     const a = await done;
@@ -597,6 +636,7 @@ async function play(g, runs, only, acc, note, records) {
   };
   if (want('pieces')) for (let k = 0; k < runs; k++) {
     const site = C.sites[runs + k];
+    await mark('pieces setup ' + (k + 1));
     if (!site) { note('  pieces: no site ' + (runs + k)); break; }
     const [a, b, c] = site.pts;
     await g.act.key('Escape');
@@ -611,13 +651,12 @@ async function play(g, runs, only, acc, note, records) {
     await g.act.key('Escape');
     const F = await page.evaluate((was) => { const w = window.tw.world.value; return { edges: w.edges.filter((e) => !was.e.includes(e.id)).map((e) => e.id), stations: w.save.stations.filter((s) => !was.s.includes(s.num)).map((s) => s.num) }; }, was);
     if (!F.edges.length) { note('  pieces ' + (k + 1) + ': no new edges'); continue; }
-    const up = async () => { await g.act.key('Control+Z'); await settle(); };
-    const plain = async (op) => { await doEdit(op); await settle(); };
+    const plain = async (op) => { await mark('pieces ' + op.op + ' ' + (k + 1)); await doEdit(op); await settle(); };
     await plain({ op: 'edgesTracks', edges: F.edges, tracks: 2 });
     await sample(() => (SHOTS && k === 0 ? shotEdit({ op: 'edgesKind', edges: F.edges, kind: 2 }, 'kind') : doEdit({ op: 'edgesKind', edges: F.edges, kind: 2 })), ['edgesKind'], { shows: 'track type: shows', built: 'track type: built' }, 'track type ' + (k + 1));
     await plain({ op: 'edgesKind', edges: F.edges, kind: 1 });
     await sample(() => (SHOTS && k === 0 ? shotEdit({ op: 'addTrack', edges: [F.edges[0]], side: 0 }, 'double') : doEdit({ op: 'addTrack', edges: [F.edges[0]], side: 0 })), ['addTrack'], { shows: 'double up: shows', built: 'double up: built' }, 'double up ' + (k + 1));
-    await up();
+    await undo();
     await plain({ op: 'edgesTracks', edges: F.edges, tracks: 1 });
     await sample(() => (SHOTS && k === 0 ? shotEdit({ op: 'oneWays', edges: F.edges, dirs: F.edges.map(() => 1) }, 'oneway') : doEdit({ op: 'oneWays', edges: F.edges, dirs: F.edges.map(() => 1) })), ['oneWays'], { shows: 'one way on: shows', built: 'one way on: built' }, 'one way on ' + (k + 1));
     await sample(() => (SHOTS && k === 0 ? shotEdit({ op: 'oneWays', edges: F.edges, dirs: F.edges.map(() => 0) }, 'oneway-off') : doEdit({ op: 'oneWays', edges: F.edges, dirs: F.edges.map(() => 0) })), ['oneWays'], { shows: 'one way off: shows', built: 'one way off: built' }, 'one way off ' + (k + 1));
@@ -630,22 +669,22 @@ async function play(g, runs, only, acc, note, records) {
     await sample(() => (SHOTS && k === 0 ? shotEdit({ op: 'rebuild', edges: F.edges, stations: [], level: null, kind: 2, tracks: 0 }, 'rebuild') : doEdit({ op: 'rebuild', edges: F.edges, stations: [], level: null, kind: 2, tracks: 0 })), ['rebuild'], { shows: 'rebuild: shows', built: 'rebuild: built' }, 'rebuild ' + (k + 1));
   }
 
-  // T-4542: Double up's price on the selection bar, for a pick of the save's 20 longest runs of double track
-  // a build without Double up on the selection bar (tw/track's Add a track, T-4024), or a pick it can't make, is noted
-  // and skipped so the actions before it still reach the ledger (T-4521)
-  if (want('doubleprice')) try {
+  // T-6959: the Rebuild quote of the 500 built pieces nearest Tokyo, level +1 on the selection bar. Only on request: it is
+  // meant for the Asia save and takes minutes there.
+  if (only?.includes('rebuildquote')) try {
+    await mark('rebuild quote');
     await g.act.key('Escape');
     await g.act.tool('select');
     const { STATE } = await import('../checks/lib/reads.mjs');
-    const r = await page.evaluate(STATE.doubleUpPricing, { n: 20 });
-    note('  double up price: ' + JSON.stringify(r));
-    add('double up price, 20 runs: every question', r.sumMs);
-    add('double up price, 20 runs: slowest question', r.maxMs);
-    add('double up price, 20 runs: pick to price', r.wallMs);
-    await page.evaluate(async () => (await import('/src/game/blueprintPick.ts')).clearBpPicked());
+    const r = await page.evaluate(STATE.rebuildQuotePricing, { n: 500 });
+    note('  rebuild quote: ' + JSON.stringify(r));
+    add('rebuild quote, 500 pieces: question', r.questionMs);
+    add('rebuild quote, 500 pieces: in the worker', r.workMs);
+    add('rebuild quote, 500 pieces: click to price', r.wallMs);
+    await page.evaluate(() => window.tw.clearBpPicked());
     await g.act.key('Escape');
   } catch (e) {
-    note('  double up price: skipped, ' + String(e.message).split('\n')[0]);
+    note('  rebuild quote: skipped, ' + String(e.message).split('\n')[0]);
     await g.act.key('Escape').catch(() => {});
   }
 
@@ -671,7 +710,9 @@ async function play(g, runs, only, acc, note, records) {
 
   const wantUndo = want('reorder') || want('undo');
   if (want('stop') || wantUndo) {
+    await mark('open stops ' + C.line.name);
     const editing = await openStops(C.line);
+    if (editing && list) await g.act.tab(list);
     if (!editing) note('  stop: Edit stops is not on line ' + C.line.name + ' (' + JSON.stringify(await page.evaluate(STOP_WHY, [0, 0, C.mid.id])) + '): its stop clicks are not sampled');
     await g.act.camera([C.mid.lng, C.mid.lat], 15);
     await sleep(1500);
@@ -701,6 +742,7 @@ async function play(g, runs, only, acc, note, records) {
       const e = await stopSample({}, 'stop before undo ' + (k + 1));
       if (e?.ok) await sample(() => g.act.key('Control+Z'), ['undo'], { shows: 'undo after stop click: shows', built: 'undo after stop click: built' }, 'undo ' + (k + 1));
     }
+    await mark('leave stops ' + C.line.name);
     await g.act.click('Stop editing', { exact: false }).catch(() => {});
     await g.act.key('Escape');
   }
@@ -740,7 +782,7 @@ async function play(g, runs, only, acc, note, records) {
         if (!fit) throw new Error(label + ': cannot fit four consecutive distinct stops on ' + line.name);
         const { targets, center, zoom } = fit;
         await g.act.camera(center, zoom, { bearing: 0, pitch: 0 });
-        await still(await mark());
+        await still(await mark('open ' + label + ' ' + (k + 1)));
         const reachable = new Set(await page.evaluate(() => {
           const markers = window.tw.tools.stops;
           // Before isRefused, stopMarkers kept its no-click tiers private.
@@ -758,7 +800,7 @@ async function play(g, runs, only, acc, note, records) {
         note(label + ' ' + (k + 1) + ': ' + line.name + ', ' + before.length + ' stops, reachable ' + reachable.size + '/' + C.stations);
         const pts = await g.toScreen(targets.map((s) => s.point));
         if (pts.some((p) => !p.onMap)) throw new Error(label + ': four stops not visible ' + JSON.stringify(pts));
-        const m = await mark();
+        const m = await mark(label + ' ' + (k + 1));
         await fireClicks(page, pts.concat(pts), gap, 150);
         await still(m);
         const { ev, long } = await events(m);
@@ -781,7 +823,7 @@ async function play(g, runs, only, acc, note, records) {
         summarize(label, clicks, note);
         const good = clicks.filter((e) => e.ok && e.op === 'toggleStop' && e.station === e.target.num && e.built != null).length;
         note('  toggleStop with line path ' + good + '/' + clicks.length);
-        const exit = await mark();
+        const exit = await mark('leave ' + label + ' ' + (k + 1));
         await g.act.click('Stop editing', { exact: false });
         await still(exit);
         const leave = (await since(exit)).find((e) => e.op === 'finalizeLineCrossovers');
@@ -804,7 +846,6 @@ async function play(g, runs, only, acc, note, records) {
     const nOf = C.line.n;
     await g.act.key('Escape');
     await g.act.camera([C.mid.lng, C.mid.lat], 14);
-    const undo = async () => { await g.act.key('Control+Z'); await settle(); };
     for (let k = 0; k < runs; k++) {
       await sample(() => doEdit({ op: 'dropStop', line: C.line.num, index: 0 }), ['dropStop'], { shows: 'group panel: drop an end stop, shows', built: 'group panel: drop an end stop, network' }, 'dropStop end ' + (k + 1));
       await undo();
@@ -844,7 +885,6 @@ async function play(g, runs, only, acc, note, records) {
       await g.act.key('Escape');
       const ll = await live((num) => { const b = window.tw.world.value.lineStats[window.tw.world.value.save.lines.find((l) => l.num === num).id].bus; const s = b.stops[b.stops.length >> 1] ?? b.stops[0]; return s ? [s.lng, s.lat] : null; }, B.num);
       if (ll) await g.act.camera(ll, 14);
-      const undo = async () => { await g.act.key('Control+Z'); await settle(); };
       const route3 = B.route.length && B.kinds ? Array.from({ length: B.kinds.length }, (_, i) => [B.route[2 * i], B.route[2 * i + 1], B.kinds[i]]).flat() : null;
       for (let k = 0; k < runs; k++) {
         if (kind === 'bus') {
@@ -889,7 +929,7 @@ async function play(g, runs, only, acc, note, records) {
       if (miss !== undefined) { note('  click run ' + (k + 1) + ': a point not on its track: ' + (miss?.screen.cover ?? 'not drawn')); continue; }
       const pts = aims.map((a) => a.screen);
       await quiet(20000, 1000);
-      const m0 = await mark();
+      const m0 = await mark('click run ' + (k + 1) + ' edge ' + sp.id);
       await g.driver.move(pts[0].x, pts[0].y, { steps: 4 });
       await sleep(700);
       await fireClicks(page, pts, 300, 0);
@@ -899,7 +939,16 @@ async function play(g, runs, only, acc, note, records) {
       if (presses.length < 4) { note('  click run ' + (k + 1) + ': ' + presses.length + ' of 4 presses reached the page'); continue; }
       const clicks = clickRunOf(x, presses, long);
       // T-4456: each trips message the run sent (ms from the first press) with the worker's laps (DEV: trips, places, board, ms from the send's start)
-      if (STEPS) note('  click run ' + (k + 1) + ' trips: ' + JSON.stringify(x.filter((e) => e.k === 'trips').map((e) => ({ at: Math.round(e.t - presses[0]), ...Object.fromEntries(Object.entries(e.timing ?? {}).map(([a, b]) => [a, Math.round(b * 10) / 10])) }))));      if (STEPS) note('  click run ' + (k + 1) + ' (edge ' + sp.id + ', ' + sp.lines + ' lines): ' + JSON.stringify(clicks.map((c) => c && Object.fromEntries(Object.entries(c).map(([a, b]) => [a, typeof b === 'number' ? Math.round(b) : b])))));
+      if (STEPS) {
+        const laps = (e, keys) => ({
+          at: Math.round(e.t - presses[0]),
+          ...Object.fromEntries(Object.entries(e.timing ?? {}).filter(([a]) => !keys || keys.includes(a)).map(([a, b]) => [a, Math.round(b * 10) / 10])),
+        });
+        const rows = ['state', 'sAhead', 'sKeptAhead', 'nAhead', 'sTake', 'sEdges', 'sNodes', 'sLines', 'sLineRails', 'nHanded', 'nBuilt', 'sEnds', 'sFold', 'sSync', 'sSamples', 'sMarks', 'sFull', 'sCosts', 'sPhases', 'sBld', 'cxOf', 'bldLL'];
+        note('  click run ' + (k + 1) + ' trips: ' + JSON.stringify(x.filter((e) => e.k === 'trips').map((e) => laps(e))));
+        note('  click run ' + (k + 1) + ' states: ' + JSON.stringify(x.filter((e) => e.k === 'arrive' && e.kind === 'state').map((e) => laps(e, rows))));
+        note('  click run ' + (k + 1) + ' (edge ' + sp.id + ', ' + sp.lines + ' lines): ' + JSON.stringify(clicks.map((c) => c && Object.fromEntries(Object.entries(c).map(([a, b]) => [a, typeof b === 'number' ? Math.round(b) : b])))));
+      }
       const refused = clicks.filter((c) => c && c.ok === false).length;
       if (refused) note('  click run ' + (k + 1) + ': ' + refused + ' of 4 refused: ' + JSON.stringify(clicks.map((c) => c && c.ok === false ? c.issues ?? [] : null)));
       const retried = clicks.filter((c) => c && c.refusedTries.length);
@@ -937,6 +986,7 @@ async function play(g, runs, only, acc, note, records) {
       const p = (await g.state.trackPoint({ edge: sp.id, frac: midF }))?.screen;
       if (!p?.onMap) { note('  deleteTracks built ' + (k + 1) + ': point not on its track: ' + (p?.cover ?? 'not drawn')); continue; }
       const confirmBtn = page.locator('dialog.confirmation .btn.danger');
+      await mark('deleteTracks built preview ' + (k + 1));
       const t0 = performance.now();
       await g.driver.press(p.x, p.y);
       const opened = await confirmBtn.waitFor({ state: 'visible', timeout: 15000 }).then(() => true, () => false);
@@ -947,11 +997,12 @@ async function play(g, runs, only, acc, note, records) {
       }
       add('remove track (built): preview', Math.round(performance.now() - t0));
       const e = await sample(() => confirmBtn.click(), ['deleteTracks'], { shows: 'remove track (built): shows', built: 'remove track (built): built' }, 'deleteTracks built ' + (k + 1));
-      if (e?.ok) { await g.act.key('Control+Z'); await settle(); }
+      if (e?.ok) await undo();
       await g.act.key('Escape');
     }
     for (let k = 0; k < runs; k++) {
       const site = C.sites[2 * runs + k];
+      await mark('deleteTracks blueprint setup ' + (k + 1));
       if (!site) { note('  deleteTracks blueprint: no site ' + (2 * runs + k)); break; }
       const [a, b] = site.pts;
       await g.act.key('Escape');
@@ -968,9 +1019,8 @@ async function play(g, runs, only, acc, note, records) {
       const p = (await g.state.trackPoint({ edge: edgeId, frac: 0.5 }))?.screen;
       if (!p?.onMap) { note('  deleteTracks blueprint ' + (k + 1) + ': point not on its track: ' + (p?.cover ?? 'not drawn')); continue; }
       const e = await sample(() => g.driver.press(p.x, p.y), ['deleteTracks'], { shows: 'remove track (blueprint): shows', built: 'remove track (blueprint): built' }, 'deleteTracks blueprint ' + (k + 1));
-      if (e?.ok) { await g.act.key('Control+Z'); await settle(); }
-      await g.act.key('Control+Z');
-      await settle();
+      if (e?.ok) await undo();
+      await undo();
       await g.act.key('Escape');
     }
   }
@@ -978,10 +1028,12 @@ async function play(g, runs, only, acc, note, records) {
   // T-5442: Construct all blueprints via the C key (with Build tab closed so any pre-edit quote wait is included)
   if (want('constructAll')) {
     // Flush any leftover blueprints (e.g. click-run stations on built track or save blueprints) outside timing so each sample builds only its own CA line.
+    await mark('constructAll flush');
     await doEdit({ op: 'constructAll' });
     await settle();
     for (let k = 0; k < runs; k++) {
       const site = C.sites[3 * runs + k];
+      await mark('constructAll setup ' + (k + 1));
       if (!site) { note('  constructAll: no site ' + (3 * runs + k)); break; }
       const [a, b, c] = site.pts;
       await g.act.key('Escape');
@@ -1033,6 +1085,7 @@ function compare(rows, cur, base) {
   const b = linesOf(rows, base);
   const out = [];
   for (const r of cur) {
+    if (r.banners) continue;
     const o = b.get(r.save + '|' + r.pass + '|' + r.action);
     // T-4293: a lone sample is the action's first in its game (a cold build, often 1.5-3x the later ones), so it is set
     // against the base's first sample, never its median, and the base's spread is shown beside it
@@ -1050,22 +1103,40 @@ function compare(rows, cur, base) {
  * Not the demand view's `final`: until the loaded save's first result arrives the view is still the empty game's, which is final. */
 const loading = async (g) => !!(await g.state.clock()).held;
 
+function bannerText({ message, step, applied, requests = [] }) {
+  const last = applied ? `last applied at ${applied.step} #${applied.seq} ${JSON.stringify(applied.edit)}` : 'no applied edit';
+  const others = requests.filter((r) => r.kind !== 'edit' || r.seq !== applied?.seq)
+    .map(({ kind, seq, op, q, ...args }) => `${kind} #${seq} ${JSON.stringify(op ?? q ?? args)}`);
+  return `${message} [${[step, last, ...others].join(', ')}]`;
+}
+
 async function main() {
   if (opt('show', false)) {
     const rows = readLedger();
     const h = typeof opt('show') === 'string' ? opt('show') : runOf(rows.at(-1) ?? {});
-    for (const [, r] of linesOf(rows, h)) log(r.save.padEnd(5), r.pass.padEnd(5), r.action.padEnd(36), String(r.median).padStart(7), 'p90', String(r.p90).padStart(7), 'n', r.n, r.loaded ? 'loaded' : '');
+    for (const [, r] of linesOf(rows, h)) {
+      if (r.banners) for (const b of r.banners) log(r.save, r.pass, 'RED INVARIANT BANNER:', bannerText(b));
+      else log(r.save.padEnd(5), r.pass.padEnd(5), r.action.padEnd(36), String(r.median).padStart(7), 'p90', String(r.p90).padStart(7), 'n', r.n, r.loaded ? 'loaded' : '');
+    }
     return;
   }
+  const ready = opt('ready');
+  if (ready !== undefined) setReadyWait(process.env, ready);
   let url = String(opt('url', ''));
   const saveNames = String(opt('save', TREE_NAME ? 'nyc' : 'asia,nyc')).split(',');
   refuseReferenceInTree(opt('baseline', false) && '--baseline');
   const runs = Number(opt('runs', TREE_NAME ? 1 : 3));
   const only = opt('only', null) ? String(opt('only')).split(',') : null;
+  const list = opt('list', null);
+  if (list !== null && !['lines', 'stations'].includes(list)) throw new Error('--list wants lines or stations');
   const passes = opt('calculating', false) === 'only' ? ['calc'] : opt('calculating', false) ? ['quiet', 'calc'] : ['quiet'];
   const dist = opt('dist', null);
   if (dist && url) throw new Error('choose --url or --dist');
-  const meta = dist && !opt('build') ? JSON.parse(readFileSync(join(dist, 'perf-build.json'), 'utf8')) : null;
+  let meta = null;
+  if (dist && !opt('build')) {
+    meta = readDistIdentity(resolve(dist));
+    if (!meta.label || !meta.commit) throw new Error(`dist ${resolve(dist)} is missing perf-build.json label/commit (pass --build to override)`);
+  }
   const hash = String(opt('build', meta ? meta.label + '-' + meta.commit : hashNow()));
   const name = 'editbench-' + process.pid;
   if (spawnSync('python', [join(MAPS, 'cores.py'), 'total'], { stdio: 'ignore', windowsHide: true, cwd: MAPS }).status !== 0) throw new Error('the cores ledger is over its cap: not measured (no measuring on an overbooked machine)');
@@ -1097,8 +1168,7 @@ async function main() {
   try {
     // started after the WASM build, so it serves what was just built
     if (dist) {
-      const { serveStatic } = await import('../checks/static-serve.mjs');
-      srv = await serveStatic(resolve(dist));
+      srv = await serveBenchDist(resolve(dist));
       url = srv.url;
     } else if (!url) {
       vite = await startVite(await pickFreePort());
@@ -1117,17 +1187,28 @@ async function main() {
         log(`\n${sn} / pass ${index + 1} of ${passes.length} (${pass}): cores ` + (plan?.cores.join(',') ?? 'unpinned') + ', those cores ' + pre + '% busy before the game');
         // calc: a flag no code reads, so the cached result of this save (or of the quiet pass before) is not found
         const query = pass === 'calc' ? { perfOff: 'nocache' + process.pid + '-' + Date.now() } : '';
-        const g = await openGame({ url, save: file, saveVia: 'post', paused: true, query, prefix: 'tw-editbench-', size: [1400, 900] });
+        const banners = [];
+        const describeInvariant = (message, { worst }) => {
+          const banner = { message, step: 'load', ...worst.bench };
+          banners.push(banner);
+          return bannerText(banner);
+        };
+        const g = await openGame({ url, save: file, saveVia: 'post', paused: true, query, prefix: 'tw-editbench-', size: [1400, 900], describeInvariant });
         const acc = {};
         let final = null, finalAtS = null, finalWatch = null;
         const t0 = Date.now();
         const boosting = boost(g.chrome.profile ?? g.chrome.dir ?? 'tw-editbench-');
         try {
-          await dismissLoadDialogs(g.page);
+          if (srv) await srv.verifyPage(g.page);
+          if (!await g.page.evaluate(() => !!window.tw.slotLines)) {
+            throw new Error('this build predates T-6758: build a tree that has it (perf_bench build <tree folder>)');
+          }
+          const finalWait = Number(opt('final-wait', 900));
+          await dismissLoadDialogs(g.page, { timeout: finalWait * 1000 });
           if (pass === 'quiet') {
             // (held: the load's card stays up while its clock is held, which can outlast the main view's final, T-4284)
-            await g.waitDemand({ timeout: Number(opt('final-wait', 900)) * 1000, held: true }).then(() => { final = true; }, () => { final = false; });
-            if (!final) log('  trips were still calculating after ' + opt('final-wait', 900) + ' s: the quiet pass ran with them calculating');
+            await g.waitDemand({ timeout: finalWait * 1000, held: true }).then(() => { final = true; }, () => { final = false; });
+            if (!final) log('  trips were still calculating after ' + finalWait + ' s: the quiet pass ran with them calculating');
           } else {
             final = !(await loading(g));
             if (final) log('  trips were already final: this pass is the quiet pass again');
@@ -1136,7 +1217,7 @@ async function main() {
             finalWatch = setInterval(() => { if (finalAtS === null) loading(g).then((l) => { if (!l && finalAtS === null) finalAtS = Math.round((Date.now() - t0) / 1000); }, () => {}); }, 2000);
           }
           const records = [];
-          await play(g, runs, only, acc, log, records);
+          await play(g, runs, only, acc, log, records, list);
           if (records.length) {
             splits.push({ save: sn, pass, records });
             const folder = join(HOME, 'splits');
@@ -1157,7 +1238,13 @@ async function main() {
           for (const r of rows) all.push({ ...line, ...r });
           log(tableFrom(rows));
           log('  ' + Math.round((Date.now() - t) / 1000) + ' s, those cores ' + busy + '% busy over the game' + (g.pageErrors().length ? ', ' + g.pageErrors().length + ' page errors: ' + String(g.pageErrors()[0]).slice(0, 120) : ''));
-        } finally { clearInterval(boosting); if (finalWatch) clearInterval(finalWatch); await g.close().catch(() => {}); }
+        } finally {
+          clearInterval(boosting);
+          if (finalWatch) clearInterval(finalWatch);
+          await g.close().catch(() => {});
+          // Close polls once more. A pass can have banners even if no sample succeeded.
+          if (banners.length) all.push({ run: RUN, hash, save: sn, pass, action: 'invariants', banners });
+        }
       }
     }
     noise.sample();

@@ -8,9 +8,11 @@ How the regional layer's market is held and measured; its rules are in regional.
 
 **The world market** (T-377, [regional.md](regional.md) 5.1, docs/zones.md 4-5). Longer trips
 follow T-376's rule: ground and tail departures, each over its own normaliser against the world
-field (T-1603: the ground curve fades out over the tail's own 300-700 km window, so past 700 km
-only the tail carries trips; its normaliser stays the plain curve, and `Rule::ground` and
-marketRule.ts's `ground` do the same), both stored per 6 km zone in the place's pack, so the departures to places with no zone
+field (T-1603 / T-6732: the ground curve hands over smoothly to the tail via a log-distance
+smoothstep over 300-700 km, so past 700 km only the tail carries trips; its normaliser stays the
+plain curve, and `Rule::ground` and marketRule.ts's `ground` do the same), both stored per 6 km zone
+in the place's pack (alongside the domestic shares `zone_dg`, `zone_dt` for scaling `dep`), so the
+departures to places with no zone
 (`info()[4]`, by place `elsewhere(q)`, a selection's in its last two numbers) need no outside
 world. The car's perceived minutes add 15 cents a road km and the destination zone's parking
 (`site_park`: the local parking rule's mean over drivers at each site's 2 km zone, job-weighted), both halved for two occupants
@@ -126,13 +128,12 @@ corridor's, the departures to places with no zone) come from the rows, the same 
 composition, so opening one parses its packs and visits no pair.
 `set_network_ll` takes stations as longitude and latitude; each place's sites see them in the
 place's own frame for access and rides (each place on its own, so its figures never depend on which
-other packs are open), the graph in the first place's. Each zone end's access list holds up to 10
-stations, its 8 best and then a slot each for track none of those is on and for a line longer than
-any of theirs (`access_list`, T-1506, T-4567, [regional.md](regional.md) 5.2), so the market's station-pair loop is at most 10 x 10 a
+other packs are open), the graph in the first place's. Each zone end's access list holds up to 8
+stations: its 6 best, up to 2 line slots for the longest uncovered train lines, and the next best
+for any place left (`access_list`, `LineSlots`, T-6875, [regional.md](regional.md) 5.2), so the market's station-pair loop is at most 8 x 8 a
 zone pair. Each pass goes through the destination zones a window at a time, holding route costs,
 fare km and trips only for the stations the window's zones reach, never a station x station table
-(T-1545, [demand-runtime.md](demand-runtime.md) "The market's pass by a window of zones"). Its rides reserve the same way one level down: past the 6 cheapest lines, up to 2 more, the longest line's
-first, then track those miss (`access_options` with the stations' components and lines' reach, T-1511, T-3483, regional.md 5.3). It builds pairs only between zones some
+(T-1545, [demand-runtime.md](demand-runtime.md) "The market's pass by a window of zones"). Its rides use the same rule one level down: of 6 lines, the 4 cheapest, up to 2 line slots for the longest uncovered train lines, and the next cheapest for any place left (`access_options` with `LineSlots`, T-6875, regional.md 5.3). It builds pairs only between zones some
 station serves whose stations share a track component (T-409: the rail graph's, every line and
 walking transfer at any frequency; the commutes between zones follow the same rule) on one
 landmass, in the composition's zone order, so every rail figure is the same sum; the longer trips'

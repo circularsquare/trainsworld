@@ -1,5 +1,6 @@
 //! T-5477: the runtime invariants pass on valid networks and catch each break put in by hand.
 
+use crate::track::wasm::test_util::from_old_save;
 use super::invariants::{self, EditProbe, NONE};
 use super::net::{Issue, PathEntry};
 use super::wasm::test_util::{api_rich as api, scenes};
@@ -55,18 +56,6 @@ impl TrackApi {
         assert!(COLLECTED.replace(Some(Vec::new())).is_none());
         let result = f();
         (result, COLLECTED.take().unwrap())
-    }
-
-    pub(crate) fn moves_placed_rails<R>(&mut self, task: &str, f: impl FnOnce(&mut Self) -> R) -> R {
-        self.w.test_noted_clean();
-        let (result, breaks) = Self::collect_breaks(|| f(self));
-        // The same move must be visible in both the preview and the committed edit.
-        assert!(matches!(breaks.as_slice(), [preview, commit]
-            if preview.inv == "I3" && commit.inv == "I3"
-                && preview.line == commit.line && preview.node == commit.node
-                && preview.detail.strip_suffix(" (preview)") == Some(commit.detail.as_str())),
-            "{task} no longer moves placed rails exactly once: {breaks:?}");
-        result
     }
 
     pub(crate) fn allow_invariant_breaks(&mut self) {
@@ -157,7 +146,7 @@ fn valid_lines_break_nothing() {
         let (t, l, _) = scene_line(tracks, exact);
         assert!(t.w.net.invariant_line(l));
         let back = t.w.net.back_path(l).expect("a way back");
-        assert!(t.w.net.runs_gap(false, [t.w.net.line_path(l), &back], &[]).is_none(), "{tracks} tracks, exact {exact}");
+        assert!(t.w.net.runs_gap(false, [t.w.net.line_path(l), &back]).is_none(), "{tracks} tracks, exact {exact}");
         assert_eq!(t.w.net.line_breaks(l), vec![], "{tracks} tracks, exact {exact}");
         assert!(t.invariant_lines().contains(&l));
         assert_eq!(t.check_invariants_lines(&[l]), "", "{tracks} tracks, exact {exact}");
@@ -309,7 +298,7 @@ fn i1_quiet_on_crossover_turnbacks() {
     assert_eq!(t.set_line_with_trains(l, &st, 4, 2, 1, 30.0, 180.0, 0, 0, "X".into()), 0, "{}", t.issue_text());
     assert_ne!(t.w.net.leave_side(t.w.net.back_path(l).unwrap()[0]), t.w.net.arrive_side(*t.w.net.line_path(l).last().unwrap()), "turns on the crossover past S2, not in place");
     let back = t.w.net.back_path(l).expect("a way back");
-    assert!(t.w.net.runs_gap(false, [t.w.net.line_path(l), &back], &[]).is_none());
+    assert!(t.w.net.runs_gap(false, [t.w.net.line_path(l), &back]).is_none());
     assert_eq!(t.w.net.cycle_gap(&[t.w.net.line_path(l), &back]), None);
     assert_eq!(t.w.net.line_breaks(l), vec![]);
 }
@@ -332,7 +321,7 @@ fn i1_rejects_parallel_track_jump_and_teleport() {
     assert_eq!(net.path_nodes(a).1, net.path_nodes(b).0);
     assert!(net.steps_on(a, b), "same-track continuation across anchor cut is valid");
     assert_eq!(net.cycle_gap(&[path, &back]), None);
-    assert!(net.runs_gap(false, [path, &back], &[]).is_none());
+    assert!(net.runs_gap(false, [path, &back]).is_none());
 
     // Find another track key on the same piece running the same direction
     let e = path_edge(a);
@@ -396,11 +385,11 @@ fn i3_on_split_then_delete_or_downgrade() {
         let then = |net: &super::net::Network, from: u32| match (arm, net.edge_data(from)) {
             ("keep one", Some(mut d)) => {
                 d.tracks = d.tracks.single_at(0);
-                Op::Edge { id: new_edge, data: Some(d) }
+                from_old_save(new_edge, d)
             }
             ("re-centre", Some(mut d)) => {
                 d.tracks = super::tracks::Tracks::new(1);
-                Op::Edge { id: new_edge, data: Some(d) }
+                from_old_save(new_edge, d)
             }
             _ => Op::DeleteEdge { id: new_edge },
         };
@@ -498,11 +487,11 @@ fn t5540_no_i0_dead_derived_across_edits_and_previews() {
     assert_eq!(d.set_line_with_trains(l2, &[st[0], s3], 4, 2, 1, 30.0, 180.0, 0, 0, "L2".into()), 0, "{}", d.issue_text());
     d.w.gap_on = true;
     assert_eq!(d.delete_edge(tail), 0, "{}", d.issue_text());
-    assert!(d.w.owes(), "delete_edge must leave services owed when gap_on is enabled");
+    assert!(d.w.owes() && !d.w.owes_trains());
     let _ = d.line_polylines();
     let _ = d.line_stretch_speeds(l2);
     let _ = d.line_related(l2, &[]);
-    assert_no_i0("delete_edge while owed");
+    assert_no_i0("delete_edge on a planned line");
     d.w.settle_owed();
     assert!(!d.w.owes());
     assert!(!d.w.svc.lines[l2 as usize].stale(&d.w.net), "L2 must not stay stale after settle_owed");
@@ -557,6 +546,7 @@ fn t5540_run1_only_piece_edit_rebuilds_line() {
     assert_eq!(t.construct_all(), 0, "{}", t.issue_text());
     t.w.settle_owed();
     t.w.net.line_back[l as usize] = None;
+    t.w.net.line_broken[l as usize] = t.w.net.check_line(l).is_err();
     assert!(t.w.svc.lines[l as usize].ok, "precondition: line service built");
     let run1: Vec<u32> = t.w.svc.lines[l as usize].runs[1].segs.iter().map(|p| t.w.net.d_piece(p.edge())).collect();
     let e_bot = *run1.iter().find(|&&e| t.w.net.lines_on_edge(e).is_empty() && t.w.net.edge_vertices(e).iter().any(|v| v.y < -100.0)).unwrap_or_else(|| panic!("precondition: run 1 leaves run 0's pieces: {run1:?}"));

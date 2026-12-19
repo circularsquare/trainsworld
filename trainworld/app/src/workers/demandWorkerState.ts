@@ -223,6 +223,11 @@ export const boardsOf = (p: Reader) => {
  * on the others' final loads instead, a 3-round solve with the market frozen took another path and
  * moved lines by 6-16% on all of Japan. */
 export const trail = new WeakMap<Reader, (Float32Array | undefined)[][]>();
+export function fullTrail(c: JobCluster<Reader>, p: Reader, q: number, rounds: number) {
+  const t = trail.get(p)?.[q], nr = viewOf(c, p).nodeGlobal.length;
+  for (let r = 0; r <= rounds; r++) if (t?.[r]?.length !== 3 * nr) return undefined;
+  return t;
+}
 export function keepTrail(p: Population, q: number, r: number) {
   let t = trail.get(p);
   if (!t) trail.set(p, (t = []));
@@ -294,6 +299,12 @@ export function nodeLocal(v: PopView, nodes: number): Int32Array {
 /** T-326: the cluster `sig` each population holds every one of this worker's periods solved for,
  * to the last round */
 export const held = new Map<Population, string>();
+
+export function holdFinal(p: Population, sig: string) {
+  held.set(p, sig);
+  p.drop_shown();
+}
+
 /** T-124: per population and period, the cluster's `psig` it holds that period solved for, to the
  * last round, in a solve where every population of the cluster solved it too */
 export const heldQ = new Map<Population, string[]>();
@@ -611,11 +622,5 @@ export class Work {
     sendMessage({ kind: "work", version: this.version, stage: this.stage, busy, done: [...this.done], of: [...this.of], unitMs: [...unitMsLast], left: [...this.left], blind: [...this.blind], cur: busy ? this.cur : null, curSize: busy ? this.curSize : 0, sizeMs: [0, 1].map((s) => (this.sized[s] > 0 ? this.sizedMs[s] / this.sized[s] : 0)) as [number, number], blindLate: [...this.blindLate], viewBlindLate: [...this.viewBlindLate], curLate: busy && this.curLate, sizeMsLate: [0, 1].map((s) => (this.sizedLate[s] > 0 ? this.sizedLateMs[s] / this.sizedLate[s] : 0)) as [number, number], sizedLate: [...this.sizedLate], ran: [...this.ran], ranExp: [...this.ranExp], ranN: [...this.ranN], viewLeft: [...this.viewLeft], viewBlind: [...this.viewBlind], curView: busy && this.curView, leftQ: [...this.leftQ], ranQ: [...this.ranQ], expQ: [...this.expQ], nQ: [...this.nQ], curQ: busy ? this.curQ : -1, gapLeft: gapLeft(this.nLeft, busy), viewGapLeft: gapLeft(this.viewNLeft, busy && this.curView) });
   }
 }
-/** Yield to the event loop so a waiting message (a newer network) is delivered. */
-export async function yieldNow(): Promise<void> {
-  await new Promise<void>((resolve) => {
-    const ch = new MessageChannel();
-    ch.port1.onmessage = () => resolve();
-    ch.port2.postMessage(0);
-  });
-}
+
+export { yieldNow } from "./yieldNow";

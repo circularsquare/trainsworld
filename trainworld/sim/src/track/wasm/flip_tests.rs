@@ -3,7 +3,7 @@
 use super::flip::*;
 use super::*;
 use crate::track::capacity::junction_crosses;
-use crate::track::wasm::test_util::{ends, free, live as alive};
+use crate::track::wasm::test_util::{ends, free, live as alive, tool_station};
 
 fn crossing(a: &TrackApi) -> Vec<u32> {
     let n = &a.w.net;
@@ -41,29 +41,12 @@ fn flyover_game(right_hand: bool) -> (TrackApi, u32) {
     let mut st = vec![];
     for (k, (x, y)) in [(-3000.0, 0.0), (5000.0, 0.0), (3500.0, 1500.0)].into_iter().enumerate() {
         let n = end_near(&a, x, y);
-        let (nx, ny) = (a.w.net.node_x[n as usize], a.w.net.node_y[n as usize]);
-        assert_eq!(a.add_station(1, n, nx, ny, 200, format!("S{k}")), 0, "{}", a.issues());
-        st.push(n);
+        st.push(tool_station(&mut a, n, 200, &format!("S{k}")));
     }
     let l = a.new_line_id();
     assert_eq!(a.set_line_with_trains(l, &[st[0], st[2]], 6, 4, 2, 30.0, 180.0, 0, 0, "Branch".into()), 0, "{}", a.issues());
     assert_eq!(a.construct_all(), 0, "{}", a.issues());
     (a, l)
-}
-
-#[test]
-fn t3297_side_is_set_only_on_an_empty_network() {
-    let mut a = TrackApi::new(-73.985, 40.758, true);
-    a.set_cash(1e9);
-    assert!(a.set_right_hand(false));
-    assert!(!a.right_hand());
-    assert_eq!(a.add_route(&ends(free(0.0, 0.0), free(3000.0, 0.0)), &[], 2, false), 0, "{}", a.issues());
-    assert!(!a.set_right_hand(true), "refused once track is drawn");
-    assert!(!a.right_hand());
-    // and it is saved
-    let mut b = TrackApi::new(-73.985, 40.758, true);
-    assert!(b.load(&a.save()));
-    assert!(!b.right_hand());
 }
 
 #[test]
@@ -96,48 +79,4 @@ fn t3297_flip_keeps_a_flyover_grade_separated() {
         }
         assert!(crossing(&a).is_empty());
     }
-}
-
-#[test]
-fn t3297_flip_turns_a_set_stub_and_keeps_a_flat_y() {
-    for right_hand in [true, false] {
-        let mut a = TrackApi::new(-73.985, 40.758, right_hand);
-        a.set_cash(1e9);
-        assert_eq!(a.add_route(&ends(free(0.0, 0.0), free(6000.0, 0.0)), &[], 2, false), 0, "{}", a.issues());
-        // a flat double Y: its badge stays (another move crosses), so it is not listed
-        let e = *alive(&a).iter().find(|&&e| a.w.net.project(e, 1000.0, 0.0).1 < 1.0).unwrap();
-        assert_eq!(a.add_route(&ends([2.0, e as f64, 1000.0, 0.0, 0.0], free(2500.0, -1500.0)), &[], 2, false), 0, "{}", a.issues());
-        // a single stub off the main, set one way by hand the other way from its join: it crosses
-        let e = *alive(&a).iter().find(|&&e| a.w.net.edge_tracks[e as usize] == 2 && a.w.net.project(e, 4000.0, 0.0).1 < 1.0).unwrap();
-        assert_eq!(a.add_route(&ends([2.0, e as f64, 4000.0, 0.0, 0.0], free(5000.0, 1200.0)), &[], 1, false), 0, "{}", a.issues());
-        let stub = *singles(&a).first().unwrap();
-        let auto = a.w.net.edge_way(stub);
-        assert_ne!(auto, 0);
-        assert_eq!(a.set_edge_oneway(stub, auto), 0, "{}", a.issues());
-        let before = crossing(&a);
-        let out = a.flip_right_hand();
-        assert_eq!(sites(&out, FLIP_REVERSED), vec![stub], "{out:?}");
-        assert_eq!(a.w.net.edge_way(stub), 3 - auto);
-        assert_eq!(crossing(&a), before, "the Y keeps its badge, the stub gets none");
-        assert!(sites(&out, FLIP_FLAT).is_empty(), "{out:?}");
-    }
-}
-
-/// A one-way stub whose way the player set was not joined (pieces laid before T-3137 have none): its
-/// way still turns round, since the side alone decides which track it meets.
-#[test]
-fn t3297_flip_turns_an_unjoined_set_stub() {
-    let mut a = TrackApi::new(-73.985, 40.758, true);
-    a.set_cash(1e9);
-    assert_eq!(a.add_route(&ends(free(0.0, 0.0), free(6000.0, 0.0)), &[], 2, false), 0, "{}", a.issues());
-    let e = *alive(&a).iter().find(|&&e| a.w.net.project(e, 3000.0, 0.0).1 < 1.0).unwrap();
-    assert_eq!(a.add_route(&ends([2.0, e as f64, 3000.0, 0.0, 0.0], free(4000.0, 1200.0)), &[], 1, false), 0, "{}", a.issues());
-    let stub = *singles(&a).first().unwrap();
-    assert_eq!(a.set_edge_oneway(stub, 1), 0, "{}", a.issues());
-    // as an old save holds it
-    a.w.net.edge_recs[stub as usize] = a.w.net.edge_recs[stub as usize].cleared_at(0).cleared_at(1);
-    a.w.reload();
-    let out = a.flip_right_hand();
-    assert_eq!(sites(&out, FLIP_REVERSED), vec![stub], "{out:?}");
-    assert_eq!(a.w.net.oneway_of(stub), 2);
 }

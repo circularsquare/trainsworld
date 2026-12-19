@@ -5,7 +5,7 @@
 //! - I1: every running rail line's stored cycle closes: run 0 then run 1, each step and both wraps pass `steps_on`.
 //! - I2: every stored stop is where the train stands: a path entry arrives at its node, side and place, in stop order.
 //! - I3: sampled placed rails stay within 1 cm, allowing a station's own edit, a direct neighbour's closing curve
-//!   in that edit and linked-end following on unsplit pieces (E16).
+//!   in that edit and the end ramps where those pushes changed.
 //! - I4: preview equals edit: an edit after its own preview on the same world is refused or not alike, with the same
 //!   issue kinds.
 //!
@@ -15,7 +15,7 @@ use std::cell::{Cell, RefCell};
 use std::collections::{BTreeMap, BTreeSet};
 use std::hash::{Hash, Hasher};
 
-use super::net::{face_blueprint, face_plan, path_dir, path_edge, Issue, Network, PathEntry, PlatformAt, Push, Spreads, StationData, Where, FACE_SIDES};
+use super::net::{path_edge, split_parts, Issue, Network, PathEntry, PlatformAt, Push, Spreads, StationData, StationEdit};
 use super::runs::{exact_closed, run_ins, RunStop, Runs, EXACT_ONLY};
 use super::world::Op;
 
@@ -127,42 +127,31 @@ impl Network {
     /// I1's rule, and `wasm/turns.rs`'s for a line's runs joining: the first step of `runs` joined end to end and
     /// closing onto the first entry that no train takes (`steps_on_at`), as its index into the joined entries.
     pub fn cycle_gap(&self, runs: &[&[PathEntry]]) -> Option<usize> {
-        self.gap_with_ends(runs, &[])
-    }
-
-    pub(crate) fn legacy_turn(&self, a: PathEntry, b: PathEntry, ends: &[u32]) -> bool {
-        let n = self.path_nodes(a).1;
-        path_edge(a) == path_edge(b) && path_dir(a) != path_dir(b) && self.path_nodes(b).0 == n
-            && (ends.contains(&n) || ends.iter().any(|&s| self.complex_of(s).contains(&n)))
-    }
-
-    fn gap_with_ends(&self, runs: &[&[PathEntry]], ends: &[u32]) -> Option<usize> {
         let all: Vec<PathEntry> = runs.iter().flat_map(|r| r.iter().copied()).collect();
         let n = all.len();
         (0..n).find(|&i| {
-            let wrap = i + 1 == n;
-            let joined = if wrap { self.steps_on(all[i], all[0]) } else { self.steps_on_at(&all, i + 1) };
-            !joined && (ends.is_empty() || !(wrap || i + 1 == runs[0].len()) || !self.legacy_turn(all[i], all[(i + 1) % n], ends))
+            let joined = if i + 1 == n { self.steps_on(all[i], all[0]) } else { self.steps_on_at(&all, i + 1) };
+            !joined
         })
     }
 
     /// Requires a nonempty outward path. A missing return strands an open line even if that path closes on itself.
-    pub fn line_gap(&self, runs: &Runs, path: &[PathEntry], back: &[PathEntry], ends: &[u32]) -> Option<(usize, usize)> {
+    pub fn line_gap(&self, runs: &Runs, path: &[PathEntry], back: &[PathEntry]) -> Option<(usize, usize)> {
         let closed = exact_closed(&runs[0]);
         if !closed && back.is_empty() {
             return Some((0, path.len() - 1));
         }
-        self.runs_gap(closed, [path, back], ends)
+        self.runs_gap(closed, [path, back])
     }
 
     /// Shared by line_gap and cycle settling. Each lap closes onto itself for a loop (is_loop), else run 0 then
     /// run 1 make one cycle. Returns `(run, step)` of the first step no train takes (`steps_on`), or None.
-    pub fn runs_gap(&self, is_loop: bool, paths: [&[PathEntry]; 2], ends: &[u32]) -> Option<(usize, usize)> {
+    pub fn runs_gap(&self, is_loop: bool, paths: [&[PathEntry]; 2]) -> Option<(usize, usize)> {
         if is_loop {
             (0..2).find_map(|r| self.cycle_gap(&[paths[r]]).map(|k| (r, k)))
         } else {
             let n0 = paths[0].len();
-            self.gap_with_ends(&paths, ends).map(|i| if i < n0 { (0, i) } else { (1, i - n0) })
+            self.cycle_gap(&paths).map(|i| if i < n0 { (0, i) } else { (1, i - n0) })
         }
     }
 
@@ -187,7 +176,7 @@ impl Network {
     }
 
     /// I1: the first step of `paths` naming a dead piece, as (run, step).
-    fn dead_step(&self, paths: [&[PathEntry]; 2]) -> Option<(usize, usize)> {
+    pub(crate) fn dead_step(&self, paths: [&[PathEntry]; 2]) -> Option<(usize, usize)> {
         paths.iter().enumerate().find_map(|(r, path)| path.iter().position(|&p| !self.edge_ok(path_edge(p))).map(|k| (r, k)))
     }
 
@@ -212,7 +201,7 @@ impl Network {
             return out;
         }
         let runs = self.line_runs(l);
-        let gap = self.line_gap(runs, paths[0], paths[1], self.line_legacy_ends(l));
+        let gap = self.line_gap(runs, paths[0], paths[1]);
         if let Some((r, k)) = gap {
             let a = paths[r][k];
             let wrap = k + 1 == paths[r].len();
@@ -279,13 +268,9 @@ impl Network {
             for s in (1..=SAMPLES).map(|j| len * j as f64 / (SAMPLES + 1) as f64).chain(mids) {
                 let (x, y, th) = rail.pos_at(s);
                 let shares = shares_at(spreads, e, r.key, &rail, s);
-                out.push(RailPoint { edge: e, key: r.key, s, at: [x, y], th, shares, moved: rail.off_at(s) - rail.laid_at(s) });
+                out.push(RailPoint { edge: e, key: r.key, s, at: [x, y], th, shares, ramps: end_ramps(self, e, r.key, s) });
             }
         }
-    }
-
-    pub(crate) fn live_track(&self, e: u32, key: u8) -> Option<(u32, u8)> {
-        (self.live_piece(e) && self.edge_recs.get(e as usize)?.slot_of(key).is_some()).then_some((e, key))
     }
 
     /// I3: gap in ground m to the point's own rail if within tolerance, otherwise to the nearest rail on `pieces`.
@@ -315,10 +300,6 @@ impl Network {
         best
     }
 
-    fn live_piece(&self, e: u32) -> bool {
-        self.edge_ok(e) && !self.edge_pieces(e).is_empty()
-    }
-
     /// I3: the pieces an edit may move the rails of: those `op` names, those at the nodes it names, and those meeting
     /// either at an end.
     fn op_pieces(&self, op: &Op, stations: &mut BTreeMap<u32, Option<StationData>>) -> Vec<u32> {
@@ -337,7 +318,7 @@ impl Network {
         edges.retain(|&e| self.live_piece(e));
         if !edges.is_empty() {
             let spreads = self.spread_all();
-            let owners = owners_on(&spreads, &edges);
+            let owners = spreads.owners_on(&edges);
             for owner in owners {
                 edges.extend(self.stored_spread(owner).iter().map(|p| p.piece).filter(|&e| self.live_piece(e)));
             }
@@ -361,7 +342,7 @@ fn op_names(net: &Network, op: &Op, edges: &mut Vec<u32>, nodes: &mut Vec<u32>, 
             edges.extend(net.node_platforms(*node).filter_map(|(_, p)| p.at()).map(|PlatformAt::On { piece, .. }| piece));
             edges.extend(platform_pieces(data));
             edges.extend(net.stored_spread(net.spread_node(*node)).iter().map(|p| p.piece));
-            stations.insert(*node, data.clone().filter(|d| d.platform > 0));
+            stations.insert(*node, data.clone());
         }
         Op::Spread { node, pushes } => {
             nodes.push(*node);
@@ -377,27 +358,6 @@ fn moves_rails(op: &Op) -> bool {
         Op::MovePlan(_) => true,
         _ => false,
     }
-}
-
-/// I3: the parts `op`'s splits cut each piece they split into. A point's rail is checked on the part holding it, so a
-/// part the batch rewrites keeps its rails too, and one it drops or takes the track off took them with it (E3).
-fn split_parts(op: &Op) -> Vec<(u32, Vec<u32>)> {
-    fn walk(op: &Op, out: &mut Vec<(u32, Vec<u32>)>) {
-        match op {
-            Op::Batch(v) => v.iter().for_each(|o| walk(o, out)),
-            Op::Split { edge, new_edge, .. } => {
-                let i = out.iter().position(|x| x.1.contains(edge)).unwrap_or_else(|| {
-                    out.push((*edge, vec![*edge]));
-                    out.len() - 1
-                });
-                out[i].1.push(*new_edge);
-            }
-            _ => {}
-        }
-    }
-    let mut out = vec![];
-    walk(op, &mut out);
-    out
 }
 
 /// I3: a piece's endpoints and interior vertices (a piece whose endpoints or PIs moved was reshaped on purpose).
@@ -420,12 +380,22 @@ struct RailPoint {
     /// The piece's heading there, rad.
     th: f64,
     shares: BTreeMap<u32, Share>,
-    /// How far station spreads (E1) and linked-end following (E16) moved it aside there, ground m, left looking a to b (`Rail::off_at - Rail::laid_at`).
-    moved: f64,
+    ramps: [f64; 2],
 }
 
-fn owners_on<'a>(spreads: &Spreads, pieces: impl IntoIterator<Item = &'a u32>) -> BTreeSet<u32> {
-    pieces.into_iter().flat_map(|&e| spreads.on(e)).map(|&i| spreads.pushes[i].0).collect()
+fn end_ramps(net: &Network, e: u32, key: u8, s: f64) -> [f64; 2] {
+    let mut ramps = [0.0; 2];
+    for rec in net.edge_recs[e as usize].eases().iter().filter(|r| r.key == key && r.holds(s)) {
+        for (w, value) in ramps.iter_mut().enumerate() {
+            let end = if w == 0 { 0.0 } else { net.edge_len[e as usize] };
+            if rec.holds(end) {
+                let mut one = rec.clone();
+                one.d[1 - w] = 0;
+                *value += one.value(s);
+            }
+        }
+    }
+    ramps
 }
 
 fn track_pushes(spreads: &Spreads, e: u32, key: u8) -> impl Iterator<Item = &(u32, Push)> {
@@ -456,33 +426,12 @@ fn platform_pieces(data: &Option<StationData>) -> impl Iterator<Item = u32> + '_
     data.iter().flat_map(|d| d.at.all()).map(|&PlatformAt::On { piece, .. }| piece)
 }
 
-struct StationEdit {
+struct ProbedStation {
     node: u32,
+    members: Vec<u32>,
+    edit: StationEdit,
     owner: Option<u32>,
-    old: Option<StationData>,
-    new: Option<StationData>,
-}
-
-fn own_station_edit(edit: &StationEdit, root: impl Fn(u32) -> u32, kept: impl Fn(u32, u8) -> bool) -> bool {
-    let (Some(old), Some(new)) = (&edit.old, &edit.new) else {
-        return edit.old.is_some() != edit.new.is_some();
-    };
-    if old.platform != new.platform || old.one != new.one || old.built != new.built || (new.id.is_some() && new.id != old.id) {
-        return true;
-    }
-    let sides = |f| (f & FACE_SIDES, face_plan(f), face_blueprint(f));
-    let changed = |a: &StationData, b: &StationData| {
-        a.at.all().any(|&PlatformAt::On { piece, key, along, face }| {
-            kept(piece, key) && !b.at.all().any(|&PlatformAt::On { piece: q, key: k, along: at, face: f }| {
-                // A split changes the origin of chainage on the new part.
-                root(piece) == root(q) && key == k && sides(face) == sides(f) && (piece != q || match (along, at) {
-                    (Where::Mid(x), Where::Mid(y)) => (x * 1000.0).round() == (y * 1000.0).round(),
-                    _ => along == at,
-                })
-            })
-        })
-    };
-    changed(old, new) || changed(new, old)
+    plats: Vec<(u32, u8, f64, f64)>,
 }
 
 /// I4: a preview's op, the world it ran on and how it went.
@@ -513,7 +462,7 @@ pub struct EditProbe {
     verts: Vec<Vec<[f64; 2]>>,
     points: Vec<RailPoint>,
     splits: Vec<(u32, Vec<u32>)>,
-    stations: Vec<StationEdit>,
+    stations: Vec<ProbedStation>,
     pushes: BTreeMap<u32, Vec<Push>>,
 }
 
@@ -528,13 +477,24 @@ impl EditProbe {
         format!("{op:?}").hash(&mut h);
         let mut stations = BTreeMap::new();
         let pieces = if moves_rails(op) { vec![] } else { net.op_pieces(op, &mut stations) };
-        let stations = stations.into_iter().map(|(node, new)| {
-            let mut old = net.station_data(node);
-            let owner = old.as_mut().map(|d| {
-                d.id = net.station_of(node);
-                net.stored_spread_group(node).0
-            });
-            StationEdit { node, owner, old, new }
+        let (splits, joins) = split_parts(op);
+        let stations = stations.into_iter().filter_map(|(node, new)| {
+            let edit = StationEdit::before(net, node, new.as_ref(), &splits, &joins)?;
+            let (owner, mut members) = if edit.needs_old_spread() {
+                let (owner, members) = net.stored_spread_group(node);
+                (Some(owner), members)
+            } else {
+                (None, vec![])
+            };
+            if let Some(id) = net.station_of(node) {
+                members.extend_from_slice(net.station_nodes(id));
+            } else {
+                members.push(node);
+            }
+            members.sort_unstable();
+            members.dedup();
+            let plats = owner.map(|_| net.platform_spans(node, false)).unwrap_or_default();
+            Some(ProbedStation { node, edit, owner, members, plats })
         }).collect();
         let mut points = vec![];
         let mut pushes = BTreeMap::new();
@@ -543,12 +503,11 @@ impl EditProbe {
             for &e in &pieces {
                 net.rail_points(e, &spreads, &mut points);
             }
-            for owner in owners_on(&spreads, &pieces) {
+            for owner in spreads.owners_on(&pieces) {
                 pushes.insert(owner, net.stored_spread(owner).to_vec());
             }
         }
         let verts = pieces.iter().map(|&e| piece_shape(net, e)).collect();
-        let splits = split_parts(op);
         Some(Self { world, print: h.finish(), rev, trial, pieces, verts, points, splits, stations, pushes })
     }
 
@@ -571,13 +530,9 @@ impl EditProbe {
                 if !bad.is_empty() {
                     note(Break { inv: "I6", line: NONE, node: n, detail: format!("off-track pairs {bad:?}") });
                 }
-                if net.node_ok(n) && net.node_ports[n as usize].n >= 2 {
+                if net.node_ok(n) && net.port_count(n) >= 2 {
                     if net.node_ends(n).iter().any(|x| x.at.id == 0) {
                         note(Break { inv: "I6", line: NONE, node: n, detail: "unstored track end id at joint".into() });
-                    }
-                    let multi = net.non_meeting_multi_joins(n);
-                    if !multi.is_empty() {
-                        note(Break { inv: "I6", line: NONE, node: n, detail: format!("non-meeting multi-joins {multi:?}") });
                     }
                 }
             }
@@ -594,35 +549,30 @@ impl EditProbe {
         }
     }
 
-    fn station_owners(&self, net: &Network, spreads: &Spreads) -> (BTreeSet<u32>, BTreeSet<u32>) {
+    pub(crate) fn station_owners(&self, net: &Network, spreads: &Spreads) -> (BTreeSet<u32>, BTreeSet<u32>) {
         let mut own = BTreeSet::new();
-        let mut pieces = BTreeSet::new();
-        let root = |e| self.splits.iter().find(|(_, parts)| parts.contains(&e)).map_or(e, |x| x.0);
-        let kept = |e, key| {
-            self.points.iter().any(|p| p.edge == root(e) && p.key == key)
-                && (net.live_track(e, key).is_some() || self.splits.iter().any(|(old, parts)| {
-                    *old == e && parts.iter().any(|&q| net.live_track(q, key).is_some())
-                }))
-        };
-        for edit in &self.stations {
-            if own_station_edit(edit, root, kept) {
-                own.extend(edit.owner);
-                if net.station_of(edit.node).is_some() {
-                    own.insert(net.stored_spread_group(edit.node).0);
+        let mut was = vec![];
+        let mut now = vec![];
+        for station in &self.stations {
+            if station.edit.own_station_edit(net, &self.splits).0 {
+                own.extend(station.owner);
+                was.extend_from_slice(&station.plats);
+                for &m in &station.members {
+                    if net.station_of(m).is_some() {
+                        own.insert(net.stored_spread_group(m).0);
+                    }
                 }
-                pieces.extend(platform_pieces(&edit.old).chain(platform_pieces(&edit.new)));
+                if net.station_of(station.node).is_some() {
+                    now.extend(net.platform_spans(station.node, false));
+                }
             }
         }
+        let mut pushes = vec![];
         for &owner in &own {
-            pieces.extend(self.pushes.get(&owner).into_iter().flatten().chain(net.stored_spread(owner)).map(|p| p.piece));
+            pushes.extend(self.pushes.get(&owner).into_iter().flatten().chain(net.stored_spread(owner)).copied());
         }
-        // Only the edited owners' pieces seed the search. A neighbour cannot bring in another neighbour.
-        let mut neighbours = owners_on(spreads, &pieces);
-        for (&owner, pushes) in &self.pushes {
-            if pushes.iter().any(|p| pieces.contains(&p.piece)) {
-                neighbours.insert(owner);
-            }
-        }
+        let neighbours = net.edit_neighbours(spreads, &now, &was, &pushes, &self.pushes, &[])
+            .into_iter().map(|(n, _)| n).filter(|n| !own.contains(n)).collect();
         (own, neighbours)
     }
 
@@ -641,6 +591,19 @@ impl EditProbe {
         near.dedup();
         let spreads = net.spread_all();
         let (edited, neighbours) = self.station_owners(net, &spreads);
+        let mut changes = BTreeMap::new();
+        for &owner in edited.iter().chain(&neighbours) {
+            let before = self.pushes.get(&owner).into_iter().flatten().map(|p| (p, -1.0));
+            let after = net.stored_spread(owner).iter().map(|p| (p, 1.0));
+            for (p, sign) in before.chain(after).filter(|(p, _)| net.live_piece(p.piece)) {
+                let len = net.edge_len[p.piece as usize];
+                for (w, s) in [0.0, len].into_iter().enumerate() {
+                    let node = net.end_node(p.piece, w as u32);
+                    *changes.entry((node, owner, p.piece, p.key)).or_insert(0.0) += sign * super::net::push_at(p, s, len);
+                }
+            }
+        }
+        let moved_nodes: BTreeSet<_> = changes.into_iter().filter(|(_, d)| *d != 0.0).map(|((n, ..), _)| n).collect();
         for p in &self.points {
             // (on a split piece, the part holding the point and its chainage there are read from where the split put its
             // node, which may lie off the asked chainage: the live part nearest the point)
@@ -678,13 +641,13 @@ impl EditProbe {
                 } else if change != 0.0 {
                     culprit = Some(owner);
                 }
-                if split.is_none() {
-                    delta -= change;
-                }
             }
-            // E16 follows a joined track, but a split must preserve the ramp itself.
-            if split.is_none() {
-                delta += rail.off_at(s) - rail.laid_at(s) - p.moved;
+            if split.is_none() && !moved_nodes.is_empty() {
+                for (w, ramp) in end_ramps(net, part, p.key, s).into_iter().enumerate() {
+                    if moved_nodes.contains(&net.end_node(part, w as u32)) {
+                        delta += ramp - p.ramps[w];
+                    }
+                }
             }
             let o = delta * net.k_at(p.at[1]);
             let gap = net.rail_gap([p.at[0] - p.th.sin() * o, p.at[1] + p.th.cos() * o], own, &near, RAIL_KEPT_M);

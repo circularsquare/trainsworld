@@ -17,17 +17,13 @@ mod migrate_runs;
 mod tests;
 
 pub use decode::{decode, decode_at, decode_read};
-#[cfg(test)]
-pub(crate) use decode::fold_links;
 pub use encode::{encode, encode_with_auto};
 #[cfg(test)]
-pub(crate) use encode::{encode_at, encode_level12, encode_level13, encode_level7, encode_level9, encode_old};
+pub(crate) use encode::encode_old;
 pub use frame::convert_frame;
 
 #[cfg(test)]
-use decode::{decode_read_at, fold_manual};
-#[cfg(test)]
-use encode::body;
+use decode::decode_read_at;
 
 /// TWT4 (T-104) is the oldest format read (TWT2 and TWT3 stopped loading, T-1146). A line carries
 /// its whole-line train allocation; derived frequencies are not saved for allocated lines. A line
@@ -58,7 +54,7 @@ use encode::body;
 /// index); without it none has any. Return-run (`run == 1`) waypoints follow in `LRW2` (T-5175, after `LEX1`) in the
 /// same format, indexed into the return run's stop list.
 /// A trailing `LXD1` block (T-5834), after `LKU1`, gives each rail line's dropped auto-crossover spots (`LineData::xo_drops`):
-/// count, then per line its index, count, and plane midpoints on the 1 mm grid; without it none has any.
+/// count, then per line its index, count, and a point per removed crossover on the 1 mm grid; without it none has any.
 /// `LLT1` after `LXD1` stores the retired revision, line count and each line index with its count of legacy end station ids.
 /// `LLG1` after `LLT1` stores the count of stations still offered a legacy redraw and each one's first dense stop node id.
 /// At or above `LEGACY_LEVEL`, absence means none. Older saves infer the offer once after station conversion.
@@ -258,9 +254,10 @@ const MAGIC_TWT7: &[u8; 4] = b"TWT7";
 /// set.
 /// Level 14 (T-6108): 3+ tracks keep their stored ways instead of taking them from connections; below it (levels 11-13)
 /// a load stores what unset 3+ tracks ran (`store_old_votes`).
-/// Level 15 (T-6119): a track's joins hold `OPEN_BIT..OPEN_BIT + 2`, the WAY bits an exact stop opened on an automatic
-/// 2+ track (`TrackRec::opened`).
-pub const BODY_LEVEL: u32 = OPEN_BODY_LEVEL as u32;
+/// Level 15 (T-6119): level 15-16 saves may hold `OPEN_BIT..OPEN_BIT + 2` (dropped D5 openings), which a load
+/// promotes to the track's player-set way.
+/// Level 16 (T-6611): bit 10 of a piece's flags records that it was laid as a crossover.
+pub const BODY_LEVEL: u32 = XO_BODY_LEVEL as u32;
 /// T-4754: the first body level whose levels are in fifths. Its own number, so a landing at a body level another change
 /// took renumbers this one line (`BODY_LEVEL` follows).
 const FIFTHS_BODY: u32 = 10;
@@ -290,10 +287,12 @@ const _: () = assert!(BODY_LEVEL as u64 >= WAYS_BODY_LEVEL);
 /// The body level from which 3+ tracks keep their stored ways; levels 11-13 store their old voted ways on load (T-6108).
 const LAID_BODY_LEVEL: u64 = 14;
 const _: () = assert!(BODY_LEVEL as u64 >= LAID_BODY_LEVEL);
-/// The body level that holds exact-stop openings (`TrackRec::opened`, D5, T-6119) and their two bits in a track's joins.
+/// Read-only body level and join bits for level 15-16 saves that may hold dropped D5 exact-stop openings.
 const OPEN_BODY_LEVEL: u64 = 15;
 const OPEN_BIT: u32 = SET_BIT + 1;
 const _: () = assert!(BODY_LEVEL as u64 >= OPEN_BODY_LEVEL);
+const XO_BODY_LEVEL: u64 = 16;
+const _: () = assert!(BODY_LEVEL as u64 >= XO_BODY_LEVEL);
 
 /// T-3953: the network bytes are in the model from before the track rework (TWT4, TWT5, TWT6), which a load converts.
 pub fn is_old_model(bytes: &[u8]) -> bool {
@@ -335,7 +334,7 @@ const fn ro(
 
 /// T-1826: the trailing blocks this build reads, in the order they are written. A block it does not
 /// know stops the decoder, which then reports the bytes left over (`decode_read`).
-pub const BLOCKS: [Block; 71] = [
+pub const BLOCKS: [Block; 72] = [
     rw(b"LUI1", blocks::early::write_lui1, blocks::early::read_lui1),
     rw(b"LNK1", blocks::early::write_lnk1, blocks::early::read_lnk1),
     rw(b"LAU1", blocks::early::write_lau1, blocks::early::read_lau1),
@@ -405,8 +404,9 @@ pub const BLOCKS: [Block; 71] = [
     rw(b"LBL1", blocks::late::write_lbl1, blocks::late::read_lbl1),
     rw(b"LKU1", blocks::late::write_lku1, blocks::late::read_lku1),
     rw(b"LXD1", blocks::late::write_lxd1, blocks::late::read_lxd1),
-    rw(b"LLT1", blocks::late::write_llt1, blocks::late::read_llt1),
+    ro(b"LLT1", blocks::late::read_llt1),
     rw(b"LLG1", blocks::late::write_llg1, blocks::late::read_llg1),
+    rw(b"LPN1", blocks::late::write_lpn1, blocks::late::read_lpn1),
 ];
 /// T-1826: the save level this build writes into the game header (`level`) and reads up to. Raised
 /// with every new block, every new field inside a header field (a new top-level header field is seen
@@ -450,6 +450,9 @@ pub const FACE_LEVEL: u32 = 77;
 /// T-5729: the first level whose balloon loop lines are stored in `LBL1` (after T-5656's level 77); a save below it
 /// fills `line_balloon` once from `lap_kind` on load.
 pub const BALLOON_LEVEL: u32 = 78;
+pub const LEGACY_04_LEVEL: u32 = 41;
+pub const TWO_WAY_END_LEVEL: u32 = 96;
+const _: () = assert!(LEVEL >= TWO_WAY_END_LEVEL);
 /// T-6029: the first level whose `LRS1` flag 16 stores `RunStop::one` (a player's one-way stop); a save below it sets
 /// `one` once from its pins on load (`runs::ones_from_old_pins`).
 pub const ONES_LEVEL: u32 = 81;
@@ -457,6 +460,13 @@ pub const ONES_LEVEL: u32 = 81;
 /// pairs or non-meeting multi-joins between 2+ pieces); a save or clip below it settles joins once after its first derive
 /// (`Network::settle_old_joins`).
 pub const STORED_JOINS_LEVEL: u32 = 94;
+/// First level with linked singles' end ramps in their own stored profiles (no new bytes).
+pub const LINKED_ENDS_LEVEL: u32 = 98;
+const _: () = assert!(LEVEL >= LINKED_ENDS_LEVEL);
+/// First level whose stored joins between 2+ track pieces meet within `LEAD_M`; saves below it ease unmet ends once on
+/// load (`Network::meet_old_joins`, no new bytes).
+pub const MEETING_JOINS_LEVEL: u32 = 100;
+const _: () = assert!(LEVEL >= MEETING_JOINS_LEVEL);
 /// First save level that distinguishes new unfaced stations from legacy stations.
 pub const LEGACY_LEVEL: u32 = 93;
 /// Historical boundary for saves written with station pushes separate from ramps. Loading keeps both as saved.
@@ -486,8 +496,6 @@ pub const OLD_STATION_WAYS: u32 = 18;
 /// fixed literal (not `LEVEL - 1`), so later save-level bumps never run the mend again.
 pub const OLD_CYCLES: u32 = 73;
 
-/// Retired placer revision kept for LLT1 byte compatibility. The header now determines retries.
-const LLT1_REVISION: u64 = 1;
 /// T-5668: first save level where a loop's laps must close (I1) and runs-once is read from the stored return;
 /// saves below this level have any loop whose lap does not close mended once, free, on load (`wasm/mend.rs`).
 pub const LOOPS_LEVEL: u32 = 80;
@@ -653,7 +661,7 @@ fn tracks_in(read: &[(u8, Option<u8>)], right_hand: bool, unknown: &mut usize) -
             if way == 0 || partner.is_some_and(|p| p as usize >= n) {
                 *unknown += 1;
             }
-            TrackRec { key: s as u8, way, partner: partner.filter(|&p| (p as usize) < n), join: [Join::Auto; 2], end: [0; 2], planned: false, held: false, set: false, opened: 0, off: None }
+            TrackRec { key: s as u8, way, partner: partner.filter(|&p| (p as usize) < n), join: [Join::Auto; 2], end: [0; 2], planned: false, held: false, set: false, off: None }
         })
         .collect();
     let mut t = Tracks::from_recs(recs.clone());

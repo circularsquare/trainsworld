@@ -2,28 +2,36 @@
 // (`lineBands.ts`, `networkLines.ts`) and the main thread (`trafficBands.ts`, renderer, picking). Kept free of
 // worker-only imports so main-thread modules never pull `lineBands.ts` / `corridors.ts` into the UI bundle.
 
-import { kAtY, unitPerPxAt, type Anchor } from "./geo";
-import { LINE_K, LINE_SCALE_MAX, lineRampPx } from "./strokeWidth";
+import { kAtY, unitPerPxAt, type Anchor, type Pts } from "./geo";
+import { LINE_K, LINE_SCALE_MAX, lineRampPx, lineSpreadPx } from "./strokeWidth";
 export { LINE_VIEW_WIDTH } from "./strokeWidth";
 
-/** a band's width as a share of a line's (Anita, 2026-10-29) */
+/** Slot pitch as a share of the line width ramp (Anita, 2026-10-29) */
 export const BAND_SHARE = 0.8;
 /** Local units, converted at the walk's common latitude so its lines agree on each merge. */
 export const bandPitch = (lineWidth: number) => BAND_SHARE * lineWidth;
 export const pitchUnits = (zoom: number) => bandPitch(lineRampPx(zoom, 1, 1)) * unitPerPxAt(zoom);
-export const pitchAt = (zoom: number, scale = 1) => pitchUnits(zoom) * scale / kAtY(0);
+export const pitchAt = (zoom: number, scale = 1, k = kAtY(0)) => pitchUnits(zoom) * scale / k;
 export const FIT_UNITS = pitchUnits(15);
 /** Slot `slot` of a ribbon of `n` lines: its shift left of the ribbon's middle, line widths. Slots are
  * BAND_SHARE apart, the same for every line, so trains, chevrons and picking read one pitch. */
 export const slotShift = (n: number, slot: number) => BAND_SHARE * ((n - 1) / 2 - slot);
-/** T-5398: a line's drawn width, line widths, from its track kind's width `kind` (tram, single or double
+export const bandFraction = (out: number) => Math.min(1, Math.max(0, out / (1 - BAND_SHARE)));
+/** T-5398: a line's base width before any pair adjustment, line widths, from its track kind's width `kind` (tram, single or double
  * track, high speed) and `out`, how far it has narrowed into a band (`bandOn` x `1 - width share`, 0 alone
  * to 1 - BAND_SHARE in a ribbon): alone `kind`, in a ribbon exactly its slot's BAND_SHARE whatever the
  * kind, so bands tile with no gap for the track to show through and no overlap. `BAND_WIDTH_GLSL` is
  * the same for the stroke shader. */
-export const bandWidth = (kind: number, out: number) => (kind + (1 - kind) * Math.min(1, Math.max(0, out / (1 - BAND_SHARE)))) * (1 - out);
+export const bandWidth = (kind: number, out: number) => (kind + (1 - kind) * bandFraction(out)) * (1 - out);
+const PAIR_HALF = 1.1 / 2;
+export function pairExtra(lonePx: number, linePx: number, gapPx: number, n: number) {
+  return Math.max(0, PAIR_HALF * lonePx - bandPitch(linePx) + gapPx / 2) * Math.max(0, 1 - Math.abs(n - 2));
+}
 export const BAND_WIDTH_GLSL = `float bandWidth(float kind, float out_) {
   return mix(kind, 1.0, clamp(out_ / ${(1 - BAND_SHARE).toFixed(4)}, 0.0, 1.0)) * (1.0 - out_);
+}
+float pairExtra(float lonePx, float linePx, float gapPx, float n) {
+  return max(0.0, ${PAIR_HALF} * lonePx - ${BAND_SHARE} * linePx + gapPx * 0.5) * max(0.0, 1.0 - abs(n - 2.0));
 }`;
 /** px of casing left between two bands side by side, at most (Anita, T-2126: "a little like ~1px gap") */
 export const BAND_GAP_PX = 1;
@@ -62,11 +70,18 @@ export function widthRamp(low: number, high: number, pitch: number) {
 export const BAND_END = 8;
 const END = BAND_END, SCALE = 32767, RADIX = 128;
 const AXES = 2 * END;
-export const BAND_STRIDE = AXES + 2;
+const COUNTS = AXES + 2;
+const RAIL_OFF = COUNTS + 2;
+const COUNT_SCALE = 256;
+export const COUNT_RANGE = SCALE / COUNT_SCALE;
+/** Rail offset range stored per segment end in `a_rail_off` (Int16 normalized: ~0.5 mm steps; island doubles reach ~13 m). */
+export const RAIL_OFF_RANGE_M = 16;
+export const BAND_STRIDE = RAIL_OFF + 2;
 export const BAND_ATTRS = [
   { name: "a_start", offset: 0 }, { name: "a_start_ref", offset: 4 },
   { name: "a_end", offset: END }, { name: "a_end_ref", offset: END + 4 },
-  { name: "a_across", offset: AXES, normalized: true },
+  { name: "a_across", offset: AXES, normalized: true, size: 4 },
+  { name: "a_rail_off", offset: RAIL_OFF, normalized: true, size: 2 },
 ];
 
 const STEP = Math.PI / SCALE, MIN_NORMAL = 0.05;
@@ -86,9 +101,20 @@ export function writeAcross(b: Int16Array, i: number, side: number, angle: numbe
   b[i * BAND_STRIDE + AXES + side] = Number.isFinite(angle) ? 1 + ((Math.round(angle / STEP) % SCALE + SCALE) % SCALE) : 0;
 }
 
+export function writeRailOff(b: Int16Array, i: number, side: number, metres: number) {
+  const clamped = Math.max(-RAIL_OFF_RANGE_M, Math.min(RAIL_OFF_RANGE_M, metres));
+  b[i * BAND_STRIDE + RAIL_OFF + side] = Math.round((clamped / RAIL_OFF_RANGE_M) * SCALE);
+}
+
+export function readRailOff(b: Int16Array, i: number, side: number) {
+  return (b[i * BAND_STRIDE + RAIL_OFF + side] / SCALE) * RAIL_OFF_RANGE_M;
+}
+
 export function copyAcross(out: Int16Array, i: number, src: Int16Array, j: number, last = j) {
-  out[i * BAND_STRIDE + AXES] = src[j * BAND_STRIDE + AXES];
-  out[i * BAND_STRIDE + AXES + 1] = src[last * BAND_STRIDE + AXES + 1];
+  for (let k = AXES; k < BAND_STRIDE; k += 2) {
+    out[i * BAND_STRIDE + k] = src[j * BAND_STRIDE + k];
+    out[i * BAND_STRIDE + k + 1] = src[last * BAND_STRIDE + k + 1];
+  }
 }
 
 // An axis has no sign. Turn it to each segment's left so reversing swaps passes but keeps both rail points.
@@ -107,7 +133,7 @@ export function acrossDirection(angle: number, dx: number, dy: number, sx = dx, 
   return { x: (sy * normal + sx * along) / l, y: (-sx * normal + sy * along) / l };
 }
 
-export function acrossAt(b: Int16Array | undefined, i: number, side: number, seg: Float32Array, sx?: number, sy?: number) {
+export function acrossAt(b: Int16Array | undefined, i: number, side: number, seg: Pts, sx?: number, sy?: number) {
   const code = b?.[i * BAND_STRIDE + AXES + side], j = i * 4;
   return acrossDirection(code ? (code - 1) * STEP : NaN, seg[j + 2] - seg[j], seg[j + 3] - seg[j + 1], sx, sy);
 }
@@ -154,7 +180,8 @@ export function bandAt(b: Int16Array, segment: number, t: number, bends?: Float3
   const o = segment * BAND_STRIDE;
   const mix = (k: number) => b[o + k] + (b[o + END + k] - b[o + k]) * t;
   const loss = (at: number) => widthRamp(b[at + 6], b[at + 7], pitch);
-  const result = { slot: mix(0) * BAND_UNIT, widthLoss: loss(o) * (1 - t) + loss(o + END) * t, metres: mix(1) * BAND_M_UNIT };
+  const n = (b[o + COUNTS] * (1 - t) + b[o + COUNTS + 1] * t) / COUNT_SCALE;
+  const result = { n, slot: mix(0) * BAND_UNIT, widthLoss: loss(o) * (1 - t) + loss(o + END) * t, metres: mix(1) * BAND_M_UNIT };
   if (bends && pitch !== FIXED_PITCH) {
     if (t < 1) visitBends(b, o, bends, (at, delta) => addHinge(result, pitch, at, delta * (1 - t)));
     if (t > 0) visitBends(b, o + END, bends, (at, delta) => addHinge(result, pitch, at, delta * t));
@@ -162,27 +189,34 @@ export function bandAt(b: Int16Array, segment: number, t: number, bends?: Float3
   return result;
 }
 
-function addHinge(value: { slot: number; metres: number }, pitch: number, at: number, delta: number) {
+function addHinge(value: { slot: number; metres: number; n: number }, pitch: number, at: number, delta: number) {
+  // The other pool has twice the slope change in lines. Negative contacts are already in the fit count.
+  const contact = Math.abs(at);
+  const share = widthRamp(rampStart(contact) * CM, contact * CM, pitch) / LOSS;
+  value.n += 2 * Math.abs(delta) * (share - (at < 0 ? 1 : 0));
   if (!bendRun(pitch, at)) return;
   value.slot += (at < 0 ? -delta : delta) * BAND_SHARE;
   value.metres -= at * delta;
 }
 
-const widestShift = new WeakMap<Int16Array, { bends?: Float32Array; bounds: [number, number] }>();
-export function bandBounds(b: Int16Array, bends?: Float32Array): [number, number] {
+const widestShift = new WeakMap<Int16Array, { bends?: Float32Array; bounds: [number, number, number] }>();
+export function bandBounds(b: Int16Array, bends?: Float32Array): [number, number, number] {
   const had = widestShift.get(b);
   if (had && had.bends === bends) return had.bounds;
-  let slot = 0, metres = 0;
-  for (let i = 0; i < b.length; i += BAND_STRIDE) for (let o = i; o < i + AXES; o += END) {
-    let s = Math.abs(b[o] * BAND_UNIT), m = Math.abs(b[o + 1] * BAND_M_UNIT);
-    if (bends && b[o + 3]) visitBends(b, o, bends, (at, delta) => {
-      s += Math.abs(delta) * BAND_SHARE;
-      m += Math.abs(at * delta);
-    });
-    slot = Math.max(slot, s);
-    metres = Math.max(metres, m);
+  let slot = 0, metres = 0, railOff = 0;
+  for (let i = 0; i < b.length; i += BAND_STRIDE) {
+    for (let o = i; o < i + AXES; o += END) {
+      let s = Math.abs(b[o] * BAND_UNIT), m = Math.abs(b[o + 1] * BAND_M_UNIT);
+      if (bends && b[o + 3]) visitBends(b, o, bends, (at, delta) => {
+        s += Math.abs(delta) * BAND_SHARE;
+        m += Math.abs(at * delta);
+      });
+      slot = Math.max(slot, s);
+      metres = Math.max(metres, m);
+    }
+    railOff = Math.max(railOff, Math.abs(b[i + RAIL_OFF] / SCALE) * RAIL_OFF_RANGE_M, Math.abs(b[i + RAIL_OFF + 1] / SCALE) * RAIL_OFF_RANGE_M);
   }
-  const bounds: [number, number] = [slot, metres];
+  const bounds: [number, number, number] = [slot, metres, railOff];
   widestShift.set(b, { bends, bounds });
   return bounds;
 }
@@ -202,13 +236,16 @@ export function bendWriter(table: number[], knots: BandKnots) {
     sizes[k] = table.length / 2 - starts[k];
     if (sizes[k] >= RADIX) throw new Error("Too many bends at a line knot");
   };
-  return (b: Int16Array, o: number, place: number) => {
+  return (b: Int16Array, segment: number, side: number, place: number) => {
+    const o = segment * BAND_STRIDE + side * END;
     const k = Math.max(0, Math.min(count - 1, Math.floor(place)));
     append(k);
     const between = place > k && k + 1 < count;
     if (between) append(k + 1);
     const x = first + k * KNOT + 7;
-    const contact = profile[x] + (between ? (place - k) * (profile[x + KNOT] - profile[x]) : 0);
+    const sample = (i: number) => profile[i] + (between ? (place - k) * (profile[i + KNOT] - profile[i]) : 0);
+    b[segment * BAND_STRIDE + COUNTS + side] = Math.round(sample(x + 1) * COUNT_SCALE);
+    const contact = sample(x);
     const high = Math.round(contact * CM);
     if (high > 0) {
       // Traffic only needs to know whether this end is shared at the reference pitch.
@@ -228,7 +265,7 @@ export function writeBandEnd(b: Int16Array, segment: number, side: 0 | 1, slot: 
   b[o + 1] = Math.round(Math.max(-1, Math.min(1, metres / BAND_M_RANGE)) * SCALE);
   b[o + 6] = Math.round(widthLoss * SCALE);
   b[o + 7] = 0;
-  write?.(b, o, place);
+  write?.(b, segment, side, place);
 }
 
 export function writeTrackTangent(b: Int16Array, segment: number, side: 0 | 1, x: number, y: number) {
@@ -238,7 +275,7 @@ export function writeTrackTangent(b: Int16Array, segment: number, side: 0 | 1, x
 }
 
 export const TRACK_TANGENT_GLSL = `
-${BAND_ATTRS.map(({ name, normalized }) => (normalized ? "in vec2 " : "in ivec4 ") + name + ";").join("\n")}
+${BAND_ATTRS.map(({ name, normalized, size = 4 }) => `${normalized ? "in vec" : "in ivec"}${size} ${name};`).join("\n")}
 vec2 trackTangent(float along) {
   return vec2(along < 0.5 ? a_start.xy : a_end.xy) / ${SCALE}.0;
 }`;
@@ -266,8 +303,8 @@ float widthRamp(float lowCm, float highCm, float pitch) {
   if (pitch == 0.0) return highCm < 0.0 ? ${LOSS.toFixed(4)} : 0.0;
   return ${LOSS.toFixed(4)} * clamp((pitch * ${CM}.0 - lowCm) / (abs(highCm) - lowCm), 0.0, 1.0);
 }
-vec3 bandEnd(ivec4 base, ivec4 ref, float pitch) {
-  vec3 band = vec3(float(base.x) / ${SCALE}.0 * ${BAND_RANGE}.0, float(base.y) / ${SCALE}.0 * ${BAND_M_RANGE}.0, widthRamp(float(ref.z), float(ref.w), pitch));
+vec4 bandEnd(ivec4 base, ivec4 ref, float pitch) {
+  vec4 band = vec4(float(base.x) / ${SCALE}.0 * ${BAND_RANGE}.0, float(base.y) / ${SCALE}.0 * ${BAND_M_RANGE}.0, widthRamp(float(ref.z), float(ref.w), pitch), 0.0);
   if (pitch == ${FIXED_PITCH}.0 || base.w == 0) return band;
   int start = (ref.y << 16) | (ref.x & 65535);
   int a = base.w / ${RADIX}, n = a + base.w % ${RADIX};
@@ -275,8 +312,11 @@ vec3 bandEnd(ivec4 base, ivec4 ref, float pitch) {
   for (int k = 0; k < n; k++) {
     int i = start + k;
     vec2 bend = ${fetch};
+    float delta = bend.y * (k < a ? 1.0 - t : t);
+    float contact = abs(bend.x) * ${CM}.0;
+    float share = widthRamp(contact * ${rampStart(1)}, contact, pitch) / ${LOSS.toFixed(4)};
+    band.w += 2.0 * abs(delta) * (share - (bend.x < 0.0 ? 1.0 : 0.0));
     if (bend.x < 0.0 ? pitch < -bend.x : pitch > bend.x) {
-      float delta = bend.y * (k < a ? 1.0 - t : t);
       band.x += (bend.x < 0.0 ? -delta : delta) * ${BAND_SHARE};
       band.y -= bend.x * delta;
     }
@@ -328,23 +368,26 @@ function sameEnd(a: Int16Array, i: number, b: Int16Array, j: number, x?: Float32
 export function sameBands(a: Int16Array, first: number, b: Int16Array, other: number, count: number, x?: Float32Array, y?: Float32Array) {
   for (let k = 0; k < count; k++) {
     const i = (first + k) * BAND_STRIDE, j = (other + k) * BAND_STRIDE;
-    if (a[i + AXES] !== b[j + AXES] || a[i + AXES + 1] !== b[j + AXES + 1]
-      || !sameEnd(a, i, b, j, x, y) || !sameEnd(a, i + END, b, j + END, x, y)) return false;
+    for (let h = AXES; h < BAND_STRIDE; h++) if (a[i + h] !== b[j + h]) return false;
+    if (!sameEnd(a, i, b, j, x, y) || !sameEnd(a, i + END, b, j + END, x, y)) return false;
   }
   return true;
 }
 
 export function bandDiffers(b: Int16Array, a: number, next: number, bends?: Float32Array) {
   const o = a * BAND_STRIDE, p = next * BAND_STRIDE;
-  return !sameEnd(b, o, b, o + END, bends, bends, true)
+  const n = b[o + COUNTS], r = b[o + RAIL_OFF];
+  return n !== b[o + COUNTS + 1] || n !== b[p + COUNTS] || n !== b[p + COUNTS + 1]
+    || r !== b[o + RAIL_OFF + 1] || r !== b[p + RAIL_OFF] || r !== b[p + RAIL_OFF + 1]
+    || !sameEnd(b, o, b, o + END, bends, bends, true)
     || !sameEnd(b, o, b, p, bends, bends, true)
     || !sameEnd(b, o, b, p + END, bends, bends, true);
 }
 
-/** Travel fraction, zoom-15 tangent (slot, width loss, Traffic recipe, metres), bend start, count and first contact pitch.
+/** Travel fraction, zoom-15 tangent (slot, width loss, Traffic recipe, metres), bend start, bend count, first contact pitch and fit pool size.
  * A positive pitch adds a hinge above it, a negative one below its magnitude. A Traffic cut between
  * samples references their lists so it never needs a new approximation of the pitch function. */
-export const KNOT = 8;
+export const KNOT = 9;
 export const bendRun = (pitch: number, at: number) => Math.max(0, at < 0 ? -at - pitch : pitch - at);
 
 export type Bend = { at: number; delta: number };
@@ -392,7 +435,7 @@ export function knotBends(b: BandProfile, x: number, visit: (start: number, coun
 /** The fixed tangent is already the stroke's slot and metres. At another pitch in ground metres,
  * crossing a bend changes the slope and intercept together, leaving the offset continuous. */
 export function knotBand(b: BandProfile, x: number, pitch?: number) {
-  const value = { slot: b[x + 1], metres: b[x + 4] };
+  const value = { n: b[x + 8], slot: b[x + 1], metres: b[x + 4] };
   if (pitch !== undefined) knotBends(b, x, (start, count, weight) => {
     for (let i = start; i < start + count * 2; i += 2) {
       addHinge(value, pitch, b[i], b[i + 1] * weight);
@@ -417,18 +460,30 @@ export const SMOOTH_KNOTS = 9;
  * them, lines go back to their own tracks (lineBands.ts `fitGroups`) */
 export const HOLD_RUN_M = 2000;
 export const HOLD_M = 50;
-/** How far a ribbon pulls a line off its own track: all the way to the ribbon's middle (T-6147, reversing T-2141's
- * cap of half a slot pitch, which left a gap between two tracks' lines in one ribbon as wide as a band). A ribbon
- * holds only where its lines would not fit on their own tracks (lineBands.ts `fitGroups`), so a line is pulled off its
- * track only by lines drawn in its way. None with no band (`linePx` 0). `mPx` and `linePx` in any one unit;
- * `RIBBON_PULL_GLSL` for the shaders. */
-export const ribbonPull = (mPx: number, linePx: number) => (linePx > 0 ? mPx : 0);
-export const RIBBON_PULL_GLSL = `float ribbonPull(float mPx, float linePx) {
-  return linePx > 0.0 ? mPx : 0.0;
+/** Across shift of a line stroke end in px (left of its polyline): shared by STROKE_VS, oneWayMarks chevrons,
+ * drawnJoins.ts, pick.ts, networkEval.ts and TRAIN_VS. Ribbon shift (`midPx`) is scaled by `bandOn`; outside-ribbon
+ * double-narrowing shift reads its own `doubleMidPx` (`a_rail_off`), weighted `1 - bandOn` inside a ribbon (`inRibbon`)
+ * and `1` outside one. */
+export const lineShiftPx = (
+  bandOn: number,
+  slotPx: number,
+  midPx: number,
+  lineW: number,
+  pairEdgePx = 0,
+  capScale = 1,
+  doubleMidPx = 0,
+  growth = 1,
+  loneW = lineW,
+  inRibbon = 0,
+) =>
+  (bandOn > 0 ? bandOn * (slotPx + (lineW > 0 ? midPx : 0) + 0.5 * pairEdgePx) * capScale : 0)
+  + (doubleMidPx !== 0 && growth < 1 && (1 - inRibbon * bandOn) > 0
+    ? Math.sign(doubleMidPx) * (Math.abs(doubleMidPx) - 0.5 * lineSpreadPx(2 * Math.abs(doubleMidPx), growth, loneW, 0)) * (1 - inRibbon * bandOn)
+    : 0);
+export const LINE_SHIFT_GLSL = `float lineShiftPx(float bandOn, float slotPx, float midPx, float lineW, float pairEdgePx, float capScale, float doubleMidPx, float growth, float loneW, float inRibbon) {
+  return (bandOn > 0.0 ? bandOn * (slotPx + (lineW > 0.0 ? midPx : 0.0) + 0.5 * pairEdgePx) * capScale : 0.0)
+    + (doubleMidPx != 0.0 && growth < 1.0 && (1.0 - inRibbon * bandOn) > 0.0 ? sign(doubleMidPx) * (abs(doubleMidPx) - 0.5 * lineSpreadPx(2.0 * abs(doubleMidPx), growth, loneW, 0.0)) * (1.0 - inRibbon * bandOn) : 0.0);
 }`;
-/** Samples and strokes measure the ribbon's middle from the same base point. */
-export const bandShiftAt = (slot: number, toMid: number, lineW: number, bandOn: number) =>
-  slot * lineW + ribbonPull(toMid * bandOn, lineW);
 /** numbers per recipe of a line's Traffic section (`SlotTable`): ribbon, slot, sign (+1: the ribbon's left to right is
  * left to right of the stroke's travel); the ribbon's middle from the line's track is the strokes' metres (`Strokes.band`),
  * the same in both views */
@@ -467,7 +522,7 @@ export interface BandEdge { id: number; a: number; b: number }
 
 /**
  * A line's bands along its path: `[n, start of each path entry's knots (n + 1), knots..., bends...]`, KNOT
- * numbers a knot, linear between knots. Each entry has a knot at 0 and at 1.
+ * numbers per knot including the fit pool size, linear between knots. Each entry has a knot at 0 and at 1.
  */
 export type BandProfile = Float32Array;
 
@@ -478,7 +533,7 @@ export function bandKnots(b: BandProfile, k: number): [number, number] {
 }
 
 /** Line strokes as a train sample reads them: a line's own (`LineStrokes`, no `colour`) or the network's */
-export interface StrokeRead { seg: Float32Array; edge: Uint32Array; colour?: Uint32Array; stretch?: Float32Array; band?: Int16Array; bends?: Float32Array; count: number }
+export interface StrokeRead { seg: Pts; edge: Uint32Array; colour?: Uint32Array; stretch?: Float32Array; band?: Int16Array; bends?: Float32Array; count: number }
 
 /** T-6076: segments `lo`..`hi` of one stroke (one piece, line and stretch, each segment starting where the last ended),
  * the segment `s` a run's last sample was on and units a metre there (`perM`), kept from sample to sample */

@@ -2,11 +2,12 @@
 // a set by ranges (strokeLod.ts) rebinds its ten attribute buffers for every range, in every pass, and
 // zoomed in that is hundreds of ranges a pass. Gathered, a pass is one draw of a few thousand instances.
 
+import { LANE_ONE } from "./networkTypes";
 import { BAND_ATTRS, BAND_STRIDE } from "./bandConstants";
 
 export function bindBands(gl: WebGL2RenderingContext, buf: WebGLBuffer, loc: (name: string) => number, start?: number) {
   gl.bindBuffer(gl.ARRAY_BUFFER, buf);
-  BAND_ATTRS.forEach(({ name, offset, normalized }) => {
+  BAND_ATTRS.forEach(({ name, offset, normalized, size }) => {
     const l = loc(name);
     if (l < 0) return;
     if (start === undefined) {
@@ -14,7 +15,7 @@ export function bindBands(gl: WebGL2RenderingContext, buf: WebGLBuffer, loc: (na
       gl.vertexAttribDivisor(l, 1);
     }
     const bytes = ((start ?? 0) * BAND_STRIDE + offset) * 2;
-    if (normalized) gl.vertexAttribPointer(l, 2, gl.SHORT, true, BAND_STRIDE * 2, bytes);
+    if (normalized) gl.vertexAttribPointer(l, size!, gl.SHORT, true, BAND_STRIDE * 2, bytes);
     else gl.vertexAttribIPointer(l, 4, gl.SHORT, BAND_STRIDE * 2, bytes);
   });
 }
@@ -46,6 +47,7 @@ export class StrokeGather {
   readonly fullBuf: WebGLBuffer;
   private bufs: WebGLBuffer[] = [];
   private cap = 0;
+  private held?: { cpu: StrokeCpu; ranges: number[]; uploads: number; perSegV: number };
   private seg = new Float32Array(0);
   private colour = new Uint32Array(0);
   private edge = new Uint32Array(0);
@@ -110,8 +112,22 @@ export class StrokeGather {
     });
   }
 
-  /** Gather the instances of `ranges` (start, count, ...; `total` of them) from `cpu` and upload them */
-  fill(cpu: StrokeCpu, ranges: number[], total: number) {
+  covers(cpu: StrokeCpu, ranges: number[], uploads: number, perSegV: number) {
+    const held = this.held;
+    if (!held || held.uploads !== uploads || held.perSegV !== perSegV) return false;
+    const { cpu: src, ranges: have } = held;
+    if (src.seg !== cpu.seg || src.wmul !== cpu.wmul || src.full !== cpu.full || src.speed !== cpu.speed) return false;
+    // visibleRanges coalesces adjacent chunks, so each requested run must fit in a single held run.
+    let j = 0;
+    for (let i = 0; i < ranges.length; i += 2) {
+      const start = ranges[i];
+      while (j < have.length && have[j] + have[j + 1] <= start) j += 2;
+      if (j === have.length || have[j] > start || have[j] + have[j + 1] < start + ranges[i + 1]) return false;
+    }
+    return true;
+  }
+
+  fill(cpu: StrokeCpu, ranges: number[], total: number, uploads: number, perSegV: number) {
     const gl = this.gl;
     if (total > this.cap) this.grow(total);
     const { seg, colour, edge, level, flags, speed, lane, wmul, full, band } = this;
@@ -130,7 +146,7 @@ export class StrokeGather {
       if (cpu.band) copy(band, at * BAND_STRIDE, cpu.band, start * BAND_STRIDE, n * BAND_STRIDE);
       at += n;
     }
-    if (!cpu.lane) lane.fill(255, 0, total * 2);
+    if (!cpu.lane) lane.fill(LANE_ONE, 0, total * 2);
     if (!cpu.wmul) {
       wmul.fill(0, 0, total * 3);
       for (let i = 0; i < total; i++) wmul[i * 3] = 1;
@@ -145,6 +161,7 @@ export class StrokeGather {
     });
     gl.bindBuffer(gl.ARRAY_BUFFER, null);
     this.count = total;
+    this.held = { cpu, ranges, uploads, perSegV };
   }
 
   dispose() {
@@ -152,6 +169,7 @@ export class StrokeGather {
     gl.deleteVertexArray(this.vao);
     for (const b of this.bufs) gl.deleteBuffer(b);
     this.bufs = [];
+    this.held = undefined;
     this.count = 0;
   }
 }

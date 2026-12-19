@@ -1,5 +1,79 @@
 use super::*;
 
+#[test]
+fn restoring_a_stop_edit_skips_construction_pricing() {
+    use crate::track::{overtake::tests::shinkansen, scans};
+    let (mut w, _, id, _) = shinkansen();
+    let state = |w: &TrackWorld| {
+        let mut rates = w.line_rates_all();
+        // T-6816 tracks departure phases that can move independently of pricing on undo.
+        for line in rates.iter_mut().flatten() {
+            line.phases = Default::default();
+        }
+        (w.net.line_data(id).unwrap(), rates, w.undo.len())
+    };
+    let before = state(&w);
+    let mut line = before.0.clone();
+    line.stops.remove(2);
+    let op = Op::Line { id, data: Some(line) };
+    let tallies = || scans::take()[scans::Scan::TotalCost as usize];
+    tallies();
+    let (quote, stops) = w.trial_with(op.clone(), |w| w.net.line_data(id).unwrap().stops).unwrap();
+    assert_eq!(tallies(), 2, "only the forward quote");
+    assert!(quote.cost_before > 0.0);
+    assert_eq!(state(&w), before);
+    assert!(!w.can_redo());
+
+    w.apply(op).unwrap();
+    let after = state(&w);
+    assert_eq!(after.0.stops, stops);
+    assert_ne!(stops, before.0.stops);
+    tallies();
+    w.undo().unwrap().unwrap();
+    assert_eq!(tallies(), 0);
+    assert_eq!(state(&w), before);
+    w.redo().unwrap().unwrap();
+    assert_eq!(tallies(), 0);
+    assert_eq!(state(&w), after);
+    assert!(!w.can_redo());
+}
+
+#[test]
+fn t6723_nearly_full_trunk_settles_in_few_rounds() {
+    use crate::track::wasm::test_util::scenes;
+    let mut y = scenes::y_junction();
+    let a = &mut y.a;
+    assert_eq!(a.set_train_counts(y.main_line, 3, 1, 1), 0);
+    assert_eq!(a.set_auto_headway(y.branch_line, 585, 1200, 1200), 0);
+    a.settle_owed();
+    assert_eq!(a.add_station_as(3, y.main_piece, 4100.0, 0.0, 120, "Middle".into(), scenes::TEMPLATE_SIDE, 2, 4100.0, 0.0), 0);
+    a.settle_owed();
+    assert_eq!(a.construct_all(), 0);
+    a.settle_owed();
+    assert_eq!(a.stop_passed(y.main_line, scenes::station_named(a, "Middle")), 0);
+    a.settle_owed();
+
+    let lines = [y.main_line as usize, y.branch_line as usize];
+    let worst = a.w.svc.cap.bottlenecks(a.w.net.line_count());
+    let [(rho, trunk), (_, branch)] = lines.map(|l| worst[l][HIGH]);
+    assert_eq!(trunk, branch);
+    assert!((0.99..FULL_RHO).contains(&rho), "shared load {rho}");
+
+    SETTLE_UPDATES.set(0);
+    assert_eq!(a.set_auto_headway(y.branch_line, 580, 1200, 1200), 0);
+    a.settle_owed();
+    let updates = SETTLE_UPDATES.get();
+    assert!(updates <= 6, "{updates} updates");
+    for l in lines {
+        for lev in a.w.net.slots() {
+            let trip = a.w.svc.lines[l].round_trip[lev];
+            let used = a.w.net.line_tph[l][lev] as f64 * trip / 3600.0;
+            assert!((used - a.w.net.running_trains(l, lev, trip)).abs() < SETTLED, "line {l}, level {lev}, used {used}");
+        }
+    }
+    assert!(a.w.svc.cap.rho.iter().flatten().all(|&r| r <= 1.0));
+}
+
 impl TrackWorld {
     pub(crate) fn assert_weekend_fleet(&self, l: usize, day: i64, count: usize) {
         let line = &self.svc.lines[l];

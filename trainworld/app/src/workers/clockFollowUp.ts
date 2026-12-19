@@ -3,7 +3,7 @@
 import { TRAITS } from "./editTraits";
 import type { ClockState, EditOp, ToClock } from "./protocol";
 import { dropSupersededKept, goesAheadRule, holdCapped, holdLimitMs, isPreview, jumpsAhead, passesFollowUp, waitsFollowUp } from "./clockFollowUpOrder";
-import { forget, game, mainState, sendRows, sendState, stateSteps } from "./clockMain";
+import { forget, game, sendRows, sendState, stateSteps } from "./clockMain";
 import { isPanic, MODEL_RESTORED, panicLater, recover } from "./clockPanic";
 import { postCfg, postDiagram, posted } from "./clockPost";
 import { cs, gameNow, lapped, send } from "./clockState";
@@ -41,8 +41,9 @@ export const HOLD_MS = 5000;
  * count or a name, T-229, T-3803); `name`, a name edit's (the schematic's graph sent again; a full state after all if
  * the drawn pieces are to move to a new anchor); `service`, a train count's (its lead is timed from `at`, when the edit
  * began); `effectiveAt`, the moment it takes effect (T-1071); `trips` sent with it; `early`, taken after the next
- * paint (`ghostFirst`, T-1407); `board`, owed services moved lines whose boarding must catch up before trips */
-interface StateAsk { net: boolean; name: boolean; service: boolean; effectiveAt?: number; trips: boolean; early: boolean; at: number; board?: boolean }
+ * paint (`ghostFirst`, T-1407); `path`, a stop click needs its route before trains catch up because no patch draws it;
+ * `board`, owed services moved lines whose boarding must catch up before trips */
+interface StateAsk { net: boolean; name: boolean; service: boolean; effectiveAt?: number; trips: boolean; path: boolean; early: boolean; at: number; board?: boolean }
 /** T-3803: an edit in a follow-up that still waits for a world holding it (its answer, or the page's split of an early
  * answer's money, which it reads off the next state it takes), and what to do once one went */
 export interface Waiting { shareRows: boolean; owes: () => boolean; worldSent: () => void }
@@ -53,6 +54,14 @@ export interface Waiting { shareRows: boolean; owes: () => boolean; worldSent: (
 interface FollowUp { ask: StateAsk; after: () => void; fail: () => void; waiting: Waiting[]; step?: () => boolean; job?: Generator<void, void, void>; rows?: ClockState; carry?: boolean }
 export let followUp: FollowUp | null = null;
 export let followTimer = 0;
+function schedulePiece(f: FollowUp, next: (f: FollowUp) => void, delay = 0) {
+  followTimer = setTimeout(() => {
+    if (followUp !== f) return;
+    // Let queued edits go first unless the head edit needs this state before the queue can advance.
+    if (cs.editsQueued > 0 && !resumeQueue) return schedulePiece(f, next);
+    next(f);
+  }, delay) as unknown as number;
+}
 export function later(ask: StateAsk, after: () => void, fail: () => void, waiting: Waiting | null, waitMs: number, step?: () => boolean) {
   const prev = followUp;
   // T-3803: an edit was just applied, so nothing built before it may go out: a state begun is begun again
@@ -62,14 +71,14 @@ export function later(ask: StateAsk, after: () => void, fail: () => void, waitin
   else runFollowUp("edit");
   clearTimeout(followTimer);
   followUp = f;
-  followTimer = setTimeout(() => stepThenRun(f), Math.max(1, waitMs)) as unknown as number;
+  schedulePiece(f, stepThenRun, Math.max(1, waitMs));
 }
 /** two edits' follow-ups as one, the earlier's work first; the state the later one's, but built in full if either needs
  * it and with the trips if either sends them */
 function joined(a: FollowUp, b: FollowUp): FollowUp {
   const x = a.ask, y = b.ask;
   return {
-    ask: { net: x.net || y.net, name: x.name || y.name, service: x.service || y.service, effectiveAt: y.effectiveAt ?? x.effectiveAt, trips: x.trips || y.trips, early: y.early, at: Math.min(x.at, y.at), board: x.board || y.board },
+    ask: { net: x.net || y.net, name: x.name || y.name, service: x.service || y.service, effectiveAt: y.effectiveAt ?? x.effectiveAt, trips: x.trips || y.trips, path: x.path || y.path, early: y.early, at: Math.min(x.at, y.at), board: x.board || y.board },
     after: () => { a.after(); b.after(); },
     fail: () => { a.fail(); b.fail(); },
     waiting: [...a.waiting, ...b.waiting],
@@ -84,7 +93,7 @@ function* followSteps(f: FollowUp): Generator<void, void, void> {
   // (from its first edit's apply to its state begun: the queue and the held wait)
   cs.timing.fromApply = performance.now() - f.ask.at;
   const model = cs.api!;
-  const a = f.ask, light = !a.net && !(a.name && mainState.shiftFrom);
+  const a = f.ask, light = !a.net;
   const state = (trips: boolean) => stateSteps(light, a.effectiveAt, trips, a.early, true, (s, post) => {
     if (f.waiting.some((w) => w.shareRows)) {
       post();
@@ -92,7 +101,7 @@ function* followSteps(f: FollowUp): Generator<void, void, void> {
     } else f.rows = s;
   }, a.service ? a.at : undefined);
   // The route is ready. Keep the current trips until the new services and boarding agree.
-  if (!light && model.owes_trains()) {
+  if (!light && a.path && model.owes_trains()) {
     yield* state(false);
     worldSent(f);
     yield;
@@ -151,7 +160,7 @@ function followPanic(err: unknown) {
 export function stepThenRun(f: FollowUp) {
   if (followUp !== f) return;
   try {
-    if (lapped("board", () => f.step?.())) { followTimer = setTimeout(() => stepThenRun(f), 0) as unknown as number; return; }
+    if (lapped("board", () => f.step?.())) return schedulePiece(f, stepThenRun);
   } catch (err) {
     if (followPanic(err)) return;
     send({ kind: "error", message: String(err) });
@@ -177,13 +186,13 @@ function pump(f: FollowUp) {
   if (done) return stateWent();
   if (followUp) return;
   followUp = f;
-  followTimer = setTimeout(() => pump(f), 0) as unknown as number;
+  schedulePiece(f, pump);
 }
 /** T-3803: whether edit `m` goes ahead of follow-up `f`'s state, not after it: an edit of the main path that changes no
  * service (a train count's lead is sized to a train count's state, T-1071) when `f` builds the network and its rows can
- * go as a rows state (a network posted, no anchor move pending) */
+ * go as a rows state (a network posted at this anchor) */
 export function goesAhead(m: ToClock, f: FollowUp): boolean {
-  return goesAheadRule(m, { net: f.ask.net, hasPostedNet: !!posted.net, hasShift: !!mainState.shiftFrom, game, isService: isServiceOp });
+  return goesAheadRule(m, { net: f.ask.net, hasPostedNet: !!posted.net, game, isService: isServiceOp });
 }
 /** T-1071, T-1073: an edit that changes only the service (a train count takes effect a moment ahead); an undo or redo
  * does when the step it takes back was one */
@@ -212,7 +221,7 @@ function worldSent(f: FollowUp) {
 /** the follow-up's steps and state from the next task, not waiting out its wait */
 export function startNow(f: FollowUp) {
   clearTimeout(followTimer);
-  followTimer = setTimeout(() => stepThenRun(f), 0) as unknown as number;
+  schedulePiece(f, stepThenRun);
 }
 /** each with the game it came in, as a game opened or rebuilt since (queued ahead of them) clears what they set */
 type Kept = { m: ToClock; game: number };

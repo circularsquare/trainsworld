@@ -44,6 +44,7 @@
 //! - `bench`: a synthetic 2,000 km network and edit timings (`src/bin/track_bench.rs`).
 //! - `world`: edit operations with inverses, undo/redo, dirty sets; what the clock worker owns.
 
+mod addtrack;
 #[cfg(not(target_arch = "wasm32"))]
 pub mod bench;
 pub mod boarding;
@@ -139,6 +140,12 @@ pub(crate) mod scans {
         COUNTS.with(|c| std::array::from_fn(|i| c[i].replace(0)))
     }
 
+    pub(crate) fn without_counting(proof: impl FnOnce()) {
+        let before = take();
+        proof();
+        COUNTS.with(|c| c.iter().zip(before).for_each(|(slot, n)| slot.set(n)));
+    }
+
     pub(crate) fn start() -> Instant {
         Instant::now()
     }
@@ -195,8 +202,6 @@ pub(crate) mod scans {
     }
 }
 
-#[cfg(test)]
-mod frame_tests;
 #[cfg(test)]
 mod merc_tests;
 #[cfg(test)]

@@ -2,7 +2,7 @@
 //! final track count, and passes the rule checks (`track/invariants.rs`: I0-I4) as it is built; a test takes a scene and
 //! its named handles instead of building its own.
 
-use super::{api_rich, at_node, ends, free, node_near};
+use super::{api_rich, at_node, ends, free, node_near, tool_station};
 use crate::track::params::PLATFORM_MIN;
 use crate::track::upgrades::TERMINAL;
 pub(crate) use crate::track::wasm::stations::{TEMPLATE_ISLAND, TEMPLATE_SIDE, TEMPLATE_SINGLE};
@@ -33,6 +33,29 @@ impl Build {
         self.ok(r, &format!("{tracks}-track route to ({}, {})", to[2], to[3]));
     }
 
+    fn chain_routes(&mut self, widths: [u8; 4], bypass_y: Option<f64>) -> [u32; 5] {
+        let [wx, xm, my, ye] = widths;
+        let joint = |a: &TrackApi, x| at_node(a, node_near(a, x, 0.0));
+        self.route(free(0.0, 0.0), free(2000.0, 0.0), &[], wx);
+        if wx > xm {
+            self.a.set_route_join(&[2000.0, 0.0, f64::NAN, f64::NAN]);
+        }
+        self.route(joint(&self.a, 2000.0), free(4000.0, 0.0), &[], xm);
+        // Only new rails can fan onto an existing approach. Drawing the narrow end last picks a subset.
+        if my > ye {
+            self.route(free(6000.0, 0.0), free(8000.0, 0.0), &[], ye);
+            self.route(joint(&self.a, 4000.0), joint(&self.a, 6000.0), &[], my);
+        } else {
+            self.route(joint(&self.a, 4000.0), free(6000.0, 0.0), &[], my);
+            self.route(joint(&self.a, 6000.0), free(8000.0, 0.0), &[], ye);
+        }
+        let nodes = [0, 1, 2, 3, 4].map(|k| node_near(&self.a, 2000.0 * k as f64, 0.0));
+        if let Some(y) = bypass_y {
+            self.route(at_node(&self.a, nodes[1]), at_node(&self.a, nodes[3]), &[4000.0, y, 0.0, 0.0], 1);
+        }
+        nodes
+    }
+
     /// A station placed with the station tool on the piece under (x, y), the pointer at (x, y + py); its node.
     #[allow(clippy::too_many_arguments)]
     fn station(&mut self, name: &str, x: f64, y: f64, platform: u16, template: u8, count: u8, py: f64) -> u32 {
@@ -42,12 +65,9 @@ impl Build {
         station_named(&self.a, name)
     }
 
-    /// A station placed with the station tool on node `n`; `n`.
+    /// A station placed with the station tool on node `n`; its anchor.
     fn node_station(&mut self, name: &str, n: u32, platform: u16) -> u32 {
-        let (x, y) = (self.a.w.net.node_x[n as usize], self.a.w.net.node_y[n as usize]);
-        let r = self.a.add_station(1, n, x, y, platform, name.into());
-        self.ok(r, &format!("station {name}"));
-        n
+        tool_station(&mut self.a, n, platform, name)
     }
 
     fn line(&mut self, name: &str, stops: &[u32]) -> u32 {
@@ -164,20 +184,32 @@ pub(crate) struct EasedJoint {
 }
 
 pub(crate) fn eased_joint() -> EasedJoint {
+    eased_joint_with_pick(false)
+}
+
+pub(crate) fn eased_joint_with_pick(north: bool) -> EasedJoint {
     let mut b = Build::new("eased_joint");
     b.a.set_track_spacing(12.0);
     b.route(free(0.0, 0.0), free(1500.0, 0.0), &[], 2);
     let taper = node_near(&b.a, 1500.0, 0.0);
     b.a.set_track_spacing(4.0);
-    b.route(at_node(&b.a, taper), free(3000.0, 0.0), &[], 2);
-    let single_joint = node_near(&b.a, 3000.0, 0.0);
-    b.route(at_node(&b.a, single_joint), free(3500.0, 400.0), &[3300.0, 0.0, 150.0, 0.0], 1);
+    if north {
+        b.route(at_node(&b.a, taper), free(3000.0, 0.0), &[], 2);
+        let single_joint = node_near(&b.a, 3000.0, 0.0);
+        b.a.set_route_join(&[3000.0, 3.0, f64::NAN, f64::NAN]);
+        b.route(at_node(&b.a, single_joint), free(3500.0, 400.0), &[3300.0, 0.0, 150.0, 0.0], 1);
+    } else {
+        b.route(free(3000.0, 0.0), free(3500.0, 400.0), &[3300.0, 0.0, 150.0, 0.0], 1);
+        let single_joint = node_near(&b.a, 3000.0, 0.0);
+        b.route(at_node(&b.a, taper), at_node(&b.a, single_joint), &[], 2);
+    }
     let wide = b.station("Wide", 600.0, 0.0, 120, TEMPLATE_SIDE, 2, 0.0);
     let narrow = b.station("Narrow", 2400.0, 0.0, 120, TEMPLATE_SIDE, 2, 0.0);
     let line = b.line("L", &[wide, narrow]);
     b.construct_all();
     let a = b.finish(&[line]);
     let (wide_piece, narrow_piece, single) = (piece_near(&a, 1000.0, 0.0), piece_near(&a, 2000.0, 0.0), piece_near(&a, 3490.0, 390.0));
+    let single_joint = a.w.net.end_node(single, 0);
     EasedJoint { a, wide, narrow, line, taper, single_joint, wide_piece, narrow_piece, single }
 }
 
@@ -228,11 +260,15 @@ pub(crate) struct FourTrack {
 }
 
 pub(crate) fn four_track() -> FourTrack {
+    four_track_with_station_tracks(4)
+}
+
+pub(crate) fn four_track_with_station_tracks(count: u8) -> FourTrack {
     let mut b = Build::new("four_track");
     b.route(free(0.0, 0.0), free(4000.0, 0.0), &[], 4);
-    let st_a = b.station("A", 500.0, 0.0, 120, TEMPLATE_ISLAND, 4, 0.0);
-    let st_b = b.station("B", 2000.0, 0.0, 120, TEMPLATE_ISLAND, 4, 0.0);
-    let st_c = b.station("C", 3500.0, 0.0, 120, TEMPLATE_ISLAND, 4, 0.0);
+    let st_a = b.station("A", 500.0, 0.0, 120, TEMPLATE_ISLAND, count, 0.0);
+    let st_b = b.station("B", 2000.0, 0.0, 120, TEMPLATE_ISLAND, count, 0.0);
+    let st_c = b.station("C", 3500.0, 0.0, 120, TEMPLATE_ISLAND, count, 0.0);
     let local = b.line("Local", &[st_a, st_b, st_c]);
     let express = b.line("Express", &[st_a, st_c]);
     b.construct_all();
@@ -291,7 +327,7 @@ pub(crate) fn single_off_double(curve: Option<f64>) -> SingleOffDouble {
 /// bowed 400 m north, so X and Y are junctions and X - M - Y is one segment. West, Mid and East placed with the station
 /// tool on the nodes W, M and E (200 m); line L runs West, Mid, East; then Add a track on X - M - Y, so Mid stands on
 /// three tracks with its platforms on its home piece.
-pub(crate) struct NodeStation {
+pub(crate) struct JointStation {
     pub a: TrackApi,
     pub west: u32,
     pub mid: u32,
@@ -304,15 +340,9 @@ pub(crate) struct NodeStation {
     pub my: u32,
 }
 
-pub(crate) fn node_station() -> NodeStation {
-    let mut b = Build::new("node_station");
-    b.route(free(0.0, 0.0), free(2000.0, 0.0), &[], 2);
-    for k in 1..4 {
-        let from = node_near(&b.a, 2000.0 * k as f64, 0.0);
-        b.route(at_node(&b.a, from), free(2000.0 * (k + 1) as f64, 0.0), &[], 2);
-    }
-    let [w, x, m, y, e] = [0, 1, 2, 3, 4].map(|k| node_near(&b.a, 2000.0 * k as f64, 0.0));
-    b.route(at_node(&b.a, x), at_node(&b.a, y), &[4000.0, 400.0, 0.0, 0.0], 1);
+pub(crate) fn joint_station() -> JointStation {
+    let mut b = Build::new("joint_station");
+    let [w, x, m, y, e] = b.chain_routes([2; 4], Some(400.0));
     let [west, mid, east] = [(w, "West"), (m, "Mid"), (e, "East")].map(|(n, name)| b.node_station(name, n, 200));
     let line = b.line("L", &[west, mid, east]);
     b.construct_all();
@@ -322,7 +352,7 @@ pub(crate) fn node_station() -> NodeStation {
     b.construct_all();
     let a = b.finish(&[line]);
     let (xm, my) = (piece_between(&a, x, m), piece_between(&a, m, y));
-    NodeStation { a, west, mid, east, line, x, y, xm, my }
+    JointStation { a, west, mid, east, line, x, y, xm, my }
 }
 
 /// The live piece from node `m` to node `n`.
@@ -376,6 +406,21 @@ impl Default for TeardropShape {
     }
 }
 
+pub(crate) fn pick_leg(a: &mut TrackApi, west: u32, east: u32, y: f64) {
+    let offset = y.signum() * crate::track::params::TRACK_PITCH_M / 2.0;
+    a.set_route_join(&[a.w.net.node_x[west as usize], offset, a.w.net.node_x[east as usize], offset]);
+}
+
+pub(crate) fn one_way_legs(a: &mut TrackApi, west: u32, east: u32, x: f64, gap: f64) {
+    // A later reversal cannot move a leg to the matching track of either double.
+    for (y, way) in [(gap, 1), (-gap, 2)] {
+        pick_leg(a, west, east, y);
+        a.set_route_ways(&[way]);
+        assert_eq!(a.add_route(&ends(at_node(a, west), at_node(a, east)), &[x, y, 0.0, 0.0], 1, false), 0, "{}", a.issue_text());
+    }
+    a.set_route_ways(&[]);
+}
+
 pub(crate) fn teardrop(shape: TeardropShape) -> TeardropTail {
     let TeardropShape { stem_len, loop_tracks, loop_scale: s } = shape;
     let jx = 400.0 + stem_len;
@@ -385,8 +430,14 @@ pub(crate) fn teardrop(shape: TeardropShape) -> TeardropTail {
     b.route(at_node(&b.a, tail_joint), free(jx, 0.0), &[], 2);
     let junction = node_near(&b.a, jx, 0.0);
     // (the legs leave the junction straight, apart, as a branch leaves `y_junction`'s trunk; the arc is tangent to both)
-    b.route(at_node(&b.a, junction), free(jx + 1000.0 * s, 400.0 * s), &[], loop_tracks);
-    b.route(at_node(&b.a, junction), free(jx + 1000.0 * s, -400.0 * s), &[], loop_tracks);
+    for (y, way) in [(400.0, 1), (-400.0, 2)] {
+        if loop_tracks == 1 {
+            b.a.set_route_join(&[jx, y, f64::NAN, f64::NAN]);
+            b.a.set_route_ways(&[way]);
+        }
+        b.route(at_node(&b.a, junction), free(jx + 1000.0 * s, y * s), &[], loop_tracks);
+    }
+    b.a.set_route_ways(&[]);
     let (north, south) = (node_near(&b.a, jx + 1000.0 * s, 400.0 * s), node_near(&b.a, jx + 1000.0 * s, -400.0 * s));
     let (px, py, r) = (jx + 2000.0 * s, 800.0 * s, 400.0 * s);
     b.route(at_node(&b.a, north), at_node(&b.a, south), &[px, py, r, 0.0, px, -py, r, 0.0], loop_tracks);
@@ -452,151 +503,26 @@ pub(crate) fn straight_on(a: TrackApi, tracks: u8, len: f64, stations: &[(f64, &
     Straight { a: b.finish(&[]), stations }
 }
 
-/// Each scene builds with the player's tools and passes the rule checks (`Build::finish`); the asserts here pin the
-/// handles docs/test-scenes.md promises.
-mod scene_tests {
-    use super::*;
+/// Scene 11 keeps the plain joints of W - X - M - Y - E available for track edits before construction.
+pub(crate) struct Chain {
+    pub a: TrackApi,
+    pub nodes: [u32; 5],
+    /// The end stations at W and E.
+    pub stations: [u32; 2],
+    pub xm: u32,
+    pub my: u32,
+}
 
-    fn platform(a: &TrackApi, m: u32) -> u16 {
-        a.w.net.station_data(m).unwrap().platform
-    }
+pub(crate) fn chain(a: TrackApi, bypass_y: Option<f64>) -> Chain {
+    chain_with_tracks(a, [2; 4], bypass_y)
+}
 
-    /// Whether line `l` stops at `stops`, in order, and runs over `pieces`.
-    fn runs(a: &TrackApi, l: u32, stops: &[u32], pieces: &[u32]) -> bool {
-        let net = &a.w.net;
-        net.line_stops(l) == stops && pieces.iter().all(|&e| net.lines_on_edge(e).contains(&l))
-    }
-
-    #[test]
-    fn scene_double_line() {
-        let s = double_line();
-        let net = &s.a.w.net;
-        assert_eq!(platform(&s.a, s.mid), PLATFORM_MIN);
-        assert!([s.west, s.east].iter().all(|&m| net.station_data(m).unwrap().upgrades & TERMINAL != 0));
-        assert_eq!(net.edge_tracks[s.main as usize], 2);
-        assert!(runs(&s.a, s.line, &[s.west, s.mid, s.east], &[s.main]));
-        assert!([s.west_end, s.east_end].iter().all(|&n| net.node_ports[n as usize].n == 1), "open ends");
-    }
-
-    #[test]
-    fn scene_single_loop() {
-        let s = single_loop();
-        let net = &s.a.w.net;
-        assert_eq!(net.edge_tracks[s.loop_piece as usize], 2, "the loop");
-        assert_eq!(net.edge_tracks[piece_near(&s.a, 1500.0, 0.0) as usize], 1);
-        assert!([s.west, s.loop_station, s.east].iter().all(|&m| platform(&s.a, m) == PLATFORM_MIN));
-        assert!(runs(&s.a, s.line, &[s.west, s.loop_station, s.east], &[s.loop_piece]));
-    }
-
-    #[test]
-    fn scene_eased_joint() {
-        let s = eased_joint();
-        let net = &s.a.w.net;
-        assert_eq!([s.wide_piece, s.narrow_piece, s.single].map(|e| net.edge_tracks[e as usize]), [2, 2, 1]);
-        assert!([s.taper, s.single_joint].iter().all(|&n| net.node_ports[n as usize].n == 2), "inline joints");
-        let spacing = |e: u32| {
-            let offs: Vec<f64> = net.piece_tracks(e).map(|t| net.track(t).off as f64).collect();
-            offs.iter().fold(f64::MIN, |m, &o| m.max(o)) - offs.iter().fold(f64::MAX, |m, &o| m.min(o))
-        };
-        assert!((spacing(s.wide_piece) - 12.0).abs() < 0.05 && (spacing(s.narrow_piece) - 4.0).abs() < 0.05, "12 m meets 4 m");
-        assert!(runs(&s.a, s.line, &[s.wide, s.narrow], &[s.wide_piece, s.narrow_piece]));
-    }
-
-    #[test]
-    fn scene_y_junction() {
-        let s = y_junction();
-        let net = &s.a.w.net;
-        assert_eq!(net.node_ports[s.junction as usize].n, 3, "a junction");
-        assert!(runs(&s.a, s.main_line, &[s.trunk, s.main], &[s.trunk_piece, s.main_piece]));
-        assert!(runs(&s.a, s.branch_line, &[s.trunk, s.branch], &[s.trunk_piece, s.branch_piece]));
-        assert!(!net.lines_on_edge(s.branch_piece).contains(&s.main_line));
-    }
-
-    #[test]
-    fn scene_four_track() {
-        let s = four_track();
-        assert_eq!(s.a.w.net.edge_tracks[s.main as usize], 4);
-        assert!(runs(&s.a, s.local, &[s.st_a, s.st_b, s.st_c], &[s.main]));
-        assert!(runs(&s.a, s.express, &[s.st_a, s.st_c], &[s.main]));
-    }
-
-    #[test]
-    fn scene_single_curve() {
-        let s = single_curve();
-        let net = &s.a.w.net;
-        assert_eq!([s.double_piece, s.single, s.loop_piece].map(|e| net.edge_tracks[e as usize]), [2, 1, 2]);
-        assert_eq!(net.node_ports[s.joint as usize].n, 2, "an inline joint");
-        assert!(net.edge_pieces(s.single).iter().any(|p| p.k != 0.0 && (1.0 / p.k.abs() - 150.0).abs() < 2.0), "a 150 m curve");
-        assert!([s.loop_station, s.end].iter().all(|&m| platform(&s.a, m) == PLATFORM_MIN));
-        assert!(runs(&s.a, s.line, &[s.double, s.loop_station, s.end], &[s.double_piece, s.single, s.loop_piece]));
-    }
-
-    #[test]
-    fn scene_single_straight() {
-        let s = single_off_double(None);
-        let net = &s.a.w.net;
-        assert_eq!([s.double_piece, s.single, s.loop_piece].map(|e| net.edge_tracks[e as usize]), [2, 1, 2]);
-        assert_eq!(net.node_ports[s.joint as usize].n, 2, "an inline joint");
-        assert!(net.edge_pieces(s.single).iter().all(|p| p.k == 0.0), "straight");
-        assert!([s.loop_station, s.end].iter().all(|&m| platform(&s.a, m) == PLATFORM_MIN));
-        assert!(runs(&s.a, s.line, &[s.double, s.loop_station, s.end], &[s.double_piece, s.single, s.loop_piece]));
-    }
-
-    #[test]
-    fn scene_straight() {
-        let s = straight(4, 3600.0, &[(600.0, "A"), (3000.0, "B")]);
-        let net = &s.a.w.net;
-        let e = piece_near(&s.a, 1800.0, 0.0);
-        assert_eq!(net.edge_tracks[e as usize], 4);
-        assert!(!net.edge_built[e as usize] && net.lines_on_edge(e).is_empty(), "a blueprint with no line");
-        assert_eq!(s.stations, [station_named(&s.a, "A"), station_named(&s.a, "B")]);
-    }
-
-    #[test]
-    fn scene_node_station() {
-        let s = node_station();
-        let net = &s.a.w.net;
-        assert!([s.x, s.y].iter().all(|&n| net.node_ports[n as usize].n == 3), "junctions");
-        assert_eq!([s.xm, s.my].map(|e| net.edge_tracks[e as usize]), [3, 3]);
-        assert!(net.is_station(s.mid) && net.node_ports[s.mid as usize].n == 2 && net.by_track(s.mid), "Mid on a node, by track");
-        assert!(net.node_heading[s.mid as usize].cos() > 0.0, "Mid points east");
-        assert!(net.home_end(s.mid).is_some(), "on its home piece");
-        let mut slots: Vec<u8> = net.node_platforms(s.mid).filter_map(|p| p.1.at()).filter_map(|at| net.slot_on(s.mid, s.xm, at)).collect();
-        slots.sort();
-        assert_eq!(slots, [1, 2], "platforms on one side of the three tracks");
-        assert!(net.line_back[s.line as usize].is_some(), "L keeps its return");
-        assert!(runs(&s.a, s.line, &[s.west, s.mid, s.east], &[s.xm, s.my]));
-    }
-
-    #[test]
-    fn scene_teardrop_tail() {
-        let s = teardrop_tail();
-        let net = &s.a.w.net;
-        assert_eq!([s.stem, s.loop_out, s.loop_back].map(|e| net.edge_tracks[e as usize]), [2, 2, 2]);
-        assert_eq!(net.edge_tracks[piece_near(&s.a, 200.0, 0.0) as usize], 1, "the tail");
-        assert_eq!(net.node_ports[s.tail_end as usize].n, 1, "the tail's bare end");
-        assert_eq!(net.node_ports[s.junction as usize].n, 3, "the loop's junction");
-        assert!([s.first, s.mid, s.k].iter().all(|&m| platform(&s.a, m) == 120));
-    }
-
-    #[test]
-    fn scene_teardrop_single_small_loop() {
-        let s = teardrop(TeardropShape { stem_len: 2500.0, loop_tracks: 1, loop_scale: 0.5 });
-        let net = &s.a.w.net;
-        assert_eq!([s.stem, s.loop_out, s.loop_back].map(|e| net.edge_tracks[e as usize]), [2, 1, 1]);
-        assert_eq!(net.node_ports[s.junction as usize].n, 3, "the loop's junction");
-        assert!((net.node_x[s.junction as usize] - 2900.0).abs() < 1.0 && (net.node_x[s.k as usize] - 3900.0).abs() < 5.0, "the stem's and the loop's sizes");
-        assert_eq!(platform(&s.a, s.k), 120);
-    }
-
-    #[test]
-    fn scene_double_ring() {
-        let s = double_ring();
-        let net = &s.a.w.net;
-        for st in [s.st_a, s.st_b, s.st_c, s.st_d] {
-            assert_eq!(platform(&s.a, st), 120);
-            let (e, _) = net.anchor_of(st).expect("station sits partway along a piece");
-            assert_eq!(net.edge_tracks[e as usize], 2);
-        }
-    }
+pub(crate) fn chain_with_tracks(a: TrackApi, widths: [u8; 4], bypass_y: Option<f64>) -> Chain {
+    let mut b = Build::on(a, "chain");
+    let nodes = b.chain_routes(widths, bypass_y);
+    let [w, x, m, y, e] = nodes;
+    let stations = [b.node_station("S", w, 200), b.node_station("S", e, 200)];
+    let a = b.finish(&[]);
+    let (xm, my) = (piece_between(&a, x, m), piece_between(&a, m, y));
+    Chain { a, nodes, stations, xm, my }
 }

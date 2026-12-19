@@ -37,13 +37,12 @@ from geom import unite
 import airport_jobs
 import borders
 import shared_lock
-from country_rules import PACK_COUNTRY
+from country_rules import PACK_COUNTRY, admin_totals_source
 import group_quarters
 import packio
 import regions
 import simbin
 import spread
-import water
 import wfh
 
 ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
@@ -78,21 +77,6 @@ STATES = {"01": "al", "02": "ak", "04": "az", "05": "ar", "06": "ca", "08": "co"
           "45": "sc", "46": "sd", "47": "tn", "48": "tx", "49": "ut", "50": "vt", "51": "va", "53": "wa",
           "54": "wv", "55": "wi", "56": "wy", "72": "pr"}
 
-# T-162: the work gravity's decay between zones in different states is multiplied by this
-# (notes/archive/t0001-0499/T-162.md: fitted jointly with the decay on LODES OD for New York and Philadelphia). It is
-# a per-pack value, shipped in the pack's gravity block: a pack from another country's pipeline
-# sets its own from its own commuting data, and a pack that sets none gets 1 (no effect). A city
-# config's own "border_factor" overrides it: Washington's 0.45 (T-181, Anita 2026-10-12; refitted
-# at the T-198 curve), its own fit, because DC is a city counted as a state. T-198 rechecked 0.23 at
-# the flatter curve: New York's own fit 0.228, Philadelphia's 0.207.
-BORDER_FACTOR_US = 0.23
-# The work gravity's distance curve, f(d) = d^-DECAY_POW_US exp(-d / DECAY_KM_US km), shipped in the
-# pack's gravity block (T-198, from T-185's diagnosis: the flatter near end sends job-rich homes'
-# commuters out as far as LODES does). The sim crate's `Params` default is the same pair; since T-277
-# the game takes each pack's shipped curve at opening (`DemandApi::new`), so a pack with its own fitted
-# curve (Toronto's "decay_pow"/"decay_km") opens from its shipped factors too.
-DECAY_POW_US = 0.8
-DECAY_KM_US = 30.0
 # Japan's telework share of the workers not at home, outside the three big metros: MLIT 2024, 16.8%
 # of employed, at 2 days in 5 (research/japan.md)
 TELEWORK_JP = 0.168 * 0.4
@@ -130,6 +114,14 @@ def _japan_metro(cid, origin, prefectures, neighbours, water_extracts, extract, 
         "latin_names": True,
         "kana_romaji": True,  # places.py: romaji from the kana reading, else the kanji's dictionary reading, where OSM has no Latin name
     }
+
+def _lazy_admin_totals(iso):
+    """admin_totals.hook(iso) built at use (that module imports this one), keeping its credit text."""
+    def admin_totals(boundary):
+        return __import__("admin_totals").hook(iso)(boundary)
+    admin_totals.source = admin_totals_source(iso)
+    return admin_totals
+
 
 CITIES = {
     "bal": {
@@ -180,7 +172,6 @@ CITIES = {
         "boundary_notes": "notes/archive/t0001-0499/T-134-packs.md",
         # Broad Washington-Arlington-Alexandria metro extent. Keep Calvert's
         # established DC commuter catchment rather than chasing recent MSA revisions.
-        "border_factor": 0.45,  # its own LODES fit (0.454 at T-198's curve; 0.486 at T-162's), not the US 0.23
         "counties": {
             "11001": "District of Columbia",
             "24009": "Calvert", "24017": "Charles", "24021": "Frederick MD",
@@ -314,18 +305,15 @@ CITIES = {
         "origin": (121.4737, 31.2304),  # People's Square
         "water": {"cell_m": 25.0, "min_width_px": 2},
         "boundary_notes": "notes/T-291.md",
-        # the 16 districts, whole, Chongming included; their 2020 census totals in china.SHANGHAI
+        # the 16 districts, whole, Chongming included; people from the townships, scaled by china_totals.csv's Shanghai row
         "boundary_file": lambda: __import__("china").boundary_file("sha"),
-        "population": lambda city, boundary, sig: __import__("china").census_population(city, boundary, sig),
+        "population": lambda city, boundary, sig: __import__("china").township_population(city, boundary, sig),
         "jobs": lambda city, boundary, sig, w: __import__("china").census_jobs(city, boundary, sig, w),
         "jobs_url": "https://tjj.sh.gov.cn/cmsres/b3/b36d6d16841e4ac0a64a2e6664c69833/85fdf28606c6847035976a586d8d028d.pdf",
         # the Shanghai extract only: Jiangsu and Zhejiang lie outside the outline, dead space (T-291)
         "water_source": lambda bbox: __import__("osm_water").source(["asia/china/shanghai"])(bbox),
         "extract": "asia/china/shanghai",
         "iso2": "CN",
-        # mean commute 10.2 km a trip, Shanghai's 7th comprehensive transport survey (2024-2025),
-        # taken as straight-line: CAUPD-Baidu's 2024 home-work figure is 9.8 km (notes/T-291.md)
-        "curve": {"mean_km": 10.2},
         "od_share": {"ZSPD": 0.85},  # Pudong's transfer passengers, judgement (notes/T-291.md)
         # passengers: CAAC's 2025 bulletin through pipeline/airport_passengers.csv (T-2896)
         "region_name": "Shanghai",
@@ -383,13 +371,10 @@ CITIES = {
         "water": {"cell_m": 25.0, "min_width_px": 2},
         "boundary_notes": "notes/T-457.md",
         "boundary_file": lambda: __import__("korea").boundary_file("seo"),
-        "population": lambda city, boundary, sig: __import__("korea").registered_population(city, boundary, sig),
+        "admin_totals": _lazy_admin_totals("KR"),
         "water_source": lambda bbox: __import__("osm_water").source(["asia/south-korea"])(bbox),
         "extract": "asia/south-korea",
         "iso2": "KR",
-        # Statistics Korea with SK Telecom (2023-12): capital-area commuters travel 20.4 km on average,
-        # taken as one-way route distance over a road factor of 1.3 (notes/T-457.md)
-        "curve": {"mean_km": 15.7},
         "od_share": {"RKSI": 0.85},  # Incheon's transfer passengers, judgement
         "region_name": "Seoul Capital Area",
         "latin_names": True,
@@ -513,6 +498,16 @@ CITIES = {
 }
 
 
+def _us_metro_keys(cid):
+    def water_source(bbox):
+        return __import__("osm_water").source(CITIES[cid]["extract"])(bbox)
+    return {"iso2": "US", "water_source": water_source}
+
+
+for _cid in ("bal", "bos", "nhv", "nyc", "phl", "pvd", "spf", "wdc", "wor"):
+    CITIES[_cid].update(_us_metro_keys(_cid))
+
+
 def _japan_zone(zid, z):
     """T-420 stage 3: a Japanese prefecture zone (or merged Hokkaido subprefectures) from
     pipeline/japan_zones.json, Japan's inputs and curve as the metro packs'."""
@@ -549,8 +544,7 @@ if os.path.exists(_JZ):
 
 # T-537: the world plan's planned cities, configs generated from their rows (pipeline/plan_config.py)
 import plan_config  # noqa: E402
-for _cid, _cfg in plan_config.planned().items():
-    CITIES.setdefault(_cid, _cfg)
+plan_config.add_to(CITIES)
 
 
 class Cities(dict):
@@ -852,24 +846,13 @@ def adjust_jobs(df, cfg, rates=None):
 
 
 def build_water(cfg, boundary):
-    """The water mask over the boundary's bounding box (T-030): TIGER water at `cell_m`, then
-    water narrower than `min_width_px` pixels dropped (pipeline/water.py)."""
+    """The water mask over the boundary's bounding box (T-030) at `cell_m`, then water narrower than
+    `min_width_px` pixels dropped: the config's `water_source` (OSM), or StatCan's for a Canadian pack."""
     if cfg.get("country") == "ca":  # T-277: StatCan lakes and the land outside its shorelines
         import canada
         return canada.build_water(cfg, boundary)
-    t = time.time()
-    lon0, lat0 = cfg["origin"]
-    wc = cfg["water"]
-    mask, info = water.build_mask(lon0, lat0, boundary.bounds, wc["cell_m"], fetch, fetch(COUNTIES))
-    raw_runs = len(mask.xs) // 2
-    if wc["min_width_px"] > 1:
-        mask = mask.without_narrow(wc["min_width_px"])
-    info["min_width_m"] = wc["min_width_px"] * wc["cell_m"]
-    print(f"water: {mask.W} x {mask.H} pixels of {mask.cell:.0f} m, {info['counties']} counties' AREAWATER "
-          f"({info['areawater_polygons']:,} polygons); {raw_runs:,} runs, {len(mask.xs) // 2:,} after dropping "
-          f"water under {info['min_width_m']:.0f} m wide; {(mask.row_off.nbytes + mask.xs.nbytes) / 1e6:.2f} MB; "
-          f"water {mask.water_pixels() / (mask.W * mask.H):.1%} of the extent; {time.time() - t:.0f} s")
-    return mask, info
+    import tier0
+    return tier0.build_water(cfg, boundary)
 
 
 def commute_by_county(city, cfg, df):
@@ -942,7 +925,7 @@ def write_cells(city, cfg, cells, totals, sources, mask=None, mask_info=None, co
     return stem + ".json"
 
 
-# T-1083: `--coarse-next` (world_run --coarse): coarse_zones re-solves the gravity straight after the
+# T-1083: `--coarse-next`: coarse_zones re-solves the gravity straight after the
 # build, and nothing before it reads the factors (only the zones), so the build's solve stops at once
 GRAVITY_ONCE = False
 
@@ -960,20 +943,13 @@ def add_gravity(cells_json, city, extra=None):
     """Solve the 2 km zone gravity with the sim crate's own code (sim/src/bin/pack_gravity.rs)
     and write the finished pack to data/packs/. One implementation of the gravity: the game
     rebuilds zone trips from these factors with the same decay table (notes/archive/t0001-0499/T-019.md). Zones
-    split by the cells' regions, the decay x the city's border factor across them (its config's
-    "border_factor", else BORDER_FACTOR_US; T-162, T-181); `extra` passes other pack_gravity
-    arguments (a later --border-factor wins)."""
-    cfg = CITIES[city]
-    factor = cfg.get("border_factor", BORDER_FACTOR_US)
-    reach = listed_reach(cfg)
-    if reach is not None:
-        decay_pow, decay_km = 1.0, reach
-        extra = ["--decay-flat-km", "0", *(extra or [])]
-    else:
-        if isinstance(cfg.get("curve"), str) and "decay_km" not in cfg:
-            __import__("tier0").choose_curve(cfg)
-        decay_pow = cfg.get("decay_pow", DECAY_POW_US)
-        decay_km = cfg.get("decay_km", DECAY_KM_US)
+    split by the cells' regions; every pack builds at its country's commute reach (borders.json
+    `commute_reach_km` or `commute_reach_default_km`) with factor 1, power 1 and no flat near end;
+    `extra` passes other pack_gravity arguments (a later --border-factor wins)."""
+    reach = listed_reach(CITIES[city])
+    assert reach is not None, "borders.json has no commute_reach_default_km"
+    factor, decay_pow, decay_km = 1.0, 1.0, reach
+    extra = ["--decay-flat-km", "0", *(extra or [])]
     out_json = os.path.join(PACKS, f"{city}.json")
     if GRAVITY_ONCE:
         extra = list(extra or []) + ["--tol", "1e9"]
@@ -1115,8 +1091,7 @@ def main(city):
         {"what": "boundary", "name": BOUNDARY_NAME + cfg.get("boundary_notes", "notes/archive/t0001-0499/T-003.md"),
          "url": BOUNDARY_URL},
     ]
-    sources.append({"what": "water", "name": "TIGER/Line 2020 AREAWATER by county, and the sea outside "
-                    "the TIGER 2020 state polygons", "url": "https://www2.census.gov/geo/tiger/TIGER2020/AREAWATER/"})
+    sources.append({"what": "water", "name": mask_info.get("source", ""), "url": ""})
     sources.append({"what": "work from home", "name": "ACS 2019-2023 5-year, B08301 by tract (home end) and "
                     "B08126 by industry over the city's tracts (work end), table-based summary files",
                     "url": "https://www2.census.gov/programs-surveys/acs/summary_file/2023/table-based-SF/"})

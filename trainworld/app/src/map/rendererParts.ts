@@ -10,6 +10,8 @@ import { LANE_HALF_M, TRACK, type Strokes } from "./networkTypes";
 import { BAY_STRIDE } from "./terminalBays";
 import type { TrafficBands } from "./trafficBands";
 import { LANE_SHARE, SEL_SET_MAX } from "./rendererShaders";
+import { FIXED_PITCH, pitchAt } from "./bandConstants";
+import { LINE_K, lineRampPx, TRAM_WIDTH } from "./strokeWidth";
 
 /** The render epoch moves to the start of each game hour. */
 export const EPOCH_S = 3600;
@@ -26,9 +28,7 @@ export { BP_RAIL_SHARE } from "./strokeWidth";
  * 12); its true 3 m is wider only from about zoom 19. */
 export const TRAIN_PX: [number, number][] = [[10, 3], [11, 5.25], [12, 6], [15, 9]];
 export { LINE_PX } from "./strokeWidth";
-/** T-1097 (Anita: "a tad more visual weight, not much"): high-speed track and its lines this many
- * times as wide by zoom while drawn as one stroke, and their centre line only on strokes this wide
- * (css px, coming in between the two) */
+/** Only built high-speed track gets extra weight while drawn as one stroke. */
 export const HSR_WIDTH: [number, number][] = [[9, 1.4], [11, 1.25], [13, 1]];
 export const HSR_STRIPE_PX = [3, 5] as const;
 
@@ -60,9 +60,8 @@ export function shownSpeed(limit: Float32Array, trains?: Float32Array): Float32A
  * across its rails, CSS px, with this much outline either side. */
 export const GHOST_MIN_PX = 4, GHOST_OUTLINE_PX = 1;
 /** Double track's two tracks (T-658): their centres 4 m apart on the ground, each a line's width
- * of LANE_SHARE of that (2.4 m) once apart. Where 4 m is LANE_GROW_PX on screen a double track's
- * stroke starts growing to the pair's width, which it reaches at LANE_PART_PX, where the two tracks
- * start parting; they are fully apart at LANE_APART_PX (zoom 16.7 to 17.2 in New York). */
+ * of LANE_SHARE of that (2.4 m) once apart. Widths ease toward their lanes between LANE_PART_PX and
+ * LANE_APART_PX. Each line splits when its natural gap can replace its centre stripe. */
 export const LANE_M = 2 * LANE_HALF_M, LANE_GROW_PX = 4, LANE_PART_PX = 7, LANE_APART_PX = 10;
 /** Past LANE_APART_PX each track narrows by up to LANE_NARROW (T-713, Anita: "reduce the width of
  * the individual tracks by around 20%" so the riders waiting behind them show), reached at
@@ -86,14 +85,22 @@ export const smoothstep = (a: number, b: number, x: number) => {
   return t * t * (3 - 2 * t);
 };
 
-export const bandStrength = (linePx: number, grow: number) =>
-  smoothstep(BAND_FOLD_PX[0], BAND_FOLD_PX[1], linePx) * (1 - grow);
+// Slot offsets must be gone by the first possible split (a tram line's width).
+export function bandFold(linePx: number) {
+  const end = Math.min(LANE_PART_PX, LINE_K * TRAM_WIDTH * linePx);
+  return { start: end * LANE_GROW_PX / LANE_PART_PX, end };
+}
 
-/** The widths double track is drawn with at `zoom`, by the size of 4 m on screen at the view's anchor: the gap in CSS
+export function bandStrength(linePx: number, gap: number) {
+  const { start, end } = bandFold(linePx);
+  return smoothstep(...BAND_FOLD_PX, linePx) * Math.max(0, Math.min(1, (end - gap) / (end - start)));
+}
+
+/** The widths double track is drawn with at `zoom`, by the size of 4 m on screen at scale `k`: the gap in CSS
  * px, the growth and parting (0-1, width ramps only: every track sits at its true offset at every zoom, track-rules
  * R38), and half the pair's drawn width in CSS px, for picking. */
-export function laneState(zoom: number) {
-  const gap = LANE_M * kAtY(0) * pxPerUnitAt(zoom);
+export function laneState(zoom: number, k = kAtY(0)) {
+  const gap = LANE_M * k * pxPerUnitAt(zoom);
   const grow = Math.max(0, Math.min(1, (gap - LANE_GROW_PX) / (LANE_PART_PX - LANE_GROW_PX)));
   const t = Math.max(0, Math.min(1, (gap - LANE_PART_PX) / (LANE_APART_PX - LANE_PART_PX)));
   const narrow = 1 - LANE_NARROW * Math.max(0, Math.min(1, (gap - LANE_APART_PX) / (LANE_NARROW_PX - LANE_APART_PX)));
@@ -103,11 +110,36 @@ export function laneState(zoom: number) {
  * (`bareApart`: 4 m on screen wider than one track), half of 4 m on screen, its true place; else 0, the two drawn as
  * one stroke. The shader's bare-track lanes (`u_lane_off`), track picking and the build snap all read it. */
 export const laneOffPx = (lanes: { gap: number }, bareApart: boolean) => (bareApart ? 0.5 * lanes.gap : 0);
-/** T-6112: the lane modes (`u_lane_mode`) a stroke set is drawn in, in order: track by track (2, 3, and 1 the band
- * between) once its tracks are drawn apart, else as one stroke (0). Rails (track of every look, and the ghost) part
- * where `bareApart`, their band (only high-speed track's centre line) after their tracks so it shows where blueprint's
- * overlap; lines (and previews) part once the lanes do (`t`), their band under them. */
-export const laneModes = (lanes: { t: number }, bareApart: boolean, rails: boolean) => ((rails ? bareApart : lanes.t > 0) ? (rails ? [2, 3, 1] : [1, 2, 3]) : [0]);
+/** Rails put the grey stripe last so blueprint rails cannot cover it. Built lines put mode 1 (pale middle/band) under mode 0; planned lines and previews put the band first. */
+export function laneModes(apart: boolean, look: "rails" | "line" | "band") {
+  if (!apart) return [0];
+  if (look === "rails") return [2, 3, 1];
+  if (look === "line") return [1, 0];
+  return [1, 2, 3];
+}
+export interface ViewStrokeSetup {
+  bandOn: number;
+  pitch: number;
+  trafficUniform: 0 | 1;
+  oneWayChevrons: boolean;
+}
+/** Per-view CPU stroke setup (T-6998): every Line-vs-Traffic choice outside the shader sits here, tagged to `VIEW_DIFFERENCES`. */
+export function viewStrokeSetup(
+  view: "line" | "traffic",
+  zoom: number,
+  lanes: { gap: number },
+  k: number,
+  flags: { lineBands: boolean; paint: boolean; hasTrafficBands: boolean; lineScale?: number },
+): ViewStrokeSetup {
+  const traffic = view === "traffic";
+  const wLineCss = lineRampPx(zoom, 1, k);
+  const bandOn = !flags.lineBands || flags.paint || (traffic && !flags.hasTrafficBands) // view: ridersRibbon
+    ? 0 : bandStrength(wLineCss, lanes.gap);
+  const pitch = traffic ? FIXED_PITCH : pitchAt(zoom, flags.lineScale); // view: ribbonFittedOnce
+  const trafficUniform: 0 | 1 = traffic ? 1 : 0; // view: ridersWidth
+  const oneWayChevrons = !flags.paint && !traffic; // view: oneWayChevrons
+  return { bandOn, pitch, trafficUniform, oneWayChevrons };
+}
 /** Platform crowds (T-164, T-219): drawn from this zoom, where platforms are (T-204), as each side's
  * half of the box filling from its middle outwards in `CROWD_RGB`, red (BAD_RGB) once that side is
  * full (T-559). */
@@ -203,7 +235,7 @@ export interface StrokeVao {
   res?: { del: () => void }[];
 }
 
-export type TexName = "phases" | "meta" | "samples" | "bendAt" | "bends" | "lines" | "colours" | "fill" | "cars" | "stretch" | "stationLine" | "lane" | "curve" | "slevel" | "tail";
+export type TexName = "phases" | "meta" | "samples" | "bendAt" | "bends" | "lines" | "colours" | "fill" | "cars" | "stretch" | "stationLine" | "platformOffsets" | "lane" | "curve" | "slevel" | "tail";
 
 /** `a_wmul` for `n` plain segments: width 1, no Traffic view band shift (T-1799) */
 export function plainWmul(n: number): Float32Array {
@@ -241,6 +273,8 @@ export const LOD_TOP_ZOOM = 15, LOD_TOL_PX = 0.25, CULL_ZOOM = 7, CULL_MARGIN_PX
 /** T-1644: a set's visible instances are gathered into one buffer (strokeGather.ts) when there are at most
  * this many; more are drawn by ranges, a gap of RANGE_GAP instances or fewer drawn through */
 export const GATHER_MAX = 40000, RANGE_GAP = 512;
+// Leave room for about ten frames of panning at 12 CSS px per frame between uploads.
+export const GATHER_PAD_PX = 128;
 /** the finest chunk boxes tested at `zoom` (strokeLod.ts level 0 is a chunk): below zoom 12 the globe's
  * projection makes each box test dear, and boxes of 128 or 1024 instances are fine enough */
 export const cullLevel = (zoom: number) => (zoom < 10 ? 2 : zoom < 12 ? 1 : 0);
@@ -257,6 +291,10 @@ export interface GameTimeLayer {
 /** a network stroke set's chunk boxes, and its simplified copies by zoom band (T-1639) */
 export interface StrokeLodState {
   boxes: ChunkBoxes | null;
+  boxesWorking?: boolean;
+  /** a track set's `a_full` built in slices for `StrokeGather` */
+  trackFull?: Float32Array | null;
+  trackFullWorking?: boolean;
   speed: Float32Array | null | undefined;
   sig: Float32Array | null;
   /** how far `sig` is worked out, and whether that work is under way */
@@ -271,7 +309,7 @@ export interface StrokeLodState {
   drawnAt?: number;
 }
 /** a simplified copy of a stroke set for one zoom band, with the arrays its buffers hold (T-1644) */
-export interface StrokeBand { vao: StrokeVao; strokes: Strokes; first: Uint32Array; boxes: ChunkBoxes; v: number; res: { del: () => void }[]; wm: Float32Array | null; fu: Float32Array | null }
+export interface StrokeBand { vao: StrokeVao; strokes: Strokes; first: Uint32Array; boxes: ChunkBoxes; v: number; refreshV?: number; res: { del: () => void }[]; wm: Float32Array | null; fu: Float32Array | null }
 
 /**
  * The demand views drawn by the network renderer (T-084, map/demandLayers.ts), one value per

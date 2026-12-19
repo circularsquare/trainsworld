@@ -1,11 +1,48 @@
 //! T-5490: helpers the track tests share: the api a test starts from, the route tool's ends, and lookups by place.
 
+use super::stations::{TEMPLATE_OUTER, TEMPLATE_SIDE, TEMPLATE_SINGLE};
 use super::TrackApi;
-use crate::track::net::{Network, SavedStops};
+use crate::track::ends::LaidEnds;
+use crate::track::world::Op;
+use crate::track::net::{EdgeData, Network, SavedStops};
 use crate::track::runs::ones_of;
 
 #[path = "scenes.rs"]
 pub(crate) mod scenes;
+
+/// Older saves held the original single two-way only until its planned neighbour was built.
+pub(crate) fn legacy_held_single(a: &mut TrackApi, e: u32) {
+    let mut d = a.w.net.edge_data(e).unwrap();
+    let old = d.tracks.recs().iter().position(|t| !t.planned).unwrap();
+    d.tracks.set_slot_way(old, 0, a.w.net.right_hand);
+    d.tracks.recs_mut()[old].held = true;
+    a.w.apply(lay_piece(&a.w.net, e, d)).unwrap();
+}
+
+#[track_caller]
+pub(crate) fn lay_piece(net: &Network, id: u32, data: EdgeData) -> Op {
+    let laid = LaidEnds::gained(net, id, &data);
+    if laid.ends.is_empty() {
+        let stored = &net.edge_recs[id as usize];
+        for r in data.tracks.recs() {
+            if let Some(slot) = stored.slot_of(r.key) {
+                let old = &stored.recs()[slot as usize];
+                let same_eases = stored.eases().iter().filter(|e| e.key == r.key)
+                    .eq(data.tracks.eases().iter().filter(|e| e.key == r.key));
+                assert!(old.end == r.end && old.off == r.off && same_eases,
+                    "piece {id} changed ends, offset or eases of kept key {}. Edit edge_data with recs_mut or use set_tracks_way, set_parts_tracks or add_track", r.key);
+            }
+        }
+    }
+    let mut ops = vec![Op::Edge { id, data: Some(data) }];
+    if !laid.is_empty() { ops.push(Op::Laid(laid)); }
+    Op::Batch(ops)
+}
+
+/// Only for an older save's shape or a break a rule check must catch, never for track the player's tools can lay.
+pub(crate) fn from_old_save(id: u32, data: EdgeData) -> Op {
+    Op::Edge { id, data: Some(data) }
+}
 
 pub(crate) fn mid_of(a: &TrackApi, e: u32) -> (f64, f64) {
     let len = a.w.net.edge_len[e as usize];
@@ -92,6 +129,33 @@ pub(crate) fn draw_xo(a: &mut TrackApi, x0: f64, y0: f64, x1: f64, y1: f64) -> u
     (0..n.edge_count() as u32).find(|&e| n.is_crossover_single(e) && at(e, x0) && at(e, x1)).expect("the drawn crossover")
 }
 
+/// Place a station on node `n` through the station tool (`add_station_as` kind 1): Single when `set_station_one` is
+/// set, Outer across 3+ tracks, else Side count 2; returns the placed station anchor.
+#[track_caller]
+pub(crate) fn tool_station(a: &mut TrackApi, n: u32, platform: u16, name: &str) -> u32 {
+    let (x, y) = (a.w.net.node_x[n as usize], a.w.net.node_y[n as usize]);
+    let tracks = a.w.net.node_ports[n as usize].ends().first().map_or(2, |&c| a.w.net.edge_tracks[(c >> 1) as usize]);
+    let (template, count, [px, py]) = match a.station_one {
+        Some(pt) => (TEMPLATE_SINGLE, 1, pt),
+        None if tracks >= 3 => (TEMPLATE_OUTER, tracks, [x, y]),
+        None => (TEMPLATE_SIDE, 2, [x, y]),
+    };
+    assert_eq!(a.add_station_as(1, n, x, y, platform, name.into(), template, count, px, py), 0, "station {name}: {}", a.issue_text());
+    a.last_stations()[0]
+}
+
+/// Set an old-save node station at node `n` and load it as a save does (`home_saved`), for tests that exercise the
+/// saved node-station shape.
+pub(crate) fn old_node_station(a: &mut TrackApi, n: u32, platform: u16, name: &str) {
+    let st = crate::track::net::StationData {
+        platform, name: name.into(), named: false, built: false, off: false, upgrades: 0,
+        berth: None, day: 0, one: 0, fare: 0, own: String::new(), road: None, at: Default::default(), id: None,
+    };
+    crate::track::tests::set_old_station(&mut a.w, n, st);
+    a.w.reload_with(false, true);
+    a.w.rebuild_service();
+}
+
 /// The live node nearest (x, y).
 pub(crate) fn node_near(a: &TrackApi, x: f64, y: f64) -> u32 {
     let n = &a.w.net;
@@ -141,16 +205,6 @@ pub(crate) fn strip_lrs1(bytes: &[u8]) -> Vec<u8> {
 /// Line `l`'s pre-LRS1 `SavedStops` row, derived from its runs.
 pub(crate) fn saved_row(net: &Network, l: u32) -> SavedStops {
     SavedStops { ones: ones_at(net, l), picks: stand_in_of(net, l), plats: plat_of(net, l) }
-}
-
-/// `a`'s game as a save from before stored runs held it.
-pub(crate) fn older_save(a: &mut TrackApi) -> Vec<u8> {
-    a.w.net.load_table.lines = (0..a.w.net.line_count() as u32)
-        .map(|l| if a.w.net.line_ok(l) { saved_row(&a.w.net, l) } else { SavedStops::default() })
-        .collect();
-    let bytes = a.save();
-    a.w.net.load_table = Default::default();
-    strip_lrs1(&bytes)
 }
 
 /// Distance from `p` to segment `a`-`b` in the same coordinates.

@@ -24,7 +24,7 @@ const WASM_PATH = new URL('../app/src/wasm/track/sim_bg.wasm', import.meta.url);
 // Match sim/src/track/wasm/world_data.rs (`FrameKind::Merc = 2`) and app/src/workers/infoRows.ts.
 const MERCATOR_FRAME = 2;
 const NODE_INFO_STRIDE = 10;
-const LINE_INFO_STRIDE = 22;
+const LINE_INFO_STRIDE = 25;
 
 let wasmReady = false;
 async function ensureWasm() {
@@ -128,7 +128,6 @@ export async function convertSaveFile(inPath, outDir, { dryRun = false } = {}) {
 
     api = new TrackApi(-73.985, 40.758, true);
     api.set_load_level(header.level ?? 0);
-    api.set_load_older_update(true);
     if (!api.load(net)) {
       throw new Error('TrackApi.load returned false on input save');
     }

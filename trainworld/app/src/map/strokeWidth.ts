@@ -1,7 +1,8 @@
-// T-6066, T-6112: how wide track (built, blueprint, the ghost) and the lines on it are drawn, the one owner of the rule
-// (docs/track-rules.md R38): a stroke's width is decided by its kind (bare track or line, its look, the view) and the
-// zoom, never by how many tracks its piece has. STROKE_VS takes the scales from here; every CPU reader of a drawn width
-// calls the helpers.
+// T-6066, T-6112, T-6592: how wide track (built, blueprint, the ghost) and the lines on it are drawn, double-track's
+// line spacing term (`lineGrowth`, `lineSpreadPx`), and high-speed lines' white centre share (T-6967), the one owner
+// of the rule (docs/track-rules.md R38): a stroke's width is decided by its kind (bare track or line, its look, the
+// view) and the zoom, never by how many tracks its piece has. STROKE_VS takes the scales and spread from here; every
+// CPU reader of a drawn width calls the helpers. WIDTH_CHANGES lists where a lone line can change width along its way.
 
 import { interp } from "./gl";
 
@@ -17,6 +18,16 @@ export const TRACK_PX: [number, number][] = [[9, 0.4], [12, 1.8], [15, 3]];
 /** Each built track as a share of its ramp (Anita 12-02: "the thinner variant"), and each Line view line as a share of
  * its (12-07: "as thick as live", live's double-track width) */
 export const TRACK_K = 0.71, LINE_K = 1.24;
+/** High-speed lines' middle third as a share of a plain double's drawn stroke width (one track pitch; T-7028 keeps
+ * one width along widened islands): white far out, pale with a thin centre line close in on built two-track strokes
+ * outside boxes, and white on one track until a double's tracks part (Anita 12-18, T-6967, T-7003, T-7004). */
+export const HSR_WHITE_SHARE = 1 / 3;
+/** Finish the middle's colour change early so the white disappears before the tracks thin much. */
+export const HSR_SOLID_BY = 0.25;
+/** Tram cables (T-2927, T-7001): each wire's offset from centre and width as shares of the stroke width. */
+export const WIRE_OFF = 0.17, WIRE_SHARE = 0.11;
+/** Tram lines' width in Line view (and the diagram) as a share of a train line's width at every zoom (Anita 12-18, T-7024). */
+export const TRAM_WIDTH = 0.75;
 
 /** The ramp a built track's stroke is scaled from, device px: Level/Speed/Profit (`overlay`) draw track on the line's */
 export const trackRampPx = (zoom: number, dpr: number, k: number, overlay: boolean) => interp(zoom, overlay ? LINE_PX : TRACK_PX) * dpr * k;
@@ -26,8 +37,127 @@ export const lineRampPx = (zoom: number, dpr: number, k: number) => interp(zoom,
 export const trackPx = (zoom: number, dpr: number, k: number, overlay: boolean) => TRACK_K * trackRampPx(zoom, dpr, k, overlay);
 /** A Line view line's width alone on its track, device px, on any piece */
 export const linePx = (zoom: number, dpr: number, k: number) => LINE_K * lineRampPx(zoom, dpr, k);
+/** A built line's single-track width: W muted, selection extra faded by parting `t`, eased to track size `lt`, capped in boxes. */
+export function lineWidthEased(baseW: number, lt: number, muteW: number, extra: number, t: number, cap = 0) {
+  const w = baseW * muteW + extra + (lt * muteW - (baseW * muteW + extra)) * t;
+  return cap > 0 ? Math.min(w, cap) : w;
+}
+export const LINE_WIDTH_GLSL = `float lineWidthEased(float baseW, float lt, float muteW, float extra, float t, float cap) {
+  float w = mix(baseW * muteW + extra, lt * muteW, t);
+  return cap > 0.0 ? min(w, cap) : w;
+}`;
+/** One Line-view track in device pixels. The centre spacing sets the lane width once the ramp ends. */
+export function lineWidthPx(zoom: number, dpr: number, k: number, lanes: { gap: number; share: number; t: number }, tramWidth = 1) {
+  return lineWidthEased(linePx(zoom, dpr, k) * tramWidth, lanes.share * lanes.gap * dpr * tramWidth, 1, 0, lanes.t, 0);
+}
+
+/** Case passed to `VIEW_DIFFERENCES` predicates in the Line-vs-Traffic parity loop (`strokeWidth.test.ts`). */
+export interface ViewParityCase {
+  kind: "rail" | "tram" | "hsr";
+  blueprint: boolean;
+  ribbon: 0 | 2 | 3;
+  lane: number;
+  cap: number;
+  mute: number;
+  sel: boolean;
+  zoom: number;
+  t: number;
+  /** Lane mode for shader checks; omitted for `viewStrokeSetup` checks. */
+  mode?: number;
+}
+export type ViewParityField =
+  | "w" | "cw" | "lineWidth" | "pairW" | "pairEdge" | "innerGap" | "lane_off"
+  | "wire" | "offset" | "flags" | "drawn"
+  | "pitch" | "oneWayChevrons";
+export interface ViewDifference {
+  readonly key: string;
+  readonly reason: string;
+  readonly predicate: (c: ViewParityCase) => boolean;
+  readonly fields: readonly ViewParityField[];
+}
+/** Every intentional difference between Line view and Traffic view line drawing (T-6998). Enforced by both the
+ * numeric parity loop and the source tag check in `strokeWidth.test.ts`. */
+export const VIEW_DIFFERENCES: readonly ViewDifference[] = [
+  {
+    key: "ridersWidth",
+    reason: "Traffic view draws each line at its riders' width (T-3580, T-5464) rather than Line view's kind scale (LINE_K, TRAM_WIDTH 0.75 in Line view, T-7024).",
+    predicate: (c) => !c.blueprint && ((c.kind === "tram" && c.t > 0) || (c.ribbon > 0 && c.cap > 0)),
+    fields: ["w", "cw", "lineWidth", "pairW", "pairEdge", "innerGap", "wire", "offset"],
+  },
+  {
+    key: "ridersRibbon",
+    reason: "Traffic ribbons use riders' slot widths (a_wmul.yz) with no band narrowing (bandOut = 0) and no two-line T-6176 widening (T-1799 stage 2, T-6176).",
+    predicate: (c) => c.ribbon > 0 && c.cap === 0,
+    fields: ["w", "cw", "lineWidth", "pairEdge", "innerGap", "wire", "offset"],
+  },
+  {
+    key: "ribbonFittedOnce",
+    reason: "Traffic ribbons are fitted once at FIXED_PITCH from riders' widths, not refitted by zoom (T-6238).",
+    predicate: () => true,
+    fields: ["pitch"],
+  },
+  {
+    key: "crowdedMarks",
+    reason: "Crowded red edges on shared Traffic ribbons draw in the colour pass (T-819, T-2184, T-2347).",
+    predicate: () => false,
+    fields: [],
+  },
+  {
+    key: "oneWayChevrons",
+    reason: "One-way loop chevrons draw on Line-view strokes only (T-2991).",
+    predicate: () => true,
+    fields: ["oneWayChevrons"],
+  },
+  {
+    key: "paleBand",
+    reason: "Traffic view keeps the pale riders band behind parted tracks in lane mode 1 (Anita 10-19, settled a-2026-12-17-72).",
+    predicate: (c) => !c.blueprint && c.mode === 1 && c.t > 0 && c.cap === 0,
+    fields: ["drawn", "w", "cw", "innerGap", "wire", "flags"],
+  },
+];
+export interface WidthCase {
+  lane: number;
+  G: number;
+  loneW: number;
+  cap: number;
+  planned: boolean;
+}
+export const WIDTH_CHANGES: readonly {
+  readonly key: string;
+  readonly reason: string;
+  readonly predicate: (c: WidthCase) => boolean;
+}[] = [
+  {
+    key: "parting",
+    reason: "A double grows into two separate tracks close up (T-6998).",
+    predicate: ({ lane, G, loneW }) => lane > 0 && lineGrowth(G, loneW) > 0,
+  },
+  {
+    key: "stationBox",
+    reason: "The station box limits the width of the line through it (T-236).",
+    predicate: ({ cap }) => cap > 0,
+  },
+  {
+    key: "plannedDouble",
+    reason: "A planned line fills the blueprint middle across both tracks (T-331).",
+    predicate: ({ planned, lane }) => planned && lane > 0,
+  },
+];
+
 /** A piece of `n` tracks `track` wide drawn as one stroke: what its tracks cover at their true spacing `G` (same units) */
 export const pieceOuterPx = (track: number, G: number, n: number) => track + (n - 1) * G;
+/** Double-track spread growth (0-1) as 4 m on screen (`G`) runs from 4/7 of `partAt` to all of it. */
+export const lineGrowth = (G: number, partAt: number) =>
+  partAt <= 0 ? 1 : Math.max(0, Math.min(1, (7 * G / partAt - 4) / 3));
+/** Tracks farther apart at islands still start spreading at the same zoom as an ordinary double. */
+export const lineSpreadPx = (g: number, growth: number, _W: number, ribbon = 0) =>
+  g * growth * (1 - ribbon);
+export const LINE_SPREAD_GLSL = `float lineGrowth(float G, float partAt) {
+  return partAt <= 0.0 ? 1.0 : clamp((7.0 * G / partAt - 4.0) / 3.0, 0.0, 1.0);
+}
+float lineSpreadPx(float g, float growth, float W, float ribbon) {
+  return g * growth * (1.0 - ribbon);
+}`;
 
 /** Blueprint track (T-322): a dark blue rail this share of a line's width (at least a pixel) along each edge of a light
  * blue middle; the whole, rails included, is BP_NARROW of a line's width and its rails (T-331), the rails at least a pixel */

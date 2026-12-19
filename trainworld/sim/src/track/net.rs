@@ -20,9 +20,6 @@ use std::cmp::Ordering;
 use std::collections::BinaryHeap;
 use std::f64::consts::PI;
 
-/// Most edge ends one node can have.
-pub const MAX_PORTS: usize = 8;
-
 /// The least track a split leaves on each side of its node, m (`split_plan`), so no sliver piece
 /// or PI a hair from a node is made.
 pub const SPLIT_ROOM: f64 = 5.0;
@@ -96,13 +93,21 @@ impl<T: Clone> Pool<T> {
 
 /// The edge ends at a node. `side` 1 (B) leaves along the node's heading, 0 (A) against it;
 /// `rank` orders ports on one side from right to left looking along the heading.
-#[derive(Clone, Copy, Debug, Default)]
+/// The three vectors always hold `n as usize + 2` slots: the two tail slots keep a blueprint
+/// host's virtual ends' side and rank.
+#[derive(Clone, Debug)]
 pub struct Ports {
-    pub n: u8,
+    pub n: u16,
     /// `edge << 1 | end` (end 0 = the edge's a, 1 = its b), ascending.
-    pub end: [u32; MAX_PORTS],
-    pub side: [u8; MAX_PORTS],
-    pub rank: [u8; MAX_PORTS],
+    pub end: Vec<u32>,
+    pub side: Vec<u8>,
+    pub rank: Vec<u16>,
+}
+
+impl Default for Ports {
+    fn default() -> Self {
+        Ports { n: 0, end: vec![0; 2], side: vec![0; 2], rank: vec![0; 2] }
+    }
 }
 
 impl Ports {
@@ -115,27 +120,18 @@ impl Ports {
     /// T-5592: `code` added with the side and rank it takes until the next derive (an end back at its node takes its
     /// touch-window start from `ports_before`, T-6253); the other ends keep theirs, so an op later in the same batch
     /// (`axis_swap`, `slot_on`, the split's mirror) reads each end's own.
-    fn add(&mut self, code: u32, (side, rank): (u8, u8)) -> bool {
-        if self.n as usize >= MAX_PORTS {
-            return false;
-        }
+    fn add(&mut self, code: u32, (side, rank): (u8, u16)) {
         let i = self.ends().partition_point(|&e| e < code);
-        let n = self.n as usize;
-        self.end.copy_within(i..n, i + 1);
-        self.side.copy_within(i..n, i + 1);
-        self.rank.copy_within(i..n, i + 1);
-        (self.end[i], self.side[i], self.rank[i]) = (code, side, rank);
+        self.end.insert(i, code);
+        self.side.insert(i, side);
+        self.rank.insert(i, rank);
         self.n += 1;
-        true
     }
     /// `code` removed, giving its side and rank.
-    fn remove(&mut self, code: u32) -> Option<(u8, u8)> {
+    fn remove(&mut self, code: u32) -> Option<(u8, u16)> {
         let i = self.ends().iter().position(|&e| e == code)?;
-        let n = self.n as usize;
-        let was = (self.side[i], self.rank[i]);
-        self.end.copy_within(i + 1..n, i);
-        self.side.copy_within(i + 1..n, i);
-        self.rank.copy_within(i + 1..n, i);
+        self.end.remove(i);
+        let was = (self.side.remove(i), self.rank.remove(i));
         self.n -= 1;
         Some(was)
     }
@@ -621,11 +617,9 @@ pub struct LineData {
     /// and bound to an exact hop and run (`track/vias.rs`). A rail line's alone, a hidden twin none. Forward-run
     /// waypoints saved in `LRW1`, return-run waypoints in `LRW2`.
     pub vias: Vec<super::vias::Via>,
-    /// T-5834: plane midpoints of auto-laid crossovers the player removed from this line; the placer never lays a
-    /// crossover for this line through one of these spots again (for an X-scissors, a spot vetoes both diagonals
-    /// sharing that midpoint if re-laid). A rail line's alone; saved in `LXD1`.
+    /// T-5834: a point on each auto-laid crossover the player removed from this line; the placer never lays a
+    /// crossover for this line through one of these spots again. A rail line's alone; saved in `LXD1`.
     pub xo_drops: Vec<[f64; 2]>,
-    pub legacy_ends: Vec<u32>,
     /// Kept return run (`Network::line_back`), stored once in the line record so every change and undo goes through `Op::Line`.
     pub back: Option<RoutedBack>,
 }
@@ -648,7 +642,7 @@ impl LineData {
     pub fn same_service(&self, o: &LineData) -> bool {
         // (T-3960: a stop's way picks follow its stops, as a station placed on running track moves them)
         let bare = |d: &LineData| {
-            let mut b = LineData { stops: vec![], path: vec![], only: vec![], day: 0, exact: false, runs: [vec![], vec![]], vias: vec![], legacy_ends: vec![], xo_drops: vec![], back: None, ..d.clone() };
+            let mut b = LineData { stops: vec![], path: vec![], only: vec![], day: 0, exact: false, runs: [vec![], vec![]], vias: vec![], xo_drops: vec![], back: None, ..d.clone() };
             if let Some(r) = b.bus.as_mut() {
                 r.only.clear();
             }
@@ -865,7 +859,7 @@ pub struct Crossing {
     pub kind: CrossKind,
 }
 
-/// T-6067: what stops a platform's walk along its tracks (`Network::platform_walk_from`, R41/R42): a loose end (or a
+/// T-6067: what stops a platform's walk along its tracks (`Network::platform_walk_from`, R1/R42): a loose end (or a
 /// loop of track shorter than the platform), another station, a junction, or a joint its tracks do not run on across,
 /// named by what changes there (`Joint` where nothing names it).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -873,9 +867,7 @@ pub enum Meets {
     End,
     Station,
     Junction,
-    Count,
-    Kind,
-    Shift,
+    Family,
     Joint,
 }
 
@@ -899,9 +891,6 @@ pub enum Issue {
     BridgeNoRoomJunction,
     /// `BridgeNoRoom` where the water is too near the end of built track.
     BridgeNoRoomBuilt,
-    /// T-1916: a route drawn beside track where no line beside it clears the track (the inside of a
-    /// curve tighter than the spacing) and the plain route would cross it.
-    BesideNoRoom,
     /// A viaduct or cut and cover tunnel over more than `WATER_SPAN_MAX` of unbroken water (T-1930).
     WaterTooLong { edge: u32 },
     Crossing { e1: u32, e2: u32, x: f64, y: f64, overlap: bool, ramp: u16 },
@@ -918,7 +907,6 @@ pub enum Issue {
     TrackFull { line: u32, kind: u8, node: u32, x: f64, y: f64 },
     EdgeLoop { edge: u32 },
     Tracks { edge: u32 },
-    TooManyPorts { node: u32 },
     /// An edge end does not leave along the node's heading.
     NodeHeading { node: u32, edge: u32 },
     /// A station's two ends leave on one side (its track does not run through).
@@ -945,6 +933,8 @@ pub enum Issue {
     PlatformRoom { node: u32, meets: Meets, at: u32, room: f32 },
     PlatformNotLevel { node: u32 },
     PlatformCrossing { node: u32 },
+    /// T-6945: track drawn, moved or reshaped across an existing platform on the same level.
+    TrackPlatformBlock { node: u32 },
     /// T-4037: a station's platform is not on a track of its piece (the piece or the track is gone).
     PlatformOffTrack { node: u32 },
     StationGroundOverWater { node: u32 },
@@ -967,12 +957,8 @@ pub enum Issue {
     NoWayBack { line: u32 },
     /// A loop set both ways has no valid return lap (E26, T-6122).
     NoLapBack { line: u32 },
-    /// T-6127: dropping a proposed auto crossover would leave a running line unable to turn back.
-    TurnbackNeeded { line: u32 },
     /// T-5193: track joins the station to the line, but one-way track direction prevents reaching it.
     OneWayReach { line: u32 },
-    /// One-way single track (T-3094) that a line cannot go round: it has no other way between its stations.
-    OneWayNoWay { line: u32 },
     /// T-3332: a line stops at a one-track station only on runs that pass it on the other track, or
     /// ends there arriving on the other track.
     OneTrackStop { line: u32, node: u32 },
@@ -997,12 +983,9 @@ pub enum Issue {
     NoRoomForCrossover { edge: u32 },
     /// T-3975: line `line` cannot reach a stop or platform without crossovers; the placer has planned them as a pending offer.
     NeedCrossovers { line: u32 },
-    /// T-3975: line `line` needs a crossover between stations `from` and `to`, but no free spot fits between them.
+    /// T-3975: line `line` needs a crossover between stations `from` and `to`, but no free spot fits between them;
+    /// `from == to` only for a turnback at one of the line's end stops; `to == u32::MAX` names no second station.
     NoRoomForCrossovers { line: u32, from: u32, to: u32 },
-    /// T-5049: deleting a crossover still needed by line `line` to turn around.
-    CrossoverInUse { line: u32 },
-    /// T-4897: a track or platform edit would drop or move a stored stop point of exact line `line` at `node`.
-    ExactStopInUse { line: u32, node: u32 },
     /// A route end that would branch off a ramp: a node has one level, so a ramp is not split.
     SplitRamp { edge: u32 },
     /// A node or PI nearer the poles than 85 degrees or past the antimeridian (Mercator frame,
@@ -1049,8 +1032,6 @@ pub enum Issue {
     PlatformsThere { node: u32 },
     /// T-3976: station `node`'s platforms between tracks have no room to push them apart (`Network::station_spread`).
     NoRoomToSpread { node: u32 },
-    /// One laid track would join two tracks held apart by a station (E29).
-    StationCurve { node: u32 },
     /// T-4864: moving a station would stretch an existing passage past `PASSAGE_MAX_M`.
     PassageTooLong { a: u32, b: u32 },
     /// T-4864: drawing a branch from or placing a station on a node/edge with a pending `MovePlan`.
@@ -1064,6 +1045,10 @@ pub enum Issue {
 /// What the raw setters touched since the last `take_touch`.
 #[derive(Clone, Debug, Default)]
 pub struct Touch {
+    pub joined: Vec<[u32; 3]>,
+    pub built_edges: Vec<u32>,
+    pub built_nodes: Vec<u32>,
+    pub built_lines: Vec<u32>,
     pub nodes: Vec<u32>,
     pub edges: Vec<u32>,
     pub stations: Vec<u32>,
@@ -1096,6 +1081,12 @@ pub struct Touch {
 /// What `derive` rebuilt.
 #[derive(Clone, Debug, Default)]
 pub struct Derived {
+    /// Only these sorted line ids have a fresh `line_broken` for this pass.
+    pub(crate) checked: Vec<u32>,
+    /// A held build cannot refund a decrease in the neighbours' built spread value.
+    pub(crate) refresh_delta: f64,
+    pub built_moved: Vec<u32>,
+    pub built_crossings: bool,
     pub edges: Vec<u32>,
     pub nodes: Vec<u32>,
     /// Positions of crossings removed or added, and their tram tracks (`crossing_trams`).
@@ -1109,7 +1100,7 @@ pub struct Derived {
     /// T-4037: of `edges`, the pieces only cut again (an anchor placed or removed on them): their shape and tracks as
     /// they were, only their parts new. Sorted.
     pub recut_only: Vec<u32>,
-    /// T-6480: pieces whose drawn rails (spreads, linked followers, and end-node neighbours carrying lead ramps) may
+    /// T-6480: pieces whose drawn rails (spreads and end-node neighbours carrying lead ramps) may
     /// have moved. Sorted.
     pub rails: Vec<u32>,
 }
@@ -1146,6 +1137,7 @@ pub struct Network {
     pub dedges: super::derived::DerivedEdges,
     /// Derived: the stub turns, reversing on one-way multi-track down to the next crossover (`stubturn.rs`, T-5415).
     pub stubs: super::stubturn::StubTurns,
+    pub(super) stub_parts: std::collections::BTreeMap<u32, super::stubturn::StubTurns>,
     /// Derived: the track heading through the node.
     pub node_heading: Vec<f64>,
     node_free: Vec<u32>,
@@ -1219,11 +1211,11 @@ pub struct Network {
     pub line_runs: Vec<Runs>,
     /// T-4929: per line, its waypoints (`LineData::vias`).
     pub line_vias: Vec<Vec<super::vias::Via>>,
-    /// T-5834: per line, plane midpoints of removed auto-laid crossovers (`LineData::xo_drops`).
+    /// T-5834: per line, a point on each removed auto-laid crossover (`LineData::xo_drops`).
     pub line_xo_drops: Vec<Vec<[f64; 2]>>,
-    pub line_legacy_ends: Vec<Vec<u32>>,
     /// Read cache of the runs' one-way stops (`write_line_views`).
     pub line_ones: Vec<Vec<(u32, u8)>>,
+    pub(super) line_beside: Vec<bool>,
     /// Read cache of the runs' platform picks (`write_line_views`), read by `aimed_platform` and run matching.
     pub line_plats: Vec<Vec<(u32, u8, u8)>>,
     pub load_table: LoadTable,
@@ -1452,11 +1444,16 @@ pub struct Network {
     /// T-5729: whether an older save below `save::BALLOON_LEVEL` still needs `line_balloon` filled once from
     /// `lap_kind` on its first derive. Never saved.
     pub balloons_old: bool,
+    pub single_balloons_old: bool,
     pub legacy_old: bool,
     /// A save or clip below `save::STORED_JOINS_LEVEL` still using its original joins. Never saved.
     pub conns_old: bool,
+    /// Below `save::LINKED_ENDS_LEVEL` until the first resettle or paste.
+    pub links_old: bool,
     /// T-4864: pending geometry moves for constructed track and stations, held until Construct (`LMP1`).
     pub move_plan: move_plan::MovePlan,
+    /// Older saves need the restored joins to identify crossovers once on load. Never saved.
+    pub(crate) unmarked_crossovers: bool,
 }
 
 /// Only saves from before stored track ends need a first pass in the drawn frame.
@@ -1515,10 +1512,10 @@ impl PathEntry {
     /// A key ordering entries by their app entry (`app_entry`), then as entries (part, then key): the route search's
     /// tie order, so equal-time routes come out as when entries named only a piece. `from_app_order` takes it back.
     pub fn app_order(self) -> u64 {
-        (path_edge(self) as u64) << 21 | (path_dir(self) as u64) << 20 | (path_part(self) as u64) << 4 | path_key(self) as u64
+        (path_edge(self) as u64) << 21 | (path_dir(self) as u64) << 20 | (part_field(self) as u64) << 4 | path_key(self) as u64
     }
     pub fn from_app_order(k: u64) -> PathEntry {
-        entry_part((k >> 21) as u32, (k & 15) as u8, (k >> 4 & (MAX_PARTS as u64 - 1)) as u32, (k >> 20 & 1) as u32)
+        entry_field((k >> 21) as u32, (k & 15) as u8, (k >> 4 & (MAX_PARTS as u64 - 1)) as u32, (k >> 20 & 1) as u32)
     }
 }
 
@@ -1527,6 +1524,11 @@ pub fn entry(piece: u32, key: u8, dir: u32) -> PathEntry {
 }
 
 pub fn entry_part(piece: u32, key: u8, part: u32, dir: u32) -> PathEntry {
+    assert!(part < 256);
+    entry_field(piece, key, part, dir)
+}
+
+pub(super) fn entry_field(piece: u32, key: u8, part: u32, dir: u32) -> PathEntry {
     if cfg!(test) {
         assert!(piece < 1 << 26 && key < 16 && part < MAX_PARTS && dir < 2, "entry_part({piece}, {key}, {part}, {dir})");
     }
@@ -1545,17 +1547,36 @@ pub fn path_key(p: PathEntry) -> u8 {
 }
 /// The part of its track a path entry runs over (0 on a piece no anchor cuts).
 pub fn path_part(p: PathEntry) -> u32 {
+    part_field(p) & 255
+}
+
+pub(super) fn part_field(p: PathEntry) -> u32 {
     (p.0 >> 5 & (MAX_PARTS as u64 - 1)) as u32
+}
+
+/// In piece order, independent of travel direction. Zero keeps the anchor part's own end.
+pub(super) fn path_span(p: PathEntry) -> [u32; 2] {
+    let span = part_field(p) >> 8;
+    [span >> 4, span & 15]
+}
+
+pub(super) fn with_span(p: PathEntry, [a, b]: [u32; 2]) -> PathEntry {
+    assert!(a.max(b) <= super::tracks::MAX_BLUEPRINT_NODES as u32);
+    entry_field(path_edge(p), path_key(p), path_part(p) | (a << 12) | (b << 8), path_dir(p))
+}
+
+pub(super) fn with_field(p: PathEntry, field: u32) -> PathEntry {
+    entry_field(path_edge(p), path_key(p), field, path_dir(p))
 }
 
 /// The same track, part and direction on piece `e` (a piece renumbered).
 pub fn with_piece(p: PathEntry, e: u32) -> PathEntry {
-    entry_part(e, path_key(p), path_part(p), path_dir(p))
+    entry_field(e, path_key(p), part_field(p), path_dir(p))
 }
 
 /// The same piece, part and direction on the track keyed `key` (a rekey: part k is the same window on every track).
 pub fn with_key(p: PathEntry, key: u8) -> PathEntry {
-    entry_part(path_edge(p), key, path_part(p), path_dir(p))
+    entry_field(path_edge(p), key, part_field(p), path_dir(p))
 }
 
 /// The same piece, track and direction on part `part`.
@@ -1662,18 +1683,28 @@ mod derive;
 pub(crate) use derive::{end_side, RANK_D};
 mod validate;
 mod costs;
+pub(crate) use costs::ConstructionBill;
 mod paths;
 pub mod conns;
 mod corridor;
 pub use corridor::{Run, Through, Win};
+mod xo_room;
+pub(crate) use xo_room::free_between;
 mod cycle;
 pub use cycle::{line_runs_once, made, quicker, run_stop_nodes, Candidate, Candidates, Cycle, CycleInput, CycleRuns, LapMode, Proposal, TurnCosts};
 #[cfg(test)]
 pub use cycle::{bound_mode, with_bound, Bound};
 mod spread;
-pub(crate) use spread::{Covered, Room, SpreadAsk};
+#[cfg(test)]
+pub(crate) use spread::CLEAR_OTHER_M;
+pub(crate) use spread::{split_parts, Before, Covered, Room, SpreadAsk, StationEdit};
 pub use spread::{push_at, swap_face as spread_face_swap, Lane, Push, Spreads};
 
 mod keeps;
 pub mod move_plan;
+mod turn_end;
+pub use turn_end::{AltStep, AltWay, EndAlt, EndTurn};
+pub(in crate::track) use turn_end::TurnNeed;
+#[cfg(test)]
+pub(in crate::track) use turn_end::other_platform_slot;
 pub use move_plan::{MoveGroup, MovePlan};

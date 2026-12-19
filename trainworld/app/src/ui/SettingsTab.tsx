@@ -160,6 +160,9 @@ export function SettingsTab() {
         <Check checked={d.hillshade} onChange={(v) => setDisplay("hillshade", v)}>
           <span data-tip={t("settingsTab.terrainTip")}>{t("settingsTab.terrain")}</span>
         </Check>
+        <Check checked={d.attractionsAndAirports} onChange={(v) => setDisplay("attractionsAndAirports", v)}>
+          {t("settingsTab.attractionsAndAirports")}
+        </Check>
       </div>
       {/* T-3420, T-4400, T-4406: every level and kind of line lit; a click hides its track, lines, stations and trains while the page is open */}
       <div class="level-show" data-search-alias="settingsSearch.aliasLevels">
@@ -430,12 +433,10 @@ function GameMode() {
           yes: t("settingsTab.sandboxSwitch"), no: t("settingsTab.sandboxStay"), run: makeSandbox,
         })}>{t("settingsTab.sandboxSwitch")}</button>}
       </div>
-      {!sandbox && (
-        <div class="game-mode">
-          <span>{t("settingsTab.tutorial")}</span>
-          <button class="btn text" data-guide-restart onClick={() => saveGuide({ done: 0 })}>{t("settingsTab.startAgain")}</button>
-        </div>
-      )}
+      <div class="game-mode">
+        <span>{t("settingsTab.tutorial")}</span>
+        <button class="btn text" data-guide-restart onClick={() => saveGuide({ done: 0 })}>{t("settingsTab.startAgain")}</button>
+      </div>
       {/* T-6239: the load question's redraw on demand; it is asked once per saved game and never in a Community view */}
       {world.value?.save.stations.some((s) => s.legacy) && (
         <div class="game-mode">

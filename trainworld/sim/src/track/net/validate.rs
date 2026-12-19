@@ -4,6 +4,13 @@ use super::*;
 use crate::track::derived::DEntry;
 use crate::track::runs::{serve_walk, stand_list, Visits};
 
+pub(crate) struct FarEnd<'a> {
+    pub approach: &'a [PathEntry],
+    pub past: &'a [PathEntry],
+    pub returning: &'a [PathEntry],
+    pub reach: f64,
+}
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(super) enum Turn {
     RunEnd,
@@ -137,9 +144,18 @@ impl Network {
                 self.check_edge(e, &mut out);
             }
         }
+        let mut flat_other: Vec<(u32, f64)> = vec![];
         for c in &self.crossings {
-            if !matches!(c.kind, CrossKind::Flat(_)) && (edges.binary_search(&c.e1).is_ok() || edges.binary_search(&c.e2).is_ok()) {
+            let e1_in = edges.binary_search(&c.e1).is_ok();
+            let e2_in = edges.binary_search(&c.e2).is_ok();
+            if !e1_in && !e2_in {
+                continue;
+            }
+            if !matches!(c.kind, CrossKind::Flat(_)) {
                 out.push(self.crossing_issue(c, edges));
+            } else if e1_in != e2_in {
+                // Both sides edited means the platform's own piece is in scope, so `check_anchor`/`check_station` covers it.
+                flat_other.push(if e1_in { (c.e2, c.s2) } else { (c.e1, c.s1) });
             }
         }
         // T-4035 / T-5722: build one platform-cover index for anchors in reach so `check_anchor` checks overlaps from
@@ -153,8 +169,31 @@ impl Network {
                 }
             }
         }
-        let near = self.anchors_near(&scope);
+        // Keep `scope` free of crossed unedited pieces so `check_node_with` does not re-check their stations' old crossings.
+        let near = if flat_other.is_empty() {
+            self.anchors_near(&scope)
+        } else {
+            let mut query = scope.clone();
+            query.extend(flat_other.iter().map(|&(e, _)| e));
+            self.anchors_near(&query)
+        };
         let idx = self.platform_index(&near);
+        for &(other, s) in &flat_other {
+            for &(node, from, to, _) in idx.on_piece(other) {
+                if stations::crossing_hits_span(s, from, to) {
+                    out.push(Issue::TrackPlatformBlock { node });
+                }
+            }
+            if self.edge_ok(other) {
+                for (which, n) in [(0u32, self.edge_a[other as usize]), (1, self.edge_b[other as usize])] {
+                    if let Some((a, b)) = self.node_platform_span(n, other, which) {
+                        if stations::crossing_hits_span(s, a, b) {
+                            out.push(Issue::TrackPlatformBlock { node: n });
+                        }
+                    }
+                }
+            }
+        }
         for &n in nodes {
             if self.node_ok(n) {
                 self.check_node_with(n, Some(&idx), &mut out);
@@ -388,11 +427,12 @@ impl Network {
             }
         }
         // T-3378: a busway joins only busways, and holds no station (a BRT station stands beside it)
-        let busways = p.ends().iter().filter(|&&c| self.edge_busway(c >> 1)).count();
-        if busways > 0 && busways < p.n as usize {
+        let busways = self.ports_at(n).ends().iter().filter(|&&c| self.edge_busway(c >> 1)).count();
+        if busways > 0 && busways < self.port_count(n) as usize {
             out.push(Issue::BuswayJoin { node: n });
         }
-        if busways > 0 && self.platform_len(i as u32) > 0 && self.station_berth(i as u32).is_none() && self.station_road(i as u32).is_none() {
+        let on_busway = busways > 0 || self.anchor_of(n).is_some_and(|(e, _)| self.edge_busway(e));
+        if on_busway && self.platform_len(i as u32) > 0 && self.station_berth(i as u32).is_none() && self.station_road(i as u32).is_none() {
             out.push(Issue::BuswayStation { node: n });
         }
         // T-3889: tram track joins rail, but not at a station, whose kind (tram stop or rail station) is
@@ -407,7 +447,7 @@ impl Network {
         }
         // Two ends leaving the same way with nothing behind is a harmless fork (e.g. a junction
         // whose stem was removed); a station must have its platform track run through.
-        if p.n >= 2 && self.platform_len(i as u32) > 0 && self.one_sided(n) {
+        if self.port_count(n) >= 2 && self.platform_len(i as u32) > 0 && self.one_sided(n) {
             out.push(Issue::NodeOneSided { node: n });
         }
         if self.platform_len(i as u32) > 0 {
@@ -429,6 +469,28 @@ impl Network {
 
     /// The node sequence of a line's path, or the first problem with it.
     pub fn check_line(&self, l: u32) -> Result<Vec<u32>, Issue> {
+        #[cfg(test)]
+        crate::track::scans::count("check_line", 1);
+        self.check_line_inner(l)
+    }
+
+    pub(crate) fn line_issue_in(&self, l: u32, fresh: &[u32]) -> Option<Issue> {
+        if fresh.binary_search(&l).is_ok() && !self.line_broken[l as usize] {
+            #[cfg(test)]
+            self.assert_line_flag(l);
+            None
+        } else {
+            self.check_line(l).err()
+        }
+    }
+
+    #[cfg(test)]
+    pub(crate) fn assert_line_flag(&self, l: u32) {
+        let issue = self.check_line_inner(l).err();
+        assert_eq!(self.line_broken[l as usize], issue.is_some(), "line {l} flag stale, fresh issue {issue:?}");
+    }
+
+    fn check_line_inner(&self, l: u32) -> Result<Vec<u32>, Issue> {
         if let Some(r) = self.line_bus.get(l as usize).and_then(|b| b.as_ref()) {
             return if super::bus::route_ok(self, &r.points, &r.kinds) { Ok(vec![]) } else { Err(Issue::LinePath { line: l }) };
         }
@@ -551,7 +613,7 @@ impl Network {
         // The one-track issue says more. Load also checks an open line's outward run alone.
         if !self.cycle_lenient && (closed || !once) {
             let return_path = back.as_ref().map_or(&[][..], |b| b.1.as_slice());
-            if let Some((run, _)) = self.line_gap(runs, path, return_path, self.line_legacy_ends(l)) {
+            if let Some((run, _)) = self.line_gap(runs, path, return_path) {
                 return Err(if closed && run == 1 { Issue::NoLapBack { line: l } } else { Issue::NoWayBack { line: l } });
             }
         }
@@ -634,8 +696,8 @@ impl Network {
     /// there without stopping. A station there that is no stop of the line is run into and out of;
     /// building on from a loose end to a station so never leaves a line with nowhere to turn.
     pub fn turn_end(&self, n: u32) -> bool {
-        let p = &self.node_ports[n as usize];
-        p.n == 1 || (p.n > 1 && self.built_ports(n) == 1)
+        let ports = self.port_count(n);
+        ports == 1 || (ports > 1 && self.built_ports(n) == 1)
     }
 
     /// T-5426: entry `p` arrives where a train may turn back: a track end (`turn_end`), or a station whose platform
@@ -656,7 +718,7 @@ impl Network {
             Some((e, k)) => vec![(e, k), (e, k + 1)],
             None => self.node_ports[n as usize].ends().iter().map(|&c| (c >> 1, self.enter_part(c >> 1, c & 1))).collect(),
         };
-        let mut arrive = ends.into_iter().flat_map(|(e, k)| self.piece_tracks(e).flat_map(move |t| (0..2).map(move |dir| with_part(self.track_entry(t, dir), k))));
+        let mut arrive = ends.into_iter().flat_map(|(e, k)| self.piece_tracks(e).flat_map(move |t| (0..2).map(move |dir| with_part(self.track_entry(t, dir), k)))).flat_map(|p| self.windows_into(p));
         arrive.all(|p| {
             let on = self.path_nodes(p).1 == n && self.entry_d(p).is_some() && self.turn_point(p);
             !on || (self.edge_tracks[path_edge(p) as usize] < 2 && self.turns_from(p).next().is_none() && !self.stub_from(p).any(|q| self.turns_back(p, q)))
@@ -782,6 +844,38 @@ impl Network {
         })
     }
 
+    pub(crate) fn far_end_turns<'a>(&self, c: &CycleRuns, paths: [&'a [PathEntry]; 2]) -> Vec<FarEnd<'a>> {
+        use crate::track::runs::{run_stands, stops_closed};
+        use crate::track::throat::THROAT_MAX_M;
+
+        if c.one_way || stops_closed(c.runs[0]) {
+            return vec![];
+        }
+        let visits = [0, 1].map(|r| serve_walk(self, &run_stands(c, r), c.vias[r], paths[r]));
+        let turns = self.open_end_turns(c, paths, [&visits[0], &visits[1]]);
+        let mut ends = Vec::new();
+        for (r, run) in turns.iter().enumerate() {
+            let Some(&(k, _)) = run.iter().find(|(_, t)| *t == Turn::RunEnd) else { continue };
+            let path = paths[r];
+            // Shunt legs retrace one track. Only the distance to the switch counts.
+            let span = self.shunt_span(path, k).unwrap_or(0);
+            let past = &path[..k - span];
+            let reach = self.platform_reach(c.runs[r][0]);
+            if past.iter().map(|&p| self.entry_len(p)).sum::<f64>() - reach > THROAT_MAX_M {
+                let previous = visits[1 - r].entries().map(|i| i as usize)
+                    .take_while(|&i| i < paths[1 - r].len()).last().unwrap_or(0);
+                let next = visits[r].entries().nth(1).map_or(path.len(), |i| i as usize);
+                ends.push(FarEnd {
+                    approach: &paths[1 - r][previous..],
+                    past,
+                    returning: &path[(k + span).min(next)..next],
+                    reach,
+                });
+            }
+        }
+        ends
+    }
+
     /// Changes of ends in the closed cycle formed by the non-empty `laps` in order, beyond `ends`
     /// (open line 2, balloon lap 1, circle 0).
     pub fn partway(&self, laps: &[&[PathEntry]], ends: usize) -> usize {
@@ -826,7 +920,10 @@ impl Network {
                 let back = self.return_path(stops, path, stored.as_deref());
                 self.partway(&[path, &back], 2)
             }
-            LoopKind::Balloon => self.partway(&[path], 1) + 1,
+            LoopKind::Balloon => {
+                let turns = |lap: &[PathEntry]| self.partway(&[lap], 1) + 1;
+                turns(path) + self.back_run(l).map_or(0, |(_, back)| turns(&back))
+            }
             LoopKind::Circle => self.partway(&[path], 0),
         }
     }

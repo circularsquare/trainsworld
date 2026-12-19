@@ -7,8 +7,9 @@ import { signal } from "@preact/signals";
 import type { InvariantBreak } from "../workers/protocolState";
 import { BUILD, CHANNEL, VERSION } from "./buildInfo";
 import { clockTroubles } from "./diagnosticsExport";
+import { localExtras } from "./localExtras";
 
-export const INVARIANTS_ON = import.meta.env.DEV || (typeof location !== "undefined" && (location.port === "8800" || new URLSearchParams(location.search).get("invariants") === "1"));
+export const INVARIANTS_ON = localExtras() || new URLSearchParams(globalThis.location?.search).get("invariants") === "1";
 
 interface Row {
   inv: string;
@@ -22,7 +23,7 @@ const seen = new Set<string>();
 export const invariantBreaks = signal<readonly Row[]>([]);
 
 function place(b: InvariantBreak) {
-  // drawnJoinBreaks reports the join in detail. Its Float32 position can move when the anchor changes.
+  // Different joins can share a location, so use the pieces and run when available.
   const join = b.detail.match(/pieces \d+ -> \d+, run \d+/);
   if (join) return join[0];
   if (!b.at) return b.node == null ? b.detail : "n" + b.node;

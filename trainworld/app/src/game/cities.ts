@@ -42,7 +42,7 @@ const fold = (s: string) => s.normalize("NFKD").replace(/[̀-ͯ]/g, "").toLowerC
 export const CITIES: City[] = REGISTRY.cities.map((c) => ({ ...c, name: zoneName(c.id, c.name), aliases: zoneAliases(c.id, c.name, fold) }));
 /** The identity of the shared world in save headers and slot lists. */
 export const WORLD_ID = REGISTRY.world;
-/** The city a save names in its header (`city`): the first. */
+/** Default zone before a city is selected. */
 export const HOME_CITY: CityId = CITIES[0].id;
 /** The frame of new games, and of every save made before T-125. */
 export const NEW_GAME_FRAME: FrameSpec = REGISTRY.frame;
@@ -68,10 +68,10 @@ export function marketWorld(rowsText: string): string {
 }
 
 export const activeCity = signal<CityId>(HOME_CITY);
-const citiesById = new Map(CITIES.map((c) => [c.id, c] as const));
-export const cityById = (id: CityId) => citiesById.get(id)!;
+const cityIndex = new Map(CITIES.map((c, i) => [c.id, i] as const));
+export const cityById = (id: CityId) => CITIES[cityIndex.get(id)!];
 /** Whether the registry has a city or zone of this id. */
-export const isCity = (id: string | null | undefined): boolean => !!id && citiesById.has(id);
+export const isCity = (id: string | null | undefined): boolean => !!id && cityIndex.has(id);
 /** T-2669: a zone's country, null outside every zone or for one with none. */
 export const zoneCountry = (id: string | null | undefined): string | null => (id && isCity(id) ? cityById(id).country ?? null : null);
 const packFrames = new Map(CITIES.map(c => [c.id, makeFrame({ kind: "equirect", ...c.origin })] as const));
@@ -238,13 +238,46 @@ export const ZONE_REACH_M = 40_000;
 /** T-1265: the zone a place is in by the coarse outlines, set by map/coarseOutlines.ts in each thread
  * that has read them. */
 let byOutline: ((lon: number, lat: number) => CityId | null) | null = null;
-/** Bumped when the coarse outlines arrive, so answers kept from before them are worked out again. */
+/** The version is the number of arrivals already covered by a cached answer. */
 export const outlinesIn = signal(0);
-export function setOutlineLookup(f: (lon: number, lat: number) => CityId | null) {
+const arrivals: ({ w: number; s: number; e: number; n: number; zones: number[] } | null)[] = [];
+export function setOutlineLookup(f: (lon: number, lat: number) => CityId | null, ids?: readonly string[]) {
   byOutline = f;
   within.clear();
   withinSize = 0;
-  outlinesIn.value++;
+  arrivals.push(ids ? outlineArrival(ids) : null);
+  outlinesIn.value = arrivals.length;
+}
+
+function outlineArrival(ids: readonly string[]) {
+  const { box } = widenedBy(ZONE_REACH_M);
+  const zones: number[] = [];
+  let w = Infinity, s = Infinity, e = -Infinity, n = -Infinity;
+  for (const id of ids) {
+    const i = cityIndex.get(id);
+    if (i === undefined) continue;
+    const k = 4 * i;
+    if (box[k] > box[k + 2] || box[k] < -180 || box[k + 2] > 180) return null;
+    zones.push(i);
+    w = Math.min(w, box[k]);
+    s = Math.min(s, box[k + 1]);
+    e = Math.max(e, box[k + 2]);
+    n = Math.max(n, box[k + 3]);
+  }
+  return { w, s, e, n, zones };
+}
+
+/** Only zones considered by placeBy can change cityWithin. Whole replacements and
+ * antimeridian crossings have no safe local bound. */
+export function outlinesMoved(lon: number, lat: number, since: number): boolean {
+  for (let i = since; i < arrivals.length; i++) {
+    const a = arrivals[i];
+    if (!a) return true;
+    if (lon < a.w || lon > a.e || lat < a.s || lat > a.n) continue;
+    const { box } = widenedBy(ZONE_REACH_M);
+    for (const j of a.zones) if (meetsZone(box, j, lon, lat, lon, lat)) return true;
+  }
+  return false;
 }
 
 /** cityWithin's answers by lon then lat, so the stations and nodes several modules place on each
@@ -305,11 +338,15 @@ function widenedBy(marginM: number): Widened {
   return wb;
 }
 
+function meetsZone(box: Float64Array, i: number, w: number, s: number, e: number, n: number): boolean {
+  return w <= box[4 * i + 2] && e >= box[4 * i] && s <= box[4 * i + 3] && n >= box[4 * i + 1];
+}
+
 /** The zones whose boxes, widened by `marginM` metres, meet the box [w, s, e, n] in degrees, in
  * registry order. */
 export function zonesTouching(w: number, s: number, e: number, n: number, marginM = 0): City[] {
   const { box, grid, always } = widenedBy(marginM);
-  const meets = (i: number) => w <= box[4 * i + 2] && e >= box[4 * i] && s <= box[4 * i + 3] && n >= box[4 * i + 1];
+  const meets = (i: number) => meetsZone(box, i, w, s, e, n);
   const cells = boxCells(w, s, e, n);
   if (!cells) return CITIES.filter((_, i) => meets(i));
   let ids: number[];
@@ -343,9 +380,22 @@ export function rememberView(lng: number, lat: number, zoom: number) {
   try { sessionStorage.setItem(VIEW_KEY, `${zoom.toFixed(2)}/${lat.toFixed(5)}/${lng.toFixed(5)}`); } catch { /* no storage */ }
 }
 
+/** The camera and demand need the same zone before the map exists. A link or reload
+ * returns to the zone's registry view, keeping exact coordinates only over dead space. */
+export const initialView = (() => {
+  const v = hashView();
+  let zone: CityId | null = HOME_CITY;
+  if (v) {
+    zone = cityWithin(v.lng, v.lat);
+    if (!zone) return { zone, center: [v.lng, v.lat] as [number, number], zoom: v.zoom };
+  }
+  const { center, zoom } = cityById(zone);
+  return { zone, center, zoom };
+})();
+
 /** T-318: the zone the view is in or within reach of; null over dead space. It decides the top bar's
  * name and whether anything loads for the view (workers/demandClient.ts). Set by map/zoneFocus.ts
- * after each pan; from the start view until the map exists (the URL hash, else the default view). */
-export const viewedZone = signal<CityId | null>((() => { const v = hashView(); return v ? cityWithin(v.lng, v.lat) : cityWithin(-73.96, 40.75); })());
+ * after each pan. */
+export const viewedZone = signal<CityId | null>(initialView.zone);
 // T-396: the focus starts at the zone in view, so a reload at Toronto never opens New York (and the market)
 if (viewedZone.peek()) activeCity.value = viewedZone.peek()!;

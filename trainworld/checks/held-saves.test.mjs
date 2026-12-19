@@ -2,7 +2,164 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import { fileURLToPath } from 'node:url';
-import { acceptedRoutes, loadSaveLayout, saveLoadReason } from './held-saves.mjs';
+import { createHash } from 'node:crypto';
+import { mkdtempSync, mkdirSync, readFileSync, rmSync, symlinkSync, unlinkSync, writeFileSync } from 'node:fs';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
+import { acceptedRoutes, approveFailures, checkPinSource, compare, loadSaveLayout, parseApproval, parseHeldArgs, parseLines, preparePins, saveLoadReason, verdict } from './held-saves.mjs';
+
+test('Polska day 15922 lost passing track without changing running routes', () => {
+  const lines = { 12: { stops: 3, length: 700, runs: [[], []] } };
+  const old = { lines, railMetres: 6550615.3 };
+  assert.deepEqual(compare(old, lines, 6549372.6), [{ railMetres: 6549372.6, reasons: ['lost 1242.7 m of rail'] }]);
+  assert.deepEqual(compare(old, lines, old.railMetres - 1), []);
+  assert.deepEqual(compare(old, lines, old.railMetres + 2), []);
+  assert.deepEqual(compare({ lines }, lines, 6549372.6), []);
+  const diag = compare(old, lines, old.railMetres, { count: 3, nodes: [542, 623] });
+  assert.deepEqual(diag, [{ reasons: ['3 diagonal links at nodes 542, 623'] }]);
+  assert.throws(() => approveFailures({ 'H.save': structuredClone(old) }, diag.map(f => ({ save: 'H.save', ...f })), []), /Only rail losses/);
+});
+
+test('rail approvals match each save and reason and leave other failures blocking', () => {
+  const a = 'Polska day 15922.save', b = 'Korea.save';
+  const lines = { 93: { stops: 3, length: 700, runs: [[], []] } };
+  const saves = { [a]: { lines, railMetres: 6550615.3 }, [b]: { lines, railMetres: 890 } };
+  const losses = Object.entries(saves).flatMap(([save, old]) =>
+    compare(old, lines, old.railMetres - 12.345).map(failure => ({ save, ...failure })));
+  const first = ['--rail-loss', a, '--why', 'removed retry'];
+  const second = ['--rail-loss', b, '--why', 'approved crossover loss'];
+  const standalone = (...args) => parseHeldArgs(['pin', '--wasm', 'main', ...args]).reviews;
+  const pins = standalone(...first, ...second);
+  assert.deepEqual(pins, [parseApproval(...first), parseApproval(...second)]);
+  assert.deepEqual(pins.map(p => p.why), [first[3], second[3]]);
+  assert.throws(() => standalone('--rail-loss', a, ...second), /--why/);
+  assert.throws(() => standalone('--rail', ...first), /Expected/);
+  assert.throws(() => parseApproval('--rail-loss', a, '--why', '  '), /--why/);
+  const review = (approved, extra = []) => approveFailures(structuredClone(saves), [...losses, ...extra], approved, ['t6668']);
+  assert.throws(() => review([]), /--rail-loss 'Polska day 15922.save' --why/);
+  assert.throws(() => review([pins[0]]), /--rail-loss 'Korea.save' --why/);
+  assert.throws(() => review([...pins, pins[0]]), /No matching failure/);
+  assert.throws(() => review(pins, [{ save: a, reasons: ['save no longer loads'] }]), /Only rail losses/);
+  assert.throws(() => approveFailures(structuredClone(saves), losses, [pins[0]]), /remain unapproved/);
+  const stopped = { save: a, id: '93', reasons: ['stopped'] };
+  assert.throws(() => review(pins, [stopped]), /--stopped/);
+  review([...pins, parseLines(a + ':93', '--stopped')], [stopped]);
+  approveFailures(saves, losses, pins);
+  for (const { save, railMetres } of losses) assert.deepEqual(saves[save], { lines, railMetres });
+});
+
+test('standalone pins reject tree WASM and allow main and archived builds', t => {
+  const root = mkdtempSync(join(tmpdir(), 'held-'));
+  t.after(() => rmSync(root, { recursive: true, force: true }));
+  function build(path) {
+    const dir = join(root, path);
+    mkdirSync(dir, { recursive: true });
+    writeFileSync(join(dir, 'sim_bg.wasm'), '');
+    return dir;
+  }
+  assert.throws(() => checkPinSource(build('.tw-trees/t6544/trainworld/app/src/wasm/track')), /finish .*--pin/);
+  checkPinSource(build('trainworld/app/src/wasm/track'));
+  const archive = build('artifacts/trainworld/held-saves/wasm-old');
+  const link = join(root, '.tw-trees/t6544/archive');
+  symlinkSync(archive, link, 'junction');
+  try { checkPinSource(link); } finally { unlinkSync(link); }
+});
+
+test('preparing a pin leaves the reference alone until publication under the lock', t => {
+  const root = mkdtempSync(join(tmpdir(), 'held-'));
+  const previous = process.env.TW_TEST_ROOT;
+  process.env.TW_TEST_ROOT = root;
+  t.after(() => {
+    if (previous === undefined) delete process.env.TW_TEST_ROOT;
+    else process.env.TW_TEST_ROOT = previous;
+    rmSync(root, { recursive: true, force: true });
+  });
+  const held = join(root, 'artifacts/trainworld/held-saves'), tree = join(root, '.tw-trees/t6544');
+  const check = join(tree, 'trainworld/checks/held-saves.mjs'), wasm = join(tree, 'trainworld/app/src/wasm/track');
+  for (const path of [join(held, 'verdicts'), join(tree, 'trainworld/checks'), wasm]) mkdirSync(path, { recursive: true });
+  writeFileSync(check, '');
+  writeFileSync(join(wasm, 'sim_bg.wasm'), 'build');
+  const save = 'Korea.save', file = join(held, 'reference.json');
+  const bytes = JSON.stringify({ pins: [], saves: { [save]: { railMetres: 900, lines: { 93: { stops: 3 } } } } });
+  writeFileSync(file, bytes);
+  const memo = verdict(held, createHash('sha1').update('build').digest('hex'), bytes, check);
+  writeFileSync(memo, JSON.stringify([{ save, id: '93', route: { stops: 3, length: 700, runs: [[], []] } }]));
+  let locked = false;
+  const pin = { ...parseLines(save + ':93'), why: 'approved reroute' };
+  const landing = verdict(held, createHash('sha1').update('build').digest('hex'), bytes, check, 'landing');
+  assert.notEqual(landing, memo);
+  writeFileSync(landing, readFileSync(memo));
+  const review = output => preparePins(tree, [pin], ['t6544'], output, () => {}, 'landing');
+  assert.throws(() => review(memo), /No matching/);
+  assert.equal(typeof review(landing), 'function');
+  const publish = preparePins(tree, [pin], ['t6544'], memo, () => assert.ok(locked, 'no lock'));
+  assert.throws(publish, /no lock/);
+  assert.equal(readFileSync(file, 'utf8'), bytes);
+  locked = true;
+  publish();
+  const ref = JSON.parse(readFileSync(file));
+  assert.equal(ref.saves[save].lines[93].length, 700);
+  assert.equal(ref.pins[0].why, pin.why);
+  const stopped = { ...parseLines(save + ':93', '--stopped'), why: 'approved stop' };
+  const next = verdict(held, ref.pins[0].wasm, readFileSync(file), check);
+  writeFileSync(next, JSON.stringify([{ save, id: '93', reasons: ['stopped'] }]));
+  const remove = preparePins(tree, [stopped], ['t6544'], next, () => assert.ok(locked));
+  assert.deepEqual(JSON.parse(readFileSync(file)), ref);
+  remove();
+  const updated = JSON.parse(readFileSync(file));
+  assert.deepEqual(updated.saves[save].lines, {});
+  assert.deepEqual(updated.pins[1].stopped, ['93']);
+  assert.equal(updated.pins[1].why, stopped.why);
+  const rail = parseApproval('--rail-loss', save, '--why', 'approved retry removal');
+  const last = verdict(held, ref.pins[0].wasm, readFileSync(file), check);
+  writeFileSync(last, JSON.stringify(compare(updated.saves[save], {}, 890.123).map(f => ({ save, ...f }))));
+  assert.throws(() => preparePins(tree, [], ['t6668'], last, () => {}), /--rail-loss/);
+  const acceptLoss = preparePins(tree, [rail], ['t6668'], last, () => assert.ok(locked));
+  assert.deepEqual(JSON.parse(readFileSync(file)), updated);
+  acceptLoss();
+  const accepted = JSON.parse(readFileSync(file));
+  assert.equal(accepted.saves[save].railMetres, 890.123);
+  assert.deepEqual(accepted.pins[2].saves, [save]);
+  assert.equal(accepted.pins[2].railLoss, true);
+  assert.equal(accepted.pins[2].why, rail.why);
+});
+
+test('finish needs every affected save approved and cannot approve a load or stop failure', () => {
+  const save = 'Korea.save', route = { stops: 3, length: 700, runs: [[], []] };
+  const saves = { [save]: { lines: { 93: { stops: 3 } } }, 'B.save': { lines: { 1: { stops: 3 } } } };
+  const failures = [{ save, id: '93', route }, { save: 'B.save', id: '1', route }];
+  const args = ['t6544', "Anita's change", '--no-task'];
+  const pins = [parseLines('Korea.save:93'), parseLines('B.save:1')];
+  const review = (approved, extra = []) => approveFailures(structuredClone(saves), [...failures, ...extra], approved, args);
+  assert.throws(() => review([]), /finish t6544 'Anita''s change' --no-task --pin 'Korea.save:93' --why .*--pin 'B.save:1'/);
+  assert.throws(() => review(pins.slice(0, 1)), /--pin 'B.save:1'/);
+  assert.throws(() => review(pins, [{ save: 'C.save' }]), /unchanged stop counts/);
+  assert.throws(() => review(pins, [{ save, id: '94' }]), /unchanged stop counts/);
+  approveFailures(saves, failures, pins, args);
+  assert.equal(saves[save].lines[93].length, 700);
+  assert.equal(saves['B.save'].lines[1].length, 700);
+});
+
+test('only an explicit stopped approval removes the named lines from the running reference', () => {
+  const save = 'korea-1737', args = ['t6668'];
+  const ids = ['125', '151', '152'];
+  const failures = ids.map(id => ({ save, id, reasons: ['stopped'] }));
+  const saves = { [save]: { lines: Object.fromEntries(['93', ...ids].map(id => [id, { stops: 3 }])) } };
+  const stopped = parseLines(save + ':' + ids.join(','), '--stopped');
+  const review = (pins, verdict = failures) => approveFailures(structuredClone(saves), verdict, pins, args);
+  assert.throws(() => review([]), /--stopped 'korea-1737:125,151,152' --why/);
+  assert.throws(() => review([parseLines(save + ':125', '--stopped')]), /--stopped 'korea-1737:151,152'/);
+  assert.throws(() => review([parseLines(save + ':125')]), /No matching failure/);
+  assert.throws(() => review([stopped, stopped]), /No matching failure/);
+  assert.throws(() => review([stopped], [{ save, id: '125', reasons: ['stopped', 'other'] }]), /unchanged stop counts/);
+  const moved = { save, id: '93', route: { stops: 3, length: 700, runs: [[], []] } };
+  assert.throws(() => review([parseLines(save + ':93', '--stopped')], [moved]), /No matching failure/);
+  const mixed = structuredClone(saves);
+  approveFailures(mixed, [...failures, moved], [stopped, parseLines(save + ':93')], args);
+  assert.deepEqual(mixed[save].lines, { 93: moved.route });
+  approveFailures(saves, failures, [stopped]);
+  assert.deepEqual(saves[save].lines, { 93: { stops: 3 } });
+});
 
 test('a route approval keeps the other lines and cannot approve changed stops or stopped lines', () => {
   const original = { name: 'A', stops: 3, length: 500, runs: [[[0, 0]], []] };
@@ -34,4 +191,9 @@ for (const [head, expected] of [
   const reason = saveLoadReason(dir, head + '^', head);
   if (expected instanceof RegExp) assert.match(reason, expected);
   else assert.equal(reason, expected);
+});
+
+test('landing selection is read-only', () => {
+  assert.equal(parseHeldArgs(['--landing']).args.landing, true);
+  assert.throws(() => parseHeldArgs(['pin', '--wasm', 'main', '--all', '--why', 'approved', '--landing']), /--landing/);
 });

@@ -472,9 +472,7 @@ function applyInner(op: EditOp): Applied {
     case "dropExactStop":
       return { r: a.remove_exact_stop(op.line, op.run, op.index) === 0 ? 0 : DROP_REFUSED };
     case "addExactStopAfter":
-      return { r: a.add_exact_stop_after(op.line, op.run, op.after, op.station, op.side, op.place) };
-    case "retryLegacy":
-      return { r: a.retry_legacy(op.line) };
+      return { r: a.add_exact_stop_after(op.line, op.run, op.after, op.station, op.side, op.place, op.insert) };
     case "finalizeLineCrossovers": {
       const res = a.finalize_line_crossovers(op.line);
       const crossovers = res.length >= 6 ? { built: res[0], cost: res[1], unpaid: res[2], unpaidCost: res[3] } : undefined;
@@ -488,7 +486,7 @@ function applyInner(op: EditOp): Applied {
       return { r: a.drop_auto_crossover(op.line, op.at[0], op.at[1]) };
     case "lineVia": {
       const r = op.after !== undefined
-        ? a.add_line_via_at(op.line, op.edge, op.slot, op.at, op.run ?? 0, op.after, op.from ?? -1, op.to ?? -1)
+        ? a.add_line_via_at(op.line, op.edge, op.slot, op.at, op.run ?? 0, op.after, op.from ?? -1, op.to ?? -1, op.insert)
         : a.add_line_via(op.line, op.edge, op.slot, op.at);
       if (r === 0) return { r: 0 };
       const k = a.issue_kinds();
@@ -779,13 +777,16 @@ export function rebuildQuoteAnswer(edges: number[], stations: number[], level: n
   return out;
 }
 
-/** T-4024: Add a track's preview (`TrackApi::preview_add_track`): price (US$M, -1 refused), segments taking a track,
- * segments picked, then the first refused segment's reason as character codes. */
+/** T-4024, T-6969: Add a track's preview (`TrackApi::preview_add_track`): `[price US$M (-1 refused), segments taking a track,
+ * segments picked]`, then when refused or `done < total`: count `n` of skipped piece ids, the `n` piece ids, then the
+ * first refused segment's reason as character codes (`n` is 0 on a refusal). */
 export function addTrackAnswer(edges: number[], side: number): Float64Array {
   const p = cs.api!.preview_add_track(new Uint32Array(edges), side);
   const head = [p[0], p[1] ?? 0, p[2] ?? 0];
-  const kinds = p[0] < 0 || p[1] < p[2] ? cs.api!.issue_kinds() : "";
-  return new Float64Array([...head, ...Array.from(kinds, (c) => c.charCodeAt(0))]);
+  if (p[0] >= 0 && p[1] >= p[2]) return new Float64Array(head);
+  const skipped = p.length > 3 ? p.subarray(3) : [];
+  const kinds = cs.api!.issue_kinds();
+  return new Float64Array([...head, skipped.length, ...skipped, ...Array.from(kinds, (c) => c.charCodeAt(0))]);
 }
 
 /** T-4870: what the delete tool's click would remove, for its ghost (`removal_spans`): (piece, from m, to m) triples of

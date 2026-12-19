@@ -146,7 +146,7 @@ function phaseDifference(a, b) {
  * `line_phases`, for every line; asked between an edit and its read, after a focus read and after a trial too */
 function tablesDifference(rows, api, where) {
   const t = rows.phaseTablesNow(api), li = api.lines_info();
-  for (let i = 0; i < li.length; i += 22) {
+  for (let i = 0; i < li.length; i += 25) {
     const d = phaseDifference(t(li[i]), api.line_phases(li[i]));
     tableChecks++;
     if (d) return `${where}: line ${li[i]}'s kept phase tables differ from the model's: ${d}`;
@@ -214,7 +214,7 @@ function makeModel(seed) {
     const nodes = [], stations = [], edges = [], lines = [];
     for (let i = 0; i < ni.length; i += 10) { nodes.push({ id: ni[i], x: ni[i + 1], y: ni[i + 2], platform: ni[i + 7], built: ni[i + 8] === 1, ports: ni[i + 4], builtPorts: ni[i + 5] }); if (ni[i + 7] > 0) stations.push(nodes[nodes.length - 1]); }
     for (let i = 0; i < ei.length; i += 10) edges.push({ id: ei[i], a: ei[i + 1], b: ei[i + 2], tracks: ei[i + 3], built: ei[i + 4] === 1 });
-    for (let i = 0; i < li.length; i += 22) lines.push({ id: li[i], running: li[i + 3] === 1, ok: li[i + 2] === 1, bus: api.is_bus(li[i]) });
+    for (let i = 0; i < li.length; i += 25) lines.push({ id: li[i], running: li[i + 3] === 1, ok: li[i + 2] === 1, bus: api.is_bus(li[i]) });
     return { nodes, stations, edges, lines };
   };
   const free = (x, y) => [0, 0, x, y, 0];
@@ -224,7 +224,7 @@ function makeModel(seed) {
   const ops = {
     routeFree: (m) => { const [x, y] = nearby(m), [x2, y2] = nearby(m); return api.add_route(new Float64Array([...free(x, y), ...free(x2, y2)]), new Float64Array(), rnd() < 0.3 ? 1 : 2, false); },
     routeFromNode: (m) => { const n = pick(m.nodes); const [x, y] = [n.x + (rnd() - 0.5) * 3000, n.y + (rnd() - 0.5) * 3000]; return api.add_route(new Float64Array([1, n.id, 0, 0, 0, ...free(x, y)]), new Float64Array(), 2, false); },
-    stationAtNode: (m) => api.add_station(1, pick(m.nodes.filter((n) => n.ports === 2 && !n.platform).concat(m.nodes.slice(0, 1))).id, 0, 0, pick([120, 200, 300]), pick(names)),
+    stationAtNode: (m) => { const n = pick(m.nodes.filter((n) => n.ports === 2 && !n.platform).concat(m.nodes.slice(0, 1))); const e = m.edges.find((x) => x.a === n.id || x.b === n.id); const tr = e ? e.tracks : 2; return api.add_station_as(1, n.id, n.x, n.y, pick([120, 200, 300]), pick(names), tr >= 3 ? 3 : 0, tr >= 3 ? tr : 2, n.x, n.y); },
     stationOnEdge: (m) => { const e = pick(m.edges); const a = m.nodes.find((n) => n.id === e.a), b = m.nodes.find((n) => n.id === e.b); return api.add_station(2, e.id, (a.x + b.x) / 2, (a.y + b.y) / 2, 160, pick(names)); },
     removeStation: (m) => api.remove_station(pick(m.stations).id),
     rename: (m) => { const s = pick(m.stations); return api.set_station_props(s.id, s.platform, pick(names) + (rnd() < 0.5 ? ' Rd' : '')); },

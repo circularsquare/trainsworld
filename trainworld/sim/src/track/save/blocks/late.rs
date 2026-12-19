@@ -1,7 +1,7 @@
 //! Trailing blocks `LTW2` through `LLG1`, each writer paired with its reader, plus `fold_ltw`.
 
 use super::super::super::params::*;
-use super::super::{ease_valid, plat_place, plat_slot, push_valid, saved_stops, LLT1_REVISION, ONES_LEVEL, R, W};
+use super::super::{ease_valid, plat_place, plat_slot, push_valid, saved_stops, ONES_LEVEL, R, W};
 use super::{DecodeCtx, EncodeCtx};
 
 // --- LTW2 (read-only) ---
@@ -320,7 +320,8 @@ fn read_lte(r: &mut R, c: &mut DecodeCtx, tag: &[u8; 4], windowed: bool) -> Resu
     for _ in 0..r.ux()? {
         let piece = u32::try_from(r.u()?).ok();
         let count = r.ux()?;
-        if count > crate::track::tracks::MAX_TRACKS * crate::track::lateral::MAX_RECS {
+        // Guard corrupt counts independently of the merge limit. A merged track can still gain end ramps.
+        if count > 65_536 {
             return Err(bad());
         }
         let live = piece.filter(|&e| c.net.edge_ok(e));
@@ -347,9 +348,6 @@ fn read_lte(r: &mut R, c: &mut DecodeCtx, tag: &[u8; 4], windowed: bool) -> Resu
                     eases.push(crate::track::tracks::TrackEase { key, ..te });
                 }
             }
-        }
-        if !crate::track::lateral::fits(&eases) {
-            return Err(bad());
         }
         if let (Some(e), false) = (live, eases.is_empty()) {
             c.net.edge_recs[e as usize].set_eases(eases);
@@ -628,24 +626,7 @@ pub(crate) fn read_lxd1(r: &mut R, c: &mut DecodeCtx, tag: &[u8; 4]) -> Result<(
     Ok(())
 }
 
-// --- LLT1 ---
-
-pub(crate) fn write_llt1(w: &mut W, c: &EncodeCtx, tag: &[u8; 4]) {
-    w.tag(tag);
-    w.u(LLT1_REVISION);
-    let legacy = c.lines.iter().enumerate().filter_map(|(i, &l)| {
-        let ends = c.net.line_legacy_ends(l);
-        (!ends.is_empty()).then_some((i, ends))
-    });
-    w.u(legacy.clone().count() as u64);
-    for (i, ends) in legacy {
-        w.u(i as u64);
-        w.u(ends.len() as u64);
-        for &s in ends {
-            w.u(c.node_id.get(s as usize).copied().unwrap_or(u32::MAX) as u64);
-        }
-    }
-}
+// --- LLT1 (read-only) ---
 
 pub(crate) fn read_llt1(r: &mut R, c: &mut DecodeCtx, tag: &[u8; 4]) -> Result<(), String> {
     for i in 0..c.n_lines {
@@ -660,20 +641,9 @@ pub(crate) fn read_llt1(r: &mut R, c: &mut DecodeCtx, tag: &[u8; 4]) -> Result<(
     }
     r.u()?;
     for _ in 0..r.u()? {
-        let i = r.ux()?;
-        let mut ends = Vec::new();
+        r.u()?;
         for _ in 0..r.u()? {
-            let s = r.u()?;
-            if s < c.net.node_count() as u64 && c.net.node_ok(s as u32) {
-                ends.push(s as u32);
-            } else {
-                c.unknown += 1;
-            }
-        }
-        if c.whole_rail(i) {
-            c.net.line_legacy_ends[i] = crate::track::runs::legacy_kept(&c.net.line_runs[i], ends);
-        } else {
-            c.unknown += 1;
+            r.u()?;
         }
     }
     Ok(())
@@ -704,6 +674,63 @@ pub(crate) fn read_llg1(r: &mut R, c: &mut DecodeCtx, tag: &[u8; 4]) -> Result<(
         } else {
             c.unknown += 1;
         }
+    }
+    Ok(())
+}
+
+pub(crate) fn write_lpn1(w: &mut W, c: &EncodeCtx, tag: &[u8; 4]) {
+    if c.net.dedges.bp_hosts.is_empty() { return; }
+    let hosts: Vec<_> = c.edges.iter().enumerate().filter_map(|(i, &e)| {
+        let tracks = &c.net.edge_recs[e as usize];
+        (!tracks.blueprint_nodes().is_empty()).then_some((i, tracks))
+    }).collect();
+    w.tag(tag);
+    w.u(hosts.len() as u64);
+    for (i, tracks) in hosts {
+        w.u(i as u64);
+        w.u(tracks.blueprint_nodes().len() as u64);
+        for b in tracks.blueprint_nodes() {
+            w.i(b.s);
+            w.u(c.node_id[b.node as usize] as u64);
+            w.u(b.ends.len() as u64);
+            for &(key, [a, z]) in &b.ends {
+                w.u(tracks.slot_of(key).unwrap() as u64);
+                w.u(a as u64);
+                w.u(z as u64);
+            }
+        }
+    }
+}
+
+pub(crate) fn read_lpn1(r: &mut R, c: &mut DecodeCtx, tag: &[u8; 4]) -> Result<(), String> {
+    use crate::track::tracks::BlueprintNode;
+    if !r.take_tag(tag) { return Ok(()); }
+    let bad = || "LPN1: bad blueprint node".to_string();
+    for _ in 0..r.ux()? {
+        let e = r.u32()?;
+        let mut data = c.net.edge_data(e).filter(|d| d.built && d.tracks.blueprint_nodes().is_empty()).ok_or_else(bad)?;
+        let count = r.ux()?;
+        if !(1..=crate::track::tracks::MAX_BLUEPRINT_NODES).contains(&count) { return Err(bad()); }
+        let mut nodes = Vec::new();
+        for _ in 0..count {
+            let (s, node) = (r.i()?, r.u32()?);
+            if s <= 0 || !c.net.node_ok(node) || c.net.dedges.bp_hosts.contains_key(&node)
+                || nodes.iter().any(|b: &BlueprintNode| b.node == node || b.s == s) {
+                return Err(bad());
+            }
+            let mut ends = vec![];
+            for _ in 0..r.ux()? {
+                let key = data.tracks.recs().get(r.ux()?).ok_or_else(bad)?.key;
+                let ids = [r.u32()?, r.u32()?];
+                if ends.iter().any(|&(k, _)| k == key) || ids.contains(&0) || ids[0] == ids[1] {
+                    return Err(bad());
+                }
+                ends.push((key, ids));
+            }
+            nodes.push(BlueprintNode { s, node, ends });
+        }
+        data.tracks.set_blueprint_nodes(nodes);
+        c.net.set_edge(e, Some(data)).map_err(|_| bad())?;
     }
     Ok(())
 }

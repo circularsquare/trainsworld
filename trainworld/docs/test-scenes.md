@@ -6,6 +6,9 @@ its own setup.
 
 ## Rules every scene keeps
 
+- Outside a scene, lay track with the player's tools or `test_util::lay_piece(&net, id, data)`.
+  Reserve `test_util::from_old_save(id, data)` for an older save's shape or a deliberate break a rule check must catch.
+  `checks/gates.mjs` refuses new raw track writes in sim tests.
 - **Laid only with the player's tools**: the route tool at the final track count, the station tool (`add_station_as`
   with a template), lines, construct, upgrades bought as the player buys them. No raw `Op` edits, no retracking a laid
   piece.
@@ -13,8 +16,8 @@ its own setup.
   never move) and I4 (preview equals edit) noted; when the scene is finished each scene line must run (not broken) and
   pass I1 (its cycle closes) and I2 (its stops are where its trains stand), with nothing noted (I0, I3, I4). The rules: `track/invariants.rs`. A scene the tools refuse, or that
   breaks a rule, fails naming the step.
-- **Built, with money no object** (`api_rich`), right-hand running, auto crossovers on. `straight` alone is left as a
-  blueprint, for the test to finish (lines, crossovers, construct).
+- **Built, with money no object** (`api_rich`), right-hand running, auto crossovers on. `straight` and `chain` leave
+  blueprints for the test to finish. `straight_on` and `chain` keep the API settings supplied by the caller.
 - **Named handles**: each scene returns a struct with the api (`a`) and its stations, lines, joint nodes and pieces.
   Piece handles are looked up after building (a Terminal's scissors split the piece it lays on); a test that edits
   the scene looks pieces up again (`piece_near`, `station_named`, `node_near`).
@@ -30,18 +33,22 @@ its own setup.
 | `y_junction()` | Double trunk 0..5000; a double branch leaves it at 2500 for (4500, 2000). Trunk (600), Main (4400), Branch (4150, 1650), 120 m. Line M: Trunk, Main; line B: Trunk, Branch | `trunk`, `main`, `branch`, `main_line`, `branch_line`, `junction`, `trunk_piece`, `main_piece`, `branch_piece` | Junctions, two lines sharing a trunk, branch routing |
 | `four_track()` | Four tracks 0..4000, one piece. A (500), B (2000), C (3500), 120 m, two island platforms across all four tracks. Line Local: A, B, C; line Express: A, C | `st_a`, `st_b`, `st_c`, `local`, `express`, `main` (piece under B) | Multi-track pieces, island platforms, two lines on one corridor |
 | `single_off_double(curve)` / `single_curve()` (a 150 m curve) | A single to `joint` (1500, 0), where a double drawn on from it runs to 0, its end eased onto the single. With a curve radius the single comes from (2180, 1040) through a curve (corner (1620, 0)); with `None` it runs straight from (2800, 0). Double (600, 120 m); Loop ((1900, 520), straight (2200, 0)), two 60 m platforms on the passing loop the station tool lays; End ((2124, 936), straight (2680, 0)), one 60 m platform, trains reversing. Line L: Double, Loop, End | `double`, `loop_station`, `end`, `line`, `joint`, `double_piece`, `single` (the single leaving `joint`, the curve on it), `loop_piece` | A two-way single meeting a double at an eased end, stations and loops near a joint, tight curves on single track |
-| `node_station()` | Doubles W (0) - X (2000) - M (4000) - Y (6000) - E (8000) and a single X - Y bowed 400 m north, so X and Y are junctions. West, Mid and East, 200 m, placed with the station tool on the nodes W, M and E. Line L: West, Mid, East, keeping its return. Then Add a track on X - M - Y: Mid stands on a node of three tracks, its axis east, its platforms on its home piece's two southern tracks | `west`, `mid`, `east`, `line`, `x`, `y` (junctions), `xm`, `my` (the three-track pieces) | A station on a node rather than inside a piece: its home piece, track keys and stop sides (T-5600); `piece_between` finds a piece by its nodes |
+| `joint_station()` | Doubles W (0) - X (2000) - M (4000) - Y (6000) - E (8000) and a single X - Y bowed 400 m north, so X and Y are junctions. West, Mid and East, 200 m, placed with the station tool on the nodes W, M and E (as anchors). Line L: West, Mid, East, keeping its return. Then Add a track on X - M - Y: Mid stands on a joint of three tracks, its platforms on its home piece's two southern tracks | `west`, `mid`, `east`, `line`, `x`, `y` (junctions), `xm`, `my` (the three-track pieces) | A station placed at a joint between pieces: its home piece, track keys and stop sides (T-5600); `piece_between` finds a piece by its nodes |
 | `teardrop_tail()` / `teardrop_tail_len(stem_len)` / `teardrop(TeardropShape)` | A single tail 0..400 meets a double drawn on from it at `tail_joint`; the double runs `stem_len` (default 3600 m, `junction` at 4000) to `junction`, where two straight legs of `loop_tracks` (default 2) leave east by (+1000, ±400), joined by an arc around through K (`junction + 2000`, 0), all three scaled by `loop_scale` (default 1, about 5.3 km round). First (700), Mid (2400), K, 120 m (one platform on a single loop), no Terminal. No line pre-built; tests add the line they need (e.g. `First, Mid, K` or a balloon lap) | `first`, `mid`, `k`, `tail_end`, `tail_joint`, `junction`, `stem` (double under Mid), `loop_out`, `loop_back` (the legs) | Balloon loops: a lap turning on track behind its first stop, laps going around both ways, long-stem reversal at Mid, loop marker parity |
 | `straight(tracks, len, stations)` / `straight_on(api, ..)` (another running side) | `tracks` west to east 0..`len`; a 120 m station at each `(x, name)`, side platforms on 1 or 2 tracks, islands across more. Not built, no line | `stations` (in the order given) | A plain corridor with the test's own stations, lines and crossovers |
 | `double_ring()` | A plain closed double-track oval: four curved pieces meeting tangentially at west (-2000, 0), north (0, 1500), east (2000, 0) and south (0, -1500). A (-800, 1500), B (800, 1500), C (800, -1500) and D (-800, -1500), 120 m, side platforms placed partway along each piece. Built, no line | `a` (the api), `st_a`, `st_b`, `st_c`, `st_d` | Closed rings, loops that close at either end, stations in the middle of a piece |
+| `chain(api, bypass_y)` / `chain_with_tracks(api, widths, bypass_y)` | W to X to M to Y to E in 2 km pieces, 200 m stations placed with the station tool at W and E. Each piece starts with two tracks by default. `widths` sets the four counts from west to east before station placement. `Some(y)` adds a single X to Y via (4000, y) | `nodes` in order, `stations` (W and E anchors), `xm`, `my` | Track directions, fans and platform choices |
 
 A crossover on a straight double is drawn as the player draws it, `draw_xo` (`tests/util.rs`).
 
-Each has a test in `scenes.rs` (`scene_tests::scene_<name>`) showing it builds, passes the rule checks and keeps its
-handles: `python trainworld/tools/agent_cargo.py test scene_tests`.
+For a four-track piece with the two outer tracks loose, see `bundle_ways_tests::quad`. A temporary change of
+track type limits Add a track to one piece of the chain. Add one track on each side, then restore the type.
+When setting different directions across a plain joint, pick both pieces in one `set_tracks_way` edit so
+neither pick spreads over the other.
 
-The order a scene is laid in is the player's: a single drawn off a double's end joins one of its tracks (a line onto
-it is refused), so `single_off_double` draws the single first and the double on from it; and a station on a single with
+Drawing order matters under R66 and R105. Carrying on from a wider loose end without a pick lays the new stretch at the
+wider count and narrows at its far end. `single_off_double` draws the single first so the double itself narrows onto it.
+A station on a single with
 no other station and a bare end sees one-way track and gets one platform, so a loop station goes after the end one.
 
 A test's empty world comes from the same file's start helpers (`api_bare`, `api_rich`, `api_rich_side`, `api_no_xo`,
@@ -50,13 +57,17 @@ A test's empty world comes from the same file's start helpers (`api_bare`, `api_
 ## Her saves
 
 - `C:\Users\anita\Downloads\trainsworld-new-york-boblovespi-day-511.save` (her 12-11 21:38, re-downloaded; copy in artifacts/trainworld/scratch/t6238/fetched/): bundled lines narrow at mid zoom where their tracks part past a gap, e.g. near Secaucus (T-6238). Line 4 and Newark Heights test five drawn joins at nodes 4914, 4924 and 4925 (T-6431, `t6431_boblovespi_joins_meet`, override the path with `T6431_SAVE`).
-- `C:\Users\anita\Downloads\trainsworld-a-realistic-united-korea-gloomilktea-day-1737.save` (community save, 12-11): a big 0.4 Korea network; on master sat at "Loading 0%" 20+ min in lay_old_passing's one-station fallback (559 stations; T-6243).
+- `C:\Users\anita\Downloads\trainsworld-leeds-day-26.save` (her 12-18 22:49, with diagnostics (37)): line 19, a train leaving the top platform drawn over the crossover from the bottom track, and the line not drawn on that crossover (T-7082).
+- `C:\Users\anita\Downloads\trainsworld-leeds-day-8.save` (her 12-18 ~11:55 playtest; copy in artifacts/trainworld/scratch/t7002/): line 14, a tram line broken after an island stop was added between its two stops (T-7002).
+- `C:\Users\anita\Downloads\trainsworld-leeds-day-2.save` (her 12-17 evening playtest; copy in artifacts/trainworld/scratch/t6904/): Line 3 at Regent St, an 'A' end whose Terminal second track nothing marks as used (T-6901); snap beside past Regent St's east end lands on the wrong side (T-6904).
+- `C:\Users\anita\Downloads\trainsworld-a-realistic-united-korea-gloomilktea-day-1737.save` (community save, 12-11): a big 0.4 Korea network; on master sat at "Loading 0%" 20+ min in lay_old_passing's one-station fallback (559 stations; T-6243). ITX Maeum-Pyeongtaek from Hongseong is a two-way end loop with 11 stops (T-6544).
 
 Saves Anita sent for a bug, newest first: start a reproduction here, and copy a fixture's shape from them (her 12-10:
 no invented maps). Add each new one with what it shows. Under `artifacts/trainworld/`:
 
 | Save | What it shows | Tasks |
 |---|---|---|
+| `scratch/cityload/na640.save` | North America, 12-14. On Auto the pool dropped from three workers to one just after loading and spent 131 seconds reopening packs and calculating trips again. | T-6595 |
 | `scratch/orchestrator/berlin/trainsworld-berlin-day-2.save` | Her 12-14, Berlin Central: node 1 stored guessed fan pairs (6-vs-4) after deleting two tracks and drawing a double from the loose pair, creating diagonal fake crossovers and forcing Line 2 over automatic crossover 50 (`mend_tests.rs` `t6551_her_berlin_save_node1`) | T-6551 |
 | `scratch/t6478/fetched/trainsworld-helsinki-day-121-branch.save` | Her 12-14, Tallinn near Nisu: a branch off a single past Nisu (`1062` at node `1218`), its two halves `1061` and `1057` 3 m apart | T-6478 |
 | `scratch/t6416/fetched/trainsworld-niigata-day-5.save` | Her 12-13, near Nakanoyama 2-chome: four parallel singles between two quads (nodes 407-408, stored as two 2-track pieces `e331`, `e332`) marked with two flat junctions and a flat crossing; and the island station just west of node 400 (likely Higashinakanoyama 1-chome) whose two tracks (`e327`, `e328` off node 400) come close past the platform, marked with a flat crossing though they never cross (notes/T-6416.md) | T-6416, T-6414 |
@@ -71,18 +82,17 @@ no invented maps). Add each new one with what it shows. Under `artifacts/trainwo
 | `scratch/t6179/fetched/trainsworld-game-day-324.save`, `...-day-212.save` | Community saves she downloaded from live 12-11 (one is Asahikawa; the other came in the same minute): Asahikawa hangs on 8800 0fd3d81e inside TrackApi::load (old-save conversions); her diagnostics beside them | T-6179 |
 | `scratch/t6170/fetched/trainsworld-sydney-day-3.save` | Victoria Cross island: a double branched 60 m past the platform was refused as No room to spread | T-6170 |
 | `scratch/t6144/fetched/trainsworld-helsinki-day-108.save` | Tallinn, Line 51's quad loop, downloaded 12-11 14:39 for T-6144 (a stop per passed platform): the line should pass a quad platform without stopping there | T-6144 |
-| `scratch/t6145/fetched/trainsworld-helsinki-day-107.save` | Tallinn, Mõigu: Line 51's stops on the quad `e882` (11 tangent arcs R≈1110 m, `a=998 b=999`); saved after the 12-11 banner edit and rejoins, with the wide corners already cut into 11 arcs, so it does not reproduce the 1.4 cm move (`mend_tests.rs` `t6145_her_moigu_curve_split`); also branch singles (402, 458, 460, 623) and different-count tapers (504, 692, 693; `t6146_her_day107_branch_singles`, `t6150_her_day107_tapers`) | T-6145, T-6146, T-6150 |
+| `scratch/t6145/fetched/trainsworld-helsinki-day-107.save` | Tallinn, Mõigu: Line 51's stops on the quad `e882` (11 tangent arcs R≈1110 m, `a=998 b=999`); saved after the 12-11 banner edit and rejoins, with the wide corners already cut into 11 arcs, so it does not reproduce the 1.4 cm move; also branch singles (402, 458, 460, 623) and different-count tapers (504, 692, 693) | T-6145, T-6146, T-6150 |
 | `scratch/t6141/fetched/her-helsinki-day-106.save` | 140 false unusable badges at crossovers and two-way tracks on 12-11's master; 3 real unfed one-way lanes (`mend_tests.rs` `t6141_her_tallinn_badges`) | T-6141 |
 | `scratch/t6118/fetched/trainsworld-helsinki-day-106.save` | Lines 49 and 50 (Rohu to Tallinn Baltic station): the single 859-860-861 every train runs one way shows "single track at 93% of capacity"; the double's slot 0 at node 987 left two-way and set by a corrected exact-stop click | T-6118, T-6119 |
 | `scratch/t6117/fetched/trainsworld-helsinki-day-105.save` | Line 19 runs out on single 540 and back on double 538; near Kaupmehe at z15 its ribbon swaps sides with its neighbour for 115 m (yellow/teal, and pink/blue likewise). Also the grey crossing links on lines 4, 2 and 17 | T-6117, T-6111 |
 | `scratch/t6073/fetched/her-helsinki-day-99-lines46-47.save` | Line 46, a plain double oval with 4 stations (Vilja AU, Vatslaserva AU, Harku, Raja keskus): clicking three stops counterclockwise gives A C B over the top, crossovers laid past the end stations. Line 47: removing Maekula 2 makes a loop and a one-way stop at Southeast Harku | T-6073, T-6094 |
 | `scratch/bastioni/fetched/bastioni-helsinki-day-97.save` (+ `bastioni-diagnostics.json`) | Red line split onto Bastioni's side tracks; an I5 banner after dropping and restoring three lines' last stops (`mend_tests.rs` `t6098_bastioni_last_stop_round_trips`) | T-6004, T-6077, T-6098 |
 | `tallinn-repro-day77.save` | Kaubamaja loop in Traffic view, Pallasti to Ulemiste widths | T-6077 |
-| `trainworld/T-6111-helsinki-day105.save` (repo) | X marks: doubles on lines 2, 4, 17 cross-paired at crossover and branch nodes after a track was made two-way; lines 2 and 17 change track there (`mend_tests.rs` `t6111_her_day105_crossover_nodes`) | T-6111 |
+| `trainworld/T-6111-helsinki-day105.save` (repo) | X marks: doubles on lines 2, 4, 17 cross-paired at crossover and branch nodes after a track was made two-way; lines 2 and 17 change track there | T-6111 |
 | `trainworld/T-007-real-nyc.save` (repo) | Her real NYC network: figure diffs and benches | |
 
 ## Not here yet
 
-A 16-track piece (the route tool refuses 16 tracks, so it needs a raw edit, kept apart from these scenes), and
-per-track directions and loose ends laid by the player's path. Most existing tests still build their own setups; what
-has moved and what is left, by file: notes/T-5599.md.
+For a 16-track piece, see `t4024_side_and_refusals` in `wasm/addtrack_tests.rs`. It widens a double with Add a track, alternating sides to keep the original pair in the middle.
+Most existing tests still build their own setups. See notes/T-5599.md for the list by file.

@@ -41,7 +41,7 @@ class Tree:
             (self.root / d).mkdir(parents=True)
         for i in "abc":
             self.put(i, "live")
-        (self.root / "pipeline/borders.json").write_text(json.dumps({"seamless": []}), encoding="utf-8")
+        (self.root / "pipeline/borders.json").write_text("{}", encoding="utf-8")
         (self.root / "app/src/game/registry.json").write_text(json.dumps({"cities": [{"id": i} for i in "abc"]}), encoding="utf-8")
         (self.root / built_dirs.PAIRS / "old.joint_commutes.json").write_text("old", encoding="utf-8")
         (self.root / built_dirs.RES9 / "a.merged.json").write_text("stamp", encoding="utf-8")
@@ -113,6 +113,25 @@ class Stage(Tree, unittest.TestCase):
         self.put("c", "moved")
         self.assertIsNone(solve_stage.kept(self.root, U))
 
+    def test_changed_net_commuting_invalidates_a_solved_stage(self):
+        net = self.root / "pipeline/net_commuting.json"
+        net.write_text('{"rows":[]}', encoding="utf-8")
+        self.solve_in(solve_stage.make(self.root, U))
+        solve_stage.mark(self.root, "u1", "solved")
+        solve_stage.snapshot(self.root, "u1").write_text("{}", encoding="utf-8")
+        self.assertEqual(solve_stage.kept(self.root, U), "solved")
+        net.write_text('{"rows":[{"workers":120000}]}', encoding="utf-8")
+        self.assertIsNone(solve_stage.kept(self.root, U))
+
+    def test_swapped_stage_requires_the_same_borders(self):
+        self.solve_in(solve_stage.make(self.root, U))
+        solve_stage.swap(self.root, U)
+        borders = self.root / "pipeline/borders.json"
+        borders.write_text('{"commute_reach_default_km":12}', encoding="utf-8")
+        self.assertFalse(solve_stage.done(self.root, U))
+        borders.write_text("{}", encoding="utf-8")
+        self.assertTrue(solve_stage.done(self.root, U))
+
     def test_a_passed_stage_is_kept_while_its_fixed_packs_hold(self):
         t = solve_stage.make(self.root, U)
         self.solve_in(t)
@@ -137,9 +156,12 @@ class StagedSolve(Tree, unittest.TestCase):
 
     def setUp(self):
         super().setUp()
+        (self.root / built_dirs.RES9 / "a.json").write_text("{}", encoding="utf-8")
         plan = [{"id": i, "status": "gated", "units": {"u": [1]}, "run": {"gate_sha": pack_sha(self.root / "data/packs", i)}} for i in "ab"]
         (self.root / "pipeline/world_plan.json").write_text(json.dumps({"metros": plan}), encoding="utf-8")
-        self.r = world_run.Run({"jobs": 1, "root": str(self.root)})
+        self.r = world_run.Run(dict(kind="solve", task="T-5933", names="a", jobs=1, root=self.root))
+        self.r.places = {"a": plan[0]}
+        self.r.job = "test-solve"
         self.ran = []
         self.off = []  # members the share check finds off their country's work-from-home share
 
@@ -152,6 +174,7 @@ class StagedSolve(Tree, unittest.TestCase):
             if name == "pack_gate" and args[0] == "snapshot":
                 Path(args[1]).write_text("{}", encoding="utf-8")
             if name == "intercity":
+                self.assertEqual(args[args.index("--solve") + 1].split(","), U["members"])
                 self.solve_in(t)
             if name == "pack_gate" and "--joint" in args and not crash:
                 gd = Path(args[args.index("--out") + 1])
@@ -169,12 +192,13 @@ class StagedSolve(Tree, unittest.TestCase):
         self.assertEqual(self.ran, ["snapshot", "merge_cells", "intercity", "merge_cells", "--joint"])
         self.ran.clear()
         with mock.patch.object(self.r, "step", side_effect=self.step(crash=False)), contextlib.redirect_stdout(io.StringIO()):
-            self.assertEqual(self.r.solve(U, ["a"], self.root / "L"), ([], [], []))
+            self.assertTrue(self.r.solve(U, ["a"], self.root / "L"))
         self.assertEqual(self.ran, ["--joint"])  # the re-gate only
         self.assertEqual(self.live("data/packs/a.bin"), "solved")
         row = next(r for r in json.loads(self.live("pipeline/world_plan.json"))["metros"] if r["id"] == "a")
         self.assertEqual(row["run"]["gate_sha"], pack_sha(self.root / "data/packs", "a"))
-        self.assertTrue(solve_stage.done(self.root, U))
+        self.assertTrue(solve_stage.done(self.root, dict(U, job=self.r.job)))
+        self.assertFalse(solve_stage.done(self.root, dict(U, job="other-solve")))
 
     def test_a_kept_stage_meeting_a_live_change_is_solved_again(self):
         with mock.patch.object(self.r, "step", side_effect=self.step(crash=True)), contextlib.redirect_stdout(io.StringIO()):
@@ -184,17 +208,13 @@ class StagedSolve(Tree, unittest.TestCase):
         replace(self.root / built_dirs.RES9 / "a.merged.json", "another writer")
         self.ran.clear()
         with mock.patch.object(self.r, "step", side_effect=self.step(crash=False)), contextlib.redirect_stdout(io.StringIO()):
-            self.assertEqual(self.r.solve(U, ["a"], self.root / "L"), ([], [], []))
+            self.assertTrue(self.r.solve(U, ["a"], self.root / "L"))
         self.assertEqual(self.ran, ["--joint", "snapshot", "merge_cells", "intercity", "merge_cells", "--joint"])
         self.assertEqual(self.live("data/packs/a.bin"), "solved")
 
-    def test_merged_solve_undoes_only_members_with_a_res9_copy(self):
-        """T-6177: with --merged-solve, a member with no res-9 copy is solved on its merged pack (not undone or merged
-        again); with none left, no merge_cells step runs."""
+    def test_only_members_with_a_res9_copy_are_undone_and_merged_again(self):
         merges = []
         fake = self.step(crash=False)
-        self.r.o["merged_solve"] = True
-        (self.root / built_dirs.RES9 / "a.json").write_text("{}", encoding="utf-8")
         with mock.patch.object(self.r, "step", side_effect=lambda n, a, *x, **k: (merges.append(a) if n == "merge_cells" else None) or fake(n, a, *x, **k)), \
                 contextlib.redirect_stdout(io.StringIO()):
             self.r.solve_staged(U, ["a"], self.root / "L", {"TW_RUN_ROOT": str(solve_stage.tree(self.root, "u1"))})
@@ -209,8 +229,6 @@ class StagedSolve(Tree, unittest.TestCase):
     def test_members_off_their_share_are_put_there_first(self):
         """T-6307: a res-9 member goes through merge_cells, one with no res-9 copy is scaled where it is, both before the
         snapshot; a member at its share has no step."""
-        (self.root / built_dirs.RES9 / "a.json").write_text("{}", encoding="utf-8")
-        self.r.o["merged_solve"] = True
         self.off = ["a", "b"]
         calls = []
         fake = self.step(crash=False)

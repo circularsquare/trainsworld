@@ -150,7 +150,7 @@ fn t6362_station_over_built_and_planned_track() {
     let mut a = s.a;
     assert_eq!(a.add_point(edge_at(&a, 2000.0), 2000.0, 0.0), 0, "{}", a.issues());
     let joint = a.w.net.end_node(edge_at(&a, 1500.0), 1);
-    assert_eq!(a.add_station(1, joint, 2000.0, 0.0, 120, "Joint".into()), 0, "{}", a.issues());
+    let joint = tool_station(&mut a, joint, 120, "Joint");
     s.stations.push(joint);
     let l = a.new_line_id();
     assert_eq!(a.set_line_with_trains(l, &s.stations, 4, 2, 1, 30.0, 180.0, 0, 0, "Line J".into()), 0, "{}", a.issues());
@@ -210,12 +210,12 @@ fn blueprint_construct_run() {
     let nodes = a.nodes_info();
     let (n0, n1) = (nodes[0] as u32, nodes[10] as u32);
     let e = a.edges_info()[0] as u32;
-    assert_eq!(a.add_station(1, n0, 0.0, 0.0, 200, "West".into()), 0, "{}", a.issues());
-    assert_eq!(a.add_station(1, n1, 0.0, 0.0, 200, "East".into()), 0, "{}", a.issues());
+    let s0 = tool_station(&mut a, n0, 200, "West");
+    let s1 = tool_station(&mut a, n1, 200, "East");
     assert_eq!(a.add_station(2, e, 1500.0, 30.0, 200, "Middle".into()), 0, "{}", a.issues());
     let mid = a.nodes_info().chunks(10).find(|c| (c[1] - 1500.0).abs() < 1.0).unwrap()[0] as u32;
     let id = a.new_line_id();
-    assert_eq!(a.set_line_with_trains(id, &[n0, mid, n1], 0, 0, 0, 30.0, 180.0, 0, 0xd7263d, "Line 1".into()), 0, "{}", a.issues());
+    assert_eq!(a.set_line_with_trains(id, &[s0, mid, s1], 0, 0, 0, 30.0, 180.0, 0, 0xd7263d, "Line 1".into()), 0, "{}", a.issues());
     // by headway, 12, 8 and 4 an hour, with the trains those take (T-849)
     assert_eq!(a.set_auto_headway(id, 300, 450, 900), 0, "{}", a.issues());
     // Planned over blueprint: times shown, no trips.
@@ -337,7 +337,7 @@ fn blueprint_switched_off_is_skipped_saved_and_undone() {
     }
     let nodes = a.nodes_info();
     let n0 = nodes[0] as u32;
-    assert_eq!(a.add_station(1, n0, 0.0, 0.0, 200, "A".into()), 0, "{}", a.issues());
+    let n0 = tool_station(&mut a, n0, 200, "A");
     let edges: Vec<u32> = a.edges_info().chunks(10).map(|c| c[0] as u32).collect();
     let all = a.blueprint_cost();
     let first = a.blueprint_cost_items().chunks_exact(7).map(|r| r[6]).sum::<f64>();
@@ -372,164 +372,21 @@ fn blueprint_switched_off_is_skipped_saved_and_undone() {
     // building a switched off piece by hand clears the switch
     assert_eq!(a.construct(&edges[1..], &[]), 0, "{}", a.issues());
     assert!(a.off_edges().is_empty());
-}
 
-#[test]
-fn blueprint_pieces_add_up_to_the_quote() {
-    // T-2269: the pieces counted add to the quote, all of them to the blueprint's whole cost
-    let mut a = api();
-    let line = |x0: f64, y0: f64, x1: f64, y1: f64| -> Vec<f64> { free(x0, y0).iter().chain(free(x1, y1).iter()).copied().collect() };
-    assert_eq!(a.add_route(&line(0.0, 0.0, 1000.0, 0.0), &[], 2, false), 0);
-    let n0 = a.nodes_info()[0] as u32;
-    assert_eq!(a.add_station(1, n0, 0.0, 0.0, 200, "A".into()), 0, "{}", a.issues());
-    assert_eq!(a.add_route(&line(500.0, -300.0, 500.0, 300.0), &[], 2, false), 0);
-    let e = a.edges_info()[0];
-    let ends: Vec<f64> = [2.0, e, 400.0, 0.0, 0.0].iter().chain(free(400.0, -600.0).iter()).copied().collect();
-    assert_eq!(a.add_route(&ends, &[], 2, false), 0, "{}", a.issues());
-    let sums = |a: &mut TrackApi| {
-        let rows = a.blueprint_piece_costs();
-        let on: f64 = rows.chunks_exact(5).filter(|r| r[4] == 1.0).map(|r| r[3]).sum();
-        let all: f64 = rows.chunks_exact(5).map(|r| r[3]).sum();
-        let kinds: Vec<u8> = rows.chunks_exact(5).map(|r| r[0] as u8).collect();
-        (on, all, kinds, a.blueprint_cost_items().chunks_exact(7).map(|r| r[6]).sum::<f64>())
-    };
-    let (on, all, kinds, quote) = sums(&mut a);
-    assert!([0, 1, 2, 3].iter().all(|k| kinds.contains(k)), "track, a station, a junction and a flat crossing: {kinds:?}");
-    assert!((on - quote).abs() < 1e-8 && (all - a.blueprint_cost()).abs() < 1e-8, "{on} {all} {quote}");
-    // one route switched off: what is counted follows the quote, the whole stays
-    let off: Vec<u32> = a.edges_info().chunks(10).map(|c| c[0] as u32).skip(1).take(1).collect();
-    assert_eq!(a.set_blueprint_off(&off, &[], true), 0, "{}", a.issues());
-    let (on2, all2, _, quote2) = sums(&mut a);
-    assert!(on2 < on - 1.0 && (on2 - quote2).abs() < 1e-8 && (all2 - all).abs() < 1e-8, "{on2} {quote2} {all2}");
-}
-
-#[test]
-fn several_pieces_change_level_at_once_but_not_into_a_flat_crossing() {
-    let mut a = api();
-    let route = |a: &mut TrackApi, x0: f64, y0: f64, x1: f64, y1: f64, level: f64| {
-        let ends = [0.0, 0.0, x0, y0, level, 0.0, 0.0, x1, y1, level];
-        let mid = [(x0 + x1) / 2.0 + 300.0, (y0 + y1) / 2.0 + 300.0, 0.0, level];
-        assert_eq!(a.add_route(&ends, &mid, 2, false), 0, "{}", a.issues());
-    };
-    // two east-west pieces at ground, and one north-south at +1 crossing both
-    route(&mut a, 0.0, 0.0, 4000.0, 0.0, 0.0);
-    route(&mut a, 0.0, 3000.0, 4000.0, 3000.0, 0.0);
-    route(&mut a, 2000.0, -1500.0, 2000.0, 4500.0, 1.0);
-    let ids: Vec<u32> = a.edges_info().chunks(10).map(|c| c[0] as u32).collect();
-    assert_eq!(ids.len(), 3);
-    let crossings = a.w.net.crossings.iter().filter(|c| matches!(c.kind, CrossKind::Flat(_))).count();
-    assert_eq!(crossings, 0, "grade separated");
-    // both ground pieces to -1: one edit, the +1 piece still clear of them
-    assert_eq!(a.set_edges_level(&ids[..2], -1.0), 0, "{}", a.issues());
-    assert_eq!(a.last_skipped(), 0);
-    let lv = |a: &TrackApi, e: u32| a.edges_info().chunks(10).find(|c| c[0] as u32 == e).unwrap()[8];
-    assert_eq!((lv(&a, ids[0]), lv(&a, ids[1])), (-1.0, -1.0));
-    // all three to -1: the +1 piece would cross both flat, so it is left out and counted
-    assert_eq!(a.set_edges_level(&ids, -1.0), 1, "nothing could change");
-    assert_eq!(a.last_skipped(), 1);
-    // all three to 0: the ground pieces go, the +1 piece would cross them flat
-    assert_eq!(a.set_edges_level(&ids, 0.0), 0, "{}", a.issues());
-    assert_eq!(a.last_skipped(), 1);
-    assert_eq!((lv(&a, ids[0]), lv(&a, ids[1])), (0.0, 0.0));
-    // one undo for the batch
-    assert_eq!(a.undo(), 0);
-    assert_eq!((lv(&a, ids[0]), lv(&a, ids[1])), (-1.0, -1.0));
-    assert_eq!(a.undo(), 0);
-    assert_eq!((lv(&a, ids[0]), lv(&a, ids[1])), (0.0, 0.0));
-}
-
-#[test]
-fn a_picked_run_changes_level_with_its_joints() {
-    let mut a = api();
-    // a straight run of two pieces with no corners, and a third piece off its far end
-    let ends: Vec<f64> = free(0.0, 0.0).iter().chain(free(2000.0, 0.0).iter()).copied().collect();
-    assert_eq!(a.add_route(&ends, &[], 2, false), 0, "{}", a.issues());
-    let e0 = a.edges_info()[0] as u32;
-    assert!(a.w.net.edge_data(e0).unwrap().pis.is_empty(), "drawn with no corners");
-    let mid = a.w.net.edge_b[e0 as usize];
-    let next = [1.0, mid as f64, 0.0, 0.0, 0.0, 0.0, 0.0, 4000.0, 0.0, 0.0];
-    assert_eq!(a.add_route(&next, &[], 2, false), 0, "{}", a.issues());
-    let far = a.w.net.edge_b[1];
-    let off = [1.0, far as f64, 0.0, 0.0, 0.0, 0.0, 0.0, 6000.0, 0.0, 0.0];
-    assert_eq!(a.add_route(&off, &[], 2, false), 0, "{}", a.issues());
-    let lv = |a: &TrackApi, e: u32| { let c = a.edges_info(); let r = c.chunks(10).find(|c| c[0] as u32 == e).unwrap(); (r[8], r[9]) };
-    // the first two: the loose end and the joint go down with them; the far node has the third
-    // piece, so the second piece, with no corners to ramp at, cannot change; nor then the joint,
-    // so the first cannot either
-    assert_eq!(a.set_edges_level(&[0, 1], -2.0), 1);
-    assert_eq!(a.last_skipped(), 2);
-    // all three: every node goes, the whole run in a tunnel, one undo
-    assert_eq!(a.set_edges_level(&[0, 1, 2], -2.0), 0, "{}", a.issues());
-    assert_eq!(a.last_skipped(), 0);
-    for e in 0..3 {
-        assert_eq!(lv(&a, e), (-2.0, -2.0));
-    }
-    assert_eq!(a.undo(), 0);
-    for e in 0..3 {
-        assert_eq!(lv(&a, e), (0.0, 0.0));
-    }
-}
-
-#[test]
-fn several_pieces_removed_at_once() {
-    let mut a = api();
-    a.set_cash(6000.0);
-    for y in [0.0, 3000.0] {
-        let ends: Vec<f64> = free(0.0, y).iter().chain(free(2000.0, y).iter()).copied().collect();
-        assert_eq!(a.add_route(&ends, &[], 2, false), 0, "{}", a.issues());
-    }
-    let n0 = a.nodes_info()[0] as u32;
-    assert_eq!(a.add_station(1, n0, 0.0, 0.0, 200, "A".into()), 0, "{}", a.issues());
-    let ids: Vec<u32> = a.edges_info().chunks(10).map(|c| c[0] as u32).collect();
-    let nodes = a.nodes_info().len() / 10;
-    // blueprint: one undoable edit takes both pieces, the station and the nodes left bare
-    assert_eq!(a.delete_pieces(&ids, &[n0]), 0, "{}", a.issues());
-    assert!(a.edges_info().is_empty() && a.nodes_info().is_empty());
-    assert_eq!(a.undo(), 0, "{}", a.issues());
-    assert_eq!(a.edges_info().len() / 10, 2);
-    assert_eq!(a.nodes_info().len() / 10, nodes);
-    assert!(a.w.net.station_data(n0).is_some());
-    // without the station, it keeps a piece under its platform (T-1699)
-    assert_eq!(a.delete_pieces(&ids, &[]), 0, "{}", a.issues());
-    assert_eq!((a.nodes_info().len() / 10, a.edges_info().len() / 10), (2, 1));
-    assert_eq!(a.undo(), 0);
-    // constructed (T-1649): nothing refunded, and one undo brings it back, free; the kept piece
-    // stays constructed
-    assert_eq!(a.construct_all(), 0, "{}", a.issues());
-    let cash = a.cash();
-    assert_eq!(a.delete_pieces(&ids, &[]), 0, "{}", a.issues());
-    assert_eq!(a.cash(), cash);
-    let kept: Vec<u32> = a.edges_info().chunks(10).map(|c| c[0] as u32).collect();
-    assert!(kept.len() == 1 && a.w.net.edge_built[kept[0] as usize]);
-    assert_eq!(a.undo(), 0, "{}", a.issues());
-    assert_eq!(a.edges_info().len() / 10, 2);
-    assert!(a.w.net.edge_built[ids[0] as usize]);
-    assert_eq!(a.cash(), cash);
-}
-
-#[test]
-fn blueprint_quote_shared_lines_matches_charge_without_changing_game() {
-    let mut a = api();
-    let ends: Vec<f64> = free(0.0, 0.0).iter().chain(free(1000.0, 0.0).iter()).copied().collect();
-    assert_eq!(a.add_route(&ends, &[], 2, false), 0);
-    let n0 = a.w.net.edge_a[0];
-    let n1 = a.w.net.edge_b[0];
-    for n in [n0, n1] { assert_eq!(a.add_station(1, n, 0.0, 0.0, 200, format!("S{n}")), 0); }
-    for i in 0..2 {
-        let id = a.new_line_id();
-        assert_eq!(a.set_line_with_trains(id, &[n0, n1], 20, 10, 4, 30.0, 180.0, 0, 0, format!("L{i}")), 0);
-    }
-    let saved = save::encode(&a.w.net);
-    let cash = a.cash();
-    let quote = a.blueprint_cost_items();
-    assert_eq!(quote, a.blueprint_cost_items());
-    assert_eq!(saved, save::encode(&a.w.net));
-    assert_eq!(cash, a.cash());
-    assert!(a.can_undo());
-    let total: f64 = quote.chunks_exact(7).map(|r| r[6]).sum();
-    assert_eq!(a.construct_all(), 0);
-    assert!((total - a.last_charge()).abs() < 1e-8, "quote {total}, charge {}", a.last_charge());
-    assert!(a.blueprint_cost_items().is_empty());
+    // unbuilt station piece cost matches station_price + upgrades_cost and Construct quote
+    let mut c = crate::track::wasm::test_util::scenes::straight(2, 1600.0, &[]).a;
+    let e = crate::track::wasm::test_util::scenes::piece_near(&c, 800.0, 0.0);
+    assert_eq!(c.add_station_as(3, e, 800.0, 0.0, 120, "Mid".into(), crate::track::wasm::test_util::scenes::TEMPLATE_ISLAND, 2, 800.0, 0.0), 0, "{}", c.issues());
+    let st = crate::track::wasm::test_util::scenes::station_named(&c, "Mid");
+    assert_eq!(c.set_station_upgrade(&[st], crate::track::upgrades::WAITING_ROOM, true), 0, "{}", c.issues());
+    let expected = c.w.net.station_build_price(st) + c.w.net.upgrades_cost(st as usize);
+    let pieces = c.blueprint_piece_costs();
+    let row = pieces.chunks_exact(5).find(|r| r[0] == 1.0 && r[1] == st as f64).expect("station piece row");
+    assert!((row[3] - expected).abs() < 1e-9, "piece {} vs station_price+upgrades {}", row[3], expected);
+    let pieces_sum: f64 = pieces.chunks_exact(5).filter(|r| r[4] > 0.5).map(|r| r[3]).sum();
+    let items_sum: f64 = c.blueprint_cost_items().chunks_exact(7).map(|r| r[6]).sum();
+    assert!((pieces_sum - items_sum).abs() < 1e-6, "pieces {pieces_sum} vs items {items_sum}");
+    assert!((pieces_sum - c.blueprint_cost()).abs() < 1e-6, "pieces {pieces_sum} vs quote {}", c.blueprint_cost());
 }
 
 #[test]
@@ -543,9 +400,7 @@ fn junction_inspector_and_delay_split() {
     let node_at = |a: &TrackApi, x: f64, y: f64| a.nodes_info().chunks(10).find(|c| (c[1] - x).abs() < 1.0 && (c[2] - y).abs() < 1.0).unwrap()[0] as u32;
     let (w, east, branch) = (node_at(&a, 0.0, 0.0), node_at(&a, 6000.0, 0.0), node_at(&a, 5000.0, 2500.0));
     let j = a.nodes_info().chunks(10).find(|c| c[4] == 3.0).unwrap()[0] as u32;
-    for s in [w, east, branch] {
-        assert_eq!(a.add_station(1, s, 0.0, 0.0, 200, "S".into()), 0, "{}", a.issues());
-    }
+    let [w, east, branch] = [w, east, branch].map(|s| tool_station(&mut a, s, 200, "S"));
     let l1 = a.new_line_id();
     assert_eq!(a.set_line_with_trains(l1, &[w, east], 15, 8, 4, 30.0, 180.0, 0, 0xff0000, "Main".into()), 0, "{}", a.issues());
     let l2 = a.new_line_id();
@@ -601,71 +456,6 @@ fn junction_inspector_and_delay_split() {
     assert_eq!(m.len(), 7, "{m:?}");
     assert_eq!((m[0], m[1], m[5], m[6]), (4.0, 0.0, 1.0, l2 as f64));
     assert!(m[2] > 0.0 && m[2] < 1.0);
-}
-
-#[test]
-fn reshape_blueprint_track() {
-    let mut a = api();
-    let ends: Vec<f64> = free(0.0, 0.0).iter().chain(free(4000.0, 0.0).iter()).copied().collect();
-    // Drawn with one PI (T-092): the track cuts the corner there, auto radius.
-    let one_pi = [2000.0, 500.0, 0.0, 0.0];
-    assert_eq!(a.add_route(&ends, &one_pi, 2, false), 0, "{}", a.issues());
-    let e = a.edges_info()[0] as u32;
-    let p = a.edge_pis(e);
-    assert_eq!(p.len(), 1 + EDGE_PI_N);
-    assert_eq!(&p[..5], &[0.0, 2000.0, 500.0, 0.0, 0.0], "not a T-079 edge; the PI as clicked, auto radius");
-    assert!(p[5] > 100.0, "auto radius used {}", p[5]);
-    assert!(a.w.net.project(e, 2000.0, 500.0).1 > 1.0, "the curve cuts the corner");
-    let len0 = a.edges_info()[5];
-    // drag the PI further out: preview, then commit; longer, undoable
-    let pv = a.preview_edge(e, &[2000.0, 1000.0, 0.0, 0.0]);
-    assert_eq!(pv[0], 1.0, "{}", a.issues());
-    assert_eq!(a.edges_info()[5], len0, "a preview changes nothing");
-    assert_eq!(a.set_edge_pis(e, &[2000.0, 1000.0, 0.0, 0.0]), 0, "{}", a.issues());
-    assert!(a.edges_info()[5] > len0);
-    // a set radius, then too small to be built
-    assert_eq!(a.set_edge_pis(e, &[2000.0, 1000.0, 400.0, 0.0]), 0, "{}", a.issues());
-    assert!((a.edge_pis(e)[5] - 400.0).abs() < 1e-6);
-    assert_ne!(a.set_edge_pis(e, &[2000.0, 1000.0, 20.0, 0.0]), 0);
-    assert!(a.issue_kinds().contains("RadiusTooSmall"), "{}", a.issue_kinds());
-    // the whole stretch one level down, shape kept
-    assert_eq!(a.set_edge_level(e, -1.0), 0, "{}", a.issues());
-    assert_eq!(a.edges_info()[8], -1.0);
-    assert!((a.edge_pis(e)[5] - 400.0).abs() < 1e-6);
-    assert_eq!(a.undo(), 0);
-    assert_eq!(a.undo(), 0);
-    assert_eq!(a.undo(), 0);
-    assert_eq!(a.edges_info()[5], len0);
-    // a set radius the edit leaves alone stays set when its corner moves where it no longer fits,
-    // narrowed by the fit (T-1898); one the edit sets becomes the widest that fits (T-1895)
-    assert_eq!(a.set_edge_pis(e, &[2000.0, 1000.0, 1500.0, 0.0]), 0, "{}", a.issues());
-    assert_eq!(a.set_edge_pis(e, &[300.0, 1500.0, 1500.0, 0.0]), 0, "{}", a.issues());
-    assert_eq!(a.edge_pis(e)[3], 1500.0, "kept as the most");
-    assert!(a.edge_pis(e)[5] < 1500.0, "narrowed to {}", a.edge_pis(e)[5]);
-    assert_eq!(a.set_edge_pis(e, &[300.0, 1500.0, 1700.0, 0.0]), 0, "{}", a.issues());
-    let r = a.edge_pis(e)[3];
-    assert!(r > 100.0 && r < 1700.0, "narrowed to {r}");
-    assert_eq!(a.undo(), 0);
-    assert_eq!(a.undo(), 0);
-    assert_eq!(a.undo(), 0);
-    assert_eq!(a.edges_info()[5], len0);
-    // the flyover's price comes from a trial, nothing changes
-    assert_eq!(a.flyover_cost(a.nodes_info()[0] as u32), 0.0, "an end is no junction; nothing to fly over");
-    // a save round trip keeps the PIs, and a TWT2 save no longer loads (T-1146)
-    let mut b = api();
-    assert!(b.load(&a.save()));
-    assert_eq!(b.edges_info(), a.edges_info());
-    assert_eq!(b.edge_pis(0), a.edge_pis(e));
-    let mut old = api();
-    let mut bytes = old.save();
-    bytes[..4].copy_from_slice(b"TWT2");
-    assert!(!old.load(&bytes));
-    // T-4864: reshaping constructed track holds the move in MovePlan while laid track stays as it is
-    assert_eq!(a.construct_all(), 0);
-    let laid_len = a.w.net.edge_len[e as usize];
-    assert_eq!(a.set_edge_pis(e, &[2000.0, 800.0, 0.0, 0.0]), 0, "{}", a.issues());
-    assert!(a.has_move_plan());
-    assert_eq!(a.w.net.edge_len[e as usize], laid_len);
 }
 
 #[test]

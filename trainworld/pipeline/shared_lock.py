@@ -20,7 +20,7 @@ use, always taken in this order when nested:
     batch-<batch>   held by a run for its life: its claimed rows are live while it is held
     sea             osm_water's coastline FlatGeobuf, while one process makes it from the zip
     wikidata-cache  data/raw/tier0/wikidata_students.json and wikidata_parents.json, read, merged and written (T-3217)
-    rebuildq        data/work/rebuildq/state.json (tools/rebuildq.py); rebuildq-runner: held by its one runner
+    rebuildq        notes/rebuildq.json and data/work/rebuildq/state.json (tools/rebuildq.py); rebuildq-runner: held by its one runner
     sim-cache       %TEMP%/tw-sim-cache/<tree-id>/ creation and pruning (simbin.freeze_sim, T-6175)
 """
 import contextlib
@@ -33,8 +33,10 @@ import threading
 import time
 from pathlib import Path
 
-CHECKOUT = Path(__file__).resolve().parents[2]   # this file's checkout: code (cores.py, tools/twpaths.py), never data
-sys.path.append(str(CHECKOUT / "trainworld" / "tools"))
+import checkout  # noqa: E402  (beside this file, so on the path that found it)
+
+if str(checkout.TOOLS) not in sys.path:
+    sys.path.append(str(checkout.TOOLS))
 try:
     import twpaths  # noqa: E402
 except ImportError:  # an AWS wave's bundle ships no tools/: only the swap helpers are used there
@@ -47,6 +49,8 @@ _mine = {}  # path -> [RLock, depth, fd]
 
 
 def _dir(root):
+    if root is None and twpaths is None:
+        raise RuntimeError(f"no tools/twpaths.py in {checkout.TOOLS}, so the shared locks' folder is unknown: pass root")
     return Path(root or twpaths.tree()) / "data/work/world_run/locks"
 
 
@@ -282,8 +286,8 @@ def pid_alive(pid):
     """Whether process `pid` runs (the core ledger's check, cores.py at the maps root)."""
     if not pid:
         return False
-    if str(CHECKOUT) not in sys.path:
-        sys.path.append(str(CHECKOUT))
+    if str(checkout.MAPS) not in sys.path:
+        sys.path.append(str(checkout.MAPS))
     import cores
     return cores.alive(int(pid))
 
@@ -303,6 +307,16 @@ def lock_file_live(path, limit_s=45 * 60):
     except (OSError, ValueError, AttributeError):
         return age < 10
     return age <= limit_s and pid_alive(pid)
+
+
+def wait_landing(root, say=None):
+    lock = Path(root) / "data/work/landing.lock"
+    said = False
+    while lock_file_live(lock):
+        if not said:
+            (say or (lambda m: print(m, flush=True)))("    a landing is under way: waiting")
+            said = True
+        time.sleep(5)
 
 
 def app_busy(root):

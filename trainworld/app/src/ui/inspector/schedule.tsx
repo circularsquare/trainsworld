@@ -328,7 +328,7 @@ function openCrowdFromRow(lineId: string, n: number, r: number, day: DayChoice) 
 }
 
 function LevelName({ v, lineId, runs, n, r, stops, flip, ends, vehicle, hours, onOpen }: { v: Float64Array | null; lineId: string; runs: boolean; n: number; r: number; stops: number; flip: boolean; ends?: [string, string]; vehicle: Vehicle; hours: Cuts; onOpen?: () => void }) {
-  const d = rowDot(runs, demandComing.value, v && lineFiguresIn(demandView.value, lineId, stops) ? v : null, rowsOf(n)[r].periods, stops, flip, ends, vehicle);
+  const d = rowDot(runs, demandComing.value, v && lineFiguresIn(demandView.value, lineId, stops, world.value?.lineStats[lineId]?.backRun?.length) ? v : null, rowsOf(n)[r].periods, stops, flip, ends, vehicle);
   const waiting = d === "waiting", c = waiting ? null : d;
   const tip = c ? `${rowTimes(hours, n, r)}\n${c.tip}` : waiting ? `${rowTimes(hours, n, r)}\n${t("schedule.calculating")}` : rowTimes(hours, n, r);
   const tipMuted = c && onOpen ? t("crowdingPanel.dotHint") : undefined;
@@ -625,11 +625,9 @@ function HoursBox({ l, st, n, r, onShort }: { l: LineInput; st: LineStats; n: nu
  * at the ends, so it counts the stops and the waiting at busy track but not the layover. */
 export function AverageSpeed({ st, lev }: { st: LineStats; lev: number }) {
   const rt = st.roundTripByLevel[lev] ?? st.roundTripS;
-  // T-798: a loop once round in its lap, minus a balloon's turning
-  const s = st.loop ? rt / (loopHalves(st) ? 2 : 1) - (st.loop === "balloon" ? st.turnaroundS : 0) : rt - 2 * st.turnaroundS;
-  if (!(s > 0) || !(st.km > 0)) return null;
-  const km = st.loop ? st.km : 2 * st.km;
-  const kmh = km / (s / 3600);
+  const s = rt - st.turnEnds * st.turnaroundS;
+  if (!(s > 0) || !(st.lapKm > 0)) return null;
+  const kmh = st.lapKm / (s / 3600);
   return (
     <li>
       <span class="grow">{t("schedule.averageSpeed")}</span>

@@ -1,5 +1,5 @@
 // The station buildings as the network renderer draws them (T-2219), worked out in the clock worker
-// with the rest of the network (network.ts): each outline in local units, its members as drawn (the
+// with the rest of the network (network.ts): each outline in world units, its members as drawn (the
 // stations whose drawn platform touches it, game/buildings.ts's rule over the drawn lines), and its
 // inside (game/buildingLayout.ts: shops, the cross-hall, the free floor for the hall's crowd, the
 // room). The inside is kept per building and made again only when its outline or the platforms and
@@ -9,24 +9,24 @@ import { BUILDING_TOUCH_M, platformTouches } from "../game/buildings";
 import { layoutBuilding, type Rect } from "../game/buildingLayout";
 import { PLATFORM_POINTS, ST_ROOM } from "./stationGeometry";
 import { roomRect } from "./facilityPlace";
-import { toLocal } from "./geo";
+import { type Pts, edgeBox, worldSegments, toLocal, WORLD_ANCHOR } from "./geo";
 import { fault } from "./selfTest";
 import type { BuildingInput } from "../game/types";
 
-/** A station building as drawn, local units of the network's anchor. */
-export interface BuildingDraw {
+/** A station building as drawn, world units until posted. */
+export interface BuildingDraw<P extends Pts = Float32Array> {
   id: number;
   /** the outline, x, y pairs */
-  corners: Float32Array;
+  corners: P;
   /** its members, station indices in the network */
   members: number[];
   /** along the first edge (unit) */
   ux: number;
   uy: number;
   /** per shop SHOP_STRIDE numbers: centre x, y; half length and depth, m; colour; glyph */
-  shops: Float32Array;
+  shops: P;
   /** per free floor cell CELL_STRIDE numbers: centre x, y; the nearest member (station index); its distance, m */
-  cells: Float32Array;
+  cells: P;
   /** the middle of the cross-hall, and the short side, m */
   hall: [number, number];
   shortM: number;
@@ -39,35 +39,23 @@ export const SHOP_STRIDE = 6, CELL_STRIDE = 4;
 
 /** (T-4153: keyed by station ids, so a station added or removed elsewhere, which moves every index after it, keeps the
  * layouts; `ids` the station id of each index its draw holds) */
-interface Kept { key: string; draw: BuildingDraw; ids: Map<number, number> }
+interface Kept { key: string; draw: BuildingDraw<Float64Array>; ids: Map<number, number> }
 const kept = new Map<number, Kept>();
-/** T-4153: each edge's box (x0, y0, x1, y1) by id, in square cells of `size` local units (ids in no set order; one over
+/** T-4153: each edge's box (x0, y0, x1, y1) by id, in square cells of `size` world units (ids in no set order; one over
  * more than WIDE cells in `wide`), for the points map `map`; kept with the network's cache (map/network.ts) and patched
  * from the edges it says changed */
-export interface EdgeBoxes { map: ReadonlyMap<number, Float32Array> | null; size: number; boxes: Map<number, Float64Array>; cells: Map<number, number[]>; wide: Set<number> }
+export interface EdgeBoxes { map: ReadonlyMap<number, Float64Array> | null; size: number; boxes: Map<number, Float64Array>; cells: Map<number, number[]>; wide: Set<number> }
 export const newEdgeBoxes = (): EdgeBoxes => ({ map: null, size: 0, boxes: new Map(), cells: new Map(), wide: new Set() });
-function boxOf(p: Float32Array): Float64Array {
-  let e = boxOfPts.get(p);
-  if (!e) {
-    let a = Infinity, b = Infinity, c = -Infinity, d = -Infinity;
-    for (let j = 0; j + 2 < p.length; j += 3) {
-      a = Math.min(a, p[j]); c = Math.max(c, p[j]);
-      b = Math.min(b, p[j + 1]); d = Math.max(d, p[j + 1]);
-    }
-    boxOfPts.set(p, (e = Float64Array.of(a, b, c, d)));
-  }
-  return e;
-}
 /** `ix` made for `edgePts`: patched from the edges `changed` names when it was made for the map those are relative to */
-function edgeBoxesFor(ix: EdgeBoxes, edgePts: ReadonlyMap<number, Float32Array>, size: number, changed?: { pts: ReadonlyMap<number, Float32Array>; edges: ReadonlySet<number> }) {
+function edgeBoxesFor(ix: EdgeBoxes, edgePts: ReadonlyMap<number, Float64Array>, size: number, changed?: { pts: ReadonlyMap<number, Float64Array>; edges: ReadonlySet<number> }) {
   if (ix.map === edgePts) return;
   const cellsOf = (b: Float64Array, f: (k: number) => void) => {
     const s = ix.size;
     for (let cx = Math.floor(b[0] / s); cx <= Math.floor(b[2] / s); cx++) for (let cy = Math.floor(b[1] / s); cy <= Math.floor(b[3] / s); cy++) f(cx * 1_000_003 + cy);
   };
   const wide = (b: Float64Array) => (Math.floor(b[2] / ix.size) - Math.floor(b[0] / ix.size) + 1) * (Math.floor(b[3] / ix.size) - Math.floor(b[1] / ix.size) + 1) > WIDE;
-  const add = (id: number, p: Float32Array) => {
-    const b = boxOf(p);
+  const add = (id: number, p: Float64Array) => {
+    const b = edgeBox(p);
     ix.boxes.set(id, b);
     if (!(b[0] <= b[2])) return;
     if (wide(b)) { ix.wide.add(id); return; }
@@ -91,9 +79,7 @@ function edgeBoxesFor(ix: EdgeBoxes, edgePts: ReadonlyMap<number, Float32Array>,
   if (changed && ix.map && ix.map === changed.pts) {
     for (const id of changed.edges) {
       const p = edgePts.get(id);
-      // (a new id has no box here yet and its points no box of their own: both undefined must not read as the same)
-      const had = ix.boxes.get(id);
-      if (p && (had || fault === "buildings") && had === boxOfPts.get(p)) continue;
+      if (p && (p === ix.map.get(id) || (fault === "buildings" && !ix.boxes.has(id)))) continue;
       drop(id);
       if (p) add(id, p);
     }
@@ -116,9 +102,6 @@ function edgesNear(ix: EdgeBoxes, x0: number, y0: number, x1: number, y1: number
     }
   return [...out].sort((a, b) => a - b);
 }
-/** T-4153: each edge's box by its points (an edge whose points are as before keeps its box when the map is new) */
-const boxOfPts = new WeakMap<Float32Array, Float64Array>();
-
 /** T-4153: things by their boxes in square cells, so a building looks only at the stations and track near it, in the
  * order a scan of every one would meet them (each cell's list ascending, a query's union sorted) */
 class BoxGrid {
@@ -161,15 +144,15 @@ export function buildingsDrawn(
   buildings: readonly BuildingInput[] | undefined,
   ll: readonly ArrayLike<number>[] | undefined,
   st: readonly { id: number; lat: number; platform: number }[],
-  stations: Float32Array,
+  stations: Float64Array,
   stationLine: Float32Array,
-  edgePts: Map<number, Float32Array>,
+  edgePts: Map<number, Float64Array>,
   inside = true,
   boxes: EdgeBoxes = newEdgeBoxes(),
-  changed?: { pts: ReadonlyMap<number, Float32Array>; edges: ReadonlySet<number> },
-): { draw: BuildingDraw[]; memberOf: Int32Array } {
+  changed?: { pts: ReadonlyMap<number, Float64Array>; edges: ReadonlySet<number> },
+): { draw: BuildingDraw<Float64Array>[]; memberOf: Int32Array } {
   const memberOf = new Int32Array(st.length).fill(-1);
-  const draw: BuildingDraw[] = [];
+  const draw: BuildingDraw<Float64Array>[] = [];
   if (!buildings?.length || !ll || ll.length !== buildings.length) {
     if (inside) kept.clear();
     return { draw, memberOf };
@@ -189,10 +172,10 @@ export function buildingsDrawn(
   buildings.forEach((b, k) => {
     const g = ll[k], n = g.length / 2;
     if (n < 3) return;
-    const corners = new Float32Array(2 * n);
+    const corners = new Float64Array(2 * n);
     let lat = 0;
     for (let i = 0; i < n; i++) {
-      corners.set(toLocal(g[2 * i], g[2 * i + 1]), 2 * i);
+      corners.set(toLocal(g[2 * i], g[2 * i + 1], WORLD_ANCHOR), 2 * i);
       lat += g[2 * i + 1] / n;
     }
     const perM = 1 / Math.cos((lat * Math.PI) / 180);
@@ -215,7 +198,7 @@ export function buildingsDrawn(
       }
     }
     if (!inside) {
-      draw.push({ id: b.id, corners, members, ux: 1, uy: 0, shops: new Float32Array(0), cells: new Float32Array(0), hall: [0, 0], shortM: 0, room: 0, perM });
+      draw.push({ id: b.id, corners, members, ux: 1, uy: 0, shops: new Float64Array(0), cells: new Float64Array(0), hall: [0, 0], shortM: 0, room: 0, perM });
       return;
     }
     const tracks: { id: number; pts: number[] }[] = [];
@@ -223,14 +206,13 @@ export function buildingsDrawn(
     // of buildings, T-3659)
     // (by edge id: the layout reads the tracks as a set)
     for (const id of edgesNear(boxes, x0 - pad, y0 - pad, x1 + pad, y1 + pad)) {
-      const p = edgePts.get(id)!, e = boxes.boxes.get(id)!;
+      const e = boxes.boxes.get(id)!;
       if (e[2] < x0 - pad || e[0] > x1 + pad || e[3] < y0 - pad || e[1] > y1 + pad) continue;
       // the pieces of it near the floor, each segment on its own
-      for (let j = 0; j + 5 < p.length; j += 3) {
-        const ax = p[j], ay = p[j + 1], bx = p[j + 3], by = p[j + 4];
-        if (Math.max(ax, bx) < x0 - pad || Math.min(ax, bx) > x1 + pad || Math.max(ay, by) < y0 - pad || Math.min(ay, by) > y1 + pad) continue;
+      worldSegments(edgePts.get(id)!, (ax, ay, bx, by) => {
+        if (Math.max(ax, bx) < x0 - pad || Math.min(ax, bx) > x1 + pad || Math.max(ay, by) < y0 - pad || Math.min(ay, by) > y1 + pad) return;
         tracks.push({ id, pts: [ax, ay, bx, by] });
-      }
+      });
     }
     const plats = near.map((i) => {
       const o = line(i), x = stations[i * 3], y = stations[i * 3 + 1], abs: number[] = [];
@@ -246,9 +228,9 @@ export function buildingsDrawn(
       return;
     }
     const lay = layoutBuilding({ corners, perM, platforms: plats, tracks: tracks.map((t) => t.pts), clear, seed: b.id, shops: members.length > 0 });
-    const d: BuildingDraw = {
+    const d: BuildingDraw<Float64Array> = {
       id: b.id, corners, members, ux: lay.ux, uy: lay.uy,
-      shops: new Float32Array(lay.shops), cells: new Float32Array(lay.cells),
+      shops: new Float64Array(lay.shops), cells: new Float64Array(lay.cells),
       hall: lay.hall, shortM: lay.shortM, room: lay.room, perM,
     };
     kept.set(b.id, { key, draw: d, ids: new Map(near.map((i) => [i, st[i].id])) });
@@ -260,7 +242,7 @@ export function buildingsDrawn(
 
 /** A kept building's draw with its station indices (members, each floor cell's nearest member) moved to where those
  * stations are in `st` now: the same object when none moved. */
-function reindexed(k: Kept, st: readonly { id: number }[]): BuildingDraw {
+function reindexed(k: Kept, st: readonly { id: number }[]): BuildingDraw<Float64Array> {
   let moved = false;
   for (const [i, id] of k.ids) if (st[i]?.id !== id) { moved = true; break; }
   if (!moved) return k.draw;

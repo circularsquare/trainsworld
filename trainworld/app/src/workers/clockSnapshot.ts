@@ -433,7 +433,7 @@ const stationOf = (n: NodeRow): StationInput => {
 };
 const nodeOf = (n: NodeRow): TrackNode => {
   let v = nodeViews.get(n);
-  if (!v) nodeViews.set(n, v = { id: n.id, x: n.x, y: n.y, lng: n.lng, lat: n.lat, level: n.level as any, ports: n.ports, builtPorts: n.builtPorts, flying: n.flying, platform: n.platform, ...(n.bus ? { bus: true as const } : {}), ...(n.port ? { port: true as const } : {}), ...(n.brtStation ? { brtStation: true as const } : {}), ...(n.kind ? { kind: n.kind } : {}), ...(n.anchor !== undefined ? { anchor: n.anchor, anchorM: n.anchorM } : {}), ...(n.slotsOn !== undefined ? { slotsOn: n.slotsOn } : {}), ...(n.placeSlots ? { placeSlots: n.placeSlots } : {}), ...(n.slots ? { slots: n.slots } : {}), ...(n.slotOffs ? { slotOffs: n.slotOffs } : {}), ...(n.faces ? { faces: n.faces } : {}) });
+  if (!v) nodeViews.set(n, v = { id: n.id, x: n.x, y: n.y, lng: n.lng, lat: n.lat, level: n.level as any, ports: n.ports, builtPorts: n.builtPorts, flying: n.flying, platform: n.platform, ...(n.bus ? { bus: true as const } : {}), ...(n.port ? { port: true as const } : {}), ...(n.brtStation ? { brtStation: true as const } : {}), ...(n.kind ? { kind: n.kind } : {}), ...(n.anchor !== undefined ? { anchor: n.anchor, anchorM: n.anchorM } : {}), ...(n.slotsOn !== undefined ? { slotsOn: n.slotsOn } : {}), ...(n.placeSlots ? { placeSlots: n.placeSlots } : {}), ...(n.slots ? { slots: n.slots } : {}), ...(n.slotOffs ? { slotOffs: n.slotOffs } : {}), ...(n.lineOffs ? { lineOffs: n.lineOffs } : {}), ...(n.faces ? { faces: n.faces } : {}) });
   return v;
 };
 /** whether `lastStations` ascend by number (a laid list does when the one it was laid on did) */
@@ -523,10 +523,15 @@ export function toWorld(s: ClockState, keep = true, step?: RowStep | null): Worl
     return Object.fromEntries(Array.from({ length: v.length >> 1 }, (_, k) => [String(v[2 * k]), v[2 * k + 1]]));
   }
   function statsOf(l: ClockLine): LineStats {
+    const lapKm = l.lapM / 1000;
+    const whole = l.loopKind ? l.oneWay : l.turnEnds === 0;
     return {
       status: l.running ? "running" : l.ok || (!l.broken && l.stops.length < 2) ? "planned" : "broken",
       issue: l.issue,
-      km: l.lengthM / 1000,
+      km: whole ? lapKm : lapKm / 2,
+      lapKm,
+      turnEnds: l.turnEnds,
+      stopDwellS: l.stopDwellS,
       fromStartS: l.fromStart[0] ?? [],
       fromStartByLevel: l.fromStart,
       roundTripS: l.roundTrip[0],
@@ -542,6 +547,7 @@ export function toWorld(s: ClockState, keep = true, step?: RowStep | null): Worl
       stretches: Array.from({ length: l.stretchSpeeds.length / 3 }, (_, k) => ({ reached: l.stretchSpeeds[3 * k], limit: l.stretchSpeeds[3 * k + 1], why: l.stretchSpeeds[3 * k + 2] })),
       waterM: l.waterM,
       stopS: l.stopS,
+      ...(l.backRun && { backRun: l.backRun.map(String) }),
       path: l.path,
       ...((backPathOf(l.runRows).length) ? { back: backPathOf(l.runRows) } : {}),
       ...(l.runRows ? { runRows: l.runRows } : {}),
@@ -551,7 +557,6 @@ export function toWorld(s: ClockState, keep = true, step?: RowStep | null): Worl
       passed: Array.from({ length: l.passed.length >> 1 }, (_, k) => ({ gap: l.passed[k * 2], node: l.passed[k * 2 + 1] })),
       reversals: l.reversals,
       endTurns: l.endTurns,
-      legacyEnds: l.legacyEnds,
       oneWayAt: byStation(l.ways),
       ...(l.stopRuns?.length ? { stopRuns: byStation(l.stopRuns) } : {}),
       ...(l.backStops?.length ? { backStops: l.backStops.map(String) } : {}),
@@ -562,8 +567,8 @@ export function toWorld(s: ClockState, keep = true, step?: RowStep | null): Worl
       ...(l.exact ? { exact: true as const } : {}),
       ...(l.visits ? { visits: l.visits } : {}),
       loop: l.loopKind === 1 ? "circle" : l.loopKind === 2 ? "balloon" : null, // i18n-ignore
+      ...(l.runsOn ? { runsOn: l.runsOn } : {}),
       oneWay: l.oneWay,
-      ...(l.oneWayByTrack ? { oneWayByTrack: true as const } : {}),
       limit: l.limit,
       ...(l.fareDist ? { fareDist: true as const } : {}),
       ...(l.weekend ? { weekend: l.weekend } : {}),

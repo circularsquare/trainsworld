@@ -3,7 +3,7 @@ the orchestrator can message them while they run), with the permissions a claude
 functions (claude_agent's worker rules, tree_guard.py --worker, worker_allowlist). Run from the maps root:
 
     venv\\Scripts\\python.exe trainworld/tools/builder.py new <name> --brief <file> --task T-1234 [--tree <tree>] [--new-tree]
-        [--model opus|sonnet|fable] [--timeout MIN]
+        [--model opus|sonnet|fable] [--timeout MIN] [--diagnosis]
         makes the run folder artifacts/trainworld/claude/builders/<name>-<time>/ (state.json, brief.md, prompt.md: the
         worker rules and the brief) and prints the Agent call that starts the builder. tasks.py launch comes first, as
         for any agent.
@@ -18,10 +18,10 @@ of its own transcript), and the run to that one agent (agent.txt, written once).
     and worker environment so auto mode sees the final call.
   - Edit, Write and MultiEdit are allowed inside the tree and its scratch folder only, never through a link to a shared
     folder or into a file a worker doesn't write (worker_allowlist.protected_path).
-  - SubagentHandback (the report) is held while sim/ changed since its last passing compile check, as a worker's report
-    is (gemini_agent.report_held).
+  - SubagentHandback is held for unchecked sim/ changes or a draft close-check refusal (gemini_agent.report_held).
+    A diagnosis is held while sources differ from the start.
   - Time limit (worker_clock.py; clock resets after an allowed SubagentHandback): warned once via additionalContext,
-    then at the limit only reads, edits to the run's notes file, and SubagentHandback (without `report_held`) are
+    then at the limit only reads, edits to the run's notes file, and SubagentHandback (warning on diagnosis changes) are
     allowed; at the hard stop only SubagentHandback is allowed (other calls are denied with `continue: false`).
   - Tools that run and write nothing (QUIET_TOOLS) get no decision; every other tool is refused.
 Each verdict is a line of the run's guard.log, which the board watch also reads as the builder's sign of life
@@ -45,6 +45,7 @@ HERE = Path(os.path.abspath(__file__)).parent
 sys.path.insert(0, str(HERE))
 import twpaths  # noqa: E402   (the heavier modules load only for a builder's call)
 import worker_clock  # noqa: E402
+import worker_models  # noqa: E402
 
 AGENT_TYPE = "tw-builder"
 RUN_LINE = re.compile(r"^Builder run: ([\w.-]+)[ \t]*$", re.M)
@@ -54,7 +55,7 @@ EDITS = ("Edit", "Write", "MultiEdit")
 QUIET_TOOLS = ("TodoWrite", "ToolSearch", "SendMessage", "TaskOutput", "BashOutput", "KillShell", "KillBash", "TaskStop")
 LOG = "guard.log"
 CLAIM = "agent.txt"
-MODELS = ("opus", "sonnet", "fable")   # the Agent tool's names
+MODELS = tuple(worker_models.MODELS["claude"])
 GAME = ("- No game is open for you. To play, start one yourself: node trainworld/checks/play.mjs start <city|file.save> "
         "--port <your Vite port> (it keeps running between your calls), and play.mjs stop it before you report.")
 
@@ -167,7 +168,7 @@ def git_bash():
     raise Refused("Git Bash not found")
 
 
-def bash_refusal(data, tree):
+def bash_refusal(data, tree, diagnosis=False):
     """Why a claude_agent.py worker on this tree would be refused the command, or None."""
     import claude_agent
     import worker_allowlist
@@ -176,7 +177,7 @@ def bash_refusal(data, tree):
         return why
     cmd = (data.get("tool_input") or {}).get("command") or ""
     return worker_allowlist.claude_rules_refusal(cmd, claude_agent.worker_allow_rules(tree.name),
-                                                 claude_agent.worker_deny_rules(tree.name))
+                                                 claude_agent.worker_deny_rules(tree.name), diagnosis=diagnosis)
 
 
 NO_PATHCONV = "MSYS_NO_PATHCONV"
@@ -210,18 +211,18 @@ def inner_command(raw, run):
     return body.replace(APOSTROPHE, "'")
 
 
-def check_launch(data, run, tree):
+def check_launch(data, run, tree, diagnosis=False):
     command = inner_command(data["tool_input"]["command"], run)
     if command is None:
         return launch_rule(run)
     inner = {**data, "tool_input": {**data["tool_input"], "command": command}}
-    return bash_refusal(inner, tree)
+    return bash_refusal(inner, tree, diagnosis)
 
 
 def launch(name, command):
     import gemini_agent
     run, state, tree = run_paths(name)
-    env = gemini_agent.worker_env(run, tree, True, task=state.get("task"))
+    env = gemini_agent.worker_env(run, tree, task=state.get("task"), diagnosis="diagnosis" in state)
     env.pop(NO_PATHCONV, None)
     # Windows needs explicit handles here or the nested Git Bash can lose the tool's output pipes.
     return subprocess.run([git_bash(), "-c", command], cwd=tree, env=env, stdout=sys.stdout, stderr=sys.stderr,
@@ -413,44 +414,43 @@ def judge(data, log):
         write_log(run, f"pump_spinning failed ({type(e).__name__}: {e})")
     now_t = time.time()
     phase, limit, limit_at = _clock_phase(run, state, now_t)
-    if phase == "stop":
-        if name == "SubagentHandback":
+    expired = phase in ("stop", "wrap-up")
+    if name == "SubagentHandback":
+        import gemini_agent
+        if expired and "diagnosis" not in state:
             return "allow", ""
+        held = gemini_agent.report_held(tree, lambda m: write_log(run, f"report gate: {m}"), state,
+                                        text=ti.get("message"), run_dir=run, kind="claude")
+        verdict = ("allow", "")
+        if held:
+            prior = sum(1 for ln in _session_lines(run)[0] if " report held: " in ln)
+            write_log(run, f"report held: {held.splitlines()[0]}")
+            if expired or prior + 1 >= gemini_agent.MAX_HOLDS:
+                write_log(run, f"report held {prior + 1} times; allowing handback")
+                message = gemini_agent.held_stop_report(ti.get("message"), held, expired=expired)
+                return "allow", "", None, False, {**ti, "message": message}
+            verdict = ("deny", gemini_agent.held_prompt(held))
+    elif phase == "stop":
         return "deny", "the run's hard stop has passed: call SubagentHandback now with what you have", None, True
-    if phase == "wrap-up":
+    elif phase == "wrap-up":
         if name in READS:
             return "allow", ""
         import gemini_agent
         note = gemini_agent.notes_file(tree, state.get("task"), state.get("name"))
-        if name == "SubagentHandback":
-            return "allow", ""
         if name in EDITS and (p := _local(ti.get("file_path"))) and p == _local(note):
             why = edit_refusal(data, tree)
             return ("deny", f"Refused: {why}.") if why else ("allow", "")
         return "deny", gemini_agent.wrapup_prompt(worker_clock.limit_reason(limit), note)
 
-    if name in READS:
+    elif name in READS:
         verdict = ("allow", "")
     elif name == "Bash":
-        why = check_launch(data, run, tree)
+        why = check_launch(data, run, tree, diagnosis="diagnosis" in state)
         verdict = ("deny", f"{why}. Don't work around it: stop and say which command and why you need it.") if why \
             else ("allow", "")
     elif name in EDITS:
         why = edit_refusal(data, tree)
         verdict = ("deny", f"Refused: {why}.") if why else ("allow", "")
-    elif name == "SubagentHandback":
-        import gemini_agent
-        held = gemini_agent.report_held(tree, lambda m: write_log(run, f"report gate: {m}"))
-        if not held:
-            verdict = ("allow", "")
-        else:
-            prior = sum(1 for ln in _session_lines(run)[0] if " report held: " in ln)
-            write_log(run, f"report held: {held.splitlines()[0]}")
-            if prior + 1 >= gemini_agent.MAX_HOLDS:
-                write_log(run, f"report held {prior + 1} times; allowing handback")
-                verdict = ("allow", "")
-            else:
-                verdict = ("deny", gemini_agent.held_prompt(held))
     else:
         verdict = ("deny", f"Refused: {name} is not a builder's tool (builder.py QUIET_TOOLS lists the ones that run nothing).")
 
@@ -505,12 +505,14 @@ def hook():
     return 0
 
 
-def _out(decision, reason, context=None, stop=False):
+def _out(decision, reason, context=None, stop=False, updated=None):
     out = {"hookEventName": "PreToolUse", "permissionDecision": decision}
     if reason:
         out["permissionDecisionReason"] = reason
     if context:
         out["additionalContext"] = context
+    if updated is not None:
+        out["updatedInput"] = updated
     res = {"hookSpecificOutput": out}
     if stop:
         res["continue"] = False
@@ -537,7 +539,7 @@ def new(a):
              "model": a.model, "timeout": getattr(a, "timeout", worker_clock.LIMIT_MIN)}
     state_path = run / "state.json"
     prep = argparse.Namespace(new_tree=a.new_tree, tree=a.tree, task=a.task, name=a.name, model=a.model, brief=a.brief,
-                              game=None, timeout=None)
+                              game=None, timeout=None, diagnosis=getattr(a, "diagnosis", False))
     brief, _ = gemini_agent.prepare_run(prep, tree, run, state, state_path, lambda m: write_log(run, m))
     with open(run / "prompt.md", "w", encoding="utf-8", newline="\n") as f:
         f.write(claude_agent.worker_prompt(a.name, tree, a.tree, a.task, brief, launch_rule(run) + "\n" + GAME))
@@ -561,7 +563,8 @@ def main():
     n.add_argument("--task")
     n.add_argument("--tree")
     n.add_argument("--new-tree", action="store_true")
-    n.add_argument("--model", default="opus", choices=MODELS)
+    n.add_argument("--diagnosis", action="store_true")
+    n.add_argument("--model", default="opus", type=worker_models.worker_model, choices=MODELS)
     n.add_argument("--timeout", type=int, default=worker_clock.LIMIT_MIN)
     sub.add_parser("hook")
     r = sub.add_parser("run")
@@ -577,7 +580,7 @@ def main():
         if not Path(a.brief).is_file():
             ap.error(f"no brief file at {a.brief}")
         return new(a)
-    except (OSError, Refused) as e:
+    except (OSError, Refused, RuntimeError) as e:
         ap.error(str(e))
 
 

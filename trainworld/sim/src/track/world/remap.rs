@@ -2,7 +2,7 @@
 //! a join or an anchor cut (T-5532, R3/R22/R25/R32).
 
 use super::*;
-use crate::track::net::{entry_part, path_dir, path_edge, path_key, path_part, with_part, with_piece, LineData, Network, PathEntry, PlatformAt, PlatformsAt, Where};
+use crate::track::net::{entry_part, path_dir, path_edge, path_key, path_part, path_span, with_part, with_piece, with_span, LineData, Network, PathEntry, PlatformAt, PlatformsAt, Where};
 use crate::track::runs::RunStop;
 use crate::track::tracks::{Tracks, MAX_TRACKS};
 use crate::track::vias::Via;
@@ -48,8 +48,10 @@ impl JoinPart {
 /// How one structural edit renames pieces, track keys, parts and chainage.
 #[derive(Clone, Debug)]
 pub(crate) enum TrackRemap {
-    Split { edge: u32, new_edge: u32, len1: f64, c: u32 },
-    Cut { edge: u32, k: u32 },
+    Split { edge: u32, new_edge: u32, len1: f64, c: u32, before: u32, shift: u32 },
+    Plan { edge: u32, i: u32 },
+    Unplan { edge: u32, i: u32 },
+    Cut { edge: u32, k: u32, before: u32 },
     Uncut { edge: u32, k: u32 },
     Join { onto: u32, parts: Vec<JoinPart> },
     /// T-5914: station at `node` handed from deleted home piece `from` (`End(end)`) to `to` (if any), with `flip`
@@ -61,6 +63,11 @@ pub(crate) enum TrackRemap {
 }
 
 impl TrackRemap {
+    pub(crate) fn anchor(net: &Network, edge: u32, k: u32, mid: f64) -> Self {
+        let before = net.edge_recs[edge as usize].blueprint_nodes().partition_point(|b| b.chainage() < mid) as u32;
+        Self::Cut { edge, k, before }
+    }
+
     /// Build a `Hand` remap for station `node` whose home piece `from` is about to be deleted (while `from` is live).
     pub(crate) fn hand(net: &Network, node: u32, from: u32) -> Self {
         let end = match net.home_of(node) {
@@ -146,7 +153,7 @@ impl TrackRemap {
 
     fn has_piece(&self, piece: u32) -> bool {
         match self {
-            Self::Split { edge, .. } | Self::Cut { edge, .. } | Self::Uncut { edge, .. } => piece == *edge,
+            Self::Split { edge, .. } | Self::Cut { edge, .. } | Self::Uncut { edge, .. } | Self::Plan { edge, .. } | Self::Unplan { edge, .. } => piece == *edge,
             Self::Join { parts, .. } => parts.iter().any(|p| p.piece == piece),
             Self::Hand { .. } | Self::Home { .. } => false,
         }
@@ -154,23 +161,41 @@ impl TrackRemap {
 
     /// Split and Cut share one part-splitting rule: part `c` becomes two parts in running order, and parts past `c`
     /// shift onto `into` from `base`.
-    fn cut(p: PathEntry, edge: u32, c: u32, into: u32, base: u32) -> (PathEntry, Option<PathEntry>) {
+    fn cut(p: PathEntry, edge: u32, c: u32, into: u32, base: u32, before: u32, shift: u32) -> (PathEntry, Option<PathEntry>) {
         let j = path_part(p);
-        if path_edge(p) != edge || j < c {
+        let [a, b] = path_span(p);
+        if path_edge(p) != edge || j < c || (j == c && b != 0 && b <= before) {
             (p, None)
-        } else if j > c {
-            (with_part(with_piece(p, into), base + j - c), None)
+        } else if j == c && shift > before && b == shift {
+            (with_span(p, [a, 0]), None)
+        } else if j > c || a > before {
+            let q = with_part(with_piece(p, into), base + j - c);
+            (with_span(q, [a.saturating_sub(shift), b.saturating_sub(shift)]), None)
         } else {
-            let second = with_part(with_piece(p, into), base);
-            if path_dir(p) == 0 { (p, Some(second)) } else { (second, Some(p)) }
+            let first = with_span(p, [a, 0]);
+            let second = with_span(with_part(with_piece(p, into), base), [0, b.saturating_sub(shift)]);
+            if path_dir(p) == 0 { (first, Some(second)) } else { (second, Some(first)) }
         }
     }
 
     /// One path entry remapped into one entry, or two in running order across a new split or cut.
     pub(crate) fn entry(&self, p: PathEntry) -> (PathEntry, Option<PathEntry>) {
+        #[cfg(test)]
+        if matches!(self, Self::Cut { .. } | Self::Uncut { .. } | Self::Join { .. }) && self.has_piece(path_edge(p)) {
+            assert_eq!(path_span(p), [0, 0]);
+        }
         match self {
-            Self::Split { edge, new_edge, c, .. } => Self::cut(p, *edge, *c, *new_edge, 0),
-            Self::Cut { edge, k } => Self::cut(p, *edge, *k, *edge, k + 1),
+            Self::Split { edge, new_edge, c, before, shift, .. } => Self::cut(p, *edge, *c, *new_edge, 0, *before, *shift),
+            Self::Cut { edge, k, before } => Self::cut(p, *edge, *k, *edge, k + 1, *before, 0),
+            Self::Plan { edge, i } | Self::Unplan { edge, i } => {
+                let shift = |x: u32| match x.cmp(i) {
+                    std::cmp::Ordering::Less => x,
+                    _ if matches!(self, Self::Plan { .. }) => x + 1,
+                    std::cmp::Ordering::Equal => 0,
+                    std::cmp::Ordering::Greater => x - 1,
+                };
+                (if path_edge(p) == *edge { with_span(p, path_span(p).map(shift)) } else { p }, None)
+            }
             Self::Uncut { edge, k } => {
                 let j = path_part(p);
                 if path_edge(p) == *edge && j > *k { (with_part(p, j - 1), None) } else { (p, None) }
@@ -191,7 +216,24 @@ impl TrackRemap {
     pub(crate) fn path(&self, entries: &[PathEntry]) -> Vec<PathEntry> {
         let mut out = Vec::with_capacity(entries.len() + 1);
         for &p in entries {
-            let (a, b) = self.entry(p);
+            let (a, b) = match self {
+                Self::Cut { edge, k, before } if path_edge(p) == *edge && path_span(p) != [0, 0] => {
+                    Self::cut(p, *edge, *k, *edge, k + 1, *before, 0)
+                }
+                Self::Uncut { edge, .. } if path_edge(p) == *edge && path_span(p) != [0, 0] => {
+                    (with_span(self.entry(with_span(p, [0, 0])).0, path_span(p)), None)
+                }
+                _ => self.entry(p),
+            };
+            if let (Self::Uncut { edge, k }, Some(last)) = (self, out.last_mut()) {
+                if path_edge(a) == *edge && path_part(a) == *k && with_span(*last, [0, 0]) == with_span(a, [0, 0]) {
+                    let dir = path_dir(a) as usize;
+                    let mut span = path_span(*last);
+                    span[1 - dir] = path_span(a)[1 - dir];
+                    *last = with_span(a, span);
+                    continue;
+                }
+            }
             if out.last() != Some(&a) {
                 out.push(a);
             }
@@ -372,7 +414,8 @@ impl TrackRemap {
 
 /// Carry every line touched by `remaps` in one pass, reading lines already rewritten in `prior` from `prior`.
 pub(crate) fn carry_lines(net: &Network, ops: &mut Vec<Op>, prior: &[Op], remaps: &[TrackRemap]) {
-    if remaps.is_empty() {
+    // Span indices start at one. No old path names an appended node, even for two new ends.
+    if remaps.iter().all(|r| matches!(r, TrackRemap::Plan { edge, i } if *i as usize > net.edge_recs[*edge as usize].blueprint_nodes().len())) {
         return;
     }
     ops::lines_renamed(
@@ -397,7 +440,7 @@ pub(crate) fn home_saved(net: &mut Network) {
         if !net.node_ok(n) {
             continue;
         }
-        let p = net.node_ports[n as usize];
+        let p = &net.node_ports[n as usize];
         if p.n == 0 {
             continue;
         }

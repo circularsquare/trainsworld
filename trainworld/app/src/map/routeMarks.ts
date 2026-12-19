@@ -2,7 +2,8 @@ import { effect } from "@preact/signals";
 import { distance } from "../game/format";
 import { linking } from "../game/links";
 import { BAD_RED } from "../game/palette";
-import { dismissFault, visibleFault } from "../game/routeFaults";
+import { dismissFault, REASON, visibleFault } from "../game/routeFaults";
+import { world } from "../game/world";
 import { shadeColours } from "../game/shades";
 import { stopEditing, stopRowAdd, tool, viaTap } from "../game/ui";
 import { t } from "../i18n";
@@ -53,7 +54,13 @@ export class RouteMarks {
     if (!f) return null;
     const tk = this.tk;
     if (stopEditing.peek() && (viaTap.peek() || stopRowAdd.peek() || tk.stops?.pick(x, y) || tk.stops?.viaAt(x, y) || xoAt(tk, x, y))) return null;
-    return [f.metres > 50 ? t("routeFault.missing", { distance: distance(f.metres) }) : t("routeFault.disconnected")];
+    if (f.reason === REASON.oneWay) return [t("stopMarkers.wrongWay")];
+    const vehicle = world.peek()?.lineStats[String(f.line)]?.tram ? "tram" : "train";
+    if (f.reason === REASON.noTurn) return [t("routeFault.noTurn", { vehicle })];
+    const head = f.metres > 50 ? t("routeFault.missing", { distance: distance(f.metres) }) : t("routeFault.disconnected");
+    if (f.reason === REASON.byCrossover) return [head, t("routeFault.byCrossover", { vehicle })];
+    if (f.reason === REASON.byReversal) return [head, t("routeFault.byReversal", { vehicle })];
+    return [head];
   }
 
   private draw() {

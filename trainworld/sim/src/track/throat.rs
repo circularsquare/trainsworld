@@ -11,6 +11,9 @@ pub(crate) fn min_radius_s_len(d: f64, r_min: f64) -> f64 {
     if d <= 2.0 * r_min { (4.0 * d * r_min - d * d).max(0.0).sqrt() } else { d }
 }
 
+/// Standard platform clearance for turnouts and crossovers (m).
+pub(crate) const PLAT_TURNOUT_CLEAR: f64 = 5.0;
+
 /// Aggressive turnback platform clearance (m), just above `check_station` / `check_anchor`'s 1.0 m validator floor.
 pub(crate) const AGGRESSIVE_PLAT_CLEAR: f64 = 1.5;
 
@@ -68,11 +71,17 @@ pub(crate) fn use_dirs(occ: &[(u32, u32, u8, u32)], keys: &[u32], dir: impl Fn(&
     out
 }
 
-pub(super) fn to_first_stop(net: &Network, e: u32, end: u32) -> (f64, bool) {
-    let len = net.edge_len[e as usize];
+fn to_first_stop(net: &Network, n: u32, c: u32) -> (f64, bool) {
+    let e = c >> 1;
+    let s = net.port_s(n, c);
     let cuts = net.cuts_of(e);
-    let anchor = if end == 0 { cuts.first().map(|x| x.1) } else { cuts.last().map(|x| len - x.1) };
-    (anchor.unwrap_or(len), anchor.is_some())
+    if c & 1 == 0 {
+        let anchor = cuts.get(cuts.partition_point(|x| x.1 <= s));
+        (anchor.map_or(net.edge_len[e as usize], |x| x.1) - s, anchor.is_some())
+    } else {
+        let anchor = cuts[..cuts.partition_point(|x| x.1 < s)].last();
+        (s - anchor.map_or(0.0, |x| x.1), anchor.is_some())
+    }
 }
 
 /// T-5049: a turnback crossover single, or a short 2+ track turnback stub or scissors throat next to a crossover: terminal
@@ -103,7 +112,7 @@ fn throat(net: &Network, k: u32) -> bool {
             if !net.node_ok(n) {
                 continue;
             }
-            let ports = &net.node_ports[n as usize];
+            let ports = &net.ports_at(n);
             if ports.ends().iter().any(|&c| c >> 1 != cur_e && loops::crossover(net, c >> 1)) {
                 xo = xo.min(dist);
                 stub = stub.min(dist);
@@ -120,7 +129,7 @@ fn throat(net: &Network, k: u32) -> bool {
                 if ports.side[j] == ports.side[mine] || ne == e || !net.edge_ok(ne) || net.edge_tracks[ne as usize] < 2 {
                     continue;
                 }
-                let (len, anchor) = to_first_stop(net, ne, c & 1);
+                let (len, anchor) = to_first_stop(net, n, c);
                 let d = dist + len;
                 if d + seg_len > THROAT_MAX_M {
                     continue;

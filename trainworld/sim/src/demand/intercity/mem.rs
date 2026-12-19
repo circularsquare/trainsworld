@@ -57,12 +57,28 @@ impl IntercityApi {
     pub(crate) fn mem_into(&self, r: &mut Report, at: &str) {
         self.m.mem_into(r, &format!("{at}market: "));
         r.add(format!("{at}served zone pairs (Pair)"), vb(&self.pairs));
+        if let Some(h) = &self.shown {
+            let mut bytes = h.sig.capacity();
+            if let Some(t) = &h.tables {
+                bytes += std::mem::size_of_val(t.as_ref()) + vb(&t.pairs) + vb(&t.served) + vb(&t.served_at) + nested(&t.served_comp) + vb(&t.cpairs) + vb(&t.epairs);
+            }
+            for (q, kept) in h.periods.iter().enumerate() {
+                let Some(p) = kept else { continue };
+                let live = self.per(q);
+                for (v, other) in [(&p.pair_rail, live.map(|l| &l.pair_rail)), (&p.c_frac, live.map(|l| &l.c_frac)), (&p.e_frac, live.map(|l| &l.e_frac))] {
+                    if !other.is_some_and(|u| std::sync::Arc::ptr_eq(v, u)) {
+                        bytes += vb(v);
+                    }
+                }
+            }
+            r.add(format!("{at}kept final's selection figures"), bytes);
+        }
         r.add(format!("{at}served zones, served_comp, want, win"), vb(&self.served) + vb(&self.served_at) + nested(&self.served_comp) + vb(&self.want) + vb(&self.win));
         r.add(format!("{at}access lists (access, _work, _c, _cw, _c_walk, _ew)"), nested(&self.access) + nested(&self.access_work) + nested(&self.access_c) + nested(&self.access_cw) + nested(&self.access_c_walk) + nested(&self.access_ew));
         r.add(format!("{at}commute pairs served (CPair)"), vb(&self.cpairs));
         r.add(format!("{at}everyday pairs served (EPairOn)"), vb(&self.epairs));
         if let Some(s) = &self.svc {
-            r.add(format!("{at}service"), vb(&s.st_x) + vb(&s.st_y) + vb(&s.st_map) + vb(&s.line_off) + vb(&s.stops) + vb(&s.stop_xy) + vb(&s.times) + vb(&s.tph) + vb(&s.cars) + vb(&s.group) + vb(&s.span) + vb(&s.ups) + vb(&s.passages) + vb(&s.catches) + vb(&s.st_bus) + vb(&s.st_tram) + vb(&s.back));
+            r.add(format!("{at}service"), vb(&s.st_x) + vb(&s.st_y) + vb(&s.st_map) + vb(&s.line_off) + vb(&s.stops) + vb(&s.stop_xy) + vb(&s.times) + vb(&s.tph) + vb(&s.cars) + vb(&s.group) + vb(&s.span) + vb(&s.ups) + vb(&s.passages) + vb(&s.catches) + vb(&s.st_bus) + vb(&s.st_tram) + vb(&s.back) + vb(&s.on));
         }
         let sp = &self.st_pat;
         r.add(format!("{at}station pattern (st_pat)"), vb(&sp.off) + cols(&sp.col) + vb(&sp.zoff) + cols(&sp.zst) + vb(&sp.zrow) + vb(&sp.zix));
@@ -104,7 +120,7 @@ impl MarketPacks {
         r.add("world attractions", vb(&self.world.attractions));
         let mut z = 0;
         for p in self.zones.values() {
-            z += p.zone.capacity() + p.country.capacity() + vb(&p.zones) + vb(&p.zone_ng) + vb(&p.zone_nt) + vb(&p.sites.x) + vb(&p.sites.y) + col(&p.sites.pop) + col(&p.sites.jobs) + ix(&p.sites.zone) + vb(&p.site_park) + col(&p.cell_pop) + vb(&p.zone_tw)
+            z += p.zone.capacity() + p.country.capacity() + vb(&p.zones) + vb(&p.zone_ng) + vb(&p.zone_nt) + vb(&p.zone_dg) + vb(&p.zone_dt) + vb(&p.sites.x) + vb(&p.sites.y) + col(&p.sites.pop) + col(&p.sites.jobs) + ix(&p.sites.zone) + vb(&p.site_park) + col(&p.cell_pop) + vb(&p.zone_tw)
                 + ix(&p.commute_home) + ix(&p.commute_place) + ix(&p.commute_work) + vb(&p.commute_trips) + ix(&p.everyday_home) + ix(&p.everyday_place) + ix(&p.everyday_zone) + vb(&p.everyday_kind) + vb(&p.everyday_trips) + vb(&p.everyday_walk) + vb(&p.airports) + nested(&p.air_direct);
         }
         r.add("market packs (ZoneIn)", z);

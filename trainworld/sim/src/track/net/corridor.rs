@@ -14,7 +14,7 @@ pub(super) const LANE_GAP_M: f64 = 8.0 + LANE_SLACK_M;
 /// What a track walks through at a node, each tier holding the one before it.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Through {
-    /// Inline nodes only: stations, lanes, the gap rule, `corridor_span`, `corridor_run`.
+    /// Inline nodes only: the gap rule, `corridor_span`, `corridor_run`.
     Plain,
     /// Any node where this track has a single mutual partner (`track_on`), with no turnout or crossover on it.
     OneToOne,
@@ -90,7 +90,7 @@ impl Network {
         if !self.node_ok(node) || self.platform_len(node) > 0 {
             return None;
         }
-        let p = &self.node_ports[node as usize];
+        let p = &self.ports_at(node);
         let mine = p.find(e, end as u32)?;
         let my_side = p.side[mine];
         let m = self.edge_recs[e as usize].n();
@@ -264,18 +264,35 @@ impl Network {
         (wins, whole)
     }
 
-    /// Pieces along `l`'s inline corridor covering `[lo, hi]` relative to `l.chain` in the group's frame:
+    /// Pieces along `l`'s track covering `[lo, hi]` relative to `l.chain` in the group's frame:
     /// `(piece, key, rev_vs_l_piece, l_chain_in_piece)`.
     pub(super) fn lane_corridor(&self, l: &super::spread::Lane, lo: f64, hi: f64) -> Vec<(u32, u8, bool, f64)> {
         let (l_lo, l_hi) = if l.turned { (l.chain - hi, l.chain - lo) } else { (l.chain + lo, l.chain + hi) };
-        let mut out = vec![(l.piece, l.key, false, l.chain)];
+        self.track_corridor(l.piece, l.slot, l.chain, l_lo, l_hi).0
+    }
+
+    pub(super) fn track_span(&self, piece: u32, slot: usize, s: f64, half: f64) -> (Vec<(Win, u8)>, bool) {
+        let (corridor, whole) = self.track_corridor(piece, slot, s, s - half, s + half);
+        let wins = corridor.into_iter().map(|(piece, key, rev, mid)| {
+            let from = (mid - half).max(0.0);
+            let to = (mid + half).min(self.edge_len[piece as usize]);
+            (Win { piece, from, to, rev }, key)
+        }).collect();
+        (wins, whole)
+    }
+
+    fn track_corridor(&self, piece: u32, slot: usize, chain: f64, lo: f64, hi: f64) -> (Vec<(u32, u8, bool, f64)>, bool) {
+        let mut out = vec![(piece, self.edge_recs[piece as usize].recs()[slot].key, false, chain)];
+        let mut whole = true;
         for end in [0usize, 1] {
-            let mut left = if end == 0 { -l_lo } else { l_hi - self.edge_len[l.piece as usize] };
-            let mut dist = if end == 0 { l.chain } else { self.edge_len[l.piece as usize] - l.chain };
-            let (mut p, mut pend, mut slot, mut rev) = (l.piece, end, l.slot, false);
+            let mut left = if end == 0 { -lo } else { hi - self.edge_len[piece as usize] };
+            let mut dist = if end == 0 { chain } else { self.edge_len[piece as usize] - chain };
+            let (mut p, mut pend, mut slot, mut rev) = (piece, end, slot, false);
             while left > 1e-6 {
-                let Some((o, which)) = self.inline_other(p, pend).filter(|&(o, _)| !out.iter().any(|x| x.0 == o)) else { break };
-                let Some(nslot) = self.joint_slot(p, pend, o, which, slot) else { break };
+                let Some((o, which, nslot)) = self.track_on(p, pend, slot).filter(|&(o, _, _)| !out.iter().any(|x| x.0 == o)) else {
+                    whole = false;
+                    break;
+                };
                 rev ^= which == pend;
                 let olen = self.edge_len[o as usize];
                 let ochain = if which == 0 { -dist } else { olen + dist };
@@ -285,7 +302,7 @@ impl Network {
                 (p, pend, slot) = (o, 1 - which, nslot);
             }
         }
-        out
+        (out, whole)
     }
 
     /// T-5418: the point of `span`'s windows nearest (x, y): its window, chainage there and distance.
@@ -351,7 +368,7 @@ impl Network {
         let (way, own) = (od.tracks.single_way(), d.tracks.single_way());
         let sense = if flip && matches!(way, 1 | 2) { 3 - way } else { way };
         let along = if flip { od.tracks.reversed() } else { od.tracks.clone() };
-        let per = |t: &Tracks| t.recs().iter().map(|r| (r.planned, r.set, r.opened, r.off)).collect::<Vec<_>>();
+        let per = |t: &Tracks| t.recs().iter().map(|r| (r.planned, r.set, r.off)).collect::<Vec<_>>();
         let ways = |t: &Tracks| t.ways(self.right_hand);
         let unlike = (od.tracks.n() > 1 && ways(&along) != ways(&d.tracks)) || per(&along) != per(&d.tracks);
         let apart = d.tracks.apart_at(end) || od.tracks.apart_at(which);
@@ -360,7 +377,7 @@ impl Network {
 
     /// T-5418b, T-5427: the stored records of pieces joined end to end into one with `keep`'s tracks, `parts` in the
     /// joined piece's order, each (piece, whether it runs against the joined piece, its tracks): the profiles
-    /// concatenated, so no rail moves. None where a track would hold more records than one piece keeps (`lateral::fits`).
+    /// concatenated, so no rail moves. None where a track would exceed the merge limit.
     pub fn joined_eases(&self, keep: &Tracks, parts: &[(u32, bool, &Tracks)]) -> Option<Vec<crate::track::lateral::TrackEase>> {
         let mut start = 0.0;
         let parts: Vec<crate::track::lateral::Part> = parts
@@ -380,7 +397,7 @@ impl Network {
     /// those records fit on one piece; None where they cannot be joined.
     pub fn join_across(&self, e: u32, end: usize, o: u32, which: usize) -> Option<Vec<crate::track::lateral::TrackEase>> {
         let (d, od) = (self.edge_data(e)?, self.edge_data(o)?);
-        if !self.alike_across(&d, end, &od, which) {
+        if !d.tracks.blueprint_nodes().is_empty() || !od.tracks.blueprint_nodes().is_empty() || !self.alike_across(&d, end, &od, which) {
             return None;
         }
         let (mine, theirs) = ((e, false, &d.tracks), (o, end == which, &od.tracks));
@@ -392,96 +409,5 @@ impl Network {
     pub fn joint_joinable(&self, e: u32, end: usize) -> Option<(u32, u32)> {
         let (o, which) = self.inline_other(e, end)?;
         self.join_across(e, end, o, which).map(|_| (o, which as u32))
-    }
-
-    /// T-5140, T-6119: trace track `slot` of multi-track piece `e` along its corridor, walking through both plain
-    /// 2-port joints and crossover turnouts (nodes where exactly one same-count piece continues on the opposite side),
-    /// stopping at real branches or track-count changes. Returns `(piece, slot, walked_ab)` like `track_trace`.
-    pub fn corridor_trace(&self, e: u32, slot: u8) -> Vec<(u32, u8, bool)> {
-        let k = if self.edge_ok(e) { self.edge_tracks[e as usize] } else { 0 };
-        if k < 2 || slot >= k {
-            return vec![];
-        }
-        let mut seen = std::collections::HashSet::from([e]);
-        let (mut ahead, mut behind) = (vec![(e, slot, true)], vec![]);
-        for back in [false, true] {
-            let (mut cur, mut fwd, left) = (e, !back, if back { k - 1 - slot } else { slot });
-            loop {
-                let n = self.end_node(cur, fwd as u32) as usize;
-                let p = &self.node_ports[n];
-                let here = cur << 1 | fwd as u32;
-                let Some(mine) = p.find(cur, fwd as u32) else { break };
-                let my_side = p.side[mine];
-                let mut cands = (0..p.n as usize).filter_map(|j| {
-                    let c = p.end[j];
-                    let q = c >> 1;
-                    (c != here && p.side[j] != my_side && self.edge_ok(q) && self.edge_tracks[q as usize] == k).then_some(c)
-                });
-                let (Some(o), None) = (cands.next(), cands.next()) else { break };
-                let q = o >> 1;
-                if !seen.insert(q) {
-                    break;
-                }
-                let f = o & 1 == 0;
-                let s = if f { left } else { k - 1 - left };
-                if back { behind.push((q, s, !f)) } else { ahead.push((q, s, f)) }
-                (cur, fwd) = (q, f);
-            }
-        }
-        behind.reverse();
-        behind.extend(ahead);
-        behind
-    }
-
-    /// D5 (T-6119): openings in `want` (`(piece, key, way_bit)`) held by an exact line's pinned stop (`place_track`,
-    /// so a one-stop or broken exact line keeps its opening), and every live rail run `(line, is_back)` that currently
-    /// passes `path_runs` (so `close_ops` can re-check any run touching a piece whose derived state the clear changed,
-    /// including linked singles, without letting already-broken lines hold openings).
-    pub fn used_openings(
-        &self,
-        want: &std::collections::HashSet<(u32, u8, u8)>,
-    ) -> (std::collections::HashSet<(u32, u8, u8)>, Vec<(u32, bool)>) {
-        use crate::track::net::Pin;
-
-        let mut pinned = std::collections::HashSet::new();
-        let mut runs = vec![];
-        if want.is_empty() {
-            return (pinned, runs);
-        }
-        for l in 0..self.line_count() as u32 {
-            if !self.line_ok(l) || self.is_bus(l) || self.is_ferry(l) {
-                continue;
-            }
-            let fwd = self.line_path(l);
-            if !fwd.is_empty() && self.path_runs(fwd) {
-                runs.push((l, false));
-            }
-            if !self.line_runs_once(l) {
-                if let Some(b) = self.line_back.get(l as usize).and_then(|b| b.as_ref()) {
-                    if !b.path.is_empty() && self.path_runs(&b.path) {
-                        runs.push((l, true));
-                    }
-                }
-            }
-            if self.line_exact.get(l as usize).copied().unwrap_or(false) {
-                for run in self.line_runs(l) {
-                    for st in run {
-                        if st.pin == Pin::Pinned {
-                            if let Some(place) = st.place {
-                                if let Some((e, slot, bit)) = self.place_track(st.node, st.side, place) {
-                                    if let Some(rec) = self.edge_recs[e as usize].recs().get(slot) {
-                                        let k = (e, rec.key, bit);
-                                        if want.contains(&k) {
-                                            pinned.insert(k);
-                                        }
-                                    }
-                                }
-                            }
-                        }
-                    }
-                }
-            }
-        }
-        (pinned, runs)
     }
 }

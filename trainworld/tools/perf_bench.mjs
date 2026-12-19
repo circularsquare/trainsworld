@@ -37,8 +37,7 @@ import { existsSync, statSync, readFileSync, readdirSync, writeFileSync, appendF
 import { cpus } from 'node:os';
 import { createHash } from 'node:crypto';
 import { join, resolve, basename, delimiter } from 'node:path';
-import { HERE, TREE, MAPS, TREE_NAME, refuseReferenceInTree,noiseWatch, claim, release, median, r1, sleep } from './bench_gate.mjs';
-import { serveStatic } from '../checks/static-serve.mjs';
+import { HERE, TREE, MAPS, TREE_NAME, refuseReferenceInTree, noiseWatch, claim, release, median, r1, sleep, readDistIdentity, serveBenchDist } from './bench_gate.mjs';
 import { PANS, PLACES, matchDemand, points } from '../checks/lib/memory.mjs';
 import { STATE } from '../checks/lib/reads.mjs';
 
@@ -203,7 +202,6 @@ function build(src, label) {
     if (copied.length) { commit += '+main-json'; console.log('with the main tree\'s uncommitted ' + copied.join(', ')); }
   }
   const tt = join(HOME, 'target-track'), td = join(HOME, 'target-demand');
-  if (!existsSync(tt) && existsSync(join(MAPS, '.tw-snap-target'))) cpSync(join(MAPS, '.tw-snap-target'), tt, { recursive: true });
   const name = 'perfbench-build-' + label;
   if (!claim(4, name, 'perf_bench build ' + label)) throw new Error('no 4 free cores within 30 minutes: not built');
   const env = { ...process.env, TW_CORES: '4', CARGO_BUILD_JOBS: '2', BINARYEN_CORES: '2', RAYON_NUM_THREADS: '4', TW_LINK_PACKS: '1', PATH: join(process.env.USERPROFILE ?? process.env.HOME ?? '', '.cargo', 'bin') + delimiter + process.env.PATH };
@@ -214,13 +212,14 @@ function build(src, label) {
     wasm = withWasmLock(label, () => {
       const now = new Date(), files = simFiles(tree);
       for (const f of files) utimesSync(f, now, now);
-      sh('python', [join(tree, 'trainworld', 'tools', 'snap_wasm.py'), tt, td], { cwd: app, env });
+      sh('python', [join(tree, 'trainworld', 'tools', 'snap_wasm.py'), tt, td],
+        { cwd: app, env: { ...env, TW_WASM_SEED: join(MAPS, '.tw-snap-target') } });
       const h = createHash('sha256');
       for (const f of files) h.update(f.slice(tree.length)).update(readFileSync(f));
       const w = (m) => sha(readFileSync(join(app, 'src', 'wasm', m, 'sim_bg.wasm')));
       return { simSrc: h.digest('hex').slice(0, 16), track: w('track'), demand: w('demand') };
     });
-    sh('npx', ['vite', 'build', '--outDir', out, '--emptyOutDir'], { cwd: app, env });
+    sh('npx', ['vite', 'build', '--outDir', out, '--emptyOutDir', '--sourcemap', 'hidden'], { cwd: app, env });
   } finally {
     release(name);
     if (temp) agentTree('remove', temp, '--force');
@@ -242,7 +241,7 @@ async function serve(dist) {
     st.requests++;
     res.on('finish', () => { st.bytes += bytes; if (path.startsWith('/packs/')) st.packs += bytes; });
   };
-  return { st, ...await serveStatic(dist, { onRequest, reqlog: process.env.PERF_REQLOG }) };
+  return { st, ...await serveBenchDist(dist, { onRequest, reqlog: process.env.PERF_REQLOG }) };
 }
 
 // ---------------------------------------------------------------------------------------------- measuring
@@ -422,13 +421,18 @@ async function memSnap(procs, ctx, dm) {
 /** A near-empty solve can still be final when the imported lines appear. The clock stays held until
  * the save is playable. An edit can finish calculating trips while the clock is held. */
 const PROBE = ({ t0, edit }) => {
+  const initialNet = window.tw?.renderer?.net;
   const b = (window.__b = { t0, marks: {}, wasm: window.__b?.wasm ?? [] });
   const mark = (k) => { if (!(k in b.marks)) b.marks[k] = Math.round(performance.now() - t0); };
   const id = setInterval(() => {
     const w = window.tw?.world?.value, d = window.twDemand, v = d?.view?.();
     try { for (const m of d.client.memory?.() ?? []) b.wasm[m.worker] = Math.max(b.wasm[m.worker] ?? 0, m.wasm); } catch { /* older build */ }
     if (edit != null) { if (w?.save?.stations && !w.save.stations.some((s) => s.id === edit)) mark('shown'); }
-    else if ((w?.save?.lines?.length ?? 0) > 0) mark('drawn');
+    else {
+      const net = window.tw?.renderer?.net;
+      if ((w?.save?.lines?.length ?? 0) > 0) mark('drawn');
+      if ((net && net !== initialNet) || 'drawn' in b.marks) mark('track');
+    }
     const s = d?.log?.findLast?.((x) => !d.client.fversions?.has(x.version));
     const final = (edit != null ? 'shown' : 'drawn') in b.marks && s && s.arrivedAt >= t0 && v?.version === s.version && v.final && !d.client.waiting;
     if (!final) return;
@@ -493,6 +497,7 @@ async function runOnce(save, base, srv, label) {
     await page.goto(base + '?debug=1&new=1&demandWorkers=' + WORKERS + (QUERY ? '&' + new URLSearchParams(QUERY) : '') + '&v=' + Date.now(), GAME_NAVIGATION);
     await page.waitForFunction(() => { const d = window.twDemand, v = d?.view?.(); return window.tw?.world?.value && v?.final && !d.client.waiting && window.tw.clock?.held?.peek() === false; }, undefined, { timeout: 240000, polling: 100 });
     rec.boot = await page.evaluate(() => Math.round(performance.now()));
+    rec.verifiedBuild = await srv.verifyPage(page);
     rec.bootBytes = srv.st.bytes;
     await page.waitForTimeout(1500);
     const bytes = readFileSync(save.file);
@@ -500,7 +505,15 @@ async function runOnce(save, base, srv, label) {
     const tabPid = procs.w.last?.pid, th0 = threadCpu(tabPid);
     srv.st.bytes = 0; srv.st.packs = 0; srv.st.requests = 0;
     const machine0 = cpuSnap();
-    const t0 = await page.evaluate(({ data, PROBE }) => { const b = Uint8Array.from(data).buffer; const t = performance.now(); (0, eval)('(' + PROBE + ')')({ t0: t, edit: null }); window.tw.client.post({ kind: 'import', bytes: b }, [b]); return t; }, { data: Array.from(bytes), PROBE: PROBE.toString() });
+    const t0 = await page.evaluate(({ data, PROBE }) => {
+      const b = Uint8Array.from(data).buffer;
+      // A direct import skips the player's open action, leaving demand focused on the boot view.
+      window.tw.client.fitNextGame();
+      const t = performance.now();
+      (0, eval)('(' + PROBE + ')')({ t0: t, edit: null });
+      window.tw.client.post({ kind: 'import', bytes: b }, [b]);
+      return t;
+    }, { data: Array.from(bytes), PROBE: PROBE.toString() });
     if (FOCUS) {
       await page.waitForFunction(() => (window.tw.world.value?.save?.lines?.length ?? 0) > 0, undefined, { timeout: 600000, polling: 200 });
       await page.evaluate(([c, z]) => { window.tw.map.jumpTo({ center: c, zoom: z }); }, [FOCUS.slice(0, 2), FOCUS[2]]);
@@ -584,7 +597,7 @@ function summarise(rec) {
   const clock = named(/clock/i)[0]?.[1];
   const dw = (rec.demandWasm ?? []).filter((x) => x != null);
   return {
-    wall: { boot: s(rec.boot), firstMap: s(rec.marks?.drawn), trips: s(rec.marks?.final), playable: s(rec.marks?.playable), editShows: s(rec.editMarks?.shown), editTrips: s(rec.editMarks?.final) },
+    wall: { boot: s(rec.boot), trackShown: s(rec.marks?.track), firstMap: s(rec.marks?.drawn), trips: s(rec.marks?.final), playable: s(rec.marks?.playable), editShows: s(rec.editMarks?.shown), editTrips: s(rec.editMarks?.final) },
     cpu: { load: r1(rec.cpuLoad?.renderer), edit: r1(rec.cpuEdit), page: r1(rec.cpuLoad?.byContext?.page), threads: (rec.threadsLoad ?? []).slice(0, 6).map((x) => r1(x)), editThreads: (rec.threadsEdit ?? []).slice(0, 4).map((x) => r1(x)) },
     mem: { tabPeak: Math.round(rec.procPeak?.renderer ?? 0), chromePeak: Math.round(rec.procPeak?.total ?? 0), pageHeap: Math.round(ctx.page?.heap ?? 0), pageHeapPeak: Math.round(rec.ctxPeak?.page ?? 0),
       clockHeap: Math.round(clock?.heap ?? 0), clockWasm: Math.round(clock?.wasm ?? 0), demandWasm: dw.map((x) => Math.round(x)), demandWasmSum: Math.round(dw.reduce((a, b) => a + b, 0)),
@@ -645,7 +658,7 @@ const lastPublished = (rows, save, before) => rows.filter((r) => r.save === save
 function line(r) {
   if (r.failed) return r.save.padEnd(9) + ' FAILED ' + r.failed;
   const w = r.wall, c = r.cpu, m = r.mem, k = r.work;
-  return [r.save.padEnd(9), 'map ' + w.firstMap + 's', 'trips ' + w.trips + 's', 'edit ' + w.editShows + '/' + w.editTrips + 's', 'cpu ' + c.load + '+' + c.edit + 's',
+  return [r.save.padEnd(9), 'track ' + w.trackShown + 's', 'map ' + w.firstMap + 's', 'trips ' + w.trips + 's', 'edit ' + w.editShows + '/' + w.editTrips + 's', 'cpu ' + c.load + '+' + c.edit + 's',
     'tab ' + m.tabPeak + 'MB', 'page ' + m.pageHeap, 'clock ' + m.clockWasm, 'demand ' + m.demandWasmSum, r.bytes.allMB + 'MB down',
     ...(m.settled ? ['settled ' + m.settled.total + 'MB (gpu ' + m.settled.gpu + ', native ' + m.settled.native + ')'] : []), ...(m.panGrowthMB != null ? ['pan +' + m.panGrowthMB + 'MB'] : []),
     k.zones + ' zones', (k.markets ?? '?') + ' markets', 'solver ' + r1((k.periodMs ?? 0) / 1000) + 's', k.solves + ' solves', k.railTripsPerDay + ' rail/day'].join('  ');
@@ -713,12 +726,6 @@ function fetchSaves(items) {
   return [...names];
 }
 
-function buildInfo(dist) {
-  const b = existsSync(join(dist, 'build.json')) ? JSON.parse(readFileSync(join(dist, 'build.json'), 'utf8')) : {};
-  const p = existsSync(join(dist, 'perf-build.json')) ? JSON.parse(readFileSync(join(dist, 'perf-build.json'), 'utf8')) : {};
-  return { build: b.build ?? null, commit: p.commit ?? null, wasm: p.wasm ?? null };
-}
-
 async function measure(dist, names, runs, name) {
   const cores = claim(WANT_CORES, name, 'perf_bench ' + names.join(','), Number(opt('min-cores', 3)));
   if (!cores) throw new Error('no ' + opt('min-cores', 3) + ' free cores within 30 minutes: not measured');
@@ -759,7 +766,9 @@ async function main() {
     const label = opt('label', basename(resolve(dist)));
     const published = opt('published', null);
     const runs = Number(opt('runs', 1));
-    const info = buildInfo(dist);
+    const id = readDistIdentity(dist);
+    // Keep only build/commit/wasm/bundle so perf-build.json's label never overwrites CLI --label in the ledger.
+    const info = { build: id.build, commit: id.commit, wasm: id.wasm, bundle: id.bundle };
     touchDist(dist);
     const t = Date.now();
     const since = Math.floor(Date.now() / 1000);
@@ -800,8 +809,9 @@ async function main() {
     process.env.TW_CORES = String(cores);
     if (!withinCap()) throw new Error('the cores ledger is over its cap: not compared');
     const since = Math.floor(Date.now() / 1000);
-    for (const [k, d] of [['base', a], ['head', b]]) { const w = buildInfo(d).wasm; console.log(k + ' ' + d + ' wasm track ' + (w?.track ?? '?') + ' demand ' + (w?.demand ?? '?') + ' sim ' + (w?.simSrc ?? '?')); }
-    const wa = buildInfo(a).wasm, wb = buildInfo(b).wasm;
+    const ida = readDistIdentity(a), idb = readDistIdentity(b);
+    for (const [k, d, id] of [['base', a, ida], ['head', b, idb]]) { const w = id.wasm; console.log(k + ' ' + d + ' wasm track ' + (w?.track ?? '?') + ' demand ' + (w?.demand ?? '?') + ' sim ' + (w?.simSrc ?? '?')); }
+    const wa = ida.wasm, wb = idb.wasm;
     if (wa && wb && wa.simSrc !== wb.simSrc && wa.track === wb.track) console.log('WARNING: the sim source differs but the track WASM is the same: the compare may measure one build twice');
     if (wa && wb && wa.demand === wb.demand && wa.simSrc !== wb.simSrc) console.log('note: the demand WASM is the same in both builds (the sim change did not reach the demand build, or it was reused)');
     touchDist(a); touchDist(b);

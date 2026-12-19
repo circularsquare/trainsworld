@@ -9,6 +9,7 @@ import { atan2, DIRS8, hyp } from "./fmath";
 import type { DiagramBorders } from "./borders";
 import type { DiagramWater } from "./water";
 import type { ThinDrawn } from "./thin";
+import { HSR_WHITE_SHARE, TRAM_WIDTH, WIRE_OFF, WIRE_SHARE } from "../map/strokeWidth";
 
 /** a stroke is this share of a pitch wide; the rest is the gap between neighbours */
 export const STROKE_SHARE = 5 / 6.4;
@@ -20,16 +21,11 @@ const RADIUS_STATION_W = 3;
 export const PILL_R = 0.95, PILL_OUTLINE = 0.32;
 /** a local stop's (`small`, T-2272) */
 export const SMALL_R = 0.5, SMALL_OUTLINE = 0.24;
-/** a high-speed line's centre stripe, in the background colour, this share of its stroke (T-2272) */
-const FAST_CORE = 0.34;
-/** a tram line's width, in layout strokes (the map's tram track is thinner too) */
-const TRAM_W = 0.675;
-/** every other line's width, in layout strokes; above 1 neighbours in a bundle touch, since the layout keeps their
+/** rail and high-speed lines' width, in layout strokes; above 1 neighbours in a bundle touch, since the layout keeps their
  * spacing (Anita 2026-11-10 kept it at 1) */
 const RAIL_W = 1.0;
-/** a tram's two wires, as on the map (rendererShaders.ts): each this share of the tram's width across, its middle
- * this share either side of the centre; none drawn where the tram is under TRAM_WIRE_MIN_PX wide */
-const WIRE_OFF = 0.17, WIRE_SHARE = 0.11, TRAM_WIRE_MIN_PX = 5;
+/** a tram's two wires (shares from strokeWidth.ts); none drawn where the tram is under TRAM_WIRE_MIN_PX wide */
+const TRAM_WIRE_MIN_PX = 5;
 const tramWire = (theme: DiagramTheme): string => theme.wire ?? theme.ink;
 /** a one-way loop's chevrons (T-2991, the map's white ones), one every CHEVRON_GAP strokes along its ribbon, its
  * arms CHEVRON_ARM strokes long, drawn from CHEVRON_MIN_PX a stroke wide */
@@ -747,7 +743,7 @@ export function paint(ctx: CanvasRenderingContext2D, d: Drawing, w: number, h: n
   // casings first, so neighbours sit a gap apart and bundles read as one ribbon
   const full = (i: number) => !focus?.lines || focus.lines.has(i);
   // T-3360: a bus or ferry line of a network with no rail near it is drawn as the thin lines are, its casing as much thinner
-  const lineW = (l: Drawing["lines"][number]) => (l.tram ? TRAM_W : l.bus || l.ferry ? THIN.w : RAIL_W);
+  const lineW = (l: Drawing["lines"][number]) => (l.tram ? RAIL_W * TRAM_WIDTH : l.bus || l.ferry ? THIN.w : RAIL_W);
   const casingW = (l: Drawing["lines"][number]) => (d.casing ?? d.pitch) - (l.bus || l.ferry ? d.stroke * (1 - THIN.w) : 0);
   const ribbon = (i: number, casing: boolean) => {
     const l = d.lines[i];
@@ -778,7 +774,7 @@ export function paint(ctx: CanvasRenderingContext2D, d: Drawing, w: number, h: n
     // a high-speed line: two strokes of its colour either side of a stripe of the background
     if (l.fast && !thin) {
       ctx.strokeStyle = theme.bg;
-      ctx.lineWidth = sw * FAST_CORE;
+      ctx.lineWidth = sw * HSR_WHITE_SHARE;
       ctx.stroke(l.path);
     }
   };

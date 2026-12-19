@@ -9,7 +9,7 @@ Invariant (T-5896): master's copy of each game file the pipeline writes (freeze.
 copies, via `sync`. `sync` hashes each `data/frozen/<stamp>/game/*` file into git, writes a tree from HEAD with those
 blobs in a temporary index, commits, moves master by compare-and-swap under data/work/landing.lock, and refreshes only
 those paths in the main index. The working tree is never touched: live game json stays the run's scratch, and a stopped,
-faulted, parked-out, --no-join or --build-only run commits only PIPELINE_OUTPUTS, never
+faulted, parked-out or build run commits only PIPELINE_OUTPUTS, never
 game json. `sync` is idempotent: when master already matches the newest freeze, it does nothing.
 
 Before syncing, `sync` writes pipeline/zones_shipped.json (every id once shipped from freeze.baseline less those a
@@ -37,9 +37,9 @@ import shared_lock  # noqa: E402
 
 GAME_DIR = "app/src/game"
 GAME_OUTPUTS = tuple(f"{GAME_DIR}/{g}" for g in freeze.GAME)
-PIPELINE_OUTPUTS = ("pipeline/world_plan.json", "pipeline/borders.json", freeze.SHIPPED, fit_board.BOARD.as_posix())
-# T-5897 (S1): one list of every tracked file the pipeline writes (simbin.code_on ignores these).
-OUTPUTS = (*GAME_OUTPUTS, *PIPELINE_OUTPUTS)
+PIPELINE_OUTPUTS = ("pipeline/world_plan.json", freeze.SHIPPED, fit_board.BOARD.as_posix())
+# Runs write these files, so changes to them don't count as code changes.
+OUTPUTS = (*GAME_OUTPUTS, *PIPELINE_OUTPUTS, "pipeline/borders.json")
 WAIT_S = 30 * 60
 NO_WINDOW = getattr(subprocess, "CREATE_NO_WINDOW", 0)
 

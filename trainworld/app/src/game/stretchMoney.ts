@@ -21,6 +21,7 @@
 // upkeep by length, a ferry's share of each port's upkeep half to each side; a bus takes no share of the
 // stations it stops at, as `line_upkeep`), so they sum to its fares and its upkeep share too.
 
+import { run0Stop, runsFit, stretchIndex } from "./lineRuns";
 import { computed } from "@preact/signals";
 import { demandView, lineFiguresIn, lineLoadsFor, type DemandView } from "./demand";
 import { faresOf, lineFareMul, type Fares } from "./fareCurve";
@@ -116,17 +117,18 @@ export function stretchMoneyOf(w: WorldView, t: MoneyTerms, dv: DemandView, shap
   const busFigs = new Map<string, StretchFigures[]>();
   /** a line's riders for the stops it has now: the shown ones, or while demand solves an edit the old ones carried
    * onto the new stops (as the line's own displays do), so an edited line keeps its colour; undefined with none */
-  const ridersOf = (id: string, stops: string[]) => {
+  const shapeLines = new Map(shape.save.lines.map(l => [l.id, l]));
+  const ridersOf = (id: string, stops: string[], back?: number) => {
     const d = dv.lines.get(id);
     if (!d || stops.length < 2) return undefined;
-    if (lineFiguresIn(dv, id, stops.length)) return d;
-    const loads = lineLoadsFor(dv, id, "all", stops);
-    return loads?.length && loads.every((p) => p.length === 2 * (stops.length - 1)) ? { ...d, loads } : undefined;
+    if (lineFiguresIn(dv, id, stops.length, back)) return d;
+    const loads = lineLoadsFor(dv, id, "all", stops, undefined, back);
+    return loads?.length ? { ...d, loads } : undefined;
   };
   for (const l of w.save.lines) {
     const st = w.lineStats[l.id], n = l.stops.length;
     if (!st || st.status !== "running" || n < 2) continue;
-    const dm = ridersOf(l.id, l.stops);
+    const dm = ridersOf(l.id, l.stops, st.backRun?.length);
     let pieces: Span[][] | null = null;
     let figs: StretchFigures[] | null = null;
     if (st.bus) {
@@ -135,7 +137,7 @@ export function stretchMoneyOf(w: WorldView, t: MoneyTerms, dv: DemandView, shap
       const wt = weight.get(l.id) ?? 0;
       figs = Array.from({ length: n - 1 }, (_, j) => ({ fares: 0, running: 0, upkeep: 0, km: Math.abs(s0[j + 1] - s0[j]) / 1000, bare: !(wt > 0), noFigures: !dm }));
       busFigs.set(l.id, figs);
-      const runDay = (st.bus.ferry ? boatRunKm(m, boatOf(st.bus)) : busRunKm(m, busSizeOf(st.bus))) * E * wt * (st.oneWay ? 1 : 2) * st.km * lineRunFactor(l.num);
+      const runDay = (st.bus.ferry ? boatRunKm(m, boatOf(st.bus)) : busRunKm(m, busSizeOf(st.bus))) * E * wt * st.lapKm * lineRunFactor(l.num);
       // the route's upkeep is its own line's (`line_upkeep`), there while vehicles run
       const route = st.bus.built && !st.bus.ferry && wt > 0 ? busUpkeepDay(t, st.bus) * E : 0;
       let km = 0;
@@ -146,53 +148,64 @@ export function stretchMoneyOf(w: WorldView, t: MoneyTerms, dv: DemandView, shap
       pieces = rr ? runSpans(l, rr.own, edgeById, spans) : null;
       if (!pieces) continue;
       placed.set(l.id, pieces);
-      const back = rr!.back.length && !st.oneWay ? runSpans(l, rr!.back, edgeById, spans) : null;
+      const back = rr!.back.length && !st.oneWay ? runSpans(l, rr!.back, edgeById, spans, st.backRun?.length) : null;
       if (back) placedBack.set(l.id, back);
       if (!dm) dark.add(l.id);
       // running trains by length between its stops
       const k = trainKind(m, st.fast, st.tram);
       // T-2669: at its countries' prices
-      const runDay = (k.runCostTrainKm + st.cars * k.runCostCarKm) * E * (weight.get(l.id) ?? 0) * (st.oneWay ? 1 : 2) * st.km * lineRunFactor(l.num);
-      // the way back on track of its own takes half
-      spread(pieces.flat(), (s, sh) => (s.m.running += (back ? 0.5 : 1) * runDay * sh));
-      if (back) spread(back.flat(), (s, sh) => (s.m.running += 0.5 * runDay * sh));
+      const runDay = (k.runCostTrainKm + st.cars * k.runCostCarKm) * E * (weight.get(l.id) ?? 0) * st.lapKm * lineRunFactor(l.num);
+      spread((back ? pieces.concat(back) : pieces).flat(), (s, sh) => (s.m.running += runDay * sh));
     }
     // fares, as `incomeFor` charges them, by stretch
-    if (!dm || st.stopS[0]?.length !== n || st.stopS[1]?.length !== n) continue;
-    const sl = shape.save.lines.find((x) => x.id === l.id) ?? l;
+    if (!dm || !runsFit(n, st)) continue;
+    const sl = shapeLines.get(l.id) ?? l;
     const g = lineGeo(shape, sl, byId), km = g.km;
     const lf = lineFares(dm, t.fares);
     let f = curves.get(lf);
     if (!f) curves.set(lf, (f = faresOf(lf, lf)));
     const { from } = scalesOf(g, sl, byId, lf);
-    const pk = new Array<number>(n - 1).fill(0), pkBack = new Array<number>(n - 1).fill(0);
+    const pk = new Array<number>(n - 1).fill(0), pkBack = new Array<number>((st.backRun?.length ?? n) - 1).fill(0);
     const backPieces = placedBack.get(l.id);
+    const split = stretchIndex(n, 1, 0);
     for (const seg of dm.loads) {
       if (seg.length !== km.length) continue;
-      // run 1's stretch j covers run 0's stretch n - 2 - j
       for (let j = 0; j < seg.length; j++) {
         const riders = seg[j] * km[j] * from[j];
-        pk[j < n - 1 ? j : 2 * n - 3 - j] += riders;
-        if (j >= n - 1) pkBack[2 * n - 3 - j] += riders;
+        if (j < split) pk[j] += riders;
+        else {
+          const m = j - split;
+          pkBack[m] += riders;
+          // Keep mirrored lines' original summation order, including when the two runs use different tracks.
+          if (!st.backRun) pk[run0Stop(l.stops, undefined, m + 1)] += riders;
+        }
       }
     }
     let pkAll = 0;
     for (const v of pk) pkAll += v;
+    if (st.backRun) for (const v of pkBack) pkAll += v;
     if (!(pkAll > 0)) continue;
     const fx = dm.fareX?.reduce((a, b) => a + b, 0) ?? 0;
     const mul = lineFareMul({ id: l.id, fast: st.fast, ferry: !!st.bus?.ferry, boat: boatOf(st.bus), bus: !!st.bus && !st.bus.ferry, brt: !!st.bus?.brt }, lf);
     const base = E * f.base * (based.get(l.id) ?? 0);
-    for (let s = 0; s < n - 1; s++) {
-      const fareOf = (riders: number) => E * (mul * f.perKm * riders + fx * riders / pkAll) + base * riders / pkAll;
-      if (figs) figs[s].fares += fareOf(pk[s]);
-      else if (backPieces) {
-        // the riders of run 1 pay on the track it runs
-        const [out, back] = [fareOf(pk[s] - pkBack[s]), fareOf(pkBack[s])];
-        spread(pieces![s], (p, sh) => (p.m.fares += out * sh));
-        spread(backPieces[n - 2 - s], (p, sh) => (p.m.fares += back * sh));
-      } else {
-        const fare = fareOf(pk[s]);
-        spread(pieces![s], (p, sh) => (p.m.fares += fare * sh));
+    const fareOf = (riders: number) => E * (mul * f.perKm * riders + fx * riders / pkAll) + base * riders / pkAll;
+    const place = (rows: Span[][], paid: number[]) => {
+      for (let j = 0; j < paid.length; j++) {
+        const fare = fareOf(paid[j]);
+        spread(rows[j], (p, sh) => (p.m.fares += fare * sh));
+      }
+    };
+    if (figs) {
+      for (let j = 0; j < pk.length; j++) figs[j].fares += fareOf(pk[j]);
+    } else {
+      if (backPieces && !st.backRun) {
+        for (let j = 0; j < pk.length; j++) pk[j] -= pkBack[run0Stop(l.stops, undefined, j + 1)];
+      }
+      place(pieces!, pk);
+      if (backPieces) place(backPieces, pkBack);
+      else if (st.backRun) {
+        const fare = fareOf(pkBack.reduce((a, b) => a + b, 0));
+        spread(pieces!.flat(), (p, sh) => (p.m.fares += fare * sh));
       }
     }
   }
@@ -336,8 +349,7 @@ function ratioOf(f: StretchFigures): number {
 /** A line's stretches between stops on one run, from the sim's rows for it (`LineStats.runRows`, each a window of a piece
  * and the stretch it is in, so a run starting, ending or reversing at a station inside a piece covers only its part):
  * each stretch's spans of edges, added to `into` too; null when an edge is missing or the run has no rows. */
-function runSpans(l: LineInput, rows: readonly number[], edgeById: Map<number, { lengthM: number }>, into: Span[]): Span[][] | null {
-  const n = l.stops.length;
+function runSpans(l: LineInput, rows: readonly number[], edgeById: Map<number, { lengthM: number }>, into: Span[], n = l.stops.length): Span[][] | null {
   const out: Span[][] = Array.from({ length: n - 1 }, () => []);
   let any = false;
   for (let i = 0; i + ROW <= rows.length; i += ROW) {

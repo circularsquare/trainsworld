@@ -20,9 +20,9 @@ census or registers then upgrade single inputs by replacing one function. What e
   job places (shops, amenities, offices, crafts, commercial and industrial land;
   canada.osm_places) and population. The weights are JOB_BLEND (notes/T-287.md); a city with much
   informal or home-based work should raise the population share.
-- Commuters: jobs x (1 - work from home), the country's one share (work_from_home.share: the config's local `wfh`,
-  else work_from_home.json, capped at 0.20, else 0), at both ends; the home end in proportion to population (no
-  small-area source of where workers live).
+- Commuters: jobs x (1 - work from home), the country's one share (work_from_home.share: a local `wfh`, else the
+  table's capped share plus any listed farm and family share), at both ends; the home end in proportion to population
+  (no small-area source of where workers live).
 - Everyday destinations (T-453): jobs in the customer-facing sectors where a country publishes
   them by small area (the config's `everyday` hook) and they pass sector_check; otherwise
   everyday_fallback, each 2 km zone's jobs (and, for errands, residents) blended with its OSM
@@ -45,13 +45,13 @@ census or registers then upgrade single inputs by replacing one function. What e
   country at the border factor, T-3501); the rest goes in the header's airport.sites for cross_everyday
   (T-2896). The jobs proxy puts each airport's staff on its land (airport_staff, T-4657).
 - Medical and parks: the shared scripts, OSM from the Geofabrik extract's cached features
-  (osm_features, through canada.osm_caches); job places and schools read the same cache.
+  (osm_features, through osm_elements). Job places and schools read the same cache.
 - Water: the config's `water_source` (lon/lat polygons, as water.build_mask takes); for any country
   `osm_water.source([<Geofabrik extracts>])` (T-041: OSM coastline sea plus the extracts' inland
   water).
-- Gravity curve: the country's commute_reach_km takes precedence. Otherwise use decay_pow and decay_km,
-  borrow a fitted curve ("borrowed" for cities, "borrowed_zone" for other zones), or fit to the
-  published mean, median or distance bands (fit_curve and fit_curve_bands).
+- Gravity curve: the country's commute reach (`commute_reach_km`, else `commute_reach_default_km` 10 km)
+  takes precedence with factor 1. Otherwise use decay_pow and decay_km, borrow a fitted curve ("borrowed"
+  for cities, "borrowed_zone" for other zones), or fit to published stats (fit_curve, fit_curve_bands).
 - Regions: one region, no border factor; or each cell's admin-1 region from the config's `regions`
   hook, with its `border_factor` across them (the US states, T-1016).
 
@@ -559,7 +559,7 @@ def build_water(cfg, boundary):
         raise ValueError("tier 0 needs a water_source, such as osm_water.source([<Geofabrik extract>]) (T-041)")
     lon0, lat0 = cfg["origin"]
     wc = cfg["water"]
-    mask, info = water.build_mask(lon0, lat0, boundary.bounds, wc["cell_m"], b.fetch, None, source=cfg["water_source"])
+    mask, info = water.build_mask(lon0, lat0, boundary.bounds, wc["cell_m"], cfg["water_source"])
     if wc["min_width_px"] > 1:
         mask = mask.without_narrow(wc["min_width_px"])
     info["min_width_m"] = wc["min_width_px"] * wc["cell_m"]
@@ -1244,7 +1244,7 @@ def main(city):
     if cfg.get("population"):
         sig["pop"], pop_name = cfg["population"](city, boundary, sig)
     P = float(sig["pop"].sum())
-    wfh = 0.0 if cfg.get("at_home") else work_from_home.share(cfg)
+    wfh = 0.0 if cfg.get("at_home") else work_from_home.share(cfg, lambda: (sig["h3"], sig["pop"]))
     if callable(cfg.get("job_blend")):  # a planned city's rule (plan_config.job_blend, T-537)
         cfg["job_blend"] = cfg["job_blend"]()
     job_blend = cfg.get("job_blend", JOB_BLEND)
@@ -1323,14 +1323,14 @@ def finish(city, kids=None):
         kids = worldbank(cfg["iso2"])[1]
     cfg.setdefault("border_factor", 1.0)
     b.add_gravity(os.path.join(b.WORK, f"{city}.cells.json"), city)
-    import canada
+    import enrich_medical
+    import enrich_parks
     print("everyday:", everyday_pack(city), flush=True)  # needs the gravity's 2 km zones
     boundary = build_boundary(city, cfg)
     education_osm(city, boundary, kids)
-    # the Overpass-shaped caches (terminals, medical, parks) from the extract, before the readers
-    els, names = canada.osm_caches(city, boundary, cfg["extract"])
     airports(city, boundary)
-    medical_parks(city, els, names)
+    enrich_medical.main(city)
+    enrich_parks.main(city)
 
 
 # ---------------------------------------------------------------- schools and universities
@@ -1994,18 +1994,6 @@ def airport_staff(city, cfg, boundary, sig, jobs):
     jobs += add
     print(f"  airport staff: {more:,.0f} jobs moved onto {len(done)} airports: {'; '.join(done[:8])}", flush=True)
     return jobs, f"; {more:,.0f} jobs moved onto airports for their staff (T-4657)"
-
-
-def medical_parks(city, els, names):
-    import enrich_medical
-    import enrich_parks
-    enrich_medical.main(city)
-    keep = enrich_parks.fetch_all
-    enrich_parks.fetch_all = lambda c, bd: (els, names)
-    try:
-        enrich_parks.main(city)
-    finally:
-        enrich_parks.fetch_all = keep
 
 
 if __name__ == "__main__":

@@ -228,8 +228,10 @@ hover and clicks. They do not enlarge the station's click target.
   airport badges too). A bubble's hover has no split by trip purpose (Anita, 2026-10-19, T-697).
 - **Airports** [T-448, T-674, `map/airportMarks.ts`]: a small black plane (14 px, a thin white
   halo) on each airport's busiest terminal cell, found from the terminals' own legs (a terminal is a
-  Homes bubble too, as the airport's visitors are counted: below); no bubble of its own. Shown with Destinations or Total under All purposes or Airport, for the focused zone and the
-  nearby zones, hidden while a bubble is selected and in the city overview. Airports are the cells
+  Homes bubble too, as the airport's visitors are counted: below); no bubble of its own. Shown while
+  Settings > Show's "Attractions and airports" is on (default on) [T-7063], with Destinations or
+  Total under All purposes or Airport, for the focused zone and the nearby zones, hidden while a
+  bubble is selected and in the city overview. Airports are the cells
   that receive the airport purpose's legs (500 a day or more), terminal cells within 2.5 km sharing
   one plane. Planes take no clicks (a click reaches the bubble under); the hover, within 8 px of
   the plane (the plane itself, so the job bubbles beside a terminal keep their own hover, T-681),
@@ -244,11 +246,13 @@ hover and clicks. They do not enlarge the station's click target.
   explorer counts them the same way. Trips, rides and totals do not move. Across the zone line
   the visitor share is a flat half of each airport leg (`AIRPORT_RESIDENTS` in `everyday.rs`, read through `airport_visitors()`);
   a selection's airport legs across the zone line keep the terminal as destination.
-- **Attractions** [T-263, `map/attractionMarks.ts`]: a small classical front (12 px, map ink with
-  a land-coloured halo) on each attraction of the world file, with or without bubbles. From zoom
-  12, or 10 with the purpose filter on Attractions (each mark follows its attraction every frame
-  while the camera moves, T-1657); the biggest first as the map zooms in (from 11
-  those of 1M visitors a year, from 12 500,000, from 13 200,000, from 14 all). Hidden in the city
+- **Attractions** [T-263, T-7063, T-7064, `map/attractionMarks.ts`]: a small picture of its kind —
+  church, mosque, museum, castle, park and so on — (12 px, map ink with a land-coloured halo) on
+  each attraction of the world file, with or without bubbles, while
+  Settings > Show's "Attractions and airports" is on (default on). From zoom 12, or 10 with the
+  purpose filter on Attractions (each mark follows its attraction every frame while the camera
+  moves, T-1657); about the 15 biggest within a screen around each show, more as the map zooms in,
+  and panning never changes which. Hidden in the city
   overview. No clicks (a click reaches what is under). The hover, within 8 px: the name, "About
   17,700 visits per weekday" (the year's visitors on the day shown, the weekend's at social's
   factors), and with a result "34% by train" with the mode bar, from the attractions purpose's legs
@@ -456,7 +460,7 @@ zoom 6.5 (`TRIPS_PER_PX2`, `SCALE_ZOOM`), before the size slider, the radius tim
 2^(0.35 x (zoom - 6.5)) (`ZOOM_GROWTH`), so bubbles shrink somewhat as the map zooms out.
 A zone the game has not opened (not the start zone, not reached by a station and not crossed by built track: `openedZones`, game/openedZones.ts, T-1047) is not a bubble but a dot, half the radius it would have, floored to whole CSS px and at least 2 px, then 1.25 times that (`UNBUILT_GROW`, T-1886), filled white, opaque, with a 1 px medium grey outline, #8c8c8c in both themes (`UNBUILT_RIM`; hover unchanged) [T-976, T-1120, T-2391]; it turns into a bubble when the zone opens. Until the game has a line set up (running, with a train or bus at some level: `lineSetUp`, game/startDifficulty.ts) the dot is filled by its start tier instead of white, green easy, yellow medium, red hard (`START_TIER_FILL`: #62ad61, the crowding ramp's #d8b425 and #e95f5a, the green and red lighter than the ramp's so they sit nearer the yellow [T-2748]), and its hover ends "Easy start", "Medium start" or "Hard start" (zones.md "Start tiers") [T-2690]. A dot within 20 px (centre to centre) of a bigger zone's dot or bubble is left out (`DOT_GAP`) [T-1133], so a dense realm zoomed out shows its biggest cities and more appear closer in; opened zones' bubbles are never left out. With a zone selected the bubbles are the trips to and from it as before, none for a zone of under half a trip with it [T-1246].
 Homes and Destinations look the same, and both work zoomed out even over dead space, where
-the buttons are otherwise off; a start on the world map turns the bubbles on [T-801], as does every new game: on Homes in a Normal game with the tutorial, else on Destinations [T-1441, T-2685]. Under a local purpose the focused zone's own
+the buttons are otherwise off; a start on the world map turns the bubbles on [T-801], as does every new game: on Homes in a new game with the tutorial, else on Destinations [T-1441, T-2685]. Under a local purpose the focused zone's own
 bubbles stay instead. Toronto (`market: -1`) has none.
 
 A click on one selects the zone (a `city` selection, kept at any zoom; zoomed in past

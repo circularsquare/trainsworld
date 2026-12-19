@@ -85,17 +85,17 @@ fn named(i: &Issue) -> (Vec<u32>, Vec<u32>, Vec<u32>) {
         | Tracks { edge } | BuswayTrack { edge } | SplitPoint { edge } | PointOnCrossover { edge } | NoRoomForCrossover { edge } | CrossoverOnPlatform { edge } | SplitRamp { edge } | Alongside { edge } | NoSingle { edge, .. } | NodeHeading { edge, .. }
         | AddTrack { edge, .. } => (vec![edge], vec![], vec![]),
         Crossing { e1, e2, .. } | FlatCrossing { e1, e2 } => (vec![e1, e2], vec![], vec![]),
-        NoSuchNode { node } | TooManyPorts { node } | NodeOneSided { node } | NodeLevel { node } | NodeInUse { node } | StationPorts { node }
+        NoSuchNode { node } | NodeOneSided { node } | NodeLevel { node } | NodeInUse { node } | StationPorts { node }
         | StationFamily { node } | BuswayJoin { node } | BuswayStation { node } | StationJunction { node } | PlatformLength { node }
         | PlatformRoom { node, .. } | PlatformNotLevel { node }
-        | PlatformCrossing { node } | StationGroundOverWater { node } | OneTrackHere { node } | PassingHere { node } | BranchNoRoom { node } | NotAtPort { node }
+        | PlatformCrossing { node } | TrackPlatformBlock { node } | StationGroundOverWater { node } | OneTrackHere { node } | PassingHere { node } | BranchNoRoom { node } | NotAtPort { node }
         | PortBerth { node } | NotAtBrtStation { node } | StrokeTooShort { node } | PlatformOffTrack { node }
-        | NoRoomToSpread { node } | StationCurve { node }
+        | NoRoomToSpread { node }
         | PlatformsThere { node } | IslandHere { node } | OneTrackJoined { node } => (vec![], vec![node], vec![]),
         PassageTooLong { a, b } => (vec![], vec![a, b], vec![]),
         TrackFull { line, .. } | NoSuchLine { line } | LineStops { line } | StopTwice { line, .. } | StopNotStation { line, .. } | StopsOffPath { line } | LinePath { line }
-        | TramTrack { line } | PortStop { line } | NoWayBack { line } | NoLapBack { line } | OneWayReach { line } | OneWayNoWay { line } | OneTrackStop { line, .. } | LineSchedule { line }
-        | NeedCrossovers { line } | NoRoomForCrossovers { line, .. } | CrossoverInUse { line } | TurnbackNeeded { line } | ExactStopInUse { line, .. }
+        | TramTrack { line } | PortStop { line } | NoWayBack { line } | NoLapBack { line } | OneWayReach { line } | OneTrackStop { line, .. } | LineSchedule { line }
+        | NeedCrossovers { line } | NoRoomForCrossovers { line, .. }
         | StationInUse { line, .. } => (vec![], vec![], vec![line]),
         _ => (vec![], vec![], vec![]),
     }
@@ -160,6 +160,9 @@ impl TrackApi {
         src.touch_all();
         let t = src.take_touch();
         src.derive(&t);
+        if src.links_old {
+            src.store_linked_ends();
+        }
         if src.conns_old {
             let dropped = src.drop_cross_pairs();
             if !src.settle_old_joins().is_empty() || !dropped.is_empty() {
@@ -370,7 +373,6 @@ impl TrackApi {
             d.outer.clear();
             // T-5834: dropped crossover spots are the source game's
             d.xo_drops.clear();
-            d.legacy_ends = d.legacy_ends.iter().filter_map(|s| ids.node.get(s).copied()).collect();
             // its kept return run (a balloon loop's, an exact line's own way back), where the copy holds all of it
             d.back = src.line_back.get(l as usize).and_then(|b| b.as_ref()).and_then(|b| {
                 let stops: Option<Vec<u32>> = b.stops.iter().map(|n| want.stations.contains(n).then(|| ids.node[n])).collect();

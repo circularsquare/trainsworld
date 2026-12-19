@@ -4,6 +4,9 @@ python pipeline/fit_board.py measure JP
 python pipeline/fit_board.py measure IT --root STAGE --label "No cut"
 python pipeline/fit_board.py yes IT
 python pipeline/fit_board.py settle --before FILE
+python pipeline/fit_board.py refresh     (every country whose packs changed since its measure)
+
+trip_bands counts a country's packs on OMP_NUM_THREADS threads.
 """
 import argparse
 import csv
@@ -17,14 +20,17 @@ from pathlib import Path
 import borders
 import census_targets as census
 from shared_lock import held as lock, is_held, write_atomic
+import progress  # tools/, which shared_lock puts on the path
+import run_report
 import simbin
 import survey_targets as survey
 
 ROOT = Path(__file__).resolve().parents[1]
 BOARD = Path("tools/fitboard/fit.json")
 BAR = .4
-RANGES = {cc: region["ranges"] for region in census.read(Path(__file__).with_name("fit_ranges.json")).values()
-          for cc in region["countries"]}
+REGIONS = census.read(Path(__file__).with_name("fit_ranges.json"))
+RANGES = {cc: region["ranges"] for region in REGIONS.values() for cc in region["countries"]}
+DEFAULT_RANGES = {**REGIONS["Europe"]["ranges"], "between": [0.6, 10]}
 
 
 def records(root=ROOT):
@@ -32,21 +38,31 @@ def records(root=ROOT):
     return census.read(path)["records"] if path.exists() else []
 
 
+def default_reach(cc):
+    data = borders.load()
+    if cc not in data["commute_reach_km"]:
+        return data.get("commute_reach_default_km")
+
+
 def save(root, rows):
     for row in rows:
+        row["default_reach"] = default_reach(row["country"])
         row["held"] = bool(reasons(row))
+        row["drift"] = drift(row) if row["held"] and not row.get("error") else []
         row["ranges"] = ranges(row)
-        row["off"] = list(misses(row["live"], row["ranges"]))
+        row["off"] = list(misses(row, row["live"]))
     write_atomic(root / BOARD, json.dumps(dict(bar=BAR, records=rows), ensure_ascii=False,
                                           indent=2, allow_nan=False) + "\n")
 
 
+def comparable(row, key):
+    return key != "between" or len(row.get("packs", {})) > 1
+
+
 def ranges(row):
-    if row["live"].get("trips", {}).get("real") is not None:
-        return {}
-    return {key: bounds for key, bounds in RANGES.get(row["country"], {}).items()
-            if row["live"].get(key, {}).get("real") is None
-            and not (key == "between" and len(row.get("packs", {})) == 1)}
+    bounds = DEFAULT_RANGES | RANGES.get(row["country"], {})
+    return {key: bounds[key] for key, number in row["live"].items()
+            if key in bounds and number["real"] is None and comparable(row, key)}
 
 
 def interval(number, fallback=None):
@@ -54,15 +70,18 @@ def interval(number, fallback=None):
     if real is None:
         return fallback
     if real:
-        return real, float("inf") if number["lower_bound"] else real
+        return {"national": (real, real), "at least": (real, float("inf")), "at most": (0, real)}[number["kind"]]
 
 
 def off(number, fallback=None):
     if not number or not (bounds := interval(number, fallback)):
         return False
-    low, high = bounds
+    return outside(number["model"], *bounds)
+
+
+def outside(value, low, high):
     # Keep decimal endpoints inclusive even for products like 11.1 × 1.4.
-    model, low, high, bar = (Decimal(str(value)) for value in (number["model"], low, high, BAR))
+    model, low, high, bar = (Decimal(str(v)) for v in (value, low, high, BAR))
     return model < low * (1 - bar) or model > high * (1 + bar)
 
 
@@ -73,16 +92,27 @@ def ratio(row, key):
         return None
     low, high = bounds
     model = number["model"]
-    reference = number["real"] or min(high, max(low, model))
-    return model / reference
+    reference = min(high, max(low, model))
+    return model / reference if reference else None
 
 
-def misses(numbers, targets):
+def misses(row, numbers):
+    targets = ranges(row)
     for key, number in numbers.items():
-        if key == "trips" and number["real"] is None and key not in targets:
+        if not comparable(row, key):
+            continue
+        if number["real"] is None and key not in targets:
             yield "no survey"
         elif off(number, targets.get(key)):
             yield key
+
+
+def drift(row):
+    trips = row["live"].get("trips", {})
+    if trips.get("real") is not None and trips.get("kind") == "national":
+        return []
+    return [key for key, previous in row.get("approved", {}).get("models", {}).items()
+            if key in row["live"] and comparable(row, key) and outside(row["live"][key]["model"], previous, previous)]
 
 
 def reasons(row):
@@ -92,9 +122,10 @@ def reasons(row):
         return [row["error"]]
     switched = row.get("chosen") and not row.get("accepted_chosen", row["chosen"])
     baseline = {} if switched else row["accepted"]
-    targets = ranges(row)
-    accepted = set(misses(baseline, targets))
-    return [key for key in misses(row["live"], targets) if key not in accepted]
+    accepted = set(misses(row, baseline))
+    why = [key for key in misses(row, row["live"]) if key not in accepted]
+    why.extend(f"{key} moved more than {BAR:.0%} since approval" for key in drift(row))
+    return why
 
 
 def held(root=ROOT):
@@ -107,9 +138,24 @@ def accept(row):
 
 
 def update(rows, row):
-    old = next((r for r in rows if (r["country"], r["state"]) == (row["country"], row["state"])), None)
+    def key(r):
+        base = r["country"], r["state"]
+        return base + (r.get("packs_reach"),) if r["state"] == "candidate" else base
+
+    old = next((r for r in rows if key(r) == key(row)), None)
     if row["state"] == "live":
-        baseline = old or {}
+        # A failed first attempt has no baseline. A failed refresh retains its last good measurement.
+        baseline = old if old and old.get("live") else {}
+        if "approved" in baseline:
+            row["approved"] = baseline["approved"]
+        if baseline and baseline["packs"] != row["packs"]:
+            # packs_reach is copied only when the baseline has it: a row measured before it existed
+            # has no record of its packs' own reach, and the page says so rather than guess.
+            row["before"] = {k: baseline.get(k) for k in ("live", "measured", "reach", "chosen", "label")}
+            if "packs_reach" in baseline:
+                row["before"]["packs_reach"] = baseline["packs_reach"]
+        elif old and "before" in old:
+            row["before"] = old["before"]
         row["accepted"] = baseline.get("accepted", {} if row.get("chosen") else row["live"])
         row["accepted_chosen"] = baseline.get("accepted_chosen", baseline.get("chosen", False))
         if not reasons(row):
@@ -127,12 +173,14 @@ def yes(cc, root=ROOT):
             if row.get("error"):
                 raise ValueError(row["error"])
             accept(row)
+            row["approved"] = dict(at=datetime.now(timezone.utc).isoformat(),
+                                   models={key: n["model"] for key, n in row["live"].items()})
             save(root, rows)
             return
     raise ValueError(f"no live measure for {cc}")
 
 
-def geography(cc, root=ROOT, *, window=False):
+def geography(cc, root=ROOT, *, window=False, ids=None):
     data = survey.load()
     starts = [r for r in data["targets"] if r["country"] == cc and not r.get("region")
               and r["scope"] != "international" and r["band"][0] == 0]
@@ -141,25 +189,28 @@ def geography(cc, root=ROOT, *, window=False):
         first, = starts
         scope, card = first["scope"], data["sources"][first["source"]]
     # A changed registry must still be stampable so the measurement can report a stale census.
-    ids = census.registered(cc, root)
+    if ids is None:
+        ids = census.registered(cc, root)
     target = None
-    if starts or (census.HERE / f"{cc.lower()}.json").exists():
+    if (census.HERE / f"{cc.lower()}.json").exists():
         target = census.target_data(cc) if window else census.load(cc, root)
-    bank = next(r for r in census.read(census.RAW / "t562/worldbank_NY.GDP.PCAP.PP.KD.json")[1]
-                if r["country"]["id"] == cc)
+    if window and target is None:
+        return ids, target, scope, card, None
+    bank = next((r for r in census.read(census.RAW / "t562/worldbank_NY.GDP.PCAP.PP.KD.json")[1]
+                 if r["country"]["id"] == cc), None)
     if target is None:
         if not ids and not window:
             raise ValueError(f"{cc}: no registered packs")
         return ids, target, scope, card, bank
-    area = card.get("area", target["area"])
+    area = card.get("area", target.get("area"))
     # Hand-built metros can have census flows but no plan units. Overseas territories
     # share a registry country with the mainland but have their own ISO3 codes.
-    mapped = {pid for pair in target["pairs"] for pid in pair.split(">")}
+    mapped = {pid for pair in target.get("pairs", ()) for pid in pair.split(">")}
 
     def inside(pid):
         if not area:
             return True
-        units = census.pack_units(pid, bank["countryiso3code"])
+        units = census.pack_units(pid, bank["countryiso3code"]) if bank else []
         if not units:
             return pid in mapped and "area" not in card
         return all(u.startswith(tuple(area)) for u in units)
@@ -197,7 +248,7 @@ def traits(cc, bank, headers, folder):
         cars = {int(r["TIME_PERIOD"]): float(r["OBS_VALUE"]) for r in csv.DictReader(f)
                 if r["geo"].replace("UK", "GB") == cc and r["OBS_VALUE"]}
     year = min(cars, key=lambda y: abs(y - 2019), default=None)
-    return dict(gdp=bank["value"], gdp_year=bank["date"], dense=dense / total,
+    return dict(gdp=bank and bank["value"], gdp_year=bank and bank["date"], dense=dense / total,
                 cars=cars.get(year), cars_year=year)
 
 
@@ -240,32 +291,47 @@ def numbers(cc, doc, scope, card, target, population, model, ids):
         raise ValueError(f"{cc}: trip bands cover a different area")
     edges = survey.edges_of(doc["bands"])
     game = survey.counts(doc, cc)[scope or "both"]["per_resident"]["total"]
-    trips = far = None
-    if scope:
-        tiles = survey.tiling(survey.rows(cc, scope, edges=edges, day=doc["day"]))
-        split = [r["band"][0] for r in tiles].index(10)
-        real = [r["value"] for r in tiles]
-        trips = sum(real)
-        far = sum(real[split:]) / trips if trips else None
-    source = dict(source=card.get("name"), year=card.get("year"), lower_bound=False)
+    data = survey.load()
+
+    def figures(scope, region=None):
+        tiles = survey.tiling(survey.rows(cc, scope, edges=edges, day=doc["day"], region=region, data=data))
+        trips = sum(r["value"] for r in tiles)
+        kind = "at least" if all(r["bound"] == "floor" for r in tiles) else "national"
+        far = None
+        if trips and kind == "national" and any(r["band"][0] == 10 for r in tiles):
+            far = sum(r["value"] for r in tiles if r["band"][0] >= 10) / trips
+        return trips, far, kind
+
+    trips, far, kind = figures(scope) if scope else (None, None, None)
+    cities = [dict(place=place, real=figures(local_scope, place)[0], source=local["name"], year=local["year"])
+              for place, local_scope, local in survey.regions(cc, data=data)]
+    source = dict(source=card.get("name"), year=card.get("year"))
     census_data = target or {}
-    return dict(trips=dict(real=trips, model=sum(game), **source),
-                far=dict(real=far, model=sum(game[edges.index(10):]) / sum(game), **source),
-                between=dict(real=100 * census.between(cc, ids, target=target) / population if target else None,
-                             model=100 * model / population, source=census_data.get("source"),
-                             year=census_data.get("year"), lower_bound=census_data.get("lower_bound", False)))
+    between = (100 * census.between(cc, ids, target=target) / population if "pairs" in census_data
+               else census_data.get("per_100"))
+    return dict(trips=dict(real=trips, model=sum(game), kind=kind, cities=cities, **source),
+                far=dict(real=far, model=sum(game[edges.index(10):]) / sum(game),
+                         kind=kind if far is not None else None, **source),
+                between=dict(real=between, model=100 * model / population, source=census_data.get("source"),
+                             year=census_data.get("year"),
+                             kind=census_data.get("kind", "national") if between is not None else None))
 
 
 def pack_headers(folder, ids):
     return {pid: census.read(folder / f"{pid}.json") for pid in ids}
 
 
-def uses_reach(headers, reach):
+def reach_of(headers):
     curves = [h["gravity"] for h in headers.values()]
     # Never-joined islands have no cut to remove and keep their old curves.
     joined = [g for g in curves if g.get("joint")]
-    return reach is not None and all(g.get("decay_km") == reach and g.get("decay_pow") == 1
-                                     and not g.get("decay_flat_km") for g in joined or curves)
+    reaches = {g.get("decay_km") if g.get("decay_pow") == 1 and not g.get("decay_flat_km")
+               and g.get("border_factor", 1) == 1 else None for g in joined or curves}
+    return reaches.pop() if len(reaches) == 1 else None
+
+
+def uses_reach(headers, reach):
+    return reach is not None and reach_of(headers) == reach
 
 
 def measure(cc, root=ROOT, *, candidate=None, label="", binary=None, bands=None):
@@ -276,9 +342,7 @@ def measure(cc, root=ROOT, *, candidate=None, label="", binary=None, bands=None)
     packs = stamps(folder, ids)
     headers = pack_headers(folder, ids)
     reach = borders.commute_reach(cc)
-    chosen = uses_reach(headers, reach)
-    if candidate and not bands and not chosen:
-        raise ValueError(f"{cc}: candidate does not use the chosen reach of {reach} km")
+    packs_reach = reach if bands else reach_of(headers)
     report = candidate / "report.json" if candidate else None
     model = commuters(folder, ids, report if report and report.exists() else None)
     doc = census.read(bands) if bands else trip_bands(root, folder, ids, binary)
@@ -287,21 +351,27 @@ def measure(cc, root=ROOT, *, candidate=None, label="", binary=None, bands=None)
     axes = traits(cc, bank, headers, folder)
     if packs != stamps(folder, ids):
         raise ValueError(f"{cc}: packs changed during measurement")
-    return dict(country=cc, name=card.get("area_name", bank["country"]["value"]),
-                state="candidate" if candidate else "live", label=label, reach=reach, chosen=chosen or bool(bands),
-                measured=datetime.now(timezone.utc).isoformat(timespec="seconds"),
+    return dict(country=cc, name=card.get("area_name") or (bank["country"]["value"] if bank else cc),
+                state="candidate" if candidate else "live", label=label, reach=reach, packs_reach=packs_reach,
+                chosen=reach is not None and packs_reach == reach,
+                measured=datetime.now(timezone.utc).isoformat(),
                 packs=dict.fromkeys(ids) if bands else packs,
                 live=live, traits=axes)
 
 
-def country_stamps(root):
+def country_stamps(root, only=None):
     result = {}
-    for row in records(root):
-        if row["state"] != "live":
+    countries = {r["country"]: [] for r in records(root) if r["state"] == "live"}
+    registry = root / "app/src/game/registry.json"
+    if registry.exists():
+        for city in census.read(registry)["cities"]:
+            if cc := city.get("country"):
+                countries.setdefault(cc, []).append(city["id"])
+    for cc, registered in countries.items():
+        if only is not None and cc not in only:
             continue
-        cc = row["country"]
         try:
-            ids = geography(cc, root, window=True)[0]
+            ids = geography(cc, root, window=True, ids=registered)[0]
             result[cc] = stamps(root / "data/packs", ids, window=True)
         except (Exception, SystemExit):
             # A persistent input error belongs to the freeze, not every job between freezes.
@@ -309,13 +379,13 @@ def country_stamps(root):
     return result
 
 
-def write_stamps(root, path):
-    write_atomic(path, json.dumps(country_stamps(root)))
+def write_stamps(root, path, only=None):
+    write_atomic(path, json.dumps(country_stamps(root, only)))
 
 
-def settle(root, before):
+def settle(root, before, only=None):
     start = census.read(before)
-    own = {cc for cc, packs in country_stamps(root).items() if start.get(cc) != packs}
+    own = {cc for cc, packs in country_stamps(root, only).items() if start.get(cc) != packs}
     holds = measure_stale(root, only=own)
     return {"fit_measured": sorted(own), "fit_held_job": sorted(own & holds.keys())}
 
@@ -327,15 +397,14 @@ def held_words(rows):
 def measure_stale(root=ROOT, only=None, *, sim=None, target=None):
     rows = records(root)
     folder = root / "data/packs"
-    measured, errors = [], {}
+    measured, errors, stale = [], {}, []
     options = {}
-    for row in rows:
-        cc = row["country"]
-        if row["state"] != "live" or (only is not None and cc not in only):
-            continue
+    live = {r["country"]: r for r in rows if r["state"] == "live"}
+    for cc in live if only is None else sorted(only):
+        run_report.check_stop()
         try:
             # The window compares individual files, finer than the board's compact pack stamps.
-            if only is None and not row.get("error"):
+            if only is None and not (row := live[cc]).get("error"):
                 ids = geography(cc, root)[0]
                 if row["packs"] == stamps(folder, ids):
                     reach = borders.commute_reach(cc)
@@ -343,20 +412,36 @@ def measure_stale(root=ROOT, only=None, *, sim=None, target=None):
                         chosen = uses_reach(pack_headers(folder, ids), reach)
                         measured.append(dict(row, reach=reach, chosen=chosen))
                     continue
-            if sim and not options:
-                options["binary"] = build_trip_bands(root, sim, target)
-            measured.append(measure(cc, root, **options))
+            stale.append(cc)
         except (Exception, SystemExit) as exc:
             errors[cc] = f"{cc}: {exc}"
-    if measured or errors or any(row.get("ranges") != ranges(row) for row in rows):
+    with progress.Progress("fit board measuring", total=len(stale)) as status:
+        for cc in stale:
+            run_report.check_stop()
+            status.step(cc)
+            try:
+                if sim and not options:
+                    options["binary"] = build_trip_bands(root, sim, target)
+                measured.append(measure(cc, root, **options))
+            except (Exception, SystemExit) as exc:
+                errors[cc] = f"{cc}: {exc}"
+    run_report.check_stop()
+    if measured or errors or any(row.get("ranges") != ranges(row) or
+                                 row.get("default_reach") != default_reach(row["country"])
+                                 for row in rows):
         # Keep approvals made while trip_bands was running.
         with lock("registry", "fit board refresh", root=root):
             rows = records(root)
             for row in measured:
                 update(rows, row)
-            for row in rows:
-                if row["state"] == "live" and row["country"] in errors:
-                    row["error"] = errors[row["country"]]
+            current = {r["country"]: r for r in rows if r["state"] == "live"}
+            for cc, error in errors.items():
+                if cc in current:
+                    current[cc]["error"] = error
+                else:
+                    rows.append(dict(country=cc, state="live", name=cc, reach=borders.commute_reach(cc),
+                                     measured=datetime.now(timezone.utc).isoformat(),
+                                     chosen=False, live={}, traits={}, packs={}, accepted={}, error=error))
             save(root, rows)
     return held_words(rows)
 
@@ -372,7 +457,14 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__)
     commands = parser.add_subparsers(required=True, dest="command")
     commands.add_parser("yes").add_argument("cc", type=str.upper)
-    commands.add_parser("settle").add_argument("--before", type=Path, required=True)
+    commands.add_parser("refresh")
+    for name in ("stamps", "settle"):
+        sub = commands.add_parser(name)
+        sub.add_argument("--countries", type=lambda s: set(s.split(",")))
+        if name == "stamps":
+            sub.add_argument("path", type=Path)
+        else:
+            sub.add_argument("--before", type=Path, required=True)
     m = commands.add_parser("measure")
     m.add_argument("cc", nargs="+", type=str.upper)
     m.add_argument("--root", type=Path, help="candidate solve root")
@@ -380,8 +472,13 @@ def main():
     m.add_argument("--binary", type=Path, help="already built trip_bands")
     m.add_argument("--bands", type=Path, help="archived candidate trip_bands JSON")
     args = parser.parse_args()
+    if args.command == "stamps":
+        return write_stamps(ROOT, args.path, args.countries)
     if args.command == "settle":
-        print("RESULT " + json.dumps(settle(ROOT, args.before)), flush=True)
+        print("RESULT " + json.dumps(settle(ROOT, args.before, args.countries)), flush=True)
+        return
+    if args.command == "refresh":
+        print("RESULT " + json.dumps({"fit_held": sorted(measure_stale(ROOT))}), flush=True)
         return
     if args.command == "yes":
         import freeze

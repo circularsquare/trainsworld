@@ -104,7 +104,11 @@ Web first, so it can be shared as a link.
   Other network textures are kept, written only in the rows whose data changed (T-4262); the pick grids are
   carried over through the same runs instead of built again (T-1030), their old items renumbered by the runs
   themselves and each edit's new segments put in a small grid of their own (the small grids merged into one past
-  eight, T-4284), so a carry costs the runs and that edit's segments, never a pass over every segment. The snap grids (`map/snapIndex.ts`) are the
+  eight, T-4284), so a carry costs the runs and that edit's segments, never a pass over every segment.
+  Whole pick levels build in timer slices sharing about 4 ms per task. After a load or re-anchor the previous
+  levels warm first, or the coarsest on a fresh load. Until the requested level is ready, picks use the nearest
+  completed coarser level or scan the segments. Snap grids build synchronously because some readers need
+  immediate candidates for every mark. The snap grids (`map/snapIndex.ts`) are the
   last ones with the edges and nodes an edit changed laid over them, found from the network's changed edges
   (`mergeNet`'s `edgeStep`, a patch's edges) and the worlds' diffs; past 4096 laid over, built whole [T-4284].
   Anything that cannot be taken as changes (a load, a new draw anchor, a mismatch) goes whole;
@@ -125,7 +129,12 @@ Web first, so it can be shared as a link.
   profiles; a state built at another draw anchor, or one with no trips to wait for (`noTrips`), is
   taken at once. **Previews go before an edit's follow-up** [T-1407]: after applying an edit the
   worker answers the track previews and station checks asked meanwhile, then builds and posts its
-  state, trips and boarding hour and answers it (`later` in the clock worker). **A service edit's loads
+  state, trips and boarding hour and answers it (`later` in the clock worker). The station tool asks
+  for a track hover check after the input that came with the move and waits until its last queued
+  or active click finishes, even on refusal [T-6763]. A station check goes
+  behind a waiting edit. If the edit changed the world, the worker answers the outdated check
+  without running it. A refused edit still gets the full check [T-4442]. Follow-up timers yield
+  to queued edits unless the first edit itself needs that state [T-6713]. **A service edit's loads
   can follow** [T-3655]: a count or headway edit takes one step of the boarding account (3 lines)
   first; with lines it changed still to redo (T-4240: lines out of date for new riders alone never hold an edit), its state, its trips without loads and its answer go, the steps go
   on (8 ms of them a task), and the last sends the hour's trips with loads, which the page waits for. These steps, and
@@ -133,9 +142,13 @@ Web first, so it can be shared as a link.
   the other kinds of day follow in the steps after, whose last sends the hours again; the page waits for the first
   before drawing the staged state (`loadsFollow`; a state a newer one replaced goes in with that one;
   past 2 s it is drawn without loads until they come). A full state is built
-  a piece a task outside the message queue, about 0.1 s each on the biggest saves (`stateSteps`,
-  `networkSteps`: the rows, the network in a few pieces, then its post with the trips, never split),
-  previews answered between them; any other message, or a full state sent when fetched ground or streets reprice the
+  one piece per task outside the message queue when a network is posted and the anchor is steady.
+  The rows take four pieces (the complete row read, run tables, marks and track, then the remaining
+  state). The network follows in pieces, with its post and trips kept together (`stateSteps`, `networkSteps`).
+  On a first build that reaches `BUSY_MS` by the station step, the worker sends `trackAhead`.
+  The first build reads run tables and station complexes after the station step, just before drawing lines.
+  A page with no world or no stations draws it until the first full state replaces it.
+  Previews and eligible edits can go between pieces. Any other message, or a full state sent when fetched ground or streets reprice the
   blueprint, runs what is left first (for that state, begun again on the new model; a held one stays held), so nothing
   else sees the model ahead of its state and an edit's answer comes with the first world holding it (the page splits a
   paid edit's charge by it). **Every message kind has its answer to a waiting follow-up** [T-4272, T-4281]: the page's
@@ -178,29 +191,31 @@ Web first, so it can be shared as a link.
   (`pendingSent`, which every edit passes once), so no edit has two. Its guess is read from the op there
   (game/editGuess.ts, one part per kind of edit as the word has; an undo's from the network before the edit it takes
   back), joined with what the caller drew at the click with `ahead()` (only what the op cannot say: the station tool's
-  ghost, a drag's preview, a price the panel quoted). The entry is armed by its word (whose parts replace the guess's;
-  a part it has nothing for is done at once, so a panel edit never waits for a network; the word says when no network
-  follows, a service edit's or a rename's, and its map part is done then) and dropped in the frame a refusal lands. An
-  armed entry no state clears goes after 30 s, with a warning (a backstop). An undo is not drawn ahead across a move of
+  ghost, a drag's preview, a price the panel quoted). The worker's word arms the entry and replaces the parts it
+  supplies. When the word says no network follows, as for a service edit, the map part is done. A refusal drops
+  the entry in the same frame. Each entry keeps the draw anchor of its positions and shifts them to the current
+  anchor before drawing or merging new parts [T-6773].
+  An undo is not drawn ahead across a move of
   the draw anchor, nor after an edit an undo would not take back whole (a construct, a new line or copy: the word says
   `noUndo`). **Money at the click** [T-4181]: a price is shown only when it is the charge exactly (a worker quote for
-  the world drawn, with no other edit out: Construct all and Construct line from their quotes, Rebuild, upgrades and
+  the world drawn, with no other edit out: Construct all, line and piece from their quotes, Rebuild, upgrades and
   passages from the panel's), else the cash moves with the word's charge (0 for a free edit); an edit the cash cannot
-  pay, by its price or the least it costs, shows nothing, since the worker refuses it. **Message order says what a state holds**: every state
-  posted after a word was built after that edit (`later` starts again behind an edit; a stop click's rows go before the
-  next apply), so an entry's map part goes with the first network taken that *arrived* after its word, its panel part
-  with the first rows or state, its cost with the first money, cash or state (a state held for its trips keeps its
-  arrival place). **The map the tools click on is patched right after each edit** [T-4214 stage C]: with an edit's word the worker
+  pay shows nothing. Without a quote, the track estimate can suppress a likely refusal on the map but never changes the cash. **The worker numbers edits and outside changes** [T-6766].
+  Each state keeps the number at the start of its row read, even if more changes happen before it goes out.
+  Through that number, the network clears each entry's map part, rows clear its panel part and money clears its cost.
+  **The map the tools click on is patched right after each edit** [T-4214 stage C]: with an edit's word the worker
   sends the records the edits since its last state read touched (`peek_touched`), read as that state will read them:
   edge and node rows, each live edge's points and the ids gone, and any other station whose shown name they moved (a complex
   joined, split or named after another station; T-4271) (workers/clockPatch.ts; a few ms, at most `PATCH_MAX`
-  2,000 records). The page lays them on the map the tools pick on, which only the tools read: a world of
-  its own (map/clickMap.ts `clickWorld`: the last state's rows with the patch in, its lines, money and marks as they
-  were; workers/clockClient.ts `takePatch`) and the drawn network's edge points with their snap grid (`clickNet`; its
-  strokes, stations and marks stay the drawn ones). `world`, which the panels, layers and money follow, waits for the
-  state: setting it for a patch ran all of them twice per edit (79 ms for a station on New York's save). Whatever reads
-  `clickNet` reads `clickWorld`; whatever reads the renderer's network reads `world`. A state taken drops the patches that arrived before it and lays later ones on it again; a network set
-  does the same for the points. A line whose path the edits moved with its stops as they were (a station on its track,
+  2,000 records). Each patch lives on its waiting entry in game/pending.ts. In map/clickMap.ts, `clickWorld`
+  starts with the last state's rows and applies the patches newer than those rows in change order. It reuses
+  that view until the state or waiting rows change. `clickNet` takes points and their snap grid from the same
+  entries over the drawn network, whose strokes, stations and marks stay as drawn. Rows and points stop using
+  a patch independently as each catches up to its number. The panels, layers and money follow `world`, which
+  waits for the state so they run only once per edit.
+  The patch compares the fields it sends against the page for each line noted since the
+  last read, consulting line stamps only when services are owed and a line has return stops.
+  A line whose path the edits moved with its stops as they were (a station on its track,
   track it runs over gone) comes with its paths, laid on its row so the edges say what runs on them [T-4214 stage A].
   None is sent when a line is new, gone, starts or stops running or stops elsewhere, for a service edit or a rename, when
   everything was touched (a load), past the cap, or with the draw anchor moving. Ground that lands outside an edit (a
@@ -211,12 +226,14 @@ Web first, so it can be shared as a link.
   last read, as a read whose state was dropped for an edit between its pieces leaves the page its patches [T-4363].
   A station or delete clicked on the map (`edit`'s "click") whose edit was patched and cost nothing is answered right
   after its word; any other edit once `world` holds it, as before; a paid one after its state, whose world its money's
-  split is read off. **A station or a track delete is applied from what it touches** [T-4272]: a station placed or removed,
-  or track deleted, is applied and checked where it lands (the edit, its geometry, crossings and platforms), charged no
+  split is read off. **Blueprint track, stations and track deletes are applied from what they touch** [T-4272, T-6559]. Each click is applied and checked where it lands (the edit, its geometry, crossings and platforms), charged no
   construction (it builds nothing: a split's or a join's re-pricing is no purchase) and never refused for money; it goes
-  on the undo history and is answered at once, its services owed (`commit_local`). Rail stop and route edits can owe
-  services the same way. Rows can answer edits immediately. If the follow-up builds a network and the work can move
-  running trains, it posts the network without trips first [T-6462]. The stop list, directions, loop and path reflect
+  on the undo history and is answered at once (`commit_local`). Services follow the answer. When nothing running trains
+  read changed, trips and boarding stay as they were. Track under a running line's end platform counts even in
+  blueprint because the train must stand on built track. Rail stop and route edits can owe services the same way. Rows can answer edits immediately.
+  When train work can move running trains, only a follow-up with a stop click posts the network without trips first
+  [T-6462, T-6675]. Station and delete clicks show their map patches and wait for train work before the full update.
+  Patches and rows share each owed line's stored stop service for that click. The stop list, directions, loop and path reflect
   the edit. Stop times stay blank while the old trains and round trip remain visible. Only a state with trips requires
   services to be ready (`?patch=check`). The follow-up works them out in five pieces
   (`settle_owed_step`: the trains running noted where they are, the weekdays' services
@@ -241,10 +258,13 @@ Web first, so it can be shared as a link.
   stops). The client's rows the worker's changes are posted against are never patched. **Clicks wait for the
   map** [T-4214]: a click on the map with a tool (a tap, the touch bar's confirm) made while an edit sent before it is not
   yet in the map the tools pick on waits, the tool's tag showing the spinner after 0.3 s, and is carried out at the same
-  map spot once every such edit's patch is laid on or its network set (the same message order; game/pending.ts
-  `editsOut`, map/toolWait.ts); waiting clicks go in order, each after the edits the one before sent. Every edit sent arms it (panels, drags and keys too, which never wait themselves); a click counts from the moment
-  it is made until its tool has sent (a delete's question); a refusal ends the wait, and so does a
-  word saying no network follows (a service edit, a rename, a fare or loan edit). **A track run's next segment never waits** [T-4214 stage D]: it is sent at its
+  map spot once every such edit's patch is laid on or its network set (game/pending.ts
+  `editsOut`, map/toolWait.ts). The wait is read from the same entries, including edits with no drawing.
+  Waiting clicks go in order, each after the edits the one before sent. Edits from panels, drags and keys also
+  hold up clicks, though they never wait themselves. A click counts from the moment
+  it is made until its tool has sent (a delete's question). A refusal, a word saying no network follows or an
+  abandoned network build ends the wait for that edit. If the model cannot recover, all waiting clicks are dropped.
+  **A track run's next segment never waits** [T-4214 stage D]: it is sent at its
   own click from the end of the one before, named by that edit (`RouteEnd` "endOf"), which the worker reads at the apply
   as the node that edit's route ended at (workers/clockRunEnds.ts; edits apply in arrival order); a segment from the end
   of an edit refused or never applied is refused with nothing to say, and the page draws the run on from the refused
@@ -255,23 +275,21 @@ Web first, so it can be shared as a link.
   meanwhile (the toolbar, its keys, a panel's tool button, leaving a tool) waits its turn behind the waiting clicks, as
   do Enter, the touch bar's stop ending a run and a station kind pick, so each click goes with the tool and station kind
   it was made with (game/ui.ts `inClickOrder`). A waiting click is dropped when its spot has left the
-  screen, on Escape or a load, and carried out on the map as it is after 5 s. Undo and redo wait for it as
+  screen, on Escape or a load. Undo and redo wait for it as
   for stop clicks. Every edit carries the game stamp, so one made before a load or a restart is refused. **A station is
   sent at its click** [T-4214 stage A]: with no name and a ticket, its name (the page's lookup, after the next paint) as
   "stationName" once found; the worker gives it to the station edit if that is still queued, else names the stations
   that edit placed outside the undo history, in the state its follow-up sends (workers/clockNames.ts). The tools' map
-  takes that name with the next edit's patch, or from a patch of its own a task later when none comes first, so an edit
-  queued behind the name does not wait for its patch [T-4442]. Undo and redo
+  takes that name immediately in a patch of the nodes touched since the last read. This keeps complex names current
+  without rebuilding lines or rails ahead of the next click [T-6675]. Undo and redo
   wait for names still being looked up. The station tool's check and the delete question's trial of a removal leave
   the services as they are (`trial_light`), and the removal's trial goes ahead of a follow-up as previews do.
-  **What is drawn ahead is the tools' map's** [T-4214 stage E]: at its word (its patch laid first) a track segment's
-  stand-in becomes the patch's new edges, by id, drawn with the look their rows give (`Show.pieces`), and a station's box
-  is laid on its node in that map as its ghost's is (map/stationTool.ts `placedBox`; a station clicked before its ghost's
-  verdict shows the ghost's box until then). An edge hidden ahead that the drawn network, or a piece drawn ahead, holds
-  only as part of an edge since cut (the far half of an edge a station just split, a piece trimmed or joined) hides that
-  whole edge and draws the tools' map's edges lying on it that stay (map/clickMap.ts `openUnder`: within 1.5 m and 3 m
-  of height of it; a piece gone from that map is opened the same way). The lines on an edge so opened are not drawn
-  until the network. The renderer draws the list (map/lineAhead.ts): a line drawn ahead on its own segments it keeps and
+  **Drawing and picking share the pending edits** [T-4214 stage E, T-6781]. Each edit keeps its patch in
+  game/pending.ts. Outside changes such as re-pricing have their own entries. At the drawn anchor, later patches
+  replace earlier ones by edge id. The tools use their points and rails. The map hides removed edges and draws new
+  or reshaped track from the patch's own points, row and rails. Lines on reshaped track wait for the network.
+  Where the points match, the word restyles the drawn track and its lines together. A station's ghost box gives
+  way to the box on the patched node (map/stationTool.ts `placedBox`). The renderer draws the list (map/lineAhead.ts): a line drawn ahead on its own segments it keeps and
   the track's in its colour on the edges it gained, its network strokes off by a per-line texture; edges off by a
   per-edge texture, or redrawn with their new look; station boxes by a second draw of the station shader; a deleted
   line's colour transparent (a new line's colour drawn opaque past the network's ones). **Pieces** [T-4148]: a track type
@@ -279,12 +297,13 @@ Web first, so it can be shared as a link.
   chevrons are drawn again without those on the edges it names, with the new ones laid on the strokes of those it sets; a
   switched off station is drawn from its flags changed; Double up's new pair comes with the word (`pieces`: the model's
   own points, drawn as blueprint). A guess sent waits for its
-  answer however long its ground takes (a 120 s backstop); one never sent goes after 15 s. Drawing a rail line's changed
+  answer however long its ground takes. Only an unsent guess expires after 15 s. Drawing a rail line's changed
   path ahead of the calculated network (both at a stop click and from the worker's word) is off behind `LINE_PATH_AHEAD`
   (`map/lineAhead.ts`, T-6075), so stop clicks and stop removals wait for the calculated network; `clickPath` (a dry run
   of `toggle_stop` asked while the pointer is over a station and again behind each click, since the worker answers in
-  message order [T-4147, T-4097]) still feeds the hover tag's insert tier and reversal station. The line panel's Delete
-  line still hides the line at the click (`edges: null`). The network follows in pieces, ahead of train work that can
+  message order [T-4147, T-4097]) feeds the hover tag's insert tier and reversal station and the ghost band over
+  the path. Shift over track uses `viaPath` for the band. The line panel's Delete
+  line still hides the line at the click (`edges: null`). For a stop click the network follows in pieces, ahead of train work that can
   move running trains. A click arriving between pieces goes ahead and shares the final state and trips [T-4463, T-6462].
   While a stop click is unanswered, the client holds reads other than the line tool's
   (`STOP_READS`) and releases them as soon as it is answered. The clicked marker is drawn
@@ -332,7 +351,10 @@ Web first, so it can be shared as a link.
   the like), and in the regions those lie in: the world split into regions of at most 64 stations
   (`workers/regions.ts`, a quadtree that is a function of the station set). No other record is visited [T-4291]. A rows
   state with many regions dirty does those of the edit and the view first and leaves the rest for the next read. A noted
-  line whose stamp (everything the worker reads of it) is unchanged is left off the list (T-4113). A load and a repricing for
+  line whose stamp (everything the worker reads of it) is unchanged is left off the list (T-4113).
+  An interruptible full state stamps noted lines in slices before reading rows so a queued edit can go first.
+  Peeks and the read reuse those stamps and drawn rows while the kept money's generation and the noted list
+  still match, finishing any lines left [T-6760]. A load and a repricing for
   water or terrain still look at every record. Each read goes in a numbered log of the ids whose rows
   changed or went (`workers/rowLog.ts`): the post sends the rows the reads since the page's last state changed, and the
   lists, the platforms' tracks and line counts (`platformLines.ts`), the line ends and each edge's drawn points kept beside
@@ -350,7 +372,7 @@ Web first, so it can be shared as a link.
   last before the alike end, the edges an edit touched counted unlike), only the samples and bends there are taken
   again (`run_samples`, including both adjoining bend intervals) and the rest kept, after the stretch moved along the track by the
   run's length change (a few mm for a station on its track); a run is sampled whole once those changes add up
-  past 5 cm (`DRIFT_MAX_M`), when the count of samples changes, or with no stretch known [T-4281, T-4149]. Each rail line's drawn rows (`line_polylines`) are kept per line in the worker and read again only for the lines whose row changed in the reads since. That includes every noted line whose rows moved, because a line's stamp hashes them; a line the sim does not note is caught only by the dev sweep's compare. A whole read reads them all, and the dev invariant sweep compares them with a fresh read [T-5853]. Each state names what it holds that the last one posted did not (`ClockState.touched`: the rows
+  past 5 cm (`DRIFT_MAX_M`), when the count of samples changes, or with no stretch known [T-4281, T-4149]. Each rail line's drawn rows (`line_polylines`) are kept per line in the worker and read again only for the lines whose row changed in the reads since. That includes every noted line whose rows moved, because a line's stamp hashes them; a line the sim does not note is caught only by the dev sweep's compare. An incremental read reuses the drawn rows it just stamped for listed lines [T-6750]. A whole read reads them all, and the dev invariant sweep compares them with a fresh read [T-5853]. Each state names what it holds that the last one posted did not (`ClockState.touched`: the rows
   changed or gone, the lines whose run samples or bends differ from the last network's, compared only for
   the lines sampled again, and those whose phase tables differ from the last posted, T-4280), the one list a
   reader patches by (T-4149). The
@@ -492,6 +514,9 @@ Web first, so it can be shared as a link.
   a time; a newer request replaces one waiting on the main thread and marks the one in flight
   unwanted (`previewStale`, outside the worker's queue), which is answered at once if it has not
   started or is waiting for water masks; the end of a run (Esc, another tool) and of a drag drop both.
+  While trips calculate, the clock worker rests between previews for twice the preview time
+  (50–250 ms, T-4142). Street and real network snaps keep only the usual 16 ms between starts
+  when the ghost needs the answer to move.
   The router worker's route search and fit stop at their next look (every 20,000 states, every 25 ms)
   when a newer route is asked or the pointer leaves real track.
 - **Edits never queue behind polling** [T-3801, `ClockClient.query`]: the clock worker answers its messages one at
@@ -501,10 +526,11 @@ Web first, so it can be shared as a link.
   a time, and after each answer the next waits twice the worker's own time for it (at most 3 s), so repeats take at
   most a third of the worker. A panel's first ask since it opened or changed target (`fresh`, `useFirstAsk`, T-5631)
   goes at once, whichever panel was open before; its later asks are repeats, answered yet or not. Reads asked as the
-  pointer moves (`clickPath`, `platformReach`) share one slot (`pointerRead`, `workers/oneRead.ts`): one in
-  the worker, the newest waiting on the page, so an edit waits behind at most one of them. Each `platformReach`
-  read checks one button. The page asks about the hovered button first, then the others one at a time while
-  the pointer stays over that station's buttons. The target for
+  pointer moves (`clickPath`, `viaPath`, `platformReach`) share one slot (`pointerRead`, `workers/oneRead.ts`): one in
+  the worker, the newest waiting on the page, so an edit waits behind at most one of them, and their answers carry the
+  dry run's `line_polylines` rows for the hover ghost (`platformReach` when `path` is set). Each `platformReach`
+  read checks one button. The page asks about the hovered button first (with `path`), then the others one at a time
+  without rows while the pointer stays over that station's buttons. The target for
   anything new that the worker answers again and again, or runs on its own clock, is under
   about 0.2 s on the biggest saves (the 2,647-station save in notes/T-3801.md), or split so edits can come between
   its parts. The hour turning sends only what is new, the next hour's slice, its trips and its boarding hour a task
@@ -538,9 +564,10 @@ Web first, so it can be shared as a link.
   cluster each city's layers solve on the stations within its reach, the market on the whole
   cluster [T-756, "Each population on its reach"]. Worker 0 first opens a
   small synthetic everyday layer (`warm.rs`) and the others get packs only once it is ready, so
-  every worker opens on optimised code [T-173]. The clock worker's network snapshot after each
-  service change or change to the built stations (one on no line included) [T-1368] reaches the
-  page; stations on no line only reach zones, outside the network solved [T-2410], and a changed
+  every worker opens on optimised code [T-173]. Service changes and changes to built stations
+  (including those on no line) [T-1368] request a network snapshot for the page. The clock worker
+  checks every 0.5 s after the last request until 0.5 s have passed without an edit and no edit,
+  follow-up, rebuild or train work is pending. Stations on no line only reach zones, outside the network solved [T-2410], and a changed
   network goes to every worker, which takes a newer one between populations. Messages:
   `workers/demandProtocol.ts`; results land in `game/demand.ts`. A sums worker with no WASM
   (`workers/demandSums.worker.ts`) adds up what the main thread used to [T-1208, T-1210]: each
@@ -685,24 +712,24 @@ Where a big game's memory lives, by process, worker and holder, and how to measu
   from their needs, not their WASM) past 95% of the budget below, or the pool grows (T-4204), and then until the
   player is away: the tab hidden (at once), or no click, key or pan for 3 minutes (T-2757, `game/playerAway.ts`,
   `?awayMs=N` for checks). It waits 10 minutes at most, and not at all with the page past 100% of its budget or on a
-  device of one solving worker and a budget under 4 GB; a cut of the pool does not wait either. A player who never
-  stops keeps the workers' slack, which a solve does not grow. Before
-  each solve the pool drops solving workers while the page outside the workers' WASM (at least 0.6 GB, and as
+  device of one solving worker and a budget under 4 GB. A player who never
+  stops keeps the workers' slack, which a solve does not grow. During loading, Auto
+  drops solving workers while the page outside the workers' WASM (at least 0.6 GB, and as
   the live memory reading counts it, `liveMemory.ts`: about 5 GB on a 7,000-station game, T-3757), each worker's need plus 0.15 GB
   for its JS heap (or, on a cross-origin isolated page, `measureUserAgentSpecificMemory`'s measure of
   everything outside the WASM) would pass `memBudget`: 8 GB (Anita's target, T-1199), the device's
   memory (`deviceGB`) x 0.75 under 8, 6 GB where it is not reported; or while the solving workers
-  together (need plus 0.15 GB each) would pass 17.5% of that budget (`SOLVING_SHARE`, T-3373: 1.4 GB on a
-  reported 8, so New York's real save runs 2 and all of China 1; memory over speed, Anita 2026-11-16; not with a
-  count picked on Settings' Cores slider, which overrides both stage A's share and `memBudget` so `capAhead`, `capPool`
-  and `growTo` skip a pick; a real out-of-memory still halves the pool and retries with fewer). The
-  same test runs whenever a zone opens in a solving worker while no solve is out and once the pool is quiet after a
-  final (T-3757), and a loading save's pool is cut before its packs open by the same test on `memoryCheck`'s
-  estimates of a solving worker and of the aux worker for the zones its stations reach (`capAhead`; with the aux
-  worker counted, T-4263, the pool a load runs on is the one the test keeps after its first final). The periods are
-  dealt again (`periods`, taken up between solves) and every worker composes afresh; no figure changes. A pool cut
-  after a solve holds periods it never solved, so the network is solved once more and questions wait for that final
-  (4-6 minutes on a 160-zone Asia save on one worker). The pool grows back (T-1366) once it is quiet, as for a restart: up to its size at
+  together (need plus 0.15 GB each) would pass their share of that budget. The default split pool gets
+  25% (`SPLIT_SHARE`, 2 GB on a reported 8). A count picked on Settings' Cores slider overrides both limits,
+  so `capAhead`, `capPool` and `growTo` skip it. Before packs open, `capAhead` uses `memoryCheck`'s estimates
+  for the solving and aux workers. As zones open between solves and before dispatch, `capPool` checks
+  what the workers need. A cut redistributes periods among the remaining workers.
+  Packs can open ahead of a new game's network, while the previous final is still on screen. Auto sizes
+  the pool throughout that load (`inGameLoad`). When a load changes the network, only a final newer than
+  `versionBeforeGame` counts. Once the workers hold that game's solved figures (`solvedHeld`), Auto keeps them even if the solve needed
+  more memory than estimated. A cut would force a whole new calculation and the split pool would still
+  hold the same data. A real out-of-memory failure still halves the pool and retries with fewer workers.
+  The pool grows back (T-1366) once it is quiet, as for a restart: up to its size at
   the start, to the most solving workers that fit 95% of both limits, each counted at the most any of them holds
   or needs, and never within 2 minutes of its last change (doubled by each cut after a growth, so zones opening
   and closing near the line cannot start and stop workers in turn). A new worker opens what the pool holds as a
@@ -1112,10 +1139,10 @@ all results are recomputed. Sizes: notes/T-040.md, notes/T-567.md.
   edit meanwhile is an edit like any other, its solve replacing that one. The status tag says
   "Trips in 81 cities being recomputed…" until the zone in view's cluster has its final (ui-panels.md
   "Status and busy tags"); other purposes' or days' bubbles wait for the workers. A question about the zone in
-  view (a station's riders, a bubble's far end) goes to the focus pool, which the cache does not end (T-2533): it
-  solves that zone alone to its round 0, shown nowhere, and answers from it (`focusAsked`) until the workers' solve
-  of the network is sent and what was asked of it is answered (`retireFocus`, [demand-runtime.md](demand-runtime.md)
-  "The zone in view first"); from then a click is answered from the newest round the workers reach ("The pool", T-327),
+  view (a station's riders, a bubble's far end) can go to the focus pool. For a zone covered by
+  the cache it answers from round 0 until the main pool has a round of the zone. For a missing
+  zone it also supplies the figures through its last round ([demand-runtime.md](demand-runtime.md)
+  "The focus pool"),
   and the fresh final replaces the cache in one step (bit for bit the same, a stand-in's aside). A test page, `?new=1` and a tab without the slot never
   write it. The write runs in a worker of its own (`workers/cacheWrite.worker.ts`, T-789), the
   market's corridor book (shared by the days) copied once and transferred to it, with the corridor rows the page

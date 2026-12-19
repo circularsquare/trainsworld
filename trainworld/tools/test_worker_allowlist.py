@@ -48,13 +48,14 @@ ALLOWED = [venv(c) for c in [
     "python trainworld/tools/agent_cargo.py cargo test --no-run",
     "venv/Scripts/python.exe trainworld/tools/agent_cargo.py test",
     "python trainworld/tools/changelog.py list",
+    "python trainworld/tools/worker_copy.py trainworld/data/example trainworld/example",
     "python -m unittest trainworld/tools/test_worker_allowlist.py",
     "python -m ruff check trainworld/tools",
     "python trainworld/tools/task_tree.py a.svg",   # not --out: agy's git --output backstop refuses it in any command
     "python trainworld/tools/test_tasks.py",
-    "python trainworld/pipeline/test_seams.py",
+    "python trainworld/pipeline/test_solve_stage.py",
     "venv\\Scripts\\python.exe -I trainworld\\pipeline\\world_plan.py airports",
-    "python trainworld/pipeline/seams.py --dry",
+    "python trainworld/pipeline/zone_successors.py --dry",
     "python trainworld/board/linecounts.py --dry-run",
     "python -u trainworld/checks/old/x.py",   # any script under board/ and checks/, any option
     "node trainworld/checks/line-limit.mjs",
@@ -71,6 +72,7 @@ DENIED = [venv(c) for c in [
     "node trainworld/checks/smoke.mjs",
     "node trainworld/checks/dev-nowatch.mjs 8800",
     "python trainworld/tools/tasks.py done T-1",
+    "python trainworld/tools/close_check.py T-7083 --tree .tw-trees/t7083",
     "python trainworld/tools/handoff.py",
     "python cores.py claim 3 x",
     "python trainworld/tools/claude_agent.py start x --brief b.md",
@@ -81,7 +83,7 @@ DENIED = [venv(c) for c in [
     "python trainworld/pipeline/world_run.py",
     "python trainworld/pipeline/world_plan.py",
     "python trainworld/pipeline/world_plan.py zones --countries FR",
-    "python trainworld/pipeline/seams.py",
+    "python trainworld/pipeline/zone_successors.py",
     "python trainworld/notes/T-3455/kit/plan_edit.py x.json --go",
     "python trainworld/tools/../pipeline/world_run.py",
     "python trainworld/tools/country/cambodia_census.py",   # curl -o into data/raw
@@ -110,7 +112,7 @@ CLAUDE_DENIED = [
     "python trainworld/tools/Aws/bench.py up",
     "node --test trainworld/checks/Smoke.mjs",
     "python trainworld/tools/agent_cargo.py  warm-seed",
-    "../../venv/Scripts/python.exe -I -m unittest trainworld/pipeline/test_seams.py",
+    "../../venv/Scripts/python.exe -I -m unittest trainworld/pipeline/test_solve_stage.py",
     "git status && python trainworld/tools/Tasks.py list",
     "npm install", "npm run wasm", "npx prettier --write x", "git log --ext-diff", "git diff --output=x",   # the settings
 ]
@@ -148,6 +150,22 @@ class Rooted(unittest.TestCase):
 
 
 class SharedRules(Rooted):
+    def test_diagnosis_blocks_other_test_runners(self):
+        g = gemini_agent.settings("mine", diagnosis=True)["permissions"]
+        c = claude_agent.worker_settings("mine")["permissions"]
+        with mock.patch.dict(os.environ, {twpaths.WORKER_DIAGNOSIS: "1"}):
+            for cmd in ("npm run test:ts --prefix trainworld/app src/foo.test.ts",
+                        "node --test trainworld/tools/foo.test.mjs", "node trainworld/tools/foo.test.mjs",
+                        "node trainworld/checks/gates.mjs --change tooling", venv("python -m pytest"),
+                        venv("python -I -m unittest trainworld/tools/test_tasks.py"),
+                        venv("python trainworld/pipeline/test_solve_stage.py")):
+                self.assertFalse(wl.agy_ok(cmd, **g), cmd)
+                self.assertFalse(wl.claude_ok(cmd, **c, tree="mine"), cmd)
+                self.assertIsNotNone(wl.claude_rules_refusal(cmd, **c, diagnosis=True), cmd)
+            cmd = venv("python trainworld/tools/agent_cargo.py test foo::bar")
+            self.assertTrue(wl.agy_ok(cmd, **g))
+            self.assertTrue(wl.claude_ok(cmd, **c, tree="mine"))
+
     def test_gemini_translation_scratch(self):
         mine = wl.scratch_dir("mine")
         other = wl.scratch_dir("other")
@@ -208,7 +226,7 @@ class SharedRules(Rooted):
             for n in names:
                 (d / n).write_bytes(b"")
         self.assertEqual(scripts, twpaths.maps() / wl.VENV_PY.rsplit("/", 1)[0])
-        env = gemini_agent.worker_env(twpaths.maps() / "run", "mine", None, base={"Path": str(other)})
+        env = gemini_agent.worker_env(twpaths.maps() / "run", "mine", base={"Path": str(other)})
         self.assertEqual([k for k in env if k.upper() == "PATH"], ["PATH"])
         for name in wl.BARE_PY:   # Windows paths compare in any case (which may answer python.EXE)
             self.assertEqual(Path(shutil.which(name, path=env["PATH"])), scripts / "python.exe", name)
@@ -229,7 +247,7 @@ class SharedRules(Rooted):
         scripts = Path(wl.venv_scripts())
         scripts.mkdir(parents=True)
         (scripts / "python.exe").write_bytes(b"")
-        env = gemini_agent.worker_env(twpaths.maps() / "run", "mine", None, base=dict(os.environ, TERM_PROGRAM="vscode"))
+        env = gemini_agent.worker_env(twpaths.maps() / "run", "mine", base=dict(os.environ, TERM_PROGRAM="vscode"))
         r = subprocess.run([str(bash), "-l", "-i", "-c", 'cygpath -w "$(command -v python)"'], env=env, cwd=str(twpaths.maps()),
                            stdin=subprocess.DEVNULL, capture_output=True, text=True, timeout=60, **gemini_agent.hidden())
         found = r.stdout.strip().splitlines()
@@ -267,7 +285,7 @@ class SharedRules(Rooted):
         old += [f"*agent_cargo.py {a}*" for a in wl.AGENT_CARGO_REFUSED]
         cmds = [p.replace("*", fill) for p in old for fill in ("", " a ", "venv/Scripts/")]
         py = wl.VENV_PY
-        cmds += [f"{py} -c 1", "python -c 1", f"{py} trainworld/pipeline/seams.py", f"{py} x.py", f"{py} trainworld/sim/x.py",
+        cmds += [f"{py} -c 1", "python -c 1", f"{py} trainworld/pipeline/zone_successors.py", f"{py} x.py", f"{py} trainworld/sim/x.py",
                  f"{py} trainworld/tools/x.py > out.txt", f"{py} trainworld/tools/x.py >> out.txt", "python.exe trainworld/tools/x.py",
                  "C:/Python312/python.exe trainworld/tools/x.py", "node -e 1", "node -p 1", "node --eval=1", "node.exe trainworld/checks/x.mjs",
                  "env node -e 1", "X=1 node -e 1", "cat x > y", "ls>y", "sort -o y x", "sort -uo y x", "sort --output=y x",
@@ -428,7 +446,9 @@ class SharedRules(Rooted):
         both, none = {"gemini": True, "claude": True}, {"gemini": False, "claude": False}
         hold = "powershell -NoProfile -ExecutionPolicy Bypass -File trainworld/tools/ops/bench_hold.ps1"
         edit, perf = "node trainworld/tools/edit_bench.mjs", "node trainworld/tools/perf_bench.mjs"
+        fps = "node trainworld/tools/fps_bench.mjs"
         dist = f"{twpaths.maps().as_posix()}/artifacts/trainworld/perfbench/dist/mine"
+        win_dist = dist.replace("/", "\\")
         mine, other = wl.scratch_dir("mine"), wl.scratch_dir("other")
         py = f"{twpaths.maps().as_posix()}/{wl.VENV_PY}"
         win_py, win_mine = py.replace("/", "\\"), mine.replace("/", "\\")
@@ -443,6 +463,8 @@ class SharedRules(Rooted):
                     f'{hold} -Run "{edit} --compare abc12345+changes"', f'{hold} -Timeout 600 -Run "{perf} build . --label mine"',
                     f'{hold} -Run "{perf} build . --label mine-before"', f'{hold} -Run "{perf} run {dist} --label mine --saves nyc"',
                     f'{hold} -Run "{perf} compare {dist} {dist}-before --runs 1"',
+                    f'{hold} -Run "{fps} {dist} --save nyc"',
+                    f'{hold} -Cores 4 -Run "{fps} {win_dist}-master --save nyc --workers 0 --tool station --label mine-master"',
                     f"{edit} --show", f"{edit} --show abc12345@20261208101112-42"):
             self.assertEqual(wl.verdict(cmd, "mine"), both, cmd)
         refused = [f'{hold} -Run "{edit} --baseline"', f'{hold} -Run "{perf} run {dist} --label mine --baseline"',
@@ -459,7 +481,11 @@ class SharedRules(Rooted):
                    f'{hold} -Run "{perf} build . --label other"', f'{hold} -Run "{perf} build . --label mine2"',
                    f'{hold} -Run "{perf} build master --label mine"', f'{hold} -Run "{edit} --url http://localhost:8800/"',
                    f'{hold} -Run "{edit} & del x"', f'{hold} -Run "{edit} > x"', f'{hold} -Run "{edit}" -Name other',
-                   f'{hold} -Run "{edit}" -Restore', f"{hold} -Restore", f'{hold} -Run "node trainworld/tools/fps_bench.mjs"',
+                   f'{hold} -Run "{edit}" -Restore', f"{hold} -Restore", f'{hold} -Run "{fps}"',
+                   f"{fps} {dist} --save nyc", f'{hold} -Run "{fps} {dist}"',
+                   f'{hold} -Run "{fps} {dist}2 --save nyc"', f'{hold} -Run "{fps} {dist}/../other --save nyc"',
+                   f'{hold} -Run "{fps} trainworld/app/dist --save nyc"', f'{hold} -Run "{fps} {dist} --save nyc > x"',
+                   f'{hold} -Run "{fps} {dist} --save nyc --shots x"', f'{hold} -Run "{fps} {dist} --save ../x"',
                    f'{hold} -Run "{edit}" trainworld/tools/ops/snap8800.py', edit, f"{edit} --compare abc12345",
                    f"{edit} --show --baseline", f"{perf} run {dist}", f'{hold.replace("bench_hold", "reserve_cores")} -Run "{edit}"',
                    f'{hold}x -Run "{edit}"', "powershell -Command ls",
@@ -467,10 +493,12 @@ class SharedRules(Rooted):
         for cmd in refused:
             self.assertEqual(wl.verdict(cmd, "mine"), none, cmd)
         self.assertEqual(wl.verdict(f'{hold} -Run "{edit}"'), none)   # no tree
+        self.assertEqual(wl.verdict(f'{hold} -Run "{fps} {dist} --save nyc"', "other"), none)
         # the denies hold on their own, whatever a global grant allows
         deny = gemini_agent.settings("mine")["permissions"]["deny"]
         for cmd in [f"python trainworld/tools/ops/{s}" for s in ("", "bench", "bench_hold.ps", "bench_hold.ps10", "x.py")] + [
-                edit, f"{edit} --compare x", f"{edit} --show --baseline", f"{perf} run x", "node --check x/perf_bench.mjs"]:
+                edit, f"{edit} --compare x", f"{edit} --show --baseline", f"{perf} run x", "node --check x/perf_bench.mjs",
+                f"{fps} {dist} --save nyc"]:
             self.assertFalse(wl.agy_ok(cmd, [r"command(regex:.*)"], deny), cmd)
 
     def test_figure_diff_writes_where_the_write_guard_lets_python_write(self):
@@ -607,10 +635,11 @@ class BriefCommands(Rooted):
     def test_every_command_the_brief_gives_is_allowed(self):
         for ids in ("none", "T-2"):
             text = self.build(ids)
-            cmds = re.findall(r"(?:\bpython|\bnode|venv/Scripts/python\.exe) trainworld/[\w/.-]+\.(?:py|mjs)(?: \d+)?", text)
+            cmds = re.findall(r"(?:\bpython|\bnode|venv/Scripts/python\.exe) trainworld/[\w/.-]+\.(?:py|mjs)"
+                              r"(?: continue [\w.-]+| \d+)?", text)
             self.assertTrue(cmds)
             for cmd in cmds:
-                self.assertEqual(wl.verdict(cmd), {"gemini": True, "claude": True}, cmd)
+                self.assertEqual(wl.verdict(cmd, "t1"), {"gemini": True, "claude": True}, cmd)
             self.assertNotIn("tasks.py", text.replace("Don't run tasks.py", ""))
             self.assertIn("If a command you need is refused, please don't work around it", text)
 
@@ -678,6 +707,61 @@ class RerunCap(unittest.TestCase):
                 self.assertEqual(ex.exception.code, code)
             claim.assert_not_called()
         self.assertTrue(agent_cargo.read_runs(self.log)[-1]["refused"])
+
+    def test_diagnosis_only_three_named_runs_without_builder_notes(self):
+        root = testroot.make(self)
+        sim = str(root / "sim")
+        self.log = agent_cargo.runs_log(sim)
+        self.failing()
+        result = subprocess.CompletedProcess([], 101, "test foo::bar ... FAILED")
+        with (
+            mock.patch.dict(os.environ, {twpaths.WORKER_DIAGNOSIS: "1"}),
+            mock.patch.object(agent_cargo, "SIM", sim),
+            mock.patch.object(agent_cargo, "TREE", str(root.parent)),
+            mock.patch.object(agent_cargo, "sim_changed_files", return_value=[]),
+            mock.patch.object(agent_cargo, "stamp_matches", return_value=True),
+            mock.patch.object(agent_cargo, "sim_tree", return_value="tested"),
+            mock.patch.object(agent_cargo, "seed_target") as seed,
+            mock.patch.object(agent_cargo, "compile_check", return_value=0),
+            mock.patch.object(agent_cargo, "claim", return_value=1) as claim,
+            mock.patch.object(agent_cargo, "win_pin"),
+            mock.patch.object(agent_cargo, "_cargo_env", return_value={}),
+            mock.patch.object(agent_cargo, "run_cargo_captured", return_value=result) as cargo,
+            mock.patch.object(agent_cargo, "note_refusal") as note,
+            mock.patch.object(agent_cargo, "test_record") as record,
+            mock.patch.object(subprocess, "run"),
+            mock.patch("builtins.print"),
+        ):
+            def check(args, code):
+                with self.assertRaises(SystemExit) as ex:
+                    agent_cargo.main(["test", *args])
+                self.assertEqual(ex.exception.code, code)
+
+            for cmd in ("wasm", "figures"):
+                with self.assertRaises(SystemExit) as ex:
+                    agent_cargo.main([cmd])
+                self.assertEqual(ex.exception.code, 2)
+            for args in ([], ["--full"], ["--skip", "foo"], ["--lib"], ["--ignored"]):
+                check(args, 3)
+            with mock.patch.object(agent_cargo, "_acquire_lock", return_value=False):
+                check(["foo"], 3)
+            seed.assert_not_called()
+            claim.assert_not_called()
+            with mock.patch.dict(os.environ, {"TW_WORKER_RUN": "other"}):
+                self.failing(times=3)
+            for args in (["foo::bar", "--nocapture"], ["foo::bar", "--exact"], ["a"]):
+                check(args, 101)
+                command = cargo.call_args.args[0]
+                self.assertEqual(command.count("--exact"), 1)
+                self.assertIn(args[0], command)
+            check(["other"], 3)
+            self.assertEqual((claim.call_count, cargo.call_count), (3, 3))
+            note.assert_not_called()
+            record.assert_not_called()
+        entries = agent_cargo.read_runs(self.log)
+        self.assertTrue(entries[-1]["refused"])
+        self.assertEqual(agent_cargo.streaks(entries[1:], "run-a"), {})
+        self.assertEqual(agent_cargo.streaks(entries, "run-a"), {"foo": 1})
 
     def test_log_lines(self):
         self.failing()

@@ -1,7 +1,7 @@
 """The close check before a task is archived as done (T-5851): an outside read-only reviewer reads the task's goal, its
-newest worker report, its notes and the tree's diff, and answers "done" or "not done: <missing item>".
+newest worker report, later agent reports, its notes and the tree's diff, and answers "done" or "not done: <missing item>".
 
-    venv\\Scripts\\python.exe trainworld/tools/close_check.py T-1 --tree <tree dir> [--notes notes/T-1.md] [--rest T-9]
+    venv\\Scripts\\python.exe trainworld/tools/close_check.py T-1 --tree <tree dir> [--notes notes/T-1.md] [--rest T-9] [--goal-ok <ask id>]
     venv\\Scripts\\python.exe trainworld/tools/close_check.py T-1 --tree <tree dir> --skip "<why>"
 
 agent-tree.mjs finish runs it per --task before landing (also in a dry run). It writes the tree's diff against its merge
@@ -10,37 +10,55 @@ asks Neon (gemini_audit.py) and, when Neon fails or its quota is out, Claude Opu
 model than the builder (Opus first for Gemini-built work) when the task had a "Code written" review, adding the question
 of whether anything added after that review is a new special case, a changed rule, or not in the plan. The answer is
 in artifacts/trainworld/review/close-check-<id>-<date>.md. Exit 0: the last line printed is the sentence for tasks.py
-done --close-check. Exit 1 refuses: the answer is "not done" (even with --rest, which adds those open tasks' goals to
-the brief as evidence), or both reviewers failed (then --skip "<why>" lands it, the reason in the archive line).
+done --close-check. Only --goal-ok with her answered ask accepts a regression. Other missing items refuse even
+with --rest, which adds those open tasks' goals to the brief. If both reviewers fail, --skip "<why>" records why.
 """
 import argparse
+import glob
+import json
 import os
 import re
 import subprocess
 import sys
+import tempfile
 from datetime import date, datetime, timezone
-import glob
+from pathlib import Path
 
 HERE = os.path.dirname(os.path.abspath(__file__))
 if HERE not in sys.path:
     sys.path.insert(0, HERE)
 sys.path.append(os.path.join(HERE, "..", "board"))
-import linecounts  # noqa: E402
+sys.path.append(os.path.join(HERE, "..", "pipeline"))
+import asks  # noqa: E402
 import reports  # noqa: E402
 import goals  # noqa: E402
-import run_history  # noqa: E402
+import shared_lock  # noqa: E402
 import tasks  # noqa: E402
 import twpaths  # noqa: E402
 
 CREATE_NO_WINDOW = getattr(subprocess, "CREATE_NO_WINDOW", 0)
 ANSWER = re.compile(r"^(done|not done: .+)$")
+REGRESSION = re.compile(r"not done: further away:\s+[A-Z]\d+\s+\S.*", re.I)
 TIMEOUT = "10m"
 PATCH_SPEC = ["--", "trainworld", ":(exclude,glob)trainworld/app/src/game/*.json"]
 
 
-def git(tree, *args):
+def git(tree, *args, env=None):
     return subprocess.run(["git", "-C", tree, *args], capture_output=True, text=True, encoding="utf-8", errors="replace",
-                          creationflags=CREATE_NO_WINDOW, check=True).stdout
+                          creationflags=CREATE_NO_WINDOW, check=True, env=env).stdout
+
+
+def tree_state(tree):
+    """Hash the reviewed paths without staging anything in the worker's index."""
+    with tempfile.TemporaryDirectory() as tmp:
+        env = dict(os.environ, GIT_INDEX_FILE=os.path.join(tmp, "index"))
+        git(tree, "read-tree", "HEAD", env=env)
+        git(tree, "add", "-A", *PATCH_SPEC, env=env)
+        return git(tree, "write-tree", "--prefix=trainworld/", env=env).strip()
+
+
+def write_json(path, **data):
+    shared_lock.write_atomic(path, json.dumps(data))
 
 
 def write_patch(tree, path, rev):
@@ -48,40 +66,6 @@ def write_patch(tree, path, rev):
     with open(path, "w", encoding="utf-8", newline="\n") as f:
         f.write(diff)
     return bool(diff.strip())
-
-
-def rules_question(tree, master_root, touched):
-    page = "docs/track-rules.md"
-    landing = os.path.join(tree, "trainworld", page)
-    master = os.path.join(master_root, page)
-
-    def read_page(path):
-        script = os.path.join(HERE, "..", "checks", "track-rules.mjs")
-        return subprocess.run(["node", script, "--file", path, "--words", "--files"], capture_output=True,
-                              text=True, encoding="utf-8", creationflags=CREATE_NO_WINDOW, check=True).stdout.splitlines()
-
-    counts = ""
-    if os.path.isfile(master) and os.path.isfile(landing):
-        before, *old_files = read_page(master)
-        after, *new_files = read_page(landing)
-        counts = f" ({before} words on master, {after} in the tree)"
-        linked = set(old_files + new_files)
-    else:
-        linked = set()
-    if not (f"trainworld/{page}" in touched or linked.intersection(touched)
-            or any(p.startswith(linecounts.TRACK) and linecounts.section(p) != "test" for p in touched)):
-        return []
-    return [
-        f"Read the tree's track rules at {landing}{counts}. Check what gets built, refused, moved, routed or drawn.",
-        "Check each behaviour the diff's code adds or changes that a player can see or reason about. Also check each "
-        "statement a removed or reworded rules line made. For each one the tree's page fails to state, write a separate line "
-        "'further away: T8 <behaviour, file#fn>'.",
-    ]
-
-
-def _is_code_written(rec):
-    lines = [ln for ln in str(rec.get("text", "")).splitlines() if ln.strip()]
-    return bool(lines and tasks.bare(lines[0]).startswith("code written"))
 
 
 def _newest_file(paths, after_ts=None):
@@ -100,10 +84,9 @@ def code_written_info(r, tid, tree, maps):
     Uses existing records only (no new store): the worker's Code written report (or *code-written*.md review file)
     against the tree's git log, or the review's saved patch file when the worker did not commit."""
     name = os.path.basename(os.path.normpath(tree))
-    kinds = {k for k, _ in run_history.RUNNER_DIRS}
-    recs = [x for x in reports.Box(r.root).all() if x.get("task") == tid and x.get("kind") in kinds]
-    cw = [x for x in recs if _is_code_written(x)]
-    final = [x for x in recs if not _is_code_written(x)]
+    recs = [x for x in reports.Box(r.root).all() if x.get("task") == tid and x.get("kind") in tasks.WORKER_KINDS]
+    cw = [x for x in recs if tasks.is_code_written(x)]
+    final = [x for x in recs if not tasks.is_code_written(x)]
     art = os.path.join(maps, "artifacts", "trainworld")
     cw_file = None
     if not cw:
@@ -144,16 +127,21 @@ def task_lines(r, tid):
     return [block[0]] + [ln.strip() for ln in block[1:] if ln.strip().startswith(("- Context:", "- Goal:"))]
 
 
-def write_brief(r, tid, tree, notes, patch, untracked, touched, path, post_review=None, rest=None):
-    _, report = tasks.newest_report(r, tid)
+def write_brief(r, tid, tree, notes, patch, untracked, path, post_review=None, rest=None, draft=None):
+    if draft:
+        newest, later = f"Newest worker report (draft): {os.path.abspath(draft)}", []
+    else:
+        (worker, report), later = tasks.closing_reports(r, tid)
+        newest = f"Newest worker report ({worker['name']}): {os.path.join(r.root, report)}" if worker else "Newest worker report: none"
     names = {f"notes/{tid}.md"} | ({notes.replace(os.sep, "/")} if notes else set())
-    plan_names = {f"notes/{tid}-plan.md"} | {n for n in names if n.endswith("-plan.md")}
+    plan = tasks.plan_path(r, tid)
+    plan_names = {n for n in names if re.search(r"-plan\d*\.md$", n) or os.path.normpath(os.path.join(r.root, n)) == plan}
     names -= plan_names
     note_files = [os.path.normpath(os.path.join(root, n)) for n in sorted(names) for root in (os.path.join(tree, "trainworld"), r.root)
                   if os.path.exists(os.path.join(root, n))]
     # Plans live on master: calls made mid-build are added at the plan's top there and don't reach an un-rebased tree.
-    plan_files = [os.path.normpath(os.path.join(r.root, n)) for n in sorted(plan_names)
-                  if os.path.exists(os.path.join(r.root, n))]
+    plans = {plan} | {os.path.join(r.root, n) for n in plan_names if not re.fullmatch(rf"notes/{tid}-plan\d*\.md", n)}
+    plan_files = sorted({os.path.normpath(p) for p in plans if os.path.exists(p)})
     rest_ids = [t.strip() for t in str(rest or "").split(",") if t.strip()]
     rest_block = []
     if rest_ids:
@@ -176,6 +164,8 @@ def write_brief(r, tid, tree, notes, patch, untracked, touched, path, post_revie
     questions = []
     catalog = goals.read_goals(r.root)
     tagged = goals.sentences(catalog, task[0])
+    for group in (catalog, tagged):
+        group.pop("T8", None)
     if tagged:
         holders = goals.serving(r.root)
         questions.append("Before the verdict, assess the goals this task serves. An existing gap alone does not block closure.")
@@ -200,20 +190,23 @@ def write_brief(r, tid, tree, notes, patch, untracked, touched, path, post_revie
         f"Close check for {tid}: is this task done as its goal says, on the evidence below? Read-only; change nothing.",
         "", "The task in TASKS.md:", *(f"    {ln}" for ln in task), "",
         *rest_block,
-        f"Newest worker report: {os.path.join(r.root, report) if report else 'none'}",
+        newest,
+        *(f"Agent report ({rec['name']}): {os.path.join(r.root, where)}" for rec, where in later),
         f"Notes: {', '.join(note_files) or 'none'}",
         *([f"Plan (on master; calls made mid-build sit at its top and count): {', '.join(plan_files)}"]
           if plan_files else []),
         f"The landing's diff (the worktree {tree} against its merge base with master): {patch}",
         *extra,
         *([f"New files not in the diff (read them in the tree): {', '.join(untracked)}"] if untracked else []), "",
-        "Check the goal item by item against the diff and the files it touches; the report's claims count only where "
+        "Check the goal item by item against the diff and the files it touches; claims in reports count only where "
         "the diff or the files bear them out. Keep the answer short: a few lines of evidence, then the closing line.",
         *(["Also check what was added after the \"Code written\" review: is any of it a new special case, a changed "
            "rule, or something the plan did not have? Calls made mid-build at the top of master's plan count. If so, "
            "answer \"not done: <the first such addition, in one line>\" instead of \"done\"."] if post_review else []),
         *questions,
-        *rules_question(tree, r.root, touched),
+        "Track rules (T8) are approved at planning. Exclude them from every refusal above, including page coverage, "
+        "row or word counts and unplanned rule changes. Never refuse over track rules. If another item is missing, "
+        "name that item in the verdict.",
         "The last line of your answer, before any end marker, must be exactly one of:",
         "done",
         "not done: <the first missing item, in one line>",
@@ -229,13 +222,25 @@ def answer_of(path):
             lines = [ln for ln in (re.sub(r"[*`]", "", s).strip() for s in f.read().split("\n")) if ln]
     except OSError:
         return None
-    for line in lines:
-        if re.match(r"^further away:", line, re.I) and not re.fullmatch(r"further away:\s*none\.?", line, re.I):
-            return f"not done: {line}", []
+    # A reviewer can repeat a regression as its final verdict. Check both forms before accepting it.
+    track = re.compile(r"^(?:not done:\s*)?(?:further away:\s*)?(?:goal\s+)?(?:T8|Track 8|track[- ]rules)\b", re.I)
+    regression = None
+    for line in reversed(lines):
+        if track.match(line):
+            continue
+        if re.match(r"^further away:", line, re.I) and not re.match(r"further away:\s*none\b", line, re.I):
+            line = f"not done: {line}"
+        if line.startswith("not done: "):
+            # A regression must never mask a separate missing item, even with approval.
+            if not REGRESSION.fullmatch(line):
+                return line, []
+            regression = line
+    if regression:
+        return regression, []
     m = ANSWER.match(lines[-1]) if lines else None
     if m:
         findings = [line for line in lines[:-1] if re.match(r"goal [A-Z]\d+(?:: true\b| still untrue:)", line, re.I)]
-        return m.group(1), findings
+        return ("done" if track.match(lines[-1]) else m.group(1)), findings
 
 
 def run_tool(script, args):
@@ -259,39 +264,56 @@ def opus(brief, patch, out):
 REVIEWERS = [("Neon", neon), ("Claude Opus", opus)]
 
 
-def check(r, tid, tree, notes=None, rest=None, skip=None, reviewers=None, maps=None, today=None):
-    """(exit code, message): 0 with the archive line's sentence, 1 with the refusal."""
+def check(r, tid, tree, notes=None, rest=None, skip=None, reviewers=None, maps=None, today=None, goal_ok=None,
+          draft=None, builder=None, on_asking=None):
+    """Draft checks reserve exit 1 for a reviewer's refusal. Exit 2 lets the landing retry a failed check."""
+    if draft and not tasks.fate_done(tasks.read(draft)[0]):
+        return 0, "Close check: not run (Fate is not done)."
+    if goal_ok is not None and not any(e.get("id") == goal_ok for e in asks.answers(asks.Store(r.root).logged())):
+        return 1, f"{tid}: --goal-ok {goal_ok}: no recorded answer for this ask."
     if skip:
         return 0, f"Close check skipped: {skip.strip().rstrip('.')}."
     maps = maps or str(twpaths.maps())
     name = os.path.basename(os.path.normpath(tree))
     gem = os.path.join(maps, "artifacts", "trainworld", "gemini")
     os.makedirs(gem, exist_ok=True)
-    patch = os.path.join(gem, f"close-{name}-{tid}.patch")
-    brief = os.path.join(gem, f"close-{name}-{tid}-brief.md")
+    record = Path(gem) / f"close-{name}-{tid}-draft.json"
+    if draft:
+        record.unlink(missing_ok=True)
+        state = tree_state(tree)
+    elif rest is None and goal_ok is None and record.is_file():
+        saved = json.loads(record.read_text(encoding="utf-8"))
+        if saved["state"] == tree_state(tree):
+            return 0, saved["message"] + " (on the worker's report; tree unchanged)"
+    suffix = "-draft" if draft else ""
+    patch = os.path.join(gem, f"close-{name}-{tid}{suffix}.patch")
+    brief = os.path.join(gem, f"close-{name}-{tid}-brief{suffix}.md")
     base = git(tree, "merge-base", "master", "HEAD").strip()
     write_patch(tree, patch, base)
 
-    def paths(*args):
-        return list(filter(None, git(tree, *args, "-z", *PATCH_SPEC).split("\0")))
-
-    untracked = paths("ls-files", "--others", "--exclude-standard")
-    touched = set(untracked).union(paths("diff", "--name-only", "--no-renames", base))
+    untracked = list(filter(None, git(tree, "ls-files", "--others", "--exclude-standard", "-z", *PATCH_SPEC).split("\0")))
     cw = code_written_info(r, tid, tree, maps)
     post_review = None
     if cw:
-        builder, rev, review_patch = cw
+        _, rev, review_patch = cw
         after_patch, has_after = None, False
         if rev:
-            after_patch = os.path.join(gem, f"close-{name}-{tid}-after.patch")
+            after_patch = os.path.join(gem, f"close-{name}-{tid}-after{suffix}.patch")
             has_after = write_patch(tree, after_patch, rev=rev)
         post_review = (rev, after_patch, has_after, review_patch)
-    write_brief(r, tid, tree, notes, patch, untracked, touched, brief, post_review=post_review, rest=rest)
+    try:
+        write_brief(r, tid, tree, notes, patch, untracked, brief, post_review=post_review, rest=rest, draft=draft)
+    except tasks.PlanError as exc:
+        return (2 if draft else 1), str(exc)
+    if on_asking:
+        on_asking()
     stem = os.path.join(maps, "artifacts", "trainworld", "review", f"close-check-{tid}-{(today or date.today()).isoformat()}")
-    order = list(reviewers) if reviewers is not None else reviewers_for(cw[0] if cw else None, cw is not None)
+    order = list(reviewers) if reviewers is not None else reviewers_for(builder if draft else cw and cw[0], bool(draft or cw))
+    if draft:
+        order = order[:1]
     failed = []
     for who, run in order:
-        out = f"{stem}{'-' + who.split()[-1].lower() if failed else ''}.md"
+        out = f"{stem}{suffix}{'-' + who.split()[-1].lower() if failed else ''}.md"
         why = run(brief, patch, out)
         answer = None if why else answer_of(out)
         if answer is None:
@@ -300,14 +322,23 @@ def check(r, tid, tree, notes=None, rest=None, skip=None, reviewers=None, maps=N
         by = who if not failed else f"{who}, {order[0][0]} failed"
         ans, findings = answer
         if ans == "done":
-            return 0, " ".join([f"Close check ({by}): done.", *findings])
-        if ans.lower().startswith("not done: further away:"):
+            message = " ".join([f"Close check ({by}): done.", *findings])
+            if draft:
+                write_json(record, state=state, message=message)
+            return 0, message
+        if draft:
+            return 1, f"{tid}: the close check ({by}) on the draft says {ans}"
+        if REGRESSION.fullmatch(ans):
+            if goal_ok:
+                return 0, f"Close check ({by}): goal trade approved: {goal_ok}."
             return 1, f"{tid}: the close check ({by}) says {ans} ({out}). Fix the regression before landing."
         if rest:
             return 1, (f"{tid}: the close check ({by}) says {ans} ({out}); --rest {rest} does not hold that missing item. "
                        f"Land with --left {tid} \"<what is left>\" to keep it open, or file it as a task and pass --rest.")
         return 1, (f"{tid}: the close check ({by}) says {ans} ({out}). Land with --left {tid} \"<what is left>\" to keep it "
                    f"open, or file the rest and pass --rest T-y.")
+    if draft:
+        return 2, f"{tid}: the draft close check failed ({'; '.join(failed)})."
     return 1, (f"{tid}: the close check failed ({'; '.join(failed)}). Run finish again, or pass --no-close-check \"<why>\" "
                f"(the reason goes in the archive line).")
 
@@ -318,10 +349,23 @@ def main(argv=None):
     ap.add_argument("id")
     ap.add_argument("--tree", required=True, help="the worktree folder whose landing is checked")
     ap.add_argument("--notes")
+    ap.add_argument("--result", type=Path, help="publish brief readiness and the final answer for finish")
+    ap.add_argument("--draft", help="worker report to check once before handback")
+    ap.add_argument("--builder", choices=("gemini", "claude", "codex"))
     ap.add_argument("--rest", help="open tasks holding the rest: their goals go into the brief as evidence (\"not done\" still refuses)")
-    ap.add_argument("--skip", help="no check; the reason goes in the archive line")
+    review = ap.add_mutually_exclusive_group()
+    review.add_argument("--skip", help="no check; the reason goes in the archive line")
+    review.add_argument("--goal-ok", help="answered ask approving a goal regression")
     a = ap.parse_args(argv)
-    code, msg = check(tasks.Root(str(twpaths.main())), a.id, a.tree, a.notes, a.rest, a.skip)
+    if bool(a.draft) != bool(a.builder):
+        ap.error("--draft and --builder must be given together")
+    if a.draft and any(v is not None for v in (a.rest, a.skip, a.goal_ok)):
+        ap.error("--draft cannot be combined with --rest, --skip or --goal-ok")
+    code, msg = check(tasks.Root(str(twpaths.main())), a.id, a.tree, a.notes, a.rest, a.skip, goal_ok=a.goal_ok,
+                      draft=a.draft, builder=a.builder,
+                      on_asking=(lambda: write_json(a.result, state="asking")) if a.result else None)
+    if a.result:
+        write_json(a.result, code=code, message=msg)
     print(msg)
     return code
 

@@ -217,7 +217,7 @@ export interface ClockEdge {
   loose?: number[];
   /** T-4775, T-6082, T-6108: on 2+ tracks, the slots whose way the player set (`TrackApi::set_way_tracks`). Absent: none */
   setSlots?: number[];
-  /** T-5789: peer edge across ends [a, b] a platform continues onto (`TrackApi::platform_continues`, R41/R42); -1 stops. Absent: [-1, -1] */
+  /** Platform walk at [a, b] from TrackApi.platform_continues. Peer id or -1 end/station, -2 junction, -3 family. Defaults to [-1, -1]. */
   platNext?: [number, number];
   levelMin: number;
   levelMax: number;
@@ -291,6 +291,7 @@ export interface ClockNode {
   heading: number;
   /** a station's platform line (T-1859, `StationInput.line`, workers/platformLines.ts) */
   line?: Float32Array;
+  lineOffs?: Float32Array;
   /** `TrackApi.node_kind` where it is a tram's (2 or 3, T-2926); absent for rail */
   kind?: number;
   /** T-1464: a bus stop that is no station (`ClockBus.stops`), listed so a line's stops all have a
@@ -326,6 +327,9 @@ export interface ClockLine {
   /** the train length the player set, cars, 0 for the most its shortest platform fits (T-733) */
   carsSet: number;
   lengthM: number;
+  lapM: number;
+  turnEnds: number;
+  stopDwellS: number;
   roundTrip: [number, number, number];
   /** trains needed per level, the whole line's (as `tph`) */
   trains: [number, number, number];
@@ -343,6 +347,7 @@ export interface ClockLine {
   /** T-3348: the return run's stations, first stop to last, where one is a platform beside the
    * line's own stop on the return run's track */
   backStops?: number[];
+  backRun?: number[];
   /** run 0, per demand level: arrival at each stop from the start, s */
   fromStart: number[][];
   stopS: [number[], number[]];
@@ -365,7 +370,6 @@ export interface ClockLine {
   reversals: number[];
   /** the bare track ends (nodes) where its trains reverse between stops (`TrackApi::line_end_turns`, T-797 B3) */
   endTurns: number[];
-  legacyEnds: number[];
   /** T-3122: `[node, heading]` per station it serves one way only, the heading in radians, world frame (`TrackApi::line_stop_ways`) */
   ways: number[];
   /** T-3711: the stops the player made one way with a shift-click (`TrackApi::line_one_stops`) */
@@ -385,10 +389,10 @@ export interface ClockLine {
   visits?: number[];
   /** a loop (`TrackApi::line_loop`, T-798): 0 none, 1 a circle, 2 a balloon */
   loopKind: number;
+  /** T-6855: per run, the run it carries on into (`TrackApi::line_runs_on`), or -1; absent when neither carries on */
+  runsOn?: [number, number];
   /** T-2981: a loop that runs one way (`TrackApi::line_one_way`) */
   oneWay: boolean;
-  /** T-3835: set both ways, it runs one way as one-way track takes it round (`TrackApi::line_one_way_by_track`) */
-  oneWayByTrack: boolean;
   /** T-2987: the line's speed limit, km/h; 0 for none (`TrackApi::line_limit`) */
   limit: number;
   /** T-3758: its rides pay the distance fare where the game has fare zones (`TrackApi::line_fare_dist`); absent:
@@ -478,25 +482,25 @@ export interface FerryRow {
   boat: 0 | 1 | 2;
 }
 
-/** T-5473: a piece's rails (`rail_polylines`, local units, x, y, height each, a to b): per track in id order (`offsets`'
+/** T-5473: a piece's rails (`rail_polylines`, world units, x, y, height each, a to b): per track in id order (`offsets`'
  * order) its points and its key (T-5854: a line row names its track by key), per slot from the left its track's index in
  * them (the sim's slot), and its single-lead links' */
-export interface EdgeRails { tracks: Float32Array[]; keys: number[]; order: number[]; leads: Float32Array[]; leadBuilt: boolean[] }
+export interface EdgeRails { tracks: Float64Array[]; keys: number[]; order: number[]; leads: Float64Array[]; leadBuilt: boolean[] }
 
-/** T-5854: one `line_polylines` row as the map draws it (workers/railPolylines.ts `LineEntryRow`), its points in local
+/** T-5854: one `line_polylines` row as the map draws it (workers/railPolylines.ts `LineEntryRow`), its points in world
  * units, x, y, height each, a to b; `drawnBy` (T-6004) the index in `LineRails.strokes` of the stroke row drawing it, -1
  * where it draws itself */
-export interface DrawnLineRow { run: number; entry: number; piece: number; key: number; dir: number; from: number; to: number; flags: number; appEntry: number; stretch: number; branch: number; drawnBy: number; across: Float32Array; lane: number | Uint8Array; pts: Float32Array }
+export interface DrawnLineRow { run: number; entry: number; piece: number; key: number; dir: number; from: number; to: number; flags: number; appEntry: number; stretch: number; branch: number; drawnBy: number; across: Float32Array; mid?: Float32Array; lane: number | Uint8Array; pts: Float64Array }
 /** T-5854: a rail line's drawn rows: its routed rows (`rows`, each on its own rail) and (T-6004, track-rules E19) its
  * stroke rows, one per stretch of track two or more routed rows run over; `key` the clock worker's kept buffer they were
  * read from, the same array while the line's rows are, at whatever draw anchor */
 export interface LineRails { key: Float64Array; rows: readonly DrawnLineRow[]; strokes: readonly DrawnLineRow[] }
 
-/** Everything drawn, in local units (map/geo.ts). */
+/** Edges, rails and samples stay in world units until posted (map/geo.ts). */
 export interface ClockRender {
   /** T-1029: each edge's points (x, y, height m triples) on its own, in `ClockState.edges` order (in
    * the clock worker only: the same arrays while an edge is unchanged, never posted) */
-  edgeParts?: Float32Array[];
+  edgeParts?: Float64Array[];
   /** each edge's geometry speed limit km/h per segment, indexed as its vertices */
   edgeSpeedParts?: (Float32Array | undefined)[];
   /** T-5473: each edge's tracks as the sim draws them (`TrackApi.rail_polylines`), in `ClockState.edges` order (clock
@@ -505,11 +509,11 @@ export interface ClockRender {
   /** T-5854: each rail line's drawn rows by line id (clock worker only); absent: lines drawn on their pieces */
   lineRails?: ReadonlyMap<number, LineRails>;
   /** keyframes (notes/T-040.md): phases (t, s, v, a), per profile (first, count, trip s, length
-   * m), run 0 of each line resampled (x, y, local units), per line id (first sample, count,
-   * length m, step m) */
+   * m), run 0 of each line resampled (x, y, world units), per line id (first sample, count,
+   * length m, step m). Only service posts need phases and meta here. The network carries the full tables. */
   phases: Float32Array;
   meta: Float32Array;
-  samples: Float32Array;
+  samples: Float64Array;
   sampleSide?: Float32Array;
   lineTable: Float32Array;
   /** T-3966, in the clock worker only (never posted): each line's own table within `phases`, the same array while its
@@ -560,9 +564,13 @@ export interface MoneyPatch {
 }
 
 export interface ClockState {
+  /** Last worker change included when the rows were read, even if posting the state waited. */
+  upTo: number;
   version: number;
   /** busy resources per demand period (T-3542: five, `PERIODS`; periods served by one slot share one array) */
   markers: CapacityMarker[][];
+  /** Worker only, in pack metres until posted at the requested draw anchor. */
+  loads?: { markers: Float64Array[]; flatLoads: Float64Array[] };
   /** T-4794: per demand period, every flat junction and crossing with trains through it as `markers` has them, at any
    * utilisation (`TrackApi.flat_loads_in`), for their marks' hover */
   flatLoads: CapacityMarker[][];
@@ -614,10 +622,12 @@ export interface ClockState {
   complexOf?: Uint32Array;
   /** the clock worker only: each of `buildings`' corners as lng, lat pairs, for drawing them (T-2219) */
   buildingLL?: number[][];
+  /** the clock worker only: per line id, its `runRows.alt` then `runRows.walks` points in world units (`worldXY`) */
+  wayWorld?: Map<number, Float64Array[]>;
   render: ClockRender;
-  /** where two tracks cross at one height (T-629), 5 numbers each: x, y (local units), kind (0
+  /** where two tracks cross at one height (T-629), 5 numbers each: x, y (world units), kind (0
    * flat, 1 bad, 2 flat with a line on one of its tracks only: T-2761, 3 inactive flat: T-5245), level, built (1 when both tracks are) */
-  crossings?: Float32Array;
+  crossings?: Float64Array;
   /** T-1966: the flat crossings and crossing junction moves trains are held at on screen
    * (`TrackApi.guard_conflicts`) */
   conflicts?: Float64Array;
@@ -708,7 +718,6 @@ export interface EditWord {
   edges?: ({ edge: number } & EdgeLook)[];
   /** station node ids not drawn */
   hideStations?: number[];
-  stations?: StationBox[];
   /** a line's colour, 0-255 */
   colours?: { line: number; rgb: [number, number, number] }[];
   /** what the edit cost, in the cash's units (0: nothing, in place of a price guessed at the click) */
@@ -733,6 +742,8 @@ export interface InvariantBreak {
   opening?: boolean;
 }
 
+export type ClockDelivery = Extract<FromClock, { kind: "state" }> | (Exclude<FromClock, { kind: "state" }> & { upTo: number });
+
 export type FromClock =
   | { kind: "ready"; initMs: number; frame: FrameSpec; drawParams?: number[] }
   | WorkedFigures
@@ -745,6 +756,7 @@ export type FromClock =
   /** T-4214: a change outside an edit, with the clickable map's patch when it can be patched: stations named after their
    * edit (`stationName`), ground that re-priced track the page holds patched (T-4506, clockPatch.ts `patchOutside`) */
   | { kind: "outside"; patch?: MapPatch }
+  | { kind: "networkAbandoned"; seq: number }
   | {
       kind: "applied";
       seq: number;
@@ -874,7 +886,7 @@ export type FromClock =
    * slot the game goes into (a file's new slot is made active only after this message, T-2552) */
   // (`reason` "rebuilt", T-2848: the same game, on a model rebuilt after a panic; `skipLegacyPrompt`: the legacy station
   // redraw is not offered, as this save was offered it already (T-5258) or is a network viewed from Community (T-5325))
-  | { kind: "loaded"; from: "autosave" | "file" | "new"; clock: number; frame: FrameSpec; error?: string; why?: string; converted?: boolean; game: number; slot?: string; reason?: "rebuilt"; skipLegacyPrompt?: true; changes?: number[]; retryLegacy?: number[] }
+  | { kind: "loaded"; from: "autosave" | "file" | "new"; clock: number; frame: FrameSpec; error?: string; why?: string; converted?: boolean; game: number; slot?: string; reason?: "rebuilt"; skipLegacyPrompt?: true; changes?: number[] }
   /** T-3773: the game the page started with did not open (`error` a message key or text, `why` a panic's): the worker
    * holds no slot and the page goes to the start menu. `slot`: the saved game's slot, `from` what was opened, `name` it */
   | { kind: "openFailed"; from: "slot" | "file" | "restore" | "view" | "new"; slot?: string; name: string; error: string; why?: string }
@@ -890,6 +902,8 @@ export type FromClock =
   /** T-1539: the save being loaded: the key of its network's inputs (demandCache.ts `saveNetKey`); T-5453: `saved`,
    * the game just written's, sent when it changed */
   | { kind: "netAhead"; key: string; saved?: true }
+  | { kind: "redraw"; net: NetworkBuffers; anchor: NonNullable<ClockState["anchor"]>; markers: CapacityMarker[][]; flatLoads: CapacityMarker[][] }
+  | { kind: "trackAhead"; net: NetworkBuffers; anchor: NonNullable<ClockState["anchor"]> }
   /** T-2901: a terrain block in the view (a `.terrain` file), for the map's tint and hillshade */
   | { kind: "terrain"; key: number; bytes: ArrayBuffer }
   /** blocks the page need no longer hold */

@@ -3,10 +3,11 @@
 // `networkLines.ts`). Kept free of worker-only imports (`lineBands`, `corridors`, `terminalBays`,
 // `facilityPlace`, `buildingNet`) so main-thread callers never pull worker code into the UI bundle.
 
+import { LANE_ONE } from "./networkTypes";
 import type { PreviewAnswer } from "../workers/clockClient";
 import type { ClockEdge } from "../workers/protocol";
-import { acrossDirection, axisAngle, writeAcross, BAND_STRIDE, bendWriter, type BandKnots, newBand, writeBandEnd, writeTrackTangent } from "./bandConstants";
-import { kAtY } from "./geo";
+import { acrossDirection, axisAngle, writeAcross, writeRailOff, BAND_STRIDE, bendWriter, type BandKnots, newBand, writeBandEnd, writeTrackTangent } from "./bandConstants";
+import { kAtY, WORLD_ANCHOR, type Pts } from "./geo";
 import { levelCode } from "./levelCode";
 import { M_CROSSING, M_JUNCTION, rampMarks } from "./markData";
 import {
@@ -27,14 +28,14 @@ import {
   type TrackStrokes,
 } from "./networkTypes";
 import { oneWayTrackChevrons } from "./oneWayMarks";
-import { platformSpans, runsAgainst, spanForRun, TRAM_BOX, type PlatformSpan } from "./stationGeometry";
+import { LAYOUT_EPS_M, mirrorSpan, platformSpans, runsAgainst, spanForRun, TRAM_BOX, type PlatformSpan } from "./stationGeometry";
 
 /** Stroke segments into typed arrays that grow by doubling (number[] pushes cost ~25 ms for a
  * 2,000 km network, T-063). */
 export class StrokeBuilder {
   private cap = 0;
   count = 0;
-  seg = new Float32Array(0);
+  seg: Pts;
   colour = new Uint32Array(0);
   edge = new Uint32Array(0);
   level = new Float32Array(0);
@@ -52,6 +53,7 @@ export class StrokeBuilder {
    * piece of track, whose colour, edge and flags are one value each, and `oneColour`, a kept line's piece, whose colour is:
    * kept by the piece, not per segment (`TrackStrokes`, `LineStrokes`) */
   constructor(private withStretch = false, private minSeg = 0, private track = false, private oneColour = track) {
+    this.seg = track || withStretch ? new Float64Array(0) : new Float32Array(0);
     this.banded = withStretch || track;
   }
   /** room for `n` segments in all */
@@ -63,7 +65,7 @@ export class StrokeBuilder {
     // a fresh builder takes what it is asked for: most hold one edge, and a 1,024 floor made every
     // edge's eight arrays ~50 kB (seconds of allocation on a 2,000-edge load, T-1156)
     const cap = this.cap ? Math.max(need, this.cap * 2) : need;
-    const g = <T extends Float32Array | Uint32Array | Uint8Array | Int16Array>(a: T, k: number): T => {
+    const g = <T extends Pts | Uint32Array | Uint8Array | Int16Array>(a: T, k: number): T => {
       const b = new (a.constructor as any)(cap * k) as T;
       b.set(a);
       return b;
@@ -81,16 +83,16 @@ export class StrokeBuilder {
     this.cap = cap;
   }
   /** pts: x, y, z triples; `stretch` as `Strokes.stretch`, for every segment added; `lane`: per point of
-   * `pts`, 0 single track to 255 double (`Strokes.lane`), or one value for all; `band`: per point, its
+   * `pts`, 0 single track to LANE_ONE double (`Strokes.lane`), or one value for all; `band`: per point, its
    * shift (line widths), `1 - width share` and metres (`Strokes.band`); `from`, if given, gets each
    * added segment's first segment of `pts` (a to b order), which differ once `minSeg` drops points; `knot`: per point of
    * `pts`, its local knot position before adding the Traffic section's base */
-  add(pts: ArrayLike<number>, colour: number, edge: number, flags: number, reverse = false, dist0 = 0, stretch?: number, lane: number | ArrayLike<number> = 255, band?: ArrayLike<number>, ease?: Uint8Array, from?: number[], knot?: ArrayLike<number>, knots?: BandKnots, across?: Float32Array): number {
+  add(pts: ArrayLike<number>, colour: number, edge: number, flags: number, reverse = false, dist0 = 0, stretch?: number, lane: number | ArrayLike<number> = LANE_ONE, band?: ArrayLike<number>, ease?: Uint8Array, from?: number[], knot?: ArrayLike<number>, knots?: BandKnots, across?: Float32Array, mid?: Float32Array): number {
     const n = pts.length / 3;
     let d = dist0;
     this.grow(this.count + Math.max(0, n - 1));
     // (the segments added before the first band have none, 0)
-    if ((band || across) && !this.banded) (this.banded = true), (this.band = newBand(this.cap));
+    if ((band || across || mid) && !this.banded) (this.banded = true), (this.band = newBand(this.cap));
     if (stretch !== undefined && this.withStretch) this.stretch.fill(stretch, this.count, this.count + Math.max(0, n - 1));
     const write = knots ? bendWriter(this.bends, knots) : undefined;
     const base = knots?.base ?? 0;
@@ -131,6 +133,11 @@ export class StrokeBuilder {
         writeAcross(this.band, c, 0, across[i]);
         writeAcross(this.band, c, 1, across[j]);
       }
+      if (mid) {
+        const sgn = reverse ? -1 : 1;
+        writeRailOff(this.band, c, 0, sgn * mid[i]);
+        writeRailOff(this.band, c, 1, sgn * mid[j]);
+      }
       if (band) {
         writeBandEnd(this.band, c, 0, band[i * 3], band[i * 3 + 1], band[i * 3 + 2], write, knot?.[i]);
         // The last short segment may replace this end. Only keep bends for points that survive.
@@ -164,10 +171,19 @@ export class StrokeBuilder {
     }
     return d;
   }
+  static worldStrokes(calls: Parameters<StrokeBuilder["add"]>[]): Strokes<Float64Array> {
+    const b = new StrokeBuilder();
+    b.seg = new Float64Array(0);
+    for (const call of calls) b.add(...call);
+    return b.finish(b.seg);
+  }
   build(): Strokes {
+    return this.finish(this.seg as Float32Array);
+  }
+  private finish<P extends Pts>(seg: P): Strokes<P> {
     const n = this.count;
     return {
-      seg: this.seg.slice(0, n * 4),
+      seg: seg.slice(0, n * 4) as P,
       colour: this.colour.slice(0, n),
       edge: this.edge.slice(0, n),
       level: this.level.slice(0, n),
@@ -187,28 +203,29 @@ export class StrokeBuilder {
   }
   /** (with room for a speed limit per segment beside them, `EdgeEntry.speed`) */
   keepTrack(): { strokes: TrackStrokes; speed: Float32Array } {
-    const strokes = this.pack(), n = this.count;
-    return { strokes, speed: new Float32Array(strokes.seg.buffer, 24 * n, n) };
+    const strokes = this.pack() as TrackStrokes, { dist } = strokes;
+    return { strokes, speed: new Float32Array(dist.buffer, dist.byteOffset + dist.byteLength, this.count) };
   }
   private pack(): TrackStrokes | LineStrokes {
     const n = this.count, line = this.withStretch, track = this.track, colours = !this.oneColour, banded = this.banded;
-    // (4-byte numbers first, then the bands' 2-byte, then the lanes' bytes, each view on its own size's boundary)
-    const buf = new ArrayBuffer(4 * this.bends.length + 4 * n * (track ? 7 : (line ? 11 : 8) + (colours ? 1 : 0)) + (banded ? 2 * BAND_STRIDE * n : 0) + 2 * n);
+    // (8-byte numbers first, then 4-byte, then the bands' 2-byte, then the lanes' bytes, each view on its own size's boundary)
+    const buf = new ArrayBuffer(4 * this.bends.length + 4 * n * (track ? 11 : (line ? 15 : 8) + (colours ? 1 : 0)) + (banded ? 2 * BAND_STRIDE * n : 0) + 2 * n);
     let at = 0;
-    const take = <T extends Float32Array | Uint32Array | Int16Array | Uint8Array>(src: T, len: number): T => {
+    const take = <T extends Pts | Uint32Array | Int16Array | Uint8Array>(src: T, len: number): T => {
       const v = new (src.constructor as new (b: ArrayBuffer, o: number, l: number) => T)(buf, at, len);
       v.set(src.subarray(0, len) as never);
       at += len * src.BYTES_PER_ELEMENT;
       return v;
     };
-    const seg = take(this.seg, n * 4);
     if (track) {
+      const seg = take(this.seg as Float64Array, n * 4);
       const level = take(this.level, n), dist = take(this.dist, n);
       // (the room for its speeds, `keepTrack`)
       at += 4 * n;
       const band = banded ? { band: take(this.band, n * BAND_STRIDE) } : {};
       return { seg, level, dist, ...band, lane: take(this.lane, n * 2), count: n };
     }
+    const seg = take(this.seg as Float64Array, n * 4);
     const colour = colours ? { colour: take(this.colour, n) } : {}, edge = take(this.edge, n), level = take(this.level, n), flags = take(this.flags, n), dist = take(this.dist, n);
     const stretch = line ? take(this.stretch, n) : undefined, knot = line ? take(this.knot, n * 2) : undefined;
     const bends = line ? new Float32Array(buf, at, this.bends.length) : undefined;
@@ -219,9 +236,22 @@ export class StrokeBuilder {
   }
 }
 
+export function movedTriples(p: ArrayLike<number>, dx: number, dy: number): Float32Array {
+  const q = new Float32Array(p.length);
+  for (let k = 0; k + 2 < q.length; k += 3) { q[k] = p[k] + dx; q[k + 1] = p[k + 1] + dy; q[k + 2] = p[k + 2]; }
+  return q;
+}
+
+export function movedStrokes<S extends Strokes>(s: S, dx: number, dy: number): S {
+  // Repack so the moved segments do not keep the old ones alive in the piece's buffer.
+  const t = repacked(s), seg = t.seg;
+  for (let k = 0; k + 1 < seg.length; k += 2) { seg[k] += dx; seg[k + 1] += dy; }
+  return t;
+}
+
 /** T-4187: a copy of kept strokes, every array a view of one new buffer as `StrokeBuilder` keeps them */
-export function repacked<S extends TrackStrokes>(s: S): S {
-  const out: Record<string, unknown> = { ...s };
+export function repacked<S extends Strokes>(s: S): S {
+  const out = { ...s } as Record<string, unknown>;
   type View = Float32Array | Uint32Array | Int16Array | Uint8Array;
   const views = Object.entries(s).filter((e) => ArrayBuffer.isView(e[1])) as [string, View][];
   // (the widest numbers first, each view on its own size's boundary)
@@ -259,8 +289,9 @@ export function strokesFromPreview(pts: Float32Array, bad: boolean, speed?: Floa
   // the points `from` to `to` with their lanes: each point takes its own segment's, the last its segment before
   spans.forEach(([a, z], i) => {
     const p = parts[i];
-    if (typeof lane === "number" || !lane.length) return b.add(p, TRACK, 0xffffffff, flags, false, 0, undefined, typeof lane === "number" ? lane : 255);
-    const l = Uint8Array.from({ length: z - a + 1 }, (_, i) => lane[Math.min(a + i, z - 1, lane.length - 1)]);
+    const encode = (v: number) => Math.round(v * LANE_ONE / 255);
+    if (typeof lane === "number" || !lane.length) return b.add(p, TRACK, 0xffffffff, flags, false, 0, undefined, typeof lane === "number" ? encode(lane) : LANE_ONE);
+    const l = Uint8Array.from({ length: z - a + 1 }, (_, i) => encode(lane[Math.min(a + i, z - 1, lane.length - 1)]));
     return b.add(p, TRACK, 0xffffffff, flags, false, 0, undefined, l);
   });
   const strokes = b.build();
@@ -280,11 +311,27 @@ export function previewStrokes(a: PreviewAnswer, hsr = false): Strokes | null {
 }
 
 /** Parts as a placement preview, red when it cannot be built. */
-export function strokesFromParts(parts: Float32Array[], bad: boolean, placement = true, lane = 255, singles = 0): Strokes {
+export function strokesFromParts(parts: Float32Array[], bad: boolean, placement = true, lane = LANE_ONE, singles = 0): Strokes {
   const b = new StrokeBuilder();
   // (the first `singles` parts are one track each, drawn single width)
   parts.forEach((pts, i) => b.add(pts, TRACK, 0xffffffff, F_BLUEPRINT | (placement ? F_PLACEMENT : 0) | (bad ? F_BAD : 0), false, 0, undefined, i < singles ? 0 : lane));
   return b.build();
+}
+
+export function pieceStrokes(n: NetworkBuffers, edges: Iterable<number>, bad: boolean, placement: boolean): Strokes | null {
+  const strokes: { pts: Float32Array; lane: number | Uint8Array }[] = [];
+  for (const edge of edges) {
+    const d = n.edgeDraw?.get(edge);
+    if (d) {
+      const lines = drawnLines(d);
+      const lane = lines.length === 1 ? d.lane : 0;
+      for (const l of lines) if (l.length >= 6) strokes.push({ pts: l, lane });
+    } else {
+      const pts = n.edgePts.get(edge);
+      if (pts && pts.length >= 6) strokes.push({ pts, lane: 0 });
+    }
+  }
+  return strokes.length ? strokesFromDrawn(strokes, bad, placement) : null;
 }
 
 /** T-5146: rendered track polylines with their per-piece (or per-vertex) lane widths as a preview stroke set */
@@ -306,7 +353,7 @@ export function addDrawn(
   d: DrawnEdge | null | undefined,
 ) {
   if (!d || kind === 4) {
-    b.add(pts, TRACK, edge, flags, false, 0, undefined, tracks >= 2 && kind !== 4 ? 255 : 0);
+    b.add(pts, TRACK, edge, flags, false, 0, undefined, tracks >= 2 && kind !== 4 ? LANE_ONE : 0);
     return;
   }
   if (oneStroke(d)) {
@@ -330,8 +377,7 @@ export function strokesFromDrawnPiece(
   return b.build();
 }
 
-/** T-4214 stage E: pieces of the map the tools pick on drawn in place of the drawn edges they replace (map/clickMap.ts
- * `openUnder`), and the move plan's pieces, with the look network.ts lays an edge with (built or blueprint, switched off,
+/** Pending edits and the move plan draw their pieces with the look network.ts lays an edge with (built or blueprint, switched off,
  * high speed, tram, busway, its tracks); `pts` are local units, x, y, z each, and `drawn` its sim rails (`addDrawn`). Its
  * junction tapers and single-track splits wait for the network. */
 export function strokesFromRows(
@@ -354,7 +400,7 @@ export function strokesFromRows(
 export function strokesFromEdges(lines: Float32Array[], singles = 0): Strokes {
   const b = new StrokeBuilder();
   // T-3956: the first `singles` lines are one track each, drawn single width
-  lines.forEach((pts, i) => b.add(pts, TRACK, 0xffffffff, F_PLACEMENT, false, 0, undefined, i < singles ? 0 : 255));
+  lines.forEach((pts, i) => b.add(pts, TRACK, 0xffffffff, F_PLACEMENT, false, 0, undefined, i < singles ? 0 : LANE_ONE));
   return b.build();
 }
 
@@ -385,7 +431,7 @@ export function setDrawParams(p: ArrayLike<number>) {
 /** An edge's points as drawn, with their `Strokes.lane` values; `src`, when points were added: per
  * segment, the edge's own segment it lies on. `more`: a piece of more than two tracks' further tracks, each its own
  * single-track points (T-3955). */
-export interface LanePoints { across?: Float32Array; lpts: Float32Array; lane: number | Uint8Array; src: number[] | null; more?: { pts: Float32Array; src: number[] }[] }
+export interface LanePoints<P extends Pts = Float32Array> { across?: Float32Array; mid?: Float32Array; lpts: P; lane: number | Uint8Array; src: number[] | null; more?: { pts: P; src: number[] }[] }
 
 /** A piece's tracks (T-3955, `ClockEdge.offsets`): per track its offset and where it is drawn at the piece's a and
  * b ends, m left looking from a to b; without rows, today's: single on the centre line, double 2 m either side (more
@@ -414,9 +460,9 @@ export function drawnLenM(pts: ArrayLike<number>): number {
   return at / kAtY(pts[1]);
 }
 
-const centreLens = new WeakMap<Float32Array, Float64Array>();
+const centreLens = new WeakMap<Pts, Float64Array>();
 /** cumulative local arc-length at each vertex of polyline `pts`, cached per array */
-function arcLens(pts: Float32Array): Float64Array {
+function arcLens(pts: Pts): Float64Array {
   let at = centreLens.get(pts);
   if (!at) {
     const n = pts.length / 3;
@@ -429,10 +475,10 @@ function arcLens(pts: Float32Array): Float64Array {
 
 /** Signed lateral offset (ground m, left looking a to b) of local point (x, y) from centre line `pts` at `s` m along it.
  * Stateful monotonic walker: O(1) amortized as `s` increases across calls (resets if `s` steps back). */
-export function centreOffsetWalker(pts: Float32Array): (s: number, x: number, y: number) => number {
+export function centreOffsetWalker(pts: Pts): (s: number, x: number, y: number) => number {
   const n = pts.length / 3;
   if (n < 2) return () => 0;
-  const at = arcLens(pts), k0 = kAtY(pts[1]), last = n - 2;
+  const at = arcLens(pts), k0 = kAtY(pts[1], WORLD_ANCHOR), last = n - 2;
   let segK = 0;
   return (s: number, x: number, y: number) => {
     const target = Math.max(0, s * k0);
@@ -444,26 +490,26 @@ export function centreOffsetWalker(pts: Float32Array): (s: number, x: number, y:
     const dx = pts[(segK + 1) * 3] - ax, dy = pts[(segK + 1) * 3 + 1] - ay;
     const d = seg || 1;
     // (local y runs south, so left of (dx, dy) on the ground is (+dy / d, -dx / d))
-    return ((x - ax - dx * f) * (dy / d) - (y - ay - dy * f) * (dx / d)) / kAtY(y);
+    return ((x - ax - dx * f) * (dy / d) - (y - ay - dy * f) * (dx / d)) / kAtY(y, WORLD_ANCHOR);
   };
 }
 
 /** each point's share of the way along polyline `pts`, then (last) its length in m */
-export function drawnLenFrac(pts: Float32Array): Float64Array {
+export function drawnLenFrac(pts: Pts): Float64Array {
   const n = pts.length / 3, out = new Float64Array(n + 1);
   for (let k = 1; k < n; k++) out[k] = out[k - 1] + Math.hypot(pts[k * 3] - pts[k * 3 - 3], pts[k * 3 + 1] - pts[k * 3 - 2]);
   const len = n > 1 ? out[n - 1] : 0;
   for (let k = 0; k < n; k++) out[k] = len > 0 ? out[k] / len : 0;
-  out[n] = len / kAtY(pts[1]);
+  out[n] = len / kAtY(pts[1], WORLD_ANCHOR);
   return out;
 }
 
 /** T-5473: per point of `rail`, one track of a piece, how far it lies off the piece's centre line `centre` (m, left
  * looking a to b), each point matched to the centre line by its share of the way along */
-export function railOffsetsM(rail: Float32Array, centre: Float32Array): Float64Array {
+export function railOffsetsM(rail: Pts, centre: Pts, rf = drawnLenFrac(rail)): Float64Array {
   const n = rail.length / 3, out = new Float64Array(n);
   if (rail === centre) return out;
-  const cl = drawnLenFrac(centre), rf = drawnLenFrac(rail), centreOff = centreOffsetWalker(centre), len = cl[cl.length - 1];
+  const cl = drawnLenFrac(centre), centreOff = centreOffsetWalker(centre), len = cl[cl.length - 1];
   for (let i = 0; i < n; i++) out[i] = centreOff(rf[i] * len, rail[i * 3], rail[i * 3 + 1]);
   return out;
 }
@@ -509,9 +555,9 @@ function centerOfParts(parts: readonly Float32Array[]): Float32Array | undefined
 
 /** Whether a piece's drawn per-slot offsets are a standard unshifted single or symmetric `2 * HALF_GAP_M` double. */
 export function standardLayout(offs: readonly number[]): boolean {
-  if (offs.length === 1) return Math.abs(offs[0]) <= 0.01;
+  if (offs.length === 1) return Math.abs(offs[0]) <= LAYOUT_EPS_M;
   if (offs.length === 2) {
-    return Math.abs(offs[0] + offs[1]) <= 0.01 && Math.abs(Math.abs(offs[0] - offs[1]) - 2 * HALF_GAP_M) <= 0.01;
+    return Math.abs(offs[0] + offs[1]) <= LAYOUT_EPS_M && Math.abs(Math.abs(offs[0] - offs[1]) - 2 * HALF_GAP_M) <= LAYOUT_EPS_M;
   }
   return false;
 }
@@ -523,10 +569,12 @@ export function anchorSpans(
   offs: readonly number[] | undefined,
   slots: readonly number[] | undefined,
   force = false,
+  table?: Float32Array,
+  faces?: readonly number[],
 ): PlatformSpan[] {
   if (!offs?.length || !slots?.length) return [];
-  if (!force && standardLayout(offs)) return [];
-  return platformSpans(offs, slots);
+  if (!force && !table && standardLayout(offs)) return [];
+  return platformSpans(offs, slots, table, faces);
 }
 
 /** T-5429: `anchorSpans` of a station's `slots` using its sim per-slot offsets `offs`. `end`, for a station at a track
@@ -537,14 +585,16 @@ export function stationSpans(
   slots: readonly number[] | undefined,
   force: boolean,
   end?: { first: ArrayLike<number>; pts: ArrayLike<number>; atA: boolean },
+  table?: Float32Array,
+  faces?: readonly number[],
 ): PlatformSpan[] {
-  const spans = anchorSpans(offs, slots, force);
-  return end && spans.length && runsAgainst(end.first, end.pts, end.atA) ? spans.map((s) => ({ ...s, off: -s.off })) : spans;
+  const spans = anchorSpans(offs, slots, force, table, faces);
+  return end && spans.length && runsAgainst(end.first, end.pts, end.atA) ? spans.map(mirrorSpan) : spans;
 }
 
 /** Whether piece `e` is drawn track by track rather than as one stroke: 3+ tracks, station spread, or a double whose
  * drawn edge (`DrawnEdge.lane`) draws its two rails apart (`lane === 0`). The drawn edge decides for doubles. */
-export const drawnEach = (e: Pick<ClockEdge, "tracks" | "spread">, d?: DrawnEdge): boolean =>
+export const drawnEach = (e: Pick<ClockEdge, "tracks" | "spread">, d?: Pick<DrawnEdge, "lane">): boolean =>
   e.tracks > 2 || !!e.spread?.length || (e.tracks === 2 && d?.lane === 0);
 
 /** T-5473: the network the page draws, and (T-5837) a reader for `clickMap`'s patched view when edits are ahead of it */
@@ -620,7 +670,7 @@ export function nearestPoint(pts: Float32Array, x: number, y: number): [number, 
 export interface RailHit { x: number; y: number; slot: number; px: number; same: boolean }
 
 /** T-5836: the track of piece `e` (centre line `pts`) drawn nearest local point (x, y), `perPx` local units to a CSS px.
- * Tracks are the sim's rails as drawn (`slotLines`); a double drawn as one stroke has its two `lane/255 × laneOffPx`
+ * Tracks are the sim's rails as drawn (`slotLines`); a double drawn as one stroke has its two `lane/LANE_ONE × laneOffPx`
  * CSS px either side of the stroke on screen, where the shader puts them (`rnd.laneOffPx`); a piece drawn track by track
  * has them at their true places, as stored. */
 export function railHit(pts: Float32Array, e: Pick<ClockEdge, "id" | "offsets" | "tracks" | "spread">, x: number, y: number, perPx: number, laneOffPx: number): RailHit | null {
@@ -635,7 +685,7 @@ export function railHit(pts: Float32Array, e: Pick<ClockEdge, "id" | "offsets" |
     const shift = (j: number) => {
       const t = j * 3;
       const axis = acrossDirection(axisAngle(a[t] - b[t], a[t + 1] - b[t + 1]), dx, dy);
-      const off = (typeof laneOf === "number" ? laneOf : laneOf[j]) / 255 * laneOffPx * perPx;
+      const off = (typeof laneOf === "number" ? laneOf : laneOf[j]) / LANE_ONE * laneOffPx * perPx;
       return { x: axis.x * off, y: axis.y * off };
     };
     const u = shift(i), v = shift(i + 1);
@@ -673,7 +723,7 @@ export function ghostChevrons(s: Strokes, ways: ArrayLike<number> | undefined): 
 export interface OneBox { span: PlatformSpan; side: 1 | -1; trackOff: number; use: number }
 
 /** What `oneBox` reads of a station's row (`ClockNode`, `TrackNode`). */
-export interface OneRow { slotOffs?: readonly number[]; slots?: readonly number[]; faces?: readonly number[] }
+export interface OneRow { lineOffs?: Float32Array; slotOffs?: readonly number[]; slots?: readonly number[]; faces?: readonly number[] }
 
 /** T-5891: the one track a station's platforms are on (`OneRow.slots`) and its laid faces there (`OneRow.faces`); null
  * with platforms on more than one track or edges laid both sides of it (an island: a plain box). A track whose way
@@ -687,8 +737,7 @@ export function oneTrack(n: OneRow): { slot: number; face: number } | null {
 }
 
 /** T-5891: the one box of a one-platform station (`oneTrack`) over the piece its tracks lie on (`OneRow.slotOffs`, m
- * left of its centre line): `spanForRun` over its track, reaching `ONE_FACE_RIM_M` on its platform's side, both sides
- * `TRAM_BOX` of that for a tram stop. A track with no laid face (a legacy single-track stop) takes the drawn
+ * left of its centre line): `spanForRun` over its track. A track with no laid face (a legacy single-track stop) takes the drawn
  * `outside()`, a side of the box's axis (0: none, no box). `end`: as `stationSpans`. Every one-platform box drawn (the
  * map, the station tool's ghost and placed box, a box drawn ahead, a move's plan) comes from here. */
 export function oneBox(n: OneRow, outside: () => number, tram: boolean, end?: { first: ArrayLike<number>; pts: ArrayLike<number>; atA: boolean }): OneBox | null {
@@ -703,6 +752,6 @@ export function oneBox(n: OneRow, outside: () => number, tram: boolean, end?: { 
     if (!o) return null;
     sides = o * flip < 0 ? 1 : 2;
   }
-  const s = spanForRun(offs, slot, slot, sides, tram ? TRAM_BOX : 1);
-  return { span: { ...s, off: flip * s.off }, side: (sides === 1 ? -flip : flip) as 1 | -1, trackOff: flip * offs[slot], use };
+  const s = spanForRun(offs, slot, slot, sides, n.lineOffs, tram ? TRAM_BOX : 1);
+  return { span: back ? mirrorSpan(s) : s, side: (sides === 1 ? -flip : flip) as 1 | -1, trackOff: flip * offs[slot], use };
 }

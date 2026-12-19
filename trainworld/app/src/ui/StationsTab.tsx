@@ -1,5 +1,6 @@
 // The Stations tab: station ridership setting and the list of stations and complexes.
 
+import { memo } from "preact/compat";
 import { signal, untracked } from "@preact/signals";
 import { demandView } from "../game/demand";
 import { stationUse, useFigure } from "../game/stationUse";
@@ -10,15 +11,15 @@ import { complexes } from "../game/complexView";
 import { membersOf } from "../game/complexes";
 import { complexTitle, leadOf } from "../game/complexLead";
 import type { EditOp } from "../workers/protocol";
-import { edit, stationsById } from "../game/world";
+import { edit, lineIndicesAt, stationsById } from "../game/world";
 import { display, selection, shownDayPhrase, stationSort, uiScale, type StationUseMode } from "../game/ui";
-import { listWorld, scopedLists } from "../game/listScope";
+import { listStats, listWorld, scopedLists } from "../game/listScope";
 import { accountVersion } from "../game/boarding";
 import { stationsToday, today, todayLoaded, useToday } from "../game/today";
 import { Chip, Icon, SortHead } from "./widgets";
 import { GroupPill } from "./GroupPill";
 import { locateStation } from "./locate";
-import { byNear, ListFind, ListFindButton, nameHas, natural, Near, ScopeToggle, stationsFind, stationsFindOpen } from "./listParts";
+import { byNear, ListFind, ListFindButton, MoreRows, nameHas, natural, Near, ScopeToggle, stationsFind, stationsFindOpen, useRowLimit } from "./listParts";
 import { stationLineOrder, type StationLineOrder } from "./stationLines";
 import { byHand, handOrder, setHandOrder } from "../game/handOrder";
 import { t } from "../i18n";
@@ -47,8 +48,7 @@ function stationRiders(ids: string[], mode: StationUseMode): number | null {
 function stationRidersTip(n: number, mode: StationUseMode): string {
   return t("stationsTab.ridersTip", { mode, count: count(n), when: shownDayPhrase.value });
 }
-function StationToday({ ids }: { ids: string[] }) {
-  const mode = display.value.stationUse, n = stationRiders(ids, mode);
+function StationToday({ n, mode }: { n: number | null; mode: StationUseMode }) {
   return <span class="val w-num" data-tip={n !== null ? stationRidersTip(n, mode) : undefined}>{n !== null ? count(n) : ""}</span>;
 }
 
@@ -136,25 +136,6 @@ function Chips({ bullets, name }: { bullets: StationBullet[]; name: string }) {
   );
 }
 
-/** T-1200: rows drawn at first, and more each time the list's end scrolls into view. New York's
- * 1,000-odd rows at once froze the page 0.45 s on opening the tab (1.8 s on a phone-speed CPU). */
-const ROWS_FIRST = 80, ROWS_MORE = 160;
-
-/** An empty row at the list's end that calls `more` when it scrolls into view. */
-function MoreRows({ more }: { more: () => void }) {
-  const ref = useRef<HTMLLIElement>(null);
-  const call = useRef(more);
-  call.current = more;
-  useLayoutEffect(() => {
-    const el = ref.current;
-    if (!el || typeof IntersectionObserver === "undefined") return;
-    const io = new IntersectionObserver((es) => { if (es.some((e) => e.isIntersecting)) call.current(); }, { rootMargin: "400px 0px" }); // i18n-ignore (CSS)
-    io.observe(el);
-    return () => io.disconnect();
-  }, []);
-  return <li ref={ref} class="rows-more" aria-hidden="true" />;
-}
-
 /** A Stations tab row: a station complex (T-530), or a station on its own. */
 interface StationRow {
   /** the member a click selects (`leadOf`: a typed name, then most lines) */
@@ -171,11 +152,9 @@ interface StationRow {
 
 /** The Stations tab's rows: one per complex with a member in `stations` (T-530, Anita: Times Sq's
  * platforms were rows of one bullet each), its lines and numbers over the whole complex. */
-function stationRows(stations: readonly StationInput[], all: readonly StationInput[], lines: readonly LineInput[], dist: Map<string, number>, apart = false, sortLines: (ls: readonly LineInput[]) => LineInput[] = (ls) => [...ls]): StationRow[] {
+function stationRows(stations: readonly StationInput[], all: readonly StationInput[], lines: readonly LineInput[], lineIdx: Map<string, number[]>, dist: Map<string, number>, apart = false, sortLines: (ls: readonly LineInput[]) => LineInput[] = (ls) => [...ls]): StationRow[] {
   const cx = complexes.value;
   const byId = new Map(all.map((s) => [s.id, s]));
-  const lineIdx = new Map<string, number[]>();
-  lines.forEach((l, i) => { for (const id of l.stops) { const a = lineIdx.get(id); if (!a) lineIdx.set(id, [i]); else if (a[a.length - 1] !== i) a.push(i); } });
   const seen = new Set<number | string>();
   const rows: StationRow[] = [];
   for (const s of stations) {
@@ -211,9 +190,55 @@ const apart = signal(false);
 /** T-4411: collapse each top-level line group's lines at a station into the group's one bullet */
 const collapseGroups = signal(false);
 
+interface StationProps {
+  r: StationRow;
+  cls: string;
+  near: boolean;
+  renaming: boolean;
+  setRenamingStation: (id: string | null) => void;
+  down: { current: (e: PointerEvent, id: string) => void };
+  dragged: { current: boolean };
+  mode: StationUseMode;
+  n: number | null;
+  bullets: StationBullet[];
+}
+
+const sameItems = <T,>(a: T[], b: T[]) => a.length === b.length && a.every((x, i) => x === b[i]);
+const StationItem = memo(function StationItem({ r, cls, near, renaming, setRenamingStation, down, dragged, mode, n, bullets }: StationProps) {
+  if (import.meta.env.DEV) listStats.stationRows++;
+  return (
+    <li class={cls} data-drop={r.members[0]} onPointerDown={(e) => down.current(e, r.members[0])}
+      onClick={() => { if (!dragged.current) selection.value = { kind: "station", station: r.lead.id }; }} onDblClick={() => locateStation(r.lead.lng, r.lead.lat)}>
+      {renaming ? (
+        <input class="name-edit grow" value={r.name} aria-label={t("stationsTab.stationName")} ref={(el) => { if (el && document.activeElement !== el) { el.focus(); el.select(); } }}
+          onClick={(e) => e.stopPropagation()} onDblClick={(e) => e.stopPropagation()} onPointerDown={(e) => e.stopPropagation()}
+          onBlur={(e) => { const n = e.currentTarget.value.trim(); setRenamingStation(null); if (n && n !== r.name) void edit(rowName(r, n)); }}
+          onKeyDown={(e) => { if (composing(e)) return; if (e.key === "Enter") e.currentTarget.blur(); if (e.key === "Escape") setRenamingStation(null); }} />
+      ) : (
+        // T-2786: a triple click renames (a double click snaps the camera)
+        <span class={"grow" + (r.built ? "" : " muted")}><span onClick={(e) => { if (e.detail === 3) { e.stopPropagation(); setRenamingStation(r.lead.id); } }}>{r.name}</span></span>
+      )}
+      <Chips bullets={bullets} name={r.name} />
+      {r.built ? <StationToday n={n} mode={mode} /> : <span class="val w-num">{t("stationsTab.plan")}</span>}
+      {near && <Near m={r.dist} />}
+    </li>
+  );
+}, (a, b) => {
+  const x = a.r, y = b.r;
+  return a.cls === b.cls && a.near === b.near && a.renaming === b.renaming && a.mode === b.mode && a.n === b.n &&
+    x.lead === y.lead && x.name === y.name && x.apart === y.apart && x.built === y.built && x.dist === y.dist &&
+    sameItems(x.members, y.members) && sameItems(x.lines, y.lines) &&
+    a.bullets.length === b.bullets.length && a.bullets.every((p, i) => {
+      const q = b.bullets[i];
+      return p.kind === "line" ? q.kind === "line" && p.line === q.line :
+        q.kind === "group" && p.g === q.g && sameItems(p.here, q.here) && sameItems(p.ls, q.ls);
+    });
+});
+
 export function StationsTab() {
+  if (import.meta.env.DEV) listStats.stations++;
+  const down = useRef<(e: PointerEvent, id: string) => void>(pointerDown);
   useToday(); // T-293
-  const [limit, setLimit] = useState(ROWS_FIRST);
   const [renamingStation, setRenamingStation] = useState<string | null>(null);
   const [drag, setDrag] = useState<Drag | null>(null);
   /** a drag just ended: the click that follows it selects nothing */
@@ -221,13 +246,15 @@ export function StationsTab() {
   void accountVersion.value; // re-sorted each game hour, as the lines
   void todayLoaded.value;
   const w = listWorld.value;
-  if (!w) return null;
   const sel = selection.value;
   // T-1813: while the player's hand order holds, no sort
   const hand = handOrder.value.stations;
   const key = hand.length ? null : stationSort.value.key, dir = stationSort.value.dir;
   const d = display.value;
-  const sc = scopedLists(w.save.stations, w.save.lines, (k, id) => k === "station" && sel?.kind === "station" && sel.station === id);
+  const near = key === "near";
+  const sc = w ? scopedLists(w.save.stations, w.save.lines, "station", sel?.kind === "station" ? sel.station : null, near) : null;
+  const [limit, more] = useRowLimit(sc?.zone ?? null);
+  if (!w || !sc) return null;
   // re-sorted each game hour (the past 24 hours), or as the split for the map's mode arrives
   const riders = (r: StationRow) => untracked(() => stationRiders(r.members, d.stationUse)) ?? 0;
   const split = d.stationUse === "origins" || d.stationUse === "transfers";
@@ -238,9 +265,10 @@ export function StationsTab() {
     || natural(a.name, b.name) * (key === "name" ? dir : 1);
   const inOrder = (rows: StationRow[]) => (hand.length ? byHand(rows.sort(order), (r) => r.members, hand) : rows.sort(order));
   const tod = today.value;
-  const lineOrder = stationLineOrder(w, sc.lineDist);
+  const lineOrder = stationLineOrder(w, near ? sc.lineDist : undefined);
   const sortRowLines = (ls: readonly LineInput[]) => lineOrder.sortLines(ls, (l) => tod.get(l.id)?.riders ?? 0);
-  const scoped = stationRows(sc.stations, w.save.stations, w.save.lines, sc.stationDist, apart.value, sortRowLines);
+  const lineIdx = lineIndicesAt(w);
+  const scoped = stationRows(sc.stations, w.save.stations, w.save.lines, lineIdx, sc.stationDist, apart.value, sortRowLines);
   // the name filter: a row whose name or a member station's holds what is typed, and the selected one, as the scope keeps it
   const q = normalise(stationsFind.value);
   const byId = stationsById(w);
@@ -251,14 +279,14 @@ export function StationsTab() {
   const dropRow = (d: Drag) => {
     const from = st.find((r) => r.members[0] === d.id), to = st.find((r) => r.members[0] === d.over);
     if (!from || !to || from === to) return;
-    const all = inOrder(stationRows(w.save.stations, w.save.stations, w.save.lines, sc.stationDist)).flatMap((r) => r.members);
+    const all = inOrder(stationRows(w.save.stations, w.save.stations, w.save.lines, lineIdx, sc.stationDist)).flatMap((r) => r.members);
     const rest = all.filter((id) => !from.members.includes(id));
     const anchor = d.after ? to.members[to.members.length - 1] : to.members[0];
     const i = rest.indexOf(anchor) + (d.after ? 1 : 0);
     const next = [...rest.slice(0, i), ...from.members, ...rest.slice(i)];
     if (next.join() !== all.join()) setHandOrder("stations", next);
   };
-  const pointerDown = (e: PointerEvent, id: string) => {
+  function pointerDown(e: PointerEvent, id: string) {
     if (e.button !== 0 || e.pointerType === "touch") return;
     const d: Drag = { id, x0: e.clientX, y0: e.clientY, x: e.clientX, y: e.clientY, on: false, over: null, after: false };
     const move = (m: PointerEvent) => {
@@ -285,7 +313,8 @@ export function StationsTab() {
     addEventListener("pointermove", move);
     addEventListener("pointerup", end);
     addEventListener("keydown", key);
-  };
+  }
+  down.current = pointerDown;
   const mark = (r: StationRow) => (drag?.on && drag.over === r.members[0] && drag.id !== drag.over ? (drag.after ? " drop-after" : " drop-before") : "")
     + (drag?.on && drag.id === r.members[0] ? " dragged" : "");
   const ghost = drag?.on ? st.find((r) => r.members[0] === drag.id) : undefined;
@@ -311,23 +340,12 @@ export function StationsTab() {
       ]} />}
       <ul class={"rows pick stations" + (drag?.on ? " dragging" : "")}>
         {st.slice(0, limit).map((r) => (
-          <li key={r.members[0]} class={(sel?.kind === "station" && r.members.includes(sel.station) ? "on" : "") + mark(r)} data-drop={r.members[0]} onPointerDown={(e) => pointerDown(e, r.members[0])}
-            onClick={() => { if (!dragged.current) selection.value = { kind: "station", station: r.lead.id }; }} onDblClick={() => locateStation(r.lead.lng, r.lead.lat)}>
-            {renamingStation === r.lead.id ? (
-              <input class="name-edit grow" value={r.name} aria-label={t("stationsTab.stationName")} ref={(el) => { if (el && document.activeElement !== el) { el.focus(); el.select(); } }}
-                onClick={(e) => e.stopPropagation()} onDblClick={(e) => e.stopPropagation()} onPointerDown={(e) => e.stopPropagation()}
-                onBlur={(e) => { const n = e.currentTarget.value.trim(); setRenamingStation(null); if (n && n !== r.name) void edit(rowName(r, n)); }}
-                onKeyDown={(e) => { if (composing(e)) return; if (e.key === "Enter") e.currentTarget.blur(); if (e.key === "Escape") setRenamingStation(null); }} />
-            ) : (
-              // T-2786: a triple click renames (a double click snaps the camera)
-              <span class={"grow" + (r.built ? "" : " muted")}><span onClick={(e) => { if (e.detail === 3) { e.stopPropagation(); setRenamingStation(r.lead.id); } }}>{r.name}</span></span>
-            )}
-            <Chips bullets={rowBullets(r.lines, lineOrder, collapseGroups.value)} name={r.name} />
-            {r.built ? <StationToday ids={r.members} /> : <span class="val w-num">{t("stationsTab.plan")}</span>}
-            {key === "near" && <Near m={r.dist} />}
-          </li>
+          <StationItem key={r.members[0]} r={r} cls={(sel?.kind === "station" && r.members.includes(sel.station) ? "on" : "") + mark(r)}
+            near={near} renaming={renamingStation === r.lead.id} setRenamingStation={setRenamingStation}
+            down={down} dragged={dragged} mode={d.stationUse} n={r.built ? stationRiders(r.members, d.stationUse) : null}
+            bullets={rowBullets(r.lines, lineOrder, collapseGroups.value)} />
         ))}
-        {st.length > limit && <MoreRows key={limit} more={() => setLimit((n) => n + ROWS_MORE)} />}
+        {st.length > limit && <MoreRows key={limit} more={more} />}
       </ul>
       {ghost && drag && (
         // the dock is zoomed by the UI scale, the pointer is not

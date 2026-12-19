@@ -6,6 +6,7 @@
 // `worldDiff` takes any two worlds (a lazy computed that skipped a state, or `moneyWorld` holding an older one, diffs from
 // the world it last read); a new game's records are new objects, so its ids count as changed even where they repeat.
 
+import { runsOf } from "./lineRuns";
 import { PATCH_MODE } from "./patchMode";
 import type { LineId, LineInput, StationInput, TrackEdge, TrackNode, WorldView } from "./types";
 
@@ -94,7 +95,7 @@ export function noteStep(from: WorldView | null, to: WorldView, ids: StepIds | n
   serial.set(to, ++lastSerial);
   ring[lastSerial % MAX_STEPS] = chained ? ids : null;
 }
-/** T-4284: worlds built from another with a few rows patched (the tools' click world, workers/clockClient.ts `layPatch`),
+/** T-4284: worlds built from another with a few rows patched (the tools' click world, map/clickMap.ts `clickWorld`),
  * off the numbered chain: the world each was built from and the ids its rows may differ by */
 const sides = new WeakMap<WorldView, { from: WorldView; ids: StepIds }>();
 export function noteSide(from: WorldView, to: WorldView, ids: StepIds) {
@@ -168,12 +169,12 @@ function stopsAtOf(w: WorldView, d: (a: WorldView) => WorldDiff | null): Map<str
   const was = k ? lineRowsOf(d(k.w)) : null;
   if (!k || !was || freshNow()) {
     const at = new Map<string, Set<LineId>>();
-    for (const l of w.save.lines) for (const s of l.stops) (at.get(s) ?? at.set(s, new Set()).get(s)!).add(l.id);
+    for (const l of w.save.lines) for (const s of runsOf(l.stops, w.lineStats[l.id])) (at.get(s) ?? at.set(s, new Set()).get(s)!).add(l.id);
     if (!freshNow()) stopIndex = { w, at };
     return at;
   }
-  for (const [id, [x]] of was) for (const s of x?.stops ?? []) k.at.get(s)?.delete(id);
-  for (const [id, [, y]] of was) for (const s of y?.stops ?? []) (k.at.get(s) ?? k.at.set(s, new Set()).get(s)!).add(id);
+  for (const [id, [x]] of was) if (x) for (const s of runsOf(x.stops, k.w.lineStats[id])) k.at.get(s)?.delete(id);
+  for (const [id, [, y]] of was) if (y) for (const s of runsOf(y.stops, w.lineStats[id])) (k.at.get(s) ?? k.at.set(s, new Set()).get(s)!).add(id);
   k.w = w;
   return k.at;
 }

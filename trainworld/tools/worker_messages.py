@@ -115,6 +115,10 @@ def save_json(path, obj):
     shared_lock.replace_atomic(tmp, path)
 
 
+def task_ids(task):
+    return list(dict.fromkeys(t.strip() for t in str(task or "").split(",") if t.strip()))
+
+
 def task_pool(task, explicit=None):
     """Core pool for a worker run: explicit --pool, else 'world' when any task id is on tasks.WORLD_LINES."""
     if explicit:
@@ -124,7 +128,7 @@ def task_pool(task, explicit=None):
     try:
         import tasks
         r = tasks.Root(str(twpaths.main()))
-        for tid in (t.strip() for t in str(task).split(",") if t.strip()):
+        for tid in task_ids(task):
             block = tasks.task_block(r, tid)
             if block and tasks.world_task(block.splitlines()[0]):
                 return "world"
@@ -187,8 +191,12 @@ def ask_roles(a):
     return ("world", "main") if task_pool(getattr(a, "task", None), getattr(a, "pool", None)) == "world" else ("main", "world")
 
 
+def _question_text(q):
+    return " ".join(str(q.get("text") or "").split())
+
+
 def question_msg(a, q, until, runner, q_path=None, replaced=False):
-    raw = " ".join(str(q.get("text") or "").split())
+    raw = _question_text(q)
     clipped = len(raw) > question.TEXT_MAX
     body = raw[:question.TEXT_MAX]
     wait_end = min(time.time() + question.WAIT_MIN * 60, until - question.END_BEFORE_S)
@@ -196,7 +204,7 @@ def question_msg(a, q, until, runner, q_path=None, replaced=False):
     rep = " (replaces earlier question)" if replaced else ""
     msg = (
         '[question, automatic] %s (%s)%s: "%s" | '
-        'answer: venv\\Scripts\\python.exe trainworld/tools/%s say %s "<answer>" | waits until %s'
+        'answer: venv\\Scripts\\python.exe trainworld/tools/%s say %s "<answer>" | if unanswered by %s, it reports and a resume answers it'
         % (a.name, getattr(a, "task", None) or "-", rep, body, runner, a.name, hhmm)
     )
     if clipped and q_path:
@@ -287,6 +295,39 @@ def deliver(run_dir, state, note, say):
     return parts
 
 
+def question_for_answer(state, resume=False):
+    qs = state.get("questions") or []
+    if not _waiting_question(state) and not (resume and qs and qs[-1].get("reply") == "none"):
+        return None
+    n = qs[-1]["n"]
+    q = load_json(Path(state["dir"]) / question.QUESTION, {})
+    text = _question_text(q) if isinstance(q, dict) and q.get("n") == n else ""
+    return n, text[:question.TEXT_MAX] or "[question text unavailable]"
+
+
+def record_message(state, asked, message):
+    import tasks
+    ids = task_ids(state.get("task"))
+    if not ids:
+        print("no task on this run: the message is on no plan")
+        return
+    source = f"to {state['name']}"
+    body = " ".join(message.splitlines())
+    if asked:
+        n, text = asked
+        source = f"answering {state['name']}'s question {n}"
+        body += f' Question: "{text}"'
+    stamp = time.strftime("%m-%d %H:%M")
+    line = f"{tasks.PLAN_CALL}{stamp} (orchestrator, {source}):** {body}"
+    try:
+        root = tasks.Root(str(twpaths.main()))
+    except (OSError, twpaths.Refused) as exc:
+        print(f"plan: {exc}, add the message by hand")
+        return
+    for tid in ids:
+        print(tasks.add_plan_call(root, tid, line, f"{tid}: mid-build call {source}."))
+
+
 def say_cmd(a, runs_dir, label):
     import run_history
     mine = [r for r in runs_in(runs_dir) if r.get("name") == a.name]
@@ -303,16 +344,18 @@ def say_cmd(a, runs_dir, label):
         print("%s started before say reached %s: it gets messages at its next resume" % (a.name, label))
         return 1
     run_dir = Path(r["dir"])
+    asked = question_for_answer(r)
     line = json.dumps({"at": now(), "text": a.text}, ensure_ascii=False) + "\n"
     with open(run_dir / MESSAGES, "a", encoding="utf-8", newline="\n") as f:
         f.write(line)
     n = len(unread(run_dir, r))
-    if _waiting_question(r):
+    if asked:
         print("message left for %s: a question is waiting, so it gets this within 5 seconds as its answer. "
               "Run folder: %s" % (a.name, run_dir))
     else:
         print("message left for %s (%d unread); it reaches the worker within seconds of its current "
               "tool call ending (a long test holds it), in the same conversation. Run folder: %s" % (a.name, n, run_dir))
+    record_message(r, asked, a.text)
     return 0
 
 

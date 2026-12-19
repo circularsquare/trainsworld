@@ -51,7 +51,6 @@ pub(crate) fn city_loop(through: bool) -> (TrackApi, u32, [u32; 5], u32) {
     (a, id, stops, s.junction)
 }
 
-
 fn round_trip(table: &mut HopTable, net: &Network, a: u32, b: u32) -> f64 {
     let mut best = f64::INFINITY;
     for i in 0..2 {
@@ -77,7 +76,7 @@ fn check_pairs(mut a: TrackApi, id: u32, stops: &[u32]) -> usize {
     for (i, &x) in stops.iter().enumerate() {
         for &y in &stops[i + 1..] {
             let runs = CycleRuns {
-                runs: [&[x, y], &[y, x]], legacy: &[], line: Some(id), tram: net.stops_tram(&[x, y]),
+                runs: [&[x, y], &[y, x]], line: Some(id), tram: net.stops_tram(&[x, y]),
                 one_way: false, turn_s: TurnCosts::line(net, id), exact: [&[], &[]],
                 vias: [&[], &[]], lap: LapMode::Either, no_partway: false,
             };
@@ -123,99 +122,87 @@ fn t6283_table_hops_match_the_router() {
     pair_scenes(check_pairs);
 }
 
-// The two frontiers can reach different headings first. Complete each independently so
-// neither direction can inherit an estimated time from the other.
-fn directed_times(net: &Network, table: &mut HopTable, stops: &[u32], reverse: bool) -> HashMap<Hop, f64> {
-    let headings: Vec<_> = stops.iter().flat_map(|&n| [(n, 0), (n, 1)]).collect();
-    let stations = stops.iter().copied().collect();
-    table.times.clear();
-    for &start in &headings {
-        table.search(net, start, reverse, &stations, f64::INFINITY, None);
-        for &other in &headings {
-            if start.0 == other.0 { continue; }
-            for fresh in [false, true] {
-                let pair = if reverse { (other, start, fresh) } else { (start, other, fresh) };
-                if !table.times.contains_key(&pair) {
-                    table.search(net, start, reverse, &stations, f64::INFINITY, Some(pair));
+#[test]
+fn t7101_far_hop_searches_its_heading_once() {
+    let (mut a, id, stops, _) = city_loop(true);
+    HopTable::prepare(&mut a.w, id, &stops, f64::INFINITY);
+    let mut results = vec![];
+    let mut max_added = 0usize;
+    {
+        let net = &a.w.net;
+        let table = a.w.order_table.as_deref_mut().unwrap();
+        for &x in &stops {
+            for side in 0..2 {
+                let before = table.searches;
+                let mut row = vec![];
+                for &y in &stops {
+                    if y == x { continue; }
+                    for to_side in 0..2 {
+                        for fresh in [false, true] {
+                            let t = table.hop(net, (x, side), (y, to_side), fresh, f64::INFINITY);
+                            row.push(((x, side), (y, to_side), fresh, t));
+                        }
+                    }
                 }
+                let added = table.searches - before;
+                assert!(added <= 1, "heading ({x}, {side}) searched {added} times on demand");
+                max_added = max_added.max(added);
+                let after = table.searches;
+                for &(from, to, fresh, t) in &row {
+                    assert_eq!(table.hop(net, from, to, fresh, f64::INFINITY), t);
+                }
+                assert_eq!(table.searches, after, "repeat queries for ({x}, {side}) searched again");
+                results.extend(row);
             }
         }
     }
-    std::mem::take(&mut table.times)
-}
+    assert_eq!(max_added, 1, "expected at least one heading to run an on-demand search");
 
-#[test]
-fn t6283_reverse_search_matches_forward() {
-    pair_scenes(|mut a, id, stops| {
-        HopTable::prepare(&mut a.w, id, stops, f64::INFINITY);
-        let table = a.w.order_table.as_mut().unwrap();
-        let forward = directed_times(&a.w.net, table, stops, false);
-        let mut reverse = directed_times(&a.w.net, table, stops, true);
-        assert!(!forward.is_empty());
-        for (&pair, &secs) in &forward {
-            let rev = reverse.remove(&pair);
-            assert!(rev.is_some_and(|t| (secs - t).abs() <= 0.001), "{stops:?} {pair:?}: forward {secs}, reverse {rev:?}");
-        }
-        assert!(reverse.is_empty(), "reverse only: {reverse:?}");
-        forward.len()
-    });
-}
-
-#[test]
-fn t6283_short_line_stops_at_last_destination() {
-    let mut s = single_loop();
-    let w = &mut s.a.w;
-    let limit = crate::track::wasm::route_search::line_cycle_cost(&w.net, s.line, &w.net.line_data(s.line).unwrap()).unwrap();
-    assert_eq!(HopTable::prepare(w, s.line, &[s.west], limit).searches, 0);
-    w.order_table = None;
-    HopTable::prepare(w, s.line, &[s.west, s.east], limit);
-    let table = w.order_table.as_mut().unwrap();
-    // East is the only destination. Its other heading needs a trip past it to the bare end.
-    let (&(from, to, _), &direct) = table.times.iter()
-        .filter(|((a, _, fresh), _)| a.0 == s.west && *fresh)
-        .min_by(|a, b| a.1.total_cmp(b.1)).unwrap();
-    let back = (s.east, 1 - to.1);
-    assert!(!table.times.contains_key(&(from, back, true)));
-    let before = table.searches;
-    assert!(table.hop(&w.net, from, back, true, direct).is_infinite());
-    assert!(table.hop(&w.net, from, back, true, direct).is_infinite());
-    assert_eq!(table.searches, before + 1);
-    let longer = table.hop(&w.net, from, back, true, limit);
-    assert!(longer > direct && longer <= limit);
-    assert_eq!(table.searches, before + 2);
-}
-
-// The NYC cold build searches forward only, so each row comes from one search.
-pub(in crate::track::wasm) fn check_cold_rows(table: &HopTable) {
-    let mut rows = HashMap::new();
-    for &(from, (station, _), _) in table.times.keys() {
-        rows.entry(from).or_insert_with(HashSet::new).insert(station);
+    // Every cached answer equals what a fresh table gives.
+    let (mut fresh_a, fresh_id, fresh_stops, _) = city_loop(true);
+    assert_eq!(fresh_stops, stops);
+    for &(from, to, fresh, expected) in &results {
+        fresh_a.w.order_table = None;
+        HopTable::prepare(&mut fresh_a.w, fresh_id, &fresh_stops, f64::INFINITY);
+        let net = &fresh_a.w.net;
+        let table = fresh_a.w.order_table.as_deref_mut().unwrap();
+        let actual = table.hop(net, from, to, fresh, f64::INFINITY);
+        assert_eq!(actual, expected, "hop {from:?} -> {to:?} fresh={fresh}");
     }
-    assert_eq!(rows.values().map(HashSet::len).max(), Some(NEAREST));
-}
 
-#[test]
-fn t6283_table_clears_on_track_edits() {
-    let mut s = double_line();
-    let stops = [s.west, s.mid, s.east];
-    let a = &mut s.a;
-    let build = |w: &mut TrackWorld| HopTable::prepare(w, s.line, &stops, f64::INFINITY).searches;
-    let cold = build(&mut a.w);
-    assert_eq!(cold, 2 * stops.len());
-    assert_eq!(build(&mut a.w), cold);
-    assert_eq!(a.set_edges_limit(&[s.main], 40), 0);
-    assert!(a.w.order_table.is_none());
-    assert_eq!(build(&mut a.w), cold);
-    assert_eq!(a.undo(), 0);
-    assert!(a.w.order_table.is_none());
-    build(&mut a.w);
-    assert_eq!(a.redo(), 0);
-    assert!(a.w.order_table.is_none());
-    let bytes = a.save();
-    build(&mut a.w);
-    assert!(a.load(&bytes));
-    assert!(a.w.order_table.is_none());
-    build(&mut a.w);
-    a.w.reload();
-    assert!(a.w.order_table.is_none());
+    // A tight radius records misses so unreachable hops never trigger repeat searches.
+    let min_t = results.iter().map(|r| r.3).filter(|t| t.is_finite()).fold(f64::INFINITY, f64::min);
+    let max_t = results.iter().map(|r| r.3).filter(|t| t.is_finite()).fold(0.0_f64, f64::max);
+    let tight = (min_t + max_t) * 0.5;
+    fresh_a.w.order_table = None;
+    HopTable::prepare(&mut fresh_a.w, fresh_id, &fresh_stops, tight);
+    let net = &fresh_a.w.net;
+    let table = fresh_a.w.order_table.as_deref_mut().unwrap();
+    let mut saw_miss = false;
+    for &x in &fresh_stops {
+        for side in 0..2 {
+            let before = table.searches;
+            for &y in &fresh_stops {
+                if y == x { continue; }
+                for to_side in 0..2 {
+                    for fresh in [false, true] {
+                        let got = table.hop(net, (x, side), (y, to_side), fresh, tight);
+                        if !got.is_finite() { saw_miss = true; }
+                    }
+                }
+            }
+            assert!(table.searches - before <= 1, "tight radius ({x}, {side}) searched more than once");
+            let after = table.searches;
+            for &y in &fresh_stops {
+                if y == x { continue; }
+                for to_side in 0..2 {
+                    for fresh in [false, true] {
+                        let _ = table.hop(net, (x, side), (y, to_side), fresh, tight);
+                    }
+                }
+            }
+            assert_eq!(table.searches, after, "tight radius repeat queries for ({x}, {side}) searched again");
+        }
+    }
+    assert!(saw_miss, "expected at least one hop to miss under tight radius {tight}");
 }

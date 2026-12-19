@@ -85,10 +85,10 @@ const run = (n: Net, lines: BandLine[], strokes = new Map(lines.map((l) => [l.id
 const knotsOf = (o: LineSlots, k: number, pitch?: number) => {
   const p = o.prof[k];
   if (!p) return [];
-  const [x, c] = bandKnots(p, 0), rows: { f: number; v: number; q: number; rec: number; m: number; t: number }[] = [];
+  const [x, c] = bandKnots(p, 0), rows: { n: number; f: number; v: number; q: number; rec: number; m: number; t: number }[] = [];
   for (let i = 0; i < c; i++) {
     const at = x + i * KNOT, band = knotBand(p, at, pitch);
-    rows.push({ f: p[at], v: band.slot, q: band.widthLoss, rec: band.recipe, m: band.metres, t: o.base[k] + i });
+    rows.push({ n: band.n, f: p[at], v: band.slot, q: band.widthLoss, rec: band.recipe, m: band.metres, t: o.base[k] + i });
   }
   return rows;
 };
@@ -620,6 +620,17 @@ for (const [per, pitch] of [[1, undefined], [4, undefined], [1, 20]]) {
   }
 }
 
+// Two lines sharing track pick up a third on the next track as the pitch grows.
+{
+  const n = net([[1, 1, 2, [[0, 0], [900, 0]]], [2, 3, 4, [[0, 18], [900, 18]]]]);
+  const r = run(n, [1, 2, 3].map(id => ({ id, ok: true, path: [fwd(id === 3 ? 2 : 1)] })));
+  for (const id of [1, 2, 3]) {
+    const count = (pitch: number) => knotsOf(r.out.get(id)!, 0, pitch)[0].n;
+    assert(count(7) === (id === 3 ? 1 : 2) && count(14) === 3, "pool size follows the merge");
+    assert(count(10) > count(7) && count(10) < 3, "pool size eases before contact");
+  }
+}
+
 // ---- 17. Her rule for a ribbon of several tracks (T-6147, Neon's second review 2): four single tracks 4 m apart, one line
 // each, and a fifth 17 m beyond them. Its line fits beside the fourth track's alone, but the four drawn as one ribbon round
 // their mean are four pitches wide and reach over it: all five are one ribbon round the five tracks' mean.
@@ -954,6 +965,159 @@ for (const [per, pitch] of [[1, undefined], [4, undefined], [1, 20]]) {
       checked++;
     }
   }
+}
+
+// Guro, piece 167. Each line runs out and back around an island.
+{
+  const n = net([[167, 1, 2, [[0, 0], [900, 0]]]]);
+  const offsets = [2, -12, -2, -16, -30, -44];
+  const lines = [-5, -9, -37].map((mean, id) => ({ id, ok: true, path: [fwd(167), rev(167)], tracks: [mean, mean] }));
+  const strokes = new Map(lines.map((l) => [l.id, strokesOf(l).map((x, i) => ({ ...x, tracks: [2 * l.id + i] }))]));
+  const state = newBandState(), slots = newSlotState();
+  const pass = (ys: number[], pack = true) => {
+    const rails = new Map([[167, { pts: n.pts.get(167)!, rails: ys.map((y) => Float32Array.of(0, -y, 0, 900, -y, 0)) }]]);
+    const { ribbon } = lineBands(lines, n.edges, n.pts, { state, rails, pack });
+    return ribbonSlots(strokes, ribbon, n.pts, n.ends, () => 900, slots, true).lines;
+  };
+  const out = pass(offsets);
+  for (const l of lines) for (const i of [0, 1]) {
+    const ks = knotsOf(out.get(l.id)!, i, 3);
+    assert(ks.length && ks.every((k) => Math.abs(offsets[l.id * 2 + i] + (i ? -k.m : k.m) - l.tracks[0]) < TOL && Math.abs(k.v) < TOL), "Guro rail mean");
+    checked++;
+  }
+  const moved = pass([...offsets.slice(0, 5), -48]);
+  assert(moved.get(2) !== out.get(2) && Math.abs(knotsOf(moved.get(2)!, 0, 3)[0].m + 9) < TOL, "platform move with unchanged centre line");
+  checked++;
+}
+
+// Guro's northeast approach carries the same two rails as piece 167 on separate pieces.
+{
+  const n = net([[379, 1, 2, [[0, 0], [900, 0]]], [383, 3, 4, [[0, 0], [900, 0]]]]);
+  const rails = new Map(n.edges.map(({ id }, i) => {
+    const y = [30, 44][i];
+    return [id, { pts: n.pts.get(id)!, rails: [Float32Array.of(0, y, 0, 900, y, 0)] }];
+  }));
+  const l = { id: 2, ok: true, path: [fwd(379)], back: [rev(383)] };
+  const state = newBandState();
+  const { ribbon } = lineBands([l], n.edges, n.pts, { state, rails, pack: true });
+  const rows = strokesOf(l).map((s) => ({ ...s, tracks: [0] }));
+  const out = ribbonSlots(new Map([[2, rows]]), ribbon, n.pts, n.ends, () => 900, newSlotState(), true).lines.get(2)!;
+  for (const i of [0, 1]) {
+    const ks = knotsOf(out, i);
+    assert(ks.length && ks.every((k) => Math.abs(k.m + 7) < TOL), "both directions share the -37 m middle across pieces");
+    checked++;
+  }
+  const fresh = new Map(rails);
+  const next = lineBands([l], n.edges, n.pts, { state, rails: fresh, pack: true }).ribbon;
+  assert(next.changed?.size === 0 && next.rails === fresh, "a kept order reads the current rail map");
+  checked++;
+}
+
+// Pulling an unshared approach to the pair's middle would pinch the join.
+{
+  const n = net([[1, 0, 1, [[0, 0], [400, 0]]], [2, 1, 2, [[400, 0], [900, 0]]]]);
+  const rails = new Map(n.edges.map(({ id }) => {
+    const pts = n.pts.get(id)!;
+    return [id, { pts, rails: [8, 4].map((m) => Float32Array.of(pts[0], -m, 0, pts[3], -m, 0)) }];
+  }));
+  const l = { id: 1, ok: true, path: [fwd(1), fwd(2)] };
+  const [a, b] = strokesOf(l);
+  const read = (rows: SlotStroke[], pack: boolean) => {
+    const { ribbon } = lineBands([l], n.edges, n.pts, { state: newBandState(), rails, pack });
+    return ribbonSlots(new Map([[1, rows]]), ribbon, n.pts, n.ends, (e) => n.len.get(e)!, newSlotState(), true).lines.get(1)!;
+  };
+  const first = { ...a, tracks: [0] };
+  const pair = read([first, { ...a, tracks: [1] }, { ...b, tracks: [0, 1] }], true);
+  for (const i of [0, 1, 2]) {
+    const ks = knotsOf(pair, i);
+    const shift = ks.length ? ks[i === 2 ? 0 : ks.length - 1].m : 0;
+    assert(Math.abs(shift) < TOL, "unshared joint stays on its own rail");
+    checked++;
+  }
+  assert(!read([first], true).prof[0], "lone stroke stays on its rail");
+  const fixed = knotsOf(read([{ ...first, drawn: rails.get(1)!.rails[0] }], false), 0);
+  assert(fixed.length && fixed.every((k) => Math.abs(k.m + 8) < TOL), "packing off keeps a lone stroke centred");
+  const cross = { ...first, w0: 0.25, w1: 0.75, rev: true, drawn: Float32Array.of(100, -8, 0, 200, -8, 0, 300, -4, 0) };
+  const folded = knotsOf(read([cross], false), 0);
+  assert(folded.length === 3 && folded.every((k, i) => Math.abs(k.m - [4, 8, 8][i]) < TOL), "fixed groups follow the crossover window in reverse");
+  checked += 3;
+}
+
+// T-7021: toggling a host+crossover pair (drawnOff) on one line repacks neighbouring lines on the host piece even when read.changed is empty.
+{
+  const n = net([[1, 0, 1, [[0, 0], [900, 0]]]]);
+  const rails = new Map([[1, { pts: n.pts.get(1)!, rails: [Float32Array.of(0, -2, 0, 900, -2, 0), Float32Array.of(0, 2, 0, 900, 2, 0)] }]]);
+  const l1: BandLine = { id: 1, ok: true, path: [fwd(1)] }, l2: BandLine = { id: 2, ok: true, path: [fwd(1)] };
+  const state = newBandState(), slots = newSlotState();
+  const s1Base: SlotStroke = { ...strokesOf(l1)[0], tracks: [0] };
+  const s1Pair: SlotStroke = { ...s1Base, drawnOff: true, drawn: Float32Array.of(0, 0, 0, 900, 0, 0) };
+  const s2: SlotStroke = { ...strokesOf(l2)[0], tracks: [1] };
+  const step = (s1: SlotStroke) => {
+    const { ribbon } = lineBands([l1, l2], n.edges, n.pts, { state, rails, pack: true });
+    return { ribbon, lines: ribbonSlots(new Map([[1, [s1]], [2, [s2]]]), ribbon, n.pts, n.ends, () => 900, slots, true).lines };
+  };
+  const base = step(s1Base);
+  const baseM2 = knotsOf(base.lines.get(2)!, 0)[0].m;
+  const paired = step(s1Pair);
+  assert(paired.ribbon.changed?.size === 0, "adding drawnOff keeps ribbon.changed empty");
+  const pairedM2 = knotsOf(paired.lines.get(2)!, 0)[0].m;
+  assert(paired.lines.get(2) !== base.lines.get(2) && Math.abs(pairedM2 - baseM2) > 0.5, `neighbour line 2 repacks on drawnOff add (${baseM2} -> ${pairedM2})`);
+  const dropped = step(s1Base);
+  assert(dropped.ribbon.changed?.size === 0, "dropping drawnOff keeps ribbon.changed empty");
+  const droppedM2 = knotsOf(dropped.lines.get(2)!, 0)[0].m;
+  assert(dropped.lines.get(2) !== paired.lines.get(2) && Math.abs(droppedM2 - baseM2) < TOL, `neighbour line 2 repacks on drawnOff drop (${pairedM2} -> ${droppedM2} vs ${baseM2})`);
+  checked += 4;
+}
+
+// T-7090: a 2-track pair meets a drawnOff station-split pair at their shared drawn origin, so the slot eases across the joint.
+{
+  const n = net([[1, 0, 1, [[0, 0], [400, 0]]], [2, 1, 2, [[400, 0], [900, 0]]]]);
+  const rails = new Map(n.edges.map(({ id }) => {
+    const pts = n.pts.get(id)!;
+    return [id, { pts, rails: [-5, 5].map((y) => Float32Array.of(pts[0], y, 0, pts[3], y, 0)) }];
+  }));
+  const l1: BandLine = { id: 1, ok: true, path: [fwd(1), fwd(2)] }, l2: BandLine = { id: 2, ok: true, path: [fwd(2)] };
+  const { ribbon } = lineBands([l1, l2], n.edges, n.pts, { state: newBandState(), rails, pack: true });
+  const [s1a, s1b] = strokesOf(l1);
+  const rows1: SlotStroke[] = [
+    { ...s1a, tracks: [0, 1] },
+    { ...s1b, tracks: [0], drawnOff: true, drawn: Float32Array.of(400, 0, 0, 900, 0, 0) },
+  ];
+  const rows2: SlotStroke[] = [{ ...strokesOf(l2)[0], tracks: [0, 1] }];
+  const out = ribbonSlots(new Map([[1, rows1], [2, rows2]]), ribbon, n.pts, n.ends, (e) => n.len.get(e)!, newSlotState(), true).lines.get(1)!;
+  const a = knotsOf(out, 0), b = knotsOf(out, 1);
+  assert(a.length > 0 && b.length > 0, "both strokes at the split joint have eased slots");
+  const endA = a[a.length - 1], startB = b[0];
+  assert(Math.abs(endA.v - startB.v) < TOL, `slot meets across 2-track to drawnOff joint (${endA.v} vs ${startB.v})`);
+  assert(Math.abs(endA.v) > 0.1, `slot eases into the 2-line ribbon at the joint (${endA.v})`);
+  assert(Math.abs(endA.m - startB.m) < TOL, `metres meet across 2-track to drawnOff joint (${endA.m} vs ${startB.m})`);
+  checked += 4;
+}
+
+// T-7090: a cross-piece drawnOff pair offering its constituent row ends joins two single-track strokes meeting it at a split node.
+{
+  const n = net([[1, 0, 1, [[0, 0], [400, 0]]], [2, 1, 2, [[400, 0], [900, 0]]]]);
+  const rails = new Map(n.edges.map(({ id }) => {
+    const pts = n.pts.get(id)!;
+    return [id, { pts, rails: [-5, 5].map((y) => Float32Array.of(pts[0], y, 0, pts[3], y, 0)) }];
+  }));
+  const l1: BandLine = { id: 1, ok: true, path: [fwd(1), fwd(2)] }, l2: BandLine = { id: 2, ok: true, path: [fwd(1), fwd(2)] };
+  const { ribbon } = lineBands([l1, l2], n.edges, n.pts, { state: newBandState(), rails, pack: true });
+  const [s1a, s1b] = strokesOf(l1);
+  const rows1: SlotStroke[] = [
+    { ...s1a, tracks: [0], drawn: Float32Array.of(0, -5, 0, 400, -5, 0) },
+    { ...s1a, rev: true, tracks: [1], drawn: Float32Array.of(0, 5, 0, 400, 5, 0) },
+    { ...s1b, tracks: [0], drawnOff: true, drawn: Float32Array.of(400, 0, 0, 900, 0, 0), rowEnds: [[[400, 5]], [[900, 0]]] },
+  ];
+  const rows2: SlotStroke[] = strokesOf(l2).map((s) => ({ ...s, tracks: [0, 1] }));
+  const out = ribbonSlots(new Map([[1, rows1], [2, rows2]]), ribbon, n.pts, n.ends, (e) => n.len.get(e)!, newSlotState(), true).lines.get(1)!;
+  const r0 = knotsOf(out, 0), r1 = knotsOf(out, 1), pair = knotsOf(out, 2);
+  assert(r0.length > 0 && r1.length > 0 && pair.length > 0, "all three strokes at the cross-piece split joint have slots");
+  const end0 = r0[r0.length - 1], end1 = r1[0], startP = pair[0];
+  // Piece 1's single-track strokes sit at y=-5 (+5 left of east) and y=+5 (-5 left of east) while the pair starts at y=0.
+  assert(Math.abs(end0.v - startP.v) < TOL && Math.abs(-end1.v - startP.v) < TOL, `slots meet at the cross-piece split pin (${end0.v}, ${-end1.v} vs ${startP.v})`);
+  assert(Math.abs((end0.m + 5) - startP.m) < TOL && Math.abs((-end1.m - 5) - startP.m) < TOL, `metres meet at the cross-piece split pin (${end0.m + 5}, ${-end1.m - 5} vs ${startP.m})`);
+  checked += 3;
 }
 
 console.error = was;

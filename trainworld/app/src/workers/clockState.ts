@@ -1,7 +1,7 @@
 // The clock worker's shared state (`cs`) and its small helpers: the model, the frame, the ledgers, the clock, the mode (T-2374).
 
 import type { TrackApi } from "../wasm/track/sim"; // the track model only (T-051)
-import { anchor, toLocal } from "../map/geo";
+import { anchor, toLocal, WORLD_ANCHOR } from "../map/geo";
 import { CITIES, cityById, cityWithin, HOME_CITY, NEW_GAME_FRAME, setWorldFrame, zoneCountry } from "../game/cities";
 import { frameKindName, makeFrame, type Frame, type FrameSpec } from "../game/frame";
 import { PERIODS } from "../game/periods";
@@ -16,7 +16,7 @@ import { shiftAt } from "../game/localTime";
 import { between, lagged, table, type KindOf, type PerHour } from "../game/moneyTiming";
 import { type PackedOutlines } from "../map/coarseOutlines";
 import { NEW_LINE_CARS, START_CLOCK, type GameMode, type DayLedger, type HourLedger, type NewGameSpec, type NewHeadways, type GuideSave, type Achieved, type SaveLineage } from "./saveFile";
-import type { FromClock, ToClock } from "./protocol";
+import type { ClockDelivery, FromClock, ToClock } from "./protocol";
 import { LINE_COL } from "./infoRows";
 
 /** Run 0 of each line is resampled this often (m) for the renderer's line texture. */
@@ -33,7 +33,7 @@ export const LEDGER_HOURS = 48;
 /** T-3521, T-3542: each period on each kind of day, weekdays' first, then weekends' (`TrackApi.running_cost_period`). */
 export const TEN = Array.from({ length: 2 * PERIODS.length }, (_, k) => k);
 
-/** the world's home zone, written into saves and snapshots; never the map's focused zone */
+/** Demand snapshots use the home zone regardless of the map's focus. */
 export const city = HOME_CITY;
 export function frameSpec(): FrameSpec { return { kind: cs.frame.kind, lon: cs.frame.lon, lat: cs.frame.lat }; }
 export function syncFrame() {
@@ -138,7 +138,7 @@ export const costHour = (run: number[], tl: number, tail: number[][] | undefined
  * period and kind of day as `costHour`'s, `tph` trains an hour likewise, from `lines_info` entry `i`.
  * Per kind of day and period, US$M a day (the period after the day's last taken on the same kind). */
 export function runTail(li: ArrayLike<number>, i: number, run: number[], tph: number[]): number[][] {
-  const lead = Math.min(7200, Math.max(0, (li[i + LINE_COL.roundTrip + 1] - 2 * li[i + LINE_COL.turn]) / 4));
+  const lead = Math.min(7200, Math.max(0, (li[i + LINE_COL.roundTrip + 1] - li[i + LINE_COL.turnEnds] * li[i + LINE_COL.turn]) / 4));
   return [0, 1].map((r) => PERIODS.map((p, q) => {
     const next = PERIODS.findIndex((x) => x.from === p.to % 24);
     const nextTph = next >= 0 ? tph[r * NP + next] : 0;
@@ -322,7 +322,8 @@ export function queueStop(click: StopClick) {
 export function send(msg: FromClock, transfer: Transferable[] = []) {
   if (msg.kind === "edited") freezeCheckpoint("edited", { seq: msg.seq, ok: msg.ok, ms: msg.ms });
   if (msg.kind === "error") freezeCheckpoint("error", msg.message);
-  postMessage(msg, { transfer });
+  const delivery: ClockDelivery = msg.kind === "state" ? msg : { ...msg, upTo: cs.changes };
+  postMessage(delivery, { transfer });
   if (msg.kind !== "applied" && msg.kind !== "edited") return;
   const fold = cs.stopFolds.get(msg.seq);
   if (!fold) return;
@@ -344,6 +345,10 @@ export function send(msg: FromClock, transfer: Transferable[] = []) {
 export function packLngLat(x: number, y: number): [number, number] {
   return cs.frame.toLonLat(x, y);
 }
+/** world metres -> world units (`WORLD_ANCHOR`) */
+export function worldXY(x: number, y: number): [number, number] {
+  return toLocal(...packLngLat(x, y), WORLD_ANCHOR);
+}
 /** world metres -> local units, relative to the draw anchor the main thread last sent (T-307) */
 export function packLocal(x: number, y: number): [number, number] {
   const [lng, lat] = packLngLat(x, y);
@@ -356,6 +361,8 @@ export function anchorSpec() {
 
 /** Owned mutable clock-worker core state. */
 export const cs = {
+  /** Includes changes outside edits so an older state cannot clear a later re-price or station name. */
+  changes: 0,
   api: null as TrackApi | null,
   frame: makeFrame(NEW_GAME_FRAME) as Frame,
   epoch: NaN,
@@ -421,3 +428,16 @@ export const cs = {
   stopFolds: new Map<number, Fold>(),
   trackVersion: 0,
 };
+
+const editYield = new MessageChannel();
+
+/** The promise queue can drain before onmessage receives a click already posted by the page.
+ * Yield by message because a timer would queue behind the next follow-up piece's zero-delay timer. */
+export async function editWaitsBehind() {
+  if (!cs.editsQueued) await new Promise<void>((resolve) => {
+    // Only the head of cs.messages can be waiting here.
+    editYield.port1.onmessage = () => resolve();
+    editYield.port2.postMessage(0);
+  });
+  return cs.editsQueued > 0;
+}

@@ -3,7 +3,7 @@
 import { batch } from "@preact/signals";
 import { activeCity, CITIES, type CityId } from "../game/cities";
 import { splitOf } from "../game/types";
-import { DEMAND_DAYS, PLAIN_KIND, type DayKind, type DemandDay } from "../game/days";
+import { AVERAGE_DAY, DEMAND_DAYS, PLAIN_KIND, type DayKind, type DemandDay } from "../game/days";
 import { display, selection } from "../game/ui";
 import {
   cityDemandViews,
@@ -21,6 +21,7 @@ import {
   INTERCITY_PLACES,
   lineLoadsFor,
   mainDemandByDay,
+  settledDemand,
   NO_CORRIDORS,
   type CorridorBook,
   type Corridors,
@@ -37,11 +38,12 @@ import { noteEditSolve } from "../game/editLeft";
 import { takesMarketless } from "../game/fareInEffect";
 import type { Fares } from "../game/fareCurve";
 import type { ToDemand } from "./demandProtocol";
-import { dayFactor, dayResultOf, dayViews, summaryOnDay, unpackDays, type CorridorRail, type DayInput, type DayViews, type PackedDays } from "./demandSums";
+import { foldedLayout, dayFactor, dayResultOf, dayViews, summaryOnDay, unpackDays, type CorridorRail, type DayInput, type DayViews, type PackedDays } from "./demandSums";
 import { periodsOfWorker, PERIOD_STRIDE } from "./demandPack";
 import { localStep } from "./demandSteps";
 import { EARLY_ROUND, ROUNDS } from "./demandLoadModel";
 import { everyPeriodOnce, mergeSums } from "./demandQueries";
+import { yieldNow } from "./yieldNow";
 import type { DemandClient } from "./demandClient";
 import {
   EDIT_SETTLE_MS,
@@ -84,6 +86,16 @@ export class DemandClientPublish {
    * and T-2605's put in). What is shown is these with a side job's over them (`sideOver`), so a side job's figures never
    * become the main pool's and go the moment they stop being wanted. */
   mainDays: DayDemand[] = demandByDay.peek();
+  settled: { svc: Service; day: DayDemand } | null = null;
+
+  showSettled() {
+    settledDemand.value = this.settled && this.settled.svc === this.h.latest() && !gameLoadArmed() ? this.settled.day : null;
+  }
+
+  private settle(svc: Service, days: DayDemand[]) {
+    this.settled = { svc, day: days[AVERAGE_DAY] };
+    this.showSettled();
+  }
 
   constructor(private readonly h: DemandClient) {}
 
@@ -92,7 +104,6 @@ export class DemandClientPublish {
   }
   set days(days: DayDemand[]) {
     this.mainDays = days;
-    // (T-4307: what is kept, money, points, achievements, stars and the boarding account, reads the main pool's alone)
     batch(() => {
       mainDemandByDay.value = days;
       demandByDay.value = this.h.asides.sideOver(days);
@@ -152,7 +163,7 @@ export class DemandClientPublish {
    * cluster's final (T-392), or the view's. The bubbles are asked again when it changes, also while the
    * view keeps its version (a game load's or an edit's figures put into the result shown before). */
   legsKey(zone: CityId = activeCity.peek()): string {
-    const f = this.h.asides.fpool?.alive ? this.h.asides.fshown.get(zone) : undefined;
+    const f = this.h.asides.focusSource(zone);
     if (f) return `f${f.s.version}${f.round >= ROUNDS ? "F" : ""}`;
     const src = this.cityVersion.get(zone);
     return src !== undefined ? `c${src}` : `v${demandView.peek()?.version}`;
@@ -161,7 +172,9 @@ export class DemandClientPublish {
   /** T-1208: `work` once every earlier publish has been applied, so the views change in the order
    * they were published while their sums are worked out in the sums worker. */
   inOrder(work: () => Promise<void> | void) {
-    this.dayQueue = this.dayQueue.then(work).catch((err) => console.error("demand publish:", err));
+    this.dayQueue = this.dayQueue
+      .then(async () => { await yieldNow(); await work(); })
+      .catch((err) => console.error("demand publish:", err));
   }
 
   /** T-1208: a solve's views of every kind of day for the lines of `layout`, worked out in the sums
@@ -180,29 +193,30 @@ export class DemandClientPublish {
     };
     // packed in the worker (`packDays`), worked out whole here where it fails
     const got = (await this.h.queries.inSums<PackedDays | DayViews[]>({ kind: "days", input }, [], () => dayViews(input)))!;
-    const madeViews = Array.isArray(got) ? got : unpackDays(got, layout, res.length);
-    const views = DEMAND_DAYS.map((k) => madeViews[made.indexOf(made.includes(k) ? k : PLAIN_KIND[k as DayKind])]);
     const service = new Map(s.svc.lines.map((l) => [l.id, l]));
     // T-2266, T-2286: the riders pay the fares this solve priced them at
     const fares = s.svc.fare.nodes ? s.svc.fare as Fares : undefined;
-    const done = new Map<DayViews, DayDemand>();
-    return views.map((v, day) => {
-      const was = done.get(v);
-      if (was) return was;
+    const madeOut: DayDemand[] = [];
+    for (const v of Array.isArray(got) ? got : unpackDays(got, layout, res.length)) {
       // T-1419: the stops each line's figures are for, to carry them onto an edited line; T-1492: and
       // its service, so a panel's running cost moves with the fares these figures give
       for (const l of layout) {
-        const d = v.view?.lines.get(l.id), sl = service.get(l.id);
+        const d = v.view.lines.get(l.id), sl = service.get(l.id);
         // (T-3542: per period, as the service's)
         if (d) { d.stops = l.stops; if (sl) { d.tph = Array.from(sl.tph); d.cars = sl.cars; } }
       }
-      if (fares) for (const d of v.view?.lines.values() ?? []) d.solvedFares = fares;
-      // T-325: and the zones open bare, from their own figures
-      for (const id of this.bareIds()) if (!v.cities.has(id)) v.cities.set(id, this.bareView(id, day as DemandDay, v.view));
-      const out: DayDemand = { view: v.view, cities: v.cities, intercity: { ...v.intercity, corridors: this.corridorsOf(v.intercity.corridors) } };
-      done.set(v, out);
-      return out;
-    });
+      if (fares) for (const d of v.view.lines.values()) d.solvedFares = fares;
+      madeOut.push({ view: v.view, cities: v.cities, intercity: { ...v.intercity, corridors: this.corridorsOf(v.intercity.corridors) } });
+      // Unpack one kind of day per task, and keep signal subscribers out of the last day's task.
+      await yieldNow();
+    }
+    // A zone can open during the yields and update only the views about to be replaced.
+    const bare = this.bareIds();
+    for (let i = 0; i < madeOut.length; i++) {
+      const d = madeOut[i];
+      for (const id of bare) if (!d.cities.has(id)) d.cities.set(id, this.bareView(id, made[i], d.view!));
+    }
+    return DEMAND_DAYS.map((k) => madeOut[made.indexOf(made.includes(k) ? k : PLAIN_KIND[k as DayKind])]);
   }
 
   /** T-1373: when a superholiday's rush days come near or go, the shown final result's views again
@@ -220,7 +234,11 @@ export class DemandClientPublish {
     const round = shown.round;
     this.inOrder(async () => {
       if (this.days[0].view !== shown) return;
-      this.days = await this.daysOf(s, s.layout, round, true, res as Result[]);
+      const days = await this.daysOf(s, s.layout, round, true, res as Result[]);
+      batch(() => {
+        this.days = days;
+        this.settle(s.svc, days);
+      });
     });
   }
 
@@ -266,7 +284,10 @@ export class DemandClientPublish {
       if (!final && !s.showEstimates) return;
       if (final) this.h.asides.sideCovered(s, null); // (T-4220)
       // T-2045: the zones the focus pool has as far on keep its figures until this solve's final
-      this.days = this.h.asides.withFocus(days, s, round, final);
+      batch(() => {
+        this.days = this.h.asides.withFocus(days, s, round, final);
+        if (final) this.settle(s.svc, days);
+      });
       if (final) finalWorld.value = this.netWorld.get(s.svc) ?? -1;
       this.h.levels.lodShown(s.cities, this.h.asides.shownCoarse(s));
       if (final && s === this.h.cur && !this.h.asides.refineKept(s)) this.h.asides.endFocus();
@@ -330,18 +351,19 @@ export class DemandClientPublish {
       const shown = this.days[0].view;
       const base = this.h.log.find((x) => x.version === shown?.version);
       if (!base || !shown) return;
-      const had = new Map(base.layout.map((l) => [l.id, l.stops.join(",")]));
+      const key = (l: ReturnType<typeof foldedLayout>[number]) => l.stops.join(",") + (l.returnRow ? "/" + l.returnRow.stops.join(",") : "");
+      const had = new Map(foldedLayout(base.layout).map(l => [l.id, key(l)]));
       // a line given early figures by an earlier solve's estimate is still "new" against the base
       // (T-2793: a rough solve's figures are one zone's riders, only for a line that has no figures yet; a cluster's round
       // has only its own lines' (T-1533), so a line outside would read none; any other line with its shown figures carried
       // onto its new stops keeps them until the final. T-4614: an estimate shown, a rough solve's above all, which an
       // intercity line reads as near none, takes a whole solve's)
       const inRes = cluster ? new Set(Array.from(cluster, (k) => s.layout[k]?.id)) : null;
-      const fresh = s.layout.filter((l) => had.get(l.id) !== l.stops.join(",") && (!inRes || inRes.has(l.id)) && (!shown.lines.has(l.id) || (!s.rough && (!!shown.lines.get(l.id)!.estimate || !lineLoadsFor(shown, l.id, "all", l.stops)))));
+      const fresh = foldedLayout(s.layout).filter((l) => had.get(l.id) !== key(l) && (!inRes || inRes.has(l.id)) && (!shown.lines.has(l.id) || (!s.rough && (!!shown.lines.get(l.id)!.estimate || !lineLoadsFor(shown, l.id, "all", l.stops, undefined, l.returnRow?.n)))));
       if (!fresh.length) return;
       s.earlyAt = performance.now();
       s.earlyLines = fresh.map((l) => l.id);
-      const ests = await this.daysOf(s, fresh, 0, false, res, true);
+      const ests = await this.daysOf(s, fresh.flatMap(l => l.returnRow ? [l, l.returnRow] : [l]), 0, false, res, true);
       this.days = this.days.map((d, k) => {
         if (!d.view) return d;
         const est = ests[k].view!;
@@ -489,7 +511,8 @@ export class DemandClientPublish {
   /** T-2453: `zone` shows no settled figures: a game load's (every figure then is the load's
    * estimates, the focus pool's, or those of a zone left unsettled when the hold ended), or none at all */
   unsettledZone(zone: CityId): boolean {
-    return (!!this.h.hold || !!this.unsettled?.has(zone) || !cityDemandViews.peek().has(zone)) && !focusZones.peek().get(zone);
+    const focus = focusZones.peek().get(zone);
+    return focus === undefined ? !!this.h.hold || !!this.unsettled?.has(zone) || !cityDemandViews.peek().has(zone) : !focus;
   }
 
   /** T-2453: a round of a cluster solved ahead (T-402) while other figures are shown (the zone in
@@ -554,8 +577,8 @@ export class DemandClientPublish {
       const t1 = performance.now();
       const base = (st.base ??= this.days);
       const was = this.h.log.find((x) => x.version === base[0].view?.version)?.layout ?? [];
-      const layoutWas = new Map(was.map((l) => [l.id, l])), layoutNow = new Map(fresh.map((l) => [l.id, l]));
-      const levels = PERIODS.map((p) => p.demand), ids = fresh.map((l) => l.id);
+      const layoutWas = new Map(foldedLayout(was).map((l) => [l.id, l])), layoutNow = new Map(foldedLayout(fresh).map((l) => [l.id, l]));
+      const levels = PERIODS.map((p) => p.demand), ids = [...layoutNow.keys()];
       // (the fares rule once: every kind of day's figures of a solve are at its fares; T-2188: a step of a whole solve too,
       // whose unsolved periods keep the shown riders, which would then pay the new fares: a fare edit in a one-city game)
       const held = new Set(ids.filter((id) => { const g = ests[0].view?.lines.get(id); return !!g && !takesMarketless(base[0].view?.lines.get(id), g); }));
@@ -686,6 +709,7 @@ export class DemandClientPublish {
       }
       this.h.bars.progress();
       this.h.checkHold();
+      if (final) this.h.asides.retireFocus();
     });
   }
 

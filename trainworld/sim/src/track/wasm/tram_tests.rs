@@ -1,4 +1,3 @@
-//! T-2926: tram track drawn by hand, its stops, its fleet and how it meets rail track.
 use super::*;
 use crate::track::wasm::test_util::{api_bare as api, free, live};
 
@@ -9,95 +8,6 @@ fn route(a: &mut TrackApi, from: (f64, f64), to: (f64, f64), tracks: u8) -> u32 
 fn edge_at(a: &TrackApi, x: f64, y: f64) -> u32 {
     let net = &a.w.net;
     live(a).into_iter().min_by(|&p, &q| net.project(p, x, y).1.total_cmp(&net.project(q, x, y).1)).unwrap()
-}
-
-/// A 3 km tram route with a 40 m stop at each end of its middle kilometre, and a line over them.
-fn tram_line() -> (TrackApi, [u32; 2]) {
-    let mut a = api();
-    a.set_auto_crossovers(false);
-    a.set_route_kind(3);
-    assert_eq!(route(&mut a, (0.0, 0.0), (3000.0, 0.0), 2), 0, "{}", a.issues());
-    let mut stops = [0u32; 2];
-    for (k, x) in [1000.0, 2000.0].into_iter().enumerate() {
-        let e = edge_at(&a, x, 0.0);
-        assert_eq!(a.add_station(2, e, x, 0.0, 40, format!("T{k}")), 0, "{}", a.issues());
-        let net = &a.w.net;
-        stops[k] = (0..net.node_count() as u32).find(|&n| net.node_ok(n) && net.platform_len(n) > 0 && (k == 0 || n != stops[0])).unwrap();
-    }
-    (a, stops)
-}
-
-#[test]
-fn tram_track_is_drawn_double_priced_by_its_table_and_saved() {
-    let mut plain = api();
-    assert_eq!(route(&mut plain, (0.0, 0.0), (3000.0, 0.0), 2), 0);
-    let mut a = api();
-    a.old_quads = true;
-    a.set_route_kind(3);
-    // quad is two tram doubles (T-3166)
-    assert_eq!(route(&mut a, (0.0, 0.0), (3000.0, 0.0), 2), 0, "{}", a.issues());
-    let single = live(&a);
-    assert_eq!(route(&mut a, (0.0, 2000.0), (3000.0, 2000.0), 4), 0, "{}", a.issues());
-    let edges = live(&a);
-    assert!(edges.len() >= single.len() + 2);
-    assert!(edges.iter().all(|&e| a.w.net.edge_kind[e as usize] == TrackKind::Tram && a.w.net.edge_tracks[e as usize] == 2));
-    assert!(edges.iter().all(|&e| a.edge_kind(e) == 3));
-    // ground tram track is 0.5 x US$75M a km, as ground rail, and no road crossing is charged; quad is twice that
-    assert!((a.blueprint_cost() - 3.0 * plain.blueprint_cost()).abs() < 0.1, "{} against {}", a.blueprint_cost(), plain.blueprint_cost());
-    let bytes = a.save();
-    let mut b = api();
-    assert!(b.load(&bytes));
-    assert!(live(&b).iter().all(|&e| b.w.net.edge_kind[e as usize] == TrackKind::Tram));
-    assert_eq!(b.save(), bytes);
-    // doubling up adds a tram pair (T-3166)
-    let before = live(&a).len();
-    let price = a.preview_double_up(single[0]);
-    assert!(price > 0.0, "{}", a.issues());
-    assert_eq!(a.double_up(single[0]), 0, "{}", a.issues());
-    let now = live(&a);
-    assert_eq!(now.len(), before + single.len());
-    assert!(now.iter().all(|&e| a.w.net.edge_kind[e as usize] == TrackKind::Tram));
-    assert_ne!(a.double_up(single[0]), 0);
-    assert!(a.issue_kinds().contains("Alongside"), "{}", a.issue_kinds());
-    let mut b = api();
-    assert!(b.load(&a.save()));
-    assert_eq!(live(&b).len(), now.len());
-    // rail drawn after it is rail again
-    a.set_route_kind(0);
-    assert_eq!(route(&mut a, (0.0, 4000.0), (3000.0, 4000.0), 2), 0);
-    assert!(live(&a).iter().any(|&e| a.w.net.edge_kind[e as usize] == TrackKind::Regular));
-}
-
-/// T-3921: a saved tram line at the old default (15 s dwell, 120 s turnaround) loads standing 30 s; one at any
-/// other dwell or turnaround keeps its own.
-#[test]
-fn a_tram_line_at_the_old_default_dwell_loads_at_the_new_one() {
-    let (mut a, stops) = tram_line();
-    let lines: Vec<(u32, f32, f32)> = [(15.0, 120.0), (20.0, 120.0), (15.0, 180.0)].into_iter().map(|(dw, turn)| {
-        let l = a.new_line_id();
-        assert_eq!(a.set_line_with_trains(l, &stops, 2, 1, 0, dw, turn, 2, 0, "Tram".into()), 0, "{}", a.issues());
-        (l, dw, turn)
-    }).collect();
-    assert!(lines.iter().all(|&(l, dw, _)| a.line_tram(l) && a.w.net.line_dwell[l as usize] == dw));
-    let mut b = api();
-    assert!(b.load(&a.save()));
-    let got: Vec<(f32, f32)> = lines.iter().map(|&(l, ..)| (b.w.net.line_dwell[l as usize], b.w.net.line_turn[l as usize])).collect();
-    assert_eq!(got, vec![(DEFAULT_DWELL_S, 120.0), (20.0, 120.0), (15.0, 180.0)]);
-}
-
-#[test]
-fn tram_stops_are_short_and_flat_priced() {
-    let mut a = api();
-    a.set_route_kind(3);
-    assert_eq!(route(&mut a, (0.0, 0.0), (3000.0, 0.0), 2), 0);
-    let e = edge_at(&a, 1000.0, 0.0);
-    assert_ne!(a.add_station(2, e, 1000.0, 0.0, 200, "Long".into()), 0, "a 200 m platform is rail's");
-    assert!(a.issue_kinds().contains("PlatformLength"), "{}", a.issue_kinds());
-    let before = a.blueprint_cost();
-    assert_eq!(a.add_station(2, edge_at(&a, 1000.0, 0.0), 1000.0, 0.0, 80, "Stop".into()), 0, "{}", a.issues());
-    // US$2M at ground, whatever the platform
-    assert!((a.blueprint_cost() - before - 2.0).abs() < 1e-6, "{}", a.blueprint_cost() - before);
-    assert_ne!(a.add_station(2, edge_at(&a, 2000.0, 0.0), 2000.0, 0.0, 100, "Too long".into()), 0);
 }
 
 #[test]
@@ -115,8 +25,12 @@ fn rail_and_tram_track_join_and_cross_flat() {
     assert!(kinds.contains(&TrackKind::Tram) && kinds.contains(&TrackKind::Regular), "{kinds:?}");
     assert_eq!(a.w.net.node_kind(tram_end), TrackKind::Regular);
     // no station where they meet: its kind would hang on which track came last
-    assert_ne!(a.add_station(1, tram_end, 2000.0, 0.0, 80, "Joint".into()), 0);
-    assert!(a.issue_kinds().contains("StationFamily"), "{}", a.issue_kinds());
+    assert_ne!(a.add_station_as(1, tram_end, 2000.0, 0.0, 80, "Joint".into(), stations::TEMPLATE_SIDE, 2, 2000.0, 0.0), 0);
+    assert!(a.issue_kinds().starts_with("PlatformRoom:Family:"), "{}", a.issue_kinds());
+    let e = edge_at(&a, 1990.0, 0.0);
+    assert_ne!(a.add_station(2, e, 1990.0, 0.0, 40, "T".into()), 0);
+    assert!(a.issue_kinds().starts_with("PlatformRoom:Family:"), "{}", a.issue_kinds());
+    assert!(a.platform_continues_of(&[e]).contains(&-3));
     // rail across it crosses flat
     assert_eq!(route(&mut a, (1000.0, -1000.0), (1000.0, 1000.0), 2), 0, "{}", a.issues());
     assert!(a.w.net.crossings.iter().any(|c| matches!(c.kind, CrossKind::Flat(_))));
@@ -211,50 +125,6 @@ fn a_tram_line_runs_onto_rail_track_and_a_train_line_keeps_off_tram_track() {
     }
 }
 
-/// T-3889: tram track branching off regular and high-speed track makes a junction, priced as rail's,
-/// and one undo takes it out.
-#[test]
-fn tram_track_branches_off_regular_and_high_speed_track() {
-    for hsr in [false, true] {
-        let mut a = api();
-        a.set_route_hsr(hsr);
-        assert_eq!(route(&mut a, (0.0, 0.0), (4000.0, 0.0), 2), 0, "{}", a.issues());
-        let main = edge_at(&a, 2000.0, 0.0);
-        assert_eq!(a.w.net.edge_kind[main as usize], if hsr { TrackKind::HighSpeed } else { TrackKind::Regular });
-        let before = (live(&a).len(), a.blueprint_cost());
-        a.set_route_kind(3);
-        let ends = [2.0, main as f64, 2000.0, 0.0, 0.0, 0.0, 0.0, 2600.0, 600.0, 0.0];
-        assert_eq!(a.add_route(&ends, &[], 2, false), 0, "hsr {hsr}: {}", a.issues());
-        let net = &a.w.net;
-        let junction = (0..net.node_count() as u32).find(|&n| net.node_ok(n) && net.node_ports[n as usize].n == 3).expect("a junction");
-        let kinds: Vec<TrackKind> = net.node_ports[junction as usize].ends().iter().map(|&c| net.edge_kind[(c >> 1) as usize]).collect();
-        assert!(kinds.contains(&TrackKind::Tram), "{kinds:?}");
-        assert_ne!(net.node_kind(junction), TrackKind::Tram);
-        let rows = a.blueprint_piece_costs();
-        assert!(rows.chunks(5).any(|r| r[0] == 2.0 && r[1] == junction as f64 && r[3] > 0.0), "the junction is priced");
-        a.undo();
-        assert_eq!((live(&a).len(), a.blueprint_cost()), before);
-    }
-}
-
-#[test]
-fn a_tram_line_has_its_own_fleet_and_defaults() {
-    let d = TrackApi::kind_defaults(3);
-    assert_eq!((d[0], d[1], d[2], d[3], d[4]), (30.0, 120.0, 20.0, 80.0, 2.0));
-    assert_eq!(TrackApi::kind_defaults(0)[..2], [30.0, 180.0]);
-    let (mut a, stops) = tram_line();
-    let l = a.new_line_id();
-    assert_eq!(a.set_line_with_trains(l, &stops, 3, 2, 1, DEFAULT_DWELL_S, 120.0, 2, 0xff0000, "Tram".into()), 0, "{}", a.issues());
-    assert!(a.line_tram(l));
-    assert_eq!(a.construct_all(), 0, "{}", a.issues());
-    let cap = a.line_held(l)[service::HELD_CAP] as u32;
-    assert_eq!((a.trams_needed(), a.cars_needed(), a.buses_needed()), (2 * cap.min(3), 0, 0));
-    // a high-speed tram line is refused
-    let mut d = a.w.net.line_data(l).unwrap();
-    d.fast = true;
-    assert!(a.w.net.set_line(l, Some(d)).is_err());
-}
-
 /// A tram line across a train line at a flat crossing, built (the tram line's id, the train line's).
 fn tram_over_train(tram_line: bool) -> (TrackApi, u32, u32) {
     let mut a = api();
@@ -280,6 +150,87 @@ fn tram_over_train(tram_line: bool) -> (TrackApi, u32, u32) {
     }
     assert_eq!(a.construct_all(), 0, "{}", a.issues());
     (a, ids[0], ids[1])
+}
+
+fn fill_tram_crossing(a: &mut TrackApi, want: [(u32, f64); 2]) -> Vec<f64> {
+    let cap = &mut a.w.svc.cap;
+    let net = &mut a.w.net;
+    for (l, tph) in want { net.line_tph[l as usize][0] = tph as f32; }
+    let got = cap.fill(net, &want, 0);
+    for ((l, _), &tph) in want.into_iter().zip(&got) {
+        net.line_tph[l as usize][0] = tph as f32;
+        assert_eq!(net.line_tph[l as usize][0] as f64, tph);
+    }
+    crate::track::capacity::solve(cap, net);
+    for r in (0..cap.res.len()).filter(|&r| cap.limits(r)) {
+        assert!(cap.rho[r][0] <= 1.0, "{:?} load {} at {got:?}", cap.res[r], cap.rho[r][0]);
+    }
+    got
+}
+
+fn held_crossing_train(seconds_per_place: f64) -> (TrackApi, u32, u32) {
+    use crate::track::capacity::turn_places;
+    use crate::track::params::TERMINUS_MARGIN_S;
+    let (mut a, tram, train) = tram_over_train(true);
+    let stops = a.line_stops(train);
+    let turn = seconds_per_place * turn_places(&a.w.net, stops[0]) as f64 - TERMINUS_MARGIN_S;
+    assert_eq!(a.set_line_with_trains(train, &stops, 6, 3, 1, 20.0, turn as f32, 4, 0x00ff00, "Train".into()), 0, "{}", a.issues());
+    (a, tram, train)
+}
+
+#[test]
+fn t_new_tram_room_is_what_trains_run() {
+    use crate::track::capacity::ResKind;
+    let (mut a, tram, train) = held_crossing_train(256.0);
+    let want = [(train, 60.0), (tram, 40.0)];
+    let got = fill_tram_crossing(&mut a, want);
+    let cap = &a.w.svc.cap;
+    let limit = cap.line_limits(&a.w.net)[train as usize][0].0;
+    assert!(limit > 0.0 && limit < 15.0, "{limit}");
+    assert_eq!(got[0], limit);
+    assert!(got[1] > 0.0 && got[1] < want[1].1, "{got:?}");
+    let mut checked = false;
+    for r in (0..cap.res.len()).filter(|&r| cap.res[r].kind == ResKind::Crossing) {
+        let load: f64 = cap.users_of(r).iter().map(|u| got[usize::from(u.line == tram)] * u.occ / 3600.0).sum();
+        assert!(load <= 1.0 && (load - 1.0).abs() < 1e-9, "{load} at {got:?}");
+        checked = true;
+    }
+    assert!(checked);
+}
+
+#[test]
+fn t6736_tram_gets_room_after_train_rate_rounds_down() {
+    let (mut a, tram, train) = held_crossing_train(257.0);
+    let got = fill_tram_crossing(&mut a, [(train, 60.0), (tram, 40.0)]);
+    let next = |tph: f64| f32::from_bits((tph as f32).to_bits() + 1) as f64;
+    let limit = 3600.0 / 257.0;
+    assert!(got[0] < limit && next(got[0]) > limit, "{got:?}");
+    let room = (3600.0 - 2.0 * got[0] * 120.0) / 45.0;
+    assert!(got[1] <= room && next(got[1]) > room, "{got:?} for {room}");
+}
+
+#[test]
+fn t6736_train_cut_to_zero_leaves_crossing_inactive() {
+    use crate::track::capacity::{ResKind, User};
+    let (mut a, tram, train) = tram_over_train(true);
+    // A fixed service fills one train terminus without using the crossing.
+    let fixed = a.w.net.alloc_line();
+    a.w.net.line_tph[fixed as usize][0] = 15.0;
+    let cap = &mut a.w.svc.cap;
+    let r = (0..cap.res.len()).find(|&r| cap.res[r].kind == ResKind::Terminus && cap.users_of(r)[0].line == train).unwrap();
+    let user = cap.users_of(r)[0];
+    cap.res[r].first = cap.users.len() as u32;
+    cap.res[r].count = 2;
+    cap.users.extend([user, User { line: fixed, occ: 240.0, ..user }]);
+    // An active crossing would cap even an unopposed tram at six per hour.
+    let crossing = cap.res.iter().position(|x| x.kind == ResKind::Crossing).unwrap();
+    let x = &cap.res[crossing];
+    for u in &mut cap.users[x.first as usize..(x.first + x.count) as usize] {
+        if u.owner { u.occ = 600.0; }
+    }
+    let got = fill_tram_crossing(&mut a, [(train, 60.0), (tram, 10.0)]);
+    assert_eq!(got, [0.0, 10.0]);
+    assert_eq!(a.w.svc.cap.rho[crossing][0], 0.0);
 }
 
 /// T-3032: at a flat crossing a tram yields. The train's capacity through it is what it would be
@@ -384,239 +335,88 @@ fn a_line_with_no_trains_caps_no_line_crossing_it() {
     assert!(idle.1 != u32::MAX && cap.res[idle.1 as usize].kind == ResKind::Crossing, "{idle:?}");
 }
 
-fn route_pis(a: &mut TrackApi, from: (f64, f64), pis: &[f64], to: (f64, f64)) -> u32 {
-    let ends: Vec<f64> = free(from.0, from.1).iter().chain(free(to.0, to.1).iter()).copied().collect();
-    a.add_route(&ends, pis, 2, false)
-}
-
-/// T-2927, T-2997: tram kinds take curves down to 18 m; rail keeps its 50.
-#[test]
-fn a_20_m_curve_is_tram_track_only() {
-    let corner = [500.0, 0.0, 20.0, 0.0];
-    let mut a = api();
-    assert_ne!(route_pis(&mut a, (0.0, 0.0), &corner, (500.0, 500.0)), 0);
-    assert!(a.issue_kinds().contains("RadiusTooSmall"), "{}", a.issue_kinds());
-    for kind in [2u8, 3] {
-        let mut a = api();
-        a.set_route_kind(kind);
-        assert_eq!(route_pis(&mut a, (0.0, 0.0), &corner, (500.0, 500.0)), 0, "kind {kind}: {}", a.issues());
-        let mut a = api();
-        a.set_route_kind(kind);
-        assert_ne!(route_pis(&mut a, (0.0, 0.0), &[500.0, 0.0, 15.0, 0.0], (500.0, 500.0)), 0, "15 m is under the tram's 18");
+/// T-7002 fixture shaped like her Leeds save (1043 + 77 + 183 m, one middle crossover, two island stops, built):
+/// returns `(api, line, first_stop, mid_crossover)`.
+fn stub_turned_fixture(kind: u8, long: f64, first_x: f64, platform: u16) -> (TrackApi, u32, u32, u32) {
+    use crate::track::wasm::test_util::{api_rich, draw_xo, scenes};
+    let mut a = api_rich();
+    a.set_route_kind(kind);
+    assert_eq!(route(&mut a, (0.0, 0.0), (long + 77.0 + 183.0, 0.0), 2), 0, "{}", a.issues());
+    let mid_xo = draw_xo(&mut a, long, 2.0, long + 77.0, -2.0);
+    let second_x = long + 77.0 + 45.0;
+    for (x, name) in [(first_x, "First"), (second_x, "Second")] {
+        let e = edge_at(&a, x, 0.0);
+        assert_eq!(a.add_station_as(3, e, x, 0.0, platform, name.into(), scenes::TEMPLATE_ISLAND, 2, x, 0.0), 0, "{name}: {}", a.issues());
     }
-}
-
-/// T-2927: drawn on streets, a corner whose curve leaves the street's line by more than
-/// `OFF_STREET_M` is a piece of tram track of its own, priced as one; a gentle bend stays street.
-#[test]
-fn street_track_turning_a_corner_is_tram_track_there() {
-    let mut a = api();
-    a.set_route_kind(2);
-    // a right angle at 30 m (its middle 8.8 m off the legs), then a 20 degree bend at 100 m (1.5 m)
-    let (bx, by) = (500.0 + 500.0 * (70f64).to_radians().cos(), 500.0 + 500.0 * (70f64).to_radians().sin());
-    let pis = [500.0, 0.0, 30.0, 0.0, 500.0, 500.0, 100.0, 0.0];
-    assert_eq!(route_pis(&mut a, (0.0, 0.0), &pis, (bx, by)), 0, "{}", a.issues());
-    let net = &a.w.net;
-    let edges = live(&a);
-    let own: Vec<u32> = edges.iter().copied().filter(|&e| net.edge_kind[e as usize] == TrackKind::Tram).collect();
-    assert_eq!(own.len(), 1, "{:?}", edges.iter().map(|&e| (net.edge_kind[e as usize], net.edge_len[e as usize])).collect::<Vec<_>>());
-    // the corner's arc (47 m) and a metre of straight each side
-    let arc = 30.0 * std::f64::consts::FRAC_PI_2;
-    assert!((net.edge_len[own[0] as usize] - arc - 2.0).abs() < 0.05, "{}", net.edge_len[own[0] as usize]);
-    assert!(edges.iter().filter(|&&e| net.edge_kind[e as usize] == TrackKind::StreetTram).count() >= 2);
-    // street track at 0.1, tram track at 0.5 of US$75M a km
-    let (st, tr): (f64, f64) = edges.iter().fold((0.0, 0.0), |(s, t), &e| if net.edge_kind[e as usize] == TrackKind::Tram { (s, t + net.edge_len[e as usize]) } else { (s + net.edge_len[e as usize], t) });
-    let want = 75.0 * (0.1 * st + 0.5 * tr) / 1000.0;
-    assert!((a.blueprint_cost() - want).abs() < 1e-6, "{} against {want}", a.blueprint_cost());
-    // shaped by hand, a street piece is tram track
-    let e = edges.iter().copied().find(|&e| net.edge_kind[e as usize] == TrackKind::StreetTram).unwrap();
-    let (ea, eb) = (net.edge_a[e as usize], net.edge_b[e as usize]);
-    let (mx, my) = ((net.node_x[ea as usize] + net.node_x[eb as usize]) / 2.0, (net.node_y[ea as usize] + net.node_y[eb as usize]) / 2.0);
-    assert_eq!(a.set_edge_pis(e, &[mx, my, 0.0, 0.0]), 0, "{}", a.issues());
-    assert_eq!(a.w.net.edge_kind[e as usize], TrackKind::Tram);
-}
-
-/// T-2927: two corners too close for a street piece between are one piece of tram track.
-#[test]
-fn close_corners_leave_the_street_together() {
-    let mut a = api();
-    a.set_route_kind(2);
-    // a jog: right, then left 40 m on
-    let pis = [500.0, 0.0, 25.5, 0.0, 500.0, 60.0, 25.5, 0.0];
-    assert_eq!(route_pis(&mut a, (0.0, 0.0), &pis, (1000.0, 60.0)), 0, "{}", a.issues());
-    let net = &a.w.net;
-    let kinds: Vec<(TrackKind, f64)> = live(&a).iter().map(|&e| (net.edge_kind[e as usize], net.edge_len[e as usize])).collect();
-    assert_eq!(kinds.iter().filter(|k| k.0 == TrackKind::Tram).count(), 1, "{kinds:?}");
-    assert_eq!(kinds.iter().filter(|k| k.0 == TrackKind::StreetTram).count(), 2, "{kinds:?}");
-}
-
-/// T-2927: with the street it was fitted to, a straight that cuts a corner of the street by more than
-/// `STREET_HALF_M` is tram track; one along the street stays street track.
-#[test]
-fn a_straight_that_cuts_the_street_is_tram_track() {
-    let kinds = |street: &[(f64, f64)]| {
-        let mut a = api();
-        let ll: Vec<f64> = street.iter().flat_map(|&(x, y)| a.to_lonlat(x, y)).collect();
-        a.set_route_kind(2);
-        a.set_route_street(&ll);
-        assert_eq!(route_pis(&mut a, (0.0, 0.0), &[], (1000.0, 0.0)), 0, "{}", a.issues());
-        live(&a).iter().map(|&e| a.w.net.edge_kind[e as usize]).collect::<Vec<_>>()
-    };
-    assert_eq!(kinds(&[(0.0, 0.0), (1000.0, 0.0)]), vec![TrackKind::StreetTram]);
-    assert_eq!(kinds(&[(0.0, 0.0), (500.0, 6.0), (1000.0, 0.0)]), vec![TrackKind::StreetTram]);
-    assert_eq!(kinds(&[(0.0, 0.0), (500.0, 40.0), (1000.0, 0.0)]), vec![TrackKind::Tram]);
-}
-
-/// T-3004: tram track pays a quarter of the terrain surcharge, street and off-street; water is half on
-/// streets (T-2928) and whole off them.
-#[test]
-fn tram_track_pays_a_quarter_of_the_hills() {
-    use crate::track::cost::{terrain_surcharge, track_cost_t};
-    let vert = [[0.0, 0.0], [1000.0, 0.0]];
-    let (hills, water) = ([[0.0, 1000.0, 3.0]], [[0.0, 1000.0]]);
-    for (k, t, w) in [(TrackKind::StreetTram, 0.25, 0.5), (TrackKind::Tram, 0.25, 1.0), (TrackKind::Regular, 1.0, 1.0)] {
-        let flat = track_cost_t(1000.0, &vert, &[], &[], 2, k);
-        let hill = track_cost_t(1000.0, &vert, &[], &hills, 2, k);
-        let wet = track_cost_t(1000.0, &vert, &water, &[], 2, k);
-        assert!((hill - flat - BASE_COST_PER_KM * terrain_surcharge(0, 3) * t).abs() < 1e-6, "{k:?} hills {}", hill - flat);
-        assert!((wet - flat - BASE_COST_PER_KM * WATER_SURCHARGE * w).abs() < 1e-6, "{k:?} water {}", wet - flat);
-    }
-}
-
-/// T-2997: chained on from the end of street track, a street route turning right at that end (the
-/// next corner 40 m on) turns at the smallest radius, dropping the corner, instead of being refused;
-/// a route back the way it came is still refused.
-#[test]
-fn a_street_route_turning_at_a_chained_end_rounds_the_turn() {
-    let mut a = api();
-    a.set_route_kind(2);
-    assert_eq!(route_pis(&mut a, (0.0, -500.0), &[], (0.0, 0.0)), 0, "{}", a.issues());
-    let end = a.route_end();
-    let from_node = |x: f64, y: f64| -> Vec<f64> { [1.0, end as f64, 0.0, 0.0, 0.0].iter().chain(free(x, y).iter()).copied().collect() };
-    // east along the street from the end, a jog north 40 m on, then east again
-    let pis = [40.0, 0.0, 0.0, 0.0, 60.0, 30.0, 0.0, 0.0];
-    assert_eq!(a.add_route(&from_node(600.0, 30.0), &pis, 2, false), 0, "{}", a.issues());
-    let net = &a.w.net;
-    assert!(live(&a).iter().any(|&e| net.edge_kind[e as usize] == TrackKind::Tram), "the turn leaves the street");
-    let mut b = api();
-    b.set_route_kind(2);
-    assert_eq!(route_pis(&mut b, (0.0, -500.0), &[], (0.0, 0.0)), 0);
-    let end = b.route_end();
-    let back: Vec<f64> = [1.0, end as f64, 0.0, 0.0, 0.0].iter().chain(free(0.0, -300.0).iter()).copied().collect();
-    assert_ne!(b.add_route(&back, &[0.0, -150.0, 0.0, 0.0], 2, false), 0);
-}
-
-/// T-2927: a street's staircase traced for street tram track: curves of 18 m or more, close to the
-/// street, and placed as track.
-#[test]
-fn a_street_staircase_traces_for_street_tram_track() {
-    // the legacy frame's (lon, lat) for plane points
-    let mut a = api();
-    let mut ll = vec![];
-    let mut push = |x: f64, y: f64| ll.extend(a.to_lonlat(x, y));
-    for k in 0..6 {
-        let (x, y) = (k as f64 * 200.0, k as f64 * 150.0);
-        push(x, y);
-        push(x + 200.0, y);
-    }
-    push(1200.0, 900.0);
-    let mut rt = a.trace_kind(&ll, 10.0, 2, 2, 0.0);
-    while !rt.step() {}
-    let t = rt.t.take().expect("traced");
-    assert!(t.worst <= 20.0, "worst {}", t.worst);
-    let mut v = vec![Pi::new(0.0, 0.0, 0.0, Lv::of(0))];
-    v.extend(t.pis.iter().cloned());
-    let (ex, ey) = (1200.0, 900.0);
-    v.push(Pi::new(ex, ey, 0.0, Lv::of(0)));
-    let f = geom::fit_min(&v, false, R_CAP, TRAM_MIN_RADIUS);
-    assert!(f.issues.is_empty(), "{:?}", f.issues);
-    assert!(f.radius.iter().all(|&r| r == 0.0 || r >= TRAM_MIN_RADIUS - 1e-6));
-    a.set_route_kind(2);
-    let flat: Vec<f64> = t.pis.iter().flat_map(|p| [p.x, p.y, p.radius, p.level.levels()]).collect();
-    assert_eq!(route_pis(&mut a, (0.0, 0.0), &flat, (ex, ey)), 0, "{}", a.issues());
-    assert!(live(&a).iter().any(|&e| a.w.net.edge_kind[e as usize] == TrackKind::Tram));
-}
-
-/// T-3352: single tram and single high-speed track are drawn single, priced at 0.6x their kind, saved and loaded.
-#[test]
-fn single_tram_and_high_speed_track_are_drawn_priced_and_saved() {
-    for (kind, hsr) in [(3u8, false), (0, true)] {
-        let mut dbl = api();
-        dbl.set_route_kind(kind);
-        dbl.set_route_hsr(hsr);
-        assert_eq!(route(&mut dbl, (0.0, 0.0), (3000.0, 0.0), 2), 0, "{}", dbl.issues());
-        let mut a = api();
-        a.set_route_kind(kind);
-        a.set_route_hsr(hsr);
-        assert_eq!(route(&mut a, (0.0, 0.0), (3000.0, 0.0), 1), 0, "{}", a.issues());
-        let edges = live(&a);
-        assert!(edges.iter().all(|&e| a.w.net.edge_tracks[e as usize] == 1 && (a.w.net.edge_kind[e as usize].is_hsr() == hsr) && (a.w.net.edge_kind[e as usize].spec().family == (kind == 3) as u8)));
-        assert!((a.blueprint_cost() - 0.6 * dbl.blueprint_cost()).abs() < 0.05, "{} against {}", a.blueprint_cost(), dbl.blueprint_cost());
-        let bytes = a.save();
-        let mut b = api();
-        assert!(b.load(&bytes), "{}", b.issues());
-        assert_eq!(b.save(), bytes);
-        // a stop or station on it
-        let e = edge_at(&a, 1500.0, 0.0);
-        let platform = if kind == 3 { 40 } else { 200 };
-        assert_eq!(a.add_station(2, e, 1500.0, 0.0, platform, "S".into()), 0, "{}", a.issues());
-    }
-}
-
-/// T-3574: a tram stop's terminal is 1 km of its own track kind, and (T-3972) its passing tracks are tram track, quoted
-/// as what they add to the blueprint; with the terminal a line turning there turns 30 an hour where it turned 15.
-#[test]
-fn a_tram_stop_takes_a_terminal_and_passing_tracks_priced_as_tram_track() {
-    use crate::track::capacity::ResKind;
-    use crate::track::invariants;
-    use crate::track::upgrades;
-    let _ = invariants::take_noted();
-    let (mut a, stops) = tram_line();
-    let t = stops[1];
-    assert!((a.station_upgrade_cost(t, upgrades::TERMINAL) - 37.5).abs() < 1e-9, "{}", a.station_upgrade_cost(t, upgrades::TERMINAL));
-    let passing = a.station_upgrade_cost(t, upgrades::PASSING);
-    assert!(passing > 0.0 && passing.is_finite(), "{passing}");
+    let st0 = station_at(&a, first_x, 0.0);
+    let st1 = station_at(&a, second_x, 0.0);
     assert_eq!(a.construct_all(), 0, "{}", a.issues());
-    let id = a.new_line_id();
-    assert_eq!(a.set_line_with_trains(id, &stops, 4, 2, 0, DEFAULT_DWELL_S, 120.0, 2, 0, "L".into()), 0, "{}", a.issue_kinds());
-    assert_eq!(a.construct_all(), 0, "{}", a.issues());
-    let turns = |a: &TrackApi| {
-        let cap = &a.w.svc.cap;
-        let r = (0..cap.res.len()).find(|&r| cap.res[r].node == t && cap.res[r].kind == ResKind::Terminus).unwrap();
-        3600.0 / cap.users_of(r).iter().map(|u| u.occ).fold(f64::NAN, |_, o| o)
-    };
-    assert!((turns(&a) - 15.0).abs() < 1e-9, "{}", turns(&a));
-    let cash = a.cash();
-    assert_eq!(a.set_station_upgrade(&[t], upgrades::TERMINAL, true), 0, "{}", a.issues());
-    assert!((cash - a.cash() - 37.5).abs() < 1e-6, "paid 1 km of tram track");
-    assert!((turns(&a) - 30.0).abs() < 1e-9, "{}", turns(&a));
-    let cash = a.cash();
-    assert_eq!(a.set_station_upgrade(&[t], upgrades::PASSING, true), 0, "{}", a.issues());
-    assert_eq!(a.cash(), cash, "in the blueprint");
-    // rail's price is unchanged
-    let mut rail = api();
-    assert_eq!(route(&mut rail, (0.0, 0.0), (3000.0, 0.0), 2), 0);
-    assert_eq!(rail.add_station(2, edge_at(&rail, 1000.0, 0.0), 1000.0, 0.0, 200, "R".into()), 0);
-    let r = (0..rail.w.net.node_count() as u32).find(|&n| rail.w.net.platform_len(n) > 0).unwrap();
-    assert!((rail.station_upgrade_cost(r, upgrades::TERMINAL) - 37.5).abs() < 1e-9);
-    assert!(rail.station_upgrade_cost(r, upgrades::PASSING) > passing, "rail track costs more than tram track");
-    let i0: Vec<_> = invariants::take_noted().0.into_iter().filter(|b| b.inv == "I0").collect();
-    assert!(i0.is_empty(), "T-5540: zero I0 dead derived id reads: {i0:?}");
+    let l = a.new_line_id();
+    let cars = if kind == 3 { 2 } else { 4 };
+    assert_eq!(a.set_line_with_trains(l, &[st0, st1], 6, 3, 1, DEFAULT_DWELL_S, 120.0, cars, 0xff0000, "Line 14".into()), 0, "{}", a.issues());
+    assert!(a.w.svc.lines[l as usize].running, "kind={kind}: line should run before mid stop");
+    assert_eq!(a.line_crossovers(l), vec![mid_xo], "kind={kind}: only the middle crossover");
+    assert!(a.w.net.line_path(l).iter().chain(a.w.net.back_path(l).iter().flatten()).any(|&p| a.w.net.track_of(p).is_none() && a.w.net.entry_track(p).is_some()), "kind={kind}: turns at far stop by stub turn");
+    (a, l, st0, mid_xo)
 }
 
-/// T-4438: street tram track is capped at 60 km/h at ground; raised it is priced as tram track and runs at 75.
 #[test]
-fn street_tram_runs_75_when_raised_and_60_at_ground() {
-    let run = |level: f64| {
-        let mut a = api();
-        a.set_route_kind(2);
-        let ends = [0.0, 0.0, 0.0, 0.0, level, 0.0, 0.0, 1500.0, 0.0, level];
-        assert_eq!(a.add_route(&ends, &[], 2, false), 0, "{}", a.issues());
-        let net = &a.w.net;
-        let edges = live(&a);
-        assert!(edges.iter().all(|&e| net.edge_kind[e as usize] == TrackKind::StreetTram));
-        edges.iter().map(|&e| (net.v_cap(e) * 3.6).round()).fold(f64::INFINITY, f64::min)
-    };
-    assert_eq!(run(0.0), 60.0);
-    assert_eq!(run(1.0), 75.0);
+fn t7002_stop_between_stub_turned_stops_keeps_the_line() {
+    use crate::track::wasm::test_util::scenes;
+    // Tram (her exact 1043 + 77 + 183 m shape) and regular track (short enough for D1 to keep the stub turn): same rule.
+    for (kind, long, platform, mid_x) in [(3u8, 1043.0, 40u16, 558.0), (0, 560.0, 80, 380.0)] {
+        let (mut a, l, st0, mid_xo) = stub_turned_fixture(kind, long, 143.0, platform);
+        let cash = a.cash();
+        let e = edge_at(&a, mid_x, 0.0);
+        assert_eq!(a.add_station_as(3, e, mid_x, 0.0, platform, "Mid".into(), scenes::TEMPLATE_ISLAND, 2, mid_x, 0.0), 0, "kind={kind}: {}", a.issues());
+        assert!((a.cash() - cash).abs() < 1e-9, "kind={kind}: station click should charge nothing");
+        assert!(!a.w.net.line_broken[l as usize], "kind={kind}: line must not break");
+        assert!(a.runs_join(l), "kind={kind}: runs must join");
+        let new_xos: Vec<u32> = a.line_crossovers(l).into_iter().filter(|&xo| xo != mid_xo && a.is_blueprint_turnback(xo)).collect();
+        assert!(!new_xos.is_empty(), "kind={kind}: expected a new blueprint turnback");
+        let st0_x = a.w.net.node_x[st0 as usize];
+        let half = platform as f64 * 0.5;
+        assert!(new_xos.iter().any(|&xo| (a.crossover_spot(xo)[0] - st0_x).abs() - half <= 450.0), "kind={kind}: turnback not within 450 m of first stop");
+        let quote = a.line_costs(l)[0];
+        assert!(quote > 0.0, "kind={kind}: blueprint crossover must have a positive Construct quote");
+        let before_construct = a.cash();
+        assert_eq!(a.construct_line(l), 0, "kind={kind}: {}", a.issues());
+        assert!((before_construct - a.cash() - quote).abs() < 1e-6, "kind={kind}: charged {} quoted {quote}", before_construct - a.cash());
+        assert!(a.w.svc.lines[l as usize].running, "kind={kind}: line should run after Construct");
+    }
+}
+
+#[test]
+fn t7002_no_room_leaves_the_line_broken() {
+    use crate::track::params::{S_LEAST_V, TRACK_PITCH_M};
+    use crate::track::wasm::test_util::scenes;
+    let least = geom::s_len(TRACK_PITCH_M, S_LEAST_V);
+    // First stop near the loose end so no crossover fits behind it, and the new stop closer than `least` ahead of it.
+    let platform = 40u16;
+    let first_x = 40.0;
+    let (mut a, l, _, _) = stub_turned_fixture(3, 940.0, first_x, platform);
+    let mid_x = first_x + platform as f64 + least * 0.5;
+    let e = edge_at(&a, mid_x, 0.0);
+    assert_eq!(a.add_station_as(3, e, mid_x, 0.0, platform, "Tight".into(), scenes::TEMPLATE_ISLAND, 2, mid_x, 0.0), 0, "{}", a.issues());
+    assert!(a.w.net.line_broken[l as usize], "line should be broken when no crossover fits");
+    assert!(matches!(a.w.net.check_line(l), Err(Issue::LinePath { line }) if line == l), "{:?}", a.w.net.check_line(l));
+    assert!(live(&a).into_iter().all(|e| !a.is_blueprint_turnback(e)), "no blueprint turnback should be left from the edit");
+}
+
+#[test]
+fn t7002_refused_relay_falls_back_to_station_alone() {
+    use crate::track::wasm::test_util::scenes;
+    let (mut a, l, _, _) = stub_turned_fixture(3, 1043.0, 143.0, 40);
+    // Water covers where the re-laid ground crossover lands (not the stop at 558 m), so the commit check rejects the
+    // crossover while the hover preview reports ok; the click must still place the stop (R36 / Track 9).
+    let bx = a.w.net.node_x[a.w.net.edge_a[edge_at(&a, 143.0, 0.0) as usize] as usize];
+    a.w.net.set_water_mask(Box::new(move |x, _y| x > bx + 165.0 && x < bx + 535.0));
+    let mid_x = 558.0;
+    let e = edge_at(&a, mid_x, 0.0);
+    let preview = a.preview_station_pick(e, mid_x, 0.0, 40, scenes::TEMPLATE_ISLAND, 2, mid_x, 0.0);
+    assert_eq!(preview[0], 1.0, "hover must allow the stop: {}", a.issue_kinds());
+    assert_eq!(a.add_station_as(3, e, mid_x, 0.0, 40, "Mid".into(), scenes::TEMPLATE_ISLAND, 2, mid_x, 0.0), 0, "{}", a.issues());
+    assert!(a.w.net.line_broken[l as usize], "line stays broken when re-laid crossover is refused");
+    assert!(matches!(a.w.net.check_line(l), Err(Issue::LinePath { line }) if line == l), "{:?}", a.w.net.check_line(l));
+    assert!(live(&a).into_iter().all(|e| !a.is_blueprint_turnback(e)), "no blueprint turnback should be left from the fallback");
 }

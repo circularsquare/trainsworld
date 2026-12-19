@@ -32,6 +32,7 @@ import { buildingMembers } from "../game/buildings";
 import { nameSource } from "../game/complexLead";
 import { Regions, type Focus, type Taken } from "./regions";
 import { RowLog } from "./rowLog";
+import { linesById } from "./railPolylines";
 import {
   ALL,
   edgeOwn,
@@ -94,6 +95,7 @@ export {
 } from "./stateRowsParts";
 
 export class StateRows {
+  readonly stampedRows = new Map<number, Float64Array>();
   private owner: TrackApi | null = null;
   private frameKey: unknown = null;
   private edgeRows = new Map<number, ClockEdge>();
@@ -150,7 +152,7 @@ export class StateRows {
    * ways are ordered by the lines on them as the read before left them, `PlatformLines.setLines`) */
   private carry = new Set<number>();
   /** T-4113: what the last read read again, for the notes' work counts */
-  work = { edges: 0, nodes: 0, lines: 0, buses: 0, leaves: 0, left: 0, busWhy: "", foldMs: 0 };
+  work = { edges: 0, nodes: 0, lines: 0, buses: 0, leaves: 0, left: 0, busWhy: "", foldMs: 0, takeMs: 0 };
   /** T-4291: what each read changed, numbered (workers/rowLog.ts): the post takes it instead of comparing every row */
   readonly log = new RowLog();
   /** T-4291: the read in progress (from `begin` to the end of `lines`): per kind the ids whose row in the list is another
@@ -159,7 +161,7 @@ export class StateRows {
   private ord: [boolean, boolean, boolean] = [false, false, false];
   private readAll = true;
   private reading = false;
-  /** T-4506: rows a patch read (`touchedRows`) since the last read began: the page may hold them patched, and a change
+  /** T-4506: rows a patch read (`touchedNodes`) since the last read began: the page may hold them patched, and a change
    * outside an edit to the records they name is patched again (clockPatch.ts `patchOutside`) */
   patchedSince = false;
   /** T-4291: the lists as the last read left them, patched by id: the edges and the model's nodes (unfolded) in id order,
@@ -220,6 +222,7 @@ export class StateRows {
 
   /** Forget every row: the next read is a full one. */
   reset() {
+    this.stampedRows.clear();
     this.owner = null;
     this.edgeRows.clear();
     this.nodeRows.clear();
@@ -323,11 +326,24 @@ export class StateRows {
   /** T-4113: what this read takes again (`edges`, `nodes` and `lines` read it; without it they read everything):
    * the regions an edit dirtied since the last read, or with a focus past `FOCUS_BUDGET` those in it first. */
   begin(a: TrackApi, focus?: Focus) {
+    this.stampedRows.clear();
     this.commit();
     this.patchedSince = false;
     const li = a.lines_info();
     a.set_line_stamps(true);
-    const touched = a.take_touched(), changed = a.take_changed_lines();
+    const touched = a.take_touched(), takeAt = performance.now();
+    const changed = a.take_changed_lines();
+    const packed = a.take_stamped_rows();
+    // A focused rows-only read never draws lines. The next read needs its own stamps.
+    if (!focus) {
+      for (let i = 0; i < packed.length; ) {
+        const id = packed[i++], length = packed[i++];
+        const rows = linesById(packed.subarray(i, i + length)).get(id);
+        if (rows) this.stampedRows.set(id, rows);
+        i += length;
+      }
+    }
+    const takeMs = performance.now() - takeAt;
     this.oweFlags(a.take_flag_changes());
     if (this.trackReader === "incremental") {
       const tracks = a.take_track_changes();
@@ -408,7 +424,7 @@ export class StateRows {
       // (a line that stops or starts counting, ok, running, or active tph, moves what its track derives from the lines, such as a
       // junction's crossing moves, with no entry of its path moving: its whole track is read again. T-4291: so does one
       // whose trains start or stop running back (one way, a loop), which takes or gives its own way back's moves)
-      const flip = !!prev && (prev.row.ok !== ok || prev.row.running !== running || prevActive !== active || (!isBus && (prev.row.oneWay !== a.line_one_way(id) || prev.row.oneWayByTrack !== a.line_one_way_by_track(id) || prev.row.loopKind !== a.line_loop(id))));
+      const flip = !!prev && (prev.row.ok !== ok || prev.row.running !== running || prevActive !== active || (!isBus && (prev.row.oneWay !== a.line_one_way(id) || prev.row.loopKind !== a.line_loop(id))));
       if (!isBus) {
         const prevBack = prev ? backPathOf(prev.heavy.runRows) : undefined, curBack = backPathOf(h.runRows);
         for (const [oldP, newP] of [[prev?.heavy.path, h.path], [prevBack, curBack]] as const) {
@@ -430,7 +446,7 @@ export class StateRows {
     if (!linesAll && nodes.size) for (const [id, k] of this.lineKept) if (k.row.stops.some((s) => nodes.has(s))) lines.add(id);
     // (an "everything" a focus split leaves the rest to the bulk numbers now and its regions to the next read)
     this.scope = { all: taken.all || all && !focus, walk, linesAll, ei, ni, li, edges, nodes, lines, heavies, fresh, bus, taken, dirty };
-    this.work = { edges: 0, nodes: 0, lines: 0, buses: 0, leaves: taken.leaves, left: taken.left, busWhy: "", foldMs: 0 };
+    this.work = { edges: 0, nodes: 0, lines: 0, buses: 0, leaves: taken.leaves, left: taken.left, busWhy: "", foldMs: 0, takeMs };
   }
 
   /** the read's scope, begun now when `begin` was not called (a caller reading one part) */
@@ -771,19 +787,31 @@ export class StateRows {
    * the names the next read folds for them, and the stations not among `nodeIds` whose shown names that read moves come
    * after the nodes (`patchNames`). */
   touchedRows(a: TrackApi, env: RowEnv, edgeIds: Uint32Array, nodeIds: Uint32Array): { edges: ClockEdge[]; nodes: ClockNode[] } {
-    this.patchedSince = true;
-    const edges: ClockEdge[] = [], live: ClockNode[] = [];
-    /** the touched edges' ends now, null when gone (a platform line is laid along the edges at its node) */
+    const edges: ClockEdge[] = [];
+    const changed = this.touchedEnds(a, edgeIds, edges);
+    return { edges, nodes: this.touchedNodes(a, env, nodeIds, changed) };
+  }
+
+  // Platform lines need current edge ends even when a name moves no edge.
+  touchedEnds(a: TrackApi, edgeIds: Uint32Array, edges?: ClockEdge[]) {
     const changed = new Map<number, readonly [number, number] | null>(Array.from(edgeIds, (id) => [id, null]));
-    if (edgeIds.length) {
-      const ei = a.edges_info_of(edgeIds), sets = edgeSetsOf(a, edgeIds), tk = trackSets(a, edgeIds);
-      for (let i = 0; i < ei.length; i += EDGE_INFO_STRIDE) {
-        const id = ei[i];
+    if (!edgeIds.length) return changed;
+    const ei = a.edges_info_of(edgeIds);
+    const sets = edges && edgeSetsOf(a, edgeIds), tk = edges && trackSets(a, edgeIds);
+    for (let i = 0; i < ei.length; i += EDGE_INFO_STRIDE) {
+      const id = ei[i];
+      changed.set(id, [ei[i + EDGE_COL.a], ei[i + EDGE_COL.b]]);
+      if (edges && sets && tk) {
         const { kind, setWay, autoWay } = edgeOwn(a, id, ei[i + EDGE_COL.tracks]);
         edges.push(edgeRow(id, ei, i, sets, tk, kind, setWay, autoWay));
-        changed.set(id, [ei[i + EDGE_COL.a], ei[i + EDGE_COL.b]]);
       }
     }
+    return changed;
+  }
+
+  touchedNodes(a: TrackApi, env: RowEnv, nodeIds: Uint32Array, changed: ReadonlyMap<number, readonly [number, number] | null>): ClockNode[] {
+    this.patchedSince = true;
+    const live: ClockNode[] = [];
     if (nodeIds.length) {
       const ni = a.nodes_info_of(nodeIds), s = nodeSetsOf(a, nodeIds);
       for (let i = 0; i < ni.length; i += NODE_INFO_STRIDE) {
@@ -794,7 +822,7 @@ export class StateRows {
         live.push(nodeRow(a, env, id, ni, i, f, nodeOwnOf(a, env, id, ni, i, one, changed)));
       }
     }
-    return { edges, nodes: this.patchNames(a, env, nodeIds, live) };
+    return this.patchNames(a, env, nodeIds, live);
   }
 
   /** T-4271: `live` (the touched nodes' rows) with each station showing the name the next read folds for it (`foldNames`),
@@ -892,7 +920,7 @@ export class StateRows {
   }
 
   /** `nodes` must have been read just before, for the bus stops that join it. A planned line's build
-   * and train costs are no part of the row: a panel asks for them (`lineCost`, T-1171). */
+   * and train costs are no part of the row: a panel asks for them (`constructCost`, T-1171). */
   lines(a: TrackApi, env: RowEnv, nodes?: ClockNode[]): ClockLine[] {
     const sc = this.scoped(a);
     this.scope = null;
@@ -949,10 +977,10 @@ export class StateRows {
     if (this.busKept.size) for (const id of this.busKept.keys()) if (!seen.has(id) || !busOf.get(id)) this.busKept.delete(id);
     const chg = this.chg[2];
     for (const r of read) {
-      const { i, id, prev, fresh, heavy, auto, fast, tram, loopKind, oneWay, oneWayByTrack, limit, fareDist, weekend, restTph, shift, upkeep, tphP, periods, periodsOwn, hours, hoursOwn, rows } = r;
+      const { i, id, prev, fresh, heavy, auto, fast, tram, loopKind, runsOn, oneWay, limit, fareDist, weekend, restTph, shift, upkeep, tphP, periods, periodsOwn, hours, hoursOwn, rows } = r;
       // the numbers behind the cheap fields: when all are as kept (and the heavy parts are), the row is the kept one
       const raw = li.slice(i, i + LINE_INFO_STRIDE);
-      const extra = [upkeep, fast ? 1 : 0, tram ? 1 : 0, loopKind, oneWay ? 1 : 0, oneWayByTrack ? 1 : 0, limit, fareDist ? 1 : 0, shift, ...auto, weekend.length, ...weekend, ...restTph,
+      const extra = [upkeep, fast ? 1 : 0, tram ? 1 : 0, loopKind, runsOn?.[0] ?? -1, runsOn?.[1] ?? -1, oneWay ? 1 : 0, limit, fareDist ? 1 : 0, shift, ...auto, weekend.length, ...weekend, ...restTph,
         ...tphP, periods, periodsOwn, ...hours, hoursOwn ? 1 : 0, rows.figs.length, ...rows.figs, rows.auto?.length ?? -1, ...(rows.auto ?? []), rows.weekend.length, ...rows.weekend];
       const { i: _i, id: _id, ok: _ok, running: _running, bus: _bus, prev: _prev, fresh: _fresh, heavy: _heavy, upkeep: _upkeep, ...own } = r;
       const issue = lineIssue(a, li, i);

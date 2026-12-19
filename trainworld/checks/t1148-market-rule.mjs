@@ -6,6 +6,7 @@
 // any change to the market's rule on either side.
 //   node trainworld/checks/t1148-market-rule.mjs
 import { readFileSync } from 'node:fs';
+import { PURPOSE_DAYS } from '../app/src/game/purposeTable.ts';
 import { loadApp, marketDrives, marketRows, registry } from './lib.mjs';
 import init, { MarketPacks, day_factors } from '../app/src/wasm/demand/sim.js';
 
@@ -88,15 +89,6 @@ const nRouted = pairs.filter(([a, b]) => rule.driveOf(a, b) !== rule.RULE_DRIVE)
 console.log(`${fails > before ? 'FAIL' : 'PASS'} t1148 place pairs${what}: ${pairs.length} (${Object.entries(kinds).map(([k, v]) => `${v.length} ${k}`).join(', ')}; ${nRouted} routed, of ${routed} in the drives table), worst car ${worst.car.toFixed(4)} min, reference ${worst.ref.toFixed(4)} min, plane share ${worst.air.toExponential(1)}, trips ${worst.trips.toExponential(1)} of theirs`);
 }
 compare('');
-// T-3240: the long-trip pull on both sides. Before the world rebuild carries it (registry rule and rows),
-// its constants from pipeline/market_pull.json and each row's excess from its table, on today's rows
-if (reg.market.rule.pull_gamma === undefined) {
-  const cfg = JSON.parse(readFileSync(new URL('../pipeline/market_pull.json', import.meta.url), 'utf8'));
-  Object.assign(rule.REGISTRY.market.rule, { pull_gamma: cfg.gamma, pull_gamma_x: cfg.gamma_x, pull_phase_km: cfg.phase_km, pull_off: cfg.off, pull_country_gamma: cfg.country_gamma, pull_near_gamma: cfg.near_gamma });
-  const pulled = Object.fromEntries(Object.entries(rows).map(([z, r]) => [z, cfg.places[z]?.[0] > 0 ? { ...r, px: cfg.places[z][0] } : r]));
-  open(pulled);
-  compare(' with the pull (market_pull.json on the rows as they are)');
-}
 // T-5538: per-pair border_floors on both sides (overrides open_area_border for FR|GB and DE|FR)
 {
   const lh = JSON.parse(readFileSync(new URL('../pipeline/longhaul.json', import.meta.url), 'utf8'));
@@ -107,11 +99,25 @@ if (reg.market.rule.pull_gamma === undefined) {
   for (const [k, v] of Object.entries(prev)) { if (v === undefined) delete rule.REGISTRY.market.rule[k]; else rule.REGISTRY.market.rule[k] = v; }
   open(rows);
 }
+// T-6732: per-country domestic levels from longhaul.json (flattened as assign_places does) on both sides
+{
+  const lh = JSON.parse(readFileSync(new URL('../pipeline/longhaul.json', import.meta.url), 'utf8'));
+  const dom = lh.domestic;
+  const byCountry = {};
+  if (dom.open_area) for (const c of lh.open_area) byCountry[c] = dom.open_area;
+  for (const [k, v] of Object.entries(dom)) if (k !== 'default' && k !== 'open_area') byCountry[k] = v;
+  const prev = { domestic: rule.REGISTRY.market.rule.domestic, domestic_by_country: rule.REGISTRY.market.rule.domestic_by_country };
+  Object.assign(rule.REGISTRY.market.rule, { domestic: dom.default, domestic_by_country: byCountry });
+  open(rows);
+  compare(' with domestic levels (longhaul.json)');
+  for (const [k, v] of Object.entries(prev)) { if (v === undefined) delete rule.REGISTRY.market.rule[k]; else rule.REGISTRY.market.rule[k] = v; }
+  open(rows);
+}
 
 // the longer trips' period shares (days.rs share_out = SHARES x load factor for them)
 // day_factors is [7 days][purposes][5 periods] then [7 days][purposes] rates (weekday, Saturday, Sunday, away, going out, coming back, average: days.rs DAY_KINDS),
 // then [7 days] the longer trips' lean sign and touristy tilt (T-5958); the longer trips are the last purpose
-const lf = day_factors(), SH = [0.2, 0.35, 0.25, 0.15, 0.05];
+const lf = day_factors(), SH = PURPOSE_DAYS.longer.out;
 const DAYS = 7, PURPOSES = (lf.length - 2 * DAYS) / (DAYS * 6), LONGER = PURPOSES - 1;
 let dayFails = 0;
 for (let d = 0; d < DAYS; d++) for (let q = 0; q < 5; q++) {

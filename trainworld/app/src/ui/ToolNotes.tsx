@@ -2,7 +2,7 @@
 
 import { useEffect, useLayoutEffect, useRef, useState } from "preact/hooks";
 import { ask, type AskRow, stopRowAdd, legacyPromptPending, lineDraft, loadChanges, loopTap, platformButtons, selection, tool, trackGhostRefusal, viaTap, VIDEO } from "../game/ui";
-import { edit, linesByNum, notice, say, stationNames, stationsById, world } from "../game/world";
+import { edit, linesByNum, notice, say, stationNames, stationsById, stationsByNum, stopLabel, world } from "../game/world";
 import { choosing, startup } from "../game/loading";
 import { savesOpen } from "./SavesPanel";
 import { cancelLink, fromBusStop, joining, linking } from "../game/links";
@@ -30,11 +30,17 @@ const SIMPLE = new Set<ClickMode>(["track", "station", "delete", "blueprint", "t
 /** T-1649: a removal that breaks dozens of lines lists the first few and counts the rest. */
 const MAX_REMOVAL_LINES = 5;
 
-function ConfirmationLines({ lines, limit = lines.length }: { lines: (number | { line: number; text: string })[]; limit?: number }) {
-  const byNum = world.value && linesByNum(world.value);
+function ConfirmationLines({ lines, stations, limit = lines.length }: { lines: (number | { line: number; text: string })[]; stations?: number[]; limit?: number }) {
+  const w = world.value;
+  const byNum = w && lines.length ? linesByNum(w) : null;
+  const stops = w && stations && stationsByNum(w);
   const shown = lines.length > limit ? lines.slice(0, limit) : lines;
   return (
     <ul class="confirmation-lines">
+      {stations?.map((id) => {
+        const s = stops?.get(id);
+        return w && s && <li key={id}><span>{stopLabel(w, s.id)}</span></li>;
+      })}
       {shown.map((r) => {
         const id = typeof r === "number" ? r : r.line;
         const l = byNum?.get(id);
@@ -71,13 +77,13 @@ function Ask() {
       <p id="confirmation-text">{q.text}</p>
       {q.lines?.length ? <ConfirmationLines lines={q.lines} limit={MAX_REMOVAL_LINES} /> : null}
       {!!q.update?.rows.length && <div class="confirmation-rows" tabIndex={0}>
-        {q.update.rows.map(({ icon, text, tip, lines }) => {
+        {q.update.rows.map(({ icon, text, lines, stations }, index) => {
           const Glyph = Icon[icon];
-          return <div key={icon} class={"confirmation-row" + (icon === "alert" ? " stopped" : "")}>
+          return <div key={index} class={"confirmation-row" + (icon === "alert" ? " stopped" : "")}>
             <Glyph />
             <div>
-              <strong data-tip={tip}>{text}</strong>
-              <ConfirmationLines lines={lines} />
+              <strong>{text}</strong>
+              <ConfirmationLines lines={lines} stations={stations} />
             </div>
           </div>;
         })}
@@ -121,11 +127,11 @@ function Notice() {
   // T-3118, T-4984: with the Loop or Waypoint button on, what the next tap does
   const looping = loopTap.value;
   const viaing = viaTap.value;
-  const exactAdd = tl === "line" && stopRowAdd.value?.mode === "rail" && stopRowAdd.value.line === draft.line ? stopRowAdd.value : null;
+  const rowAdd = tl === "line" && stopRowAdd.value?.mode === "rail" && stopRowAdd.value.line === draft.line ? stopRowAdd.value : null;
   const hint = looping ? t("toolNotes.loopTap", { what: tl === "bus" ? "point" : tl === "ferry" ? "port" : "stop" }) // i18n-ignore (select values)
     : viaing ? t("toolNotes.viaTap")
     : tl === "ferry" && stopRowAdd.value?.mode === "ferry" ? t("ferryDraw.addPortHint")
-    : exactAdd ? (exactAdd.kind === "waypoint" ? t("toolNotes.exactWaypointHint", { touch }) : t("exactStops.addStopHint"))
+    : rowAdd ? (rowAdd.kind === "waypoint" ? t("toolNotes.exactWaypointHint", { touch }) : t("exactStops.addStopHint"))
     : draftLine && world.value?.lineStats[draftLine.id]?.bus ? t("toolNotes.busHandHint", { touch })
     : tl === "line" && draft.stops.length === 1 ? t("toolNotes.lineNext", { touch })
     : tl === "trip" && sel?.kind === "trip" && !sel.to ? t("toolNotes.tripEnd", { touch })
@@ -156,7 +162,7 @@ function Notice() {
   const sq = mode !== "select" && <span class="mode-sq" style={{ background: clickColour(mode) }} />;
   // T-3118: on touch a Loop button stands in for the right click (a held finger works too)
   const loopButton = (on: boolean) => touch && on && (
-    <button class={"btn text" + (looping ? " on" : "")} aria-pressed={looping} onClick={() => { loopTap.value = !looping; if (!looping) viaTap.value = false; }}>{t("toolNotes.loop")}</button>
+    <button class={"btn text" + (looping ? " on" : "")} aria-pressed={looping} onClick={() => { loopTap.value = !looping; if (!looping) { viaTap.value = false; stopRowAdd.value = null; } }}>{t("toolNotes.loop")}</button>
   );
   // T-4984: on touch a Waypoint button stands in for Shift click on track (a held finger on track works too)
   const viaButton = (on: boolean) => touch && on && (
@@ -246,13 +252,12 @@ function changeRows(changes: number[]): AskRow[] {
     groups.get(kind)!.push(changes[i + 1]);
   }
   const rows: AskRow[] = [];
-  for (const [kind, lines] of groups) {
-    const count = lines.length;
+  for (const [kind, ids] of groups) {
+    const count = ids.length;
     switch (kind) {
-      case 0: rows.push({ icon: "alert", text: t("toolNotes.changesStopped", { count }), lines }); break;
-      case 2: rows.push({ icon: "uturn", text: t("toolNotes.changesTurning", { count }), tip: t("lineInspector.legacyTurnTip"), lines }); break;
-      case 3: rows.push({ icon: "chevron", text: t("toolNotes.changesOneWay", { count }), tip: t("issues.noLapBack"), lines }); break;
-      case 4: rows.push({ icon: "crossover", text: t("toolNotes.changesCrossovers", { count }), lines }); break;
+      case 0: rows.push({ icon: "alert", text: t("toolNotes.changesStopped", { count }), lines: ids }); break;
+      case 4: rows.push({ icon: "crossover", text: t("toolNotes.changesCrossovers", { count }), lines: ids }); break;
+      case 5: rows.push({ icon: "station", text: t("toolNotes.changesPassing", { count }), stations: ids, lines: [] }); break;
     }
   }
   return rows;

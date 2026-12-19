@@ -1,6 +1,7 @@
 //! Cash, the fleet, running costs, upkeep and the quotes for what an edit costs.
 
 use super::*;
+use crate::track::net::ConstructionBill;
 
 /// Pieces shorter than this (m) set no stretch's limit when longer ones are on it (`line_stretch_speeds`).
 const SHORT_PIECE_M: f64 = 10.0;
@@ -251,6 +252,26 @@ impl TrackApi {
         if !flags.is_empty() {
             out.push(flags);
         }
+        let list_pairs: [(&str, Vec<u32>, Vec<u32>); 13] = [
+            ("off_edges", self.kept.edge_flag_list(0, false), self.off_edges()),
+            ("hsr_edges", self.kept.edge_flag_list(1, false), self.hsr_edges()),
+            ("oneway_edges", self.kept.edge_flag_list(2, true), self.oneway_edges()),
+            ("join_edges", self.kept.edge_flag_list(3, true), self.join_edges()),
+            ("edge_limits", self.kept.edge_flag_list(4, true), self.edge_limits()),
+            ("edge_ramps", self.kept.edge_flag_list(5, true), self.edge_ramps()),
+            ("off_stations", self.kept.node_flag_list(0, false), self.off_stations()),
+            ("named_stations", self.kept.node_flag_list(1, false), self.named_stations()),
+            ("unbound_stations", self.kept.node_flag_list(2, false), self.unbound_stations()),
+            ("one_track_stations", self.kept.node_flag_list(3, true), self.one_track_stations().into_iter().map(|x| x as u32).collect()),
+            ("one_platform_stations", self.kept.node_flag_list(4, false), self.one_platform_stations()),
+            ("station_fares", self.kept.node_flag_list(5, true), self.station_fares()),
+            ("station_upgrades", self.kept.node_flag_list(6, true), self.station_upgrades()),
+        ];
+        for (what, kept, live) in list_pairs {
+            if kept != live {
+                out.push(format!("{what} kept {kept:?} against getter {live:?}"));
+            }
+        }
         for (what, kept, fresh) in pairs {
             if !same(&kept, &fresh) {
                 out.push(format!("{what} kept {kept:?} against {fresh:?} from nothing"));
@@ -313,7 +334,7 @@ pub(super) fn running_cost_with(world: &TrackWorld, run_factor: &[f64], row: usi
         for (l, s) in world.svc.lines.iter().enumerate() {
             if s.running && (shift.is_nan() || s.shift == shift) {
                 // T-2669: priced in its countries' money, so a km costs the factor's share
-                let tk = n.line_tph_on(l, row, lev) as f64 * s.live_runs() as f64 * s.runs[0].len / 1000.0 * run_factor.get(l).copied().unwrap_or(1.0);
+                let tk = n.line_tph_on(l, row, lev) as f64 * s.lap_m() / 1000.0 * run_factor.get(l).copied().unwrap_or(1.0);
                 let k = fleet_kind(n, l);
                 train_km[k] += tk;
                 car_km[k] += tk * s.cars as f64;
@@ -388,13 +409,20 @@ fn upkeep_shares_of(world: &TrackWorld, w: Vec<f64>) -> Vec<f64> {
 
 #[wasm_bindgen]
 impl TrackApi {
+    /// One piece can put a line into service or lower the price of an existing station.
+    pub fn piece_construct_cost(&mut self, edge: u32) -> f64 {
+        self.construct_cost(&[edge], &[], &[])
+    }
     /// Fleet cost of constructing the line, including changes on shared track, US$M.
     pub fn line_train_cost(&mut self, line: u32) -> f64 {
-        let Some(_) = self.svc_line(line).filter(|s| !s.running) else { return 0.0 };
+        self.line_costs(line)[1]
+    }
+    /// Infrastructure and fleet, US$M. Even a running line can have construction pending.
+    pub fn line_costs(&mut self, line: u32) -> Vec<f64> {
         self.pay_owed();
-        let Some((edges, stops, buses)) = self.line_parts(line) else { return 0.0 };
+        let Some((edges, stops, buses)) = self.line_parts(line) else { return vec![0.0; 2] };
         let ops = self.construct_ops(&edges, &stops, &buses);
-        self.construct_quote(ops).map_or(0.0, |(_, buy)| fleet_price(buy))
+        self.construct_quote(ops, None).map_or_else(|| vec![0.0; 2], |(r, buy)| vec![r.charge, fleet_price(buy)])
     }
     /// Whether a line runs high-speed trains (T-817).
     pub fn line_fast(&self, line: u32) -> bool {
@@ -486,7 +514,7 @@ impl TrackApi {
         self.kept_now();
         self.kept.costs(&self.w).to_vec()
     }
-    /// What constructing the whole blueprint would cost now.
+    /// Unbuilt value including switched-off pieces. Construct's quote is in `blueprint_cost_items`.
     pub fn blueprint_cost(&self) -> f64 {
         let (t, b) = self.w.net.total_and_built_cost();
         (t - b).max(0.0)
@@ -502,28 +530,26 @@ impl TrackApi {
     pub fn blueprint_cost_items(&mut self) -> Vec<f64> {
         // (T-4272: the trains owed services need are bought first, as on the whole path, so the quote prices only its own)
         self.pay_owed();
-        let mut rows = self.w.net.blueprint_cost_items();
+        let ops = self.construct_all_ops();
+        if ops.is_empty() { return vec![]; }
         let net = &self.w.net;
         let moves = if net.move_plan.is_empty() { 0 } else { net.move_plan.groups(net).iter().filter(|g| !g.off).count() };
-        if rows.is_empty() && moves == 0 {
-            return rows;
-        }
-        let ops = self.construct_all_ops();
-        let Some((r, buy)) = self.construct_quote(ops) else {
+        let ferries = ops.iter().filter_map(|op| match op {
+            Op::Line { id, data: Some(d) } if d.ferry.is_some() => Some(*id),
+            _ => None,
+        }).collect();
+        let mut bill = ConstructionBill::new(moves, ferries);
+        let Some((r, buy)) = self.construct_quote(ops, Some(&mut bill)) else {
             // (Construct all is refused then, charging nothing: the blueprint's own prices and the moves' own are all there is
             // to show, and a row keeps Construct pressable so the refusal reaches the player)
+            let mut rows = self.w.net.blueprint_cost_items();
             if moves > 0 {
                 let cost = self.move_plan_cost().max(0.0);
                 rows.extend([18.0, 0.0, 0.0, 0.0, 0.0, moves as f64, cost]);
             }
             return rows;
         };
-        let infra: f64 = rows.chunks_exact(7).map(|r| r[6]).sum();
-        if moves > 0 {
-            // signed, as the busway credit is: a move can shorten an attached blueprint edge below its own price, so the rows
-            // sum to the charge
-            rows.extend([18.0, 0.0, 0.0, 0.0, 0.0, moves as f64, r.charge - infra]);
-        }
+        let mut rows = bill.finish(&self.w.net, &r);
         let cost = buy[0] as f64 * CAR_PRICES[0] + buy[1] as f64 * CAR_PRICES[1];
         if cost > 0.0 {
             rows.extend([5.0, 0.0, 0.0, 0.0, 0.0, (buy[0] + buy[1]) as f64, cost]);
@@ -547,11 +573,24 @@ impl TrackApi {
 }
 
 impl TrackApi {
+    pub(super) fn construct_cost(&mut self, edges: &[u32], stations: &[u32], buses: &[u32]) -> f64 {
+        self.pay_owed();
+        let ops = self.construct_ops(edges, stations, buses);
+        self.construct_batch(ops).map_or(0.0, |op| self.batch_cost(op))
+    }
+
     // Construction can change both the train caps and the fleet needed on lines already running.
-    fn construct_quote(&mut self, ops: Vec<Op>) -> Option<(EditResult, [u32; FLEETS])> {
-        if ops.is_empty() { return None; }
+    fn construct_quote(&mut self, ops: Vec<Op>, bill: Option<&mut ConstructionBill>) -> Option<(EditResult, [u32; FLEETS])> {
         let op = self.construct_batch(ops).ok()?;
-        let (r, need) = self.w.trial_with(op, cars_needed).ok()?;
+        self.batch_quote(op, bill)
+    }
+
+    pub(super) fn batch_cost(&mut self, op: Op) -> f64 {
+        self.batch_quote(op, None).map_or(0.0, |(r, buy)| r.charge + fleet_price(buy))
+    }
+
+    fn batch_quote(&mut self, op: Op, bill: Option<&mut ConstructionBill>) -> Option<(EditResult, [u32; FLEETS])> {
+        let (r, need) = self.w.trial_with_bill(op, cars_needed, bill).ok()?;
         Some((r, fleet_shortfall(need, self.fleet)))
     }
 }

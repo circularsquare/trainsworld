@@ -85,7 +85,7 @@ bars); the network takes the line colours ([ui-map.md](ui-map.md)).
   area like a tab. There is no City tab [T-220]; a browser that last had it open starts on Lines.
   A new game that shows the tutorial card opens on Build, where step 1's Track tool is [T-2092,
   `guideNewGame` in `game/guide.ts`, set by `main.ts`]; a saved game, or a new game with no card
-  (a sandbox, a `?new=1` page, a browser that finished the guide), opens on the tab the browser last had.
+  (a real-network start, a `?new=1` page, a browser that finished the guide), opens on the tab the browser last had.
 - Under the tab content, the **inspector** ([ui-inspectors.md](ui-inspectors.md)). The tab area has
   a fixed height and scrolls, so the inspector's top edge never moves when the tab changes. By
   default it is 36% of the dock but at least 440 px (the inspector keeps 160 px), which holds the
@@ -394,13 +394,8 @@ the button is gone.
   "Try: " that names what to do about it (a few words per kind of capacity limit, `fix` in
   `game/capacityKinds.ts`; more trains for crowding; stations for a line with none; rebuilding the track
   for a broken line) [T-2933].
-- A loaded line that turns back without a crossover stays out of this list for that reason.
-  Unless the line is broken, its panel shows a small red alert beside the length for each
-  such end, in the same row. Hover names the station and explains that the old turn adds
-  no wait and a newer version may try again. The alert follows the saved end and disappears
-  when an edit or a successful retry removes it [T-6300].
-- **A click** on a broken line with a gap selects it and restores and frames its mark. The hover
-  names both stations as in the line alert (T-6515). Other clicks move the camera as search does:
+- **A click** on a broken line with a marked place selects it and restores and frames its mark. The hover
+  matches the line alert (T-6515, T-6517), adding the "Try:" line only for a gap or no-route text. Other clicks move the camera as search does:
   a line to its stops, a place to zoom 14 or closer.
   With the select tool it also selects the line, the reversal's first line, a capacity tag's
   junction or station (a tag on plain track selects nothing).
@@ -411,12 +406,12 @@ the button is gone.
 
 ## Save update card
 
-When a v0.4 save opens, one confirmation lists previously running lines that stopped, lines using v0.4 turning, loops made
-one way and lines given free crossovers, in that order. Each group lists every affected line with
-its chip and name. A line can appear in more than one group. Only the line lists scroll. The redraw
+When a v0.4 save opens, one confirmation lists previously running lines that stopped,
+lines given free crossovers and stations that lost their passing tracks, in that order. Lines appear with
+their chips and names and can appear in more than one group. Stations appear by name. Only the lists scroll. The redraw
 question and its Keep legacy and Redraw all buttons stay visible below them. Without a redraw offer,
 the button is Close. Only the buttons dismiss the card. Opening a v0.5 save skips the card, even
-when an update retries broken lines or the game lays crossovers while restoring routes.
+when the game lays crossovers while restoring routes.
 
 ## Tutorial card
 
@@ -462,16 +457,16 @@ following the world and cap at their goal. A later step can tick before an earli
 step of the first card is ticked, a Continue button appears under the steps and opens the second
 card; the second card's last tick gives a Done! button (closes the card for good in this game).
 
-- **Who sees it**: a new Normal game in a browser that has not finished the first card once; not a
-  sandbox, a real-network start or a `?new=1` page, and not a save made before it existed. Finishing
+- **Who sees it**: a new game (normal or sandbox) in a browser that has not finished the first card once; not
+  a real-network start or a `?new=1` page, and not a save made before it existed. Finishing
   (every step of the first card ticked) is remembered in the browser's UI settings (`guide`); a game started after it has
-  no card. Switching a game to sandbox takes the card away.
+  no card.
 - **Kept in the save**: the header's `guide` (ticked steps as bits, `GUIDE_BITS`; `hidden`, `closed`,
   `card` 2 for the second card, `zoom` for a world-map start), set by the clock worker on a new game
   and updated by the page's `guide` message. A reload picks up where it was.
 - **Closing and back**: the x asks first (the confirmation: "You can restart the tutorial in
   Settings.", Keep going and Close tutorial), then hides it in this game; Game in Settings has a row "Tutorial" with
-  Start again in every normal game: it clears the ticks and the hidden, closed and card marks and shows the
+  Start again in every game: it clears the ticks and the hidden, closed and card marks and shows the
   first card, whether it was hidden, finished or never there (a game saved before the card) [T-1835]; steps
   the world already meets tick at once.
 - **The view rows fold**: while the first card is up, the map's station ridership and track colour
@@ -619,7 +614,7 @@ with Ctrl, Meta or Alt held]. Each button's or tab's hover shows its key.
 | D | demand bubbles: None, Homes, Destinations, Total and then None again, once the view's demand is ready (`DEMAND_KEY`, T-2338); each of the four buttons' hovers names it | any tab |
 | N, S, G, C | new line, edit the selected line's stops, add every station the selected line passes, construct blueprints (`ACTION_KEYS`) | any tab |
 | E, Delete | E enables the picked blueprints when any is off and disables them when all are on (`SWITCH_PICK_KEY`, T-2338; the Enable hover, and the Disable hover while all are on, name it); Delete removes them | select tool |
-| R | rename the open station, bus stop or line (`RENAME_KEY`). The pencil's tooltip shows the key | a station, bus stop or line panel open |
+| R | rename the open station, bus stop, line or line group (`RENAME_KEY`). The pencil's tooltip shows the key | a station, bus stop, line or line group panel open |
 | Space, Esc, F1, F2, Ctrl+S/Z/Y, `/`, Ctrl+K | pause, back out, open the help panel, hide the interface, save, undo and redo, search | any tab |
 
 C stays Construct's, so Cities has Y; A opens Stations and S is Edit stops (Anita's pick); add-passed-stations
@@ -1067,9 +1062,10 @@ figure now, so a fallen figure can sit beside a medal it no longer meets. A sand
 keeps what it had and earns no more.
 
 - **Running** means a rail line with status running and trains set at some level; buses, blueprints and
-  lines with no trains never count. **Demand figures** come from final results on the average day only,
-  so the Day choice changes nothing, and a city's share from no rough zone's (as its goals); Trips per
-  day counts coarse zones too, as the All cities row does. Network figures are checked as the
+  lines with no trains never count. **Demand figures** use the average day of the latest whole final for the
+  current network, including coarse zones. The Day choice changes nothing. A zone or cluster preview, a local
+  edit result and cached figures cannot earn a step. The rings and Transfers hover keep the last calculated
+  figures while trips are calculated after an edit. Network figures are checked as the
   world changes, demand ones on each final, the best line's profit as each game hour turns.
 - **Tiered** (each tier a step): **Cities served** 2, 10, 25, 100 (regions, the Cities tab's rows, with a
   built station where a running line stops and at least 1,000 transit trips a day of any kind of line, T-4049, T-4536; so known once demand is final); **Trips per day** 1M, 10M, 100M, 300M, 1B (the All cities row's

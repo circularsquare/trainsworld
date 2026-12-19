@@ -11,10 +11,17 @@ impl TrackWorld {
     /// `new`, and with `merge` the station nodes an old save has joined into anchors on the way (T-3961,
     /// `merge_old_stations`), before the service is worked out from the network.
     pub fn loaded(net: Network, merge: bool) -> TrackWorld {
+        let mut w = Self::opened(net, merge);
+        w.rebuild_service();
+        w
+    }
+
+    /// Load repairs need the network first. Build service only after the last repair.
+    pub(crate) fn opened(net: Network, merge: bool) -> TrackWorld {
         // T-4550: a save's moved trains run from the start, as they did before it was saved (clamped at the first `retime`)
         let mut svc = Service::default();
         svc.moves = net.line_moves.clone();
-        let mut w = TrackWorld { load_routed: vec![], #[cfg(feature = "track-api")] order_table: None, #[cfg(feature = "track-api")] stop_pick: None, net, svc, gap_on: !cfg!(test), gap_left: 0, gap_cache: Default::default(), undo: vec![], redo: vec![], restore_to: None, switching: None, settle_scope: None, lowered: vec![], settle_edited: vec![], settle_edited_rest: vec![], settle_reshare: vec![], settle_reshare_rest: vec![], off_history: false, svc_rest: None, svc_week: None, weekend_as_saved: false, rebuild_all: false, pace_in: vec![], pace_in_rest: vec![], owed: None, owed_done: None, runs: 0, impact: vec![], manual_xo: false, #[cfg(test)] invariants: true };
+        let mut w = TrackWorld { load_routed: vec![], load_no_passing: vec![], #[cfg(feature = "track-api")] order_table: None, #[cfg(feature = "track-api")] stop_memo: Default::default(), net, svc, gap_on: !cfg!(test), gap_left: 0, gap_cache: Default::default(), undo: vec![], redo: vec![], restore_to: None, switching: None, settle_scope: None, lowered: vec![], settle_edited: vec![], settle_edited_rest: vec![], settle_reshare: vec![], settle_reshare_rest: vec![], off_history: false, svc_rest: None, svc_week: None, weekend_as_saved: false, rebuild_all: false, pace_in: vec![], pace_in_rest: vec![], owed: None, owed_done: None, runs: 0, impact: vec![], manual_xo: false, #[cfg(test)] invariants: true };
         w.reload_with(merge, true);
         w
     }
@@ -22,6 +29,7 @@ impl TrackWorld {
     /// Derive everything from the inputs (after a load or a bulk build).
     pub fn reload(&mut self) {
         self.reload_with(false, false);
+        self.rebuild_service();
     }
 
     pub(crate) fn reload_with(&mut self, merge: bool, load: bool) {
@@ -31,7 +39,7 @@ impl TrackWorld {
         #[cfg(feature = "track-api")]
         {
             self.order_table = None;
-            self.stop_pick = None;
+            self.stop_memo = Default::default();
         }
         self.net.touch_all();
         let t = self.net.take_touch();
@@ -59,6 +67,9 @@ impl TrackWorld {
         }
         // T-3954: a save from before kept returns (or a line that kept none) checks and fills partner returns here
         fill_ops |= self.net.keep_backs();
+        if load {
+            fill_ops |= self.net.vias_to_passing_run();
+        }
         // T-3954: a two-way rail line (open or both-ways ring) still with no passing stored return
         // after `keep_backs`'s partner lookup takes the writer's cycle (`on_track`).
         let cx = crate::track::complexes::ComplexesOnce::new();
@@ -69,7 +80,7 @@ impl TrackWorld {
             // Old saves skip the gap check until the mend, which already needs both runs' stops.
             let kept = self.net.line_back[l as usize].as_ref().is_some_and(|back| {
                 self.net.check_route_with(l, stops, path, false, Some(back), rules, runs).is_ok()
-                    && self.net.line_gap(runs, path, &back.path, self.net.line_legacy_ends(l)).is_none()
+                    && self.net.line_gap(runs, path, &back.path).is_none()
             });
             if kept { continue; }
             if load {
@@ -78,14 +89,20 @@ impl TrackWorld {
             let forward = self.net.check_route_with(l, stops, path, true, None, rules, runs).is_ok();
             let Some(mut d) = self.net.line_data(l) else { continue };
             if !d.exact && (d.runs[0].is_empty() || d.runs[1].is_empty()) {
-                let hint = forward.then_some(crate::track::runs::PathHint::Run0(path));
-                let [outward, back] = crate::track::runs::autofill_in(&self.net, &d.runs, &d.stops, d.one_way, hint, &cx);
-                d.runs[1] = back;
-                // Re-splitting a passing outward run can add stops off its saved path.
-                if !forward || d.runs[0].is_empty() {
-                    d.runs[0] = outward;
+                let keep_outward = forward && !d.runs[0].is_empty();
+                // Splitting stops by track direction can turn a missing lap into a trip on the stem alone.
+                if keep_outward && crate::track::runs::exact_closed(&d.runs[0]) {
+                    d.runs[1] = crate::track::runs::return_lap(&d.runs[0]);
                 } else {
-                    // The generated return assumes the generated outward run serves the stops it skips.
+                    let hint = forward.then_some(crate::track::runs::PathHint::Run0(path));
+                    let [outward, back] = crate::track::runs::autofill_in(&self.net, &d.runs, &d.stops, d.one_way, hint, &cx);
+                    d.runs[1] = back;
+                    if !keep_outward {
+                        d.runs[0] = outward;
+                    }
+                }
+                // A stop missing from the saved outward run may belong only to the return.
+                if keep_outward {
                     crate::track::runs::serve_unserved(&mut d.runs, &d.stops);
                 }
             } else if d.runs[1].is_empty() {
@@ -115,12 +132,13 @@ impl TrackWorld {
             // T-3971: a station saved with its passing loop only drawn gets the loop as real track
             self.lay_old_loops();
             // T-3972: and one saved with passing tracks gets them as real track
-            self.lay_old_passing();
+            let lost = self.lay_old_passing();
+            self.load_no_passing.extend(lost);
             if std::mem::take(&mut self.net.legacy_old) {
                 self.net.mark_legacy_stations();
             }
         }
-        self.resettle();
+        self.settle_net();
     }
 
     fn derive_pending(&mut self) {
@@ -130,14 +148,15 @@ impl TrackWorld {
         }
     }
 
-    /// Load repairs already searched for returns on the lines they changed.
     pub(crate) fn resettle(&mut self) {
+        self.settle_net();
+        self.rebuild_service();
+    }
+
+    /// Load repairs already searched for returns on the lines they changed.
+    pub(crate) fn settle_net(&mut self) {
         use crate::progress::step;
         step("settling lines");
-        self.owed = None;
-        self.owed_done = None;
-        self.svc.note_all();
-        self.svc_rest = None;
         self.derive_pending();
         self.settle_lines();
         self.derive_pending();
@@ -149,6 +168,18 @@ impl TrackWorld {
             step("track ends");
             self.store_missing_ends();
         }
+        if self.net.links_old {
+            self.net.store_linked_ends();
+        }
+    }
+
+    pub(crate) fn rebuild_service(&mut self) {
+        use crate::progress::step;
+        self.lowered.clear();
+        self.owed = None;
+        self.owed_done = None;
+        self.svc.note_all();
+        self.svc_rest = None;
         step("service");
         self.svc.update_all(&self.net);
         self.weekend_as_saved = self.net.rates_from_save && self.net.rest_solved;
@@ -164,9 +195,8 @@ impl TrackWorld {
             self.settle_train_counts(!self.net.rates_from_save);
         }
         let stale = if std::mem::take(&mut self.weekend_as_saved) { self.stale_weekend_lines() } else { vec![] };
-        if !stale.is_empty() {
-            self.settle_weekend_for(&stale);
-        }
+        // A rate outside the bounds can settle back to itself. Keep its saved departure placement.
+        let moved = if stale.is_empty() { vec![] } else { self.settle_weekend_for(&stale) };
         step("departures and timetables");
         // T-1925: a network without phases (an older save, a new world) has every line placed once,
         // in id order; a reload for new water keeps them
@@ -179,15 +209,15 @@ impl TrackWorld {
         if !self.net.rest_solved || self.net.line_phase_rest.is_empty() {
             let all: Vec<u32> = (0..self.net.line_count() as u32).collect();
             self.place_weekend(&all);
-        } else if !stale.is_empty() {
-            self.place_weekend(&stale);
+        } else if !moved.is_empty() {
+            self.place_weekend(&moved);
         }
         self.retime();
     }
 
     /// Saves below `ENDS_LEVEL` have no stored ends. Preserve the rails they drew at each joint.
     fn store_missing_ends(&mut self) {
-        use crate::track::ends::{EndFrame, LaidEnds};
+        use crate::track::ends::LaidEnds;
 
         let all: Vec<u32> = (0..self.net.edge_count() as u32).collect();
         // Ease unpushed ends first so a joint between a pushed station piece and an unpushed extension puts the
@@ -210,7 +240,7 @@ impl TrackWorld {
             })
             .collect();
         for laid in [LaidEnds { ends: unpushed, ..Default::default() }, LaidEnds::of(&all)] {
-            for (e, recs) in self.net.end_eases(&laid, EndFrame::Drawn) {
+            for (e, recs) in self.net.end_eases(&laid) {
                 self.net.edge_recs[e as usize].set_eases(recs);
                 self.net.touch.edges.push(e);
             }
@@ -489,15 +519,23 @@ impl TrackWorld {
         self.net.line_split = split;
     }
 
+    // Missing weekend entries inherit weekday timing, even when the weekdays have nonzero phases.
+    pub(super) fn clear_weekend_if_shared(&mut self) -> bool {
+        if self.net.rest_solved {
+            return false;
+        }
+        self.net.line_phase_rest.clear();
+        self.net.line_split_rest.clear();
+        true
+    }
+
     /// T-3735: `place_departures` on weekends, into `line_phase_rest` and `line_split_rest`: those of
     /// `lines` that run other rates then (`Network::runs_own_weekend`) are placed among every line's
     /// weekend trains, on the weekends' rates, headways and pacing swapped in as `settle_weekend`
     /// swaps them. The service placed on is the weekdays': weekend trains run its timetables. Every
     /// other line keeps a copy of its weekday phases and splits, as it runs its weekday departures.
     pub(super) fn place_weekend(&mut self, lines: &[u32]) {
-        if !self.net.rest_solved {
-            self.net.line_phase_rest.clear();
-            self.net.line_split_rest.clear();
+        if self.clear_weekend_if_shared() {
             return;
         }
         let n = self.net.line_count();
@@ -732,13 +770,15 @@ impl TrackWorld {
         self.net.rates_from_save = false;
         self.net.pace_from_save = false;
         self.reload();
-        // T-4033: a double's tracks swap ways with the side, so each entry takes the track that runs its way now
+        // T-4033: a double's tracks swap ways with the side, so each entry and waypoint takes the track that runs its way now
         let mut rekeyed = false;
         for l in 0..self.net.line_count() as u32 {
             let Some(mut d) = self.net.line_data(l).filter(|_| self.net.line_ok(l)) else { continue };
             let path: Vec<PathEntry> = d.path.iter().map(|&p| self.net.rekeyed(p).unwrap_or(p)).collect();
-            if path != d.path {
+            let vias: Vec<crate::track::vias::Via> = d.vias.iter().map(|v| crate::track::vias::Via { key: self.net.rekeyed_via(v), ..*v }).collect();
+            if path != d.path || vias != d.vias {
                 d.path = path;
+                d.vias = vias;
                 d.back = None;
                 rekeyed |= self.net.set_line(l, Some(d)).is_ok();
             }

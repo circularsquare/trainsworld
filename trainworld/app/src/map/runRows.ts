@@ -8,19 +8,40 @@
  */
 export const ROW = 7;
 
+/** Partner-platform way or past-stop platform walk, in plane coordinates (as `run_samples`). */
+export interface WayPts {
+  /** Which run the trip is on (0 or 1). */
+  run: 0 | 1;
+  /** Which end of that run (0 start, 1 end). */
+  end: 0 | 1;
+  /** Platform for a walk (0 own, 1 other); undefined for a partner way. */
+  place?: 0 | 1;
+  /** Distance window along `run` (m) that this way or walk covers. */
+  s0: number;
+  s1: number;
+  /** Flat `[x0, y0, ...]` plane coordinates, uniformly spaced over `[s0, s1]`. */
+  pts: number[];
+}
+
 export interface RunRows {
   /** run 1 is run 0 backward, each row on its track's partner (or the same two-way track) over the same window: `back` is empty */
   mirror: boolean;
   /** trains carry on forward into the other run at the end of run 0 / run 1, instead of reversing there */
   runsOn: [boolean, boolean];
-  /** the end of run 0 / run 1 spreads its turn across every platform of its Terminal (`capacity::turn_spreads`) */
+  /** the end of run 0 / run 1 spreads its turn across its Terminal's platforms (`LineSvc::ends`) */
   spreads: [boolean, boolean];
   /** run 0's rows, and run 1's where it is not a mirror (nor the one run of a line run one way round) */
   own: number[];
   back: number[];
+  /** throat length (m) from each run's last stop back to the outermost divergence/join node; 0 where not turning */
+  throat: [number, number];
+  /** partner-platform ways for spreading ends (`line_run_rows`) */
+  alt: WayPts[];
+  /** platform walks past each turning stop (`line_run_rows`) */
+  walks: WayPts[];
 }
 
-/** `TrackApi.line_run_rows`: `[flags, n0, rows0, n1, rows1]`, flags 1 mirror, 2/4 runs on and 8/16 spreads at the end of run 0/1; undefined for none */
+/** `TrackApi.line_run_rows`: `[flags, n0, rows0, n1, rows1, throat0, throat1, nWays, ...ways, nWalks, ...walks]`, flags 1 mirror, 2/4 runs on and 8/16 spreads at the end of run 0/1; undefined for none */
 export function runRowsOf(v: ArrayLike<number>): RunRows | undefined {
   if (!v.length) return undefined;
   let at = 1;
@@ -30,26 +51,82 @@ export function runRowsOf(v: ArrayLike<number>): RunRows | undefined {
     return out;
   };
   const [own, back] = [block(), block()];
-  return { mirror: (v[0] & 1) !== 0, runsOn: [(v[0] & 2) !== 0, (v[0] & 4) !== 0], spreads: [(v[0] & 8) !== 0, (v[0] & 16) !== 0], own, back };
+  const throat: [number, number] = at + 2 <= v.length ? [v[at], v[at + 1]] : [0, 0];
+  at += 2;
+  const alt: WayPts[] = [];
+  if (at < v.length) {
+    const nWays = v[at++];
+    for (let w = 0; w < nWays; w++) {
+      const run = v[at++] as 0 | 1, end = v[at++] as 0 | 1, s0 = v[at++], s1 = v[at++], n = v[at++];
+      const pts = Array.from({ length: n * 2 }, (_, i) => v[at + i]);
+      at += n * 2;
+      alt.push({ run, end, s0, s1, pts });
+    }
+  }
+  const walks: WayPts[] = [];
+  if (at < v.length) {
+    const nWalks = v[at++];
+    for (let w = 0; w < nWalks; w++) {
+      const run = v[at++] as 0 | 1, end = v[at++] as 0 | 1, place = v[at++] as 0 | 1, s0 = v[at++], s1 = v[at++], n = v[at++];
+      const pts = Array.from({ length: n * 2 }, (_, i) => v[at + i]);
+      at += n * 2;
+      walks.push({ run, end, place, s0, s1, pts });
+    }
+  }
+  return { mirror: (v[0] & 1) !== 0, runsOn: [(v[0] & 2) !== 0, (v[0] & 4) !== 0], spreads: [(v[0] & 8) !== 0, (v[0] & 16) !== 0], own, back, throat, alt, walks };
 }
 
-const NO_BACK: number[] = [];
+const NO_PATH: number[] = [];
+const ownPaths = new WeakMap<RunRows, number[]>();
 const backPaths = new WeakMap<RunRows, number[]>();
+
+function foldPath(rows: readonly number[], cache: WeakMap<RunRows, number[]>, rr: RunRows): number[] {
+  let out = cache.get(rr);
+  if (out) return out;
+  out = [];
+  for (let i = 0; i < rows.length; i += ROW) {
+    const p = (rows[i] << 1) | rows[i + 4];
+    if (!out.length || out[out.length - 1] !== p) out.push(p);
+  }
+  cache.set(rr, out);
+  return out;
+}
+
+/** Run 0's piece path (`edge << 1 | dir`, consecutive entries on one piece and way folded into one, matching `app_path`)
+ * derived from `rr.own`, empty when `rr` is absent or empty. Cached by `rr` so callers keep reference equality across builds. */
+export function ownPathOf(rr: RunRows | undefined): number[] {
+  return rr && rr.own.length ? foldPath(rr.own, ownPaths, rr) : NO_PATH;
+}
+
+/** The path a drawn train follows for run 0: `ownPathOf(l.runRows)` for a rail line with rows, else `l.path` (a bus,
+ * ferry, or a line with no running service). */
+export function runPathOf(l: { bus?: unknown; path: number[]; runRows?: RunRows }): number[] {
+  return !l.bus && l.runRows?.own.length ? ownPathOf(l.runRows) : l.path;
+}
+
+/** Per folded entry of `rows` (`rr.own` or `rr.back`, matching `ownPathOf`/`backPathOf`), its `[min(w0), max(w1)]` window. */
+export function foldedRowWindows(rows: readonly number[]): number[] {
+  const out: number[] = [];
+  let last = -1;
+  for (let i = 0; i < rows.length; i += ROW) {
+    const p = (rows[i] << 1) | rows[i + 4], w0 = rows[i + 2], w1 = rows[i + 3];
+    if (p !== last) {
+      out.push(w0, w1);
+      last = p;
+    } else {
+      const k = out.length - 2;
+      if (w0 < out[k]) out[k] = w0;
+      if (w1 > out[k + 1]) out[k + 1] = w1;
+    }
+  }
+  return out;
+}
 
 /** T-4814: the return run's piece path (`edge << 1 | dir`, consecutive entries on one piece and way folded into one,
  * matching `app_path`) derived from `rr.back`, empty when `rr` is absent or mirrored. Cached by `rr` so callers keep
  * reference equality across builds. */
 export function backPathOf(rr: RunRows | undefined): number[] {
-  if (!rr || !rr.back.length) return NO_BACK;
-  let out = backPaths.get(rr);
-  if (out) return out;
-  out = [];
-  for (let i = 0; i < rr.back.length; i += ROW) {
-    const p = (rr.back[i] << 1) | rr.back[i + 4];
-    if (!out.length || out[out.length - 1] !== p) out.push(p);
-  }
-  backPaths.set(rr, out);
-  return out;
+  return rr && rr.back.length ? foldPath(rr.back, backPaths, rr) : NO_PATH;
 }
 
 /** Whether the line's trains run on track `track` of `piece`. A mirrored run's rows back are not sent: on a pair drawn

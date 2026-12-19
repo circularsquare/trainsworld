@@ -13,15 +13,13 @@
 // line step sideways.
 
 import { FIT_UNITS, CORRIDORS, SPAN_M, type BandEdge } from "./bandConstants";
-import { BACK_KEY, expandRuns, outWay, turnedAt, type BandLine, type BandRun } from "./bandRuns";
-import { besideSamples, newBesideState, shiftBeside, steadyBeside, type Beside, type BesideState, type EdgeSamples } from "./corridors";
-import { kAtY } from "./geo";
+import { BACK_KEY, expandRuns, ordersByTrack, outWay, turnedAt, type BandLine, type BandRun } from "./bandRuns";
+import { besideSamples, newBesideState, steadyBeside, type Beside, type BesideState, type EdgeSamples } from "./corridors";
+import { kAtY, WORLD_ANCHOR, type PointsById, type Pts } from "./geo";
+import type { SlotRails } from "./networkEdges";
 import type { RibbonPlace, RibbonRead } from "./ribbonSlots";
+import { localExtras as packLines } from "../game/localExtras";
 
-/** T-6163 (notes/T-6163-design.md): a walk's lines packed side by side only where they would overlap, in ribbonSlots.ts
- * (`placeAt`), in place of `fitGroups` here. Her 12-11 call: on in dev builds and on 8800, off in a published build
- * (beta included) until she says it goes on; off draws as before. The one place the switch is read. */
-const PACK_LINES = Boolean(import.meta.env?.DEV) || (typeof location !== "undefined" && location.port === "8800");
 /** at most this many tracks side by side in one ribbon, against runaway work (the Long Island Rail
  * Road's main line on the real New York save is thirteen branches' edges on top of each other, and
  * with the Port Washington branch beside seventeen); SPAN_M is what keeps yards out */
@@ -52,13 +50,14 @@ const BEARING_M = 60;
 const PAIR_BASE = 67108864;
 const pairKey = (l: number, m: number) => l * PAIR_BASE + m;
 
-/** The order and ribbons of every line. `pts`: each edge's local polyline (x, y, z triples, a to b). A later call compares
+/** The order and ribbons of every line. `pts`: each edge's world polyline (x, y, z triples, a to b). A later call compares
  * its maps with this call's, so a caller does not change a map it has passed. `changed` (T-4153): the edges whose row or
  * points may differ from those in the maps given (the network's last finished build), so a call made right after one on
  * those maps follows only them and the lines whose paths changed. */
-export function lineBands(lines: readonly BandLine[], edges: readonly BandEdge[], pts: ReadonlyMap<number, Float32Array>, opts?: { corridors?: boolean; within?: number; state?: BandState; ends?: Map<number, BandEdge>; changed?: BandChanges; pack?: boolean }): LineBands {
+export function lineBands(lines: readonly BandLine[], edges: readonly BandEdge[], pts: PointsById, opts?: { corridors?: boolean; within?: number; state?: BandState; ends?: Map<number, BandEdge>; changed?: BandChanges; pack?: boolean; rails?: SlotRails }): LineBands {
   const st = useBands(opts?.state), beside = st.beside;
-  const o = { ...opts, beside, pack: opts?.pack ?? PACK_LINES };
+  // T-6163: until side-by-side packing ships, published builds use fitGroups.
+  const o = { ...opts, beside, pack: opts?.pack ?? packLines() };
   const ends = opts?.ends ?? new Map(edges.map((e) => [e.id, e]));
   for (const k in bandLaps) delete bandLaps[k];
   bandT = performance.now();
@@ -74,11 +73,13 @@ export function lineBands(lines: readonly BandLine[], edges: readonly BandEdge[]
   /** the edges whose row or points may differ from the last call's, when the network says (null: any may) */
   const delta = last && last.mode === mode && opts?.changed && opts.changed.pts === last.pts && opts.changed.ends === last.ends ? opts.changed.edges : null;
   // the same paths, and the same points and ends of every edge they use: the same bands, known without laying out a path
-  if (last && last.mode === mode && !moved.lines.size && sameUsed(on, pts, ends, last, delta)) {
+  if (last && last.mode === mode && !moved.lines.size && sameUsed(on, pts, ends, last, delta, o.rails)) {
     let whole: LineBands | null = null;
     const rule = (edge: number, x: number, y: number) => (whole ??= bands(fresh(), ends, pts, { ...o, fresh: true })).rule(edge, x, y);
-    last = { ...last, pts, ends, rail };
-    return { ...last.out, rule, ribbon: { ...last.out.ribbon, changed: new Set() } };
+    const ribbon = { ...last.out.ribbon, rails: o.rails, changed: new Set<number>() };
+    const out = { ...last.out, rule, ribbon };
+    last = { ...last, pts, ends, rail, out };
+    return out;
   }
   // (T-3939: `rule` is asked of a kept result by one whole pass, on this call's points)
   let whole: LineBands | null = null;
@@ -97,11 +98,11 @@ export function lineBands(lines: readonly BandLine[], edges: readonly BandEdge[]
 }
 
 /** T-4153: the edges whose row or points may differ from those of the maps given (`pts`, `ends`) */
-export interface BandChanges { pts: ReadonlyMap<number, Float32Array>; ends: ReadonlyMap<number, BandEdge>; edges: ReadonlySet<number> }
+export interface BandChanges { pts: PointsById; ends: ReadonlyMap<number, BandEdge>; edges: ReadonlySet<number> }
 
 /** every edge the lines use has the same points and ends as at the last call (only those `delta` names may not) */
-function sameUsed(on: ReadonlyMap<number, unknown>, pts: ReadonlyMap<number, Float32Array>, ends: ReadonlyMap<number, BandEdge>, was: LastBands, delta: ReadonlySet<number> | null): boolean {
-  const same = (e: number) => pts.get(e) === was.pts.get(e) && ends.get(e)?.a === was.ends.get(e)?.a && ends.get(e)?.b === was.ends.get(e)?.b;
+function sameUsed(on: ReadonlyMap<number, unknown>, pts: PointsById, ends: ReadonlyMap<number, BandEdge>, was: LastBands, delta: ReadonlySet<number> | null, rails?: SlotRails): boolean {
+  const same = (e: number) => rails?.get(e)?.rails === was.out.ribbon.rails?.get(e)?.rails && pts.get(e) === was.pts.get(e) && ends.get(e)?.a === was.ends.get(e)?.a && ends.get(e)?.b === was.ends.get(e)?.b;
   if (delta) {
     for (const e of delta) if (on.has(e) && !same(e)) return false;
     return true;
@@ -112,7 +113,7 @@ function sameUsed(on: ReadonlyMap<number, unknown>, pts: ReadonlyMap<number, Flo
 
 /** T-4153: two rail runs the bands read alike (their key, path, tracks and T-6117 retraced entries) */
 const sameBandRun = (a: BandRun, b: BandRun) => a === b || (a.key === b.key && (a.path === b.path || (a.path.length === b.path.length && a.path.every((p, k) => p === b.path[k]))) && sameTracks(a.tracks, b.tracks) && a.retrace?.[0] === b.retrace?.[0] && a.retrace?.[1] === b.retrace?.[1]);
-/** T-4034: the same track offsets per path entry (NaN where a piece is not drawn track by track), or both none */
+/** The same track offsets per path entry (NaN where unknown), or both none. */
 const sameTracks = (a: ArrayLike<number> | undefined, b: ArrayLike<number> | undefined) => {
   if (a === b) return true;
   if (!a || !b || a.length !== b.length) return false;
@@ -136,7 +137,7 @@ function bandsDiffer(a: LineBands, b: LineBands): string {
 }
 
 /** the last call: the maps it was given, its lines and what it gave */
-interface LastBands { pts: ReadonlyMap<number, Float32Array>; ends: ReadonlyMap<number, BandEdge>; rail: readonly BandRun[]; mode: string; out: LineBands }
+interface LastBands { pts: PointsById; ends: ReadonlyMap<number, BandEdge>; rail: readonly BandRun[]; mode: string; out: LineBands }
 type OnEdge = { line: BandRun; k: number };
 /** T-4153: per edge the lines on it, as `linesOn` lays them out, and the runs they are of, by run key */
 interface KeptOn { on: Map<number, OnEdge[]>; rows: Map<number, BandRun> }
@@ -239,14 +240,6 @@ function useBands(st: BandState | undefined): BandState {
   ({ last, memo, orders } = want);
   bandsInUse = want;
   return want;
-}
-
-/** T-4103: the view's anchor moved (`shiftNetCache`): the kept bands (by line and edge, in metres) and corridors carry
- * over to each edge's points in the moved frame (`moved`, old array to new), as if worked out on them. */
-export function shiftKept(moved: ReadonlyMap<Float32Array, Float32Array>, state?: BandState) {
-  const st = useBands(state);
-  if (last) last = { ...last, pts: new Map([...last.pts].map(([e, p]) => [e, moved.get(p) ?? p])) };
-  shiftBeside(moved, st.beside);
 }
 
 /** T-4310: a growable typed column (the pools' offsets, ids, edges and pair keys) */
@@ -359,6 +352,7 @@ function compactRibbons(pool: RibbonPool): void {
 /** per edge, what the ribbons read of it: its ends, its lines in order and their ways out (`dirBits` when <= 30 lines,
  * else `dirs`), track offsets (`null` when all NaN), points and samples */
 interface EdgeFp {
+  rails?: Pts[];
   a: number;
   b: number;
   nv: number;
@@ -366,7 +360,7 @@ interface EdgeFp {
   dirBits: number;
   dirs: Uint8Array | null;
   tracks: Float64Array | null;
-  pts: Float32Array | undefined;
+  pts: Pts | undefined;
   samples: EdgeSamples | undefined;
 }
 /** What the last call worked out (T-2238), so an edit works out again only the ribbons it can change: per edge, what
@@ -407,7 +401,7 @@ interface OrderMemo {
 /** the kept orders; per edge the orders that read it; each edge's row and points at the last call */
 /** (`readBy` only grows, so it can name an order that no longer reads an edge, which is then worked out again for
  * nothing; it is laid out again from the kept orders once it holds three times what they read, `live`) */
-const newOrders = () => ({ memo: new Map<number, OrderMemo>(), readBy: new Map<number, number[]>(), entries: 0, live: 0, rows: new Map<number, BandEdge>(), pts: new Map<number, Float32Array | undefined>(), order: new Map<number, number[]>() });
+const newOrders = () => ({ memo: new Map<number, OrderMemo>(), readBy: new Map<number, number[]>(), entries: 0, live: 0, rows: new Map<number, BandEdge>(), pts: new Map<number, Pts | undefined>(), order: new Map<number, number[]>() });
 let orders = newOrders();
 /** (`added`: the reads `m` has that the edge's last order did not) */
 function setOrder(edge: number, m: OrderMemo | null, added: ArrayLike<number> = m?.reads ?? []) {
@@ -433,7 +427,7 @@ function addReads(edge: number, reads: ArrayLike<number>) {
 }
 /** the edges whose kept order read an edge whose row or points changed since the last call; `gone` gets the edges
  * gone since */
-function staleOrders(ends: ReadonlyMap<number, BandEdge>, pts: ReadonlyMap<number, Float32Array>, gone: number[], only?: ReadonlySet<number>): Set<number> {
+function staleOrders(ends: ReadonlyMap<number, BandEdge>, pts: PointsById, gone: number[], only?: ReadonlySet<number>): Set<number> {
   const out = new Set<number>();
   const moved = (e: number) => { for (const x of orders.readBy.get(e) ?? []) out.add(x); };
   const look = (e: number, row: BandEdge) => {
@@ -508,7 +502,7 @@ const MEMO_EDGES = 400;
 
 /** `delta` (T-4153): the edges whose row or points may differ from the last call's and the lines `patchOn` moved, so the
  * passes over every edge follow those alone */
-function bands(on:Map<number, OnEdge[]>, ends: Map<number, BandEdge>, pts: ReadonlyMap<number, Float32Array>, opts: { corridors?: boolean; within?: number; fresh?: boolean; beside?: BesideState; delta?: { edges: ReadonlySet<number>; moved: OnMoved }; pack: boolean }): LineBands {
+function bands(on:Map<number, OnEdge[]>, ends: Map<number, BandEdge>, pts: PointsById, opts: { corridors?: boolean; within?: number; fresh?: boolean; beside?: BesideState; delta?: { edges: ReadonlySet<number>; moved: OnMoved }; pack: boolean; rails?: SlotRails }): LineBands {
   const pack = opts.pack;
   // the unit direction an edge leaves a node in, y up (local y points south)
   const leave = new Map<number, [number, number]>();
@@ -526,7 +520,7 @@ function bands(on:Map<number, OnEdge[]>, ends: Map<number, BandEdge>, pts: Reado
       const at = (i: number) => (fromA ? i : n - 1 - i);
       const x0 = p[at(0) * 3], y0 = p[at(0) * 3 + 1];
       let x = x0, y = y0, d = 0;
-      const reach = BEARING_M * kAtY(y0);
+      const reach = BEARING_M * kAtY(y0, WORLD_ANCHOR);
       for (let i = 1; i < n && d < reach; i++) {
         const nx = p[at(i) * 3], ny = p[at(i) * 3 + 1];
         d += Math.hypot(nx - x, ny - y);
@@ -561,6 +555,10 @@ function bands(on:Map<number, OnEdge[]>, ends: Map<number, BandEdge>, pts: Reado
   let walkEnd = 0;
   /** a line's entry `j` steps from entry k, as the way it is walked (forwards, or back with its direction turned) */
   const entryAt = (x: { line: BandRun; k: number }, fwd: boolean, j: number) => (fwd ? x.line.path[x.k + j] : x.line.path[x.k - j] ^ 1);
+  const partOffset = (e: number, line: BandRun, k: number) => {
+    const rails = opts.rails?.get(e);
+    return rails && !ordersByTrack(rails.rails.length) ? NaN : line.tracks?.[k] ?? NaN;
+  };
   /** of two lines on `edge`, walking towards `toB` (its b end) or away: < 0 when `x` turns left of
    * `y` where they part, > 0 right, 0 if they never part */
   const part = (edge: number, x: { line: BandRun; k: number }, y: { line: BandRun; k: number }, toB: boolean): number => {
@@ -586,7 +584,7 @@ function bands(on:Map<number, OnEdge[]>, ends: Map<number, BandEdge>, pts: Reado
       if (orderReads && entryAt(x, fx, j) !== entryAt(y, fy, j)) odd = true;
       // on different tracks of a piece drawn track by track the two have parted already, the one on the track further
       // left of the walk on the left, so their bands do not cross where the tracks begin
-      const tx = x.line.tracks?.[fx ? x.k + j : x.k - j] ?? NaN, ty = y.line.tracks?.[fy ? y.k + j : y.k - j] ?? NaN;
+      const tx = partOffset(a[0], x.line, fx ? x.k + j : x.k - j), ty = partOffset(a[0], y.line, fy ? y.k + j : y.k - j);
       if (tx === tx && ty === ty && tx !== ty) {
         walkEnd = odd ? 0 : j;
         orderReads?.push(a[0]);
@@ -608,7 +606,7 @@ function bands(on:Map<number, OnEdge[]>, ends: Map<number, BandEdge>, pts: Reado
    * a to b. (`leadWalk` is the ways this walks each path first.) */
   const compare = (edge: number, x: { line: BandRun; k: number }, y: { line: BandRun; k: number }) => {
     // T-4034: on different tracks of a piece drawn track by track, the line on the track further left on the left
-    const tx = x.line.tracks?.[x.k] ?? NaN, ty = y.line.tracks?.[y.k] ?? NaN;
+    const tx = partOffset(edge, x.line, x.k), ty = partOffset(edge, y.line, y.k);
     if (tx !== ty && tx === tx && ty === ty) return ty - tx;
     const lead = x.line.id < y.line.id ? x : y;
     const toB = outWay(lead.line, lead.k) > 0;
@@ -810,9 +808,10 @@ function bands(on:Map<number, OnEdge[]>, ends: Map<number, BandEdge>, pts: Reado
     else for (const x of on.get(e)!) m = Math.min(m, x.line.id);
     return m;
   };
+  const entryOn = (e: number, id: number) => on.get(e)!.find((x) => x.line.id === id)!;
   /** +1 a to b along edge e for line id on its way out, -1 b to a */
   const dirOn = (e: number, id: number) => {
-    const x = on.get(e)!.find((s) => s.line.id === id)!;
+    const x = entryOn(e, id);
     return outWay(x.line, x.k);
   };
   // T-2058 "order": which of two tracks' lines is on the left, decided once for the whole network.
@@ -822,6 +821,7 @@ function bands(on:Map<number, OnEdge[]>, ends: Map<number, BandEdge>, pts: Reado
   // wherever the two meet), -1 right, none: never beside
   // (T-4153: the metres summed as whole PAIR_FIX parts, so the sums are the same whatever order the corridors' records
   // come in, which they keep from call to call)
+  const meanRail = (e: number, id: number) => pack ? trackAt(entryOn(e, id)) || 0 : 0;
   const pairSums = new Map<number, [number, number]>();
   for (const [e, nb] of beside.pair) {
     if (!on.has(e)) continue;
@@ -831,7 +831,8 @@ function bands(on:Map<number, OnEdge[]>, ends: Map<number, BandEdge>, pts: Reado
       const lf = lowest(f);
       if (le >= lf) continue;
       const key = pairKey(le, lf), s = pairSums.get(key) ?? [0, 0];
-      s[0] += Math.round(x[0] * x[2] * PAIR_FIX) * dirOn(e, le);
+      const gap = x[0] + x[1] * meanRail(f, lf) - meanRail(e, le);
+      s[0] += Math.round(gap * x[2] * PAIR_FIX) * dirOn(e, le);
       s[1] += x[2];
       pairSums.set(key, s);
     }
@@ -862,7 +863,8 @@ function bands(on:Map<number, OnEdge[]>, ends: Map<number, BandEdge>, pts: Reado
     const ed = ends.get(e), od = order.get(e), n = od ? od.length : v.length, p = pts.get(e), sm = samples.get(e);
     let f = mm.fp.get(e);
     if (!f) mm.fp.set(e, (f = { a: -1, b: -1, nv: -1, ids: [], dirBits: 0, dirs: null, tracks: null, pts: undefined, samples: undefined }));
-    let same = f.a === (ed?.a ?? -1) && f.b === (ed?.b ?? -1) && f.pts === p && f.samples === sm && f.ids.length === n && f.nv === v.length;
+    const rails = opts.rails?.get(e)?.rails;
+    let same = f.rails === rails && f.a === (ed?.a ?? -1) && f.b === (ed?.b ?? -1) && f.pts === p && f.samples === sm && f.ids.length === n && f.nv === v.length;
     for (let i = 0; same && i < n; i++) same = f.ids[i] === (od ? od[i] : v[i].line.id);
     if (same) {
       if (v.length <= 30) {
@@ -884,7 +886,7 @@ function bands(on:Map<number, OnEdge[]>, ends: Map<number, BandEdge>, pts: Reado
     if (same) return;
     changedEdges.add(e);
     mm.ownShape.delete(e);
-    f.a = ed?.a ?? -1; f.b = ed?.b ?? -1; f.nv = v.length; f.pts = p; f.samples = sm;
+    f.a = ed?.a ?? -1; f.b = ed?.b ?? -1; f.nv = v.length; f.rails = rails; f.pts = p; f.samples = sm;
     f.ids = od ?? v.map((x) => x.line.id);
     if (v.length <= 30) {
       let bits = 0;
@@ -1136,7 +1138,7 @@ function bands(on:Map<number, OnEdge[]>, ends: Map<number, BandEdge>, pts: Reado
     }
     let root = 0;
     for (let k = 1; k < n; k++) if (all[k].e < all[root].e) root = k;
-    const half = FIT_UNITS / kAtY(pts.get(all[root].e)?.[1] ?? 0) / 2;
+    const half = FIT_UNITS / kAtY(pts.get(all[root].e)?.[1] ?? 0, WORLD_ANCHOR) / 2;
     // (per ribbon on the stack: its first track in `by`, its lines, and the sum of its lines' tracks' places)
     const first: number[] = [], lines: number[] = [], sum: number[] = [];
     const reach = (r: number, side: number) => sum[r] / lines[r] + side * lines[r] * half;
@@ -1231,7 +1233,7 @@ function bands(on:Map<number, OnEdge[]>, ends: Map<number, BandEdge>, pts: Reado
     // A walk can split into several ribbons. Each group starts at its own pool index.
     return { walk: da, edges: depPool.flat.a.subarray(da, db), at: depPool.at.a.subarray(da, db), off };
   };
-  return { order, rule, ribbon: { samples, pack, place, at: (e, i) => (on.has(e) ? ribbonAt(e, i) : -1), ids: (sh) => view(shPool.ids, sh), edges: (sh) => view(shPool.edges, sh), changed: mmKept ? changedEdges : null } };
+  return { order, rule, ribbon: { samples, pack, rails: opts.rails, place, at: (e, i) => (on.has(e) ? ribbonAt(e, i) : -1), ids: (sh) => view(shPool.ids, sh), edges: (sh) => view(shPool.edges, sh), changed: mmKept ? changedEdges : null } };
 }
 
 

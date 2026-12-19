@@ -201,14 +201,14 @@ impl TrackApi {
         let b0 = k0.saturating_sub(1);
         let b1 = (k1 + 1).min(n);
         let sampler = self.run_sampler(line, run, b0 as f64 * step, (b1 as f64 * step).min(len));
+        let samples: Vec<_> = (b0..=b1).map(|i| sampler.sample((i as f64 * step).min(len))).collect();
         let count = k1 - k0 + 1;
         let mut out = Vec::with_capacity(1 + count * 3);
         out.push(count as f64);
-        for i in k0..=k1 {
-            let pt = sampler.sample((i as f64 * step).min(len));
+        for pt in &samples[k0 - b0..=k1 - b0] {
             out.extend([pt.x, pt.y, pt.side]);
         }
-        out.extend(bends_sided_in(len, step, tol, b0, b1, |s| sampler.sample(s)));
+        out.extend(bends_sided_in(len, step, tol, b0, b1, &samples, |s| sampler.sample(s)));
         out
     }
     /// T-3346: the departures board. Line `line`'s trains leaving station node `node` in
@@ -295,21 +295,14 @@ impl TrackApi {
         let (nx, ny) = (n.node_x[node as usize], n.node_y[node as usize]);
         let mut ports: Vec<(u32, u32)> = vec![];
         let mut out = vec![0.0];
-        for e in 0..n.edge_count() as u32 {
-            if !n.edge_ok(e) {
-                continue;
-            }
-            for (end, at) in [(0u32, n.edge_a[e as usize]), (1u32, n.edge_b[e as usize])] {
-                if at != node {
-                    continue;
-                }
-                let len = n.edge_len[e as usize];
-                let s = if end == 0 { len.min(1000.0) } else { (len - 1000.0).max(0.0) };
-                let (x, y, _) = geom::pos_at(n.edge_pieces(e), s);
-                let d = (x - nx).hypot(y - ny).max(1e-9);
-                ports.push((e, end));
-                out.extend([e as f64, end as f64, (x - nx) / d, (y - ny) / d]);
-            }
+        for &c in n.ports_at(node).ends() {
+            let (e, end) = (c >> 1, c & 1);
+            let start = n.port_s(node, c);
+            let s = if end == 0 { (start + 1000.0).min(n.edge_len[e as usize]) } else { (start - 1000.0).max(0.0) };
+            let (x, y, _) = geom::pos_at(n.edge_pieces(e), s);
+            let d = (x - nx).hypot(y - ny).max(1e-9);
+            ports.push((e, end));
+            out.extend([e as f64, end as f64, (x - nx) / d, (y - ny) / d]);
         }
         out[0] = ports.len() as f64;
         // moves: (in port, out port) -> line directions through it
@@ -664,7 +657,7 @@ impl TrackApi {
         for k in 1..run.nodes.len().saturating_sub(1) {
             let n = run.nodes[k];
             let i = n as usize;
-            if net.node_ports[i].n < 3 || net.node_flying[i] || net.platform_len(i as u32) > 0 {
+            if net.port_count(n) < 3 || net.node_flying[i] || net.platform_len(i as u32) > 0 {
                 continue;
             }
             let s = run.node_s[k];
@@ -743,7 +736,7 @@ impl TrackApi {
         let ls = &self.w.svc.lines[line as usize];
         let r = &ls.runs[run];
         if (net.route_points(line).is_some() && ls.bus.is_some()) || r.segs.is_empty() {
-            return RunSampler { net, svc: &self.w.svc, line, run, len: r.len, seg_lo: 0, seg_hi: 0, pairs: vec![] };
+            return RunSampler { net, svc: &self.w.svc, line, run, len: r.len, seg_lo: 0, seg_hi: 0, last: std::cell::Cell::new(0), pairs: vec![] };
         }
         let seg_lo = r.seg_off.partition_point(|&o| o <= s_lo).saturating_sub(1).min(r.segs.len() - 1).saturating_sub(1);
         let seg_hi = (r.seg_off.partition_point(|&o| o <= s_hi).saturating_sub(1) + 1).min(r.segs.len() - 1);
@@ -752,7 +745,7 @@ impl TrackApi {
         pieces.dedup();
         let leads = net.leads_at(&pieces);
         let pairs = (seg_lo..=seg_hi).map(|k| super::polylines::line_entry_pair(net, ls, run, k, &leads)).collect();
-        RunSampler { net, svc: &self.w.svc, line, run, len: r.len, seg_lo, seg_hi, pairs }
+        RunSampler { net, svc: &self.w.svc, line, run, len: r.len, seg_lo, seg_hi, last: std::cell::Cell::new(seg_lo), pairs }
     }
 
     /// `markers`' rows for resources `rs` at slot `level`.
@@ -791,6 +784,7 @@ pub(super) struct RunSampler<'a> {
     len: f64,
     seg_lo: usize,
     seg_hi: usize,
+    last: std::cell::Cell<usize>,
     pairs: Vec<(super::polylines::EntryAt<'a>, Option<crate::track::drawn::Rail<'a>>)>,
 }
 
@@ -808,22 +802,84 @@ impl RunSampler<'_> {
             return (SamplePt::plain(self.svc.position(self.net, self.line, self.run, s)), 0.0);
         }
         let r = &self.svc.lines[self.line as usize].runs[self.run];
-        let i = r.seg_off.partition_point(|&o| o <= s).saturating_sub(1).clamp(self.seg_lo, self.seg_hi);
+        let mut i = self.last.get();
+        while i < self.seg_hi && r.seg_off[i + 1] <= s {
+            i += 1;
+        }
+        while i > self.seg_lo && r.seg_off[i] > s {
+            i -= 1;
+        }
+        self.last.set(i);
         let d = (s - r.seg_off[i]).clamp(0.0, r.seg_len(i));
         let (entry, other) = &self.pairs[i - self.seg_lo];
         let cs = entry.piece_s(d).clamp(0.0, entry.rail.len());
-        let (x, y, th) = entry.rail.pos_at(cs);
-        let travel_th = if entry.dir == 0 { th } else { th + std::f64::consts::PI };
         if let Some(partner) = other {
-            let (ox, oy, _) = partner.pos_at(cs);
             let sgn = if entry.dir == 0 { 1.0 } else { -1.0 };
-            let side = sgn * 0.5 * (entry.rail.off_at(cs) - partner.off_at(cs));
+            let (x, y, th, ox, oy, side) = if partner.e == entry.rail.e {
+                let c = entry.rail.centre_at(cs);
+                let o1 = entry.rail.off_at(cs);
+                let o2 = partner.off_at(cs);
+                let (x, y, th) = c.at_off(o1);
+                let (ox, oy, _) = c.at_off(o2);
+                (x, y, th, ox, oy, sgn * 0.5 * (o1 - o2))
+            } else {
+                let (x, y, th) = entry.rail.pos_at(cs);
+                let (ox, oy, _) = partner.pos_at(cs);
+                let side = sgn * 0.5 * (entry.rail.off_at(cs) - partner.off_at(cs));
+                (x, y, th, ox, oy, side)
+            };
+            let travel_th = if entry.dir == 0 { th } else { th + std::f64::consts::PI };
             (SamplePt { x: 0.5 * (x + ox), y: 0.5 * (y + oy), side, own: (x, y), other: Some((ox, oy)) }, travel_th)
         } else {
+            let (x, y, th) = entry.pos_at(d);
+            let travel_th = if entry.dir == 0 { th } else { th + std::f64::consts::PI };
             let other = (self.net.edge_tracks[entry.rail.e as usize] == 1).then_some((x, y));
             (SamplePt { x, y, side: 0.0, own: (x, y), other }, travel_th)
         }
     }
+}
+
+/// Sample a path list's own rail at uniform spacing (`<= step` m) into flat `[x0, y0, ...]` plane coordinates,
+/// reusing `EntryAt::pos_at` and `polylines::path_entries` (with `ends = [before_first, after_last]` for leads).
+pub(super) fn sample_path_points(
+    net: &Network,
+    entries: &[crate::track::net::PathEntry],
+    windows: &[[f64; 2]],
+    ends: [Option<crate::track::compile::TrackId>; 2],
+    step: f64,
+) -> Vec<f64> {
+    if entries.is_empty() || !(step > 0.0) {
+        return vec![];
+    }
+    let mut pieces: Vec<u32> = entries.iter().map(|&p| crate::track::net::path_edge(p)).collect();
+    pieces.sort_unstable();
+    pieces.dedup();
+    let leads = net.leads_at(&pieces);
+    let drawn = super::polylines::path_entries(net, entries, windows, ends, &leads);
+    if drawn.is_empty() {
+        return vec![];
+    }
+    let mut offs = Vec::with_capacity(drawn.len() + 1);
+    offs.push(0.0);
+    for e in &drawn {
+        let len = (e.window[1] - e.window[0]).max(0.0);
+        offs.push(offs.last().unwrap() + len);
+    }
+    let total = *offs.last().unwrap();
+    let n = ((total / step).ceil() as usize).max(1) + 1;
+    let mut pts = Vec::with_capacity(n * 2);
+    let mut seg = 0usize;
+    for i in 0..n {
+        let s = total * (i as f64 / (n - 1) as f64);
+        while seg + 1 < drawn.len() && offs[seg + 1] <= s {
+            seg += 1;
+        }
+        let seg_len = (offs[seg + 1] - offs[seg]).max(0.0);
+        let (x, y, _) = drawn[seg].pos_at((s - offs[seg]).clamp(0.0, seg_len));
+        pts.push(x);
+        pts.push(y);
+    }
+    pts
 }
 
 /// A trip's place in `profile_meta` (T-3346 stage 2: its variant's).
@@ -1119,6 +1175,7 @@ fn line_mode(net: &Network, ls: &crate::track::service::LineSvc, parent: u32) ->
 #[cfg(test)]
 mod station_timetable_tests {
     use super::*;
+    use crate::track::wasm::test_util::tool_station;
 
     fn mk_api() -> TrackApi {
         let mut a = TrackApi::new(-74.0, 40.7, true);
@@ -1140,9 +1197,7 @@ mod station_timetable_tests {
             }
             ew.push(a.route_end());
         }
-        for (i, &n) in ew.iter().enumerate() {
-            assert_eq!(a.add_station(1, n, 0.0, 0.0, 200, format!("EW{i}")), 0, "{}", a.issues());
-        }
+        let ew: Vec<u32> = ew.iter().enumerate().map(|(i, &n)| tool_station(&mut a, n, 200, &format!("EW{i}"))).collect();
         // North-south line at level -2 (under EW): 3 stations at x = 2000, y = -1900, 100, 2100 (middle near EW1; spaced
         // as EW's so both run the same timetable and the complex's departures tie exactly)
         let mut ns = vec![];
@@ -1158,9 +1213,7 @@ mod station_timetable_tests {
             }
             ns.push(a.route_end());
         }
-        for (i, &n) in ns.iter().enumerate() {
-            assert_eq!(a.add_station(1, n, 0.0, 0.0, 200, format!("NS{i}")), 0, "{}", a.issues());
-        }
+        let ns: Vec<u32> = ns.iter().enumerate().map(|(i, &n)| tool_station(&mut a, n, 200, &format!("NS{i}"))).collect();
 
         let l_ew = a.new_line_id();
         assert_eq!(a.set_line_with_trains(l_ew, &ew, 2, 2, 1, 30.0, 120.0, 0, 0, "EW".into()), 0, "{}", a.issues());
@@ -1207,10 +1260,9 @@ mod station_timetable_tests {
         let mut a = mk_api();
         let ends = [0.0, 0.0, 0.0, 0.0, -1.0, 0.0, 0.0, 2000.0, 0.0, -1.0];
         assert_eq!(a.add_route(&ends, &[], 2, false), 0, "{}", a.issues());
-        let s0 = a.nodes_info()[0] as u32;
-        let s1 = a.route_end();
-        assert_eq!(a.add_station(1, s0, 0.0, 0.0, 200, "A".into()), 0, "{}", a.issues());
-        assert_eq!(a.add_station(1, s1, 0.0, 0.0, 200, "B".into()), 0, "{}", a.issues());
+        let (n0, n1) = (a.nodes_info()[0] as u32, a.route_end());
+        let s0 = tool_station(&mut a, n0, 200, "A");
+        tool_station(&mut a, n1, 200, "B");
         assert_eq!(a.construct_all(), 0, "{}", a.issues());
 
         let bus = a.new_line_id();
@@ -1274,8 +1326,8 @@ mod station_timetable_tests {
         assert_eq!(a.add_route(&ends, &[-400.0, 0.0], 2, false), 0, "{}", a.issues());
         let n_end = a.route_end();
         let n_start = n_end - 1;
-        assert_eq!(a.add_station(1, n_start, 0.0, 0.0, 100, "TramTerm".into()), 0, "{}", a.issues());
-        assert_eq!(a.add_station(1, n_end, 0.0, 0.0, 100, "TramSouth".into()), 0, "{}", a.issues());
+        let n_start = tool_station(&mut a, n_start, 100, "TramTerm");
+        let n_end = tool_station(&mut a, n_end, 100, "TramSouth");
         let tram = a.new_line_id();
         assert_eq!(a.set_line_with_trains(tram, &[n_start, n_end], 2, 2, 1, 15.0, 120.0, 1, 0, "T1".into()), 0, "{}", a.issues());
         assert_eq!(a.construct_all(), 0, "{}", a.issues());
