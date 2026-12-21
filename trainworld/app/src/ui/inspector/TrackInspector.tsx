@@ -7,7 +7,8 @@ import { t, tSeries } from "../../i18n";
 import { tipKeys } from "../tip";
 import { world } from "../../game/world";
 import { sortLines } from "../../game/placeLineOrder";
-import { createLine } from "../../game/lineActions";
+import { BUS_KEY } from "../toolKeys";
+import { newLineOn } from "../../game/lineActions";
 import { moneyState } from "../../game/money";
 import { edgeUpkeep } from "../../game/regionMoney";
 import { trackBuilt } from "../../game/remove";
@@ -43,6 +44,7 @@ export function TrackInspector({ edge }: { edge: number }) {
   const m = moneyState.value;
   const kind = e.kind ? (e.kind === 2 ? "streetTram" : "tram") : e.hsr ? "hsr" : e.tracks >= 2 ? "double" : "single";
   const movePlan = whole.map((x) => movePlanRootForEdge(w.movePlan, x)).find((x) => x !== null) ?? null;
+  const upkeepTip = m ? upkeepText(m, e.built ? t("trackInspector.upkeepLead") : t("trackInspector.upkeepLeadPlanned")) : "";
   return (
     <>
       <div class="title">
@@ -60,7 +62,7 @@ export function TrackInspector({ edge }: { edge: number }) {
         <Row label={t("trackInspector.cost")}>{money(cost)}</Row>
         {m && (
           <Row label={t("trackInspector.upkeep")}>
-            <span class="money-neg" data-tip={t("trackInspector.upkeepTip", { text: upkeepText(m, e.built ? t("trackInspector.upkeepLead") : t("trackInspector.upkeepLeadPlanned")) })}>
+            <span class="money-neg" data-tip={t(e.kind === 4 ? "trackInspector.buswayUpkeepTip" : "trackInspector.upkeepTip", { text: upkeepTip })}>
               {t("inspector.perDay", { value: money(whole.reduce((s, x) => s + edgeUpkeep({ ...x, built: true }, m), 0)) })}
             </span>
           </Row>
@@ -93,7 +95,7 @@ function LinesHere({ e, lines }: { e?: TrackEdge; lines: readonly LineInput[] })
         {t("trackInspector.linesHere")}
         {e && lines.length === 0 && (
           <span class="right">
-            <button class="btn icon" data-tip={tipKeys(t("trackInspector.newLineTip"))} aria-label={t("trackInspector.newLine")} onClick={() => void createLine(e)}><Icon.plus /></button>
+            <button class="btn icon" data-tip={tipKeys(e.kind === 4 ? t("buildTab.busTip", { key: BUS_KEY.toUpperCase() }) : t("trackInspector.newLineTip"))} aria-label={t("trackInspector.newLine")} onClick={() => void newLineOn(e)}><Icon.plus /></button>
           </span>
         )}
       </div>
@@ -124,10 +126,12 @@ function OneTrackPanel({ e, slot, tracks }: { e: TrackEdge; slot: number; tracks
   const bound = dir === null ? "both" : boundOf(w, e, dir);
   const title = count >= 2 && idx >= 0 ? t("stopMarkers.platformTrack", { num: idx + 1, bound }) : t("trackInspector.oneTrack", { bound });
   const movePlan = rows.map((x) => movePlanRootForEdge(w.movePlan, x)).find((x) => x !== null) ?? null;
-  const lines = w.save.lines.filter((l) => {
-    const rr = w.lineStats[l.id]?.runRows;
-    return !!rr && tracks.some((o) => runsOnTrack(rr, o.edge, o.slot));
-  });
+  const lines = e.kind === 4
+    ? linesOn(w.save.lines, rows)
+    : w.save.lines.filter((l) => {
+      const rr = w.lineStats[l.id]?.runRows;
+      return !!rr && tracks.some((o) => runsOnTrack(rr, o.edge, o.slot));
+    });
   return (
     <>
       <div class="title">

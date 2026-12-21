@@ -320,9 +320,13 @@ For a lone line in Line view, `WIDTH_CHANGES` in `strokeWidth.ts` lists the curr
   wide enough for them (a held gap too) lines go back to their own tracks. A ribbon over 70 m across (a throat or yard,
   `SPAN_M`) or a place with over 32 tracks leaves each track as it is. In dev builds and on 8800 only (T-6163,
   `localExtras()` in `game/localExtras.ts`, off with `?published=1` and in published builds): a walk splits into ribbons at 70 m across.
-  Within each ribbon, lines keep their network order and move only as far from their tracks as needed to leave one
-  band pitch between neighbours at the zoom and line width in view (T-6238). Each occupied rail counts
-  once in its line's mean, even when the two directions use separate pieces. Empty tracks take no space. A shared
+  Within each ribbon, strokes follow the ground order of the rails. Lines on the same or nested tracks
+  keep network order when their average ranks tie.
+  A line's strokes less than the sim's pair limit apart (7 m) share a place. Otherwise each starts on its own track
+  and moves only enough to leave one band pitch between neighbours. When groups touch, any repeated line slides
+  into one slot as pitch doubles, finishing sooner if the group meets another. The tightest place on a stretch
+  of the same lines and tracks sets each line's width for the whole stretch, even where the tracks spread apart.
+  A line meeting only itself keeps its full width. Empty tracks take no space. A shared
   node joins strokes only where their rails meet within 0.5 m. A pair can meet either rail. At a branch
   each stroke measures the same anchor from its own rail (T-6495). The stored bends cover the full
   line width slider range from 0.5 to 2. A lone line narrows gradually from the pitch where
@@ -340,15 +344,15 @@ For a lone line in Line view, `WIDTH_CHANGES` in `strokeWidth.ts` lists the curr
   never beside each other directly takes its order on the ground there; the ribbon's order is by how
   many of the others each track's lowest numbered line is left of (T-6148: tracks sharing a lowest numbered line count
   once, a track's next piece near a joint or a line out on one track and back on another, and sit in their order on the
-  ground), so the order changes only where a track joins or leaves; each edge's own lines in its order. The ribbon is centred on one middle per
-  place at every zoom (T-6147): the mean of its lines' tracks (a line on two of its tracks: their mean), every track's
-  place read from the walk that set the ribbon there (`DepPool`, `RibbonRead.place`), so every line of the ribbon
+  ground). This network order changes only where a track joins or leaves. With packing on, groups merge at
+  the mean of their middles weighted by their band counts before the merge. Every track's
+  place comes from the walk that set the ribbon there (`DepPool`, `RibbonRead.place`), so every line of the ribbon
   reads the same middle; a band's shift is its slot in line widths plus the metres from its track to that middle,
   which the shaders draw at the zoom in view (T-2132). Within a walk the middle follows the tracks every 25 m.
   When a line joins or leaves, including at a 70 m split, the middle moves on the same S-curve as the slot.
   The published fit still moves its middle over a separate window of up to 250 m. **Along each line** (T-6077, `map/ribbonSlots.ts`) the slots side by side at a place
-  are the lines whose strokes are drawn there, on that track or one beside it, one slot per line (a line drawn both
-  ways, or on both tracks of a double, takes one), in the ribbon's order; nothing per run chooses a line's place. A
+  come from strokes drawn on that track or one beside it. With packing on, changes in the ordered list of
+  places ease along the line. With packing off, each line takes one slot in network order. A
   ribbon of one line is a line alone, which keeps its full width; a line alone on its track narrows to a band only
   where its track is beside others' (T-6066). A line's strokes joined end to end (at a node, or at one place on a
   piece) make chains (a circle line's chain has no ends: it eases across every joint alike); where three or more of its stroke ends meet (a split, as at Bastioni) each starts from its slot
@@ -456,10 +460,11 @@ For a lone line in Line view, `WIDTH_CHANGES` in `strokeWidth.ts` lists the curr
     its share of the amount's span. Summed over the lines on each edge, a line's edges come to its fares that day and its
     upkeep share exactly (`checks/t2411-profit-map.mjs`). Track no running line uses has its own upkeep, so it
     reads 0. Construction and trains bought are left out, as in the Cities tab. A running bus or ferry line
-    [T-2452] has no track: each stretch between its stops is coloured by its own money by the same rule (fares
-    by paid passenger-km, its bus-km or boat-km cost by length, a bus route's upkeep by length, a ferry's
+    [T-2452] has its own stretches. Each stretch between its stops is coloured by its own money by the same rule (fares
+    by paid passenger-km, its bus-km or boat-km cost by length, a bus route's road upkeep and busway share by length, a ferry's
     share of each port's upkeep half to each side; a bus pays no share of the stations it stops at, as
-    `line_upkeep` has it), so its stretches sum to its fares and upkeep share too. Colours
+    `line_upkeep` has it), so its stretches sum to its fares and upkeep share too. On a busway, the route keeps
+    its colour and money hover between stops. The busway's edges remain visible and a click opens its inspector. Colours
     (`PROFIT_STOPS`, blended in the stroke shader, the same in both themes): 0 #b2182b, 0.5 #e9853b, 0.95
     #f1d54a (yellow), 1.05 #96d58f (pale green), 1.6 #8ecae6, 3 and over #2166ac; blue past green so red-green
     colour blindness still reads it. Plain track is drawn where there are no figures: blueprint, and any stretch
@@ -926,7 +931,7 @@ The hover says "40 riders changing to subway A".
 [T-686; `map/stationLife.ts`, `stationSound.ts`, `faces.ts`] From zoom 14 (`STATION_BOX_ZOOM`), with
 the clock running, a train pulling in at a built station in view is found by its stop offset passing
 the station's between two samples (eight a second; only the lines stopping in view are read). Below
-zoom 14, or with Faces and Sound both off, no timer runs and there is no canvas. The riders come
+zoom 14, or with Faces off and Volume at 0%, no timer runs and there is no canvas. The riders come
 from the boarding account: those who get on are the platform's crowd when the train arrives plus
 arrivals until it leaves, less those left behind; those who get off are the load carried in plus
 those who got on, less the load carried on.
@@ -973,12 +978,12 @@ those who got on, less the load carried on.
   of three lengths at random [T-1153]: short at 45% (the note rings 0.6 as long, then one group of
   pops, getting off or getting on, at most 2, straight after it), medium at 35% (both groups, at
   most 2 each), full otherwise. Silent
-  until the first click or key: the audio context opens once it is over, with no button held and the
+  until the first click or key with Volume above 0%: the audio context opens once it is over, with no button held and the
   camera still, when the page is next idle [T-1207] (`map/audioOut.ts`). Volume is the setting times a zoom gain (a quarter at 14, full from
   17), shared down by the arrivals sounding in the last second; a second one sounding together gets
   the note only, and none beyond 3; panned by where the station is on screen. At the second speed
   only the note and two pops; none at the third.
-- **Train sounds** [T-1776; `map/trainSound.ts`]: under the same Sound switch, volume slider and
+- **Train sounds** [T-1776; `map/trainSound.ts`]: under the same volume slider and
   audio context, from zoom 14 (`TRAIN_SOUND_ZOOM`, 15% at 14 ramping quadratically to full at 17),
   for visible rail/tram lines (not buses or ferries). Sampled from `renderer.draw` every 80 ms
   (160 ms while panning). Soft pass-by (band-passed pink noise with a gentle Doppler sweep and
@@ -989,9 +994,9 @@ those who got on, less the load carried on.
   same twice in a row, scale pitch (`mult^0.16`, 0.78-1.32) and duration (`mult^-0.4`, 0.48-2.0)
   with playback speed, taper off above 4x and stop at 16x and above, capped at 3 concurrent sounds
   within 0.8 s with per-kind gaps (0.35 s / 0.45 s) and per-trip cooldowns (4 s / 3.5 s).
-- Both are on by default and set in Settings (Stations up close).
+- In Settings, Faces is on by default under Show. Volume starts at 60% and controls all sounds.
 - **Building sounds** [T-1282, T-1413, T-1474, T-1532; `map/buildSound.ts`, voices in `map/buildVoices.ts`,
-  recordings in `map/samples.ts`]: under the same Sound switch and volume, with no zoom gain. They
+  recordings in `map/samples.ts`]: under the same volume, with no zoom gain. They
   play at the click itself, before the clock worker answers: `edit()` in `game/world.ts` tells
   `setBeforeEdit` as it sends, and the track and station tools play theirs in their click handlers.
   A click the ghost already shows refused is silent; any other that the worker then refuses has

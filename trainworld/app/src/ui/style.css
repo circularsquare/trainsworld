@@ -364,6 +364,8 @@ svg .stroke2 { stroke-width: 2; }
 .cp-bulk-remove svg { width: 12px; height: 12px; }
 .cp-bulk-price { font-size: 10px; color: var(--muted); font-variant-numeric: tabular-nums; }
 .cp-upg-cell { grid-column: span 2; display: flex; align-items: center; justify-content: center; min-height: 28px; }
+.cp-upg-cell .btn.icon { width: var(--cp-upg, 28px); min-width: 0; height: var(--cp-upg, 28px); }
+.cp-upg-cell .btn.icon svg { width: var(--cp-upg-svg, 16px); height: var(--cp-upg-svg, 16px); }
 .sp-body { display: flex; gap: 28px; align-items: flex-start; }
 .sp-left { flex: 0 0 330px; min-width: 0; }
 /* T-3742: a rail line's Offset column */
@@ -595,10 +597,11 @@ body.resizing, body.resizing * { user-select: none; }
 .lines-box.vis-on .rows > li.in-group { padding-left: 6px; }
 .lines-box.vis-on .rows > li.in-group > .vis-check { margin-right: calc(18px * var(--depth, 1) - 2px); }
 .lines-box.vis-on .sort-head > :is(.sort-btn, .sort-lead):first-child { padding-left: calc(11 * var(--px) + 8px); }
-/* T-3420, T-4406: Settings' Show, the label over the level and mode buttons */
+/* T-3420, T-4406: Settings' Show level and mode buttons */
 :is(:root, :root[data-shade="dark"]) :is(.level-toggles .btn.lv, .mode-toggles .btn).on { border-color: color-mix(in srgb, var(--lc) 60%, var(--bg)); box-shadow: none; }
-.level-head { display: flex; align-items: center; gap: 10px; height: 24px; }
-.level-head .btn.text.mini { height: 22px; padding: 0 7px; font-size: 12px; }
+.level-modes { display: flex; flex-wrap: wrap; align-items: center; gap: 6px; }
+.level-modes:empty { display: none; }
+.level-modes .btn.text.mini { height: 22px; padding: 0 7px; font-size: 12px; }
 .level-show { display: flex; flex-direction: column; align-items: flex-start; gap: 4px; }
 /* T-3691: eleven levels share the dock's width, each button narrowing to fit */
 .level-show .level-toggles { align-self: stretch; max-width: 360px; }
@@ -740,9 +743,11 @@ body.resizing, body.resizing * { user-select: none; }
 .memory-warn { margin: 6px 0 0; }
 .slider:has(> .group) { flex-wrap: wrap; }
 .slider span { min-width: 3.6em; }
+.slider.wide > span:first-child { min-width: 9.2em; }
 .slider .stepper span { min-width: 0; }
 .slider .slider-pct { flex: none; width: 4ch; min-width: 0; text-align: right; font-variant-numeric: tabular-nums; }
 .slider input { flex: 1; min-width: 0; appearance: none; height: calc(15 * var(--px)); background: transparent; margin: 0; }
+.settings-list .slider input[type="range"]:focus-visible { outline: 1px solid currentColor; outline-offset: 2px; }
 .slider input::-webkit-slider-runnable-track { height: calc(3 * var(--px)); background: var(--rule); }
 .slider input::-moz-range-track { height: calc(3 * var(--px)); background: var(--rule); }
 .slider input::-webkit-slider-thumb { appearance: none; width: calc(3 * var(--px)); height: calc(15 * var(--px)); margin-top: calc(-6 * var(--px)); background: var(--accent); }
@@ -758,13 +763,25 @@ body.resizing, body.resizing * { user-select: none; }
 .stack { display: grid; justify-items: start; gap: 6px; }
 /* T-3768: the settings (the tab, and the start menu's) are a column with one gap between rows, so a new row is
    spaced with no margin of its own; a heading has more room above it than below */
-.settings-list, .settings-list [data-search-group], .start-settings { --row-gap: 8px; display: flex; flex-direction: column; gap: var(--row-gap); }
+.settings-list, .settings-sec, .settings-list [data-search-group], .start-settings { --row-gap: 8px; display: flex; flex-direction: column; gap: var(--row-gap); }
 /* a dialog drawn in the list (the running side's list) keeps the margin that centres it */
-:is(.settings-list, .settings-list [data-search-group], .start-settings) > :where(:not(dialog)) { margin-top: 0; margin-bottom: 0; }
-.settings-list > .h { margin: calc(14px - var(--row-gap)) 0 calc(4px - var(--row-gap)); }
-.settings-list > :is(.group, .stepper) { align-self: flex-start; }
+:is(.settings-list, .settings-sec, .settings-list [data-search-group], .start-settings) > :where(:not(dialog)) { margin-top: 0; margin-bottom: 0; }
+.settings-sec > .h, .settings-list > .slider { margin-top: calc(14px - var(--row-gap)); }
+.settings-sec > .h { margin-bottom: calc(4px - var(--row-gap)); }
+.settings-list > .slider > span:first-child { font-weight: 700; }
+.settings-sec > :is(.group, .stepper) { align-self: flex-start; }
 /* T-2942: the superholiday days belong to the day row above them */
-.settings-list > .day-super { margin-top: calc(2px - var(--row-gap)); }
+.settings-sec > .day-super { margin-top: calc(2px - var(--row-gap)); }
+/* T-7145: sections with more than two rows fold from their heading and right-end chevron; search overrides folds */
+.settings-sec-h { width: 100%; padding: 0; border: 0; background: none; color: inherit; font: inherit; font-weight: 700; text-align: start; cursor: pointer; align-items: center; }
+.settings-sec-h:focus-visible { color: var(--accent); }
+@media (hover: hover) { .settings-sec-h:hover { color: var(--accent); } }
+.settings-sec-h > svg.rtl-chevron { margin-inline-start: auto; width: 12px; height: 12px; flex: none; color: var(--muted); transition: transform .12s; }
+.settings-sec-h.open > svg.rtl-chevron { transform: rotate(90deg); }
+.settings-list:not([data-searching]) .settings-sec[data-folded] > :not(.h):not(dialog) { display: none; }
+.settings-list:not([data-searching]) .settings-sec[data-folded] > .h { margin-bottom: 0; }
+.settings-list[data-searching] .settings-sec-h { pointer-events: none; cursor: default; }
+.settings-list[data-searching] .settings-sec-h > svg { display: none; }
 .check { display: inline-flex; align-items: center; gap: 8px; cursor: pointer; }
 .check input { appearance: none; width: calc(14 * var(--px)); height: calc(14 * var(--px)); margin: 0; flex: none;
                border: 1px solid var(--rule); background: var(--bg); display: grid; place-items: center; }
@@ -823,6 +840,15 @@ body.resizing, body.resizing * { user-select: none; }
 .chips-more { position: absolute; top: 50%; transform: translateY(-50%); width: 10px; font-size: 12px; line-height: 16px; text-align: center; color: var(--muted); }
 .chip.lg { min-width: 30px; height: 30px; padding: 0 7px; font-size: 18px; }
 .chip.sm { min-width: 16px; height: 16px; padding: 0 4px; font-size: 12px; }
+/* T-7141: a long line bullet wraps onto multiple lines so a name beside it keeps a readable width */
+.chip.wrap { display: inline-flex; align-items: center; justify-content: center; width: auto; max-width: min(var(--chip-max), 100%); height: auto; min-height: 20px; padding: 3px 6px; border-radius: 10px; line-height: 1.15; text-align: center; white-space: normal; overflow-wrap: anywhere; }
+.chip.wrap > span { min-width: 0; max-width: 100%; }
+.chip.lg.wrap { min-height: 30px; padding: 5px 9px; border-radius: 15px; }
+.chip.sm.wrap { min-height: 16px; padding: 2px 5px; border-radius: 8px; }
+.chip.square.wrap { border-radius: 3px; }
+.chip.lg.square.wrap { border-radius: 5px; }
+.chip.ring.wrap { background: none; color: var(--c); box-shadow: inset 0 0 0 2.4px var(--c); }
+.chip.ring.wrap.rimmed { box-shadow: 0 0 0 1px var(--bg), inset 0 0 0 2.4px var(--c); }
 /* T-886: a train's next stops, each name followed by the bullets of the lines to change to */
 .train-stops .stop-name { display: flex; align-items: center; gap: 3px; }
 .train-stops .stop-name .name { flex: 0 1 auto; min-width: 24px; overflow: hidden; text-overflow: ellipsis; margin-right: 3px; }

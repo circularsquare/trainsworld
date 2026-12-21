@@ -12,6 +12,7 @@ import type { PlatformSpan } from "../map/stationGeometry";
 import type { RunRows } from "../map/runRows";
 import type { DiagramGraph } from "../diagram/graph";
 import type { ValuePatch } from "./valuePatch";
+import type { LedgerChanges } from "./ledgerStore";
 import type { NetworkSnapshot } from "./protocolDemand";
 import type { WorkedFigures } from "./protocolWorked";
 
@@ -217,7 +218,7 @@ export interface ClockEdge {
   loose?: number[];
   /** T-4775, T-6082, T-6108: on 2+ tracks, the slots whose way the player set (`TrackApi::set_way_tracks`). Absent: none */
   setSlots?: number[];
-  /** Platform walk at [a, b] from TrackApi.platform_continues. Peer id or -1 end/station, -2 junction, -3 family. Defaults to [-1, -1]. */
+  /** Platform walk at [a, b] from TrackApi.platform_continues. Peer id or -1 end/station, -2 junction, -3 family, -4 tracks part. Defaults to [-1, -1]. */
   platNext?: [number, number];
   levelMin: number;
   levelMax: number;
@@ -459,13 +460,17 @@ export interface ClockBus {
   newM: number;
   /** T-3378: its part of the lanes' upkeep, road metres (a lane two lines share, half each); 0 off BRT */
   laneM: number;
-  /** T-2891: while `hand`, the stations the route can stop at, a stop or not */
-  reach: { node: number; x: number; y: number; lng: number; lat: number }[];
+  /** Each pass of the route within reach of a station: node, the route point for that pass, and why it is skipped (0 stoppable, bit 1 unbuilt BRT station, bit 2 blueprint BRT lanes). */
+  reach: { node: number; x: number; y: number; lng: number; lat: number; why: number }[];
   /** `route` and `street` as longitude, latitude pairs, flat */
   routeLL: number[];
   streetLL: number[];
   /** T-5565: its bus size (game/buses.ts); absent for Standard */
   size?: 1;
+  /** piece ids of the busways its route is marked along (`TrackApi.bus_busways`); absent for none and on ferries */
+  busways?: number[];
+  buswayM?: number;
+  plannedBuswayM?: number;
   /** T-2194: a ferry line, which has a bus line's row so that everything treating a bus as no rail
    * treats a ferry so too: `kinds` are then `ferry::K_*` (0 route, 1 a port's berth, 2 a waypoint),
    * `roadM` its route's ground metres, `stops` its ports and `street` empty */
@@ -556,11 +561,16 @@ export interface EditTouched {
   phases: number[];
 }
 
-/** T-3803: the money record (the last one posted is `base`) as its changes (workers/valuePatch.ts), null when none */
+/** Worker-side money record without the three ledgers (workers/ledgerStore.ts posts those as keyed changes). */
+export type MoneyBody = Omit<MoneyState, "ledger" | "hours" | "regions">;
+
+/** T-3803: the money record (the last one posted is `base`) as its changes (workers/valuePatch.ts), null when none,
+ * plus the ledgers' own keyed changes (workers/ledgerStore.ts). */
 export interface MoneyPatch {
   base: number;
   serial: number;
   patch: ValuePatch | null;
+  ledgers?: LedgerChanges;
 }
 
 export interface ClockState {
@@ -642,6 +652,8 @@ export interface ClockState {
   wide?: boolean;
   /** absent as posted when `moneyPatch` carries it: the client puts it back before anything reads the state */
   money?: MoneyState;
+  /** the clock worker only: the money record without its ledgers until `postState` attaches `money` or `moneyPatch` */
+  moneyBody?: MoneyBody;
   /** T-3803: the money record's serial (`money` posted whole), or its changes from the last one posted */
   moneySerial?: number;
   moneyPatch?: MoneyPatch;
@@ -671,6 +683,8 @@ export interface ClockState {
   rows?: boolean;
   /** T-4864: pending geometry moves for built track and stations, with the rails they lay (`TrackApi.move_plan_rows`); absent when empty */
   movePlanRows?: Float64Array;
+  /** T-7230: held unbuilt stations' planned rails (`TrackApi.held_rails_rows`); absent when nothing to update */
+  heldRailsRows?: Float64Array;
   /** the draw anchor its local units are relative to (T-307, map/geo.ts) */
   anchor?: { lng: number; lat: number; version: number };
 }
@@ -774,6 +788,8 @@ export type FromClock =
       charge: number;
       line?: number;
       node?: number;
+      /** station node ids placed by addStation (`TrackApi.last_stations`) */
+      stations?: number[];
       paid?: PaidFor;
       skipped?: number;
       ms?: Record<string, number>;
@@ -786,6 +802,8 @@ export type FromClock =
       crossoverOffer?: CrossoverOffer;
       /** T-5223: why turning auto-space on moved no trains (`TrackApi.autospace_noop_reason`) */
       autoSpaceWhy?: string;
+      /** T-7163: `[tier, node]` of the committed stop click (`TrackApi.last_click_tier`) */
+      clickTier?: [number, number];
     }
   | {
       kind: "preview";
@@ -816,6 +834,8 @@ export type FromClock =
       member?: true;
       /** A route rail end was moved off its line, which the page's tangent ghost cannot reproduce. */
       offLine?: true;
+      /** Per-slot offsets and start ramps for ghost_tangent. */
+      startRows?: Float64Array;
       /** T-3137 / T-5171: per piece of the route in order drawn, its way (0 both, 1 along the drawing, 2 against) for one-way chevrons */
       ways?: Uint8Array;
       /** T-6080: per-slot effective ways (1 forward, 2 back, 3 two-way, left to right) of the previewed route */

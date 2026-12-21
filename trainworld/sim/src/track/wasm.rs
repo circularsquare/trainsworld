@@ -201,6 +201,7 @@ pub struct TrackApi {
     /// T-5171: whether the last route preview drew individual tracks of a 3+ track or wide/spread double piece (`F_MEMBER`).
     preview_member: bool,
     preview_off_line: bool,
+    preview_start_rows: Vec<f64>,
     /// The route being laid out starts on the line beside track: its ends get no lead-ins.
     beside_on: bool,
     /// The way `route_op_as` tries: `Ramp::Flat`, or the preferred way or the other.
@@ -229,17 +230,12 @@ pub struct TrackApi {
     preview_dots: Vec<f64>,
     /// The junctions the last route asked about makes: node, x, y per junction.
     route_junctions: Vec<(u32, [f64; 2])>,
-    /// T-3969: whether the route being built has the ramp switch on (`flying`) and any parted bundle ends deferred for
-    /// `with_flyovers` to try laying as flying splits before falling back to flat parting.
-    route_flying: bool,
-    /// T-5255: non-adjacent outer-pair parting at 3+ track bundle ends is gated off by default so double extensions
-    /// stay on the chosen adjacent tracks without pinching or overriding them.
-    route_outer_parting: bool,
-    pending_splits: Vec<draw::PendingSplit>,
     /// What the last station trial added to the blueprint, US$M (`station_cost`).
     station_cost: f64,
     /// T-4214: the station nodes the last station edit placed (`last_stations`).
     last_stations: Vec<u32>,
+    /// Tier and reversal node `(tier, node)` of the last stop click (`last_click_tier`), `(-1.0, -1.0)` if none.
+    last_click_tier: (f64, f64),
     /// The building the last `add_building` made (`u32::MAX` if none) and what the last add or
     /// reshape paid, US$M (T-2217).
     building_last: (u32, f64),
@@ -374,6 +370,11 @@ struct Reshape {
 
 #[wasm_bindgen]
 impl TrackApi {
+    /// The dev probe needs a panic that leaves the mutable borrow held without exhausting WASM memory.
+    pub fn debug_panic(&mut self) {
+        panic!("a test panic (T-1007)");
+    }
+
     /// An empty network for a city: its origin and running side (right in the US).
     #[wasm_bindgen(constructor)]
     pub fn new(origin_lon: f64, origin_lat: f64, right_hand: bool) -> TrackApi {
@@ -449,6 +450,7 @@ impl TrackApi {
             route_added_slot: None,
             preview_member: false,
             preview_off_line: false,
+            preview_start_rows: vec![],
             beside_on: false,
             ramp_try: Ramp::Flat,
             ramp_found: false,
@@ -462,11 +464,9 @@ impl TrackApi {
             preview_marks: vec![],
             preview_dots: vec![],
             route_junctions: vec![],
-            route_flying: false,
-            route_outer_parting: false,
-            pending_splits: vec![],
             station_cost: 0.0,
             last_stations: vec![],
+            last_click_tier: (-1.0, -1.0),
             building_last: (u32::MAX, 0.0),
             rasters: vec![],
             world_water: None,
@@ -523,7 +523,7 @@ mod layout;
 mod flyover;
 use draw::Ramp;
 use money::{
-    bus_upkeep_with, cars_needed, cars_needed_with, edge_upkeep, fleet_kind,
+    bus_upkeep_with, cars_needed, edge_upkeep, fleet_kind,
     port_upkeep, station_upkeep, trains_to_buy, upkept_port, upkept_station, CAR_PRICES, FLEETS,
 };
 use route_search::*;
@@ -587,9 +587,11 @@ mod copy;
 mod trip_memo;
 pub(super) mod platforms;
 mod vias;
+mod reach;
+#[cfg(test)] mod reach_tests;
 mod polylines;
 
-fn issue_kind(_net: &Network, i: &Issue) -> String {
+fn issue_kind(net: &Network, i: &Issue) -> String {
     match i {
         Issue::Geom { issue, .. } => match issue {
             GeomIssue::ZeroLeg(_) => "Geom:ZeroLeg".into(),
@@ -607,10 +609,12 @@ fn issue_kind(_net: &Network, i: &Issue) -> String {
         Issue::OneTrackStop { line, .. } => format!("OneTrackStop:{line}"),
         Issue::NoSingle { why, .. } => format!("NoSingle:{why}"),
         Issue::AddTrack { why, .. } => format!("AddTrack:{why}"),
+        Issue::NoRoomToSpread { split: true, .. } => "NoRoomToSpread:Split".into(),
         // T-6067: what the platform meets, the node it meets it at (-1 for none), and m of room (-1: moving fits)
         Issue::PlatformRoom { meets, at, room, .. } => {
             format!("PlatformRoom:{meets:?}:{}:{room:.1}", if *at == u32::MAX { -1 } else { *at as i64 })
         }
+        Issue::NoTrackStop { node, .. } => if net.is_brt_station(*node) { "BrtStop" } else { "PortStop" }.into(),
         other => {
             let d = format!("{other:?}");
             d.split(|c: char| c == ' ' || c == '{' || c == '(').next().unwrap_or("").to_string()

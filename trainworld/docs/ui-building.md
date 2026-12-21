@@ -115,13 +115,24 @@ the map's other controls', and the level buttons' numbers 15 px (also in the pho
   picked (`Tools.freeLevel`). Then the **ramp switch** (track humping over a line seen side on; hover
   "Try to ramp over track you cross at the same level and build new junctions as flyovers"; on by
   default) [T-1615, T-3092, [track-and-service.md](track-and-service.md) 6.1 "Ramping over track",
-  "Flyovers"], then the **keep placing** switch (shown with every type, Busway too), then the price: the picked
+  "Flyovers"], then the **keep placing** switch and **track reach** eyedropper (shown with every type, Busway too),
+  then the price: the picked
   level's price per km and multiplier, "$99M per km (1.1x cost)" (with High speed picked,
   high-speed track's: 1.5x, so 0.75x at ground), the multiplier on the track tool's tag colours:
   light yellow at 1x [T-2271], yellow growing above it, light green growing below it to 0.5 strong
   at 0.5x [T-2744] (`costTint` in
   `map/trackTagRows.ts`); its hover names the level [T-1159] (with ", high-speed track" after it)
   and gives the same upkeep line as the level buttons [T-2006].
+  The eyedropper [T-7205] ends the current drawing and paints track by shortest distance from the nearest
+  track point. Click or tap track to pin or move the point. Hover after pinning to see the distance.
+  Click or tap off track, press Esc, use the cross or press the eyedropper again to resume placement.
+  Reach hides the ordinary track hover tag. While reach colors are shown, no Track display button is lit.
+  Leaving restores the saved choice. Where rail strokes overlap, the nearest center wins.
+  The search follows one-way track and joins, including
+  blueprints, and allows turns at served platforms and track ends where the routing tables permit them.
+  It excludes shunts and stub turns. Unreachable track is grey. The ramp runs linearly from pink at
+  zero to yellow at 300 m, then logarithmically through orange at 1 km, red at 3 km, dark red at 10 km, purple at 30 km and blue
+  at 100 km to green from 300 km.
   The second row: coloured mode icons (`ModeIcons` over `trackTypeIcons()`) for **Regular**, **High speed**, **Tram** or **Busway** track [T-255, T-817, T-2926, T-3378, T-7067: Busway hides the snaps but beside, the count buttons and the ramp switch, and gives the snaps and count back when another type is picked; on a phone the type button shows the picked type's icon in its colour and opens the icon group above the bar], then three icon buttons, **Single track** (one line), **Double track** (two lines)
   and More, named with its count: **4 tracks** until the Advanced row's **Tracks** picks another, 3 to 16; its icon is that
   number above up to four lines, and it is on for any count above 2 [T-2931, T-3093, T-3950, T-3968, T-5047]. Price and upkeep scale with track count
@@ -426,10 +437,13 @@ Track is drawn through points, double and quad alike [T-418, T-422, T-423]. The 
   shows in full zoomed out [T-1038]. The same holds
   for every placement ghost: a dragged corner or node, a moved pick, a crossover, a station's own
   piece of track.
-- **Following the pointer** [T-5443, T-6417]. Between answers the page lays the segment for the pointer's current
+- **Following the pointer** [T-5443, T-6417, T-6479]. Between answers the page lays the segment for the pointer's current
   spot with the newest answer's figures. Where the worker draws a different route, the page keeps that answer as
   drawn until the next arrives. This includes an end on track, a real or street route, a route changed by water
-  and a start moved by a station's spread or an end ramp. A click takes only the answer for its own spot [T-830].
+  and a push or ramp elsewhere on the route. From a station's spread the page draws each rail with the start
+  ramp from the newest answer. It keeps the worker's drawing if the ramp reaches the far end, an eased double
+  uses one stroke, the centerline cannot be shifted back or a quad continues as two separate pairs.
+  A click takes only the answer for its own spot [T-830].
   Before the first answer the page draws a stand-in without figures [T-4143]. From track it draws an arc leaving
   along the track toward the pointer, otherwise a straight line, with heights from the start's level to the end's.
   The first answer replaces it.
@@ -588,7 +602,9 @@ lighter; at most 16 of each.
   (planned or constructed line) a Stop spacing row follows with a stepper from 400 m to 100 km. Its first step,
   400 m, is the automatic placing (track-and-service.md 6.7, T-2947): the stops are about that far apart and
   every station and crossing is one. A click on the value takes a typed distance in the shown unit (anything
-  under 400 m is 400). Under Manual there is no row.
+  under 400 m is 400). Under Manual there is no row. When a constructed bus line passes BRT stations it cannot stop at
+  yet (unbuilt station, blueprint BRT lanes, or both), a muted note under Stops says why and what to build (`SkippedStations`,
+  hover lists names when more than one).
   Each step is one undoable edit, the map's stops and the list following at once, and the route tool's
   preview uses the line's stops.
 - **Manual** (T-2891, T-2939; `map/busStops.ts`): choosing it opens stop editing, the train mode's look and its
@@ -596,7 +612,10 @@ lighter; at most 16 of each.
   The first time it starts from the route's two ends. A stop is the train editor's disc, and a hollow marker
   follows the pointer along the route. Stops go only on the route (T-2982): stations have no marker and take no
   click. Within 200 m of where the route passes nearest a station the route can stop at (`STATION_REACH_M`) the
-  marker snaps to that point and the tag names the station; a click there adds the station's stop, on the route.
+  marker snaps to that point and the tag names the station; a click there adds the station's stop, on the route (on a
+  Manual line, a station passed twice at least 1 km apart along the road snaps and takes a stop on each pass). Near a
+  skipped BRT station the marker does not snap, the tag names it and adds why buses do not stop there yet, and a click
+  adds a plain stop where clicked (which becomes the station's stop once built).
   Away from stations, within 100 m of where the route passes nearest another bus line's stop that is within
   100 m of the route (`BUS_XFER_M`, demand's station merge; T-2992), the marker snaps there and the tag names
   that line, so the stop is one place with the other line's.
@@ -1014,7 +1033,7 @@ is the pan and Shift+drag is MapLibre's zoom box, so a box needs a mode.
   constructed and lists track and stations), the picked track's total length (its hover: "Length of the selected
   track", then the picked track's upkeep a day, once built for blueprint [T-3746]), and the
   actions in two rows [T-7067].
-  Top row: count, length, the track picture (with a + above and below whenever one whole place is picked, single track included, adding a track on that side as blueprint — on built track too, paid on Construct — with its price in the hover [T-4024, T-4085, T-7067]), the seven level buttons tinted as in the track bar (the one all the picked
+  Top row: count, length, the track picture (with a + above and below whenever one whole place or one unbranched stretch is picked — a double-click, or Shift-click or box pieces running through each shared node, single track included — adding a track along every segment of it on that side as blueprint, on built track too, paid on Construct, with its price in the hover [T-4024, T-4085, T-7067, T-7157]), the seven level buttons tinted as in the track bar (the one all the picked
   track is on solid), coloured mode icons (`ModeIcons`) for **Regular**, **High speed** and **Tram**
   [T-1898, T-3108, T-7067; `kindPicked`, `TrackApi::set_edges_kind`] (the kind all of it is solid, none when
   mixed; High speed's hover gives its name and 1.5x price): every picked piece to that kind in one
@@ -1162,9 +1181,9 @@ is the pan and Shift+drag is MapLibre's zoom box, so a box needs a mode.
   160 km/h or 320 on high-speed track (the tram kinds' 60 and 80), its hover saying which trains run up to what while
   no limit is set [T-817]; with a limit set, a **Speed limit** row gives it [T-3405; `ui/inspector/PieceLimit.tsx`];
   then Slowest curve (on high-speed track counted up to 320), Cost to construct and
-  Upkeep with its hover. Then the lines here (one track picked or traced has them too: the lines that run on it [T-5690]),
+  Upkeep with its hover. Then the lines here (one track picked or traced has them too: the lines that run on it [T-5690]; a busway lists the bus lines routed along it [T-7169]),
   each opening its line, and with none a **+** for a new line from the
-  stations on it [T-1669]. It stays for what the bar cannot hold: the lines through the piece, its slowest curve, its
+  stations on it [T-1669]. On a busway **+** opens the bus tool. It stays for what the bar cannot hold: the lines through the piece, its slowest curve, its
   cost and upkeep. It has no corner list and no curve radius: corners are dragged on the map.
 - **One piece in the selection bar** [T-3746, T-2283; `PickOnePiece`, `PickOneWay`, `PickLimit` in
   `ui/Blueprint.tsx`]: the bar's controls work on a pick of one piece as on many: the levels, track type and count,
@@ -1226,7 +1245,7 @@ each simple terminus counting as one stop (the far turnaround and return to the 
 goes by left out; a stop's boardings (both ways') on its first row when not editing; no related lines, flat junction marks, or times.
 While editing exact stops (T-5143), **Boardings today** and per-row boarding counts are hidden to make room for two per-row buttons: **Add a waypoint after {name}** (next click on track places a waypoint) and **Add a stop after {name}** (next click on a station or platform circle inserts that stop after the row via `addExactStopAfter`); Escape or clicking the active button again cancels. While editing an exact line's stops (open or loop), the map shows a circle per
 stop point automatically (clicking one on a loop adds the stop inside the lap arriving that way, or grows a balloon's stem past its end) — on `by_track` multi-track stations, a circle per platform shows for each way its track runs, plus at the line's end any platform trains can turn into (one per direction on two-way track, paired outward `< >` along the track; clicking a stop never changes a track's direction; a Spanish station's two platform edges on one track share one pair). At through stations, a one-way track running against the arrival shows a dim circle for that direction unless a turn makes the platform available. Hovering or clicking it shows "One-way track runs the wrong way". Clicking it leaves the line and track unchanged. Hovering any other platform circle (on or off) runs its click in dry mode (`platform_reach_at` with `path`) and draws the same track-by-track ghost band; a refused circle draws nothing. Platforms used by another rail line show small gray line symbols and a direction arrow (`line_platform_users`), while the opposite-direction circle is grayed out (allowed but discouraged, hover "Used in the opposite direction"). Circles are anchored
-on their tracks and appear from zoom 14.5 at every station, regardless of platform length or track count.
+on their tracks and appear from zoom 12.5 at every station, regardless of platform length or track count.
 Below that zoom they merge into a numbered station circle. A single circle stays visible at every zoom.
 Each track's pair alternates between two columns along the platform. The first pair sits toward the end
 opposite side 0's direction (west at Niigata station 455). A lone track's buttons sit in the middle.
@@ -1234,7 +1253,7 @@ Across the station, each pair sits at least half a step beyond the previous pair
 diameter plus 4 px. The same spacing rule as the track tool's extend arrows spreads pairs only as far as
 needed. Circles at stacked or crossing stations can also slide along the platform to avoid each other.
 Circles are tinted by track level (`levelColour`, 25% on unchosen discs, 30% on chosen white rings) and drawn lower level first.
-Chosen circles show the visit number(s) of the stops that light them (`line_platform_visits`) in the line's colour (`inkOn`) with a visible outside one-way direction chevron in the line's colour (a stop with no side set yet numbers the first platform each way).
+Chosen circles show the visit number(s) of the stops that light them (`line_platform_visits`) in the line's colour (`inkOn`) with a visible outside one-way direction chevron in the line's colour (a station clicked without a platform gets the one facing the way from the previous stop, chosen automatically until the line first runs).
 Hovering a circle names its canonical track number (1, 2,
 3...), direction and level ("Track 1, Eastbound, Level -1") and lights its station; Shift+click on a circle or
 track places a waypoint. Switching back keeps the order until the next stop addition or removal (`set_line_exact`).
@@ -1309,7 +1328,8 @@ running line's trains stop at then wins over one they do; then the nearest.
   along side 0's way, whose `across` grows to the right) and arrowed by way; a track both ways has two side by side
   along it. The one the line stops at is in its colour. Clicking another platform of the station or a linked
   platform the stop can use moves that visit and keeps the other picks. A different pass through that platform
-  adds a stop, as does a different node with Exact stops (R67).
+  adds a stop (R67). With Exact stops, only an automatic stop (dashed) moves. Clicking another platform
+  adds a stop beside one you chose. Click the old one to take it out.
   At a turning end with extra room and multiple platform buttons for the arrival side, **A** lets trains use any platform.
   The same choice appears with Exact stops. A lit A has a dashed ring and the exact list shows a dashed number.
   The platforms trains use while A is lit look selected in a faded line color and show the stop number with Exact stops.
@@ -1318,11 +1338,10 @@ running line's trains stop at then wins over one they do; then the nearest.
   Below that zoom, one or two buttons stay visible. Stations with more buttons show the plain marker instead.
   Its tag reads "Add a
   stop at this platform", "Move the stop to this platform" (where `TrackApi::platform_reach_at` says the click moves), "Remove the stop at this platform", or, where the click
-  would be refused (dimmed as each answer arrives and refused on click with the same words, T-5237), the click's
-  own reason: no room for the crossovers it needs (as a stop click's refusal names the stations), "Trains can't run on
-  tram track", else "No route to this platform" (no route arrives there that way, even with new crossovers)
-  under the station's name, then the
-  marker's right-click row. A station the line can't reach and a station with neither (a dead end) keep the
+  would be refused (refused on click with the same words, T-5237), the click's
+  own reason: "One-way track runs the wrong way" (dimmed grey arrow, where the platform's track or the route to it runs against) or "Trains can't run on
+  tram track" (not dimmed) under the station's name, then the
+  marker's right-click row. A station with no platform buttons (such as a ferry port) keeps the
   plain marker; the right click works on a button as on the marker.
   A **right click** (or a finger held 500 ms on the marker, moving up to 8 px; the lift adds nothing) closes, opens
   or turns a loop where the marker offers one (the loop items below); anywhere else it changes nothing and the tag
@@ -1335,11 +1354,11 @@ running line's trains stop at then wins over one they do; then the nearest.
   a Loop button (T-3118; "Loop back" in the bus tool above): pressed, the next tap on a marker is a right click.
 - Hover says "Click to add a stop" even when the route changes, "Click to add a
   stop. Trains reverse at <station>" (over a hovered station, the tier and refusal come from running its click
-  in dry mode via `click_path`, including tier 4 reversals, tier 9 tram track, tier 11 one-way track and
-  tier 3 `LinePath`, falling back to the bulk tier when the click does not add or refuse; "at the end of the track"
+  in dry mode via `click_path`, including tier 4 reversals, tier 9 tram track and tier 11 one-way track,
+  falling back to the bulk tier when the click does not add or refuse; "at the end of the track"
   for a bare track end), "Click to remove
   the stop", "One-way track runs the wrong way" (tier 11 from hover, T-5193: a track's way is what blocks
-  the route, so a click names one-way track and does not flash a missing-track gap), or "No track joins it to this line", under the station's
+  the route, so a click names one-way track and does not flash a missing-track gap), under the station's
   name; a click on a bulk-unreachable (`cut`) or hovered `oneWay`/`tram` station says why in its own tag for four seconds, while a hovered `LinePath` refusal goes to the worker and reports the refusal notice without flashing a stop.
 - **Removing proposed crossovers** (T-6127 / T-5834; `droppableCrossovers`, `dropCrossover`, `TrackApi::droppable_crossovers`, `drop_auto_crossover`): hovering a blueprint auto-laid crossover used only by the line being edited draws it red with the "Remove crossover" tag (reusing `tools.removeWhat` and `trackInspector.kind` `crossover`); clicking it removes it (queued with stop edits, named by its spot) and records the spot on the line so the game never lays a crossover through that spot for that line again; if the line then has no way to turn back, it shows broken until fixed. Undo brings it back.
 - **The gap** (T-6515, `map/routeMarks.ts`, `TrackApi::route_faults`). A broken rail or tram line
@@ -1360,9 +1379,12 @@ running line's trains stop at then wins over one they do; then the nearest.
 - **One-way and turn-back marks** (T-6517, `map/routeMarks.ts`, `TrackApi::route_faults`). A joined pair
   that only reaches against a track's way (reason 2) puts one red ring at the middle of the first
   such track on the way with the fewest of them (hover: "One-way track runs the wrong way"), including
-  on a refused stop click. When every pair reaches on a broken line with all stored path entries live
+  on a refused stop click. When every pair reaches on a broken line with a stored path
   and `line_gap` finds a broken step (other than a loop's return lap, reason 3), one red ring sits at
-  that entry's end node (hover: "Trains can't turn back here").
+  that entry's end node (hover: "Trains can't turn back here"). Otherwise, when the line's cycle search
+  finishes under its cap without closing (T-7199, `CycleInput::reach`), the last stop it reaches gives
+  reason 3 at an open line's turn-back end, or reason 6 (two red rings on that stop and the next joined
+  by the dotted line; hover: "No route between these stops"); a capped search gives no mark.
 - **Bypassed gaps** (T-6516, `map/routeMarks.ts`, `TrackApi::route_faults`). A running rail or tram line
   selected or being edited walks straight on along joined non-crossover tracks (up to 2 km, stopping at
   its next/previous stop) from each automatic crossover it crosses (forward along the track it left,

@@ -406,6 +406,7 @@ def run(a):
         "effort": a.effort or None,
         "timeout": a.timeout,
         "game_arg": a.game,
+        "banner_task": getattr(a, "banner_task", None),
         "pool": getattr(a, "pool", None),
     }
     changed_before = []
@@ -436,7 +437,7 @@ def run(a):
         brief, game_text = gemini_agent.prepare_run(a, tree, run_dir, state, state_path, say)
         before, started = run_history.tree_snapshot(tree), True
         if a.resume:
-            prompt = gemini_agent.resume_prompt(a, game_text)
+            prompt = gemini_agent.resume_prompt(a, game_text, state)
         else:
             prompt = worker_prompt(a.name, tree, a.tree, a.task, brief, game_text)
         settings_path = run_dir / "worker-settings.json"

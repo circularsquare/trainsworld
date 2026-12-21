@@ -1012,7 +1012,15 @@ fn riders_changing_lines_arrive_with_their_train() {
     let epoch = 3.0 * DAY + 8.0 * 3600.0;
     let before = b.hour(&w.net, &w.svc, epoch);
     // half of B's boarders each way come off line 2 at G
-    b.set_transfers(&[l2 as f32, 0.0, 2.0, l1 as f32, 0.0, 1.0, day_b / 2.0, l2 as f32, 0.0, 2.0, l1 as f32, 1.0, 1.0, day_b / 2.0]);
+    let middle = w.svc.lines[l1 as usize].stop_node(0, 1).unwrap();
+    let pair = |from: u32, to: u32, run: f32| [l2 as f32, 0.0, 2.0, from as f32, l1 as f32, run, 1.0, to as f32, day_b / 2.0];
+    let mut invalid = pair(g, middle, 0.0);
+    invalid[0] = f32::NAN;
+    b.set_transfers(&invalid);
+    assert!(b.xfer.is_empty());
+    b.set_transfers(&[pair(f, middle, 0.0), pair(g, e, 1.0)].concat());
+    assert_eq!(b.hour(&w.net, &w.svc, epoch)[4], 0.0);
+    b.set_transfers(&[pair(g, middle, 0.0), pair(g, middle, 1.0)].concat());
     let after = b.hour(&w.net, &w.svc, epoch);
     let parts = |h: &[f32]| {
         let (nt, nl, nq, ne) = (h[0] as usize, h[1] as usize, h[2] as usize, h[3] as usize);
@@ -1850,4 +1858,33 @@ fn t6957_return_trip_loads_cover_skipped_and_split_stretches() {
             assert!(v > 0.0, "{label}: run 1 crowding detail at stretch {t} hour 8 should be > 0, got {v}");
         }
     }
+}
+
+/// T-7151: the boarding account runs moved trains at their moved time (`draw`), so riders and trip loads follow a
+/// train moved by hours into its new hour.
+#[test]
+fn a_moved_trains_boarding_follows_it_to_its_new_hour() {
+    let (mut w, l) = setup(0.25);
+    let t = w.svc.line_trips(&w.net, l as usize, 2.0 * DAY + 7.0 * 3600.0, 2.0 * DAY + 11.0 * 3600.0)
+        .into_iter()
+        .find(|t| t.run == 0)
+        .expect("morning run 0 departure");
+    let shift = 3.0 * 3600.0;
+    let moved_at = t.dep + shift;
+    assert_ne!(period_at(t.dep), period_at(moved_at), "shift crosses into another period");
+    let op = w.move_op(l, 0, t.dep, shift).unwrap().unwrap();
+    w.apply(op).unwrap();
+    let mut b = Boarding::default();
+    let mut per = [0.0f32; PERIODS];
+    per[period_at(moved_at)] = 200.0;
+    b.set_riders(&riders(l, per));
+    b.ensure(&w.net, &w.svc);
+    assert!(b.trip_account(l, 0, t.dep).is_none(), "no train left at unmoved time");
+    let load = b.trip_account(l, 0, moved_at).expect("moved train has account at moved time");
+    assert!(load[0] > 0.0, "moved train carries new period's riders: {load:?}");
+    let epoch = (moved_at / 3600.0).floor() * 3600.0;
+    let hr_trips = w.svc.trips(&w.net, epoch, epoch + 3600.0);
+    let idx = hr_trips.iter().position(|x| x.line == l && x.run == 0 && (x.dep - t.dep).abs() < 0.5).expect("moved trip in new hour");
+    let h = b.hour_whole(&w.net, &w.svc, epoch, &hr_trips);
+    assert!(h[5 + 2 * idx] >= 0.0, "trip_loads finds moved trip in hour block");
 }

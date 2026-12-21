@@ -134,6 +134,7 @@ Tests: `cargo test --manifest-path sim/Cargo.toml` (or `agent_cargo.py test`: in
 - `trip_memo.rs`: per-line cached hourly trips
 - `upgrades.rs`: station upgrade purchase exports
 - `vias.rs`: rail waypoint placement and removal
+- `reach.rs`: distances along directed track from a picked point
 - `wedge.rs`: tapering wedge and drawn platforms
 - `world_data.rs`: frames, side, time zones, water, terrain, streets, roads
 
@@ -153,6 +154,8 @@ Behind feature `demand` (on in the app build).
 - `intercity.rs`, `intercity/api.rs`, `intercity/exports.rs`, `intercity/build.rs`, `intercity/setup.rs`: `IntercityApi`, `MarketPacks`, WASM exports, setup
 - `intercity/market.rs`, `intercity/pass.rs`, `intercity/logsum.rs`, `intercity/costs.rs`, `intercity/drives.rs`, `intercity/borders.rs`: solve, windowed pass, logsums, costs, drives, borders
 - `intercity/selection.rs`, `intercity/market_trip.rs`, `intercity/corridor_file.rs`, `intercity/mem.rs`: corridor outputs, trip query, corridor file I/O, heap report
+- `joint_balance.rs`: Furness + Anderson balancing with per-pack pull cap (`joint_solve`, native only)
+- `joint_solve.rs`: joint commute gravity solve run by `bin/joint_gravity.rs` (native only)
 - `kernel.rs`, `kernel/gravity.rs`, `kernel/access.rs`, `kernel/subzones.rs`, `kernel/search.rs`, `kernel/shared.rs`: kernel `Params`, gravity, access, subzones, search, shared arrays
 - `kernel/mode.rs`, `kernel/assign.rs`, `kernel/stalls.rs`, `kernel/fans.rs`, `kernel/fare_zones.rs`: mode choice, assignment, crowding, ferry fans, fare zones
 - `lanes.rs`: f32 SIMD lanes (wasm SIMD / SSE2)
@@ -369,6 +372,7 @@ Generated WASM glue: `src/wasm/track/`, `src/wasm/demand/`.
 
 - `tools.ts`: `Tools` class for track, station, line interaction
 - `toolParts.ts`, `toolDelete.ts`, `toolPoint.ts`, `toolMarks.ts`, `toolTouch.ts`, `toolWait.ts`, `touch.ts`, `trackSnap.ts`, `trackDraw.ts`, `lineTool.ts`: split `Tools` helpers, snapping, track drawing, line stop/waypoint editing, touch and pending clicks
+- `trackReach.ts`: track toolbar eyedropper, pin, worker read and distance display
 - `clickMap.ts`, `pick.ts`, `trackPick.ts`, `cellIndex.ts`, `snapIndex.ts`: patched pick map and spatial pick/snap grids
 - `ghostLocal.ts`, `lineAhead.ts`, `aheadShow.ts`, `lineToolAhead.ts`, `stationAhead.ts`: local tangent ghost and ahead-of-worker strokes
 - `stationTool.ts`, `stationAuto.ts`, `stationSnap.ts`, `stationFree.ts`, `stationPort.ts`, `stationDraw.ts`: station tool modes (auto, snap, open ground, port, polygon draw)
@@ -458,7 +462,7 @@ Network diagram (docs/ui-diagram.md).
 - `clockGround.ts`, `roadFeed.ts`: on-demand water, terrain, streets, zoom-14 roads
 - `clockSaves.ts`, `clockSaveOpen.ts`, `slots.ts`, `saveFile.ts`, `cloud.ts`, `versions.ts`: save format, IndexedDB slots, leases, cloud sync, versions
 - `stateRows.ts`, `stateRowsParts.ts`, `stateRowsPhases.ts`, `rowLog.ts`, `infoRows.ts`, `valuePatch.ts`: incremental row caching and patches
-- `regions.ts`, `platformLines.ts`, `ledgerFold.ts`, `lineProfile.ts`: dirty regions, platform lines, ledger folding, line cross-sections
+- `regions.ts`, `platformLines.ts`, `ledgerStore.ts`, `ledgerFold.ts`, `lineProfile.ts`: dirty regions, platform lines, money ledger store and folding, line cross-sections
 
 #### Demand workers
 
@@ -512,11 +516,13 @@ Run from maps root (`node trainworld/checks/<file>`). Retired one-offs are delet
 - `lint.cmd`: `tsc`, `cargo clippy` (default and `demand`), `ruff`, `pipeline/test_*.py`
 - `doc_lint.py`: doc-state lint (tasks, archive, long sections, dead names, keys, notes links)
 - `smoke.mjs`, `smoke8800.cmd`: browser smoke checks
+- `standing.mjs` runs the nightly master checks. It shares `lib/hidden.mjs` with `walk.mjs` and `load-invariants.mjs` for detached Windows launches.
 - `lib.mjs`, `lib/play.mjs`, `lib/reads.mjs`, `lib/actions.mjs`, `lib/memory.mjs`, `lib/heapsnap.mjs`, `lib/profiles.mjs`: Playwright plumbing, pointer play, panel reads, memory readings and heap snapshot summaries
 - `memory-breakdown.mjs`: memory by process, context and worker role on a save, a focus city alone against a big save (`compare`); what it measures and what it found: `docs/memory-breakdown.md`
 - `play.mjs`, `wait.mjs`, `cores.mjs`: persistent probe, log waiter, core claiming
 - `lib/progress.mjs`: progress lines (elapsed, item counts) for long runs, and `runChild`, which forwards a child's progress to the parent's log; `tools/progress.py` is the Python twin (`Progress`, `run_child`)
 - `agent-tree.mjs`, `dev-nowatch.mjs`, `static-serve.mjs`: worktrees and per-agent Vite/static servers (`static-serve.mjs` also exports `serveStatic`, `safePath`, and `assertPortFree`, with optional `fallbackDir` and `127.0.0.1` URL output)
+- `landing-checks.mjs` selects the checks for a tree and supplies the commands for landing, briefs and resumes.
 - `overlap.mjs`: which open tree or the main tree holds each changed file (or named function/item/`use` of `.rs`/`.ts`/`.tsx`/`.mjs`/`.js` via `path#fn`, T-6061); the launch refusal, the watch's `clash:` lines and a landing's main-tree blockers (T-5761); `work` names the trees a landing would take something from, for the watch's `land together:` line (T-5841)
 - `snapbuild.cmd`, `snapbuild-frozen.cmd`: rebuilds 8800 keeping recent asset hashes (`tools/keep_assets.py`)
 - `t3297-mirror.mjs`: left/right running-side parity check
@@ -529,7 +535,7 @@ Run Python tools with `venv\Scripts\python.exe` from the maps root.
 ### Bookkeeping and agents
 
 - `tasks.py`, `handoff.py`, `asks.py`, `reports.py`, `brief.py`: task ledger, board, asks, reports, briefs
-- `recurring.py`: the table of recurring checks (rule-file prune, code health review, settings matrix), filed as tasks when due by `ops/orch_watchdog.py`
+- `recurring.py` files the watchdog's rule-file prune and code health review when due and deduplicates nightly failure tasks by key.
 - `close_check.py`: the done / not done check of a task's goal, report, notes and diff (Neon, Opus when Neon fails) that `agent-tree.mjs finish` runs before archiving. Worker runners also ask the other model once per task on the run's first `Fate: done` draft.
 - `changelog.py`, `checks_index.py`, `agent_tokens.py`, `code_health.py`, `verdict.py`: changelog, checks index, tokens, health metrics, verdicts
 - `agent_cargo.py`, `snap_wasm.py`, `win_pin.py`: per-tree Cargo/WASM runner, full WASM builder and prebuild runner sharing shipped builds in `.tw-snap-target/wasm-store` and marking `app/src/wasm/full.json`, Windows spawn-time core/IO pinning (sessions, detached runs, and tools)

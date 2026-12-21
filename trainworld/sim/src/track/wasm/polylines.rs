@@ -9,7 +9,7 @@ use crate::track::derived::DEntry;
 use crate::track::drawn::{spaced, Lead, Rail, SAME_S};
 use crate::track::geom::render_chainages;
 use crate::track::net::{path_dir, path_key, with_part, LoopKind, PathEntry};
-use crate::track::params::{PLATFORM_STRIP_M, TRACK_PITCH_MAX_M};
+use crate::track::params::PAIR_COVER_M;
 use crate::track::service::LineSvc;
 
 /// Numbers per rail row, line entry row, stand row, platform way row, and per point (`polyline_strides`).
@@ -32,49 +32,38 @@ pub(super) const LINE_STROKE: u32 = 256;
 /// `RAIL_STRIDE`'s rail kinds: a piece's track, or a single-lead link drawn along a double (`Lead`).
 pub(super) const RAIL_TRACK: f64 = 0.0;
 pub(super) const RAIL_LEAD: f64 = 1.0;
-/// Along a rail from a stand point, m, to read its tangent.
-const TANGENT_M: f64 = 1.0;
 
 impl Rail<'_> {
     /// The rail from chainage `a` to `b` (`b < a` runs backward) onto `out`, `PT_STRIDE` numbers a point; how many.
     pub(super) fn sample(&self, a: f64, b: f64, out: &mut Vec<f64>) -> usize {
-        self.sample_into::<PT_STRIDE>(a, b, out)
+        self.sample_into::<PT_STRIDE>(a, b, [None; 2], out)
     }
 
-    fn sample_into<const STRIDE: usize>(&self, a: f64, b: f64, out: &mut Vec<f64>) -> usize {
+    fn sample_into<const STRIDE: usize>(&self, a: f64, b: f64, targets: [Option<[f64; 2]>; 2], out: &mut Vec<f64>) -> usize {
         let (lo, hi) = (a.min(b), a.max(b));
-        let mut ss = if STRIDE == LINE_PT_STRIDE { self.line_chainages(lo, hi) } else { self.chainages(lo, hi) };
+        let targeted = [targets[0].is_some(), targets[1].is_some()];
+        let mut ss = if STRIDE == LINE_PT_STRIDE { self.line_chainages(lo, hi, targeted) } else { self.chainages(lo, hi) };
         if b < a {
             ss.reverse();
         }
+        let ctx = (STRIDE == LINE_PT_STRIDE).then(|| self.shared_mid_ctx([lo, hi], targets));
         for &s in &ss {
-            out.extend(self.point(s));
-            if STRIDE == LINE_PT_STRIDE {
+            let p = self.point(s);
+            out.extend(p);
+            if let Some(ctx) = &ctx {
                 let [x, y] = self.tangent(s, 1.0);
-                out.extend([0.0, -y, x, self.shared_mid_at(s)]);
+                let across = [-y, x];
+                out.extend([0.0, across[0], across[1], self.shared_mid_with(ctx, s, p, across)]);
             }
         }
         ss.len()
-    }
-
-    /// Unit tangent at chainage `s` heading toward a higher chainage (`sign` 1) or a lower (-1), read along the rail
-    /// itself (its offset turning it); the centre line's where the rail is too short.
-    fn tangent(&self, s: f64, sign: f64) -> [f64; 2] {
-        let (p, q) = (self.point(s - sign * TANGENT_M / 2.0), self.point(s + sign * TANGENT_M / 2.0));
-        let (dx, dy) = (q[0] - p[0], q[1] - p[1]);
-        let d = dx.hypot(dy);
-        if d > 1e-9 {
-            return [dx / d, dy / d];
-        }
-        let (_, _, th) = geom::pos_at(self.net.edge_pieces(self.e), s);
-        [sign * th.cos(), sign * th.sin()]
     }
 }
 
 /// Chainages for the middle of rails `a` and `b` over `[lo, hi]`, ascending: both rails' chainages, `spaced`.
 pub(super) fn mid_chainages(a: &Rail, b: &Rail, lo: f64, hi: f64) -> Vec<f64> {
-    let mut ss = a.line_chainages(lo, hi);
-    ss.extend(b.line_chainages(lo, hi));
+    let mut ss = a.line_chainages(lo, hi, [false; 2]);
+    ss.extend(b.line_chainages(lo, hi, [false; 2]));
     spaced(lo, hi, ss)
 }
 
@@ -82,27 +71,16 @@ fn sample_mid(net: &Network, a: &LineRow, b: &LineRow, mut ss: Vec<f64>, backwar
     if backward {
         ss.reverse();
     }
-    let two_track = net.edge_tracks[a.frame_piece() as usize] == 2;
-    let rail_off = |r: &LineRow, s: f64| match r.frame {
-        Some(f) => f.off_in_host(net, r.rail.e, r.rail.key, s),
-        None => r.rail.off_at(s),
-    };
     for &s in &ss {
         let (p, q) = (a.point_at_frame(s), b.point_at_frame(s));
         let mid = [0, 1, 2].map(|k| (p[k] + q[k]) / 2.0);
         let (dx, dy) = (p[0] - q[0], p[1] - q[1]);
         let d = dx.hypot(dy);
         let gap = d / net.k_at(mid[1]);
-        let shared_mid = if two_track {
-            let m = -0.5 * (rail_off(a, s) + rail_off(b, s));
-            if m.abs() < 1e-9 { 0.0 } else { m }
-        } else {
-            0.0
-        };
         out.extend(mid);
         out.push(gap / TRACK_PITCH_M);
         out.extend(if d > 0.0 { [dx / d, dy / d] } else { [0.0; 2] });
-        out.push(shared_mid);
+        out.push(0.0);
     }
     ss.len()
 }
@@ -455,8 +433,14 @@ impl RowFrame {
     }
 }
 
+/// Ground distance in metres between two plane points, using their midpoint Mercator scale.
+fn point_gap_m(net: &Network, pa: [f64; 3], pb: [f64; 3]) -> f64 {
+    let k = net.k_at(0.5 * (pa[1] + pb[1]));
+    (pa[0] - pb[0]).hypot(pa[1] - pb[1]) / k
+}
+
 /// Host chain spans `(spans, e_len, chain_len)` for a built crossover single `e`; `None` off a crossover,
-/// on an unbuilt or planned single, or on a tail merge.
+/// on an unbuilt or planned single, on a tail merge, or where the host rails at either end lie over `PAIR_COVER_M` apart.
 pub(super) fn crossover_spans(net: &Network, e: u32) -> Option<(Vec<HostSpan>, f64, f64)> {
     if !net.edge_ok(e) || !net.edge_built[e as usize] || !net.edge_recs[e as usize].is_crossover() || net.edge_planned(e) {
         return None;
@@ -466,7 +450,39 @@ pub(super) fn crossover_spans(net: &Network, e: u32) -> Option<(Vec<HostSpan>, f
         return None;
     }
     let (spans, chain_len) = net.crossover(e)?.spans(net);
-    (chain_len > 0.0).then_some((spans, e_len, chain_len))
+    if chain_len <= 0.0 || spans.is_empty() {
+        return None;
+    }
+    let key = net.edge_recs[e as usize].recs().first()?.key;
+    let end_fits = |span: HostSpan, s_xo: f64, s_other: f64| -> bool {
+        let hs = span.to_host(s_xo, e_len, chain_len);
+        let recs = net.edge_recs[span.piece as usize].recs();
+        if recs.len() < 2 {
+            return true;
+        }
+        if recs.len() == 2 {
+            let pa = net.rail(span.piece, recs[0].key).point(hs);
+            let pb = net.rail(span.piece, recs[1].key).point(hs);
+            return point_gap_m(net, pa, pb) <= PAIR_COVER_M;
+        }
+        let sign = if span.same_dir { 1.0 } else { -1.0 };
+        let xo_here = sign * net.track_off_at(e, key, s_xo);
+        let xo_other = sign * net.track_off_at(e, key, s_other);
+        let mut offs: Vec<(f64, u8)> = recs.iter().map(|r| (net.track_off_at(span.piece, r.key, hs), r.key)).collect();
+        offs.sort_by(|a, b| a.0.total_cmp(&b.0));
+        let idx = (0..offs.len()).min_by(|&i, &j| (offs[i].0 - xo_here).abs().total_cmp(&(offs[j].0 - xo_here).abs())).unwrap();
+        let nb = if xo_other > xo_here { idx.saturating_add(1).min(offs.len() - 1) } else { idx.saturating_sub(1) };
+        if nb == idx {
+            return true;
+        }
+        let pa = net.rail(span.piece, offs[idx].1).point(hs);
+        let pb = net.rail(span.piece, offs[nb].1).point(hs);
+        point_gap_m(net, pa, pb) <= PAIR_COVER_M
+    };
+    if !end_fits(spans[0], 0.0, e_len) || !end_fits(*spans.last().unwrap(), e_len, 0.0) {
+        return None;
+    }
+    Some((spans, e_len, chain_len))
 }
 
 /// Host-piece frame for a row on `e` centred at own chainage `mid_s`: `None` off a crossover,
@@ -551,8 +567,6 @@ impl LineRow<'_> {
     }
 }
 
-pub(super) const PAIR_LIMIT_M: f64 = TRACK_PITCH_MAX_M + PLATFORM_STRIP_M + SAME_S;
-
 struct StrokeGroup {
     members: Vec<usize>,
     /// The two rows that define the pair's rails at the accepted frame chainages.
@@ -608,10 +622,10 @@ fn can_pair(net: &Network, e: u32, a: &LineRow, b: &LineRow, s: f64) -> bool {
 
 fn frame_chainages(r: &LineRow, lo: f64, hi: f64) -> Vec<f64> {
     match r.frame {
-        None => r.rail.line_chainages(lo, hi),
+        None => r.rail.line_chainages(lo, hi, [false; 2]),
         Some(f) => {
             let (a, b) = (f.to_single(lo), f.to_single(hi));
-            r.rail.line_chainages(a.min(b), a.max(b)).into_iter().map(|s| f.to_host(s)).collect()
+            r.rail.line_chainages(a.min(b), a.max(b), [false; 2]).into_iter().map(|s| f.to_host(s)).collect()
         }
     }
 }
@@ -621,12 +635,43 @@ fn pair_fits(net: &Network, a: &LineRow, b: &LineRow, lo: f64, hi: f64) -> Optio
     ss.extend(frame_chainages(b, lo, hi));
     let ss = spaced(lo, hi, ss);
     ss.iter()
-        .all(|&s| {
-            let (pa, pb) = (a.point_at_frame(s), b.point_at_frame(s));
-            let k = net.k_at(0.5 * (pa[1] + pb[1]));
-            (pa[0] - pb[0]).hypot(pa[1] - pb[1]) / k <= PAIR_LIMIT_M
-        })
+        .all(|&s| point_gap_m(net, a.point_at_frame(s), b.point_at_frame(s)) <= PAIR_COVER_M)
         .then_some(ss)
+}
+
+/// Frame chainages in `(lo, hi)` where the ground distance between `a` and `b` crosses `PAIR_COVER_M`,
+/// each placed on the `<= PAIR_COVER_M` side so the narrower sub-window pairs cleanly.
+fn pair_crossings(net: &Network, a: &LineRow, b: &LineRow, lo: f64, hi: f64) -> Vec<f64> {
+    if a.frame.is_some() || b.frame.is_some() || (a.rail.plain && b.rail.plain) {
+        return vec![];
+    }
+    let gap = |s: f64| point_gap_m(net, a.point_at_frame(s), b.point_at_frame(s));
+    let mut ss = frame_chainages(a, lo, hi);
+    ss.extend(frame_chainages(b, lo, hi));
+    let ss = spaced(lo, hi, ss);
+    let mut out = vec![];
+    let mut prev_s = ss[0];
+    let mut prev_ok = gap(prev_s) <= PAIR_COVER_M;
+    for &s in &ss[1..] {
+        let ok = gap(s) <= PAIR_COVER_M;
+        if ok != prev_ok {
+            let (mut ok_s, mut bad_s) = if prev_ok { (prev_s, s) } else { (s, prev_s) };
+            for _ in 0..16 {
+                let mid = 0.5 * (ok_s + bad_s);
+                if gap(mid) <= PAIR_COVER_M {
+                    ok_s = mid;
+                } else {
+                    bad_s = mid;
+                }
+            }
+            if ok_s > lo + SAME_S && ok_s < hi - SAME_S {
+                out.push(ok_s);
+            }
+        }
+        prev_s = s;
+        prev_ok = ok;
+    }
+    out
 }
 
 /// Whether crossover row `xo` stays laterally between host rows `a` and `b` over host window `w`.
@@ -707,6 +752,7 @@ fn cut_rows<'a>(net: &Network, rows: Vec<LineRow<'a>>) -> (Vec<LineRow<'a>>, Vec
             }
             x
         };
+        let mut extra_breaks: Vec<(usize, Vec<f64>)> = vec![];
         for i in 0..m {
             let ri = &pass1[idxs[i]];
             let wi = ri.frame_window();
@@ -717,10 +763,17 @@ fn cut_rows<'a>(net: &Network, rows: Vec<LineRow<'a>>) -> (Vec<LineRow<'a>>, Vec
                 if end - start <= SAME_S {
                     continue;
                 }
-                if (ri.rail.e == rj.rail.e && ri.rail.key == rj.rail.key) || can_pair(net, e, ri, rj, (start + end) * 0.5) {
+                let same_track = ri.rail.e == rj.rail.e && ri.rail.key == rj.rail.key;
+                if same_track || can_pair(net, e, ri, rj, (start + end) * 0.5) {
                     let (a, b) = (find(&mut parent, i), find(&mut parent, j));
                     if a != b {
                         parent[b] = a;
+                    }
+                    if !same_track {
+                        let cs = pair_crossings(net, ri, rj, start, end);
+                        if !cs.is_empty() {
+                            extra_breaks.push((i, cs));
+                        }
                     }
                 }
             }
@@ -732,6 +785,10 @@ fn cut_rows<'a>(net: &Network, rows: Vec<LineRow<'a>>) -> (Vec<LineRow<'a>>, Vec
             let w = pass1[idxs[i]].frame_window();
             b.push(w[0]);
             b.push(w[1]);
+        }
+        for (i, cs) in extra_breaks {
+            let root = find(&mut parent, i);
+            comp_breaks.entry(root).or_default().extend(cs);
         }
         for b in comp_breaks.values_mut() {
             b.sort_by(f64::total_cmp);
@@ -866,6 +923,42 @@ fn stroke_groups(net: &Network, rows: &[LineRow]) -> Vec<StrokeGroup> {
         groups.push(StrokeGroup { members: vec![i], pair: None });
     }
     groups
+}
+
+fn consecutive_rows(p: &LineRow, q: &LineRow) -> bool {
+    p.run == q.run && p.branch == q.branch && (q.entry == p.entry + 1 || (q.entry == p.entry && q.rail.e == p.rail.e))
+}
+
+/// Pair middle point `[x, y]` that `sample_mid` writes at the end of `routed[nb]` where `nb_s` (own chainage) lies,
+/// or `None` if `routed[nb]` is not in a `LINE_PAIR` stroke group.
+fn pair_end_mid(routed: &[LineRow], drawn_by: &[i32], groups: &[StrokeGroup], nb: usize, nb_s: f64) -> Option<[f64; 2]> {
+    let g = usize::try_from(drawn_by[nb]).ok()?;
+    let (ai, bi, ss) = groups[g].pair.as_ref()?;
+    let (&s_lo, &s_hi) = (ss.first()?, ss.last()?);
+    let r = &routed[nb];
+    let fs = r.frame.map_or(nb_s, |f| f.to_host(nb_s));
+    let s = if (fs - s_lo).abs() <= (fs - s_hi).abs() { s_lo } else { s_hi };
+    let (pa, pb) = (routed[*ai].point_at_frame(s), routed[*bi].point_at_frame(s));
+    Some([0.5 * (pa[0] + pb[0]), 0.5 * (pa[1] + pb[1])])
+}
+
+/// Per-end `[lo, hi]` pair-middle targets for `routed[i]` from its chain neighbours.
+/// Pair members are drawn by `sample_mid` (whose chainages must match their routed members in `check_strokes`),
+/// so only non-pair rows take pair targets.
+fn row_pair_targets(routed: &[LineRow], drawn_by: &[i32], groups: &[StrokeGroup], i: usize) -> [Option<[f64; 2]>; 2] {
+    if usize::try_from(drawn_by[i]).ok().is_some_and(|g| groups[g].pair.is_some()) {
+        return [None; 2];
+    }
+    let q = &routed[i];
+    let (start_end, finish_end) = if q.dir == 0 { (0, 1) } else { (1, 0) };
+    let mut targets = [None; 2];
+    if i > 0 && consecutive_rows(&routed[i - 1], q) {
+        targets[start_end] = pair_end_mid(routed, drawn_by, groups, i - 1, routed[i - 1].ends().1);
+    }
+    if i + 1 < routed.len() && consecutive_rows(q, &routed[i + 1]) {
+        targets[finish_end] = pair_end_mid(routed, drawn_by, groups, i + 1, routed[i + 1].ends().0);
+    }
+    targets
 }
 
 /// The row a stroke takes its columns from: among host-piece rows when any exist (a pair stroke always
@@ -1060,14 +1153,18 @@ pub(super) fn line_polylines_by<'a>(
                 drawn_by[i] = s as i32;
             }
         }
-        for (q, &by) in routed.iter().zip(&drawn_by) {
+        let row_targets: Vec<[Option<[f64; 2]>; 2]> = (0..routed.len())
+            .map(|i| row_pair_targets(&routed, &drawn_by, &groups, i))
+            .collect();
+        for ((q, &by), &targets) in routed.iter().zip(&drawn_by).zip(&row_targets) {
             let first = pts.len() / LINE_PT_STRIDE;
             let (from, to) = q.ends();
-            let count = q.rail.sample_into::<LINE_PT_STRIDE>(from, to, &mut pts);
+            let count = q.rail.sample_into::<LINE_PT_STRIDE>(from, to, targets, &mut pts);
             q.put(l, q.flags, by, first, count, &mut rows);
         }
         for g in groups {
-            let q = &routed[stroke_lead(&routed, &g.members)];
+            let lead = stroke_lead(&routed, &g.members);
+            let q = &routed[lead];
             let first = pts.len() / LINE_PT_STRIDE;
             let (from, to) = q.ends();
             let (count, flags) = match g.pair {
@@ -1076,7 +1173,17 @@ pub(super) fn line_polylines_by<'a>(
                     let (a, b) = if q.rail.e == a.rail.e && q.rail.key == a.rail.key { (a, b) } else { (b, a) };
                     (sample_mid(net, a, b, ss, to < from, &mut pts), LINE_PAIR)
                 }
-                None => (q.rail.sample_into::<LINE_PT_STRIDE>(from, to, &mut pts), 0),
+                None => {
+                    let mut targets = row_targets[lead];
+                    for &m in &g.members {
+                        for k in 0..2 {
+                            if targets[k].is_none() {
+                                targets[k] = row_targets[m][k];
+                            }
+                        }
+                    }
+                    (q.rail.sample_into::<LINE_PT_STRIDE>(from, to, targets, &mut pts), 0)
+                }
             };
             let mut sflags = q.flags | LINE_STROKE | flags;
             if q.flags & LINE_FADED != 0 {
@@ -1205,20 +1312,19 @@ pub(super) fn platform_way_in(net: &Network, piece: u32, s: f64, platform: u16, 
     };
     let (mut rows, mut pts) = (vec![], vec![]);
     let mut seg = vec![];
-    for (j, &key) in keys.iter().enumerate() {
+    for &key in &keys {
         let Some(mid_rail) = rail_of(piece, key) else { continue };
         let off = mid_rail.off_at(s);
         let first = (pts.len() / PT_STRIDE) as f64;
         let mut track_pts = vec![];
-        if let Some(st) = sides[0].stop {
-            let stop_key = sides[0].hops.iter().rev().find(|h| h.piece == st.piece).map_or(key, |h| h.keys[j]);
+        if let Some((st, stop_key)) = sides[0].stops.iter().find_map(|st| Some((st, Network::key_on(&st.own, &st.keys, key)?))) {
             if let Some(p) = extend_end(st.piece, st.end, st.covered, stop_key) {
                 track_pts.extend(p);
             }
         }
         for h in sides[0].hops.iter().rev() {
             if let Some((a, b)) = h.span(net.edge_len[h.piece as usize], half) {
-                if let Some(r) = rail_of(h.piece, h.keys[j]) {
+                if let Some(r) = Network::key_on(&h.own, &h.keys, key).and_then(|k| rail_of(h.piece, k)) {
                     let (from_s, to_s) = hop_endpoints(h.end, a, b, false);
                     seg.clear();
                     r.sample(from_s, to_s, &mut seg);
@@ -1231,7 +1337,7 @@ pub(super) fn platform_way_in(net: &Network, piece: u32, s: f64, platform: u16, 
         append_seg(&mut track_pts, &seg);
         for h in &sides[1].hops {
             if let Some((a, b)) = h.span(net.edge_len[h.piece as usize], half) {
-                if let Some(r) = rail_of(h.piece, h.keys[j]) {
+                if let Some(r) = Network::key_on(&h.own, &h.keys, key).and_then(|k| rail_of(h.piece, k)) {
                     let (from_s, to_s) = hop_endpoints(h.end, a, b, true);
                     seg.clear();
                     r.sample(from_s, to_s, &mut seg);
@@ -1239,8 +1345,7 @@ pub(super) fn platform_way_in(net: &Network, piece: u32, s: f64, platform: u16, 
                 }
             }
         }
-        if let Some(st) = sides[1].stop {
-            let stop_key = sides[1].hops.iter().rev().find(|h| h.piece == st.piece).map_or(key, |h| h.keys[j]);
+        if let Some((st, stop_key)) = sides[1].stops.iter().find_map(|st| Some((st, Network::key_on(&st.own, &st.keys, key)?))) {
             if let Some(p) = extend_end(st.piece, st.end, st.covered, stop_key) {
                 track_pts.extend(p);
             }
@@ -1307,7 +1412,7 @@ impl TrackApi {
     /// app_entry (-1 on branches), stretch, node_a, node_b, branch (-1 on spines, per-line id from 0 on branches),
     /// drawn_by (T-6004: a row drawn by a stroke row, that stroke's index among its line's stroke rows; else -1), first
     /// point, point count]`, each point in travel order `[x, y, height, lane, ax, ay, shared_mid]`. Lane is the two rails' gap as a share of
-    /// track pitch, zero for a single rail; `(ax, ay)` is the piece's left unit normal; `shared_mid` is metres left toward a shared double's middle. Stroke rows follow routed rows in their lead row's columns.
+    /// track pitch, zero for a single rail; `(ax, ay)` is the piece's left unit normal; `shared_mid` is metres left toward the middle of the double's two rails. Stroke rows follow routed rows in their lead row's columns.
     pub fn line_polylines(&self) -> Vec<f64> {
         line_polylines_in(self, &(0..self.w.net.line_count() as u32).collect::<Vec<_>>())
     }

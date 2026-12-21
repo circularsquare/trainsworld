@@ -46,6 +46,7 @@ fn t6486_exact_picks_survive_stop_list_edits() {
         if t.blueprint_cost() > 0.0 {
             assert_eq!(t.construct_all(), 0, "{}", t.issues());
         }
+        assert_eq!(t.platform_stop(l, stop.node, stop.side as u32, stop.place.unwrap() as u32), 0, "{}", t.issues());
         let picked = RunStop { place: Some(other), ..stop };
         assert!(t.w.net.line_runs(l).iter().any(|run| run[1..].contains(&picked)));
         picked
@@ -496,6 +497,9 @@ fn t6017_exact_station_click_pins_and_breaks() {
         } else {
             assert_eq!(code, 0, "{}", t.issue_text());
         }
+        if l == exact_id {
+            assert_eq!(t.platform_stop(l, st, side as u32, cur.unwrap() as u32), 0, "{}", t.issues());
+        }
     };
     let ne_b0_before = t.w.net.line_runs(ne_id)[0].iter().find(|rs| rs.node == b).copied().unwrap();
     let ne_a0 = t.w.net.line_runs(ne_id)[0][0];
@@ -534,8 +538,7 @@ fn others_kept(before: &crate::track::runs::Runs, after: &crate::track::runs::Ru
 }
 
 /// T-6019 (R22, audit row 1): on an exact line on a double with no crossovers, clicking the other track's platform at
-/// East never moves West; the click is either refused (runs unchanged) or offers crossovers whose acceptance keeps West
-/// unchanged and moves East to the clicked platform.
+/// East keeps West and both East picks even when there is no route between them.
 #[test]
 fn t6019_exact_end_click_keeps_far_end() {
     use crate::track::wasm::test_util::{api_no_auto, live, scenes::straight_on};
@@ -554,19 +557,12 @@ fn t6019_exact_end_click_keeps_far_end() {
     let other_place = s.a.w.net.side_places(east, east_r0.side).into_iter().find(|&p| Some(p) != east_r0.place).expect("East has 2 platforms on side");
 
     let code = s.a.platform_stop(l, east, east_r0.side as u32, other_place as u32);
-    let offer = !s.a.crossover_offer_info().is_empty();
-    assert!(code != 0 || offer, "without crossovers, East click must be refused or offer crossovers (runs={:?})", s.a.w.net.line_runs(l));
-    others_kept(&before, s.a.w.net.line_runs(l), east);
-    if !offer {
-        assert_eq!(s.a.w.net.line_runs(l), &before, "refused click leaves runs unchanged");
-    } else {
-        assert_eq!(s.a.accept_crossover_offer(), 0, "{}", s.a.issues());
-        assert!(!s.a.line_broken(l), "line runs after accepting crossover offer");
-        let after = s.a.w.net.line_runs(l);
-        others_kept(&before, after, east);
-        let east_after = *after[0].last().expect("East stays run 0's end");
-        assert_eq!((east_after.side, east_after.place), (east_r0.side, Some(other_place)), "East moved to clicked platform");
-    }
+    assert_eq!(code, 0, "{}", s.a.issues());
+    assert!(s.a.line_broken(l));
+    let after = s.a.w.net.line_runs(l);
+    others_kept(&before, after, east);
+    assert!(after[0].contains(&east_r0));
+    assert!(after.iter().flatten().any(|s| s.is_pinned() && s.plat_key() == (east, east_r0.side, Some(other_place))));
 }
 
 /// T-6030 (R22): extending an exact line past a shared end turns the former end into a through stop;
@@ -627,11 +623,13 @@ fn t6019_exact_platform_click_allows_partway_reversal() {
 
     let code = s.a.platform_stop(l, mid, mid_r0.side as u32, other_place as u32);
     assert_eq!(code, 0, "click should succeed on existing track (offer={:?}, issues={})", s.a.crossover_offer_info(), s.a.issues());
+    assert!(s.a.w.net.line_runs(l)[0].contains(&mid_r0));
+    assert_eq!(s.a.platform_stop(l, mid, mid_r0.side as u32, mid_r0.place.unwrap() as u32), 0, "{}", s.a.issues());
     assert!(!s.a.line_broken(l), "line runs after click");
     let after = s.a.w.net.line_runs(l);
     others_kept(&before, after, mid);
     let mid_after = after[0].iter().find(|st| st.node == mid).copied().expect("Mid stays in run 0");
-    assert_eq!((mid_after.side, mid_after.place), (mid_r0.side, Some(other_place)), "Mid moved to clicked platform");
+    assert_eq!((mid_after.side, mid_after.place), (mid_r0.side, Some(other_place)), "Mid keeps the clicked platform");
     let back_after = s.a.w.net.back_path(l).unwrap_or_default();
     let rev_after = s.a.w.net.runs_partway_reversals(after, [s.a.w.net.line_path(l), &back_after], false);
     assert!(rev_after > rev_before, "partway reversals increased ({rev_before} -> {rev_after})");
@@ -898,4 +896,226 @@ fn t6827_stop_clicks_never_change_ways() {
             assert_eq!(s.a.undo(), 0, "{}", s.a.issues());
         }
     }
+}
+
+/// T-7152: `set_line_exact(true)` on an unrouted two-stop line fills every stop as Auto with side and place; once it
+/// routes, each stop is Pinned where `settle_auto` put it. `stop_passed` on a routed exact line pins where it stands.
+#[test]
+fn t7152_exact_toggle_unrouted_and_stop_passed() {
+    use crate::track::runs::{Pin, RunStop};
+    let mut s = crate::track::wasm::test_util::scenes::double_line();
+
+    // Unrouted two-stop line toggled to exact: no blank stops remain, all are Auto until first route.
+    let l = s.a.new_line_id();
+    let mut d = s.a.w.net.line_data(s.line).expect("base line");
+    d.exact = false;
+    d.path.clear();
+    d.back = None;
+    d.stops = vec![s.west, s.east];
+    d.runs = [
+        vec![RunStop::auto(s.west), RunStop::auto(s.east)],
+        vec![RunStop::auto(s.east), RunStop::auto(s.west)],
+    ];
+    s.a.w.net.set_line(l, Some(d)).expect("store unrouted line");
+    assert_eq!(s.a.set_line_exact(l, true), 0, "{}", s.a.issues());
+    for (r, run) in s.a.w.net.line_runs(l).iter().enumerate() {
+        assert_eq!(run.len(), 2, "run {r} has 2 stops");
+        for rs in run {
+            assert_eq!(rs.pin, Pin::Auto, "unrouted exact stop is Auto: {rs:?}");
+            assert!(rs.side < 2 && rs.place.is_some(), "unrouted exact stop has side and place: {rs:?}");
+        }
+    }
+
+    // Once the line routes (e.g. adding Mid), each stop is Pinned where `settle_auto` put it (departing ends mirror).
+    assert_eq!(s.a.add_stop(l, s.mid), 0, "{}", s.a.issues());
+    assert!(!s.a.w.net.line_path(l).is_empty(), "line routed");
+    let runs = s.a.w.net.line_runs(l);
+    for (r, run) in runs.iter().enumerate() {
+        for (i, rs) in run.iter().enumerate() {
+            assert!(rs.side < 2 && rs.place.is_some(), "routed stop ({r},{i}) has side and place: {rs:?}");
+            if i > 0 {
+                assert_eq!(rs.pin, Pin::Pinned, "routed arriving stop ({r},{i}) is Pinned: {rs:?}");
+            }
+        }
+    }
+
+    // `stop_passed` on a routed exact line pins the passed station where the route stands.
+    let l2 = s.a.new_line_id();
+    assert_eq!(s.a.set_line_with_trains(l2, &[s.west, s.east], 4, 2, 1, 30.0, 180.0, 0, 0, "P".into()), 0, "{}", s.a.issues());
+    assert_eq!(s.a.set_line_exact(l2, true), 0, "{}", s.a.issues());
+    assert_eq!(s.a.stop_passed(l2, s.mid), 0, "{}", s.a.issues());
+    let mid_r0 = s.a.w.net.line_runs(l2)[0].iter().find(|rs| rs.node == s.mid).copied().expect("Mid in run 0");
+    assert_eq!(mid_r0.pin, Pin::Pinned, "stop_passed pins Mid: {mid_r0:?}");
+    assert!(mid_r0.side < 2 && mid_r0.place.is_some(), "stop_passed sets side and place: {mid_r0:?}");
+}
+
+/// T-7152: `facing_stand` by-axis branch picks the side matching bearing with `place: None`, and `fill_exact_blanks`
+/// never overwrites a stop whose side is already set.
+#[test]
+fn t7152_facing_stand_by_axis_and_side_set_kept() {
+    use crate::track::net::StationData;
+    use crate::track::runs::RunStop;
+    use crate::track::wasm::test_util::{api_rich, at_node, ends, free, node_near};
+
+    let mut a = api_rich();
+    assert_eq!(a.add_route(&ends(free(0.0, 0.0), free(1500.0, 0.0)), &[], 2, false), 0, "{}", a.issues());
+    let west = node_near(&a, 0.0, 0.0);
+    let mid = node_near(&a, 1500.0, 0.0);
+    let st = StationData {
+        platform: 120, name: "Mid".into(), named: false, built: true, off: false, upgrades: 0, berth: None,
+        day: 0, one: 0, fare: 0, own: String::new(), road: None, at: Default::default(), id: None,
+    };
+    assert_eq!(a.run(Op::Station { node: mid, data: Some(st.clone()) }), 0, "{}", a.issues());
+    assert_eq!(a.add_route(&ends(at_node(&a, mid), free(3000.0, 0.0)), &[], 2, false), 0, "{}", a.issues());
+    let east = node_near(&a, 3000.0, 0.0);
+    a.construct_all();
+
+    // Test by-axis branch of `facing_stand` directly.
+    a.w.net.set_station(mid, Some(st)).expect("by-axis station");
+    assert!(!a.w.net.by_track(mid) && a.w.net.can_one_stop(mid), "premise: Mid is by-axis two-sided");
+    let from_w = a.w.net.facing_stand(mid, Some(west), None).expect("from west");
+    let from_e = a.w.net.facing_stand(mid, Some(east), None).expect("from east");
+    let lone = a.w.net.facing_stand(mid, None, None).expect("lone");
+    assert_eq!(from_w.1, None, "by-axis has no place");
+    assert_eq!(from_e.1, None, "by-axis has no place");
+    assert_ne!(from_w.0, from_e.0, "opposite bearings pick opposite sides");
+    assert_eq!(lone, (0, None), "lone stop defaults to side 0");
+
+    // A pinned stop with side already set (even without place) keeps its side and pin.
+    let kept = RunStop::pinned(mid, from_e.0, None);
+    let mut runs = [vec![RunStop::auto(west), kept], vec![]];
+    let _ = crate::track::runs::fill_exact_blanks(&a.w.net, &mut runs, false);
+    assert_eq!(runs[0][1], kept, "side-set pinned stop is never overwritten");
+}
+
+/// T-7162: stop clicks never refuse for no route — `+ after` on an unrouted exact line with no track between commits
+/// broken with the stop kept; a plain exact platform click with no route commits at the nearest slot; a normal line
+/// marker click with no route commits broken; a wrong-way platform click is refused `OneWayReach`; `+ after` the only
+/// stop on an exact line pairs both runs.
+#[test]
+fn t7162_stop_clicks_commit_unrouted_and_refuse_wrong_way() {
+    use crate::track::wasm::test_util::{ends, free, scenes};
+
+    // Two disconnected double-track corridors: West--Mid--East (y=0) and IsoA--IsoB (y=1000).
+    let mut s = scenes::double_line();
+    assert_eq!(s.a.add_route(&ends(free(0.0, 1000.0), free(1500.0, 1000.0)), &[], 2, false), 0, "{}", s.a.issues());
+    let iso_e = (0..s.a.w.net.edge_count() as u32)
+        .filter(|&e| s.a.w.net.edge_ok(e))
+        .min_by(|&p, &q| s.a.w.net.project(p, 300.0, 1000.0).1.total_cmp(&s.a.w.net.project(q, 300.0, 1000.0).1))
+        .unwrap();
+    assert_eq!(s.a.add_station_as(3, iso_e, 300.0, 1000.0, 120, "IsoA".into(), scenes::TEMPLATE_SIDE, 2, 300.0, 1000.0), 0, "{}", s.a.issues());
+    let iso_e2 = (0..s.a.w.net.edge_count() as u32)
+        .filter(|&e| s.a.w.net.edge_ok(e))
+        .min_by(|&p, &q| s.a.w.net.project(p, 1200.0, 1000.0).1.total_cmp(&s.a.w.net.project(q, 1200.0, 1000.0).1))
+        .unwrap();
+    assert_eq!(s.a.add_station_as(3, iso_e2, 1200.0, 1000.0, 120, "IsoB".into(), scenes::TEMPLATE_SIDE, 2, 1200.0, 1000.0), 0, "{}", s.a.issues());
+    let iso_a = scenes::station_named(&s.a, "IsoA");
+    let iso_b = scenes::station_named(&s.a, "IsoB");
+    s.a.construct_all();
+
+    let first_plat = |a: &TrackApi, l: u32, st: u32| -> (u32, u32) {
+        let rows = a.line_platforms(l);
+        let row = rows.chunks_exact(7).find(|r| r[0] as u32 == st).expect("station has platform");
+        (row[1] as u32, row[4] as u32)
+    };
+
+    // 1. `+ after` on a 1-stop exact line pairs both runs `[A, B]` and `[B, A]`, and commits broken when unroutable.
+    let l1 = s.a.new_line_id();
+    assert_eq!(s.a.set_line_with_trains(l1, &[], 4, 2, 1, 30.0, 180.0, 0, 0, "Exact1".into()), 0, "{}", s.a.issues());
+    assert_eq!(s.a.set_line_exact(l1, true), 0, "{}", s.a.issues());
+    let (w_side, w_place) = first_plat(&s.a, l1, s.west);
+    assert_eq!(s.a.platform_stop(l1, s.west, w_side, w_place), 0, "{}", s.a.issues());
+    let (ia_side, ia_place) = first_plat(&s.a, l1, iso_a);
+    assert_eq!(s.a.add_exact_stop_after(l1, 0, 0, iso_a, ia_side, ia_place, None), 0, "{}", s.a.issues());
+    assert!(s.a.line_broken(l1), "unroutable + after must leave line broken");
+    let r = s.a.w.net.line_runs(l1);
+    assert_eq!(r[0].iter().map(|x| x.node).collect::<Vec<_>>(), vec![s.west, iso_a]);
+    assert_eq!(r[1].iter().map(|x| x.node).collect::<Vec<_>>(), vec![iso_a, s.west]);
+
+    // 2. `+ after` on an unrouted exact line with no track between commits broken and keeps the stop.
+    let (ib_side, ib_place) = first_plat(&s.a, l1, iso_b);
+    assert_eq!(s.a.add_exact_stop_after(l1, 0, 1, iso_b, ib_side, ib_place, None), 0, "{}", s.a.issues());
+    assert!(s.a.line_broken(l1), "unroutable + after on broken line stays broken");
+    assert_eq!(s.a.w.net.line_runs(l1)[0].iter().map(|x| x.node).collect::<Vec<_>>(), vec![s.west, iso_a, iso_b]);
+
+    // 3. Plain exact platform click with no route commits at the nearest slot, line broken.
+    let l2 = s.a.new_line_id();
+    assert_eq!(s.a.set_line_with_trains(l2, &[s.west, s.east], 4, 2, 1, 30.0, 180.0, 0, 0, "Exact2".into()), 0, "{}", s.a.issues());
+    assert_eq!(s.a.set_line_exact(l2, true), 0, "{}", s.a.issues());
+    assert_eq!(s.a.platform_stop(l2, iso_a, ia_side, ia_place), 0, "{}", s.a.issues());
+    assert!(s.a.line_broken(l2), "unroutable exact platform click commits broken");
+    assert!(s.a.w.net.line_runs(l2).iter().flatten().any(|x| x.node == iso_a), "iso_a kept");
+
+    // 4. Normal line marker click with no route commits broken.
+    let l3 = s.a.new_line_id();
+    assert_eq!(s.a.set_line_with_trains(l3, &[s.west, s.east], 4, 2, 1, 30.0, 180.0, 0, 0, "Normal".into()), 0, "{}", s.a.issues());
+    assert_eq!(s.a.toggle_stop(l3, iso_a), 0, "{}", s.a.issues());
+    assert!(s.a.line_broken(l3), "unroutable normal click commits broken");
+    assert!(s.a.line_stops(l3).contains(&iso_a), "iso_a kept on normal line");
+
+    // 5. Wrong-way platform click is refused `OneWayReach`.
+    let against = s.a.line_platforms_against(l2);
+    let wrong = against.chunks_exact(7).find(|r| r[0] as u32 == s.mid).expect("Mid has against platform");
+    assert_ne!(s.a.platform_stop(l2, s.mid, wrong[1] as u32, wrong[4] as u32), 0);
+    assert_eq!(s.a.issue_kinds(), "OneWayReach");
+    assert_ne!(s.a.add_exact_stop_after(l2, 0, 0, s.mid, wrong[1] as u32, wrong[4] as u32, None), 0);
+    assert_eq!(s.a.issue_kinds(), "OneWayReach");
+}
+
+/// T-7210: a line broken by an answered stop click reads as not running with no service while owed,
+/// matching its settled row, while a routable answered stop click keeps running while owed.
+#[test]
+fn t7210_broken_line_reads_no_service_while_owed() {
+    use crate::track::wasm::snapshot::LINE_INFO_STRIDE;
+    use crate::track::wasm::test_util::{ends, free, scenes};
+
+    let mut s = scenes::double_line();
+    assert_eq!(s.a.add_route(&ends(free(0.0, 1000.0), free(1500.0, 1000.0)), &[], 2, false), 0, "{}", s.a.issues());
+    let iso_e = (0..s.a.w.net.edge_count() as u32)
+        .filter(|&e| s.a.w.net.edge_ok(e))
+        .min_by(|&p, &q| s.a.w.net.project(p, 300.0, 1000.0).1.total_cmp(&s.a.w.net.project(q, 300.0, 1000.0).1))
+        .unwrap();
+    assert_eq!(s.a.add_station_as(3, iso_e, 300.0, 1000.0, 120, "IsoA".into(), scenes::TEMPLATE_SIDE, 2, 300.0, 1000.0), 0, "{}", s.a.issues());
+    let iso_a = scenes::station_named(&s.a, "IsoA");
+    s.a.construct_all();
+
+    let l_brk = s.a.new_line_id();
+    assert_eq!(s.a.set_line_with_trains(l_brk, &[s.west, s.east], 4, 2, 1, 30.0, 180.0, 0, 0, "Break".into()), 0, "{}", s.a.issues());
+    let l_ctrl = s.a.new_line_id();
+    assert_eq!(s.a.set_line_with_trains(l_ctrl, &[s.west, s.east], 4, 2, 1, 30.0, 180.0, 0, 0, "Ctrl".into()), 0, "{}", s.a.issues());
+
+    let info_row = |a: &TrackApi, id: u32| -> Vec<f64> {
+        a.lines_info()
+            .chunks_exact(LINE_INFO_STRIDE)
+            .find(|c| c[0] as u32 == id)
+            .expect("line row")
+            .to_vec()
+    };
+
+    let before = info_row(&s.a, l_brk);
+    assert_eq!((before[2], before[3], before[4]), (1.0, 1.0, 0.0), "line starts running");
+
+    s.a.set_answer_first(true);
+
+    // 1. Routeless stop click on a running line while answered-first: owed, not running, broken, no run rows, empty path.
+    assert_eq!(s.a.toggle_stop(l_brk, iso_a), 0, "{}", s.a.issues());
+    assert!(s.a.owes(), "click leaves service work owed");
+    let owed = info_row(&s.a, l_brk);
+    assert_eq!(owed[2], 0.0, "broken line ok must be 0 while owed");
+    assert_eq!(owed[3], 0.0, "broken line running must be 0 while owed");
+    assert_eq!(owed[4], 1.0, "broken line broken flag must be 1 while owed");
+    assert!(s.a.line_run_rows(l_brk).is_empty(), "broken line has no run rows while owed");
+    assert!(s.a.line_path(l_brk).is_empty(), "broken line path is empty");
+    assert!(s.a.line_stops(l_brk).contains(&iso_a), "iso_a kept in stops");
+
+    // 2. Settled row is identical to the owed row.
+    assert!(s.a.settle_owed(), "settle_owed processes the owed work");
+    let settled = info_row(&s.a, l_brk);
+    assert_eq!(settled, owed, "owed lines_info row must equal settled row");
+
+    // 3. Control: routable stop click on another running line keeps ok 1, running 1 while owed.
+    assert_eq!(s.a.toggle_stop(l_ctrl, s.mid), 0, "{}", s.a.issues());
+    assert!(s.a.owes(), "control click leaves service work owed");
+    let ctrl = info_row(&s.a, l_ctrl);
+    assert_eq!((ctrl[2], ctrl[3], ctrl[4]), (1.0, 1.0, 0.0), "routable line stays running while owed");
 }

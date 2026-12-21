@@ -9,9 +9,10 @@ use super::super::net::{
 use super::super::params::*;
 use super::blocks::{self, DecodeCtx};
 use super::{
-    file_tracks, is_newer_magic, is_old_model, join_in, tracks_in, where_on, BLOCKS, R, BODY_LEVEL,
-    CONNS_BODY_LEVEL, CONNS_ID_BIT, FIFTHS_BODY, LAID_BODY_LEVEL, LEVEL, MAGIC_TWT7, NEWER_FORMAT, OFFSET_BODY_LEVEL,
-    OLD_CROSSOVER_KMH, OPEN_BIT, OPEN_BODY_LEVEL, PART_STEP, PURPOSE_BODY_LEVEL, SET_BIT, SET_BODY_LEVEL, WAYS_BODY_LEVEL, XO_BODY_LEVEL,
+    file_tracks, is_newer_magic, is_old_model, join_in, tracks_in, where_on, BLOCKS, R, BODY_LEVEL, BRANCH_BIT,
+    BRANCH_BODY_LEVEL, CONNS_BODY_LEVEL, CONNS_ID_BIT, FIFTHS_BODY, LAID_BODY_LEVEL, LEVEL, MAGIC_TWT7, NEWER_FORMAT,
+    OFFSET_BODY_LEVEL, OLD_CROSSOVER_KMH, OPEN_BIT, OPEN_BODY_LEVEL, PART_STEP, PURPOSE_BODY_LEVEL, SET_BIT,
+    SET_BODY_LEVEL, WAYS_BODY_LEVEL, XO_BODY_LEVEL,
 };
 
 /// Decode into a fresh network (dense ids). Derive with `TrackWorld::new`.
@@ -68,7 +69,7 @@ pub(super) fn decode_read_at(bytes: &[u8], level: u32) -> Result<(Network, usize
     net.conns_old = level < super::STORED_JOINS_LEVEL;
     net.links_old = level < super::LINKED_ENDS_LEVEL;
     let n_lines = r.ux()?;
-    let (mut dead_node, mut dead_edge) = (None, None);
+    let mut dead_node = None;
     for _ in 0..n_lines {
         let id = net.alloc_line();
         let name = r.s()?;
@@ -105,9 +106,9 @@ pub(super) fn decode_read_at(bytes: &[u8], level: u32) -> Result<(Network, usize
         }
         net.load_table.lines.resize_with((id as usize + 1).max(net.load_table.lines.len()), Default::default);
         net.load_table.lines[id as usize].picks = saved_picks;
-        let path = path_in(&mut r, &mut net, n_edges, &mut dead_edge, spans, &mut unknown)?;
+        let (mut path, path_gone) = path_in(&mut r, &net, n_edges, spans, &mut unknown)?;
         // T-3954: the return run the line keeps (body level 2)
-        let back = if spans && r.u()? == 1 {
+        let (mut back, back_gone) = if spans && r.u()? == 1 {
             let mut stops = vec![];
             let mut prev = 0i64;
             for _ in 0..r.u()? {
@@ -115,11 +116,15 @@ pub(super) fn decode_read_at(bytes: &[u8], level: u32) -> Result<(Network, usize
                 let s = prev as u32;
                 stops.push(if (s as usize) < n_nodes { s } else { *dead_node.get_or_insert_with(|| net.alloc_node()) });
             }
-            let path = path_in(&mut r, &mut net, n_edges, &mut dead_edge, true, &mut unknown)?;
-            Some(super::super::net::RoutedBack { stops, path })
+            let (bpath, gone) = path_in(&mut r, &net, n_edges, true, &mut unknown)?;
+            (Some(super::super::net::RoutedBack { stops, path: bpath }), gone)
         } else {
-            None
+            (None, false)
         };
+        if path_gone || back_gone {
+            path.clear();
+            back = None;
+        }
         net.set_line(
             id,
             Some(LineData {
@@ -245,6 +250,7 @@ fn read_old_body(bytes: &[u8], r: &mut R, unknown: &mut usize) -> Result<(Networ
         _ => FrameKind::Equirect,
     };
     let mut net = Network::new_in(kind, f(4), f(12), false);
+    net.unmarked_branches = true;
     net.right_hand = r.u()? == 1;
     let n_nodes = r.ux()?;
     let (mut px, mut py) = (0.0, 0.0);
@@ -301,31 +307,36 @@ fn read_old_body(bytes: &[u8], r: &mut R, unknown: &mut usize) -> Result<(Networ
 /// as unread, so the game refuses the save as newer rather than lose it.
 /// `path_out`'s path. A slot the piece has no track in counts as unread. Without slots (body level 1, TWT4-6) an
 /// entry runs on the first track of its piece that runs its way (`Network::entry_for`).
-fn path_in(r: &mut R, net: &mut Network, n_edges: usize, dead_edge: &mut Option<u32>, spans: bool, unknown: &mut usize) -> Result<Vec<PathEntry>, String> {
+fn path_in(r: &mut R, net: &Network, n_edges: usize, spans: bool, unknown: &mut usize) -> Result<(Vec<PathEntry>, bool), String> {
     let mut path = vec![];
+    let mut gone = false;
     let mut prev = 0i64;
     for _ in 0..r.u()? {
         let v = r.i()?;
         prev += v >> 1;
         let e = prev as u32;
         let live = (e as usize) < n_edges;
-        let e = if live { e } else { *dead_edge.get_or_insert_with(|| net.alloc_edge()) };
         let dir = (v & 1) as u32;
-        let p = if spans {
+        if spans {
             let x = r.u()?;
             let (slot, part) = ((x % PART_STEP).checked_sub(1), x / PART_STEP);
             let n = if live { net.edge_recs[e as usize].n() as u64 } else { 0 };
             if slot.map_or(live, |s| s >= n) || part >= MAX_PARTS as u64 {
                 *unknown += 1;
             }
-            let part = if part < MAX_PARTS as u64 { part as u32 } else { 0 };
-            net.span_entry(super::super::compile::TrackSpan { piece: e, slot: slot.filter(|&s| s < n).map(|s| s as u8), part, dir: dir as u8 })
+            if live {
+                let part = if part < MAX_PARTS as u64 { part as u32 } else { 0 };
+                path.push(net.span_entry(super::super::compile::TrackSpan { piece: e, slot: slot.filter(|&s| s < n).map(|s| s as u8), part, dir: dir as u8 }));
+            } else {
+                gone = true;
+            }
+        } else if live {
+            path.push(net.entry_for(e, dir));
         } else {
-            net.entry_for(e, dir)
-        };
-        path.push(p);
+            gone = true;
+        }
     }
-    Ok(path)
+    Ok((path, gone))
 }
 
 type OldLinks = Vec<(u32, usize, usize, u16)>;
@@ -341,6 +352,7 @@ fn read_body(bytes: &[u8], r: &mut R, unknown: &mut usize, body: &mut u32) -> Re
     let kind = FrameKind::from_u8(r.u()? as u8).ok_or("bad frame")?;
     let mut net = Network::new_in(kind, f(4), f(12), false);
     net.unmarked_crossovers = level < XO_BODY_LEVEL;
+    net.unmarked_branches = level < BRANCH_BODY_LEVEL;
     net.right_hand = r.u()? == 1;
     let n_nodes = r.ux()?;
     let (mut px, mut py) = (0.0, 0.0);
@@ -448,7 +460,7 @@ fn read_body(bytes: &[u8], r: &mut R, unknown: &mut usize, body: &mut u32) -> Re
             *unknown += 1;
             TrackKind::Regular
         });
-        let (mut read, mut joins, mut planned, mut held, mut ids, mut sets, mut opens, mut offs) = (vec![], vec![], vec![], vec![], vec![], vec![], vec![], vec![]);
+        let (mut read, mut joins, mut planned, mut held, mut ids, mut sets, mut opens, mut branches, mut offs) = (vec![], vec![], vec![], vec![], vec![], vec![], vec![], vec![], vec![]);
         // body level 4 (T-4031): with the bundle's flag bit 8, each track's joins follow its varint; before, single
         // track's two were in the flags' bits 8-11. Body level 5 (T-4085): their bit 4, the track still in the blueprint;
         // body level 6 (T-4520): their bit 5, a constructed track held running both ways; body level 7 (T-4067): bits 6
@@ -494,7 +506,8 @@ fn read_body(bytes: &[u8], r: &mut R, unknown: &mut usize, body: &mut u32) -> Re
             held.push(level >= 6 && j >> 5 & 1 != 0);
             sets.push(level >= SET_BODY_LEVEL && j >> SET_BIT & 1 != 0);
             opens.push(if level >= OPEN_BODY_LEVEL { ((j >> OPEN_BIT) & 3) as u8 } else { 0 });
-            if j >> match level { 0..=4 => 4, 5 => 5, 6 => 6, l if l < CONNS_BODY_LEVEL as u64 => CONNS_ID_BIT, l if l < SET_BODY_LEVEL => CONNS_ID_BIT + 2, l if l < OPEN_BODY_LEVEL => SET_BIT + 1, _ => OPEN_BIT + 2 } != 0 || p && !built {
+            branches.push(if level >= BRANCH_BODY_LEVEL { [(j >> BRANCH_BIT) & 1 != 0, (j >> (BRANCH_BIT + 1)) & 1 != 0] } else { [false; 2] });
+            if j >> match level { 0..=4 => 4, 5 => 5, 6 => 6, l if l < CONNS_BODY_LEVEL as u64 => CONNS_ID_BIT, l if l < SET_BODY_LEVEL => CONNS_ID_BIT + 2, l if l < OPEN_BODY_LEVEL => SET_BIT + 1, l if l < BRANCH_BODY_LEVEL => OPEN_BIT + 2, _ => BRANCH_BIT + 2 } != 0 || p && !built {
                 *unknown += 1;
             }
             if v >> 2 & 3 != 0 && !purpose {
@@ -576,6 +589,16 @@ fn read_body(bytes: &[u8], r: &mut R, unknown: &mut usize, body: &mut u32) -> Re
         }
         if crossover {
             tracks.mark_crossover();
+        }
+        if let Some(&b) = branches.first() {
+            for end in 0..2 {
+                if b[end] {
+                    tracks.mark_branch(end, true);
+                }
+            }
+        }
+        if branches.iter().skip(1).any(|b| b[0] || b[1]) {
+            *unknown += 1;
         }
         if a < 0 || b < 0 || a as usize >= n_nodes || b as usize >= n_nodes {
             return Err("bad edge".into());

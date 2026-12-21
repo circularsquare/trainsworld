@@ -4,9 +4,12 @@ import { useEffect, useLayoutEffect, useRef, useState } from "preact/hooks";
 import { ask, type AskRow, stopRowAdd, legacyPromptPending, lineDraft, loadChanges, loopTap, platformButtons, selection, tool, trackGhostRefusal, viaTap, VIDEO } from "../game/ui";
 import { edit, linesByNum, notice, say, stationNames, stationsById, stationsByNum, stopLabel, world } from "../game/world";
 import { choosing, startup } from "../game/loading";
+import { INVARIANTS_ON } from "../game/runtimeInvariants";
+import { InvariantPill } from "./InvariantPill";
 import { savesOpen } from "./SavesPanel";
 import { cancelLink, fromBusStop, joining, linking } from "../game/links";
 import { live } from "../map/live";
+import { reachOn, pinned, calculating, readout } from "../map/trackReach";
 import { clickColour, clickMode, type ClickMode } from "./ToolBar";
 import { busDraft } from "../map/busDraw";
 import { ferryDraft } from "../map/ferryDraw";
@@ -128,7 +131,8 @@ function Notice() {
   const looping = loopTap.value;
   const viaing = viaTap.value;
   const rowAdd = tl === "line" && stopRowAdd.value?.mode === "rail" && stopRowAdd.value.line === draft.line ? stopRowAdd.value : null;
-  const hint = looping ? t("toolNotes.loopTap", { what: tl === "bus" ? "point" : tl === "ferry" ? "port" : "stop" }) // i18n-ignore (select values)
+  const hint = reachOn.value ? (pinned.value ? readout.value : t("toolNotes.reachHint", { touch }))
+    : looping ? t("toolNotes.loopTap", { what: tl === "bus" ? "point" : tl === "ferry" ? "port" : "stop" }) // i18n-ignore (select values)
     : viaing ? t("toolNotes.viaTap")
     : tl === "ferry" && stopRowAdd.value?.mode === "ferry" ? t("ferryDraw.addPortHint")
     : rowAdd ? (rowAdd.kind === "waypoint" ? t("toolNotes.exactWaypointHint", { touch }) : t("exactStops.addStopHint"))
@@ -152,7 +156,8 @@ function Notice() {
   // T-2284: what a click does now, first, by the mode's colour; the simple modes' words and a cross to leave
   const mode = clickMode.value;
   const linkFrom = linking.value;
-  const simple = mode === "point" ? t("toolNotes.addPoint", { touch })
+  const simple = reachOn.value ? (calculating.value ? t("toolNotes.calculatingReach") : t("toolNotes.reach"))
+    : mode === "point" ? t("toolNotes.addPoint", { touch })
     : mode === "passage" ? (fromBusStop(linkFrom) ? t("toolNotes.connection", { name: (world.value && stationNames(world.value).get(linkFrom.stop)) || t("world.busStop") })
     : joining(linkFrom) ? t("toolNotes.joining", { station: (world.value && stationsById(world.value).get(linkFrom.join)?.name) || t("toolNotes.aStation") })
     : t("toolNotes.passage", { name: (linkFrom !== null && world.value && stationsById(world.value).get(linkFrom)?.name) || t("toolNotes.aStation") })) : SIMPLE.has(mode) ? t("toolNotes.simple", { mode }) : mode === "fares" ? t("toolNotes.fareZones") : undefined;
@@ -288,6 +293,7 @@ export function ToolNotes() {
   return (
     <div id="tools">
       <AchievementToasts />
+      {INVARIANTS_ON && <InvariantPill />}
       {ask.value ? <Ask /> : <Notice />}
     </div>
   );

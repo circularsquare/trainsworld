@@ -236,7 +236,7 @@ impl TrackApi {
             let r = net.line_bus[line as usize].as_ref().unwrap();
             // A built route can still need BRT lanes or busways, but never stations added beside it.
             let stops = if r.built { vec![] } else { crate::track::bus::plan_route(net, line, r, false).stops.iter().filter_map(|s| s.station).collect() };
-            return Some((net.bus_busways(line, || net.busways()), stops, vec![line]));
+            return Some((net.bus_busways(line, || net.busways()).edges, stops, vec![line]));
         }
         // a ferry line: its route (free) and its ports (T-2193)
         if net.is_ferry(line) {
@@ -714,9 +714,9 @@ impl TrackApi {
 
 /// Track kept past a trimmed station's platform end (T-1161, T-5164): `split_plan` may snap a split up to
 /// 2 m toward a piece boundary, and `check_station` wants 1 m clear of the platform.
-pub(super) const STATION_TRIM_MARGIN_M: f64 = 4.0;
+pub(super) use crate::track::addtrack::STATION_TRIM_MARGIN_M;
 /// Minimum distance from a piece end or between two cuts: `SPLIT_ROOM` (5 m) + `split_plan`'s 2 m boundary snap.
-const CUT_MARGIN_M: f64 = 7.0;
+use crate::track::loops::CUT_ROOM_M as CUT_MARGIN_M;
 
 /// One piece targeted by the unified removal planner: its live edge id, the track slots to remove (sorted, deduped,
 /// non-empty), and `parts` (`None` = whole piece, `Some(ks)` = only those part indices between anchor stations).
@@ -1073,8 +1073,8 @@ impl TrackApi {
         }
 
         // Step 1: per-target forbidden cut zones and initial per-slot keep intervals.
-        let mut no_cuts: Vec<Vec<(f64, f64)>> = Vec::with_capacity(targets.len());
-        let mut keeps: Vec<Vec<Vec<(f64, f64)>>> = Vec::with_capacity(targets.len());
+        let mut sub_plans: Vec<Vec<SubPiece>> = Vec::with_capacity(targets.len());
+        let mut any_change = false;
         for t in targets {
             let e = t.edge;
             let len = net.edge_len[e as usize];
@@ -1094,7 +1094,7 @@ impl TrackApi {
             normalize_intervals(&mut nc, len);
 
             let plats = net.platforms_on(e, STATION_TRIM_MARGIN_M);
-            let mut slot_keeps = Vec::with_capacity(t.slots.len());
+            let mut rems = Vec::with_capacity(t.slots.len());
             for &slot in &t.slots {
                 let mut k = base_keep.clone();
                 for w in 0..2u32 {
@@ -1109,48 +1109,15 @@ impl TrackApi {
                     }
                 }
                 normalize_against(&mut k, &nc, len);
-                slot_keeps.push(k);
+                rems.push(complement_intervals(&k, len));
             }
-            no_cuts.push(nc);
-            keeps.push(slot_keeps);
-        }
 
-        // Step 3: partition each target piece into sub-pieces with exact `drop` slot lists and valid split points.
-        let mut sub_plans: Vec<Vec<SubPiece>> = Vec::with_capacity(targets.len());
-        let mut any_change = false;
-        for (ti, t) in targets.iter().enumerate() {
-            let e = t.edge;
-            let len = net.edge_len[e as usize];
-            let rems: Vec<Vec<(f64, f64)>> = keeps[ti].iter().map(|k| complement_intervals(k, len)).collect();
-            let mut cuts: Vec<f64> = rems.iter().flat_map(|r| r.iter().flat_map(|&(a, b)| [a, b])).filter(|&s| s > 1e-6 && s < len - 1e-6).collect();
-            cuts.sort_by(f64::total_cmp);
-            cuts.dedup_by(|a, b| (*a - *b).abs() < 1e-6);
-            // Snap/shift any cut that falls on a ramp right past a platform slightly closer to the platform (staying >= 1.5 m clear)
-            let mut valid_cuts: Vec<f64> = vec![];
-            for c in cuts {
-                if let Some(&prev) = valid_cuts.last() {
-                    if c - prev < CUT_MARGIN_M {
-                        continue;
-                    }
-                }
-                if c < CUT_MARGIN_M || c > len - CUT_MARGIN_M {
-                    continue;
-                }
-                let picked = adjust_cut(net, e, c, &no_cuts[ti]);
-                if let Some(s) = picked {
-                    valid_cuts.push(s);
-                }
-            }
-            let mut bounds = Vec::with_capacity(valid_cuts.len() + 2);
-            bounds.push(0.0);
-            bounds.extend(&valid_cuts);
-            bounds.push(len);
+            let bounds = removal_bounds(net, e, &rems, &nc, len);
             let mut subs: Vec<SubPiece> = vec![];
             for w in bounds.windows(2) {
-                let mid = (w[0] + w[1]) / 2.0;
                 let mut drop: Vec<u8> = vec![];
                 for (si, &slot) in t.slots.iter().enumerate() {
-                    if rems[si].iter().any(|&(a, b)| mid > a && mid < b) {
+                    if rems[si].iter().any(|&(a, b)| a <= w[0] && w[1] <= b) {
                         drop.push(slot);
                     }
                 }
@@ -1409,12 +1376,12 @@ fn is_staying_node_station(net: &Network, m: u32, removed: &[u32]) -> bool {
 }
 
 fn node_station_span(net: &Network, m: u32, len: f64, which: u32) -> (f64, f64) {
-    let keep = (net.platform_reach(m) + STATION_TRIM_MARGIN_M).min(len);
+    let keep = net.station_box_reach(m).min(len);
     if which == 0 { (0.0, keep) } else { ((len - keep).max(0.0), len) }
 }
 
 fn anchor_station_span(net: &Network, m: u32, mid: f64, len: f64) -> (f64, f64) {
-    let r = net.platform_len(m) as f64 / 2.0 + STATION_TRIM_MARGIN_M;
+    let r = net.station_box_reach(m);
     ((mid - r).max(0.0), (mid + r).min(len))
 }
 
@@ -1447,7 +1414,7 @@ fn node_station_has_slot(net: &Network, m: u32, e: u32, which: u32, slot: u8) ->
 }
 
 fn requested_intervals(net: &Network, e: u32, len: f64, anchors: &[(u32, f64)], parts: Option<&[u32]>) -> Vec<(f64, f64)> {
-    let margin = |m| if net.host_at(m, e).is_some() { 0.0 } else { net.platform_len(m) as f64 / 2.0 + STATION_TRIM_MARGIN_M };
+    let margin = |m| if net.host_at(m, e).is_some() { 0.0 } else { net.station_box_reach(m) };
     let Some(ks) = parts else { return vec![(0.0, len)] };
     let n = anchors.len() as u32;
     let mut out = vec![];
@@ -1487,11 +1454,58 @@ fn complement_intervals(intervals: &[(f64, f64)], len: f64) -> Vec<(f64, f64)> {
     out
 }
 
+/// All slots share splits. Close removal starts can move right together, ends left together.
+/// A sub-piece goes only where the whole of it fits the slot's requested removal.
+pub(super) fn removal_bounds(net: &Network, e: u32, rems: &[Vec<(f64, f64)>], no_cut: &[(f64, f64)], len: f64) -> Vec<f64> {
+    let mut cuts: Vec<_> = rems.iter().flatten().flat_map(|&(a, b)| [(a, true), (b, false)])
+        .filter(|&(c, _)| c > 0.0 && c < len).collect();
+    cuts.sort_by(|a, b| a.0.total_cmp(&b.0).then(a.1.cmp(&b.1)));
+    cuts.dedup();
+    let mut bounds = vec![0.0];
+    let mut last_start = false;
+    for (mut c, start) in cuts {
+        let prev = *bounds.last().unwrap();
+        if c - prev < CUT_MARGIN_M {
+            if !start {
+                last_start = false;
+                continue;
+            }
+            if c <= prev {
+                continue;
+            }
+            if last_start {
+                bounds.pop();
+            } else {
+                c = prev + CUT_MARGIN_M;
+                // Spacing the slots' cuts can push this start into another station's protected span.
+                for &(a, b) in no_cut {
+                    if c > a && c < b {
+                        c = b;
+                    }
+                }
+            }
+        }
+        if c > len - CUT_MARGIN_M {
+            break;
+        }
+        let min = *bounds.last().unwrap() + CUT_MARGIN_M;
+        let picked = crate::track::addtrack::adjust_cut(net, e, c, |x| {
+            (if start { x > c } else { x < c }) && x >= min && x <= len - CUT_MARGIN_M
+                && !no_cut.iter().any(|&(a, b)| x > a && x < b)
+        }).unwrap_or(c);
+        bounds.push(picked);
+        last_start = start;
+    }
+    bounds.push(len);
+    bounds
+}
+
 fn normalize_intervals(v: &mut Vec<(f64, f64)>, len: f64) {
     v.retain(|&(a, b)| b > a + 1e-6);
     for (a, b) in v.iter_mut() {
-        *a = a.clamp(0.0, len);
-        *b = b.clamp(0.0, len);
+        // A short keep across a joint needs a legal cut just as much as a short gap beside it.
+        *a = a.clamp(0.0, (len - CUT_MARGIN_M).max(0.0));
+        *b = b.clamp(CUT_MARGIN_M.min(len), len);
         if *a < CUT_MARGIN_M {
             *a = 0.0;
         }
@@ -1534,25 +1548,4 @@ fn normalize_against(keep: &mut Vec<(f64, f64)>, no_cut: &[(f64, f64)], len: f64
         keep.extend(add);
         normalize_intervals(keep, len);
     }
-}
-
-fn adjust_cut(net: &Network, e: u32, s: f64, no_cut: &[(f64, f64)]) -> Option<f64> {
-    if net.split_plan(e, s).is_ok() {
-        return Some(s);
-    }
-    // If a ramp begins just past the 4 m stub, try pulling up to 2.5 m toward the platform while staying > 1 m clear.
-    for delta in [1.0, 2.0, 2.5] {
-        for cand in [s - delta, s + delta] {
-            if cand < 5.0 || cand > net.edge_len[e as usize] - 5.0 {
-                continue;
-            }
-            if no_cut.iter().any(|&(na, nb)| cand > na + 2.5 && cand < nb - 2.5) {
-                continue;
-            }
-            if net.split_plan(e, cand).is_ok() {
-                return Some(cand);
-            }
-        }
-    }
-    Some(s)
 }

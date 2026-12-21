@@ -116,8 +116,12 @@ export function lineClick(tk: Tools, e: MapMouseEvent) {
 /** T-4929: the track under the pointer a waypoint could go on: its piece, the track of it in `slot` (0 on single track) and
  * the share of the way along the piece */
 export function viaTrack(tk: Tools, px: number, py: number): { edge: number; slot: number; at: number } | null {
+  return tk.stops?.hasLine() ? trackPoint(tk, px, py) : null;
+}
+
+export function trackPoint(tk: Tools, px: number, py: number, skipBusways = false) {
   const w = clickWorld(), n = tk.pickNet, at = pointerLocal(tk.overlay, px, py);
-  if (!tk.stops?.hasLine() || !w || !n || !at) return null;
+  if (!w || !n || !at) return null;
   // each track as drawn, within the pointer's usual reach of it (`snap` measures from a piece's centre line, which an
   // outer track of 3 or 4 is further than that from)
   const unit = at[2] / 1.25, laneOffPx = tk.overlay.renderer.laneOffPx;
@@ -126,7 +130,7 @@ export function viaTrack(tk: Tools, px: number, py: number): { edge: number; slo
   let best = Infinity, hit: { edge: number; slot: number; at: number } | null = null;
   for (const { edge } of edgesNear(n, at[0], at[1], reach) ?? [...n.edgePts.keys()].map((edge) => ({ edge }))) {
     const e = byId.get(edge), pts = n.edgePts.get(edge);
-    if (!e || !pts || pts.length < 6) continue;
+    if (!e || (skipBusways && e.kind === 4) || !pts || pts.length < 6) continue;
     const r = railHit(pts, e, at[0], at[1], unit, laneOffPx);
     if (!r || r.px > TRACK_EDGE_PX || r.px >= best) continue;
     best = r.px;
@@ -261,7 +265,7 @@ function addExactStopAfter(tk: Tools, id: number, after: RailAddPosition, statio
     if (a.ok) stopEdited(tk, id);
     else if (!a.crossoverOffer) {
       tk.stops?.clearHot();
-      say(a.issues.length ? refusalText(op, a.issues) : tr("stopMarkers.platNoRoute"), true);
+      say(a.issues.length ? refusalText(op, a.issues) : tr("tools.stopFailed"), true);
     }
   };
   void queueStopEdit(go).catch(() => {
@@ -317,11 +321,10 @@ export function platformStop(tk: Tools, station: number, side: number, place: nu
     const op: EditOp = { op: "platformStop", line: id, station, side, place, autoFast: tk.autoFast(id) };
     const a = await edit(op, true, false, "rows", game);
     if (game !== gameStamp.peek()) return;
-    if (a.ok) stopEdited(tk, id);
-    // T-5237: in the platform's words, as its hover gives them (`StopMarkers.platWhy`): the station is on the line
+    if (a.ok) stopEdited(tk, id, a.clickTier, station);
     else if (!a.crossoverOffer) {
       tk.stops?.clearHot();
-      say(a.issues.every((k) => k === "LinePath" || k === "InsertStop") ? tr("stopMarkers.platNoRoute") : refusalText(op, a.issues), true); // i18n-ignore
+      say(a.issues.length ? refusalText(op, a.issues) : tr("tools.stopFailed"), true);
     }
   };
   void queueStopEdit(go).catch(() => {
@@ -330,10 +333,11 @@ export function platformStop(tk: Tools, station: number, side: number, place: nu
 }
 
 /** A stop edit of line `id` is in the world: the line tool's stops follow, and a new line's type and colour. */
-function stopEdited(tk: Tools, id: number) {
+function stopEdited(tk: Tools, id: number, clickTier?: [number, number], station?: number) {
   if (tool.peek() === "line" && lineDraft.peek().line === id) {
     const latest = clickWorld()?.save.lines.find((l) => Number(l.id) === id);
     if (latest) lineDraft.value = { line: id, stops: latest.stops.map(Number) };
+    if (clickTier?.[0] === 4 && station !== undefined) tk.stops?.noteReversal(station, clickTier[1]);
   }
   tk.noteFast(id);
   void settleNewLineColour(id);
@@ -375,7 +379,7 @@ async function toggle(tk: Tools, station: number, id: number, game: number, refu
   // T-2766: answered once the world holds it, its network once the clicks stop
   const a = await edit(change, false, false, "rows", game);
   if (game !== gameStamp.peek()) return;
-  if (a.ok) stopEdited(tk, id);
+  if (a.ok) stopEdited(tk, id, a.clickTier, station);
   else {
     if (!a.crossoverOffer) {
       tk.stops?.clearHot();

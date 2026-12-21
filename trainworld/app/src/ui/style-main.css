@@ -282,7 +282,6 @@ a.btn { text-decoration: none; }
 .changelog-head { display: flex; align-items: baseline; gap: 8px; margin: 0 0 6px; font-size: 14px; }
 .changelog-head span { font-weight: 400; }
 section + section > .changelog-head { margin-top: 16px; }
-.changelog-sub { margin: 0 0 4px; font-size: 12px; font-weight: 600; }
 .changelog-list.changelog-rest, .changelog-areas.changelog-rest { margin-top: 10px; padding-top: 8px; border-top: 1px solid var(--rule); }
 .changelog-areas { display: flex; flex-direction: column; gap: 8px; }
 .changelog-sec { display: flex; align-items: center; gap: 5px; width: 100%; padding: 2px 0; border: 0; background: none;
@@ -731,6 +730,16 @@ html.no-blueprints .stn-label.plan { display: none; }
 .cpick-hex:focus { border-color: var(--accent); outline: 0; }
 .cpick-presets { display: grid; grid-template-columns: repeat(auto-fill, 24px); gap: 4px; }
 .cpick-presets .swatch { width: 24px; height: 24px; }
+.cpick-presets .swatch.add, .cpick-presets .swatch.rm {
+  display: grid; place-items: center; background: var(--bg); box-shadow: none;
+  color: var(--muted); font-size: 15px; line-height: 1;
+}
+.cpick-presets .swatch.add:hover:not(:disabled), .cpick-presets .swatch.rm:hover:not(:disabled) {
+  color: var(--text); border-color: var(--text);
+}
+.cpick-presets .swatch.rm.on { border-color: var(--accent); color: var(--accent); }
+.cpick-presets .swatch:disabled { opacity: 0.35; cursor: default; }
+.cpick-presets.removing .swatch:not(.add):not(.rm) { border-style: dashed; border-color: var(--accent); cursor: crosshair; }
 .callout { margin-top: 10px; padding: 8px 10px; background: var(--tint); border: 1px solid var(--accent);
            display: flex; flex-direction: column; gap: 6px; align-items: flex-start; }
 .callout.bad { background: var(--shade); border-color: var(--rule); }
@@ -779,6 +788,7 @@ html.no-blueprints .stn-label.plan { display: none; }
 /* T-732: what else is under a resting pointer, under the hover tag; its entries take clicks */
 .rest-list { z-index: 6; pointer-events: auto; padding: 1px 0; }
 .rest-entry { display: flex; gap: 5px; align-items: center; padding: 1px 4px; cursor: pointer; }
+.rest-entry > span:last-child { min-width: 0; overflow: hidden; text-overflow: ellipsis; }
 .rest-entry:hover { background: var(--tint); }
 /* a station's mark in the list, a small platform box */
 .rest-stn { flex: none; box-sizing: border-box; width: 16px; height: 10px;
@@ -787,6 +797,9 @@ html.no-blueprints .stn-label.plan { display: none; }
 .rest-bub { flex: none; box-sizing: border-box; width: 12px; height: 12px; margin: 0 2px; border-radius: 50%;
             border: 1.5px solid var(--map-ink); background: color-mix(in srgb, var(--map-ink) 15%, transparent); }
 .tag-facts { display: flex; flex-wrap: wrap; gap: 2px 8px; align-items: center; }
+/* keep a bullet + name row side by side inside narrow hover tags so the name wraps beside the bullet rather than below it */
+.tag-facts.tag-line-row { flex-wrap: nowrap; gap: 5px; }
+.tag-line-name { min-width: 0; overflow-wrap: anywhere; }
 /* a ridership circle's two parts in its tag (T-1448), each after a dot in its map colour */
 .tag-dot { flex: none; width: 9px; height: 9px; border-radius: 50%; }
 .tag-fact { display: inline-flex; flex: none; gap: 3px; align-items: center; white-space: nowrap; }

@@ -1244,10 +1244,10 @@ impl TrackApi {
         };
         let needs_clean = old_xos.iter().any(|&xo| self.is_blueprint_turnback(xo));
         if !needs_clean {
-            return self.run(base_op);
+            return self.run_answered(base_op);
         }
         let Ok(base_inv) = self.w.sketch(base_op.clone(), false) else {
-            return self.run(base_op);
+            return self.run_answered(base_op);
         };
         let mut sketched = vec![base_inv];
         let mut extra_ops: Vec<Op> = vec![];
@@ -1256,13 +1256,13 @@ impl TrackApi {
             self.w.unsketch(inv);
         }
         if extra_ops.is_empty() {
-            return self.run(base_op);
+            return self.run_answered(base_op);
         }
         let mut all = vec![base_op.clone()];
         all.extend(extra_ops);
-        let r = self.commit(Op::Batch(all), EditMode::free(false));
+        let r = self.run_answered(Op::Batch(all));
         if r != 0 {
-            return self.run(base_op);
+            return self.run_answered(base_op);
         }
         r
     }
@@ -1326,9 +1326,9 @@ pub(super) fn alt_ends_in(net: &Network, id: u32, ls: &crate::track::service::Li
             }
             emitted.push((pe, key));
             let (w0, w1) = if pe == e_stub {
-                if let Some(c) = net.platform_cover(station).into_iter().find(|c| c.piece == e_stub) {
+                if let Some((from, to)) = net.platform_extent(station, e_stub) {
                     let len = net.edge_len[e_stub as usize].max(1e-9);
-                    if stub_fwd { (c.from / len, 1.0) } else { (0.0, c.to / len) }
+                    if stub_fwd { (from / len, 1.0) } else { (0.0, to / len) }
                 } else {
                     (0.0, 1.0)
                 }

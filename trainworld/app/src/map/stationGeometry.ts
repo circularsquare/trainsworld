@@ -108,7 +108,7 @@ export function reversed(p: ArrayLike<number>): Float32Array | Float64Array {
 /**
  * T-4037: a station inside a piece (an anchor, no track end at it) as a node would have it: the piece's polyline `p`
  * (x, y, z triples) cut at the point nearest (x, y), as the two ways out of that point, towards the piece's b end
- * and towards its a end, both starting at (x, y).
+ * and towards its a end, both starting at that nearest point with its interpolated z.
  */
 export function waysThrough(p: ArrayLike<number>, x: number, y: number): [number[], number[]] {
   const n = Math.floor(p.length / 3);
@@ -120,8 +120,10 @@ export function waysThrough(p: ArrayLike<number>, x: number, y: number): [number
     const d = (p[i * 3] + t * dx - x) ** 2 + (p[i * 3 + 1] + t * dy - y) ** 2;
     if (d < best) [best, k, bt] = [d, i, t];
   }
+  const px = p[k * 3] + bt * (p[k * 3 + 3] - p[k * 3]);
+  const py = p[k * 3 + 1] + bt * (p[k * 3 + 4] - p[k * 3 + 1]);
   const z = p[k * 3 + 2] + bt * (p[k * 3 + 5] - p[k * 3 + 2]);
-  const toB: number[] = [x, y, z], toA: number[] = [x, y, z];
+  const toB: number[] = [px, py, z], toA: number[] = [px, py, z];
   for (let i = k + 1; i < n; i++) toB.push(p[i * 3], p[i * 3 + 1], p[i * 3 + 2]);
   for (let i = k; i >= 0; i--) toA.push(p[i * 3], p[i * 3 + 1], p[i * 3 + 2]);
   return [toB, toA];
@@ -404,25 +406,6 @@ export function spanBox(sh: PlatformShape, perM: number, span?: PlatformSpan | n
   return span ? { sh: shiftedPlatform(sh, span.off * perM), half: span.half * perM } : { sh, half: PLATFORM_HALF_M * perM };
 }
 
-/** The track either way from a point on a polyline (x, y, z triples): the stretch towards its end
- * and the stretch back to its start, each starting at the nearest point (the placement ghost's
- * `ways` for a station placed part way along an edge). */
-export function waysFrom(p: ArrayLike<number>, x: number, y: number): [Float32Array, Float32Array] {
-  const n = p.length / 3;
-  let bestD = Infinity, bestK = 0, bestT = 0;
-  for (let k = 0; k + 1 < n; k++) {
-    const dx = p[k * 3 + 3] - p[k * 3], dy = p[k * 3 + 4] - p[k * 3 + 1], l2 = dx * dx + dy * dy;
-    const t = l2 > 0 ? Math.max(0, Math.min(1, ((x - p[k * 3]) * dx + (y - p[k * 3 + 1]) * dy) / l2)) : 0;
-    const d = (p[k * 3] + t * dx - x) ** 2 + (p[k * 3 + 1] + t * dy - y) ** 2;
-    if (d < bestD) [bestD, bestK, bestT] = [d, k, t];
-  }
-  const px = p[bestK * 3] + bestT * (p[bestK * 3 + 3] - p[bestK * 3]), py = p[bestK * 3 + 1] + bestT * (p[bestK * 3 + 4] - p[bestK * 3 + 1]);
-  const fwd = [px, py, 0], back = [px, py, 0];
-  for (let k = bestK + 1; k < n; k++) fwd.push(p[k * 3], p[k * 3 + 1], p[k * 3 + 2]);
-  for (let k = bestK; k >= 0; k--) back.push(p[k * 3], p[k * 3 + 1], p[k * 3 + 2]);
-  return [new Float32Array(fwd), new Float32Array(back)];
-}
-
 /** Dots are this much wider in radius than T-189's (T-313, T-322). */
 const DOT_GROW = 1.65 * 0.8;
 /** Dot radius in CSS px, ordinary and transfer stations, times the size setting `scale` (T-4850); a dot also covers the lines through it. */
@@ -485,6 +468,8 @@ export interface StationStyle {
 /** T-3540 (Anita: "tram platform boxes shoudl be ... 30% less wide"): a tram stop's box, and so its
  * one-platform box (`oneBox`), is this share of a station's width. STATION_VS uses the same number. */
 export const TRAM_BOX = 0.7;
+/** T-2926: a tram stop's dot as a share of a station's. STATION_VS uses the same number via DOT_GLSL. */
+export const TRAM_DOT = 0.7;
 
 /** T-3332: a one-platform station's bulge is this share of the platform's half length each way (T-3615, Anita: "cover
  * the middle half of the length of the platform"), so it keeps its place against the box at every zoom.
@@ -509,6 +494,11 @@ const PLAIN_COVER = 0.6;
  * screen (T-553), so one stays legible from STATION_BOX_ZOOM to BOX_WIDTH_ZOOM. */
 export function boxHalfPxAtBoxZoom(st: Pick<StationStyle, "boxLinePx" | "boxRingPx">) {
   return BOX_NARROW * (0.5 * PLAIN_COVER * st.boxLinePx + st.boxRingPx + 1);
+}
+
+/** A dot covers a plain line through it as drawn now, CSS px (not a wider traffic line, T-239). */
+export function dotCoverPx(st: Pick<StationStyle, "linePx" | "ringPx">) {
+  return 0.5 * PLAIN_COVER * st.linePx + st.ringPx + 1;
 }
 
 /** How wide a box is on the ground, local units: the fixed width above, or the platform's true
@@ -561,6 +551,7 @@ export interface StationShape {
   /** T-3332: a one-platform station's bulge, a second box in the shape's frame: its middle across, half
    * length and half width (the box's `halfWidth` plus half its depth) */
   bulge?: { cy: number; hl: number; hw: number };
+  room?: { hl: number; hw: number };
 }
 
 /** A shape's centre line in its own frame, PLATFORM_POINTS points: `pts`, or a straight line along it. */
@@ -617,8 +608,6 @@ export function stationShape(x: number, y: number, sh: PlatformShape, halfWidth:
   const hw = (pos + neg) / 2, shift = (pos - neg) / 2;
   // T-5891: a one-platform station (`one` its platform's side, 1 or -1) has a bulge on that side, as STATION_VS draws it
   const depth = st.boxes && one ? 2 * ONE_BULGE_SHARE * halfWidth * perLoc : 0;
-  // a dot covers a plain line through it as drawn now (not a wider traffic line, T-239)
-  const cover = 0.5 * PLAIN_COVER * st.linePx + st.ringPx + 1;
   // the track's own line along the platform (T-254), in the frame at its middle
   const line = platformPoints(sh), pts = new Float32Array(2 * PLATFORM_POINTS);
   let total = 2 * len;
@@ -634,8 +623,9 @@ export function stationShape(x: number, y: number, sh: PlatformShape, halfWidth:
     x: cx, y: cy, ux, uy, nx, ny,
     halfLength,
     halfWidth: hw, shift,
-    dot: st.boxes ? 0 : Math.max(st.radius[transfer ? 1 : 0], cover),
+    dot: st.boxes ? 0 : Math.max(st.radius[transfer ? 1 : 0] * (kind.flags & ST_TRAM ? TRAM_DOT : 1), dotCoverPx(st)),
     ...(st.boxes ? { pts } : {}),
+    ...(st.boxes && kind.flags & ST_ROOM ? { room: roomSize(perLoc, mPx, st) } : {}),
     ...(depth ? { bulge: { cy: one * 0.5 * depth, hl: ONE_BULGE_K * halfLength, hw: hw + 0.5 * depth } } : {}),
   };
 }
@@ -645,13 +635,13 @@ export function stationShape(x: number, y: number, sh: PlatformShape, halfWidth:
  * unit. A pick skips a station whose node is further than this plus its line's reach (T-724). */
 export function stationReachPx(st: StationStyle, halfWidth: number, perLoc: number): number {
   const hw = Math.max(boxHalfLoc(st, halfWidth) * perLoc, boxHalfPxAtBoxZoom(st));
-  return 2 * Math.max(hw, st.radius[0], st.radius[1], 0.5 * PLAIN_COVER * st.linePx + st.ringPx + 1);
+  return 2 * Math.max(hw, st.radius[0], st.radius[1], dotCoverPx(st));
 }
 
 /** Screen-space CSS px margin beyond a station's ground AABB (platform + 4x halfWidth) for view culling and picking. */
 export function stationMarginPx(st: StationStyle, padding = 0): number {
   if (!st.boxes) {
-    const dotMax = Math.max(st.radius[0], st.radius[1], 0.5 * PLAIN_COVER * st.linePx + st.ringPx + 1);
+    const dotMax = Math.max(st.radius[0], st.radius[1], dotCoverPx(st));
     return Math.ceil(dotMax + padding + 16);
   }
   const minHw = Math.max(boxHalfPxAtBoxZoom(st), st.ringPx + 4);
@@ -737,6 +727,12 @@ float boxSidePx(float truePx, float perLoc, float mPx, int flags, int side, bool
   return max(truePx + openReachPx - rim, (flags & ${ST_OPEN_BOTH}) == ${ST_OPEN_BOTH} ? normal : 0.0);
 }
 `;
+export const DOT_GLSL = `
+float dotRadius(int flags, vec2 radius, float line, float ring, float pixel) {
+  float r = ((flags & 1) != 0 ? radius.y : radius.x) * ((flags & ${ST_TRAM}) != 0 ? ${TRAM_DOT.toFixed(2)} : 1.0);
+  return max(r, ${(0.5 * PLAIN_COVER).toFixed(2)} * line + ring + pixel);
+}
+`;
 /** The annex joined to a box (T-1416): the waiting room. */
 export const ANNEX_ROOM = 1;
 /** A terminal's box end where the track ends is a dark bar this many rims thick (T-1416, T-1527), a
@@ -745,10 +741,41 @@ export const TERMINAL_CAP = 2.5, TERMINAL_EAR = 1.5;
 /** An annex's inner edge lies this many rims inside the box's edge, so its white meets the box's
  * and the two read as one shape with one outline. */
 const ANNEX_SINK = 2;
+// Match the room on a plain 200 m platform even when the host box is wider or shorter.
+const ANNEX_HALF_M = 35, ANNEX_LEN_MIN = 1.2, ANNEX_LEN_MAX = 2.5;
+
+function roomSize(perLoc: number, mPx: number, st: StationStyle) {
+  const hw = boxSidePx(PLATFORM_HALF_M * mPx, perLoc, mPx, st, 0, ST_OPEN_NEG);
+  return { hw, hl: Math.min(Math.max(ANNEX_HALF_M * mPx, ANNEX_LEN_MIN * hw), ANNEX_LEN_MAX * hw) };
+}
+
+export const CENTRE_AT_GLSL = `
+vec2 centreAt(vec2 q[${PLATFORM_POINTS}], float t) {
+  float total = 0.0;
+  for (int i = 0; i < ${PLATFORM_POINTS - 1}; i++) total += distance(q[i + 1], q[i]);
+  float step = total / ${(PLATFORM_POINTS - 1).toFixed(1)};
+  if (step < 1e-6) return q[${PLATFORM_POINTS >> 1}];
+  float u = t / step + ${((PLATFORM_POINTS - 1) / 2).toFixed(1)};
+  int f = int(clamp(floor(u), 0.0, ${(PLATFORM_POINTS - 2).toFixed(1)}));
+  return mix(q[f], q[f + 1], u - float(f));
+}
+`;
+
+export const ANNEX_GLSL = `
+float annexHalfWidth(float perLoc, float mPx) {
+  return boxSidePx(${PLATFORM_HALF_M.toFixed(1)} * mPx, perLoc, mPx, 0, ${ST_OPEN_NEG}, true);
+}
+float annexHalfLength(float mPx, float hw) {
+  return clamp(${ANNEX_HALF_M.toFixed(1)} * mPx, ${ANNEX_LEN_MIN.toFixed(1)} * hw, ${ANNEX_LEN_MAX.toFixed(1)} * hw);
+}
+float annexOffset(float edge, float hw, float ring, float pixel) {
+  return edge + hw - ${ANNEX_SINK.toFixed(1)} * ring - pixel;
+}
+`;
 
 /** The point of a centre line (PLATFORM_POINTS points, evenly spaced along it) `t` along it from
- * its middle, straight on past its ends. As the station shader's `centreAt`. */
-function centreAt(q: ArrayLike<number>, t: number): [number, number] {
+ * its middle, straight on past its ends. As CENTRE_AT_GLSL's `centreAt`. */
+export function centreAt(q: ArrayLike<number>, t: number): [number, number] {
   let total = 0;
   for (let i = 0; i + 1 < PLATFORM_POINTS; i++) total += Math.hypot(q[i * 2 + 2] - q[i * 2], q[i * 2 + 3] - q[i * 2 + 1]);
   const step = total / (PLATFORM_POINTS - 1);
@@ -762,31 +789,26 @@ function centreAt(q: ArrayLike<number>, t: number): [number, number] {
  * room, a straight box joined to the platform's side at its middle. `flags`: the station's (ST_*);
  * `ring`: the rim, CSS px. */
 export function stationAnnexes(s: StationShape, flags: number, ring: number): { kind: number; shape: StationShape }[] {
-  if (s.dot > 0 || (flags & ST_ROOM) === 0) return [];
+  if (!s.room) return [];
   const q = shapePoints(s), m = PLATFORM_POINTS >> 1, qx = q[m * 2], qy = q[m * 2 + 1];
   let dx = q[m * 2 + 2] - q[m * 2 - 2], dy = q[m * 2 + 3] - q[m * 2 - 1];
   const dl = Math.hypot(dx, dy);
   [dx, dy] = dl > 1e-6 ? [dx / dl, dy / dl] : [1, 0];
   let nx = -dy, ny = dx;
   if (ny * ((flags & ST_FLIP) !== 0 ? 1 : -1) < 0) [nx, ny] = [-nx, -ny];
-  const hw = s.halfWidth, rl = Math.min(Math.max(0.35 * s.halfLength, 1.2 * hw), 2.5 * hw);
-  const out: { kind: number; shape: StationShape }[] = [];
-  for (const [kind, l, d, c] of [[ANNEX_ROOM, rl, hw, 0]]) {
-    // the box's edge on this side under the annex, at its nearest to the centre line
-    let edge = Infinity;
-    for (const t of [c - l, c, c + l]) {
-      const [px, py] = centreAt(q, t);
-      edge = Math.min(edge, (px - qx) * nx + (py - qy) * ny);
-    }
-    const off = edge + hw - ANNEX_SINK * ring - 1 + d;
-    const fx = qx + dx * c + nx * off, fy = qy + dy * c + ny * off;
-    out.push({ kind, shape: {
-      x: s.x + fx * s.ux + fy * s.nx, y: s.y + fx * s.uy + fy * s.ny,
-      ux: dx * s.ux + dy * s.nx, uy: dx * s.uy + dy * s.ny, nx: nx * s.ux + ny * s.nx, ny: nx * s.uy + ny * s.ny,
-      halfLength: l, halfWidth: d, shift: 0, dot: 0,
-    } });
+  const { hl, hw } = s.room;
+  let edge = Infinity;
+  for (const t of [-hl, 0, hl]) {
+    const [px, py] = centreAt(q, t);
+    edge = Math.min(edge, (px - qx) * nx + (py - qy) * ny);
   }
-  return out;
+  const off = edge + s.halfWidth + hw - ANNEX_SINK * ring - 1;
+  const fx = qx + nx * off, fy = qy + ny * off;
+  return [{ kind: ANNEX_ROOM, shape: {
+    x: s.x + fx * s.ux + fy * s.nx, y: s.y + fx * s.uy + fy * s.ny,
+    ux: dx * s.ux + dy * s.nx, uy: dx * s.uy + dy * s.ny, nx: nx * s.ux + ny * s.nx, ny: nx * s.uy + ny * s.ny,
+    halfLength: hl, halfWidth: hw, shift: 0, dot: 0,
+  } }];
 }
 
 /** A link's bridge (T-217, Anita: "if we manually link, this white shape should include a thin

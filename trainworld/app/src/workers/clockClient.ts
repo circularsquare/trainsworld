@@ -37,6 +37,7 @@ import { invariants, invariantsOn, stateViolations } from "../game/invariants";
 import type { WorldView } from "../game/types";
 import type { ClockLine, ClockState, CrossoverFinalize, CrossoverOffer, EditOp, ClockDelivery, FromClock, MapPatch, MoneyPatch, MoneyState, NetworkSnapshot, PiInput, RoadStationAt, RouteAsk, StationAt, ToClock } from "./protocol";
 import { applyPatch, sameValueDeep } from "./valuePatch";
+import { applyLedgerChanges, withLedgers } from "./ledgerStore";
 import { ChargeShareTracker } from "./clockShares";
 import { anchorVersion } from "../map/anchorVersion";
 import { mergeNet } from "../map/networkEval";
@@ -157,6 +158,8 @@ export interface EditAnswer {
   line?: number;
   /** a route's end node, for drawing on from it (T-418) */
   node?: number;
+  /** station node ids placed by addStation (`TrackApi.last_stations`) */
+  stations?: number[];
   /** pieces an edgesLevel left out (T-815) */
   skipped?: number;
   /** T-1447: a pasteClip's `TrackApi.last_paste` */
@@ -169,6 +172,8 @@ export interface EditAnswer {
   crossoverOffer?: CrossoverOffer;
   /** T-5223: why turning auto-space on moved no trains */
   autoSpaceWhy?: string;
+  /** T-7163: `[tier, node]` of the committed stop click (`TrackApi.last_click_tier`) */
+  clickTier?: [number, number];
 }
 
 /** T-5054: discard any pending manual crossover offer in the track model. */
@@ -364,6 +369,12 @@ export class ClockClient {
   unansweredSince(): number | null {
     return this.sent.values().next().value?.at ?? null;
   }
+  /** T-7172: fixed-word English description of the oldest unanswered clock message (game/figuresStopped.ts) */
+  unansweredWhat(): string {
+    const first = this.sent.values().next().value;
+    if (!first) return "nothing unanswered"; // i18n-ignore
+    return `unanswered ${first.what}${this.sent.size > 1 ? ", others waiting" : ""}`; // i18n-ignore
+  }
   private stations = new Newest<{ at: StationAt | RoadStationAt; platform: number }, [ok: boolean, issues: string[], cost: number, pick?: number[], way?: Float32Array, drawn?: { rails: Float32Array[]; offs: Float64Array }]>();
   private previews = new Newest<{ msg: (seq: number) => ToClock; ghostWaits: boolean }, [a: PreviewAnswer]>();
   private pickReads = new WeakMap<object, Newest<PickRequest, [Float64Array | null]>>();
@@ -373,8 +384,6 @@ export class ClockClient {
   /** the last game load: where it came from and whether its save was converted to the world frame
    * (T-308; read by `?debug=1` checks, the player is told nothing) */
   lastLoad: { from: "autosave" | "file" | "new"; converted: boolean } | null = null;
-  /** T-3933: the slot the last "loaded" named ("" for none): noted for a retry once the saves list shows it written */
-  private loadedInto = "";
   /** the renderer's hooks, set by main.ts */
   onState: (s: Pick<ClockState, "net" | "upTo" | "version" | "service" | "touched" | "effectiveAt" | "loadsFollow"> & { render: Pick<ClockState["render"], "phases" | "meta"> }) => void = () => {};
   /** T-2159: the network diagram's graph, while the diagram is shown (diagram/view.ts) */
@@ -572,8 +581,9 @@ export class ClockClient {
     this.startState = "failed";
     // A leave queued behind a failed start may never get a worker reply.
     const error = kind === "timeout" ? `${t("clockClient.startTimeout")} (${why})` : t("clockClient.cannotStart", { why }); // i18n-ignore: the reason is for the report
+    const report = kind === "timeout" ? `clock worker start timed out: ${why}` : `clock worker did not start: ${why}`; // i18n-ignore
     this.finishLeave(error);
-    loadCannotFinish(error, true);
+    loadCannotFinish(error, true, report);
   }
 
   constructor(cityId = HOME_CITY) {
@@ -733,8 +743,10 @@ export class ClockClient {
     const p = x.moneyPatch;
     if (p) {
       if (this.money?.serial !== p.base) return false;
-      // (a new record each time, as when it came whole)
-      x.money = p.patch ? applyPatch(this.money.m, p.patch) : { ...this.money.m };
+      // Read prior ledgers from `this.money.m` (not `applyPatch`'s output, which drops keys omitted by `p.keys`).
+      const prev = this.money.m;
+      const body = p.patch ? applyPatch(prev, p.patch) : prev;
+      x.money = withLedgers(body, applyLedgerChanges(prev, p.ledgers));
       this.money = { serial: p.serial, m: x.money };
       delete x.moneyPatch;
     } else if (x.money) this.money = { serial: x.moneySerial ?? NaN, m: x.money };
@@ -1196,7 +1208,6 @@ export class ClockClient {
         this.post({ kind: "autoCrossovers", on: display.peek().autoCrossovers });
         this.lastLoad = { from: msg.from, converted: !!msg.converted };
         noteLoad(msg.error ? "clock worker: game did not open" : `game open in clock worker (${msg.from})`); // i18n-ignore: diagnostics, not shown to players
-        this.loadedInto = msg.error ? "" : msg.slot ?? "";
         this.fitState = this.fitNext && msg.from !== "new" && !msg.error;
         this.fitNext = false;
         const opened = !msg.error && msg.reason !== "rebuilt";
@@ -1270,8 +1281,8 @@ export class ClockClient {
         saveSlotsState.value = { slots: msg.slots, active: msg.active, game: msg.game, writable: msg.writable, at: msg.at, reason: workerText(msg.reason), error: workerText(msg.error), backups: msg.backups, viewing: msg.viewing };
         lastSaved.value = msg.at;
         openingSlots(saveSlotsState.peek());
-        // T-3933: the slot a load that dies is opened again from: the one the game went into, once it is written
-        if (this.loadedInto && msg.active === this.loadedInto && msg.slots.some((s) => s.key === msg.active && !s.unreadable)) noteLoadSlot(msg.active);
+        // T-3933, T-7121: the slot a tab death reopens: the active slot once written (never a test page or viewed network)
+        if (!this.testPage && !msg.viewing && msg.active && msg.slots.some((s) => s.key === msg.active && !s.unreadable)) noteLoadSlot(msg.active);
         if (msg.at > 0 && !this.testPage) void keepStorage(); // T-1214: a slot is written
         // a test page does not make its slot the one the next page opens, until it changes (T-320)
         if (msg.active && ((!this.sawSlots && !this.testPage) || before.active !== msg.active)) {
@@ -1337,7 +1348,7 @@ export class ClockClient {
         // the world before and after this edit (patched click world or full state) say where its money went
         const sh = this.shares.onEdited(msg, msg.upTo, this.worldBefore, world.value);
         if (sh) this.post({ kind: "chargeShares", seq: sh.seq, ...chargeShares(sh.before, sh.after, sh.line, sh.paid) });
-        f?.({ ok: msg.ok, issues: msg.issues, charge: msg.charge, line: msg.line, node: msg.node, skipped: msg.skipped, early: msg.early, pasted: msg.pasted, crossovers: msg.crossovers, crossoverOffer: msg.crossoverOffer, autoSpaceWhy: msg.autoSpaceWhy });
+        f?.({ ok: msg.ok, issues: msg.issues, charge: msg.charge, line: msg.line, node: msg.node, stations: msg.stations, skipped: msg.skipped, early: msg.early, pasted: msg.pasted, crossovers: msg.crossovers, crossoverOffer: msg.crossoverOffer, autoSpaceWhy: msg.autoSpaceWhy, clickTier: msg.clickTier });
         break;
       }
       case "preview": {
@@ -1357,7 +1368,7 @@ export class ClockClient {
           if (msg.legs) this.toCurrentAnchor(msg.anchor, msg.legs, new Float32Array(0));
           if (msg.ramps) this.toCurrentAnchor(msg.anchor, new Float64Array(0), msg.ramps);
           if (msg.dots) this.toCurrentAnchor(msg.anchor, new Float64Array(0), msg.dots);
-          cb?.({ ok: msg.ok, cost: msg.cost, lengthM: msg.lengthM, mult: msg.mult, ground: msg.ground, issues: msg.issues, verts: msg.verts, pts: msg.pts, speeds: msg.speeds, lanes: msg.lanes, member: msg.member, offLine: msg.offLine, arc: msg.arc, marks: msg.marks, ways: msg.ways, slotWays: msg.slotWays, noFlyover: msg.noFlyover, legs: msg.legs, ramps: msg.ramps, dots: msg.dots, corners: msg.corners });
+          cb?.({ ok: msg.ok, cost: msg.cost, lengthM: msg.lengthM, mult: msg.mult, ground: msg.ground, issues: msg.issues, verts: msg.verts, pts: msg.pts, speeds: msg.speeds, lanes: msg.lanes, member: msg.member, offLine: msg.offLine, startRows: msg.startRows, arc: msg.arc, marks: msg.marks, ways: msg.ways, slotWays: msg.slotWays, noFlyover: msg.noFlyover, legs: msg.legs, ramps: msg.ramps, dots: msg.dots, corners: msg.corners });
         }, (q, cb) => this.ask(q.msg, cb, q.ghostWaits));
         break;
       }
@@ -1628,7 +1639,7 @@ export class ClockClient {
   }
 
   /** T-1007, dev server only (`?debug=1`, `tw.client.debugPanic`): make the track model panic. */
-  debugPanic(when: "now" | "read" | "afterEdit") {
+  debugPanic(when: Extract<ToClock, { kind: "debugPanic" }>["when"]) {
     if (import.meta.env.DEV) this.post({ kind: "debugPanic", when });
   }
 

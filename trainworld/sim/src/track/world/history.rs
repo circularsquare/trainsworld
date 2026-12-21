@@ -505,7 +505,7 @@ impl TrackWorld {
                 | Issue::NoLapBack { line }
                 | Issue::OneTrackStop { line, .. }
                 | Issue::TramTrack { line }
-                | Issue::PortStop { line } => lines.push(line),
+                | Issue::NoTrackStop { line, .. } => lines.push(line),
                 _ => {}
             }
         }
@@ -548,7 +548,7 @@ impl TrackWorld {
     pub(crate) fn sketch_ended(&mut self, op: Op) -> Result<Op, Vec<Issue>> {
         let (laid, _) = super::reroute::marked(&op);
         let (mut inv, mut t, mut der) = self.apply_and_derive_trial(op)?;
-        let _ = self.lay_joins(&[], &laid, false, false, &mut inv, &mut t, &mut der);
+        let _ = self.lay_joins(&[], &laid, None, false, false, &mut inv, &mut t, &mut der);
         Ok(inv)
     }
     /// T-5226: checked `sketch` that also computes, validates, and stores station spreads so sequential
@@ -558,7 +558,7 @@ impl TrackWorld {
         let again = op.clone();
         let plan = super::ops::plan_spread_edits(&self.net, &op);
         let (mut inv, mut t, mut der) = self.apply_and_derive_trial(op)?;
-        let spread_issues = self.apply_spread_updates(plan.clone(), &[], true, false, &mut inv, &mut t, &mut der);
+        let spread_issues = self.apply_spread_updates(plan.clone(), &[], None, true, false, &mut inv, &mut t, &mut der);
         if !spread_issues.is_empty() {
             self.unsketch(inv);
             return Err(spread_issues);
@@ -574,7 +574,7 @@ impl TrackWorld {
             return Err(added);
         }
         let (mut inv, mut t, mut der) = self.apply_and_derive_trial(again)?;
-        let _ = self.apply_spread_updates(plan, &[], true, false, &mut inv, &mut t, &mut der);
+        let _ = self.apply_spread_updates(plan, &[], None, true, false, &mut inv, &mut t, &mut der);
         Ok(inv)
     }
     #[cfg(feature = "track-api")]
@@ -676,23 +676,42 @@ impl TrackWorld {
         Ok((r, (inv, Rates { lines, rest_solved: (self.net.rest_solved, solved), ..Default::default() })))
     }
 
-    /// T-4272: an edit answered from what it touches (a station placed or track deleted on the map). Applied and checked
+    /// T-4272: an edit answered from what it touches (a station placed, track deleted, or a line deleted on the map). Applied and checked
     /// where it lands; it constructs nothing, so it charges for no construction (`run_free`'s price: the pieces a split
     /// or a join re-prices are no purchase), and the trains its services need are bought once they are worked out
-    /// (`settle_owed`), whatever the cash, so it is never refused for money. It goes on the undo history at once. One
-    /// that sets a line's trains, rates, rows or twin goes the whole way (`Local::Whole`), since what its services and
-    /// its undo read must be read before it applies. T-4442: the rest are owed together, those that can move a running
+    /// (`settle_owed`), whatever the cash, so it is never refused for money. It goes on the undo history at once. For each
+    /// line `op` names (`Op::Line` / `Op::RestoreLine`), its pre-apply rates and `Ahead` row are captured into `Owed::pre`
+    /// so the owed run settles identically to the whole path (T-6567). One that sets schedules or weekend rows goes the
+    /// whole way (`Local::Whole`). T-4442: the rest are owed together, those that can move a running
     /// line's trains too, so a click that comes before the train work of the one before has run, or between its pieces
     /// (`settle_owed_step`), never waits for it: they are worked out as one edit.
     pub fn commit_local(&mut self, op: Op) -> Result<Local, Vec<Issue>> {
+        fn op_line_ids(op: &Op, out: &mut Vec<u32>) {
+            match op {
+                Op::Line { id, .. } | Op::RestoreLine { id, .. } => {
+                    if !out.contains(id) {
+                        out.push(*id);
+                    }
+                }
+                Op::Batch(v) => v.iter().for_each(|o| op_line_ids(o, out)),
+                _ => {}
+            }
+        }
         debug_assert!(self.owed_rejoins(), "a click owed with train work it cannot begin again (`owed_rejoins`)");
+        let mut ids = vec![];
+        op_line_ids(&op, &mut ids);
+        let pre: Vec<(u32, PreLine)> = ids.into_iter().map(|l| {
+            let (had, keys, keys_rest) = self.ahead_row(l);
+            (l, PreLine { rates: self.line_rates_of(l), had, keys, keys_rest })
+        }).collect();
         let (inv, t, der, rows) = self.apply_checked(op, true)?;
-        if !t.schedules.is_empty() || !t.weekend.is_empty() || sets_rates(&self.net, &inv) {
+        if !t.schedules.is_empty() || !t.weekend.is_empty() {
             let _ = self.apply_and_derive(inv);
             return Ok(Local::Whole);
         }
         self.impact = rows;
         let trains = self.trains_read(&t, &der);
+        let sets = sets_rates(&self.net, &inv);
         let run = match &self.owed {
             Some(o) => o.run,
             None => {
@@ -700,7 +719,7 @@ impl TrackWorld {
                 self.runs
             }
         };
-        self.undo.push(Back { step: (inv, Rates { unknown: true, run, ..Default::default() }), again: None });
+        self.undo.push(Back { step: (inv, Rates { unknown: true, run, local: !trains && !sets, ..Default::default() }), again: None });
         self.redo.clear();
         let dirty = Dirty { edges: der.edges.clone(), nodes: der.nodes.clone(), crossings: der.crossings.clone(), ..Default::default() };
         match &mut self.owed {
@@ -708,20 +727,108 @@ impl TrackWorld {
                 merge_derived(&mut o.t, &mut o.der, t, der);
                 o.trains |= trains;
                 o.later += 1;
+                for (l, p) in pre {
+                    if !o.pre.iter().any(|e| e.0 == l) {
+                        o.pre.push((l, p));
+                    }
+                }
                 if let Some(p) = &mut o.part {
                     p.stale = true;
                 }
             }
-            None => self.owed = Some(Owed { t, der, first: self.undo.len() - 1, trains, later: 0, run, part: None, stored_stops: vec![] }),
+            None => self.owed = Some(Owed { t, der, from: OwedFrom::Click { first: self.undo.len() - 1 }, trains, later: 0, run, pre, part: None, stored_stops: vec![] }),
         }
         self.owed.as_mut().unwrap().reset_stops();
         // (no cost sums: it charges nothing, and an answer's costs are read by no one, as `settle_owed`'s)
         Ok(Local::Answered(EditResult::unpriced(dirty)))
     }
 
+    /// T-6560: an undo or redo of an edit marked `Rates::local` (changed nothing running trains read),
+    /// answered from what it touches without running services first; `Local::Whole` otherwise (nothing changed).
+    pub fn step_local(&mut self, redo: bool) -> Option<Result<Local, Vec<Issue>>> {
+        debug_assert!(self.owed.is_none(), "step_local with owed services");
+        if !redo {
+            self.drop_done_steps();
+        }
+        if redo {
+            let last = self.redo.last()?;
+            if !last.0.1.local || last.1 != self.undo.len() || !last.2.is_empty() {
+                return Some(Ok(Local::Whole));
+            }
+        } else {
+            let top = self.undo.last()?;
+            if top.again.is_some() {
+                return self.undo.iter().any(|b| b.again.is_none()).then_some(Ok(Local::Whole));
+            }
+            if !top.step.1.local {
+                return Some(Ok(Local::Whole));
+            }
+        }
+        let (op, back) = if redo { self.redo.pop()?.0 } else { self.undo.pop()?.step };
+        let (inv, t, der, _) = match self.apply_checked(op.clone(), false) {
+            Ok(x) => x,
+            Err(e) => {
+                if redo {
+                    self.redo.push(((op, back), self.undo.len(), vec![]));
+                } else {
+                    self.undo.push(Back { step: (op, back), again: None });
+                }
+                return Some(Err(e));
+            }
+        };
+        let whole = !t.schedules.is_empty() || !t.weekend.is_empty() || sets_rates(&self.net, &inv) || self.trains_read(&t, &der);
+        debug_assert!(!whole, "Rates::local set on a step that reads trains or sets schedules/rates");
+        if whole {
+            let _ = self.apply_and_derive(inv);
+            if redo {
+                self.redo.push(((op, back), self.undo.len(), vec![]));
+            } else {
+                self.undo.push(Back { step: (op, back), again: None });
+            }
+            return Some(Ok(Local::Whole));
+        }
+        self.impact.clear();
+        self.runs += 1;
+        let run = self.runs;
+        let inv_rates = Rates { unknown: true, run, local: true, ..Default::default() };
+        let from = if redo {
+            self.undo.push(Back { step: (inv, inv_rates), again: None });
+            OwedFrom::Redo { first: self.undo.len() - 1, back }
+        } else {
+            let at = self.redo.len();
+            self.redo.push(((inv, inv_rates), self.undo.len(), vec![]));
+            OwedFrom::Undo { at, back }
+        };
+        let dirty = Dirty { edges: der.edges.clone(), nodes: der.nodes.clone(), crossings: der.crossings.clone(), ..Default::default() };
+        self.owed = Some(Owed { t, der, from, trains: false, later: 0, run, pre: vec![], part: None, stored_stops: vec![] });
+        self.owed.as_mut().unwrap().reset_stops();
+        Some(Ok(Local::Answered(EditResult::unpriced(dirty))))
+    }
+
     /// T-4272: whether edits answered from what they touch still owe their services.
     pub fn owes(&self) -> bool {
         self.owed.is_some()
+    }
+
+    /// T-6567: `Service::before_edit` for an owed run, temporarily restoring `Owed::pre` rates for
+    /// existing lines whose service an answered edit changed in place so in-flight trains are read
+    /// from the pre-edit lattice.
+    pub fn before_edit_owed(&mut self, at: f64) -> super::service::Before {
+        let restore: Vec<(u32, LineRates)> = self.owed.as_ref().map_or(vec![], |o| {
+            o.pre.iter().filter_map(|(l, p)| {
+                self.net.line_ok(*l).then(|| p.rates.as_ref().map(|r| (*l, r.clone()))).flatten()
+            }).collect()
+        });
+        if restore.is_empty() {
+            return self.svc.before_edit(&self.net, at);
+        }
+        let now: Vec<(u32, LineRates)> = restore.iter().filter_map(|(l, _)| self.line_rates_of(*l).map(|r| (*l, r))).collect();
+        self.put_rates(&restore);
+        self.put_phases(&restore);
+        let before = self.svc.before_edit(&self.net, at);
+        self.put_rates(&now);
+        self.put_phases(&now);
+        before
     }
 
     /// T-4272: whether what is owed can move a running line's trains.
@@ -741,14 +848,19 @@ impl TrackWorld {
 
     /// T-6460: take back the newest click of the owed run without running services or buying trains,
     /// when either its train work has not begun (`o.part.is_none()`) or it joined an earlier owed click
-    /// (`o.later > 0`). Drops `self.owed` if it was the only click; otherwise decrements `o.later`
-    /// (leaving merged touches and `p.stale = true` if work had begun). Returns `None` otherwise.
+    /// (`o.later > 0`), and its inverse does not set a line's service (T-6567: restoring a line's service
+    /// needs the whole undo to put its rates back). Drops `self.owed` if it was the only click; otherwise
+    /// decrements `o.later` (leaving merged touches and `p.stale = true` if work had begun). Returns `None` otherwise.
     pub fn take_back_local(&mut self) -> Option<EditResult> {
         let o = self.owed.as_ref()?;
+        let OwedFrom::Click { first } = o.from else { return None };
         if o.part.is_some() && o.later == 0 {
             return None;
         }
-        if self.undo.len() != o.first + 1 + o.later as usize {
+        if self.undo.len() != first + 1 + o.later as usize {
+            return None;
+        }
+        if sets_rates(&self.net, &self.undo.last()?.step.0) {
             return None;
         }
         let inv = self.undo.pop()?.step.0;
@@ -775,7 +887,11 @@ impl TrackWorld {
     /// the weekend service it began from (the weekends worked out on their own or not otherwise than before the run),
     /// which `put_back_run` cannot put back; then the work is finished before the click.
     pub fn owed_rejoins(&self) -> bool {
-        match self.owed.as_ref().and_then(|o| o.part.as_ref()) {
+        let Some(o) = self.owed.as_ref() else { return true };
+        if !matches!(o.from, OwedFrom::Click { .. }) {
+            return false;
+        }
+        match o.part.as_ref() {
             Some(p) if p.stage >= RATES_SET => p.rest_none || (self.svc_rest.is_some() && self.net.rest_solved == p.solved),
             _ => true,
         }
@@ -849,7 +965,7 @@ impl TrackWorld {
             }
             Some(p) if !p.stale => {
                 let dirty = self.services_time(p.begun, &o.t, o.der, &p.ahead);
-                self.owed_worked(o.first, o.run, o.later, &p.before, p.solved, dirty);
+                self.owed_worked(&o.from, o.run, o.later, o.trains, &p.before, p.solved, dirty);
                 false
             }
             p => {
@@ -863,16 +979,42 @@ impl TrackWorld {
                         }
                         (p.before, p.solved, p.rest_none, p.ahead, Some(p.begun))
                     }
-                    None => (self.line_rates_all(), self.net.rest_solved, self.svc_rest.is_none(), self.ahead(None), None),
+                    None => {
+                        let mut before = self.line_rates_all();
+                        let mut ahead = self.ahead(None);
+                        for (l, p) in std::mem::take(&mut o.pre) {
+                            let i = l as usize;
+                            if i >= before.len() {
+                                before.resize(i + 1, None);
+                            }
+                            before[i] = p.rates;
+                            if i >= ahead.had.len() {
+                                ahead.had.resize(i + 1, None);
+                                ahead.keys.resize(i + 1, None);
+                                ahead.keys_rest.resize(i + 1, None);
+                            }
+                            ahead.had[i] = p.had;
+                            ahead.keys[i] = p.keys;
+                            ahead.keys_rest[i] = p.keys_rest;
+                        }
+                        (before, self.net.rest_solved, self.svc_rest.is_none(), ahead, None)
+                    }
                 };
-                match self.services_begin(&o.t, &o.der, &ahead, prev) {
+                if prev.is_none() {
+                    if let OwedFrom::Undo { back, .. } | OwedFrom::Redo { back, .. } = &o.from {
+                        self.restore_to = self.found(back, &before);
+                    }
+                }
+                let begun = self.services_begin(&o.t, &o.der, &ahead, prev);
+                self.restore_to = None;
+                match begun {
                     Ok(begun) => {
                         o.part = Some(Part { stage: 1, stale: false, before, solved, rest_none, ahead, begun });
                         self.owed = Some(o);
                         true
                     }
                     Err(dirty) => {
-                        self.owed_worked(o.first, o.run, o.later, &before, solved, dirty);
+                        self.owed_worked(&o.from, o.run, o.later, o.trains, &before, solved, dirty);
                         false
                     }
                 }
@@ -880,14 +1022,25 @@ impl TrackWorld {
         }
     }
 
-    /// T-4442: owed train work worked out (`settle_owed_step`): what it moved on the first click's undo entry, what it
+    /// T-4442: owed train work worked out (`settle_owed_step`): what it moved on the run's entry, what it
     /// touched for `take_owed_done`.
-    fn owed_worked(&mut self, first: usize, run: u64, later: u32, before: &[Option<LineRates>], solved: bool, dirty: Dirty) {
+    fn owed_worked(&mut self, from: &OwedFrom, run: u64, later: u32, trains: bool, before: &[Option<LineRates>], solved: bool, dirty: Dirty) {
         let after = self.line_rates_all();
         let out = if later > 0 { after.iter().map(rates_print).collect() } else { vec![] };
         let lines = rates_moved(before, &after);
-        if let Some(b) = self.undo.get_mut(first) {
-            b.step.1 = Rates { lines, rest_solved: (self.net.rest_solved, solved), unknown: false, run, out };
+        if let OwedFrom::Undo { back, .. } = from {
+            if back.unknown && back.run != 0 {
+                self.note_run_undo(back.run, &lines);
+            }
+        }
+        let target = match from {
+            OwedFrom::Click { first } | OwedFrom::Redo { first, .. } => self.undo.get_mut(*first).map(|b| &mut b.step.1),
+            OwedFrom::Undo { at, .. } => self.redo.get_mut(*at).map(|r| &mut r.0.1),
+        };
+        if let Some(r) = target {
+            // A run's first entry carries the whole run's Rates, so drop `local` if any click in the run read trains.
+            let local = r.local && !trains;
+            *r = Rates { lines, rest_solved: (self.net.rest_solved, solved), unknown: false, run, out, local };
         }
         match &mut self.owed_done {
             Some(d) => merge_dirty(d, dirty),
@@ -968,28 +1121,37 @@ impl TrackWorld {
         Some((back.lines.iter().filter_map(|(l, _, set)| set.clone().map(|s| (*l, s))).collect(), back.rest_solved.1))
     }
 
-    /// T-3646: each line's `LineRates`, None for a line not there.
-    pub(super) fn line_rates_all(&self) -> Vec<Option<LineRates>> {
+    /// T-6567: line `l`'s `LineRates`, None for a line not there. Binary-searches `settle_kept` (kept sorted by line id).
+    pub(super) fn line_rates_of(&self, l: u32) -> Option<LineRates> {
         let n = &self.net;
-        let mut kept: Vec<[Vec<(u32, usize, u32, u64, u32)>; 2]> = vec![Default::default(); n.line_count()];
-        for (k, list) in [&n.settle_kept, &n.settle_kept_rest].into_iter().enumerate() {
-            for e in list {
-                if let Some(v) = kept.get_mut(e.0 as usize) { v[k].push(*e); }
-            }
+        let i = l as usize;
+        if !n.line_ok(l) {
+            return None;
         }
+        let range = |list: &[(u32, usize, u32, u64, u32)]| -> Vec<(u32, usize, u32, u64, u32)> {
+            debug_assert!(list.windows(2).all(|w| w[0].0 <= w[1].0), "settle_kept must be sorted by line id");
+            let start = list.partition_point(|e| e.0 < l);
+            let end = start + list[start..].partition_point(|e| e.0 == l);
+            list[start..end].to_vec()
+        };
         let z = [0.0; SLOTS];
         let p = [PaceIn::default(); SLOTS];
-        (0..n.line_count()).map(|l| n.line_ok(l as u32).then(|| LineRates {
-            tph: n.line_tph[l],
-            tph_rest: n.line_tph_rest.get(l).copied().unwrap_or(z),
-            pace: n.line_pace.get(l).copied().unwrap_or(z),
-            pace_rest: n.line_pace_rest.get(l).copied().unwrap_or(z),
-            pace_in: self.pace_in.get(l).copied().unwrap_or(p),
-            pace_in_rest: self.pace_in_rest.get(l).copied().unwrap_or(p),
-            trains: n.trains_of(l),
-            phases: [(&n.line_phase, z), (&n.line_split, SPLIT_NONE), (&n.line_phase_rest, z), (&n.line_split_rest, SPLIT_NONE)].map(|(v, d)| v.get(l).copied().unwrap_or(d)),
-            kept: std::mem::take(&mut kept[l]),
-        })).collect()
+        Some(LineRates {
+            tph: n.line_tph[i],
+            tph_rest: n.line_tph_rest.get(i).copied().unwrap_or(z),
+            pace: n.line_pace.get(i).copied().unwrap_or(z),
+            pace_rest: n.line_pace_rest.get(i).copied().unwrap_or(z),
+            pace_in: self.pace_in.get(i).copied().unwrap_or(p),
+            pace_in_rest: self.pace_in_rest.get(i).copied().unwrap_or(p),
+            trains: n.trains_of(i),
+            phases: [(&n.line_phase, z), (&n.line_split, SPLIT_NONE), (&n.line_phase_rest, z), (&n.line_split_rest, SPLIT_NONE)].map(|(v, d)| v.get(i).copied().unwrap_or(d)),
+            kept: [range(&n.settle_kept), range(&n.settle_kept_rest)],
+        })
+    }
+
+    /// T-3646: each line's `LineRates`, None for a line not there.
+    pub(super) fn line_rates_all(&self) -> Vec<Option<LineRates>> {
+        (0..self.net.line_count() as u32).map(|l| self.line_rates_of(l)).collect()
     }
 
     /// T-3646: `restore_to`'s rates, pacing, trains and what the settle kept put back; the lines.
@@ -1061,7 +1223,7 @@ impl TrackWorld {
             }
             let members = self.net.held_members(n, None).0;
             seen.extend(&members);
-            groups.push(members.into_iter().map(|m| (m, self.net.spread_split(m).1)).collect());
+            groups.push(members.into_iter().map(|m| (m, self.net.built_spread_price(m))).collect());
         }
         groups
     }
@@ -1073,7 +1235,7 @@ impl TrackWorld {
                 let (laid, after) = group
                     .iter()
                     .filter(|&&(n, _)| mp_before.is_none_or(|b| !b.stations.iter().any(|s| s.node == n)))
-                    .fold((0.0, 0.0), |(l, a), &(n, b)| (l + b, a + self.net.spread_split(n).1));
+                    .fold((0.0, 0.0), |(l, a), &(n, b)| (l + b, a + self.net.built_spread_price(n)));
                 let add = (laid - after).max(0.0);
                 if let (Some(items), Some(&(n, _))) = (bill.as_deref_mut(), group.first()) {
                     items.held(&self.net, n as usize, add + if i == 0 { neighbours } else { 0.0 });
@@ -1278,15 +1440,33 @@ impl TrackWorld {
         Ok((EditResult { dirty, cost_before, cost_after, built_before, built_after, rise, charge }, inv))
     }
 
+    /// T-6567: line `l`'s row of `Ahead` (`had`, `keys`, `keys_rest`), None for a line not there.
+    fn ahead_row(&self, l: u32) -> (Option<[[f32; SLOTS]; 2]>, Option<[(u32, Option<u32>); SLOTS]>, Option<[Option<u32>; SLOTS]>) {
+        let i = l as usize;
+        if !self.net.line_ok(l) {
+            return (None, None, None);
+        }
+        (
+            Some([WEEKDAYS, WEEKEND].map(|row| std::array::from_fn(|lev| self.net.line_tph_on(i, row, lev)))),
+            Some(std::array::from_fn(|s| fleet_key(&self.net, i, s))),
+            Some(rest_auto(&self.net, i)),
+        )
+    }
+
     /// What the services read before an edit (`Ahead`); `op` the edit, None for owed services (`settle_owed`).
     fn ahead(&self, op: Option<&Op>) -> Ahead {
         // T-3542: the game's hours move every line (see `reslot` below)
         let game_hours = |o: &Op| matches!(o, Op::Hours { line: None, .. });
         let hours_game = op.is_some_and(|op| match op { Op::Batch(v) => v.iter().any(game_hours), o => game_hours(o) });
-        let had = (0..self.net.line_count()).map(|l| self.net.line_ok(l as u32).then(|| [WEEKDAYS, WEEKEND].map(|row| std::array::from_fn(|lev| self.net.line_tph_on(l, row, lev))))).collect();
+        let n = self.net.line_count();
+        let (mut had, mut keys, mut keys_rest) = (Vec::with_capacity(n), Vec::with_capacity(n), Vec::with_capacity(n));
+        for l in 0..n as u32 {
+            let (h, k, kr) = self.ahead_row(l);
+            had.push(h);
+            keys.push(k);
+            keys_rest.push(kr);
+        }
         let worked = std::array::from_fn(|s| self.net.slot_worked(s));
-        let keys = (0..self.net.line_count()).map(|l| self.net.line_ok(l as u32).then(|| std::array::from_fn(|s| fleet_key(&self.net, l, s)))).collect();
-        let keys_rest = (0..self.net.line_count()).map(|l| self.net.line_ok(l as u32).then(|| rest_auto(&self.net, l))).collect();
         // (T-3542: also inside a batch, as a line of four or five rows sets its midday and afternoon with it)
         let auto_op = op.and_then(|op| match op {
             Op::Batch(ops) => ops.iter().find(|o| matches!(o, Op::AutoTrains { .. })),
@@ -1333,16 +1513,18 @@ impl TrackWorld {
         if issues.is_empty() && (!checked || edit_issues.is_empty()) {
             return Ok((inv, t, der, rows));
         }
+        let after_built: Vec<(u32, u8)> = der.edges.iter().map(|&e| (e, self.net.built_tracks(e))).collect();
         let _ = self.apply_raw(inv);
         let t2 = self.net.take_touch();
         let watch = !trial || mend;
         let der2 = if watch { self.net.derive(&t2) } else { self.net.derive_trial(&t2) };
         if !trial { self.note_lines_with(&t2, &der2, watch); }
         let before = self.check(&t, &der, op_lines.as_deref(), &der2.checked);
-        issues.retain(|i| !before.iter().any(|b| same_issue(i, b)));
+        let built_up: Vec<u32> = after_built.into_iter().filter(|&(e, n)| n > self.net.built_tracks(e)).map(|(e, _)| e).collect();
+        issues.retain(|i| matches!(i, Issue::Geom { edge, .. } if built_up.contains(edge)) || !before.iter().any(|b| same_issue(i, b)));
         for issue in edit_issues {
             // R42: a platform stopped at a joint cannot use the span the spread tried to clear.
-            if let Issue::NoRoomToSpread { node } = issue {
+            if let Issue::NoRoomToSpread { node, .. } = issue {
                 use crate::track::net::Meets;
                 if issues.iter().any(|i| matches!(i, Issue::PlatformRoom {
                     node: n, meets: Meets::Family | Meets::Joint, ..
@@ -1671,7 +1853,10 @@ impl TrackWorld {
         }
         if !t.stations.is_empty() {
             for l in 0..self.net.line_count() as u32 {
-                if self.net.line_ok(l) && self.net.line_stops(l).iter().any(|s| t.stations.binary_search(s).is_ok()) {
+                if self.net.line_ok(l)
+                    && (self.net.line_stops(l).iter().any(|s| t.stations.binary_search(s).is_ok())
+                        || self.net.line_runs(l).iter().any(|r| r.iter().any(|rs| t.stations.binary_search(&rs.node).is_ok())))
+                {
                     lines.push(l);
                 }
             }

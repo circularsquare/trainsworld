@@ -326,7 +326,7 @@ class SharedRules(Rooted):
             self.assertIsNone(wl.claude_refusal(cmd, deny, "mine"), cmd)
 
     def test_agent_tree_rebase_and_continue_only_on_the_workers_own_tree(self):
-        """Gemini's allow rules name the two own-tree forms; agent-tree.mjs refuses the rest itself in any worker run
+        """Gemini's allow rules name the own-tree forms; agent-tree.mjs refuses the rest itself in any worker run
         (workerRefusal, landings.test.mjs)."""
         at = "node trainworld/checks/agent-tree.mjs"
         for sub in ("rebase", "continue"):
@@ -441,6 +441,19 @@ class SharedRules(Rooted):
                     "timeout 60s python -S trainworld/tools/x.py", "cd .."):   # wrapper words Claude Code may drop
             self.assertIsNotNone(wl.claude_refusal(cmd, deny, "mine"), cmd)
         self.assertIsNone(wl.claude_refusal(f"timeout 60 git apply -3 {patch}", deny, "mine"))
+
+    def test_worker_hold_and_restore_across_runners(self):
+        hold = 'powershell -NoProfile -ExecutionPolicy Bypass -File trainworld/tools/ops/bench_hold.ps1 -Cores 4 -Timeout 0'
+        edit = 'node trainworld/tools/edit_bench.mjs --save nyc'
+        restore = 'node trainworld/checks/agent-tree.mjs restore mine'
+        rules = wl.codex_rules("mine")
+        prefixes = [json.loads(p) for p in re.findall(r'pattern=(\[.*?\]), decision="allow"', rules)]
+        for cmd in (f'{hold} -Run "{edit}"', f"{restore} trainworld/app/src/game/movePlan.ts trainworld/tools/test.py"):
+            self.assertEqual(wl.verdict(cmd, "mine"), {"gemini": True, "claude": True})
+            self.assertTrue(any(cmd.split()[:len(p)] == p for p in prefixes), cmd)
+        self.assertFalse(any(wl.verdict(f'{hold} -Run "{edit} --baseline"', "mine").values()))
+        for suffix in ("", " trainworld/../other", " C:/trainworld/x"):
+            self.assertFalse(wl.verdict(restore + suffix, "mine")["gemini"])
 
     def test_benchmarks_run_under_the_hold_from_the_own_tree(self):
         both, none = {"gemini": True, "claude": True}, {"gemini": False, "claude": False}
@@ -603,11 +616,25 @@ class SharedRules(Rooted):
 
 
 class BriefCommands(Rooted):
+    def test_closing_commands(self):
+        (twpaths.main() / "notes/T-1.md").write_text("## Deletes\n", encoding="utf-8")
+        result = subprocess.run(["node", str(TW / "checks/landing-checks.mjs"), str(twpaths.maps() / ".tw-trees/t1"),
+                                 "--task", "T-1"], capture_output=True, text=True, check=True, **gemini_agent.hidden())
+        rows = json.loads(result.stdout)
+        self.assertTrue(all(not row["why"] for row in rows))
+        self.assertIn("--deletes trainworld/notes/T-1.md", rows[0]["worker"][0])
+        rules = wl.codex_rules("t1")
+        for row in rows:
+            for cmd in row["worker"]:
+                self.assertEqual(wl.verdict(cmd, "t1"), {"gemini": True, "claude": True}, cmd)
+                words = cmd.split()
+                self.assertTrue(any(wl._codex_rule(words[:i], "allow") in rules for i in range(1, len(words) + 1)), cmd)
+
     def build(self, ids="none", kind="tooling"):
         root = twpaths.main()
         Path(root, "TASKS.md").write_text("- T-1 [ ] Do a thing\n", encoding="utf-8")
         a = argparse.Namespace(task="T-1", kind=kind, model="opus", tree="t1", port=6123, ids=ids,
-                               decisions=None, invariant=False, todo=None, change=None)
+                               decisions=None, invariant=False, todo=None)
         return brief.build(a, str(root))
 
     def test_release_translation_commands(self):
@@ -615,7 +642,8 @@ class BriefCommands(Rooted):
         dest = twpaths.maps() / ".tw-trees/t1/trainworld" / source
         dest.parent.mkdir(parents=True)
         shutil.copyfile(TW / source, dest)
-        text = self.build(kind="translate")
+        with mock.patch.object(brief, "closing_lines", return_value=brief.closing_lines(twpaths.maps() / "missing", "T-1")):
+            text = self.build(kind="translate")
         langs = re.search(r"in all \d+ languages \((.*?)\)", text)[1].split(", ")
         self.assertEqual(len(langs), 15)
         self.assertNotIn("en", langs)
@@ -624,7 +652,7 @@ class BriefCommands(Rooted):
         self.assertIn(wl.scratch_dir("t1") + "/<lang>-tr.json", text)
         self.assertNotIn("dev-nowatch", text)
         commands = re.findall(r"`((?:node|npm) [^`]+)`", text)
-        commands.append(re.search(r"node trainworld/checks/gates\.mjs --change \w+", text)[0])
+        commands.append(re.search(r"node trainworld/checks/gates\.mjs", text)[0])
         self.assertEqual(len(commands), 5)
         g = gemini_agent.settings("t1")["permissions"]
         for lang in langs:
@@ -693,6 +721,46 @@ class RerunCap(unittest.TestCase):
         old = time.time() - (agent_cargo.RERUN_WINDOW_MIN + 1) * 60
         entries = [{"key": "bar", "exit": 1, "t": old, "run": "run-a"}] * 5
         self.assertEqual(agent_cargo.streaks(entries, run="run-a"), {})
+
+    def test_a_covering_pass_ends_the_streak(self):
+        """T-5792: a passing run ends the streak of every filter whose tests it ran, never a broader one."""
+        self.assertIsNone(agent_cargo.run_covers(["--ignored"]))
+        self.assertIsNone(agent_cargo.run_covers(["foo", "--skip", "x"]))
+        self.assertIsNone(agent_cargo.run_covers(["foo", "--exact"]))
+        self.assertEqual(agent_cargo.run_covers(["--nocapture"]), [])
+        self.assertEqual(agent_cargo.run_covers(["foo", "--include-ignored"]), ["foo"])
+
+        cases = [
+            ("(full)", [], 0),
+            ("(changed)", ["foo::"], 0),
+            ("(changed)", ["baz::"], 3),
+            ("foo", ["foo"], 0),
+            ("foo --skip x", agent_cargo.run_covers(["foo", "--skip", "x"]), 3),
+            ("foo", agent_cargo.run_covers(["foo", "--exact"]), 3),
+            ("(full)", agent_cargo.run_covers(["--ignored"]), 3),
+        ]
+        for i, (pass_key, covers, want) in enumerate(cases):
+            with self.subTest(pass_key=pass_key, covers=covers):
+                log = os.path.join(self.tmp.name, f"runs-{i}.jsonl")
+                for _ in range(3):
+                    agent_cargo.log_run(log, "foo::bar", 101, 1.0, ["foo::bar"])
+                agent_cargo.log_run(log, pass_key, 0, 1.0, [], covers=covers)
+                got = agent_cargo.streaks(agent_cargo.read_runs(log), run="run-a").get("foo::bar", 0)
+                self.assertEqual(got, want)
+
+        # A narrower pass (`foo::bar::baz`) does not close a broader failing key (`foo`).
+        log = os.path.join(self.tmp.name, "narrower.jsonl")
+        for _ in range(3):
+            agent_cargo.log_run(log, "foo", 101, 1.0, ["foo::other"])
+        agent_cargo.log_run(log, "foo::bar::baz", 0, 1.0, [], covers=["foo::bar::baz"])
+        self.assertEqual(agent_cargo.streaks(agent_cargo.read_runs(log), run="run-a").get("foo", 0), 3)
+
+        # Legacy "(full)" record without a `covers` field still clears streaks.
+        now = time.time()
+        legacy = [{"key": "foo::bar", "exit": 101, "t": now, "run": "run-a"}] * 3 + [
+            {"key": "(full)", "exit": 0, "t": now, "run": "run-a"},
+        ]
+        self.assertEqual(agent_cargo.streaks(legacy, run="run-a"), {})
 
     def test_main_refuses_the_sixth_run_before_claiming_cores(self):
         testroot.make(self)
@@ -874,6 +942,7 @@ class Grants1207(Rooted):
         excluded = {
             twpaths._prefix(twpaths._tempdir()),
             twpaths._prefix(maps / ".tw-trees" / "_seed" / "readers"),
+            twpaths._prefix(twpaths.wasm_store()),
             twpaths._prefix(tree),
         }
         with mock.patch.object(twpaths, "worker_run", return_value="run1"), \

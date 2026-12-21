@@ -7,7 +7,7 @@ import { inkOn, levelColour, MODE_ICON_COLOURS } from "../game/palette";
 import { MODES } from "../game/modes";
 import { IDLE_TIP, isIdleLine } from "../game/lineRunning";
 import { Icon } from "../map/icons";
-import { bulletDraw, bulletEpoch, bulletText, bulletTextSoon, type BulletDraw } from "../game/bullet";
+import { BULLET_WRAP_W, bulletDraw, bulletEpoch, bulletText, bulletTextSoon, type BulletDraw, type BulletSize } from "../game/bullet";
 import { shapeOf } from "../game/lineShapeState";
 import { LINE_SHAPES, type LineShape, type PickShape } from "../game/lineShape";
 import { fifths, LEVEL_CAP, LEVEL_MAX, type Level, type LineInput } from "../game/types";
@@ -26,7 +26,8 @@ export { Icon };
  * except `plain` (the selected line's own panel, a search row that is the line). `pick` replaces
  * the selecting. `gone`: hidden but keeping its space (a station row's bullets past its "+", T-530). */
 /** `rim`: a thin rim in the page's colour around the bullet, so bullets drawn over each other read as many (T-3817). */
-export function Chip({ line, size = "", plain, pick, gone, tip, rim }: { line: LineInput; size?: "" | "sm" | "lg"; plain?: boolean; pick?: (l: LineInput) => void; gone?: boolean; tip?: string; rim?: boolean }) {
+
+export function Chip({ line, size = "", plain, pick, gone, tip, rim }: { line: LineInput; size?: BulletSize; plain?: boolean; pick?: (l: LineInput) => void; gone?: boolean; tip?: string; rim?: boolean }) {
   const click = plain ? undefined : (e: MouseEvent) => {
     e.stopPropagation();
     if (pick) pick(line);
@@ -36,11 +37,12 @@ export function Chip({ line, size = "", plain, pick, gone, tip, rim }: { line: L
   const zoom = useCssZoom();
   const shape = shapeOf(line.id);
   const b0 = bulletTextSoon(line.letter, size, zoom.value), b = b0 && bulletDraw(b0, shape);
+  const wrap = !!b && b.w > BULLET_WRAP_W[size];
   const idle = isIdleLine(line.id);
   return (
-    <span ref={zoom.ref} class={"chip " + size + (plain ? "" : " link") + (shape === "square" ? " square" : "") + (shape === "outline" ? " ring" : "") + (idle ? " idle" : "") + (rim ? " rimmed" : "")} style={{ "--c": line.colour, "--ct": inkOn(line.colour), visibility: gone ? "hidden" : undefined }}
+    <span ref={zoom.ref} class={"chip " + size + (plain ? "" : " link") + (shape === "square" ? " square" : "") + (shape === "outline" ? " ring" : "") + (idle ? " idle" : "") + (rim ? " rimmed" : "") + (wrap ? " wrap" : "")} style={{ "--c": line.colour, "--ct": inkOn(line.colour), "--chip-max": wrap ? BULLET_WRAP_W[size] + "px" : undefined, visibility: gone ? "hidden" : undefined }}
       data-tip={plain ? undefined : (tip ?? line.name) + (idle ? "\n" + IDLE_TIP : "")} onClick={click}>
-      {b ? (
+      {b && !wrap ? (
         <svg style={{ width: b.w + "px", height: b.h + "px" }}>
           {rim && <BulletRim b={b} />}
           <BulletOutline b={b} />
@@ -387,13 +389,21 @@ export function LevelToggles({ hidden, onToggle }: { hidden: ReadonlySet<Level>;
   const past = display.value.trackLevels === "any";
   return (
     <div class="group levels level-toggles">
-      {pickLevels.value.map((l) => (
-        <button class={"btn lv" + (hidden.has(l) ? "" : " on")} style={{ "--lc": levelColour(l), "--lk": inkOn(levelColour(l)) }}
-          data-tip={past && Math.abs(l) === LEVEL_MAX ? t(l > 0 ? "widgets.levelAndUp" : "widgets.levelAndDown", { level: levelLabel(l) }) : undefined}
-          aria-label={t("widgets.level", { level: levelLabel(l) })} aria-pressed={!hidden.has(l)} onClick={() => onToggle(l)}>
-          {levelLabel(l)}
-        </button>
-      ))}
+      {pickLevels.value.map((l) => {
+        const shown = !hidden.has(l);
+        const tipKey: MessageKey = l === 0
+          ? "widgets.levelToggleGround"
+          : past && Math.abs(l) === LEVEL_MAX
+            ? (l > 0 ? "widgets.levelToggleUp" : "widgets.levelToggleDown")
+            : "widgets.levelToggle";
+        return (
+          <button class={"btn lv" + (shown ? " on" : "")} style={{ "--lc": levelColour(l), "--lk": inkOn(levelColour(l)) }}
+            data-tip={t(tipKey, { level: levelLabel(l), shown })}
+            aria-label={t("widgets.level", { level: levelLabel(l) })} aria-pressed={shown} onClick={() => onToggle(l)}>
+            {levelLabel(l)}
+          </button>
+        );
+      })}
     </div>
   );
 }
@@ -410,12 +420,15 @@ export function ModeToggles({ modes, hidden, onToggle }: { modes?: ReadonlySet<T
   if (list.length < 2 && !hidden.size) return null;
   return (
     <div class="group mode-toggles">
-      {list.map(([m, I, c]) => (
-        <button key={m} class={"btn icon" + (hidden.has(m) ? "" : " on")}
-          style={{ "--lc": c, "--lk": inkOn(c) }}
-          data-tip={transitName(m)} aria-label={transitName(m)}
-          aria-pressed={!hidden.has(m)} onClick={() => onToggle(m)}><I /></button>
-      ))}
+      {list.map(([m, I, c]) => {
+        const shown = !hidden.has(m);
+        return (
+          <button key={m} class={"btn icon" + (shown ? " on" : "")}
+            style={{ "--lc": c, "--lk": inkOn(c) }}
+            data-tip={t("widgets.modeToggle", { mode: m, shown })} aria-label={transitName(m)}
+            aria-pressed={shown} onClick={() => onToggle(m)}><I /></button>
+        );
+      })}
     </div>
   );
 }

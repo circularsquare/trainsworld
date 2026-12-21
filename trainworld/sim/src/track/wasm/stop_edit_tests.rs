@@ -3,6 +3,42 @@ use crate::track::tests::{edge, node, single, station, world};
 use crate::track::wasm::test_util::api_bare as api;
 
 #[test]
+fn t7165_removal_keeps_two_platforms_of_one_station() {
+    use crate::track::runs::{drop_station, reclose_exact_loop, Pin, RunStop};
+    let a = RunStop::pinned(1, 0, Some(0));
+    let b = RunStop::pinned(2, 0, Some(0));
+    let c = RunStop::pinned(3, 1, Some(0));
+    let other = RunStop::pinned(1, 0, Some(1));
+    for (next, expected) in [(other, vec![a, other, c]), (a, vec![a, c])] {
+        let mut runs = [vec![a, b, next, c], vec![]];
+        assert!(drop_station(&mut runs, true, |s| s.node != b.node));
+        assert_eq!(runs[0], expected);
+    }
+    for leave in [RunStop { side: 1, ..a }, other] {
+        let mut ring = [vec![leave, b, a], vec![]];
+        assert!(drop_station(&mut ring, true, |s| s.node != b.node));
+        assert_eq!(ring[0], [a]);
+    }
+    let mut ring = [vec![a, other, b, c], vec![]];
+    reclose_exact_loop(&mut ring[0], true);
+    let leave = ring[0][0];
+    assert!(drop_station(&mut ring, true, |s| s.node != b.node));
+    assert_eq!(ring[0], [leave, other, c, a]);
+
+    for pin in [Pin::Any, Pin::Auto] {
+        let open = RunStop { pin, ..RunStop::auto(a.node) };
+        let mut single = [vec![open, b, a, c], vec![]];
+        assert!(drop_station(&mut single, true, |s| s.node != b.node));
+        assert_eq!(single[0], [a, c]);
+
+        let mut shared = [vec![RunStop::auto(a.node), a, b, c], vec![c, open]];
+        assert!(drop_station(&mut shared, true, |s| s.node != b.node));
+        assert_eq!(shared[0], [RunStop { pin: Pin::Auto, ..a }, c]);
+        assert_eq!(shared[1].last(), Some(&a));
+    }
+}
+
+#[test]
 fn undo_express_stop_drop_restores_every_lines_departures() {
     let (w, _, _, express) = crate::track::overtake::tests::shinkansen();
     let mut a = api();
@@ -68,14 +104,16 @@ fn y_line() -> (TrackApi, u32, [u32; 8]) {
 #[test]
 fn t6342_bounded_pick_matches() {
     use crate::track::net::{with_bound, Bound};
-    use crate::track::wasm::platforms::{beats_choice, take_slot_cuts};
+    use crate::track::wasm::platforms::{beats_choice, take_end_skips, take_slot_cuts};
 
     let click = |mode| with_bound(mode, || {
         let (mut a, id, [s0, s1, t, _, _, b1, b2, b3]) = y_line();
         let before = a.w.net.line_data(id).unwrap();
         take_slot_cuts();
+        take_end_skips();
         assert_eq!(a.toggle_stop(id, s1), 0, "{}", a.issues());
         assert_eq!(take_slot_cuts() > 0, mode == Bound::On, "only the bounded click prunes slots");
+        assert_eq!(take_end_skips() > 0, mode == Bound::On, "only the bounded click skips losing end gaps");
         let net = &a.w.net;
         assert_eq!(net.line_stops(id), &[s0, s1, t, b1, b2, b3]);
         let near = net.line_data(id).unwrap();
@@ -117,77 +155,67 @@ pub(super) fn detour_fixture() -> (TrackWorld, [u32; 4]) {
 #[test]
 fn t6972_refused_click_after_hover_reuses_its_answer() {
     use crate::track::net::{with_bound, Bound, Network};
-    use crate::track::wasm::test_util::scenes;
+    use crate::track::wasm::test_util::{at_node, ends, free, scenes};
 
-    let edge_at_mid = |a: &TrackApi| {
-        (0..a.w.net.edge_count() as u32)
-            .filter(|&e| a.w.net.edge_ok(e))
-            .min_by(|&p, &q| a.w.net.project(p, 333.0, 0.0).1.total_cmp(&a.w.net.project(q, 333.0, 0.0).1))
-            .unwrap()
-    };
-
-    // Fixture from reach_tests::t6932_short_crossover_room_refusal_names_stations.
-    let s = scenes::straight(3, 666.0, &[(10.0, "A"), (656.0, "C")]);
+    // Standard double-track line West--East plus a 2-track one-way spur off East's loose end to B.
+    let s = scenes::double_line();
     let mut a = s.a;
-    let [st_a, st_c] = [s.stations[0], s.stations[1]];
-    let e = edge_at_mid(&a);
-    assert_eq!(a.add_station_as(3, e, 333.0, 0.0, 120, "B".into(), scenes::TEMPLATE_SIDE, 2, 333.0, -10.0), 0, "{}", a.issues());
+    let [st_a, st_c] = [s.west, s.east];
+    let l = s.line;
+    assert_eq!(a.take_stop(l, s.mid), 0, "{}", a.issues());
+    assert_eq!(a.add_route(&ends(at_node(&a, s.east_end), free(3800.0, 0.0)), &[], 2, false), 0, "{}", a.issues());
+    let spur = (0..a.w.net.edge_count() as u32)
+        .filter(|&e| a.w.net.edge_ok(e))
+        .min_by(|&p, &q| a.w.net.project(p, 3400.0, 0.0).1.total_cmp(&a.w.net.project(q, 3400.0, 0.0).1))
+        .unwrap();
+    assert_eq!(a.add_station_as(3, spur, 3400.0, 0.0, 120, "B".into(), scenes::TEMPLATE_SIDE, 2, 3400.0, 0.0), 0, "{}", a.issues());
     let st_b = scenes::station_named(&a, "B");
-    let e_mid = edge_at_mid(&a);
-    let express_slot = (0..3u8).find(|&slot| {
-        let key = a.w.net.edge_recs[e_mid as usize].recs()[slot as usize].key;
-        let t = a.w.net.track_of(crate::track::net::entry(e_mid, key, 0))
-            .or_else(|| a.w.net.track_of(crate::track::net::entry(e_mid, key, 1)))
-            .unwrap();
-        a.w.net.platform_on(st_b, t).is_none()
-    }).expect("one track has no platform at B");
-    assert_eq!(a.set_tracks_way(&[e_mid], &[express_slot], &[3]), 0, "{}", a.issues());
-    let key = a.w.net.edge_recs[e_mid as usize].recs()[express_slot as usize].key;
-    let l = a.new_line_id();
-    assert_eq!(a.set_line_with_trains(l, &[], 4, 2, 1, 30.0, 180.0, 0, 0, "Express".into()), 0, "{}", a.issues());
-    assert_eq!(a.platform_stop(l, st_a, 1, key as u32), 0, "{}", a.issues());
-    assert_eq!(a.platform_stop(l, st_c, 0, key as u32), 0, "{}", a.issues());
-    assert_eq!(a.set_station_props(st_b, 400, "B".into()), 0, "{}", a.issues());
+    let spur_b = a.w.net.anchor_of(st_b).expect("B anchor").0;
+    assert_eq!(a.set_tracks_way(&[spur_b, spur_b], &[0, 1], &[1, 1]), 0, "{}", a.issues());
 
     with_bound(Bound::On, || {
-        // 1. Hover (`click_path`) then `toggle_stop` on the refused stop B.
+        // 1. Hover (`click_path`) then `toggle_stop` on the refused stop B (one-way blocked).
         let hover = a.click_path(l, st_b);
-        assert_eq!(hover.len(), 3, "expected [12, from, to], got {hover:?}");
-        assert_eq!(hover[0], 12.0, "expected NoRoomForCrossovers tier 12, got {hover:?}");
-        let (from, to) = (hover[1] as u32, hover[2] as u32);
-        let want = format!("NoRoomForCrossovers:{l}:{from}:{to}");
+        assert_eq!(hover, vec![11.0, -1.0, -1.0], "expected OneWayReach tier 11, got {hover:?}");
 
         Network::take_search_counts();
         assert_ne!(a.toggle_stop(l, st_b), 0);
-        assert_eq!(a.issue_kinds(), want);
+        assert_eq!(a.issue_kinds(), "OneWayReach");
         assert_eq!(Network::take_search_counts().0, 0, "refused toggle_stop after hover must settle no search states");
 
         // An edit between them clears the memo so the click searches again.
-        assert_eq!(a.set_station_props(st_b, 400, "B2".into()), 0, "{}", a.issues());
+        assert_eq!(a.set_station_props(st_b, 120, "B2".into()), 0, "{}", a.issues());
         Network::take_search_counts();
         assert_ne!(a.toggle_stop(l, st_b), 0);
-        assert_eq!(a.issue_kinds(), want);
+        assert_eq!(a.issue_kinds(), "OneWayReach");
         assert!(Network::take_search_counts().0 > 0, "toggle_stop after an edit must search again");
 
-        // 2. Dry run directly through `commit_order` (`can_platform_stop`) then `platform_stop` hits `stop_memo.outcome`.
-        let ways = a.w.net.slot_ways(e_mid);
-        let recs = a.w.net.edge_recs[e_mid as usize].recs();
-        let two_way_key = (0..3usize).find(|&s| s != express_slot as usize && ways[s] == 3).map(|s| recs[s].key).unwrap();
-        let reach = a.can_platform_stop(l, st_a, 1, two_way_key as u32);
-        assert!(matches!(reach, super::platforms::PlatReach::NoRoom(_, _)), "expected NoRoom, got {reach:?}");
+        // 2. Dry run directly through `commit_order` (`can_platform_stop` moving B onto the other eastbound track
+        // on the 2-track one-way spur: `wrong_way` passes, `move_target` branch (a) hits with 0 search states,
+        // `commit_order` caches the refusal, `one_way_blocked` refuses OneWayReach) then `platform_stop` hits
+        // `stop_memo.outcome`.
+        assert_eq!(a.set_tracks_way(&[spur_b], &[0], &[3]), 0, "{}", a.issues());
+        let l_spur = a.new_line_id();
+        assert_eq!(a.set_line_with_trains(l_spur, &[st_c, st_b], 4, 2, 1, 30.0, 180.0, 0, 0, "Spur".into()), 0, "{}", a.issues());
+        assert_eq!(a.set_tracks_way(&[spur_b], &[0], &[1]), 0, "{}", a.issues());
+        let b_side = a.w.net.line_runs(l_spur)[0].last().unwrap().side;
+        let cur_place = a.w.net.line_runs(l_spur)[0].last().unwrap().place;
+        let other_place = a.w.net.side_places(st_b, b_side).into_iter().find(|&p| Some(p) != cur_place).expect("B has second eastbound platform") as u32;
+        let reach = a.can_platform_stop(l_spur, st_b, b_side, other_place);
+        assert_eq!(reach, super::platforms::PlatReach::OneWay, "expected OneWay, got {reach:?}");
         assert!(matches!(a.w.stop_memo.outcome, Some((_, super::platforms::CommitOutcome::Refused { .. }))), "dry commit_order refusal must populate stop_memo.outcome");
 
         Network::take_search_counts();
-        assert_ne!(a.platform_stop(l, st_a, 1, two_way_key as u32), 0);
-        assert!(a.issue_kinds().starts_with(&format!("NoRoomForCrossovers:{l}:")), "got {}", a.issue_kinds());
+        assert_ne!(a.platform_stop(l_spur, st_b, b_side as u32, other_place), 0);
+        assert_eq!(a.issue_kinds(), "OneWayReach");
         assert_eq!(Network::take_search_counts().0, 0, "refused platform_stop after dry run must settle no search states");
 
         // An edit between them clears `stop_memo.outcome` so `platform_stop` searches again.
-        assert_eq!(a.set_station_props(st_b, 400, "B3".into()), 0, "{}", a.issues());
+        assert_eq!(a.set_station_props(st_b, 120, "B3".into()), 0, "{}", a.issues());
         assert!(a.w.stop_memo.outcome.is_none());
         Network::take_search_counts();
-        assert_ne!(a.platform_stop(l, st_a, 1, two_way_key as u32), 0);
-        assert!(a.issue_kinds().starts_with(&format!("NoRoomForCrossovers:{l}:")), "got {}", a.issue_kinds());
+        assert_ne!(a.platform_stop(l_spur, st_b, b_side as u32, other_place), 0);
+        assert_eq!(a.issue_kinds(), "OneWayReach");
         assert!(Network::take_search_counts().0 > 0, "platform_stop after an edit must search again");
         assert!(a.w.stop_memo.outcome.is_none(), "real clicks do not populate stop_memo.outcome");
 
@@ -642,4 +670,53 @@ fn t6966_ghost_rows_are_the_clicks_rows() {
         assert_eq!(a.undo(), 0);
         a.settle_owed();
     }
+}
+
+/// T-7163: `toggle_stop` and `platform_stop` record `insert_tier`'s `(tier, node)` in `last_click_tier`,
+/// matching `click_path` on a new reversal, resetting on removal, and untouched by dry runs.
+#[test]
+fn t7163_stop_click_reports_new_reversal_tier() {
+    let mut a = TrackApi::new(0.0, 0.0, true);
+    let main = [0.0, 0.0, 0.0, 6000.0, 0.0, 0.0];
+    assert_eq!(a.add_route(&[0.0, 0.0, main[0], main[1], main[2], 0.0, 0.0, main[3], main[4], main[5]], &[], 1, false), 0, "{}", a.issues());
+    let main_e = (0..a.w.net.edge_count() as u32).find(|&e| a.w.net.edge_ok(e)).unwrap();
+    // Facing-back single-track branch off the main line east of A, requiring a reversal at B to reach Z.
+    assert_eq!(a.add_route(&[2.0, main_e as f64, 4200.0, 0.0, 0.0, 0.0, 0.0, 2600.0, -1200.0, 0.0], &[], 1, false), 0, "{}", a.issues());
+    let place_st = |a: &mut TrackApi, x: f64, y: f64, name: &str| {
+        let e = super::test_util::scenes::piece_near(a, x, y);
+        assert_eq!(a.add_station(2, e, x, y, 200, name.into()), 0, "{name}: {}", a.issues());
+        a.last_stations()[0]
+    };
+    let st_a = place_st(&mut a, 1000.0, 0.0, "A");
+    let st_b = place_st(&mut a, 5200.0, 0.0, "B");
+    let st_z = place_st(&mut a, 3100.0, -825.0, "Z");
+    assert_eq!(a.construct_all(), 0, "{}", a.issues());
+    let l = a.new_line_id();
+    assert_eq!(a.set_line_with_trains(l, &[st_a, st_b], 6, 4, 2, 30.0, 180.0, 0, 0, "L".into()), 0, "{}", a.issues());
+
+    // Dry run (`click_path`) reports tier 4 at B and leaves `last_click_tier` untouched.
+    let hover = a.click_path(l, st_z);
+    assert_eq!(hover[0], 4.0, "expected tier 4 from click_path, got {hover:?}");
+    assert_eq!(hover[1], st_b as f64, "expected reversal at B from click_path");
+    assert_eq!(a.last_click_tier(), vec![-1.0, -1.0]);
+
+    // Real `toggle_stop` records the same `(4, B)` pair.
+    assert_eq!(a.toggle_stop(l, st_z), 0, "{}", a.issues());
+    assert_eq!(a.last_click_tier(), vec![4.0, st_b as f64]);
+
+    // A dry run after the click does not clobber `last_click_tier`.
+    let _ = a.click_path(l, st_z);
+    assert_eq!(a.last_click_tier(), vec![4.0, st_b as f64]);
+
+    // Removing the stop via `toggle_stop` resets `last_click_tier`.
+    assert_eq!(a.toggle_stop(l, st_z), 0, "{}", a.issues());
+    assert_eq!(a.last_click_tier(), vec![-1.0, -1.0]);
+
+    // Adding the stop via `platform_stop` also records `(4, B)`.
+    let plat = a.line_platforms(l).chunks_exact(7)
+        .find(|r| r[0] as u32 == st_z && r[4] as u32 != super::platforms::ANY_PLACE)
+        .map(|r| (r[1] as u32, r[4] as u32))
+        .expect("platform at Z");
+    assert_eq!(a.platform_stop(l, st_z, plat.0, plat.1), 0, "{}", a.issues());
+    assert_eq!(a.last_click_tier(), vec![4.0, st_b as f64]);
 }

@@ -132,8 +132,8 @@ export type EditOp =
   | { op: "addBrtStation"; x: number; y: number; heading: number; name: string; ticket?: number }
   /** T-3999: a blueprint port on no ferry line, its landing at x, y and its berth at bx, by (world metres) */
   | { op: "addPort"; x: number; y: number; bx: number; by: number; name: string; ticket?: number }
-  /** T-4024: one more track on each segment of the picked pieces, on `side` of the first (1 left, -1 right looking a to b, 0 the side with more room); loose at the segments' ends; on constructed track paid at once */
-  | { op: "addTrack"; edges: EdgeId[]; side: -1 | 0 | 1 }
+  /** T-4024, T-7175: one more track on each segment of the picked pieces (or, with `station`, only along that station's platform box), on `side` of the first (1 left, -1 right looking a to b, 0 the side with more room); loose at the segments' ends; on constructed track paid at once */
+  | { op: "addTrack"; edges: EdgeId[]; side: -1 | 0 | 1; station?: NodeId }
   /** single track run one way (`dir` 1 a to b, 2 b to a) or both (0), the lines that ran against it taking another way in the same edit (T-3094), or showing broken when they have none */
   | { op: "oneWay"; edge: EdgeId; dir: 0 | 1 | 2 | 3 }
   | { op: "oneWays"; edges: EdgeId[]; dirs: (0 | 1 | 2 | 3)[] }
@@ -500,8 +500,8 @@ export type ToClock =
   /** demand's riders for the boarding account (T-164): `TrackApi.set_riders`'s packing, built by
    * game/boarding.ts `packRiders` from the demand result, for one kind of day (T-260) */
   | { kind: "riders"; packed: Float32Array; day: number; /** T-1255: `TrackApi.set_arrivals`'s packing, `packArrivals` */ arrive?: Float32Array }
-  /** demand's transfers between platforms (T-554): `TrackApi.set_transfers`'s packing, from
-   * `platformTransfers` for the solve shown */
+  /** `platformTransfers` for the solve shown (T-554), packed for `TrackApi.set_transfers`
+   * with line, run, stop and station node at each end, then daily riders */
   | { kind: "transfers"; packed: Float32Array }
   /** write the autosave now if anything changed (the page is being hidden or closed) */
   | { kind: "flush"; finalizeLine?: number }
@@ -509,8 +509,8 @@ export type ToClock =
    * worker to settle every slot again (after the sign-in question's Add) */
   | { kind: "account"; ctx: CloudContext | null; settle?: boolean }
   /** T-1007, dev server only: make the track model panic, now (`now` holds its borrow, `read`
-   * does not) or on the next edit once it is applied */
-  | { kind: "debugPanic"; when: "now" | "read" | "afterEdit" }
+   * does not), on the next track preview or on the next edit once it is applied */
+  | { kind: "debugPanic"; when: "now" | "read" | "afterEdit" | "preview" }
   /** T-2766, dev server only: set the cash, US$M, and with `fleet` own only the cars in use (a check's
    * refusal for want of money) */
   | { kind: "debugCash"; cash: number; fleet?: boolean }
@@ -574,6 +574,7 @@ export type ToClock =
       q:
         /** Both dry clicks return `[tier, a, b, ...existingEdgeIds]` so the tag and path share one answer. */
         | { what: "clickPath"; line: number; station: number }
+        | { what: "trackReach"; edge: number; slot: number; at: number }
         | { what: "viaPath"; line: number; edge: number; slot: number; at: number }
         | { what: "stopTiers"; line: number }
         | { what: "markerTiers"; line: number }
@@ -595,7 +596,7 @@ export type ToClock =
         | { what: "lineMoveCount"; line: number }
         | { what: "lineAutospace"; line: number }
         | { what: "lineDaily"; line: number; weekend?: boolean }
-        | { what: "trainPartners"; line: number; share?: number; run: number; dep: number }
+        | { what: "trainRoom"; line: number; share?: number; run: number; dep: number }
         | { what: "lineMarks"; line: number }
         | { what: "lineProfile"; line: number }
         | { what: "lineRelated"; line: number }
@@ -611,7 +612,7 @@ export type ToClock =
         | { what: "stationLayout"; node: number }
         | { what: "upgradeCosts"; nodes: number[]; bit: number }
         | { what: "platformCost"; nodes: number[]; platform: number }
-        | { what: "addTrack"; edges: number[]; side: number }
+        | { what: "addTrack"; edges: number[]; side: number; station?: number }
         | { what: "oneWays"; edges: number[]; dirs: number[] }
         | { what: "oneWayReach"; edges: number[] }
         | { what: "trackWays"; edges: number[]; slots: number[]; ways: number[] }

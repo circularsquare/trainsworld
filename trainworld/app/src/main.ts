@@ -54,6 +54,7 @@ import { stretchMoney } from "./game/stretchMoney";
 import { faresOf } from "./game/fareCurve";
 import { hoverPath } from "./map/lineToolAhead";
 import { live } from "./map/live";
+import { answer, offsets, watchReach } from "./map/trackReach";
 import { setBasemapLabels, setBasemapLanguage, setBasemapShade, setSatellite, setBusRoadHint, setHillshade, setRailRoadHint, setTramRoadHint, townChanged } from "./map/basemap";
 import { townVersion } from "./map/townArea";
 import { createMap } from "./map/mapView";
@@ -119,10 +120,9 @@ import { ToolNotes } from "./ui/ToolNotes";
 import { DemandStopped } from "./ui/DemandStopped";
 import { NewVersion } from "./ui/NewVersion";
 import { FiguresStopped } from "./ui/FiguresStopped";
-import { figuresPeaks, figuresStopped, watchFigures } from "./game/figuresStopped";
+import { figuresPeaks, figuresStopped, figuresWhy, watchFigures } from "./game/figuresStopped";
 import { ModelStopped } from "./ui/ModelStopped";
-import { InvariantPill } from "./ui/InvariantPill";
-import { INVARIANTS_ON, invariantBreaks } from "./game/runtimeInvariants";
+import { invariantRows } from "./game/runtimeInvariants";
 import { DeviceNote, deviceNoteApplies } from "./ui/DeviceNote";
 import { RetryNote } from "./ui/RetryNote";
 import { BasemapNote } from "./ui/BasemapNote";
@@ -152,9 +152,10 @@ import { viewStart } from "./ui/locate";
 import { enterGame, fitAhead, startOpenFit } from "./ui/locate";
 import { realmsAhead } from "./game/realms";
 import { ClockClient, clockWorkerStatus, manageSaveSlot, onNetAhead, onNetworkSnapshot, onSaveRoom, onStationsAhead, onTrackAhead, retryGround, saveSlotsState, saveThen, setFilesGate, stayInSlot } from "./workers/clockClient";
+import { openingFrom } from "./workers/clockSaves";
 import { warmWorkerFiles, workerFilesIn } from "./workers/workerWarm";
 import { language, t } from "./i18n";
-import { demandStuckSince, netAhead, retryPackDownloads, saveRoom, startDemand, stationsAhead, submitNetwork } from "./workers/demandClient";
+import { demandQuietWhat, demandStuckSince, netAhead, retryPackDownloads, saveRoom, startDemand, stationsAhead, submitNetwork } from "./workers/demandClient";
 import { startDemandViews, viewStats } from "./map/demandViews";
 import { startTripView } from "./map/tripView";
 import { modeColours } from "./game/palette";
@@ -208,13 +209,15 @@ if (!hasWasmSimd()) {
 // with fewer solving workers
 const lastDied = lastLoadDied();
 const urlChoice = lastDied ? retryDiedLoad() : choiceFromUrl();
-if (lastDied && !urlChoice) loadCannotFinish(outOfMemoryText(), true);
+if (urlChoice) openingFrom(urlChoice);
+if (lastDied && !urlChoice) loadCannotFinish(outOfMemoryText(), true, "page died last time, out of memory"); // i18n-ignore
 setFilesGate(workerFilesIn); // T-4725
 // T-4725: an error while the game starts (a worker the browser refuses, say) ends the load with its message at once,
 // not after the loading card's quiet time with the wrong cause
 const startFailed = (err: unknown) => {
   console.error(err);
-  loadCannotFinish(t("loadingScreen.pageStopped", { reason: err instanceof Error ? err.message : String(err) }), true);
+  const reason = err instanceof Error ? err.message : String(err);
+  loadCannotFinish(t("loadingScreen.pageStopped", { reason }), true, `page setup threw: ${reason}`); // i18n-ignore
 };
 // Demand pool (T-026) first: its downloads and pack opening are the longest part of startup, so
 // they start before the map is set up (T-172). The clock worker's network snapshots go to
@@ -265,18 +268,12 @@ render(h(Fragment, null,
   h(MapToolBar, null),
   h(BlueprintBar, null),
   h("div", { class: "map-top-notices" },
-    h(DemandStopped, { save: saveGame }),
-    h(NewVersion, { save: saveGame }),
-    h(FiguresStopped, { save: saveGame }),
+    h(DemandStopped, null),
+    h(NewVersion, null),
+    h(FiguresStopped, null),
     h(ModelStopped, null),
   ),
 ), topCenterRoot);
-// T-5477: a runtime invariant of the track model broken (dev builds and 8800 only)
-if (INVARIANTS_ON) {
-  const invariantRoot = document.createElement("div");
-  map.getContainer().appendChild(invariantRoot);
-  render(h(InvariantPill, null), invariantRoot);
-}
 // T-2802, T-2839: a phone has no trips between cities, and a device reporting 4 GB or less may not run well; said once per game load
 if (deviceNoteApplies()) {
   const noMarketRoot = document.createElement("div");
@@ -344,7 +341,7 @@ const overlay = new Overlay(map, renderer, () => {
   return {
     showTrains: d.trains,
     showStations: d.stations || tool.peek() === "station", // T-3625: the station tool shows what it places
-    paint: d.trackColour === "height" ? "level" : d.trackColour === "speed" || d.trackColour === "profit" || d.trackColour === "direction" ? d.trackColour : undefined,
+    paint: answer.peek() ? "reach" : d.trackColour === "height" ? "level" : d.trackColour === "speed" || d.trackColour === "profit" || d.trackColour === "direction" ? d.trackColour : undefined,
     selLine: hovered ?? (sel?.kind === "line" || sel?.kind === "train" ? Number(sel.line) : -1),
     selLines: groupLines,
     selTrain: sel?.kind === "train" ? sel : null, // T-242: drawn over the others with a halo
@@ -383,6 +380,15 @@ effect(() => {
   renderer.lineBands = display.value.lineBands && !perfOff("bands"); // T-1886
   overlay.invalidate();
 });
+watchReach();
+effect(() => {
+  renderer.setReach(answer.value);
+  overlay.invalidate();
+});
+effect(() => {
+  renderer.reachOffsets = offsets.value;
+  overlay.invalidate();
+});
 // T-2420: the Profit view's colours, worked out only while it is shown
 effect(() => {
   const sm = display.value.trackColour === "profit" ? stretchMoney.value : null;
@@ -404,7 +410,7 @@ setClockDiagnosis(() => client.diagnosis()); // T-3313: for feedback reports
 const retryDownloads = () => { retryPackDownloads(); retryGround(); };
 document.addEventListener("visibilitychange", () => { if (document.visibilityState === "visible") retryDownloads(); });
 window.addEventListener("online", retryDownloads);
-watchFigures(() => client.unansweredSince(), demandStuckSince); // T-3314
+watchFigures(() => client.unansweredSince(), demandStuckSince, () => client.unansweredWhat(), demandQuietWhat); // T-3314, T-7172
 // T-895, T-1196: a game opened from the saves panel (the page reloaded into it) fits its network
 if (urlChoice?.slot || (urlChoice?.pending && !urlChoice.game)) client.fitNextGame();
 // T-2142: a new game starts paused, a sandbox too (the tutorial's last step is the play button); a
@@ -1148,9 +1154,9 @@ if (DEBUG) {
     tool, slotLines, pointAlong, trackAt, SLOP_PX, trackUnder,
     edit, pendingVersion, bpPicked, clearBpPicked,
     startup, legacyPromptPending, loadChanges, today, kindIn, lineCountry, lineSeconds,
-    invariants: () => invariantBreaks.peek().map(({ examples, ...row }) => ({ ...row, worst: examples[0] })),
+    invariants: invariantRows,
     failDemand: (why = "forced by ?debug=1") => loadCannotFinish(why), // T-2657: stop demand as if a worker died
-    figures: { peaks: figuresPeaks, stopped: figuresStopped }, // T-3314: the longest quiet seen, and the notice's signal
+    figures: { peaks: figuresPeaks, stopped: figuresStopped, why: figuresWhy }, // T-3314, T-7172: the longest quiet seen, and the notice's signals
     soundLog, noticeLog, map, overlay, renderer, labels, capacity, clock, world, selection, singleStation, complexOf, display, shade, tools, client, checkPrecision, moneyState, incomeByDay, lastSaved, pick, tripAt, lineRunFactor,
     profiles: PROFILES, // T-3542: a trip's profile index, for checks (map/profiles.ts)
     fareZoneTool, // T-3740: its draw and last numbers, for checks

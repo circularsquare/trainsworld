@@ -54,6 +54,9 @@ pub const SHARED_NODE_CLEAR: f64 = 25.0;
 pub const TRACK_PITCH_M: f64 = 4.0;
 /// T-4865: the widest centre-to-centre spacing between parallel tracks the track tool sets, m.
 pub const TRACK_PITCH_MAX_M: f64 = 20.0;
+/// T-7156: widest rail-to-rail gap a pair stroke covers at every zoom, m (where doubles start to spread,
+/// `TRACK_PITCH_M` is 4/7 of a line width, so one line width is 7 m there).
+pub const PAIR_COVER_M: f64 = 1.75 * TRACK_PITCH_M;
 /// How far the outer tracks of a piece of `n` tracks `pitch` m apart lie from its centre line, m.
 pub fn outer_offset_at(n: usize, pitch: f64) -> f64 {
     (n.max(1) as f64 - 1.0) / 2.0 * pitch
@@ -66,8 +69,7 @@ pub const END_GAP_M: f64 = 4.0;
 pub const PLATFORM_STRIP_M: f64 = 6.0;
 /// T-3976: the least a spread's S keeps from a node, another station's platform or a ramp, m.
 pub const SPREAD_CLEAR_M: f64 = 20.0;
-/// T-4940: the least speed a spread's S is laid for where its room is short, m/s; less room refuses the spread. A drawn
-/// crossover and a parted double shorten theirs to the same 40 km/h (draw.rs `crossover_span`, `part_route`).
+/// T-4940: the least speed a drawn crossover, parted double or shunt S is laid for where room is short, m/s (40 km/h).
 pub const S_LEAST_V: f64 = 40.0 / 3.6;
 /// T-5462: the speed an auto-laid crossover is sized and priced for, or its track's own where lower, m/s (58 m on 4 m
 /// pitch, not the ~170 m 160 km/h would take). Drawn crossovers keep the length the player draws.
@@ -583,6 +585,27 @@ impl TrackKind {
     pub fn from_hsr(hsr: bool) -> TrackKind {
         if hsr { TrackKind::HighSpeed } else { TrackKind::Regular }
     }
+
+    /// Track kind for a real-network line from its high-speed and tram flags.
+    pub fn of_real_line(hsr: bool, tram: bool) -> TrackKind {
+        if tram { TrackKind::Tram } else { TrackKind::from_hsr(hsr) }
+    }
+
+    /// `(min_radius, design_radius)` in metres for tracing real-network track of this kind.
+    pub fn trace_radii(self) -> (f64, f64) {
+        match self {
+            TrackKind::Tram | TrackKind::StreetTram => (TRAM_MIN_RADIUS, design_radius(TRAM_V_CAP_KMH)),
+            TrackKind::HighSpeed => (TRACE_MIN_RADIUS, design_radius(320.0)),
+            _ => (TRACE_MIN_RADIUS, R_CAP),
+        }
+    }
+
+    /// `(cars, dwell_s, turnaround_s)` clamped to this track kind's maximum platform length.
+    pub fn line_params(self, raw_cars: u64) -> (u8, f32, f32) {
+        let spec = self.spec();
+        let max_cars = (spec.platform.1 / CAR_LEN as u16) as u64;
+        (raw_cars.clamp(1, max_cars) as u8, spec.dwell_s, spec.turnaround_s)
+    }
 }
 
 // ---- capacity (SPEC 6.2) ----
@@ -871,6 +894,19 @@ mod kind_tests {
         assert_eq!((s.v_cap_kmh, t.v_cap_kmh), (60.0, 75.0));
         assert!(!s.road_crossings && !t.road_crossings);
         assert!(s.family == 1 && t.family == 1);
+
+        assert_eq!(TrackKind::of_real_line(false, true), TrackKind::Tram);
+        assert_eq!(TrackKind::of_real_line(true, true), TrackKind::Tram);
+        assert_eq!(TrackKind::of_real_line(true, false), TrackKind::HighSpeed);
+        assert_eq!(TrackKind::of_real_line(false, false), TrackKind::Regular);
+
+        assert_eq!(TrackKind::Tram.trace_radii(), (TRAM_MIN_RADIUS, design_radius(TRAM_V_CAP_KMH)));
+        assert_eq!(TrackKind::Regular.trace_radii(), (TRACE_MIN_RADIUS, R_CAP));
+        assert_eq!(TrackKind::HighSpeed.trace_radii(), (TRACE_MIN_RADIUS, design_radius(320.0)));
+
+        assert_eq!(TrackKind::Tram.line_params(2), (2, DEFAULT_DWELL_S, 120.0));
+        assert_eq!(TrackKind::Tram.line_params(8), (4, DEFAULT_DWELL_S, 120.0));
+        assert_eq!(TrackKind::Regular.line_params(8), (8, DEFAULT_DWELL_S, 180.0));
     }
 
     #[test]

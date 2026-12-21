@@ -15,6 +15,11 @@ impl EdgeData {
         if self.tracks.is_crossover() {
             laid.mark_crossover();
         }
+        for end in 0..2 {
+            if self.tracks.is_branch_end(end) {
+                laid.mark_branch(end, true);
+            }
+        }
         laid.set_eases(self.tracks.eases().iter().filter(|e| laid.recs().iter().any(|r| r.key == e.key)).cloned().collect());
         #[cfg(test)]
         assert!(laid.blueprint_nodes().is_empty());
@@ -65,6 +70,13 @@ impl Network {
 
     pub(crate) fn host_at(&self, n: u32, e: u32) -> Option<&crate::track::tracks::BlueprintNode> {
         self.blueprint_host(n).filter(|h| h.0 == e).map(|h| h.2)
+    }
+
+    pub(crate) fn end_id_at(&self, n: u32, e: u32, key: u8, w: usize) -> u32 {
+        self.host_at(n, e).map_or_else(
+            || self.edge_recs.get(e as usize).and_then(|t| t.recs().iter().find(|r| r.key == key)).map_or(0, |r| r.end[w]),
+            |b| b.end_id(key, w),
+        )
     }
 
     pub(crate) fn port_s(&self, n: u32, c: u32) -> f64 {
@@ -168,8 +180,7 @@ impl Network {
     }
     /// T-3974: the speed of a drawn crossover's S, m/s: single track between the two nodes of a piece of two or more
     /// tracks (`TrackApi::crossover_ops`), linked at each end to a track across, runs two equal curves from the one
-    /// track's offset to the other's, d apart over its length L (`geom::s_radius`). T-4674: so does any single linked at
-    /// both ends onto a track of a piece of two or more (a parted double's, `TrackApi::part_route`). None for any other
+    /// track's offset to the other's, d apart over its length L (`geom::s_radius`). None for any other
     /// piece, and before the derive has worked out its nodes' sides and compiled its tracks (`derive` times it again after).
     pub fn s_cap(&self, e: u32) -> Option<f64> {
         let i = e as usize;
@@ -461,6 +472,10 @@ impl Network {
                     }
                 }
                 d.sync_stops(self);
+                let balloon = d.balloon();
+                if d.exact && crate::track::runs::fill_exact_blanks(self, &mut d.runs, balloon) {
+                    crate::track::runs::share_ends(&mut d.runs, d.loop_kind);
+                }
             }
         }
         self.write_line_with_service(id, data, old, running)

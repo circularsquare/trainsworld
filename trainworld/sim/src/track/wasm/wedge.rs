@@ -8,7 +8,7 @@ use super::super::*;
 use super::{Part, PlannedPiece};
 use crate::track::building;
 use crate::track::frame::wrap_dx;
-use crate::track::net::{face_planned, PlatformAt, FACE_LEFT, FACE_RIGHT, FACE_SIDES};
+use crate::track::net::{face_blueprint, face_planned, PlatformAt, FACE_LEFT, FACE_RIGHT, FACE_SIDES};
 use crate::track::tracks::MAX_TRACKS;
 
 /// Minimum clear platform width between facing tracks of a joined island or Y wedge, ground m (strictly > 5 m).
@@ -600,9 +600,8 @@ impl TrackApi {
                     if piece != pe_b {
                         continue;
                     }
-                    let Some(idx) = po.own.iter().position(|&k| k == key) else { continue };
+                    let Some(key_eb) = crate::track::net::Network::key_on(&po.own, &po.keys, key) else { continue };
                     let Some(own_slot) = recs_own.slot_of(key) else { continue };
-                    let key_eb = po.keys[idx];
                     let Some(slot) = recs_b.slot_of(key_eb) else { continue };
                     let raw = face_planned(face) & FACE_SIDES;
                     let f = if po.flip { crate::track::net::spread_face_swap(raw) } else { raw };
@@ -810,11 +809,11 @@ impl TrackApi {
                 let mut sf: Vec<(usize, u16)> = vec![];
                 for (_, p) in net.node_platforms(m) {
                     let Some(PlatformAt::On { piece, key, face, .. }) = p.at() else { continue };
-                    if piece != e {
+                    if piece != e || face_blueprint(face) {
                         continue;
                     }
                     let Some(slot) = recs.slot_of(key) else { continue };
-                    let f = face & FACE_SIDES;
+                    let f = face_planned(face) & FACE_SIDES;
                     if let Some(x) = sf.iter_mut().find(|x| x.0 == slot as usize) {
                         x.1 |= f;
                     } else {

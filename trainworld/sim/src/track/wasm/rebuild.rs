@@ -17,10 +17,11 @@ impl Network {
     /// The branch still names the host's original end ids. Only connections to removed tracks expire.
     pub(super) fn pick_pairs(&self, node: u32, pieces: [u32; 2], tracks: [&mut Tracks; 2], next: &mut u32, passing: bool) -> Op {
         let [left, right] = tracks;
+        let host_e = self.blueprint_host(node).map(|(e, _, _)| e);
         let mut ids = |tracks: &mut Tracks, w: usize| {
             tracks.recs_mut().iter_mut().map(|r| {
-                if let Some((_, _, b)) = self.blueprint_host(node) {
-                    r.end[w] = b.end_id(r.key, w);
+                if let Some(e) = host_e {
+                    r.end[w] = self.end_id_at(node, e, r.key, w);
                 } else if r.end[w] == 0 {
                     r.end[w] = *next;
                     *next += 1;
@@ -961,8 +962,7 @@ fn culprits(net: &Network, cand: &[u32], issues: &[Issue], bey: &Beyond) -> Vec<
             | Issue::NotAtPort { node }
             | Issue::NotAtBrtStation { node }
             | Issue::PortBerth { node }
-            | Issue::NoRoomToSpread { node }
-            | Issue::StrokeTooShort { node } => at_node(node, &mut out),
+            | Issue::NoRoomToSpread { node, .. } => at_node(node, &mut out),
             // T-3889: a train line the change would put on tram track: the picked pieces it runs on
             Issue::TramTrack { line } => out.extend(net.line_path(line).iter().map(|&p| crate::track::net::path_edge(p)).filter(|&e| picked(e))),
             _ => {}

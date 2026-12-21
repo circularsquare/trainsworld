@@ -13,7 +13,7 @@ import { HSR_SOLID_BY, HSR_WHITE_SHARE, LINE_K, TRAM_WIDTH, VIEW_DIFFERENCES, WI
 import { kAtY } from "./geo";
 import { linePoints } from "./networkLines";
 import { HALF_GAP_M, StrokeBuilder } from "./trackStrokes";
-import { BAND_SHARE, COUNT_RANGE, LINE_VIEW_WIDTH, acrossAt, bandAt, bandGapPx, bandPitch, bandWidth, lineShiftPx, pairExtra, readRailOff, widthRamp } from "./bandConstants";
+import { BAND_SHARE, COUNT_RANGE, LINE_VIEW_WIDTH, acrossAt, bandAt, bandGapPx, bandPitch, bandWidth, lineShiftPx, ribbonMember, pairExtra, readRailOff, widthRamp } from "./bandConstants";
 import demandSrc from "./demandLayers.ts?raw";
 import rendererPartsSrc from "./rendererParts.ts?raw";
 import rendererDrawSrc from "./rendererDraw.ts?raw";
@@ -148,7 +148,7 @@ type Kind = { name: string; tram?: boolean; hsr?: boolean };
 type Look = { kind: number; width: number; overlay?: boolean; blueprint?: boolean; ghost?: boolean; casing?: number; bp: Bp; tram?: boolean; hsr?: number; rail?: (z: number) => number; oneHsr?: number; layer?: (w: number) => number };
 const kinds: Kind[] = [{ name: "rail" }, { name: "tram", tram: true }, { name: "high speed", hsr: true }];
 const pairBody = /float pairExtra\([^{]+\{([\s\S]*?)\n\}/.exec(STROKE_VS)?.[1];
-const LINE_SHIFT_CALL = "shift += lineShiftPx(c.bandOn, u_width.x * (c.tBand ? tShift : slot), band.y * u_band_m, u_width.x, c.tBand ? 0.0 : pairEdge, c.tBand ? 1.0 : c.bandCap, railOff * 16.0 * u_band_m, shiftGrowth, c.loneW, n > 1.0 ? 1.0 : 0.0);";
+const LINE_SHIFT_CALL = "shift += lineShiftPx(c.bandOn, u_width.x * (c.tBand ? tShift : slot), band.y * u_band_m, u_width.x, c.tBand ? 0.0 : pairEdge, c.tBand ? 1.0 : c.bandCap, railOff * 16.0 * u_band_m, shiftGrowth, c.loneW, n);";
 assert(pairBody && STROKE_VS.includes(LINE_SHIFT_CALL), "missing pair edge / lineShiftPx adjustment");
 const shaderPair = new Function("lonePx", "linePx", "gapPx", "n", "max", "abs", pairBody);
 for (let i = 100; i <= 150; i++) for (const k of kinds) {
@@ -710,35 +710,51 @@ const pairViews: [string, { traffic: number; wmul: number; blueprint: boolean; t
   ["blueprint line", { traffic: 0, wmul: 1, blueprint: true, tram: false }],
   ["tram line", { traffic: 0, wmul: 1, blueprint: false, tram: true }],
 ];
+// Load PAIR_COVER_M / TRACK_PITCH_M from the sim's draw_params() so the proof tracks the sim's pair limit.
+const fsMod = "node:fs";
+const { readFileSync } = await import(/* @vite-ignore */ fsMod);
+const simWasm = await import("../wasm/track/sim");
+await simWasm.default({ module_or_path: readFileSync(new URL("../wasm/track/sim_bg.wasm", import.meta.url)) });
+const drawParams = simWasm.TrackApi.draw_params();
+assert(drawParams.length >= 6 && drawParams[0] > 0 && drawParams[5] > drawParams[0], `draw_params missing PAIR_COVER_M: ${Array.from(drawParams)}`);
+const pairCoverLane = drawParams[5] / drawParams[0];
 const misses: string[] = [];
-for (const [view, v] of pairViews) {
+for (const pairLane of [1, pairCoverLane]) for (const [view, v] of pairViews) {
   let worst = Infinity, worstZ = 0, missFrom = NaN, missTo = NaN;
   for (let i = 0; i <= 100; i++) {
     const z = 10 + i / 10, lanes = laneState(z), wLine = interp(z, LINE_PX), G = lanes.gap;
+    const g = pairLane * G;
     const bp = bpRailsPx(wLine, 1);
+    if (!v.blueprint) {
+      const tw = !v.traffic && v.tram ? TRAM_WIDTH : 1;
+      const lineK = v.traffic ? 1 : LINE_K * tw;
+      const loneW = mix(wLine * v.wmul * lineK, lanes.share * G * tw, lanes.t);
+      const growth = lineGrowth(G, loneW);
+      assert(g * growth + 1e-9 >= g - loneW, `${view} lane=${pairLane} z=${z.toFixed(1)}: spread floor bound (${g * growth} < ${g - loneW})`);
+    }
     const drawn: [number, number][] = [];
     const apart = lanes.t > 0;
     for (const mode of laneModes(apart, v.blueprint ? "band" : "line")) {
       const d = drawnOf({
-        ...env({ kind: 1, traffic: v.traffic, z: lanes.grow, flags: 0, lane: 1, blueprint: v.blueprint }),
+        ...env({ kind: 1, traffic: v.traffic, z: lanes.grow, flags: 0, lane: pairLane, blueprint: v.blueprint }),
         u_lane_mode: mode, tram: v.tram, a_wmul: { x: v.wmul, y: 0, z: 0 },
         u_lanes: { x: G, y: lanes.t, z: lanes.grow, w: lanes.share * G }, u_width: { x: wLine, y: 0, z: lanes.share * G }, u_bp: { x: bp.mid, y: bp.rail },
       });
-      if (d) drawn.push([mode === 2 ? -d.lane_off : mode === 3 ? d.lane_off : 0, d.w]);
+      if (d) drawn.push([mode === 2 ? -pairLane * d.lane_off : mode === 3 ? pairLane * d.lane_off : 0, d.w]);
     }
     if (v.blueprint) assert(drawn.length === (lanes.t > 0 ? 2 : 1), "planned line must draw exactly one form");
-    assert(drawn.length > 0, `${view}, zoom ${z.toFixed(1)}: no stroke drawn`);
-    for (const rail of [-G / 2, G / 2]) {
+    assert(drawn.length > 0, `${view} lane=${pairLane}, zoom ${z.toFixed(1)}: no stroke drawn`);
+    for (const rail of [-g / 2, g / 2]) {
       const margin = Math.max(...drawn.map(([c, w]) => w / 2 - Math.abs(rail - c)));
       if (margin < worst) [worst, worstZ] = [margin, z];
       if (margin < -0.5) [missFrom, missTo] = [Number.isNaN(missFrom) ? z : missFrom, z];
     }
   }
-  console.log(`strokeWidth: pair row, ${view}: worst rail margin ${worst.toFixed(2)} px at zoom ${worstZ.toFixed(1)}`);
-  if (worst < -0.5) misses.push(`${view}: misses its rail by ${(-worst).toFixed(2)} px at zoom ${worstZ.toFixed(1)} (zoom ${missFrom.toFixed(1)} to ${missTo.toFixed(1)} past the 0.5 px edge)`);
+  console.log(`strokeWidth: pair row (lane ${pairLane}), ${view}: worst rail margin ${worst.toFixed(2)} px at zoom ${worstZ.toFixed(1)}`);
+  if (worst < -0.5) misses.push(`${view} (lane ${pairLane}): misses its rail by ${(-worst).toFixed(2)} px at zoom ${worstZ.toFixed(1)} (zoom ${missFrom.toFixed(1)} to ${missTo.toFixed(1)} past the 0.5 px edge)`);
 }
 assert(misses.length === 0, `a pair row's stroke does not cover its two rails:\n${misses.join("\n")}`);
-console.log(`strokeWidth: a pair row's stroke covers both rails of its double in ${pairViews.length} views, zoom 10 to 20; ok`);
+console.log(`strokeWidth: a pair row's stroke covers both rails of its double at lanes 1 and ${pairCoverLane} in ${pairViews.length} views, zoom 10 to 20; ok`);
 
 // T-6592 L2 / T-6998 L1 invariant: built line double-track spread comes from strokeWidth.ts (`lineGrowth`, `lineSpreadPx`),
 // using the line's eased unbanded width `partAt` in both views, scaled by (1 - bandShare) in ribbons, with no zoom jump.
@@ -1025,8 +1041,8 @@ console.log(`strokeWidth: ${taperCases} T-7027 tapered-segment exactness & joint
 {
   const shiftBody = /float lineShiftPx\([^{]+\{([\s\S]*?)\n\}/.exec(STROKE_VS)?.[1];
   assert(shiftBody, "STROKE_VS missing LINE_SHIFT_GLSL");
-  const gpuShift = new Function("bandOn", "slotPx", "midPx", "lineW", "pairEdgePx", "capScale", "doubleMidPx", "growth", "loneW", "inRibbon", "abs", "sign", "lineSpreadPx", shiftBody) as (
-    bandOn: number, slotPx: number, midPx: number, lineW: number, pairEdgePx: number, capScale: number, doubleMidPx: number, growth: number, loneW: number, inRibbon: number,
+  const gpuShift = new Function("bandOn", "slotPx", "midPx", "lineW", "pairEdgePx", "capScale", "doubleMidPx", "growth", "loneW", "count", "ribbonMember", "abs", "sign", "lineSpreadPx", shiftBody.replace("float weight", "let weight")) as (
+    bandOn: number, slotPx: number, midPx: number, lineW: number, pairEdgePx: number, capScale: number, doubleMidPx: number, growth: number, loneW: number, count: number, member: typeof ribbonMember,
     abs: typeof Math.abs, sign: typeof Math.sign, spread: typeof lineSpreadPx,
   ) => number;
   let t7025Cases = 0;
@@ -1039,21 +1055,27 @@ console.log(`strokeWidth: ${taperCases} T-7027 tapered-segment exactness & joint
         const lineK = LINE_K * (k.tram ? TRAM_WIDTH : 1);
         const loneW = Math.max(1, (width * lineK * muteW + extra) * (1 - t) + lt * (k.tram ? TRAM_WIDTH : 1) * t);
         const growth = lineGrowth(G, loneW);
-        for (const ribbon of [false, true]) {
-          const bandOn = ribbon ? 1 : 0, bandShare = ribbon ? 1 : 0;
-          const pairSpread = lineSpreadPx(G, growth, loneW, bandShare);
-          const pairHalf = 0.5 * (loneW + pairSpread);
-          for (const side of [-1, 1]) {
-            const truePos = side * 0.5 * G;
-            const doubleMidPx = -truePos;
-            const ribMidPx = ribbon ? -truePos : 0;
-            const sCpu = lineShiftPx(bandOn, 0, ribMidPx, width, 0, 1, doubleMidPx, growth, loneW, bandShare);
-            const sGpu = gpuShift(bandOn, 0, ribMidPx, width, 0, 1, doubleMidPx, growth, loneW, bandShare, Math.abs, Math.sign, lineSpreadPx);
-            assert(near(sCpu, sGpu), `T-7025 GLSL ${sGpu} != CPU ${sCpu} at z=${zoom} ${k.name} ${state} ribbon=${ribbon}`);
-            const centre = truePos + sCpu;
-            const outer = Math.abs(centre) + 0.5 * loneW;
-            assert(Math.abs(outer - pairHalf) < 1e-6, `T-7025 outline mismatch at z=${zoom} ${k.name} ${state} ribbon=${ribbon}: outer=${outer} pairHalf=${pairHalf}`);
-            t7025Cases++;
+        for (const lane of [1, 2.5, 3]) {
+          const g = lane * G;
+          for (const ribbon of [false, true]) {
+            const bandOn = ribbon ? 1 : 0, bandShare = ribbon ? 1 : 0;
+            const pairSpread = lineSpreadPx(g, growth, loneW, bandShare);
+            const pairHalf = 0.5 * (loneW + pairSpread);
+            for (const side of [-1, 1]) {
+              const truePos = side * 0.5 * g;
+              const doubleMidPx = -truePos;
+              const ribMidPx = ribbon ? -truePos : 0;
+              const sCpu = lineShiftPx(bandOn, 0, ribMidPx, width, 0, 1, doubleMidPx, growth, loneW, ribbon ? 2 : 0);
+              const sGpu = gpuShift(bandOn, 0, ribMidPx, width, 0, 1, doubleMidPx, growth, loneW, ribbon ? 2 : 0, ribbonMember, Math.abs, Math.sign, lineSpreadPx);
+              assert(near(sCpu, sGpu), `T-7025 GLSL ${sGpu} != CPU ${sCpu} at z=${zoom} ${k.name} ${state} lane=${lane} ribbon=${ribbon}`);
+              const centre = truePos + sCpu;
+              const outer = Math.abs(centre) + 0.5 * loneW;
+              assert(Math.abs(outer - pairHalf) < 1e-6, `T-7025 outline mismatch at z=${zoom} ${k.name} ${state} lane=${lane} ribbon=${ribbon}: outer=${outer} pairHalf=${pairHalf}`);
+              if (!ribbon) {
+                assert(Math.abs(centre - truePos) <= 0.5 * loneW + 1e-6, `T-7025 row misses its own rail at z=${zoom} ${k.name} ${state} lane=${lane}: shift=${sCpu} halfW=${0.5 * loneW}`);
+              }
+              t7025Cases++;
+            }
           }
         }
       }

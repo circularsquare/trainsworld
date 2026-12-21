@@ -33,13 +33,14 @@ import { setPublished } from "../game/localExtras";
 import { rowsFirst } from "./clockWordLines";
 import { TRAITS } from "./editTraits";
 import { bookCharge, buildSnapshot, demandState, editSteps, groundK, nameOnly, scheduleSnapshot, sendTrips, stationsMoved, stepBoarding, turnHour } from "./clockDemand";
-import { apply, CLIP_GONE, CLIP_NEWER, CLIP_UNREADABLE, designOf, DROP_REFUSED, FOLD_SPLIT, holdClip, freeEnds, INSERT_REFUSED, issues, MOVE_REFUSED, newLineShape, VIA_REFUSED, viaWhy, paidFor, pisArr, reshapeFor, routeArgs, STATION_KIND } from "./clockEdits";
+import { apply, CLIP_GONE, CLIP_NEWER, CLIP_UNREADABLE, designOf, DROP_REFUSED, FOLD_SPLIT, holdClip, freeEnds, issues, MOVE_REFUSED, newLineShape, VIA_REFUSED, viaWhy, paidFor, pisArr, reshapeFor, routeArgs, STATION_KIND } from "./clockEdits";
 import { newLineFare, pinFareRef, tidyLineFares, tidyStationFares } from "./clockFares";
 import { dropKeptSuperseded, EARLY_WAIT_MS, followUp, followUpState, goesAhead, guardedFollowUp, HOLD_MS, holdCapped, holdLimitMs, isPreview, isServiceOp, jumpsAhead, keepUntilState, later, passesFollowUp, rowsOwed, sendStale, settleOwedNow, stale, standAside, startNow, takeForced, waitForState, waitsFollowUp, Waiting, whenStateWent } from "./clockFollowUp";
 import { blocksIn, blueprintPolylines, ensureBlocks, ensureMasks, ensureStreets, fetchWater, groundForBlueprint, groundState, masksComplete, masksForClip, masksIn, nodePoints, pumpBlocks, retryGroundNow, roadFeed, roadsUnder, routePoints, terrainIndexIntoModel, tintSent, VIEW_MARGIN_M, VIEW_SPAN_M, wakeStale, withMasks, worldWaterIntoModel, zonesOfPoints } from "./clockGround";
 import { STATION_PICK_HEADER, STATION_PICK_STRIDE } from "./infoRows";
 import { forget, game, mainState, planeToLocal, previewMarkRows, redrawNetwork, restart, rowsCanGo, sendHome, sendOpened, sendRows, sendState } from "./clockMain";
-import { bookTrains, canSettle, gameNow, regionEntries, sendCash, sendMoney,serviceLeadS, settle, todayState } from "./clockMoney";
+import { bookTrains, canSettle, gameNow, sendCash, sendMoney, serviceLeadS, settle, todayState } from "./clockMoney";
+import { regionEntries } from "./ledgerStore";
 import { afterLoadPanic, EDIT_UNDONE, failInPlace, kept, keepIfDue, noteApplied, noteUnjournalled, quiet, isPanic, keep, MODEL_DOWN, MODEL_RESTORED, newModel, openFailReason, panicDetail, panicLater, panicNow, panicState, panicWhy, recover, repairPending, SAVE_PANIC, stopModel } from "./clockPanic";
 import { wordAfter, wordBefore } from "./clockWord";
 import { mapPatch, namePatch, patchMiss, sendOutside } from "./clockPatch";
@@ -241,8 +242,11 @@ function applyWorkerOutlines(p: Parameters<typeof readOutlinesForPlaces>[0] | nu
 }
 async function processMessage(msg: ToClock) {
   try { await dispatch(msg); } catch (err) {
-    if (isPanic(err)) await recover(err, msgLap(msg), msg.kind === "edit" ? EDIT_UNDONE : MODEL_RESTORED, msg.kind === "edit");
-    else send({ kind: "error", message: String(err) });
+    if (isPanic(err)) {
+      const edit = msg.kind === "edit", preview = jumpsAhead(msg);
+      await recover(err, msgLap(msg), edit ? EDIT_UNDONE : MODEL_RESTORED, edit, preview);
+      if (preview) return failAnswer(msg, []);
+    } else send({ kind: "error", message: String(err) });
     failAnswer(msg);
   }
 }
@@ -464,6 +468,7 @@ async function dispatch(msg: ToClock) {
     return;
   }
   if (isPreview(msg) && stale(msg.seq)) return sendStale(msg.seq);
+  if (panicState.previewsOffAt === cs.trackVersion && jumpsAhead(msg)) return failAnswer(msg, []);
   const changes = !isPreview(msg) && msg.kind !== "query";
   if (changes) todayState.todayGen++;
   try {
@@ -709,7 +714,7 @@ async function handleEdit(msg: Extract<ToClock, { kind: "edit" }>) {
   // T-4272: trains owed services needed, bought as the edit began (their services worked out first)
   bookTrains(a.take_trains_bought());
   const moved = a.take_service_moved();
-  const { r, noop, dirty, line, node, skipped, charge: charged, trainCharge, why, pasted, crossovers, autoSpaceWhy } = applied;
+  const { r, noop, dirty, line, node, stations, skipped, charge: charged, trainCharge, why, pasted, crossovers, autoSpaceWhy, clickTier } = applied;
   if (noop) {
     refusedLast = -1;
     a.set_edit_lead(0);
@@ -734,7 +739,7 @@ async function handleEdit(msg: Extract<ToClock, { kind: "edit" }>) {
   const charge = r === 0 ? charged ?? a.last_charge() : 0;
   const op = msg.op, seq = msg.seq;
   // Capture refusal issues synchronously before `later()` yields so a preview in between cannot clobber them.
-  const editIssues = r === 0 ? why ?? [] : r === INSERT_REFUSED ? ["InsertStop"] : r === DROP_REFUSED ? ["DropStop"] : r === VIA_REFUSED ? viaWhy() : r === MOVE_REFUSED && why ? why : r === CLIP_NEWER ? ["ClipNewer"] : r === CLIP_UNREADABLE ? ["ClipUnreadable"] : r === CLIP_GONE ? ["ClipGone"] : issues(); // i18n-ignore
+  const editIssues = r === 0 ? why ?? [] : r === DROP_REFUSED ? ["DropStop"] : r === VIA_REFUSED ? viaWhy() : r === MOVE_REFUSED && why ? why : r === CLIP_NEWER ? ["ClipNewer"] : r === CLIP_UNREADABLE ? ["ClipUnreadable"] : r === CLIP_GONE ? ["ClipGone"] : issues(); // i18n-ignore
   for (const v of editViolations(msg.op.op, msg.seq, r, editIssues, skipped)) invariants.event(v);
   // The first read can search for a shorter route. Post the line first, but read before yielding to another edit.
   const readOffer = () => {
@@ -745,7 +750,7 @@ async function handleEdit(msg: Extract<ToClock, { kind: "edit" }>) {
     return { line: info[0], count: info[1], price: info[2], verts: Array.from(a.crossover_offer_verts()), ...(savedS > 0 ? { savedS } : {}) };
   };
   let crossoverOffer: ReturnType<typeof readOffer>;
-  const answer = (early?: boolean) => send({ kind: "edited", seq, ok: r === 0, issues: editIssues, charge, line, node, paid: paidFor(op), skipped, pasted, crossovers, crossoverOffer, autoSpaceWhy, ms: { apply: tB - tA, ...cs.timing, ...forced, ...waited, total: performance.now() - tA }, early }); // i18n-ignore
+  const answer = (early?: boolean) => send({ kind: "edited", seq, ok: r === 0, issues: editIssues, charge, line, node, stations, paid: paidFor(op), skipped, pasted, crossovers, crossoverOffer, autoSpaceWhy, clickTier, ms: { apply: tB - tA, ...cs.timing, ...forced, ...waited, total: performance.now() - tA }, early }); // i18n-ignore
   if (r !== 0 && !dirty) {
     crossoverOffer = readOffer();
     return answer();
@@ -844,6 +849,7 @@ async function handlePreviewMove(msg: Extract<ToClock, { kind: "previewNode" | "
 }
 
 async function handlePreviewTrack(msg: Extract<ToClock, { kind: "preview" | "previewEdge" }>) {
+  if (import.meta.env.DEV && panicState.panicOnPreview) { panicState.panicOnPreview = false; panicNow(); }
   const a = cs.api!;
   // T-4214 stage D: a ghost from a run's end still to be answered, read as that end's node (none from a refused one)
   const m = msg.kind === "preview" ? runEnds(msg) : msg;
@@ -883,6 +889,8 @@ async function handlePreviewTrack(msg: Extract<ToClock, { kind: "preview" | "pre
   const slotWays = msg.kind === "preview" ? Array.from(a.route_slot_ways()) : undefined;
   const member = a.preview_member();
   const offLine = msg.kind === "preview" && a.preview_off_line();
+  const rows = msg.kind === "preview" ? a.preview_start_rows() : undefined;
+  const startRows = rows?.length ? rows : undefined;
   // T-3168: each flyover leg's slowest curve, labelled on the map beside the route's own
   const legRows = msg.kind === "preview" ? a.preview_leg_curves() : new Float64Array(0);
   const legs = new Float64Array(legRows.length);
@@ -906,7 +914,7 @@ async function handlePreviewTrack(msg: Extract<ToClock, { kind: "preview" | "pre
   }
   // I-6028: the reshape squares as the trial draws them, pack metres like `edge_pis`' so both reach the map one way
   const corners = msg.kind === "preview" ? undefined : a.preview_corners();
-  send({ kind: "preview", seq: msg.seq, ok, cost: out[1], lengthM: out[2], mult: out[4], ground, issues: ok ? [] : issues(), verts, pts, speeds, lanes, arc, anchor: anchor().version, marks, ...(ways ? { ways } : {}), ...(slotWays?.length ? { slotWays } : {}), ...(member ? { member: true as const } : {}), ...(offLine ? { offLine: true as const } : {}), ...(flatJunctions > 0 ? { noFlyover: true } : {}), ...(legs.length ? { legs } : {}), ...(ramps.length ? { ramps } : {}), ...(dots.length ? { dots } : {}), ...(corners?.length ? { corners } : {}) }, [verts.buffer, pts.buffer, speeds.buffer, lanes.buffer, marks.buffer]);
+  send({ kind: "preview", seq: msg.seq, ok, cost: out[1], lengthM: out[2], mult: out[4], ground, issues: ok ? [] : issues(), verts, pts, speeds, lanes, startRows, arc, anchor: anchor().version, marks, ...(ways ? { ways } : {}), ...(slotWays?.length ? { slotWays } : {}), ...(member ? { member: true as const } : {}), ...(offLine ? { offLine: true as const } : {}), ...(flatJunctions > 0 ? { noFlyover: true } : {}), ...(legs.length ? { legs } : {}), ...(ramps.length ? { ramps } : {}), ...(dots.length ? { dots } : {}), ...(corners?.length ? { corners } : {}) }, [verts.buffer, pts.buffer, speeds.buffer, lanes.buffer, marks.buffer, ...(startRows ? [startRows.buffer] : [])]);
 }
 
 type MessageHandlers = {
@@ -1068,6 +1076,7 @@ const MESSAGE_HANDLERS: MessageHandlers = {
   debugPanic: (msg) => {
     if (!import.meta.env.DEV) return;
     if (msg.when === "afterEdit") panicState.panicAfterEdit = true;
+    else if (msg.when === "preview") panicState.panicOnPreview = true;
     else if (msg.when === "read") cs.api!.edge_polyline(0xffffffff, 0);
     else panicNow();
   },

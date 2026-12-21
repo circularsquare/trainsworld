@@ -101,12 +101,18 @@ impl TrackApi {
         (nodes, plats)
     }
 
+    fn pick_before(&self, joined: Option<u32>) -> Option<crate::track::net::Before> {
+        let j = joined.filter(|&j| self.w.net.station_faced(j))?;
+        Some(self.w.net.spread_before(j, self.w.net.stored_spread_group(j).0))
+    }
+
     /// T-4991: the tracks the platforms of a station tool pick (`new`, what `pick_plan` gives) would push apart, with the
     /// station `joined` they are added to (its own platforms count too): the spread `station_spread` gives once placed; none
     /// where there is no room (the ghost shows the refusal itself).
     pub(super) fn pick_pushes(&self, joined: Option<u32>, new: &[PlatformAt], platform: u16) -> (Vec<Push>, Vec<u32>) {
         let (nodes, plats) = self.pick_spread_inputs(joined, new, platform);
-        match self.w.net.spread_of_with_nodes(&nodes, &plats) {
+        let before = self.pick_before(joined);
+        match self.w.net.spread_of_with_nodes(&nodes, &plats, before.as_ref()) {
             (cluster_nodes, Ok(pushes)) => (pushes, cluster_nodes),
             (_, Err(_)) => (vec![], nodes),
         }
@@ -117,7 +123,8 @@ impl TrackApi {
     pub(super) fn pick_shifts(&self, joined: Option<u32>, new: &[PlatformAt], platform: u16, fast: bool) -> (Vec<(u32, u8, f64)>, Vec<u32>) {
         if fast {
             let (nodes, plats) = self.pick_spread_inputs(joined, new, platform);
-            let (cluster_nodes, shifts) = self.w.net.spread_shifts_with_nodes(&nodes, &plats);
+            let before = self.pick_before(joined);
+            let (cluster_nodes, shifts) = self.w.net.spread_shifts_with_nodes(&nodes, &plats, before.as_ref());
             (shifts, cluster_nodes)
         } else {
             let (pushes, cluster_nodes) = self.pick_pushes(joined, new, platform);
@@ -332,7 +339,7 @@ impl TrackApi {
             if let Some(w) = self.wedge_parts(e, s, platform, pick) {
                 return match w {
                     wedge::WedgePick::Parts(parts) => Ok(EdgePlan::Wedge(parts)),
-                    wedge::WedgePick::TooNarrow => Err(Issue::NoRoomToSpread { node: u32::MAX }),
+                    wedge::WedgePick::TooNarrow => Err(Issue::NoRoomToSpread { node: u32::MAX, split: false }),
                 };
             }
         }
@@ -409,7 +416,7 @@ impl TrackApi {
                 if pp != piece {
                     continue;
                 }
-                let mut f = face & FACE_SIDES;
+                let mut f = face_planned(face) & FACE_SIDES;
                 if f == 0 && n >= 2 {
                     if let Some(slot) = recs.slot_of(key) {
                         f = if 2 * (slot as usize) < n { FACE_LEFT } else { FACE_RIGHT };

@@ -4,7 +4,7 @@
 // one copy for agent-tree.mjs and for a worker's run in its own tree before it reports.
 // In a worker's tree, the CLI also lists non-doc files changed outside its launch's --files (T-6087; informs only, never blocks).
 // Reads only. --change only labels the landing's ledger row.
-// Run: node trainworld/checks/gates.mjs [--change fix|feature|delete|refactor|docs|tooling] [--deletes <file with ## Deletes>]
+// Run: node trainworld/checks/gates.mjs [--into <ref>] [--change fix|feature|delete|refactor|docs|tooling] [--deletes <file with ## Deletes>]
 
 import { spawnSync } from 'node:child_process';
 import fs from 'node:fs';
@@ -102,6 +102,26 @@ function swapGate(dir, files, into) {
       + 'Swap a finished file into place with pipeline/shared_lock.py: write_atomic(path, data), staged(path) or replace_atomic(part, path),\n'
       + 'which a reader holding the old file (a dev server, a game check) can\'t refuse; a new folder goes to a fresh name with publish_dir(part, dest).\n'
       + 'A pandas .replace(x) or .rename(x) is no file swap: pass its argument by keyword (to_replace=x, mapper=x).');
+  }
+}
+
+// T-7121: workers/clockSaves.ts owns page navigations (reloadIntoGame, toStartMenu, switchGame);
+// game/loading.ts keeps reloadForRetry
+const RAW_NAVIGATION = /\blocation\.(?:(?:reload|replace|assign)\s*\(|href\s*=(?!=))/g;
+const navigationFile = (f) => /^trainworld\/app\/src\/.*\.[cm]?[jt]sx?$/.test(f)
+  && f !== 'trainworld/app/src/workers/clockSaves.ts'
+  && f !== 'trainworld/app/src/game/loading.ts';
+
+export function rawNavigations(text) {
+  return (text.replace(JS_QUOTED, "''").match(RAW_NAVIGATION) ?? []).length;
+}
+
+// only what the change adds, as shapeOpGate
+function navigationGate(dir, files, into) {
+  const bad = sourcePairs(dir, files, into, navigationFile).filter((p) => rawNavigations(p.after) > rawNavigations(p.before));
+  if (bad.length) {
+    throw new Error(`a raw navigation in app/src/, so nothing was landed or changed:\n${bad.map((p) => `  ${p.file}`).join('\n')}\n`
+      + "the page's game lives in reloadTarget(): go through reloadIntoGame, toStartMenu or switchGame (workers/clockSaves.ts)");
   }
 }
 
@@ -206,6 +226,7 @@ export function sourceGates(dir, files, into, gate) {
   cssGate(dir, files, into);
   shapeOpGate(dir, files, into);
   swapGate(dir, files, into);
+  navigationGate(dir, files, into);
   trackWriteGate(dir, files, into);
   const docs = docGate(dir, files, into);
   const trackRules = trackRulesGate(dir, files, into);
@@ -238,18 +259,19 @@ export function unplannedLines(dir) {
 
 if (process.argv[1] && path.resolve(process.argv[1]) === fileURLToPath(import.meta.url)) {
   const args = process.argv.slice(2);
-  const gate = {};
+  const gate = { into: 'master' };
+  const flags = { ...GATE_FLAGS, '--into': 'into' };
   const usage = (m) => { console.error(m); process.exit(2); };
   for (let i = 0; i < args.length; i += 2) {
-    if (!GATE_FLAGS[args[i]] || args[i + 1] === undefined) usage(`usage: gates.mjs [--change <kind>] [--deletes <file>] (at "${args[i]}")`);
-    gate[GATE_FLAGS[args[i]]] = args[i + 1];
+    if (!flags[args[i]] || args[i + 1] === undefined) usage(`usage: gates.mjs [--into <ref>] [--change <kind>] [--deletes <file>] (at "${args[i]}")`);
+    gate[flags[args[i]]] = args[i + 1];
   }
   const problem = gateProblem(gate);
   if (problem) usage(problem);
   const dir = path.resolve(fileURLToPath(new URL('../..', import.meta.url)));
   for (const line of unplannedLines(dir)) console.log(line);
   try {
-    console.log(`gates ok: ${sourceGates(dir, changedFiles(dir), 'master', gate)}`);
+    console.log(`gates ok: ${sourceGates(dir, changedFiles(dir, gate.into), gate.into, gate)}`);
   } catch (e) {
     console.error(`${e.message}\nFix it before you report; if it can't be fixed, say why in your report (only the orchestrator overrides a gate).`);
     process.exit(1);

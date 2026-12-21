@@ -435,3 +435,191 @@ fn t7007_single_track_ends_turn_by_the_owner() {
     assert_eq!((b.line_run_rows(l)[0] as u32) & (SPREADS_0 as u32), 0);
     assert!(!b.terminal_alt_ends(l).iter().any(|x| x.station == st[2]));
 }
+
+/// T-7119: at a passing station, an express that doesn't stop keeps the straight through track in both directions,
+/// while the stopping local uses the passing track and waits for it, whether lines are drawn before or after buying
+/// passing tracks and on either running side.
+#[test]
+fn t7119_express_keeps_the_through_track() {
+    use crate::track::net::{path_edge, path_key};
+    use crate::track::wasm::test_util::{api_rich_side, scenes::straight_on};
+    for rh in [true, false] {
+        for lines_before in [true, false] {
+            let tag = format!("rh={rh} lines_before={lines_before}");
+            let mut s = straight_on(api_rich_side(rh), 2, 8000.0, &[(500.0, "A"), (4000.0, "B"), (7500.0, "C")]);
+            assert_eq!(s.a.construct_all(), 0, "{tag}: {}", s.a.issues());
+            let [st_a, st_b, st_c] = [s.stations[0], s.stations[1], s.stations[2]];
+            let (e_b0, _) = s.a.w.net.anchor_of(st_b).unwrap();
+            let orig_keys: Vec<u8> = s.a.w.net.piece_tracks(e_b0).map(|t| s.a.w.net.track(t).key).collect();
+            let draw = |a: &mut TrackApi| {
+                let local = line(a, &[st_a, st_b, st_c]);
+                let express = line(a, &[st_a, st_c]);
+                (local, express)
+            };
+            let (local, express) = if lines_before {
+                let ids = draw(&mut s.a);
+                assert_eq!(s.a.set_station_upgrade(&[st_b], upgrades::PASSING, true), 0, "{tag}: {}", s.a.issues());
+                assert_eq!(s.a.construct_all(), 0, "{tag}: {}", s.a.issues());
+                ids
+            } else {
+                assert_eq!(s.a.set_station_upgrade(&[st_b], upgrades::PASSING, true), 0, "{tag}: {}", s.a.issues());
+                assert_eq!(s.a.construct_all(), 0, "{tag}: {}", s.a.issues());
+                let ids = draw(&mut s.a);
+                assert_eq!(s.a.construct_all(), 0, "{tag}: {}", s.a.issues());
+                ids
+            };
+            let net = &s.a.w.net;
+            let (e_b, _) = net.anchor_of(st_b).unwrap();
+            let passing_keys: Vec<u8> = net.piece_tracks(e_b).map(|t| net.track(t).key).filter(|k| !orig_keys.contains(k)).collect();
+            assert!(!passing_keys.is_empty(), "{tag}: passing edit must add passing tracks at B");
+            for r in 0..2 {
+                let ex_path: Vec<_> = s.a.w.svc.lines[express as usize].runs[r].segs.iter().map(|&x| net.d_path_entry(x)).collect();
+                let mut saw_b = false;
+                for w in ex_path.windows(2) {
+                    if path_edge(w[1]) == e_b && path_edge(w[0]) != e_b {
+                        saw_b = true;
+                        assert!(net.moves_from_bent(w[0]).any(|(q, _, b)| path_edge(q) == e_b && b),
+                            "{tag} express run {r}: B's branch node must distinguish a bent passing track");
+                        let bent = net.moves_from_bent(w[0]).find(|&(q, _, _)| q == w[1]).map(|(_, _, b)| b);
+                        assert_eq!(bent, Some(false),
+                            "{tag} express run {r}: entering B must use the straight through track");
+                    }
+                }
+                assert!(saw_b, "{tag} express run {r}: must enter B's piece {e_b}");
+                let loc_run = &s.a.w.svc.lines[local as usize].runs[r];
+                let k = loc_run.nodes.iter().position(|&n| n == st_b).expect("local stops at B");
+                let loc_key = path_key(net.d_path_entry(loc_run.segs[k - 1]));
+                assert!(passing_keys.contains(&loc_key), "{tag} local run {r}: track key {loc_key} not in passing_keys {passing_keys:?}");
+                let hold = loc_run.stop_holds[0][1];
+                assert!(hold > 0.0, "{tag} local run {r}: expected positive stop_hold at B, got {hold}");
+            }
+        }
+    }
+
+    // Quad passing station fed by doubles: outer tracks get keys 0 and 3, so key 0 beats inner key 1 on master's
+    // old app_order tie; BEND_TIE_S keeps the express on the straight inner track in both runs.
+    use crate::track::wasm::test_util::{at_node, ends, free, node_near, scenes::{TEMPLATE_ISLAND, TEMPLATE_SIDE}};
+    for rh in [true, false] {
+        let tag = format!("quad rh={rh}");
+        let mut a = api_rich_side(rh);
+        assert_eq!(a.add_route(&ends(free(0.0, 0.0), free(3000.0, 0.0)), &[], 2, false), 0, "{tag}: {}", a.issues());
+        assert_eq!(a.add_route(&ends(free(5000.0, 0.0), free(8000.0, 0.0)), &[], 2, false), 0, "{tag}: {}", a.issues());
+        let (j_w, j_e) = (node_near(&a, 3000.0, 0.0), node_near(&a, 5000.0, 0.0));
+        assert_eq!(a.add_route(&ends(at_node(&a, j_w), at_node(&a, j_e)), &[], 4, false), 0, "{tag}: {}", a.issues());
+        let mut add_st = |name: &str, x: f64, tmpl: u8, n: u8| {
+            let e = piece_at(&a, x);
+            assert_eq!(a.add_station_as(3, e, x, 0.0, 120, name.into(), tmpl, n, x, 0.0), 0, "{tag}: {}", a.issues());
+            station_near(&a, x)
+        };
+        let st_a = add_st("A", 500.0, TEMPLATE_SIDE, 2);
+        let st_b = add_st("B", 4000.0, TEMPLATE_ISLAND, 4);
+        let st_c = add_st("C", 7500.0, TEMPLATE_SIDE, 2);
+        assert_eq!(a.construct_all(), 0, "{tag}: {}", a.issues());
+        let local = line(&mut a, &[st_a, st_b, st_c]);
+        let express = line(&mut a, &[st_a, st_c]);
+        assert_eq!(a.construct_all(), 0, "{tag}: {}", a.issues());
+        let net = &a.w.net;
+        let (e_b, _) = net.anchor_of(st_b).unwrap();
+        for r in 0..2 {
+            let ex_path: Vec<_> = a.w.svc.lines[express as usize].runs[r].segs.iter().map(|&x| net.d_path_entry(x)).collect();
+            let mut saw_b = false;
+            for w in ex_path.windows(2) {
+                if path_edge(w[1]) == e_b && path_edge(w[0]) != e_b {
+                    saw_b = true;
+                    assert!(net.moves_from_bent(w[0]).any(|(q, _, b)| path_edge(q) == e_b && b),
+                        "{tag} express run {r}: B's branch node must distinguish a bent outer track");
+                    let bent = net.moves_from_bent(w[0]).find(|&(q, _, _)| q == w[1]).map(|(_, _, b)| b);
+                    assert_eq!(bent, Some(false),
+                        "{tag} express run {r}: entering B must use the straight inner track");
+                }
+            }
+            assert!(saw_b, "{tag} express run {r}: must enter B's piece {e_b}");
+            let hold = a.w.svc.lines[local as usize].runs[r].stop_holds[0][1];
+            assert!(hold > 0.0, "{tag} local run {r}: expected positive stop_hold at B, got {hold}");
+        }
+    }
+}
+
+/// T-7194: loading a save below `THROUGH_TRACK_LEVEL` moves an express stored on a passing station's side track onto
+/// the straight through track in both directions, while keeping its stops, piece-direction sequence, and the local's
+/// paths; loading at the current level leaves the forced side-track path as saved.
+#[test]
+fn t7194_old_express_moves_to_the_through_track() {
+    use crate::track::net::{path_dir, path_edge};
+    use crate::track::wasm::test_util::{api_rich_side, scenes::straight_on};
+    let piece_dirs = |path: &[crate::track::net::PathEntry]| -> Vec<(u32, u32)> {
+        let mut out = Vec::new();
+        for &p in path {
+            let pd = (path_edge(p), path_dir(p));
+            if out.last() != Some(&pd) {
+                out.push(pd);
+            }
+        }
+        out
+    };
+    for rh in [true, false] {
+        let tag = format!("rh={rh}");
+        let mut s = straight_on(api_rich_side(rh), 2, 8000.0, &[(500.0, "A"), (4000.0, "B"), (7500.0, "C")]);
+        assert_eq!(s.a.construct_all(), 0, "{tag}: {}", s.a.issues());
+        let [st_a, st_b, st_c] = [s.stations[0], s.stations[1], s.stations[2]];
+        assert_eq!(s.a.set_station_upgrade(&[st_b], upgrades::PASSING, true), 0, "{tag}: {}", s.a.issues());
+        assert_eq!(s.a.construct_all(), 0, "{tag}: {}", s.a.issues());
+        let local = line(&mut s.a, &[st_a, st_b, st_c]);
+        let express = line(&mut s.a, &[st_a, st_c]);
+        assert_eq!(s.a.construct_all(), 0, "{tag}: {}", s.a.issues());
+
+        let loc_data = s.a.w.net.line_data(local).unwrap();
+        let mut ex_data = s.a.w.net.line_data(express).unwrap();
+        let orig_stops = ex_data.stops.clone();
+        let orig_pd_fwd = piece_dirs(&ex_data.path);
+        let orig_pd_back = piece_dirs(&ex_data.back.as_ref().unwrap().path);
+        let loc_path = loc_data.path.clone();
+        let loc_back = loc_data.back.as_ref().unwrap().path.clone();
+
+        ex_data.path = loc_path;
+        ex_data.back.as_mut().unwrap().path = loc_back;
+        s.a.w.net.set_line(express, Some(ex_data)).unwrap_or_else(|e| panic!("{tag}: set_line refused forced side path: {e:?}"));
+        let (e_b, _) = s.a.w.net.anchor_of(st_b).unwrap();
+        let raw = s.a.save();
+
+        // At current level: forced side-track path stays as saved (bent entry into B in both runs).
+        let mut cur = api_rich_side(rh);
+        cur.set_load_level(crate::track::save::LEVEL);
+        assert!(cur.load(&raw), "{tag}: current-level load failed");
+        assert_eq!(cur.w.net.line_path(express), cur.w.net.line_path(local), "{tag}: current level keeps fwd side path");
+        assert_eq!(cur.w.net.back_path(express), cur.w.net.back_path(local), "{tag}: current level keeps back side path");
+        for r in 0..2 {
+            let ex_path: Vec<_> = cur.w.svc.lines[express as usize].runs[r].segs.iter().map(|&x| cur.w.net.d_path_entry(x)).collect();
+            let bent = ex_path.windows(2)
+                .find(|w| path_edge(w[1]) == e_b && path_edge(w[0]) != e_b)
+                .and_then(|w| cur.w.net.moves_from_bent(w[0]).find(|&(q, _, _)| q == w[1]).map(|(_, _, b)| b));
+            assert_eq!(bent, Some(true), "{tag} cur express run {r}: must stay on bent passing track");
+        }
+
+        // Below THROUGH_TRACK_LEVEL: express moves to the straight through track in both runs.
+        let mut old = api_rich_side(rh);
+        old.set_load_level(crate::track::save::MET_PAIRS_LEVEL);
+        assert!(old.load(&raw), "{tag}: old load failed");
+        let net = &old.w.net;
+        for r in 0..2 {
+            let ex_path: Vec<_> = old.w.svc.lines[express as usize].runs[r].segs.iter().map(|&x| net.d_path_entry(x)).collect();
+            let mut saw_b = false;
+            for w in ex_path.windows(2) {
+                if path_edge(w[1]) == e_b && path_edge(w[0]) != e_b {
+                    saw_b = true;
+                    assert!(net.moves_from_bent(w[0]).any(|(q, _, b)| path_edge(q) == e_b && b),
+                        "{tag} express run {r}: B's branch node must distinguish a bent passing track");
+                    let bent = net.moves_from_bent(w[0]).find(|&(q, _, _)| q == w[1]).map(|(_, _, b)| b);
+                    assert_eq!(bent, Some(false),
+                        "{tag} express run {r}: entering B must use the straight through track");
+                }
+            }
+            assert!(saw_b, "{tag} express run {r}: must enter B's piece {e_b}");
+        }
+        assert_eq!(net.line_stops(express), orig_stops.as_slice(), "{tag}: express stops unchanged");
+        assert_eq!(piece_dirs(net.line_path(express)), orig_pd_fwd, "{tag}: express fwd piece-dir unchanged");
+        assert_eq!(piece_dirs(&net.back_path(express).unwrap()), orig_pd_back, "{tag}: express back piece-dir unchanged");
+        assert_eq!(net.line_path(local), cur.w.net.line_path(local), "{tag}: local fwd path unchanged");
+        assert_eq!(net.back_path(local), cur.w.net.back_path(local), "{tag}: local back path unchanged");
+    }
+}

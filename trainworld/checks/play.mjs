@@ -3,11 +3,11 @@
 // answers with one line of JSON in a few seconds, waiting on conditions, never fixed times.
 //
 //   node trainworld/checks/play.mjs start <city|file.save> --port 6195 [--cores 3] [--mode sandbox] [--run] [--ready <seconds>]
-//        [--query 'opened=all&x=1'] [--size 1400x900] [--touch] [--phone] [--via panel] [--idle 30] [--timeout 100] [--base trainworld] (default on :8800, the production build)
+//        [--banner-task T-####] [--query 'opened=all&x=1'] [--size 1400x900] [--touch] [--phone] [--via panel] [--idle 30] [--timeout 100] [--base trainworld] (default on :8800, the production build)
 //   node trainworld/checks/play.mjs do '<calls>' [--timeout 60] [--full]      or  do --file probe.js
 //   node trainworld/checks/play.mjs sim <read> ['<json arg>']                  or  sim '<page expression>'
 //   node trainworld/checks/play.mjs edits <file.json>
-//   node trainworld/checks/play.mjs reload [<city|file.save>]                  (after restarting your Vite)
+//   node trainworld/checks/play.mjs reload [<city|file.save>] [--banner-task T-####] (after restarting your Vite)
 //   node trainworld/checks/play.mjs status | stop
 //
 // `--port` is your Vite's; leave it out when this tree has one game open. Quoting: from Git Bash the calls in
@@ -17,9 +17,9 @@
 // cores). Past `--timeout` it says still loading, and the next command waits for the load. `--timeout` is at most
 // 170 s (a tool call is moved to the background at 180 s): a wait that times out is simply asked again. The game
 // stops by itself after `--idle` minutes unused (30). `--ready` sets the game's open wait independently of `--timeout`.
-// Banners seen through start or reload are listed as knownInvariants. Later banners fail probes
-// and appear in invariants until the next reload. The first new place found later adds a
-// banner even for a cause seen at opening. Further places for that cause only raise its count.
+// Any red invariant banner fails start, reload, and probes unless the game was opened (or reloaded
+// with a save) with --banner-task naming an open P1-P3 task in TASKS.md, which covers only banners
+// tagged "since opening". Any banner "found later" still fails the call.
 //
 // `do` runs JS in the open game; a lone expression is its answer, else end with `return`. In scope:
 //   act, see, state      the harness (lib/play.mjs, lib/actions.mjs): act.camera(lngLat, zoom), act.click(name),
@@ -58,18 +58,22 @@
 // Snapshot and restore were tried and not kept (trainworld/notes/T-3666.md).
 import { spawn, spawnSync } from 'node:child_process';
 import { createServer } from 'node:http';
-import { existsSync, mkdirSync, openSync, readFileSync, readdirSync, renameSync, rmSync, writeFileSync } from 'node:fs';
+import { existsSync, mkdirSync, openSync, readFileSync, renameSync, rmSync, writeFileSync } from 'node:fs';
+import { alive, gameProcess, playStates } from './lib/play-state.mjs';
 import { randomBytes } from 'node:crypto';
 import { tmpdir } from 'node:os';
 import { isAbsolute, join, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { pinSelf } from './cores.mjs';
+import { placeStationEdit } from './lib/actions.mjs';
+import { uncoveredBanners } from './lib/reads.mjs';
 import { setReadyWait } from './lib/ready.mjs';
+import { openTask } from './twpaths.mjs';
 
 const ME = fileURLToPath(import.meta.url);
 const TREE = fileURLToPath(new URL('../../', import.meta.url)).replace(/[\\/]$/, '');
 const DIR = join(tmpdir(), 'tw-play');
-const statePath = (port) => join(DIR, `${port}.json`);
+const { statePath, readState, removeState, game, games } = playStates(DIR);
 const logPath = (port) => join(DIR, `${port}.log`);
 const OUT_CAP = 3000;
 /** T-4375: `--phone`, an Android phone as the game sees one: its user agent (so `mobileDevice()` and the phone defaults
@@ -77,8 +81,6 @@ const OUT_CAP = 3000;
 const PHONE = { deviceScaleFactor: 3, isMobile: true, userAgent: 'Mozilla/5.0 (Linux; Android 10; K) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/145.0.0.0 Mobile Safari/537.36' };
 const MAX_S = 170; // a tool call still running at 180 s is moved to the background
 
-const alive = (pid) => { try { process.kill(pid, 0); return true; } catch (e) { return e.code === 'EPERM'; } };
-const readState = (port) => { try { return JSON.parse(readFileSync(statePath(port), 'utf8')); } catch { return null; } };
 // (Windows refuses the rename while `start` has the file open to read it: try again a moment later)
 const writeState = (s) => {
   mkdirSync(DIR, { recursive: true });
@@ -89,19 +91,6 @@ const writeState = (s) => {
     Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, 25);
   }
 };
-/** the pid is alive and still a game process (pids are reused, and a state file outlives a crash or a reboot) */
-const ours = (pid) => {
-  if (!alive(pid)) return false;
-  if (process.platform !== 'win32') return true;
-  const r = spawnSync('powershell', ['-NoProfile', '-NonInteractive', '-Command', `(Get-CimInstance Win32_Process -Filter "ProcessId=${Number(pid)}").CommandLine`], { encoding: 'utf8', windowsHide: true });
-  return /play\.mjs"?\s+serve\b/.test(r.stdout ?? '');
-};
-/** the open games, a stale state file removed */
-const games = () => (existsSync(DIR) ? readdirSync(DIR) : []).filter((f) => /^\d+\.json$/.test(f)).map((f) => readState(f.slice(0, -5))).filter((s) => {
-  if (s && ours(s.pid)) return true;
-  if (s) rmSync(statePath(s.port), { force: true });
-  return false;
-});
 
 function parseArgs(argv) {
   const pos = [], opt = {};
@@ -121,8 +110,8 @@ function fail(msg, code = 1) { console.log(JSON.stringify({ ok: false, error: ms
 /** this tree's one open game, or the one on --port */
 function pick(opt) {
   if (opt.port) {
-    const s = readState(opt.port);
-    if (!s || !ours(s.pid)) fail(`no game open on :${opt.port}; node trainworld/checks/play.mjs start <city|save> --port ${opt.port}`);
+    const s = game(opt.port);
+    if (!s) fail(`no game open on :${opt.port}; node trainworld/checks/play.mjs start <city|save> --port ${opt.port}`);
     return s;
   }
   const mine = games().filter((s) => s.tree === TREE);
@@ -156,6 +145,13 @@ async function call(s, path, body, timeoutS) {
 
 const secs = (opt, dflt) => { const t = Number(opt.timeout ?? dflt); if (!(t > 0)) fail('--timeout wants seconds'); if (t > MAX_S) fail(`--timeout ${t} is over ${MAX_S} s (a tool call is moved to the background at 180 s): wait again in a second call`); return t; };
 
+function checkBannerTask(opt) {
+  if (!('banner-task' in opt)) return null;
+  const id = opt['banner-task'];
+  if (!id || !openTask(id)) fail(`${id ?? '(missing)'} is not an open task in TASKS.md`);
+  return id;
+}
+
 // ---- the commands
 
 async function start({ pos, opt }) {
@@ -169,8 +165,9 @@ async function start({ pos, opt }) {
   if (!what) fail('start wants a city id (nyc) or a .save file');
   const save = /\.save$/i.test(what) || existsSync(what) ? resolve(what) : null;
   if (save && !existsSync(save)) fail(`no such save: ${save}`);
-  const old = readState(port);
-  if (old && ours(old.pid)) {
+  const bannerTask = checkBannerTask(opt);
+  const old = game(port);
+  if (old) {
     if (old.tree !== TREE) fail(`:${port} has a game from another tree (${old.tree}); pick your own Vite port`);
     fail(`a game is already open on :${port} (${old.what}); play.mjs stop, or play.mjs reload <city|save>`);
   }
@@ -182,9 +179,8 @@ async function start({ pos, opt }) {
   if (base && port !== 8800) fail(`--base is for 8800's build; a Vite on :${port} serves the game at its root`);
   try { await fetch(url, { signal: AbortSignal.timeout(5000) }); } catch { fail(`no Vite on :${port}: node trainworld/checks/dev-nowatch.mjs ${port}`); }
   mkdirSync(DIR, { recursive: true });
-  rmSync(statePath(port), { force: true });
   const fd = openSync(logPath(port), 'w');
-  const conf = { port, url, what, save, mode: opt.mode ?? null, run: !!opt.run, query: opt.query ?? '', size: opt.size ?? (opt.phone ? '412x915' : null), touch: !!opt.touch || !!opt.phone, phone: !!opt.phone, via: opt.via ?? 'post', idle: Number(opt.idle ?? 30) };
+  const conf = { port, url, what, save, mode: opt.mode ?? null, run: !!opt.run, query: opt.query ?? '', size: opt.size ?? (opt.phone ? '412x915' : null), touch: !!opt.touch || !!opt.phone, phone: !!opt.phone, via: opt.via ?? 'post', idle: Number(opt.idle ?? 30), bannerTask };
   if (opt.cores) env.TW_CORES_WANT = String(opt.cores);
   // cwd outside the tree, so the open game never holds a tree a landing wants to remove
   const child = spawn(process.execPath, [ME, 'serve', JSON.stringify(conf)], { cwd: DIR, detached: true, stdio: ['ignore', fd, fd], windowsHide: true, env });
@@ -192,14 +188,21 @@ async function start({ pos, opt }) {
   const t0 = Date.now(), limit = secs(opt, 100) * 1000;
   for (;;) {
     const s = readState(port);
-    if (s?.phase === 'ready' || s?.phase === 'failed') {
+    if (s && s.pid === child.pid && (s.phase === 'ready' || s.phase === 'failed')) {
       if (s.phase === 'failed') {
         console.log(`failed: ${s.error}\n${tail(logPath(port))}`);
         await call(s, 'stop', {}, 20);
         process.exit(1);
       }
+      const opening = s.openingBanners ?? [];
+      const uncovered = uncoveredBanners(opening, s.bannerTask);
+      if (uncovered.length) {
+        for (const text of uncovered) console.log(`red banner on opening that no open task names: ${text}. File a task for it (or name the open one) and start again with --banner-task T-####`);
+        await call(s, 'stop', {}, 20);
+        process.exit(1);
+      }
       console.log(`ready: ${s.what} on :${port} in ${s.loadS} s; ${s.cores} cores, pid ${s.pid}, log ${s.log}`);
-      for (const text of s.knownInvariants) console.log(`known invariant: ${text}`);
+      for (const text of opening) console.log(`banner covered by ${s.bannerTask}: ${text}`);
       return;
     }
     if (!alive(child.pid)) { console.log(`failed: the game process ended\n${tail(logPath(port))}`); process.exit(1); }
@@ -215,23 +218,29 @@ async function start({ pos, opt }) {
 
 function tail(file, n = 12) { try { return readFileSync(file, 'utf8').trimEnd().split('\n').slice(-n).join('\n'); } catch { return ''; } }
 
+function canStop(s, owner) {
+  if (owner === 'unknown') fail(`cannot verify game process ${s.pid} on :${s.port}`);
+  return owner === 'game';
+}
+
 async function client(cmd, { pos, opt }) {
   if (cmd === 'status') {
     const all = games();
-    for (const g of all) console.log(`:${g.port} ${g.what} ${g.phase}, pid ${g.pid}, ${g.cores} cores, since ${new Date(g.startedAt).toLocaleTimeString()}, tree ${g.tree}`);
+    for (const g of all) console.log(`:${g.port} ${g.what} ${g.owner === 'unknown' ? 'unknown' : g.phase}, pid ${g.pid}, ${g.cores} cores, since ${new Date(g.startedAt).toLocaleTimeString()}, tree ${g.tree}`);
     if (!all.length) console.log('no games open');
     return;
   }
   const s = pick(opt);
   const full = !!opt.full;
   if (cmd === 'stop') {
+    canStop(s, s.owner);
     const r = await call(s, 'stop', {}, 20);
     for (let i = 0; i < 80 && alive(s.pid); i++) await new Promise((res) => setTimeout(res, 250));
-    if (ours(s.pid)) {
+    if (canStop(s, gameProcess(s.pid))) {
       // the game process did not end: stop it (only that pid) and its Chrome by profile path
-      try { process.kill(s.pid); } catch {}
+      try { process.kill(s.pid); } catch (e) { if (e.code !== 'ESRCH') fail(e.message); }
       killChrome(s.profile);
-      rmSync(statePath(s.port), { force: true });
+      if (!alive(s.pid)) removeState(s);
       console.log(JSON.stringify({ ok: true, forced: true, note: r.error ?? null }));
     } else console.log(JSON.stringify({ ok: true, stopped: `:${s.port} ${s.what}` }));
     return;
@@ -250,7 +259,9 @@ async function client(cmd, { pos, opt }) {
     body = { items: JSON.parse(readFileSync(pos[0], 'utf8')) };
   } else if (cmd === 'reload') {
     const what = pos[0];
-    body = what ? { what, save: /\.save$/i.test(what) || existsSync(what) ? resolve(what) : null } : {};
+    const bannerTask = checkBannerTask(opt);
+    body = what ? { what, save: /\.save$/i.test(what) || existsSync(what) ? resolve(what) : null, bannerTask }
+      : ('banner-task' in opt ? { bannerTask } : {});
   } else fail(`unknown command ${cmd}`);
   const r = await call(s, cmd, { ...body, timeout }, timeout);
   emit(r, full);
@@ -272,7 +283,7 @@ async function serve(conf) {
   const { corePlan } = await import('./cores.mjs');
   // Chrome stays pinned between commands, even when the lease is dropped after 8 quiet seconds.
   const plan = corePlan({ lazy: true }), lease = plan?.lease ?? null;
-  const state = { port: conf.port, pid: process.pid, tree: TREE, what: conf.what, phase: 'starting', startedAt: Date.now(), log: logPath(conf.port), token: randomBytes(12).toString('hex'), ctl: null, cores: plan?.n ?? null, profile: null };
+  const state = { port: conf.port, pid: process.pid, tree: TREE, what: conf.what, bannerTask: conf.bannerTask ?? null, openingBanners: [], phase: 'starting', startedAt: Date.now(), log: logPath(conf.port), token: randomBytes(12).toString('hex'), ctl: null, cores: plan?.n ?? null, profile: null };
   const save = (patch) => { Object.assign(state, patch); writeState(state); };
   const log = (...a) => console.log(new Date().toISOString().slice(11, 19), ...a);
   save({});
@@ -283,13 +294,13 @@ async function serve(conf) {
   const ready = new Promise((r) => { loaded = r; });
   const [w, h] = (conf.size ?? '1400x900').split('x').map(Number);
 
-  async function open(what, savePath) {
+  async function open(what, savePath, bannerTask = state.bannerTask) {
     const t0 = Date.now();
     const city = savePath ? null : what;
     g = await gamesOf.open({ url: conf.url, city, save: savePath, saveVia: conf.via, mode: conf.mode, paused: !conf.run, query: conf.query, failOnInvariant: false });
     lastErr = 0;
     g.page.on('crash', () => { log('page crashed'); shutdown(1); });
-    save({ what, knownInvariants: await g.checkInvariants() });
+    save({ what, bannerTask, openingBanners: await g.checkInvariants() });
     conf.save = savePath;
     const loadS = Math.round((Date.now() - t0) / 100) / 10;
     log(`opened ${what} in ${loadS} s`);
@@ -303,7 +314,7 @@ async function serve(conf) {
     stopping = true;
     log('stopping');
     await closeBrowser();
-    rmSync(statePath(conf.port), { force: true });
+    removeState(state);
     process.exit(code);
   }
 
@@ -361,10 +372,7 @@ async function serve(conf) {
       out.ms = Date.now() - t0;
       const errs = g?.pageErrors() ?? [];
       if (errs.length > lastErr) { out.pageErrors = errs.slice(lastErr).map((s) => s.slice(0, 300)); lastErr = errs.length; }
-      const { knownInvariants } = state;
-      if (knownInvariants.length) out.knownInvariants = knownInvariants;
-      // lib/play appends each distinct banner once, so the load snapshot stays a prefix.
-      const inv = what === 'reload' ? [] : (await g.checkInvariants()).slice(knownInvariants.length);
+      const inv = g ? uncoveredBanners(await g.checkInvariants(), state.bannerTask) : [];
       if (inv.length) {
         const msg = `red invariant banner (${inv.length}): ${inv.join(' | ')}`;
         const { ok: _ok, error: prevErr, ...rest } = out;
@@ -387,7 +395,7 @@ async function serve(conf) {
       const out = [];
       for (const item of body.items) {
         if (Date.now() > deadline) throw new Error(`timed out after ${out.length} of ${body.items.length} edits`);
-        out.push(await g.page.evaluate(EDIT, item));
+        out.push(await runEdit(g.page, item));
       }
       // a plain wait.final() then wants a solve newer than the edits (none comes when every edit was refused)
       if (out.some((e) => e?.ok !== false)) editedAfter = after;
@@ -395,8 +403,10 @@ async function serve(conf) {
     }
     if (what === 'reload') {
       const target = body.what ?? state.what, savePath = body.what ? body.save : conf.save;
+      const nextTask = 'bannerTask' in body ? body.bannerTask : state.bannerTask;
       await g.close().catch(() => {});
-      const loadS = await open(target, savePath);
+      g = null;
+      const loadS = await open(target, savePath, nextTask);
       return { reopened: target, loadS };
     }
     throw new Error(`unknown call ${what}`);
@@ -505,41 +515,71 @@ const PAGE_EXPR = async (src) => {
   return cut(v, 0);
 };
 
-/** one item of an edits file, run in the page; waits for the world to change after each edit */
-const EDIT = async (item) => {
+/** one raw op item of an edits file, run in the page; waits for the world to change after the edit */
+const EDIT_OP = async (item) => {
   const tw = window.tw, c = tw.client;
-  // `skip`: node ids left out (a line's own track is found among the nodes its routes added, not the network's)
-  const nearNode = ([lng, lat], skip = null) => { const p = tw.lngLatToPack(lng, lat); let best = null, bd = Infinity; for (const n of tw.world.value.nodes.values()) { if (skip?.has(n.id)) continue; const d = Math.hypot(n.x - p.x, n.y - p.y); if (d < bd) { bd = d; best = n.id; } } return best; };
+  const nearNode = ([lng, lat]) => { const p = tw.lngLatToPack(lng, lat); let best = null, bd = Infinity; for (const n of tw.world.value.nodes.values()) { const d = Math.hypot(n.x - p.x, n.y - p.y); if (d < bd) { bd = d; best = n.id; } } return best; };
   const free = ([lng, lat], level = -1) => { const p = tw.lngLatToPack(lng, lat); return { kind: 'free', x: p.x, y: p.y, level }; };
   const res = (v) => Array.isArray(v) ? v.map(res) : v && typeof v === 'object' ? ('$node' in v ? nearNode(v.$node) : '$free' in v ? free(v.$free, v.level ?? -1) : Object.fromEntries(Object.entries(v).map(([k, x]) => [k, res(x)]))) : v;
-  const send = async (op) => {
-    const w0 = tw.world.value, t = performance.now();
-    const a = await c.edit(op);
-    while (tw.world.value === w0 && performance.now() - t < 3000) await new Promise((r) => setTimeout(r, 30));
-    const s = JSON.stringify(a ?? null);
-    return s.length < 400 ? a : { ok: a?.ok, issues: a?.issues?.slice?.(0, 5), line: a?.line, keys: Object.keys(a) };
-  };
-  const line = async (pts, name, trains) => {
+  const w0 = tw.world.value, t = performance.now();
+  const a = await c.edit(res(item));
+  while (tw.world.value === w0 && performance.now() - t < 3000) await new Promise((r) => setTimeout(r, 30));
+  const s = JSON.stringify(a ?? null);
+  return s.length < 400 ? a : { ok: a?.ok, issues: a?.issues?.slice?.(0, 5), line: a?.line, keys: Object.keys(a) };
+};
+
+/** one item of an edits file (`op`, `line`, or `across`) */
+async function runEdit(page, item) {
+  if (item.op) return page.evaluate(EDIT_OP, item);
+  const pts = item.line ?? (item.across ? (() => {
+    const [lng, lat] = item.across, km = item.km ?? 2, d = km / (111.32 * Math.cos((lat * Math.PI) / 180));
+    return [-1, 0, 1].map((k) => [lng + k * d, lat]);
+  })() : null);
+  if (!pts) throw new Error(`an edit wants "op", "line" or "across": ${JSON.stringify(item).slice(0, 100)}`);
+  const name = item.name, trains = item.line ? item.trains : item.trains ?? [6, 4, 3];
+  const { nodes, issues } = await page.evaluate(async (pts) => {
+    const tw = window.tw, c = tw.client;
+    // `skip`: node ids left out (a line's own track is found among the nodes its routes added, not the network's)
+    const nearNode = ([lng, lat], skip) => { const p = tw.lngLatToPack(lng, lat); let best = null, bd = Infinity; for (const n of tw.world.value.nodes.values()) { if (skip.has(n.id)) continue; const d = Math.hypot(n.x - p.x, n.y - p.y); if (d < bd) { bd = d; best = n.id; } } return best; };
+    const free = ([lng, lat], level = -1) => { const p = tw.lngLatToPack(lng, lat); return { kind: 'free', x: p.x, y: p.y, level }; };
+    const send = async (op) => {
+      const w0 = tw.world.value, t = performance.now();
+      const a = await c.edit(op);
+      while (tw.world.value === w0 && performance.now() - t < 3000) await new Promise((r) => setTimeout(r, 30));
+      return a;
+    };
     const old = new Set([...tw.world.value.nodes.values()].map((n) => n.id)), mine = (p) => nearNode(p, old);
     // every step's refusal, named, so the first cause shows (a station on a crossing, then the line's path)
     const issues = [];
     const step = async (what, op) => { const a = await send(op); if (a?.ok === false) issues.push(`${what}: ${(a.issues ?? []).join(', ')}`); return a; };
     await step('track 1', { op: 'route', from: free(pts[0]), to: free(pts[1]), pis: [], tracks: 2 });
     for (let k = 2; k < pts.length; k++) await step(`track ${k}`, { op: 'route', from: { kind: 'node', node: mine(pts[k - 1]) }, to: free(pts[k]), pis: [], tracks: 2 });
-    for (const [k, p] of pts.entries()) await step(`station ${k + 1}`, { op: 'addStation', at: { kind: 'node', node: mine(p) }, platform: 200, name: '' });
-    await step('construct', { op: 'constructAll' });
-    const r = await step('line', { op: 'addLine', stops: pts.map(mine), name: name ?? 'Check', colour: '#0a7d3b' });
-    if (trains && r?.ok !== false && r?.line !== undefined) await step('trains', { op: 'setTrainCount', line: r.line, trains });
-    return { ok: !issues.length, line: r?.ok !== false ? r?.line ?? null : null, issues };
-  };
-  if (item.op) return send(res(item));
-  if (item.line) return line(item.line, item.name, item.trains);
-  if (item.across) {
-    const [lng, lat] = item.across, km = item.km ?? 2, d = km / (111.32 * Math.cos((lat * Math.PI) / 180));
-    return line([-1, 0, 1].map((k) => [lng + k * d, lat]), item.name, item.trains ?? [6, 4, 3]);
+    return { nodes: pts.map(mine), issues };
+  }, pts);
+  const stops = [];
+  for (const [k, node] of nodes.entries()) {
+    const st = await placeStationEdit(page, { at: { kind: 'node', node }, platform: 200, name: '' });
+    if (st.ok) stops.push(st.station);
+    else issues.push(`station ${k + 1}: ${(st.issues ?? []).join(', ')}`);
   }
-  throw new Error(`an edit wants "op", "line" or "across": ${JSON.stringify(item).slice(0, 100)}`);
-};
+  const fin = await page.evaluate(async ([stops, name, trains]) => {
+    const tw = window.tw, c = tw.client;
+    const send = async (op) => {
+      const w0 = tw.world.value, t = performance.now();
+      const a = await c.edit(op);
+      while (tw.world.value === w0 && performance.now() - t < 3000) await new Promise((r) => setTimeout(r, 30));
+      return a;
+    };
+    const issues = [];
+    const step = async (what, op) => { const a = await send(op); if (a?.ok === false) issues.push(`${what}: ${(a.issues ?? []).join(', ')}`); return a; };
+    await step('construct', { op: 'constructAll' });
+    const r = await step('line', { op: 'addLine', stops, name: name ?? 'Check', colour: '#0a7d3b' });
+    if (trains && r?.ok !== false && r?.line !== undefined) await step('trains', { op: 'setTrainCount', line: r.line, trains });
+    return { line: r?.ok !== false ? r?.line ?? null : null, issues };
+  }, [stops, name, trains]);
+  issues.push(...fin.issues);
+  return { ok: !issues.length, line: fin.line, issues };
+}
 
 const [cmd, ...rest] = process.argv.slice(2);
 if (cmd) pinSelf();

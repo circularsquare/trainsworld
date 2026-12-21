@@ -104,9 +104,7 @@ impl TrackApi {
     }
 
     fn advance_stamps(&mut self, a: &mut Ahead, limit: usize) {
-        let mut most = self.kept.take_limits();
-        self.stamped(a, &mut most, limit);
-        self.kept.put_limits(most);
+        self.stamped(a, limit);
     }
     /// T-1382: the nodes whose station name was set or cleared since the last call, ascending, or
     /// `[u32::MAX]` when the caller knows none of them (a new network).
@@ -175,6 +173,15 @@ impl TrackApi {
     /// Count and tracks only. Single-lead links belong to the whole drawing.
     pub fn track_rows_of(&self, ids: &[u32]) -> Vec<f32> {
         self.track_rows_from(ids.iter().copied())
+    }
+
+    /// Missing pairs where rails of 2+ track pieces meet within `LEAD_M` at a node: flat `[node, a, b]` triples.
+    pub fn unjoined_meets(&self) -> Vec<u32> {
+        let n = &self.w.net;
+        let nodes: Vec<u32> = (0..n.node_count() as u32)
+            .filter(|&k| n.node_ok(k) && n.port_count(k) >= 2)
+            .collect();
+        n.meet_pairs(&nodes).pairs.into_iter().flat_map(|(node, (a, b))| [node, a, b]).collect()
     }
 
     /// T-4067: the track ends that connect to nothing across their node (`Join::Loose`, or a link no end across holds,
@@ -261,13 +268,17 @@ impl TrackApi {
     pub fn preview_member(&self) -> bool {
         self.preview_member
     }
-    /// The network moved a rail end off its line, so the page's tangent ghost cannot match this route.
+    /// A rail end still differs after applying the start ramps the page can draw.
     pub fn preview_off_line(&self) -> bool {
         self.preview_off_line
     }
-    /// T-5171: shared rail-drawing geometry constants from `params.rs`: `[TRACK_PITCH_M, EASE_M, TAPER_M, OFFSET_STEP_M, LEG_REACH_M]`.
+    /// For the page's tangent ghost, centre-line shift then each slot's own offset and ramp (amplitude, position, length in m, shape).
+    pub fn preview_start_rows(&self) -> Vec<f64> {
+        self.preview_start_rows.clone()
+    }
+    /// T-5171, T-7156: shared rail-drawing geometry constants from `params.rs`: `[TRACK_PITCH_M, EASE_M, TAPER_M, OFFSET_STEP_M, LEG_REACH_M, PAIR_COVER_M]`.
     pub fn draw_params() -> Vec<f64> {
-        vec![TRACK_PITCH_M, EASE_M, TAPER_M, OFFSET_STEP_M, LEG_REACH_M]
+        vec![TRACK_PITCH_M, EASE_M, TAPER_M, OFFSET_STEP_M, LEG_REACH_M, PAIR_COVER_M]
     }
     pub fn node_name(&self, id: u32) -> String {
         if (id as usize) < self.w.net.node_count() { self.w.net.station_name(id).to_string() } else { String::new() }
@@ -284,7 +295,7 @@ impl TrackApi {
             }
             let start = out.len();
             let i = l as usize;
-            let svc = self.w.svc.lines.get(i);
+            let svc = self.svc_any(l);
             let ok = svc.map_or(false, |s| s.ok);
             let running = svc.map_or(false, |s| s.running);
             out.extend([l as f64, n.line_colour[i] as f64, ok as u8 as f64, running as u8 as f64, n.line_broken[i] as u8 as f64]);
@@ -508,7 +519,7 @@ impl TrackApi {
     /// its own allocated trains rather than the mixed slot's max.
     pub(super) fn line_trains_now(&self, i: usize) -> [u32; 3] {
         let n = &self.w.net;
-        match self.w.svc.lines.get(i).filter(|s| s.ok) {
+        match self.svc_any(i as u32).filter(|s| s.ok) {
             Some(s) => std::array::from_fn(|r| {
                 let slot = n.row_slot(i, r);
                 match n.line_trains[i] {
@@ -528,7 +539,7 @@ impl TrackApi {
         if n.mix(i).is_none() {
             return n.rows_of(n.line_tph[i]);
         }
-        let svc = self.w.svc.lines.get(i).filter(|s| s.ok);
+        let svc = self.svc_any(i as u32).filter(|s| s.ok);
         std::array::from_fn(|r| {
             let mut best = f32::INFINITY;
             for s in n.slots().filter(|&s| n.place_in(i, s, r)) {
@@ -747,7 +758,8 @@ impl TrackApi {
             use crate::track::net::Meets;
             let next = |end| match n.platform_continues_across(e, end) {
                 Ok(peer) => peer as i32,
-                Err(Meets::End | Meets::Station | Meets::Joint) => -1,
+                Err(Meets::End | Meets::Station) => -1,
+                Err(Meets::Joint) => -4,
                 Err(Meets::Junction) => -2,
                 Err(Meets::Family) => -3,
             };

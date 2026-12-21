@@ -244,7 +244,7 @@ impl TrackApi {
                 nodes.extend(laid.edges.iter().filter(|&&e| self.w.net.edge_ok(e)).flat_map(|&e| [self.w.net.edge_a[e as usize], self.w.net.edge_b[e as usize]]));
             }
             let mut inv = Op::Batch(vec![]);
-            if self.w.lay_joins(&nodes, &laid_ends, false, false, &mut inv, &mut Default::default(), &mut Default::default()).is_err() {
+            if self.w.lay_joins(&nodes, &laid_ends, None, false, false, &mut inv, &mut Default::default(), &mut Default::default()).is_err() {
                 self.w.unsketch(inv);
                 keep = false;
             }
@@ -267,7 +267,7 @@ impl TrackApi {
     }
 
     /// Each line's data and strict standing before the load's repairs (`reroute_against_ways`,
-    /// `stop_every_pass`), for `undo_worse`.
+    /// `stop_every_pass`, `reroute_off_passing_sides`), for `undo_worse`.
     pub(super) fn lines_before_repairs(&self) -> Vec<Option<LineWas>> {
         let net = &self.w.net;
         (0..net.line_count() as u32).map(|l| net.line_data(l).map(|d| (d, !net.line_broken[l as usize]))).collect()

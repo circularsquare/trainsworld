@@ -21,7 +21,8 @@ import { TRAITS } from "./editTraits";
 import { demandFares, tidyLineFares } from "./clockFares";
 import { followUp, followUpState, whenNoneWaits } from "./clockFollowUp";
 import { platformLineOf, stateRows, termEnds, version } from "./clockMain";
-import { dayEntry, gameNow, hourEntry, moneyNow, regionEntries, shapeHour, todayState } from "./clockMoney";
+import { gameNow, moneyNow, shapeHour, todayState } from "./clockMoney";
+import { dayEntry, hourEntry, regionEntries } from "./ledgerStore";
 import { quiet } from "./clockPanic";
 import { postCfg } from "./clockPost";
 import { city, cs, frameSpec, heldCharges, lapped, ledgerDay, packLngLat, send, SNAPSHOT_DEBOUNCE_MS, syncHolidays } from "./clockState";
@@ -697,7 +698,12 @@ export function busRow(a: TrackApi, id: number, nodes: ClockNode[]): ClockBus {
   const r = a.bus_route(id), st = a.bus_stops(id), rs = a.bus_reach(id);
   // T-2982: a stop at a station is on the route beside it; the station's own place, for the transfer's dashes
   const reachAt = new Map<number, [number, number]>();
-  for (let k = 0; k + 2 < rs.length; k += 3) reachAt.set(rs[k], [rs[k + 1], rs[k + 2]]);
+  const reach: ClockBus["reach"] = [];
+  for (let k = 0; k + 5 < rs.length; k += 6) {
+    reachAt.set(rs[k], [rs[k + 1], rs[k + 2]]);
+    const [lng, lat] = packLngLat(rs[k + 3], rs[k + 4]);
+    reach.push({ node: rs[k], x: rs[k + 3], y: rs[k + 4], lng, lat, why: rs[k + 5] });
+  }
   const stops: ClockBus["stops"] = [];
   for (let k = 0; k + 7 < st.length; k += 8) {
     const [lng, lat] = packLngLat(st[k + 1], st[k + 2]);
@@ -720,18 +726,13 @@ export function busRow(a: TrackApi, id: number, nodes: ClockNode[]): ClockBus {
   const same = had && had.route.length === route.length && had.route.every((v, i) => v === route[i]);
   const routeLL = same ? had.ll : ll(route);
   if (!same) busRouteLL.set(id, { route, ll: routeLL });
-  const hand = a.bus_hand(id), reach: ClockBus["reach"] = [];
-  if (hand) {
-    for (let k = 0; k + 2 < rs.length; k += 3) {
-      const [lng, lat] = packLngLat(rs[k + 1], rs[k + 2]);
-      reach.push({ node: rs[k], x: rs[k + 1], y: rs[k + 2], lng, lat });
-    }
-  }
+  const hand = a.bus_hand(id);
   const [townM, newM, laneM] = a.bus_lanes(id);
   // T-3944: the lanes' runs with their points as longitude, latitude
   const marks = a.bus_lane_marks(id), lanes: number[] = [];
   for (let k = 0; k + 1 < marks.length; k += 2 + 2 * marks[k + 1]) lanes.push(marks[k], marks[k + 1], ...ll(Array.from(marks.subarray(k + 2, k + 2 + 2 * marks[k + 1]))));
-  return { built: r[0] === 1, route, kinds, roadM: a.bus_road_m(id), stops, street, spacing: a.bus_spacing(id), hand, firstOff: a.bus_first_off(id), brt: a.bus_brt(id), brtBp: a.bus_brt_bp(id), lanes, townM: townM ?? 0, newM: newM ?? 0, laneM: laneM ?? 0, reach, routeLL, streetLL: ll(street), ...(a.bus_size(id) === 1 ? { size: 1 as const } : {}) };
+  const [buswayM = 0, plannedBuswayM = 0, ...busways] = a.bus_busways(id);
+  return { built: r[0] === 1, route, kinds, roadM: a.bus_road_m(id), stops, street, spacing: a.bus_spacing(id), hand, firstOff: a.bus_first_off(id), brt: a.bus_brt(id), brtBp: a.bus_brt_bp(id), lanes, townM: townM ?? 0, newM: newM ?? 0, laneM: laneM ?? 0, reach, routeLL, streetLL: ll(street), ...(a.bus_size(id) === 1 ? { size: 1 as const } : {}), ...(busways.length ? { busways, buswayM, plannedBuswayM } : {}) };
 }
 /** a bus route's longitude, latitude pairs by line, until the route changes */
 const busRouteLL = new Map<number, { route: number[]; ll: number[] }>();

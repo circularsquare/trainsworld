@@ -34,6 +34,7 @@ import { tipKeys } from "./tip";
 import { LanguageSelect } from "./LanguageSelect";
 import { SideRow } from "./SideSwitch";
 import { SettingsSearch } from "./SettingsSearch";
+import { SettingsSection } from "./SettingsSection";
 import { bindNewStations, setBindNew } from "../game/stationBinding";
 import { edit, world } from "../game/world";
 import { redrawLegacyStations } from "./ToolNotes";
@@ -45,9 +46,11 @@ const SCHEME_OPTIONS: [BubbleScheme, MessageKey][] = [["mode", "settingsTab.sche
 const DAY_OPTIONS: [DayShown, MessageKey][] = [["average", "settingsTab.average"], ["weekday", "settingsTab.weekday"], ["saturday", "settingsTab.sat"], ["sunday", "settingsTab.sun"]];
 type Projection = "flat" | "globe";
 type Ground = "map" | "satellite";
+type Units = "metric" | "us";
 const GROUND_OPTIONS: [Ground, MessageKey][] = [["map", "settingsTab.mapDrawn"], ["satellite", "settingsTab.satellite"]];
 const REAL_OPTIONS: [RealNetworkShown, MessageKey][] = [["none", "settingsTab.realNone"], ["passenger", "settingsTab.realPassenger"], ["all", "settingsTab.realAll"]];
 const PROJECTION_OPTIONS: [Projection, MessageKey][] = [["flat", "settingsTab.flat"], ["globe", "settingsTab.globe"]];
+const UNIT_OPTIONS: [Units, MessageKey][] = [["metric", "settingsTab.metric"], ["us", "settingsTab.usUnits"]];
 const LEVEL_OPTIONS: [TrackLevels, MessageKey][] = [["three", "settingsTab.levelsThree"], ["five", "settingsTab.levelsFive"], ["any", "settingsTab.levelsAny"]];
 const STATION_NAME_LANG_OPTIONS: [StationNameLang, MessageKey][] = [["auto", "settingsTab.stationNameAuto"], ["english", "settingsTab.stationNameEnglish"], ["local", "settingsTab.stationNameLocal"]];
 const LINE_ORDER_OPTIONS: [PlaceLineOrder, MessageKey][] = [["default", "settingsTab.lineOrderDefault"], ["name", "settingsTab.lineOrderName"], ["bullet", "settingsTab.lineOrderBullet"], ["mode", "settingsTab.lineOrderMode"], ["riders", "settingsTab.lineOrderRiders"]];
@@ -79,192 +82,182 @@ export function SettingsTab() {
         <AccountButton kind="settings" />
         {accountState.value === "on" && <span class="login-text muted">{loginText()}</span>}
       </div>
-      <LanguageRow />
-      <div class="h">{t("settingsTab.bubbles")}</div>
-      {/* the day every demand figure is for, not only the bubbles' (T-2345) */}
-      <div class="slider" data-tip={t("settingsTab.dayTip")}>
-        <span>{t("settingsTab.day")}</span>
-        <Segmented<DayShown> options={worded(DAY_OPTIONS)} value={days.some(([k]) => k === d.dayShown) ? d.dayShown : DAY_OPTIONS.some(([k]) => k === d.dayShown) ? d.dayShown : "average"} onChange={(v) => setDisplay("dayShown", v)} />
-      </div>
-      {days.length > 0 && (
-        <div class="slider day-super" data-search-follow>
-          <span />
-          <Segmented<DayShown> options={days} value={d.dayShown} onChange={(v) => setDisplay("dayShown", v)} />
+      <SettingsSection title="settingsTab.bubbles">
+        {/* the day every demand figure is for, not only the bubbles' (T-2345) */}
+        <div class="slider" data-tip={t("settingsTab.dayTip")}>
+          <span>{t("settingsTab.day")}</span>
+          <Segmented<DayShown> options={worded(DAY_OPTIONS)} value={days.some(([k]) => k === d.dayShown) ? d.dayShown : DAY_OPTIONS.some(([k]) => k === d.dayShown) ? d.dayShown : "average"} onChange={(v) => setDisplay("dayShown", v)} />
         </div>
-      )}
-      <div class="slider">
-        <span>{t("settingsTab.purpose")}</span>
-        <PurposeSelect />
-      </div>
-      <Slider label={t("settingsTab.bubbleSize")} min={0.25} max={2} step={0.05} value={d.bubbleSize} percent set={(v) => setDisplay("bubbleSize", v)} />
-      <Slider label={t("settingsTab.opacity")} min={0.2} max={1} step={0.05} value={d.bubbleOpacity} percent set={(v) => setDisplay("bubbleOpacity", v)} />
-      {/* finer bubbles are more and smaller ones, at the same area per trip */}
-      <Slider label={t("settingsTab.detail")} min={DETAIL_RANGE.min} max={DETAIL_RANGE.max} step={1} value={d.bubbleDetail}
-        tip={t("settingsTab.detailTip")} set={(v) => setDisplay("bubbleDetail", v)} />
-      {/* the bubbles' colours; bars and swatches by mode keep the mode colours */}
-      <div class="slider">
-        <span>{t("settingsTab.colors")}</span>
-        <Segmented<BubbleScheme> options={worded(SCHEME_OPTIONS)} value={d.bubbleColours} onChange={(v) => setDisplay("bubbleColours", v)} />
-      </div>
-      {d.bubbleColours === "ramp" && (
-        <div class="pickers" data-search-follow>
-          <label>
-            <input type="color" value={d.rampFrom} onInput={(e) => setDisplay("rampFrom", (e.target as HTMLInputElement).value)} />
-            {t("settingsTab.ramp0")}
-          </label>
-          <label>
-            <input type="color" value={d.rampTo} onInput={(e) => setDisplay("rampTo", (e.target as HTMLInputElement).value)} />
-            {t("settingsTab.ramp100")}
-          </label>
-        </div>
-      )}
-      {/* T-3695: the mode split bars' transit part by kind of line; the bubbles keep their three colours */}
-      <div class="checks">
-        <Check checked={d.transitModes} onChange={(v) => setDisplay("transitModes", v)}>
-          {t("settingsTab.transitModes")}
-        </Check>
-      </div>
-      <div class="h">{t("settingsTab.stationDots")}</div>
-      <Slider label={t("settingsTab.dotSize")} min={0.5} max={2} step={0.05} value={d.stationDotSize} percent set={(v) => setDisplay("stationDotSize", v)} />
-      <div class="h">{t("settingsTab.stationCircles")}</div>
-      <Slider label={t("settingsTab.circleSize")} min={0.5} max={2} step={0.05} value={d.stationCircleSize} percent set={(v) => setDisplay("stationCircleSize", v)} />
-      <div class="h">{t("settingsTab.show")}</div>
-      <div class="checks">
-        <Check checked={d.trains} onChange={(v) => setDisplay("trains", v)}>
-          {t("settingsTab.trains")}
-        </Check>
-        <Check checked={d.stations} onChange={(v) => setDisplay("stations", v)}>
-          {t("settingsTab.stations")}
-        </Check>
-        <Check checked={d.stationNames}onChange={(v) => setDisplay("stationNames", v)}>
-          {t("settingsTab.stationNames")}
-        </Check>
-        <Check checked={d.capacity} onChange={(v) => setDisplay("capacity", v)}>
-          <span data-tip={t("settingsTab.capacityTip")}>{t("settingsTab.capacity")}</span>
-        </Check>
-        <Check checked={d.fullMarks} onChange={(v) => setDisplay("fullMarks", v)}>
-          <span data-tip={t("settingsTab.crowdedTip")}>{t("settingsTab.crowded")}</span>
-        </Check>
-        <Check checked={d.flatMarks} onChange={(v) => setDisplay("flatMarks", v)} tip={t("settingsTab.trackIssuesTip")}>
-          {t("settingsTab.flatMarks")}
-        </Check>
-        <Check checked={d.rampMarks} onChange={(v) => setDisplay("rampMarks", v)}>
-          {t("settingsTab.rampMarks")}
-        </Check>
-        <Check checked={d.lineBands} onChange={(v) => setDisplay("lineBands", v)}>
-          {t("settingsTab.lineBands")}
-        </Check>
-        <Check checked={d.basemapLabels} onChange={(v) => setDisplay("basemapLabels", v)}>
-          {t("settingsTab.mapLabels")}
-        </Check>
-        <Check checked={d.hillshade} onChange={(v) => setDisplay("hillshade", v)}>
-          <span data-tip={t("settingsTab.terrainTip")}>{t("settingsTab.terrain")}</span>
-        </Check>
-        <Check checked={d.attractionsAndAirports} onChange={(v) => setDisplay("attractionsAndAirports", v)}>
-          {t("settingsTab.attractionsAndAirports")}
-        </Check>
-      </div>
-      {/* T-3420, T-4400, T-4406: every level and kind of line lit; a click hides its track, lines, stations and trains while the page is open */}
-      <div class="level-show" data-search-alias="settingsSearch.aliasLevels">
-        <div class="level-head">
-          <span>{t("settingsTab.show")}</span>
-          {/* the space is kept while nothing is hidden, so the row below does not move */}
-          <button class="btn text mini" style={{ visibility: anyHidden ? undefined : "hidden" }} tabIndex={anyHidden ? undefined : -1}
-            aria-hidden={!anyHidden} onClick={showAllShown}>{t("settingsTab.showAll")}</button>
-        </div>
-        <LevelToggles hidden={hiddenLevels.value} onToggle={toggleLevel} />
-        <ModeToggles modes={modesHad(world.value)} hidden={hiddenModes.value} onToggle={toggleMode} />
-      </div>
-      <div class="checks">
-        <Check checked={!(saveSlotsState.value.viewing ? hideBlueprintsView : hideBlueprints).value}          onChange={(v) => ((saveSlotsState.peek().viewing ? hideBlueprintsView : hideBlueprints).value = !v)}>
-          {t("settingsTab.blueprints")}
-        </Check>
-      </div>
-      <GameMode />
-      <div class="h">{t("settingsTab.realNetwork")}</div>
-      <Segmented<RealNetworkShown> options={worded(REAL_OPTIONS)} value={d.realNetwork} onChange={(v) => setDisplay("realNetwork", v)}
-        tips={(v) => (v === "all" ? t("settingsTab.realAllTip") : undefined)} />
-      {/* T-3570: small rings on real stations, the name on hover; off by default */}
-      <div class="checks">
-        <Check checked={d.realStations} onChange={(v) => setDisplay("realStations", v)}>
-          {t("settingsTab.realStations")}
-        </Check>
-      </div>
-      <div class="h">{t("settingsTab.upClose")}</div>
-      <div class="checks">
-        <Check checked={d.faces} onChange={(v) => setDisplay("faces", v)}>
-          {t("settingsTab.faces")}
-        </Check>
-        <Check checked={d.sound} onChange={(v) => setDisplay("sound", v)}>
-          {t("settingsTab.sound")}
-        </Check>
-      </div>
-      {d.sound && <Slider label={t("settingsTab.volume")} min={0.1} max={1} step={0.05} value={d.soundVolume} percent set={(v) => setDisplay("soundVolume", v)} />}
-      <div class="h">{t("settingsTab.map")}</div>
-      <div class="stack">
-        <Segmented<Projection> options={worded(PROJECTION_OPTIONS)} value={d.projection === "globe" ? "globe" : "flat"} onChange={(v) => setDisplay("projection", v)} />
-        <Segmented<Ground> options={worded(GROUND_OPTIONS)} value={d.satellite ? "satellite" : "map"} onChange={(v) => setDisplay("satellite", v === "satellite")}
-          tips={(v) => (v === "satellite" ? t("settingsTab.satelliteTip") : undefined)} />
-      </div>
-      <Slider label={t("settingsTab.lineWidth")} min={LINE_SCALE_MIN} max={LINE_SCALE_MAX} step={0.05} value={d.lineWidth} percent set={(v) => setDisplay("lineWidth", v)} />
-      <Slider label={t("settingsTab.basemap")} min={0} max={1} step={0.05} value={d.basemapContrast} percent
-        tip={t("settingsTab.basemapTip")} set={(v) => setDisplay("basemapContrast", v)} />
-      <div class="checks">
-        <Check checked={d.rotateMap} onChange={(v) => setDisplay("rotateMap", v)}>
-          {t("settingsTab.rotate")}
-        </Check>
-        <Check checked={d.zoomButtons} onChange={(v) => setDisplay("zoomButtons", v)}>
-          {t("settingsTab.zoomButtons")}
-        </Check>
-        <Check checked={d.legacyTime} onChange={(v) => setDisplay("legacyTime", v)}>
-          {t("settingsTab.legacyTime")}
-        </Check>
-      </div>
-      <div class="h">{t("settingsTab.theme")}</div>
-      <div class="stack">
-        <Segmented options={SHADE_NAMES.map((s) => [s, t(SHADE_NAME[s])] as [Shade, string])} value={shade.value} onChange={(v) => (shade.value = v)} />
-        <Segmented options={THEMES.map((th) => [th, t(THEME_NAME[th])] as [Theme, string])} value={theme.value} onChange={(v) => (theme.value = v)} />
-      </div>
-      <UiScale />
-      <div class="checks">
-        <Check checked={d.sideBySide} onChange={(v) => setDisplay("sideBySide", v)}>
-          {t("settingsTab.sideBySide")}
-        </Check>
-      </div>
-      <div class="h">{t("settingsTab.units")}</div>
-      <div class="checks">
-        <Check checked={d.usUnits} onChange={(v) => setDisplay("usUnits", v)}>
-          {t("settingsTab.usUnits")}
-        </Check>
-      </div>
-      <CurrencyRow />
-      <div class="h">{t("settingsTab.performance")}</div>
-      <div class="checks">
-        <Check checked={d.runInBackground} onChange={(v) => setDisplay("runInBackground", v)}>
-          {t("settingsTab.runInBackground")}
-        </Check>
-        <Check checked={d.recalcWhilePaused} onChange={(v) => setDisplay("recalcWhilePaused", v)}>
-          {t("settingsTab.recalcWhilePaused")}
-        </Check>
-        <IntercityCheck />
-        <CoarseDemandCheck />
-      </div>
-      <TileCacheRow />
-      <CoresRow />
-      <MemoryRow />
-      <div class="h">{t("settingsTab.lineShapes")}</div>
-      <div class="shape-grid">
-        {SHAPE_MODES.filter(({ mode }) => modeShown(mode)).map(({ mode, vehicle: m, name }) => (
-          <div class="slider" key={mode}>
-            <span>{t(name)}</span>
-            <ShapePicker value={d.modeShapes[m]} onChange={(s) => setDisplay("modeShapes", { ...display.peek().modeShapes, [m]: s })} />
+        {days.length > 0 && (
+          <div class="slider day-super" data-search-follow>
+            <span />
+            <Segmented<DayShown> options={days} value={d.dayShown} onChange={(v) => setDisplay("dayShown", v)} />
           </div>
-        ))}
-      </div>
-      <LineOrderRow />
+        )}
+        <div class="slider">
+          <span>{t("settingsTab.purpose")}</span>
+          <PurposeSelect />
+        </div>
+        <Slider wide label={t("settingsTab.bubbleSize")} min={0.25} max={2} step={0.05} value={d.bubbleSize} percent set={(v) => setDisplay("bubbleSize", v)} />
+        <Slider wide label={t("settingsTab.opacity")} min={0.2} max={1} step={0.05} value={d.bubbleOpacity} percent set={(v) => setDisplay("bubbleOpacity", v)} />
+        {/* finer bubbles are more and smaller ones, at the same area per trip */}
+        <Slider wide label={t("settingsTab.detail")} min={DETAIL_RANGE.min} max={DETAIL_RANGE.max} step={1} value={d.bubbleDetail}
+          tip={t("settingsTab.detailTip")} set={(v) => setDisplay("bubbleDetail", v)} />
+        {/* the bubbles' colours; bars and swatches by mode keep the mode colours */}
+        <div class="slider">
+          <span>{t("settingsTab.colors")}</span>
+          <Segmented<BubbleScheme> options={worded(SCHEME_OPTIONS)} value={d.bubbleColours} onChange={(v) => setDisplay("bubbleColours", v)} />
+        </div>
+        {d.bubbleColours === "ramp" && (
+          <div class="pickers" data-search-follow>
+            <label>
+              <input type="color" value={d.rampFrom} onInput={(e) => setDisplay("rampFrom", (e.target as HTMLInputElement).value)} />
+              {t("settingsTab.ramp0")}
+            </label>
+            <label>
+              <input type="color" value={d.rampTo} onInput={(e) => setDisplay("rampTo", (e.target as HTMLInputElement).value)} />
+              {t("settingsTab.ramp100")}
+            </label>
+          </div>
+        )}
+        {/* T-3695: the mode split bars' transit part by kind of line; the bubbles keep their three colours */}
+        <div class="checks">
+          <Check checked={d.transitModes} onChange={(v) => setDisplay("transitModes", v)}>
+            {t("settingsTab.transitModes")}
+          </Check>
+        </div>
+        <Slider wide label={t("settingsTab.stationSize")} min={0.5} max={2} step={0.05} value={d.stationDotSize} percent set={(v) => setDisplay("stationDotSize", v)} />
+        <Slider wide label={t("settingsTab.stationCircleSize")} min={0.5} max={2} step={0.05} value={d.stationCircleSize} percent set={(v) => setDisplay("stationCircleSize", v)} />
+      </SettingsSection>
+      <SettingsSection title="settingsTab.show">
+        <div class="checks">
+          <Check checked={d.trains} onChange={(v) => setDisplay("trains", v)}>
+            {t("settingsTab.trains")}
+          </Check>
+          <Check checked={d.stations} onChange={(v) => setDisplay("stations", v)}>
+            {t("settingsTab.stations")}
+          </Check>
+          <Check checked={d.stationNames}onChange={(v) => setDisplay("stationNames", v)}>
+            {t("settingsTab.stationNames")}
+          </Check>
+          <Check checked={d.capacity} onChange={(v) => setDisplay("capacity", v)}>
+            <span data-tip={t("settingsTab.capacityTip")}>{t("settingsTab.capacity")}</span>
+          </Check>
+          <Check checked={d.fullMarks} onChange={(v) => setDisplay("fullMarks", v)}>
+            <span data-tip={t("settingsTab.crowdedTip")}>{t("settingsTab.crowded")}</span>
+          </Check>
+          <Check checked={d.flatMarks} onChange={(v) => setDisplay("flatMarks", v)} tip={t("settingsTab.trackIssuesTip")}>
+            {t("settingsTab.flatMarks")}
+          </Check>
+          <Check checked={d.rampMarks} onChange={(v) => setDisplay("rampMarks", v)}>
+            {t("settingsTab.rampMarks")}
+          </Check>
+          <Check checked={d.lineBands} onChange={(v) => setDisplay("lineBands", v)}>
+            {t("settingsTab.lineBands")}
+          </Check>
+          <Check checked={d.basemapLabels} onChange={(v) => setDisplay("basemapLabels", v)}>
+            {t("settingsTab.mapLabels")}
+          </Check>
+          <Check checked={d.hillshade} onChange={(v) => setDisplay("hillshade", v)}>
+            <span data-tip={t("settingsTab.terrainTip")}>{t("settingsTab.terrain")}</span>
+          </Check>
+          <Check checked={d.attractionsAndAirports} onChange={(v) => setDisplay("attractionsAndAirports", v)}>
+            {t("settingsTab.attractionsAndAirports")}
+          </Check>
+          <Check checked={d.faces} onChange={(v) => setDisplay("faces", v)}>
+            {t("settingsTab.faces")}
+          </Check>
+        </div>
+        {/* T-3420, T-4400, T-4406: every level and kind of line lit; a click hides its track, lines, stations and trains while the page is open */}
+        <div class="level-show" data-search-alias="settingsSearch.aliasLevels">
+          <LevelToggles hidden={hiddenLevels.value} onToggle={toggleLevel} />
+          <div class="level-modes">
+            <ModeToggles modes={modesHad(world.value)} hidden={hiddenModes.value} onToggle={toggleMode} />
+            {anyHidden && <button class="btn text mini" onClick={showAllShown}>{t("settingsTab.showAll")}</button>}
+          </div>
+        </div>
+        <div class="checks">
+          <Check checked={!(saveSlotsState.value.viewing ? hideBlueprintsView : hideBlueprints).value} onChange={(v) => ((saveSlotsState.peek().viewing ? hideBlueprintsView : hideBlueprints).value = !v)}>
+            {t("settingsTab.blueprints")}
+          </Check>
+        </div>
+      </SettingsSection>
+      <GameMode />
+      <SettingsSection title="settingsTab.realNetwork">
+        <Segmented<RealNetworkShown> options={worded(REAL_OPTIONS)} value={d.realNetwork} onChange={(v) => setDisplay("realNetwork", v)}
+          tips={(v) => (v === "all" ? t("settingsTab.realAllTip") : undefined)} />
+        {/* T-3570: small rings on real stations, the name on hover; off by default */}
+        <div class="checks">
+          <Check checked={d.realStations} onChange={(v) => setDisplay("realStations", v)}>
+            {t("settingsTab.realStations")}
+          </Check>
+        </div>
+      </SettingsSection>
+      <Slider label={t("settingsTab.volume")} min={0} max={1} step={0.05} value={d.soundVolume} percent set={(v) => setDisplay("soundVolume", v)} />
+      <SettingsSection title="settingsTab.map">
+        <div class="stack">
+          <Segmented<Projection> options={worded(PROJECTION_OPTIONS)} value={d.projection === "globe" ? "globe" : "flat"} onChange={(v) => setDisplay("projection", v)} />
+          <Segmented<Ground> options={worded(GROUND_OPTIONS)} value={d.satellite ? "satellite" : "map"} onChange={(v) => setDisplay("satellite", v === "satellite")}
+            tips={(v) => (v === "satellite" ? t("settingsTab.satelliteTip") : undefined)} />
+        </div>
+        <Slider label={t("settingsTab.lineWidth")} min={LINE_SCALE_MIN} max={LINE_SCALE_MAX} step={0.05} value={d.lineWidth} percent set={(v) => setDisplay("lineWidth", v)} />
+        <Slider label={t("settingsTab.basemap")} min={0} max={1} step={0.05} value={d.basemapContrast} percent
+          tip={t("settingsTab.basemapTip")} set={(v) => setDisplay("basemapContrast", v)} />
+        <div class="checks">
+          <Check checked={d.rotateMap} onChange={(v) => setDisplay("rotateMap", v)}>
+            {t("settingsTab.rotate")}
+          </Check>
+          <Check checked={d.zoomButtons} onChange={(v) => setDisplay("zoomButtons", v)}>
+            {t("settingsTab.zoomButtons")}
+          </Check>
+        </div>
+      </SettingsSection>
+      <SettingsSection title="settingsTab.theme">
+        <div class="stack">
+          <Segmented options={SHADE_NAMES.map((s) => [s, t(SHADE_NAME[s])] as [Shade, string])} value={shade.value} onChange={(v) => (shade.value = v)} />
+          <Segmented options={THEMES.map((th) => [th, t(THEME_NAME[th])] as [Theme, string])} value={theme.value} onChange={(v) => (theme.value = v)} />
+        </div>
+      </SettingsSection>
+      <UiScale />
+      <SettingsSection title="settingsTab.localization">
+        <LanguageRow />
+        <Segmented<Units> options={worded(UNIT_OPTIONS)} value={d.usUnits ? "us" : "metric"} onChange={(v) => setDisplay("usUnits", v === "us")} />
+        <CurrencyRow />
+        {/* T-2586: language for new station names (Auto follows game language; English prefers English/Latin; Local prefers local names) */}
+        <div class="slider" data-tip={t("settingsTab.stationNameLangTip")}>
+          <span>{t("settingsTab.stationNameLang")}</span>
+          <Segmented<StationNameLang> options={worded(STATION_NAME_LANG_OPTIONS)} value={d.stationNameLang} onChange={(v) => setDisplay("stationNameLang", v)} />
+        </div>
+      </SettingsSection>
+      <SettingsSection title="settingsTab.performance">
+        <div class="checks">
+          <Check checked={d.runInBackground} onChange={(v) => setDisplay("runInBackground", v)}>
+            {t("settingsTab.runInBackground")}
+          </Check>
+          <Check checked={d.recalcWhilePaused} onChange={(v) => setDisplay("recalcWhilePaused", v)}>
+            {t("settingsTab.recalcWhilePaused")}
+          </Check>
+          <IntercityCheck />
+          <CoarseDemandCheck />
+        </div>
+        <TileCacheRow />
+        <CoresRow />
+        <MemoryRow />
+      </SettingsSection>
+      <SettingsSection title="settingsTab.lineShapes">
+        <div class="shape-grid">
+          {SHAPE_MODES.filter(({ mode }) => modeShown(mode)).map(({ mode, vehicle: m, name }) => (
+            <div class="slider" key={mode}>
+              <span>{t(name)}</span>
+              <ShapePicker value={d.modeShapes[m]} onChange={(s) => setDisplay("modeShapes", { ...display.peek().modeShapes, [m]: s })} />
+            </div>
+          ))}
+        </div>
+        <LineOrderRow />
+      </SettingsSection>
       <AccountSection />
-      {/* found by their own text, not under the section above (T-3681) */}
-      <div data-search-group data-search-alone>
+      {/* outside any section, so each foot row is found by its own text (T-3681, T-7145) */}
+      <div data-search-group>
         {BETA_BUILD && <div class="pane-foot">
           <button class="btn text" data-tip={t("beta.separateSavesTip")} onClick={() => saveThen(() => location.assign(otherChannelHref()))}>{t("beta.saveAndReturnTo04")}</button>
         </div>}
@@ -341,13 +334,13 @@ const LineOrderRow = () => (
     options={worded(LINE_ORDER_OPTIONS)} set={(v) => setDisplay("placeLineOrder", v)} />
 );
 
-/** T-2636: the language, right under the first row; first from the browser. */
+/** T-2636: the language picker, first from the browser. */
 const LanguageRow = () => <LanguageSelect class="slider" />;
 
-/** A labelled range input. */
-function Slider({ label, min, max, step, value, tip, percent: pct, set }: { label: string; min: number; max: number; step: number; value: number; tip?: string; percent?: boolean; set: (v: number) => void }) {
+/** A labelled range input. `wide` aligns its label column with longer labels in the same section. */
+function Slider({ label, min, max, step, value, tip, percent: pct, wide, set }: { label: string; min: number; max: number; step: number; value: number; tip?: string; percent?: boolean; wide?: boolean; set: (v: number) => void }) {
   return (
-    <label class="slider">
+    <label class={"slider" + (wide ? " wide" : "")}>
       <span>{label}</span>
       <input type="range" min={min} max={max} step={step} value={value} data-tip={tip} onInput={(e) => set(Number((e.target as HTMLInputElement).value))} />
       {/* T-1851: the value in a fixed-width tabular figure, so the bar never changes length while dragging */}
@@ -405,13 +398,9 @@ function GameMode() {
           {t("settingsTab.busOneWay")}
         </Check>
       )}
-    </div>
-  );
-  // T-2586: language for new station names (Auto follows game language; English prefers English/Latin; Local prefers local names)
-  const stationNamesLang = (
-    <div class="slider" data-tip={t("settingsTab.stationNameLangTip")}>
-      <span>{t("settingsTab.stationNameLang")}</span>
-      <Segmented<StationNameLang> options={worded(STATION_NAME_LANG_OPTIONS)} value={display.value.stationNameLang} onChange={(v) => setDisplay("stationNameLang", v)} />
+      <Check checked={display.value.legacyTime} onChange={(v) => setDisplay("legacyTime", v)}>
+        {t("settingsTab.legacyTime")}
+      </Check>
     </div>
   );
   // T-3691, T-4711: the level buttons' range; track already further up or down draws and works whichever is picked
@@ -421,42 +410,47 @@ function GameMode() {
       <Segmented<TrackLevels> options={worded(LEVEL_OPTIONS)} value={display.value.trackLevels} onChange={(v) => setDisplay("trackLevels", v)} />
     </div>
   );
-  if (!m) return <><div class="h">{t("settingsTab.game")}</div>{playerChecks}{stationNamesLang}{levels}</>;
   return (
-    <>
-      <div class="h">{t("settingsTab.game")}</div>
-      <SideRow />
-      <div class="game-mode">
-        <span data-tip={sandbox ? t("settingsTab.sandboxTip") : undefined}>{sandbox ? t("settingsTab.sandbox") : t("settingsTab.normal")}</span>
-        {!sandbox && <button class="btn text" data-mode-switch onClick={() => (ask.value = {
-          text: t("settingsTab.sandboxQuestion"),
-          yes: t("settingsTab.sandboxSwitch"), no: t("settingsTab.sandboxStay"), run: makeSandbox,
-        })}>{t("settingsTab.sandboxSwitch")}</button>}
-      </div>
-      <div class="game-mode">
-        <span>{t("settingsTab.tutorial")}</span>
-        <button class="btn text" data-guide-restart onClick={() => saveGuide({ done: 0 })}>{t("settingsTab.startAgain")}</button>
-      </div>
-      {/* T-6239: the load question's redraw on demand; it is asked once per saved game and never in a Community view */}
-      {world.value?.save.stations.some((s) => s.legacy) && (
-        <div class="game-mode">
-          <button class="btn text" data-legacy-redraw onClick={redrawLegacyStations}>{t("settingsTab.redrawLegacy")}</button>
-        </div>
+    <SettingsSection title="settingsTab.game">
+      {m && (
+        <>
+          <SideRow />
+          <div class="game-mode">
+            <span data-tip={sandbox ? t("settingsTab.sandboxTip") : undefined}>{sandbox ? t("settingsTab.sandbox") : t("settingsTab.normal")}</span>
+            {!sandbox && <button class="btn text" data-mode-switch onClick={() => (ask.value = {
+              text: t("settingsTab.sandboxQuestion"),
+              yes: t("settingsTab.sandboxSwitch"), no: t("settingsTab.sandboxStay"), run: makeSandbox,
+            })}>{t("settingsTab.sandboxSwitch")}</button>}
+          </div>
+          <div class="game-mode">
+            <span>{t("settingsTab.tutorial")}</span>
+            <button class="btn text" data-guide-restart onClick={() => saveGuide({ done: 0 })}>{t("settingsTab.startAgain")}</button>
+          </div>
+          {/* T-6239: the load question's redraw on demand; it is asked once per saved game and never in a Community view */}
+          {world.value?.save.stations.some((s) => s.legacy) && (
+            <div class="game-mode">
+              <button class="btn text" data-legacy-redraw onClick={redrawLegacyStations}>{t("settingsTab.redrawLegacy")}</button>
+            </div>
+          )}
+        </>
       )}
       {playerChecks}
-      {stationNamesLang}
       {levels}
-    </>
+    </SettingsSection>
   );
 }
 
 /** T-247: the size of the panels and their text (and of the map's name tags), remembered per browser. */
 function UiScale() {
   return (
-    <>
-      <div class="h">{t("settingsTab.uiScale")}</div>
+    <SettingsSection title="settingsTab.uiScale">
       <UiScaleStepper />
-    </>
+      <div class="checks">
+        <Check checked={display.value.sideBySide} onChange={(v) => setDisplay("sideBySide", v)}>
+          {t("settingsTab.sideBySide")}
+        </Check>
+      </div>
+    </SettingsSection>
   );
 }
 

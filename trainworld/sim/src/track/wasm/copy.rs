@@ -89,12 +89,12 @@ fn named(i: &Issue) -> (Vec<u32>, Vec<u32>, Vec<u32>) {
         | StationFamily { node } | BuswayJoin { node } | BuswayStation { node } | StationJunction { node } | PlatformLength { node }
         | PlatformRoom { node, .. } | PlatformNotLevel { node }
         | PlatformCrossing { node } | TrackPlatformBlock { node } | StationGroundOverWater { node } | OneTrackHere { node } | PassingHere { node } | BranchNoRoom { node } | NotAtPort { node }
-        | PortBerth { node } | NotAtBrtStation { node } | StrokeTooShort { node } | PlatformOffTrack { node }
-        | NoRoomToSpread { node }
+        | PortBerth { node } | NotAtBrtStation { node } | PlatformOffTrack { node }
+        | NoRoomToSpread { node, .. }
         | PlatformsThere { node } | IslandHere { node } | OneTrackJoined { node } => (vec![], vec![node], vec![]),
         PassageTooLong { a, b } => (vec![], vec![a, b], vec![]),
         TrackFull { line, .. } | NoSuchLine { line } | LineStops { line } | StopTwice { line, .. } | StopNotStation { line, .. } | StopsOffPath { line } | LinePath { line }
-        | TramTrack { line } | PortStop { line } | NoWayBack { line } | NoLapBack { line } | OneWayReach { line } | OneTrackStop { line, .. } | LineSchedule { line }
+        | TramTrack { line } | NoTrackStop { line, .. } | NoWayBack { line } | NoLapBack { line } | OneWayReach { line } | OneTrackStop { line, .. } | LineSchedule { line }
         | NeedCrossovers { line } | NoRoomForCrossovers { line, .. }
         | StationInUse { line, .. } => (vec![], vec![], vec![line]),
         _ => (vec![], vec![], vec![]),
@@ -339,7 +339,7 @@ impl TrackApi {
             // platforms on the copied pieces, laid as Construct would leave them since the copy is all blueprint; one on
             // a piece not copied is left out
             s.at = s.at.iter().filter_map(|&PlatformAt::On { piece, key, along, face }| {
-                picked.contains(&piece).then(|| PlatformAt::On { piece: ids.edge[&piece], key, along, face: if s.built { face_planned(face) } else { face } })
+                picked.contains(&piece).then(|| PlatformAt::On { piece: ids.edge[&piece], key, along, face: face_planned(face) })
             }).collect();
             s.off &= !s.built;
             s.built = false;

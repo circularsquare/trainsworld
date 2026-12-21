@@ -49,11 +49,11 @@ impl TrackWorld {
 
     #[allow(clippy::too_many_arguments)]
     pub(crate) fn lay_joins(
-        &mut self, nodes: &[u32], laid: &LaidEnds, watch: bool, note: bool,
+        &mut self, nodes: &[u32], laid: &LaidEnds, skip_loose: Option<&LaidEnds>, watch: bool, note: bool,
         inv: &mut Op, t: &mut super::net::Touch, der: &mut super::net::Derived,
     ) -> Result<(), Vec<Issue>> {
         // The ramp targets depend on the pairs stored by the first batch.
-        let mut apply = |world: &mut Self, ops: Vec<Op>, t: &mut super::net::Touch| -> Result<(), Vec<Issue>> {
+        let apply = |world: &mut Self, ops: Vec<Op>, inv: &mut Op, t: &mut super::net::Touch, der: &mut super::net::Derived| -> Result<(), Vec<Issue>> {
             if !ops.is_empty() {
                 let (undo, touched, derived) = world.apply_and_derive_with(Op::Batch(ops), watch, note)?;
                 merge_derived(t, der, touched, derived);
@@ -62,7 +62,7 @@ impl TrackWorld {
             Ok(())
         };
         let joins = self.store_joins_ops(nodes, &laid.added);
-        apply(self, joins, t)?;
+        apply(self, joins, inv, t, der)?;
         let mut ease = std::borrow::Cow::Borrowed(laid);
         for (_, rails, real) in self.net.unmet_joins(&t.joined, MEET_M) {
             // A split or a new end id touches placed track too. The producer knows which side was laid.
@@ -74,14 +74,54 @@ impl TrackWorld {
             ease.to_mut().tracks.extend((0..2).filter(|&i| real[i] && changed.is_none_or(|j| j == i)).map(|i| rails[i]));
         }
         let ends = self.end_ops(&ease);
-        apply(self, ends, t)?;
+        apply(self, ends, inv, t, der)?;
         // One end cannot follow two partners a track apart.
         let mut kept = std::collections::BTreeMap::new();
         for ([node, a, b], _, _) in self.net.unmet_joins(&t.joined, LEAD_M) {
             let pairs = kept.entry(node).or_insert_with(|| self.net.conns_at(node).to_vec());
             pairs.retain(|&p| p != (a, b));
         }
-        apply(self, kept.into_iter().map(|(node, conns)| Op::Conns { node, conns }).collect(), t)
+        apply(self, kept.into_iter().map(|(node, conns)| Op::Conns { node, conns }).collect(), inv, t, der)?;
+        if self.net.conns_old {
+            return Ok(());
+        }
+        let check_nodes: Vec<u32> = nodes
+            .iter()
+            .copied()
+            .chain(t.joined.iter().map(|j| j[0]))
+            .chain(
+                t.edges
+                    .iter()
+                    .chain(&der.edges)
+                    .chain(&t.spread_edges)
+                    .copied()
+                    .filter(|&e| self.net.edge_ok(e))
+                    .flat_map(|e| [self.net.edge_a[e as usize], self.net.edge_b[e as usize]]),
+            )
+            .collect();
+        let met = self.net.meet_pairs_skip(&check_nodes, |e_end, key| {
+            laid.ends.contains(&e_end)
+                || laid.tracks.contains(&(e_end, key))
+                || skip_loose.is_some_and(|s| s.ends.contains(&e_end) || s.tracks.contains(&(e_end, key)))
+        });
+        let mut ops: Vec<Op> = vec![];
+        if !met.clear_loose.is_empty() {
+            let mut edges: std::collections::BTreeMap<u32, crate::track::tracks::Tracks> = std::collections::BTreeMap::new();
+            for (e, w, slot) in met.clear_loose {
+                edges.entry(e).or_insert_with(|| self.net.edge_recs[e as usize].clone()).recs_mut()[slot].join[w] =
+                    crate::track::tracks::Join::Auto;
+            }
+            ops.extend(edges.into_iter().filter_map(|(id, tracks)| {
+                let d = self.net.edge_data(id)?;
+                Some(Op::Edge { id, data: Some(EdgeData { tracks, ..d }) })
+            }));
+        }
+        let mut add = std::collections::BTreeMap::new();
+        for (node, pr) in met.pairs {
+            add.entry(node).or_insert_with(|| self.net.conns_at(node).to_vec()).push(pr);
+        }
+        ops.extend(add.into_iter().map(|(node, conns)| Op::Conns { node, conns }));
+        apply(self, ops, inv, t, der)
     }
 
     pub(super) fn apply_rerouted_inner(&mut self, op: Op, rerouted: bool, trial: bool, manual_xo: bool, allow_mend: bool, pre_info: Option<impact::OpInfo>) -> Result<(Op, super::net::Touch, super::net::Derived, Vec<Issue>, Vec<LineImpact>), Vec<Issue>> {
@@ -134,14 +174,14 @@ impl TrackWorld {
         let (laid, outer) = rerouted.then(|| marked(&op)).map_or((None, [vec![], vec![]]), |(l, o)| (Some(l), o));
         let (mut inv, mut t, mut der) = self.apply_and_derive_with(op, watch, !trial)?;
         let mut issues = vec![];
-        if let Some(laid) = laid {
+        if let Some(laid) = laid.as_ref() {
             // Legacy station cuts use Auto until the batch settles. A new loop needs its ends sooner to turn.
             let mut nodes = vec![];
             if !self.net.conns_old || !laid.ends.is_empty() {
                 nodes.extend_from_slice(&der.nodes);
                 nodes.extend(der.edges.iter().filter(|&&e| self.net.edge_ok(e)).flat_map(|&e| [self.net.edge_a[e as usize], self.net.edge_b[e as usize]]));
             }
-            if let Err(err) = self.lay_joins(&nodes, &laid, watch, !trial, &mut inv, &mut t, &mut der) {
+            if let Err(err) = self.lay_joins(&nodes, laid, None, watch, !trial, &mut inv, &mut t, &mut der) {
                 issues.extend(err);
             }
         }
@@ -178,7 +218,7 @@ impl TrackWorld {
         // edited (or track count changed on a piece already carrying a spread). Undo, redo, and rollbacks (`!rerouted`)
         // restore exact stored spreads via recorded `Op::Spread` ops without recalculating.
         if let Some(plan) = spread_plan {
-            issues.extend(self.apply_spread_updates(plan, &followed_stations, true, !trial, &mut inv, &mut t, &mut der));
+            issues.extend(self.apply_spread_updates(plan, &followed_stations, laid.as_ref(), true, !trial, &mut inv, &mut t, &mut der));
         }
         // T-4033: a line's entries on a piece whose tracks were laid again (single doubled, a double made single, the
         // running side flipped) take the track that now runs their way, in the same edit
@@ -215,7 +255,7 @@ impl TrackWorld {
             }
             aff_ids.sort_unstable();
             aff_ids.dedup();
-            let vops = self.via_ops(&aff_ids);
+            let vops = self.gone_ops(&aff_ids, &pool);
             if !vops.is_empty() {
                 if let Ok((inv2, t2, der2)) = self.apply_and_derive_with(Op::Batch(vops), watch, !trial) {
                     merge_derived(&mut t, &mut der, t2, der2);
@@ -347,21 +387,44 @@ impl TrackWorld {
         ops
     }
 
-    /// T-4929: ops setting each of `lines`' waypoints to the hops its path passes them in (`Network::vias_now`): only
-    /// those whose track is gone are dropped, preserving any kept `line_back`.
-    fn via_ops(&self, lines: &[u32]) -> Vec<Op> {
+    /// T-4929, T-7190: one pass over stored line data naming gone track: updates waypoints for `aff_ids`
+    /// (`Network::vias_now`, before any clear) and clears `path` and `back` for any line in `pool` whose stored
+    /// path or kept return has a `gone_entry` (keeping stops, runs and waypoints).
+    fn gone_ops(&self, aff_ids: &[u32], pool: &[u32]) -> Vec<Op> {
         let net = &self.net;
+        let mut lines = Vec::with_capacity(aff_ids.len() + pool.len());
+        lines.extend_from_slice(aff_ids);
+        lines.extend_from_slice(pool);
+        lines.sort_unstable();
+        lines.dedup();
         let mut ops = vec![];
-        for &l in lines {
-            if !net.line_ok(l) || net.line_vias(l).is_empty() {
+        for l in lines {
+            if !net.line_ok(l) || net.is_bus(l) || net.is_ferry(l) {
                 continue;
             }
-            let now = net.vias_now(l);
-            if now == net.line_vias(l) {
+            let new_vias = if aff_ids.binary_search(&l).is_ok() && !net.line_vias(l).is_empty() {
+                let now = net.vias_now(l);
+                (now != net.line_vias(l)).then_some(now)
+            } else {
+                None
+            };
+            let clear = if pool.binary_search(&l).is_ok() && net.line_broken.get(l as usize).copied().unwrap_or(false) {
+                let stored_back: &[PathEntry] = net.line_back.get(l as usize).and_then(Option::as_ref).map_or(&[], |b| &b.path);
+                net.gone_entry([net.line_path(l), stored_back]).is_some()
+            } else {
+                false
+            };
+            if new_vias.is_none() && !clear {
                 continue;
             }
             let Some(mut d) = net.line_data(l) else { continue };
-            d.vias = now;
+            if let Some(v) = new_vias {
+                d.vias = v;
+            }
+            if clear {
+                d.path.clear();
+                d.back = None;
+            }
             ops.push(Op::Line { id: l, data: Some(d) });
         }
         ops
@@ -384,14 +447,15 @@ impl TrackWorld {
             lines.dedup();
         }
         for &l in &lines {
-            // T-3911: an edit of a rail line with a port among its stops is refused; loading such a save
+            // An edit of a rail line with a port or BRT station among its stops is refused; loading such a save
             // (`derive`) keeps the line as it is
-            if self.net.line_ok(l) && !self.net.is_bus(l) && !self.net.is_ferry(l) && self.net.line_stops(l).iter().any(|&s| self.net.is_port(s)) {
-                issues.push(Issue::PortStop { line: l });
-            } else if self.net.line_ok(l)
-                && !self.net.line_path(l).is_empty()
-                && self.net.line_path(l).iter().all(|&p| self.net.edge_ok(path_edge(p)))
-            {
+            if self.net.line_ok(l) && !self.net.is_bus(l) && !self.net.is_ferry(l) {
+                if let Some(&node) = self.net.line_stops(l).iter().find(|&&s| self.net.trackless(s)) {
+                    issues.push(Issue::NoTrackStop { line: l, node });
+                    continue;
+                }
+            }
+            if self.net.line_ok(l) && !self.net.line_path(l).is_empty() {
                 if let Some(i) = self.net.line_issue_in(l, fresh) {
                     issues.push(i);
                 }
@@ -458,6 +522,36 @@ impl TrackWorld {
                             r.way = carried[s];
                         }
                     }
+                }
+            }
+        }
+        let single_ends: Vec<(u32, usize)> = laid.runs.iter().flat_map(|run| {
+            let (Some(&first), Some(&last)) = (run.first(), run.last()) else { return vec![] };
+            let mut out = vec![];
+            for (e, w) in [(first, 0usize), (last, 1usize)] {
+                if net.edge_ok(e) && net.edge_recs[e as usize].n() == 1 {
+                    out.push((e, w));
+                }
+            }
+            out
+        }).collect();
+        for &(e, w) in &single_ends {
+            let n = net.end_node(e, w as u32);
+            if !net.node_ok(n) || net.port_count(n) < 3 {
+                continue;
+            }
+            // At a plain 2-end joint where one end already carries a branch mark (e.g. main deleted and re-laid),
+            // leave existing marks alone and leave the new stroke unmarked so the old branch stays the branch.
+            let mark = if net.dedges.bp_hosts.contains_key(&n) {
+                true
+            } else {
+                let c_laid = |c: u32| single_ends.contains(&(c >> 1, (c & 1) as usize));
+                let prior: Vec<u32> = net.node_ports[n as usize].ends().iter().copied().filter(|&c| !c_laid(c)).collect();
+                prior.len() != 2 || prior.iter().all(|&oc| !net.edge_recs[(oc >> 1) as usize].is_branch_end((oc & 1) as usize))
+            };
+            if mark && !net.edge_recs[e as usize].is_branch_end(w) {
+                if let Some(k) = get(&mut by_edge, e) {
+                    by_edge[k].1.tracks.mark_branch(w, true);
                 }
             }
         }

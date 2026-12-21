@@ -56,6 +56,14 @@ A test's empty world comes from the same file's start helpers (`api_bare`, `api_
 
 ## Her saves
 
+- `artifacts/trainworld/scratch/t7261/fetched/sao-paulo-day-926.save` (her 12-20, copy of Downloads `trainsworld-1581360765879713963-1-trainsworld-sao-paulo-day-925-day-926.save`; T-7261): an 11-24 km/h hairpin near Palmeiras-Barra Funda that was drawn and constructed.
+- `C:\Users\anita\Downloads\trainsworld-trainsworld-warsaw-day-356-day-378.save` (T-7205). Pin track reach on Line 3 approaching Legionowo to compare the western and eastern platforms.
+
+Her-save tests live under `trainworld/checks/fixtures/` (tracked, left out of the open-source copy), load the save as stored without rewriting its tracks or ways through `mend_tests::load_fixture_save` (skips when `checks/fixtures/` is absent in the open-source copy; panics if a named fixture is missing in the main repo), and are not `#[ignore]`d so every landing runs them.
+
+- `trainworld/checks/fixtures/t7112-berlin-day-55.save` (her 12-19 08:34, Berlin Friesenstraße -> Golßener Straße): split two-way singles with manual crossover 294 (`mend_tests.rs` `t7112_her_day55_turns_back_at_friesenstrasse`, `t7112_her_day55_turns_without_her_crossover`; T-7112).
+- `trainworld/checks/fixtures/t7112-berlin-day-56.save` (her 12-19, Berlin Friesenstraße -> Golßener Straße): crossover deleted, side tracks automatic one-way (`mend_tests.rs` `t7112_her_day56_gets_an_auto_crossover`, `t7112_her_day56_crossover_changes_no_way`; T-7112).
+- `trainworld/checks/fixtures/t7253-sao-paulo-day-925.save` (Discord community save 12-20: Line 2 (line 17) serves Teleférico da Providência from the west over one-way branch chords E1745/E1743; `oneway_tests.rs` `t7253_sao_paulo_line2_reaches_its_middle_stop`; T-7253).
 - `C:\Users\anita\Downloads\trainsworld-new-york-boblovespi-day-511.save` (her 12-11 21:38, re-downloaded; copy in artifacts/trainworld/scratch/t6238/fetched/): bundled lines narrow at mid zoom where their tracks part past a gap, e.g. near Secaucus (T-6238). Line 4 and Newark Heights test five drawn joins at nodes 4914, 4924 and 4925 (T-6431, `t6431_boblovespi_joins_meet`, override the path with `T6431_SAVE`).
 - `C:\Users\anita\Downloads\trainsworld-leeds-day-26.save` (her 12-18 22:49, with diagnostics (37)): line 19, a train leaving the top platform drawn over the crossover from the bottom track, and the line not drawn on that crossover (T-7082).
 - `C:\Users\anita\Downloads\trainsworld-leeds-day-8.save` (her 12-18 ~11:55 playtest; copy in artifacts/trainworld/scratch/t7002/): line 14, a tram line broken after an island stop was added between its two stops (T-7002).
@@ -67,6 +75,8 @@ no invented maps). Add each new one with what it shows. Under `artifacts/trainwo
 
 | Save | What it shows | Tasks |
 |---|---|---|
+| `feedback/discord/bug-reports/1581766209769054360-1-trainsworld-singapore-day-292_1.save` | Community save (weik, Discord 12-13): 0.4 Singapore/Malaysia save (level 41) with `LOS1` one-way marks on three balloon lines: 84 Laluan Utara-Selatan (5 player one-way stops: 7597, 7695, 7816, 7817, 7818) and 108/109 Laluan Canning-Pasir Putih CCW/CW (4 leg-stop stations on single-track loop ends) (`mend_tests.rs` `t7181_weik_one_way_marks_survive_play`, override with `T7181_SAVE`) | T-7181, T-6428 |
+| `scratch/d-stops/tashkent-1126.save` | Her 12-19 11:26 Tashkent: Line 2's runs came apart after a turn-stop removal (`mend_tests.rs` `t7155_her_tashkent_line2_loads_joined`) | T-7155 |
 | `scratch/cityload/na640.save` | North America, 12-14. On Auto the pool dropped from three workers to one just after loading and spent 131 seconds reopening packs and calculating trips again. | T-6595 |
 | `scratch/orchestrator/berlin/trainsworld-berlin-day-2.save` | Her 12-14, Berlin Central: node 1 stored guessed fan pairs (6-vs-4) after deleting two tracks and drawing a double from the loose pair, creating diagonal fake crossovers and forcing Line 2 over automatic crossover 50 (`mend_tests.rs` `t6551_her_berlin_save_node1`) | T-6551 |
 | `scratch/t6478/fetched/trainsworld-helsinki-day-121-branch.save` | Her 12-14, Tallinn near Nisu: a branch off a single past Nisu (`1062` at node `1218`), its two halves `1061` and `1057` 3 m apart | T-6478 |

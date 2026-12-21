@@ -91,6 +91,7 @@ impl Network {
             auto_turnbacks: vec![],
             cycle_lenient: false,
             unmarked_crossovers: false,
+            unmarked_branches: false,
             edge_infer: vec![],
             edge_len: vec![],
             edge_pieces: vec![],
@@ -259,7 +260,10 @@ impl Network {
         h.finish()
     }
     pub fn busways(&self) -> std::sync::Arc<super::bus::busway::Busways> {
-        let key = self.busway_key();
+        self.busways_for_key(self.busway_key())
+    }
+
+    pub(crate) fn busways_for_key(&self, key: u64) -> std::sync::Arc<super::bus::busway::Busways> {
         if let Some((k, b)) = self.busways.borrow().as_ref() {
             if *k == key {
                 return b.clone();

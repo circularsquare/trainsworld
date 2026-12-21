@@ -144,10 +144,11 @@ impl TrackApi {
         self.commit(op, EditMode::recorded())
     }
 
-    /// T-4272: a station placed or track deleted on the map, answered from what it touches (`commit_local`): its services
+    /// T-4272: a station placed, track deleted, or line deleted on the map, answered from what it touches (`commit_local`): its services
     /// are owed, worked out after its answer (`settle_owed`), and the trains they need bought then, the cash going below
-    /// zero if short (her 11-25: "thats fine to make money go negative"). One that sets a line's trains, rates, rows or
-    /// twin goes the whole way, as does one sent among several edits of one player action (`join`); neither is refused
+    /// zero if short (her 11-25: "thats fine to make money go negative"). `Owed::pre` carries the pre-apply rates and
+    /// `Ahead` row of lines the op sets (T-6567); only one that sets schedules or weekend rows goes the whole way, as
+    /// does one sent among several edits of one player action (`join`); neither is refused
     /// for money either, so the ghost and every click keep one rule. It constructs nothing, so it charges no construction
     /// either way: a station on constructed track was charged the re-pricing of the pieces its split left ($0.001 to
     /// $220 on her Asia save), which made it a paid edit, answered only with its rows.
@@ -197,7 +198,7 @@ impl TrackApi {
         if self.w.owes() {
             if self.owed_from.is_none() {
                 let at = self.now;
-                self.owed_from = Some((self.w.svc.before_edit(&self.w.net, at), line_car_value(&self.w), at, run));
+                self.owed_from = Some((self.w.before_edit_owed(at), line_car_value(&self.w), at, run));
                 return true;
             }
             if self.w.settle_owed_step() {
@@ -1181,8 +1182,20 @@ impl TrackApi {
             return 0;
         }
         self.pay_owed();
-        let fleet = self.fleet;
         let at = self.edit_start();
+        if self.answer_first {
+            match self.w.step_local(redo) {
+                Some(Ok(Local::Answered(r))) => return self.settle(Ok((r, 0.0)), None),
+                Some(Ok(Local::Whole)) => {}
+                Some(Err(e)) => return self.settle(Err(ChargeError::Issues(e)), None),
+                None => {
+                    self.money_short = None;
+                    self.issues.clear();
+                    return 1;
+                }
+            }
+        }
+        let fleet = self.fleet;
         let before = self.w.svc.before_edit(&self.w.net, at);
         let cash = self.spendable();
         match self.w.step_paid(redo, cash, &|w| trains_to_buy(w, fleet)) {
@@ -1244,13 +1257,14 @@ impl TrackApi {
             std::mem::take(&mut self.removal_done),
             self.placed_turnbacks.clone(),
             self.w.net.line_broken.clone(),
+            self.last_click_tier,
         );
         self.dry = Some(DryRun { mend, tried: false, undo: vec![], ops: vec![] });
         let value = f(self);
         let (out_issues, rows, offer) = (std::mem::take(&mut self.issues), std::mem::take(&mut self.impact), self.crossover_offer.is_some());
         self.w.roll_back(self.dry.take().unwrap().undo.into_iter().rev(), &saved.6);
-        (self.issues, self.impact, self.money_short, self.crossover_offer, self.removal_done, self.placed_turnbacks) =
-            (saved.0, saved.1, saved.2, saved.3, saved.4, saved.5);
+        (self.issues, self.impact, self.money_short, self.crossover_offer, self.removal_done, self.placed_turnbacks, self.last_click_tier) =
+            (saved.0, saved.1, saved.2, saved.3, saved.4, saved.5, saved.7);
         DryOut { value, issues: out_issues, rows, offer }
     }
 

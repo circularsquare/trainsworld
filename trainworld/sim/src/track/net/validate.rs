@@ -62,8 +62,13 @@ impl Lends {
 pub(super) struct TurnState(u8);
 
 impl TurnState {
+    /// Router start: the close decides stop 0's turnaround, except at a one-port node where every close reverses.
+    pub(super) fn open(net: &Network, start: u32, can_start: bool) -> Self {
+        Self(u8::from(can_start && net.port_count(start) != 1) * FRESH)
+    }
+
     pub(super) fn depart(net: &Network, start: u32, first: PathEntry, can_start: bool, came_in: Option<PathEntry>, lent: [bool; 2]) -> Self {
-        // Before the search closes, only a track end forces the arrival to reverse.
+        // Without a return path (`None`), only a track end is known to force a reversing arrival.
         let fresh = can_start && came_in.map_or_else(|| !net.turn_end(start), |p| !net.turns_back(p, first));
         Self((u8::from(fresh) * FRESH) | (u8::from(lent[0]) * START) | (u8::from(lent[1]) * END))
     }
@@ -251,10 +256,12 @@ impl Network {
         if let Some(p) = verts.iter().find(|p| !self.inside_world(p.x, p.y)) {
             out.push(Issue::OutsideWorld { x: p.x, y: p.y });
         }
-        let f = geom::with_ramps(self.edge_ramps(e), || geom::fit_min(&verts, self.frame.scaled(), R_CAP, self.edge_kind[e as usize].spec().min_radius));
-        for issue in f.issues {
+        let min_r = self.edge_kind[e as usize].spec().min_radius;
+        let f = geom::with_ramps(self.edge_ramps(e), || geom::fit_min(&verts, self.frame.scaled(), R_CAP, min_r));
+        for &issue in &f.issues {
             out.push(Issue::Geom { edge: e, issue });
         }
+        self.tight_track(e, &f, min_r, out);
         let vert = self.edge_vert(e);
         // T-3106: street tram track runs at ground level over the bridge its street has
         let street = self.edge_kind[e as usize] == TrackKind::StreetTram;
@@ -265,6 +272,40 @@ impl Network {
         }
         if !self.edge_water(e).is_empty() && self.bridged_water_through(e) > WATER_SPAN_MAX {
             out.push(Issue::WaterTooLong { edge: e });
+        }
+    }
+
+    /// Any track more than half a standard pitch inside its piece's centre line must keep `min_r` itself.
+    fn tight_track(&self, e: u32, f: &geom::Fit, min_r: f64, out: &mut Vec<Issue>) {
+        let recs = self.edge_recs[e as usize].recs();
+        let has_eases = !self.edge_recs[e as usize].eases().is_empty();
+        let mut s0 = 0.0;
+        for (i, p) in f.pieces.iter().enumerate() {
+            let s1 = s0 + p.len;
+            if p.k != 0.0 && p.turn() >= MIN_TURN {
+                let j = f.piece_at_vertex[i] as usize;
+                if !f.issues.contains(&GeomIssue::RadiusTooSmall(j)) {
+                    let (sign, r) = (p.k.signum(), p.ground_radius());
+                    let tight = recs.iter().any(|rec| {
+                        let mut inward = self.track_laid_at(e, rec.key, s0) * sign;
+                        if has_eases {
+                            inward = inward
+                                .max(self.track_laid_at(e, rec.key, 0.5 * (s0 + s1)) * sign)
+                                .max(self.track_laid_at(e, rec.key, s1) * sign);
+                            let mut s = s0 + OFFSET_STEP_M;
+                            while s < s1 {
+                                inward = inward.max(self.track_laid_at(e, rec.key, s) * sign);
+                                s += OFFSET_STEP_M;
+                            }
+                        }
+                        inward > TRACK_PITCH_M / 2.0 + 1e-6 && r - inward < min_r - 1e-6
+                    });
+                    if tight {
+                        out.push(Issue::Geom { edge: e, issue: GeomIssue::RadiusTooSmall(j) });
+                    }
+                }
+            }
+            s0 = s1;
         }
     }
 
@@ -553,6 +594,13 @@ impl Network {
         }
         if !self.path_runs(path) {
             return Err(Issue::LinePath { line: l });
+        }
+        if stops_closed(stops) {
+            let ok = path.iter().position(|&p| self.track_of(p).is_some())
+                .is_some_and(|i| self.stubs_use_single(path[i..].iter().chain(&path[..=i]).rev().copied()));
+            if !ok {
+                return Err(Issue::LinePath { line: l });
+            }
         }
         if self.path_tram(path) && !tram {
             return Err(Issue::TramTrack { line: l });

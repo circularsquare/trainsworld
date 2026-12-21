@@ -26,7 +26,7 @@ use super::overtake::{self, Pass, PASS_CLEAR_S};
 use super::params::*;
 use super::profile::{self, Hold, Profile};
 use super::moves::{self, Move, Moves, Pair, Train};
-use super::service::{TimingKey, hold_plan, lattice_deps_local, lattice_deps_local_moved, lattice_deps_moved, profile_with_plan, Cal, Dep, Lattice, Run, Service, Variant, HANDOVER_TOL_S, NO_PLACE};
+use super::service::{TimingKey, hold_plan, lattice_deps, lattice_deps_local, lattice_deps_local_moved, lattice_deps_moved, profile_with_plan, Cal, Dep, Lattice, Run, Service, Variant, HANDOVER_MAX_S, HANDOVER_TOL_S, NO_PLACE};
 
 /// Variants per run and slot, besides the slot's own timetable.
 pub const MAX_VARS: usize = 16;
@@ -532,11 +532,17 @@ fn own_end_slot(net: &Network, svc: &Service, l: usize, lev: usize) -> bool {
 }
 
 /// The stand run `r`'s trains have at its far end before their next departure on slot `lev`'s
+/// timetable (s), without `end_wait`: the line's close stand and `share` (the share at the last
+/// stop) of a headway line's spare time (`Service::lattice`).
+pub(super) fn stand_at(net: &Network, svc: &Service, l: usize, r: usize, lev: usize, share: f64) -> f64 {
+    svc.lines[l].close_stand(net, l as u32, r) + if r == 0 { share } else { 1.0 - share } * svc.spare(net, l, lev)
+}
+
+/// The stand run `r`'s trains have at its far end before their next departure on slot `lev`'s
 /// timetable (s), without `end_wait`: the line's close stand and the share of a headway line's
 /// spare time the spacing put at that end (`Service::lattice`).
 fn slot_stand(net: &Network, svc: &Service, l: usize, r: usize, lev: usize) -> f64 {
-    let split = net.line_split_of(l as u32)[lev] as f64;
-    svc.lines[l].close_stand(net, l as u32, r) + if r == 0 { split } else { 1.0 - split } * svc.spare(net, l, lev)
+    stand_at(net, svc, l, r, lev, net.line_split_of(l as u32)[lev] as f64)
 }
 
 /// What a faster train of run `r` may lose on the way over the slot's timetable and still make its
@@ -710,10 +716,11 @@ fn stand_at_end(net: &Network, svc: &Service, l: usize, r: usize, lev: usize) ->
 /// run at another phase, timing them train by train would leave them standing a whole headway at
 /// the end for their next departure, holding up the trains behind (t2233-passing-map's 30/10).
 ///
-/// T-4546: and a moved train, whose own waits (and its own move later, or the move earlier of the departure its train takes
-/// next) would leave it short of that, runs the slot's timetable alone; the rest of the run keeps its variants. Every
-/// moved train is checked, one moved earlier too: `end_wait` is sized without its own waits.
-fn floor(net: &Network, svc: &mut Service, redo: &[bool], lats: &[Option<Lattice>], built: &mut Built) {
+/// T-4546, T-7214: and a moved train, or one whose next departure is moved, whose own timetable leaves it short of that
+/// at its far end before the departure it really takes next (`LineSvc::stand_left`, the same test as `move_range`),
+/// runs the slot's timetable alone; the rest of the run keeps its variants. Every moved train is checked, one moved
+/// earlier too: `end_wait` is sized without its own waits.
+fn floor(net: &Network, svc: &mut Service, redo: &[bool], lats: &[Option<Lattice>], built: &Built) {
     for l in (0..svc.lines.len()).filter(|&l| redo[l]) {
         let need = svc.lines[l].close_stands(net, l as u32).map(|s| TURN_MIN_S.min(s) - 1.0);
         for lev in net.slots() {
@@ -726,32 +733,39 @@ fn floor(net: &Network, svc: &mut Service, redo: &[bool], lats: &[Option<Lattice
                 }
             }
         }
-        if let (Some(lat), false) = (lats[l].as_ref(), built.moves.get(l).map_or(true, |m| m.is_empty())) {
-            for r in 0..2 {
-                let (days, lost) = (built.days(lat, l as u32, r), built.lost(net, svc, lat, l as u32, r));
-                let moved = moved_places(lat, &built.moves[l], r);
-                for lev in net.slots() {
-                    let ls = &svc.lines[l];
-                    let run = &ls.runs[r];
-                    let at_end = slot_stand(net, svc, l, r, lev) + ls.end_wait[lev][r];
-                    // a train moved earlier loses no stand, but `end_wait` is sized without its own waits
-                    let drop: Vec<u32> = days[lev]
-                        .iter()
-                        .enumerate()
-                        .filter(|&(i, d)| lost_at(&lost, lev, i) > 0.0 || moved[lev].contains(&d.2))
-                        .filter_map(|(i, d)| {
-                            let v = run.var_at(lev, d.2);
-                            let excess = ls.prof_of(r, lev, v).duration - run.prof[lev].duration;
-                            (v != 0 && at_end - excess - lost_at(&lost, lev, i) < need[r]).then_some(d.2)
-                        })
-                        .collect();
-                    if !drop.is_empty() {
-                        let run = &mut svc.lines[l].runs[r];
-                        run.pattern[lev].retain(|x| !drop.contains(&x.0));
-                        if run.pattern[lev].is_empty() {
-                            run.vars[lev].clear();
+        let has_vars = svc.lines[l].runs.iter().any(|r| r.vars.iter().any(|v| !v.is_empty()));
+        if let (Some(lat), false, true) = (lats[l].as_ref(), built.moves.get(l).map_or(true, |m| m.is_empty()), has_vars) {
+            let trips = svc.ref_trips(net, l);
+            let ls = &svc.lines[l];
+            let (t0, t1) = (DAY_REF as f64 * DAY - 3.0 * 3600.0 - ls.shift, (DAY_REF + 1) as f64 * DAY - ls.shift);
+            let moved_draws: HashMap<(u8, u64), f64> = trips.iter().filter(|t| t.moved != 0.0).map(|t| ((t.run, t.draw.to_bits()), t.moved as f64)).collect();
+            let mut dep_buf: Vec<Dep> = vec![];
+            let mut drop: Vec<(usize, usize, u32)> = vec![];
+            for t in &trips {
+                if t.dep < t0 || t.dep >= t1 || t.var == 0 {
+                    continue;
+                }
+                let next_moved = t.next.and_then(|nx| moved_draws.get(&(ls.after(t.run as usize) as u8, nx.to_bits())).copied());
+                if t.moved != 0.0 || next_moved.is_some() {
+                    // count losses from moves, never stand a move adds (moving earlier or next moved later), so kept
+                    // variants still make their unmoved `hand_over` pairing without jumping a headway
+                    let eff = ls.stand_left(t).map(|left| left - next_moved.unwrap_or(0.0).max(0.0) + (t.moved as f64).min(0.0));
+                    if eff.is_some_and(|s| s < need[t.run as usize]) {
+                        dep_buf.clear();
+                        lattice_deps(lat, t.run as usize, t.dep - 1.0, t.dep + 1.0, &mut dep_buf);
+                        if let Some(&(_, _, _, place)) = dep_buf.iter().find(|x| (x.0 - t.dep).abs() < 0.5) {
+                            if place != NO_PLACE {
+                                drop.push((t.run as usize, t.level as usize, place));
+                            }
                         }
                     }
+                }
+            }
+            for (r, lev, place) in drop {
+                let run = &mut svc.lines[l].runs[r];
+                run.pattern[lev].retain(|x| x.0 != place);
+                if run.pattern[lev].is_empty() {
+                    run.vars[lev].clear();
                 }
             }
         }
@@ -813,10 +827,11 @@ fn train_lost(net: &Network, svc: &Service, lat: &Lattice, mv: &[Move], l: usize
         return none;
     }
     let (a, b) = (DAY_REF as f64 * DAY - 3.0 * 3600.0, (DAY_REF + 1) as f64 * DAY);
+    let (earlier, later) = moves::reach(mv);
     // (unmoved local time, move) of a run's departures, as `day_deps` keeps them
     let moves_of = |r: usize| {
         let mut buf: Vec<Dep> = vec![];
-        lattice_deps_local(lat, r, a - moves::MAX_MOVE_S, b + moves::MAX_MOVE_S, &mut buf);
+        lattice_deps_local(lat, r, a - later, b + earlier, &mut buf);
         let mut seen: Vec<std::collections::HashSet<u32>> = vec![Default::default(); SLOTS];
         let mut out = vec![vec![]; SLOTS];
         for (d, l, hw, place) in buf {
@@ -825,30 +840,33 @@ fn train_lost(net: &Network, svc: &Service, lat: &Lattice, mv: &[Move], l: usize
             if lev >= SLOTS || place == NO_PLACE || !(d + m >= a && d + m < b) || !seen[lev].insert(place) {
                 continue;
             }
-            out[lev].push((d - lat.shift, m));
+            out[lev].push((d - lat.shift, m, hw));
         }
         out
     };
     let (mine, other) = (moves_of(r), moves_of(1 - r));
-    let mut next: Vec<(f64, f64)> = other.into_iter().flatten().collect();
+    let mut next: Vec<(f64, f64, f64)> = other.into_iter().flatten().collect();
     next.sort_by(|x, y| x.0.total_cmp(&y.0));
     if next.is_empty() {
         return none;
     }
-    let run = &ls.runs[r];
     mine.iter()
         .enumerate()
         .map(|(lev, v)| {
             if v.is_empty() {
                 return vec![];
             }
-            let ready = run.prof[lev].duration + slot_stand(net, svc, l, r, lev) + ls.end_wait[lev][r];
+            let ready = ls.trip_len(net, l as u32, r, lev);
             v.iter()
-                .map(|&(d, m)| {
-                    let t = d + ready;
-                    let i = next.partition_point(|x| x.0 < t).min(next.len() - 1);
-                    let j = if i > 0 && (t - next[i - 1].0).abs() < (next[i].0 - t).abs() { i - 1 } else { i };
-                    m.max(0.0) + (-next[j].1).max(0.0)
+                .map(|&(d, m, _)| {
+                    let r0 = d + ready;
+                    let i = next.partition_point(|x| x.0 < r0 - HANDOVER_TOL_S);
+                    match next.get(i) {
+                        Some(&(nd, nm, nhw)) if nd - r0 <= HANDOVER_MAX_S.min(nhw.max(1.0)) + HANDOVER_TOL_S => {
+                            m.max(0.0) + (-nm).max(0.0)
+                        }
+                        _ => 0.0,
+                    }
                 })
                 .collect()
         })

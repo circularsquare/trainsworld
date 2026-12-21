@@ -130,10 +130,10 @@ pub(crate) fn merge_dirty(d: &mut Dirty, n: Dirty) {
 }
 
 /// T-4272: whether an applied edit, by `inv` its inverse (which holds each line it set as it was), made or removed a line
-/// or set one's trains, headways, rates, rows or twin: a twin made or let go with its parent's trains halved or doubled
-/// (T-3333, `apply_rerouted`). What the services and the undo read ahead of an edit (`Ahead`, `line_rates_all`) is
-/// read only after an answered edit applied (`settle_owed`), which is the same only where it set none of that: a line
-/// moved through a new station or around a split keeps it all.
+/// or set one's trains, headways, rates or rows. `commit_local` answers such edits by carrying their pre-apply rates and
+/// `Ahead` row in `Owed::pre` (T-6567), while keeping their undo/redo and `take_back_local` on the whole path so `Rates`
+/// restores them exactly (`Rates::local`, `step_local`, `take_back_local`). A line moved through a new station or around
+/// a split keeps its service unchanged (`same_service`).
 pub(super) fn sets_rates(net: &Network, inv: &Op) -> bool {
     match inv {
         Op::Batch(v) => v.iter().any(|o| sets_rates(net, o)),
@@ -216,6 +216,7 @@ impl TrackWorld {
         &mut self,
         mut plan: SpreadPlan,
         followed_stations: &[u32],
+        edit_laid: Option<&crate::track::ends::LaidEnds>,
         validate: bool,
         note: bool,
         inv: &mut Op,
@@ -278,7 +279,59 @@ impl TrackWorld {
         }
         let roots = |nodes: &[u32]| nodes.iter().filter(|&&n| net.node_ok(n)).map(|&n| net.spread_node(n))
             .collect::<std::collections::BTreeSet<_>>();
-        let laid = roots(&plan.laid_validate);
+        let mut laid = roots(&plan.laid_validate);
+        let mut followed = roots(followed_stations);
+        followed.extend(held_relays.keys().copied());
+        let surviving = roots(&plan.surviving_nodes);
+        // A neighbour under the new platform can be refreshed later. It must not mask a built
+        // push here. The planned check below still validates clearance against other stations.
+        let mut holds = vec![];
+        let mut covered = crate::track::ends::LaidEnds::default();
+        for &sn in &laid {
+            let nodes = net.station_of(sn).map_or(std::slice::from_ref(&sn), |s| net.station_nodes(s));
+            let start = covered.moves.len();
+            for &m in nodes {
+                covered.moves.extend(net.covered_shift_ends(m).moves);
+            }
+            if net.station_built(sn) || !net.station_faced(sn) || net.fully_held(sn) { continue; }
+            let moves_end = covered.moves[start..].iter().any(|&(c, key, _)|
+                Network::built_track(&net.edge_built, &net.edge_recs, c >> 1, key));
+            if !moves_end {
+                let before = SpreadBefore::prior(&was, net, sn);
+                let ask = super::net::SpreadAsk { before: before.as_deref(), room: super::net::Room::Own, ..Default::default() };
+                let (cluster, Ok(pushes), _) = net.compute_station_spread(sn, ask) else { continue };
+                let old: Vec<_> = cluster.iter().flat_map(|&m| net.stored_spread(m)).copied().collect();
+                if !net.moves_built_tracks(&old, &pushes) { continue; }
+            }
+            covered.moves.truncate(start);
+            for &node in nodes {
+                let Some(mut d) = net.station_data(node) else { continue };
+                let mut changed = false;
+                for super::net::PlatformAt::On { face, .. } in d.at.all_mut() {
+                    let sides = *face & super::net::FACE_SIDES;
+                    if sides != 0 {
+                        *face = super::net::with_face_plan(*face & !super::net::FACE_SIDES, sides);
+                        changed = true;
+                    }
+                }
+                if changed { holds.push(Op::Station { node, data: Some(d) }); }
+            }
+        }
+        if !holds.is_empty() {
+            match self.apply_and_derive_with(Op::Batch(holds), true, note) {
+                Ok((undo, touched, derived)) => {
+                    merge_derived(t, der, touched, derived);
+                    *inv = Op::Batch(vec![undo, std::mem::replace(inv, Op::Batch(vec![]))]);
+                }
+                Err(err) => return err,
+            }
+        }
+        let net = &self.net;
+        // A held edit releases no room. Re-solving its former partners would pull back
+        // the shared curve even when a different station owns the stored pushes.
+        let waiting = |n| net.node_ok(n) && laid.contains(&net.spread_node(n)) && net.fully_held(n);
+        was.retain(|w| !w.nodes.iter().copied().any(waiting));
+        laid.retain(|&n| !net.fully_held(n));
         let plats: Vec<_> = laid.iter().flat_map(|&n| net.platform_spans(n, false)).collect();
         let mut skip = vec![];
         if !plats.is_empty() {
@@ -306,17 +359,6 @@ impl TrackWorld {
                 }
             }
         };
-        let mut followed = roots(followed_stations);
-        followed.extend(held_relays.keys().copied());
-        let surviving = roots(&plan.surviving_nodes);
-        // Both clearance checks must see the station's push only once.
-        let mut covered = crate::track::ends::LaidEnds::default();
-        for &n in &laid {
-            let nodes = net.station_of(n).map_or(std::slice::from_ref(&n), |s| net.station_nodes(s));
-            for &m in nodes {
-                covered.moves.extend(net.covered_shift_ends(m).moves);
-            }
-        }
         let ends = self.end_ops(&covered);
         let moved = if ends.is_empty() {
             None
@@ -344,10 +386,7 @@ impl TrackWorld {
                 let relaid = held_relays.get(&sn).map(|(node, at)| (*node, at));
                 (Some(std::borrow::Cow::Owned(before)), Some(plan.added.as_slice()), relaid)
             } else {
-                let before = super::net::Before::combined(was.iter()
-                    .filter(|w| w.nodes.iter().any(|&n| net.node_ok(n) && net.spread_node(n) == sn))
-                    .map(|w| &w.spread));
-                (before, None, None)
+                (SpreadBefore::prior(&was, net, sn), None, None)
             };
             let room = super::net::Room::Others(if laid.contains(&sn) { &skip } else { &[] });
             let ask = super::net::SpreadAsk { before: before.as_deref(), added, relaid, room, ..Default::default() };
@@ -447,10 +486,10 @@ impl TrackWorld {
             }
         }
         let laid = self.net.stale_ends(meetings);
-        if let Err(err) = self.lay_joins(&[], &laid, true, note, inv, t, der) {
+        if let Err(err) = self.lay_joins(&[], &laid, edit_laid, true, note, inv, t, der) {
             spread_issues.extend(err);
         }
-        // Held platform-side changes on constructed stations (`face_plan` / `FACE_BLUEPRINT`): validate both edited
+        // Held platform-side changes (`face_plan` / `FACE_BLUEPRINT`): validate both edited
         // stations' planned spreads (including laid-edited stations that still have held sides) and nearby neighbors'
         // existing held spreads so Construct isn't refused later.
         if validate && spread_issues.is_empty() && (!plan.laid_validate.is_empty() || !planned_validate.is_empty() || !planned_neighbors.is_empty()) {
@@ -514,7 +553,7 @@ impl TrackWorld {
                         }
                     }
                     if bad {
-                        spread_issues.push(Issue::NoRoomToSpread { node: *sn });
+                        spread_issues.push(Issue::NoRoomToSpread { node: *sn, split: false });
                     }
                 }
             }
@@ -1059,6 +1098,14 @@ struct SpreadBefore {
     partners: Vec<(u32, super::net::Covered)>,
 }
 
+impl SpreadBefore {
+    fn prior<'a>(was: &'a [Self], net: &Network, sn: u32) -> Option<std::borrow::Cow<'a, super::net::Before>> {
+        super::net::Before::combined(was.iter()
+            .filter(|w| w.nodes.iter().any(|&n| net.node_ok(n) && net.spread_node(n) == sn))
+            .map(|w| &w.spread))
+    }
+}
+
 #[derive(Clone, Default)]
 pub(super) struct SpreadPlan {
     added: Vec<(u32, u8)>,
@@ -1186,7 +1233,7 @@ pub(super) fn plan_spread_edits(net: &Network, op: &Op) -> SpreadPlan {
             SpreadBefore { owner, nodes, plats: net.platform_spans(sn, false), spread: net.spread_before(sn, owner), partners }
         };
         // A join can leave every platform at the destination untouched, with no Station op for it.
-        if matches!(edit, StationEdit::Reassign) {
+        if matches!(edit, StationEdit::Place | StationEdit::Reassign) {
             if let Some(&target) = data.as_ref().and_then(|d| d.id).and_then(|id| net.station_nodes(id).first()) {
                 if !plan.join_targets.iter().any(|w| w.nodes.contains(&target)) {
                     plan.join_targets.push(capture(target));

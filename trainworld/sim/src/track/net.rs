@@ -411,10 +411,22 @@ pub const FACE_SIDES: u16 = FACE_LEFT | FACE_RIGHT;
 pub const FACE_BLUEPRINT: u16 = 1 << 8;
 /// T-3977: what a platform edge is for, bits 2 and 3 of a `face` for the left edge, 4 and 5 for the right: 0 riders
 /// board and disembark, `BOARD_ONLY` they only board (the Spanish solution's side for getting on), `ALIGHT_ONLY` they only
-/// disembark. No rule reads it yet (decision 22: no effect on the figures); set only on a side the face has.
+/// disembark. Read by `face_only`; set only on a side the face has.
 pub fn face_use(face: u16, right: bool) -> u8 {
     let at = if right { 4 } else { 2 };
     ((face >> at) & 3) as u8
+}
+/// T-7180: what riders may not do at a platform as the station panel shows it (`face_planned`): 0 both, `BOARD_ONLY` (1)
+/// nobody disembarks, `ALIGHT_ONLY` (2) nobody boards. Edges combine by AND (a Spanish platform with one edge each way
+/// allows both); a pre-faces platform with no sides reads its single edge's use.
+pub fn face_only(face: u16) -> u8 {
+    let f = face_planned(face);
+    match f & FACE_SIDES {
+        FACE_LEFT => face_use(f, false),
+        FACE_RIGHT => face_use(f, true),
+        FACE_SIDES => face_use(f, false) & face_use(f, true),
+        _ => face_use(f, false).max(face_use(f, true)),
+    }
 }
 /// T-3977: `face` with one edge's use set (`face_use`); the edge's own bit is the caller's.
 pub fn with_face_use(face: u16, right: bool, u: u8) -> u16 {
@@ -424,15 +436,15 @@ pub fn with_face_use(face: u16, right: bool, u: u8) -> u16 {
 /// T-3977: whether `face` is one `PlatformAt::On` may hold: uses only on the sides it has or is to have
 /// (`face_plan`), each `BOARD_ONLY` or `ALIGHT_ONLY` or 0. T-5024: a platform from before faces may hold a plan
 /// with no laid sides (`face & FACE_SIDES == 0`), or a use on its drawn side with neither laid nor planned sides.
-/// T-5066: a blueprint platform (`FACE_BLUEPRINT`) has no laid sides yet, only planned sides (`face_plan`).
+/// T-5066: a blueprint platform (`FACE_BLUEPRINT`) has planned sides (`face_plan`); it may also hold laid sides
+/// (`FACE_SIDES`) when taking their room moved no built track (which stay put if a later edit is held).
 pub fn face_valid(face: u16) -> bool {
     if face & !0x1ff != 0 {
         return false;
     }
     if face_blueprint(face) {
         let sides = face_plan(face);
-        return face & FACE_SIDES == 0
-            && sides != 0
+        return sides != 0
             && [false, true].iter().all(|&r| face_use(face, r) < 3 && (face_use(face, r) == 0 || sides & if r { FACE_RIGHT } else { FACE_LEFT } != 0));
     }
     let sides = (face & FACE_SIDES) | face_plan(face);
@@ -443,6 +455,10 @@ pub fn face_valid(face: u16) -> bool {
 /// T-5066: whether `face` is a platform still in the blueprint on a constructed station: laid and charged at Construct.
 pub fn face_blueprint(face: u16) -> bool {
     face & FACE_BLUEPRINT != 0
+}
+/// Legacy platforms without explicit sides still take room unless their sides are held.
+pub fn face_laid(face: u16) -> bool {
+    face & FACE_SIDES != 0 || (!face_blueprint(face) && face_plan(face) == 0)
 }
 /// T-4829: the sides a constructed station's platform is to have once Construct runs, bits 6 and 7 of `face` as
 /// `FACE_SIDES`, 0 for none. A change of sides there moves built track, so the station panel holds it until Construct
@@ -951,8 +967,8 @@ pub enum Issue {
     LinePath { line: u32 },
     /// T-3889: a line with no tram stop (a train line) would run on tram track.
     TramTrack { line: u32 },
-    /// T-3911: a train or tram line has a ferry port among its stops.
-    PortStop { line: u32 },
+    /// A port or BRT station among a train or tram line's stops.
+    NoTrackStop { line: u32, node: u32 },
     /// A line's return run has no track to come back on: one-way track runs against it (T-3094).
     NoWayBack { line: u32 },
     /// A loop set both ways has no valid return lap (E26, T-6122).
@@ -1031,15 +1047,13 @@ pub enum Issue {
     /// T-3963: a platform placed over station `node` on 3 or more tracks, on tracks that all have one of its platforms.
     PlatformsThere { node: u32 },
     /// T-3976: station `node`'s platforms between tracks have no room to push them apart (`Network::station_spread`).
-    NoRoomToSpread { node: u32 },
+    NoRoomToSpread { node: u32, split: bool },
     /// T-4864: moving a station would stretch an existing passage past `PASSAGE_MAX_M`.
     PassageTooLong { a: u32, b: u32 },
     /// T-4864: drawing a branch from or placing a station on a node/edge with a pending `MovePlan`.
     PendingMove,
     /// T-5164: a manual crossover would overlap a station platform.
     CrossoverOnPlatform { edge: u32 },
-    /// T-5164: a drawn stroke joining non-adjacent tracks at `node` is too short for the S-curves to reach them.
-    StrokeTooShort { node: u32 },
 }
 
 /// What the raw setters touched since the last `take_touch`.
@@ -1454,6 +1468,8 @@ pub struct Network {
     pub move_plan: move_plan::MovePlan,
     /// Older saves need the restored joins to identify crossovers once on load. Never saved.
     pub(crate) unmarked_crossovers: bool,
+    /// Saves below `BRANCH_BODY_LEVEL` need single-track branch ends marked once on load. Never saved.
+    pub(crate) unmarked_branches: bool,
 }
 
 /// Only saves from before stored track ends need a first pass in the drawn frame.
@@ -1691,7 +1707,7 @@ pub use corridor::{Run, Through, Win};
 mod xo_room;
 pub(crate) use xo_room::free_between;
 mod cycle;
-pub use cycle::{line_runs_once, made, quicker, run_stop_nodes, Candidate, Candidates, Cycle, CycleInput, CycleRuns, LapMode, Proposal, TurnCosts};
+pub use cycle::{line_runs_once, made, quicker, run_stop_nodes, Candidate, Candidates, Cycle, CycleInput, CycleRuns, HopBounds, LapMode, Proposal, Reach, TurnCosts};
 #[cfg(test)]
 pub use cycle::{bound_mode, with_bound, Bound};
 mod spread;

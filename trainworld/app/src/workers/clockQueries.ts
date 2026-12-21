@@ -29,6 +29,7 @@ function tailToWorld(data: Float64Array, prefix: number): Float64Array {
 }
 
 const QUERY_HANDLERS: QueryHandlers = {
+  trackReach: (a, q) => Float64Array.from(a.track_reach(q.edge, q.slot, q.at)),
   viaPath: (a, q) => tailToWorld(a.via_path(q.line, q.edge, q.slot, q.at), 3),
   clickPath: (a, q) => tailToWorld(a.click_path(q.line, q.station), 3),
   stopTiers: (a, q) => a.stop_tiers(q.line),
@@ -55,7 +56,7 @@ const QUERY_HANDLERS: QueryHandlers = {
   stationLayout: (a, q) => new Float64Array(a.station_layout(q.node)),
   upgradeCost: (a, q) => packStationUpgradeCost(q.node, (n, b) => a.station_upgrade_cost(n, b), (n) => a.station_passing_state(n)),
   platformCost: (a, q) => new Float64Array([a.platform_cost(new Uint32Array(q.nodes), q.platform)]),
-  addTrack: (_a, q) => addTrackAnswer(q.edges, q.side),
+  addTrack: (_a, q) => addTrackAnswer(q.edges, q.side, q.station),
   oneWays: (a, q) => new Float64Array(a.oneway_effects_many(new Uint32Array(q.edges), new Uint8Array(q.dirs))),
   oneWayReach: (a, q) => new Float64Array(a.oneway_reach(new Uint32Array(q.edges))),
   trackWays: (a, q) => new Float64Array(a.track_way_effects(new Uint32Array(q.edges), new Uint8Array(q.slots), new Uint8Array(q.ways))),
@@ -72,7 +73,7 @@ const QUERY_HANDLERS: QueryHandlers = {
   lineMoveCount: (a, q) => Float64Array.of(a.line_move_count(q.line)),
   lineAutospace: (a, q) => Float64Array.of(a.line_autospace(q.line) ? 1 : 0),
   lineDaily: (a, q) => a.line_daily_deps(q.line, !!q.weekend),
-  trainPartners: (a, q) => Float64Array.from(a.train_partners(q.line, q.run, q.dep)),
+  trainRoom: (a, q) => a.train_room(q.line, q.run, q.dep),
   lineMarks: (a, q) => a.line_marks(q.line),
   lineRelated: (a, q) => a.line_related(q.line, complexOfNodes()),
   // T-2603: the line's timetable and chart, `TRIP_STRIDE` numbers a trip (`TrackApi.line_trips`, ui/inspector/lineTrips.ts)

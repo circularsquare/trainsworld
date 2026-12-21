@@ -142,13 +142,14 @@ Web first, so it can be shared as a link.
   the other kinds of day follow in the steps after, whose last sends the hours again; the page waits for the first
   before drawing the staged state (`loadsFollow`; a state a newer one replaced goes in with that one;
   past 2 s it is drawn without loads until they come). A full state is built
-  one piece per task outside the message queue when a network is posted and the anchor is steady.
+  in pieces outside the message queue when a network is posted and the anchor is steady.
+  As with boarding, each task runs pieces until it reaches 8 ms of work or finishes the state.
   The rows take four pieces (the complete row read, run tables, marks and track, then the remaining
   state). The network follows in pieces, with its post and trips kept together (`stateSteps`, `networkSteps`).
   On a first build that reaches `BUSY_MS` by the station step, the worker sends `trackAhead`.
   The first build reads run tables and station complexes after the station step, just before drawing lines.
   A page with no world or no stations draws it until the first full state replaces it.
-  Previews and eligible edits can go between pieces. Any other message, or a full state sent when fetched ground or streets reprice the
+  Previews and eligible edits can go between tasks. Any other message, or a full state sent when fetched ground or streets reprice the
   blueprint, runs what is left first (for that state, begun again on the new model; a held one stays held), so nothing
   else sees the model ahead of its state and an edit's answer comes with the first world holding it (the page splits a
   paid edit's charge by it). **Every message kind has its answer to a waiting follow-up** [T-4272, T-4281]: the page's
@@ -226,10 +227,11 @@ Web first, so it can be shared as a link.
   last read, as a read whose state was dropped for an edit between its pieces leaves the page its patches [T-4363].
   A station or delete clicked on the map (`edit`'s "click") whose edit was patched and cost nothing is answered right
   after its word; any other edit once `world` holds it, as before; a paid one after its state, whose world its money's
-  split is read off. **Blueprint track, stations and track deletes are applied from what they touch** [T-4272, T-6559]. Each click is applied and checked where it lands (the edit, its geometry, crossings and platforms), charged no
+  split is read off. **Blueprint track, stations, track deletes and line deletes are applied from what they touch** [T-4272, T-6559, T-6567]. Each click is applied and checked where it lands (the edit, its geometry, crossings and platforms), charged no
   construction (it builds nothing: a split's or a join's re-pricing is no purchase) and never refused for money; it goes
   on the undo history and is answered at once (`commit_local`). Services follow the answer. When nothing running trains
-  read changed, trips and boarding stay as they were. Track under a running line's end platform counts even in
+  read changed, trips and boarding stay as they were; the undo and redo of such an edit are answered the same way
+  (`step_local`) [T-6560], never joined by a click. Track under a running line's end platform counts even in
   blueprint because the train must stand on built track. Rail stop and route edits can owe services the same way. Rows can answer edits immediately.
   When train work can move running trains, only a follow-up with a stop click posts the network without trips first
   [T-6462, T-6675]. Station and delete clicks show their map patches and wait for train work before the full update.
@@ -242,7 +244,7 @@ Web first, so it can be shared as a link.
   can (Anita 11-25), with any the running lines lacked before the click (the click raises no fleet), booked by the
   lines whose trains rose and told to the page for its notice (`trainsBought`); then the drawn lines they moved are
   dropped and the boarding account's lines they moved stepped before the final state and trips (`StateAsk.board`). Any
-  other edit, an undo or redo, a trial with services and a reload for the water work them out first in the track model
+  other edit, any other undo or redo, a trial with services and a reload for the water work them out first in the track model
   (`TrackApi::pay_owed`), a save does, and autosave waits for them and for the cars so bought to be booked
   (`owed_left`), and for a quiet moment (1.5 s with no edit, nothing waiting; 3 minutes after the game first went unsaved
   it goes anyway; a paid edit's save waits for it too; never while a panic's rebuild runs, T-4457). Clicks are owed together, those that can move a running line's trains too (Anita 11-27): one that comes
@@ -252,10 +254,12 @@ Web first, so it can be shared as a link.
   out as the whole path's one edit making all of it, with its trains noted and bought once. Lie: on shared track a settle depends on where it starts, so a line
   there can end a train up or down from the same clicks made slowly. The run's first click's undo puts back exactly
   what was there before the run once its later clicks are undone, unless a line they did not move moved since; a later
-  click's undo settles as an edit does. One that sets a line's trains, rates or rows goes the whole way at the click
-  (`sets_rates`), unrefused too. The patch leaves out a
-  line whose owed services could say otherwise of it (broken or mended, planned or running, its return run's
-  stops). The client's rows the worker's changes are posted against are never patched. **Clicks wait for the
+  click's undo settles as an edit does. An answered edit carries the pre-apply rates and `Ahead` row of the lines it sets
+  (`Owed::pre`), so deleting or setting a line settles identically to the whole path while its undo stays whole [T-6567];
+  one that sets schedules or weekend rows still goes the whole way at the click, unrefused too. The patch leaves out a
+  line whose owed services could say otherwise of it (mended, planned or running, its return run's
+  stops); a line an edit breaks runs nothing from the click, its row, junction moves and track in use included
+  (`svc_any`, `capacity::line_active_rail`). The client's rows the worker's changes are posted against are never patched. **Clicks wait for the
   map** [T-4214]: a click on the map with a tool (a tap, the touch bar's confirm) made while an edit sent before it is not
   yet in the map the tools pick on waits, the tool's tag showing the spinner after 0.3 s, and is carried out at the same
   map spot once every such edit's patch is laid on or its network set (game/pending.ts
@@ -335,10 +339,12 @@ Web first, so it can be shared as a link.
   patches' ids (`noteSide`), so its diff and grids go by those ids too. The demand layers keep each line's numbers per
   demand view, and the trains' fill per line table row from the last layers where its line's numbers and samples'
   stretches are the same; only the changed rows are written to the GPU [T-4284].
-  The money record goes with each state and "money" message the same way, as its changes from the last one posted
-  (`moneyPatch`, `workers/valuePatch.ts`: key by key, entry by entry; a patch made against a record the page does not
-  hold asks for a whole state), since whole it was about 2 MB on the biggest saves, nearly all of it the regions'
-  ledgers [T-3803]. The waiting rooms and car parks are placed again only for the complexes whose stations, the
+  The money record goes with each state and "money" message the same way: its non-ledger fields as changes from the last
+  one posted (`moneyPatch`, `workers/valuePatch.ts`: key by key, entry by entry; a patch made against a record the page
+  does not hold asks for a whole state) [T-3803], and the network and per-region day/hour ledgers alongside them as
+  keyed changes (`put` / `drop` by day or hour) from `workers/ledgerStore.ts` (whole lists only on the first post, load,
+  or whole-state recovery), so hourly and edit posts send only the ledger entries written, folded or dropped since the
+  last post [T-7129]. The waiting rooms and car parks are placed again only for the complexes whose stations, the
   segments in the grid cells their search read, the station buildings, or a room or lot placed before them near their
   tries changed (`map/facilityPlace.ts` `FacilityCache`, in the network cache) [T-3803].
   The worker itself reads from the track model only the rows an edit changed: it keeps the last
@@ -668,9 +674,9 @@ Where a big game's memory lives, by process, worker and holder, and how to measu
   handed out lowest first); otherwise, and for any other or paid edit, the edit takes a whole copy as it ends. An edit
   made again that is refused, waits over 20 s for a mask, or panics (the copy is then opened again alone) loses it and
   the ones after it: the notice says so and the slot is not written until the next edit. Then the main thread logs the panic and says so in the notice area. Undo
-  history and the draft in hand are gone, as after a load. A fourth panic in a minute, or a ninth in all, leaves it down
-  with a notice to reload (the autosave holds the game). `?debug=1` on the dev server has
-  `tw.client.debugPanic("now" | "read" | "afterEdit")`. The first panic's own message comes from
+  history and the draft are lost. Four panics in a minute or nine overall stop the model and prompt a reload from autosave.
+  A preview panic counts toward neither limit and disables previews until the next edit. On the dev server, `?debug=1` has
+  `tw.client.debugPanic("now" | "read" | "afterEdit" | "preview")`. The first panic's own message comes from
   `last_panic()` (T-2820), since "recursive use of an object" is only the next call on the stopped model. A panic while
   a game opens replaces the model before anything else runs: the player gets `clockWorker.savePanic` with
   that message, and the game they had, or a new one, goes on.

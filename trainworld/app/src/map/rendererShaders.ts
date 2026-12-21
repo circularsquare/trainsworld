@@ -1,10 +1,10 @@
 // The network renderer's shaders (map/renderer.ts): the strokes, stations and bridges, the selection's
 // outline, trains and the position probe, with the constants they and the renderer share.
 
-import { CRUSH_PER_CAR, RATED_PER_CAR, SEATS_PER_CAR } from "../game/boarding";
+import { CAR_M, CRUSH_PER_CAR, RATED_PER_CAR, SEATS_PER_CAR } from "../game/boarding";
 import { BOATS } from "../game/boats";
 import { BUSES } from "../game/buses";
-import { LANE_ONE, BUS_CAR, F_PAIR_XO, LOOK_SHIFT, PAIR_LOOK_GLSL } from "./networkTypes";
+import { LANE_ONE, BUS_CAR, F_PAIR_XO, LOOK_SHIFT, PAIR_LOOK_GLSL, RAIL_GLSL } from "./networkTypes";
 import { PROFIT_STOPS, rgb, SPEED_STOPS } from "../game/palette";
 import { PSI_PER_UNIT } from "./geo";
 import { ACROSS_GLSL, COUNT_RANGE, BAND_GLSL, trainBandGLSL, FIXED_PITCH, BAND_SHARE, BAND_WIDTH_GLSL, LINE_SHIFT_GLSL, RAIL_OFF_RANGE_M, TRACK_TANGENT_GLSL } from "./bandConstants";
@@ -14,13 +14,10 @@ import { LEVEL_SHOWN_GLSL, MODE_BIT } from "./visibility";
 import { LEVEL_OF_GLSL } from "./levelCode";
 import { LEVEL_MAX } from "../game/types";
 import { BAY_RUNS_ON, TRAIN_ROW_GLSL } from "./terminalBays";
-import { BOX_HW_GLSL, ST_OPEN_NEG, ST_OPEN_POS, ONE_BULGE_K, ONE_BULGE_SHARE, PLATFORM_POINTS, SEL_GLOW_PX, SEL_OUTLINE_PX, SHAPE_GLSL, ST_BUILDING, ST_FLIP, ST_BUFFER, ST_ONE, ST_ONE_NEG, ST_ROOM, ST_TERMINAL, ST_TRAM, TERMINAL_CAP, TERMINAL_EAR } from "./stationGeometry";
+import { ANNEX_GLSL, BOX_HW_GLSL, CENTRE_AT_GLSL, DOT_GLSL, ST_OPEN_NEG, ST_OPEN_POS, ONE_BULGE_K, ONE_BULGE_SHARE, PLATFORM_POINTS, SEL_GLOW_PX, SEL_OUTLINE_PX, SHAPE_GLSL, ST_BUILDING, ST_FLIP, ST_BUFFER, ST_ONE, ST_ONE_NEG, ST_ROOM, ST_TERMINAL, TERMINAL_CAP, TERMINAL_EAR } from "./stationGeometry";
 import { PHASE_EPS_S, PROFILES_PER_LINE, PROFILES_PER_RUN, TRAIN_TIME_EPS_S } from "./profiles";
 import { HSR_SOLID_BY, HSR_WHITE_SHARE, LINE_K, LINE_SPREAD_GLSL, LINE_WIDTH_GLSL, TRACK_K, TRAM_WIDTH, WIRE_OFF, WIRE_SHARE } from "./strokeWidth";
 import { DIRECTION_GLSL } from "./directionColour";
-
-/** T-2926: a tram stop's dot as a share of a station's */
-const TRAM_DOT = 0.7;
 
 export const TEX_W = 2048;
 export const LINES_W = 1024;
@@ -91,8 +88,9 @@ float profitAt(int ei, float along) {
   return profitTexel(at + n + j);
 }
 bool profitParted(int ei) { return ei >= 0 && ei < u_profit_n && profitTexel(ei) < 0.0; }
+bool noProfit(float pv) { return pv > 1e29; }
 vec3 profitRgb(float pv) {
-  if (pv > 1e29) return u_track;
+  if (noProfit(pv)) return u_track;
   vec3 c;
   ${rampBlend(PROFIT_STOPS, "pv", "c")}
   return c;
@@ -110,9 +108,10 @@ export const STROKE_STATION_UNITS = {
   aheadLines: 14,
   aheadEdges: 15,
 } as const;
-export const TRACK_PAINT_UNIFORMS = ["u_paint", "u_level_colours", "u_heading", "u_casing_rgb", "u_profit", "u_profit_n", "u_track", "u_bp_off_rail", "u_bp_off_fade", "u_level_hide"] as const;
+export const TRACK_PAINT_UNIFORMS = ["u_paint", "u_reach", "u_level_colours", "u_heading", "u_casing_rgb", "u_profit", "u_profit_n", "u_track", "u_bp_off_rail", "u_bp_off_fade", "u_level_hide"] as const;
 export interface TrackPaint {
-  mode: 0 | 1 | 2 | 3 | 4;
+  mode: 0 | 1 | 2 | 3 | 4 | 5;
+  reachOffsets: number[];
   levelColours: Float32Array;
   headingColours: Float32Array;
   casingRgb: Float32List;
@@ -125,6 +124,7 @@ export interface TrackPaint {
 }
 export function setTrackPaint(gl: WebGL2RenderingContext, u: Record<string, WebGLUniformLocation | null>, p: TrackPaint) {
   gl.uniform1i(u.u_paint, p.mode === 3 && !p.profitTex ? 0 : p.mode);
+  if (p.mode === 5) gl.uniform4fv(u.u_reach, p.reachOffsets);
   gl.uniform3fv(u.u_level_colours, p.levelColours);
   gl.uniform3fv(u.u_heading, p.headingColours);
   gl.uniform3fv(u.u_casing_rgb, p.casingRgb);
@@ -140,7 +140,7 @@ export function setTrackPaint(gl: WebGL2RenderingContext, u: Record<string, WebG
 }
 /** a stroke's colour's last touches: blueprint lighter (T-311), hovered lighter (T-730), muted toward the casing (T-2058) */
 const TOUCHED_GLSL = `
-const int LIGHTER = 1, SWITCHED_OFF = 2, HOT = 4, MUTED = 8, SPLIT = 16, STRIPE_ONLY = 32, ROAD = 64, LINE_GAP = 128, MIDDLE = 256;
+const int LIGHTER = 1, SWITCHED_OFF = 2, HOT = 4, MUTED = 8, SPLIT = 16, STRIPE_ONLY = 32, ROAD = 64, LINE_GAP = 128, MIDDLE = 256, KERBS = 512;
 bool strokeFlag(int bit) { return (v_stroke_flags & bit) != 0; }
 vec3 touchedRgb(vec3 c) {
   if (strokeFlag(LIGHTER)) c = bpFadeRgb(c, strokeFlag(SWITCHED_OFF));
@@ -199,7 +199,7 @@ uniform float u_lane_off;    // T-5836: px bare double track's tracks lie off it
 uniform int u_lane_mode;     // 0 one stroke, 1 the band under both tracks, 2 the right track, 3 the left
 uniform float u_dim;        // line strokes other than the selected line's: share of full strength (T-233)
 uniform vec2 u_mute;        // T-2058 prototype: those strokes' width share (0 as built) and colour mixed to the casing's
-uniform int u_paint;          // 0 none, 1 level, 2 speed, 3 profit (u_profit per edge id), 4 direction
+uniform int u_paint;          // 0 none, 1 level, 2 speed, 3 profit (u_profit per edge id), 4 direction, 5 reach
 uniform highp sampler2D u_profit;
 uniform int u_profit_n;
 uniform vec3 u_level_colours[${2 * LEVEL_MAX + 1}];   // T-3691: from +5 down to -5
@@ -287,6 +287,7 @@ ${LINE_WIDTH_GLSL}
 ${LINE_SPREAD_GLSL}
 ${LINE_SHIFT_GLSL}
 ${PAIR_LOOK_GLSL}
+${RAIL_GLSL}
 ${TRACK_PAINT_GLSL}
 ${TOUCHED_GLSL}
 struct StrokeCtx {
@@ -351,7 +352,7 @@ StrokeEnd strokeEnd(StrokeCtx c, float lineK, float lv, vec4 band, float count, 
   float shift = 0.0;
   if (c.lm > 1) shift -= (c.lm == 2 ? 1.0 : -1.0) * lv * c.lane_off;
   float shiftGrowth = c.builtLine && c.lm == 0 ? c.growth : 1.0;
-  shift += lineShiftPx(c.bandOn, u_width.x * (c.tBand ? tShift : slot), band.y * u_band_m, u_width.x, c.tBand ? 0.0 : pairEdge, c.tBand ? 1.0 : c.bandCap, railOff * ${RAIL_OFF_RANGE_M}.0 * u_band_m, shiftGrowth, c.loneW, n > 1.0 ? 1.0 : 0.0); // view: ridersRibbon
+  shift += lineShiftPx(c.bandOn, u_width.x * (c.tBand ? tShift : slot), band.y * u_band_m, u_width.x, c.tBand ? 0.0 : pairEdge, c.tBand ? 1.0 : c.bandCap, railOff * ${RAIL_OFF_RANGE_M}.0 * u_band_m, shiftGrowth, c.loneW, n); // view: ridersRibbon
   return StrokeEnd(w, cw, lineWidth, pairW, pairEdge, innerGap, midCw, faint, shift);
 }
 void main() {
@@ -360,7 +361,7 @@ void main() {
   v_profit = -1;
   v_stroke_flags = 0;
   v_profit_at = 0.0;
-  int flags = int(a_flags + 0.5);
+  int flags = int(a_flags);
   // T-4262: a slot of a network's set no segment holds (strokeSlots.ts F_HOLE)
   if ((flags & ${F_HOLE}) != 0) { gl_Position = vec4(2.0, 2.0, 2.0, 1.0); return; }
   bool hsr = (flags & 256) != 0;
@@ -579,13 +580,23 @@ void main() {
   else if (u_paint == 2) v_color = speedRgb(a_speed);
   // T-3130: a ghost has no profit. T-6169: track of more than one stretch takes its colour per fragment (\`v_profit\`),
   // along its piece from \`a_full.x\` (\`fullAttr\`)
-  else if (u_paint == 3 && !placement) {
+  else if ((u_paint == 3 || u_paint == 5) && !placement) {
     int ei = int(a_edge);
-    if (u_kind == 0 && profitParted(ei)) {
+    if (u_kind == 0 && (u_paint == 5 || profitParted(ei))) {
+      if (u_paint == 5) {
+        int rail = railOf(flags);
+        if (rail == 0 && lm >= 2 && lfm > 0.0) rail = lm == 3 ? 1 : 2;
+        v_stroke_flags |= rail << 10;
+      }
       v_profit = ei;
       v_profit_at = a_full.x + (len > 1e-6 ? ua / len : 0.0) * length(a_seg.zw - a_seg.xy);
       v_color = u_track;
-    } else v_color = profitRgb(profitAt(ei, 0.0));
+    } else {
+      float pv = profitAt(ei, 0.0);
+      v_color = profitRgb(pv);
+      // A paid busway has no ratio of its own. Its fill and dashes would tint the route below.
+      if (road && noProfit(pv)) v_stroke_flags |= KERBS;
+    }
   }
   else if (dirLook != 0) {
     vec2 td = trackTangent(along);
@@ -671,6 +682,11 @@ void main() {
   if (u_kind == 1 && a_full.x != 0.0 && u_casing <= 0.0 && !full) v_color = mix(v_color, vec3(0.0), ${FULL_DARKEN} * fs);
 }`;
 
+const REACH_STOPS: [number, string][] = [
+  [0, "#fbe4ec"], [300, "#f2d03b"], [1000, "#f08c2a"], [3000, "#d9352b"],
+  [10000, "#8c1d2a"], [30000, "#7d3fa6"], [100000, "#2f6dc8"], [300000, "#3a9e57"],
+];
+
 // highp: v_cap is device px along the segment, past fp16's 65504 on a long straight zoomed in on a
 // phone, where mediump is 16-bit (T-953)
 export const STROKE_FS = `#version 300 es
@@ -704,10 +720,50 @@ out vec4 o;
 ${BP_FADE_GLSL}
 ${TOUCHED_GLSL}
 ${PROFIT_GLSL}
+uniform int u_paint;
+uniform vec4 u_reach;
+vec3 reachRgb() {
+  if (v_profit >= u_profit_n) return u_track;
+  int k = int(profitTexel(v_profit));
+  if (k == 0) return u_track;
+  int count = int(profitTexel(k)), tracks = int(profitTexel(k+1));
+  float x = clamp(v_profit_at / max(profitTexel(k+2), 1e-8), 0.0, 1.0) * profitTexel(k+3);
+  int rail = v_stroke_flags >> 10;
+  if (tracks == 1) rail = 1;
+  if (tracks == 2 && rail == 0) rail = v_cap.z >= 0.0 ? 1 : 2;
+  float d = 1e30;
+  k += 4;
+  for (int i = 0; i < count; i++, k += 7) {
+    int r = int(profitTexel(k));
+    if (rail != 0 && abs(r) != rail) continue;
+    float lo = profitTexel(k+1), hi = profitTexel(k+2);
+    if (x < lo || x > hi) continue;
+    vec2 entry = min(vec2(profitTexel(k+3), profitTexel(k+4)) + u_reach.x,
+                     vec2(profitTexel(k+5), profitTexel(k+6)) + u_reach.y);
+    d = min(d, min(entry.x + x - lo, entry.y + hi - x));
+    float s = u_reach.z;
+    if (r < 0 && lo <= s && s <= hi && (x == s || (int(u_reach.w) & (x > s ? 1 : 2)) != 0))
+      d = min(d, abs(x - s));
+  }
+  if (d >= 1e29) return u_track;
+  // A log scale all the way to zero would hide the pale start within one pixel.
+  float ratio = d / ${REACH_STOPS[1][0].toFixed(1)};
+  float v = ratio <= 1.0 ? ratio : 1.0 + log(ratio);
+  vec3 c;
+  ${rampBlend(REACH_STOPS.map(([m, colour]) => [m ? 1 + Math.log(m / REACH_STOPS[1][0]) : 0, colour]), "v", "c")}
+  // Give pale track a contrasting rim on light land without changing the ramp at its centre.
+  float rim = smoothstep(0.35, 0.9, abs(v_cap.z) / v_cap.w);
+  return mix(c, u_track, rim * (1.0 - smoothstep(0.0, 1.0, ratio)));
+}
 void main() {
   // (a centre line as near both tracks of a double piece, one picked, is drawn picked: the two are drawn as one)
   if (v_unpicked > ${PICK_TIE_M.toFixed(2)}) discard;
   float past = -min(v_cap.x, v_cap.y);
+  gl_FragDepth = gl_FragCoord.z;
+  if (u_paint == 5) {
+    float dist = length(vec2(max(0.0, past), v_cap.z));
+    gl_FragDepth = dist / (1.0 + dist);
+  }
   // T-2184, T-2347: a crowded band's quad is its colour's width plus its red edges (v_inner.x the colour's half width)
   bool edge = v_inner.x > 0.0 && abs(v_cap.z) >= v_inner.x;
   float hw = v_inner.x > 0.0 ? v_inner.x : v_cap.w;
@@ -716,7 +772,7 @@ void main() {
   // (a split stroke's two halves meet over a pixel, so a thin one far out blends rather than stipples)
   vec3 c = strokeFlag(SPLIT) ? mix(v_color, v_color_l, clamp(v_cap.z + 0.5, 0.0, 1.0)) : v_color;
   bool parted = v_profit >= 0;
-  if (parted) c = touchedRgb(profitRgb(profitAt(v_profit, v_profit_at)));
+  if (parted) c = touchedRgb(u_paint == 5 ? reachRgb() : profitRgb(profitAt(v_profit, v_profit_at)));
   // the red edges, as a line's own outside its casing, in a rim of the casing's colour
   if (edge) {
     // (no round caps: at a run's end, where the band's width changes, they would ring it)
@@ -803,7 +859,8 @@ void main() {
   if (strokeFlag(ROAD)) {
     float kerb = max(1.0, 0.15 * v_cap.w);
     float k = clamp(abs(v_cap.z) - (v_cap.w - kerb) + 0.5, 0.0, 1.0);
-    a *= max(max(0.3, k), wire);
+    // Zoomed out, fade the kerbs before they cover the bus line.
+    a *= strokeFlag(KERBS) ? k * smoothstep(kerb, 2.0 * kerb, v_cap.w) : max(max(0.3, k), wire);
   }
   o = vec4(c * a, a);
 }`;
@@ -860,16 +917,9 @@ flat out float v_hot;
 ${CENTRE_VARS("out")}
 ${CENTRE_GLSL}
 ${BOX_HW_GLSL}
-// the point of the centre line t along it from its middle (stationGeometry.ts centreAt)
-vec2 centreAt(vec2 q[${PLATFORM_POINTS}], float t) {
-  float total = 0.0;
-  for (int i = 0; i < ${PLATFORM_POINTS - 1}; i++) total += length(q[i + 1] - q[i]);
-  float step = total / ${(PLATFORM_POINTS - 1).toFixed(1)};
-  if (step < 1e-6) return q[${PLATFORM_POINTS >> 1}];
-  float u = t / step + ${((PLATFORM_POINTS - 1) / 2).toFixed(1)};
-  int f = int(clamp(floor(u), 0.0, ${(PLATFORM_POINTS - 2).toFixed(1)}));
-  return mix(q[f], q[f + 1], u - float(f));
-}
+${DOT_GLSL}
+${CENTRE_AT_GLSL}
+${ANNEX_GLSL}
 void main() {
   int stIdx = int(a_idx + 0.5);
   v_hot = 0.0;
@@ -916,11 +966,9 @@ void main() {
   float posSide = boxSidePx(a_shape.w * perLoc, perLoc, mPx, flags, ${ST_OPEN_POS}, boxes);
   float hw = 0.5 * (posSide + neg);
   vec2 boxOrigin = cs - across * (0.5 * (posSide - neg));
-  // a dot covers a plain line through it as drawn now
-  float cover = 0.3 * u_line + u_ring + u_pixel;
   float hl = max(len, hw);
   // zoomed out every station is its own dot at its platform's middle (T-313)
-  if (!boxes) v_dot = max(((flags & 1) != 0 ? u_radius.y : u_radius.x) * ((flags & ${ST_TRAM}) != 0 ? ${TRAM_DOT.toFixed(2)} : 1.0), cover);
+  if (!boxes) v_dot = dotRadius(flags, u_radius, u_line, u_ring, u_pixel);
   float lo, hi, xl, xh;
   // the quad's offset from the platform's middle and its axes on screen (a waiting room's own)
   vec2 shift = vec2(0.0), ra = along, rn = across;
@@ -978,9 +1026,9 @@ void main() {
       dl = length(dl) > 1e-6 ? normalize(dl) : vec2(1.0, 0.0);
       vec2 nl = vec2(-dl.y, dl.x);
       if (nl.y * ((flags & ${ST_FLIP}) != 0 ? 1.0 : -1.0) < 0.0) nl = -nl;
-      float l = clamp(0.35 * hl, 1.2 * hw, 2.5 * hw), d = hw, at = 0.0;
-      float edge = min(min(dot(centreAt(q, at - l) - qm, nl), dot(centreAt(q, at) - qm, nl)), dot(centreAt(q, at + l) - qm, nl));
-      vec2 rc = qm + dl * at + nl * (edge + hw - 2.0 * u_ring - u_pixel + d);
+      float d = annexHalfWidth(perLoc, mPx), l = annexHalfLength(mPx, d);
+      float edge = min(min(dot(centreAt(q, -l) - qm, nl), dot(centreAt(q, 0.0) - qm, nl)), dot(centreAt(q, l) - qm, nl));
+      vec2 rc = qm + nl * annexOffset(edge + hw, d, u_ring, u_pixel);
       shift = along * rc.x + across * rc.y;
       ra = along * dl.x + across * dl.y;
       rn = along * nl.x + across * nl.y;
@@ -1581,11 +1629,11 @@ void main() {
   float cars = boat ? 1.0 : max(1.0, rawCars);
   // T-2957: a bus is one straight body; its minimum on-screen size is 0.65 as long (Anita undid the extra 10%, 2026-11-10)
   const float BUS_LEN = 0.65;
-  float carM = boat ? -rawCars * 20.0 : bus ? rawCars * 20.0 : 20.0;
+  float vehicleM = abs(rawCars) * ${CAR_M.toFixed(1)};
   v_boat = boat ? 1.0 : 0.0;
   int car = u_detail ? gl_VertexID / 6 : 0;
   if (float(car) >= cars) { gl_Position = vec4(2.0, 2.0, 2.0, 1.0); return; }
-  float totalM = min(cars * carM, L.z);
+  float totalM = min(vehicleM, L.z);
   float pitchM = totalM / cars;
   int prof = int(a_trip.x + 0.5);
   int run = (prof / ${PROFILES_PER_RUN}) % 2;
@@ -1611,7 +1659,7 @@ void main() {
   float kM = cosh(u_psi0 - p.y * ${PSI_PER_UNIT.toExponential(9)});
   // Both representations share the same width: splitting into cars must not shrink the train.
   // a bus (T-1798) is drawn 1.4 times its size from a distance and 1.2 times its real one close up
-  vec2 px = max(bus ? u_min_px * vec2(0.77 * BUS_LEN, 0.77) : boat ? u_min_px * vec2(1.0, 1.3) : tram ? u_min_px * vec2(0.75, 0.885) : u_min_px, vec2(cars * carM, bus ? 2.5 : boat ? 8.0 : tram ? 2.4 : 3.0) * kM * u_px_per_unit * (bus ? 1.2 : 1.0));
+  vec2 px = max(bus ? u_min_px * vec2(0.77 * BUS_LEN, 0.77) : boat ? u_min_px * vec2(1.0, 1.3) : tram ? u_min_px * vec2(0.75, 0.885) : u_min_px, vec2(vehicleM, bus ? 2.5 : boat ? 8.0 : tram ? 2.4 : 3.0) * kM * u_px_per_unit * (bus ? 1.2 : 1.0));
   if (u_detail) px.x = max(bus ? 2.8 * BUS_LEN * u_dpr : 2.0 * u_dpr, pitchM * (bus ? 1.2 : 1.0) * kM * u_px_per_unit - (tram ? 0.0 : max(1.5 * u_dpr, kM * u_px_per_unit)));
   // on its own track as double track parts (T-658): narrowing to its true 3 m, so two trains
   // passing never touch

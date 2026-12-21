@@ -6,7 +6,8 @@ import { timed } from "../game/stepTimes";
 import type { LineInput, LineStats, LineVia, RowFigs, StationInput, StopPicks, TrackEdge, TrackNode, WorldView } from "../game/types";
 import type { ClockLine, ClockState } from "./protocol";
 import { backPathOf } from "../map/runRows";
-import { parseMovePlan } from "../map/movePlan";
+import { parseHeldRails, parseMovePlan } from "../map/movePlan";
+import type { PlaneRails } from "./railPolylines";
 import { letterOf } from "../game/lineLetter";
 
 /** T-3542: a line's figures per row (`ClockLine.rows`) as the panels read them. A line never given trains has no
@@ -59,6 +60,8 @@ let lastStations: StationInput[] = [];
 let lastLines: LineInput[] = [];
 let lastNodeRows: readonly object[] = [];
 let lastNodeMap = new Map<number, TrackNode>();
+/** T-7230: held unbuilt stations' planned rails, keyed by station spread node, updated per change set and rebuilt at load. */
+let lastHeldRails = new Map<number, Map<number, PlaneRails>>();
 export function sameObjects<T>(a: readonly T[], b: readonly T[]): boolean {
   if (a === b) return true;
   if (a.length !== b.length) return false;
@@ -70,11 +73,13 @@ const lineEdgeIds = new WeakMap<object, number[]>();
 let lastEdgeLineRows: readonly ClockState["lines"][number][] = [];
 let lastEdgeLines = new Map<number, string[]>();
 
-function sameRunPath(x: { path: number[]; runRows?: ClockState["lines"][number]["runRows"] }, y: { path: number[]; runRows?: ClockState["lines"][number]["runRows"] }): boolean {
+function sameRunPath(x: { path: number[]; runRows?: ClockState["lines"][number]["runRows"]; bus?: ClockState["lines"][number]["bus"] }, y: { path: number[]; runRows?: ClockState["lines"][number]["runRows"]; bus?: ClockState["lines"][number]["bus"] }): boolean {
   const xb = backPathOf(x.runRows), yb = backPathOf(y.runRows);
-  if (x.path.length !== y.path.length || xb.length !== yb.length) return false;
+  const xw = x.bus?.busways, yw = y.bus?.busways;
+  if (x.path.length !== y.path.length || xb.length !== yb.length || (xw?.length ?? 0) !== (yw?.length ?? 0)) return false;
   for (let k = 0; k < x.path.length; k++) if (x.path[k] !== y.path[k]) return false;
   for (let k = 0; k < xb.length; k++) if (xb[k] !== yb[k]) return false;
+  if (xw && yw) for (let k = 0; k < xw.length; k++) if (xw[k] !== yw[k]) return false;
   return true;
 }
 
@@ -115,7 +120,9 @@ function lineEdgesOf(l: ClockState["lines"][number]): number[] {
   // T-3101: a way back that takes other track counts too
   if (!ids) {
     const all = l.path.concat(backPathOf(l.runRows));
-    lineEdgeIds.set(l, ids = [...new Set(all.map((p) => p >> 1))]);
+    const edges = all.map((p) => p >> 1);
+    if (l.bus?.busways?.length) edges.push(...l.bus.busways);
+    lineEdgeIds.set(l, ids = [...new Set(edges)]);
   }
   return ids;
 }
@@ -596,6 +603,21 @@ export function toWorld(s: ClockState, keep = true, step?: RowStep | null): Worl
       lastNodeMap = nodes;
     }
   }
+  const parsedHeld = s.heldRailsRows?.length ? parseHeldRails(s.heldRailsRows) : null;
+  let heldRails = s.touched?.all || parsedHeld?.full ? new Map<number, Map<number, PlaneRails>>() : lastHeldRails;
+  if (parsedHeld?.entries.size) {
+    let copied = heldRails !== lastHeldRails;
+    for (const [id, byPiece] of parsedHeld.entries) {
+      if (byPiece && byPiece.size > 0) {
+        if (!copied) { heldRails = new Map(heldRails); copied = true; }
+        heldRails.set(id, byPiece);
+      } else if (heldRails.has(id)) {
+        if (!copied) { heldRails = new Map(heldRails); copied = true; }
+        heldRails.delete(id);
+      }
+    }
+  }
+  if (keep) lastHeldRails = heldRails;
   return {
     version: s.version,
     periods: s.periods,
@@ -614,6 +636,7 @@ export function toWorld(s: ClockState, keep = true, step?: RowStep | null): Worl
     canUndo: s.canUndo,
     canRedo: s.canRedo,
     ...(s.movePlanRows?.length ? { movePlan: parseMovePlan(s.movePlanRows) } : {}),
+    ...(heldRails.size ? { heldRails } : {}),
   };
 }
 

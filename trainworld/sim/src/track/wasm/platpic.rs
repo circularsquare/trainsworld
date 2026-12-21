@@ -141,7 +141,7 @@ impl TrackApi {
     /// before gets one, which spreads the tracks beside as any face does (`station_spread`, refused where there is no room).
     /// T-4829: on a constructed station a change of sides moves built track, so it is held until Construct (`face_plan`),
     /// which lays it and charges its spread; sides set back to those laid drop the plan. Always an undoable edit, uncharged.
-    /// No rule reads what an edge is for yet (decision 22).
+    /// Riders follow it (`face_only`).
     pub fn set_platform_edges(&mut self, node: u32, platform: u32, right: f64, up: u8, down: u8) -> u32 {
         self.edit_platform_edges(node, platform, None, right, up, down)
     }
@@ -198,6 +198,10 @@ impl TrackApi {
             };
             let mut at = old.at.clone();
             at.push(PlatformAt::On { piece, key, along: w, face });
+            if old.built {
+                let i = at.len() - 1;
+                net.lay_blueprint_platforms(node, &mut at, i..i + 1);
+            }
             let op = Op::Station { node, data: Some(StationData { at, one: 0, ..old }) };
             return if matches!(w, Where::End(_)) && old.built { self.commit(op, EditMode::charged()) } else { self.run(op) };
         }
@@ -273,21 +277,21 @@ impl TrackApi {
         let hold = |laid: u16| {
             let uses = [false, true].iter().fold(laid, |f, &r| {
                 let bit = if r { FACE_RIGHT } else { FACE_LEFT };
-                with_face_use(f, r, if new & bit != 0 { face_use(new, r) } else if laid & bit != 0 { face_use(face, r) } else { 0 })
+                with_face_use(f, r, if new & bit != 0 { face_use(new, r) } else { 0 })
             });
             with_face_plan(uses, new & FACE_SIDES)
         };
         // T-5066: a blueprint platform on a constructed station keeps FACE_BLUEPRINT until Construct, updating its plan and uses.
         // T-4829: a constructed station keeps the sides laid now until Construct, each edge laid now or planned with the use asked
-        // for (a laid edge going away keeps its own). T-5024: a platform from before faces keeps laid = 0 on a use-only change
+        // for. T-5024: a platform from before faces keeps laid = 0 on a use-only change
         // (free, moves no track, even beside another piece or on a blueprint) and while held on a built station so built track
         // never shifts before Construct; back to its drawn side drops any plan.
         let new = if face_blueprint(face) {
-            hold(FACE_BLUEPRINT)
+            hold(FACE_BLUEPRINT | if moved_track { 0 } else { face & FACE_SIDES })
         } else if moved_track {
             new
         } else {
-            let had_sides = face & FACE_SIDES != 0;
+            let had_sides = face & FACE_SIDES != 0 || (!old.built && face_plan(face) != 0);
             let drawn = if had_sides {
                 face & FACE_SIDES
             } else {
@@ -304,12 +308,15 @@ impl TrackApi {
                 new
             }
         };
-        if !moved_track && new == face {
-            return 0;
-        }
-        let Some(d) = with_face(&old, next_key, new) else {
+        let (Some(i), Some(mut d)) = (idx, with_face(&old, next_key, new)) else {
             return self.refuse(Issue::NoSuchNode { node });
         };
+        if face_blueprint(face) {
+            net.lay_blueprint_platforms(node, &mut d.at, i..i + 1);
+        }
+        if !moved_track && d.at == old.at {
+            return 0;
+        }
         if moved_track {
             let laid = |f: u16| !face_blueprint(f);
             let laid_there = there.is_some_and(|j| matches!(old.at.0.get(j), Some(PlatformAt::On { face: f, .. }) if laid(*f)));
@@ -551,7 +558,10 @@ impl TrackApi {
                     _ => None,
                 });
                 if let Some((piece, key, mid, face)) = at {
-                    let laid = if face & FACE_SIDES != 0 || face_blueprint(face) {
+                    // Blueprint platforms are never built yet, even when their sides are laid for blueprint track spread.
+                    let laid = if face_blueprint(face) {
+                        0
+                    } else if face & FACE_SIDES != 0 {
                         face
                     } else {
                         let Some(d) = drawn_face(net, piece, key, mid, right) else { continue };
@@ -561,7 +571,7 @@ impl TrackApi {
                     let f = if face_plan(face) != 0 { face_planned(face) } else { laid };
                     let up_is_left = up_is_piece_left(net, piece, mid, right);
                     let held = |right_side: bool| {
-                        face_plan(face) != 0 && (edge_state(f, right_side) == 0) != (edge_state(laid, right_side) == 0)
+                        net.station_built(n) && face_plan(face) != 0 && (edge_state(f, right_side) == 0) != (edge_state(laid, right_side) == 0)
                     };
                     r.edges = edge_state(f, !up_is_left) + 4 * edge_state(f, up_is_left) + 16 * held(!up_is_left) as u8 + 32 * held(up_is_left) as u8;
                     if net.station_built(n) && (f & FACE_SIDES) != FACE_SIDES {

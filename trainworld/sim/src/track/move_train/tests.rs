@@ -6,6 +6,7 @@ use super::super::service::Trip;
 use super::super::tests::{edge, edit_line, headway_line, node, set_headway, station, terminals_at_dead_ends, world};
 use super::super::moves::{self, Move};
 use super::super::params::slots_to_rows;
+use super::super::timing::DAY_REF;
 use super::super::world::{Op, TrackWorld};
 use super::Why;
 
@@ -391,6 +392,218 @@ fn an_express_passing_two_locals_moves_only_with_the_one_moved() {
     assert!(ps[1..].iter().all(|p| w.svc.partners(*p).iter().all(|x| x.line != local)), "(a local's partners are expresses)");
     let theirs = w.svc.moves_of(express as usize);
     assert!(!theirs.is_empty() && theirs.iter().all(|m| m.kind == MoveKind::With && (m.secs - ours[0].secs).abs() < 1e-3), "{theirs:?}");
+}
+
+/// A train on a sparse line (1 train every 4 h, leaving service between trips) moves hours either way until it meets
+/// its own line's neighbour, is found in its new hour by `line_trips` and `trips`, ends at its moved end when moved
+/// earlier, and undoes to the bit.
+#[test]
+fn a_train_with_hours_of_slack_moves_hours() {
+    let (mut w, ns) = super::super::tests::corridor(6);
+    terminals_at_dead_ends(&mut w);
+    let h = super::super::tests::new_line(&mut w, &ns, [8, 4, 2]) as usize;
+    set_headway(&mut w, h as u32, [0.25, 0.25, 0.25]);
+    let v: Vec<Trip> = trips(&w, h, 2.0 * DAY + 4.0 * 3600.0, 2.0 * DAY + 20.0 * 3600.0).into_iter().filter(|t| t.run == 0).collect();
+    assert!(v.len() >= 3, "{} departures", v.len());
+    let t = v[v.len() / 2];
+    assert!(t.next.is_none(), "sparse line's trains leave service between trips: {t:?}");
+    let r = w.move_range(h as u32, t.run, t.dep).unwrap();
+    assert!(r.hi > 3600.0 && r.lo < -3600.0, "{r:?}");
+    assert!(matches!(r.hi_why, Why::Close { .. }) && matches!(r.lo_why, Why::Close { .. }), "{r:?}");
+
+    let (base, shape0) = (dump(&w, h), shape(&w, h));
+    let mut steps = 0;
+    let (up, why) = walk(&mut w, h as u32, &t, 600.0, &mut steps);
+    assert!((up - r.hi).abs() < 1e-3 && matches!(why, Why::Close { .. }), "{up} {why:?}");
+    assert_eq!(shape(&w, h), shape0);
+    let from_line = trips(&w, h, t.dep + 2.0 * 3600.0, t.dep + r.hi + 3600.0)
+        .into_iter()
+        .find(|x| x.run == t.run && x.dep == t.dep)
+        .expect("moved trip found in window starting 2 h after unmoved dep");
+    let from_trips = w.svc.trips(&w.net, from_line.draw - 60.0, from_line.draw + 3600.0)
+        .into_iter()
+        .find(|x| x.line == h as u32 && x.run == t.run && x.dep == t.dep)
+        .expect("moved trip found by svc.trips over its new hour");
+    assert_eq!(from_line, from_trips);
+    assert!((from_line.draw - (t.draw + up)).abs() < 1e-3, "{from_line:?}");
+
+    let (down, why) = walk(&mut w, h as u32, &t, -600.0, &mut steps);
+    assert!((down - r.lo).abs() < 1e-3 && matches!(why, Why::Close { .. }), "{down} {why:?}");
+    assert_eq!(shape(&w, h), shape0);
+    let early = trips(&w, h, t.dep + down - 60.0, t.dep + down + 3600.0)
+        .into_iter()
+        .find(|x| x.run == t.run && x.dep == t.dep)
+        .expect("earlier-moved trip found in its new window");
+    assert!(early.next.is_none(), "{early:?}");
+    assert!((early.end - (early.ready + early.moved as f64)).abs() < 1e-3, "ends at moved end: {early:?}");
+    assert!(
+        w.svc.trips(&w.net, early.end + 60.0, t.ready).iter().all(|x| !(x.line == h as u32 && x.run == t.run && x.dep == t.dep)),
+        "not drawn parked at far end after moved end"
+    );
+
+    for _ in 0..steps {
+        w.undo().unwrap().unwrap();
+    }
+    assert_eq!(dump(&w, h), base);
+    assert!(w.svc.moves_of(h).is_empty());
+}
+
+/// A headway line whose trains hand over and wait ~10 min at each end moves as far as each end's stand minus 60 s.
+#[test]
+fn a_train_moves_as_far_as_it_stands() {
+    let (mut w, h, _) = corridor(3);
+    let rt = w.svc.lines[h].round_trip[HIGH];
+    let tph = (3600.0 / (rt + 1200.0)) as f32;
+    set_headway(&mut w, h as u32, [tph, tph, tph]);
+    let v: Vec<Trip> = trips(&w, h, 2.0 * DAY + 7.0 * 3600.0, 2.0 * DAY + 13.0 * 3600.0).into_iter().filter(|t| t.run == 0).collect();
+    assert!(v.len() >= 3, "{} departures", v.len());
+    let t = v[v.len() / 2];
+    let next = t.next.expect("train hands over at far end");
+    let prev = trips(&w, h, t.draw - 4000.0, t.draw).into_iter().find(|x| x.next == Some(t.draw)).expect("train handed over from prior trip");
+    let ls = &w.svc.lines[h];
+    let far_stand = next - (t.draw + ls.prof_of(t.run as usize, t.level as usize, 0).duration);
+    let first_stand = t.draw - (prev.draw + ls.prof_of(prev.run as usize, prev.level as usize, 0).duration);
+    let r = w.move_range(h as u32, t.run, t.dep).unwrap();
+    assert!(r.hi > 120.0 && -r.lo > 120.0, "{r:?}");
+    assert!((r.hi - (far_stand - 60.0)).abs() < 1.0 && matches!(r.hi_why, Why::Leaves { .. }), "{r:?} far_stand={far_stand}");
+    assert!((r.lo + (first_stand - 60.0)).abs() < 1.0 && matches!(r.lo_why, Why::Arrives { .. }), "{r:?} first_stand={first_stand}");
+}
+
+/// A moved train cannot cross local midnight either way: its range ends just before the next midnight (later) or at
+/// its day's midnight (earlier), and walking later stops refused with `Why::Midnight`.
+#[test]
+fn a_train_stops_at_midnight() {
+    let (mut w, h, c) = corridor(3);
+    w.apply(Op::Line { id: c as u32, data: None }).unwrap();
+    set_headway(&mut w, h as u32, [0.25, 0.25, 0.0]);
+    let shift = w.svc.lines[h].shift;
+    let (day2, day3, day4) = (2.0 * DAY - shift, 3.0 * DAY - shift, 4.0 * DAY - shift);
+    let v2: Vec<Trip> = trips(&w, h, day2, day3).into_iter().filter(|t| t.run == 0 && ((t.dep + shift) / DAY).floor() as i64 == 2).collect();
+    let last = *v2.last().expect("run 0 departure on local day 2");
+    let v3: Vec<Trip> = trips(&w, h, day3, day4).into_iter().filter(|t| t.run == 0 && ((t.dep + shift) / DAY).floor() as i64 == 3).collect();
+    let first = *v3.first().expect("run 0 departure on local day 3");
+
+    let r = w.move_range(h as u32, last.run, last.dep).unwrap();
+    assert_eq!(r.hi_why, Why::Midnight, "last={last:?} r={r:?} v2={v2:?}");
+    assert_eq!(((r.base + r.hi + shift) / DAY).floor() as i64, 2, "r={r:?} day3={day3}");
+    assert!(r.base + r.hi < day3 && day3 - (r.base + r.hi) <= super::MIN_STEP_S + 1e-6, "r={r:?} day3={day3}");
+
+    let r3 = w.move_range(h as u32, first.run, first.dep).unwrap();
+    assert_eq!(r3.lo_why, Why::Midnight, "first={first:?} r3={r3:?} v3={v3:?}");
+    assert!((r3.base + r3.lo - day3).abs() < 1e-6, "r3={r3:?} day3={day3}");
+
+    let (shape0, mut steps) = (shape(&w, h), 0);
+    let (up, why) = walk(&mut w, h as u32, &last, 600.0, &mut steps);
+    assert!((up - r.hi).abs() < 1e-3 && why == Why::Midnight, "up={up} why={why:?}");
+    // Day 1 is also a weekday, so its copy of `last` now leaves at 23:59:59.5 and finishes after day 2's midnight.
+    let mut expected_shape = shape0;
+    expected_shape.push((last.run, (last.dep - DAY).to_bits(), false));
+    expected_shape.sort();
+    assert_eq!(shape(&w, h), expected_shape);
+    let moved = trips(&w, h, last.dep - 60.0, day3 + 3600.0).into_iter().find(|x| x.run == last.run && x.dep == last.dep).expect("moved trip");
+    assert!(moved.draw < day3, "moved={moved:?} day3={day3}");
+}
+
+/// A stored move reaching past midnight (e.g. from an older save) is clamped to run before midnight while keeping its
+/// stored seconds in `Network::line_moves`.
+#[test]
+fn a_stored_move_past_midnight_runs_before_it() {
+    let (mut w, h, c) = corridor(3);
+    w.apply(Op::Line { id: c as u32, data: None }).unwrap();
+    set_headway(&mut w, h as u32, [0.25, 0.25, 0.0]);
+    let shift = w.svc.lines[h].shift;
+    let (day2, day3) = (2.0 * DAY - shift, 3.0 * DAY - shift);
+    let v2: Vec<Trip> = trips(&w, h, day2, day3).into_iter().filter(|t| t.run == 0 && ((t.dep + shift) / DAY).floor() as i64 == 2).collect();
+    let last = *v2.last().expect("run 0 departure on local day 2");
+    let lat = w.svc.lattice(&w.net, h).unwrap();
+    let key = moves::key_of(last.dep, lat.shift + lat.lead);
+    let row = lat.row_at(last.dep) as u8;
+    let past = (day3 + 1800.0 - last.draw) as f32;
+    w.apply(Op::MoveTrain { line: h as u32, moves: vec![Move::new(last.run, key, past, MoveKind::Own, row)] }).unwrap();
+
+    let moved = trips(&w, h, last.dep - 60.0, day3 + 3600.0).into_iter().find(|x| x.run == last.run && x.dep == last.dep).expect("moved trip");
+    assert!(moved.draw < day3, "moved={moved:?} day3={day3}");
+    let stored = w.net.stored_moves(h);
+    assert_eq!(stored.len(), 1);
+    assert!((stored[0].secs - past).abs() < 1e-3, "stored={stored:?} past={past}");
+}
+
+/// T-7214: rule 1 and `timing::floor` share `LineSvc::stand_left` on the real stand.
+/// 1. Where no step catches a new express (`30/30` later; `30/10`, `20/10`, `30/30` earlier), walking in 60 s steps
+///    stops at rule 1 (`Why::Leaves` / `Why::Arrives`) with the trip's own variant still kept (`var > 0`).
+/// 2. Gap 1 (T-7214-design.md): on `30/10` and `20/10`, a +60 s step later catches a new express (+428 s of waits)
+///    whose own timetable no longer fits before the original next departure, so `floor` drops it to variant 0 without
+///    jumping a headway in `hand_over`.
+#[test]
+fn a_moved_local_keeps_its_own_waits() {
+    let setup = |hl: f32, hx: f32| {
+        let (mut w, n, local, express) = shinkansen();
+        for (id, h) in [(local, hl), (express, hx)] {
+            set_headway(&mut w, id, [60.0 / h, 60.0 / h, 0.0]);
+        }
+        set_passing(&mut w, &n[1..6], true);
+        (w, local)
+    };
+    let day = DAY_REF as f64 * DAY;
+    let (a, b) = (day + 6.0 * 3600.0, day + 14.0 * 3600.0);
+
+    // 1a. Later walk with no new express catch inside the walk (30/30): rule 1 stops where the train's own waits still
+    // fit, and floor agrees (keeps var > 0) all the way to Why::Leaves.
+    {
+        let (mut w, local) = setup(30.0, 30.0);
+        let ts = trips(&w, local as usize, a + 3.0 * 3600.0, a + 5.0 * 3600.0);
+        let room = |w: &TrackWorld, t: &Trip| w.move_range(local, t.run, t.dep).map_or(0.0, |r| r.hi);
+        let t = *ts.iter().filter(|t| t.run == 0 && t.var > 0).max_by(|x, y| room(&w, x).total_cmp(&room(&w, y))).expect("30/30 local with own timetable");
+        let mut steps = 0;
+        let (total, why) = walk(&mut w, local, &t, 60.0, &mut steps);
+        let now = *trips(&w, local as usize, t.draw - 600.0, t.draw + 3.0 * 3600.0).iter().find(|x| x.run == t.run && x.dep == t.dep).expect("moved trip");
+        assert!(matches!(why, Why::Leaves { .. }), "30/30 later: expected Why::Leaves, got {why:?}");
+        assert!(now.var > 0, "30/30 later: moved local fell back to variant 0 after +{total:.0}s ({why:?})");
+        assert_eq!(now.next, t.next, "30/30 later: next departure must not jump a headway");
+        assert!(now.next.is_some_and(|nx| now.end <= nx + 1e-3), "30/30 later: end {:?} > next {:?}", now.end, now.next);
+    }
+
+    // 1b. Earlier walk (30/10, 20/10, 30/30): moving a train earlier behind a trip with its own waits stops where those
+    // waits still fit (Why::Arrives), and floor keeps the previous trip's variant.
+    for (hl, hx) in [(30.0f32, 10.0f32), (20.0, 10.0), (30.0, 30.0)] {
+        let (mut w, local) = setup(hl, hx);
+        let all = trips(&w, local as usize, a, b);
+        let ts = trips(&w, local as usize, a + 3.0 * 3600.0, a + 5.0 * 3600.0);
+        let pair = ts.iter().find_map(|t2| {
+            all.iter().find(|p| p.next == Some(t2.draw) && (p.run, p.dep) != (t2.run, t2.dep) && p.var > 0).map(|&p| (*t2, p))
+        });
+        let (t2, prev) = pair.unwrap_or_else(|| panic!("{hl}/{hx}: expected a train whose previous trip has a variant"));
+        let mut steps = 0;
+        let (total, why) = walk(&mut w, local, &t2, -60.0, &mut steps);
+        let prev_now = *trips(&w, local as usize, prev.dep - 600.0, prev.dep + 3.0 * 3600.0).iter().find(|x| x.run == prev.run && x.dep == prev.dep).expect("prev trip");
+        let t2_now = *trips(&w, local as usize, t2.dep - 3600.0, t2.dep + 3600.0).iter().find(|x| x.run == t2.run && x.dep == t2.dep).expect("moved t2 trip");
+        let t2_ref = *w.svc.ref_trips(&w.net, local as usize).iter().find(|x| x.run == t2.run && (x.dep - t2.dep).abs() < 0.5).expect("ref t2 trip");
+        assert!(matches!(why, Why::Arrives { .. }), "{hl}/{hx} earlier: expected Why::Arrives, got {why:?}");
+        assert!(prev_now.var > 0, "{hl}/{hx} earlier: previous trip fell back to variant 0 after {total:.0}s ({why:?})");
+        assert!(prev_now.next.is_some_and(|nx| prev_now.end <= nx + 1e-3), "{hl}/{hx} earlier: end {:?} > next {:?}", prev_now.end, prev_now.next);
+        assert_eq!(t2_now.next, t2_ref.next, "{hl}/{hx} earlier: drawn pairing must match var-0 ref_trips pairing");
+    }
+
+    // 2. Gap 1 pinned: on 30/10 and 20/10, rule 1 tightens step 0's hi using me.var, but a +60 s step later catches a
+    // new express whose waits exceed the remaining stand; floor drops it to variant 0 while keeping its original next
+    // departure (no headway jump).
+    for (hl, hx) in [(30.0f32, 10.0f32), (20.0, 10.0)] {
+        let (mut w, local) = setup(hl, hx);
+        let ts = trips(&w, local as usize, a + 3.0 * 3600.0, a + 5.0 * 3600.0);
+        let room = |w: &TrackWorld, t: &Trip| w.move_range(local, t.run, t.dep).map_or(0.0, |r| r.hi);
+        let t = *ts.iter().filter(|t| t.run == 0 && t.var > 0).max_by(|x, y| room(&w, x).total_cmp(&room(&w, y))).expect("a local with its own timetable");
+        let r0 = w.move_range(local, t.run, t.dep).unwrap();
+        let ls = &w.svc.lines[local as usize];
+        let d0 = ls.prof_of(t.run as usize, t.level as usize, 0).duration;
+        let dv = ls.prof_of(t.run as usize, t.level as usize, t.var).duration;
+        assert!(dv > d0 && r0.hi < t.next.unwrap() - t.draw - d0 - 60.0, "{hl}/{hx}: rule 1 should tighten hi by own waits");
+        assert!(r0.hi >= 60.0, "{hl}/{hx} gap 1: +60 s step must lie inside rule 1's range (hi={:.1})", r0.hi);
+        let op = w.move_op(local, t.run, t.dep, 60.0).unwrap().expect("one 60 s step");
+        w.apply(op).unwrap();
+        let now = *trips(&w, local as usize, t.draw - 600.0, t.draw + 3.0 * 3600.0).iter().find(|x| x.run == t.run && x.dep == t.dep).expect("moved trip");
+        assert_eq!(now.var, 0, "{hl}/{hx} gap 1: +60 s catch should drop to variant 0");
+        assert_eq!(now.next, t.next, "{hl}/{hx} gap 1: must keep original next departure, not jump a headway");
+    }
 }
 
 

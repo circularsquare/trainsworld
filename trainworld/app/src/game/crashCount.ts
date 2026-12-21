@@ -5,15 +5,18 @@
 // errors group, and phone or computer. No session, no ids, nothing from the save. At most one send per kind per
 // page load. Quiet in the same places as the plays ping (game/playtime.ts); failures are silent.
 
-import { effect } from "@preact/signals";
+import { effect, signal } from "@preact/signals";
 import { quiet } from "./playtime";
 import { BUILD } from "./buildInfo";
-import { graphicsGone, graphicsLost, loadFailure } from "./loading";
-import { figuresStopped } from "./figuresStopped";
+import { graphicsGone, graphicsLost, loadFailureReport } from "./loading";
+import { figuresWhy } from "./figuresStopped";
 import { modelStopped } from "./modelStopped";
 import { mobileDevice } from "../workers/deviceMemory";
 
 export interface CrashReport { v: string; line: string; device: "phone" | "computer" }
+
+/** T-7173: English line from the last recovered crowding/capacity refusal in a demand worker. */
+export const demandRecovered = signal("");
 
 const MAX_LINE = 120;
 
@@ -43,9 +46,10 @@ export function startCrashCount(send: (r: CrashReport) => Promise<unknown>) {
     sent.add(kind);
     void send({ v: BUILD, line, device: mobileDevice() ? "phone" : "computer" }).catch(() => {});
   };
-  effect(() => { const why = loadFailure.value; if (why) report("load", failureLine(why)); });
+  effect(() => { const why = loadFailureReport.value; if (why) report("load", failureLine(why)); });
   effect(() => { if (graphicsLost.value) report("graphics", "graphics context lost"); });
   effect(() => { if (graphicsGone.value) report("graphicsGone", "graphics context refused"); });
   effect(() => { if (modelStopped.value) report("model", "track model stopped"); });
-  effect(() => { if (figuresStopped.value) report("figures", "figures stopped updating"); });
+  effect(() => { const why = figuresWhy.value; if (why) report("figures", why); });
+  effect(() => { const line = demandRecovered.value; if (line) report("recovered", failureLine(line)); });
 }

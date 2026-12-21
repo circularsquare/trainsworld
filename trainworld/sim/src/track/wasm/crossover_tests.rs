@@ -775,8 +775,9 @@ fn t7000_a_terminal_missing_a_leg_turns_on_one_platform() {
     use crate::track::capacity::ResKind;
     use crate::track::params::TERMINUS_MARGIN_S;
     use crate::track::upgrades;
-    use crate::track::wasm::runrows::SPREADS_0;
+    use crate::track::wasm::runrows::{MISSING_CROSSOVER_0, SPREADS_0};
     let (mut a, _, es, l) = w_e_line(false);
+    let missing = |a: &TrackApi| (a.line_run_rows(l)[0] as u32) & (MISSING_CROSSOVER_0 as u32) != 0;
     assert_eq!(a.set_station_upgrade(&[es], upgrades::TERMINAL, true), 0, "{}", a.issues());
     assert_eq!(a.construct_all(), 0, "{}", a.issues());
     a.w.settle_owed();
@@ -818,6 +819,15 @@ fn t7000_a_terminal_missing_a_leg_turns_on_one_platform() {
     assert_eq!(a.w.svc.lines[l as usize].end_places(&a.w.net, l as usize)[0], 1);
     assert_eq!((a.line_run_rows(l)[0] as u32) & (SPREADS_0 as u32), 0);
     assert!((max_term_occ(&a) - occ_1).abs() < 1e-9, "after delete: got {}, want {occ_1}", max_term_occ(&a));
+    assert!(missing(&a));
+
+    assert_eq!(a.set_line_exact(l, true), 0, "{}", a.issues());
+    a.w.settle_owed();
+    assert!(!missing(&a));
+    assert_eq!((a.line_run_rows(l)[0] as u32) & (SPREADS_0 as u32), 0);
+    assert_eq!(a.undo(), 0, "{}", a.issues());
+    a.w.settle_owed();
+    assert!(missing(&a));
 
     assert_eq!(a.undo(), 0, "{}", a.issues());
     a.w.settle_owed();
@@ -826,6 +836,7 @@ fn t7000_a_terminal_missing_a_leg_turns_on_one_platform() {
     assert_eq!(a.w.svc.lines[l as usize].end_places(&a.w.net, l as usize)[0], 2);
     assert_ne!((a.line_run_rows(l)[0] as u32) & (SPREADS_0 as u32), 0);
     assert!((max_term_occ(&a) - occ_2).abs() < 1e-9, "after undo: got {}, want {occ_2}", max_term_occ(&a));
+    assert!(!missing(&a));
 }
 
 /// T-7006: arrival-side scissors on the outer tracks (slots 0 and 3) past a 2-to-4 widening fan are found by the
@@ -891,6 +902,9 @@ fn t7006_scissors_on_the_outer_tracks_past_a_fan() {
         .expect("4-track piece to W");
     a.set_route_join(&[920.0, 6.0, 980.0, -6.0]);
     assert_eq!(a.add_route(&[on(trunk_w, 920.0, 0.0), on(trunk_w, 980.0, 0.0)].concat(), &[], 1, false), 0, "{}", a.issues());
+    a.set_route_join(&[920.0, -6.0, 980.0, 6.0]);
+    let (wn1, wn2) = (node_near(&a, 920.0), node_near(&a, 980.0));
+    assert_eq!(a.add_route(&[at_node(&a, wn1), at_node(&a, wn2)].concat(), &[], 1, false), 0, "{}", a.issues());
     a.set_route_join(&[]);
     let mid_trunk = (0..a.w.net.edge_count() as u32)
         .find(|&e| a.w.net.edge_ok(e) && a.w.net.edge_tracks[e as usize] == 4 && a.w.net.edge_len[e as usize] > 400.0)
@@ -937,7 +951,9 @@ fn t7006_scissors_on_the_outer_tracks_past_a_fan() {
     assert_eq!(a.set_station_upgrade(&[es], crate::track::upgrades::TERMINAL, true), 0, "{}", a.issues());
     let l = a.new_line_id();
     assert_eq!(a.set_line_with_trains(l, &[w, es], 4, 2, 0, 30.0, 180.0, 0, 0, "L".into()), 0, "{}", a.issues());
-    assert_eq!(a.platform_stop(l, w, 0, 0), 0, "{}", a.issues());
+    if a.w.net.line_runs(l)[1].last().is_some_and(|s| s.place != Some(0)) {
+        assert_eq!(a.platform_stop(l, w, 0, 0), 0, "{}", a.issues());
+    }
     a.w.settle_owed();
     let unused_leg = check_outer(&a, l, [xo1, xo2]);
     let kept_leg = if unused_leg == xo1 { xo2 } else { xo1 };

@@ -10,6 +10,9 @@ import { metresBetween } from "../game/frame";
 import { buildLevel, besideOn, buswayTrack, singleTrack, stationKind, tool, tramTrack } from "../game/ui";
 import { clickWorld } from "./clickMap";
 import { endNode } from "./trackDraw";
+import { pinned, reachOn } from "./trackReach";
+import { pointAlong } from "./stationSnap";
+import { slotLines } from "./trackStrokes";
 import { slotTargetsAt } from "./trackSnap";
 import { deleteTag } from "./toolDelete";
 import { realStationUnder } from "./realStations";
@@ -59,7 +62,7 @@ const bandBoxes = new WeakMap<Float32Array, Float64Array>();
 
 export function drawBand(tk: Tools) {
   const n = tk.overlay.renderer.net;
-  const on = tool.peek() === "track" && besideOn.peek() && !!n;
+  const on = tool.peek() === "track" && !reachOn.peek() && besideOn.peek() && !!n;
   if (!on) {
     if (tk.bandEl) {
       tk.bandEl.style.display = "none";
@@ -155,6 +158,12 @@ export function placeMarks(tk: Tools) {
   const start = t === "track" ? tk.ghostStart : null;
   const w = clickWorld(), n = tk.pickNet;
   if (t === "point" && tk.pointSpot) put(el(tk, k++, "pi-mark"), tk.pointSpot.lx, tk.pointSpot.ly);
+  const pin = pinned.peek();
+  const pts = pin && n?.edgePts.get(pin.edge);
+  if (pin && pts) {
+    const rail = slotLines(pts, { id: pin.edge })[pin.slot];
+    if (rail) put(el(tk, k++, "pi-mark hot"), ...pointAlong(rail, pin.at));
+  }
   const hTrack = t === "track" ? tk.hover : null;
   const slotTargets =
     hTrack?.kind === "node" &&

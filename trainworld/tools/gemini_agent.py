@@ -61,8 +61,8 @@ What the agent can do (agy 1.5 on Windows 10, which has no terminal sandbox):
   shared with claude_agent.py), one per call, no chaining or redirection. Anything else is refused by agy, and deny
   rules (worker_allowlist.agy_deny_rules: git commit, push, stash, reset, checkout and the like, aws, taskkill, tools/ops
   but bench_hold.ps1, tools/aws, smoke, 8800) also beat the global grants in ~/.gemini/config/config.json. agent-tree.mjs is not denied
-  there (a worker rebases its own tree), and a global grant allows it whole, so agent-tree.mjs itself refuses every
-  form but rebase|continue <own tree> in a worker run (workerRefusal, TW_WORKER_RUN). Refused in the git
+  there, and a global grant allows it whole, so agent-tree.mjs itself checks worker commands
+  (workerRefusal, TW_WORKER_RUN). Refused in the git
   reads too (T-4404, also as abbreviations and with quotes inside): -O / --open-files-in-pager (runs a program),
   --output (writes a file), --ext-diff and --textconv (run a configured driver), --no-index (reads anywhere), and any
   option before the subcommand (-c, --config-env, -C, --exec-path, --git-dir, --work-tree, -p).
@@ -90,6 +90,7 @@ HERE = Path(os.path.abspath(__file__)).parent
 sys.path.insert(0, str(HERE))
 import agent_cargo  # noqa: E402
 import agent_tokens  # noqa: E402
+import brief  # noqa: E402
 import agy_session  # noqa: E402
 import git_rm_guard  # noqa: E402
 import inbox  # noqa: E402
@@ -333,7 +334,7 @@ def _resolve_game(tree, what):
     return what
 
 
-def open_game(tree, what, timeout_min, run_dir, say):
+def open_game(tree, what, timeout_min, run_dir, say, banner_task=None):
     """T-4261: agy's job object ends everything a tool call starts, so the harness (outside that job) starts the agent's Vite
     and its play.mjs game, and close_game stops them. Returns the cleanup record and worker instructions."""
     target = _resolve_game(tree, what)
@@ -357,8 +358,11 @@ def open_game(tree, what, timeout_min, run_dir, say):
                 if time.time() - t0 > 120:
                     raise RuntimeError("Vite not answering after 120 s")
                 time.sleep(1)
-        code, out = sh(["node", "trainworld/checks/play.mjs", "start", target, "--port", str(port),
-                        "--idle", str(timeout_min), "--timeout", "150"], cwd=tree, timeout=240)
+        cmd = ["node", "trainworld/checks/play.mjs", "start", target, "--port", str(port),
+               "--idle", str(timeout_min), "--timeout", "150"]
+        if banner_task:
+            cmd += ["--banner-task", banner_task]
+        code, out = sh(cmd, cwd=tree, timeout=240)
         summary_out = out.partition("\n")[0].strip()[:240] or "(no output)"
         say("play.mjs start: exit %d %s" % (code, summary_out))
         loading = re.match(r"still loading after \d+ s\b", summary_out)
@@ -368,6 +372,8 @@ def open_game(tree, what, timeout_min, run_dir, say):
         close_game(tree, game, say)
         raise
     instructions = GAME_TEXT.format(what=what, port=port)
+    if banner_task:
+        instructions += "\n  Its opening banners are covered by %s." % banner_task
     if loading:
         instructions += "\n  The game is still loading. Your first play.mjs do or reload call waits for it."
     return game, instructions
@@ -467,7 +473,9 @@ def prepare_run(a, tree, run_dir, state, state_path, say):
     game_text = GAME_NONE
     if a.game:
         try:
-            state["game"], game_text = open_game(tree, a.game, a.timeout, run_dir, say)
+            state["game"], game_text = open_game(
+                tree, a.game, a.timeout, run_dir, say, banner_task=getattr(a, "banner_task", None)
+            )
             save_json(state_path, state)
         except Exception as ex:   # the run goes on without a game, and the agent is told
             say("game: %s: %s" % (type(ex).__name__, ex))
@@ -531,9 +539,14 @@ Your cores.py claim ended with the last session; claim again before heavy work.
 When you're done, reply with your report: {report_lines}, covering the whole task, and end it with the line {mark}."""
 
 
-def resume_prompt(a, game_text):
-    return RESUME_PROMPT.format(changed="What changed: %s" % a.note if a.note else "Try the refused step again.",
-                                timeout=a.timeout, game=game_text, report_lines=reports.REPORT_LINES, mark=MARK)
+def resume_closing(a, state):
+    return [] if "diagnosis" in state else brief.closing_lines(trees_dir() / a.tree, a.task)
+
+
+def resume_prompt(a, game_text, state):
+    prompt = RESUME_PROMPT.format(changed="What changed: %s" % a.note if a.note else "Try the refused step again.",
+                                  timeout=a.timeout, game=game_text, report_lines=reports.REPORT_LINES, mark=MARK)
+    return "\n".join([prompt, *resume_closing(a, state)])
 
 
 def continued(state, note, at):
@@ -774,7 +787,7 @@ def run(a):
     state = {"name": a.name, "pid": os.getpid(), "born": run_history.born(os.getpid()),
              "status": "running", "started": now(), "tree": a.tree,
              "task": a.task, "model": a.model, "trial": a.trial, "effort": a.effort or None, "timeout": a.timeout,
-             "game_arg": a.game, "pool": getattr(a, "pool", None)}
+             "game_arg": a.game, "banner_task": getattr(a, "banner_task", None), "pool": getattr(a, "pool", None)}
     changed_before = []
     if a.resume:
         old = load_json(state_path, {})
@@ -802,7 +815,7 @@ def run(a):
         save_json(settings_path, settings(a.tree, diagnosis="diagnosis" in state))
         agy_session.ensure_agent(AGENT, "Code agent for trainworld/tools/gemini_agent.py (files, search, commands)",
                                  TOOLS, AGENT_BODY)
-        prompt = resume_prompt(a, game_text) if a.resume else PROMPT.format(
+        prompt = resume_prompt(a, game_text, state) if a.resume else PROMPT.format(
             name=a.name, tree=tree, tree_name=a.tree, mark=MARK, brief=brief, game=game_text,
             py_commands="\n".join("    " + l for l in worker_allowlist.prompt_lines(a.tree)),
             note=(a.task + ".md") if a.task else "T-xxxx.md", report_lines=reports.REPORT_LINES)
@@ -1029,6 +1042,8 @@ def run_args(script, a, run_dir):
         args.append("--diagnosis")
     if a.game:
         args += ["--game", a.game]
+    if getattr(a, "banner_task", None):
+        args += ["--banner-task", a.banner_task]
     if getattr(a, "pool", None):
         args += ["--pool", a.pool]
     return args
@@ -1061,8 +1076,11 @@ def resume_run(a, runs_dir, script, label, key, extra=lambda r: [], held=lambda 
     win_pin.pin_self()
     run_dir = Path(r["dir"])
     again = argparse.Namespace(name=a.name, brief=str(run_dir / "brief.md"), tree=r["tree"], task=r.get("task"),
-                               model=r["model"], effort=r.get("effort"), game=r.get("game_arg"), pool=r.get("pool"),
+                               model=r["model"], effort=r.get("effort"), game=r.get("game_arg"),
+                               banner_task=r.get("banner_task"), pool=r.get("pool"),
                                new_tree=False, timeout=a.timeout or r.get("timeout") or worker_clock.LIMIT_MIN)
+    for line in resume_closing(again, r):
+        print(line, flush=True)
     # The child moves question.json aside as soon as it resumes.
     asked = worker_messages.question_for_answer(r, resume=True) if a.note else None
     spawn_detached(run_dir, run_args(script, again, run_dir) + extra(r) + ["--resume"] +
@@ -1126,6 +1144,7 @@ def parse_agent_cli(description, default_model, model_choices=None, add_extra=No
         s.add_argument("--effort", default="", choices=("", "low", "medium", "high"),
                        help="reasoning effort (omitted unless passed)")
         s.add_argument("--game", help="a city id (nyc) or .save path: a game is opened for the agent before the run (play.mjs)")
+        s.add_argument("--banner-task", help="open P1-P3 task id in TASKS.md covering opening red banners (play.mjs)")
         s.add_argument("--pool", help="core pool for cores.py (e.g. world; auto-set for tasks.WORLD_LINES)")
         if add_extra:
             add_extra(s)

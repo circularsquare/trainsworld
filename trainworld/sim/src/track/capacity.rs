@@ -59,6 +59,8 @@ pub struct User {
     pub at: f64,
     /// Stop index whose dwell absorbs the delay (platform holds), or -1.
     pub stop: i32,
+    /// Path offset (m) where a spread delay ends (`0.0` for a point hold); fits in struct padding (32 bytes).
+    pub end: f32,
 }
 
 #[derive(Clone, Debug, PartialEq)]
@@ -579,7 +581,20 @@ fn build_sections(net: &Network, lines: &[LineSvc], cand: &[u32], in_k: &dyn Fn(
             } else {
                 net.edge_section_s(net.d_piece(run.segs[i0].edge())) + profile::v_max(ph, entry, exit) / SIGNAL_BRAKE
             };
-            users.push(User { line: l, run: r, owner: true, occ: occ_s, at: entry - hold_back(lines, l as usize), stop: -1 });
+            let hb = hold_back(lines, l as usize);
+            let (mut at, mut stretch_end) = (entry - hb, 0.0f32);
+            // T-7106: a double-track delay out of a turning end runs off over the section past CLEAR_OUT_M (200 m, matching terminalBays.ts) so the train frees the turning place at full speed
+            if !single && !ls.carries_on[prev] && profile::hold_stop(&run.stop_s, &run.jump, at) == Some(0) {
+                if let Some(n0) = ls.stop_node(r as usize, 0) {
+                    const CLEAR_OUT_M: f64 = 200.0;
+                    let start = (entry + hb).max(run.stop_s[0] + platform_clear(net, n0, ls.train_len) + CLEAR_OUT_M);
+                    if exit > start + 1.0 {
+                        at = start;
+                        stretch_end = exit as f32;
+                    }
+                }
+            }
+            users.push(User { line: l, run: r, owner: true, occ: occ_s, at, stop: -1, end: stretch_end });
             u = ue;
         }
         let kf = cap.keys.len() as u32;
@@ -606,6 +621,11 @@ fn build_sections(net: &Network, lines: &[LineSvc], cand: &[u32], in_k: &dyn Fn(
         push_res(cap, kind, x, y, node, first_edge, &users, Tag::Section { first: kf, count: (cap.keys.len() as u32) - kf });
         g = end;
     }
+}
+
+/// Clearance (m) from a station's stop point so a turning train stands clear of the platform.
+fn platform_clear(net: &Network, n: u32, train_len: f64) -> f64 {
+    (net.platform_len(n) as f64).max(train_len) + HOLD_MARGIN_M
 }
 
 /// Active station capacity follows constructed track; planned extensions cannot add platforms.
@@ -660,7 +680,7 @@ fn build_nodes(net: &Network, lines: &[LineSvc], cand: &[u32], in_n: &dyn Fn(u32
                     let stand = run.stop_at(k).map(|(_, offset)| offset)
                         .or_else(|| run.ends.iter().find(|x| x.0 as usize == k && !x.3 && !run.shunts.contains(&x.0)).map(|x| x.1));
                     if let Some(stand) = stand {
-                        let at = stand - (net.platform_len(n) as f64).max(ls.train_len) - HOLD_MARGIN_M;
+                        let at = stand - platform_clear(net, n, ls.train_len);
                         turn_at(net, n, l, r as u8, at, Some(run.segs[k - 1]), None, ls.running, true, &mut term);
                     }
                     continue;
@@ -668,9 +688,7 @@ fn build_nodes(net: &Network, lines: &[LineSvc], cand: &[u32], in_n: &dyn Fn(u32
                 let side_in = net.d_arrive_side(run.segs[k - 1]).unwrap_or(0);
                 // T-3332: the track beside a one-track station's platform is plain track
                 if let Some(sp) = net.stop_point_as(n, side_in, net.d_track(run.segs[k - 1].edge()), ls.running) {
-                    // T-3972: a stopping train holds its own platform track; one that does not stop runs past on
-                    // another track its way where one parts from its own and meets it again (passing tracks,
-                    // `overtake::passing_at`), else through the platform track
+                    // Each train holds the platform track it arrives on, for its stop or for PASSING_S passing.
                     let end_back = run.end_back.filter(|&(ek, _)| ek as usize == k);
                     let (stop, at, occ) = match run.stop_at(k) {
                         Some((j, offset)) => (j as i32, offset, dwell + net.node_margin_s(n as u32)),
@@ -679,9 +697,7 @@ fn build_nodes(net: &Network, lines: &[LineSvc], cand: &[u32], in_n: &dyn Fn(u32
                             None => (-1, hold_at(k), PASSING_S),
                         },
                     };
-                    if stop >= 0 || end_back.is_some() || !overtake::passing_at(net, n, run.segs[k - 1]) {
-                        plat.push((n, sp.key, l as u32, r as u8, stop, at, occ));
-                    }
+                    plat.push((n, sp.key, l as u32, r as u8, stop, at, occ));
                 }
                 if net.port_count(n) >= 3 && !net.node_flying[n as usize] {
                     let (pa, pb) = net.d_move_at(n, run.segs[k - 1], run.segs[k]);
@@ -701,7 +717,7 @@ fn build_nodes(net: &Network, lines: &[LineSvc], cand: &[u32], in_n: &dyn Fn(u32
                     moves.push((n, pa, pb, l as u32, r as u8, at));
                 }
             } else if in_n(n) {
-                let at = run.stop_s.last().unwrap() - (net.platform_len(n) as f64).max(ls.train_len) - HOLD_MARGIN_M;
+                let at = run.stop_s.last().unwrap() - platform_clear(net, n, ls.train_len);
                 turn_at(net, n, l, r as u8, at, run.segs.last().copied(), ls.ends[r].alt.map(|a| a.alt_track), ls.running, false, &mut term);
             }
         }
@@ -710,7 +726,7 @@ fn build_nodes(net: &Network, lines: &[LineSvc], cand: &[u32], in_n: &dyn Fn(u32
     let mut i = 0;
     while i < plat.len() {
         let end = plat[i..].partition_point(|x| (x.0, x.1) == (plat[i].0, plat[i].1)) + i;
-        let users: Vec<User> = plat[i..end].iter().map(|x| User { line: x.2, run: x.3, owner: true, occ: x.6, at: x.5, stop: x.4 }).collect();
+        let users: Vec<User> = plat[i..end].iter().map(|x| User { line: x.2, run: x.3, owner: true, occ: x.6, at: x.5, stop: x.4, end: 0.0 }).collect();
         let n = plat[i].0 as usize;
         push_res(cap, ResKind::Platform, net.node_x[n], net.node_y[n], n as u32, u32::MAX, &users, Tag::Node);
         i = end;
@@ -732,7 +748,7 @@ fn build_nodes(net: &Network, lines: &[LineSvc], cand: &[u32], in_n: &dyn Fn(u32
                 let mut occ = upgrades::pooled_turn_s(net.line_turn[t.1 as usize] as f64, TERMINUS_MARGIN_S, places as f64);
                 if here.iter().any(|x| x.2 != t.1 && (t.4 & (1u32 << x.1)) != 0) { occ += CROSS_TURN_S; cross = true; }
                 if t.5 { occ /= at.iter().filter(|u| u.1 == t.1 && u.5).count() as f64; }
-                users.push(User { line: t.1, run: t.2, owner: true, occ, at: t.3, stop: -1 });
+                users.push(User { line: t.1, run: t.2, owner: true, occ, at: t.3, stop: -1, end: 0.0 });
             }
             push_res(cap, ResKind::Terminus, net.node_x[n as usize], net.node_y[n as usize], n, u32::MAX, &users, Tag::Terminus { cross });
         };
@@ -761,14 +777,54 @@ fn build_nodes(net: &Network, lines: &[LineSvc], cand: &[u32], in_n: &dyn Fn(u32
             users.clear();
             for m in at_node {
                 if (m.1, m.2) == (pa, pb) {
-                    users.push(User { line: m.3, run: m.4, owner: true, occ: conflict, at: m.5, stop: -1 });
+                    users.push(User { line: m.3, run: m.4, owner: true, occ: conflict, at: m.5, stop: -1, end: 0.0 });
                 } else if crosses(m) {
-                    users.push(User { line: m.3, run: m.4, owner: false, occ: conflict, at: m.5, stop: -1 });
+                    users.push(User { line: m.3, run: m.4, owner: false, occ: conflict, at: m.5, stop: -1, end: 0.0 });
                 }
             }
             push_res(cap, ResKind::Junction, net.node_x[n as usize], net.node_y[n as usize], n, u32::MAX, &users, Tag::Node);
         }
         i = end;
+    }
+}
+
+/// Push `ResKind::Crossing` resources for one side of a flat crossing or crossover diamond.
+#[allow(clippy::too_many_arguments)]
+fn push_crossing_tracks(
+    net: &Network, lines: &[LineSvc], on_edge: &[PieceUse],
+    own: u32, s_own: f64, own_track: Option<u32>,
+    other: u32, s_other: f64, other_track: Option<u32>,
+    xy: (f64, f64), users: &mut Vec<User>, cap: &mut Capacity,
+) {
+    let on = |e: u32| &on_edge[on_edge.partition_point(|o| o.0 < e)..on_edge.partition_point(|o| o.0 <= e)];
+    // T-4032: of a track cut inside its piece, only the part the crossing lies on
+    let along = |o: &PieceUse, s: f64| lines[o.2 as usize].runs[o.3 as usize].along(net, o.4 as usize, s);
+    // T-3032: a tram yields to a train at a flat crossing; the train's resource is not loaded by trams
+    let (fam_own, fam_other) = (net.edge_kind[own as usize].spec().family, net.edge_kind[other as usize].spec().family);
+    if fam_own == 0 && fam_other != 0 { return; }
+    let yields = fam_own != 0 && fam_other == 0;
+    let (conflict, other_conflict) = (net.edge_conflict_s(own), net.edge_conflict_s(other));
+    // T-1805: a crossing no train runs over the other way holds nothing
+    if !on(other).iter().any(|o| other_track.is_none_or(|t| o.5 == t) && along(o, s_other).is_some()) { return; }
+    // T-4875: one resource per track and direction
+    let tracks: Vec<u32> = match own_track {
+        Some(t) => vec![t],
+        None => { let mut v: Vec<u32> = on(own).iter().map(|o| o.5).collect(); v.sort_unstable(); v.dedup(); v }
+    };
+    for dir in 0..2 {
+        for &t in &tracks {
+            users.clear();
+            for o in on(own).iter().filter(|o| o.1 == dir && o.5 == t) {
+                let Some(a) = along(o, s_own) else { continue };
+                let at = lines[o.2 as usize].runs[o.3 as usize].seg_off[o.4 as usize] + a - hold_back(lines, o.2 as usize);
+                users.push(User { line: o.2, run: o.3, owner: true, occ: conflict, at, stop: -1, end: 0.0 });
+            }
+            if users.is_empty() { continue; }
+            for o in on(other).iter().filter(|o| other_track.is_none_or(|ot| o.5 == ot) && along(o, s_other).is_some()) {
+                users.push(User { line: o.2, run: o.3, owner: false, occ: other_conflict, at: 0.0, stop: -1, end: 0.0 });
+            }
+            push_res(cap, ResKind::Crossing, xy.0, xy.1, u32::MAX, own, users, Tag::Crossing { other, yields });
+        }
     }
 }
 
@@ -778,52 +834,11 @@ fn build_nodes(net: &Network, lines: &[LineSvc], cand: &[u32], in_n: &dyn Fn(u32
 /// both edges of those crossings.
 fn build_crossings(net: &Network, lines: &[LineSvc], cand: &[u32], sel: &dyn Fn(&Crossing) -> bool, cap: &mut Capacity) {
     let on_edge = piece_users(net, lines, cand);
-    let on = |e: u32| &on_edge[on_edge.partition_point(|o| o.0 < e)..on_edge.partition_point(|o| o.0 <= e)];
     let mut users = vec![];
     for c in &net.crossings {
-        if !matches!(c.kind, CrossKind::Flat(_)) || !sel(c) {
-            continue;
-        }
+        if !matches!(c.kind, CrossKind::Flat(_)) || !sel(c) { continue; }
         for (own, s_own, other, s_other) in [(c.e1, c.s1, c.e2, c.s2), (c.e2, c.s2, c.e1, c.s1)] {
-            // T-4032: of a track cut inside its piece, only the part the crossing lies on
-            let along = |o: &PieceUse, s: f64| lines[o.2 as usize].runs[o.3 as usize].along(net, o.4 as usize, s);
-            // T-3032: a tram yields to a train at a flat crossing. The train's resource is not loaded by
-            // trams (none is built if only trams cross it); the tram's is loaded by every train pass at
-            // the train's own figure, on top of its own passes at the tram's.
-            let (fam_own, fam_other) = (net.edge_kind[own as usize].spec().family, net.edge_kind[other as usize].spec().family);
-            if fam_own == 0 && fam_other != 0 {
-                continue;
-            }
-            let yields = fam_own != 0 && fam_other == 0;
-            let (conflict, other_conflict) = (net.edge_conflict_s(own), net.edge_conflict_s(other));
-            // T-1805: a crossing no train runs over the other way holds nothing (blueprint, or
-            // constructed track no line uses); the lines on its own track already share their section
-            if !on(other).iter().any(|o| along(o, s_other).is_some()) {
-                continue;
-            }
-            // T-4875: one resource per track and direction, as two pieces side by side have (a track is the unit, not
-            // the piece it is drawn in)
-            let mut tracks: Vec<u32> = on(own).iter().map(|o| o.5).collect();
-            tracks.sort_unstable();
-            tracks.dedup();
-            for dir in 0..2 {
-                for &t in &tracks {
-                    users.clear();
-                    for o in on(own).iter().filter(|o| o.1 == dir && o.5 == t) {
-                        let Some(a) = along(o, s_own) else { continue };
-                        let run = &lines[o.2 as usize].runs[o.3 as usize];
-                        let at = run.seg_off[o.4 as usize] + a - hold_back(lines, o.2 as usize);
-                        users.push(User { line: o.2, run: o.3, owner: true, occ: conflict, at, stop: -1 });
-                    }
-                    if users.is_empty() {
-                        continue;
-                    }
-                    for o in on(other).iter().filter(|o| along(o, s_other).is_some()) {
-                        users.push(User { line: o.2, run: o.3, owner: false, occ: other_conflict, at: 0.0, stop: -1 });
-                    }
-                    push_res(cap, ResKind::Crossing, c.x, c.y, u32::MAX, own, &users, Tag::Crossing { other, yields });
-                }
-            }
+            push_crossing_tracks(net, lines, &on_edge, own, s_own, None, other, s_other, None, (c.x, c.y), &mut users, cap);
         }
     }
 }
@@ -930,17 +945,18 @@ pub fn crossover_diamonds(net: &Network) -> Vec<CrossoverDiamond> {
         }
     }
 
-    // 2. Scissors crossings between pairs of crossovers sharing at least one host piece
+    // 2. Scissors crossings between pairs of crossovers sharing at least one host piece window
     for i in 0..xovers.len() {
         let c1 = &xovers[i];
         for c2 in &xovers[i + 1..] {
-            let shared = c1.spans.iter().find_map(|h1| c2.spans.iter().find(|h2| h2.piece == h1.piece).map(|h2| (h1, h2)));
-            let Some((h1, h2)) = shared else { continue };
+            let Some((h1, h2)) = c1.spans.iter().find_map(|h1| {
+                c2.spans.iter().find(|h2| h2.piece == h1.piece && h1.lo < h2.hi && h2.lo < h1.hi).map(|h2| (h1, h2))
+            }) else { continue };
             let same_dir = h1.same_dir == h2.same_dir;
-            let c2_start = if same_dir { h1.s0 - h2.s0 } else { h1.s0 - (c2.chain_len - h2.s1) };
+            let shift = if h1.same_dir { h2.lo - h1.lo } else { h1.hi - h2.hi };
+            let c2_start = (if same_dir { h1.s0 - h2.s0 } else { h1.s0 - (c2.chain_len - h2.s1) }) + shift;
             let c2_end = c2_start + c2.chain_len;
-            let a = 0.0_f64.max(c2_start);
-            let b = c1.chain_len.min(c2_end);
+            let (a, b) = (0.0_f64.max(c2_start), c1.chain_len.min(c2_end));
             if b - a <= 1.0 {
                 continue;
             }
@@ -950,8 +966,7 @@ pub fn crossover_diamonds(net: &Network) -> Vec<CrossoverDiamond> {
                 let raw = c2.off_a + (c2.off_b - c2.off_a) * smooth_unit(s2_of(s) / c2.chain_len);
                 if same_dir { raw } else { -raw }
             };
-            let da = off1(a) - off2(a);
-            let db = off1(b) - off2(b);
+            let (da, db) = (off1(a) - off2(a), off1(b) - off2(b));
             if da * db >= -0.25 {
                 continue;
             }
@@ -962,10 +977,7 @@ pub fn crossover_diamonds(net: &Network) -> Vec<CrossoverDiamond> {
                 if (da > 0.0) == (dm > 0.0) { lo = mid; } else { hi = mid; }
             }
             let sc = 0.5 * (lo + hi);
-            let u1 = (sc / c1.chain_len).clamp(0.0, 1.0);
-            let u2 = (s2_of(sc) / c2.chain_len).clamp(0.0, 1.0);
-            let s1 = u1 * c1.e_len;
-            let s2 = u2 * c2.e_len;
+            let (s1, s2) = ((sc / c1.chain_len).clamp(0.0, 1.0) * c1.e_len, (s2_of(sc) / c2.chain_len).clamp(0.0, 1.0) * c2.e_len);
             let (x, y, level) = point_at(c1.e, s1, off1(sc));
             out.push(CrossoverDiamond { e1: c1.e, s1, track1: c1.track, e2: c2.e, s2, track2: c2.track, x, y, level });
         }
@@ -973,11 +985,10 @@ pub fn crossover_diamonds(net: &Network) -> Vec<CrossoverDiamond> {
     out
 }
 
-/// Whether rail line `l` is actively running (constructed, ok, non-bus, with tph > 0 in some slot).
+/// Whether rail line `l` is actively running (constructed, ok, not broken, non-bus, with tph > 0 in some slot).
 pub fn line_active_rail(net: &Network, l: usize, ls: &LineSvc) -> bool {
-    ls.ok
-        && ls.running
-        && !ls.is_bus()
+    ls.ok && ls.running && !ls.is_bus()
+        && !net.line_broken.get(l).copied().unwrap_or(false)
         && (net.line_tph.get(l).is_some_and(|t| t.iter().any(|&v| v > 0.0))
             || net.line_tph_rest.get(l).is_some_and(|t| t.iter().any(|&v| v > 0.0)))
 }
@@ -1040,42 +1051,14 @@ fn build_crossover_diamonds(
     cap: &mut Capacity,
 ) {
     let on_edge = piece_users(net, lines, cand);
-    let on = |e: u32| &on_edge[on_edge.partition_point(|o| o.0 < e)..on_edge.partition_point(|o| o.0 <= e)];
     let mut users = vec![];
     for d in diamonds {
-        if !sel(d) {
-            continue;
-        }
+        if !sel(d) { continue; }
         for (own, s_own, t_own, other, s_other, t_other) in [
             (d.e1, d.s1, d.track1.0, d.e2, d.s2, d.track2.0),
             (d.e2, d.s2, d.track2.0, d.e1, d.s1, d.track1.0),
         ] {
-            let along = |o: &PieceUse, s: f64| lines[o.2 as usize].runs[o.3 as usize].along(net, o.4 as usize, s);
-            let (fam_own, fam_other) = (net.edge_kind[own as usize].spec().family, net.edge_kind[other as usize].spec().family);
-            if fam_own == 0 && fam_other != 0 {
-                continue;
-            }
-            let yields = fam_own != 0 && fam_other == 0;
-            let (conflict, other_conflict) = (net.edge_conflict_s(own), net.edge_conflict_s(other));
-            if !on(other).iter().any(|o| o.5 == t_other && along(o, s_other).is_some()) {
-                continue;
-            }
-            for dir in 0..2 {
-                users.clear();
-                for o in on(own).iter().filter(|o| o.1 == dir && o.5 == t_own) {
-                    let Some(a) = along(o, s_own) else { continue };
-                    let run = &lines[o.2 as usize].runs[o.3 as usize];
-                    let at = run.seg_off[o.4 as usize] + a - hold_back(lines, o.2 as usize);
-                    users.push(User { line: o.2, run: o.3, owner: true, occ: conflict, at, stop: -1 });
-                }
-                if users.is_empty() {
-                    continue;
-                }
-                for o in on(other).iter().filter(|o| o.5 == t_other && along(o, s_other).is_some()) {
-                    users.push(User { line: o.2, run: o.3, owner: false, occ: other_conflict, at: 0.0, stop: -1 });
-                }
-                push_res(cap, ResKind::Crossing, d.x, d.y, u32::MAX, own, &users, Tag::Crossing { other, yields });
-            }
+            push_crossing_tracks(net, lines, &on_edge, own, s_own, Some(t_own), other, s_other, Some(t_other), (d.x, d.y), &mut users, cap);
         }
     }
 }
@@ -1417,7 +1400,7 @@ fn build_follow(net: &Network, lines: &[LineSvc], owners: &[u32], cap: &mut Capa
                 // that differ by too little to tell apart
                 let one = stretches[g..end].iter().all(|s| s.line == stretches[g].line);
                 users.clear();
-                users.push(User { line: f, run: fr as u8, owner: true, occ: b, at: a, stop: -1 });
+                users.push(User { line: f, run: fr as u8, owner: true, occ: b, at: a, stop: -1, end: 0.0 });
                 users.extend(stretches[g..end].iter().map(|s| {
                     let stop = if s.plan.is_some() {
                         FOLLOW_PASSING
@@ -1426,7 +1409,7 @@ fn build_follow(net: &Network, lines: &[LineSvc], owners: &[u32], cap: &mut Capa
                     } else {
                         -1
                     };
-                    User { line: s.line, run: s.run, owner: false, occ: s.longer, at: s.spacing, stop }
+                    User { line: s.line, run: s.run, owner: false, occ: s.longer, at: s.spacing, stop, end: 0.0 }
                 }));
                 let plans: Vec<Arc<Plan>> = stretches[g..end].iter_mut().filter_map(|s| s.plan.take()).map(Arc::new).collect();
                 let mid = run.nodes[(stretches[g].i0 + hi + 1) / 2] as usize;
@@ -1435,8 +1418,8 @@ fn build_follow(net: &Network, lines: &[LineSvc], owners: &[u32], cap: &mut Capa
                 for p in &plans {
                     for (k, pt) in p.points.iter().enumerate().filter(|x| x.1.passing) {
                         let us = [
-                            User { line: p.slow.0, run: p.slow.1, owner: true, occ: 0.0, at: pt.at, stop: pt.stop },
-                            User { line: f, run: fr as u8, owner: false, occ: 0.0, at: 0.0, stop: -1 },
+                            User { line: p.slow.0, run: p.slow.1, owner: true, occ: 0.0, at: pt.at, stop: pt.stop, end: 0.0 },
+                            User { line: f, run: fr as u8, owner: false, occ: 0.0, at: 0.0, stop: -1, end: 0.0 },
                         ];
                         let n = pt.node as usize;
                         push_res(cap, ResKind::Wait, net.node_x[n], net.node_y[n], pt.node, u32::MAX, &us, Tag::Wait { line: f, point: k as u16 });
@@ -2086,7 +2069,8 @@ pub fn holds_with(cap: &Capacity, delay: &[[f64; SLOTS]], lines: &[LineSvc], wan
                 } else if u.stop >= 0 {
                     out[u.line as usize][u.run as usize][lev].1[u.stop as usize] += d;
                 } else {
-                    out[u.line as usize][u.run as usize][lev].0.push(Hold { s: u.at, delay: d, span: 0.0 });
+                    let span = if u.end > 0.0 { (u.end as f64 - u.at).max(0.0) } else { 0.0 };
+                    out[u.line as usize][u.run as usize][lev].0.push(Hold { s: u.at, delay: d, span });
                 }
             }
         }

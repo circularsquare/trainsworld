@@ -165,7 +165,7 @@ export function withoutPicked(p: BpPicked, out: BpPicked): BpPicked {
 }
 
 type Adj = Map<number, TrackEdge[]>;
-function adjacency(edges: TrackEdge[]): Adj {
+export function adjacency(edges: TrackEdge[]): Adj {
   const adj: Adj = new Map();
   for (const e of edges) for (const n of [e.a, e.b]) {
     const l = adj.get(n);
@@ -324,11 +324,10 @@ export function limitPieces(p: BpPicked): TrackEdge[] {
   return (world.peek()?.edges ?? []).filter((e) => picked.has(e.id));
 }
 
-/** T-3101, T-6135: the one-way switch for picked single-track pieces: all one way gives them back both ways
- * (or the way their run takes), else those not yet one way take the way their one-way neighbours agree on (R65).
- * One confirmation, one undo. */
+/** T-3101, T-6135, T-7128: the one-way switch for picked single-track pieces: all one way sets them both ways (3),
+ * else those not yet one way take the way their one-way neighbours agree on (R65). One confirmation, one undo. */
 export async function oneWayPicked(pieces: readonly TrackEdge[]) {
-  if (pieces.every((e) => e.oneWay)) return setOneWays(pieces.map((e) => ({ edge: e.id, dir: e.autoWay ? 3 : 0 })), false, true);
+  if (pieces.every((e) => e.oneWay)) return setOneWays(pieces.map((e) => ({ edge: e.id, dir: 3 })), false, true);
   const twoWay = pieces.filter((e) => !e.oneWay);
   if (!twoWay.length) return;
   const ways = await queryClock({ what: "agreedWays", edges: twoWay.map((e) => e.id), slots: twoWay.map(() => 0) });
@@ -689,23 +688,88 @@ effect(() => {
 });
 /** T-3746: the one piece of track the pick is, or null; T-3950: or one place's tracks, a piece from each slot of one
  * bundle (4 tracks picked whole), its first piece then. */
-function onePlace(p: BpPicked): number | null {
+export function onePlace(p: BpPicked): number | null {
   if (p.stations.length || !p.edges.length) return null;
   if (p.edges.length === 1) return p.edges[0];
   const w = world.peek();
-  const rows = p.edges.map((id) => w?.edges.find((e) => e.id === id));
-  const b = rows[0]?.bundle;
-  const slots = new Set(rows.map((e) => (e?.bundle === b ? e?.slot : undefined)));
-  return b && !slots.has(undefined) && slots.size === rows.length ? p.edges[0] : null;
+  if (!w) return null;
+  const b = edgeOf(w, p.edges[0])?.bundle;
+  if (!b) return null;
+  const slots = new Set<number>();
+  for (const id of p.edges) {
+    const e = edgeOf(w, id);
+    if (!e || e.bundle !== b || e.slot === undefined || slots.has(e.slot)) return null;
+    slots.add(e.slot);
+  }
+  return p.edges[0];
 }
 
-/** T-3956: the pieces of the one place the pick is at (its whole there when narrowed to one track), or null. */
-export function pickPlace(p: BpPicked): number[] | null {
+/** T-7157: the picked pieces with `p.edges[0]` first when they form one unbranched stretch (pieces running through
+ * each shared node, node degree at most two, all connected, no station and no busway, excluding multi-piece bundles),
+ * or null. */
+export function pickStretch(p: BpPicked): number[] | null {
+  if (p.stations.length || !p.edges.length) return null;
+  if (p.edges.length > 1 && onePlace(p) !== null) return null;
+  const w = world.peek();
+  if (!w) return null;
+  const rows: TrackEdge[] = [];
+  const seen = new Set<number>();
+  for (const id of p.edges) {
+    if (seen.has(id)) continue;
+    const e = edgeOf(w, id);
+    if (!e || e.kind === 4) return null;
+    seen.add(id);
+    rows.push(e);
+  }
+  if (!rows.length) return null;
+  if (rows.length === 1) return [rows[0].id];
+  const atNode = new Map<number, number[]>();
+  for (let i = 0; i < rows.length; i++) {
+    const { a, b } = rows[i];
+    if (a === b) return null;
+    for (const n of [a, b]) {
+      let list = atNode.get(n);
+      if (!list) atNode.set(n, (list = []));
+      if (list.length >= 2) return null;
+      list.push(i);
+    }
+  }
+  for (const [n, list] of atNode) {
+    if (list.length === 2) {
+      const e = rows[list[0]], q = rows[list[1]];
+      if (!carriesOn(e.id, e.b === n, q.id, q.b === n)) return null;
+    }
+  }
+  const visited = new Uint8Array(rows.length);
+  const stack = [0];
+  visited[0] = 1;
+  let count = 0;
+  while (stack.length) {
+    const i = stack.pop()!;
+    count++;
+    const { a, b } = rows[i];
+    for (const n of [a, b]) {
+      for (const j of atNode.get(n)!) {
+        if (!visited[j]) {
+          visited[j] = 1;
+          stack.push(j);
+        }
+      }
+    }
+  }
+  return count === rows.length ? rows.map((e) => e.id) : null;
+}
+
+/** T-3956: the pieces of the one place the pick is at (its whole there when narrowed to one track), or `[first]` for
+ * a whole pick that forms one unbranched stretch (T-7157), or null. */
+export function pickPlace(p: BpPicked, knownOne?: number | null, knownStretch?: number[] | null): number[] | null {
   // (a traced track: the place at its first piece)
   const one = pickedTrack(p);
   if (one) return pickAt(one.edge, null);
-  const first = onePlace(p);
-  return first === null ? null : p.edges.length === 1 ? pickAt(first, null) : p.edges;
+  const first = knownOne !== undefined ? knownOne : onePlace(p);
+  if (first !== null) return p.edges.length === 1 ? pickAt(first, null) : p.edges;
+  const stretch = knownStretch !== undefined ? knownStretch : pickStretch(p);
+  return stretch ? [stretch[0]] : null;
 }
 
 /** T-3746: the panel's selection for the pick while plain selecting: one piece of track opens its track panel

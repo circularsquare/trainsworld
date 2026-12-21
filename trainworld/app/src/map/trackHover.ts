@@ -21,6 +21,7 @@ import { edgeOf } from "../game/worldDiff";
 import { timed } from "../game/stepTimes";
 import { hoverAt } from "./demandHover";
 import { restHolds } from "./hoverRest";
+import { reachOn } from "./trackReach";
 import { markAt, markTip } from "./gradeMarks";
 import { hoverHeld } from "../game/blurHold";
 import { live } from "./live";
@@ -29,7 +30,7 @@ import { circleTip, stationTip, trainTip, upgradeTip, type TipLine } from "./net
 import { busLineTip, busStopTip } from "./busLayer";
 import { busPlaceOf } from "../game/busLinks";
 import type { Overlay } from "./overlay";
-import { lineSlop2, pick, SLOP_PX, topSeg } from "./pick";
+import { hoverPick, lineSlop2, SLOP_PX, topSeg } from "./pick";
 import { tracksAt, trackUnder } from "./trackPick";
 import { nearestPoint } from "./trackStrokes";
 import { fractionAlong } from "./stationSnap";
@@ -48,7 +49,7 @@ import type { CrowdedStretch } from "../game/boarding";
 import { loadText } from "../game/today";
 import { t, tNumber, tRich, type MessageKey } from "../i18n";
 import type { ComponentChild } from "preact";
-import { chip, kids, elevationFact, factRow, lineBullet, lineBullets, speedFact, trackCountIcon, trainSpeedFact, wayArrow } from "./trackTagRows";
+import { chip, kids, elevationFact, factRow, lineBullets, lineNameRow, speedFact, trackCountIcon, trainSpeedFact, wayArrow } from "./trackTagRows";
 import { stretchLoad, tripsLanded } from "./stretchLoad";
 import { crowdColour, profitColour } from "../game/palette";
 import { directionRgb } from "./directionColour";
@@ -129,11 +130,7 @@ function lineTip(n: NetworkBuffers, w: WorldView | null, dv: DemandView | null, 
 }
 
 /** T-2007: a line's bullet, then its name, on one row. */
-function named(l: LineInput): HTMLDivElement {
-  const d = factRow(lineBullet(l), Object.assign(document.createElement("span"), { textContent: l.name }));
-  d.style.gap = "5px";
-  return d;
-}
+const named = (l: LineInput): HTMLDivElement => lineNameRow(l);
 
 /** A running bus or ferry line's rows on the stretch between its stops under the pointer, as a rail
  * line's tag and the track's say them: in Profit the stretch's money first (`profitRows`), then its
@@ -183,7 +180,7 @@ export function trackTip(ov: Overlay, px: number, py: number, zoom = 12, out?: {
   }
   // a build tool is about the track: no train under the pointer, a search through every train on
   // each pointer move (T-1394)
-  const hit = pick(ov, px, py, d.trains && !isBuildTool(tool.peek()));
+  const hit = hoverPick(ov, px, py, d.trains && !isBuildTool(tool.peek()));
   if (w && hit?.kind === "train") return trainTip(ov, w, hit.line, hit.profile, hit.dep);
   // T-2218: a station building's floor where no box or car park is (pick gives its complex)
   const floor = hit?.kind === "station" && floorAt(ov, px, py);
@@ -291,6 +288,7 @@ function profitRows(ov: Overlay, edge: number, px: number, py: number, vehicles:
   const s = sm.stretchAt(edge, e && pts && at ? fractionAlong(pts, at[0], at[1]) * e.lengthM : 0);
   if (!s) return [];
   if (s.bare) return [t("trackHover.noVehicles", { vehicles }), moneyRow("trackHover.upkeepDay", -s.upkeep)];
+  if (!s.fares && !s.running && !s.upkeep) return [];
   return stretchMoneyRows(s, vehicles);
 }
 
@@ -453,7 +451,7 @@ export function startTrackHover(map: MlMap, ov: Overlay) {
    * tool only: a build tool's ghost is what matters there (T-730). */
   const tipAt = (px: number, py: number): TipLine[] | null => {
     const t = tool.peek();
-    if (ask.peek()) return null;
+    if (ask.peek() || reachOn.peek()) return null;
     const gap = live.tools?.routeMarks?.hoverAt(px, py);
     if (gap) {
       setPointerNet(null);
@@ -537,6 +535,7 @@ export function startTrackHover(map: MlMap, ov: Overlay) {
     purposeFilter.value;
     selection.value;
     tool.value;
+    reachOn.value;
     ask.value;
     clock.minute.value; // trains move and crowds change under a resting pointer (T-194)
     tripsLanded.value;

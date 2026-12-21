@@ -119,6 +119,11 @@ class CodexAgentTests(unittest.TestCase):
 
     def test_codex_rules_allows_trusted_entry_points_and_forbids_denies(self):
         rules = worker_allowlist.codex_rules("t6231")
+        for sep in ("/", "\\"):
+            for command in ("powershell -NoProfile -ExecutionPolicy Bypass -File trainworld/tools/ops/bench_hold.ps1",
+                            "node trainworld/checks/agent-tree.mjs restore t6231"):
+                pattern = json.dumps(command.replace("/", sep).split())
+                self.assertIn(f'prefix_rule(pattern={pattern}, decision="allow")', rules)
         self.assertIn(
             'prefix_rule(pattern=["venv/Scripts/python.exe", "trainworld/tools/agent_cargo.py"], decision="allow")',
             rules,
@@ -216,7 +221,8 @@ class CodexAgentTests(unittest.TestCase):
         self.assertIn('sandbox_mode="read-only"', wrapup)
         self.assertNotIn('default_permissions="astra"', wrapup)
 
-    def test_resumed_worker_delivers_a_late_message_in_the_same_thread(self):
+    @mock.patch.object(gemini_agent.brief, "closing_lines", return_value=["Run the checks"])
+    def test_resumed_worker_delivers_a_late_message_in_the_same_thread(self, closing):
         _make_fake_tree(self.maps, "demo")
         run = codex_agent.runs_dir() / "demo-1"
         run.mkdir(parents=True)

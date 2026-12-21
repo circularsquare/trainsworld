@@ -54,7 +54,13 @@ function hsrShare(a: TrackApi, line: number): number {
   return all > 0 ? fast / all : 0;
 }
 
-export type Applied = { r: number; noop?: boolean; dirty?: boolean; line?: number; node?: number; skipped?: number; charge?: number; trainCharge?: number; why?: string[]; /** T-1447 */ pasted?: number[]; /** T-5054 */ crossovers?: CrossoverFinalize; /** T-5223 */ autoSpaceWhy?: string };
+export type Applied = { r: number; noop?: boolean; dirty?: boolean; line?: number; node?: number; stations?: number[]; skipped?: number; charge?: number; trainCharge?: number; why?: string[]; /** T-1447 */ pasted?: number[]; /** T-5054 */ crossovers?: CrossoverFinalize; /** T-5223 */ autoSpaceWhy?: string; /** T-7163 */ clickTier?: [number, number] };
+
+function withClickTier(a: TrackApi, out: Applied): Applied {
+  if (out.r !== 0) return out;
+  const t = a.last_click_tier();
+  return t.length >= 2 && t[0] >= 0 ? { ...out, clickTier: [t[0], t[1]] } : out;
+}
 
 /** T-3321, T-5439: a picked blueprint change (level, type, track count) and why the pieces it left out stayed, for
  * the notice (`sayPicked` in game/blueprintPick.ts). */
@@ -237,22 +243,26 @@ function applyInner(op: EditOp): Applied {
       return { r: a.set_flying(op.node, op.flying) };
     case "stationUpgrade":
       return { r: a.set_station_upgrade(new Uint32Array(op.nodes), op.bit, op.on) };
-    case "addStation":
+    case "addStation": {
       a.set_station_one(op.at.one ? new Float64Array([op.at.one.x, op.at.one.y]) : new Float64Array(0));
       // T-3963: the station tool's template and pointer
-      if (op.at.pick && op.at.kind === "node") return { r: a.add_station_as(1, op.at.node, 0, 0, op.platform, op.name, op.at.pick.template, op.at.pick.count, op.at.pick.x, op.at.pick.y) };
-      if (op.at.pick && op.at.kind === "edge") return { r: a.add_station_as(STATION_KIND, op.at.edge, op.at.x, op.at.y, op.platform, op.name, op.at.pick.template, op.at.pick.count, op.at.pick.x, op.at.pick.y) };
-      return op.at.kind === "node"
-        ? { r: a.add_station(1, op.at.node, 0, 0, op.platform, op.name) }
-        : op.at.kind === "edge"
-          ? { r: a.add_station(STATION_KIND, op.at.edge, op.at.x, op.at.y, op.platform, op.name) }
-          : (a.set_route_kind(op.at.tram ? 3 : 0), a.set_route_hsr(!!op.at.hsr), { r: a.add_free_station(freeEnds(op.at), op.at.tracks, op.platform, op.name) });
+      const r = op.at.pick && op.at.kind === "node"
+        ? a.add_station_as(1, op.at.node, 0, 0, op.platform, op.name, op.at.pick.template, op.at.pick.count, op.at.pick.x, op.at.pick.y)
+        : op.at.pick && op.at.kind === "edge"
+          ? a.add_station_as(STATION_KIND, op.at.edge, op.at.x, op.at.y, op.platform, op.name, op.at.pick.template, op.at.pick.count, op.at.pick.x, op.at.pick.y)
+          : op.at.kind === "node"
+            ? a.add_station(1, op.at.node, 0, 0, op.platform, op.name)
+            : op.at.kind === "edge"
+              ? a.add_station(STATION_KIND, op.at.edge, op.at.x, op.at.y, op.platform, op.name)
+              : (a.set_route_kind(op.at.tram ? 3 : 0), a.set_route_hsr(!!op.at.hsr), a.add_free_station(freeEnds(op.at), op.at.tracks, op.platform, op.name));
+      return { r, stations: r === 0 ? [...a.last_stations()] : undefined };
+    }
     case "addPort":
       return { r: a.add_port(op.x, op.y, op.bx, op.by, op.name) };
     case "addBrtStation":
       return { r: a.add_brt_station(op.x, op.y, op.heading, op.name) };
     case "addTrack":
-      return { r: a.add_track(new Uint32Array(op.edges), op.side) };
+      return { r: op.station !== undefined ? a.add_platform_track(op.station, op.side) : a.add_track(new Uint32Array(op.edges), op.side) };
     case "oneWay":
       return { r: a.set_edges_oneway(new Uint32Array([op.edge]), new Uint8Array([op.dir])) };
     case "oneWays":
@@ -456,12 +466,11 @@ function applyInner(op: EditOp): Applied {
       const out = op.autoFast ? withAutoFast(a, op.line, set) : { r: set() };
       if (op.op === "toggleStops" && out.r === FOLD_SPLIT) return out;
       if (op.op === "toggleStops" && out.r === STOP_NOOP) return { r: 0, noop: true };
-      return out.r === 2 || (out.r !== 0 && a.issue_kinds() === "LinePath") ? { ...out, r: INSERT_REFUSED } : out;
+      return withClickTier(a, out);
     }
     case "platformStop": {
       const set = () => a.platform_stop(op.line, op.station, op.side, op.place);
-      const out = op.autoFast ? withAutoFast(a, op.line, set) : { r: set() };
-      return out.r === 2 ? { ...out, r: INSERT_REFUSED } : out;
+      return withClickTier(a, op.autoFast ? withAutoFast(a, op.line, set) : { r: set() });
     }
     case "dropStop":
       return { r: a.drop_stop(op.line, op.index) === 0 ? 0 : DROP_REFUSED };
@@ -505,7 +514,7 @@ function applyInner(op: EditOp): Applied {
     case "openLoop":
       return { r: a.open_loop(op.line) };
     case "stopPassed":
-      return { r: a.stop_passed(op.line, op.station) === 0 ? 0 : INSERT_REFUSED };
+      return { r: a.stop_passed(op.line, op.station) };
     case "setTrainCount":
       return { r: a.set_train_counts(op.line, ...op.trains) };
     case "setHeadway":
@@ -732,8 +741,6 @@ function stepPastedNames(a: TrackApi, pasted: number[]) {
   }
 }
 
-/** `apply`'s answer for an insertStop with nowhere to go (the track model's own codes are >= 0) */
-export const INSERT_REFUSED = -1;
 // Reserved by lines.rs so neither result can be mistaken for a placement refusal.
 export const FOLD_SPLIT = 0xffffffff;
 const STOP_NOOP = 0xfffffffe;
@@ -780,8 +787,8 @@ export function rebuildQuoteAnswer(edges: number[], stations: number[], level: n
 /** T-4024, T-6969: Add a track's preview (`TrackApi::preview_add_track`): `[price US$M (-1 refused), segments taking a track,
  * segments picked]`, then when refused or `done < total`: count `n` of skipped piece ids, the `n` piece ids, then the
  * first refused segment's reason as character codes (`n` is 0 on a refusal). */
-export function addTrackAnswer(edges: number[], side: number): Float64Array {
-  const p = cs.api!.preview_add_track(new Uint32Array(edges), side);
+export function addTrackAnswer(edges: number[], side: number, station?: number): Float64Array {
+  const p = station !== undefined ? cs.api!.preview_add_platform_track(station, side) : cs.api!.preview_add_track(new Uint32Array(edges), side);
   const head = [p[0], p[1] ?? 0, p[2] ?? 0];
   if (p[0] >= 0 && p[1] >= p[2]) return new Float64Array(head);
   const skipped = p.length > 3 ? p.subarray(3) : [];

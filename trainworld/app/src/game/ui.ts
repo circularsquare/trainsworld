@@ -9,7 +9,7 @@ import { AVERAGE_DAY, AWAY_DAY, awayNear, BACK_DAY, DEMAND_DAY_ON, DEMAND_DAY_PH
 import { defaultCurrency, type Currency } from "./currency";
 import { loadNunito } from "./fonts";
 import { mobileDevice } from "../workers/deviceMemory";
-import { DEFAULT_RAMP, setBubbleColours, setBubbleShade, type BubbleScheme } from "./palette";
+import { DEFAULT_RAMP, LINE_PALETTE, setBubbleColours, setBubbleShade, type BubbleScheme } from "./palette";
 import type { PurposeFilter } from "./purposes";
 import { BASE_LEVELS, BASE_REACH, fifths, LEVEL_CAP, LEVEL_MAX, LEVELS, type BubbleEnd, type Level, type Selection, type LineVia } from "./types";
 import { TRACK_SPECS } from "./trackKinds";
@@ -70,11 +70,10 @@ export interface DisplaySettings {
   stationUse: StationUseMode;
   /** T-1448: the map's upper left rows folded down to their icon ("bubbles", "stations", "track") */
   foldedRows: MapRow[];
-  /** T-686: sound at stations (a chime for an arriving train, pops for riders getting on and off),
-   * from the zoom where platforms are drawn; the volume, 0-1 */
-  sound: boolean;
+  /** T-7145: heading message keys of folded Settings sections (over two rows) */
+  foldedSettings: string[];
   soundVolume: number;
-  /** T-686: faces rising from a platform as riders get off, from the same zoom */
+  /** T-686: faces rising from a platform as riders get off, from the zoom where platforms are drawn */
   faces: boolean;
   /** the commuter dot map, coloured by how people get to work */
   commuters: boolean;
@@ -192,7 +191,7 @@ const DEFAULT_DISPLAY: DisplaySettings = {
   realStations: false,
   stationUse: "none",
   foldedRows: [],
-  sound: true,
+  foldedSettings: [],
   soundVolume: 0.6,
   faces: true,
   commuters: false,
@@ -258,7 +257,7 @@ export interface DockLayout {
  * saved the old default with everything else, so that setting is dropped once and the new default applies; 9 since the ramp's ends are lighter (T-1138); 10 since the track display starts on Line (T-1244); 11 since the station circles start off (T-1585); 12 since lines side by side are on (T-2346); 13 since everyone starts on High map detail (T-2840); 14 since the currency starts from the browser's region (T-2860). */
 const VERSION = 16;
 
-function load(): Partial<{ tab: Tab; theme: Theme; shade: Shade; display: Partial<DisplaySettings>; dock: DockLayout; build: Partial<{ level: Level; ramp: boolean; tracks: 1 | 2 | 4; more: number; hsr: boolean; tram: boolean; busway: boolean; keep: boolean; snap: boolean; tramSnap: boolean; streets: boolean; roads: boolean; beside: boolean; design: number; fly: number; spacing: number; advanced: boolean; platform: number; tramPlatform: number; oneTrack: boolean; platforms: boolean; template: StationTemplate; stationTracks: number; stationKind: StationChoice; selectMode: SelectMode; deleteMode: TrackScope; selectScope: TrackScope; modes: Partial<Record<GearMode, boolean>> }>; guide: boolean; v: number }> {
+function load(): Partial<{ tab: Tab; theme: Theme; shade: Shade; display: Partial<DisplaySettings>; dock: DockLayout; build: Partial<{ level: Level; ramp: boolean; tracks: 1 | 2 | 4; more: number; hsr: boolean; tram: boolean; busway: boolean; keep: boolean; snap: boolean; tramSnap: boolean; streets: boolean; roads: boolean; beside: boolean; design: number; fly: number; spacing: number; advanced: boolean; platform: number; tramPlatform: number; oneTrack: boolean; platforms: boolean; template: StationTemplate; stationTracks: number; stationKind: StationChoice; selectMode: SelectMode; deleteMode: TrackScope; selectScope: TrackScope; modes: Partial<Record<GearMode, boolean>> }>; guide: boolean; palette: string[] | null; v: number }> {
   try {
     return JSON.parse(localStorage.getItem(STORE) || "{}");
   } catch {
@@ -270,12 +269,13 @@ const saved = load();
 function playedBefore(): boolean {
   try { return !!localStorage.getItem("anitabuilder-save-slot"); } catch { return false; }
 }
-const oldDisplay = saved.display as (Partial<DisplaySettings> & { mobileIntercity?: boolean; lineLoad?: boolean; intercity?: boolean; stationRiders?: boolean; unbuiltColour?: string; trainLoadBasis?: string; complexView?: boolean; font?: unknown; trainLoad?: boolean; platformCrowds?: string; moreCores?: boolean; allLevels?: boolean }) | undefined;
+const oldDisplay = saved.display as (Partial<DisplaySettings> & { mobileIntercity?: boolean; lineLoad?: boolean; intercity?: boolean; stationRiders?: boolean; unbuiltColour?: string; trainLoadBasis?: string; complexView?: boolean; font?: unknown; trainLoad?: boolean; platformCrowds?: string; moreCores?: boolean; allLevels?: boolean; sound?: boolean }) | undefined;
 // `lineLoad` (the old width checkbox) and `intercity` (hide the longer-trip bubbles) are no longer settings (T-222), nor `stationRiders`
 // (the demand circles, T-482), nor `unbuiltColour` (T-1120), nor `trainLoadBasis` (T-164), nor
 // `complexView` (one ridership circle per station complex is the only way since T-1449), nor `font`
 // (Nunito is the only font, T-1524), nor `trainLoad` and `platformCrowds` (train and platform fullness are always drawn, T-3579): dropped from storage
-const { mobileIntercity: _mobileIntercity, lineLoad: _lineLoad, intercity: _intercity, stationRiders: _stationRiders, unbuiltColour: _unbuiltColour, trainLoadBasis: _trainLoadBasis, complexView: _complexView, font: _font, trainLoad: _trainLoad, platformCrowds: _platformCrowds, moreCores: _moreCores, allLevels: _allLevels, ...migratedDisplay } = oldDisplay ?? {};
+const { mobileIntercity: _mobileIntercity, lineLoad: _lineLoad, intercity: _intercity, stationRiders: _stationRiders, unbuiltColour: _unbuiltColour, trainLoadBasis: _trainLoadBasis, complexView: _complexView, font: _font, trainLoad: _trainLoad, platformCrowds: _platformCrowds, moreCores: _moreCores, allLevels: _allLevels, sound, ...migratedDisplay } = oldDisplay ?? {};
+if (sound === false) migratedDisplay.soundVolume = 0;
 // T-703: the size default changed, and settings stored before had saved the old one with
 // everything else, so it is dropped once
 if ((saved.v ?? 1) < 3) delete migratedDisplay.uiScale;
@@ -319,6 +319,31 @@ if (!TRACK_LEVELS.includes(migratedDisplay.trackLevels as TrackLevels)) migrated
 if (migratedDisplay.trackLevels === undefined) delete migratedDisplay.trackLevels;
 if (!STATION_NAME_LANGS.includes(migratedDisplay.stationNameLang as StationNameLang)) delete migratedDisplay.stationNameLang;
 if (!PLACE_LINE_ORDERS.includes(migratedDisplay.placeLineOrder as PlaceLineOrder)) delete migratedDisplay.placeLineOrder;
+if (migratedDisplay.foldedSettings !== undefined && !(Array.isArray(migratedDisplay.foldedSettings) && migratedDisplay.foldedSettings.every((k) => typeof k === "string"))) {
+  delete migratedDisplay.foldedSettings;
+}
+const HEX_COLOUR = /^#[0-9a-f]{6}$/i;
+/** T-7166: custom line palette swatches; null means the built-in defaults (`LINE_PALETTE`), [] is an emptied palette. */
+export const linePalette = signal<string[] | null>(
+  Array.isArray(saved.palette) && saved.palette.every((c) => typeof c === "string" && HEX_COLOUR.test(c))
+    ? [...new Set(saved.palette.map((c) => c.toLowerCase()))]
+    : null,
+);
+export const paletteColours = computed<readonly string[]>(() => linePalette.value ?? LINE_PALETTE);
+export function addPaletteColor(hex: string) {
+  if (!HEX_COLOUR.test(hex)) return;
+  const c = hex.toLowerCase();
+  const cur = paletteColours.peek();
+  if (cur.some((x) => x.toLowerCase() === c)) return;
+  linePalette.value = [...cur, c];
+}
+export function removePaletteColor(hex: string) {
+  const c = hex.toLowerCase();
+  const cur = paletteColours.peek();
+  const next = cur.filter((x) => x.toLowerCase() !== c);
+  if (next.length === cur.length) return;
+  linePalette.value = next;
+}
 // T-1244: Traffic, the default until T-1101, was stored with everything else; Elevation and Max speed stay
 const trackColour = (saved.v ?? 1) < 10
   ? oldDisplay?.trackColour === "height" || oldDisplay?.trackColour === "speed" ? oldDisplay.trackColour : DEFAULT_DISPLAY.trackColour
@@ -333,7 +358,7 @@ export const troubleOpen = signal(false);
 export const VIDEO = new URLSearchParams(location.search).get("video") === "1";
 const VIDEO_DISPLAY: Partial<DisplaySettings> = {
   trackColour: "line", trains: true, stations: true, stationNames: false, capacity: false, basemapLabels: false, realNetwork: "none", realStations: false,
-  stationUse: "none", commuters: false, sound: true,
+  stationUse: "none", commuters: false, soundVolume: DEFAULT_DISPLAY.soundVolume,
 };
 
 // T-3319: each mode's stored shape kept where it is one, the rest from the defaults
@@ -755,7 +780,7 @@ if (typeof window !== "undefined") {
 void loadNunito().then(() => document.dispatchEvent?.(new Event("tw-fontchange")));
 effect(() => {
   if (VIDEO) return; // T-2774
-  const s = { tab: tab.value, theme:theme.value, shade: shade.value, display: display.value, dock: dockLayout.value, build: { level: buildLevel.value, ramp: autoRamp.value, hsr: highSpeed.value, tram: tramTrack.value, busway: buswayTrack.value, tracks: countPicked.value, more: moreTracks.value, keep: keepPlacing.value, snap: snapReal.value, tramSnap: snapRealTram.value, streets: snapStreets.value, roads: snapRoads.value, beside: snapBeside.value, design: designSpeed.value, fly: flyoverSpeed.value, spacing: trackSpacing.value, advanced: buildAdvanced.value, platform: buildPlatform.value, tramPlatform: buildTramPlatform.value, template: stationTemplate.value, stationTracks: stationTracks.value, platforms: platformButtons.value, stationKind: stationChoice.value, selectMode: selectMode.value, deleteMode: deleteMode.value, selectScope: selectScope.value, modes: buildModes.value }, guide: guideFinished.value, v: VERSION };
+  const s = { tab: tab.value, theme:theme.value, shade: shade.value, display: display.value, dock: dockLayout.value, build: { level: buildLevel.value, ramp: autoRamp.value, hsr: highSpeed.value, tram: tramTrack.value, busway: buswayTrack.value, tracks: countPicked.value, more: moreTracks.value, keep: keepPlacing.value, snap: snapReal.value, tramSnap: snapRealTram.value, streets: snapStreets.value, roads: snapRoads.value, beside: snapBeside.value, design: designSpeed.value, fly: flyoverSpeed.value, spacing: trackSpacing.value, advanced: buildAdvanced.value, platform: buildPlatform.value, tramPlatform: buildTramPlatform.value, template: stationTemplate.value, stationTracks: stationTracks.value, platforms: platformButtons.value, stationKind: stationChoice.value, selectMode: selectMode.value, deleteMode: deleteMode.value, selectScope: selectScope.value, modes: buildModes.value }, guide: guideFinished.value, palette: linePalette.value, v: VERSION };
   try {
     localStorage.setItem(STORE, JSON.stringify(s));
   } catch {

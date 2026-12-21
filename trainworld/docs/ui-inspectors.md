@@ -205,7 +205,7 @@ purpose filter the purpose drawn is ringed in the bar.
   is used); sorted by it, each row ends with its distance from the centre of the screen (a line's is
   its nearest stop's, hover "1.4 km from the centre of the screen"), rows without one last, and the
   column's width is given back to the names under any other sort. The centre is taken at each move end (`viewCentre`, set in
-  `map/zoneFocus.ts`), so the order follows the view without moving while it is dragged. Both tabs draw the first 80 rows when opened and 160 more each time the list's end comes within 400 px of view as it scrolls; a change of scope starts again at the first 80 [T-1200, T-7019].
+  `map/zoneFocus.ts`), so the order follows the view without moving while it is dragged. Both tabs draw the first 50 rows when opened and 160 more each time the list's end comes within 400 px of view as it scrolls; a change of scope starts again at the first 50 [T-1200, T-7019, T-7142].
 - **City column** [T-670]: with the whole world listed and the lines' first stops in two or more cities, a
   City column follows Name (the first stop's city, named as the Cities list names it, `stationZone`;
   hover "The first stop is in Toronto"). It sorts like the others and takes room from the Riders and
@@ -312,7 +312,7 @@ purpose filter the purpose drawn is ringed in the bar.
 - **The line editor** [T-670, T-672]: a double click on the badge, a click on it, a double click on the
   name or the pencil open one editor under the title: the name box (focused), a Symbol box, a Shape row
   (the four shapes in the line's colour, "Line shapes" below) and the
-  colour picker (`ui/ColourPicker.tsx`: a saturation and brightness area, a hue strip, a hex box with the colour beside it, the palette swatches). Leaving the name box
+  colour picker (`ui/ColourPicker.tsx`: a saturation and brightness area, a hue strip, a hex box with the colour beside it, and the palette swatches with `+` and `×` squares at the end to add the current colour or arm one-click removal of any swatch, defaults included; stored per browser in `game/ui.ts` `linePalette`, `null` until edited). Leaving the name box
   keeps the name and leaves the editor open; Enter in it, the check button (hover "Done") that
   replaces the pencil, a click anywhere outside the title and editor, or Esc closes it (Esc in the name box
   drops the typed name). A symbol with several characters widens the rounded badge; a blank symbol
@@ -375,15 +375,12 @@ purpose filter the purpose drawn is ringed in the bar.
   Ctrl-click for 20 min" [T-1888]; a click on the number types it in minutes, 0 for none, anything shorter than the
   shortest headway giving that) and the trains column the count it gives, 10 px clear of the stepper [T-1159]; while a
 headway or count is still on its way to the worker (an edit takes seconds on a big network), the other
-cell shows what it gives (the headway's count by `autoTrainsFor` with the level's limit, a count's
-headway over the round trip), and the muted running headway waits for the edit, so stepping fast never
+cell shows what it gives (the headway's count by `autoTrainsFor`, a count's
+headway over the round trip), so stepping fast never
 shows an earlier edit's figures [T-1276]; each button's hover names the train
   count it leads to and, on a running line, the cars it buys at the car price, takes from the
-  depot, or frees [T-631]; a line whose track holds it just over the headway set shows the headway
-  it runs at, muted, left of the stepper, with a hover naming what limits it as the capacity alerts
-  name it ("Terminus at West takes one train every 4m00s at most, so 8 trains run every 4m07s",
-  from `TrackApi.line_held`) [T-679]; a headway shorter than that limit, or by hand more
-  trains than fit, is red, with the same hover; an edit refused for cash shakes its control for
+  depot, or frees [T-631]; a headway shorter than the track's limit, or by hand more
+  trains than fit, is red, with a hover naming what limits it (from `TrackApi.line_held`); an edit refused for cash shakes its control for
   300 ms and paints the level's train count red until the cash covers it or another edit to the
   line goes through (`refusedRaise` in `game/world.ts`) [T-625]; hovering High, Medium or Low gives that
   level's times of day in the line's local time, the same every kind of day (T-2335), from the period table in
@@ -445,13 +442,15 @@ shows an earlier edit's figures [T-1276]; each button's hover names the train
   held per level beneath it ("Medium demand: 1 train held out of service"), one alert for each
   full place. Alerts are a plain list, each with a red (bad) or yellow (warning) circled
   exclamation point (`Alert` in `ui/widgets.tsx`, `--bad`, `--yellow`), no box [T-748]; a broken
-  line's alert is one too. With a marked fault (`route_faults`, T-6515, T-6517, ui-building.md, Stops),
-  the alert reads "No route near {station}" (gap), "One-way track runs the wrong way near {station}"
+  line's alert is one too (non-broken lines with fewer than two stops, not yet constructed, or with
+  no trains set show no alert row, only their faded bullet [T-7159]). With a marked fault
+  (`route_faults`, T-6515, T-6517, ui-building.md, Stops),
+  the alert reads "No route near {station}" (gap or no route), "One-way track runs the wrong way near {station}"
   (one-way), or "Trains can't turn back near {station}" (can't turn back), with the target icon
   ("Show on the map") to frame the place and restore a dismissed mark when Track issues is on; with no
   row it reads the line's issue (`NoLapBack` with the `LoopDirection` row, `NoWayBack` as "Trains can't
   turn back at the end of this line", else "No route between these stops"). The line panel alerts only
-  on what is certainly wrong (the line can't run, or full track holds trains back). A hint the game
+  on what is certainly wrong (the line is broken, or full track holds trains back). A hint the game
   may be misreading, such as a gap an automatic crossover gets around, is a mark on the map, never an
   alert in the panel (her 12-18: "its not necessarily a broken line, we might be misinterpreting
   something so we shouldnt show very prominent unsilenceable alerts").
@@ -925,10 +924,10 @@ order, kept and dropped as the Lines tab's is [T-1813]. Riders follows the rider
   each row is spaced on its own; in a group diagram bullets side by side at a line's end are 2 px
   apart and each is centred on its line or the run's mean (`chipW` in `game/groupLayout.ts`) [T-2016].
   A line with no trains at the demand level in force on its own clock (a train count of 0 or a
-  headway of 0, or a planned or broken line; counts typed but not yet applied count) has its
-  bullet faded lightly, everywhere it is drawn: 0.7 opacity and a little greyed (its column in a
-  group diagram at 0.7 too), and its hover adds "Not running" (`game/lineRunning.ts`, one set read
-  by `Chip` and `lineBullet`; `checks/t1792-idle-bullets.mjs`) [T-1792, T-1907]. The GPU map layers draw no symbol bullets.
+  headway of 0, or a planned, broken, or fewer-than-two-stop line; counts typed but not yet applied
+  count) has its bullet faded lightly, everywhere it is drawn: 0.7 opacity and a little greyed (its
+  column in a group diagram at 0.7 too), and its hover adds "Not running" (`idleWhy` and `idleLines`
+  in `game/lineRunning.ts`, one test read by `Chip` and `lineBullet`; `checks/t1792-idle-bullets.mjs`) [T-1792, T-1907, T-7153, T-7159]. The GPU map layers draw no symbol bullets.
 - **Line shapes** [T-3319, `game/lineShapeState.ts`, `bulletDraw` in `game/bullet.ts`]: a bullet is a circle, a
   square (rounded, corner 18% of its side), a diamond or an outline (T-3436: a circle drawn as a ring in the line colour with its letter in it, stroke as thick as the bold letter's stem, 1.6 px at 12 and 16 px and 2.4 px at 30 px, T-3594; a line group pill's border is 2 px), and the ferry's default a pill (at least 1.5 times as wide
   as tall; not pickable, T-3357: a saved "pill" reads as no choice, so the line takes its mode's); a longer
@@ -1011,7 +1010,7 @@ order, kept and dropped as the Lines tab's is [T-1813]. Riders follows the rider
   only move to a highlighted gap."), and two edges facing each other across a gap are drawn as one island block. On a constructed station such a change waits for Construct (track-and-service.md "Held until Construct"): the edges it adds
   or takes away are drawn in the blueprint's blue (a block, or a dashed box's outline), hover's last line "Changes when
   constructed", and **Construct station** shows under the name until it is built. A joined station shows one group per stop
-  node, each with an icon button beside its upper platform at the right (adding no extra row, T-5272), hover tag "Make a separate station"; `+` Add a track buttons show only at the outermost top and bottom of the picture (at most 2, none between groups). **Copy layout** beside it (hover "Set the station tool to this station's platforms and length", T-3982; train stations and tram stops): the Station tool is picked with the station's kind, length, template and track count, as `station_layout` reads them (Single for one platform, Outer for two outer-facing platforms with bare tracks between them and their track span, Island where the leftmost platform has its edge toward the tracks beside it, else Side platforms; the count is the tracks with a platform), so the next station placed is laid like it, in this game or another (the bar's settings are the browser's). **Join to station** under the picture: the next station
+  node, each with an icon button beside its upper platform at the right (adding no extra row, T-5272), hover tag "Make a separate station"; `+` Add a track buttons show only at the outermost top and bottom of the picture (at most 2, none between groups), adding a track only along the platform box (4 m past each platform end, loose ends; Shift-click runs it to the next junctions, T-7175). **Copy layout** beside it (hover "Set the station tool to this station's platforms and length", T-3982; train stations and tram stops): the Station tool is picked with the station's kind, length, template and track count, as `station_layout` reads them (Single for one platform, Outer for two outer-facing platforms with bare tracks between them and their track span, Island where the leftmost platform has its edge toward the tracks beside it, else Side platforms; the count is the tracks with a platform), so the next station placed is laid like it, in this game or another (the bar's settings are the browser's). **Join to station** under the picture: the next station
   clicked takes this one's station and name (tool notes "Joining {station} to a station"; upgrades are unioned across
   both stations, charging the diff when both are built or adding it to the blueprint; refusals "Stations join
   within 300 m.", built and blueprint, a port or BRT station, or a terminal with a one-track station; a pick of the

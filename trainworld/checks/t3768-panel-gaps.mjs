@@ -167,7 +167,7 @@ function settingsGaps() {
   const rows = [];
   const add = (el) => {
     if (!el.checkVisibility()) return;
-    if (el.matches('.checks, .stack, [data-search-group]')) { for (const c of el.children) add(c); return; }
+    if (el.matches('.settings-sec, .checks, .stack, [data-search-group]')) { for (const c of el.children) add(c); return; }
     const r = el.getBoundingClientRect();
     if (r.height > 0) rows.push({ el, top: r.top, bottom: r.bottom });
   };
@@ -181,7 +181,7 @@ function settingsGaps() {
 // Brooklyn, east of Prospect Park
 const C = [-73.93, 40.66];
 const P = (dx, dy) => [C[0] + dx / (111.32 * Math.cos((C[1] * Math.PI) / 180)), C[1] + dy / 111.32];
-const UI = { shade: 'light', display: { bubbleColours: 'ramp', sound: true, dayShown: 'weekday' }, v: 15 };
+const UI = { shade: 'light', display: { bubbleColours: 'ramp', dayShown: 'weekday' }, v: 15 };
 
 const SIZES = [
   { tag: 'desktop', size: [1400, 900], touch: false, chromeOptions: { deviceScaleFactor: 1 } },
@@ -248,7 +248,7 @@ for (const s of SIZES) {
         await page.setViewportSize({ width: s.size[0], height: s.size[1] });
       } else {
         // the Game section, where the running side and the sandbox button are
-        await page.evaluate(() => [...document.querySelectorAll('.settings-list > .h')].find((h) => h.textContent.trim() === 'Game')?.scrollIntoView({ block: 'start' }));
+        await page.evaluate(() => [...document.querySelectorAll('.settings-list .h')].find((h) => h.textContent.trim() === 'Game')?.scrollIntoView({ block: 'start' }));
         await page.waitForTimeout(300);
         await g.shot(name, { element: '#dock .pane' });
       }

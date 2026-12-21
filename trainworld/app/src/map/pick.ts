@@ -10,9 +10,10 @@
 
 import { clock } from "../game/clock";
 import { world } from "../game/world";
+import { edgeOf } from "../game/worldDiff";
 import type { Selection } from "../game/types";
 import { profileS, trainCarAt, trainFrame, tripAt } from "./networkEval";
-import { LANE_ONE, carsOf, LANE_HALF_M, F_BLUEPRINT, F_TRAM, type NetworkBuffers } from "./networkTypes";
+import { LANE_ONE, vehicleLengthM, LANE_HALF_M, F_BLUEPRINT, F_TRAM, type NetworkBuffers } from "./networkTypes";
 import { BAY_STRIDE } from "./terminalBays";
 import type { Overlay } from "./overlay";
 import { CellLevels } from "./cellIndex";
@@ -215,8 +216,8 @@ export function topSeg(ov: Overlay, seg: Float32Array, count: number, px: number
     const loneW = pe ? lineWidthEased(baseW, pe.lt * tw, isSel ? 1 : pe.muteW, isSel ? pe.extra : 0, pe.t, 0) : baseW;
     const growth = !line || (flags & F_BLUEPRINT) !== 0 ? 1 : lineGrowth(G, loneW);
     const d0 = bands ? readRailOff(bands, i, 0) * rawMPx : 0, d1 = bands ? readRailOff(bands, i, 1) * rawMPx : 0;
-    const o0 = start ? lineShiftPx(bandOn, start.slot * slotUnit, start.metres * rawMPx, lineW, 0, 1, d0, growth, loneW, start.n > 1 ? 1 : 0) : 0;
-    const o1 = finish ? lineShiftPx(bandOn, finish.slot * slotUnit, finish.metres * rawMPx, lineW, 0, 1, d1, growth, loneW, finish.n > 1 ? 1 : 0) : 0;
+    const o0 = start ? lineShiftPx(bandOn, start.slot * slotUnit, start.metres * rawMPx, lineW, 0, 1, d0, growth, loneW, start.n) : 0;
+    const o1 = finish ? lineShiftPx(bandOn, finish.slot * slotUnit, finish.metres * rawMPx, lineW, 0, 1, d1, growth, loneW, finish.n) : 0;
     const om = Math.max(Math.abs(o0), Math.abs(o1));
     if (at) {
       const rl = (reach + om) * perPx;
@@ -310,7 +311,7 @@ function tripMayBeNear(n: NetworkBuffers, lb: LineBlocks, profile: number, dep: 
   const count = n.lineTable[geo * 4 + 1], len = n.lineTable[geo * 4 + 2], step = n.lineTable[geo * 4 + 3];
   const f = lb.first[geo], nb = lb.first[geo + 1] - f;
   if (!(step > 0) || count < 2) return lb.mark[f] === 1;
-  const margin = Math.max(1, carsOf(n.lineCars?.[line] ?? 8)) * 20 + 30;
+  const margin = vehicleLengthM(n.lineCars?.[line] ?? 8) + 30;
   const blockAt = (dd: number) => Math.min(nb - 1, Math.floor(Math.min(Math.floor(Math.max(0, Math.min(len, dd)) / step), count - 2) / LINE_BLOCK));
   for (let b = blockAt(d - margin), hi = blockAt(d + margin); b <= hi; b++) if (lb.mark[f + b]) return true;
   return false;
@@ -510,8 +511,7 @@ function pickHere(ov: Overlay, px: number, py: number, trainsShown: boolean, cur
       const at = tripAt(n, prof, dep, t, r.tripEnds ? r.tripEnds[i] + r.tripsEpoch : -Infinity, r.bandShiftM, r.sampleBand, r.bandOn, r.bandPitch, r.tripBays ?? undefined, i * BAY_STRIDE);
       if (!at || r.tripOnOffLevel(at)) continue; // T-3560
       if (r.detailedTrains) {
-        const cars = Math.max(1, carsOf(n.lineCars?.[at.line] ?? 8));
-        for (let car = 0; car < cars; car++) {
+        for (let car = 0; car < at.count; car++) {
           const p = trainCarAt(n, at, car);
           const [x0, y0] = ov.toScreen(...p.back), [x1, y1] = ov.toScreen(...p.front);
           const dx = x1 - x0, dy = y1 - y0, len = Math.hypot(dx, dy) || 1;
@@ -594,6 +594,16 @@ function pickHere(ov: Overlay, px: number, py: number, trainsShown: boolean, cur
   const member = floor && buildingMembersById.peek().get(floor.id)?.[0];
   if (member) return { kind: "station", station: member };
   return null;
+}
+
+/** Profit belongs to the bus route between stops. A click still opens the busway inspector. */
+export function hoverPick(ov: Overlay, px: number, py: number, trainsShown: boolean): Selection {
+  const hit = pick(ov, px, py, trainsShown);
+  if (hit?.kind !== "track" || !ov.renderer.profit || !ov.renderer.busesShown) return hit;
+  const w = world.peek(), e = w && edgeOf(w, hit.edge);
+  if (e?.kind !== 4 || !e.built || !e.lines.length) return hit;
+  const bus = ov.renderer.buses.lineAt(ov, px, py, e.lines);
+  return bus < 0 ? hit : { kind: "line", line: String(bus) };
 }
 
 /** T-6167: what a click on the small badge under the pointer (CSS px) selects, or null. A mark on a junction's node (a

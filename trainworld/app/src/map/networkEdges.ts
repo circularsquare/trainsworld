@@ -17,7 +17,7 @@ import {
   F_SPLIT,
   F_TRAM,
   F_TURNBACK,
-  LOOK_MASK,
+  LOOK_MASK, RAIL_MASK, railFlags,
   MIN_SEG_M,
   TRACK,
   lookFlags,
@@ -124,12 +124,17 @@ export type SlotRails = Pick<ReadonlyMap<number, { pts: Pts; rails: Pts[] }>, "g
 interface RailProfile { centre: Pts; at: Float64Array; off: Float64Array }
 const railProfiles = new WeakMap<Pts, RailProfile>();
 
+export function railFractions(rail: Pts, from: number, to: number) {
+  const at = drawnLenFrac(rail).subarray(0, -1);
+  for (let i = 0; i < at.length; i++) at[i] = from + (to - from) * at[i];
+  return at;
+}
+
 export function railProfile(centre: Pts, rail: Pts | undefined, from = 0, to = 1) {
   if (!rail || rail === centre || rail.length < 6) return;
   let p = railProfiles.get(rail);
   if (p?.centre !== centre || p.at[0] !== from || p.at[p.off.length - 1] !== to) {
-    const at = drawnLenFrac(rail).subarray(0, -1);
-    for (let i = 0; i < at.length; i++) at[i] = from + (to - from) * at[i];
+    const at = railFractions(rail, from, to);
     p = { centre, at, off: railOffsetsM(rail, centre, at) };
     railProfiles.set(rail, p);
   }
@@ -137,7 +142,7 @@ export function railProfile(centre: Pts, rail: Pts | undefined, from = 0, to = 1
 }
 
 /** Metres left looking a to b, at a fraction of the piece's length. */
-export function railOffAt(p: RailProfile | undefined, f: number): number {
+export function railOffAt(p: { at: Float64Array; off: Float64Array | Float32Array } | undefined, f: number): number {
   if (!p) return 0;
   const { at, off } = p;
   let lo = 0, hi = off.length - 1;
@@ -592,7 +597,7 @@ export function buildEdges(
     const baseFlags0 = baseFlags | (planned.includes(0) ? F_BLUEPRINT : 0);
     const splitKey = split ? `${e.lengthM}|` + split.map((x) => `${+x.a},${x.p},${x.lead}`).join("|") : "";
     let c = cacheEdges.get(e.id);
-    if (c && c.a === e.a && c.b === e.b && (c.flags & ~LOOK_MASK) === baseFlags0 && c.apart === apart && c.planned === plannedKey && c.looks === looksKey && sameNumbers(c.offs, offs) && sameNumbers(c.spread, spread) && c.railsGiven === railsGiven && c.split === splitKey && (c.given === given || sameBytes(c.pts, given))) {
+    if (c && c.a === e.a && c.b === e.b && (c.flags & ~(LOOK_MASK | RAIL_MASK)) === baseFlags0 && c.apart === apart && c.planned === plannedKey && c.looks === looksKey && sameNumbers(c.offs, offs) && sameNumbers(c.spread, spread) && c.railsGiven === railsGiven && c.split === splitKey && (c.given === given || sameBytes(c.pts, given))) {
       if (c.given !== given) c = { ...c, given };
     } else {
       netWork.edges++;
@@ -623,7 +628,7 @@ export function buildEdges(
         if (!looks.length) return 0;
         if (!lp.more?.length) return looks.length === 2 ? lookFlags(looks[0], looks[1]) : lookFlags(allLook, allLook);
         const slot = order.indexOf(t);
-        return lookFlags(allLook, slot >= 0 ? looks[slot] : allLook);
+        return lookFlags(allLook, slot >= 0 ? looks[slot] : allLook) | railFlags(slot + 1);
       };
       // T-4085, T-6137: per-rail flags (blueprint status and Direction-view look)
       const flagsOf = (t: number) => baseFlags | (planned.includes(t) ? F_BLUEPRINT : 0) | railLook(t);

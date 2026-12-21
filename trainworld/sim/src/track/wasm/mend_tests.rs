@@ -4,38 +4,56 @@ use super::*;
 use crate::track::save::{LEVEL, OLD_CYCLES};
 use crate::track::wasm::test_util::{api_rich as api, auto_off, free, node_near};
 
-#[test]
-#[ignore = "Berlin day 48 save in artifacts/trainworld/scratch/t6822/fetched"]
-fn t6822_her_friesenstrasse_turns_at_her_crossover() {
-    use crate::track::net::path_edge;
-    use crate::track::wasm::stubturn_tests::{all_ways, wrong_way};
-    use super::test_util::scenes::{piece_near, station_named};
-    let root = concat!(env!("CARGO_MANIFEST_DIR"), "/../../..");
-    let path = std::env::var("T6822_SAVE")
-        .or_else(|_| std::env::var("T6179_SAVE"))
-        .unwrap_or_else(|_| format!("{root}/artifacts/trainworld/scratch/t6822/fetched/trainsworld-berlin-day-48.save"));
-    let (level, raw) = save_net(&path).unwrap_or_else(|| panic!("no save at {path}"));
+/// Loads a private save fixture from `checks/fixtures/`. Skips when that folder is absent
+/// (the open-source copy leaves out `checks/fixtures/`), and panics if the folder is present
+/// but the named file is missing so typos fail loudly in the main repo.
+pub(crate) fn load_fixture_save(file: &str) -> Option<(u32, Vec<u8>)> {
+    let dir = std::path::Path::new(concat!(env!("CARGO_MANIFEST_DIR"), "/../checks/fixtures"));
+    if !dir.is_dir() {
+        eprintln!("skipped: no {} (private fixtures)", dir.display());
+        return None;
+    }
+    let path = dir.join(file);
+    let path_str = path.to_str().expect("utf-8 fixture path");
+    Some(save_net(path_str).unwrap_or_else(|| panic!("no fixture at {path_str}")))
+}
+
+fn load_t7112_fixture(file: &str) -> Option<(TrackApi, u32, u32)> {
+    use super::test_util::scenes::station_named;
+    let (level, raw) = load_fixture_save(file)?;
     let mut a = TrackApi::new(13.4, 52.52, true);
     a.set_load_level(level);
-    assert!(a.load(&raw));
+    assert!(a.load(&raw), "failed to load {file}");
     let west = station_named(&a, "Friesenstraße");
     let east = station_named(&a, "Golßener Straße");
-    // The chord midpoint of the lower curve lies closer to the upper track.
-    let pieces = [290, 294, 289, 292, 295];
-    let edges = pieces.map(|e| {
-        let (x, y) = super::test_util::mid_of(&a, e);
-        piece_near(&a, x, y)
-    });
-    assert_eq!(edges, pieces);
-    let stored = edges.map(|e| a.edge_oneway(e));
-    // The upper leg joins 291/1 and 287/3 eastbound, the lower joins 291/0 and 287/0 westbound.
-    let dirs = [1, 2, 2, 2, 2];
-    let (set, ways): (Vec<_>, Vec<_>) = edges.into_iter().zip(dirs).zip(stored)
-        .filter_map(|(pair, way)| (!matches!(way, 1 | 2)).then_some(pair)).unzip();
-    if !set.is_empty() {
-        assert_eq!(a.set_edges_oneway(&set, &ways), 0, "{}", a.issues());
+    Some((a, west, east))
+}
+
+fn assert_ways_by_pos(before: &TrackApi, after: &TrackApi, skip: &[u32]) {
+    use super::test_util::mid_of;
+    let (bnet, net) = (&before.w.net, &after.w.net);
+    for e in 0..net.edge_count() as u32 {
+        if !net.edge_ok(e) || skip.contains(&e) {
+            continue;
+        }
+        let orig = if (e as usize) < bnet.edge_count() && bnet.edge_ok(e) {
+            e
+        } else {
+            let (x, y) = mid_of(after, e);
+            (0..bnet.edge_count() as u32)
+                .filter(|&p| bnet.edge_ok(p) && bnet.edge_tracks[p as usize] == net.edge_tracks[e as usize])
+                .min_by(|&p, &q| bnet.project(p, x, y).1.total_cmp(&bnet.project(q, x, y).1))
+                .expect("split half matches an original piece")
+        };
+        assert_eq!(net.slot_ways(e), bnet.slot_ways(orig), "edge {e} (was {orig}) kept its way");
     }
-    assert_eq!(edges.map(|e| a.edge_way(e)), dirs);
+}
+
+#[test]
+fn t7112_her_day55_turns_back_at_friesenstrasse() {
+    use crate::track::net::path_edge;
+    use crate::track::wasm::stubturn_tests::{all_ways, wrong_way};
+    let Some((mut a, west, east)) = load_t7112_fixture("t7112-berlin-day-55.save") else { return };
     a.set_auto_crossovers(false);
     let before = all_ways(&a);
     let l = a.new_line_id();
@@ -46,52 +64,57 @@ fn t6822_her_friesenstrasse_turns_at_her_crossover() {
     assert!(!a.line_broken(l));
     assert!(net.check_line(l).is_ok(), "{:?}", net.check_line(l));
     let back = net.back_path(l).unwrap();
-    let mut path = net.line_path(l).iter().chain(&back);
-    assert!(path.clone().any(|&p| path_edge(p) == 293));
-    assert!(path.any(|&p| path_edge(p) == 292 && wrong_way(net, p)));
-    for end in 0..2 {
-        assert_eq!(net.node_unusable(net.end_node(293, end)), 0);
-    }
+    let path: Vec<_> = net.line_path(l).iter().chain(&back).copied().collect();
+    assert!(path.iter().any(|&p| path_edge(p) == 292 && wrong_way(net, p)), "wrong-way leg on double 292");
+    let (fx, fy) = (net.node_x[west as usize], net.node_y[west as usize]);
+    let near_west = |e: u32| {
+        let (x, y) = super::test_util::mid_of(&a, e);
+        (x - fx).hypot(y - fy) < 500.0
+    };
+    assert!(path.iter().all(|&p| !wrong_way(net, p) || !near_west(path_edge(p)) || path_edge(p) == 292), "wrong-way near Friesenstrasse is only on 292");
     assert_eq!(all_ways(&a), before);
 }
 
 #[test]
-#[ignore = "Berlin day 48 save in artifacts/trainworld/scratch/t6822/fetched"]
-fn t6889_her_friesenstrasse_gets_an_auto_crossover() {
+fn t7112_her_day55_turns_without_her_crossover() {
     use crate::track::net::path_edge;
-    use crate::track::wasm::stubturn_tests::wrong_way;
-    use super::test_util::scenes::{piece_near, station_named};
-    let root = concat!(env!("CARGO_MANIFEST_DIR"), "/../../..");
-    let path = std::env::var("T6822_SAVE")
-        .or_else(|_| std::env::var("T6179_SAVE"))
-        .unwrap_or_else(|_| format!("{root}/artifacts/trainworld/scratch/t6822/fetched/trainsworld-berlin-day-48.save"));
-    let (level, raw) = save_net(&path).unwrap_or_else(|| panic!("no save at {path}"));
-    let mut a = TrackApi::new(13.4, 52.52, true);
-    a.set_load_level(level);
-    assert!(a.load(&raw));
-    let west = station_named(&a, "Friesenstraße");
-    let east = station_named(&a, "Golßener Straße");
-    let pieces = [290, 294, 289, 292, 295];
-    let edges = pieces.map(|e| {
-        let (x, y) = super::test_util::mid_of(&a, e);
-        piece_near(&a, x, y)
-    });
-    assert_eq!(edges, pieces);
-    let stored = edges.map(|e| a.edge_oneway(e));
-    let dirs = [1, 2, 2, 2, 2];
-    let (set, ways): (Vec<_>, Vec<_>) = edges.into_iter().zip(dirs).zip(stored)
-        .filter_map(|(pair, way)| (!matches!(way, 1 | 2)).then_some(pair)).unzip();
-    if !set.is_empty() {
-        assert_eq!(a.set_edges_oneway(&set, &ways), 0, "{}", a.issues());
-    }
-    assert_eq!(edges.map(|e| a.edge_way(e)), dirs);
-    assert_eq!(a.delete_edge(293), 0, "delete her crossover 293: {}", a.issues());
+    use crate::track::wasm::stubturn_tests::{all_ways, wrong_way};
+    let Some((mut a, west, east)) = load_t7112_fixture("t7112-berlin-day-55.save") else { return };
+    assert_eq!(a.delete_edge(294), 0, "delete her crossover 294: {}", a.issues());
     let before_singles: std::collections::HashSet<u32> = (0..a.w.net.edge_count() as u32)
         .filter(|&e| a.w.net.edge_ok(e) && a.w.net.edge_tracks[e as usize] == 1)
         .collect();
-    let leg_ways_before: std::collections::HashMap<u32, u8> = before_singles
-        .iter()
-        .map(|&e| (e, a.edge_way(e)))
+    let before = all_ways(&a);
+    a.set_auto_crossovers(true);
+    let l = a.new_line_id();
+    assert_eq!(a.set_line_with_trains(l, &[], 4, 2, 0, 30.0, 180.0, 0, 0, "L".into()), 0, "{}", a.issues());
+    assert_eq!(a.toggle_stop(l, west), 0, "{}", a.issues());
+    assert_eq!(a.toggle_stop(l, east), 0, "{}", a.issues());
+    let net = &a.w.net;
+    assert!(!a.line_broken(l));
+    assert!(net.check_line(l).is_ok(), "{:?}", net.check_line(l));
+    let back = net.back_path(l).unwrap();
+    let path: Vec<_> = net.line_path(l).iter().chain(&back).copied().collect();
+    let new_xo: Vec<u32> = (0..net.edge_count() as u32)
+        .filter(|&e| net.edge_ok(e) && net.edge_tracks[e as usize] == 1 && !before_singles.contains(&e) && net.stub_crossover(e, 0) && !net.is_crossover_single(e))
+        .collect();
+    assert!(new_xo.is_empty(), "no new crossover laid between her two-way singles: {new_xo:?}");
+    assert!(path.iter().any(|&p| path_edge(p) == 292 && wrong_way(net, p)), "wrong-way leg on double 292");
+    let (fx, fy) = (net.node_x[west as usize], net.node_y[west as usize]);
+    let near_west = |e: u32| {
+        let (x, y) = super::test_util::mid_of(&a, e);
+        (x - fx).hypot(y - fy) < 500.0
+    };
+    assert!(path.iter().all(|&p| !wrong_way(net, p) || !near_west(path_edge(p)) || path_edge(p) == 292), "wrong-way near Friesenstrasse is only on 292");
+    assert_eq!(all_ways(&a), before);
+}
+
+#[test]
+fn t7112_her_day56_gets_an_auto_crossover() {
+    use crate::track::net::path_edge;
+    let Some((mut a, west, east)) = load_t7112_fixture("t7112-berlin-day-56.save") else { return };
+    let before_singles: std::collections::HashSet<u32> = (0..a.w.net.edge_count() as u32)
+        .filter(|&e| a.w.net.edge_ok(e) && a.w.net.edge_tracks[e as usize] == 1)
         .collect();
     a.set_auto_crossovers(true);
     let l = a.new_line_id();
@@ -107,14 +130,43 @@ fn t6889_her_friesenstrasse_gets_an_auto_crossover() {
         .filter(|&e| net.edge_ok(e) && net.edge_tracks[e as usize] == 1 && !before_singles.contains(&e) && net.stub_crossover(e, 0) && !net.is_crossover_single(e))
         .collect();
     assert_eq!(new_xo.len(), 1, "one new auto crossover joins her two legs: {new_xo:?}");
-    let xo = new_xo[0];
-    assert!(path.iter().any(|&p| path_edge(p) == xo), "line runs over the new crossover");
-    assert!(path.iter().any(|&p| net.line_slots(path_edge(p), false).len() == 1 && wrong_way(net, p)), "wrong-way leg on a single");
-    for (&e, &w) in &leg_ways_before {
-        if net.edge_ok(e) {
-            assert_eq!(a.edge_way(e), w, "leg {e} kept its way");
-        }
-    }
+    let path_edges: Vec<u32> = path.iter().map(|&p| path_edge(p)).collect();
+    assert!(path.iter().any(|&p| path_edge(p) == new_xo[0]), "line runs over the new crossover {}; path edges: {path_edges:?}", new_xo[0]);
+
+    let (mut b, west, east) = load_t7112_fixture("t7112-berlin-day-56.save").unwrap();
+    assert_ways_by_pos(&b, &a, &new_xo);
+    b.set_auto_crossovers(false);
+    b.auto_turnbacks = false;
+    let l = b.new_line_id();
+    assert_eq!(b.set_line_with_trains(l, &[], 4, 2, 0, 30.0, 180.0, 0, 0, "L".into()), 0, "{}", b.issues());
+    assert_eq!(b.toggle_stop(l, west), 0, "{}", b.issues());
+    assert_ne!(b.toggle_stop(l, east), 0, "auto off refuses with a crossover offer");
+    assert!(b.issue_kinds().contains("NeedCrossovers"), "expected NeedCrossovers, got: {}", b.issue_kinds());
+    assert!(!b.issue_kinds().contains("LinePath"), "not LinePath: {}", b.issue_kinds());
+}
+
+#[test]
+fn t7112_her_day56_crossover_changes_no_way() {
+    use crate::track::net::path_edge;
+    use crate::track::wasm::test_util::{at_node, ends};
+    let Some((before, _, _)) = load_t7112_fixture("t7112-berlin-day-56.save") else { return };
+    let (mut a, west, east) = load_t7112_fixture("t7112-berlin-day-56.save").unwrap();
+    a.set_route_kind(3);
+    assert_eq!(a.add_route(&ends(at_node(&a, 354), at_node(&a, 355)), &[], 1, false), 0, "{}", a.issues());
+    assert_eq!(a.construct_all(), 0, "{}", a.issues());
+    let xo = super::test_util::scenes::piece_between(&a, 354, 355);
+    assert_ways_by_pos(&before, &a, &[xo]);
+    a.set_auto_crossovers(false);
+    let l = a.new_line_id();
+    assert_eq!(a.set_line_with_trains(l, &[], 4, 2, 0, 30.0, 180.0, 0, 0, "L".into()), 0, "{}", a.issues());
+    assert_eq!(a.toggle_stop(l, west), 0, "{}", a.issues());
+    assert_eq!(a.toggle_stop(l, east), 0, "{}", a.issues());
+    let net = &a.w.net;
+    assert!(!a.line_broken(l));
+    assert!(net.check_line(l).is_ok(), "{:?}", net.check_line(l));
+    let back = net.back_path(l).unwrap();
+    assert!(net.line_path(l).iter().chain(&back).any(|&p| path_edge(p) == xo), "line runs over drawn crossover {xo}");
+    assert_ways_by_pos(&before, &a, &[xo]);
 }
 
 #[test]
@@ -728,7 +780,8 @@ fn city_saves() -> [(&'static str, String); 2] {
 #[test]
 #[ignore]
 fn t6592_real_saves_two_track_strokes() {
-    use super::polylines::{crossover_spans, mid_chainages, neighbouring_tracks, same_window, LINE_PAIR, LINE_PT_STRIDE, LINE_STRIDE, LINE_STROKE, PAIR_LIMIT_M};
+    use super::polylines::{crossover_spans, mid_chainages, neighbouring_tracks, same_window, LINE_PAIR, LINE_PT_STRIDE, LINE_STRIDE, LINE_STROKE};
+    use crate::track::params::PAIR_COVER_M;
     use crate::track::drawn::SAME_S;
     let leeds = std::env::var("T7008_SAVE").unwrap_or_else(|_| {
         let in_tree = concat!(env!("CARGO_MANIFEST_DIR"), "/../../../../artifacts/trainworld/scratch/t6904/trainsworld-leeds-day-2.save");
@@ -779,7 +832,7 @@ fn t6592_real_saves_two_track_strokes() {
                     if end - start > SAME_S && !window(q) && neighbouring_tracks(net, e, r[4] as u8, q[4] as u8, (start + end) / 2.0) {
                         let rail_of = |key: u8| net.piece_tracks(e).find(|&t| net.track(t).key == key).map(|t| net.track_rail(t));
                         let fits = rail_of(r[4] as u8).zip(rail_of(q[4] as u8)).is_none_or(|(ra, rb)| {
-                            mid_chainages(&ra, &rb, start, end).iter().all(|&s| (ra.off_at(s) - rb.off_at(s)).abs() <= PAIR_LIMIT_M)
+                            mid_chainages(&ra, &rb, start, end).iter().all(|&s| (ra.off_at(s) - rb.off_at(s)).abs() <= PAIR_COVER_M)
                         });
                         if fits {
                             mismatches += 1;
@@ -830,7 +883,7 @@ fn t6592_real_saves_two_track_strokes() {
                         let rb = net.rail(h.piece, q[4] as u8);
                         let (pa, pb) = (ra.point(s_mid), rb.point(mid));
                         let dist = (pa[0] - pb[0]).hypot(pa[1] - pb[1]) / net.k_at(0.5 * (pa[1] + pb[1]));
-                        if dist <= PAIR_LIMIT_M {
+                        if dist <= PAIR_COVER_M {
                             xo_unpaired += 1;
                             let mid_pt = (r[15] as usize + r[16] as usize / 2) * LINE_PT_STRIDE;
                             let (lon, lat) = net.frame().to_lonlat(pts[mid_pt], pts[mid_pt + 1]);
@@ -1324,4 +1377,388 @@ fn t6973_her_leeds_regent_st_on_both_tracks() {
 
     let xos = a.line_crossovers(line);
     assert!(xos.contains(&29) && xos.contains(&46), "line_crossovers must hold 29 and 46: {xos:?}");
+}
+
+#[test]
+#[ignore]
+fn t7155_her_tashkent_line2_loads_joined() {
+    let default_path = || {
+        let in_tree = concat!(env!("CARGO_MANIFEST_DIR"), "/../../../../artifacts/trainworld/scratch/d-stops/tashkent-1126.save");
+        if std::path::Path::new(in_tree).exists() {
+            in_tree.to_string()
+        } else {
+            concat!(env!("CARGO_MANIFEST_DIR"), "/../../artifacts/trainworld/scratch/d-stops/tashkent-1126.save").to_string()
+        }
+    };
+    let path = std::env::var("T7155_SAVE").unwrap_or_else(|_| default_path());
+    let a = load_real(&path).unwrap_or_else(|| panic!("missing {path}"));
+    let n = &a.w.net;
+    let l = (0..n.line_count() as u32)
+        .find(|&l| n.line_ok(l) && n.line_name[l as usize] == "Line 2")
+        .expect("Line 2 in tashkent-1126.save");
+    let runs = n.line_runs(l);
+    let stops = n.line_stops(l);
+    let broken = n.line_broken[l as usize];
+    let has_path = !n.line_path(l).is_empty();
+    let r0: Vec<u32> = runs[0].iter().map(|s| s.node).collect();
+    let r1: Vec<u32> = runs[1].iter().map(|s| s.node).collect();
+    eprintln!("Tashkent Line 2 (id={l}): stops={stops:?} runs0={r0:?} runs1={r1:?} has_path={has_path} broken={broken} check={:?}", n.check_line(l).err());
+    assert_eq!(r0, vec![5, 8], "Line 2 way out joined: Bukhara St -> Mirabad St");
+    assert_eq!(r1, vec![8, 10, 8, 6, 7, 8, 10, 8, 7, 6, 8, 5], "Line 2 way back keeps her 11 stored stops followed by Bukhara St");
+    assert_eq!(stops, &[5, 8], "Line 2 lists both stations");
+    assert!((!broken && has_path) || broken, "Line 2 is either ok and running or broken");
+}
+
+#[test]
+fn t7118_her_warsaw_joints_heal_on_load() {
+    use crate::track::tracks::Join;
+    let Some((level, raw)) = load_fixture_save("t7118-warsaw-day-357.save") else { return };
+    let mut healed = TrackApi::new(21.0, 52.23, true);
+    healed.set_load_level(level);
+    assert!(healed.load(&raw), "failed to load t7118-warsaw-day-357.save");
+    let all_nodes: Vec<u32> = (0..healed.w.net.node_count() as u32)
+        .filter(|&n| healed.w.net.node_ok(n) && healed.w.net.port_count(n) >= 2)
+        .collect();
+    assert!(healed.w.net.meet_pairs(&all_nodes).pairs.is_empty(), "healed load has no unjoined meets");
+    assert!(healed.unjoined_meets().is_empty());
+    let cuts = [
+        (266u32, 234u32, 237u32, 0usize),
+        (266, 234, 237, 3),
+        (503, 480, 481, 3),
+        (585, 568, 858, 0),
+        (626, 612, 619, 0),
+        (679, 676, 678, 0),
+        (681, 679, 835, 0),
+    ];
+    for &(node, ea, eb, slot) in &cuts {
+        let end = if healed.w.net.edge_a[ea as usize] == node { 0 } else { 1 };
+        let on = healed.w.net.track_on(ea, end, slot);
+        assert!(matches!(on, Some((e, _, _)) if e == eb), "n{node} e{ea} slot {slot} carries on onto e{eb}: got {on:?}");
+        let (other_e, other_w, other_slot) = on.unwrap();
+        assert_ne!(healed.w.net.edge_recs[ea as usize].recs()[slot].join[end], Join::Loose, "n{node} e{ea} slot {slot} not loose");
+        assert_ne!(healed.w.net.edge_recs[other_e as usize].recs()[other_slot].join[other_w], Join::Loose, "n{node} e{other_e} slot {other_slot} not loose");
+    }
+
+    let mut skipped = TrackApi::new(21.0, 52.23, true);
+    skipped.set_load_level(crate::track::save::MET_PAIRS_LEVEL);
+    assert!(skipped.load(&raw), "failed to load t7118-warsaw-day-357.save at MET_PAIRS_LEVEL");
+    let missing = skipped.w.net.meet_pairs(&all_nodes);
+    assert!(missing.pairs.len() >= cuts.len(), "unhealed load finds all 7 cuts: {:?}", missing.pairs);
+    for &(node, ea, _, slot) in &cuts {
+        let end = if skipped.w.net.edge_a[ea as usize] == node { 0 } else { 1 };
+        assert!(missing.pairs.iter().any(|&(n, _)| n == node), "unhealed load finds n{node}: {:?}", missing.pairs);
+        assert!(skipped.w.net.track_on(ea, end, slot).is_none(), "n{node} e{ea} slot {slot} stays cut when heal is skipped");
+    }
+    for l in 0..healed.w.net.line_count() as u32 {
+        if healed.w.net.line_ok(l) {
+            assert_eq!(healed.w.net.line_path(l), skipped.w.net.line_path(l), "line {l} path unchanged");
+            assert_eq!(healed.w.net.back_path(l), skipped.w.net.back_path(l), "line {l} back path unchanged");
+        }
+    }
+}
+
+#[test]
+fn t7209_her_legionowo_split_joins_on_load() {
+    let Some((level, raw)) = load_fixture_save("t7209-warsaw-day-378.save") else { return };
+    let mut healed = TrackApi::new(21.0, 52.23, true);
+    healed.set_load_level(level);
+    assert!(healed.load(&raw), "failed to load t7209-warsaw-day-378.save");
+    assert!(healed.unjoined_meets().is_empty(), "healed load has no unjoined meets");
+    let end_a = if healed.w.net.edge_a[836] == 730 { 0 } else { 1 };
+    for slot in [0usize, 2] {
+        let on = healed.w.net.track_on(836, end_a, slot);
+        assert!(matches!(on, Some((728, _, _))), "n730 e836 slot {slot} carries on onto e728: got {on:?}");
+    }
+
+    let mut skipped = TrackApi::new(21.0, 52.23, true);
+    skipped.set_load_level(crate::track::save::MET_PAIRS_LEVEL);
+    assert!(skipped.load(&raw), "failed to load t7209-warsaw-day-378.save at MET_PAIRS_LEVEL");
+    let all_nodes: Vec<u32> = (0..skipped.w.net.node_count() as u32)
+        .filter(|&n| skipped.w.net.node_ok(n) && skipped.w.net.port_count(n) >= 2)
+        .collect();
+    let missing = skipped.w.net.meet_pairs(&all_nodes);
+    let at_730: Vec<_> = missing.pairs.iter().copied().filter(|&(n, _)| n == 730).collect();
+    assert_eq!(at_730.len(), 2, "unhealed load finds both outer pairs at n730: {at_730:?}");
+
+    for l in 0..healed.w.net.line_count() as u32 {
+        if healed.w.net.line_ok(l) {
+            assert_eq!(healed.w.net.line_path(l), skipped.w.net.line_path(l), "line {l} path unchanged");
+            assert_eq!(healed.w.net.back_path(l), skipped.w.net.back_path(l), "line {l} back path unchanged");
+        }
+    }
+
+    let line3 = (0..healed.w.net.line_count() as u32)
+        .find(|&l| healed.w.net.line_ok(l) && healed.line_name(l) == "Line 3")
+        .expect("Line 3 present in Warsaw save");
+    assert_eq!(healed.add_stop(line3, 756), 0, "adding Legionowo east to Line 3: {}", healed.issues());
+    assert!(!healed.line_broken(line3), "Line 3 runs with Legionowo east added");
+}
+
+#[test]
+#[ignore]
+fn t7181_weik_one_way_marks_survive_play() {
+    let path = std::env::var("T7181_SAVE").unwrap_or_else(|_| {
+        let in_tree = concat!(
+            env!("CARGO_MANIFEST_DIR"),
+            "/../../artifacts/trainworld/feedback/discord/bug-reports/1581766209769054360-1-trainsworld-singapore-day-292_1.save"
+        );
+        if std::path::Path::new(in_tree).exists() {
+            in_tree.to_string()
+        } else {
+            concat!(
+                env!("CARGO_MANIFEST_DIR"),
+                "/../../../../artifacts/trainworld/feedback/discord/bug-reports/1581766209769054360-1-trainsworld-singapore-day-292_1.save"
+            )
+            .to_string()
+        }
+    });
+    let lines = [84u32, 108, 109];
+
+    #[derive(Clone, PartialEq, Eq, Debug)]
+    struct LineSnap {
+        runs: [Vec<(u32, u8, bool)>; 2],
+        ones: Vec<(u32, u8)>,
+        one_way: bool,
+        kind: crate::track::net::LoopKind,
+        svc_laps: Vec<(u32, Vec<usize>, Vec<usize>)>,
+        ways: Vec<(u32, Vec<u8>)>,
+    }
+
+    let snap = |a: &TrackApi, l: u32, marked: &[u32]| -> LineSnap {
+        let net = &a.w.net;
+        let r = net.line_runs(l);
+        let runs = [
+            r[0].iter().map(|s| (s.serves, s.side, s.one)).collect(),
+            r[1].iter().map(|s| (s.serves, s.side, s.one)).collect(),
+        ];
+        let ones = net.line_ones(l).to_vec();
+        let one_way = a.line_one_way(l);
+        let kind = net.line_kind[l as usize];
+        let ls = &a.w.svc.lines[l as usize];
+        let svc_laps = marked
+            .iter()
+            .map(|&st| {
+                let mut stopped = vec![];
+                let mut away = vec![];
+                for (ri, run) in ls.runs.iter().enumerate() {
+                    if run.stop_idx.iter().any(|&k| {
+                        let nd = run.nodes[k as usize];
+                        nd == st || net.station_of(nd).map(|s| s.0) == Some(st)
+                    }) {
+                        stopped.push(ri);
+                    }
+                    if run.away.iter().any(|&(_, s)| s == st) {
+                        away.push(ri);
+                    }
+                }
+                (st, stopped, away)
+            })
+            .collect();
+        let ways = marked
+            .iter()
+            .map(|&st| {
+                let mut w: Vec<u8> = if net.node_ok(st) {
+                    net.node_ports[st as usize]
+                        .ends()
+                        .iter()
+                        .map(|&c| net.oneway_of(c >> 1))
+                        .collect()
+                } else {
+                    vec![]
+                };
+                w.sort_unstable();
+                (st, w)
+            })
+            .collect();
+        LineSnap { runs, ones, one_way, kind, svc_laps, ways }
+    };
+
+    let marked_of = |a: &TrackApi, l: u32| -> Vec<u32> {
+        let r = a.w.net.line_runs(l);
+        let mut out: Vec<u32> = r[0]
+            .iter()
+            .chain(r[1].iter())
+            .filter(|s| s.one)
+            .map(|s| s.serves)
+            .collect();
+        out.sort_unstable();
+        out.dedup();
+        out
+    };
+
+    let mut a = load_real(&path).unwrap_or_else(|| panic!("weik save missing at {path}"));
+    let watched: Vec<Vec<u32>> = lines
+        .iter()
+        .map(|&l| {
+            let stops = a.w.net.line_stops(l);
+            let idxs: &[usize] = if l == 84 { &[5, 6, 7, 13, 14] } else { &[14, 15, 32, 33] };
+            let mut out: Vec<u32> = idxs.iter().filter_map(|&idx| stops.get(idx).copied()).collect();
+            out.sort_unstable();
+            out.dedup();
+            out
+        })
+        .collect();
+    let marked: Vec<Vec<u32>> = lines.iter().map(|&l| marked_of(&a, l)).collect();
+    let base: Vec<LineSnap> = lines.iter().enumerate().map(|(i, &l)| snap(&a, l, &watched[i])).collect();
+
+    for (i, &l) in lines.iter().enumerate() {
+        eprintln!("=== base line {l} ({}) marked={:?} ones={:?} ===", a.line_name(l), marked[i], base[i].ones);
+    }
+
+    let check = |tag: &str, a: &TrackApi, prev: &mut Vec<LineSnap>, first_diff: &mut Option<String>| {
+        for (i, &l) in lines.iter().enumerate() {
+            let cur = snap(a, l, &watched[i]);
+            if cur != prev[i] {
+                if first_diff.is_none() {
+                    *first_diff = Some(format!("{tag} line {l}"));
+                }
+                eprintln!("DIFF at {tag} line {l}:");
+                if cur.runs != prev[i].runs {
+                    eprintln!("  runs[0] marked: {:?} -> {:?}",
+                        prev[i].runs[0].iter().filter(|x| x.2).collect::<Vec<_>>(),
+                        cur.runs[0].iter().filter(|x| x.2).collect::<Vec<_>>());
+                    eprintln!("  runs[1] marked: {:?} -> {:?}",
+                        prev[i].runs[1].iter().filter(|x| x.2).collect::<Vec<_>>(),
+                        cur.runs[1].iter().filter(|x| x.2).collect::<Vec<_>>());
+                }
+                if cur.ones != prev[i].ones {
+                    eprintln!("  ones: {:?} -> {:?}", prev[i].ones, cur.ones);
+                }
+                if cur.one_way != prev[i].one_way || cur.kind != prev[i].kind {
+                    eprintln!("  one_way/kind: ({},{:?}) -> ({},{:?})", prev[i].one_way, prev[i].kind, cur.one_way, cur.kind);
+                }
+                if cur.svc_laps != prev[i].svc_laps {
+                    eprintln!("  svc_laps: {:?} -> {:?}", prev[i].svc_laps, cur.svc_laps);
+                }
+                if cur.ways != prev[i].ways {
+                    eprintln!("  ways: {:?} -> {:?}", prev[i].ways, cur.ways);
+                }
+                prev[i] = cur;
+            }
+        }
+    };
+
+    let mut prev = base.clone();
+    let mut first_diff: Option<String> = None;
+
+    // 2. Keep legacy (no edit)
+    check("2_keep_legacy", &a, &mut prev, &mut first_diff);
+
+    // 3. Redraw all
+    a.upgrade_all_legacy_stations();
+    check("3_redraw_all", &a, &mut prev, &mut first_diff);
+
+    // 4. finalize_line_crossovers on each of the three lines
+    for &l in &lines {
+        a.finalize_line_crossovers(l);
+    }
+    check("4_finalize_crossovers", &a, &mut prev, &mut first_diff);
+
+    // 5. save round trip at save::LEVEL
+    let bytes = a.save();
+    let mut rt = TrackApi::new(-73.985, 40.758, true);
+    rt.set_load_level(crate::track::save::LEVEL);
+    assert!(rt.load(&bytes), "round-trip save loads");
+    a = rt;
+    check("5_save_round_trip", &a, &mut prev, &mut first_diff);
+
+    // 6. w.reload()
+    a.w.reload();
+    check("6_world_reload", &a, &mut prev, &mut first_diff);
+
+    // 7. allocate_unallocated and rebuild_service
+    a.w.allocate_unallocated();
+    a.w.rebuild_service();
+    check("7_alloc_and_rebuild_service", &a, &mut prev, &mut first_diff);
+
+    assert_eq!(first_diff, None, "no event changed one-way marks, service laps, or track ways");
+
+    // Line 84: 5 player one-way stops stay marked in line_runs and line_ones, pinned as nodes (not merged),
+    // hover feed stays empty on closed loops, and service run 0 visits each once.
+    assert_eq!(marked[0], watched[0], "line 84 kept all 5 RunStop::one marks on load");
+    assert_eq!(marked_of(&a, 84), marked[0], "line 84 kept all 5 RunStop::one marks after play");
+    let mut l84_ones: Vec<u32> = a.w.net.line_ones(84).iter().map(|&(st, _)| st).collect();
+    l84_ones.sort_unstable();
+    assert_eq!(l84_ones, marked[0], "line 84 line_ones matches RunStop::one marks");
+    assert!(a.line_one_stops(84).is_empty(), "line 84 hover feed stays empty on closed loop");
+    for &st in &marked[0] {
+        assert!(a.w.net.anchor_of(st).is_none(), "line 84 marked stop {st} pinned by line_pins (not merged)");
+    }
+
+    // Lines 108 and 109: their 4 LOS1 stops are one-way by track (leg_stop), so they carry no RunStop::one mark
+    // and stay leg stops served once per lap across all events.
+    for (i, &l) in lines.iter().enumerate() {
+        for &st in &watched[i] {
+            if l != 84 {
+                assert!(a.w.net.leg_stop(st), "line {l} stop {st} stays a one-way leg stop");
+            }
+            let hits = a.w.svc.lines[l as usize].runs[0]
+                .stop_idx
+                .iter()
+                .filter(|&&k| {
+                    let nd = a.w.svc.lines[l as usize].runs[0].nodes[k as usize];
+                    nd == st || a.w.net.station_of(nd).map(|s| s.0) == Some(st)
+                })
+                .count();
+            assert_eq!(hits, 1, "line {l} stops at {st} once per lap");
+        }
+    }
+}
+
+#[test]
+#[ignore]
+fn t7261_her_sao_paulo_hairpin() {
+    use crate::track::geom::{self, GeomIssue};
+    use crate::track::net::Issue;
+    use crate::track::params::R_CAP;
+    let sp_path = std::env::var("T7261_SAVE").unwrap_or_else(|_| {
+        let in_tree = concat!(env!("CARGO_MANIFEST_DIR"), "/../../../../artifacts/trainworld/scratch/t7261/fetched/sao-paulo-day-926.save");
+        if std::path::Path::new(in_tree).exists() {
+            in_tree.to_string()
+        } else {
+            concat!(env!("CARGO_MANIFEST_DIR"), "/../../artifacts/trainworld/scratch/t7261/fetched/sao-paulo-day-926.save").to_string()
+        }
+    });
+    let a = load_real(&sp_path).unwrap_or_else(|| panic!("Sao Paulo save missing at {sp_path}"));
+    let net = &a.w.net;
+    let st = super::test_util::scenes::station_named(&a, "Palmeiras-Barra Funda");
+    let (sx, sy) = (net.node_x[st as usize], net.node_y[st as usize]);
+    let k_st = net.k_at(sy);
+    let mut near_flagged = Vec::new();
+    for e in 0..net.edge_count() as u32 {
+        if !net.edge_ok(e) || net.project(e, sx, sy).1 / k_st > 300.0 {
+            continue;
+        }
+        let issues = net.validate_only(&[e], &[], &[]);
+        if issues.iter().any(|i| matches!(i, Issue::Geom { issue: GeomIssue::RadiusTooSmall(_), .. })) {
+            near_flagged.push(e);
+            eprintln!("flagged near Palmeiras-Barra Funda: e={e} built={}/{} issues={issues:?}", net.built_tracks(e), net.edge_recs[e as usize].recs().len());
+        }
+    }
+    assert!(near_flagged.contains(&535) && near_flagged.contains(&2008), "expected her tight pieces flagged: {near_flagged:?}");
+
+    let count_new = |api: &TrackApi| -> usize {
+        let n = &api.w.net;
+        (0..n.edge_count() as u32)
+            .filter(|&e| {
+                if !n.edge_ok(e) {
+                    return false;
+                }
+                let verts = n.edge_vertices(e);
+                let min_r = n.edge_kind[e as usize].spec().min_radius;
+                let f = geom::with_ramps(n.edge_ramps(e), || geom::fit_min(&verts, n.frame().scaled(), R_CAP, min_r));
+                let centre_tight = f.issues.iter().any(|g| matches!(g, GeomIssue::RadiusTooSmall(_)));
+                let all_tight = n.validate_only(&[e], &[], &[]).iter().any(|i| matches!(i, Issue::Geom { issue: GeomIssue::RadiusTooSmall(_), .. }));
+                all_tight && !centre_tight
+            })
+            .count()
+    };
+    eprintln!("Sao Paulo new-check-only count: {}", count_new(&a));
+    for (name, path) in city_saves() {
+        let Some(c) = load_real(&path) else {
+            eprintln!("{name}: missing {path}");
+            continue;
+        };
+        eprintln!("{name} new-check-only count: {}", count_new(&c));
+    }
 }

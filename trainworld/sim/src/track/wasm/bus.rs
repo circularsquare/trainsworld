@@ -206,10 +206,7 @@ impl TrackApi {
             if r.first_off && !exact && !closed {
                 let back = BusRoute { first_off: false, ..r.clone() };
                 let first = bus::plan_route(net, id, &back, back.built).stops.first().cloned();
-                let at_station = plan.reach.iter().copied().find(|&n| {
-                    let (nx, ny) = (net.node_x[n as usize], net.node_y[n as usize]);
-                    (poly.project(net, nx, ny).0 - s_at).abs() < 1.0
-                });
+                let at_station = plan.reach.iter().find(|e| e.why == 0 && (e.s - s_at).abs() < 1.0).map(|e| e.node);
                 if first.is_some_and(|f| (f.s - s_at).abs() <= bus::HAND_GAP_M && (at_station.is_none() || at_station == f.station)) {
                     r.first_off = false;
                     return self.run(Op::Line { id, data: Some(d) });
@@ -260,10 +257,18 @@ impl TrackApi {
         }
         self.run(Op::Line { id, data: Some(d) })
     }
-    /// T-2891: the stations a bus line's route can stop at, a stop or not, 3 numbers each: node, x, y.
+    /// T-2891: the stations a bus line's route passes within `STATION_REACH_M`, 6 numbers per pass:
+    /// node, station x, y, route point x, y, why (0 stoppable, bit 1 unbuilt BRT station, bit 2 blueprint BRT lanes).
     pub fn bus_reach(&self, line: u32) -> Vec<f64> {
         let Some(plan) = self.w.svc.lines.get(line as usize).and_then(|l| l.bus.as_ref()) else { return vec![] };
-        plan.reach.iter().flat_map(|&n| [n as f64, self.w.net.node_x[n as usize], self.w.net.node_y[n as usize]]).collect()
+        let Some(r) = self.w.net.line_bus.get(line as usize).and_then(|b| b.as_ref()) else { return vec![] };
+        plan.reach
+            .iter()
+            .flat_map(|e| {
+                let (rx, ry) = bus::at_road(&r.points, &plan.cum, e.s);
+                [e.node as f64, self.w.net.node_x[e.node as usize], self.w.net.node_y[e.node as usize], rx, ry, e.why as f64]
+            })
+            .collect()
     }
     /// A bus line's road length, m (0 for any other line).
     pub fn bus_road_m(&self, line: u32) -> f64 {
@@ -283,6 +288,14 @@ impl TrackApi {
         let mut out = vec![r.built as u8 as f64];
         out.extend(r.points.iter().zip(&r.kinds).flat_map(|(p, &k)| [p[0], p[1], k as f64]));
         out
+    }
+    /// Built and planned busway metres followed by sorted piece ids, empty with no matches.
+    pub fn bus_busways(&self, line: u32) -> Vec<f64> {
+        let usage = self.w.net.bus_busways(line, || self.w.net.busways());
+        if usage.edges.is_empty() { return vec![] }
+        let mut row = vec![usage.built_m, usage.planned_m];
+        row.extend(usage.edges.into_iter().map(f64::from));
+        row
     }
     /// A bus line's stops as its service has them, run 0's order, 8 numbers each: id (the station's
     /// node, or `bus::STOP_ID_BASE` and up), x, y, road m from the start, kind (`bus::KIND_*`),
@@ -337,7 +350,7 @@ impl TrackApi {
         let mut cost = road / 1000.0 * BUS_ROUTE_COST_PER_KM + town / 1000.0 * BRT_COST_PER_KM;
         // A built route pays for extra road on redraw. The busway waits for Construct.
         if !route.is_some_and(|r| r.built) {
-            for e in bus::route_busways(net, &ways, &pts, &kinds) {
+            for e in bus::route_busways(net, &ways, &pts, &kinds).edges {
                 if !net.edge_built[e as usize] {
                     cost += net.edge_cost[e as usize];
                 }
