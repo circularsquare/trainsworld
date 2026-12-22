@@ -13,6 +13,7 @@ import { bandWork, newBandState, type BandLine, type BandState } from "./lineBan
 import { newSlotState, type SlotState, type SlotStroke } from "./ribbonSlots";
 import {
   buildEdges,
+  cutEdgeLinks,
   drawFrom,
   drawSetSince,
   edgeDiff,
@@ -63,6 +64,7 @@ import { patchSplits, splitsWhole, type SplitState } from "./terminalBays";
 
 export {
   bandWork,
+  cutEdgeLinks,
   drawFrom,
   drawSetSince,
   netLaps,
@@ -76,7 +78,7 @@ export {
 
 interface IndexedLine {
   row: ClockState["lines"][number];
-  key: Float64Array | undefined;
+  rails: LineRails | undefined;
   pieces: Set<number>;
 }
 
@@ -325,9 +327,9 @@ function* networkStepsFrom(s: ClockState, cache: NetCache, deferStrokes: boolean
   const put = (id: number, now: IndexedLine) => { for (const e of now.pieces) { let v = el.get(e); if (!v) el.set(e, (v = new Set())); v.add(id); } };
   for (const l of lb.allLines) {
     const was = er.get(l.id), rails = drawnRailsOf(s.render, l);
-    if (was && was.row === l && was.key === rails?.key) continue;
+    if (was && was.row === l && was.rails === rails) continue;
     if (was) unput(l.id, was);
-    const now = { row: l, key: rails?.key, pieces: rowEdges({ row: l, rails }) };
+    const now = { row: l, rails, pieces: rowEdges({ row: l, rails }) };
     put(l.id, now);
     er.set(l.id, now);
   }
@@ -369,6 +371,7 @@ function* networkStepsFrom(s: ClockState, cache: NetCache, deferStrokes: boolean
     lineTable: r.lineTable,
     ...(r.sampleBend ? { sampleBend: r.sampleBend, bends: r.bends } : {}),
     lineCars: lb.lineCars,
+    lineCapacity: lb.lineCapacity,
     lineTail: lb.lineTail,
     ...stationShapes(sb),
     sampleStroke: lb.sampleStroke.t,
@@ -389,6 +392,7 @@ function* networkStepsFrom(s: ClockState, cache: NetCache, deferStrokes: boolean
     ...(mb.oneWayTrack?.length ? { oneWayTrack: mb.oneWayTrack } : {}),
     edgePts: eb.edgePts,
     ...(eb.edgeDraw.size ? { edgeDraw: eb.edgeDraw } : {}),
+    ...(r.placeFigures !== undefined ? { placeFigures: r.placeFigures } : {}),
     serial,
     ...(patch ? { patch } : {}),
   };

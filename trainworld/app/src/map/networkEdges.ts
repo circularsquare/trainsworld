@@ -1,6 +1,7 @@
 // Worker-only track edge piece builder, edge diffing/patching, single-lead crossover strokes,
 // and shared network build diagnostics (`netWork`, `netLaps`). Extracted from `network.ts`.
 
+import { trackLook as kindLook } from "../game/trackKinds";
 import { LANE_ONE } from "./networkTypes";
 import type { ClockEdge, ClockState, EdgeRails } from "../workers/protocol";
 import { axisAngle } from "./bandConstants";
@@ -366,8 +367,7 @@ export interface EdgeSide {
   /** the last build's edges as given (rows, points, speeds), and each id's index in them; the current build's once it
    * finishes */
   input: { rows: readonly ClockEdge[]; parts: readonly Float64Array[]; speedParts: readonly (ArrayLike<number> | undefined)[] | undefined; rails: readonly (EdgeRails | undefined)[] | undefined; idx: Int32Array };
-  /** patched from this side, at these nodes */
-  from?: EdgeSide;
+  /** the nodes it was patched at, from the build before's side; none when made whole */
   touched?: Set<number>;
 }
 const noInput: EdgeSide["input"] = { rows: [], parts: [], speedParts: undefined, rails: undefined, idx: new Int32Array(0) };
@@ -408,7 +408,7 @@ export function patchSide(prev: EdgeSide, edges: readonly ClockEdge[], diff: Edg
     ids.sort((x, y) => diff.idx[x] - diff.idx[y]);
     at.set(n, nodeEnds(n, ids, edgeEnds));
   }
-  return { edgeEnds, at, input: noInput, from: prev, touched };
+  return { edgeEnds, at, input: noInput, touched };
 }
 
 /** T-4153: how the edges differ from the last build's: `rows`, ids whose row is new or whose points' numbers changed;
@@ -516,6 +516,12 @@ export function drawSetSince(draw: ReadonlyMap<number, DrawnEdge<Float64Array>>,
   }
   return out;
 }
+/** `pts` and `draw` were posted, so no later post walks back past them: their own links go, and with them the older maps,
+ * which each map's link would otherwise keep, one an edit */
+export function cutEdgeLinks(pts: ReadonlyMap<number, Float64Array>, draw: ReadonlyMap<number, DrawnEdge<Float64Array>> | undefined) {
+  ptsFrom.delete(pts);
+  if (draw) drawFrom.delete(draw);
+}
 
 export interface LoopKept extends Pick<EdgesBuildResult, "edgePts" | "edgeDraw" | "ramps"> {
   side: EdgeSide;
@@ -593,7 +599,8 @@ export function buildEdges(
     const looks: number[] = [];
     if (e.kind !== 4) for (let slot = 0; slot < e.tracks; slot++) looks.push(trackLook(e, slot, rightHand));
     const looksKey = looks.join(",");
-    const baseFlags = (e.built ? 0 : F_BLUEPRINT | (e.off ? F_OFF : 0)) | (e.hsr ? F_HSR : 0) | (e.kind ? F_TRAM : 0) | (e.kind === 4 ? F_BUSWAY : 0) | (e.tracks === 1 && splits.ends.has(e.id) ? F_SPLIT : 0);
+    const look = kindLook(e);
+    const baseFlags = (e.built ? 0 : F_BLUEPRINT | (e.off ? F_OFF : 0)) | (e.hsr ? F_HSR : 0) | (look === "tram" ? F_TRAM : 0) | (e.kind === 4 ? F_BUSWAY : 0) | (e.tracks === 1 && splits.ends.has(e.id) ? F_SPLIT : 0);
     const baseFlags0 = baseFlags | (planned.includes(0) ? F_BLUEPRINT : 0);
     const splitKey = split ? `${e.lengthM}|` + split.map((x) => `${+x.a},${x.p},${x.lead}`).join("|") : "";
     let c = cacheEdges.get(e.id);
@@ -649,7 +656,7 @@ export function buildEdges(
         if (segFlags) while (segFlags.length < b.count) segFlags.push(fj);
       }
       const ramps: number[] = [];
-      rampMarks(middleOf(tp, order), e.built ? 0 : 1, ramps, e.tracks >= 2 ? 2 : 1, e.kind ? 1 : e.hsr ? 2 : 0);
+      rampMarks(middleOf(tp, order), e.built ? 0 : 1, ramps, e.tracks >= 2 ? 2 : 1, look === "tram" ? 1 : e.hsr ? 2 : 0);
       const kt = b.keepTrack(), strokes: TrackStrokes = segFlags ? { ...kt.strokes, flags: Float32Array.from(segFlags) } : kt.strokes;
       c = { given, pts: ownPts, edge: e.id, colour: TRACK, a: e.a, b: e.b, flags: f0, offs, apart, spread, railsGiven, rails, order, planned: plannedKey, looks: looksKey, split: splitKey, ...lp, src, strokes, ramps: ramps.length ? ramps : NO_RAMPS, speedGiven: sg, vmin: e.vminKmh, speed: speedsOf(src, kt.speed), train: NO_TRAIN };
     }

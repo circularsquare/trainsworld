@@ -30,7 +30,6 @@ import {
 } from "../game/demand";
 import { clock } from "../game/clock";
 import { PERIODS } from "../game/periods";
-import { perfOff } from "../perfFlags";
 import { reportDemandCosts } from "../game/openedZones";
 import { gameLoadArmed } from "../game/loading";
 import { linesSettled } from "../game/lineFigures";
@@ -58,6 +57,8 @@ import {
 export class DemandClientPublish {
   /** T-1208: the publishes waiting for their views (`inOrder`) */
   private dayQueue: Promise<void> = Promise.resolve();
+  /** the networks of the publishes queued or under way (`inOrder`) */
+  private publishing = new Set<{ svc: Service }>();
   /** T-1008: the market's corridor books by key, the newest last (`dayCorridors`) */
   corridorBooks = new Map<string, CorridorBook>();
   /** the books asked for again (`corridorsAgain`) and not back yet */
@@ -75,7 +76,7 @@ export class DemandClientPublish {
    * (the version they came from); questions about them go to that solve */
   cityVersion = new Map<CityId, number>();
   /** T-2409: the edits' networks no final has covered yet, oldest first, with the game minute each came */
-  uncovered: { svc: Service; minute: number }[] = [];
+  uncovered: { svc: WeakRef<Service>; minute: number }[] = [];
   /** T-421: a game load's zones still without their final after its card went at the view's */
   unsettled: Set<CityId> | null = null;
   /** T-2658: the world version each network was last given at */
@@ -88,14 +89,16 @@ export class DemandClientPublish {
    * and T-2605's put in). What is shown is these with a side job's over them (`sideOver`), so a side job's figures never
    * become the main pool's and go the moment they stop being wanted. */
   mainDays: DayDemand[] = demandByDay.peek();
-  settled: { svc: Service; day: DayDemand } | null = null;
+  /** the last final: its network, its workers' results (`refreshDays` reads them while a newer solve runs, which emptied the
+   * final's own), and its average day (none once the pool failed) */
+  settled: { version: number; svc: Service; layout: Solve["layout"]; res: Result[]; day: DayDemand | null } | null = null;
 
   showSettled() {
     settledDemand.value = this.settled && this.settled.svc === this.h.latest() && !gameLoadArmed() ? this.settled.day : null;
   }
 
-  private settle(svc: Service, days: DayDemand[]) {
-    this.settled = { svc, day: days[AVERAGE_DAY] };
+  private settle({ version, svc, layout }: Pick<Solve, "version" | "svc" | "layout">, res: Result[], days: DayDemand[]) {
+    this.settled = { version, svc, layout, res, day: days[AVERAGE_DAY] };
     this.showSettled();
   }
 
@@ -172,11 +175,15 @@ export class DemandClientPublish {
   }
 
   /** T-1208: `work` once every earlier publish has been applied, so the views change in the order
-   * they were published while their sums are worked out in the sums worker. */
-  inOrder(work: () => Promise<void> | void) {
+   * they were published while their sums are worked out in the sums worker. The network of `s` is held until then: a
+   * newer solve may replace `s` meanwhile (`replaceSolve`). */
+  inOrder(s: { svc: Service }, work: () => Promise<void> | void) {
+    const held = { svc: s.svc };
+    this.publishing.add(held);
     this.dayQueue = this.dayQueue
       .then(async () => { await yieldNow(); await work(); })
-      .catch((err) => console.error("demand publish:", err));
+      .catch((err) => console.error("demand publish:", err))
+      .finally(() => void this.publishing.delete(held));
   }
 
   /** T-1208: a solve's views of every kind of day for the lines of `layout`, worked out in the sums
@@ -222,24 +229,22 @@ export class DemandClientPublish {
   }
 
   /** T-1373: when a superholiday's rush days come near or go, the shown final result's views again
-   * with them or without (the results are kept until a newer solve's final). */
+   * with them or without. */
   refreshDays() {
     const key = madeDays().join();
     if (!this.madeKey || key === this.madeKey) return;
     // (T-4307: a side job's figures were made for the kinds of day before; the main pool's show until its next result)
     this.h.asides.dropOverlay();
-    const shown = this.days[0].view;
-    const s = shown?.final ? this.h.log.find((x) => x.version === shown.version) : undefined;
-    const res = s?.results;
-    if (!s || !shown || !res?.length || res.some((r) => !r)) return;
+    const shown = this.days[0].view, s = this.settled;
+    if (!shown?.final || s?.version !== shown.version) return;
     this.madeKey = key;
     const round = shown.round;
-    this.inOrder(async () => {
+    this.inOrder(s, async () => {
       if (this.days[0].view !== shown) return;
-      const days = await this.daysOf(s, s.layout, round, true, res as Result[]);
+      const days = await this.daysOf(s, s.layout, round, true, s.res);
       batch(() => {
         this.days = days;
-        this.settle(s.svc, days);
+        this.settle(s, s.res, days);
       });
     });
   }
@@ -270,7 +275,7 @@ export class DemandClientPublish {
     if (round >= 2) for (const k of [...this.pushed.keys()]) { const [v, r] = k.split(":"); if (Number(v) === s.version && Number(r) < round - 1) this.pushed.delete(k); }
     // T-232: a round before the final one is shown only when nothing final would be held instead
     const final = round >= ROUNDS && !s.rough;
-    const res = s.results as Result[];
+    const res = s.got.results as Result[];
     if (!final && !s.showEstimates) {
       if (s.newZones) this.fillNewZones(s, round, res);
       // T-324: lines new or changed since the shown result have no figures; theirs come from the
@@ -280,7 +285,7 @@ export class DemandClientPublish {
       if (this.h.cache.cacheShown()) this.h.asides.retireFocus(); // (T-2533: a cached result's network solved again)
       return;
     }
-    this.inOrder(async () => {
+    this.inOrder(s, async () => {
       const days = await this.daysOf(s, s.layout, round, final, res);
       // a cache of the same network shown meanwhile (T-328) holds its estimates back
       if (!final && !s.showEstimates) return;
@@ -288,7 +293,7 @@ export class DemandClientPublish {
       // T-2045: the zones the focus pool has as far on keep its figures until this solve's final
       batch(() => {
         this.days = this.h.asides.withFocus(days, s, round, final);
-        if (final) this.settle(s.svc, days);
+        if (final) this.settle(s, res, days);
       });
       if (final) finalWorld.value = this.netWorld.get(s.svc) ?? -1;
       this.h.levels.lodShown(s.cities, this.h.asides.shownCoarse(s));
@@ -301,13 +306,11 @@ export class DemandClientPublish {
         if (!s.barrier && !s.refresh && s.work && s.lastUnitAt !== undefined) noteEditSolve(s.work, s.refinedAt - s.lastUnitAt, s.localEndAt !== undefined && s.wholeAt !== undefined && s.wholeAt > s.localEndAt ? s.wholeAt - s.localEndAt : null);
         // T-3932: the edit's wait, from the first edit this solve's chain of restarts follows on from (T-3925)
         if (!s.barrier && !s.refresh && s === this.h.cur) this.h.memCtrl.editTimed = { ms: s.refinedAt - (s.restartFrom ?? s.sentAt), workers: this.h.computeN };
-        const k = this.uncovered.findIndex((u) => u.svc === s.svc);
+        const k = this.uncovered.findIndex((u) => u.svc.deref() === s.svc);
         if (k >= 0) {
           this.uncovered.splice(0, k + 1);
           demandBehindFrom.value = this.uncovered[0]?.minute ?? null;
         }
-        // an older solve's figures are never read again (its svc and layout are); a few MB each
-        for (const o of this.h.log) if (o.version < s.version) (o.results = []), (o.byRound = []), (o.clusterRes = undefined);
         this.h.queries.aheadP.clear();
         this.cityVersion.clear();
         this.h.memCtrl.flushPendingCloses(s.version);
@@ -349,7 +352,7 @@ export class DemandClientPublish {
    * version and round, so queries and the bubbles behave as before; the final round replaces all.
    */
   private publishNewLines(s: Solve, res: Result[], cluster?: Uint32Array) {
-    this.inOrder(async () => {
+    this.inOrder(s, async () => {
       const shown = this.days[0].view;
       const base = this.h.log.find((x) => x.version === shown?.version);
       if (!base || !shown) return;
@@ -402,7 +405,7 @@ export class DemandClientPublish {
     const ids = s.cities.filter((id) => res.every((r) => r.citySummary[id]));
     // (T-4614: with the solve shown gone from the log, which zones it covered is not known)
     if (!ids.length || !this.h.log.some((x) => x.version === demandView.peek()?.version)) return;
-    this.inOrder(async () => {
+    this.inOrder(s, async () => {
       if (s !== this.h.cur || !ids.some((id) => !this.h.packs.solvedShown(id))) return;
       const ests = await this.daysOf(s, [], round, false, res, true);
       if (s !== this.h.cur) return;
@@ -417,7 +420,7 @@ export class DemandClientPublish {
           const v = ests[k]?.cities.get(id);
           if (!v) continue;
           if (cities === d.cities) cities = new Map(d.cities);
-          cities.set(id, { ...d.view, final: false, tripsPerDay: v.tripsPerDay, railTripsPerDay: v.railTripsPerDay, trainShareByPeriod: v.trainShareByPeriod, split: v.split });
+          cities.set(id, { ...d.view, final: false, estimate: s.rough ? undefined : true, tripsPerDay: v.tripsPerDay, railTripsPerDay: v.railTripsPerDay, trainShareByPeriod: v.trainShareByPeriod, split: v.split });
           filled.add(id);
           any = true;
         }
@@ -426,6 +429,7 @@ export class DemandClientPublish {
       if (!any) return;
       this.days = next;
       this.h.levels.lodShown([...filled], s.coarse);
+      this.h.checkHold();
     });
   }
 
@@ -456,17 +460,15 @@ export class DemandClientPublish {
     }
     this.refreshSoon();
     // T-3373 B stage 8: record measured per-population costs into the save header, and re-deal between solves if >25% imbalanced
-    if (this.h.holding && !s.rough && s.unitMs?.size) {
-      for (const [unit, row] of s.unitMs) {
-        if (row.every((v) => v >= 0) && row.some((v) => v > 0)) this.h.holding.noteMeasured(unit, { cost: row });
-      }
+    if (this.h.holding && !s.rough && s.unitMs?.size && !this.h.packs.netOnItsWay() && s.svc === this.h.latest()) {
+      for (const [unit, row] of s.unitMs) this.h.holding.noteMeasured(unit, { cost: row });
       this.h.holding.noteWork(this.h.memCtrl.solveWork());
       const saved = this.h.holding.savedCosts();
       if (Object.keys(saved).length) reportDemandCosts(saved);
       if (!this.h.waiting && !this.h.memCtrl.solving() && !this.h.memCtrl.respawn.size && this.h.computeN > 1) {
         // T-5142: defer re-deal past publish(s, ROUNDS)'s async daysOf; running applyRedeal before
         // publish checks covers(s, need) deletes moved units from opened, marking s stale and triggering a duplicate solve
-        this.inOrder(() => {
+        this.inOrder(s, () => {
           try {
             if (s !== this.h.cur || this.h.failed || this.h.waiting || this.h.memCtrl.solving() || this.h.memCtrl.respawn.size || this.h.computeN <= 1 || !this.h.holding) return;
             const { room, totalRoom } = this.h.memCtrl.planRoom(this.h.computeN);
@@ -483,7 +485,7 @@ export class DemandClientPublish {
   /** Any solve sent clears the timer. A refine or cached local result can be newer than the last edit. */
   private refreshSoon() {
     clearTimeout(this.refreshTimer);
-    if (!this.localEdits || perfOff("refresh")) return;
+    if (!this.localEdits) return;
     const idleFrom = Math.max(this.editAt, this.localAt);
     this.refreshTimer = setTimeout(() => this.refreshNow(), Math.max(0, idleFrom + REFRESH_IDLE_MS - performance.now()));
   }
@@ -516,11 +518,15 @@ export class DemandClientPublish {
     demandAskTurn.value++;
   }
 
-  /** T-2453: `zone` shows no settled figures: a game load's (every figure then is the load's
-   * estimates, the focus pool's, or those of a zone left unsettled when the hold ended), or none at all */
+  ownFigures(zone: CityId): boolean {
+    const view = cityDemandViews.peek().get(zone);
+    return !!view && !view.estimate;
+  }
+
+  /** T-2453: A zone can still be loading after the hold ends if it has no figures or only an estimate. */
   unsettledZone(zone: CityId): boolean {
     const focus = focusZones.peek().get(zone);
-    return focus === undefined ? !!this.h.hold || !!this.unsettled?.has(zone) || !cityDemandViews.peek().has(zone) : !focus;
+    return focus === undefined ? !!this.h.hold || !!this.unsettled?.has(zone) || !this.ownFigures(zone) : !focus;
   }
 
   /** T-2453: a round of a cluster solved ahead (T-402) while other figures are shown (the zone in
@@ -561,7 +567,6 @@ export class DemandClientPublish {
     if (s !== this.h.cur || s.barrier !== false || s.rough || s.refresh || e.published >= round) return;
     const local = !!c.local, n = this.h.computeN;
     const off = () => (local ? s.wholeSent : s.localShownAt !== undefined);
-    if (local ? perfOff("steps") : perfOff("wholeSteps")) return;
     if (off() || (local && !Array.from({ length: n }, (_, k) => s.localPlans?.[k]).every((v) => v !== undefined && v > 0))) return;
     const got = res.find((r): r is Result => !!r);
     if (!got) return;
@@ -575,7 +580,7 @@ export class DemandClientPublish {
     const st = (e.steps ??= { base: null, asked: [], shown: [] });
     st.asked.push(performance.now());
     const fresh = Array.from(c.lines, (l) => s.layout[l]).filter(Boolean);
-    this.inOrder(async () => {
+    this.inOrder(s, async () => {
       const shown = this.days[0].view;
       if (s !== this.h.cur || off() || e.published >= round || !shown || shown.version === s.version) return;
       const t0 = performance.now();
@@ -586,7 +591,7 @@ export class DemandClientPublish {
       const base = (st.base ??= this.days);
       const was = this.h.log.find((x) => x.version === base[0].view?.version)?.layout ?? [];
       const layoutWas = new Map(foldedLayout(was).map((l) => [l.id, l])), layoutNow = new Map(foldedLayout(fresh).map((l) => [l.id, l]));
-      const levels = PERIODS.map((p) => p.demand), ids = [...layoutNow.keys()];
+      const ids = [...layoutNow.keys()];
       // (the fares rule once: every kind of day's figures of a solve are at its fares; T-2188: a step of a whole solve too,
       // whose unsolved periods keep the shown riders, which would then pay the new fares: a fare edit in a one-city game)
       const held = new Set(ids.filter((id) => { const g = ests[0].view?.lines.get(id); return !!g && !takesMarketless(base[0].view?.lines.get(id), g); }));
@@ -596,7 +601,7 @@ export class DemandClientPublish {
       const merged = this.days.map((d, k) => {
         const m = made.get(ests[k]);
         if (m && m[0] === d && m[1] === base[k]) return m[2];
-        const out = localStep(d, base[k], ests[k], solved, levels, ids, layoutNow, layoutWas, keep);
+        const out = localStep(d, base[k], ests[k], solved, ids, layoutNow, layoutWas, keep);
         made.set(ests[k], [d, base[k], out]);
         return out;
       });
@@ -630,7 +635,7 @@ export class DemandClientPublish {
     // T-2453: its zones' questions now go to its next round
     if (s.barrier && !final) this.askTurn();
     const fresh = Array.from(c.lines, (l) => s.layout[l]).filter(Boolean);
-    this.inOrder(async () => {
+    this.inOrder(s, async () => {
       const shown = this.days[0].view;
       // T-402: with nothing shown yet, or only this solve's own figures of the cluster, a view of the
       // cluster alone, which the solve's own results replace (its totals are the cluster's, so never

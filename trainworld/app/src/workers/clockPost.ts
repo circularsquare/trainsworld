@@ -2,7 +2,7 @@
 
 import { TrackApi } from "../wasm/track/sim"; // the track model only (T-051)
 import { anchor, worldToLocal, EARTH_C, localToMerc, WORLD_ANCHOR, toLngLat, makeAnchor, toMerc01, type Anchor } from "../map/geo";
-import { drawSetSince, localEdges, localNetwork, pointsSetSince, writesOf } from "../map/network";
+import { cutEdgeLinks, drawSetSince, localEdges, localNetwork, pointsSetSince, writesOf } from "../map/network";
 import { DrawMap, type DrawnEdge, type NetworkBuffers } from "../map/networkTypes";
 import { fault } from "../map/selfTest";
 import { besideSamples } from "../map/corridors";
@@ -146,7 +146,7 @@ const runKey = (l: { id: number; from?: number }): number | string => (l.from ==
 // ---------------------------------------------------------------- posting only what changed (T-1029)
 
 /** the network's typed arrays that, when as last posted, are left out of the message (`NetPatch.same`) */
-export const SAME_FIELDS = ["phases", "meta", "samples", "lineTable", "sampleBend", "bends", "lineCars", "lineTail", "lineColours", "sampleLane", "sampleBand", "sampleCurve", "sampleSide", "corridor", "sampleStretch", "sampleStroke", "sampleStrokeBase", "stations", "stationAxis", "stationShape", "stationLine", "stationPlatforms", "stationLength", "stationLinkIdx", "stationLinks", "lots", "junctions", "marks", "oneWay", "oneWayTrack"] as const;
+export const SAME_FIELDS = ["phases", "meta", "samples", "lineTable", "sampleBend", "bends", "lineCars", "lineCapacity", "lineTail", "lineColours", "sampleLane", "sampleBand", "sampleCurve", "sampleSide", "corridor", "sampleStretch", "sampleStroke", "sampleStrokeBase", "stations", "stationAxis", "stationShape", "stationLine", "stationPlatforms", "stationLength", "stationLinkIdx", "stationLinks", "lots", "junctions", "marks", "oneWay", "oneWayTrack"] as const;
 type SameField = (typeof SAME_FIELDS)[number];
 /** The last network's world sources and the rows held by the page. */
 export const posted = {
@@ -306,6 +306,7 @@ export function netForPost(n: NetworkBuffers<Float64Array>, scratch?: NetworkBuf
   // T-5837: now that `wasDraw` has been diffed, fold `n.edgeDraw`'s O(|dirty|) delta into its base Map
   if (n.edgeDraw instanceof DrawMap) n.edgeDraw.commit();
   posted.net = { ...n, patch: undefined };
+  cutEdgeLinks(pts, draw);
   if (postCfg.patchMode === "check") checkPosted(n, out);
   return out;
 }
@@ -367,9 +368,7 @@ export function checkRows(got: { edges: ClockEdge[]; nodes: ClockNode[]; lines: 
   const keys: ("edges" | "nodes" | "lines")[] = planned ? ["edges", "nodes"] : ["edges", "nodes", "lines"];
   const bad = keys.filter((k) => !sameValue(got[k], full[k]));
   if (bad.length) console.error(`T-1382 check: the ${bad.join(", ")} read from changes differ from a full read`);
-  // T-4300: the complexes the names were folded by, and what renames read of them, against the whole read's
-  const cx = stateRows.complexesDiffer(a, rowEnv), names = stateRows.namesDiffer(fresh);
-  if (cx) console.error(`T-4300 check: the station rows' complexes kept from changes differ from a whole build (${cx})`);
+  const names = stateRows.namesDiffer(fresh);
   if (names) console.error(`T-4300 check: the complexes' names kept from changes differ from a full read's (${names})`);
   // T-4149: the weekends read for many lines at once, the track limits shared, against each line's own reads
   const ids = got.lines.map((l) => l.id), many = weekendsOf(a, ids);

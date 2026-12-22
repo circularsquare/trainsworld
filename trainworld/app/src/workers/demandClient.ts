@@ -25,8 +25,7 @@
 //   has landed, then swaps it in whole (free flow first, again after each crowding round).
 
 import { effect } from "@preact/signals";
-import { activeCity, HOME_CITY, viewedZone, worldFrameEpoch, type CityId } from "../game/cities";
-import type { FrameSpec } from "../game/frame";
+import { activeCity, HOME_CITY, viewedZone, type CityId } from "../game/cities";
 import { rushRun } from "../game/days";
 import { display, marketOff, selection, shownDay, tool } from "../game/ui";
 import {
@@ -122,6 +121,7 @@ import { DemandClientMemory } from "./demandClientMemory";
 import { DemandClientPacks } from "./demandClientPacks";
 import { DemandClientPublish } from "./demandClientPublish";
 import { DemandClientSolve } from "./demandClientSolve";
+import { replaceSolve } from "./solveGot";
 
 export {
   coresMax,
@@ -174,7 +174,10 @@ export class DemandClient {
   version = 0;
   /** A previous game's final can stay on screen after the new game's load hold ends. */
   versionBeforeGame = 0;
-  cur: Solve | null = null;
+  private inHand: Solve | null = null;
+  /** the newest solve sent, the only one of the main pool's that holds what its workers sent (`replaceSolve`) */
+  get cur(): Solve | null { return this.inHand; }
+  set cur(s: Solve | null) { this.inHand = replaceSolve(this.inHand, s); }
   /** a service waiting for the pool to start */
   waiting: { svc: Service; arrivedAt: number } | null = null;
   lastKey = "";
@@ -184,7 +187,6 @@ export class DemandClient {
   status = "loading";
   get failed() { return this.status.startsWith("failed"); }
 
-  /** a loaded game's clock hold: released when this version has its first estimate */
   hold: { version?: number } | null = null;
   /** T-2560: the network of a cached result whose hold went at the cache, until its solve's final or a newer
    * network: that solve keeps the hold's barrier, and the levels of detail wait for it */
@@ -247,8 +249,7 @@ export class DemandClient {
   capped = () => this.memCtrl.capped();
 
   constructor(_city: string) {
-    effect(() => { activeCity.value; worldFrameEpoch.value; this.queries.syncFocus(); });
-    // T-2045: a zone newly in view during a game load is solved first, in the focus pool
+    effect(() => { activeCity.value; this.queries.syncFocus(); });
     effect(() => { activeCity.value; viewedZone.value; zonesLoadForView.value; this.asides.focusSoon(); });
     const n = (this.computeN = this.memCtrl.poolN = poolSize(this.memCtrl.picked));
     // the memory floor is recorded by an estimate, which only runs once Settings is open: also when the page goes
@@ -274,6 +275,7 @@ export class DemandClient {
     effect(() => {
       if (gameLoadSeq.value === loadSeen) return;
       loadSeen = gameLoadSeq.peek();
+      this.asides.endFocus();
       this.packs.endKeeping(); // A game without stations sends no stationsAhead.
       if (this.packs.stateHold) return;
       this.packs.stateHold = true;
@@ -288,7 +290,6 @@ export class DemandClient {
     effect(() => { nearbyZones.value; this.packs.ensure(); });
     // T-801: a selected zone's market opens for its partner bubbles
     // T-2453: and the zone the city view shows goes first after the zone in view
-    // T-4501: and during a load the focus pool takes it once the zone in view has its first figures from it
     effect(() => { selection.value; this.selectedFirst(); if (this.loadSolveAhead()) this.levels.selectedInLoad(); this.packs.ensure(); this.levels.lodSoon(); this.asides.focusSoon(); queueMicrotask(() => this.pub.lengthsAhead()); });
     // T-1223: the zone in view goes fine once it has been in view VIEW_SETTLE_MS
     effect(() => {
@@ -310,7 +311,7 @@ export class DemandClient {
     effect(() => {
       gameStamp.value;
       // A failed pool skips the load hold and never takes the new game's network.
-      if (this.failed) this.pub.settled = null;
+      if (this.failed && this.pub.settled) this.pub.settled.day = null;
       this.pub.showSettled();
     });
     // T-1373: a superholiday's rush days near or gone redo the shown views with them or without
@@ -392,7 +393,7 @@ export class DemandClient {
     const open = [...this.packs.downloads].filter(([, d]) => d.end === undefined).map(([f, d]) => `${f} ${Math.round(d.got / 1024)}k ${s(d.at)}`);
     // T-3781: while round 0 is not published, the periods of it that came; each worker's last message and the
     // period it is in (a barrier solve's `unit` not yet ended by its result)
-    const r0 = c && c.published < 0 ? c.byRound[0].map((r, q) => (r ? q : -1)).filter((q) => q >= 0) : null;
+    const r0 = c && c.published < 0 ? c.got.byRound[0].map((r, q) => (r ? q : -1)).filter((q) => q >= 0) : null;
     const who = this.workers.map((_, k) => {
       const h = this.solver.heard[k], u = this.solver.inUnit[k];
       return `w${k} ${h ? `${h.kind} ${s(h.at)}` : "silent"}${u ? ` in r${u.round} p${u.period} ${s(u.at)}` : ""}`;
@@ -400,9 +401,9 @@ export class DemandClient {
     const parts = [
       `status ${this.status.slice(0, 120)}`,
       this.statusBefore ? `before ${this.statusBefore.slice(0, 60)}` : "", // i18n-ignore
-      c ? `solve v${c.version} came ${s(c.arrivedAt)} ago, sent ${c.sentAt ? s(c.sentAt) : "not yet"}, rounds ${c.roundAt?.length ?? 0}, final ${c.results.every((r) => r) ? "yes" : "no"}` : "no solve", // i18n-ignore
+      c ? `solve v${c.version} came ${s(c.arrivedAt)} ago, sent ${c.sentAt ? s(c.sentAt) : "not yet"}, rounds ${c.roundAt?.length ?? 0}, final ${c.got.results.every((r) => r) ? "yes" : "no"}` : "no solve", // i18n-ignore
       c ? `lines ${c.svc.lines.length}` : "", // i18n-ignore
-      r0 ? `round 0 periods in ${r0.join(",") || "none"} of ${c!.byRound[0].length}` : "", // i18n-ignore
+      r0 ? `round 0 periods in ${r0.join(",") || "none"} of ${c!.got.byRound[0].length}` : "", // i18n-ignore
       who.join(", "),
       this.pausedSnap ? `network held while paused ${s(this.pausedAt)}` : "", // i18n-ignore
       `focus ${this.asides.fpool?.alive ? "on" : "off"}`, // i18n-ignore
@@ -471,11 +472,16 @@ export class DemandClient {
     return this.viewHasFinal(s) && [...this.packs.viewedSet()].every((id) => this.packs.isOpen(id));
   }
 
+  /** Only an estimate filling a gap in a shown cache can help dismiss the card. */
+  canEstimateZone(pool: "main" | "focus"): boolean {
+    return !this.hold || (pool === "main" && this.cache.cacheShown());
+  }
+
   /** T-421: the zone in view has its final: the solve's, or its cluster's solved ahead (T-402). */
   viewHasFinal(s: Solve): boolean {
     if (s.rough) return false;
     if (s.published >= HOLD_ROUND) return true;
-    const a = s.ahead, c = a && s.clusterRes?.get(a.key);
+    const a = s.ahead, c = a && s.got.clusterRes?.get(a.key);
     // T-2459: with the city view's zone's cluster ahead of the zone in view's, the zone in view's
     // focus figures settled
     if (this.selectedAhead(s) && [...this.packs.viewedSet()].every((id) => this.asides.focusFinal(id, s.svc))) return true;
@@ -519,7 +525,7 @@ export class DemandClient {
       } else if (s && s.published < ROUNDS) {
         if (s.published < HOLD_ROUND) {
           const solving = demandSolving.peek();
-          const aheadDone = s.ahead && (s.clusterRes?.get(s.ahead.key)?.published ?? -1) >= HOLD_ROUND ? new Set(s.ahead.cities) : null;
+          const aheadDone = s.ahead && (s.got.clusterRes?.get(s.ahead.key)?.published ?? -1) >= HOLD_ROUND ? new Set(s.ahead.cities) : null;
           const rest = s.cities.filter((id) => (solving?.has(id) ?? true) && !aheadDone?.has(id));
           if (rest.length) this.pub.unsettled = new Set(rest);
         }
@@ -673,17 +679,16 @@ export class DemandClient {
     this.memCtrl.lastStir = performance.now();
     if (!gameLoad) { this.pub.editAt = this.memCtrl.lastStir; this.cache.noteEdit(); }
     if (gameLoad) this.pub.uncovered = [];
-    else this.pub.uncovered.push({ svc, minute: clock.minute.peek() });
+    else this.pub.uncovered.push({ svc: new WeakRef(svc), minute: clock.minute.peek() });
     if (this.pub.uncovered.length > 50) this.pub.uncovered.splice(1, 1); // (the oldest's minute is what counts)
     demandBehindFrom.value = this.pub.uncovered[0]?.minute ?? null;
-    // Edits invalidate focus figures. A game load can reuse its prewarmed pool.
-    if (!gameLoad) this.asides.endFocus();
-    else { this.asides.endAside(); this.asides.dropSide(); if (svc.stations.length) this.asides.startFocus(); }
     if (gameLoad) {
+      this.asides.endAside();
+      this.asides.dropSide();
       this.versionBeforeGame = this.version;
       this.shownSnap.clear(this.version);
       this.pub.pushed.clear();
-    }
+    } else this.asides.endFocus();
     demandUpdating.value = true;
     demandStep.value = { done: 0, of: 1 }; // T-1790: no count until the solve's own steps are known
     // T-1223: a game loaded with no stations ahead makes its fine set afresh; an edit marks its zones
@@ -798,8 +803,8 @@ export function startDemand(city = HOME_CITY, newGame = false) {
 }
 
 /** T-889: a loading save's built stations (clockClient's onStationsAhead). */
-export function stationsAhead(frame: FrameSpec, xy: Float64Array, fine: string[] | null = null, built: string[][] | null = null, costs: SavedCosts | null = null) {
-  client?.packs.stationsAhead(frame, xy, fine, built, costs);
+export function stationsAhead(xy: Float64Array, fine: string[] | null = null, built: string[][] | null = null, costs: SavedCosts | null = null) {
+  client?.packs.stationsAhead(xy, fine, built, costs);
 }
 
 /** T-1539: a loading save's network key (clockClient's onNetAhead); T-5453: `saved`, the game just written's. */

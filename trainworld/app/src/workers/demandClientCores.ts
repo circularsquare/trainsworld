@@ -1,7 +1,6 @@
 // Pool sizing, Cores slider helpers, shared types, constants and service conversion (T-2374).
 
-import { CITIES, LEGACY_FRAME, type CityId } from "../game/cities";
-import { makeFrame, type FrameSpec } from "../game/frame";
+import { CITIES, getWorldFrame, type CityId } from "../game/cities";
 import { stationFareCity } from "../game/moneyRules";
 import { around, zoneUnsettled } from "../game/zonePlace";
 import { footprintOf } from "./cityReach";
@@ -19,6 +18,7 @@ import { bordersJson } from "../game/borderTable";
 import type { FareArea } from "../game/fareCurve";
 import { patientFetch } from "./patientFetch";
 import { PACE_SOLVE_MS } from "./demandLoadModel";
+import type { SolveGot } from "./solveGot";
 
 /** T-2136: one-place corridor rows kept with a cached result, the zone in view's first (about 80 kB each) */
 export const CACHED_ROWS = 16;
@@ -186,7 +186,6 @@ export interface CoresEstimate { bytes: number; loadMs: number | null; editMs: n
 
 /** The service demand reads, with the UI's ids. */
 export interface Service {
-  frame: FrameSpec;
   fare: { base: number; perKm: number; nodes?: [number, number][]; scales?: Record<string, number>; byCity?: boolean; cityScales?: Record<string, number>; hsr?: number; ferry?: number; ferrySmall?: number; ferryLarge?: number; bus?: number; brt?: number; transfer?: number; lines?: Record<string, number>; zones?: FareArea[] };
   /** `complex`: the station's complex (T-161); absent = a complex of its own; `fare`: its fare zone's code (T-3740) */
   /** `level`: T-3888, the station's level where not at grade (0); `street`: T-4041, a tram stop on the street;
@@ -211,7 +210,7 @@ export interface Service {
 }
 
 /** A network's stations as lon, lat pairs, the zones whose boxes they come near (T-404), and the
- * zones whose market riders reach any (T-396, T-377); `key`: the frame and positions they follow from */
+ * zones whose market riders reach any (T-396, T-377); `key`: the positions they follow from */
 export interface Near { key: string; ll: Float64Array; near: CityId[]; markets: CityId[] }
 
 /** A service's key: what demand reads of it (not `alone` or `standInZone`). */
@@ -229,11 +228,13 @@ export interface Step { base: import("../game/demand").DayDemand[] | null; asked
 /** One solve's bookkeeping, and its timings (window.twDemand.log with ?debug=1). */
 export interface Solve {
   version: number;
+  /** its network; once the solve is replaced only while something else holds it (`replaceSolve`) */
   svc: Service;
+  /** the lines' and stations' ids in the order the workers number them (`packService`) */
+  ids: { lines: string[]; stations: string[] };
   /** per line, the first route node and stop count; `back`: run 1's stations where they differ (T-3348); `backOf`: parent line id of an asymmetric exact line's return one-way line (T-4897) */
   layout: { id: string; o: number; n: number; stops: string[]; back?: string[]; backOf?: string }[];
-  results: (Result | null)[];
-  byRound: (Result | null)[][];
+  got: SolveGot;
   published: number;
   /** performance.now(): the network arrived, was sent to the workers, the free-flow estimate and
    * the refined result were published */
@@ -323,18 +324,12 @@ export interface Solve {
    * `sentAt` if none); and, on a solve a newer network stopped (`restarts`), how long it had run, ms */
   restartFrom?: number;
   cutAfter?: number;
-  /** T-392: each cluster published ahead of the solve's final, by its cities: its results per
-   * round and period as they come in, the last round in from every worker, and when its final
-   * round was shown */
-  clusterRes?: Map<string, { byRound: (Result | null)[][]; published: number; at?: number; roundAt?: number[]; steps?: Step }>;
   /** T-402: the cluster in view, stepped through its rounds alone ahead of the rest (a solve with
-   * the barrier, `plan.ahead`): its cities and key in `clusterRes` */
+   * the barrier, `plan.ahead`): its cities and key in `got.clusterRes` */
   ahead?: { cities: CityId[]; key: string };
   /** T-2459: sent while the focus pool solved the zone in view, so the city view's zone's cluster
    * goes ahead of the zone in view's, whose focus figures then hold the clock's release */
   focused?: boolean;
-  /** T-1543: the parts of a period's result in so far, by cluster key, round and period */
-  partsIn?: Map<string, Result[]>;
   /** T-2045: a focus solve's lines with figures (`result.onlyLines`) */
   onlyLines?: Uint32Array;
 }
@@ -443,7 +438,7 @@ export const KEEP_SPARE = 2;
 /** T-6525: zone boundaries around `s`'s used stations that are not loaded yet. */
 export function missingStationFootprints(s: NetworkSnapshot): CityId[] {
   const used = new Set(s.lines.flatMap((l) => [...l.stops, ...(l.backStops ?? []), ...(l.backRun?.stops ?? [])].map(String)));
-  const frame = makeFrame(s.frame ?? LEGACY_FRAME);
+  const frame = getWorldFrame();
   const need = new Set<CityId>();
   for (const st of s.stations) {
     if (!used.has(String(st.id))) continue;
@@ -458,7 +453,7 @@ export function missingStationFootprints(s: NetworkSnapshot): CityId[] {
  * solved locally) */
 export function serviceFromSnapshot(s: NetworkSnapshot): Service {
   const used = new Set(s.lines.flatMap((l) => [...l.stops, ...(l.backStops ?? []), ...(l.backRun?.stops ?? [])].map(String)));
-  const frame = makeFrame(s.frame ?? LEGACY_FRAME);
+  const frame = getWorldFrame();
   const alone = s.stations.filter((st) => !used.has(String(st.id))).map((st): [number, number] => [st.x, st.y]);
   const passages = (s.passages ?? []).filter(([a, b]) => used.has(String(a)) && used.has(String(b)));
   const apart = (s.apart ?? []).filter(([a, b]) => used.has(String(a)) && used.has(String(b)));
@@ -471,7 +466,6 @@ export function serviceFromSnapshot(s: NetworkSnapshot): Service {
     return { id: String(st.id), x: st.x, y: st.y, complex: st.complex, zone, ...(st.level ? { level: st.level } : {}), ...(st.upgrades ? { upgrades: st.upgrades } : {}), ...(st.fare ? { fare: st.fare } : {}), ...(st.street ? { street: true } : {}) };
   });
   return {
-    frame: s.frame ?? LEGACY_FRAME,
     fare: s.fare ?? { base: 2, perKm: 0 }, // legacy fixed 6 perceived minutes
     stations,
     lines: s.lines.map((l) => ({ id: String(l.id), stops: l.stops.map(String), ...(l.backStops?.length === l.stops.length ? { back: l.backStops.map(String) } : {}), ...(l.backRun ? { backRun: { ...l.backRun, stops: l.backRun.stops.map(String) } } : {}), tph: l.tph, hopS: l.hopS, hopKm: l.hopKm, ...(l.fast ? { fast: true } : {}), ...(l.ferry ? { ferry: true } : {}), ...(l.boat !== undefined ? { boat: l.boat } : {}), ...(l.brt ? { brt: true } : {}), ...(l.tram ? { tram: true } : {}), ...(l.fareDist ? { fareDist: true } : {}), ...(l.passFares ? { passFares: l.passFares } : {}), dwellS: l.dwellS, ...(l.runsOn ? { runsOn: l.runsOn, onS: l.onS } : {}), cars: l.cars, ...(l.span ? { span: l.span } : {}), ...(l.gaps ? { gaps: l.gaps } : {}), ...(l.islands ? { islands: l.islands } : {}), ...(l.catches ? { catches: l.catches } : {}) })),

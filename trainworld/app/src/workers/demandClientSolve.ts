@@ -15,7 +15,7 @@ import {
 } from "../game/demand";
 import { isMemoryFailure } from "../game/loadText";
 import { demandRecovered } from "../game/crashCount";
-import { gameLoadArmed, markAlive, markStep, memoryResolve } from "../game/loading";
+import { markAlive, markStep, memoryResolve } from "../game/loading";
 import { loadPace } from "../game/loadBar";
 import { PERIODS, periodsMatch } from "../game/periods";
 import { perfOff } from "../perfFlags";
@@ -45,6 +45,7 @@ import {
   type Service,
   type Solve,
 } from "./demandClientCores";
+import { emptyRounds, newGot } from "./solveGot";
 
 export class DemandClientSolve {
   private rough: { svc: Service; id: CityId } | null = null;
@@ -111,9 +112,9 @@ export class DemandClientSolve {
       return;
     }
     this.h.packs.closeStrays();
-    // T-4199: nothing is sent while a game load's network is on its way: the network in hand or waiting is the last
-    // game's (a solve of it with the packs opened ahead of the load ended the load's focus pool with its final)
-    if (gameLoadArmed()) return;
+    // T-4199: nothing is sent while a game load's network is on its way (including packs opened ahead of `loaded`): the
+    // network in hand or waiting is the last game's (a solve of it with those packs ended the load's focus pool early)
+    if (this.h.packs.netOnItsWay()) return;
     // T-325: a solve waits for, and covers, the cities stations reach and those opened in every
     // worker; a zone opened bare is never waited for and starts no solve
     if (this.h.waiting) {
@@ -122,7 +123,7 @@ export class DemandClientSolve {
         const w = this.h.waiting;
         this.h.waiting = null;
         this.dispatch(w.svc, w.arrivedAt);
-      } else this.roughSoon(this.h.waiting.svc, need);
+      } else if (this.h.canEstimateZone("main")) this.roughSoon(this.h.waiting.svc, need);
       return;
     }
     const s = this.h.cur;
@@ -199,13 +200,12 @@ export class DemandClientSolve {
    */
   private roughSoon(svc: Service, need: Set<CityId> | null) {
     const id = activeCity.peek();
-    // (T-2045: during a game load the focus pool solves the zone in view, to its last round)
     // (T-3373 B: under `?split=1` the zone in view's holder solves it alone; `postSolve`)
     if (this.h.asides.fpool?.alive || !need?.has(id) || !this.h.packs.viewedSet().has(id) || !this.h.memCtrl.allReady() || !this.h.packs.opened.has(id)) return;
     if (this.rough?.svc === svc && this.rough.id === id) return;
     // a zone with figures is solved rough only for lines new since them, which take its free-flow
     // round's figures as a whole solve's would (T-324); its other figures stay
-    const shown = cityDemandViews.peek().has(id);
+    const shown = this.h.pub.ownFigures(id);
     if (shown && !this.hasNewLines(svc)) return;
     this.rough = { svc, id };
     const { net, layout, ids } = packService(svc);
@@ -214,12 +214,12 @@ export class DemandClientSolve {
     const now = performance.now();
     // T-2793: its figures are this zone's riders alone: over a final result they are for the zone's own view, no line's
     const onFinal = !!demandView.peek()?.final;
-    this.h.cur = { version, svc, layout, results: PERIODS.map(() => null), byRound: Array.from({ length: ROUNDS + 1 }, () => PERIODS.map(() => null)), published: -1, arrivedAt: now, sentAt: now, periodMs: [], setupMs: [], memBytes: [], cities: [id], markets: [], coarse: this.h.levels.coarseOf([id]), showEstimates: !shown && !onFinal, newZones: !shown && onFinal, rough: true };
+    this.h.cur = { version, svc, ids, layout, got: newGot(ROUNDS), published: -1, arrivedAt: now, sentAt: now, periodMs: [], setupMs: [], memBytes: [], cities: [id], markets: [], coarse: this.h.levels.coarseOf([id]), showEstimates: !shown && !onFinal, newZones: !shown && onFinal, rough: true };
     this.h.log.push(this.h.cur);
     if (this.h.log.length > 50) this.h.log.shift();
     demandUpdating.value = true;
     demandScope.value = 0;
-    const msg: ToDemand = { kind: "solve", version, net, rounds: ROUNDS, barrier: true, first: id, only: [id], ids, ...(perfOff("estimate") ? { exact0: true } : {}) };
+    const msg: ToDemand = { kind: "solve", version, net, rounds: ROUNDS, barrier: true, first: id, only: [id], ids };
     this.postSolve(msg);
   }
 
@@ -268,7 +268,7 @@ export class DemandClientSolve {
       prev.cutAfter = Math.round(performance.now() - prev.sentAt);
       solveRestarted.value++;
     }
-    this.h.cur = { ...(chainFrom !== undefined ? { chainFrom } : {}), ...(restartFrom !== undefined ? { restartFrom } : {}), version, svc, layout, results: PERIODS.map(() => null), byRound: Array.from({ length: ROUNDS + 1 }, () => PERIODS.map(() => null)), published: -1, arrivedAt, sentAt: performance.now(), periodMs: [], setupMs: [], memBytes: [], cities, markets, coarse: this.h.levels.coarseOf(cities), sent: { cities: [...cities], markets: [...markets] }, showEstimates, newZones, barrier, ...(refresh ? { refresh: { shown: false } } : {}) };
+    this.h.cur = { ...(chainFrom !== undefined ? { chainFrom } : {}), ...(restartFrom !== undefined ? { restartFrom } : {}), version, svc, ids, layout, got: newGot(ROUNDS), published: -1, arrivedAt, sentAt: performance.now(), periodMs: [], setupMs: [], memBytes: [], cities, markets, coarse: this.h.levels.coarseOf(cities), sent: { cities: [...cities], markets: [...markets] }, showEstimates, newZones, barrier, ...(refresh ? { refresh: { shown: false } } : {}) };
     this.h.log.push(this.h.cur);
     if (this.h.log.length > 50) this.h.log.shift();
     // (T-2188: the refresh shows nothing unless an edit waits for it, `showRefresh`)
@@ -290,12 +290,12 @@ export class DemandClientSolve {
     // (8-9 s a worker on the New York save)
     const base = this.h.log.find((x) => x.version === demandView.peek()?.version);
     const had = base && new Map(base.layout.map((l) => [l.id, l.stops.join(",")]));
-    const noPreview = !barrier && !!had && !perfOff("preview") && layout.every((l) => had.get(l.id) === l.stops.join(","));
+    const noPreview = !barrier && !!had && layout.every((l) => had.get(l.id) === l.stops.join(","));
     // T-2459: the focus pool solves the zone in view to its last round, so the city view's zone's
     // cluster goes ahead of it
     const focused = barrier && next.length > 0 && this.h.asides.focusSolves(svc, activeCity.peek());
     if (focused) this.h.cur.focused = true;
-    const msg: ToDemand = { kind: "solve", version, net, ids, rounds: ROUNDS, barrier, ...(barrier ? { later: loadPace().later } : {}), first: activeCity.peek(), ...(next.length ? { next } : {}), ...(focused ? { focused } : {}), ...(perfOff("clusters") ? { whole: true } : {}), ...(perfOff("oneMarket") ? { oneMarket: true } : {}), ...(perfOff("reach") ? { wide: true } : {}), ...(perfOff("chunks") ? { exactMarket: true } : {}), ...(perfOff("periods") ? { fresh: true } : {}), ...(perfOff("estimate") ? { exact0: true } : {}), ...(perfOff("noise") ? { exactKeep: true } : {}), ...(perfOff("steps") ? { oneSend: true } : {}), ...(perfOff("wholeSteps") ? { roundFirst: true } : {}), ...(noPreview ? { noPreview } : {}), ...(LOCAL_SHARE ? { localShare: LOCAL_SHARE } : {}), ...(refresh ? { refresh } : {}) };
+    const msg: ToDemand = { kind: "solve", version, net, ids, rounds: ROUNDS, barrier, ...(barrier ? { later: loadPace().later } : {}), first: activeCity.peek(), ...(next.length ? { next } : {}), ...(focused ? { focused } : {}), ...(noPreview ? { noPreview } : {}), ...(LOCAL_SHARE ? { localShare: LOCAL_SHARE } : {}), ...(refresh ? { refresh } : {}) };
     if (!barrier && this.snapOn()) msg.snap = this.h.cur.snap = true;
     this.postSolve(msg);
     if (barrier) this.h.pub.askTurn();
@@ -338,9 +338,9 @@ export class DemandClientSolve {
   }
 
   /** T-4220: a whole solve sends what is on screen where an edit could be solved aside: a focus pool could run here
-   * and memory is not short (`?perfOff=editAside`: never) */
+   * and memory is not short */
   private snapOn(): boolean {
-    return !this.h.holding && !perfOff("editAside") && !perfOff("focus") && !smallDevice() && !addressLimited() && !this.h.memCtrl.memShort();
+    return !this.h.holding && !perfOff("focus") && !smallDevice() && !addressLimited() && !this.h.memCtrl.memShort();
   }
 
   /** A question's answer (from either pool): true if `msg` is one. */
@@ -601,7 +601,7 @@ export class DemandClientSolve {
         if (all.some((v) => !v)) this.h.pub.wholeGo(s, true);
         else {
           // T-2188: a city edit in every worker: the local results end the solve
-          if (s.ends.slice(0, n).every(Boolean) && !perfOff("localEnd")) this.h.pub.endLocal(s);
+          if (s.ends.slice(0, n).every(Boolean)) this.h.pub.endLocal(s);
           if (s === this.h.cur && !s.barrier) {
             demandStep.value = { done: 0, of: 2 };
             demandScope.value = 0;
@@ -610,6 +610,7 @@ export class DemandClientSolve {
       }
       return;
     }
+    const got = s.got;
     if (msg.part) {
       // T-1543: a part of a period's origins: the period goes on once every part is in, added up,
       // unless its worker's own result came first
@@ -617,14 +618,14 @@ export class DemandClientSolve {
       // (T-3373 B stage 6: a local result's parts and an edit's step's apart from the cluster's whole ones)
       const ckey = msg.cluster ? (msg.cluster.local ? "local:" : "") + msg.cluster.cities.join(",") : "";
       const key = `${ckey}${msg.cluster?.step ? ":step" : ""}:${msg.summary[0]}:${msg.period}`;
-      const m = (s.partsIn ??= new Map());
+      const m = (got.partsIn ??= new Map());
       const list = m.get(key) ?? [];
       m.set(key, list);
       list[msg.part[0]] = msg;
       if (list.filter(Boolean).length < msg.part[1]) return;
       m.delete(key);
       const round = msg.summary[0];
-      const had = msg.cluster ? s.clusterRes?.get(ckey)?.byRound[round]?.[msg.period] : s.byRound[round]?.[msg.period];
+      const had = msg.cluster ? got.clusterRes?.get(ckey)?.byRound[round]?.[msg.period] : got.byRound[round]?.[msg.period];
       if (!had) this.receive(i, addParts(list, cityAt()));
       return;
     }
@@ -635,9 +636,9 @@ export class DemandClientSolve {
       // (T-1733: a local result keyed apart from its cluster's whole one)
       const key = (msg.cluster.local ? "local:" : "") + msg.cluster.cities.join(",");
       const round = msg.summary[0];
-      const m = (s.clusterRes ??= new Map());
+      const m = (got.clusterRes ??= new Map());
       let e = m.get(key);
-      if (!e) m.set(key, (e = { byRound: Array.from({ length: ROUNDS + 1 }, () => PERIODS.map(() => null)), published: -1 }));
+      if (!e) m.set(key, (e = { byRound: emptyRounds(ROUNDS), published: -1 }));
       const res = e.byRound[round];
       // (T-1543: a worker's own result after the parts were shown changes nothing shown)
       if (!res || round <= e.published) return;
@@ -650,6 +651,8 @@ export class DemandClientSolve {
       e.published = round;
       (e.roundAt ??= [])[round] = performance.now();
       if (round === EARLY_ROUND) e.steps = undefined;
+      // (no step follows the last round: the views its steps started from go, the times stay for the log)
+      if (round >= ROUNDS && e.steps) e.steps.base = null;
       if (round > 0) e.byRound[round - 1] = [];
       if (round < ROUNDS && s.ahead?.key === key) for (const w of this.h.workers.slice(0, this.h.computeN)) w.postMessage({ kind: "go", version: s.version, round: round + 1, group: 0 } satisfies ToDemand);
       if (round >= ROUNDS) e.at = performance.now();
@@ -659,7 +662,7 @@ export class DemandClientSolve {
       this.h.checkHold(); // T-421
       return;
     }
-    const results = s.byRound[msg.summary[0]];
+    const results = got.byRound[msg.summary[0]];
     // (T-1543: a worker's own result after the parts were shown changes nothing shown)
     if (!results || msg.summary[0] <= s.published) return;
     results[msg.period] = msg;
@@ -668,8 +671,8 @@ export class DemandClientSolve {
     s.memBytes[i] = msg.memBytes;
     // Never publish a mixture of population/period rounds: fast workers may be ahead.
     for (let round = s.published + 1; round <= ROUNDS; round++) {
-      if (!s.byRound[round].every(Boolean)) break;
-      s.results = s.byRound[round];
+      if (!got.byRound[round].every(Boolean)) break;
+      got.results = got.byRound[round];
       s.published = round;
       (s.roundAt ??= [])[round] = performance.now();
       // T-4433: a round shown (a load's are) covers its zones, so a bare copy of one answers nothing from now on: on a phone,
@@ -679,7 +682,7 @@ export class DemandClientSolve {
       if (round < ROUNDS) for (const w of this.h.workers.slice(0, this.h.computeN)) w.postMessage({ kind: "go", version: s.version, round: round + 1, group: s.ahead ? 1 : 0 } satisfies ToDemand);
       this.h.pub.publish(s, round);
       if (round === ROUNDS && !s.rough) { this.h.memCtrl.refreshing = false; memoryResolve.value = false; this.h.memCtrl.lastStir = performance.now(); this.h.memCtrl.memSoon(); void this.h.memCtrl.measurePage(); }
-      if (round > 0) s.byRound[round - 1] = []; // release previous typed-array snapshots
+      if (round > 0) got.byRound[round - 1] = []; // release previous typed-array snapshots
     }
     this.h.bars.progress();
     this.h.checkHold();
