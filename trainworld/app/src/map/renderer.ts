@@ -46,7 +46,7 @@ import { BRIDGE_VS, HOT_STATIONS, LINES_W, PLATFORM_FS, PLATFORM_VS, SEL_FS, SEL
 import { TripArgs, LINE_PX, noBays, StationGroups, DrawOptions, StrokeVao, TexName, plainWmul, fullAttr, STROKE_ATTRIBS, STILL_MAX_MS, StrokeLodState, NetworkLayers, TRAIN_MAX_MPS, type GameTimeLayer, type PickShape, type StrokeBand } from "./rendererParts";
 export { EPOCH_S, laneState, CROWD_ZOOM, CONFLICT_ZOOM } from "./rendererParts";
 export type { StationGroups, DrawOptions, NetworkLayers } from "./rendererParts";
-import { texture, buffer, attrib, strokes, strokeBends, checkStrokes, checkFull, checkTextures, carryLod, dropLodOf, keptBoxes, keepTexture, changedRows, unchangedRuns, writeSegs, writeSegRange, type KeptTex, type TexKind } from "./rendererStrokes";
+import { texture, buffer, attrib, strokes, strokeBends, drawsPlaces, checkStrokes, checkFull, checkTextures, carryLod, dropLodOf, keptBoxes, keepTexture, changedRows, unchangedRuns, writeSegs, writeSegRange, type KeptTex, type TexKind } from "./rendererStrokes";
 import { drawFrame } from "./rendererDraw";
 import { updateTrainSounds } from "./trainSound";
 import { drawnShapeOf, lotAt, selectedShapes, selectedStationAt, stationAt, stationReachStep, stationShapeOf, upgradeAt, type StationReach } from "./rendererSelect";
@@ -54,6 +54,9 @@ import { sameBytes } from "../same";
 export { reachTest, reachWork, stationReachStep, type StationReach } from "./rendererSelect";
 import { hideStations, shownColours, stationHidden, tripOnOffLevel } from "./rendererHidden";
 import { checkTrains, flushStaged, probe, putLane, putTrain, setService, setTrips, stage, sync, tripIndex, tripLag, uploadTrainTables, type SlotName } from "./rendererTrains";
+
+/** Every WebGL2 graphics card takes a texture this many texels a side. */
+const WEBGL2_TEXTURE_MIN = 2048;
 
 export class NetworkRenderer {
   gl!: WebGL2RenderingContext;
@@ -252,17 +255,24 @@ export class NetworkRenderer {
   get sampleBand(): Float32Array | undefined {
     return this.trafficBands?.sample ?? this.net?.sampleBand; // view: ridersRibbon
   }
-  /** the zoom the lines' stored places were last read at (`placeZoom`) */
-  placeZoom = 0;
+  /** the scale the lines' stored places were last read at (`placeScale`), and how closed bundles were (`ViewStrokeSetup.closed`) */
+  placeScale = 0;
+  placesClosed = -1;
+  /** Whose stored places the lines take (`placeAt`). Traffic's widths come only with the places laid out for them (trafficHold.ts). */
+  get placeLook(): 0 | 1 {
+    return placesOn && this.trafficWidths && this.net?.placeFigures !== undefined ? 1 : 0; // view: ridersRibbon
+  }
   /** The stored places the lines were last drawn at (linePlace.ts); null while they are drawn by their bands or on their track. */
   get place(): PlaceLook | null {
     const table = this.net?.lines.places;
-    return placesOn && this.bandOn > 0 && table ? { table, zoom: this.placeZoom, width: this.bandShiftM * kAtY(0) } : null;
+    if (!placesOn || !(this.bandOn > 0) || !table) return null;
+    const [closed, width] = drawsPlaces(this.lines) ? [this.placesClosed, this.bandShiftM * kAtY(0)] : [0, 0];
+    return { table, scale: this.placeScale, closed, width, look: this.placeLook };
   }
   /** The farthest a line's stored place moved it at the last draw, line widths (culling and picking allow for it). */
   get placeReach(): number {
     const place = this.place;
-    return place ? placeReach(place.table, place.zoom) : 0;
+    return place?.width ? placeReach(place.table, place.scale) : 0;
   }
   /** How the trains were last drawn off their rails (`tripAt`). */
   get trainLook(): TrainLook {
@@ -292,6 +302,8 @@ export class NetworkRenderer {
   hasStencil = false;
   /** T-3192: the largest stroke cache this context can hold, device px a side; a larger view draws its strokes each frame */
   cacheMax = 0;
+  /** the most rows (or columns) a texture can have on this graphics card */
+  textureMax = WEBGL2_TEXTURE_MIN;
   /** trips per epoch from the worker, newest version kept, with the boarding account's hour */
   tripsBy = new Map<number, { version: number; data: Float32Array; ends?: Float32Array; nexts?: Float32Array; bays?: Float32Array; board?: BoardHour }>();
   /** what the trip buffer holds */
@@ -439,8 +451,9 @@ export class NetworkRenderer {
     this.trainProg = compile(gl, TRAIN_VS, TRAIN_FS);
     this.hasStencil = (gl.getParameter(gl.STENCIL_BITS) ?? 0) > 0;
     // (Firefox with fingerprinting resistance says 2048 for both, under many a window's canvas)
-    this.cacheMax = Math.min(gl.getParameter(gl.MAX_RENDERBUFFER_SIZE) ?? 0, gl.getParameter(gl.MAX_TEXTURE_SIZE) ?? 0);
-    this.strokeU = uniforms(gl, this.strokeProg, [...PROJECT_UNIFORMS, ...TRACK_PAINT_UNIFORMS, "u_viewport", "u_width", "u_casing", "u_cap", "u_kind", "u_sel_line", "u_sel_n", "u_sel_set", "u_sel_edges", "u_sel_edge_n", "u_hot", "u_only_sel", "u_bp_part", "u_lanes", "u_lane_off", "u_lane_mode", "u_dim", "u_bad", "u_sel", "u_bp", "u_bp_mid", "u_bp_rail", "u_bp_off_mid", "u_line_colours", "u_full_pass", "u_full_px", "u_full_out", "u_full_dash", "u_full_rgb", "u_full_inside", "u_ghost", "u_ghost_layer", "u_ghost_rgb", "u_ghost_min", "u_hsr", "u_wire", "u_band", "u_band_traffic", "u_band_pitch", "u_stroke_bends", "u_line_places", "u_place_zoom", "u_places", "u_band_gap", "u_band_m", "u_mute", "u_mode_hide", "u_ahead_lines", "u_ahead_edges", "u_ahead_n", "u_ahead"]);
+    this.textureMax = gl.getParameter(gl.MAX_TEXTURE_SIZE) ?? WEBGL2_TEXTURE_MIN;
+    this.cacheMax = Math.min(gl.getParameter(gl.MAX_RENDERBUFFER_SIZE) ?? 0, this.textureMax);
+    this.strokeU = uniforms(gl, this.strokeProg, [...PROJECT_UNIFORMS, ...TRACK_PAINT_UNIFORMS, "u_viewport", "u_width", "u_casing", "u_cap", "u_kind", "u_sel_line", "u_sel_n", "u_sel_set", "u_sel_edges", "u_sel_edge_n", "u_hot", "u_only_sel", "u_bp_part", "u_lanes", "u_lane_off", "u_lane_mode", "u_dim", "u_bad", "u_sel", "u_bp", "u_bp_mid", "u_bp_rail", "u_bp_off_mid", "u_line_colours", "u_full_pass", "u_full_px", "u_full_out", "u_full_dash", "u_full_rgb", "u_full_inside", "u_ghost", "u_ghost_layer", "u_ghost_rgb", "u_ghost_min", "u_hsr", "u_wire", "u_band", "u_band_traffic", "u_band_pitch", "u_stroke_bends", "u_line_places", "u_place_scale", "u_place_closed", "u_place_look", "u_places", "u_band_gap", "u_band_m", "u_mute", "u_mode_hide", "u_ahead_lines", "u_ahead_edges", "u_ahead_n", "u_ahead"]);
     this.stationU = uniforms(gl, this.stationProg, [...PROJECT_UNIFORMS, "u_viewport", "u_radius", "u_ring", "u_ink", "u_line", "u_boxes", "u_fixed", "u_pass", "u_layer", "u_pixel", "u_bad", "u_crowd_rgb", "u_bp_mid", "u_bp_rail", "u_tint", "u_mask", "u_stline", "u_lanes", "u_hot_st", "u_hot_n", "u_room", "u_bld", "u_no_bp", "u_fade"]);
     this.bridgeProg = compile(gl, BRIDGE_VS, STATION_FS);
     this.bridgeU = uniforms(gl, this.bridgeProg, [...PROJECT_UNIFORMS, "u_viewport", "u_ring", "u_bridge", "u_pass", "u_layer", "u_ink", "u_bad", "u_crowd_rgb", "u_bp_mid", "u_bp_rail", "u_mask", "u_hot_st", "u_hot_n", "u_no_bp", "u_fade"]);
@@ -456,7 +469,7 @@ export class NetworkRenderer {
     this.selProg = compile(gl, SEL_VS, SEL_FS);
     this.selU = uniforms(gl, this.selProg, ["u_bbox", "u_css", "u_shapes", "u_count", "u_dpr", "u_height", "u_ink", "u_outline", "u_glow"]);
     this.selTex = texture(this, this.selData, "rgba32f", SEL_MAX * SEL_STRIDE, []);
-    this.trainU = uniforms(gl, this.trainProg, [...PROJECT_UNIFORMS, "u_viewport", "u_time", "u_px_per_unit", "u_min_px", "u_phases", "u_meta", "u_samples", "u_bend_at", "u_bends", "u_lines", "u_back_base", "u_line_colours", "u_fill", "u_bad", "u_detail", "u_dpr", "u_cars", "u_loads", "u_stretch", "u_sel_line", "u_sel_n", "u_sel_set", "u_dim", "u_sel_trip", "u_pass", "u_ink", "u_band", "u_psi0", "u_lane_tex", "u_curve", "u_curve_tail", "u_band_pitch", "u_lane", "u_hollow", "u_bands", "u_bands_m", "u_level_hide", "u_slevel", "u_tail", "u_tail_rows", "u_line_places", "u_places", "u_place_zoom"]);
+    this.trainU = uniforms(gl, this.trainProg, [...PROJECT_UNIFORMS, "u_viewport", "u_time", "u_px_per_unit", "u_min_px", "u_phases", "u_meta", "u_samples", "u_bend_at", "u_bends", "u_lines", "u_back_base", "u_line_colours", "u_fill", "u_bad", "u_detail", "u_dpr", "u_cars", "u_loads", "u_stretch", "u_sel_line", "u_sel_n", "u_sel_set", "u_dim", "u_sel_trip", "u_pass", "u_ink", "u_band", "u_psi0", "u_lane_tex", "u_curve", "u_curve_tail", "u_band_pitch", "u_lane", "u_hollow", "u_bands", "u_bands_m", "u_level_hide", "u_slevel", "u_tail", "u_tail_rows", "u_line_places", "u_places", "u_place_scale", "u_place_closed", "u_place_look"]);
     this.timer = new GpuTimer(gl);
     this.tripBuf = gl.createBuffer();
     this.endBuf = gl.createBuffer();
@@ -1096,8 +1109,8 @@ export class NetworkRenderer {
     this.ahead = m;
     if (build) this.buildAhead();
   }
-  /** T-4114: the version of the state the network drawn came in (main.ts), so a guess at a click knows whether it
-   * shows the stops the world holds */
+  /** T-4114: the version of the last full state put in (main.ts), whose edits the network drawn holds, so a guess at a
+   * click knows whether it shows the stops the world holds; -1 for track drawn ahead of a load's first state */
   netVersion = -1;
 
   private buildAhead() {
@@ -1406,8 +1419,6 @@ export class NetworkRenderer {
 
   stage(version: number, at: number, apply: () => void, loads = false) { stage(this, version, at, apply, loads); }
   flushStaged() { flushStaged(this); }
-  /** when the last staged state took effect (checks/t1071-train-count.mjs) */
-  stagedAt = NaN;
   setTrips(...t: TripArgs) { setTrips(this, ...t); }
   sync(time: number): number { return sync(this, time); }
 

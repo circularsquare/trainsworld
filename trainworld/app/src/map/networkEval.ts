@@ -222,8 +222,9 @@ export function strokeSpans(n: Pick<NetworkBuffers, "lineTable" | "sampleStrokeB
   return out;
 }
 
-/** The stored places as drawn (linePlace.ts): the network's table, the zoom on screen and a line width in local units. */
-export interface PlaceLook { table: Int16Array; zoom: number; width: number }
+/** The stored places as drawn (linePlace.ts): the network's table, the scale they are read at (`placeScale`), how closed bundles are, and the
+ * local units a stored line width is drawn at (`closed` in it). `look`: whose of a point's rows (`placeAt`), Line view's when absent. */
+export interface PlaceLook { table: Int16Array; scale: number; closed: number; width: number; look?: 0 | 1 }
 
 /** How trains are drawn off their rails (`NetworkRenderer.trainLook`): with `place`, by their lines' stored places.
  * Else `bandM`: metres a line width is drawn, where its line's band shifts it (T-1799), by `band` per sample (the
@@ -269,7 +270,7 @@ function pointAt(n: NetworkBuffers, line: number, run: number, rowL: number, gr:
       if (!look) return { mx: 0, my: 0, left: own };
       if (place) {
         const [mx, my, share] = placeOf(n, place, p.row, p.d), stroke = look.band ? bandAt(n, look.band, p.row, p.d, FIXED_PITCH)[1] : own;
-        return { mx: mx * place.width, my: my * place.width, left: own + (stroke - own) * share };
+        return { mx: mx * place.width, my: my * place.width, left: own + (stroke - own) * share * place.closed };
       }
       const { bandM, band, bandOn, pitch } = look, [lw, m] = bandM && band ? bandAt(n, band, p.row, p.d, pitch) : [0, 0];
       return { mx: 0, my: 0, left: own + lineShiftPx(bandOn > 0 ? 1 : 0, lw * bandM, m * bandOn, bandM, 0, 1, 0, 1, bandM, 0) };
@@ -316,7 +317,7 @@ function bandAt(n: NetworkBuffers, b: Float32Array, line: number, d: number, pit
 function placeOf(n: NetworkBuffers, place: PlaceLook, line: number, d: number): [number, number, number] {
   return betweenSamples(n, line, d, (i) => {
     const on = strokeOf(n, line, i);
-    return on ? placeAlong(n.lines.band!, place.table, on.seg, on.t, place.zoom) : [0, 0, 0];
+    return on ? placeAlong(n.lines.band!, place.table, on.seg, on.t, place.scale, place.look) : [0, 0, 0];
   });
 }
 

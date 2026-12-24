@@ -1,6 +1,6 @@
 // The related-lines diagram's layout (T-1168, notes/T-1168.md "Layout"; T-1391): rows, columns,
 // their ends, stop pills and their hovers, the rows where a side line's bullet shows, from
-// `decodeRelated`'s groups. Pure, so a Node check can run it (checks/t1168-layout.mjs); drawn by
+// `decodeRelated`'s groups. Drawn by
 // ui/inspector/RelatedStops.tsx.
 
 import { t, tList } from "../i18n";
@@ -50,6 +50,8 @@ export interface LayoutOpts {
   flip?: boolean;
   /** T-1894: whether a side line's stop the selected line does not stop at gets a row (default all). */
   sideStop?: (line: number, stop: number) => boolean;
+  /** Whether a side line stops at the selected line's stop either way: the groups' meetings hold its way out only. */
+  stopsAt?: (line: number, stop: number) => boolean;
 }
 
 export interface LayoutRow {
@@ -148,7 +150,7 @@ export function relatedLayout(groupsIn: RelatedGroup[], o: LayoutOpts): RelatedL
   const beside = groups.map((g, gi) => [g, gi] as const).filter(([g]) => g.kind === "beside");
   for (const [g, gi] of beside) {
     for (const m of g.meetings) {
-      if (m.stopO < 0) continue;
+      if (m.stopO < 0 && !(m.stopL >= 0 && o.stopsAt?.(g.line, m.stopL))) continue;
       const r = m.stopL >= 0 ? rows[m.stopL] : rowAt(m.complex, m.sL, () => sideRow(g.line, m.stopO, m.sL, m.complex));
       r?.stops.add(gi);
     }

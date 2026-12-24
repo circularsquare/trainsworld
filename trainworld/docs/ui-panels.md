@@ -35,9 +35,9 @@ bars); the network takes the line colours ([ui-map.md](ui-map.md)).
   inspector's top edge); a list's column headers keep their thin rule over the rows.
 - **Spacing comes from the container** [T-3768]: Settings (and the start menu's settings) is one column with
   an 8 px gap between rows, a heading 14 px under the row above and 4 px over its first row; a row brings no
-  margin of its own. `checks/t3768-panel-gaps.mjs` fails when two controls or lines of text in the main panels
-  come within 3 px of each other, at 1400 and 390 px, unless they are one control (a Segmented, a stepper), and when
-  one reaches past the panel's side or a label is cut to almost nothing; the one pair it lets through is a 28 px
+  margin of its own. Two controls or lines of text in the main panels stay at least 3 px apart, at 1400 and 390 px,
+  unless they are one control (a Segmented, a stepper), none reaches past the panel's side, and no label is cut to
+  almost nothing; the one exception is a 28 px
   row of buttons right under a stepper row (2 px, from the row heights above). Where a heading's right part or a
   row's buttons do not fit beside their text, they go under it.
 - **Motion where it helps** (Anita 2026-10-29, dropping the old "no motion but trains" rule): state
@@ -149,7 +149,7 @@ wide so a longer date moves nothing [T-1868].
   title, "Per day in New York", then a small table: **Trip count**, a strip of the modes as wide as their trips and
   the total ("68.2M"); **Distance**, the same by the trips' straight-line km ("516.5M km", from the zone's trips by
   length, asked for while the pointer is on the bar and left out until they come); then heads "Train", "Walking",
-  "Driving" (and "No route" where its share shows as 0.1% or more), each with a square of its colour, over the
+  "Driving" (and "Not traveling" where its share shows as 0.1% or more), each with a square of its colour, over the
   shares of the trip count and of the distance. The bar, its number, the goal ticks and the star stay on the share
   of trips (T-2364). **Transit by mode** [T-3695, `game/transitModes.ts`]: with Settings' "Show transit by mode" (off
   by default) every such bar (this one and the World's, the Cities tab's, the city view's two, the far-zoomed city's
@@ -406,15 +406,19 @@ the button is gone.
 
 ## Save update card
 
-When a v0.4 save opens, one confirmation lists previously running lines that stopped,
-lines given free crossovers and stations that lost their passing tracks, in that order. A line ran if the save's
+When a v0.4 save opens, one confirmation lists previously running lines that stopped, lines that lost over half
+their trains, lines with a longer route, loops set One way (`track-rules.md` E26), lines given free crossovers and stations that lost their passing tracks, in that
+order (`TrackApi::load_changes`). A line lost its trains if some row of its schedule has under half of them, more than 2
+fewer, and over 5% fewer trains an hour. Its route is longer if either direction is over 5% longer; a return the save
+didn't hold is not compared. Buses and ferries are in neither group. A line that only got slower on the same route is not listed. A line ran if the save's
 money record (`lineDays`) has fares or running cost for it in the record's last 7 days, so one the player broke in
-that week is listed too. A save whose record is missing or under other line ids lists every broken line
-(`workers/loadStopped.ts`). Lines appear with
+that week is listed too. A save whose record is missing or under other line ids counts every running or broken line as
+having run (`workers/ranInV04.ts`). Lines appear with
 their chips and names and can appear in more than one group. Stations appear by name. Only the lists scroll. The redraw
 question and its Keep legacy and Redraw all buttons stay visible below them. Without a redraw offer,
 the button is Close. Only the buttons dismiss the card. Opening a v0.5 save skips the card, even
-when the game lays crossovers while restoring routes.
+when the game lays crossovers while restoring routes. A v0.4 network viewed from Community shows the card without the
+redraw question. A copy saved from it is a v0.5 save.
 
 ## Tutorial card
 
@@ -551,8 +555,6 @@ click downloads the game, as the saved games panel's Download does.
   sends it at once. Gone within 5 s of a send going through. The clock worker sends a failed one again
   every minute, paused or not, and at the browser's `online` event.
 - **Out of the way**: hidden with F2 and while the start menu is up.
-- **Check**: `checks/t1832-keep.mjs` (own server, `?keepMs=3000`); screenshots in
-  `artifacts/trainworld/t1832/`.
 
 ## Search
 
@@ -682,8 +684,8 @@ choice (the map's purpose filter, the same list as the one on the map's demand r
 commuter and longer-trip bubbles, not station discs; ignored while bubbles are selected, T-936, but not while a whole zone is, T-1726) and Detail (4 steps from coarser to finer,
 the third by default; its hover reads "How many bubbles are aggregated together"; [T-795, T-1838]), the Colors
 choice (3-color by default [T-1724], the old Mode mix, 2-color [T-833], the old Train share, which shows two colour pickers labelled 0% train and
-100% train, Purpose [T-2886] or Color blind [T-3005]; no hovers on any of it [T-804, T-1838]; both in [ui-demand-views.md](ui-demand-views.md) "Local trip bubbles"), "Show transit by mode" (off by default, no hover; "The goal number" [T-3695]), then two sliders lined up with Size, Opacity and Detail: "Station size" (0.5-2x, 1x by default, the zoomed-out station dots) and "Station circle size" (0.5-2x, 1x by default, the station ridership circles' radius; [T-1565], [ui-demand-views.md](ui-demand-views.md) "Station ridership circles"), Show (trains, stations, station names [off by default, T-1729], "Track at capacity" [the capacity markers; hover "Marks where stations or track cannot smoothly handle scheduled train frequencies", T-1843], "Crowded trains" [T-1152, T-1843, T-2236: the Traffic view's red edges, on by default; hover "Stretches where trains carry more than their rated load at the busiest hour"; [ui-map.md](ui-map.md) "Track display"], "Track issues" [hover lists the marks, ui-map.md], "Ramps", "Lines side by side" [T-1886: lines sharing track as bands beside each other, on by default, T-2346; [ui-map.md](ui-map.md) "Lines sharing track side by side"], map labels, Terrain [hover "Construction is more expensive in steep terrain", T-1843], "Attractions and airports", "Faces" [on by default, no hover; [ui-map.md](ui-map.md) Life at stations], then two rows of toggle buttons with no label above them: first the level buttons +3 to -3 [T-3420], all lit, a click removes from the map that level's track, the lines on it, its stations and their names, its junction, ramp and capacity marks and the cars of trains on it, and picks and snaps pass over them, so pieces laid exactly over each other at two levels can be reached; a ramp fades out toward a hidden level (removed rather than faded, DECISIONS.md 2026-11-27); hovers say "Hide +3 track" / "Show +3 track", "Hide ground-level track" / "Show ground-level track" at 0, or "Hide track at +5 and up" / "Show track at +5 and up" and "and down" with Any level; kept while the page is open, not remembered, so a reload never opens on a map missing a level; under them icon buttons [T-4400, T-4482] for the modes the game has plus any mode currently hidden (left out when fewer than two are listed and none are hidden; from Train, High speed, Tram, Bus and Ferry, the Lines tab's Type icons, each white with its icon in its `MODE_ICON_COLOURS` mode colour [T-4423], lit and unlit like the level buttons; hovers say "Hide trains" / "Show trains", "Hide high-speed trains", "Hide trams", "Hide buses", "Hide ferries"), a click removes that kind's lines and their vehicles, its track (a busway is the buses') and the stations no shown kind uses (one stays while its own kind or any line stopping there is shown), with their names and marks, from the map and the schematic, picks and snaps passing over them, kept while the page is open as the levels are, with a small "Show all" button at the end of the mode buttons row while any level or mode is hidden [T-3593, T-4406, T-7144; takes no space when nothing is hidden]; then "Blueprints" [T-4003, remembered in this browser (localStorage)]: unticked, no blueprint is drawn or picked (track, stations, lines, BRT lanes, their marks and drag squares), Construct and the blueprints themselves unchanged, a viewed community network opens with them hidden whatever the setting, with a switch of its own while viewing, the Lines tab hides lines one by one, [ui-inspectors.md](ui-inspectors.md) "Hiding lines"), then Game (right after Show; below), Real world network (None, Passenger or All, then "Show stations", off by default, [ui-map.md](ui-map.md) "Real network" [T-3570]), Riders on trains
-and platforms: no setting, since each train's fullness and each platform's filling up are always drawn [T-164, T-3579], Volume in bold on its own row (0-100% in 5% steps, 60% by default. 0% silences every sound, including building and fare changes. A stored Sound off loads as 0%. See [ui-map.md](ui-map.md) Life at stations) [T-7146], Map (Flat or Globe, flat by default; hover "Zoomed in to a city, the globe becomes the flat map"; [ui-map.md](ui-map.md) "Globe") [T-033], then two sliders: Line width (50-200% of the drawn width of lines, track, casings and trains, 100% by default; station shapes and picking follow it; once double track parts into its two tracks up close, those keep their width on the ground) [T-1248] and Base map (contrast, 0-100%, 100% by default: below it every basemap colour but water and the land, so roads, parks, woods, buildings, boundaries and airfields, is mixed that much toward the land colour, in both themes, the basemap's labels fade toward transparent by it instead, text and halo alike, so a faded name never leaves a pale patch on water [T-1266]; the real network is left as it is, T-1291; `map/basemap.ts`) [T-1249], "Rotate map with right drag" (off by default, Anita 2026-11-02: with no tilt it adds little; off turns the map back to north; [ui-map.md](ui-map.md) "Globe") [T-2031], and "Show zoom buttons" (on by default: a plus and a minus at the map's right edge, halfway down, one zoom step a click with the map's own easing, `ui/ZoomButtons.tsx`; no hover, just aria labels) [T-3268], Theme (Light or Dark, light by default, over Pink, Blue or Green) [T-039], Panel and text size, Localization (Language, Metric / US units, Currency, New station names), Performance (Cores, Run in background, Recalculate trips while paused, Calculate intercity trips, Calculate trips in less detail, Memory), Default bullet shapes (below), then,
+100% train, Purpose [T-2886] or Color blind [T-3005]; no hovers on any of it [T-804, T-1838]; both in [ui-demand-views.md](ui-demand-views.md) "Local trip bubbles"), "Show transit by mode" (off by default, no hover; "The goal number" [T-3695]), then two sliders lined up with Size, Opacity and Detail: "Station size" (0.5-2x, 1x by default, the zoomed-out station dots) and "Station circle size" (0.5-2x, 1x by default, the station ridership circles' radius; [T-1565], [ui-demand-views.md](ui-demand-views.md) "Station ridership circles"), Show (trains, stations, station names [off by default, T-1729], "Track at capacity" [the capacity markers; hover "Marks where stations or track cannot smoothly handle scheduled train frequencies", T-1843], "Crowded trains" [T-1152, T-1843, T-2236: the Traffic view's red edges, on by default; hover "Stretches where trains carry more than their rated load at the busiest hour"; [ui-map.md](ui-map.md) "Track display"], "Track issues" [hover lists the marks, ui-map.md], "Ramps", "Lines side by side" [T-1886: lines sharing track as bands beside each other, on by default, T-2346; [ui-map.md](ui-map.md) "Lines sharing track side by side"], map labels, Terrain [hover "Construction is more expensive in steep terrain", T-1843], "Attractions and airports", "Faces" [on by default, no hover; [ui-map.md](ui-map.md) Life at stations], then two rows of toggle buttons with no label above them: first the level buttons +3 to -3 [T-3420], all lit, a click removes from the map that level's track, the lines on it, its stations and their names, its junction, ramp and capacity marks and the cars of trains on it, and picks and snaps pass over them, so pieces laid exactly over each other at two levels can be reached; a ramp fades out toward a hidden level (removed rather than faded, DECISIONS.md 2026-11-27); hovers say "Hide +3 track" / "Show +3 track", "Hide ground-level track" / "Show ground-level track" at 0, or "Hide track at +5 and up" / "Show track at +5 and up" and "and down" with Any level; kept while the page is open, not remembered, so a reload never opens on a map missing a level; 0 also hides every bus and ferry line with its stops and ports, from the map and the schematic, while a raised busway or bus station goes by its own level [T-6091]; under them icon buttons [T-4400, T-6091] for every mode, whether or not the game has any (Train, High speed, Tram, Bus and Ferry, the Lines tab's Type icons, each white with its icon in its `MODE_ICON_COLOURS` mode colour [T-4423], lit and unlit like the level buttons; hovers say "Hide trains" / "Show trains", "Hide high-speed trains", "Hide trams", "Hide buses", "Hide ferries"), a click removes that kind's lines and their vehicles, its track (a busway is the buses') and the stations no shown kind uses (one stays while its own kind or any line stopping there is shown), with their names and marks, from the map and the schematic, picks and snaps passing over them, kept while the page is open as the levels are, with a small "Show all" button at the end of the mode buttons row while any level or mode is hidden [T-3593, T-4406, T-7144; takes no space when nothing is hidden]; then "Blueprints" [T-4003, remembered in this browser (localStorage)]: unticked, no blueprint is drawn or picked (track, stations, lines, BRT lanes, their marks and drag squares), Construct and the blueprints themselves unchanged, a viewed community network opens with them hidden whatever the setting, with a switch of its own while viewing, the Lines tab hides lines one by one, [ui-inspectors.md](ui-inspectors.md) "Hiding lines"), then Game (right after Show; below), Real world network (None, Passenger or All, then "Show stations", off by default, [ui-map.md](ui-map.md) "Real network" [T-3570]), Riders on trains
+and platforms: no setting, since each train's fullness and each platform's filling up are always drawn [T-164, T-3579], Volume in bold on its own row (0-100% in 5% steps, 60% by default. 0% silences every sound, including building and fare changes. A stored Sound off loads as 0%. See [ui-map.md](ui-map.md) Life at stations) [T-7146], Map (Flat or Globe, flat by default; hover "Zoomed in to a city, the globe becomes the flat map"; [ui-map.md](ui-map.md) "Globe") [T-033], then two sliders: Line width (50-200% of the drawn width of lines, track, casings and trains, 100% by default; station shapes and picking follow it; once double track parts into its two tracks up close, those keep their width on the ground) [T-1248] and Base map (contrast, 0-100%, 100% by default: below it every basemap colour but water and the land, so roads, parks, woods, buildings, boundaries and airfields, is mixed that much toward the land colour, in both themes, the basemap's labels fade toward transparent by it instead, text and halo alike, so a faded name never leaves a pale patch on water [T-1266]; the real network is left as it is, T-1291; `map/basemap.ts`) [T-1249], "Rotate map with right drag" (off by default, Anita 2026-11-02: with no tilt it adds little; off turns the map back to north; [ui-map.md](ui-map.md) "Globe") [T-2031], and "Show zoom buttons" (on by default: a plus and a minus at the map's right edge, halfway down, one zoom step a click with the map's own easing, `ui/ZoomButtons.tsx`; no hover, just aria labels) [T-3268], Theme (Light or Dark, light by default, over Pink, Blue or Green, then "Day/Night shading", on by default, no hover; [ui-map.md](ui-map.md)) [T-039, T-678], Panel and text size, Localization (Language, Metric / US units, Currency, New station names), Performance (Cores, Run in background, Recalculate trips while paused, Calculate intercity trips, Calculate trips in less detail, Memory), Default bullet shapes (below), then,
 when accounts are on, Account [T-1139]: who is logged in ("Logged in as alice", "Logged in with
 Google" or "Not logged in") and a button, Account settings or Sign in, that opens the same account
 panel as the icon at the top and the start menu's (sign in, recovery email, change password, sign
@@ -1565,8 +1567,9 @@ server `trainworld_community.go`, its `docs/trainworld-api.md` "Community"; note
 - **A line's**: opened from the bigger icon by a running line's schedule heading (a station timetable,
   hover "Detailed schedule"); a centred modal in the saved games panel's frame, up to 1320 px wide; closed by its
   close button, Esc or a click outside it. Heading: the
-  line's bullet and name, "schedule" in grey, then the mode choice, drawn only once Detailed and
-  Exact are built (stages 3 and 6; Simple alone shows no choice). A player who never opens it sees nothing else new.
+  line's bullet and name, "schedule" in grey, then on a rail or tram line the Simple / Exact choice. On an Exact line
+  the line panel has no steppers and no Trains / Headway switch: under its Schedule heading and buttons is "Daily trains",
+  the window's count for today's kind of day.
 - **Left**: the line panel's schedule table, its steppers, dots and hovers, under a "Set by" Trains / Headway
   switch; an edit here is the line panel's edit. **Periods** (T-3542; a bus or ferry line's window too, T-3767): under Set by,
   "Periods" 3 / 4 / 5 sets every line's rows for the whole game (lines with their own setting aside); "Set for this
@@ -1598,7 +1601,7 @@ server `trainworld_community.go`, its `docs/trainworld-api.md` "Community"; note
   with room above it: **Weekdays**, the line panel's rows, and **Weekends** (hover "Weekends and public
   holidays"), a row for each weekday row with the same steppers on the line's weekend counts (under headways a headway
   stepper, the count beside it; the headway stepped to is kept with the counts and the weekends run it, T-3557),
-  its headway the rate settled for weekends. Beside the Weekends heading the
+  which on full track is the one the line runs, as on weekdays (T-7517). Beside the Weekends heading the
   line's percent of its weekdays in a stepper (5% a click, typed 10-200), greyed with the hover "Weekend service
   set by hand" once a weekend count is stepped, and "Apply to all lines", which asks "Set weekends to 70% of weekdays on every line, and on new lines too?" first (new lines start on that percent, `SaveHeader.newWeekendShare`, T-3588). The level in force is bold in today's section only; each section's dots are its
   own kind of day's (today's, else a weekday's or a Saturday's). A stepper's hover counts the fleet over both
@@ -1700,10 +1703,11 @@ server `trainworld_community.go`, its `docs/trainworld-api.md` "Community"; note
   schedule icon button back), from any schedule row's crowding dot (pre-filtered to that row's day and period), or from
   a crowding alert in the trouble list. A centred modal in the saved games panel's frame (up to 1320 px wide); Esc, the
   close button, or an outside click closes it, and Ctrl+Z / Ctrl+Y undo inside it.
-- **Day and time**: Day (`Current`, `Weekday`, `Weekend`, `Worst`; default `Current` — today's local day kind) and Time
-  (`Current`, the 5 demand intervals, `Worst`; default `Current` — the line's current local hour). Choosing `Worst` day
-  switches `Current` time to `Worst`. The right side shows what `Current` resolves to and the vehicle rated/maximum
-  capacity.
+- **Day and time**: Day (`Current`, today's local day kind; `Weekday`; `Weekend`) and Time (`Current`, the line's
+  current local hour; `All`, one row per demand interval; the 5 demand intervals). Both start on `Current`. The panel
+  opens on the view last picked with these buttons, on any line, until the page closes [T-6090]; a crowding dot's own
+  day and period win for that opening and aren't remembered. The right side shows what `Current` resolves to while
+  both are on it, and the vehicle rated/maximum capacity.
 - **Horizontally scrollable schematic** (sticky left column for row labels and bulk buttons):
   - **Segment crowding bars**: two stacked bars for two-way lines (`→` and `←`), one bar for one-way lines and one-way
     loops, coloured by `crowdColour` with the load `%`. Hover shows direction, riders / rated capacity (`%`), peak hour
@@ -1734,7 +1738,7 @@ server `trainworld_community.go`, its `docs/trainworld-api.md` "Community"; note
   that, 10 s at most), and a game only on the account is a card with a cloud (hover "On your
   account"); a click downloads it into a new slot and opens it. A backup opened from the list waits
   as a file does (`pending-load`) and opens in a new slot.
-  If listing takes over three seconds, the menu shows a loading message until the cards arrive
+  If listing takes over three seconds, the menu shows a spinner, with no text, until the cards arrive
   or storage reports an error [T-7332]. It stays on the menu even if the list arrives empty.
   With no saved game and no game played here before (a first visit) it opens straight on the new
   game sheet [T-1441, T-1612]. When browser storage keeps failing to list the saved games (four tries
@@ -1761,7 +1765,13 @@ server `trainworld_community.go`, its `docs/trainworld-api.md` "Community"; note
   with the settings that matter before a game loads: Calculate intercity trips, Calculate trips in less detail, Cores (the slider and Auto, no lines:
   no game runs yet, so the pick applies to the game opened) and Panel and text size, the same controls as in Settings; a press outside it or Esc closes it. The line wraps on a narrow screen;
   it and the update row stand in one column at the bottom, the row above, so neither covers the other.
-- **Update row** [T-2810; `ui/updates.ts` is the one list of updates, newest first]: at the screen's bottom right above the foot (and so above the map attribution), a compact row framed in the theme colour, with 12 px muted text throughout, the newest update's one line, a Changelog button (a Modal listing each update's version, date and changes; each change has its area's icon in the area's colour, the list sorted by area with an area's bug fixes after its other changes and a little lighter, and a group such as "track bug fixes" lists its changes indented under it [T-3466]; one page per x.y version, v0.3 holding v0.3 to v0.3.5, picked with buttons under the title, the newest open [T-3468]) and an x that hides it for good in this browser. It shows for 2 days from the update's `at` (bumped at publish), on the menu and the new game sheet alike (a first visit lands on the sheet; T-6310). An entry marked `channel: "beta"` [T-6310] is the beta's own: the beta build's row shows it for the whole beta (no 2-day limit, the x still hides it), and the live build never sees it, neither in the row nor in the changelog's pages nor as the running release on save cards (`visibleUpdates()` is the one filter). On narrow screens it can cover the saves; its close button stays visible.
+- **Update row** [T-2810; `ui/updates.ts` is the one list of updates, newest first]: at the screen's bottom right above the foot (and so above the map attribution), a compact row framed in the theme colour, with 12 px muted text throughout, the newest update's one line, a Changelog button (a Modal listing each update's version, date and changes; each change has its area's icon in the area's colour, the list sorted by area with an area's bug fixes after its other changes and a little lighter, and a group such as "track bug fixes" lists its changes indented under it [T-3466]; one page per x.y version, v0.3 holding v0.3 to v0.3.5, picked with buttons under the title, the newest open [T-3468]) and an x that hides it for good in this browser. It shows for 2 days from the update's `at` (bumped at publish), on the menu and the new game sheet alike (a first visit lands on the sheet; T-6310). An entry marked `channel: "beta"` [T-6310] is the beta's own: the beta build's row shows it for the whole beta (no 2-day limit, the x still hides it), and the live build never sees it, neither in the row nor in the changelog's pages nor as the running release on save cards (`visibleUpdates()` is the one filter). The mark comes off a series' entries when its beta becomes the main game. On narrow screens it can cover the saves; its close button stays visible.
+- **Beta saves** [T-7482]: the saved games of a beta that has been released are in the main game's own list, with their
+  names, pictures, backups and account game; how they get there is in [architecture.md](architecture.md) "The beta's
+  saves". One that could not come in yet has a muted line above the cards: `"Tokyo" is open in the beta. Close that tab,
+  then reload.`, `No room to copy "Tokyo" from the beta. Delete saved games you don't need, then reload.`, or
+  `Couldn't read "Tokyo" from the beta.` In a beta, the menu and the saves panel list the main game's saves
+  apart under "Copy from 0.4": opening one plays a copy.
 - A click on a save opens that slot (a sandbox's name has the "Sandbox" mark). New game shows the
   new game sheet (above) in the card, headed "New game", with Back to the menu; its Start starts the
   game in a new slot, so no saved game is replaced. The slot is first written once the network has
@@ -1773,10 +1783,9 @@ server `trainworld_community.go`, its `docs/trainworld-api.md` "Community"; note
   account when the slot is tied to it; `Delete "Tokyo" from your account?` for an account-only card;
   `Delete "Tokyo" and its 3 other versions from ...` with more than one version, T-2037), with
   Delete (red) and Keep, and the card goes at once with every version, the account's copies with
-  it (now, or at the next chance, as in the saves panel). A slot open in another tab says so and stays. Load from file (beside New game) is shown
-  to a returning visitor only: one with a saved game here or on the account, or whose browser has played
-  a game before (the remembered last slot, even once every save is deleted); a first visit sees only New
-  game, and a returning visitor with no saves opens on the menu, not the sheet. A .save file goes to a
+  it (now, or at the next chance, as in the saves panel). A slot open in another tab says so and stays. Load from file (beside New game) is always
+  shown, saved games or not [T-6289]; on a first visit it is behind the new game sheet's Back. A visitor whose browser has
+  played a game before (the remembered last slot, even once every save is deleted) opens on the menu, not the sheet. A .save file goes to a
   new slot named after the file and opens with its stations in view, as Open a file does in the saves
   panel; one that is not a save, or too big for the device (T-1197), says why over the cards and nothing
   opens.

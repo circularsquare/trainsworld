@@ -30,12 +30,12 @@ zone's, as the top bar gives it; hover the top bar's split hover, [ui-panels.md]
 tab's figure and hover, losses red) and **Goals reached** (each goal reached, the star's as a small
 star before "10%", then "20%" and on; hover when it was reached; "None" before the first)
 [T-1437]. Then what a bubble click showed before ([ui-demand-views.md](ui-demand-views.md)): **Trips
-within New York**, with the goal ticks over its mode bar (a grey No route part where some trips have no way, T-2215), **To
+within New York**, with the goal ticks over its mode bar (a grey Not traveling part where some trips have no way, T-2215), **To
 other places** (train, car, and planes in the muted grey). Then **By trip length** [T-2365,
 `TripGraph.tsx`], for a zone with its own split: both rows' trips together by straight-line length, a log axis
 from 0.125 km to the farthest trips (at least 100 km), labelled at powers of ten, then fives, then twos where they
 fit ("0.5", "1", "2", "5", "10", "20", "50", "100", "1,000 km"). Each mode is stacked as trips a day per decade of
-length, so a colour's area is its trips: train at the bottom, then walking, driving, No route, planes. The zone's
+length, so a colour's area is its trips: train at the bottom, then walking, driving, Not traveling, planes. The zone's
 own trips go by the demand kernel's bins (`trip_lengths_day`, notes/T-2365.md), its trips to other places by the
 distance between the two places' first zones' centres (their car trips with driving, their rail with the train);
 the trips of 1,000 km and more are drawn together over 1,000 to 2,000 km. Each bin's trips are spread evenly over
@@ -44,7 +44,7 @@ are smooth and keep every trip. Fills at 80% (90% in the dark theme), each layer
 behind a thin gap in the panel's background (only where the layer is over 0.6 px thick), faint vertical lines at
 the labels, no y axis. Under the plot a 10 px strip of each length's mode shares, where the length has trips. Hover
 (the plot or the strip): the length band under the pointer shaded, and its trips ("Trips of 10-15 km per day",
-then each mode's share and count, No route and Plane only where the band has some, "All", and "To other places"
+then each mode's share and count, Not traveling and Plane only where the band has some, "All", and "To other places"
 where some are), the bands breaking at 0.5, 1, 2, 3, 5, 7, 10, 15, 20, 30, 50, 70, 100, 150, 200, 300, 500 and
 1,000 km ("Trips under 0.5 km per day", "Trips over 1,000 km per day"). A switch in the heading, **Mode** or
 **Purpose** [T-2790], stacks the same trips by purpose instead, in the purpose colours and the filter's order (Work at
@@ -305,7 +305,7 @@ purpose filter the purpose drawn is ringed in the bar.
   favour those six (their distance counted 1.3 times) [T-1894]; once its stops are picked, a colour
   within 19 (CIEDE2000) of a line beside it is replaced by the default farthest from those beside it
   [T-2291, ui-map.md "Line colours"]
-  (`nextLineName`, `nextFreeColour` in `game/lineActions.ts`). A copy is named "<name> copy". The N key does it from any tab
+  (`nextLineName`, `nextFreeColour` in `game/lineActions.ts`). The N key does it from any tab
   [T-670]; the same on a selected track no line runs on (its inspector's "Lines here" heading
   carries a plus button, hover "New line, starting at the stations on this track (N)") starts the
   line with the stations at the track's two ends, else empty.
@@ -323,7 +323,9 @@ purpose filter the purpose drawn is ringed in the bar.
   counts as set. A rename, a colour and a symbol each send only their own field (`lineLook` with the
   rest left out, filled from the worker's current line), so one edit never carries a stale value over
   another still on its way. A line with a symbol set (the save's `symbol`, "" for none) keeps it
-  through renames; one without follows its name. Dragging in the picker changes the badge and the stop dots in the
+  through renames; one without follows its name, and so does a copied or pasted line whose symbol is still the one the
+  game made up for it (the header's `madeSymbols`, by line id; copies in older saves have none and keep theirs)
+  [T-6290]. Dragging in the picker changes the badge and the stop dots in the
   panel at once; the map's line follows by one colour edit every 0.2 s at most (longer on a slow
   machine: 6 times the last edit's round trip), and the final colour goes as one edit on release, a
   swatch click, an arrow key step or a typed hex. Opening the editor scrolls the panel to its top,
@@ -363,12 +365,12 @@ purpose filter the purpose drawn is ringed in the bar.
   heading two muted icon buttons (26 px) [T-3543, T-3456]: the **schedule panel** (hover "Detailed
   schedule", [ui-panels.md](ui-panels.md#schedule-panel), T-3346), which holds the timetable and its chart (below), and the **Line crowding and upgrades panel** (hover "Line crowding and upgrades", [ui-panels.md](ui-panels.md#line-crowding-and-upgrades-panel), T-3456; also opened by clicking any row's crowding dot); each level's count or headway is set on its own, a new line's included (T-2123 took
   back T-2092's fill of every level; the tutorial asks for trains at each level instead); a Trains / Headway switch in the heading
-  chooses what the player sets [T-625]: with Trains a click on the count types it (Enter or leaving applies, Escape cancels, a loop's rounded up to even) [T-3152]. A count is raised to at most one train (a loop's two) more than the whole trains the line's track lets run at that level (the round trip over its shortest headway, `limits`; a loop's even, one at least; `TrackWorld::count_caps`) and 1000, so one train is held and the held messages, the issue and the red headway show: a plus or a typed number at or past that is refused with the shake and the refusal knock, a typed number above it sets the cap and shakes, and the plus's hover says what limits the line. Lowering is free. An edit to a line's own track, stops or route can lower its weekday count to what that track takes, in the same undo step. Where track shared with other lines is full, counts stay as set and show red, and every line on it runs less often [T-7203]. A schedule change that adds trains in any period and takes another line's cap below its count is refused. This includes changes to periods and hours. For a refused count or headway, the count shakes and stays red until the next accepted edit. The notice and the hover on the count's plus say what is full [T-6430]. Loading an older save lowers counts over their line's own track limit once. Weekend count controls use the weekend track limits. With Headway the headway column holds a stepper (steps to
+  chooses what the player sets [T-625]: with Trains a click on the count types it (Enter or leaving applies, Escape cancels, a loop's rounded up to even) [T-3152]. A count is raised to at most the whole trains the line's track takes at that level with the other lines as they run (a loop's even; `TrackWorld::count_caps`) and 1000. A plus at that is refused with the shake and the refusal knock, a typed number above it sets the limit and shakes, and the plus's hover says what limits the line. Lowering is free. Full track is first come, first served, so an edit never takes trains from another line, and every box shows what runs ([track-and-service.md](track-and-service.md) 6.2) [T-7517]. Weekend count controls use the weekend track limits. With Headway the headway column holds a stepper (steps to
   the whole minute above or below, so 5.37 min goes to 6 or 5 and 5 min to 6 or 4; none, or up to 240
   minutes; from 60 minutes up a click moves to the multiple of 15 above or below; minus from none gives 5 min, plus gives 15 [T-1872, T-2519,
   `nextHeadway`]; from 1 min down a click halves or doubles, shown as a duration ("30s"), and minus never gives
   none: at the shortest headway, the one 1000 vehicles give over the round trip (`headwayFloor`, whole seconds),
-  it is refused; a headway turns into at most 1000 vehicles (`app/src/game/maxVehicles.json`, read by the sim too),
+  it is refused, and so is a minus at the shortest headway the track leaves the line, a typed one under that setting the limit with the shake [T-7517]; a headway turns into at most 1000 vehicles (`app/src/game/maxVehicles.json`, read by the sim too),
   so one left under the floor by a line that grew, or by a weekend percent over 100, runs the floor's vehicles, and with
   the round trip unknown there is no floor and no step goes under 1 min [T-5702]; Shift-click steps to the multiple of 5 minutes (7 goes to 5 or 10, 5 to 10 or 1) and
   Ctrl-click to the multiple of 20, the hover saying "Shift-click for 5 min,
@@ -379,8 +381,8 @@ cell shows what it gives (the headway's count by `autoTrainsFor`, a count's
 headway over the round trip), so stepping fast never
 shows an earlier edit's figures [T-1276]; each button's hover names the train
   count it leads to and, on a running line, the cars it buys at the car price, takes from the
-  depot, or frees [T-631]; a headway shorter than the track's limit, or by hand more
-  trains than fit, is red, with a hover naming what limits it (from `TrackApi.line_held`); an edit refused for cash shakes its control for
+  depot, or frees [T-631]; a row with no trains whose track has no room for one is red, with a hover naming
+  what is full (from `TrackApi.line_held`) [T-7517]; an edit refused for cash shakes its control for
   300 ms and paints the level's train count red until the cash covers it or another edit to the
   line goes through (`refusedRaise` in `game/world.ts`) [T-625]; hovering High, Medium or Low gives that
   level's times of day in the line's local time, the same every kind of day (T-2335), from the period table in
@@ -524,7 +526,7 @@ The stops (above Schedule while being edited [T-670]),
   its riders over the day shown (both directions, the map's purpose filter, `dailyRiders`; after an
   edit, until demand has riders for the new stops, the last figures carried onto them by station or
   complex, 0 for a new stop's stretch, blank when under half the stops remain, `carryLoads`
-  [T-1419], as on the map's line widths and hover), from 2 px
+  [T-1419], as in the map's hover; the map's line widths fill those in, ui-demand-views.md "Line width by riders"), from 2 px
   for none to 14 px for the line's own busiest stretch (`STRETCH_MIN_PX`, `STRETCH_MAX_PX`), so a quiet
   line varies as much as a busy one, with round ends under its stops' dots [T-1886]; a stretch the map marks as crowded (`Renderer.fullStretch`,
   read every half second) has its darkening and red edges 2 px each side, 1 px of the panel's colour
@@ -676,8 +678,8 @@ being at grade). Asked again (`lineProfile`, the clock worker) when the line or 
 
 ## The group view
 
-[T-1791 stages 2 and 3, T-1809; `ui/inspector/GroupInspector.tsx`, layout `game/groupLayout.ts`,
-check `checks/t1791-layout.mjs`; notes/T-1809.md] A line group's panel, opened from its Lines-tab
+[T-1791 stages 2 and 3, T-1809; `ui/inspector/GroupInspector.tsx`, layout `game/groupLayout.ts`;
+notes/T-1809.md] A line group's panel, opened from its Lines-tab
 row and the group name in a line panel. Stops are edited in its diagram (below); the
 line panel's own remove button works as before.
 
@@ -720,8 +722,8 @@ line panel's own remove button works as before.
   run alike soon are nearer; each crossing against a neighbouring row costs as much as 8 rows of
   likeness, so the order changes where that pays. The rows are ordered down, then up (so the order
   a meeting needs reaches back up the branches before it), then down again against both neighbours.
-- **Marks**: in a named row a white pill where a line stops, one elongated pill over lines
-  stopping side by side, a passed station's pill with its outline at 40%. Lines outside the group
+- **Marks**: in a named row a white pill where a line stops (on its way back only too, where a click
+  adds the stop on the way out), one elongated pill over lines stopping side by side, a passed station's pill with its outline at 40%. Lines outside the group
   stopping there are drawn as the related lines view's crossing bars but 2 px, across only the
   lines with a place in the row and 10 px past them, up to 6 (past 2 the row and pill grow to fit),
   and their bullets after the name (busiest two, or up to 6 in two rows where
@@ -927,7 +929,7 @@ order, kept and dropped as the Lines tab's is [T-1813]. Riders follows the rider
   headway of 0, or a planned, broken, or fewer-than-two-stop line; counts typed but not yet applied
   count) has its bullet faded lightly, everywhere it is drawn: 0.7 opacity and a little greyed (its
   column in a group diagram at 0.7 too), and its hover adds "Not running" (`idleWhy` and `idleLines`
-  in `game/lineRunning.ts`, one test read by `Chip` and `lineBullet`; `checks/t1792-idle-bullets.mjs`) [T-1792, T-1907, T-7153, T-7159]. The GPU map layers draw no symbol bullets.
+  in `game/lineRunning.ts`, one test read by `Chip` and `lineBullet`) [T-1792, T-1907, T-7153, T-7159]. The GPU map layers draw no symbol bullets.
 - **Line shapes** [T-3319, `game/lineShapeState.ts`, `bulletDraw` in `game/bullet.ts`]: a bullet is a circle, a
   square (rounded, corner 18% of its side), a diamond or an outline (T-3436: a circle drawn as a ring in the line colour with its letter in it, stroke as thick as the bold letter's stem, 1.6 px at 12 and 16 px and 2.4 px at 30 px, T-3594; a line group pill's border is 2 px), and the ferry's default a pill (at least 1.5 times as wide
   as tall; not pickable, T-3357: a saved "pill" reads as no choice, so the line takes its mode's); a longer
@@ -1235,10 +1237,11 @@ title is "Trip" with no line under it naming the ends: the map marks them [T-125
   selected panning does not change the focused zone. It is asked again at each published round,
   and when the purpose filter or the day changes. In a zone no station reaches (open bare) the aux
   worker's no-rail copy answers, every period at once [T-979]. A trip with an end in another zone
-  opens the focused zone's market pack, as a bubble selection does. An empty answer on a final
-  result is asked once more after 3 s (`RETRY_MS` in map/tripView.ts), then the panel reads "This trip
-  could not be worked out." rather than waiting; while one trip is asked it reads "Working out this
-  trip", while the solve runs "Calculating demand" [T-1242].
+  opens the focused zone's market pack, as a bubble selection does. While trips are
+  calculating anywhere (the quiet recalculation after edits too) an empty answer isn't counted: the trip is
+  asked again once they are done [T-7588]. With nothing calculating it is asked 3 more times, 3 s apart
+  (`RETRIES`, `RETRY_MS` in map/tripView.ts), then the panel reads "This trip could not be worked out."
+  Until then it reads "Working out this trip" [T-1242].
 - **No train route** [T-1252]: once answered, when the period shown has no train route (or there is
   no answer), a dotted straight line in map ink on a casing joins the two ends, so the pair still
   shows. Hover: "No train route between these two points" (or "No train route at this time of
@@ -1277,8 +1280,8 @@ title is "Trip" with no line under it naming the ends: the map marks them [T-125
   the trips of the residents of the end they start at [T-5624]; with commutes or
   everyday outings the count is all three added up, the hover giving each, and the inter-city trips get
   their own **Other long trips** head with their legs, "Other" since commutes are long trips too
-  [T-5569]), a Train / Plane / Car bar and rows (no Train when no period
-  offers rail); then, where the two ends have commutes between zones [T-880], **Commutes** with
+  [T-5569]), a Train / Plane / Car / Not traveling bar and rows (no Train when no period
+  offers rail; Not traveling only where there are any, in all three sections, T-5906); then, where the two ends have commutes between zones [T-880], **Commutes** with
   its legs a day and a Train / Car bar and rows (`CPair`'s choice in the solve; from a selection
   the commuters living there, or working there, between two places both ways); then,
   where the two ends have everyday outings across a zone line [T-1229], **Everyday trips** with
@@ -1303,7 +1306,7 @@ title is "Trip" with no line under it naming the ends: the map marks them [T-125
   0.5% of the trips or more: the other ways as the choice weighs them together, the reference minus
   ln(rest) over the scale, over the same pairs and riders; hover "Effective time by car on trips
   possible by train."), so the train's share reads as its share of the trips possible by train
-  times that share; a far end not open in the game reads "No route."; the
+  times that share (the row goes where the ends have neither car nor plane); a far end not open in the game reads "No route."; the
   main route's share ("43% of train users between these cities take this exact route", "places"
   when an end is a 6 km area or a selection) and up to four other routes (routes under 0.5% of the riders are left out,
   but while any rail rider is counted the biggest route stays, so riders spread thin over many
@@ -1350,10 +1353,10 @@ title is "Trip" with no line under it naming the ends: the map marks them [T-125
   when walking has a share [T-992]. When the view counts no trips between them, the headline is the representative
   trip's chances in the period shown.
 - **Between two land parts** [T-2215, T-2256; T-2214's `apart`, slot 47 of `DemandApi.trip`]: when the two cells are on
-  land parts no road joins, the headline's Walk and Drive rows go (the far end's cells count them as No route) and a **No route** row and bar part follow Train, in the No
-  route grey, hover "No route: 38% of the 120 trips per weekday between the two places" and "No road joins these
+  land parts no road joins, the headline's Walk and Drive rows go (the far end's cells count them as Not traveling) and a **Not traveling** row and bar part follow Train, in the Not
+  traveling grey, hover "Not traveling: 38% of the 120 trips per weekday between the two places" and "No road joins these
   two places". By car and By walking each read "No road between these two places" in place of their rows; Train by
-  period's hovers give "no route" in place of drive and walk. A sampled rider's By car (the train inspector's
+  period's hovers give "not traveling" in place of drive and walk. A sampled rider's By car (the train inspector's
   Random rider) reads "none" with that line as its hover.
 - **Whole trips** [T-911]: counted shares are rounded to what whole trips allow: the trip count
   rounded (at least 1; under half a trip the line reads "Under 1 trip") is dealt among the modes by
@@ -1432,7 +1435,7 @@ title is "Trip" with no line under it naming the ends: the map marks them [T-125
   Where every station pair takes longer than walking there [T-2265]: "Walking there is quicker than
   the train.", its hover "By train at least 34 min, walking 28 min." and "Nobody takes a train that
   takes longer than walking." (real minutes, the quickest pair's, `DemandApi.trip` slot 44).
-  **When the headline counts train trips anyway** [T-1902] (at least one whole trip; the headline
+  **When the headline counts train trips anyway** [T-1902] (at least 0.5% of them, T-5906; the headline
   counts the homes and places around the two points; the commuters' far end goes only to cells within
   the walk limit of the selection's nearest end [T-1920], but an everyday purpose's riders, a far
   subzone with no cell in reach and the walking rule's station pairs can still land train riders on
@@ -1442,8 +1445,16 @@ title is "Trip" with no line under it naming the ends: the map marks them [T-125
   from nearby take this route." (or "Walking is quicker from these exact points. ...", its hover
   "From these two points walking takes 28 min, less than any train. ..."), its hover
   the felt minutes and the limit, then the route's rows, fare, time and
-  effective time as usual; its chances and Train by period stay the trip's own. With no train
-  counted the reason stays and the lifted route is not drawn.
+  effective time as usual; its chances and Train by period stay the trip's own. Where nobody
+  rides it the reason the train isn't offered stands above the route instead.
+  **The best route always shows** [T-5906], here and between cities, on the map too, whenever any path exists: with
+  nobody riding, the one route they would favor most, at share 0. One value says whether it is ridden (`routeRidden` in
+  `map/tripView.ts`: before any rounding to whole trips, transit has at least 0.5% of the trips the headline counts, every
+  shown purpose together, and the route has riders in the shown period (all of them where only the areas around the two points ride, never the
+  points themselves: `withRiders` in `game/ridden.ts`); between cities, 0.5% of the period's longer trips,
+  commutes or outings), and every note, percent and hover about it reads that. Not ridden, one reason stands: why the train isn't
+  offered, above it, else under it "Nobody takes this route at this time of day.", or `marketTrip.cutOff` where none of
+  the period's trips has another way. No percent, share of users or other routes then. The texts that say there is no route are only for ends no path joins.
   **Station names** in the route's rows (the walk or drive to the first station, each ride's "to",
   a change's walk, the walk from the last; the market's "To" and "From" rows) are links: a click
   centres the map on the station, at zoom 12 or closer, and keeps the trip selected [T-1902]. Every row and bar segment has a hover with its figure and what it is made

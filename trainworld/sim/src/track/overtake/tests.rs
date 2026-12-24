@@ -208,6 +208,18 @@ fn passing_tracks_on_headway_lines() {
     assert_ne!(cap_waits(&w, local), o.waits.iter().sum::<f64>());
 }
 
+/// T-7589: an edit that changes nothing moves no line: the capacity rebuilt around any one piece is the whole build's,
+/// where a section two lines share runs on past stations whose passing tracks the edit does not reach.
+#[test]
+fn an_edit_beside_passing_tracks_changes_nothing() {
+    let (mut w, n, ..) = shinkansen();
+    set_passing(&mut w, &n[1..6], true);
+    for e in (0..w.net.edge_count() as u32).filter(|&e| w.net.edge_ok(e)).collect::<Vec<_>>() {
+        w.svc.update_scoped(&w.net, &[], &[], true, Some((&[e], &[], &[])));
+        same_as_global(&w, &format!("rebuilt around piece {e}"));
+    }
+}
+
 /// The local's waits at level 0 per train, summed over its run 0 (s).
 fn cap_waits(w: &TrackWorld, l: u32) -> f64 {
     w.svc.lines[l as usize].runs[0].stop_holds[0].iter().sum()
@@ -300,8 +312,9 @@ fn a_rare_local_behind_a_frequent_express_settles() {
     set_passing(&mut w, &n[1..6], true);
     VISITS.take();
     // off headways onto these counts, as a count set in the game does (`TrackApi::set_train_counts`)
-    w.apply(Op::AutoTrains { id: express, auto: None, trains: Some([24, 24, 0]) }).unwrap();
+    // (the local first: with fewer trains it leaves the express the room)
     w.apply(Op::AutoTrains { id: local, auto: None, trains: Some([2, 2, 0]) }).unwrap();
+    w.apply(Op::AutoTrains { id: express, auto: None, trains: Some([24, 24, 0]) }).unwrap();
     let visits = VISITS.take();
     for lev in [HIGH, MEDIUM] {
         let (tph, trip) = (w.net.line_tph[local as usize][lev] as f64, w.svc.lines[local as usize].round_trip[lev]);
@@ -521,7 +534,7 @@ fn uneven_joint_with_old_passing() -> (TrackWorld, u32) {
 #[test]
 fn joint_station_with_uneven_layouts_refused_passing_tracks() {
     let (mut w, joint) = uneven_joint_with_old_passing();
-    assert_eq!(w.lay_old_passing(), [joint]);
+    assert_eq!(w.lay_old_passing(&[]), [joint]);
     assert_eq!(w.net.station_upgrades(joint) & PASSING, 0, "PASSING bit cleared");
 }
 
@@ -542,7 +555,7 @@ fn old_passing_counts_joined_stops_once_and_skips_isolated_stations() {
         w.apply(Op::Station { node: m, data: Some(data) }).unwrap();
     }
     assert_eq!(w.net.station_of(n[1]), w.net.station_of(n[2]));
-    assert_eq!(w.lay_old_passing(), [n[1]]);
+    assert_eq!(w.lay_old_passing(&[]), [n[1]]);
 }
 
 #[test]
@@ -559,10 +572,10 @@ fn t6899_lost_passing_tracks_reach_the_update_card() {
     let bytes = TrackApi::of_world(w).save();
     let mut loaded = TrackApi::of_world(world());
     assert!(loaded.load(&bytes));
-    assert_eq!(loaded.load_changes(), [5, joint, 0]);
+    assert_eq!(loaded.load_changes(&[]), [5, joint, 0]);
     let updated = loaded.save();
     assert!(loaded.load(&updated));
-    assert!(loaded.load_changes().is_empty());
+    assert!(loaded.load_changes(&[]).is_empty());
 }
 
 /// T-4796: a built 4-track A A B B anchor station (either way on the left) takes passing tracks, becoming 6 tracks

@@ -206,9 +206,10 @@ Web first, so it can be shared as a link.
   Through that number, the network clears each entry's map part, rows clear its panel part and money clears its cost.
   **The map the tools click on is patched right after each edit** [T-4214 stage C]: with an edit's word the worker
   sends the records the edits since its last state read touched (`peek_touched`), read as that state will read them:
-  edge and node rows, each live edge's points and the ids gone, and any other station whose shown name they moved (a complex
-  joined, split or named after another station; T-4271) (workers/clockPatch.ts; a few ms, at most `PATCH_MAX`
-  2,000 records). Each patch lives on its waiting entry in game/pending.ts. In map/clickMap.ts, `clickWorld`
+  edge and node rows, each live edge's points and the ids gone, and any other node whose flags, upgrade upkeep or complex
+  they moved (`peek_flag_nodes`) or whose shown name they moved (T-4271) (workers/clockPatch.ts; a few ms, at most
+  `PATCH_MAX` 2,000 records). When those flagged nodes don't fit, or a water mask landed since the last state (every
+  node's flags count as moved), only the touched records go: an untouched station may show its old upkeep or complex until the state. Each patch lives on its waiting entry in game/pending.ts. In map/clickMap.ts, `clickWorld`
   starts with the last state's rows and applies the patches newer than those rows in change order. It reuses
   that view until the state or waiting rows change. `clickNet` takes points and their snap grid from the same
   entries over the drawn network, whose strokes, stations and marks stay as drawn. Rows and points stop using
@@ -512,11 +513,16 @@ Web first, so it can be shared as a link.
   own; the main thread loads neither. Both at opt-level 3 (the pair loop is the recompute;
   notes/T-051.md) and with 128-bit WASM SIMD (`+simd128`, set for the wasm target in
   `sim/.cargo/config.toml`, so both wasm-pack builds take it; Chrome 91, Firefox 89, Safari 16.4
-  and later; T-036). Flat typed arrays, transferable between threads without copying. With `?places=1` the clock
+  and later; T-036). Flat typed arrays, transferable between threads without copying. With `placesOn` (`map/linePlace.ts`) the clock
   worker starts one more worker on its module after each change of lines' rows, which lays out where every line is
-  drawn and is then ended, giving its memory back (`workers/linePlaces.ts`, T-7373). Once it is told how wide Traffic
-  draws each line (`trafficWidths`), one layout gives each point a second place, Traffic's: the same bundles, orders and
-  opening zooms, with slots as wide as the lines. Nothing sends those widths yet (T-7433).
+  drawn and is then ended, giving its memory back (`workers/linePlaces.ts`, T-7373). Until that layout is in, a changed
+  line keeps its old place wherever it runs on its old track, and slides from there over new track (`keepPlaces` in
+  `workers/railPolylines.ts`). Once it is told how wide Traffic
+  draws each line (`trafficWidths`), one layout gives each point a second place, Traffic's: the same bundles and
+  orders, with slots as wide as the lines. Only the bundled places are stored. The app fades them out on the whole map
+  at once as 4 m grows from 5.3 to 7 px on screen (`placesClosed` in `map/rendererParts.ts`), and closer in every line is
+  drawn on its own track. The page sends the widths (`map/trafficHold.ts`). The runtime check for drawn gaps leaves the
+  lines' joins until the layout of their rows is in or has failed (`placesFinal`).
 - **Previews** [T-1039, `ClockClient.preview`]: the clock worker works out one preview (a ghost) at
   a time; a newer request replaces one waiting on the main thread and marks the one in flight
   unwanted (`previewStale`, outside the worker's queue), which is answered at once if it has not
@@ -663,7 +669,7 @@ Where a big game's memory lives, by process, worker and holder, and how to measu
   **Download diagnostics**. Each session records the build, commit count and channel it ran (`game/buildInfo.ts`)
   [T-6178]. Nothing is uploaded. Background throttling and sleep can also produce
   heartbeat gaps. `game/freezeTrace.ts`, `workers/freezeTrace.worker.ts`; use and limits in
-  [notes/T-3385.md](../notes/T-3385.md), check `checks/t3385-diagnostics.mjs`.
+  [notes/T-3385.md](../notes/T-3385.md).
 - **A Rust panic in the track model** [T-1007] leaves its wasm-bindgen borrow held, so the clock
   worker makes a new `TrackApi` and opens the network of the last load or edit in it as a load
   does (an edit's panic always goes back to before the edit; any other uses the live network when it
@@ -742,7 +748,7 @@ Where a big game's memory lives, by process, worker and holder, and how to measu
   and closing near the line cannot start and stop workers in turn). A new worker opens what the pool holds as a
   replacement does and the network is solved once more.
   `?demandWorkers=N` sets the pool and keeps it (`auto`: the page's own rule, for a check whose core plan would
-  add one); check `t1205-memory.mjs`.
+  add one).
 
 ### Threads, pipeline and determinism
 
@@ -785,7 +791,7 @@ all results are recomputed. Sizes: notes/T-040.md, notes/T-567.md.
   parts, and Download puts the parts in the file without joining them [T-3869]: a page short of memory refuses big
   buffers first. A save, copy or download that fails for memory is tried again after 1 s, then just after every demand
   worker is replaced (the memory they held is free until the replacements reopen it; half the solving workers go
-  for the session, as at T-2867); an autosave has them replaced at most once in 10 minutes. The header keeps `city: nyc` and adds optional region and pack metadata. The header's per-line records (`fares.lines`, `lineDays`, `notes`, `shapes`, `hidden`) are written under the line ids a load will give, as the track bytes number lines densely [T-4713]; a panic recovery reopens such a copy too, so it moves the worker's own records to the new ids before it restarts [T-4764]. The
+  for the session, as at T-2867); an autosave has them replaced at most once in 10 minutes. The header keeps `city: nyc` and adds optional region and pack metadata. The header's per-line records (`fares.lines`, `lineDays`, `notes`, `shapes`, `madeSymbols`, `hidden`) are written under the line ids a load will give, as the track bytes number lines densely [T-4713]; a panic recovery reopens such a copy too, so it moves the worker's own records to the new ids before it restarts [T-4764]. The
   network bytes are TWT7 [T-3953, level 44; notes/T-3444-design/07-saves.md]: the magic and origin as TWT6's, then
   a body level (its layout, counted on its own; a higher one is a newer save), the frame (Mercator in the game,
   T-306) and the running side, then nodes, stations naming their node, from body level 3 [T-3959] the
@@ -918,8 +924,9 @@ all results are recomputed. Sizes: notes/T-040.md, notes/T-567.md.
   When a save with a release replaces a TWT4–TWT6 save without a release or damage flag, `writeSlot` keeps the
   outgoing record under `old-model-<slot>` in the same transaction. If both do not fit, the slot stays as it was.
   A later 0.4 original replaces the kept copy unless marked damaged. Deleting the slot removes the copy. A file
-  converts as it loads and keeps nothing, and so does a real network's start still in an older format;
-  `realnet.py resave` (T-3958) writes the starts again in this build's format, settled and with their stations as anchors (T-3965), for `ship`.
+  converts as it loads and keeps nothing, and so does a real network's start still in an older format. A release
+  has none: `freeze.py build` puts the starts in the build already converted to its format (`realnet.py resave`, T-6338).
+  `data/packs/real/`, the freezes and 8800 hold them as they were shipped there, so a new game on 8800 can still convert one.
 
 ### When it saves, backups and versions
 
@@ -1170,6 +1177,14 @@ all results are recomputed. Sizes: notes/T-040.md, notes/T-567.md.
   takes the result down and is looked up as on any load.
 - **Old saves are a nicety** (Anita, 2026-10-12): only Anita has saves, so no real effort goes into
   migrations.
+- **The beta's saves** [T-5215, T-7482; `game/trackBuild.ts`, `workers/saveFile.ts` `betaSavesMoved`]: a beta series keeps its
+  games under a name of its own (`BETA_CHANNEL`: its database, its localStorage prefix and the mark on its account games), so
+  the main game never lists them. Once the series is released, `MERGED_BETA` names it and the main game takes its games in: the page moves each slot,
+  with the records beside it, into the main database before the first list. The transaction that writes a slot also
+  writes `from-beta:<beta slot>` with the copy's `at`: a beta slot the mark names is a spare and is deleted, any other
+  comes in, as a new slot when its key is taken and a new version when its account game is here already. No main save is
+  written over, and a beta slot is deleted only once its copy has been read back whole. A slot open in a beta tab (its
+  Web Lock) or without room stays for a later visit, its account card hidden.
 - **Games on the account** [T-988; `workers/cloud.ts`, `game/accountGames.ts`; the server's routes
   in shonei-server's `docs/trainworld-api.md`; notes/T-988.md]: while signed in (and only where the
   server's `/noritetsu/config` says `trainworldGames`), each slot is also kept on the account, the

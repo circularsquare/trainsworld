@@ -1,7 +1,7 @@
 // What perf_bench, edit_bench, and fps_bench share: paths, core claims, NOISY stamp, dist serving/verification, and source-map decoding.
 import { spawnSync } from 'node:child_process';
-import { existsSync, readFileSync } from 'node:fs';
-import { basename, join, resolve } from 'node:path';
+import { existsSync, mkdirSync, readFileSync } from 'node:fs';
+import { basename, dirname, join, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { safePath, serveStatic } from '../checks/static-serve.mjs';
 
@@ -18,8 +18,16 @@ export function refuseReferenceInTree(asked) {
   process.exit(2);
 }
 
+/** `--no-core-ledger`: every core counts as free and none is claimed, on a computer without cores.py (ops/laptop_bench.mjs) */
+export const CORE_LEDGER = !process.argv.includes('--no-core-ledger');
+if (!CORE_LEDGER && existsSync(join(MAPS, 'cores.py'))) throw new Error('--no-core-ledger is for a computer without cores.py: this one shares its cores through it');
+
+/** cores.py total: false when the ledger is over the cap now, or was at any point since `since` (epoch s) */
+export const withinCap = (since) => !CORE_LEDGER || spawnSync('python', [join(MAPS, 'cores.py'), 'total', ...(since ? ['--since', String(since)] : [])], { stdio: 'ignore', windowsHide: true, cwd: MAPS }).status === 0;
+
 /** cores claimed by anyone, from the ledger (cores.py list's last line); null when unreadable */
 export function claimedNow() {
+  if (!CORE_LEDGER) return null;
   const r = spawnSync('python', [join(MAPS, 'cores.py'), 'list'], { encoding: 'utf8', windowsHide: true, cwd: MAPS });
   const m = /claimed (\d+) of cap (\d+)/.exec(r.stdout ?? '');
   return m ? Number(m[1]) : null;
@@ -47,12 +55,69 @@ export const median = (a) => {
 /** Claim cores from the root ledger (cores.py); TW_CORE_HOLD bypasses when bench_hold.ps1 already claimed them. */
 export function claim(want, name, what, min = want) {
   if (process.env.TW_CORE_HOLD) return Number(process.env.TW_CORE_HOLD);
+  if (!CORE_LEDGER) return want;
   const r = spawnSync('python', [join(MAPS, 'cores.py'), 'claim', String(want), name, '--pid', String(process.pid), '--min', String(min), '--timeout', '1800', what], { encoding: 'utf8', windowsHide: true, cwd: MAPS, stdio: ['ignore', 'pipe', 'inherit'] });
   const n = Number((r.stdout ?? '').trim().split('\n').at(-1));
   return r.status === 0 && n >= 1 ? n : null;
 }
 
-export const release = (name) => spawnSync('python', [join(MAPS, 'cores.py'), 'release', name], { stdio: 'ignore', windowsHide: true, cwd: MAPS });
+/** gives back what `claim` took: under a hold it took nothing, and the name may be another run's */
+export const release = (name) => CORE_LEDGER && !process.env.TW_CORE_HOLD && spawnSync('python', [join(MAPS, 'cores.py'), 'release', name], { stdio: 'ignore', windowsHide: true, cwd: MAPS });
+
+// ---------------------------------------------------------------------------------------------- the internet
+
+/** Chrome's flag for a page that reaches this computer and `hosts`, nothing else. A name covers itself only, not its subdomains. */
+export const onlyHosts = (hosts = []) => '--host-resolver-rules=' + ['MAP * ~NOTFOUND', ...['127.0.0.1', ...hosts].map((h) => 'EXCLUDE ' + h)].join(', ');
+/** where the live game and its map get their files, all of them only read */
+export const FILE_HOSTS = ['anita.garden', 'data.anita.garden', 'tiles.openfreemap.org', 's3.amazonaws.com'];
+/** what a test must never reach, or it counts as a player: play counts, statistics, sign-in, leaderboards, saves; Google's sign-in; visitor counts */
+const KEPT_OUT = ['market.anita.garden', 'accounts.google.com', 'static.cloudflareinsights.com'];
+
+/** Lets `page` read from `hosts` and send nothing (call it before the page opens, in a Chrome with `onlyHosts(hosts)`). Returns two
+ * sets that fill as it runs: `blocked`, what was kept out, and `missing`, files it asked for and didn't get. A tile's numbers are *.
+ * It covers this page and its workers, not a popup, a shared worker, a WebSocket or an address given as a number: the game uses none. */
+export async function readOnly(page, hosts = FILE_HOSTS) {
+  const blocked = new Set(), missing = new Set();
+  const note = (r, why) => {
+    const u = new URL(r.url());
+    if (!/^https?:$/.test(u.protocol) || u.hostname === '127.0.0.1') return;
+    const name = u.origin + u.pathname.replace(/\/\d+(?=[/.]|$)/g, '/*');
+    if (r.method() !== 'GET' || KEPT_OUT.includes(u.hostname)) blocked.add(r.method() + ' ' + name);
+    else missing.add(name + ' (' + why + ')');
+  };
+  // (a tile no longer in view is given up by the page itself)
+  page.on('requestfailed', (r) => { if (r.failure()?.errorText !== 'net::ERR_ABORTED') note(r, r.failure()?.errorText); });
+  page.on('response', (r) => { if (r.status() >= 400) note(r.request(), r.status()); });
+  // Playwright's own route() would turn the browser's cache off for the whole page, which players have
+  const cdp = await page.context().newCDPSession(page);
+  cdp.on('Fetch.requestPaused', ({ requestId, request }) => {
+    (request.method === 'GET' ? cdp.send('Fetch.continueRequest', { requestId }) : cdp.send('Fetch.failRequest', { requestId, errorReason: 'BlockedByClient' })).catch(() => { /* the page closed */ });
+  });
+  await cdp.send('Fetch.enable', { patterns: hosts.map((h) => ({ urlPattern: '*://' + h + '*' })) });
+  return { blocked, missing };
+}
+
+/** How much of the window the map and the lines really fill, 0 to 1, from the screen's pixels: each one's canvas shown by itself over
+ * a colour neither has. Leaves a picture of the game in `picture`. */
+export async function readDrawn(page, picture) {
+  mkdirSync(dirname(picture), { recursive: true });
+  await page.screenshot({ path: picture });
+  const share = async (canvas) => {
+    const alone = await page.addStyleTag({ content: `html, body { background: #f0f !important } body * { visibility: hidden !important } ${canvas} { visibility: visible !important }` });
+    const png = (await page.screenshot()).toString('base64');
+    await alone.evaluate((e) => e.remove());
+    return page.evaluate(async (png) => {
+      const im = await createImageBitmap(new Blob([Uint8Array.from(atob(png), (c) => c.charCodeAt(0))]));
+      const c = new OffscreenCanvas(im.width, im.height).getContext('2d');
+      c.drawImage(im, 0, 0);
+      const d = c.getImageData(0, 0, im.width, im.height).data;
+      let n = 0;
+      for (let i = 0; i < d.length; i += 4) if (255 - d[i] + d[i + 1] + 255 - d[i + 2] > 12) n++;
+      return Math.round((1e4 * n) / (d.length / 4)) / 1e4;
+    }, png);
+  };
+  return { map: await share('#map .maplibregl-canvas'), lines: await share('#map canvas.overlay') };
+}
 
 // ---------------------------------------------------------------------------------------------- dist identity & verification
 
@@ -64,7 +129,7 @@ function readOptionalJson(path) {
   return existsSync(path) ? JSON.parse(readFileSync(path, 'utf8')) : {};
 }
 
-/** Single reader of a built dist's identity: entry bundle from `index.html` (required) and optional `build.json` / `perf-build.json`. */
+/** Single reader of a built dist's identity: entry bundle from `index.html` (required) and optional `build.json` / `perf-build.json` / `frozen.json` (pipeline/freeze.py build). */
 export function readDistIdentity(dist) {
   const absDist = resolve(dist);
   const indexPath = join(absDist, 'index.html');
@@ -74,14 +139,16 @@ export function readDistIdentity(dist) {
   if (!m) throw new Error(`dist index.html has no built entry bundle (assets/index-*.js): ${absDist}`);
   const b = readOptionalJson(join(absDist, 'build.json'));
   const p = readOptionalJson(join(absDist, 'perf-build.json'));
+  const f = readOptionalJson(join(absDist, 'frozen.json'));
   return {
     dist: absDist,
     bundle: m[1],
     build: b.build ?? null,
     version: b.version ?? null,
     label: p.label ?? null,
-    commit: p.commit ?? null,
+    commit: p.commit ?? f.commit ?? null,
     wasm: p.wasm ?? null,
+    freeze: f.stamp ?? null,
   };
 }
 

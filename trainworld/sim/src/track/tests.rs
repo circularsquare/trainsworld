@@ -646,8 +646,8 @@ fn y_junction_with(tph: [f32; 3], flying: bool, make: fn(&mut TrackWorld, &[u32]
 #[test]
 fn junction_delay_matches_the_spec_example() {
     // Each move of the crossing pair sees 11.25 + 11.25 trains at 120 s (T-3125, within T's Terminal stub cap): 75% (high),
-    // and one every 270 s each: 89% (medium); the delay is the Kingman figure for those. Set by headway.
-    let (w, a, b, j) = y_junction_with([3600.0 / 320.0, 3600.0 / 270.0, 0.0], false, headway_line);
+    // and one every 300 s each: 80% (medium); the delay is the Kingman figure for those. Set by headway.
+    let (w, a, b, j) = y_junction_with([3600.0 / 320.0, 3600.0 / 300.0, 0.0], false, headway_line);
     let cap = &w.svc.cap;
     let jr: Vec<usize> = (0..cap.res.len()).filter(|&r| cap.res[r].kind == ResKind::Junction).collect();
     assert_eq!(jr.len(), 2, "one crossing pair, one resource per move");
@@ -655,7 +655,7 @@ fn junction_delay_matches_the_spec_example() {
         assert_eq!(cap.res[r].node, j);
         // (rates are f32)
         let high = 2.0 * 120.0 / 320.0;
-        let medium = 2.0 * 120.0 / 270.0;
+        let medium = 2.0 * 120.0 / 300.0;
         assert!((cap.rho[r][HIGH] - high).abs() < 1e-6 && (cap.rho[r][MEDIUM] - medium).abs() < 1e-6, "{:?}", cap.rho[r]);
         assert!((cap.delay[r][HIGH] - super::capacity::kingman(high, 0.5, 120.0)).abs() < 1e-3);
         assert!((cap.delay[r][MEDIUM] - super::capacity::kingman(medium, 0.5, 120.0)).abs() < 1e-3);
@@ -1108,29 +1108,8 @@ pub(super) fn set_counts(w: &mut TrackWorld, id: u32, trains: [u32; 3]) {
 }
 
 /// The fullest limiting resource at a level.
-fn fullest(w: &TrackWorld, lev: usize) -> f64 {
+pub(super) fn fullest(w: &TrackWorld, lev: usize) -> f64 {
     (0..w.svc.cap.res.len()).filter(|&r| w.svc.cap.limits(r)).map(|r| w.svc.cap.rho[r][lev]).fold(0.0, f64::max)
-}
-
-#[test]
-fn a_fleet_beyond_capacity_waits_at_the_ends() {
-    let (mut w, ns) = corridor(5);
-    let id = line(&mut w, &ns, [8.0, 3.0, 1.0]);
-    set_counts(&mut w, id, [6, 3, 0]);
-    let (rate, trip) = (w.net.line_tph[id as usize][HIGH], w.svc.lines[id as usize].round_trip[HIGH]);
-    assert!((fullest(&w, HIGH) - 1.0).abs() < 1e-4, "{}", fullest(&w, HIGH));
-    assert!(rate as f64 * trip / 3600.0 < 6.0, "the fleet is held by the track");
-    for n in [30, 300, 3000] {
-        set_counts(&mut w, id, [n, 3, 0]);
-        assert_eq!(w.net.line_tph[id as usize][HIGH].to_bits(), rate.to_bits(), "{n} trains");
-        assert_eq!(w.svc.lines[id as usize].round_trip[HIGH], trip, "surplus trains add no delay");
-        assert_eq!(w.svc.lines[id as usize].trains[HIGH], n, "the count stays as set");
-    }
-    // a fleet that fits runs at its own rate again
-    set_counts(&mut w, id, [4, 3, 0]);
-    let ls = &w.svc.lines[id as usize];
-    assert!((w.net.line_tph[id as usize][HIGH] as f64 * ls.round_trip[HIGH] / 3600.0 - 4.0).abs() < 1e-3);
-    assert!(fullest(&w, HIGH) < 0.9);
 }
 
 #[test]
@@ -1193,7 +1172,7 @@ pub(super) fn line_data(w: &TrackWorld, stops: &[u32], id: u32, trains: Option<[
     let path = if stops.len() < 2 {
         vec![]
     } else {
-        let runs = super::runs::autofill(&w.net, &[vec![], vec![]], stops, false, None);
+        let runs = super::runs::autofill(&w.net, &[vec![], vec![]], stops, false, super::runs::PathHint::Search(crate::track::net::View::Planned.into()));
         let r0: Vec<u32> = runs[0].iter().map(|s| s.node).collect();
         let r1: Vec<u32> = if super::net::stops_closed(stops) { vec![] } else { runs[1].iter().map(|s| s.node).collect() };
         let [p, _] = w.net.plain_cycle([&r0, &r1], None, &[], crate::track::net::View::Planned).expect("no route").runs;
@@ -1204,53 +1183,8 @@ pub(super) fn line_data(w: &TrackWorld, stops: &[u32], id: u32, trains: Option<[
 }
 
 #[test]
-fn a_new_line_on_full_track_gets_its_share_at_the_edit() {
-    // T-3482: a busy line fills the shared stretch, then a new line comes onto it
-    for headway in [false, true] {
-        let (mut w, ns) = corridor(5);
-        terminals_at_dead_ends(&mut w);
-        let busy = line(&mut w, &ns, [8.0, 3.0, 1.0]);
-        set_counts(&mut w, busy, [40, 4, 2]);
-        // elsewhere, a line sharing nothing with them
-        let far: Vec<u32> = (0..3).map(|i| node(&mut w, i as f64 * 2000.0, 50_000.0, 0)).collect();
-        for i in 0..2 { edge(&mut w, far[i], far[i + 1], &[], 0).unwrap(); }
-        for &n in &far { station(&mut w, n, 200); }
-        let other = line(&mut w, &far, [8.0, 3.0, 1.0]);
-        set_counts(&mut w, other, [4, 3, 2]);
-        assert!((fullest(&w, HIGH) - 1.0).abs() < 1e-4, "{}", fullest(&w, HIGH));
-        let before = w.net.line_tph[busy as usize];
-        // as the game adds a line: no trains, then trains or headways
-        let new = new_line(&mut w, &ns[1..4], [0, 0, 0]);
-        if headway {
-            w.apply(Op::AutoTrains { id: new, auto: Some([300, 600, 1800]), trains: Some([0, 0, 0]) }).unwrap();
-        } else {
-            set_counts(&mut w, new, [8, 4, 2]);
-        }
-        let at_edit = w.net.line_tph.clone();
-        let counts = w.net.line_trains.clone();
-        assert!(at_edit[new as usize][HIGH] > 0.5, "the new line runs at the peak: {:?}", at_edit[new as usize]);
-        assert!(at_edit[busy as usize][HIGH] < before[HIGH], "the busy line makes room");
-        assert!(fullest(&w, HIGH) <= 1.0 + 1e-4, "{}", fullest(&w, HIGH));
-        // the same trains or headways sent again move nothing: the line has its share
-        if headway {
-            w.apply(Op::AutoTrains { id: new, auto: Some([300, 600, 1800]), trains: counts[new as usize] }).unwrap();
-        } else {
-            set_counts(&mut w, new, counts[new as usize].unwrap());
-        }
-        for l in [busy, new, other] {
-            assert_eq!(w.net.line_tph[l as usize].map(f32::to_bits), at_edit[l as usize].map(f32::to_bits), "line {l} moved: {:?} -> {:?}", at_edit[l as usize], w.net.line_tph[l as usize]);
-        }
-        // T-1787: an edit elsewhere leaves them as they are
-        set_counts(&mut w, other, [5, 3, 2]);
-        for l in [busy, new] {
-            assert_eq!(w.net.line_tph[l as usize].map(f32::to_bits), at_edit[l as usize].map(f32::to_bits), "line {l} moved on an edit elsewhere");
-        }
-    }
-}
-
-#[test]
 fn undo_and_redo_put_back_the_rates_each_edit_moved() {
-    // T-3646: lines onto a busy line's full stretch cut it; undoing each edit gives every line's
+    // T-3646: lines onto a busy line's stretch, then into the room it frees; undoing each edit gives every line's
     // rates, trains and round trips as they were before it, to the bit, and redoing it what it gave
     let (mut w, ns) = corridor(5);
     terminals_at_dead_ends(&mut w);
@@ -1262,11 +1196,11 @@ fn undo_and_redo_put_back_the_rates_each_edit_moved() {
     states.push(state(&w));
     set_counts(&mut w, new, [8, 4, 2]);
     states.push(state(&w));
-    assert!(w.net.line_tph[new as usize][HIGH] > 0.5, "the new line runs at the peak: {:?}", w.net.line_tph[new as usize]);
+    assert_eq!(w.net.line_tph[new as usize][HIGH], 0.0, "no room is left at the peak: {:?}", w.net.line_tph[new as usize]);
     let local = new_line(&mut w, &ns[2..5], [0, 0, 0]);
     w.apply(Op::AutoTrains { id: local, auto: Some([300, 600, 1800]), trains: Some([0, 0, 0]) }).unwrap();
     states.push(state(&w));
-    set_counts(&mut w, busy, [30, 4, 2]);
+    set_counts(&mut w, busy, [4, 4, 2]);
     states.push(state(&w));
     w.apply(Op::AutoTrains { id: local, auto: Some([200, 600, 1800]), trains: w.net.line_trains[local as usize] }).unwrap();
     states.push(state(&w));
@@ -1457,7 +1391,7 @@ fn a_line_reversing_at_a_mid_stop_runs() {
     w.apply(Op::Line { id: l, data: Some(d) }).unwrap();
     let path = w.net.line_path(l).to_vec();
     let stops = w.net.line_stops(l).to_vec();
-    assert_eq!(w.net.shunts(w.net.shunt_m(&stops), &stops, &path).len(), 1, "{path:?}");
+    assert_eq!(w.net.shunts(w.net.shunt_m(&w.net.line_run_stops(l)), &stops, &path).len(), 1, "{path:?}");
     assert!(w.net.path_reversals(&path).iter().all(|&k| w.net.shunt_at(&stops, &path, k)), "{path:?}");
 }
 
@@ -1608,8 +1542,8 @@ fn a_line_reversing_at_a_bare_track_end_runs() {
     assert_eq!(lim.len(), 1);
     let r = lim[0];
     assert_eq!((cap.wire_kind(r), cap.users_of(r).len()), (3, 2));
-    assert!((cap.fill(&w.net, &[(l, 10.0)], HIGH)[0] - 10.0).abs() < 1e-9);
-    assert!(cap.fill(&w.net, &[(l, 20.0)], HIGH)[0] <= 15.0 + 1e-9);
+    assert!((cap.fill(&w.net, &[(l, 10.0)], &[], HIGH)[0] - 10.0).abs() < 1e-9);
+    assert!(cap.fill(&w.net, &[(l, 20.0)], &[], HIGH)[0] <= 15.0 + 1e-9);
     assert!((0..cap.res.len()).any(|r| cap.res[r].node == x && cap.res[r].kind == ResKind::Terminus && cap.wire_kind(r) == ResKind::Terminus as u8));
     assert!(!(0..cap.res.len()).any(|r| cap.res[r].node == t && cap.res[r].kind == ResKind::Platform && cap.users_of(r).iter().any(|u| u.stop >= 0)));
     // more trains than the end takes are held at the ends of the line

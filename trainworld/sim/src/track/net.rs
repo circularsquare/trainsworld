@@ -28,30 +28,32 @@ pub const SPLIT_ROOM: f64 = 5.0;
 pub(crate) const CUT_ROOM: f64 = SPLIT_ROOM + 0.1;
 
 /// Which track state a route search or throat walk sees: whether unbuilt track and blueprint platforms
-/// are last choice (`built_only`), and whether unbuilt stations count as there (`planned_stations`).
+/// are last choice (`built_only`), whether unbuilt stations count as there (`planned_stations`), and whether an unbuilt
+/// crossover is no last choice either (`planned_crossovers`: the one unbuilt track a running line may count on).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct View {
     pub built_only: bool,
     pub planned_stations: bool,
+    pub planned_crossovers: bool,
 }
 
 impl View {
     /// A line being made or edited: any track is free, unbuilt stations count.
     #[allow(non_upper_case_globals)]
-    pub const Planned: Self = Self { built_only: false, planned_stations: true };
+    pub const Planned: Self = Self { built_only: false, planned_stations: true, planned_crossovers: true };
     /// A running line routed again: built track and platforms first, unbuilt stations ignored.
     #[allow(non_upper_case_globals)]
-    pub const AsBuilt: Self = Self { built_only: true, planned_stations: false };
-    /// Any track is free, unbuilt stations ignored (drawn crossover/loop offers, detours).
+    pub const AsBuilt: Self = Self { built_only: true, planned_stations: false, planned_crossovers: false };
+    /// A running line once the stations and crossovers drawn near it are built: other track, built track first.
     #[allow(non_upper_case_globals)]
-    pub const Quickest: Self = Self { built_only: false, planned_stations: false };
+    pub const Waiting: Self = Self { built_only: true, planned_stations: true, planned_crossovers: true };
+    /// Any track is free, unbuilt stations ignored: the way tests show a running line keeps off.
+    #[cfg(test)]
+    #[allow(non_upper_case_globals)]
+    pub const Quickest: Self = Self { built_only: false, planned_stations: false, planned_crossovers: true };
 
     pub fn of_built(built: bool) -> Self {
         if built { Self::AsBuilt } else { Self::Planned }
-    }
-
-    pub fn of_quickest(built: bool) -> Self {
-        if built { Self::Quickest } else { Self::Planned }
     }
 }
 
@@ -954,7 +956,6 @@ pub enum Issue {
     /// T-2797: the piece is only the track a station stands on; removing it would lay it back.
     StationTrack { edge: u32 },
     NoSuchLine { line: u32 },
-    TrackFull { line: u32, kind: u8, node: u32, x: f64, y: f64 },
     EdgeLoop { edge: u32 },
     Tracks { edge: u32 },
     /// An edge end does not leave along the node's heading.
@@ -1012,6 +1013,8 @@ pub enum Issue {
     /// T-3332: a line stops at a one-track station only on runs that pass it on the other track, or
     /// ends there arriving on the other track.
     OneTrackStop { line: u32, node: u32 },
+    /// T-7496: a line's end asked to be served one way, but its trains can't run straight through it.
+    TurnsBackHere { line: u32 },
     /// T-3332: a one-track station placed or switched where it cannot go: anywhere but track running
     /// through with the same tracks both sides, or on one-way single track.
     OneTrackHere { node: u32 },
@@ -1154,10 +1157,9 @@ pub struct Derived {
     /// T-6480: pieces whose drawn rails (spreads and end-node neighbours carrying lead ramps) may
     /// have moved. Sorted.
     pub rails: Vec<u32>,
-    /// The lines an edit has to rebuild, and those of them whose own track, stops or route it changed, both sorted: found
-    /// once, as each step of the edit applies (`TrackWorld::note_lines`). Empty on a trial.
+    /// The lines an edit has to rebuild, sorted: found once, as each step of the edit applies (`TrackWorld::note_lines`).
+    /// Empty on a trial.
     pub(crate) lines: Vec<u32>,
-    pub(crate) own_lines: Vec<u32>,
 }
 
 pub struct Network {
@@ -1519,8 +1521,6 @@ pub struct Network {
     /// repair (`pair_window`/`off_track_in`) and split-direction migration (`store_old_side_ways`),
     /// then cleared right after. Never saved.
     pub old_side_joins: Vec<(u32, bool)>,
-    /// T-7360: `(node, end_id)` of single ends paired by `store_split_pairs`, marked `Join::Link` after load repairs. Never saved.
-    pub(crate) split_pair_ends: Vec<(u32, u32)>,
     /// T-4864: pending geometry moves for constructed track and stations, held until Construct (`LMP1`).
     pub move_plan: move_plan::MovePlan,
     /// Older saves need the restored joins to identify crossovers once on load. Never saved.
@@ -1747,26 +1747,27 @@ pub fn match_stops(nodes: &[u32], stops: &[u32], must: &[usize]) -> Option<Vec<u
 use super::{building, bus, ferry, frame, streets, upgrades};
 
 mod service;
-pub(crate) use service::{kept_slice, LineSchedule, LineTables};
+pub(crate) use service::{kept_slice, LineAsk, LineSchedule, LineTables};
 mod store;
 mod beside;
 mod stations;
 pub use stations::HomePick;
 mod edit;
 mod derive;
-pub(crate) use derive::{end_side, RANK_D};
+pub(crate) use derive::{end_side, LineChecks, RANK_D};
 mod validate;
 mod costs;
 pub(crate) use costs::ConstructionBill;
 mod paths;
 pub mod conns;
+mod split_pairs;
 mod corridor;
 pub use corridor::{Run, Through, Win};
 mod xo_room;
 mod steps;
 pub(in crate::track) use steps::{ShuntRule, StepCache, StepKind, StepRules};
 mod cycle;
-pub use cycle::{line_runs_once, made, quicker, run_stop_nodes, Candidate, Candidates, Cycle, CycleInput, CycleRuns, HopBounds, LapMode, PastStep, Place, Proposal, Reach, RouteCost, TurnCosts};
+pub use cycle::{line_runs_once, made, quicker, run_stop_nodes, Candidate, Candidates, Cycle, CycleInput, CycleRuns, EditFrom, HopBounds, LapMode, LineView, PastStep, Place, Proposal, Reach, RouteCost, TurnCosts};
 #[cfg(test)]
 pub use cycle::{bound_mode, with_bound, Bound};
 mod spread;

@@ -113,6 +113,8 @@ export interface LineInput {
   tph: Tph;
   /** T-3542: trains an hour in each of the five periods (`PERIODS`), weekdays */
   tphP: number[];
+  /** its running cost in each of the five periods, weekdays, US$ a game hour at world prices (`TrackApi.line_run_rates`) */
+  runCost: number[];
   /** the player's line group (T-1791), absent for none, and its name, "" for its oldest line's */
   group?: number;
   groupName?: string;
@@ -386,6 +388,8 @@ export interface LineStats {
   /** T-3542: the hours it splits its day at (five, `Cuts`), and whether they are its own */
   hours: number[];
   hoursOwn: boolean;
+  /** on an Exact timetable: its trains each way a day, weekdays then weekends (`ClockLine.daily`); absent on Simple */
+  daily?: [number, number];
   /** T-3542: its figures per row in the day's order (`RowFigs`), 3, 4 or 5 rows */
   rows: RowFigs;
   /** T-1464: a bus line's route and stops (its stops that are no station are in `nodes` only,
@@ -414,7 +418,7 @@ export interface ModeSplit {
   train: number;
   walk: number;
   drive: number;
-  /** T-2215: trips no way serves (between two land parts, not by rail), "No route"; absent as 0 */
+  /** T-2215: trips no way serves (between two land parts, not by rail), "Not traveling"; absent as 0 */
   none?: number;
 }
 

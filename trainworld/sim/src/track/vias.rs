@@ -6,7 +6,7 @@
 
 use super::compile::{WAY_AB, WAY_BA};
 use super::geom;
-use super::net::{path_edge, path_key, path_part, Network, PathEntry, StopRules};
+use super::net::{path_edge, path_key, Network, PathEntry, StopRules};
 
 /// Most waypoints one hop goes through.
 pub const MAX_HOP_VIAS: usize = 4;
@@ -84,35 +84,26 @@ impl Network {
         })
     }
 
-    /// What a search matches a waypoint by: its piece, key and the part of the piece it lies in (the stations on the
-    /// piece cut it, `part_nodes`), so a hop never takes it for passed a station early.
-    pub(crate) fn via_target(&self, (piece, key, dm): HopVia) -> (u32, u8, u32) {
-        let s = dm as f64 / 10.0;
-        (piece, key, self.anchors_by_record(piece).iter().filter(|a| a.1 < s).count() as u32)
+    /// Whether a train of a run over `stops` that shunts `e` m in (`shunt_m`) passes waypoint `via` on `path[i]`: on the
+    /// waypoint's own track, along the stretch it runs there (`travelled`). A waypoint right at a cut is on the part before.
+    pub(crate) fn via_hits(&self, (piece, key, dm): HopVia, e: f64, stops: &[u32], path: &[PathEntry], i: usize) -> bool {
+        let p = path[i];
+        path_edge(p) == piece && path_key(p) == key && {
+            let s = (dm as f64 / 10.0).min(self.edge_len[piece as usize]);
+            self.travelled(e, stops, path, i).is_some_and(|(a, b)| (a < s || a <= 0.0) && s <= b)
+        }
     }
 
-    /// Whether path entry `p` runs over the waypoint `target` names (`via_target`): on the waypoint's own track only.
-    pub(crate) fn via_hits(&self, (piece, key, part): (u32, u8, u32), p: PathEntry) -> bool {
-        path_edge(p) == piece && path_part(p) == part && path_key(p) == key
-    }
-
-    /// Whether `path` (matching `stops`) hits waypoint `target` specifically within hop `hop_idx`.
-    pub fn path_hits_via_in_hop(&self, stops: &[u32], path: &[PathEntry], rules: StopRules, hop_idx: u32, target: (u32, u8, u32)) -> bool {
-        self.path_hits_vias_in_hop(stops, path, rules, hop_idx, &[target])
-    }
-
-    /// Whether `path` (matching `stops`) hits every target in `targets` specifically within hop `hop_idx`.
-    pub fn path_hits_vias_in_hop(&self, stops: &[u32], path: &[PathEntry], rules: StopRules, hop_idx: u32, targets: &[(u32, u8, u32)]) -> bool {
-        let k = hop_idx as usize;
-        if stops.len() < 2 || k + 1 >= stops.len() || path.is_empty() {
-            return false;
+    /// Whether `path` (matching `stops`, its trains shunting `e` m in) passes each of `vias` within its own hop.
+    pub fn path_hits_vias_in_hop(&self, e: f64, stops: &[u32], path: &[PathEntry], rules: StopRules, vias: &[(usize, HopVia)]) -> bool {
+        if vias.is_empty() {
+            return true;
         }
         let sn = self.stop_nodes_for(path, stops);
         let Some((at, _)) = self.match_run(&sn.nodes, stops, &self.stop_turns(&sn, path), rules, &sn.arr) else {
             return false;
         };
-        let (a, b) = (at[k].min(path.len()), at[k + 1].min(path.len()));
-        targets.iter().all(|&target| path[a..b].iter().any(|&p| self.via_hits(target, p)))
+        vias.iter().all(|&(k, via)| (at[k]..at[k + 1].min(path.len())).any(|i| self.via_hits(via, e, stops, path, i)))
     }
 
     /// Where waypoint `v` is, in the plane.
@@ -239,14 +230,14 @@ impl Network {
         self.line_vias.get(l as usize).map_or(&[], |v| &v[..])
     }
 
-    /// Where a run's stored path `p` (matching stops `st` at path indices `at`) passes waypoint `v` on its own track.
-    fn via_in_run(&self, v: &Via, st: &[u32], p: &[PathEntry], at: &[usize]) -> Option<(usize, Via)> {
+    /// Where a run's stored path `p` (matching rows `st` at path indices `at`) passes waypoint `v` on its own track, the run
+    /// stopping at `own` and shunting `e` m in.
+    fn via_in_run(&self, v: &Via, e: f64, own: &[u32], st: &[u32], p: &[PathEntry], at: &[usize]) -> Option<(usize, Via)> {
         if st.len() < 2 {
             return None;
         }
-        let t = self.via_target(v.hop_via());
         let hop_of = |i: usize| (0..st.len() - 1).rev().find(|&k| at[k] <= i).unwrap_or(0);
-        let hits: Vec<usize> = (0..p.len()).filter(|&i| self.via_hits(t, p[i])).collect();
+        let hits: Vec<usize> = (0..p.len()).filter(|&i| self.via_hits(v.hop_via(), e, own, p, i)).collect();
         if hits.is_empty() {
             return None;
         }
@@ -275,6 +266,35 @@ impl Network {
         let k = hop_of(i);
         let s = v.s.clamp(0.0, self.edge_len[v.piece as usize] as f32);
         Some((i, Via { hop: (st[k], st[k + 1]), hop_idx: k as u32, s, ..*v }))
+    }
+
+    /// Where the rows `st` of a run stopping at `own` stand on its path `p` (`match_rows`).
+    fn rows_at(&self, st: &[u32], own: &[u32], p: &[PathEntry], rules: StopRules) -> Option<Vec<usize>> {
+        if st.len() < 2 || p.is_empty() {
+            return None;
+        }
+        let sn = self.stop_nodes_for(p, own);
+        self.match_rows(&sn.nodes, st, own, &self.stop_turns(&sn, p), rules, &sn.arr).map(|m| m.0)
+    }
+
+    /// Put each waypoint of `d` on the hop its run's path passes it in, once `stops` and `back` list their stops in
+    /// another order. One whose track is gone, or whose path misses it, stays as it is.
+    pub(crate) fn rehop_vias(&self, d: &mut super::net::LineData, rules: StopRules) {
+        if d.vias.is_empty() {
+            return;
+        }
+        let own = super::net::run_stop_nodes(d);
+        let fwd = self.rows_at(&super::runs::run_nodes(&d.runs, &d.stops, 0), &own[0], &d.path, rules).map(|at| (&d.stops, &d.path, at));
+        let back = d.back.as_ref().and_then(|b| Some((&b.stops, &b.path, self.rows_at(&b.stops, &own[1], &b.path, rules.for_run(1))?)));
+        let runs = [fwd, back];
+        let e = self.shunt_m(&own);
+        d.vias = d.vias.iter().map(|v| {
+            let r = usize::from(v.run == 1);
+            runs[r].as_ref()
+                .filter(|_| self.via_live(v))
+                .and_then(|(st, p, at)| self.via_in_run(v, e, &own[r], st, p, at))
+                .map_or(*v, |x| x.1)
+        }).collect();
     }
 
     /// Key of `v` after a running-side switch: on one-way track, the key `rekeyed` gives an entry on `v`'s track run
@@ -309,26 +329,20 @@ impl Network {
             let (stops, path) = (self.line_stops(l), self.line_path(l));
             let fwd_nodes = crate::track::runs::run_nodes(self.line_runs(l), stops, 0);
             let own = self.line_run_stops(l);
-            let fwd = (fwd_nodes.len() >= 2 && !path.is_empty())
-                .then(|| {
-                    let sn = self.stop_nodes_for(path, &own[0]);
-                    let (at0, _) = self.match_run(&sn.nodes, &fwd_nodes, &self.stop_turns(&sn, path), self.line_rules(l), &sn.arr)?;
-                    let st0 = if fwd_nodes.len() == stops.len() { stops.to_vec() } else { fwd_nodes };
-                    Some((st0, path.to_vec(), at0))
-                })
-                .flatten();
+            let fwd = self.rows_at(&fwd_nodes, &own[0], path, self.line_rules(l)).map(|at0| {
+                let st0 = if fwd_nodes.len() == stops.len() { stops.to_vec() } else { fwd_nodes };
+                (st0, path.to_vec(), at0)
+            });
             let back = (!runs_once)
                 .then(|| self.back_run(l))
                 .flatten()
                 .and_then(|(bs, bp)| {
-                    if bs.len() < 2 || bp.is_empty() {
-                        return None;
-                    }
-                    let sn1 = self.stop_nodes_for(&bp, &own[1]);
-                    let (at1, _) = self.match_run(&sn1.nodes, &bs, &self.stop_turns(&sn1, &bp), self.line_rules(l).for_run(1), &sn1.arr)?;
+                    let at1 = self.rows_at(&bs, &own[1], &bp, self.line_rules(l).for_run(1))?;
                     Some((bs, bp, at1))
                 });
             let runs = [fwd, back];
+            let e = self.shunt_m(&own);
+            let passed = |v: &Via, r: usize| runs[r].as_ref().and_then(|(st, p, at)| self.via_in_run(v, e, &own[r], st, p, at));
             let vias = self.line_vias(l);
             let mut moved = false;
             let mut out: Vec<(u8, usize, Via)> = Vec::with_capacity(vias.len());
@@ -338,7 +352,7 @@ impl Network {
                     continue;
                 }
                 if runs_once {
-                    if let Some((pos, _)) = runs[0].as_ref().and_then(|(st, p, at)| self.via_in_run(v, st, p, at)) {
+                    if let Some((pos, _)) = passed(v, 0) {
                         out.push((v.run, pos, *v));
                         continue;
                     }
@@ -349,11 +363,7 @@ impl Network {
                         .map(|q| self.track(q).key)
                         .filter(|&pk| pk != v.key);
                     if let Some((pos, nv)) = partner_key.and_then(|pk| {
-                        let pv = Via { key: pk, ..*v };
-                        runs[0]
-                            .as_ref()
-                            .and_then(|(st, p, at)| self.via_in_run(&pv, st, p, at))
-                            .filter(|(_, nv)| nv.hop == v.hop && nv.hop_idx == v.hop_idx)
+                        passed(&Via { key: pk, ..*v }, 0).filter(|(_, nv)| nv.hop == v.hop && nv.hop_idx == v.hop_idx)
                     }) {
                         moved = true;
                         out.push((v.run, pos, nv));
@@ -363,13 +373,12 @@ impl Network {
                     continue;
                 }
                 let r = (v.run as usize).min(1);
-                let own_hit = runs[r].as_ref().and_then(|(st, p, at)| self.via_in_run(v, st, p, at));
-                if let Some((pos, _)) = own_hit {
+                if let Some((pos, _)) = passed(v, r) {
                     out.push((v.run, pos, *v));
                     continue;
                 }
                 let other = 1 - r;
-                if let Some((pos, nv)) = runs[other].as_ref().and_then(|(st, p, at)| self.via_in_run(v, st, p, at)) {
+                if let Some((pos, nv)) = passed(v, other) {
                     moved = true;
                     out.push((other as u8, pos, Via { run: other as u8, ..nv }));
                 } else {
@@ -398,27 +407,24 @@ impl Network {
         let (stops, path) = (self.line_stops(l), self.line_path(l));
         let fwd = crate::track::runs::run_nodes(self.line_runs(l), stops, 0);
         let own = self.line_run_stops(l);
-        let sn = self.stop_nodes_for(path, &own[0]);
-        let matched = (fwd.len() >= 2).then(|| self.match_run(&sn.nodes, &fwd, &self.stop_turns(&sn, path), self.line_rules(l), &sn.arr)).flatten();
-        let Some((at0, _)) = matched else { return vias.iter().copied().filter(|v| self.via_live(v)).collect() };
+        let Some(at0) = self.rows_at(&fwd, &own[0], path, self.line_rules(l)) else {
+            return vias.iter().copied().filter(|v| self.via_live(v)).collect();
+        };
         let back = (!self.line_runs_once(l)).then(|| self.back_run(l)).flatten().and_then(|(bs, bp)| {
-            if bs.len() < 2 {
-                return None;
-            }
-            let sn1 = self.stop_nodes_for(&bp, &own[1]);
-            let (at1, _) = self.match_run(&sn1.nodes, &bs, &self.stop_turns(&sn1, &bp), self.line_rules(l).for_run(1), &sn1.arr)?;
+            let at1 = self.rows_at(&bs, &own[1], &bp, self.line_rules(l).for_run(1))?;
             Some((bs, bp, at1))
         });
+        let e = self.shunt_m(&own);
         let mut out: Vec<(u8, usize, Via)> = vec![];
         for (k, v) in vias.iter().enumerate().filter(|(_, v)| self.via_live(v)) {
             if v.run == 0 {
-                if let Some((i, nv)) = self.via_in_run(v, stops, path, &at0) {
+                if let Some((i, nv)) = self.via_in_run(v, e, &own[0], stops, path, &at0) {
                     out.push((0, i, nv));
                 } else {
                     out.push((0, path.len() + k, *v));
                 }
             } else if let Some((bs, bp, at1)) = &back {
-                if let Some((i, nv)) = self.via_in_run(v, bs, bp, at1) {
+                if let Some((i, nv)) = self.via_in_run(v, e, &own[1], bs, bp, at1) {
                     out.push((1, i, nv));
                 } else {
                     out.push((1, bp.len() + k, *v));

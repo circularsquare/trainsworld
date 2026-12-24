@@ -16,7 +16,7 @@ import { alignList, StateRows, upgradesOf, type RowEnv } from "./stateRows";
 import { PlatformLines } from "./platformLines";
 import type { CapacityMarker, ClockEdge, ClockLine, ClockNode, ClockState, LineRails, TrafficWidths } from "./protocol";
 import { askPlaces, placeFigures, setTrafficWidths, settlePass, type PlacePass } from "./linePlaces";
-import { lineRailsOf, linesById,railReach, railsByPiece, sameRails, type PlaneRails } from "./railPolylines";
+import { keepPlaces, lineRailsOf, linesById, railReach, railsByPiece, sameRails, type PlaneRails } from "./railPolylines";
 import { publishSlots, saves } from "./slots";
 import { META_PER_LINE, profileOf } from "../map/profiles";
 import { buildSnapshot, busRow, complexOfNodes, demandState, forgetKeeps, loadsLater, keptStops, sendTrips, shownBuildings, snapTimer, takeSnapWhy } from "./clockDemand";
@@ -27,9 +27,9 @@ import { keep } from "./clockPanic";
 import { patchOutside } from "./clockPatch";
 import { checkRows, DiagramIn, localLoads, netForPost, NO_PHASES, postCfg, postDiagram, posted, postState, postWhole, SAME_FIELDS } from "./clockPost";
 import { sameBytes } from "../same";
-import { anchorSpec, applyRunFactors, cs, freezeCheckpoint, hourShape, packLngLat, packLocal, pinDayShift, placeLineCountries, SAMPLE_STEP, send, startZone, syncHolidays, wallNow, worldXY } from "./clockState";
+import { anchorSpec, cs, freezeCheckpoint, hourShape, packLngLat, packLocal, pinDayShift, placeLineCountries, SAMPLE_STEP, send, startZone, syncHolidays, wallNow, worldXY } from "./clockState";
 import { EDGE_INFO_STRIDE, NODE_INFO_STRIDE } from "./infoRows";
-import { stoppedOnLoad } from "./loadStopped";
+import { ranInV04 } from "./ranInV04";
 
 /** T-867: hours a day in each demand period, which weigh each line's trains a day for its upkeep share
  * (T-3542: `TrackApi.line_upkeep_periods`) */
@@ -478,8 +478,9 @@ function lineLists(a: TrackApi, lines: readonly ClockLine[]): ReadonlyMap<number
   const since = stateRows.changedSince(lineRailsRead, 2);
   const ids = since ?? new Set(lines.map((line) => line.id));
   const put = (id: number, buf: Float64Array | undefined) => {
-    if (sameBytes(lineRails.get(id)?.key, buf)) return;
-    if (buf) lineRails.set(id, lineRailsOf(buf, worldOf));
+    const was = lineRails.get(id);
+    if (sameBytes(was?.key, buf)) return;
+    if (buf) lineRails.set(id, keepPlaces(was, lineRailsOf(buf, worldOf)));
     else lineRails.delete(id);
   };
   if (!since) for (const id of lineRails.keys()) if (!ids.has(id)) put(id, undefined);
@@ -692,7 +693,6 @@ function* buildStateSteps(rowsOnly: boolean, pieces: boolean) {
   pinFareRef();
   pinDayShift();
   syncHolidays();
-  applyRunFactors();
   const tq3c = performance.now(); cs.timing.sSync = tq3c - tq3b;
   // The change lists taken by begin must reach the row log and its readers before an edit can interrupt.
   const tablesAt = yield* resume(ROWS_PIECES.tables, tq3c);
@@ -807,8 +807,8 @@ export function sendHome() {
 }
 
 /** After a load or a new game: the clock, fresh state, a new snapshot for demand. */
-export function restart(t: number, from: "autosave" | "file" | "new", source?: "rebuilt" | "v0.4") {
-  const reason = source === "rebuilt" ? source : undefined;
+export function restart(t: number, from: "autosave" | "file" | "new", source?: "rebuilt" | "sideSwitched" | "v0.4") {
+  const sameNumbers = source === "sideSwitched", reason = sameNumbers || source === "rebuilt" ? "rebuilt" : undefined;
   cs.midLoad = false;
   forgetKeeps();
   cs.clk = { t, rate: cs.clk.rate, at: wallNow() };
@@ -826,7 +826,7 @@ export function restart(t: number, from: "autosave" | "file" | "new", source?: "
   forgetWorked(); // the new network's income, shares and points are worked out once demand lands
   cs.api!.clear_riders(); // and its riders (T-164)
   demandState.xferSet = null;
-  setTrafficWidths(undefined);
+  if (!sameNumbers) setTrafficWidths(undefined);
   forget(true);
   keep();
   sendOpened();
@@ -836,12 +836,12 @@ export function restart(t: number, from: "autosave" | "file" | "new", source?: "
   send({ kind: "hiddenLines", lines: [...cs.hiddenLines] });
   send({ kind: "diagramCities", cities: cs.diagramCities });
   send({ kind: "newHeadway", seconds: cs.newLineHeadway });
-  // Community views load into no slot.
-  const load = reason !== "rebuilt" && saves.loadingInto !== "" ? cs.api : null;
-  const conversion = source === "v0.4" ? load : null;
-  const skipLegacy = cs.legacyAsked || !conversion;
-  const changes = conversion ? [...stoppedOnLoad(conversion.lines_info(), lineDays), ...conversion.load_changes()] : [];
-  send({ kind: "loaded", from, clock: t, converted: mainState.convertedOnLoad || undefined, game, slot: saves.loadingInto ?? saves.activeSlot, reason, ...(skipLegacy ? { skipLegacyPrompt: true as const } : {}), changes });
+  // A Community view lists its changes too: Save writes the copy converted, so a later open has none to list.
+  const conversion = source === "v0.4" ? cs.api : null;
+  // Someone only looking (a view loads into no slot) isn't asked to redraw stations.
+  const skipLegacy = cs.legacyAsked || !conversion || saves.loadingInto === "";
+  const changes = conversion ? [...conversion.load_changes(Uint32Array.from(ranInV04(conversion.lines_info(), lineDays)))] : [];
+  send({ kind: "loaded", from, clock: t, converted: mainState.convertedOnLoad || undefined, game, slot: saves.loadingInto ?? saves.activeSlot, reason, ...(sameNumbers ? { sameNumbers } : {}), ...(skipLegacy ? { skipLegacyPrompt: true as const } : {}), changes });
   // T-3734: a game started in the active slot itself is that slot's now, and the page hears so
   if (saves.loadingInto === null) { saves.slotGame = game; void publishSlots(); }
   mainState.convertedOnLoad = false;

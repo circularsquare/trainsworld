@@ -59,9 +59,10 @@ globalThis.postMessage = (m, o) => {
   for (const b of o?.transfer ?? []) if (b instanceof ArrayBuffer && !b.detached && b.byteLength) b.transfer();
 };
 globalThis.self ??= globalThis;
-globalThis.location ??= { search: '', hash: '', href: 'http://localhost/' };
+// (the bands checked here are the old drawing's; stored places need a layout worker, which Node lacks)
+globalThis.location ??= { search: '?places=0', hash: '', href: 'http://localhost/' };
 globalThis.__TW_SAVE_LEVEL__ ??= 0;
-const app = await loadApp("export * from '@app/src/workers/clockMain.ts'; export { isMercTrack } from '@app/src/workers/saveFile.ts'; export { MERC_FRAME_KIND } from '@app/src/game/frame.ts'; export { cs } from '@app/src/workers/clockState.ts'; export { postCfg, posted, sender } from '@app/src/workers/clockPost.ts'; export { mapPatch } from '@app/src/workers/clockPatch.ts'; export { buildSnapshot } from '@app/src/workers/clockDemand.ts'; export { ownPathOf, backPathOf, foldedRowWindows, ROW } from '@app/src/map/runRows.ts'; export { matchRunRows } from '@app/src/map/networkLines.ts'; export { setAnchor, makeAnchor, anchor, kAtY } from '@app/src/map/geo.ts'; export { setBandCheck, bandSelfTest, bandWork } from '@app/src/map/lineBands.ts'; export { trafficBands } from '@app/src/map/trafficBands.ts'; export { netWork, netSelfTest, stationSelfTest } from '@app/src/map/network.ts'; export { mergeNet, netIn, strokeSpans, backBaseOf, tripAt } from '@app/src/map/networkEval.ts'; export { profileLine, profileRun } from '@app/src/map/profiles.ts'; export { FIXED_PITCH, bandAt as strokeBand, lineShiftPx, acrossAt } from '@app/src/map/bandConstants.ts'; export { F_FADED } from '@app/src/map/networkTypes.ts'; export { BAY_STRIDE } from '@app/src/map/terminalBays.ts'; export { LINE_FADED } from '@app/src/workers/railPolylines.ts'; export { setFault } from '@app/src/map/selfTest.ts'; export { default as initSim, TrackApi } from '@app/src/wasm/track/sim.js';");
+const app = await loadApp("export * from '@app/src/workers/clockMain.ts'; export { isMercTrack } from '@app/src/workers/saveFile.ts'; export { MERC_FRAME_KIND } from '@app/src/game/frame.ts'; export { cs } from '@app/src/workers/clockState.ts'; export { postCfg, posted, sender } from '@app/src/workers/clockPost.ts'; export { mapPatch } from '@app/src/workers/clockPatch.ts'; export { buildSnapshot } from '@app/src/workers/clockDemand.ts'; export { ownPathOf, backPathOf, foldedRowWindows, ROW } from '@app/src/map/runRows.ts'; export { matchRunRows, UNDRAWN_M } from '@app/src/map/networkLines.ts'; export { setAnchor, makeAnchor, anchor, kAtY } from '@app/src/map/geo.ts'; export { setBandCheck, bandSelfTest, bandWork } from '@app/src/map/lineBands.ts'; export { trafficBands } from '@app/src/map/trafficBands.ts'; export { netWork, netSelfTest, stationSelfTest } from '@app/src/map/network.ts'; export { mergeNet, netIn, strokeSpans, backBaseOf, tripAt } from '@app/src/map/networkEval.ts'; export { profileLine, profileRun } from '@app/src/map/profiles.ts'; export { FIXED_PITCH, bandAt as strokeBand, lineShiftPx, acrossAt } from '@app/src/map/bandConstants.ts'; export { F_FADED } from '@app/src/map/networkTypes.ts'; export { BAY_STRIDE } from '@app/src/map/terminalBays.ts'; export { LINE_FADED } from '@app/src/workers/railPolylines.ts'; export { setFault } from '@app/src/map/selfTest.ts'; export { default as initSim, TrackApi } from '@app/src/wasm/track/sim.js';");
 await app.initSim({ module_or_path: readFileSync(new URL('../app/src/wasm/track/sim_bg.wasm', import.meta.url)) });
 
 const FAULTS = ['splits', 'legs', 'lined', 'facilities', 'corridors', 'buildings', 'st-lined', 'inner', 'pass-moved', 'pass-reads', 'tables', 'tables-drop', 'posted'];
@@ -245,12 +246,14 @@ function strokeRange(L, f) {
   return [lo, hi];
 }
 
-/** T-6974: the piece that `runRows` (`rr.own` or `rr.back`) puts offset `d` m along the run on. */
+/** T-6974: the piece that `runRows` (`rr.own` or `rr.back`) puts offset `d` m along the run on: one with a drawn row, as a
+ * zero-length row at a joint has no stroke to be on. */
 function pieceAtRunOffset(rows, d) {
   let at = 0, last = -1;
   for (let i = 0; i < rows.length; i += app.ROW) {
     const piece = rows[i], w0 = rows[i + 2], w1 = rows[i + 3];
     const len = (app.posted.edges.get(piece)?.lengthM ?? 0) * (w1 - w0);
+    if (len <= app.UNDRAWN_M) continue;
     last = piece;
     if (d <= at + len + 1e-3) return piece;
     at += len;
@@ -945,7 +948,7 @@ if (!SELF && !failures) {
   owedStopScenes();
   if (errors.length) { console.log(`FAIL  owed stop scenes: ${errors.slice(0, 3).join(' | ').slice(0, 600)}`); failures++; }
 }
-console.log(`${builds} checked builds, ${dropped} dropped part way, ${rowsStates} rows states, ${moves} anchor moves; edits applied: ${Object.entries(applied).map(([k, v]) => k + ' ' + v).join(', ')}; pairs of lines kept on edges where their paths changed: ${app.bandWork.passedAll}; line entries' strokes copied: ${app.netWork.entriesAll}, line samples copied: ${app.netWork.keptAll}; band builds that followed the network's changed edges: ${app.bandWork.followed}; runs' passing places kept ${app.netWork.passKeptAll}, worked out ${app.netWork.passMadeAll}; builds with the samples' tables kept ${app.netWork.laidAll} (tables written in place ${app.netWork.tablesAll}); train speeds' entries taken from the last build ${app.netWork.speedsKept}, worked out ${app.netWork.speedsMade}${TRAFFIC ? `; trafficBands patched ${trafficPatched} (${trafficPatchedMs.toFixed(1)} ms vs whole ${trafficWholeMs.toFixed(1)} ms), whole ${trafficWhole}` : ''}`);
+console.log(`${builds} checked builds, ${dropped} dropped part way, ${rowsStates} rows states, ${moves} anchor moves; edits applied: ${Object.entries(applied).map(([k, v]) => k + ' ' + v).join(', ')}; pairs of lines kept on edges where their paths changed: ${app.bandWork.passedAll}; line entries' strokes copied: ${app.netWork.entriesAll}; band builds that followed the network's changed edges: ${app.bandWork.followed}; runs' passing places kept ${app.netWork.passKeptAll}, worked out ${app.netWork.passMadeAll}; builds with the samples' tables kept ${app.netWork.laidAll} (tables written in place ${app.netWork.tablesAll}); train speeds' entries taken from the last build ${app.netWork.speedsKept}, worked out ${app.netWork.speedsMade}${TRAFFIC ? `; trafficBands patched ${trafficPatched} (${trafficPatchedMs.toFixed(1)} ms vs whole ${trafficWholeMs.toFixed(1)} ms), whole ${trafficWhole}` : ''}`);
 if (SELF) {
   const what = SELF === 'fault' ? `the ${faultArg} pass leaves out one input` : SELF === 'strokes' ? "lines' entries are copied whatever their knots" : SELF === 'speeds' ? "train speeds are taken from the last build whatever lies in the way" : SELF === 'stations' ? "stations' numbers are kept unless their own node changed" : 'the kept orders are trusted';
   console.log(`${failures ? 'PASS' : 'FAIL'}  t4153 net self-test (${SELF === 'fault' ? faultArg : SELF}): ${failures ? `the check fails when ${what}` : `the check did not notice when ${what}`}`);

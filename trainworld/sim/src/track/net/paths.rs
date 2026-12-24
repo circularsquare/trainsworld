@@ -169,7 +169,45 @@ impl Network {
         if let Some(r) = self.line_ferry.get(l as usize).and_then(|f| f.as_ref()) {
             return r.built && self.line_stops(l).iter().all(|&s| self.node_ok(s) && self.station_built(s));
         }
-        self.line_path(l).iter().all(|&p| self.entry_built(p)) && self.back_built(l) && self.stops_built(l)
+        self.runs_built(l, &[])
+    }
+
+    /// Whether rail line `l`'s stored runs and stops are constructed, save the crossovers `own`.
+    fn runs_built(&self, l: u32, own: &[u32]) -> bool {
+        self.path_built(self.line_path(l), own) && self.back_built(l, own) && self.stops_built(l)
+    }
+
+    fn path_built(&self, path: &[PathEntry], own: &[u32]) -> bool {
+        path.iter().all(|&p| self.entry_built(p) || own.contains(&path_edge(p)))
+    }
+
+    /// Line `l` as an edit to its stops finds it. A line that waits only for its own crossovers was running: the game
+    /// lays those in blueprint while the player edits stops and builds them after.
+    pub fn edit_from(&self, l: u32) -> EditFrom {
+        // (a one-way loop with no path would count as constructed)
+        if !self.line_ok(l) || self.is_bus(l) || self.is_ferry(l) || self.line_broken[l as usize] || self.line_path(l).is_empty() {
+            return EditFrom::default();
+        }
+        let back = self.line_back[l as usize].iter().flat_map(|b| &b.path);
+        let mut own: Vec<u32> = self.line_path(l).iter().chain(back).filter(|&&p| !self.entry_built(p)).map(|&p| path_edge(p)).collect();
+        own.sort_unstable();
+        own.dedup();
+        own.retain(|&e| self.laid_crossover(e));
+        EditFrom { running: self.runs_built(l, &own), own }
+    }
+
+    /// Whether all the player set on a line is constructed: its stops' stations, the platforms picked and the track
+    /// under its waypoints, save the crossovers `own`. `stops` counts where `runs` names none yet.
+    pub(super) fn picks_built(&self, runs: &Runs, stops: &[u32], vias: &[crate::track::vias::Via], own: &[u32]) -> bool {
+        let station = |n: u32| self.node_ok(n) && self.station_built(n);
+        let stops_built = if runs[0].is_empty() {
+            stops.iter().all(|&n| station(n))
+        } else {
+            runs.iter().flatten().all(|s| {
+                station(s.node) && station(s.serves) && s.place.filter(|_| s.is_pinned()).is_none_or(|p| self.place_built(s.node, p))
+            })
+        };
+        stops_built && vias.iter().filter(|v| self.via_live(v)).all(|v| self.path_built(&[entry(v.piece, v.key, 0)], own))
     }
 
     /// `line_constructed` for a line as saved: a two-way line saved with no return ran back on its partner tracks.
@@ -199,50 +237,18 @@ impl Network {
             return true;
         }
         let rules = self.line_rules(l);
-        let circle = stops_loop_kind(stops, self.line_balloon(l)) == LoopKind::Circle;
         let nodes: Vec<u32> = std::iter::once(self.path_nodes(path[0]).0).chain(path.iter().map(|&p| self.path_nodes(p).1)).collect();
         let fwd_stops = crate::track::runs::run_nodes(self.line_runs(l), stops, 0);
         let own = self.line_run_stops(l);
         let turns = self.stop_reversals(&own[0], path);
-        let Some((at, _)) = self.match_run(&nodes, &fwd_stops, &turns, rules, path) else { return true };
-        let idx: Vec<u32> = at.iter().map(|&k| k as u32).collect();
-        let fwd = self.run_passes_as(path, &idx, circle, true);
-        let rev = if self.line_runs_once(l) {
-            None
-        } else if let Some((rs, b)) = self.back_run(l) {
-            if b.is_empty() {
-                None
-            } else {
-                let rnodes: Vec<u32> = std::iter::once(self.path_nodes(b[0]).0).chain(b.iter().map(|&p| self.path_nodes(p).1)).collect();
-                self.match_run(&rnodes, &rs, &self.stop_reversals(&own[1], &b), rules, &b).map(|(ra, _)| {
-                    let mut r = self.run_passes_as(&b, &ra.into_iter().map(|k| k as u32).collect::<Vec<_>>(), circle, true);
-                    r.reverse();
-                    r
-                })
-            }
-        } else {
-            None
-        };
-        let n = stops.len();
-        let pturns = self.path_reversals(path);
-        let asym = rev.as_ref().is_some_and(|r| r.len() != n) || self.exact_asymmetric(l);
-        for j in 0..n {
-            if stops[j] != s {
-                continue;
-            }
-            let end = j == 0 || j + 1 == n || pturns.contains(&at[j]);
-            if asym {
-                if fwd[j] {
-                    return false;
-                }
-                continue;
-            }
-            let passed = fwd[j] && rev.as_ref().map_or(true, |r| r[j]);
-            if passed || (end && (fwd[j] || rev.as_ref().is_some_and(|r| r[j]))) {
-                return false;
-            }
-        }
-        true
+        let Some(at) = self.match_rows(&nodes, &fwd_stops, &own[0], &turns, rules, path) else { return true };
+        let back = self.back_run(l).filter(|(_, b)| !b.is_empty()).and_then(|(rs, b)| {
+            let rnodes: Vec<u32> = std::iter::once(self.path_nodes(b[0]).0).chain(b.iter().map(|&p| self.path_nodes(p).1)).collect();
+            let at = self.match_rows(&rnodes, &rs, &own[1], &self.stop_reversals(&own[1], &b), rules, &b)?;
+            Some((rs, b, at))
+        });
+        let back = back.as_ref().map(|(rs, b, at)| (&rs[..], &b[..], at));
+        !self.missed_stops(l, stops, path, &at, back, true).contains(&s)
     }
 
     /// Whether rail line `l`'s two runs share no common stop order (`runs::asymmetric`).
@@ -254,20 +260,21 @@ impl Network {
         crate::track::runs::asymmetric(self, &self.line_runs[i], self.line_exact[i], self.line_stops(l), self.line_path(l), false)
     }
 
-    /// Whether a rail line's return run is on constructed track and stations (its stored `line_back`).
-    fn back_built(&self, l: u32) -> bool {
+    /// Whether a rail line's return run is on constructed track and stations (its stored `line_back`), save the
+    /// crossovers `own`.
+    fn back_built(&self, l: u32, own: &[u32]) -> bool {
         self.line_runs_once(l)
             || self.line_back.get(l as usize).and_then(|b| b.as_ref()).is_some_and(|b| {
-                b.path.iter().all(|&p| self.entry_built(p)) && b.stops.iter().all(|&s| self.node_ok(s) && self.station_built(s))
+                self.path_built(&b.path, own) && b.stops.iter().all(|&s| self.node_ok(s) && self.station_built(s))
             })
     }
 
     /// Stop places `(pos, end_of)` along `path` as path indices for line `l` run `r` (`0` forward, `1` return),
-    /// using `match_run` with run `r`'s stop rules.
+    /// using `match_rows` with run `r`'s stop rules.
     pub(crate) fn stop_places(&self, l: u32, r: u8, stops: &[u32], path: &[PathEntry]) -> Option<(Vec<usize>, Vec<usize>)> {
         let rules = if r == 0 { self.line_rules(l) } else { self.line_rules(l).for_run(1) };
         let sn = self.stop_nodes_for(path, &self.line_run_stops(l)[r as usize]);
-        let (at, _) = self.match_run(&sn.nodes, stops, &self.stop_turns(&sn, path), rules, &sn.arr)?;
+        let (at, _) = self.match_rows(&sn.nodes, stops, &sn.own, &self.stop_turns(&sn, path), rules, &sn.arr)?;
         let pos = at.iter().map(|&k| sn.path_from(k)).collect();
         let end_of = at.iter().map(|&k| sn.path_to(k)).collect();
         Some((pos, end_of))

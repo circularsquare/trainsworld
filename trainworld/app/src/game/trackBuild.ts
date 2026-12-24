@@ -3,12 +3,13 @@
 // its saves, settings and locks under names of its own and has no account: a game it saves never reaches the main
 // build's saves list or the player's account.
 //
-// T-5215: the 0.5 beta channel (/trainsworld/beta/, TW_CHANNEL=beta or <meta name="tw-channel" content="beta"> from
-// deploy.py). It keeps its own saves DB ("anitabuilder-beta") and prefixes only slot/update/score-game keys while
-// sharing UI settings and account auth with 0.4.
+// T-5215: the beta channel (/trainsworld/beta/, TW_CHANNEL=beta or <meta name="tw-channel" content="beta"> from
+// deploy.py). It keeps its own saves DB and prefixes only slot/update/score-game keys while sharing UI settings and
+// account auth with the main game. T-7482: each beta series has a name of its own (`BETA_CHANNEL`), so a series that has
+// been released is taken into the main game's saves (`MERGED_BETA`) while the next one's stay apart.
 //
-// T-5340: on localhost and dev servers, where there is no /beta/ folder or beta.json, the URL previews either side:
-// ?beta (or ?channel=beta) runs this build as the beta channel, ?beta=optin shows live 0.4's opt-in row.
+// T-5340: on localhost and dev servers, where there is no /beta/ folder, ?beta (or ?channel=beta) in the URL runs this
+// build as the beta channel.
 
 declare const __TW_TRACK__: boolean | undefined;
 declare const __TW_BETA__: boolean | undefined;
@@ -23,31 +24,34 @@ let betaChannel = !TRACK_BUILD && ((typeof __TW_BETA__ !== "undefined" && __TW_B
 
 /** True on the main thread when this page is running the beta channel. */
 export const BETA_BUILD = betaChannel;
-/** T-5340: ?beta=optin on localhost, which shows live 0.4's beta opt-in row without beta.json or a past dismissal. */
-export const PREVIEW_OPTIN = !BETA_BUILD && previewQuery?.get("beta") === "optin";
 
-/** The page this one's channel switches to from its links: the beta folder or back up to 0.4 on the live site, the
- * same page with the preview switch flipped when previewing. */
+/** The main game's page, for the beta's links back to it: the folder above on the live site, the same page without the
+ * preview switch when previewing. Only a beta page links to another channel. */
 export function otherChannelHref(): string {
-  if (!previewBeta && !PREVIEW_OPTIN) return BETA_BUILD ? "../" : "beta/";
+  if (!previewBeta) return "../";
   const u = new URL(location.href);
   u.searchParams.delete("channel");
   u.searchParams.delete("beta");
-  if (!BETA_BUILD) u.searchParams.set("beta", "1");
   return u.href;
 }
 /** True on either thread; workers update this via `setBetaChannel` on init when the page detected beta at runtime. */
 export function isBetaChannel(): boolean { return betaChannel; }
 export function setBetaChannel(on: boolean): void { if (!TRACK_BUILD) betaChannel = on; }
 
-/** The main build's saves database, which the track/beta builds only read. */
+/** The beta series this code publishes as: it names the beta's saves database, its localStorage prefix and its games on
+ * the account. tools/deploy.py refuses a beta whose newest update is of another series. */
+export const BETA_CHANNEL = "beta-0.6";
+/** The beta series the main game has taken in: its saves are moved into the main database (saveFile.ts
+ * `betaSavesMoved`) and its account games are the main game's. */
+export const MERGED_BETA = "beta";
+
+/** The main game's saves database. */
 export const MAIN_SAVE_DB = "anitabuilder";
-/** The beta channel's saves database, kept readable by live builds later so beta saves are never stranded. */
-export const BETA_SAVE_DB = "anitabuilder-beta";
+export const MERGED_BETA_DB = `anitabuilder-${MERGED_BETA}`;
+const BETA_SAVE_DB = `anitabuilder-${BETA_CHANNEL}`;
 /** The active saves database name for this thread. */
 export function saveDb(): string { return TRACK_BUILD ? "anitabuilder-track" : betaChannel ? BETA_SAVE_DB : MAIN_SAVE_DB; }
 /** Main-thread saves database name (static). */
 export const SAVE_DB = saveDb();
-/** The other channel's saves database for on-demand cloning: 0.4 in beta, beta in live (when present), none in track. */
-export function otherSaveDb(): string | null { return TRACK_BUILD ? null : betaChannel ? MAIN_SAVE_DB : BETA_SAVE_DB; }
-export const OTHER_SAVE_DB = otherSaveDb();
+/** The other channels' saves databases, which share this one's storage quota and account; none for the track build. */
+export function otherSaveDbs(): string[] { return TRACK_BUILD ? [] : [MAIN_SAVE_DB, MERGED_BETA_DB, BETA_SAVE_DB].filter((name) => name !== saveDb()); }

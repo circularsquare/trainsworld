@@ -4,13 +4,15 @@ use std::collections::{BTreeMap, BTreeSet};
 
 use super::*;
 use crate::track::frame::merc_k;
-use crate::track::places::bundle::{chain_order, find_bundles, strands, BundleParams, BundleResult, Run};
+use crate::track::params::{PAIR_COVER_M, TRACK_PITCH_M};
+use crate::track::places::bundle::{chain_order, find_bundles, BundleParams, BundleResult, Run};
 use crate::track::places::near::{Grid, Hit, Tracks};
 use crate::track::places::order::{cheapest_sides, BundleOrder};
 use crate::track::places::slots::{bundled_middles, slot_px};
+use crate::track::places::table::STRIDE;
 use crate::track::places::{
     self, far_step_m, fine_step_m, px_per_unit, sideways_tol_m, Laid, LaidZoom, Widths, JOIN_STEP_M, LAYOUT_ZOOMS,
-    OWN_BACK_M, OWN_OVER_M, REACH_PX, SAME_TRACK_M, STRAND_STRIDE, TOL_PX, TURN_COST,
+    REACH_PX, SAME_TRACK_M, TOL_PX, TURN_COST,
 };
 use crate::track::wasm::bundles::LINE_LAYOUT;
 use crate::track::wasm::polylines::{LINE_BLUEPRINT, LINE_PAIR, LINE_PT_STRIDE, LINE_STRIDE, LINE_STROKE};
@@ -82,18 +84,18 @@ fn scramble_polylines(buf: &[f64]) -> Vec<f64> {
     out
 }
 
-/// Assert that `buf` and `scramble_polylines(buf)` produce identical chains, ties, strands, and grid hits.
+/// Assert that `buf` and `scramble_polylines(buf)` produce identical chains, ties, and grid hits.
 fn assert_order_and_dir_invariant(buf: &[f64], zoom: f64) {
     let scrambled = scramble_polylines(buf);
-    let mut t1 = Tracks::from_polylines(buf, LINE_LAYOUT);
-    let mut t2 = Tracks::from_polylines(&scrambled, LINE_LAYOUT);
+    let t1 = Tracks::from_polylines(buf, LINE_LAYOUT);
+    let t2 = Tracks::from_polylines(&scrambled, LINE_LAYOUT);
 
     assert!(!t1.chains.is_empty());
     assert_eq!(t1.strokes.len(), t2.strokes.len());
     assert_eq!(t1.chains.len(), t2.chains.len());
     assert_eq!(t1.ties, t2.ties);
     for (c1, c2) in t1.chains.iter().zip(&t2.chains) {
-        assert_eq!(c1.real_line, c2.real_line);
+        assert_eq!(c1.line, c2.line);
         assert_eq!(c1.parts, c2.parts);
         assert_eq!(c1.x.len(), c2.x.len());
         assert!((c1.tot_m - c2.tot_m).abs() < 1e-6);
@@ -101,15 +103,6 @@ fn assert_order_and_dir_invariant(buf: &[f64], zoom: f64) {
             assert!((c1.x[k] - c2.x[k]).abs() < 1e-9, "x mismatch at {k}");
             assert!((c1.y[k] - c2.y[k]).abs() < 1e-9, "y mismatch at {k}");
         }
-    }
-
-    let s1 = strands(&mut t1);
-    let s2 = strands(&mut t2);
-    assert_eq!(s1.split_chains, s2.split_chains);
-    assert_eq!(s1.questions, s2.questions);
-    assert_eq!(s1.hits, s2.hits);
-    for (c1, c2) in t1.chains.iter().zip(&t2.chains) {
-        assert_eq!(c1.line, c2.line);
     }
 
     let px_u = px_per_unit(zoom);
@@ -123,7 +116,7 @@ fn assert_order_and_dir_invariant(buf: &[f64], zoom: f64) {
     let mut h2: Vec<Hit> = Vec::new();
     let mut checked = 0usize;
     for ch in &t1.chains {
-        ch.for_each_sample(step_m, false, |_, x, y, nx, ny| {
+        ch.for_each_sample(step_m, |_, x, y, nx, ny| {
             g1.crossing(x, y, nx, ny, reach, tol, &mut h1);
             g2.crossing(x, y, nx, ny, reach, tol, &mut h2);
             assert_eq!(h1.len(), h2.len(), "hit count differed at ({x:.1}, {y:.1})");
@@ -143,7 +136,6 @@ fn assert_order_and_dir_invariant(buf: &[f64], zoom: f64) {
     for (za, zb) in a.zooms.iter().zip(&b.zooms) {
         assert_eq!(za.orders, zb.orders, "orders or their cuts differed at z{}", za.zoom);
     }
-    assert_eq!(a.opens, b.opens, "opening zooms differed");
 }
 
 fn edge_over_y(a: &TrackApi, x: f64, y: f64) -> u32 {
@@ -190,7 +182,7 @@ fn lay_curved_corridor(a: &mut TrackApi, dy: f64) -> (u32, u32) {
 
 // docs/ui-map.md "High-speed track and lines sharing track"
 #[test]
-fn places_chains_hits_and_strands_independent_of_row_direction_on_curve() {
+fn places_chains_and_hits_independent_of_row_direction_on_curve() {
     let mut a = api_rich();
     lay_curved_corridor(&mut a, 0.0);
     let buf = a.line_polylines();
@@ -229,7 +221,7 @@ fn places_grid_matches_brute_force_with_long_and_edge_segments() {
     let mut checked = 0usize;
 
     for chain in &tracks.chains {
-        chain.for_each_sample(17.0, false, |_, x, y, nx, ny| {
+        chain.for_each_sample(17.0, |_, x, y, nx, ny| {
             let sq = grid.crossing(x, y, nx, ny, reach, tol, &mut fast);
             grid.crossing_all(x, y, nx, ny, reach, tol, &mut brute);
             assert!(sq > 0);
@@ -276,52 +268,10 @@ fn places_single_eases_only_to_double_and_stops_at_slope() {
     assert!(ts.strokes.iter().all(|s| (s.y[0] - s.y[s.y.len() - 1]).abs() < 1e-9));
 }
 
-// docs/ui-map.md "High-speed track and lines sharing track"
-#[test]
-fn places_strands_pairs_apart_and_wrap_once() {
-    // Case 1: two pairs side by side (interleaved A, B, A, B) over 240 m -> A's two tracks count apart.
-    let pairs_buf = pack_rows(&[
-        (1, 0, &[(0.0, 0.0, 0.0), (240.0, 0.0, 0.0)]),
-        (2, 0, &[(0.0, 6.0, 0.0), (240.0, 6.0, 0.0)]),
-        (1, 0, &[(0.0, 12.0, 0.0), (240.0, 12.0, 0.0)]),
-        (2, 0, &[(0.0, 18.0, 0.0), (240.0, 18.0, 0.0)]),
-    ]);
-    let mut t_pairs = Tracks::from_polylines(&pairs_buf, LINE_LAYOUT);
-    let st_pairs = strands(&mut t_pairs);
-    let a_lines: Vec<u32> = t_pairs.chains.iter().filter(|c| c.real_line == 1).map(|c| c.line).collect();
-    let b_lines: Vec<u32> = t_pairs.chains.iter().filter(|c| c.real_line == 2).map(|c| c.line).collect();
-    assert_eq!(a_lines.len(), 2);
-    assert_eq!(b_lines.len(), 2);
-    assert_ne!(a_lines[0], a_lines[1], "interleaved pair A must split into two strands");
-    assert_ne!(b_lines[0], b_lines[1], "interleaved pair B must split into two strands");
-    assert_eq!(st_pairs.split_chains, 2);
-
-    // Also verify scrambled rows give identical strand assignments.
-    let mut t_pairs_rev = Tracks::from_polylines(&scramble_polylines(&pairs_buf), LINE_LAYOUT);
-    let st_pairs_rev = strands(&mut t_pairs_rev);
-    assert_eq!(st_pairs.split_chains, st_pairs_rev.split_chains);
-    for (c1, c2) in t_pairs.chains.iter().zip(&t_pairs_rev.chains) {
-        assert_eq!(c1.line, c2.line);
-    }
-
-    // Case 2: line A runs round the outside of line B (A at 0 and 16, B at 8) without parting -> A counts once.
-    let wrap_buf = pack_rows(&[
-        (1, 0, &[(0.0, 0.0, 0.0), (240.0, 0.0, 0.0)]),
-        (2, 0, &[(0.0, 8.0, 0.0), (240.0, 8.0, 0.0)]),
-        (1, 0, &[(0.0, 16.0, 0.0), (240.0, 16.0, 0.0)]),
-    ]);
-    let mut t_wrap = Tracks::from_polylines(&wrap_buf, LINE_LAYOUT);
-    let st_wrap = strands(&mut t_wrap);
-    let wrap_a: Vec<u32> = t_wrap.chains.iter().filter(|c| c.real_line == 1).map(|c| c.line).collect();
-    assert_eq!(wrap_a.len(), 2);
-    assert_eq!(wrap_a[0], wrap_a[1], "line wrapping another without parting must count once");
-    assert_eq!(st_wrap.split_chains, 0);
-}
-
-/// Match Line-view bundle slot pitch (`BAND_SHARE * lineRampPx(z, 1, 1)`) for zooms 12..=15.
+/// Match Line-view bundle slot pitch (`BAND_SHARE * lineRampPx(z, 1, 1)`).
 fn slot_w_px_for(zoom: f64) -> f64 {
-    let t = ((zoom - 12.0) / 3.0).clamp(0.0, 1.0);
-    0.8 * (3.9 + (6.6 - 3.9) * t) * 1.3
+    let ramp = |from: f64| ((zoom - from) / 3.0).clamp(0.0, 1.0);
+    0.8 * (0.85 + (3.9 - 0.85) * ramp(9.0) + (6.6 - 3.9) * ramp(12.0)) * 1.3
 }
 
 fn run_bundles_zoom(
@@ -384,8 +334,7 @@ fn places_bundles_zoom_spacing_hook_crossing_tram_planned_prymasa_and_order() {
         (1, 0, &[(0.0, 0.0, 0.0), (800.0, 0.0, 0.0)]),
         (2, 0, &[(0.0, 30.0, 0.0), (800.0, 30.0, 0.0)]),
     ]);
-    let mut t_sp = Tracks::from_polylines(&pair_30m, LINE_LAYOUT);
-    strands(&mut t_sp);
+    let t_sp = Tracks::from_polylines(&pair_30m, LINE_LAYOUT);
     let o_sp = chain_order(&t_sp);
     let r13 = run_bundles_zoom(&t_sp, &o_sp, 13.0, fine_step_m(13.0), far_step_m(13.0), 0.0);
     let r15 = run_bundles_zoom(&t_sp, &o_sp, 15.0, fine_step_m(15.0), far_step_m(15.0), 0.0);
@@ -408,12 +357,11 @@ fn places_bundles_zoom_spacing_hook_crossing_tram_planned_prymasa_and_order() {
             ],
         ),
     ]);
-    let mut t_hook = Tracks::from_polylines(&hook_buf, LINE_LAYOUT);
-    strands(&mut t_hook);
+    let t_hook = Tracks::from_polylines(&hook_buf, LINE_LAYOUT);
     let o_hook = chain_order(&t_hook);
     let r_hook = run_bundles_zoom(&t_hook, &o_hook, 15.0, fine_step_m(15.0), far_step_m(15.0), 0.0);
     assert_eq!(r_hook.runs.len(), 1, "hook must stay one bundle");
-    let ch2 = t_hook.chains.iter().position(|c| c.real_line == 2).unwrap();
+    let ch2 = t_hook.chains.iter().position(|c| c.line == 2).unwrap();
     let hook_end_m = t_hook.chains[ch2].tot_m;
     assert_eq!(
         r_hook.owners.owner_at(ch2, hook_end_m),
@@ -425,8 +373,7 @@ fn places_bundles_zoom_spacing_hook_crossing_tram_planned_prymasa_and_order() {
         (stray_s - 730.0).abs() <= 15.0,
         "strays must record exact spine metres (~730 m), got {stray_s:.1}"
     );
-    let mut t_hook_scr = Tracks::from_polylines(&scramble_polylines(&hook_buf), LINE_LAYOUT);
-    strands(&mut t_hook_scr);
+    let t_hook_scr = Tracks::from_polylines(&scramble_polylines(&hook_buf), LINE_LAYOUT);
     let r_hook_scr = run_bundles_zoom(
         &t_hook_scr,
         &chain_order(&t_hook_scr),
@@ -443,8 +390,7 @@ fn places_bundles_zoom_spacing_hook_crossing_tram_planned_prymasa_and_order() {
         (2, 0, &[(0.0, 4.0, 0.0), (800.0, 4.0, 0.0)]),
         (3, 0, &[(400.0, -300.0, 0.0), (400.0, 300.0, 0.0)]),
     ]);
-    let mut t_cross = Tracks::from_polylines(&cross_buf, LINE_LAYOUT);
-    strands(&mut t_cross);
+    let t_cross = Tracks::from_polylines(&cross_buf, LINE_LAYOUT);
     let o_cross = chain_order(&t_cross);
     let r_cross =
         run_bundles_zoom(&t_cross, &o_cross, 15.0, fine_step_m(15.0), far_step_m(15.0), 0.0);
@@ -458,8 +404,7 @@ fn places_bundles_zoom_spacing_hook_crossing_tram_planned_prymasa_and_order() {
         (1, 0, &[(0.0, 0.0, 0.0), (600.0, 0.0, 0.0)]),
         (2, LINE_BLUEPRINT, &[(0.0, 4.0, 0.0), (600.0, 4.0, 0.0)]),
     ]);
-    let mut t_bp = Tracks::from_polylines(&bp_buf, LINE_LAYOUT);
-    strands(&mut t_bp);
+    let t_bp = Tracks::from_polylines(&bp_buf, LINE_LAYOUT);
     let o_bp = chain_order(&t_bp);
     let r_bp = run_bundles_zoom(&t_bp, &o_bp, 15.0, fine_step_m(15.0), far_step_m(15.0), 0.0);
     assert_eq!(r_bp.runs.len(), 1, "planned beside built must bundle like two built lines");
@@ -472,9 +417,7 @@ fn places_bundles_zoom_spacing_hook_crossing_tram_planned_prymasa_and_order() {
         (1, 0, &[(0.0, 36.0, 0.0), (600.0, 36.0, 0.0)]),
         (2, 0, &[(0.0, 40.0, 0.0), (600.0, 40.0, 0.0)]),
     ]);
-    let mut t_pr = Tracks::from_polylines(&prymasa_buf, LINE_LAYOUT);
-    let st_pr = strands(&mut t_pr);
-    assert_eq!(st_pr.split_chains, 2, "Prymasa two pairs must split into 2 strands each");
+    let t_pr = Tracks::from_polylines(&prymasa_buf, LINE_LAYOUT);
     let o_pr = chain_order(&t_pr);
     let r_pr = run_bundles_zoom(&t_pr, &o_pr, 15.0, fine_step_m(15.0), far_step_m(15.0), 0.0);
     assert_eq!(r_pr.runs.len(), 2, "Prymasa two pairs must give two groups at z15");
@@ -482,8 +425,7 @@ fn places_bundles_zoom_spacing_hook_crossing_tram_planned_prymasa_and_order() {
     assert_eq!(r_pr.runs[1].lines.len(), 2);
 
     // 6. Order and direction of rows in input change nothing.
-    let mut t_pr_scr = Tracks::from_polylines(&scramble_polylines(&prymasa_buf), LINE_LAYOUT);
-    strands(&mut t_pr_scr);
+    let t_pr_scr = Tracks::from_polylines(&scramble_polylines(&prymasa_buf), LINE_LAYOUT);
     let o_pr_scr = chain_order(&t_pr_scr);
     let r_pr_scr =
         run_bundles_zoom(&t_pr_scr, &o_pr_scr, 15.0, fine_step_m(15.0), far_step_m(15.0), 0.0);
@@ -492,10 +434,8 @@ fn places_bundles_zoom_spacing_hook_crossing_tram_planned_prymasa_and_order() {
     let mut api = api_rich();
     lay_curved_corridor(&mut api, 0.0);
     let curved_buf = api.line_polylines();
-    let mut tc1 = Tracks::from_polylines(&curved_buf, LINE_LAYOUT);
-    let mut tc2 = Tracks::from_polylines(&scramble_polylines(&curved_buf), LINE_LAYOUT);
-    strands(&mut tc1);
-    strands(&mut tc2);
+    let tc1 = Tracks::from_polylines(&curved_buf, LINE_LAYOUT);
+    let tc2 = Tracks::from_polylines(&scramble_polylines(&curved_buf), LINE_LAYOUT);
     let rc1 = run_bundles_zoom(&tc1, &chain_order(&tc1), 14.0, fine_step_m(14.0), far_step_m(14.0), 0.0);
     let rc2 = run_bundles_zoom(&tc2, &chain_order(&tc2), 14.0, fine_step_m(14.0), far_step_m(14.0), 0.0);
     assert!(!rc1.runs.is_empty());
@@ -528,8 +468,7 @@ fn places_wider_steps_within_one_px_on_curve_split_merge() {
         p3.push(((r0 + off3) * st, r0 - (r0 + off3) * ct, 0.0));
     }
     let buf = pack_rows(&[(1, 0, &p1), (2, 0, &p2), (3, 0, &p3)]);
-    let mut tracks = Tracks::from_polylines(&buf, LINE_LAYOUT);
-    strands(&mut tracks);
+    let tracks = Tracks::from_polylines(&buf, LINE_LAYOUT);
     let order = chain_order(&tracks);
 
     for &z in &[14.0, 13.0] {
@@ -583,7 +522,7 @@ fn places_wider_steps_within_one_px_on_curve_split_merge() {
 #[test]
 fn places_metres_along_a_bundle_go_on_with_a_line_that_leaves_it() {
     let laid = lay_out(&curve_with_a_line_joining());
-    let c = laid.tracks.chains.iter().position(|c| c.real_line == 3).unwrap();
+    let c = laid.tracks.chains.iter().position(|c| c.line == 3).unwrap();
     for z in &laid.zooms {
         let owners = &z.res.owners;
         let at = owners.base[c]..owners.base[c] + owners.len[c];
@@ -670,8 +609,7 @@ fn places_nyc_px_steps_and_single_owner() {
         panic!("missing {path}");
     };
     let buf = api.line_polylines();
-    let mut tracks = Tracks::from_polylines(&buf, LINE_LAYOUT);
-    strands(&mut tracks);
+    let tracks = Tracks::from_polylines(&buf, LINE_LAYOUT);
     let order = chain_order(&tracks);
     println!("NYC tracks: {:.1} km, {} chains", tracks.total_km(), tracks.chains.len());
 
@@ -895,32 +833,6 @@ fn places_slots_bundled_lines_are_one_slot_apart() {
 
 // docs/ui-map.md "High-speed track and lines sharing track"
 #[test]
-fn places_own_look_moves_only_lines_without_room() {
-    // Two lines on one track, and a third 20 m north: one bundle at zoom 15, with room between the tracks at 17.
-    let buf = pack_rows(&[
-        (1, 0, &[(0.0, 0.0, 0.0), (1500.0, 0.0, 0.0)]),
-        (2, 0, &[(0.0, 0.0, 0.0), (1500.0, 0.0, 0.0)]),
-        (3, 0, &[(0.0, 20.0, 0.0), (1500.0, 20.0, 0.0)]),
-    ]);
-    let laid = lay_out(&buf);
-    let z = &laid.zooms[0];
-    assert_eq!(z.res.runs.len(), 1);
-    let (run, slot, px_u) = (&z.res.runs[0], slot_w_px_for(17.0), px_per_unit(17.0));
-    let mut at = Vec::new();
-    for j in 0..run.s_m.len() {
-        laid.looks[0].places_px(j, run.per_m(px_u), px_u, widths_for(17.0).lone_px, |_| slot, &mut at);
-        let groups = laid.looks[0].groups_at(j);
-        let lines: Vec<u32> = groups.iter().map(|g| g.real_line).collect();
-        assert_eq!(lines, z.orders[0].lines_at(j), "a shared track keeps the bundle's order");
-        assert!((at[2] - groups[2].d * px_u).abs() < 1e-9, "a line with room stays on its track");
-        assert!((at[1] - at[0] - slot).abs() < 1e-9, "side by side on one track");
-        assert!((at[0] + at[1] - (groups[0].d + groups[1].d) * px_u).abs() < 1e-9, "either side of that track");
-    }
-    assert_order_and_dir_invariant(&buf, 15.0);
-}
-
-// docs/ui-map.md "High-speed track and lines sharing track"
-#[test]
 fn places_order_reads_past_the_bundle_to_where_two_lines_part() {
     for (one, two, want) in [(0.25, 0.1, [2, 1]), (0.1, 0.25, [1, 2])] {
         // Lines 1 and 2 leave line 3 on one track, are out of its bundle about 480 m on, and part 600 m after that.
@@ -966,32 +878,26 @@ fn places_order_is_the_same_at_every_layout_zoom() {
         }
         for (near, far) in [(0, 1), (1, 2)] {
             let v = swapped(&laid, near, far);
-            assert!(v.iter().all(|s| s.clear_m == 0.0), "another order at z{} than at z{}: {v:?}", LAYOUT_ZOOMS[far], LAYOUT_ZOOMS[near]);
+            assert!(v.iter().all(|s| s.clear_m + s.joins_m == 0.0), "another order at z{} than at z{}: {v:?}", LAYOUT_ZOOMS[far], LAYOUT_ZOOMS[near]);
         }
     }
 }
 
 // docs/ui-map.md "High-speed track and lines sharing track"
 #[test]
-fn places_own_look_keeps_the_bundles_order_on_a_shared_track() {
-    // One line comes onto the other's track from 6 m north and leaves it 6 m south, all in one bundle.
-    let straight = [(0.0, 0.0, 0.0), (2400.0, 0.0, 0.0)];
-    let over = [(0.0, 6.0, 0.0), (700.0, 6.0, 0.0), (800.0, 0.0, 0.0), (1600.0, 0.0, 0.0), (1700.0, -6.0, 0.0), (2400.0, -6.0, 0.0)];
-    for (a, b) in [(1, 2), (2, 1)] {
-        let laid = lay_out(&pack_rows(&[(a, 0, &straight), (b, 0, &over)]));
-        let z = &laid.zooms[0];
-        assert_eq!(z.res.runs.len(), 1);
-        let (run, order, look) = (&z.res.runs[0], &z.orders[0], &laid.looks[0]);
-        let mut shared = 0;
-        for j in 0..run.s_m.len() {
-            let v = look.groups_at(j);
-            if (v[1].d - v[0].d).abs() < 0.1 {
-                shared += 1;
-                assert_eq!([v[0].real_line, v[1].real_line], order.lines_at(j), "at {:.0} m, line {b} goes over", run.s_m[j]);
-            }
-        }
-        assert!(shared > 5, "{shared} places on the shared track");
-        assert_eq!(opened_swaps(&laid)[1..], [0.0; 2]);
+fn places_order_line_with_two_tracks_goes_by_the_fuller_bundle() {
+    // Lines 1 and 2 have a track each among four and share another 110 m north, which joins that bundle only at zoom 13.
+    // A line's tracks are numbered from the west, so line 1's first is among the four and line 2's is the one north. The
+    // track north has to slide over lines 3 and 4 as it joins (`joins_m`), whichever order holds.
+    let row = |from: f64, y: f64| [(from, y, 0.0), (4000.0, y, 0.0)];
+    let four = [(1, row(-60.0, 0.0)), (3, row(0.0, 4.0)), (2, row(0.0, 8.0)), (4, row(0.0, 12.0))];
+    let north = [(1, row(0.0, 122.0)), (2, row(-60.0, 122.0))];
+    let rows: Vec<(u32, u32, &[(f64, f64, f64)])> = four.iter().chain(&north).map(|(line, r)| (*line, 0, &r[..])).collect();
+    let laid = lay_out(&pack_rows(&rows));
+    assert_eq!([0, 1, 2].map(|z: usize| laid.zooms[z].res.runs.len()), [2, 2, 1], "the track north joins at z13");
+    for (near, far) in [(0, 1), (1, 2)] {
+        let v = swapped(&laid, near, far);
+        assert!(v.iter().all(|s| s.clear_m == 0.0), "another order at z{} than at z{}: {v:?}", LAYOUT_ZOOMS[far], LAYOUT_ZOOMS[near]);
     }
 }
 
@@ -1023,16 +929,15 @@ fn places_order_is_the_same_whichever_line_has_the_lower_number() {
 
 /// A real save on the plane the map draws, as the app loads it.
 fn load_on_map_plane(path: &str) -> TrackApi {
-    let (level, raw) = crate::track::wasm::mend::mend_tests::save_net(path).unwrap_or_else(|| panic!("missing {path}"));
-    let moved = TrackApi::convert_save_frame(&raw, 2);
+    let (level, bytes) = crate::track::wasm::mend::mend_tests::save_net(path).unwrap_or_else(|| panic!("missing {path}"));
     let mut a = TrackApi::new(0.0, 0.0, true);
     a.set_load_level(level);
-    assert!(a.load(if moved.is_empty() { &raw } else { &moved }), "{path} loads");
+    assert!(a.load(&bytes), "{path} loads");
     a
 }
 
 /// Pairs of lines that change sides within `radius_m` of a point at `zoom`, following each track from
-/// one bundle on into the next, with each bundle drawn in the look it has at that zoom.
+/// one bundle on into the next.
 fn side_changes_near(laid: &Laid, zoom: f64, at: (f64, f64), radius_m: f64) -> Vec<(u32, u32, f64, f64)> {
     let z = laid.at(zoom);
     let k = crate::track::frame::merc_k(at.1);
@@ -1066,21 +971,16 @@ fn side_changes_near(laid: &Laid, zoom: f64, at: (f64, f64), radius_m: f64) -> V
             if (x - at.0).hypot(y - at.1) > radius_m * k {
                 continue;
             }
-            let open = zoom >= 15.0 && laid.opens_at(r as usize, j) <= zoom;
-            let lines: Vec<u32> = if open {
-                laid.looks[r as usize].groups_at(j).iter().map(|g| g.real_line).collect()
-            } else {
-                z.orders[r as usize].lines_at(j).iter().map(|l| l % STRAND_STRIDE).collect()
-            };
-            let Some(me) = lines.iter().position(|&l| l == ch.real_line) else { continue };
+            let lines: Vec<u32> = z.orders[r as usize].lines_at(j).to_vec();
+            let Some(me) = lines.iter().position(|&l| l == ch.line) else { continue };
             let mut now: BTreeMap<u32, f64> = BTreeMap::new();
-            for (i, &l) in lines.iter().enumerate().filter(|x| *x.1 != ch.real_line) {
+            for (i, &l) in lines.iter().enumerate().filter(|x| *x.1 != ch.line) {
                 let side = if i > me { way } else { -way };
                 now.entry(l).and_modify(|v| *v = if *v == side { side } else { 0.0 }).or_insert(side);
             }
             for (&l, &side) in &now {
                 if was.get(&l).is_some_and(|&w| w * side < 0.0) {
-                    out.push((ch.real_line.min(l), ch.real_line.max(l), x, y));
+                    out.push((ch.line.min(l), ch.line.max(l), x, y));
                 }
             }
             was.extend(now);
@@ -1096,8 +996,12 @@ struct Swapped {
     /// Where it starts, on the first line's track.
     at: (f64, f64),
     len_m: f64,
-    /// The part of it further than one place of the bundle from where the two change sides.
+    /// The part of it further than one place of the bundle from where the two change sides, where they are in one bundle
+    /// at the nearer zoom too.
     clear_m: f64,
+    /// The same where they are in no bundle together at the nearer zoom, so that a far track slides over its neighbours as
+    /// it joins them.
+    joins_m: f64,
     /// One of them has two tracks in the bundle somewhere along it.
     two_tracks: bool,
 }
@@ -1137,7 +1041,8 @@ fn swapped(laid: &Laid, near: usize, far: usize) -> Vec<Swapped> {
                 };
                 for &l in order.lines_at(j).iter().filter(|&&l| l > ch.line) {
                     let Some(there) = side(order.lines_at(j), ch.line, l) else { continue };
-                    let here = inner.and_then(|(v, way)| side(v, ch.line, l).map(|s| s * way)).unwrap_or_else(|| {
+                    let in_bundle = inner.and_then(|(v, way)| side(v, ch.line, l).map(|s| s * way));
+                    let here = in_bundle.unwrap_or_else(|| {
                         let d = d_px(l) - d_px(ch.line);
                         if d.abs() > SAME_TRACK_M * merc_k(run.y[j]) * px_per_unit(zf.zoom) { d.signum() } else { 0.0 }
                     });
@@ -1147,9 +1052,12 @@ fn swapped(laid: &Laid, near: usize, far: usize) -> Vec<Swapped> {
                     let by_turn = [j.saturating_sub(1), (j + 1).min(run.s_m.len() - 1)]
                         .iter()
                         .any(|&q| side(order.lines_at(q), ch.line, l) == Some(here));
-                    let mut s = open.remove(&l).unwrap_or(Swapped { lines: [ch.line, l], at, len_m: 0.0, clear_m: 0.0, two_tracks: false });
+                    let new = Swapped { lines: [ch.line, l], at, len_m: 0.0, clear_m: 0.0, joins_m: 0.0, two_tracks: false };
+                    let mut s = open.remove(&l).unwrap_or(new);
                     s.len_m += JOIN_STEP_M;
-                    s.clear_m += if by_turn { 0.0 } else { JOIN_STEP_M };
+                    if !by_turn {
+                        *(if in_bundle.is_some() { &mut s.clear_m } else { &mut s.joins_m }) += JOIN_STEP_M;
+                    }
                     s.two_tracks |= tracks(ch.line) > 1 || tracks(l) > 1;
                     still.insert(l, s);
                 }
@@ -1159,132 +1067,6 @@ fn swapped(laid: &Laid, near: usize, far: usize) -> Vec<Swapped> {
         out.extend(open.into_values());
     }
     out
-}
-
-/// Metres along which two tracks lie the other way round once their bundle opens, over all pairs: where the tracks lie
-/// more than `SAME_TRACK_M` apart that way; on one track between ends that lie two ways; and on one track otherwise.
-fn opened_swaps(laid: &Laid) -> [f64; 3] {
-    let z = &laid.zooms[0];
-    let mut out = [0.0; 3];
-    for ((run, order), look) in z.res.runs.iter().zip(&z.orders).zip(&laid.looks) {
-        let n = run.s_m.len();
-        // How far track `b` lies above track `a` at a place: 0 where they count as one, none where either is gone.
-        let above = |q: usize, a: u32, b: u32| {
-            let d = |c: u32| look.groups_at(q).iter().find(|g| g.chain == c).map(|g| g.d);
-            let by = d(b)? - d(a)?;
-            Some(if by.abs() > SAME_TRACK_M * merc_k(run.y[q]) { by.signum() } else { 0.0 })
-        };
-        for j in 0..n {
-            let (v, groups) = (order.lines_at(j), look.groups_at(j));
-            let rank = |c: u32| v.iter().position(|&l| l == laid.tracks.chains[c as usize].line);
-            let len_m = 0.5 * (run.s_m[(j + 1).min(n - 1)] - run.s_m[j.saturating_sub(1)]);
-            for (i, a) in groups.iter().enumerate() {
-                for b in groups[i + 1..].iter().filter(|b| b.real_line != a.real_line && rank(b.chain) < rank(a.chain)) {
-                    let end = |mut places: Box<dyn Iterator<Item = usize>>| {
-                        places.find_map(|q| match above(q, a.chain, b.chain) {
-                            Some(0.0) => None,
-                            side => Some(side.unwrap_or(0.0)),
-                        })
-                    };
-                    let why = if above(j, a.chain, b.chain) != Some(0.0) {
-                        0
-                    } else if end(Box::new((0..j).rev())).unwrap_or(0.0) * end(Box::new(j + 1..n)).unwrap_or(0.0) < 0.0 {
-                        1
-                    } else {
-                        2
-                    };
-                    out[why] += len_m;
-                }
-            }
-        }
-    }
-    out
-}
-
-/// A place where two tracks of a bundle change sides once it opens.
-#[derive(Debug)]
-struct OwnTurn {
-    lines: [u32; 2],
-    at: (f64, f64),
-    /// Metres since the same two last did, and how far the tracks went past each other in between (m, below 0 if they
-    /// never did).
-    back: Option<(f64, f64)>,
-}
-
-/// Every such place, and the furthest any two tracks lie apart where they are drawn the other way round (m).
-fn own_turns(laid: &Laid) -> (Vec<OwnTurn>, f64) {
-    struct Pair {
-        place: usize,
-        side: f64,
-        /// Metres along the bundle of the last change of side, and how far past each other since.
-        turn: Option<(f64, f64)>,
-    }
-    let (mut out, mut wrong_m) = (Vec::new(), 0.0_f64);
-    for (run, look) in laid.zooms[0].res.runs.iter().zip(&laid.looks) {
-        let mut pairs: BTreeMap<(u32, u32), Pair> = BTreeMap::new();
-        for j in 0..run.s_m.len() {
-            let v = look.groups_at(j);
-            for (i, low) in v.iter().enumerate() {
-                for high in v[i + 1..].iter().filter(|g| g.real_line != low.real_line) {
-                    let past_m = (high.d - low.d) / merc_k(run.y[j]);
-                    wrong_m = wrong_m.max(-past_m);
-                    let side = if low.chain < high.chain { 1.0 } else { -1.0 };
-                    let key = (low.chain.min(high.chain), low.chain.max(high.chain));
-                    let p = pairs.entry(key).or_insert(Pair { place: j, side, turn: None });
-                    if p.place + 1 < j {
-                        *p = Pair { place: j, side, turn: None };
-                    }
-                    if p.side != side {
-                        let s_m = 0.5 * (run.s_m[j - 1] + run.s_m[j]);
-                        out.push(OwnTurn {
-                            lines: [low.real_line.min(high.real_line), low.real_line.max(high.real_line)],
-                            at: (run.x[j], run.y[j]),
-                            back: p.turn.map(|(from, over)| (s_m - from, over)),
-                        });
-                        (p.side, p.turn) = (side, Some((s_m, f64::NEG_INFINITY)));
-                    }
-                    p.place = j;
-                    if let Some(t) = &mut p.turn {
-                        t.1 = t.1.max(past_m);
-                    }
-                }
-            }
-        }
-    }
-    (out, wrong_m)
-}
-
-// docs/ui-map.md "High-speed track and lines sharing track"
-#[test]
-fn places_own_look_ignores_a_short_shallow_cross() {
-    // Three lines share a track. A fourth beside them, 4 m north, goes over to their south for a while and comes back.
-    let straight = [(0.0, 0.0, 0.0), (3000.0, 0.0, 0.0)];
-    for (over, long, turns) in [(4.0, 200.0, false), (4.0, 600.0, true), (8.0, 200.0, true)] {
-        let (out, back) = (1000.0, 1000.0 + long);
-        let beside = [
-            (0.0, 4.0, 0.0), (out - 20.0, 4.0, 0.0), (out + 20.0, -over, 0.0),
-            (back - 20.0, -over, 0.0), (back + 20.0, 4.0, 0.0), (3000.0, 4.0, 0.0),
-        ];
-        for line in [1, 4] {
-            let others = [1, 2, 3, 4].into_iter().filter(|&l| l != line);
-            let mut rows: Vec<(u32, u32, &[(f64, f64, f64)])> = others.map(|l| (l, 0, &straight[..])).collect();
-            rows.push((line, 0, &beside));
-            let buf = pack_rows(&rows);
-            let laid = lay_out(&buf);
-            assert_eq!(laid.zooms[0].res.runs.len(), 1);
-            let (at, _) = own_turns(&laid);
-            let case = format!("line {line} goes {over} m over for {long} m");
-            assert_eq!(at.len(), if turns { 6 } else { 0 }, "{case}: {at:?}");
-            for t in &at {
-                assert!([out, back].iter().any(|x| (t.at.0 - x).abs() <= 25.0), "{case}, away from where the tracks cross: {t:?}");
-            }
-
-            let order = |laid: &Laid| -> Vec<Vec<u32>> {
-                (0..laid.zooms[0].res.runs[0].s_m.len()).map(|j| laid.looks[0].groups_at(j).iter().map(|g| g.real_line).collect()).collect()
-            };
-            assert_eq!(order(&laid), order(&lay_out(&scramble_polylines(&buf))), "{case}, rows shuffled and turned");
-        }
-    }
 }
 
 // docs/ui-map.md "High-speed track and lines sharing track"
@@ -1314,11 +1096,8 @@ fn places_nyc_woodside_is_one_bundle_until_it_opens() {
         .filter(|&(r, j)| (z.res.runs[r].x[j] - at.0).hypot(z.res.runs[r].y[j] - at.1) < 100.0 * k)
         .max_by_key(|&(r, j)| (z.orders[r].lines_at(j).len(), usize::MAX - r, usize::MAX - j))
         .expect("a bundle at Woodside");
-    let opens = laid.opens_at(r, j);
-    println!("Woodside: bundle {r}, {} lines, opens at {opens:.2}", z.orders[r].lines_at(j).len());
     assert_eq!(z.orders[r].lines_at(j).len(), 17, "Woodside's lines are one bundle");
-    assert!(opens > 16.0 && opens < 17.0, "closed at 16 and open at 17, opens at {opens:.2}");
-    for zoom in [14.0, 15.0, 16.0] {
+    for zoom in [14.0, 15.0] {
         let v = side_changes_near(&laid, zoom, at, 1000.0);
         assert!(v.is_empty(), "z{zoom}: lines cross within 1 km of Woodside: {v:?}");
     }
@@ -1337,8 +1116,8 @@ fn places_warsaw_lone_line_stays_out_of_bundles() {
 
     // Line 4 is the green one, alone on its track where it crosses al. Prymasa.
     let mut near = 0usize;
-    for (c, ch) in laid.tracks.chains.iter().enumerate().filter(|(_, ch)| ch.real_line == 4) {
-        ch.for_each_sample(10.0, false, |s, x, y, _, _| {
+    for (c, ch) in laid.tracks.chains.iter().enumerate().filter(|(_, ch)| ch.line == 4) {
+        ch.for_each_sample(10.0, |s, x, y, _, _| {
             if (x - at[0]).hypot(y - at[1]) < 60.0 * k {
                 near += 1;
                 assert!(!z.res.owners.is_owned(c, s), "the lone green line is in a bundle {s:.0} m along");
@@ -1346,22 +1125,23 @@ fn places_warsaw_lone_line_stays_out_of_bundles() {
         });
     }
     assert!(near > 0, "line 4 passes Zachodnia");
-
-    let mut zooms: Vec<f64> = laid.opens.iter().flatten().map(|p| p.opens).collect();
-    zooms.sort_by(f64::total_cmp);
-    println!("Warsaw opening zooms, {} pieces (the design note has 15.5-16.3):", zooms.len());
-    for share in [0, 10, 25, 50, 75, 90, 100] {
-        println!("  {share}%: {:.2}", zooms[(zooms.len() - 1) * share / 100]);
-    }
 }
 
-/// The first of the two `keys` round `zoom`, and how far on it is to the next by how many line widths a metre takes
-/// (`linePlace.ts` `placeScale`).
-fn between_keys(keys: &[f64], zoom: f64) -> (usize, f64) {
+/// How closed bundles are at `zoom` and plane `y` (`rendererParts.ts` `placesClosed`): 1 as they are stored, 0 with
+/// every line on its own track.
+fn closed(zoom: f64, y: f64) -> f64 {
+    let end = (1.24 * 0.75 * widths_for(zoom).line_px).min(7.0);
+    let start = end * (4.0_f64 / 7.0).sqrt();
+    ((end - 4.0 * px_per_unit(zoom) * merc_k(y)) / (end - start)).clamp(0.0, 1.0)
+}
+
+/// The first of a row's two moves to read at `zoom`, and how far on it is to the next, by how many line widths a metre
+/// takes (`linePlace.ts` `placeScale`). The first move is for where a metre takes none.
+fn between_moves(zoom: f64) -> (usize, f64) {
     let scale = |z: f64| 2.0_f64.powf(z) / widths_for(z).line_px;
-    let last = keys.len() - 2;
-    let i = (0..last).find(|&i| zoom <= keys[i + 1]).unwrap_or(last);
-    (i, ((scale(zoom) - scale(keys[i])) / (scale(keys[i + 1]) - scale(keys[i]))).clamp(0.0, 1.0))
+    let scales = [0.0, scale(13.0), scale(14.0), scale(15.0), scale(17.2)];
+    let i = (0..3).find(|&i| scale(zoom) <= scales[i + 1]).unwrap_or(3);
+    (i, ((scale(zoom) - scales[i]) / (scales[i + 1] - scales[i])).min(1.0))
 }
 
 /// Rows and their places in one view, read the way the app reads them (`linePlace.ts` `placeAt`).
@@ -1376,17 +1156,17 @@ struct Drawn {
 impl Drawn {
     fn of(buf: &[f64]) -> Drawn {
         let t = places::place_lines(buf, LINE_LAYOUT, LAYOUT_ZOOMS.map(widths_for), None);
-        assert_eq!(t.places.len() % 22, 0);
+        assert_eq!(t.places.len() % STRIDE, 0);
         Drawn { lines: t.polylines, places: t.places, riders: None }
     }
 
     /// Line view's and Traffic's, of one table.
     fn both(buf: &[f64], riders: &[f64]) -> [Drawn; 2] {
         let t = places::place_lines(buf, LINE_LAYOUT, LAYOUT_ZOOMS.map(widths_for), Some(riders));
-        assert_eq!(t.places.len() % 44, 0);
+        assert_eq!(t.places.len() % (2 * STRIDE), 0);
         [None, Some(riders.to_vec())].map(|riders| {
-            let from = if riders.is_some() { 22 } else { 0 };
-            let places = t.places.chunks_exact(44).flat_map(|r| &r[from..][..22]).copied().collect();
+            let from = if riders.is_some() { STRIDE } else { 0 };
+            let places = t.places.chunks_exact(2 * STRIDE).flat_map(|r| &r[from..][..STRIDE]).copied().collect();
             Drawn { lines: t.polylines.clone(), places, riders }
         })
     }
@@ -1411,35 +1191,32 @@ impl Drawn {
     }
 
     fn place(&self, p: usize) -> &[i16] {
-        &self.places[22 * p..][..22]
-    }
-
-    /// The zoom point `p`'s bundle opens at.
-    fn swap(&self, p: usize) -> f64 {
-        13.0 + f64::from(self.place(p)[21]) / 1024.0
+        &self.places[STRIDE * p..][..STRIDE]
     }
 
     /// Where point `p` is drawn at `zoom` (plane units), and its share.
     fn at(&self, p: usize, zoom: f64) -> (f64, f64, f64) {
         let layout = TrackApi::line_place_layout();
-        assert_eq!(layout, [22, 1024]);
-        let row = self.place(p);
+        assert_eq!(layout, [14, 1024]);
+        let (row, own) = (self.place(p), self.point(p));
         let word = |i: usize| f64::from(row[i]) / f64::from(layout[1]);
-        let swap = self.swap(p);
-        let (i, f) = between_keys(&[13.0, 14.0, 15.0, swap - 0.1, swap + 0.1, 17.2, 18.5], zoom);
-        let read = |a: usize, b: usize| word(a) * (1.0 - f) + word(b) * f;
+        let (i, f) = between_moves(zoom);
+        let on = closed(zoom, own[1]);
+        let read = |a: usize, b: usize| on * (word(a) * (1.0 - f) + word(b) * f);
         let (east, south) = (read(2 * i, 2 * i + 2), read(2 * i + 1, 2 * i + 3));
         let unit = widths_for(zoom).line_px / px_per_unit(zoom);
-        let own = self.point(p);
-        (own[0] + east * unit, own[1] - south * unit, read(14 + i, 15 + i))
+        (own[0] + east * unit, own[1] - south * unit, read(10 + i.saturating_sub(1), 10 + i))
     }
 }
 
-/// The zooms a place is read at: every 0.2, and round a swap at `swap`.
-fn zooms_round(swap: f64) -> Vec<f64> {
-    let mut v: Vec<f64> = (0..=27).map(|i| 13.0 + 0.2 * f64::from(i)).collect();
-    v.extend([swap - 0.1, swap - 0.05, swap, swap + 0.05, swap + 0.1, 18.5]);
-    v
+/// The zooms a place is read at.
+fn zooms() -> Vec<f64> {
+    (0..=27).map(|i| 13.0 + 0.2 * f64::from(i)).chain([18.5]).collect()
+}
+
+/// Those with every bundle closed on the equator, where the tests' own tracks are.
+fn closed_zooms() -> Vec<f64> {
+    zooms().into_iter().filter(|&z| closed(z, 0.0) == 1.0).collect()
 }
 
 // docs/ui-map.md "High-speed track and lines sharing track"
@@ -1448,8 +1225,6 @@ fn places_table_keeps_bundled_lines_a_slot_apart_and_turns_gently() {
     let buf = curve_with_a_line_joining();
     let laid = lay_out(&buf);
     let d = Drawn::of(&buf);
-    let swap = d.swap(d.points(0).start);
-    assert!(laid.opens[0].iter().any(|p| (p.opens - swap).abs() < 0.01), "{:?} {swap}", laid.opens);
     let faults = curve_faults(&laid, &d, [0.8; 3]);
     assert!(faults.is_empty(), "{faults:#?}");
 }
@@ -1463,7 +1238,7 @@ fn places_traffic_lines_touch_in_a_bundle_whatever_their_riders() {
     for riders in [[1.0, 3.0, 0.4], [2.5, 0.33, 1.6]] {
         let [_, d] = Drawn::both(&buf, &riders);
         faults.extend(curve_faults(&laid, &d, riders).into_iter().map(|f| format!("{riders:?} {f}")));
-        for zoom in zooms_round(d.swap(d.points(0).start)) {
+        for zoom in closed_zooms() {
             // A limit we accept for now, not the wanted result: a line that joins or leaves is halfway through its move
             // there, so over no more than that move's length it may lie up to 4 px under its neighbour.
             let px_u = px_per_unit(zoom);
@@ -1495,8 +1270,6 @@ struct Step {
     stands_still: bool,
     /// The spine turns more there than the line, this far off it, can follow going ahead.
     turns_back: bool,
-    /// Its two ends begin to open at zooms of their own, and one of them has.
-    opening: bool,
 }
 
 fn steps(laid: &Laid, d: &Drawn, s: &places::near::Stroke, zoom: f64) -> Vec<Step> {
@@ -1515,9 +1288,7 @@ fn steps(laid: &Laid, d: &Drawn, s: &places::near::Stroke, zoom: f64) -> Vec<Ste
         let chain_m = if s.turned == (s.chain_dir > 0) { [s.tot_m - on[1], s.tot_m - on[0]] } else { on };
         let chain_m = chain_m.map(|v| s.chain_off_m + v);
         let ahead_px = ((q.0 - p.0) * dx + (q.1 - p.1) * dy) / len * px_per_unit(zoom);
-        let opens = [w[0], w[1]].map(|p| d.swap(p));
-        let opening = (opens[0] - opens[1]).abs() > 1e-3 && zoom > opens[0].min(opens[1]) - 0.1 && zoom < opens[0].max(opens[1]) + 0.1;
-        let mut step = Step { chain_m, ahead_px, past_end: false, stands_still: false, turns_back: false, opening };
+        let mut step = Step { chain_m, ahead_px, past_end: false, stands_still: false, turns_back: false };
         for z in [zoom.ceil(), zoom.floor()].map(|z| (15.0 - z).clamp(0.0, 2.0) as usize) {
             let res = &laid.zooms[z].res;
             let owners = &res.owners;
@@ -1538,13 +1309,12 @@ fn steps(laid: &Laid, d: &Drawn, s: &places::near::Stroke, zoom: f64) -> Vec<Ste
     out
 }
 
-/// Where the lines of `curve_with_a_line_joining` don't lie side by side with nothing between them until their bundle
-/// opens, or don't come and go gently. `wide` has the room each takes, in line widths.
+/// Where the lines of `curve_with_a_line_joining` don't lie side by side with nothing between them while bundles are
+/// closed, or don't come and go gently. `wide` has the room each takes, in line widths.
 fn curve_faults(laid: &Laid, d: &Drawn, wide: [f64; 3]) -> Vec<String> {
     let mut faults: Vec<String> = Vec::new();
     let (cx, cy) = (0.0, 1200.0);
-    let swap = d.swap(d.points(0).start);
-    for zoom in zooms_round(swap) {
+    for zoom in closed_zooms() {
         let px_u = px_per_unit(zoom);
         // Each line's drawn radius along the curve (px), by angle.
         let radius: Vec<Vec<(f64, f64)>> = (0..3)
@@ -1589,34 +1359,21 @@ fn curve_faults(laid: &Laid, d: &Drawn, wide: [f64; 3]) -> Vec<String> {
             if (1150..=1250).contains(&m) {
                 gaps.push(at[2] - at[1]);
             }
-            // Once the bundle is open, tracks that lie more than a slot apart stay where they are. That holds at the
-            // stored zooms, and between two of them the gap is at most what a blend of theirs gives.
             for (k, (out, two)) in gaps.into_iter().zip(wide.windows(2)).enumerate() {
                 // Edges touch square to the lines, and a bundle's middle slants where a line leaves it. Between narrow
                 // slots reading straight out from the curve's centre is as good.
                 let slant = |i: usize| (read(i, f64::from(m + 10) / 1200.0) - read(i, f64::from(m - 10) / 1200.0)) / (20.0 * px_u);
                 let gap = if d.riders.is_some() { out / 1.0_f64.hypot(0.5 * (slant(k) + slant(k + 1))) } else { out };
                 let slot = 0.5 * (two[0] + two[1]) * widths_for(zoom).line_px;
-                let (least, most) = if zoom <= swap - 0.1 + 1e-9 {
-                    (slot, slot)
-                } else {
-                    let keys = [swap - 0.1, swap + 0.1, 17.2, 18.5];
-                    let (i, f) = between_keys(&keys, zoom);
-                    let widths = |z: f64| {
-                        let apart = if z > swap { 4.0 * px_per_unit(z) / widths_for(z).line_px } else { 0.0 };
-                        apart.max(0.5 * (two[0] + two[1]))
-                    };
-                    (slot - 0.3, (widths(keys[i]) * (1.0 - f) + widths(keys[i + 1]) * f) * widths_for(zoom).line_px)
-                };
                 // Each of the two may lie 0.1 px off between its stored points.
-                if gap <= least - 0.25 || gap >= most + 0.25 {
-                    faults.push(format!("z{zoom:.2} at {m} m: {gap:.2} px, not {least:.2} to {most:.2}"));
+                if (gap - slot).abs() >= 0.25 {
+                    faults.push(format!("z{zoom:.2} at {m} m: {gap:.2} px, not {slot:.2}"));
                 }
             }
         }
     }
     for p in d.points(0) {
-        assert_eq!(d.place(p)[14..18], [1024; 4], "bundled up to the swap");
+        assert_eq!(d.place(p)[10..14], [1024; 4], "bundled at every stored zoom");
     }
     faults
 }
@@ -1652,8 +1409,7 @@ fn places_traffic_moves_neighbours_gently_where_a_line_gets_wider() {
     let (west, east) = (straight(0.0)[..=20].to_vec(), straight(0.0)[20..].to_vec());
     let buf = pack_rows(&[(1, 0, &west), (1, 0, &east), (2, 0, &west), (2, 0, &east)]);
     let [_, d] = Drawn::both(&buf, &[1.0, 3.0, 1.0, 1.0]);
-    let swap = d.swap(d.points(0).start);
-    for zoom in zooms_round(swap) {
+    for zoom in closed_zooms() {
         let (px_u, line_px) = (px_per_unit(zoom), widths_for(zoom).line_px);
         let ys = |rows: [usize; 2]| -> Vec<(f64, f64)> {
             rows.into_iter().flat_map(|i| d.points(i)).map(|p| (d.point(p)[0] * px_u, d.at(p, zoom).1 * px_u)).collect()
@@ -1684,12 +1440,12 @@ fn places_table_leaves_a_lone_line_on_its_track_and_keeps_every_point() {
     let d = Drawn::of(&buf);
     assert_eq!(d.points(0).len(), lone.len(), "no point is added to a line that never leaves its track");
     for p in d.points(0) {
-        assert!(d.place(p)[..21].iter().all(|&w| w == 0));
+        assert!(d.place(p).iter().all(|&w| w == 0));
     }
     assert!(d.points(1).len() + d.points(2).len() > a.len() + b.len(), "points are added where the two part");
     assert_kept(&buf, &d);
     let [_, traffic] = Drawn::both(&buf, &[4.3, 1.0, 2.0]);
-    assert!(traffic.points(0).all(|p| traffic.place(p)[..21].iter().all(|&w| w == 0)), "in Traffic too, however wide");
+    assert!(traffic.points(0).all(|p| traffic.place(p).iter().all(|&w| w == 0)), "in Traffic too, however wide");
     assert_kept(&buf, &traffic);
 }
 
@@ -1714,7 +1470,7 @@ fn assert_kept(buf: &[f64], d: &Drawn) {
             assert!(at.any(|k| d.point(k) == p), "row {i} lost its point {q}");
         }
     }
-    assert_eq!(d.places.len(), 22 * next);
+    assert_eq!(d.places.len(), STRIDE * next);
     assert_eq!(d.lines.len(), 1 + n * LINE_STRIDE + next * LINE_PT_STRIDE);
 }
 
@@ -1754,7 +1510,7 @@ fn places_table_eases_a_single_onto_a_double_until_its_rails_part() {
     }
     // The ease is over within 25 m, 2 m at 1 in 12.5.
     for p in d.points(0).filter(|&p| d.point(p)[0] < 474.0) {
-        assert!(d.place(p)[..21].iter().all(|&w| w == 0));
+        assert!(d.place(p).iter().all(|&w| w == 0));
     }
 }
 
@@ -1777,9 +1533,8 @@ fn places_table_draws_a_branch_from_where_its_line_is_drawn() {
     assert_eq!(lay_out(&buf).tracks.ties.len(), 1, "no chain runs on into the stub");
 
     let (through, stub) = (d.points(0).end - 1, d.points(2).start);
-    let swap = d.swap(through);
     let mut most = 0.0_f64;
-    for zoom in zooms_round(swap) {
+    for zoom in zooms() {
         let px_u = px_per_unit(zoom);
         let (p, q) = (d.at(through, zoom), d.at(stub, zoom));
         let gap = (p.0 - q.0).hypot(p.1 - q.1) * px_u;
@@ -1812,10 +1567,10 @@ fn meetings(laid: &Laid, d: &Drawn) -> Vec<[End; 2]> {
     at.values().flat_map(|v| (0..v.len()).flat_map(move |i| v[i + 1..].iter().map(move |b| [v[i], *b]))).collect()
 }
 
-/// How much further apart two ends are drawn than they lie on the ground, px, at each of `zooms_round`.
+/// How much further apart two ends are drawn than they lie on the ground, px, at each of `zooms`.
 fn wider_px(d: &Drawn, [a, b]: [End; 2]) -> Vec<(f64, f64)> {
     let ground = (a.own.0 - b.own.0).hypot(a.own.1 - b.own.1);
-    zooms_round(d.swap(a.p))
+    zooms()
         .into_iter()
         .map(|zoom| {
             let (p, q) = (d.at(a.p, zoom), d.at(b.p, zoom));
@@ -1826,21 +1581,64 @@ fn wider_px(d: &Drawn, [a, b]: [End; 2]) -> Vec<(f64, f64)> {
 
 // docs/ui-map.md "High-speed track and lines sharing track"
 #[test]
-fn places_table_eases_every_end_at_a_double_together() {
-    let along = |a: (f64, f64), b: (f64, f64)| -> Vec<(f64, f64, f64)> {
-        (0..=20).map(|i| f64::from(i) / 20.0).map(|f| (a.0 + (b.0 - a.0) * f, a.1 + (b.1 - a.1) * f, 0.0)).collect()
+fn places_drawn_gap_none_where_a_double_meets_its_singles() {
+    // Line 1's tracks part from a double as wide as one gets. Its singles are in a bundle with other lines, the double in
+    // none, as at Astangu in Helsinki.
+    let along = |a: i32, b: i32, y: f64, lane: f64| -> Vec<(f64, f64, f64)> {
+        (a..=b).map(|i| (f64::from(i) * 25.0, y, lane)).collect()
     };
+    let double = along(0, 100, 0.0, PAIR_COVER_M / TRACK_PITCH_M);
+    let singles = [0.5, -0.5].map(|side| along(-60, 0, side * PAIR_COVER_M, 0.0));
+    let beside = [10.0, 14.0, 18.0, 22.0].map(|y| along(-60, 0, y, 0.0));
+    let d = Drawn::of(&pack_rows(&[
+        (1, LINE_PAIR, &double), (1, 0, &singles[0]), (1, 0, &singles[1]),
+        (2, 0, &beside[0]), (3, 0, &beside[1]), (4, 0, &beside[2]), (5, 0, &beside[3]),
+    ]));
+    for zoom in zooms() {
+        let (px_u, w) = (px_per_unit(zoom), widths_for(zoom));
+        let (x, y, share) = d.at(d.points(0).start, zoom);
+        let rails_px = PAIR_COVER_M * px_u * merc_k(0.0);
+        let spread_px = (rails_px * (1.0 - closed(zoom, 0.0))).max(rails_px - w.lone_px) * (1.0 - share);
+        for row in [1, 2] {
+            let single = d.at(d.points(row).end - 1, zoom);
+            // How the map's own check has it (`drawnJoins.ts` `joinGapPx`).
+            let gap_px = (x - single.0).hypot(y - single.1) * px_u - 0.5 * spread_px;
+            let limit_px = (0.25 * w.line_px * d.width(0, share).min(d.width(row, single.2))).max(1.0);
+            assert!(gap_px <= limit_px, "single {row} is {gap_px:.2} px off the double at zoom {zoom:.1} (limit {limit_px:.2})");
+        }
+    }
+}
+
+// docs/ui-map.md "High-speed track and lines sharing track"
+#[test]
+fn places_ends_meet_only_within_their_own_widths() {
+    // Two doubles 4 m apart share the rail between them; two singles as far apart are two tracks.
+    for (flags, lane, met) in [(LINE_PAIR, 1.0, 1), (0, 0.0, 0)] {
+        let along = |a: i32, y: f64| -> Vec<(f64, f64, f64)> { (a..=a + 20).map(|i| (f64::from(i) * 25.0, y, lane)).collect() };
+        let buf = pack_rows(&[(1, flags, &along(-20, 0.0)), (1, flags, &along(0, TRACK_PITCH_M))]);
+        assert_eq!(meetings(&lay_out(&buf), &Drawn::of(&buf)).len(), met, "width {lane}");
+    }
+}
+
+// docs/ui-map.md "High-speed track and lines sharing track"
+#[test]
+fn places_table_eases_every_end_at_a_double_together() {
+    let along = |a: (f64, f64), b: (f64, f64), lane: f64| -> Vec<(f64, f64, f64)> {
+        (0..=20).map(|i| f64::from(i) / 20.0).map(|f| (a.0 + (b.0 - a.0) * f, a.1 + (b.1 - a.1) * f, lane)).collect()
+    };
+    // Each double's rails are 1 m off its middle, where the singles run.
+    let double = 2.0 / TRACK_PITCH_M;
     // The third end meets the double only through the first: it leaves almost the way the double does.
     let branch = pack_rows(&[
-        (1, 0, &along((-500.0, 1.0), (0.0, 1.0))),
-        (1, LINE_PAIR, &along((0.0, 0.0), (500.0, 0.0))),
-        (1, 0, &along((0.0, 1.0), (400.0, -299.0))),
+        (1, 0, &along((-500.0, 1.0), (0.0, 1.0), 0.0)),
+        (1, LINE_PAIR, &along((0.0, 0.0), (500.0, 0.0), double)),
+        (1, 0, &along((0.0, 1.0), (400.0, -299.0), 0.0)),
     ]);
     // A single 2 m long between two doubles, all of it at one joint.
     let short = pack_rows(&[
-        (1, LINE_PAIR, &along((-500.0, 0.0), (0.0, 0.0))),
+        (1, LINE_PAIR, &along((-500.0, 0.0), (0.0, 0.0), double)),
         (1, 0, &[(0.0, 1.0, 0.0), (2.0, 1.0, 0.0)]),
-        (1, LINE_PAIR, &along((2.0, 0.5), (500.0, 0.5))),
+        (1, LINE_PAIR, &along((2.0, 0.5), (500.0, 0.5), double)),
     ]);
     for (buf, pairs) in [(branch, 3), (short, 6)] {
         let (laid, d) = (lay_out(&buf), Drawn::of(&buf));
@@ -1853,36 +1651,6 @@ fn places_table_eases_every_end_at_a_double_together() {
             }
             let (p, q) = (d.at(pair[0].p, 15.0), d.at(pair[1].p, 15.0));
             assert!((p.0 - q.0).hypot(p.1 - q.1) * px_per_unit(15.0) < 0.05, "z15: apart");
-        }
-    }
-}
-
-// docs/ui-map.md "High-speed track and lines sharing track"
-#[test]
-fn places_table_pushes_lines_apart_where_they_are_drawn() {
-    // Lines 1 and 2 share a track. Line 1 eases off it onto its double from 36 m before the end, and goes back to
-    // the shared track zoomed in, so line 2 has to be beside it there all the way.
-    let along = |a: f64, b: f64, y: f64| -> Vec<(f64, f64, f64)> {
-        (0..=40).map(|i| (a + (b - a) * f64::from(i) / 40.0, y, 0.0)).collect()
-    };
-    let d = Drawn::of(&pack_rows(&[
-        (1, 0, &along(-1000.0, 0.0, 2.9)),
-        (1, LINE_PAIR, &along(0.0, 1000.0, 0.0)),
-        (2, 0, &along(-1000.0, 1000.0, 2.9)),
-    ]));
-    let y_at = |row: usize, x: f64, zoom: f64| {
-        let v: Vec<(f64, f64, f64)> = d.points(row).map(|p| d.at(p, zoom)).collect();
-        let w = v.windows(2).find(|w| w[0].0 <= x && x <= w[1].0).expect("a point either side");
-        w[0].1 + (w[1].1 - w[0].1) * (x - w[0].0) / (w[1].0 - w[0].0)
-    };
-    // Nearer the double, line 1 is on its way from this push to none.
-    for (zoom, near) in [(17.2, 25), (18.5, 12)] {
-        for back in near..=60 {
-            let x = -f64::from(back);
-            let gap = (y_at(2, x, zoom) - y_at(0, x, zoom)).abs() * px_per_unit(zoom);
-            // The push is read every 10 m, which misses the corner where the ease begins by up to 0.25 px, and each
-            // line may lie 0.1 px off between its stored points.
-            assert!(gap > slot_w_px_for(zoom) - 0.5, "z{zoom} at {x} m: {gap:.2} px apart");
         }
     }
 }
@@ -1940,9 +1708,7 @@ fn places_table_keeps_two_places_that_lie_within_one_step() {
 enum Look {
     /// They are in no bundle together.
     Apart,
-    /// Where their bundle begins to open, or past that on their own tracks.
-    Own,
-    /// In one bundle, near a place where its lines or their order change.
+    /// In one bundle, near a place where its lines or their order change, or still going over to their places from one.
     Easing,
     /// Between two layout zooms, only one of which bundles them.
     OneZoom,
@@ -1976,17 +1742,16 @@ impl Overlap {
     }
 }
 
-/// Every place where two lines that go the same way are drawn overlapping by more than `over_px` at `zoom`, outside
-/// their swaps, read every 10 m.
+/// Every place where two lines that go the same way are drawn overlapping by more than `over_px` at `zoom`, read every
+/// 10 m. Past zoom 15, where bundles open and every line goes to its own track, only where the two tracks are far enough
+/// apart there for both.
 fn overlaps(laid: &Laid, d: &Drawn, zoom: f64, over_px: f64) -> Vec<Overlap> {
     struct Spot {
         line: u32,
         at: (f64, f64),
         own: (f64, f64),
         width: f64,
-        /// Of the table's points before and after it, which open at zooms of their own.
-        swaps: [f64; 2],
-        strand: u32,
+        chain: u32,
         /// By layout: the bundle, and metres along it.
         runs: [(i32, f64); 2],
         /// The next spot is on the same stroke.
@@ -2009,30 +1774,6 @@ fn overlaps(laid: &Laid, d: &Drawn, zoom: f64, over_px: f64) -> Vec<Overlap> {
             }
         }
     }
-    let look = |p: &Spot, q: &Spot, opens: bool| {
-        let one: Vec<bool> = p.runs.iter().zip(&q.runs).map(|(a, b)| a.0 == b.0 && a.0 >= 0).collect();
-        if !one.contains(&true) {
-            return Look::Apart;
-        }
-        if opens {
-            return Look::Own;
-        }
-        if one.contains(&false) {
-            return Look::OneZoom;
-        }
-        // A jump is spread over 120 px at most of the times (`EASE_LONG_PX`), at the key zoom below this one.
-        let clear_m = 240.0 / (px_u * merc_k(p.own.1));
-        let (mut settled, mut first) = (true, Vec::new());
-        for ((&z, a), b) in layouts.iter().zip(&p.runs).zip(&q.runs) {
-            let (run, order) = (&laid.zooms[z].res.runs[a.0 as usize], &laid.zooms[z].orders[a.0 as usize]);
-            let ends = order.cuts.iter().map(|&c| run.s_m[c.min(run.s_m.len() - 1)]).chain(run.s_m.last().copied());
-            let ends = ends.chain(widths_change.get(&(z, a.0)).into_iter().flatten().copied());
-            settled &= ends.into_iter().all(|e| (e - a.1).abs() > clear_m && (e - b.1).abs() > clear_m);
-            let lines = order.lines_at(run.place_from(a.1, None));
-            first.push(lines.iter().find(|&&l| l == p.strand || l == q.strand).copied());
-        }
-        if first[0] != first[1] { Look::OtherOrder } else if settled { Look::Settled } else { Look::Easing }
-    };
     let mut spots: Vec<Spot> = Vec::new();
     for s in &laid.tracks.strokes {
         let ps: Vec<usize> = d.points(s.orig_row as usize).collect();
@@ -2056,12 +1797,11 @@ fn overlaps(laid: &Laid, d: &Drawn, zoom: f64, over_px: f64) -> Vec<Overlap> {
             let share = mix(a.2, b.2);
             let along = if s.turned == (s.chain_dir > 0) { s.tot_m - m } else { m };
             spots.push(Spot {
-                line: s.real_line,
+                line: s.line,
                 at: (mix(a.0, b.0) * px_u, mix(a.1, b.1) * px_u),
                 own: (mix(p[0], q[0]), mix(p[1], q[1])),
                 width: d.width(s.orig_row as usize, share) * line_px,
-                swaps: [d.swap(ps[k]), d.swap(ps[k + 1])],
-                strand: s.line,
+                chain: s.chain,
                 runs: layouts.map(|z: usize| {
                     let (owners, c, m) = (&laid.zooms[z].res.owners, s.chain as usize, s.chain_off_m + along);
                     (owners.owner_at(c, m), owners.own_s_at(c, m))
@@ -2070,6 +1810,68 @@ fn overlaps(laid: &Laid, d: &Drawn, zoom: f64, over_px: f64) -> Vec<Overlap> {
             });
         }
     }
+
+    // By layout, bundle and chain: how far across the bundle the chain is drawn, px, by metres along the bundle.
+    let mut across: std::collections::HashMap<(usize, i32, u32), Vec<(f64, f64)>> = Default::default();
+    for s in &spots {
+        for (&z, &(r, m)) in layouts.iter().zip(&s.runs).filter(|(_, run)| run.0 >= 0) {
+            let (x, y, nx, ny) = laid.zooms[z].res.runs[r as usize].spine_at_m(m);
+            across.entry((z, r, s.chain)).or_default().push((m, (s.at.0 - x * px_u) * nx + (s.at.1 - y * px_u) * ny));
+        }
+    }
+    across.values_mut().for_each(|v| v.sort_by(|a, b| a.0.total_cmp(&b.0)));
+    let across_at = |z: usize, r: i32, chain: u32, m: f64| {
+        let v = across.get(&(z, r, chain))?;
+        let i = v.partition_point(|a| a.0 < m);
+        [i.checked_sub(1), Some(i)].into_iter().flatten().filter_map(|i| v.get(i)).map(|a| ((a.0 - m).abs(), a.1)).min_by(|a, b| a.0.total_cmp(&b.0)).filter(|a| a.0 <= 20.0).map(|a| a.1)
+    };
+    // Whether two lines are still going over to their places: from a change of the bundle's lines, where they are drawn
+    // the other way round from its order, all the way to here they have not been clear of each other in that order, and
+    // further on they are, before the bundle ends or its lines change again.
+    let going_over = |z: usize, p: &Spot, q: &Spot, (r, m): (i32, f64)| {
+        let (run, order) = (&laid.zooms[z].res.runs[r as usize], &laid.zooms[z].orders[r as usize]);
+        let j = run.place_from(m, None);
+        let place = |l: u32| order.lines_at(j).iter().position(|&x| x == l);
+        let Some((a, b)) = place(p.line).zip(place(q.line)) else { return false };
+        let way = if b > a { 1.0 } else { -1.0 };
+        let gap = |m: f64| Some(way * (across_at(z, r, q.chain, m)? - across_at(z, r, p.chain, m)?));
+        let stretch = order.stretch_at(j);
+        let last = order.cuts.get(stretch + 1).map_or(run.s_m.len(), |&c| c) - 1;
+        let clear = 0.5 * (p.width + q.width) - over_px;
+        // The gaps from here to an end of the stretch, every 10 m, as far as both lines are drawn in the bundle.
+        let gaps_to = |end: f64| {
+            let steps = ((end - m).abs() / 10.0).ceil().max(1.0) as usize;
+            (0..=steps).map(move |i| m + (end - m) * i as f64 / steps as f64).map(&gap)
+        };
+        let (start, end) = (run.s_m[order.cuts[stretch]], run.s_m[last]);
+        [(start, end), (end, start)].into_iter().any(|(from, on)| {
+            gap(from).is_some_and(|g| g < 0.0)
+                && gaps_to(from).all(|g| g.is_some_and(|g| g < clear))
+                && gaps_to(on).map_while(|g| g).any(|g| g >= clear)
+        })
+    };
+    let look = |p: &Spot, q: &Spot| {
+        let one: Vec<bool> = p.runs.iter().zip(&q.runs).map(|(a, b)| a.0 == b.0 && a.0 >= 0).collect();
+        if !one.contains(&true) {
+            return Look::Apart;
+        }
+        if one.contains(&false) {
+            return Look::OneZoom;
+        }
+        // A jump is spread over 120 px at most of the times (`EASE_LONG_PX`), at the key zoom below this one.
+        let clear_m = 240.0 / (px_u * merc_k(p.own.1));
+        let (mut settled, mut first) = (true, Vec::new());
+        for ((&z, a), b) in layouts.iter().zip(&p.runs).zip(&q.runs) {
+            let (run, order) = (&laid.zooms[z].res.runs[a.0 as usize], &laid.zooms[z].orders[a.0 as usize]);
+            let ends = order.cuts.iter().map(|&c| run.s_m[c.min(run.s_m.len() - 1)]).chain(run.s_m.last().copied());
+            let ends = ends.chain(widths_change.get(&(z, a.0)).into_iter().flatten().copied());
+            settled &= ends.into_iter().all(|e| (e - a.1).abs() > clear_m && (e - b.1).abs() > clear_m);
+            settled = settled && !going_over(z, p, q, *a);
+            let lines = order.lines_at(run.place_from(a.1, None));
+            first.push(lines.iter().find(|&&l| l == p.line || l == q.line).copied());
+        }
+        if first[0] != first[1] { Look::OtherOrder } else if settled { Look::Settled } else { Look::Easing }
+    };
 
     let widest = spots.iter().map(|s| s.width).fold(widths_for(zoom).lone_px, f64::max);
     let cell = 5.0 * px_u * 1.7 + widest;
@@ -2122,8 +1924,11 @@ fn overlaps(laid: &Laid, d: &Drawn, zoom: f64, over_px: f64) -> Vec<Overlap> {
             let (a, b) = (&spots[j], &spots[j + 1]);
             let mix = |a: f64, b: f64| a + (b - a) * f;
             let q = if f > 0.5 { b } else { a };
-            let over = 0.5 * (p.width + mix(a.width, b.width)) - left.abs();
-            if over <= over_px || [p, q].iter().any(|s| s.swaps.iter().all(|w| (zoom - w).abs() < 0.1 - 1e-6)) {
+            let room = 0.5 * (p.width + mix(a.width, b.width));
+            let tracks = (p.own.0 - mix(a.own.0, b.own.0)).hypot(p.own.1 - mix(a.own.1, b.own.1)) * px_u;
+            let over = room - left.abs();
+            let opening = zoom > LAYOUT_ZOOMS[0] && closed(zoom, p.own.1) < 1.0;
+            if over <= over_px || (opening && tracks < room) {
                 continue;
             }
             let mut o = open.remove(&line).unwrap_or(Overlap {
@@ -2133,10 +1938,11 @@ fn overlaps(laid: &Laid, d: &Drawn, zoom: f64, over_px: f64) -> Vec<Overlap> {
                 (o.most_px, o.at) = (over, p.own);
             }
             o.len_m += 10.0;
-            o.tracks_px = o.tracks_px.min((p.own.0 - mix(a.own.0, b.own.0)).hypot(p.own.1 - mix(a.own.1, b.own.1)) * px_u);
-            // The other line is read between two spots, so an opening at either one moves it.
-            let opens = [p, a, b].iter().flat_map(|s| s.swaps).any(|s| zoom > s - 0.1 + 1e-6);
-            o.look = o.look.max(look(p, q, opens));
+            o.tracks_px = o.tracks_px.min(tracks);
+            // Settled is the last of `Look`, and `look` is slow.
+            if o.look != Look::Settled {
+                o.look = o.look.max(look(p, q));
+            }
             // The spots just before and after count too: the strokes overlap no more once they are well past each other.
             for n in (i.saturating_sub(2)..(i + 3).min(spots.len())).filter_map(|k| nearest[k].get(&line)) {
                 o.sides = [o.sides[0].min(n.0), o.sides[1].max(n.0)];
@@ -2162,10 +1968,10 @@ fn straight(y: f64) -> Vec<(f64, f64, f64)> {
 /// and each may lie 0.1 px off between its stored points. The app leaves 1 px between two bands (`BAND_GAP_PX`).
 const OVERLAP_PX: f64 = 0.75;
 
-/// No two lines in `buf` overlap outside a swap.
+/// No two lines in `buf` overlap while bundles are closed.
 fn assert_no_overlap(buf: &[f64]) -> Drawn {
     let (laid, d) = (lay_out(buf), Drawn::of(buf));
-    for zoom in zooms_round(d.swap(d.points(0).start)) {
+    for zoom in closed_zooms() {
         let over = overlaps(&laid, &d, zoom, OVERLAP_PX);
         assert!(over.is_empty(), "z{zoom:.2}: {over:?}");
     }
@@ -2180,24 +1986,8 @@ fn places_table_two_lines_are_only_as_thin_as_they_must_be() {
     let gaps = [0.5 * w15.0.slot_px / w15.1, 0.5 * (w15.0.slot_px + w15.0.lone_px) / w15.1, 1.1 * w13.0.lone_px / w13.1];
     for (i, gap) in gaps.into_iter().enumerate() {
         let d = assert_no_overlap(&pack_rows(&[(1, 0, &straight(0.0)), (2, 0, &straight(gap))]));
-        let still = (0..2).flat_map(|r| d.points(r)).all(|p| d.place(p)[..21].iter().all(|&w| w == 0));
+        let still = (0..2).flat_map(|r| d.points(r)).all(|p| d.place(p).iter().all(|&w| w == 0));
         assert_eq!(still, i == 2, "{gap:.0} m apart");
-    }
-}
-
-// docs/ui-map.md "High-speed track and lines sharing track"
-#[test]
-fn places_table_four_tracks_get_their_full_width_when_there_is_room() {
-    let rows: Vec<Vec<(f64, f64, f64)>> = (0..4).map(|i| straight(4.0 * f64::from(i))).collect();
-    let d = assert_no_overlap(&pack_rows(&[(1, 0, &rows[0]), (2, 0, &rows[1]), (3, 0, &rows[2]), (4, 0, &rows[3])]));
-    let w = widths_for(17.2);
-    let share = (w.lone_px - 4.0 * px_per_unit(17.2)) / (w.lone_px - w.slot_px);
-    assert!(share > 0.1 && share < 0.9);
-    for p in (0..4).flat_map(|r| d.points(r)) {
-        let (at, own) = (d.at(p, 17.2), d.point(p));
-        assert!((at.0 - own[0]).hypot(at.1 - own[1]) * px_per_unit(17.2) < 0.02, "on its own track at 17.2");
-        assert!((at.2 - share).abs() < 0.01, "a share of {:.2} at 17.2, not {share:.2}", at.2);
-        assert_eq!(d.at(p, 18.5).2, 0.0, "full width at 18.5");
     }
 }
 
@@ -2212,7 +2002,7 @@ fn places_table_lines_dont_overlap_while_one_joins_and_leaves() {
 fn places_table_one_line_on_two_tracks_stays_full_width() {
     let d = Drawn::of(&pack_rows(&[(1, 0, &straight(0.0)), (1, 0, &straight(4.0))]));
     for p in (0..2).flat_map(|r| d.points(r)) {
-        assert_eq!(d.place(p)[14..21], [0; 7]);
+        assert_eq!(d.place(p)[10..14], [0; 4]);
     }
 }
 
@@ -2232,38 +2022,19 @@ fn places_real_save_settled_lines_dont_overlap() {
             let v: Vec<&Swapped> = all.iter().filter(|s| s.two_tracks == two).collect();
             let km = |f: &dyn Fn(&Swapped) -> f64| v.iter().map(|s| f(s)).sum::<f64>() / 1000.0;
             println!(
-                "  {}: {} stretches of {:.2} km, {:.2} km of it clear of a change of side",
-                if two { "a line has two tracks" } else { "one track each" }, v.len(), km(&|s| s.len_m), km(&|s| s.clear_m)
+                "  {}: {} stretches of {:.2} km, {:.2} km of it clear of a change of side, and {:.2} km where a far track joins",
+                if two { "a line has two tracks" } else { "one track each" }, v.len(), km(&|s| s.len_m), km(&|s| s.clear_m), km(&|s| s.joins_m)
             );
         }
-        all.sort_by(|a, b| b.clear_m.total_cmp(&a.clear_m));
+        all.sort_by(|a, b| (b.clear_m, b.joins_m).partial_cmp(&(a.clear_m, a.joins_m)).unwrap());
         for s in all.iter().take(10) {
             let at = api.to_lonlat(s.at.0, s.at.1);
-            println!("  {:?} at {:.5}, {:.5}: {:.0} m, {:.0} m clear, two tracks {}", s.lines, at[0], at[1], s.len_m, s.clear_m, s.two_tracks);
+            println!(
+                "  {:?} at {:.5}, {:.5}: {:.0} m, {:.0} m clear, {:.0} m joining, two tracks {}",
+                s.lines, at[0], at[1], s.len_m, s.clear_m, s.joins_m, s.two_tracks
+            );
         }
     }
-    let opened = opened_swaps(&laid).map(|m| m / 1000.0);
-    println!(
-        "OTHER SIDE once open: {:.2} km where the tracks lie so, {:.2} km on one track between ends that lie two ways, {:.2} km on one track otherwise",
-        opened[0], opened[1], opened[2]
-    );
-    let (turns, wrong_m) = own_turns(&laid);
-    let mut short: Vec<(f64, f64, &OwnTurn)> =
-        turns.iter().filter_map(|t| t.back.filter(|b| b.0 < OWN_BACK_M).map(|(len_m, over_m)| (over_m, len_m, t))).collect();
-    short.sort_by(|a, b| a.0.total_cmp(&b.0));
-    let (barely, less) = (short.partition_point(|t| t.0 <= OWN_OVER_M), short.partition_point(|t| t.0 <= 2.0 * OWN_OVER_M));
-    println!(
-        "ONCE OPEN: {} changes of side; back within 300 m {}: {barely} up to 5.5 m over, {} up to 11 m, {} further; at most {wrong_m:.1} m on the wrong side",
-        turns.len(), short.len(), less - barely, short.len() - less
-    );
-    for (over_m, len_m, t) in &short[..barely] {
-        let at = api.to_lonlat(t.at.0, t.at.1);
-        println!("  {:?} at {:.5}, {:.5}: {len_m:.0} m, {over_m:.1} m over", t.lines, at[0], at[1]);
-    }
-    println!("PIECES at z15: {:?}", laid.opens.iter().flatten().fold(BTreeMap::new(), |mut n: BTreeMap<i64, u32>, p| {
-        *n.entry((p.opens * 10.0).round() as i64).or_default() += 1;
-        n
-    }));
     for zoom in LAYOUT_ZOOMS {
         println!("SIDE CHANGES along the tracks at z{zoom}: {}", side_changes_near(&laid, zoom, (0.0, 0.0), f64::INFINITY).len());
     }
@@ -2271,7 +2042,7 @@ fn places_real_save_settled_lines_dont_overlap() {
         println!("HOLES at z15, {why}: {n} of {:.2} km", m / 1000.0);
     }
     let mut worst: Vec<(f64, Overlap)> = Vec::new();
-    for zoom in [13.0, 13.4, 14.0, 14.4, 15.0, 15.4, 15.8, 16.2, 16.6, 17.2, 17.8, 18.5] {
+    for zoom in [13.0, 13.4, 14.0, 14.4, 15.0, 15.4, 15.8] {
         let slot = slot_w_px_for(zoom);
         let all = overlaps(&laid, &d, zoom, OVERLAP_PX);
         let sum = |what: &dyn Fn(&Overlap) -> bool| {
@@ -2282,7 +2053,7 @@ fn places_real_save_settled_lines_dont_overlap() {
         // Lines settled in one bundle don't cross.
         let crosses = |o: &Overlap| o.look != Look::Settled && o.crosses(zoom);
         println!("OVERLAP z{zoom:.1}: crossing {}", sum(&crosses));
-        for look in [Look::Settled, Look::OtherOrder, Look::OneZoom, Look::Easing, Look::Own] {
+        for look in [Look::Settled, Look::OtherOrder, Look::OneZoom, Look::Easing] {
             println!("  one bundle, {look:?}: {}", sum(&|o| !crosses(o) && o.look == look));
         }
         println!("  two bundles, with room: {}", sum(&|o| !crosses(o) && o.look == Look::Apart && o.tracks_px >= slot));
@@ -2290,7 +2061,7 @@ fn places_real_save_settled_lines_dont_overlap() {
         worst.extend(all.into_iter().filter(|o| !crosses(o)).map(|o| (zoom, o)));
     }
     worst.sort_by(|a, b| (b.1.len_m * b.1.most_px).total_cmp(&(a.1.len_m * a.1.most_px)));
-    for look in [Look::Settled, Look::OtherOrder, Look::OneZoom, Look::Easing, Look::Own, Look::Apart] {
+    for look in [Look::Settled, Look::OtherOrder, Look::OneZoom, Look::Easing, Look::Apart] {
         let has_room = |o: &&(f64, Overlap)| look != Look::Apart || o.1.tracks_px >= slot_w_px_for(o.0);
         for (zoom, o) in worst.iter().filter(|o| o.1.look == look).filter(has_room).take(10) {
             let at = api.to_lonlat(o.at.0, o.at.1);
@@ -2306,8 +2077,106 @@ fn places_real_save_settled_lines_dont_overlap() {
     let known = |o: &Overlap| {
         [[36, 59], [42, 55]].contains(&o.lines) && (o.at.0 - jog[0]).hypot(o.at.1 - jog[1]) < 50.0 * merc_k(jog[1])
     };
-    let settled: Vec<_> = worst.iter().filter(|o| o.1.look == Look::Settled && !known(&o.1)).collect();
+    // Past zoom 15.4 a line with a track on each side of another splits around it as the bundle opens, so overlaps there are
+    // printed, not held to anything. Known fault among them, T-7523: two lines whose order in the bundle is the reverse of
+    // their tracks' pass through each other.
+    let settled: Vec<_> = worst.iter().filter(|o| o.0 <= 15.4 && o.1.look == Look::Settled && !known(&o.1)).collect();
     assert!(settled.is_empty(), "lines overlap in a bundle where nothing changes: {settled:?}");
+}
+
+// docs/ui-map.md "High-speed track and lines sharing track"
+#[test]
+fn places_table_slot_part_eases_where_the_whole_move_stands_still() {
+    // Tracks a slot apart at zoom 13, so each line's slot is on its own track there. Where the third line starts, the others'
+    // slots move over by half a slot and the bundle's middle by as much back.
+    let gap = slot_w_px_for(13.0) / px_per_unit(13.0);
+    let third: Vec<(f64, f64, f64)> = straight(2.0 * gap)[20..].to_vec();
+    let d = Drawn::of(&pack_rows(&[(1, 0, &straight(0.0)), (2, 0, &straight(gap)), (3, 0, &third)]));
+    for zoom in [9.0, 10.0, 12.0] {
+        let (px_u, slot) = (px_per_unit(zoom), slot_w_px_for(zoom));
+        let drawn = |row: usize| d.points(row).map(|p| d.at(p, zoom)).map(|(x, y, _)| (x * px_u, y * px_u)).collect::<Vec<_>>();
+        for (row, from, to) in [(0, 0.5, 1.0), (1, -0.5, 0.0)] {
+            let ys = drawn(row);
+            let (first, last) = (ys[0].1, ys[ys.len() - 1].1);
+            assert!((first - (0.5 * gap * px_u - from * slot)).abs() < 0.05, "z{zoom} line {row} starts at {first:.2} px");
+            assert!((last - (gap * px_u - to * slot)).abs() < 0.05, "z{zoom} line {row} ends at {last:.2} px");
+            for w in ys.windows(2) {
+                let (along, by) = (w[1].0 - w[0].0, (w[1].1 - w[0].1).abs());
+                assert!(by < 0.4 * along + 0.02, "z{zoom} line {row} at {:.0} px: {by:.2} px in {along:.2}", w[0].0);
+            }
+        }
+    }
+}
+
+// docs/ui-map.md "High-speed track and lines sharing track"
+#[test]
+#[ignore]
+fn places_real_save_zoomed_out_lines_keep_their_slots() {
+    let path = std::env::var("T6179_SAVE")
+        .unwrap_or_else(|_| format!("{}/../T-007-real-nyc.save", env!("CARGO_MANIFEST_DIR")));
+    let api = load_on_map_plane(&path);
+    let buf = api.line_polylines();
+    let (laid, d) = (lay_out(&buf), Drawn::of(&buf));
+    println!("points {} -> {}", (buf.len() - 1 - buf[0] as usize * LINE_STRIDE) / LINE_PT_STRIDE, d.places.len() / STRIDE);
+    let z = &laid.zooms[2];
+    let (px_u, owners) = (px_per_unit(z.zoom), &z.res.owners);
+    let middles: Vec<Vec<f64>> = z.res.runs.iter().zip(&z.orders).map(|(r, o)| bundled_middles(r, o, px_u, px_u)).collect();
+    // Within a quarter of a slot of its place each, no two lines of a bundle are the wrong way round.
+    let zooms: Vec<f64> = (28..=52).map(|i| 0.25 * f64::from(i)).collect();
+    let (mut read, mut near_change) = (0usize, 0usize);
+    let mut worst = vec![(0.0_f64, String::new()); zooms.len()];
+    let mut faults = 0usize;
+    for s in &laid.tracks.strokes {
+        let c = s.chain as usize;
+        let mut m = 0.0;
+        let mut was: Option<(f64, f64)> = None;
+        for p in d.points(s.orig_row as usize) {
+            let own = d.point(p);
+            if let Some(w) = was.replace((own[0], own[1])) {
+                m += (own[0] - w.0).hypot(own[1] - w.1) / merc_k(0.5 * (own[1] + w.1));
+            }
+            let along = s.chain_off_m + if s.turned == (s.chain_dir > 0) { s.tot_m - m } else { m };
+            let (r, at) = (owners.owner_at(c, along), owners.own_s_at(c, along));
+            if r < 0 {
+                continue;
+            }
+            let (run, order, mid) = (&z.res.runs[r as usize], &z.orders[r as usize], &middles[r as usize]);
+            let clear_m = 240.0 / (px_u * merc_k(own[1]));
+            let mut ends = order.cuts.iter().map(|&c| run.s_m[c.min(run.s_m.len() - 1)]).chain(run.s_m.last().copied());
+            if ends.any(|e| (e - at).abs() < clear_m) {
+                near_change += 1;
+                continue;
+            }
+            let j = run.place_from(at, None);
+            let lines = order.lines_at(j);
+            let Some(i) = lines.iter().position(|&l| l == s.line) else { continue };
+            read += 1;
+            let k = run.s_m.partition_point(|&x| x <= at).clamp(1, run.s_m.len() - 1);
+            let f = ((at - run.s_m[k - 1]) / (run.s_m[k] - run.s_m[k - 1])).clamp(0.0, 1.0);
+            let middle = (mid[k - 1] + (mid[k] - mid[k - 1]) * f) / px_u;
+            let (x, y, nx, ny) = run.spine_at_m(at);
+            for (n, &zoom) in zooms.iter().enumerate() {
+                let (u, slot) = (px_per_unit(zoom), slot_w_px_for(zoom));
+                let (qx, qy, _) = d.at(p, zoom);
+                let off = ((qx - x) * nx + (qy - y) * ny - middle) * u - slot_px(i, lines.len(), slot);
+                if off.abs() > worst[n].0 {
+                    let at = api.to_lonlat(own[0], own[1]);
+                    worst[n] = (off.abs(), format!("line {} at {:.5}, {:.5}, {:.2} slots", s.line, at[0], at[1], off / slot));
+                }
+                faults += usize::from(off.abs() > 0.5_f64.min(0.25 * slot));
+            }
+        }
+    }
+    println!("points in bundles {read}, and {near_change} near a change of lines");
+    for (zoom, w) in zooms.iter().zip(&worst) {
+        println!("z{zoom:.2}: at most {:.2} px off its slot, {}", w.0, w.1);
+    }
+    // Two bundles on streets near each other can cover each other far out: said here, not held to anything.
+    for zoom in [10.0, 11.0, 12.0, 13.0] {
+        let km = overlaps(&laid, &d, zoom, OVERLAP_PX).iter().filter(|o| o.look == Look::Apart).map(|o| o.len_m).sum::<f64>() / 1000.0;
+        println!("COVERED z{zoom}: {km:.1} km of lines in different bundles");
+    }
+    assert!(read > 0 && faults == 0, "{faults} of {} readings off their slots", read * zooms.len());
 }
 
 /// Made-up riders for a save, which holds none: 0.33 to 4.3 line widths, apart from line to line and a little from one
@@ -2352,26 +2221,26 @@ fn places_real_save_traffic_covers_less_in_its_own_slots() {
     let (laid, alone) = (lay_out(&buf), Drawn::of(&buf));
     let [line, traffic] = Drawn::both(&buf, &riders);
     let at_limit = places::table::held(&traffic.places);
-    let furthest = traffic.places.chunks_exact(22).flat_map(|r| &r[..14]).map(|w| f64::from(*w).abs() / 1024.0).fold(0.0, f64::max);
+    let furthest = traffic.places.chunks_exact(STRIDE).flat_map(|r| &r[..10]).map(|w| f64::from(*w).abs() / 1024.0).fold(0.0, f64::max);
     println!("values at the limit of 32 line widths: {at_limit}; the furthest move {furthest:.1}");
     for past in [8.0, 16.0, 24.0] {
         let there = laid.tracks.strokes.iter().filter(|s| {
-            let moves = traffic.points(s.orig_row as usize).flat_map(|p| &traffic.place(p)[..14]);
+            let moves = traffic.points(s.orig_row as usize).flat_map(|p| &traffic.place(p)[..10]);
             moves.map(|w| f64::from(*w).abs() / 1024.0).fold(0.0, f64::max) > past
         });
-        let lines: BTreeSet<u32> = there.map(|s| s.real_line).collect();
+        let lines: BTreeSet<u32> = there.map(|s| s.line).collect();
         println!("  past {past}: {} lines, {:?}", lines.len(), lines.iter().take(12).collect::<Vec<_>>());
     }
     let mb = |d: &Drawn, views: usize| (d.places.len() * 2 * views + d.lines.len() * 8) as f64 / 1e6;
-    println!("points {} -> {}, {:.1} -> {:.1} MB with the rows", alone.places.len() / 22, line.places.len() / 22, mb(&alone, 1), mb(&line, 2));
+    println!("points {} -> {}, {:.1} -> {:.1} MB with the rows", alone.places.len() / STRIDE, line.places.len() / STRIDE, mb(&alone, 1), mb(&line, 2));
 
     // Every line at its riders' width: on its own track as Traffic has it with places off, in Line's slots, in its own.
     let still = Drawn { places: vec![0; traffic.places.len()], ..traffic.clone() };
     let in_lines = Drawn { places: line.places, ..traffic.clone() };
     // Where a line is drawn going back along its track, step after step as one, and why.
-    for zoom in [13.0, 13.5, 14.0, 14.5, 15.0, 15.5, 16.0, 16.5, 17.2, 18.5] {
+    for zoom in [13.0, 13.5, 14.0, 14.5, 15.0, 15.5, 15.8] {
         for (what, d) in [("Line view", &Drawn { riders: None, ..in_lines.clone() }), ("Traffic", &traffic)] {
-            let mut back: Vec<(f64, [bool; 4], u32, f64)> = Vec::new();
+            let mut back: Vec<(f64, [bool; 3], u32, f64)> = Vec::new();
             for s in &laid.tracks.strokes {
                 let mut on = false;
                 for step in steps(&laid, d, s, zoom) {
@@ -2380,42 +2249,41 @@ fn places_real_save_traffic_covers_less_in_its_own_slots() {
                         continue;
                     }
                     if !std::mem::replace(&mut on, true) {
-                        back.push((0.0, [false; 4], s.chain, step.chain_m[0]));
+                        back.push((0.0, [false; 3], s.chain, step.chain_m[0]));
                     }
                     let b = back.last_mut().unwrap();
                     b.0 -= step.ahead_px;
-                    b.1 = [b.1[0] | step.past_end, b.1[1] | step.stands_still, b.1[2] | step.turns_back, b.1[3] | step.opening];
+                    b.1 = [b.1[0] | step.past_end, b.1[1] | step.stands_still, b.1[2] | step.turns_back];
                 }
             }
             back.retain(|b| b.0 >= 0.5);
             back.sort_by(|a, b| b.0.total_cmp(&a.0));
-            let sum = |what: &str, f: &dyn Fn([bool; 4]) -> bool| {
+            let sum = |what: &str, f: &dyn Fn([bool; 3]) -> bool| {
                 let v: Vec<f64> = back.iter().filter(|b| f(b.1)).map(|b| b.0).collect();
                 let most = v.first().copied().unwrap_or_default();
                 format!("{what} {} ({:.0} px, middle {:.1}, most {most:.1})", v.len(), v.iter().sum::<f64>(), v.get(v.len() / 2).copied().unwrap_or_default())
             };
             println!(
-                "BACK z{zoom} {what}: {}; {}; {}; {}; {}; {}",
+                "BACK z{zoom} {what}: {}; {}; {}; {}; {}",
                 sum("all", &|_| true), sum("past a bundle's end", &|b| b[0]), sum("stands still", &|b| !b[0] && b[1]),
-                sum("spine turns", &|b| b[..3] == [false, false, true]), sum("opening", &|b| b == [false, false, false, true]),
-                sum("else", &|b| b == [false; 4])
+                sum("spine turns", &|b| b == [false, false, true]), sum("else", &|b| b == [false; 3])
             );
             for b in back.iter().take(3) {
                 let p = laid.tracks.chains[b.2 as usize].pos_at(b.3, &mut 0);
                 let at = api.to_lonlat(p.0, p.1);
-                println!("  {:.1} px at {:.5}, {:.5}, past an end, still, turns, opening: {:?}", b.0, at[0], at[1], b.1);
+                println!("  {:.1} px at {:.5}, {:.5}, past an end, still, turns: {:?}", b.0, at[0], at[1], b.1);
             }
         }
     }
     let midtown = api.from_lonlat(-73.985, 40.755);
     let near = |o: &Overlap| (o.at.0 - midtown[0]).hypot(o.at.1 - midtown[1]) < 9000.0 * merc_k(midtown[1]);
-    for zoom in [14.0, 15.0, 16.0] {
+    for zoom in [14.0, 15.0, 15.8] {
         let [_, before, after] = [("its own track", &still), ("Line's slots", &in_lines), ("riders' slots", &traffic)].map(|(what, d)| {
             let over = overlaps(&laid, d, zoom, OVERLAP_PX);
             let km = |v: &mut dyn Iterator<Item = &Overlap>| v.map(|o| o.len_m).sum::<f64>() / 1000.0;
             let all = km(&mut over.iter());
             println!("COVERED z{zoom}, {what}: {all:.1} km, {:.1} km near Midtown", km(&mut over.iter().filter(|o| near(o))));
-            for look in [Look::Settled, Look::OtherOrder, Look::OneZoom, Look::Easing, Look::Own, Look::Apart] {
+            for look in [Look::Settled, Look::OtherOrder, Look::OneZoom, Look::Easing, Look::Apart] {
                 let of = |swap: bool| over.iter().filter(move |o| o.look == look && o.crosses(zoom) == swap);
                 let most = |swap: bool| of(swap).map(|o| o.most_px).fold(0.0, f64::max);
                 println!(
@@ -2433,7 +2301,7 @@ fn places_real_save_traffic_covers_less_in_its_own_slots() {
 // docs/ui-map.md "High-speed track and lines sharing track"
 #[test]
 #[ignore]
-fn places_nyc_table_closes_every_joint_and_eases_the_swap() {
+fn places_nyc_table_closes_every_joint() {
     let path = std::env::var("T6179_SAVE")
         .unwrap_or_else(|_| format!("{}/../T-007-real-nyc.save", env!("CARGO_MANIFEST_DIR")));
     let api = load_on_map_plane(&path);
@@ -2441,7 +2309,7 @@ fn places_nyc_table_closes_every_joint_and_eases_the_swap() {
     let laid = lay_out(&buf);
     let d = Drawn::of(&buf);
     assert_kept(&buf, &d);
-    println!("points {} -> {}", (buf.len() - 1 - buf[0] as usize * LINE_STRIDE) / LINE_PT_STRIDE, d.places.len() / 22);
+    println!("points {} -> {}", (buf.len() - 1 - buf[0] as usize * LINE_STRIDE) / LINE_PT_STRIDE, d.places.len() / STRIDE);
 
     let woodside = api.from_lonlat(-73.9012, 40.745);
     let (mut near, mut wide, mut apart, mut moved, mut loose) = (0, 0, 0, 0, 0);
@@ -2456,7 +2324,7 @@ fn places_nyc_table_closes_every_joint_and_eases_the_swap() {
             shift = shift.max((p.0 - a.own.0).hypot(p.1 - a.own.1) * px_per_unit(zoom));
             wide += usize::from(over > 0.05);
             if over > worst.0 {
-                worst = (over, format!("z{zoom:.2} line {} at {:?} and {:?}", laid.tracks.strokes[a.stroke].real_line, a.own, b.own));
+                worst = (over, format!("z{zoom:.2} line {} at {:?} and {:?}", laid.tracks.strokes[a.stroke].line, a.own, b.own));
             }
         }
         apart += usize::from((a.own.0 - b.own.0).hypot(a.own.1 - b.own.1) > 0.01);
@@ -2507,34 +2375,8 @@ fn places_nyc_table_closes_every_joint_and_eases_the_swap() {
     });
     println!("strokes the easing folds back: {} of {}", folds.count(), laid.tracks.strokes.len());
 
-    // Steps over 4 px along a line at zooms where bundles open, with the swap zoom eased and as the bundles have it.
-    let placed = places::table::places(&laid, &[places::table::View::line(&laid)]);
-    let mut steps = [0usize; 2];
-    for (c, stored) in placed.views[0].stored.iter().enumerate().filter(|x| !x.1.is_empty()) {
-        let raw = places::table::raw_swaps(&laid, c);
-        for (n, swaps) in steps.iter_mut().zip([&placed.swap[c], &raw]) {
-            for zoom in [15.8, 16.0, 16.2, 16.4, 16.6] {
-                let at = |i: usize| {
-                    let (z, v) = (swaps[i], &stored[i]);
-                    let (k, f) = between_keys(&[15.0, z - 0.1, z + 0.1, 17.2], zoom);
-                    let unit = widths_for(zoom).line_px / 1024.0;
-                    [4, 5].map(|q| (f64::from(v[q + 2 * k]) * (1.0 - f) + f64::from(v[q + 2 * k + 2]) * f) * unit)
-                };
-                *n += (1..stored.len())
-                    .filter(|&i| {
-                        let (a, b) = (at(i - 1), at(i));
-                        (a[0] - b[0]).hypot(a[1] - b[1]) > 4.0
-                    })
-                    .count();
-            }
-        }
-    }
-    println!("steps over 4 px: {} with the swap zoom eased, {} without", steps[0], steps[1]);
     assert_eq!(wide, 0, "worst {:.3} px, {}", worst.0, worst.1);
-    if std::env::var("T6179_SAVE").is_err() {
-        assert!(near > 0);
-        assert!(steps[0] < steps[1]);
-    }
+    assert!(near > 0 || std::env::var("T6179_SAVE").is_ok());
 }
 
 // docs/ui-map.md "High-speed track and lines sharing track"
@@ -2589,11 +2431,117 @@ fn places_warsaw_line_between_another_ones_tracks_is_beside_it() {
     let at = api.from_lonlat(20.9871, 52.1803);
     let near = |x: f64, y: f64| (x - at[0]).hypot(y - at[1]) < 300.0 * merc_k(at[1]);
     for line in [5, 6] {
-        let passes = laid.tracks.chains.iter().any(|c| c.real_line == line && c.x.iter().zip(&c.y).any(|(&x, &y)| near(x, y)));
+        let passes = laid.tracks.chains.iter().any(|c| c.line == line && c.x.iter().zip(&c.y).any(|(&x, &y)| near(x, y)));
         assert!(passes, "line {line} passes here");
     }
     let over: Vec<_> = overlaps(&laid, &d, 15.0, OVERLAP_PX).into_iter().filter(|o| o.lines == [5, 6] && near(o.at.0, o.at.1)).collect();
     assert!(over.is_empty(), "one hides the other: {over:?}");
+}
+
+/// Every pass of row `i` over `x` as drawn: its `y` in px.
+fn drawn_over(d: &Drawn, i: usize, x: f64, zoom: f64) -> Vec<f64> {
+    let row: Vec<usize> = d.points(i).collect();
+    row.windows(2)
+        .filter(|w| (d.point(w[0])[0] <= x) != (d.point(w[1])[0] <= x))
+        .map(|w| {
+            let [a, b] = [w[0], w[1]].map(|p| (d.point(p)[0], d.at(p, zoom).1 * px_per_unit(zoom)));
+            a.1 + (b.1 - a.1) * (x - a.0) / (b.0 - a.0)
+        })
+        .collect()
+}
+
+/// Line by line (1 first), `rows` draws every pass over each of `at` in one slot, and the lines a slot apart.
+fn assert_one_slot_each(rows: &[(u32, u32, &[(f64, f64, f64)])], at: &[f64], passes: &[usize]) {
+    let buf = pack_rows(rows);
+    assert_order_and_dir_invariant(&buf, 15.0);
+    let d = Drawn::of(&buf);
+    for zoom in closed_zooms() {
+        for &x in at {
+            let mut slots: Vec<f64> = Vec::new();
+            for (line, &n) in passes.iter().enumerate() {
+                let of_line = (0..rows.len()).filter(|&i| rows[i].0 as usize == line + 1);
+                let ys: Vec<f64> = of_line.flat_map(|i| drawn_over(&d, i, x, zoom)).collect();
+                assert_eq!(ys.len(), n, "line {} passes {x} m", line + 1);
+                assert!(ys.iter().all(|y| (y - ys[0]).abs() < 0.25), "z{zoom:.2} at {x} m: line {} is drawn at {ys:?}", line + 1);
+                slots.push(ys[0]);
+            }
+            slots.sort_by(f64::total_cmp);
+            for w in slots.windows(2) {
+                assert!((w[1] - w[0] - slot_w_px_for(zoom)).abs() < 0.25, "z{zoom:.2} at {x} m: lines at {slots:?}");
+            }
+        }
+    }
+}
+
+// docs/ui-map.md "High-speed track and lines sharing track"
+#[test]
+fn places_line_with_tracks_either_side_of_another_has_one_slot() {
+    // Line 1's two tracks run either side of line 2's, then part for good.
+    let parting = |way: f64| -> Vec<(f64, f64, f64)> {
+        (-20..=60).map(|i| f64::from(i) * 50.0).map(|x| (x, way * (4.0 + 0.6 * (x - 2000.0).max(0.0)), 0.0)).collect()
+    };
+    let (north, south) = (parting(1.0), parting(-1.0));
+    let between: Vec<(f64, f64, f64)> = (-20..=60).map(|i| (f64::from(i) * 50.0, 0.0, 0.0)).collect();
+    assert_one_slot_each(&[(1, 0, &north), (1, 0, &south), (2, 0, &between)], &[0.0, 500.0, 1000.0], &[2, 1]);
+
+    // Two lines, each with a track between the other's two.
+    let rows = [0.0, 4.0, 8.0, 12.0].map(straight);
+    let both = [(1, 0, &rows[0][..]), (2, 0, &rows[1][..]), (1, 0, &rows[2][..]), (2, 0, &rows[3][..])];
+    assert_one_slot_each(&both, &[500.0, 1000.0, 1500.0], &[2, 2]);
+}
+
+/// As line 31 at Hoboken: line 2 comes in beside lines 1 and 3, which begin at `from` and end at `to`, turns in a tight
+/// loop and goes back.
+fn assert_loop_has_one_slot(from: f64, to: f64) {
+    let leg = |y: f64| (0..=50).map(move |i| (f64::from(i) * 50.0 - 1500.0, y, 0.0));
+    let turn = |a: i32, b: i32| {
+        (a..=b).map(|i| f64::from(i) * std::f64::consts::PI / 12.0).map(|r| (1000.0 + 6.0 * r.sin(), 10.0 - 6.0 * r.cos(), 0.0))
+    };
+    let out: Vec<_> = leg(4.0).chain(turn(1, 6)).collect();
+    let back: Vec<_> = turn(6, 11).chain(leg(16.0).rev()).collect();
+    let whole: Vec<_> = out.iter().chain(&back[1..]).copied().collect();
+    let through = |y: f64| -> Vec<(f64, f64, f64)> { (0..=100).map(|i| (from + (to - from) * f64::from(i) / 100.0, y, 0.0)).collect() };
+    let (one, three) = (through(0.0), through(-4.0));
+    // Clear of where line 2 joins and leaves at zoom 13.
+    let at = [-700.0, -250.0, 200.0];
+    assert_one_slot_each(&[(1, 0, &one), (2, 0, &whole), (3, 0, &three)], &at, &[1, 2, 1]);
+    assert_one_slot_each(&[(1, 0, &one), (2, 0, &out), (2, 0, &back), (3, 0, &three)], &at, &[1, 2, 1]);
+}
+
+// docs/ui-map.md "High-speed track and lines sharing track"
+#[test]
+fn places_track_that_comes_back_beside_itself_has_one_slot() {
+    assert_loop_has_one_slot(-5000.0, 5000.0);
+}
+
+// docs/ui-map.md "High-speed track and lines sharing track"
+#[test]
+fn places_leading_track_that_comes_back_beside_itself_has_one_slot() {
+    // Both legs make line 2's track the longest, so it leads the bundle.
+    assert_loop_has_one_slot(-1500.0, 1000.0);
+
+    // With legs that bend, the places along one lie elsewhere than those along the other.
+    let bend = |off: f64| -> Vec<(f64, f64, f64)> {
+        let r = 900.0 + off;
+        (0..=90).map(|i| f64::from(i) / 60.0).map(|a| (r * a.sin(), 900.0 - r * a.cos(), 0.0)).collect()
+    };
+    let (inner, outer) = (bend(-4.0), bend(-16.0));
+    let whole: Vec<_> = inner.iter().chain(outer.iter().rev()).copied().collect();
+    let buf = pack_rows(&[(1, 0, &bend(0.0)), (2, 0, &whole), (3, 0, &bend(4.0))]);
+    let laid = lay_out(&buf);
+    for z in &laid.zooms {
+        let c = laid.tracks.chains.iter().position(|c| c.line == 2).unwrap();
+        let owners = &z.res.owners;
+        let at = owners.base[c]..owners.base[c] + owners.len[c];
+        let (owner, along) = (&owners.owner[at.clone()], &owners.own_s[at]);
+        // (Around the turn the bundle's middle cuts the corner, so its places lie closer than the track's metres.)
+        let from_turn_m = |i: usize| (i as f64 * owners.step_m - laid.tracks.chains[c].tot_m / 2.0).abs();
+        let legs = (1..owner.len()).filter(|&i| from_turn_m(i) * px_per_unit(z.zoom) > places::OWN_LINK_PX);
+        for i in legs.filter(|&i| owner[i] >= 0 && owner[i] == owner[i - 1]) {
+            let by = (along[i] - along[i - 1]).abs();
+            assert!(by <= 3.0 * owners.step_m, "z{}: {by:.0} m along the bundle from one place of the loop to the next, at {i}", z.zoom);
+        }
+    }
 }
 
 /// Where tracks go a bundle's way between its outermost ones and aren't in it: how many stretches, and their metres.

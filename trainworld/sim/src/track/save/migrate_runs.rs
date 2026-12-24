@@ -1,7 +1,7 @@
 //! T-5416 / T-5677: load-time migration of pre-level-72 saves from `load_table` into `line_runs`, before `keep_backs`.
 
-use crate::track::net::{EXACT_ONLY, Network, PathEntry, Pin, RoutedBack, RunStop, Runs, SavedStops, StopRules};
-use crate::track::runs::{has_unserved, serve_unserved, stops_closed};
+use crate::track::net::{EXACT_ONLY, LineData, Network, PathEntry, Pin, RoutedBack, RunStop, Runs, SavedStops, StopRules};
+use crate::track::runs::{has_unserved, serve_unserved, stops_at, stops_closed};
 
 impl Network {
     /// Derive stored `RunStop` entries for one run from its routed `stops` and `path`
@@ -97,7 +97,7 @@ impl Network {
             .copied()
             .filter(|&(st, _)| stops.windows(3).any(|w| w[1] == st) && self.one_stop_side(&saved.ones, st).is_some())
             .collect();
-        let view = SavedStops { ones, plats: saved.plats.clone(), picks: saved.picks.clone() };
+        let mut view = SavedStops { ones, plats: saved.plats.clone(), picks: saved.picks.clone() };
         let (mut runs, offered) = self.derive_legacy_runs_raw(l, pin, &view);
         if pin == Pin::Auto {
             for &(st, sd) in &view.ones {
@@ -111,6 +111,8 @@ impl Network {
         if let Some(ref b) = offered {
             // Rejecting the partner here would discard the migrated return before reload can repair it.
             if pin == Pin::Auto && has_unserved(&runs, stops) {
+                // The return makes these now, so the old one-way marks that kept it from them go.
+                view.ones.retain(|x| stops_at(&runs, x.0));
                 serve_unserved(&mut runs, stops);
             }
             let rules = StopRules { ones: &view.ones, plats: &saved.plats, vias: self.line_vias(l), line: Some(l), run: 0 };
@@ -184,6 +186,22 @@ impl Network {
         let run0 = self.derive_run_exact_stops(fwd_nodes, path, rules.for_run(0), pin, picks, back.as_ref().and_then(|b| b.path.last().copied()));
         let run1 = back.as_ref().map_or_else(Vec::new, |b| self.derive_run_exact_stops(&b.stops, &b.path, rules.for_run(1), pin, picks, path.last().copied()));
         ([run0, run1], if from_partner { back } else { None })
+    }
+
+    /// 0.4 served a middle stop on one-way track (`leg_stop`) once a round trip, by the run along its track, and stored no
+    /// mark. Mark it now, or `autofill_in` gives the other run a platform of the complex.
+    pub(crate) fn keep_leg_stops(&self, d: &mut LineData) {
+        let [first, middle @ .., last] = &d.stops[..] else { return };
+        for &st in middle.iter().filter(|&s| s != first && s != last && self.leg_stop(*s)) {
+            let own = usize::from(!self.path_serves(&d.path, st, &[]));
+            let mut kept = false;
+            for x in d.runs[own].iter_mut().filter(|x| x.node == st && x.serves == st) {
+                (x.one, kept) = (true, true);
+            }
+            if kept {
+                d.runs[1 - own].retain(|x| x.serves != st);
+            }
+        }
     }
 
     /// T-5416 / T-5677: take `load_table` and populate `line_runs` for every rail line decoded without `LRS1` (and

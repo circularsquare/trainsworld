@@ -12,7 +12,7 @@
 use super::compile::TrackId;
 use super::geom;
 use super::derived::DEntry;
-use super::net::{app_entry, path_dir, path_edge, path_part, CrossKind, Crossing, LoopKind, Network, PathEntry};
+use super::net::{app_entry, path_dir, path_edge, path_part, CrossKind, Crossing, LineSchedule, LoopKind, Network, PathEntry};
 use super::params::*;
 use super::profile::{self, Hold};
 use super::overtake::{self, Plan};
@@ -207,15 +207,14 @@ impl Capacity {
     /// `line_limits`, with `lone` false counting single track's margin for a lone train too
     /// (T-3526): the limit a second train would meet, which a line's train count is capped by.
     pub fn line_limits_lone(&self, net: &Network, lone: bool) -> Vec<[(f64, u32); SLOTS]> {
-        self.line_limits_at(net, &net.line_tph, lone)
+        self.line_limits_at(net, net.schedule(), lone)
     }
 
-    /// T-4728: `line_limits_lone` with every line's trains an hour read from `tph` instead of `net.line_tph` (the weekends'
-    /// rates, `line_tph_rest`), over this service's occupancies. A whole pass: the kept limits (`line_limits`) are the
-    /// weekdays' only.
-    pub fn line_limits_at(&self, net: &Network, tph: &[[f32; SLOTS]], lone: bool) -> Vec<[(f64, u32); SLOTS]> {
+    /// T-4728: `line_limits_lone` with every line's rates and trains read from `day` (the weekends', `weekend_limits`),
+    /// over this service's occupancies. A whole pass: the kept limits (`line_limits`) are the weekdays' only.
+    pub(crate) fn line_limits_at(&self, net: &Network, day: LineSchedule, lone: bool) -> Vec<[(f64, u32); SLOTS]> {
         let mut out = vec![[(f64::INFINITY, u32::MAX); SLOTS]; net.line_count()];
-        self.each_limit(net, tph, lone, |l, lev, most, r| {
+        self.each_limit(net, day, lone, |l, lev, most, r| {
             let b = &mut out[l as usize][lev];
             if most < b.0 {
                 *b = (most, r as u32);
@@ -226,21 +225,22 @@ impl Capacity {
 
     /// Each limiting resource `r`, for each line it can hold back and each level: `at(line, level, the most
     /// trains an hour it lets the line run with every other rate as it stands, r)`.
-    fn each_limit(&self, net: &Network, tph: &[[f32; SLOTS]], lone: bool, mut at: impl FnMut(u32, usize, f64, usize)) {
+    fn each_limit(&self, net: &Network, day: LineSchedule, lone: bool, mut at: impl FnMut(u32, usize, f64, usize)) {
         let mut own: Vec<(u32, f64, bool)> = vec![];
         for r in (0..self.res.len()).filter(|&r| self.limits(r)) {
-            self.each_limit_at(net, tph, lone, r, &mut own, &mut at);
+            self.each_limit_at(net, day, lone, r, &mut own, &mut at);
         }
     }
 
     /// `each_limit` for the limiting resource `r`; `own` is scratch.
-    fn each_limit_at(&self, net: &Network, tph: &[[f32; SLOTS]], lone: bool, r: usize, own: &mut Vec<(u32, f64, bool)>, mut at: impl FnMut(u32, usize, f64, usize)) {
+    fn each_limit_at(&self, net: &Network, day: LineSchedule, lone: bool, r: usize, own: &mut Vec<(u32, f64, bool)>, mut at: impl FnMut(u32, usize, f64, usize)) {
+        let tph = day.line_tph;
         let single = self.res[r].kind == ResKind::SingleTrack;
         for lev in net.slots() {
             own.clear();
             let on = sides(self.users_of(r), self.res[r].kind, |u| tph[u.line as usize][lev] as f64);
             for u in self.users_of(r) {
-                let occ = if lone { occ_at(net, self.users_of(r), single, u, lev) } else { u.occ } / 3600.0;
+                let occ = if lone { occ_at(day,self.users_of(r), single, u, lev) } else { u.occ } / 3600.0;
                 // held back only by a train on the other side (T-3894)
                 let caps = self.caps(r, u) && on[u.owner as usize];
                 match own.iter_mut().find(|o| o.0 == u.line) {
@@ -463,7 +463,21 @@ fn build_sections(net: &Network, lines: &LineSvcs, cand: &[u32], in_k: &dyn Fn(u
         }
     }
     let kidx = |k: u32| keys.binary_search(&k).ok().map(|i| i as u32);
-    let is_directed = |k: u32| section_directed(net, k, kidx(k).map_or(0, |i| dirs[i as usize]));
+    // T-7589: the track next to an edit's sections, which `in_k` leaves out, is held as the section kept over it is, so
+    // the edit cuts sections where the whole build does
+    let mut beside: Vec<u32> = if cap.res.is_empty() { vec![] } else {
+        occ.iter().flat_map(|o| {
+            let (segs, i) = (&lines[o.1 as usize].runs[o.2 as usize].segs, o.3 as usize);
+            [(i + segs.len() - 1) % segs.len(), (i + 1) % segs.len()].map(|j| key_of(segs[j]))
+        }).filter(|&k| kidx(k).is_none()).collect()
+    };
+    beside.sort_unstable();
+    beside.dedup();
+    let kept: Vec<Option<bool>> = beside.iter().map(|&k| cap.kept_directed(net, k)).collect();
+    let is_directed = |k: u32| match kidx(k) {
+        Some(i) => section_directed(net, k, dirs[i as usize]),
+        None => beside.binary_search(&k).ok().and_then(|i| kept[i]).unwrap_or_else(|| section_directed(net, k, 0)),
+    };
     let mut uf = Uf((0..keys.len() as u32).collect());
     for (_, ls) in running(lines, cand) {
         // a circle's runs carry on through their first stop (T-798)
@@ -478,15 +492,16 @@ fn build_sections(net: &Network, lines: &LineSvcs, cand: &[u32], in_k: &dyn Fn(u
                 if net.d_turns_back(p, q) || turn_holds(net, p) || turn_holds(net, q) {
                     continue;
                 }
-                let (Some(a), Some(b)) = (kidx(key_of(p)), kidx(key_of(q))) else { continue };
+                let Some(a) = kidx(key_of(p)) else { continue };
+                let b = kidx(key_of(q));
                 let (te, tf) = (is_directed(key_of(p)), is_directed(key_of(q)));
                 // (single track runs on through a station with no passing loop, T-3332.) Directed track
                 // runs on through a junction too where the same trains come in and go on: where double
                 // track parts into a track each way and meets again (a one-way pair, T-3565) no train
                 // joins or leaves the others, so no queue starts there; a merge or a parting changes the
                 // set, and single track stops at any junction.
-                let join = if te && tf { sig[a as usize] == sig[b as usize] } else { !parts && !te && !tf && (net.platform_len(node as u32) == 0 || net.no_passing(node as u32)) };
-                if join {
+                let join = b.filter(|&b| if te && tf { sig[a as usize] == sig[b as usize] } else { !parts && !te && !tf && (net.platform_len(node as u32) == 0 || net.no_passing(node as u32)) });
+                if let Some(b) = join {
                     uf.union(a, b);
                 } else if te && tf && net.passes_beside(q) {
                     // T-3972: where trains part onto passing tracks at a station and rejoin with the same set of users
@@ -1622,8 +1637,8 @@ fn sides(us: &[User], kind: ResKind, rate: impl Fn(&User) -> f64) -> [bool; 2] {
 /// A user's occupancy per train at a level, s. A lone train (T-3201) on single track no other line
 /// runs over has no train to keep the margin from, so it takes the track for its transit alone;
 /// with two or more trains, or another line on the track, the margin counts.
-fn occ_at(net: &Network, us: &[User], single: bool, u: &User, lev: usize) -> f64 {
-    let lone = single && net.line_trains[u.line as usize].is_some() && net.trains_most(u.line as usize, lev) <= 1 && us.iter().all(|x| x.line == u.line || net.line_tph[x.line as usize][lev] <= 0.0);
+fn occ_at(day: LineSchedule, us: &[User], single: bool, u: &User, lev: usize) -> f64 {
+    let lone = single && day.line_trains[u.line as usize].is_some() && day.trains_most(u.line as usize, lev) <= 1 && us.iter().all(|x| x.line == u.line || day.line_tph[x.line as usize][lev] <= 0.0);
     if lone { (u.occ - SINGLE_TRACK_MARGIN_S).max(0.0) } else { u.occ }
 }
 
@@ -1654,7 +1669,7 @@ fn solve_one(us: &[User], net: &Network, streams: &mut Vec<((u32, u8), f64)>, ta
             if tph <= 0.0 {
                 continue;
             }
-            load += tph * occ_at(net, us, single, u, lev);
+            load += tph * occ_at(net.schedule(), us, single, u, lev);
             trains += tph;
             // T-3526: on two-way single track a line's two directions are timetabled to meet (the
             // margin is the meeting), so they are one stream: one line alone waits for nothing until
@@ -2005,23 +2020,23 @@ impl Capacity {
 }
 
 /// Holds per (line, run, slot): track holds and extra dwell per stop, from the solved delays.
-/// With `want`, only for the lines it marks (the others come back empty).
-pub type LineHolds = [[(Vec<Hold>, Vec<f64>); SLOTS]; 2];
+/// With `want`, only for the lines it marks.
+pub type LineHolds = std::collections::BTreeMap<u32, [[(Vec<Hold>, Vec<f64>); SLOTS]; 2]>;
 
-pub fn holds(cap: &Capacity, lines: &LineSvcs) -> Vec<LineHolds> {
+pub fn holds(cap: &Capacity, lines: &LineSvcs) -> LineHolds {
     holds_for(cap, lines, None)
 }
 
-pub fn holds_for(cap: &Capacity, lines: &LineSvcs, want: Option<&[bool]>) -> Vec<LineHolds> {
+pub fn holds_for(cap: &Capacity, lines: &LineSvcs, want: Option<&[bool]>) -> LineHolds {
     holds_with(cap, &[], lines, want)
 }
 
 /// `holds_for` with the delays `probe` gave for the resources `moved` in place of the capacity's own.
-pub fn holds_with(cap: &Capacity, moved: &[(u32, [f64; SLOTS])], lines: &LineSvcs, want: Option<&[bool]>) -> Vec<LineHolds> {
+pub fn holds_with(cap: &Capacity, moved: &[(u32, [f64; SLOTS])], lines: &LineSvcs, want: Option<&[bool]>) -> LineHolds {
     let delay_of = |r: usize| moved.binary_search_by_key(&(r as u32), |m| m.0).map_or(&cap.delay[r], |k| &moved[k].1);
     let wanted = |l: usize| want.map_or(true, |w| w.get(l).copied().unwrap_or(false));
-    let mut out: Vec<LineHolds> = lines.iter().enumerate().map(|(l, ls)| {
-        std::array::from_fn(|r| std::array::from_fn(|s| (vec![], if wanted(l) && cap.worked[s] { vec![0.0; ls.runs[r].stop_s.len()] } else { vec![] })))
+    let mut out: LineHolds = lines.iter().enumerate().filter(|x| wanted(x.0)).map(|(l, ls)| {
+        (l as u32, std::array::from_fn(|r| std::array::from_fn(|s| (vec![], if cap.worked[s] { vec![0.0; ls.runs[r].stop_s.len()] } else { vec![] }))))
     }).collect();
     // T-4444: only the resources of the lines wanted, in resource order, so the holds come out in the same order
     let some: Option<Vec<u32>> = want.map(|w| cap.resources_of_lines((0..w.len() as u32).filter(|&l| w[l as usize]), true));
@@ -2033,7 +2048,7 @@ pub fn holds_with(cap: &Capacity, moved: &[(u32, [f64; SLOTS])], lines: &LineSvc
             if !wanted(line as usize) { continue; }
             for u in cap.users_of(r).iter().filter(|u| u.owner) {
                 for lev in (0..SLOTS).filter(|&s| cap.worked[s] && delay[s] > 0.0) {
-                    out[u.line as usize][u.run as usize][lev].0.push(Hold { s: u.at, delay: delay[lev], span: (u.occ - u.at).max(0.0) });
+                    out.get_mut(&u.line).unwrap()[u.run as usize][lev].0.push(Hold { s: u.at, delay: delay[lev], span: (u.occ - u.at).max(0.0) });
                 }
             }
             continue;
@@ -2045,10 +2060,10 @@ pub fn holds_with(cap: &Capacity, moved: &[(u32, [f64; SLOTS])], lines: &LineSvc
                 if is_term {
                     td.push((u.line, u.run, cap.res[r].node, lev, u.at, d));
                 } else if u.stop >= 0 {
-                    out[u.line as usize][u.run as usize][lev].1[u.stop as usize] += d;
+                    out.get_mut(&u.line).unwrap()[u.run as usize][lev].1[u.stop as usize] += d;
                 } else {
                     let span = if u.end > 0.0 { (u.end as f64 - u.at).max(0.0) } else { 0.0 };
-                    out[u.line as usize][u.run as usize][lev].0.push(Hold { s: u.at, delay: d, span });
+                    out.get_mut(&u.line).unwrap()[u.run as usize][lev].0.push(Hold { s: u.at, delay: d, span });
                 }
             }
         }
@@ -2056,9 +2071,9 @@ pub fn holds_with(cap: &Capacity, moved: &[(u32, [f64; SLOTS])], lines: &LineSvc
     td.sort_unstable_by_key(|x| (x.0, x.1, x.2, x.3, x.4.to_bits()));
     for g in td.chunk_by(|a, b| (a.0, a.1, a.2, a.3, a.4.to_bits()) == (b.0, b.1, b.2, b.3, b.4.to_bits())) {
         let best = g.iter().max_by(|a, b| a.5.total_cmp(&b.5)).unwrap();
-        out[best.0 as usize][best.1 as usize][best.3].0.push(Hold { s: best.4, delay: best.5, span: 0.0 });
+        out.get_mut(&best.0).unwrap()[best.1 as usize][best.3].0.push(Hold { s: best.4, delay: best.5, span: 0.0 });
     }
-    for l in &mut out { for r in l { for lev in r { lev.0.sort_by(|a, b| a.s.total_cmp(&b.s).then(a.delay.total_cmp(&b.delay))); } } }
+    for l in out.values_mut() { for r in l { for lev in r { lev.0.sort_by(|a, b| a.s.total_cmp(&b.s).then(a.delay.total_cmp(&b.delay))); } } }
     out
 }
 

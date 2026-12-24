@@ -4,7 +4,8 @@ import { capitalise, price, toShown } from "./format";
 import { t, tDurationMin, tNumber, type MessageKey } from "../i18n";
 import { purposeWords, type PurposeFilter } from "./purposes";
 import type { TripLeg } from "./trip";
-import { wholePeople } from "./trip";
+import { wholePeople } from "./ridden";
+import { lineVehicle } from "./world";
 
 /** `v` to a fixed number of decimals in the language's digits, with no thousands separator (these are
  * minutes and weights, never counts). */
@@ -49,6 +50,9 @@ export const minFix1 = (m: number): string => (m >= 59.95 ? tDurationMin(m) : t(
 
 /** T-2215: a trip between two land parts no road joins (T-2214) has no car and no walk. */
 export const noRoad = (): string => t("tripText.noRoad");
+
+/** T-5906: under a route nobody takes; `only`: no car and no plane joins the two places, so its cost is why. */
+export const nobodyRides = (only: boolean): string => t(only ? "marketTrip.cutOff" : "tripText.nobodyRides");
 
 const weight = (v: number) => fixed(v, 0, 2);
 
@@ -141,12 +145,11 @@ export const tripWords = (f: PurposeFilter): string => t("tripText.tripsWords", 
 export const tripsAmount = (amount: string, n: number, f: PurposeFilter): string =>
   t("tripText.tripsAmount", { kind: kind(f), words: f === "all" ? "" : purposeWords(f), amount, count: Math.round(n) });
 
-/** The hover of a ride in a route: its wait, its ride and its stops, in minutes to one decimal. `row`
- * is the line's stats (its bus row, a ferry's too, or its tram flag), `full` the wait for a train with room (T-842), `late` the
- * extra felt wait of trips starting when no train is due for hours; both 0 where the panel gives
- * neither. */
-export function rideTip(l: TripLeg, st: { bus?: { ferry?: unknown }; tram?: boolean } | undefined, full = 0, late = 0): string {
-  const bus = !st ? false : st.bus ? (st.bus.ferry ? "boat" : true) : st.tram ? "tram" : false;
+/** The hover of a ride in a route: its wait, its ride and its stops, in minutes to one decimal. `full`
+ * is the wait for a train with room (T-842), `late` the extra felt wait of trips starting when no train is due for
+ * hours; both 0 where the panel gives neither. */
+export function rideTip(l: TripLeg, full = 0, late = 0): string {
+  const vehicle = lineVehicle(l.line), bus = vehicle === "bus" || vehicle;
   const v = { bus, wait: minFix1(l.waitMin - full), full: full >= 0.05, fullMin: minFix1(full), ride: minFix1(l.min), stops: l.stops };
   return t(l.plannedFrom ? "tripText.rideTipPlanned" : "tripText.rideTip", v) + (late >= 0.05 ? t("tripText.rideTipLate", { bus, min: minFix1(late) }) : "");
 }

@@ -1,5 +1,23 @@
 use super::*;
 
+// docs/ui-panels.md "Save update card"
+#[test]
+fn t7493_a_load_reports_longer_routes_and_big_train_losses() {
+    let len = |out, back| LineNote { len: [out, back], ..Default::default() };
+    let longer = |was: [Option<f64>; 2], now: [Option<f64>; 2]| len(was[0], was[1]).longer(&len(now[0], now[1]));
+    assert!(!longer([Some(1000.0); 2], [Some(1050.0); 2]), "exactly 5%");
+    assert!(longer([Some(1000.0); 2], [Some(1051.0), Some(1000.0)]));
+    assert!(longer([Some(1000.0); 2], [Some(1000.0), Some(1051.0)]), "the return alone");
+    assert!(!longer([Some(1000.0), None], [Some(1000.0), Some(2000.0)]), "the save had no return to compare");
+
+    let rows = |rows: &[(u32, f32)]| LineNote { rows: rows.to_vec(), ..Default::default() };
+    let lost = |was, now| rows(&[(2, 1.0), was]).lost_trains(&rows(&[(2, 1.0), now]));
+    assert!(lost((4, 12.0), (1, 3.0)));
+    assert!(!lost((3, 12.0), (1, 4.0)), "only 2 lost");
+    assert!(!lost((10, 12.0), (5, 6.0)), "exactly half");
+    assert!(!lost((10, 12.0), (4, 12.0)), "the same service with fewer trains");
+}
+
 #[test]
 fn restoring_a_stop_edit_skips_construction_pricing() {
     use crate::track::{overtake::tests::shinkansen, scans};
@@ -147,20 +165,48 @@ mod circle_tests {
     use super::*;
     use crate::track::overtake::tests::{set_passing, shinkansen};
 
-    fn weekend_express() -> (TrackWorld, u32) {
+    /// The world, its local and its express.
+    fn weekend_express() -> (TrackWorld, u32, u32) {
         let (mut w, _, local, express) = shinkansen();
         for (id, count) in [(local, 10), (express, 12)] {
             w.apply(Op::AutoTrains { id, auto: None, trains: Some([count; 3]) }).unwrap();
         }
         w.apply(Op::Weekend { id: local, weekend: Weekend { share: 50, ..Weekend::default() } }).unwrap();
-        (w, express)
+        (w, local, express)
+    }
+
+    /// T-7517: a split and a join only renumber the lines through them; a line the same edit changes is rerouted.
+    #[test]
+    fn a_renumbered_line_is_not_rerouted() {
+        let (mut w, local, express) = weekend_express();
+        let edge = w.net.line_path(express).iter().map(|&p| crate::track::net::path_edge(p)).max_by(|&a, &b| w.net.edge_len[a as usize].total_cmp(&w.net.edge_len[b as usize])).unwrap();
+        let s = w.net.edge_len[edge as usize] / 2.0;
+        let (node, new_edge) = (w.net.alloc_node(), w.net.alloc_edge());
+        let split = Op::Split { edge, s, node, new_edge };
+        let mut cut = weekend_express().0;
+        // (applied raw to read what it marks, so left underived; the split below is checked as an edit)
+        cut.allow_invariant_breaks();
+        cut.net.touch.route_lines.clear();
+        cut.apply_raw(split.clone()).unwrap();
+        assert_eq!(cut.net.touch.route_lines, [0; 0]);
+        w.apply(split).unwrap();
+        assert!(w.net.line_path(express).iter().any(|&p| crate::track::net::path_edge(p) == new_edge));
+        let (mut ops, _) = w.unjoin_near(edge, s - 1.0, 2.0).expect("the halves join");
+        let mut slower = crate::track::world::ops::last_line(&ops, local).cloned().flatten().expect("the join carries both lines");
+        slower.dwell_s += 10.0;
+        ops.push(Op::Line { id: local, data: Some(slower) });
+        w.allow_invariant_breaks();
+        w.net.touch.route_lines.clear();
+        w.apply_raw(Op::Batch(ops)).unwrap();
+        assert!(!w.net.edge_ok(new_edge));
+        assert_eq!(w.net.touch.route_lines, [local]);
     }
 
     #[test]
     fn a_stale_saved_weekend_rate_is_settled_at_load() {
         use crate::track::save::{decode, encode};
         let reload = |w: &TrackWorld| TrackWorld::new(decode(&encode(&w.net)).unwrap());
-        let (mut w, express) = weekend_express();
+        let (mut w, local, express) = weekend_express();
         let back = reload(&w);
         assert!(back.svc_rest.is_none());
         assert!(back.stale_weekend_lines().is_empty());
@@ -171,7 +217,8 @@ mod circle_tests {
         }
         let l = express as usize;
         for rate in &mut w.net.line_tph_rest[l] { *rate *= 2.0; }
-        assert_eq!(w.stale_weekend_lines(), [express]);
+        // the local shares the track the express now overfills
+        assert_eq!(w.stale_weekend_lines(), [local, express]);
         let back = reload(&w);
         back.assert_weekend_fleet(l, back.svc.ref_day_row(l, WEEKEND), 12);
         assert!(reload(&back).svc_rest.is_none(), "a repaired save settles only once");
@@ -180,7 +227,7 @@ mod circle_tests {
     #[test]
     fn saved_weekend_holds_and_swings_load_without_a_weekend_settle() {
         use crate::track::save::{decode, encode};
-        let (mut w, express) = weekend_express();
+        let (mut w, local, express) = weekend_express();
         let l = express as usize;
         let trip = w.svc.lines[l].round_trip;
         // A cycle stopped outside the swing bounds with a different end wait.
@@ -195,12 +242,12 @@ mod circle_tests {
             assert_eq!(back.net.line_tph_rest[l][lev].to_bits(), w.net.line_tph_rest[l][lev].to_bits());
         }
         w.net.line_tph_rest[l][HIGH] *= 2.0;
-        assert_eq!(w.stale_weekend_lines(), [express], "a hold covers only its saved rate");
+        assert_eq!(w.stale_weekend_lines(), [local, express], "a hold covers only its saved rate");
     }
 
     #[test]
     fn a_count_line_runs_its_trains_on_weekends() {
-        let (w, express) = weekend_express();
+        let (w, _, express) = weekend_express();
         let l = express as usize;
         let week = &w.svc.lines[l];
         let rest = &w.service_for(true).lines[l];

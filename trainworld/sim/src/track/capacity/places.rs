@@ -170,6 +170,15 @@ impl Capacity {
         v
     }
 
+    /// Whether the section over derived edge `k` is held one way (`throat::section_directed`: a section's keys are all
+    /// alike in it); None where no section is over it.
+    pub(super) fn kept_directed(&self, net: &Network, k: u32) -> Option<bool> {
+        self.resources_at(&[net.d_piece(k)], &[]).into_iter().map(|r| r as usize).find_map(|r| match self.tag[r] {
+            Tag::Section { first, count } if self.keys[first as usize..(first + count) as usize].contains(&k) => Some(self.res[r].kind == ResKind::Section),
+            _ => None,
+        })
+    }
+
     /// Every resource any of `lines` is a user of, sorted, each once. With `with_tagged`, also the following losses
     /// and waits tagged with one of them.
     pub fn resources_of_lines(&self, lines: impl Iterator<Item = u32>, with_tagged: bool) -> Vec<u32> {
@@ -187,11 +196,6 @@ impl Capacity {
         v.sort_unstable();
         v.dedup();
         v
-    }
-
-    /// How full resource `r` is per slot on the rates in `net.line_tph`, which need not be those `rho` was solved on.
-    pub(crate) fn rho_on(&self, net: &Network, r: usize) -> [f64; SLOTS] {
-        solve_one(self.users_of(r), net, &mut vec![], self.tag[r], self.res[r].kind, &self.plans[r]).0
     }
 
     /// What `read` answers about `lines` from the resources they use (T-7313: a question about some lines reads no
@@ -275,8 +279,9 @@ pub(crate) fn update_is_whole(w: &mut super::super::world::TrackWorld, moved: &[
     let (ha, hb) = (super::holds(&w.svc.cap, &w.svc.lines), super::holds(&whole, &w.svc.lines));
     assert!(ha == hb, "holds differ");
     let some = super::holds_for(&w.svc.cap, &w.svc.lines, Some(&affected));
-    for l in (0..w.svc.lines.len()).filter(|&l| affected[l]) {
-        assert!(some[l] == hb[l], "holds_for differs for line {l}");
+    assert!(some.keys().map(|&l| l as usize).eq((0..w.svc.lines.len()).filter(|&l| affected[l])), "holds_for gives the marked lines only");
+    for (l, h) in &some {
+        assert!(*h == hb[l], "holds_for differs for line {l}");
     }
     (took, edges.len(), nodes.len())
 }

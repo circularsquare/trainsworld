@@ -455,8 +455,12 @@ Track, station, turnback and line-routing rules: `docs/track-rules.md` wins wher
   station's name in every building, so they load with none (T-3750).
 - **Old saves and turnbacks**. The game tries to repair every 0.4 rail line that fails today's checks.
   It first tries real crossovers for free. Where a train reversed partway onto the other track, the game
-  looks for a crossover on track the line already runs over.
-  A working real turn stays even if it runs slowly. A line still without a cycle loads broken, as it would in a new game.
+  looks for a crossover on track the line already runs over. A line that finds none is tried once more after the
+  save's track joins are converted, and may then get a crossover anywhere an edit would lay one, or at a bare track end where it reverses partway.
+  A working real turn stays even if it runs slowly. A line still without a cycle loads broken, as it would in a new game,
+  except a loop set both ways whose track goes around only one way, which is set One way (E26).
+  0.4 served a middle stop on one-way track once a round trip and stored no mark, so it loads as a one-way stop on the
+  run along its track.
   Lines from a save before full cycles that turn back more than 450 m past
   their last stop get the crossover an edit would lay (R80).
   The [save update card](ui-panels.md#save-update-card) shows the results of the load's repairs once.
@@ -1573,37 +1577,37 @@ expresses.
 
 #### Capacity limits in the clock worker
 
-**No resource carries more trains than its capacity** (T-517). Whole-line fleets are cut to fit:
-on every resource `rho` stops at 100%. Where the lines a resource carries want more, each line's rate is scaled down
-in proportion to the rate its fleet would give, until the first resource it uses is full
-(progressive filling, `Capacity::fill`). The trains that do not fit wait at the ends of the line
-(the hand-over below sends them out of service), so a fleet past capacity buys no shorter headway
-and no rider waits longer than at 100%. So the shortest headway a line can have is its fullest
-resource's `s`, 1m47s on track at 80 km/h. A count level held this way counts as settled, so
-an edit elsewhere leaves it to the bit, except past full on single track only that line runs over:
-only its own rate can do that (a lone train's, which keeps no margin, when a second comes), so it is
-cut to the stretch (T-3526). Nor is a line the edit changed at a level where it ran no trains before
-(a new line, one given trains there): no fill has given it a share, so it
-steps with the lines already filling the track until its rate moves less than 0.01 trains an hour
-a round, on weekdays and weekends alike, and takes its share at the edit rather than 0 until some later
-edit nearby (T-3482). A line the edit gives other trains or another headway at a level, on full track
-there or with a fleet that would fill it, takes its share at the edit too (T-3655): it, every line on
-full track with it and every line on full track with those in turn run the rate their fleets would
-give over their round trips as they stand, and one fill cuts them together, the other lines keeping
-their rates; so the share follows the fleets on that track, the same share at the same fleets
-whichever way edits that re-share came, not the rates the lines had. As round trips move with the new rates,
-a line left off its fleet by more than 0.1% of it (at most 0.05 trains) and not held, and any line
-on track the share filled, joins them and the fill is made again, up to 8 times, each line aiming
-by the secant of its last two passes. Then a line over its fleet is taken just under it (which only
-shortens round trips), and one up to 0.05 trains under it is left there, as a line whose round
-trip swings is (T-1283), or up to 0.5 trains where its shortfall turned 3 times in the passes with
-its rate within 0.2% of the last (a round trip that jumps as a hold comes and goes has no rate that
-fits it): its trains wait that much longer at
-the ends, rather than every line of the level being stepped for it. An edit the game makes for the
-player shares out only where it leaves a line fewer trains than its rate runs: a held line lowered to
-what it runs plus one keeps the rate it had.
-A headway line and a train count line give way by this one rule: each keeps the headway or count the
-player set and runs less often, in proportion to the rate it wants (T-7203).
+**No resource carries more trains than its capacity** (T-517): `rho` stops at 100% on every one.
+**Full track is first come, first served** (T-7517). A line keeps the trains an hour it ran just before the edit, and only
+the room left goes to what an edit asks past that (`Capacity::fill` with the rates of before, `FirstCome`). So a new line, one
+given more trains or one rerouted onto full track takes nothing from the lines there, and what a line stops running is free for the next edit
+that asks. Nothing extra is saved: the saved rates are each line's place, and a load sets every line to what it runs (weekends too:
+`stale_weekend_lines`). A save with no settled rates starts every line level.
+- **Room that shrinks** (a track edit that lowers a limit, exact daily trains added there, a save made when the track carried more) cuts every line
+  on it by the same percent. A line cut further somewhere else leaves the rest of its share to the others. After the cut, what a line got is
+  its place, so the last train of a line set by count, which may wait, takes nothing from the others.
+- **Lines that start in one edit** (constructed together, or put on headways or counts together) share what is left by the
+  same percent of what they ask.
+- **A line whose stops, route or run times the edit changed** starts over with the room left. One whose track was only
+  split under it has not moved.
+- **Exact daily timetables** are never cut.
+- Track 99.99% full (`FULL_RHO`) has no room.
+
+**The boxes hold what runs.** After the settle, each row of a line the edit set, and of one it cut below what it ran, is set to what the
+full track gives it (`TrackWorld::snap_once`): its headway to the one it runs, rounded up to 5 s (1 s under a minute), its trains to the whole
+trains that takes. The last of those may wait at the ends for part of its round trip. A row that ran no trains gets its first
+only where there is room for one every 4 hours. A row that ran keeps at least one, however slow, on a load too. A row over several slots takes its fullest, so it keeps one headway all through. The weekends do the same on
+their own rates. A line not on full track keeps what is set, and so does a blueprint until it is constructed. Changing how a line is set (counts or
+headways) buys and sells no train.
+
+A count level held this way counts as settled, so an edit elsewhere leaves it to the bit, except past full on single track only that
+line runs over: only its own rate can do that (a lone train's, which keeps no margin, when a second comes), so it is
+cut to the stretch (T-3526). Nor is a line the edit changed that ran nothing at that level before, or one still under what it
+ran: it steps with the lines already filling the track until its rate moves less than 0.01 trains an hour
+a round (T-3482). The settle's trial step, which finds how round trips answer to 1% more trains, starts every line level.
+Every settle, weekdays or weekends, starts by cutting the lines on over-full track to what it carries by the same rule
+(T-7499, `TrackWorld::cut_to_capacity`), before a headway line's trains are
+counted: the queue of over-full track would lengthen its round trip and give it trains that can't run.
 
 **Settled in the clock worker before demand runs.** Whole-line train allocations derive their
 frequencies from capacity-adjusted round trips with a bounded, damped solve on edits (T-104).
@@ -1718,15 +1722,16 @@ line panel's round-trip split, waiting at busy track among it: [ui-inspectors.md
   repeats count once (`distinct_stops` in
   `sim/src/track/wasm/lines.rs`), so taking out a loop's only middle stop leaves a one-stop line.
 - **Per-direction stops and smart allocation** (T-3348 stage 1, T-3960, T-5674; `runs::autofill`,
-  `perdir.rs` `serving_station`): a line stops at a station, and each run stops at the platform on its own track.
+  `perdir.rs` `serving_members`): a line stops at a station, and each run stops at the platform on its own track.
   One click makes a two-way stop: where a stop between the ends serves one way only (a one-track station on double
   track, or a station on one-way track, below) `autofill` lists, for the run going the other way, the nearest station of the
   stop's complex whose platform its trains pass on their own track running roughly its way (within 60 degrees), that
-  is no stop of the line and no other stop's stand-in (`serving_station`). So a click on either leg of a split takes
-  the other leg's station in the complex for the other way; where no station of the complex serves that way, that run
-  passes the station. A run stops at its own station wherever that station serves its way, where that makes its round
+  is no other stop's stand-in. So a click on either leg of a split takes
+  the other leg's station in the complex for the other way; where no station of the complex serves that way, or the line
+  already lists one that does, that run passes the station. A run has to pass only the stops it makes itself: one only the
+  other run makes may lie on track it never takes (`match_rows`). A run stops at its own station wherever that station serves its way, where that makes its round
   trip no slower. Otherwise it keeps its stand-in while that station is still in the complex, still serves the way and is no
-  other stop's stand-in, else it takes the nearest one that is. A re-split takes effect only where the line then routes
+  other stop's stand-in, else it is filled as above. A re-split takes effect only where the line then routes
   on existing track, its new route splits it the same way, and its round trip is no slower than with the runs it has;
   otherwise the line keeps its runs and route. Which run takes such a station is read from the line's quickest round
   trip through its other stops (`autofill`), never from a route stop to stop, ties to the way out, as for any clicked stop (D4). Lines re-split on an edit touching their
@@ -1751,6 +1756,11 @@ line panel's round-trip split, waiting at busy track among it: [ui-inspectors.md
   that run passes it; the other run goes by on its own track, neither turning back nor looping to reach it. The cycle router
   places stations on one-way track in the run that can serve them (`runs.rs` `autofill_in`, `net/cycle.rs` `route_cycle`). The other run keeps the stop in its per-stop arrays as a pass (`run.pass`,
   `Run::away`; placed at its path's node nearest the station; no dwell, no riders, no departures there).
+  An edit to the stops, waypoints or one-way stops of a line that was running when the edit began routes it as
+  `View::AsBuilt`, its previews and offers included, unless a stop, picked platform or waypoint is blueprint (then
+  `View::Planned`). A new line runs, and so keeps to built track even beside quicker blueprint track, once its first two
+  stops are on built track. Its own blueprint crossovers count as built: those it runs over, and those the
+  edit lays (`Network::edit_from`, `EditFrom::see`, `Laid::see`; T-7352).
   For stop edits eligible under R77, `commit_line_in` compares the edit with up to three
   orders from `quickest_runs`. The hop table ranks moves near the edit and then across the line.
   It can miss a shortcut that needs a new crossover. Only a routed improvement greater than 0.001 s wins.
@@ -1772,12 +1782,18 @@ line panel's round-trip split, waiting at busy track among it: [ui-inspectors.md
   way only, at any plain station through which track runs both ways (not a station on one-way track, which is one already,
   nor one with its platform on one track). It is served once a round trip as a station on one-way track is (routing, passes,
   half dots, departures), by the run arriving by the side it keeps (its port side); the other run passes through it
-  without stopping or keeps to other track. Its way is the one with the quicker round trip, ties broken as for any
-  clicked stop (after the last stop, then closest stops, then run 0; D4). No later edit changes its way. A shift-click on a station on
+  without stopping or keeps to other track. Its way is the one with the quicker round trip; where both are as quick, a
+  stop already on the line takes the way of the stop next to it that is one way already, else the way out (T-7496), and a
+  new one breaks the tie as any clicked stop (after the last stop, then closest stops, then run 0; D4). No later edit changes its way: a shift-click changes the clicked stop and no other (T-7496, her 12-22). A shift-click on a station on
   one-way track (`leg_stop`) goes through the click pricer (`best_runs`) with no stand-in pick (T-5684); a two-way
   station made one-way by the player (`can_one_stop`) expands each interior candidate from `slot_cands` into its two
-  one-way variants (run 0 or run 1, `one = true`) and prices all of them on `choose_runs` (T-5686). So a stop on each leg of a split single goes in side by
-  side, one run serving each, not at the line's start with the line running out and back over the same track. A stop at an end, or of a loop, is served as any stop; an end loses the setting. Shift-clicked
+  one-way variants (run 0 or run 1, `one = true`) and prices them (T-5686), the ones whose trains run straight through
+  the station first (`one_way_slot`: neither run reverses there or goes over it twice), keeping the other stops' order, and only with
+  none of those the rest and the ends together. A middle stop in both runs always takes the click, a half dot too. **A shift-click on an end** (T-7496, `one_way_end`) serves
+  it one way if trains can run straight through it, put in the same way, and the stop next to it becomes the end: one
+  direction down each of two branches that rejoin. If they turn back there, nothing changes and the click says so
+  (`TurnsBackHere`). An end they already run straight through (a half dot) is one way already. Plain clicks never split a line that can run without it. So a stop on each leg of a split single goes in side by
+  side, one run serving each, not at the line's start with the line running out and back over the same track. A stop of a loop is served as any stop; a one-way stop that becomes an end loses the setting. Shift-clicked
   again, it is served both ways. Taken out, it loses the setting. Saved in the runs (`LRS1`, flag 16; older saves take it from their pins); `LOS1` is read from pre-`LRS1` saves. The case: legs that split and
   join again with one leg two-way (a bypass joined to the far track, notes/T-3672.md), where a line listing both
   side platforms otherwise stops at the two-way one both ways and zigzags.
@@ -1840,10 +1856,12 @@ line panel's round-trip split, waiting at busy track among it: [ui-inspectors.md
   hold points it passes through without stopping, each on one single track (a piece's track at a place along it) and
   bound to one run and exact hop index (`hop_idx`, `run`: `0` forward along `stops`, `1` return along `back_run`), at
   most 4 a hop. A waypoint belongs to its own run alone, like an exact stop: a fresh route of that run's hop goes
-  through its waypoints in order without repeating a directed `(piece, part, dir)` segment across sub-legs, each the
-  first arrival on its own track, never turning back at one but at a bare track end; one whose track is gone is passed
-  over, and one no loop-free route reaches leaves the hop with no route (so a track edit breaks the line and a click is
-  refused, T-6022). Unpinned placement (`add_line_via`) prices every hop on both runs with `route_cycle_under` on
+  through its waypoints in order without repeating a directed `(piece, window, dir)` segment across sub-legs, each the
+  first arrival on its own track. It counts only on the stretch the trains travel (`travelled`): one farther along the
+  piece than they go before reversing past a switch is not passed, and they never shunt farther to reach it. A new
+  route is judged as if the drawn crossovers it turns by were built. One whose
+  track is gone is passed over, and one no loop-free route reaches leaves the hop with no route (so a track edit breaks
+  the line and a click is refused, T-6022). Unpinned placement (`add_line_via`) prices every hop on both runs with `route_cycle_under` on
   existing track (bounded by the best cycle found so far) and `propose_cycle` where crossovers are needed, picking the
   cheapest cycle in seconds (run 0 wins ties); Exact Stops "Add waypoint" (`add_line_via_at`) pins `(run, hop_idx)`
   directly. A waypoint row in either stop list also fixes the insertion slot among that hop's waypoints. Both searches
@@ -1915,8 +1933,9 @@ line panel's round-trip split, waiting at busy track among it: [ui-inspectors.md
   track end (a node with one edge end, such as a headshunt; or one with one constructed edge end and
   only blueprint beyond, so blueprint drawn on from an end never moves a running line's turn there,
   T-3541), by a stub move (at a stop or track end; walking past unbuilt stations and unbuilt crossovers on
-  built track with those moves marked in `StubTurns::past`, free when unbuilt stations are ignored (`View::AsBuilt`, `View::Quickest`) and last choice under
-  `View::Planned` so running lines keep their turn until Construct, T-7319; under `View::AsBuilt` any unbuilt track or blueprint platform is last choice via `waits_on` / `waits_on_stop`, T-7334), at a lent turn point (built
+  built track with those moves marked in `StubTurns::past`, free when unbuilt stations are ignored (`View::AsBuilt`) and last choice under
+  `View::Planned` so running lines keep their turn until Construct, T-7319; under `View::AsBuilt` any unbuilt track or blueprint platform is last choice via `waits_on` / `waits_on_stop`, T-7334; `View::Waiting` counts unbuilt stations and crossovers as
+  there and other unbuilt track as last choice, so Construct brings only the crossovers a running line has no way round without), at a lent turn point (built
   stations or unbuilt stations on unbuilt track, not unbuilt stations on built track), or in a shunt right
   past a non-station switch (`shunt.rs`, also walking past unbuilt stations' cuts on built track when unbuilt
   stations are ignored, marked `past` under `View::Planned`). A shunt can follow built two-way track across several single-track pieces.
@@ -1924,8 +1943,8 @@ line panel's round-trip split, waiting at busy track among it: [ui-inspectors.md
   on each piece. One-way entries and exits use `StubTurns::shunt_in` and `shunt_out`.
   The train takes the first usable continuation at each joint or switch, avoiding busways and staying
   off tram track when coming from rail. It retraces the same track (`shunt_walk`, `shunt_span`,
-  `shunt_len_at`) after running E = the longest train its stops'
-  platforms take + 40 m; intermediate pieces run whole and the reversal pair runs the
+  `shunt_len_at`) after running E = the longest train that the platforms
+  of both runs' own stops take + 40 m; intermediate pieces run whole and the reversal pair runs the
   remaining stretch, drawn, timed and booked on those tracks. The first reversal after a run end's stop
   is that stop's turn and costs nothing more (including a fresh shunt); a shunt runs against a track's
   way only between that reversal and the crossover next to it (`wrong_cost` skips the crossover move of
@@ -2024,8 +2043,8 @@ line panel's round-trip split, waiting at busy track among it: [ui-inspectors.md
   Closing an open line into a loop on existing track that goes around only one way sets it One way (`close_way` in
   `wasm/lines.rs`), since an open line has no direction toggle. End loops saved or copied at levels 42 through 95
   load One way because those versions only ran the first lap. Through level 41 and from level 96,
-  the saved direction counts. If the old-save mend cannot restore a second lap, the line keeps its
-  saved first lap when it passes, otherwise tries a new one, and reports a switch to One way.
+  the saved direction counts. If the old-save mend cannot restore a second lap in a 0.4 save (level 41 or lower), the
+  line keeps its saved first lap when it passes, otherwise tries a new one, and is set One way (`one_way_old_loops`).
   A loop whose return run has track of its own (one leg of a split
   double each way) still runs both ways. **Which way a stop is served** (T-3122, `TrackApi::line_stop_ways`,
   `LineStats.oneWayAt`): a rail line run one way serves a station it stops at one way when its run passes
@@ -2095,11 +2114,12 @@ line panel's round-trip split, waiting at busy track among it: [ui-inspectors.md
   with what it touched, directly or through others, as it does their weekdays. With no line's weekends other than 100% there
   is no weekend settle and every day runs the weekday pattern. A weekend-only edit settles only the
   weekends (no weekday settle, no demand solve). The track limit a line's weekend count is capped by and the panel shows on
-  weekends (`TrackWorld::weekend_limits`, T-4728) is the shortest headway with every other line's weekend rate
-  (`line_tph_rest`), over the weekdays' service's occupancies (`Capacity::line_limits_at`); the weekdays' limit where no line
+  weekends (`TrackWorld::weekend_limits`, T-4728) is the shortest headway with every line's weekend rate
+  (`line_tph_rest`) and trains, over the weekdays' service's occupancies (`Capacity::line_limits_at`); the weekdays' limit where no line
   runs other trains on weekends. The fleet a line needs is its most trains on
-  either kind of day (`cars_needed`); running cost is per kind of day (`running_cost` 3-5). Saved
+  either kind of day (`cars_needed`); running cost is per kind of day (`line_run_rates`). Saved
   in a trailing `LWE1` block (save level 21). A load keeps the exact saved weekend rates unless a
+  line's weekend rate is past what its track carries on weekends by more than 0.01% (T-7499), or a
   count line needs more or fewer trains than its weekend fleet on the drawn round trip by more than the
   settle's swing bounds. A saved hold matching the line, slot and exact rate stays valid even
   outside those bounds, since rebuilding end waits can change the trip. A stale line and those
@@ -2134,7 +2154,7 @@ line panel's round-trip split, waiting at busy track among it: [ui-inspectors.md
   saved with the settled rates in `LPC1`, so a load keeps it rather than pacing again, T-3233; the
   spacing places where it stands, 6.3 "Departures"). The pacing holds still (T-3388, `PACE_HOLD`):
   a merge's lines at one level are paced again only when one of them has moved, its headway by more
-  than 0.5% or past its pace, or joined or left, or the merge filled or emptied; then a line that
+  than 0.5% or past its pace, or joined or left; then a line that
   has not moved stays in its set, and a set that ran one pace keeps it while every line can run it
   and it is within 0.5% of the new one. The move a pacing makes in the paced lines' own round trips
   counts as part of that pacing, not as a move. Without this London's 130 lines at one merge paced each
@@ -2142,10 +2162,7 @@ line panel's round-trip split, waiting at busy track among it: [ui-inspectors.md
   pacing runs on the weekend counts and service (T-3584: inside `settle_weekend`, from the weekdays'
   pacing at first, then from their own; saved in `LWP1`, and a load takes it and its sets as they are,
   as the weekdays'), so lines sharing track are paced from their weekend headways. A headway line there counts with its
-  set headway and is never moved. Where a merge is full (98%, `PACE_FULL_RHO`) its count lines share
-  it evenly: each that could run more often keeps the even share of their trains an hour together
-  (a line left at its own headway counts at the rate it now runs, so the share is the same on every
-  edit and a line's rate does not fade, T-3252), so the queue is no one line's. So two branches of different lengths take even turns at the merge
+  set headway and is never moved. So two branches of different lengths take even turns at the merge
   all day, for at most 3% fewer trains an hour on the faster.
   An open line's round trip includes both runs and the stand at each end. Where a train carries on
   into the next run without reversing, it takes the usual dwell and holds the platform as a stopping
@@ -2171,31 +2188,19 @@ line panel's round-trip split, waiting at busy track among it: [ui-inspectors.md
   nothing decides it), standing at the terminal platform (6.3 "Departures"), so the departures, the drawn trains, demand's rates and the running cost are
   the headway set's; the waits are not counted as terminal occupancy (6.2). Only a fleet short of
   the headway (the 0.5% above, or held by the track below) runs at its round trip over its trains.
-  A headway line takes the trains its headway needs, whatever the limit. Past the limit, trains
-  wait at the ends and the panel warns. A shorter headway never gives fewer trains (T-7137).
-  A hand-set count is held by the panel to one train (a loop's two) more than the whole trains the
-  limit allows: it refuses a rise at that and clamps a typed number to it (ui-inspectors.md; T-3165),
-  so one train is held and shows as such. The game lowers a stored weekday count only in an edit that
-  changes that line's own track, stops or route, in the same undo step, and only to what the line could
-  run with its track to itself, plus one (`Capacity::line_own_limits`, `TrackWorld::cap_lines`; T-7203).
-  Where track shared with other lines is full, no count is lowered: the lines run less often (6.2), and a
-  count over the shared limit shows red. A schedule edit
-  (counts, headways, periods or hours) that adds trains in any of the five slots is refused if it
-  brings the shared cap of a count line outside the edit down below that line's count; a line already
-  over a cap the edit leaves alone refuses nothing. A game-wide change edits the lines
+  A line never has, runs or buys more trains than its track carries with the other lines as they run: past that its
+  headway or count is set to what runs (6.2 "Capacity limits in the clock worker", T-7517). A shorter headway never gives fewer trains (T-7137).
+  The panel stops at the same limit before it sends an edit (`line_held`'s limit and cap, `TrackWorld::count_caps`; ui-inspectors.md).
+  A copy, the game's defaults and Construct are set to what runs like any edit. A game-wide change edits the lines
   following the game's schedule. Automatic follow-ups to line edits belong to those edits.
-  For a refused count or headway, the count turns red and the notice and hover name what is full
-  [T-6430]. Each row takes the
-  lowest cap across its slots. Loading a save from before `save::END_GAPS_LEVEL` lowers each count to its
-  line's own track once, for free. Headways and exact daily schedules are excluded.
-  The limit the count is held to counts single track's margin even for a
-  lone train (`line_held`'s count cap, `line_limits_lone`; T-3526), so a line of one train is
-  capped by what two would meet, not by its lone figure (T-3201).
+  A count takes the lowest limit across its row's slots, with single track's margin even for a
+  lone train (`line_limits_lone`; T-3526), so a line of one train is
+  capped by what two would meet, not by its lone figure (T-3201). Exact daily schedules are excluded.
   Every edit that changes the line, its track or shared track settles the counts
   again (`TrackWorld::settle_train_counts`: count from the round trip, settle the rates, repeat up
   to 5 rounds), and whole trains that full track would keep waiting at the ends (6.2) are dropped,
-  so the fleet is what runs. On over-full track (other lines' fixed rates already past its
-  capacity) they are kept, held out of service, and a fleet short of its rate there counts as
+  so the fleet is what runs. On track exact daily trains alone fill past its
+  capacity they are kept, held out of service, and a fleet short of its rate there counts as
   settled (T-752). A count that grows buys cars as any fleet growth does (6.4), and the
   edit that grows it is refused with nothing changed if the cash is short. A hand-set count ends
   the headways; switching to headways starts from the headway the current trains give. Switching
@@ -2322,7 +2327,9 @@ Greedy on
   a rail line may switch from Simple (period-based) mode to Exact mode in the schedule panel, storing explicit sorted local-day
   departure times (`0..86400` s, up to 1440 per direction per day) for each direction (`run 0`, `run 1`; run 0 alone on a one-way
   loop) and optionally a separate custom weekend list. Switching to Exact materializes the line's current departures (snapped to
-  15 s); leaving Exact asks before dropping them and restoring period mode. Setting an exact daily count (`set_line_daily_count`)
+  15 s); leaving Exact asks before dropping them and restoring period mode. Until then no edit to the line itself changes the
+  Simple schedule it goes back to (`Traits.simple`), a change of train kind included; settings for every line (periods, hours,
+  the weekend percent) still do. Setting an exact daily count (`set_line_daily_count`)
   spaces that many departures evenly across the day (1 at 08:00; 2 at 08:00 and 17:00; 3-16 across 06:00-22:00; 17-36 across
   05:00-23:00; >36 across 24 h), with run 1 offset by run 0's trip and turnaround. Individual trains may be added on the chart
   (`add_daily_train`), removed (`remove_daily_train`), dragged horizontally on the Marey chart (`move_daily_train`, 15 s snap), or
@@ -2336,7 +2343,8 @@ Greedy on
   lines leave one platform for the same next one (`span::gaps::shared_hops`), departures of different lines are at least 90 s
   apart on both kinds of day, wherever a train can move that far; one 90 s for trains and trams. It runs once per
   `TrackWorld::retime` pass, after the player's moves are clamped and before `timing::retime`, per component of lines joined by shared
-  hops or trains timed together, each kept in `gap_cache` under a key of what it reads. Each kind of day is worked out on one
+  hops or trains timed together, each kept in `gap_cache` under a key of what it reads. An owed edit reads a line's own part of that key, and of the timing
+  clusters' keys, only where the line moved since the run began (`timing::GroupKey`, T-7483). Each kind of day is worked out on one
   fixed day of the plain week (`timing::DAY_REF`, day 10 for weekdays and day 13 for weekends) from current timetables alone — never
   eras, shifts or the calendar — so moves depend only on current timetables, player moves and track. What it reads never depends on what it moved:
   each train's next departure and room come from the slot's own timetable and the player's moves (`line_trips_plain`), and the pairs
@@ -2689,9 +2697,11 @@ money: it pays, and the cash may go below zero (the cash is not shown; docs/ui-p
   1 outside every zone), since running trains is mostly wages. A line pays the mean of its km's
   countries, each stretch between stops half to each stop's (its `run` shares, the same split as the
   region ledgers; `runFactorOf`, `lineRunFactor` in game/regionMoney.ts), and so does a bus or ferry
-  line. The clock worker gives the track model each line's factor (`set_line_run_factors`, kept off the
-  save and cleared on a load, then sent again), which drains the cash by it; the line panel, Lines
-  tab, track hover and edit note take the same. Upkeep, construction and trains stay at world prices.
+  line. The track model gives each line's running cost an hour in each period, on weekdays and on
+  weekends, at world prices (`TrackApi::line_run_rates`, with the trains that finish after service
+  ends, "Fares and the ledgers"). The charge and every profit figure (line panel, Lines tab, Profit
+  track display, edit note, leaderboard) and the points' cover are those times the line's factor, and a network total is
+  the sum of its lines. Upkeep, construction and trains stay at world prices.
   The Money tab's Running trains hover adds "Running costs in Mexico: 0.39x" for the country it shows,
   and the line panel's train length hover "Running costs on this line: 0.39x", where not 1.
 - **Upkeep** (T-867, notes/T-867.md): constructed track and stations cost money every game day
@@ -2751,8 +2761,8 @@ money: it pays, and the cash may go below zero (the cash is not shown; docs/ui-p
   as the network's typical one-way run (each running line's one-way run at medium, weighted by its
   car-km; at most 2 hours); its running cost is the timetable's car-km spread over the same window
   moved half its length earlier, as trains leave half a run before their period (T-835) and keep
-  running into the next; a period followed by no service adds its line's half run at its level a
-  day, spread over the period (`runTail` in the clock worker). So no period or day
+  running into the next; a period followed by no service on that kind of day has its line's half run
+  (`LineSvc::lead`) added a day, spread over the period (in `line_run_rates` itself). So no period or day
   change is a cliff, a ride late on Friday pays on Saturday, and any run of whole days with the same
   tables keeps its totals. **Within the hour**, its fares are paid as that hour's trains pick up
   riders (the boarding account's trains leaving platforms, 6.6, weighted by the riders each takes;
@@ -2950,9 +2960,9 @@ is over `FARE_MAX`, curve US$1,000 (T-3303: a typed 90 billion once went into ev
   riders all board at another region's stations scores no trips). Passenger-km are each line's
   period loads times its stretches' lengths, carried by the period's boardings onto the line
   (each boarding the line's average km), so they count where riders get on. **Cover** (T-3657,
-  `lineCover`): each line's points are times its fare income on the forecast weekday over its running
-  cost that day (the trains, buses or boats it runs at the service its riders were solved with, as the
-  line's money chart counts it; upkeep not included), at most 1, and 1 for a line with no running
+  `coverFor`): each line's points are times its fare income on the forecast weekday over the running
+  cost its profit counts that day (`weekdayCost`, at the service its riders were solved with; upkeep
+  not included), at most 1, and 1 for a line with no running
   cost. A trip's points sit on its
   boardings, so each leg takes its own line's cover (a free feeder costs the paying line it feeds
   nothing), and free fares cannot raise a score. The same weekday cover scales every kind of day's

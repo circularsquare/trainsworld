@@ -2,6 +2,7 @@ import { placeLooks, PLACE_STRIDE, placesOn } from "./linePlace";
 // Worker-only line strokes, band points, train sample tables, and per-segment train speed
 // builders. Extracted from `network.ts`.
 
+import { LINE_K, TRAM_WIDTH } from "./strokeWidth";
 import { isTram } from "../game/trackKinds";
 import { LANE_ONE } from "./networkTypes";
 import { vehicleCarCapacity } from "../game/boarding";
@@ -10,7 +11,7 @@ import { busSizeOf } from "../game/buses";
 import { rgb } from "../game/palette";
 import type { ClockLine, ClockState, DrawnLineRow, LineRails } from "../workers/protocol";
 import { consecutiveRows, drawnRows, pairCrossovers, run0StretchOf, runsAgainstStroke, LINE_BLUEPRINT, LINE_FADED, LINE_PAIR, LINE_TURN } from "../workers/railPolylines";
-import { mixAxis, writeAcross, KNOT, bandKnots, knotBand, sameBands, sampleOnStroke, strokeWalk, type BandKnots, type BandProfile, type StrokeSpan } from "./bandConstants";
+import { mixAxis, writeAcross, KNOT, bandKnots, knotBand, sampleOnStroke, strokeWalk, type BandKnots, type BandProfile, type StrokeSpan } from "./bandConstants";
 import { kAtY, WORLD_ANCHOR } from "./geo";
 import { bandChecking, lineBands, type BandLine, type BandState } from "./lineBands";
 import { ordersByTrack } from "./bandRuns";
@@ -554,7 +555,7 @@ function bandPoints(dr: LanePoints<Float64Array>, reverse: boolean, b: BandProfi
     const j = c > 1 ? Math.min(firstGE(t), c - 1) : 1;
     const x = o + (j - 1) * KNOT, y = o + j * KNOT;
     const a = c > 1 ? knotBand(b, x) : null, z = c > 1 ? knotBand(b, y) : null;
-    ease[i] = (a && z && (a.contact !== z.contact || a.bends || z.bends || a.slot !== z.slot || a.widthLoss !== z.widthLoss || a.recipe !== z.recipe || a.recipe < 0 || a.metres !== z.metres)) ? 1 : 0;
+    ease[i] = (a && z && (a.fixedLoss !== z.fixedLoss || a.bends || z.bends || a.slot !== z.slot || a.widthLoss !== z.widthLoss || a.recipe !== z.recipe || a.recipe < 0 || a.metres !== z.metres)) ? 1 : 0;
   }
   const same = np * 3 === p.length;
   return { across: dr.across && S.across.subarray(0, np), mid: dr.mid && S.mid.subarray(0, np), pts: same ? p : out.subarray(0, np * 3), lane: typeof dr.lane === "number" && same ? dr.lane : lane.subarray(0, np), band: band.subarray(0, np * 3), ease: ease.subarray(0, ne), knot: knot.subarray(0, np), knots };
@@ -749,14 +750,6 @@ export interface LineEntry {
   /** T-4669: per entry of `backPath`, how its samples split where it is cut */
   backCut: (EntryCuts | null)[];
 }
-/** T-6076: stroke `p` of `a` and `q` of `b` read alike by a train sample (`sampleOnStroke`): the same stretch of track,
- * segments, shifts and metres, bit for bit */
-function sameStroke(a: LineStrokes, p: EntryStroke, b: LineStrokes, q: EntryStroke): boolean {
-  if (!p || !q) return p === q;
-  const { first, end } = p;
-  return first === q.first && end === q.end && p.from === q.from && p.to === q.to && p.rev === q.rev && (a === b
-    || (sameBytes(a.seg.subarray(first * 4, end * 4), b.seg.subarray(first * 4, end * 4)) && sameBands(a.band!, first, b.band!, first, end - first, a.places ?? a.bends, b.places ?? b.bends)));
-}
 
 /** A line's `lineTrainSpeeds` and what they were worked out from. */
 export interface LineSpeeds {
@@ -788,8 +781,6 @@ export interface LineSamples {
   /** Empty when the stroke has neither slots nor a pull towards the middle. */
   band: Float32Array;
   curve: Float32Array;
-  /** a bus: its lane is the centre line, so a rail line never takes its samples */
-  bus: boolean;
   /** T-4153: per entry of `path` its first sample, and `count` past the last (`entrySamples`) */
   ks: Int32Array;
   /** T-4669: per entry of `path`, whether its samples are on more than one stroke (a cut entry) */
@@ -812,37 +803,40 @@ function sampleValuesDiffer(a: LineSamples, b: LineSamples): number {
   return out;
 }
 
+/** The longest entry of a run, m, that has no drawn row (the sim's `SAME_S`): a station on a joint starts or ends its run
+ * with a zero-length entry on the piece before it (T-7154) */
+export const UNDRAWN_M = 1e-3;
+
 /** T-4153: a run's first sample on each entry of its path, and `count` past the last: sample k (k * step metres along)
- * is on the first entry whose end it is not past, or on the last */
+ * is on the first drawn entry (longer than `UNDRAWN_M`) whose end it is not past, or on the last drawn one */
 function entrySamples(lens: readonly number[], count: number, step: number): Int32Array {
-  const n = lens.length, ks = new Int32Array(n + 1);
+  const n = lens.length, ks = new Int32Array(n + 1).fill(count);
+  let last = n - 1;
+  while (last > 0 && !(lens[last] > UNDRAWN_M)) last--;
   let end = 0, k = 0;
-  for (let j = 0; j < n - 1; j++) {
+  for (let j = 0; j < last; j++) {
     ks[j] = k;
     end += lens[j];
+    if (!(lens[j] > UNDRAWN_M)) continue;
     let e = step > 0 && Number.isFinite(end) ? Math.max(k, Math.min(count, Math.floor(end / step))) : k;
     while (e < count && !(e * step > end)) e++;
     while (e > k && (e - 1) * step > end) e--;
     k = e;
   }
-  if (n) ks[n - 1] = k;
-  ks[n] = count;
+  if (n) ks[last] = k;
   return ks;
 }
 
 /** Whether a line's strokes can be drawn off its track, so its trains are read off them. */
 const movesTrains = (c: LineEntry) => !!(c.slots || c.strokes.places?.length);
 
-/** T-4153: a run's samples made again entry by entry: on the first `upTo` entries (alike from the start of `was`'s)
- * copied from it, on an entry whose lane is one value all along filled with it (what each sample there works out to,
- * bit for bit), the rest sample by sample. T-6076: each sample's band is read off the stroke it is on (`sampleOnStroke`,
- * `xy` the samples' places from `first`), as the Traffic view's is. */
-function makeSamples(c: LineEntry, path: readonly number[], lens: number[], count: number, step: number, strokeOf: readonly EntryStroke[], bus: boolean, drawn: ReadonlyMap<number, LanePoints<Float64Array>>, was: LineSamples | undefined, upTo: number, xy: Float64Array, first: number, wins: readonly number[], cuts: readonly (EntryCuts | null)[]): LineSamples {
+/** T-4153: a run's samples made entry by entry: on an entry whose lane is one value all along filled with it (what each
+ * sample there works out to, bit for bit), the rest sample by sample. T-6076: each sample's band is read off the stroke
+ * it is on (`sampleOnStroke`, `xy` the samples' places from `first`), as the Traffic view's is. */
+function makeSamples(c: LineEntry, path: readonly number[], lens: number[], count: number, step: number, strokeOf: readonly EntryStroke[], bus: boolean, drawn: ReadonlyMap<number, LanePoints<Float64Array>>, xy: Float64Array, first: number, wins: readonly number[], cuts: readonly (EntryCuts | null)[]): LineSamples {
   const n = path.length, ks = entrySamples(lens, count, step);
   const rel = new Int32Array(count), lane = new Float32Array(count).fill(bus ? 0 : 1), band = new Float32Array(movesTrains(c) ? count * 2 : 0);
   const curve = new Float32Array(band.length);
-  // (per entry, its first sample not copied from `was`)
-  const from = band.length ? ks.slice(0, n) : null;
   /** how far along entry `j`, which ends `end` m along the run, sample `k` is, 0 to 1 */
   const entryShare = (j: number, k: number, end: number) => (lens[j] > 0 ? Math.max(0, Math.min(1, 1 - (end - k * step) / lens[j])) : 0);
   /** the share of entry `j`'s piece, from a to b, `t` of the way along the entry */
@@ -856,29 +850,6 @@ function makeSamples(c: LineEntry, path: readonly number[], lens: number[], coun
     const ka = ks[j], kb = ks[j + 1];
     if (ka >= kb) continue;
     rel.fill(strokeOf[j]?.first ?? -1, ka, kb);
-    let k = ka;
-    if (was && j < upTo) {
-      let cb = Math.min(kb, was.count);
-      // (a sample past the path's end is on its last entry, which need not be where the last path had it)
-      if (j === n - 1 && j !== was.path.length - 1) {
-        let e = ka;
-        while (e < cb && e * step <= end) e++;
-        cb = e;
-      }
-      if (cb > ka) {
-        rel.set(was.rel.subarray(ka, cb), ka);
-        lane.set(was.lane.subarray(ka, cb), ka);
-        if (band.length) {
-          band.set(was.band.subarray(ka * 2, cb * 2), ka * 2);
-          curve.set(was.curve.subarray(ka * 2, cb * 2), ka * 2);
-        }
-        netWork.kept += cb - ka;
-        netWork.keptAll += cb - ka;
-        k = cb;
-      }
-    }
-    if (from) from[j] = k;
-    if (k >= kb) continue;
     const dr = drawn.get(path[j] >> 1);
     // how far apart the tracks are (T-658), one value where the drawn piece's lanes are (NaN: they change along it)
     let lv = NaN;
@@ -894,10 +865,10 @@ function makeSamples(c: LineEntry, path: readonly number[], lens: number[], coun
     }
     if (!dr) continue;
     if (!Number.isNaN(lv)) {
-      lane.fill(lv, k, kb);
+      lane.fill(lv, ka, kb);
       continue;
     }
-    for (; k < kb; k++) lane[k] = laneAlong(dr, pieceShare(j, entryShare(j, k, end)));
+    for (let k = ka; k < kb; k++) lane[k] = laneAlong(dr, pieceShare(j, entryShare(j, k, end)));
   }
   let mixed: boolean[] | null = null;
   const walk = strokeWalk();
@@ -906,7 +877,8 @@ function makeSamples(c: LineEntry, path: readonly number[], lens: number[], coun
     end += lens[j];
     const cut = cuts[j];
     if (cut) (mixed ??= [])[j] = true;
-    for (let k = cut ? ks[j] : from ? from[j] : ks[j + 1]; k < ks[j + 1]; k++) {
+    if (!cut && !band.length) continue;
+    for (let k = ks[j]; k < ks[j + 1]; k++) {
       const t = entryShare(j, k, end), q = (first + k) * 2;
       let stroke = strokeOf[j];
       // T-4669: a sample of a cut entry is on the stroke of the stretch it is in
@@ -916,10 +888,10 @@ function makeSamples(c: LineEntry, path: readonly number[], lens: number[], coun
         stroke = cut.stroke[i];
         rel[k] = stroke?.first ?? -1;
       }
-      if (from && k >= from[j] && stroke) sampleOnStroke(c.strokes, walk, stroke, pieceShare(j, t), (path[j] & 1) === 1, xy[q], xy[q + 1], step, band, curve, k * 2, WORLD_ANCHOR);
+      if (band.length && stroke) sampleOnStroke(c.strokes, walk, stroke, pieceShare(j, t), (path[j] & 1) === 1, xy[q], xy[q + 1], step, band, curve, k * 2, WORLD_ANCHOR);
     }
   }
-  return { c, path, count, step, lens, rel, lane, band, curve, bus, ks, mixed };
+  return { c, path, count, step, lens, rel, lane, band, curve, ks, mixed };
 }
 
 /** T-4153: one of the train samples' tables as a build makes it: new (`kept` false), or the last finished build's, written
@@ -1255,7 +1227,8 @@ export function buildLines(
   const plans = new Map<number, SlotStroke[]>();
   for (const l of allLines) if (l.ok) plans.set(l.id, (lineKept(l) ? cache.plans.get(l.id) : undefined) ?? planOf(l, railsOf(l)));
   lap("lines.plans");
-  const slotsOut = bands ? ribbonSlots(plans, bands.ribbon, edgePts, (e) => edgeEnds.get(e)?.lengthM ?? 0, cache.slots, bandChecking())
+  const widths = new Map(allLines.map(l => [l.id, LINE_K * (l.tram ? TRAM_WIDTH : 1)]));
+  const slotsOut = bands ? ribbonSlots(plans, bands.ribbon, edgePts, (e) => edgeEnds.get(e)?.lengthM ?? 0, cache.slots, bandChecking(), widths)
     : { lines: new Map<number, LineSlots>(), table: new Float32Array() };
   lap("lines.slots");
   /** T-5854: line `l`'s strokes from its drawn rows (`lr`: the sim's two spines in full, faded where no train runs yet, and
@@ -1405,13 +1378,6 @@ export function buildLines(
     lineCount += c.strokes.count;
     // each train sample's stroke segment (run 0 resampled every `step` m) and lane, per line (T-1029);
     // and a return run's own samples, where it takes its own way back (T-3250, `backSlot`)
-    const alikeSamples = (sm: LineSamples, path: readonly number[]) => {
-      const o = sm.c, n = Math.min(path.length, sm.path.length), banded = movesTrains(c!);
-      if (banded !== !!sm.band.length || sm.bus !== !!l.bus) return 0;
-      let j = 0;
-      while (j < n && path[j] === sm.path[j] && sameEdge(path[j] >> 1) && !c!.cuts[j] && !o.cuts[j] && sameWin(c!.windows, j, o.windows, j) && sameStroke(o.strokes, o.strokeOf[j], c!.strokes, c!.strokeOf[j])) j++;
-      return j;
-    };
     // (T-4153: a line on no edge that changed, by the last build's rows, which are its own)
     const untouched = !!diff && sameRow && !touched.has(l.id);
     // (T-4285: a run's kept samples and passing places by its row key, line id times 2 plus 1 for a return run's own way
@@ -1425,9 +1391,8 @@ export function buildLines(
       if (sm && !kept && sm.c === c && sm.count === count && sm.step === step && sameNumbers(sm.lens, lens)) sm = { ...sm, path };
       else if (!kept) {
         netWork.samples++;
-        // T-4153: the samples on the entries before the first unlike those the last ones were made from are those
-        const upTo = sm && !back && sm.step === step ? alikeSamples(sm, path) : 0, was = sm;
-        sm = makeSamples(c!, path, lens, count, step, strokeOf, !!l.bus, drawn, was, upTo, r.samples, first, wins, back ? c!.backCut : c!.cuts);
+        const was = sm;
+        sm = makeSamples(c!, path, lens, count, step, strokeOf, !!l.bus, drawn, r.samples, first, wins, back ? c!.backCut : c!.cuts);
         // T-4280: named for the renderer where the values it draws with differ (most made again are the same)
         const differ = was ? sampleValuesDiffer(was, sm) : 3;
         if (differ & 1) stretchesNew.add(l.id);

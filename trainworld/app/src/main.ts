@@ -44,7 +44,7 @@ import type { NetworkBuffers } from "./map/networkTypes";
 import { buildMovePlanDraw } from "./map/movePlan";
 import { hiddenLevels, hiddenLines, hiddenModes, hideBlueprints, hideBlueprintsView, levelBits, modeBits, stationModes, trackModes } from "./game/lineVisibility";
 import { modeOf } from "./game/vehicle";
-import { setBlueprintsHidden, setHidden } from "./map/visibility";
+import { lineModesOff, MODE_BIT, setBlueprintsHidden, setHidden } from "./map/visibility";
 import { removeThing, setTrackHider } from "./game/remove";
 import { redo, undo } from "./game/fareUndo";
 import { followTrack } from "./game/trackZones";
@@ -55,7 +55,8 @@ import { faresOf } from "./game/fareCurve";
 import { hoverPath } from "./map/lineToolAhead";
 import { live } from "./map/live";
 import { answer, offsets, watchReach } from "./map/trackReach";
-import { setBasemapLabels, setBasemapLanguage, setBasemapShade, setSatellite, setBusRoadHint, setHillshade, setRailRoadHint, setTramRoadHint, townChanged } from "./map/basemap";
+import { dayTint, sunStep } from "./map/dayTint";
+import { setBasemapLabels, setBasemapLanguage, setBasemapShade, setDayTint, setSatellite, setBusRoadHint, setHillshade, setRailRoadHint, setTramRoadHint, townChanged } from "./map/basemap";
 import { townVersion } from "./map/townArea";
 import { createMap } from "./map/mapView";
 import { startRealNetwork } from "./map/realNetwork";
@@ -423,7 +424,7 @@ if (urlChoice) {
 startSaveSafety();
 startDiagramView(client, document.getElementById("map")!); // T-2160
 // Demand views (T-084): network layers, the commuter dot map, a station's riders.
-const views = startDemandViews(overlay, map);
+const views = startDemandViews(overlay, map, (msg) => client.post(msg));
 demandClick = views.click;
 demandHover = views.hover;
 let trackSoon = false;
@@ -437,13 +438,15 @@ client.onState = (s) => {
       const held = pendingTaken(s.upTo, { net: s.net });
       renderer.setNetwork(s.net, s.touched); // built in the worker (T-063)
       if (import.meta.env.DEV) timed("dev.checkHeld", () => checkHeld(s.net!, held));
-      renderer.netVersion = s.version;
       timed("net.grids", () => { carryGrids(was, s.net!, renderer.checkPatch); carryEdgeGrid(was, s.net!, renderer.checkPatch); }); // T-1030
       // T-1047; T-1021: a task of its own right after, so a big network's first state is two tasks
       if (!trackSoon) { trackSoon = true; setTimeout(() => { trackSoon = false; followTrack(renderer.net, world.peek()); }, 0); }
       // the placers that follow the network (the select tool's squares) run on map frames, which a paused game has none of (T-1537)
       map.triggerRepaint();
     }
+    // a full state without a network changed nothing drawn: the worker posts it only after the network of every edit in it
+    // (`later` in clockFollowUp.ts runs an earlier edit's state first, or joins it and keeps its network)
+    renderer.netVersion = s.version;
     views.networkChanged();
     const mp = buildMovePlanDraw(world.peek(), renderer.net);
     renderer.setMovePlan(mp?.strokes ?? null, mp?.stations ?? null, mp?.stationIds ?? []);
@@ -547,9 +550,9 @@ const demandOnTop = (x: number, y: number, add: boolean) => (onMark(x, y) || net
 /** Settings' Show blueprints, as it stands in the game in hand: a viewed community network has its own (T-4002) */
 const blueprintsOff = computed(() => (saveSlotsState.value.viewing ? hideBlueprintsView : hideBlueprints).value);
 const hiddenNums = computed(() => {
-  const ids = hiddenLines.value, w = world.value, modes = hiddenModes.value, out = new Set<number>();
+  const ids = hiddenLines.value, w = world.value, modes = lineModesOff(modeBits(hiddenModes.value), levelBits(hiddenLevels.value)), out = new Set<number>();
   for (const id of ids) out.add(Number(id));
-  if (modes.size && w) for (const l of w.save.lines) { const st = w.lineStats[l.id]; if (st && modes.has(modeOf(st))) out.add(l.num); }
+  if (modes && w) for (const l of w.save.lines) { const st = w.lineStats[l.id]; if (st && (modes & MODE_BIT[modeOf(st)]) !== 0) out.add(l.num); }
   // a planned bus line is a blueprint too; hidden as a bus line is, so the picks pass over it
   if (blueprintsOff.value && w) for (const l of w.save.lines) { const st = w.lineStats[l.id]; if (st?.bus && st.status === "planned") out.add(l.num); }
   return out;
@@ -641,6 +644,9 @@ map.on("load", () => {
   effect(() => setBasemapLanguage(map, language.value)); // T-2586
   const contrast = computed(() => display.value.basemapContrast);
   effect(() => { shade.value; setBasemapShade(map, mapShade.value, contrast.value); });
+  // T-678: the sun is read only with the setting on, so off does no clock work
+  const shading = computed(() => display.value.dayNightShading);
+  effect(() => setDayTint(map, shading.value ? dayTint(shade.value, sunStep.value) : null));
   effect(() => setSatellite(map, display.value.satellite)); // T-3249
   effect(() => setHillshade(map, display.value.hillshade)); // T-1270
   effect(() => setBusRoadHint(map, tool.value === "bus", display.value.busOneWay)); // T-2883

@@ -458,7 +458,7 @@ fn t6932_short_crossover_room_refusal_names_stations() {
     assert!(room_ab < tight && room_bc < tight, "room_ab={room_ab} room_bc={room_bc} must be < tight={tight}");
     // Step 1 check: normal propose_cycle returns None (room gate drops candidate); any_room closes with a short candidate.
     let mut ld = a.w.net.line_data(l).unwrap();
-    ld.runs = crate::track::runs::autofill(&a.w.net, &ld.runs, &[st_a, st_b, st_c], false, None);
+    ld.runs = crate::track::runs::autofill(&a.w.net, &ld.runs, &[st_a, st_b, st_c], false, crate::track::runs::PathHint::Search(crate::track::net::View::Planned.into()));
     assert!(crate::track::wasm::platforms::settle_edit(&a.w.net, l, &mut ld, false));
     let inp = CycleInput::of(&a.w.net, l, &ld, crate::track::net::View::Planned).expect("cycle input");
     assert!(a.w.net.propose_cycle(&inp.runs(), &mut Candidates::default()).is_none(), "room gate drops short crossover");
@@ -541,7 +541,7 @@ fn t6934_platform_filled_part_offers_no_through_crossover() {
 
     // Strict `propose_cycle` offers no proposal (neither through nor reversing crossovers fit).
     let mut ld = a.w.net.line_data(l).unwrap();
-    ld.runs = crate::track::runs::autofill(&a.w.net, &ld.runs, &[st_a, st_b, st_c], false, None);
+    ld.runs = crate::track::runs::autofill(&a.w.net, &ld.runs, &[st_a, st_b, st_c], false, crate::track::runs::PathHint::Search(crate::track::net::View::Planned.into()));
     assert!(crate::track::wasm::platforms::settle_edit(&a.w.net, l, &mut ld, false));
     let inp = CycleInput::of(&a.w.net, l, &ld, crate::track::net::View::Planned).expect("cycle input");
     assert!(
@@ -722,7 +722,7 @@ fn t6485_one_track_of_each_double_ending_together() {
     assert_eq!(on_e1, vec![1], "expected inner (right) track of upper double e1");
 }
 
-fn t7329_scene_at(xo_a: f64, xo_b: f64, mid_x: f64) -> (TrackApi, u32, u32, u32) {
+pub(super) fn t7329_scene_at(xo_a: f64, xo_b: f64, mid_x: f64) -> (TrackApi, u32, u32, u32) {
     let mut s = scenes::straight(2, 2400.0, &[(200.0, "A"), (1800.0, "B")]);
     draw_xo(&mut s.a, xo_a, -2.0, xo_b, 2.0);
     draw_xo(&mut s.a, 1620.0, 2.0, 1700.0, -2.0);

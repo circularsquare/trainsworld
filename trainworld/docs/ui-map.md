@@ -24,6 +24,8 @@ through `game/shades.ts`) [T-543].
 
 **Satellite** [T-3249]: Settings > Map has a Map | Satellite switch beside Flat / Globe, off by default and remembered with the other map settings; its hover says the imagery is low resolution outside Japan and the US. On, three raster layers (`map/basemap.ts`) sit over the drawn map's fills and minor roads: Sentinel-2 cloudless 2024 from EOX everywhere (10 m, soft past zoom 14), GSI's photos over Japan (to zoom 18) and USGS NAIP over the contiguous US (to zoom 16) on top of it, each fetching only inside its box, each source's credit in the map's attribution control. USGS answers blank tiles for Canada and Mexico inside its box; a small protocol (`twusgs`) turns those into 404s so the Sentinel-2 layer shows. The drawn map stays under the imagery at its own 0% look in the panels' theme (fills, water, buildings, minor roads, names following the slider as in Map mode); motorways and main roads (26% and 18% white) and boundaries (white 30%) are drawn over the imagery. The Base map slider is the imagery's opacity over that map, untouched in colour (no desaturation): 0% looks like Map mode at 0%, 100% is the imagery alone, and between them it fades smoothly [T-3267, T-3278]. From 50% up (`SAT_INK_FLIP`) roads become white and names light (#f2f2f2) with a dark halo (the no-halo rule gives way over imagery); below it they keep the drawn map's own paint. The map's own ink (casings, real network, station circles, bubbles, the focus shade) uses the dark theme's colours while the imagery shows at 50% or more, and the theme's own below that (`mapShade` in `game/ui.ts`); the dark theme always uses dark ink. Panels, save pictures and Community thumbnails follow the theme as before and never include the base map. The vector tiles still load: labels and the road feeds read them.
 
+**Day/Night shading** [T-678]: a display setting, on by default. On, one see-through fill (`day_tint`, `map/basemap.ts`) tints the base map (land, water, streets, boundaries, imagery, on the flat map and the globe) by the sun's height at the view's centre, the same sun as the top bar's sky; names, the real world network, the map's shades and the network keep their colours. Light by day is today's map; night is a little darker and bluer in both themes, dark by day a little lighter, sunrise and sunset a little warm (`DAY_TINT` in `game/shadeTable.ts`, meant to be subtle). It moves in half degrees of sun height between `SUN_EDGES`' night and day (`map/dayTint.ts`), one tint for the whole view.
+
 ## Real network (reference layer)
 
 Settings > **Real world network**, a choice of None, Passenger (the default) and All [T-3289; a stored on is Passenger]: faint lines (15% opaque in the light theme, T-727;
@@ -119,7 +121,7 @@ has no hover of its own; the track tool's tag names the class and its factor [T-
 
 ### Widths and double track
 
-For a lone line in Line view, `WIDTH_CHANGES` in `strokeWidth.ts` lists the current exceptions to a uniform width along the route (tracks parting close up, narrowing through station boxes and filling the blueprint on planned double track).
+For a lone line in Line view, `WIDTH_CHANGES` in `strokeWidth.ts` lists the exceptions to a uniform width along the route (tracks parting close up, narrowing through station boxes without `placesOn` (`map/linePlace.ts`), and following the blueprint width on planned single and double track).
 
 - **Widths** [T-191, T-205, T-1821]: a line is 1.1 px at zoom 9, 5.1 at 12 and 8.6 at 15 (linear
   between, held outside; `LINE_PX`: 0.85, 3.9 and 6.6 times `LINE_VIEW_WIDTH` 1.3; the Traffic view
@@ -176,7 +178,7 @@ For a lone line in Line view, `WIDTH_CHANGES` in `strokeWidth.ts` lists the curr
   then easing smoothly to its parted width `lt` so neighbouring tracks merge cleanly without
   jumping into a solid block, at its own offset at every zoom), and there each line's ribbon
   and its trains follow the same rail, including the approach to a junction. The simulation gives the map
-  both the stroke and the train path. Zoomed out, a line and its trains fold onto one band. In published builds
+  both the stroke and the train path. Zoomed out, a line and its trains fold onto one band. Without `placesOn` and packing
   that band starts on the piece's centre line (T-5265). With packing on it starts at the mean of the tracks
   the line uses on that piece (T-6495). A single stroke stays on its rail unless another line pushes it.
   Strokes, trains, picks and chevrons read the same shift from the rail to the band. So each leg
@@ -225,7 +227,10 @@ For a lone line in Line view, `WIDTH_CHANGES` in `strokeWidth.ts` lists the curr
   riders' width rather than the kind scale). Where the added spacing exceeds that width the difference is transparent,
   with a casing along each track. In Traffic view, once tracks part (`t > 0`), a pale riders band (`max(riders W,
   eased width) + spread`, 60% toward the casing, fading in over `t`) sits underneath the tracks, including under
-  single track (Anita, 2026-10-19; settled a-2026-12-17-72). Every intentional difference between Line and Traffic
+  single track (Anita, 2026-10-19; settled a-2026-12-17-72). With `placesOn` the solid line and the band follow how open the
+  bundles are instead (`placesClosed`; `trafficWidth` and `ribbonFade` in `map/strokeWidth.ts`): the solid line goes from its
+  riders' width in the bundle to Line view's width on its own track (a tram's 0.75 of a train line's included), in step with
+  its place, and the band fades in behind it. Every intentional difference between Line and Traffic
   views is listed in `VIEW_DIFFERENCES` (`map/strokeWidth.ts`) and enforced by `strokeWidth.test.ts`. Bare track is two grey tracks as
   much thinner than 2.4 m as it is thinner than a line; blueprint track is two blueprint tracks,
   each its own rails and middle. Single track stays one track on the centre line, 2.4 m wide;
@@ -265,7 +270,7 @@ For a lone line in Line view, `WIDTH_CHANGES` in `strokeWidth.ts` lists the curr
   during the first quarter of the parting (`HSR_SOLID_BY` in `strokeWidth.ts` [T-7091]). Once the tracks start
   to part, the pale middle draws in the under-pass so bare track (including crossovers) and lines
   over it show through, as with a regular double's gap, and inside station boxes the see-through
-  gap takes over as before [T-7004]. A stroke on one track (single track, or one track of a crossover or
+  gap takes over as before [T-7004], except that Line view with `placesOn` keeps the middle there too. A stroke on one track (single track, or one track of a crossover or
   four-track piece) loses its white in that same first quarter [T-7003]. Track widths still change over
   the full parting, as 4 m grows from 7 px to 10 px on screen.
 
@@ -321,19 +326,20 @@ For a lone line in Line view, `WIDTH_CHANGES` in `strokeWidth.ts` lists the curr
   each at zoom 15 (`FIT_UNITS`, the pitch where a line stops growing on screen, 12.4 m at New York), a ribbon of n lines n
   pitches wide round the mean of its lines' tracks, and two ribbons that would overlap are one, so across a gap
   wide enough for them (a held gap too) lines go back to their own tracks. A ribbon over 70 m across (a throat or yard,
-  `SPAN_M`) or a place with over 32 tracks leaves each track as it is. In dev builds and on 8800 only (T-6163,
-  `localExtras()` in `game/localExtras.ts`, off with `?published=1` and in published builds): a walk splits into ribbons at 70 m across.
+  `SPAN_M`) or a place with over 32 tracks leaves each track as it is. With packing on (T-6163; with `?places=0` in dev builds and on 8800 only,
+  `localExtras()` in `game/localExtras.ts`, never in published builds or with `?published=1`): a walk splits into ribbons at 70 m across.
   Within each ribbon, strokes follow the ground order of the rails. Lines on the same or nested tracks
   keep network order when their average ranks tie.
   A line's strokes less than the sim's pair limit apart (7 m) share a place. Otherwise each starts on its own track
   and moves only enough to leave one band pitch between neighbours. When groups touch, any repeated line slides
-  into one slot as pitch doubles, finishing sooner if the group meets another. The tightest place on a stretch
-  of the same lines and tracks sets each line's width for the whole stretch, even where the tracks spread apart.
+  into one slot as pitch doubles, finishing sooner if the group meets another.
   A line meeting only itself keeps its full width. Empty tracks take no space. Strokes
   join where their rails meet within 0.5 m. A pair can meet either rail. At a branch
   each stroke measures the same anchor from its own rail (T-6495). The stored bends cover the full
-  line width slider range from 0.5 to 2. A lone line narrows gradually from the pitch where
-  the full widths touch to the pitch where the bands meet. Each line's knots hold its position as a function of
+  line width slider range from 0.5 to 2. A line starts to narrow where full widths touch (1.24 times the base
+  width for trains, 0.93 for trams, band widths for groups) and is fully thin where the bands meet.
+  Each overlap's effect fades evenly to zero over 250 m along the line in either direction, through branches too.
+  The strongest remaining effect sets the width at each place. Each line's knots hold its width and position as functions of
   pitch, with a bend at each merge, so strokes, trains, chevrons and picks follow the same moves without a new walk
   on zoom. Traffic keeps the reference fit because its widths follow ridership. With the pack on, a pair once
   beside stays beside where its tracks part (T-6181, `steadyBeside`'s reach): along either track through plain joints
@@ -376,23 +382,32 @@ For a lone line in Line view, `WIDTH_CHANGES` in `strokeWidth.ts` lists the curr
   `bandPoints` cutting the stroke at each). Zoomed out the bands fold into one stroke as a line narrows from
   1.75 to 1.25 px (`BAND_FOLD_PX`, about zoom 10 to 9.5), and close in they close up onto the
   centre line as track spacing grows from 4/7 of the fold width (`min(7 px, LINE_K * TRAM_WIDTH * linePx)`) to it,
-  the same in both Line and Traffic views (`bandFold` in `map/rendererParts.ts`, matching `drawnJoins.ts`).
-  Traffic keeps the pale riders band behind the tracks once they part.
+  the same in both Line and Traffic views (`bandFold` in `map/rendererParts.ts`, matching `drawnJoins.ts`). With `placesOn` it
+  starts later (below).
+  Traffic keeps the pale riders band behind the tracks once they part (with `placesOn`, once bundles start to open).
   In the **Traffic view** (stage 2) the same ribbons and knots,
   each slot as wide as its line's riders on that stretch (between two of its stations, T-6060; a line drawn on two
   stretches at one place takes the wider), so a trunk is the sum of its lines and a line's width changes only at
   its stations (`trafficBands` in `map/trafficBands.ts`, from `buildLayers`; the ribbons and each line's knots in
   `NetworkBuffers.corridor`, each segment's ends placed among its line's knots as the Line view places them,
-  `Strokes.knot`; segments between knots that differ are `F_EASE`). A station's box
+  `Strokes.knot`; segments between knots that differ are `F_EASE`). With `placesOn` Traffic's lines take their stored
+  places as Line view's do, from the second set, whose slots are as wide as the lines (`NetworkRenderer.placeLook`), and a click takes the wider of the solid line and the band. A station's box
   or dot stays as wide as for one line (T-1821); through the box (T-236) the bands take the Line
-  view's slots, narrowed to fit; a ribbon of many tracks runs past a box on one of them as it is (a
+  view's slots, narrowed to fit (with `placesOn`, Line view's lines aren't narrowed); a ribbon of many tracks runs past a box on one of them as it is (a
   box holds only the middle bands). A click or hover takes the band under the pointer, else the nearest within the slop; trains
   run on the band of the stroke they are on, in either view and either way, at their distance along its piece (`sampleOnStroke`
-  in `map/bandConstants.ts`, read into `sampleCurve` and `sampleBand` for both views; `tripAt`'s `look`). With `?places=1` trains, the
+  in `map/bandConstants.ts`, read into `sampleCurve` and `sampleBand` for both views; `tripAt`'s `look`). With `placesOn` trains, the
   camera following one, clicks and hovers on lines and trains, one-way arrows and what counts as on screen all take the
-  line's stored place there (`map/linePlace.ts`). Every line size reads the same places, at the zoom where size 1 sees
-  the ground as many line widths wide (`placeZoom`), so thick lines part onto their own tracks closer in and thin ones
-  sooner; a planned line at its place is drawn as wide as a built one, in its lighter colour. `CORRIDORS` in `map/bandConstants.ts` turns tracks side by side off (only lines on one edge then). Not yet: the
+  line's stored place there (`map/linePlace.ts`). Two ends of a line meet at one place where their middles are no further apart
+  than half of each one's own width plus 0.1 m (`JOINT_SLACK_M`), so a double stays joined to the singles it parts into, and to a double it shares a rail with. All bundles open together over the near half of that fold's zoom range, as 4 m grows from 0.76 (`PLACE_OPEN_FROM`) of the fold width to all of it
+  (`placesClosed`; zoom 16.3 to 16.7 in New York), and closer in every line is on its own track, lines sharing one on top of each other. A place is
+  the way to the bundle's middle, which shrinks with the ground, plus the line's slot, which doesn't. So below zoom 13 every line is in its slot
+  beside the bundle's middle, however far its own track is. Lines in a bundle keep one order at every zoom until it opens, and change
+  sides only along the line: zoom 15 decides the order and further out copies it. A line takes its side
+  from the zoom 15 bundle it is in, the one with the most of the lines there if it is in several. It stays with one it just left where
+  a track of its own runs on in none, unless another it is in has more of the lines. In none at all, it goes by its own track. When the bundle opens each line goes to its own tracks, so a line
+  with a track on each side of another splits around it. Places are read by how many line widths the ground is (`placeScale`), so every
+  line size reads the same ones. A planned line at its place is drawn as wide as a built one, in its lighter colour. `CORRIDORS` in `map/bandConstants.ts` turns tracks side by side off (only lines on one edge then). Not yet: the
   Elevation and Speed views are drawn as below.
 - **Lines sharing track drawn over each other** [T-190, T-533] where they are not side by side
   (the setting off, zoomed out, close in, the other views): one order for all lines: a line with no trains (fleet
@@ -464,7 +479,7 @@ For a lone line in Line view, `WIDTH_CHANGES` in `strokeWidth.ts` lists the curr
     first and last stop; its share of each edge's upkeep (by trains a day, as the line's upkeep share is split)
     over the whole edge, and of each station's, half to the stretch on each side. A stretch takes each amount by
     its share of the amount's span. Summed over the lines on each edge, a line's edges come to its fares that day and its
-    upkeep share exactly (`checks/t2411-profit-map.mjs`). Track no running line uses has its own upkeep, so it
+    upkeep share exactly. Track no running line uses has its own upkeep, so it
     reads 0. Construction and trains bought are left out, as in the Cities tab. A running bus or ferry line
     [T-2452] has its own stretches. Each stretch between its stops is coloured by its own money by the same rule (fares
     by paid passenger-km, its bus-km or boat-km cost by length, a bus route's road upkeep and busway share by length, a ferry's
@@ -472,8 +487,8 @@ For a lone line in Line view, `WIDTH_CHANGES` in `strokeWidth.ts` lists the curr
     `line_upkeep` has it), so its stretches sum to its fares and upkeep share too. On a busway, the route keeps
     its colour and money hover between stops. The busway's edges remain visible and a click opens its inspector. Colours
     (`PROFIT_STOPS`, blended in the stroke shader, the same in both themes): 0 #b2182b, 0.5 #e9853b, 0.95
-    #f1d54a (yellow), 1.05 #96d58f (pale green), 1.6 #8ecae6, 3 and over #2166ac; blue past green so red-green
-    colour blindness still reads it. Plain track is drawn where there are no figures: blueprint, and any stretch
+    #f1d54a (yellow), 1.1 #a6d96a (yellow-green), 1.6 #5cd186 (green), 2.5 #6ec5e6 (light blue), 5 #2166ac (blue), 10
+    and over #46389e (indigo); blue past green so red-green colour blindness still reads it. Plain track is drawn where there are no figures: blueprint, and any stretch
     a running line is on that demand has no figures for yet (`lineFiguresIn`: the game loading, a new line not
     yet solved). No key (as T-1499): the hover gives the numbers.
   - **Direction** [T-6069, T-6137; hover "Show track direction colors"]: the track itself is drawn at line width with no
@@ -507,7 +522,7 @@ For a lone line in Line view, `WIDTH_CHANGES` in `strokeWidth.ts` lists the curr
   track view: a light blue middle (#a9cdf3) between dark blue rails (#2f62b3). The whole width is 75%
   (`BP_NARROW`) of a line plus a rail of 16% of a line width (at least 1 px) either side, the rails
   never under 1 px: 6.5 px at zoom 15 (4.5 middle), 4.4 at zoom 12. A line planned along it fills
-  the middle (not a full line width, except in Line view with `?places=1`) in its colour mixed 45% towards white; in Elevation and
+  the middle (not a full line width, except in Line view with `placesOn`) in its colour mixed 45% towards white; in Elevation and
   Speed (the limit: no trains run on a blueprint) the middle is the view's colour mixed the same, and a selected blueprint's middle the
   selection ink mixed so. Lines that do not run stay see-through at 55%. **Switched off** [T-333,
   T-543]: grey rails (#9aa3ae) round a nearly white middle (#f2f4f7) in the light theme, a dim
@@ -587,7 +602,7 @@ constructed BRT line's lanes, which cost nothing, only that edge, dashed (agains
 line's Construct price).
 In the Traffic view a running bus or ferry line is drawn as wide as a rail line with as many riders,
 stretch by stretch between the stops demand counts (a ferry's ports), on the rail lines' scale
-(`demandLayers.ts` `busWidths`, T-2274).
+(`demandLayers.ts` `ridersWidths`, T-2274).
 Stops between the ends are small rings from zoom 13, ends small rounded squares from zoom 11 (T-2950). A stop at a train
 station is drawn like any other, ring or end square, on the route where it passes nearest the station, never on
 the station's centre (T-2982), in a pass after the stations so it reads over the station's mark where the two
@@ -680,7 +695,7 @@ number) and shows n as its symbol.
   face each other across a 6–80 m gap (at most 45°) fuse into one tapering box with end-cap rims, a faint
   grey tapered island surface between the inner tracks, and polygon picking across the interior.
 - **Inside the white** [T-236], over the crowd fill: the track and line strokes run through the
-  box (drawn where a stencil marks the white, without casing, each track capped at 30% of the white before adding the spacing). Zoomed in (from zoom 14.5), faint grey platform strips show each station's side or island layout [T-5092], with chevrons along any edge set to boarding only (pointing toward its track) or disembarking only (pointing away) [T-4998]. Where strips from one or more stations overlap, the map paints the grey once so it stays the same shade [T-6775]. Where track spacing changes along an anchored platform, its strips follow the tracks and the white box covers the widest span.
+  box (drawn where a stencil marks the white, without casing, each track capped at 30% of the white before adding the spacing). With `placesOn` Line view's lines run through as wide as outside, casing included, so from zoom 14 to about 15.5 they can cover the crowd fill (`lineCapPx`). Zoomed in (from zoom 14.5), faint grey platform strips show each station's side or island layout [T-5092], with chevrons along any edge set to boarding only (pointing toward its track) or disembarking only (pointing away) [T-4998]. Where strips from one or more stations overlap, the map paints the grey once so it stays the same shade [T-6775]. Where track spacing changes along an anchored platform, its strips follow the tracks and the white box covers the widest span.
 - **A platform each side, close in** [T-658c]: on a double-track station, or one where single track splits (T-3212, T-3564; flag 16 in the
   station buffer), each direction's riders stand on their own platform, from the outer edge of its track (2 m off
   the middle plus half a track, at every zoom, T-6143) out to the rim [T-1121], instead of filling half the box:
@@ -840,7 +855,7 @@ works out in the clock worker, the inside's geometry `game/buildingLayout.ts`; t
   `lineTail` and read by `trainRowAt` in `map/terminalBays.ts`), taking only the real track and crossovers; past a
   turning stop, it lies on the sim's walk of that platform's track (`runRows.walks`), and `endClear` caps the overhang
   at that walk's length.
-  Where no crossover fits (v0.4 turning), a train steps across to the departing track as it leaves. A line ending on single track has one place
+  A line ending on single track has one place
   (null at a dead end, kind 0 through), since the sim never spreads on one track. A train standing at an end with two places holds no one on its track; one due at a place still
   taken (its train standing there, or leaving and not yet off the platform, or another due there
   ahead of it and already past its own hold point; but not one standing for the single track until it
@@ -1075,7 +1090,7 @@ those who got on, less the load carried on.
     profit row alone, as an estimate: "Estimated −$5.3M profit/day" in muted text (`--muted`, the arrow
     grey, never red or green), no trips row and no line bullets. The hover gives its two parts for the
     day shown, "Running cost +$9.6M per weekday" over "Fares about +$4.3M per weekday"; a part under
-    $500 is left out. Running cost is the clock's running cost an hour against the last settled
+    $500 is left out. Running cost is the lines' a weekday (`runningADay`) against the last settled
     state's, exact. Fares are that state's, plus the wait term: each boarding waits half the headway,
     so a period's riders change by boardings x (exp(e x change in wait) - 1) on each line whose trains
     an hour changed (a line left with no trains loses its riders), e being `DemandView.fareSense.local`
@@ -1099,8 +1114,10 @@ those who got on, less the load carried on.
     is never taken for the edit's; or, when no network came after the edit (it changed nothing demand
     reads), 8 s with no edit and no demand update. Both sides of a note are so settled.
     A switch of the shown day, or 5 minutes without settling, makes none. A network with no line
-    running counts as settled with 0 train trips at any moment, the game's load included, so a new
-    game's first line has a note however early it is built [T-2682]. While the zone in view is shown
+    running has 0 train trips and its edits wait the same way [T-7472]: moving an only line's end leaves
+    it planned until the end's crossover is built. Before the first edit it counts as settled at any
+    moment, the game's load included, so a new game's first line has a note however early it is
+    built [T-2682]. While the zone in view is shown
     coarse with its fine figures on the way (`refiningZone`, a zone's first solve) edits wait for
     those, up to a minute.
   - **Like with like** [T-2180]: while edits settle (`editsSettling`) no zone changes its level of
@@ -1121,8 +1138,8 @@ those who got on, less the load carried on.
     hover are its `ridersPerDay` (its boardings, the riders fares are paid on; the Lines tab's Riders
     are the boarding account's past 24 hours, which leave out riders full trains turn away, so the
     two can move apart); profit is the day's fare
-    income (`incomeByDay`, what the clock pays), minus the running cost (`runningPerHour` by period,
-    a Saturday's and Sunday's high hours at the medium level) and the upkeep a day. A line's own profit
+    income (`incomeByDay`, what the clock pays), minus the lines' running cost a weekday
+    (`LineInput.runCost`, whichever day is shown) and the upkeep a day. A line's own profit
     is its fares, its trains' running cost and its share of upkeep, as the Lines tab's Money.
   Hidden with the rest of the interface (F2). Not saved.
 - **Passing note** [T-1709, T-2166; `ui/PassingNote.tsx`]: a line of words at the map's upper left,

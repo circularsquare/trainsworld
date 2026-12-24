@@ -21,7 +21,7 @@ import { coresAuto, coresCapped, coresChanged, coresEstimate, coresMax, coresPic
 import { mobileDevice } from "../workers/deviceMemory";
 import { Check, Icon, LevelToggles, ModeToggles, Segmented, ShapePicker, Stepper } from "./widgets";
 import { hiddenLevels, hiddenModes, hideBlueprints, hideBlueprintsView, showAllShown, toggleLevel, toggleMode } from "../game/lineVisibility";
-import { modesHad, modeShown, SHAPE_MODES } from "../game/modes";
+import { modeShown,SHAPE_MODES } from "../game/modes";
 import { Credits } from "./Credits";
 import { helpOpen } from "./HelpPanel";
 import { HELP_KEY } from "./toolKeys";
@@ -173,7 +173,7 @@ export function SettingsTab() {
         <div class="level-show" data-search-alias="settingsSearch.aliasLevels">
           <LevelToggles hidden={hiddenLevels.value} onToggle={toggleLevel} />
           <div class="level-modes">
-            <ModeToggles modes={modesHad(world.value)} hidden={hiddenModes.value} onToggle={toggleMode} />
+            <ModeToggles hidden={hiddenModes.value} onToggle={toggleMode} />
             {anyHidden && <button class="btn text mini" onClick={showAllShown}>{t("settingsTab.showAll")}</button>}
           </div>
         </div>
@@ -217,6 +217,11 @@ export function SettingsTab() {
         <div class="stack">
           <Segmented options={SHADE_NAMES.map((s) => [s, t(SHADE_NAME[s])] as [Shade, string])} value={shade.value} onChange={(v) => (shade.value = v)} />
           <Segmented options={THEMES.map((th) => [th, t(THEME_NAME[th])] as [Theme, string])} value={theme.value} onChange={(v) => (theme.value = v)} />
+          <div class="checks">
+            <Check checked={d.dayNightShading} onChange={(v) => setDisplay("dayNightShading", v)}>
+              {t("settingsTab.dayNightShading")}
+            </Check>
+          </div>
         </div>
       </SettingsSection>
       <UiScale />

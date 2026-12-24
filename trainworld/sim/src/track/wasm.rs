@@ -605,7 +605,6 @@ fn issue_kind(net: &Network, i: &Issue) -> String {
         },
         Issue::Crossing { overlap: true, .. } => "CrossingOverlap".into(),
         Issue::Crossing { overlap: false, ramp, .. } => format!("Crossing:{ramp}"),
-        Issue::TrackFull { kind, node, x, y, .. } => format!("TrackFull:{kind}:{}:{x}:{y}", if *node == u32::MAX { -1 } else { *node as i64 }),
         Issue::NeedCrossovers { line } => format!("NeedCrossovers:{line}"),
         Issue::NoRoomForCrossovers { line, from, to } => format!("NoRoomForCrossovers:{line}:{from}:{to}"),
         // T-3964: the station panel names the line
@@ -655,14 +654,9 @@ impl RouteTrace {
 
 impl TrackApi {
     // ---- not exported to the app: Rust tests and the `realsave` bin
-    /// The network and service, read-only (`bin/lanes_parity.rs`).
+    /// The network and service, read-only.
     pub fn world(&self) -> &TrackWorld {
         &self.w
-    }
-    /// One edit of `op` as the tools make it (T-4035: `lanes_parity` times an anchor, which no tool places yet); its
-    /// issue count.
-    pub fn run_op(&mut self, op: Op) -> u32 {
-        self.run(op)
     }
     pub fn new_node_id(&mut self) -> u32 {
         self.w.net.alloc_node()

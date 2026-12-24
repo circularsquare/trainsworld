@@ -55,6 +55,8 @@ impl Candidate {
 pub enum MidPieces {
     #[default]
     Anywhere,
+    /// Anywhere, and at a bare track end the train then reverses at.
+    AndBareEnds,
     Only(Vec<u32>),
     Nowhere,
 }
@@ -70,7 +72,7 @@ impl MidPieces {
 
     pub fn allows(&self, piece: u32) -> bool {
         match self {
-            Self::Anywhere => true,
+            Self::Anywhere | Self::AndBareEnds => true,
             Self::Only(pieces) => pieces.binary_search(&piece).is_ok(),
             Self::Nowhere => false,
         }
@@ -90,6 +92,10 @@ impl Candidates {
         Self { mid: MidPieces::Nowhere, ..Self::default() }
     }
 
+    pub fn and_bare_ends() -> Self {
+        Self { mid: MidPieces::AndBareEnds, ..Self::default() }
+    }
+
     pub fn own_track() -> Self {
         Self { mid: MidPieces::Only(Vec::new()), ..Self::default() }
     }
@@ -101,7 +107,6 @@ impl Candidates {
 pub struct Proposal {
     pub cycle: Cycle,
     pub laid: Vec<Candidate>,
-    pub shunt_m: f64,
 }
 
 /// The candidates a cycle crossing `uses` (in order) lays, and what it costs over what a pass charged it: each laid

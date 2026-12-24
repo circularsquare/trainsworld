@@ -156,7 +156,7 @@ fn fill_tram_crossing(a: &mut TrackApi, want: [(u32, f64); 2]) -> Vec<f64> {
     let cap = &mut a.w.svc.cap;
     let net = &mut a.w.net;
     for (l, tph) in want { net.line_tph[l as usize][0] = tph as f32; }
-    let got = cap.fill(net, &want, 0);
+    let got = cap.fill(net, &want, &[], 0);
     for ((l, _), &tph) in want.into_iter().zip(&got) {
         net.line_tph[l as usize][0] = tph as f32;
         assert_eq!(net.line_tph[l as usize][0] as f64, tph);
@@ -499,7 +499,7 @@ fn t7231_a_blueprint_station_leaves_running_lines_alone() {
         let (mut a, l, spur) = her_r3_running_branch();
         let len0 = a.line_plan_info(l)[0];
         let rt0 = a.w.svc.lines[l as usize].round_trip[0];
-        let shunt_m = a.w.net.shunt_m(a.w.net.line_stops(l));
+        let shunt_m = a.w.net.shunt_m(&a.w.net.line_run_stops(l));
         let x = if inside { 2000.0 - shunt_m * 0.5 } else { 2000.0 - shunt_m - 120.0 };
         let e = scenes::piece_near(&a, x, 0.0);
         assert_eq!(a.add_station_as(3, e, x, 0.0, PLATFORM_MIN, "Bp".into(), stations::TEMPLATE_SINGLE, 0, x, -10.0), 0, "{tag}: {}", a.issues());
@@ -671,7 +671,7 @@ fn t7319_unbuilt_station_turnless_and_load_reroute() {
         runs: [&[na, nb], &[nb, na]], exact: [&[], &[]], vias: [&[], &[]],
         line: None, one_way: false, tram: false, no_partway: false, is_exact: false, lap: LapMode::Either,
         turn_s: TurnCosts { terminus_s: 180.0, dwell_s: 30.0 },
-        view: crate::track::net::View::AsBuilt,
+        view: crate::track::net::View::AsBuilt, own: [&[], &[]],
     };
     let cy = a.w.net.route_cycle(&cr).expect("valid cycle");
     // Construct a path that runs past `Mid` into `tail_e` part 1 (`Mid -> bp`), reverses at `bp`, and returns along `bp -> Mid`.
@@ -1407,6 +1407,19 @@ fn t7334_built_route_first_through_construct_and_delete() {
     t7380_side_switch_avoids_blueprint_partner_track();
     t7380_side_switch_keeps_running_line_on_built_route();
     t7380_side_switch_waits_where_only_blueprint_is_left();
+    t7339_construct_brings_the_crossover_a_drawn_bypass_hides();
+    t7339_construct_leaves_a_quicker_drawn_crossover_not_needed();
+    t7339_bypass_in_the_same_act_brings_no_crossover();
+    t7339_drawn_crossover_to_a_blueprint_platform_is_a_last_choice();
+    t7339_moved_crossover_keeps_the_line_off_a_drawn_bypass();
+    t7339_lengthened_station_keeps_the_line_off_a_drawn_bypass();
+    t7339_lengthened_terminal_builds_its_leg_again_beside_a_drawn_one();
+    t7339_two_blueprint_stations_beside_a_built_crossover();
+    t7339_construct_away_from_every_turn_searches_nothing();
+    t7339_ground_lists_the_waiting_crossover();
+    t7339_ground_lists_a_crossover_for_a_line_in_the_same_act();
+    t7339_ground_lists_a_crossover_past_another_blueprint_station();
+    t7339_single_track_bypass_is_no_crossover();
     t7422_load_repair_keeps_running_line_on_built_route();
     t7429_load_without_a_stored_return();
     t7429_load_clears_the_return_of_an_end_loop();
@@ -1633,6 +1646,7 @@ fn t7334_shunt_with_unbuilt_second_leg_not_taken() {
         no_partway: false,
         is_exact: false,
         view,
+        own: [&[], &[]],
     };
     let quickest = a.w.net.route_cycle(&cr(View::Quickest)).expect("quickest route");
     assert!(quickest.runs.iter().flatten().any(|&p| path_edge(p) == leg2), "Quickest takes the shorter 2-piece shunt over leg2");
@@ -1680,6 +1694,7 @@ fn t7334_blueprint_platform_not_taken_over_built_platform() {
         no_partway: false,
         is_exact: false,
         view,
+        own: [&[], &[]],
     };
     let quickest = a.w.net.route_cycle(&cr(View::Quickest)).expect("quickest");
     assert!(a.w.net.cycle_past(&cr(View::AsBuilt), &quickest.runs), "Quickest stops at the quicker blueprint platform");
@@ -1736,6 +1751,7 @@ fn ways_run(a: &TrackApi, l: u32) -> [Vec<u8>; 2] {
     })
 }
 
+#[track_caller]
 fn t7337_assert_runs_on_built_track(a: &mut TrackApi, l: u32) {
     a.w.rebuild_service();
     assert!(a.w.net.line_constructed(l) && a.w.svc.lines[l as usize].running, "the line keeps running");
@@ -1978,4 +1994,644 @@ fn t7380_side_switch_waits_where_only_blueprint_is_left() {
     assert_eq!(a.construct_line(l), 0, "{}", a.issues());
     a.w.rebuild_service();
     assert!(a.w.net.line_constructed(l) && a.w.svc.lines[l as usize].running, "constructing the line starts it");
+}
+
+/// A way to turn back beyond First: double track on west from x = 0, with a crossover. All its pieces.
+fn t7339_turn_beyond_first(a: &mut TrackApi, xo: [f64; 2]) -> Vec<u32> {
+    use crate::track::wasm::test_util::{at_node, draw_xo, ends, node_near};
+    let before = live(a);
+    let west = node_near(a, 0.0, 0.0);
+    assert_eq!(a.add_route(&ends(at_node(a, west), free(-700.0, 0.0)), &[], 2, false), 0, "{}", a.issues());
+    draw_xo(a, xo[0], 2.0, xo[1], -2.0);
+    live(a).into_iter().filter(|e| !before.contains(e)).collect()
+}
+
+/// A running line First (x = 200) to Second (x = 1600) that turns at First on a crossover past x = 460, where Mid goes.
+/// With `built_turn`, there is a slower built way to turn beyond First too.
+fn t7339_scene(built_turn: bool) -> (TrackApi, u32) {
+    t7339_scene_at([640.0, 720.0], built_turn)
+}
+
+/// `t7339_scene` with the crossover the line turns on at `near`.
+fn t7339_scene_at(near: [f64; 2], built_turn: bool) -> (TrackApi, u32) {
+    use crate::track::wasm::test_util::{api_rich, draw_xo, scenes};
+    let mut a = api_rich();
+    assert_eq!(route(&mut a, (0.0, 0.0), (2000.0, 0.0), 2), 0, "{}", a.issues());
+    for (x, name) in [(200.0, "First"), (1600.0, "Second")] {
+        let e = edge_at(&a, x, 0.0);
+        assert_eq!(a.add_station_as(3, e, x, 0.0, 80, name.into(), scenes::TEMPLATE_SIDE, 2, x, 0.0), 0, "{}", a.issues());
+    }
+    let near = draw_xo(&mut a, near[0], -2.0, near[1], 2.0);
+    draw_xo(&mut a, 1420.0, 2.0, 1500.0, -2.0);
+    if built_turn {
+        t7339_turn_beyond_first(&mut a, [-520.0, -600.0]);
+    }
+    assert_eq!(a.construct_all(), 0, "{}", a.issues());
+    let stops = [station_at(&a, 200.0, 0.0), station_at(&a, 1600.0, 0.0)];
+    let l = a.new_line_id();
+    assert_eq!(a.set_line_with_trains(l, &stops, 4, 2, 1, DEFAULT_DWELL_S, 120.0, 4, 0xff0000, "Run".into()), 0, "{}", a.issues());
+    t7337_assert_runs_on_built_track(&mut a, l);
+    assert!(a.line_crossovers(l).contains(&near), "turns at First on the crossover past it");
+    (a, l)
+}
+
+/// Place Mid in blueprint at x = 460: the station and the crossovers laid with it.
+fn t7339_place_mid(a: &mut TrackApi) -> (u32, Vec<u32>) {
+    use crate::track::wasm::test_util::scenes;
+    let before = live(a);
+    let e = edge_at(a, 460.0, 0.0);
+    assert_eq!(a.add_station_as(3, e, 460.0, 0.0, 80, "Mid".into(), scenes::TEMPLATE_SIDE, 2, 460.0, 0.0), 0, "{}", a.issues());
+    let laid = live(a).into_iter().filter(|&xo| !before.contains(&xo) && a.is_blueprint_turnback(xo)).collect();
+    (station_at(a, 460.0, 0.0), laid)
+}
+
+/// Construct `edges` and `stations`, charged as quoted.
+fn t7339_construct_as_quoted(a: &mut TrackApi, edges: &[u32], stations: &[u32]) -> f64 {
+    let quote = a.construct_cost(edges, stations).expect("a quote");
+    let cash = a.cash();
+    assert_eq!(a.construct(edges, stations), 0, "{}", a.issues());
+    let spent = cash - a.cash();
+    assert!((quote - spent).abs() < 1e-4, "quote {quote}, spent {spent}");
+    spent
+}
+
+fn t7339_construct_brings_the_crossover_a_drawn_bypass_hides() {
+    for bypass_first in [true, false] {
+        let (mut a, l) = t7339_scene(false);
+        let mut bypass = vec![];
+        if bypass_first {
+            bypass = t7339_turn_beyond_first(&mut a, [-200.0, -280.0]);
+        }
+        let (mid, laid) = t7339_place_mid(&mut a);
+        assert_eq!(laid.len(), 1, "one crossover waits between First and Mid (bypass first: {bypass_first})");
+        if !bypass_first {
+            bypass = t7339_turn_beyond_first(&mut a, [-200.0, -280.0]);
+        }
+        let xo_cost = a.w.net.edge_cost[laid[0] as usize];
+        let spent = t7339_construct_as_quoted(&mut a, &[], &[mid]);
+        assert!(a.w.net.edge_built[laid[0] as usize] && spent > xo_cost, "built and charged");
+        t7337_assert_runs_on_built_track(&mut a, l);
+        assert!(bypass.iter().all(|&e| a.w.net.edge_ok(e) && !a.w.net.edge_built[e as usize]), "the bypass stays blueprint");
+    }
+}
+
+fn t7339_construct_leaves_a_quicker_drawn_crossover_not_needed() {
+    use crate::track::wasm::test_util::draw_xo;
+    let (mut plain, _) = t7339_scene(true);
+    let (mid, _) = t7339_place_mid(&mut plain);
+    let without = t7339_construct_as_quoted(&mut plain, &[], &[mid]);
+
+    let (mut a, l) = t7339_scene(true);
+    let drawn = draw_xo(&mut a, 280.0, -2.0, 360.0, 2.0);
+    let (mid, laid) = t7339_place_mid(&mut a);
+    assert!(laid.is_empty(), "nothing to lay: {laid:?}");
+    let spent = t7339_construct_as_quoted(&mut a, &[], &[mid]);
+    assert!(!a.w.net.edge_built[drawn as usize], "the drawn crossover stays blueprint");
+    assert!((spent - without).abs() < 1e-4, "charged {spent}, and {without} with no crossover drawn");
+    t7337_assert_runs_on_built_track(&mut a, l);
+}
+
+/// Whether the ground list `ground` (`selection_ground`, `blueprint_ground`) names piece `e`.
+fn t7339_ground_lists(a: &TrackApi, ground: &[f64], e: u32) -> bool {
+    let want: Vec<f64> = a.edge_render(e).chunks_exact(3).flat_map(|p| [p[0], p[1]]).collect();
+    let mut i = 1 + ground[0] as usize;
+    i += 1 + 2 * ground[i] as usize;
+    while i < ground.len() {
+        let end = i + 1 + 2 * ground[i] as usize;
+        if ground[i + 1..end] == want[..] {
+            return true;
+        }
+        i = end;
+    }
+    false
+}
+
+/// A blueprint station at `x` (80 m, both tracks).
+fn t7339_place(a: &mut TrackApi, x: f64, name: &str) -> u32 {
+    use crate::track::wasm::test_util::scenes;
+    let e = edge_at(a, x, 0.0);
+    assert_eq!(a.add_station_as(3, e, x, 0.0, 80, name.into(), scenes::TEMPLATE_SIDE, 2, x, 0.0), 0, "{}", a.issues());
+    station_at(a, x, 0.0)
+}
+
+fn t7339_is_built(a: &TrackApi, e: u32) -> bool {
+    a.w.net.edge_ok(e) && a.w.net.edge_built[e as usize]
+}
+
+/// A bypass constructed in the same act gives the line its way to turn, so the waiting crossover isn't brought.
+fn t7339_bypass_in_the_same_act_brings_no_crossover() {
+    let setup = || {
+        let (mut a, l) = t7339_scene(false);
+        let (mid, laid) = t7339_place_mid(&mut a);
+        assert_eq!(laid.len(), 1);
+        let bypass = t7339_turn_beyond_first(&mut a, [-200.0, -280.0]);
+        (a, l, mid, laid[0], bypass)
+    };
+    let (mut a, l, mid, xo, bypass) = setup();
+    t7339_construct_as_quoted(&mut a, &bypass, &[mid]);
+    assert!(!t7339_is_built(&a, xo), "constructed together");
+    t7337_assert_runs_on_built_track(&mut a, l);
+
+    let (mut a, l, _, xo, _) = setup();
+    assert_eq!(a.set_blueprint_off(&[xo], &[], true), 0, "{}", a.issues());
+    t7337_construct_all_as_quoted(&mut a);
+    assert!(!t7339_is_built(&a, xo), "Construct all with the crossover switched off");
+    t7337_assert_runs_on_built_track(&mut a, l);
+
+    let (mut a, l, mid, xo, _) = setup();
+    let west = t7339_place(&mut a, -500.0, "West");
+    let second = station_at(&a, 1600.0, 0.0);
+    let over = a.new_line_id();
+    assert_eq!(a.set_line_with_trains(over, &[west, mid, second], 4, 2, 1, DEFAULT_DWELL_S, 120.0, 4, 0x00aa00, "Over".into()), 0, "{}", a.issues());
+    assert_eq!(a.construct_line(over), 0, "{}", a.issues());
+    assert!(a.w.net.station_built(mid) && !t7339_is_built(&a, xo), "a line constructed over both");
+    t7337_assert_runs_on_built_track(&mut a, over);
+    t7337_assert_runs_on_built_track(&mut a, l);
+}
+
+/// A drawn crossover leading to a blueprint platform is a last choice for a running line, though crossovers count as there.
+fn t7339_drawn_crossover_to_a_blueprint_platform_is_a_last_choice() {
+    use crate::track::net::{CycleInput, PlatformAt, View};
+    use crate::track::wasm::test_util::{api_rich, auto_off, draw_xo, scenes};
+    let mut a = api_rich();
+    assert_eq!(route(&mut a, (0.0, 0.0), (2000.0, 0.0), 2), 0, "{}", a.issues());
+    let first = t7339_place(&mut a, 200.0, "First");
+    let e = edge_at(&a, 1600.0, 0.0);
+    assert_eq!(a.add_station_as(3, e, 1600.0, 0.0, 80, "Second".into(), scenes::TEMPLATE_SINGLE, 1, 1600.0, -2.0), 0, "{}", a.issues());
+    let second = station_at(&a, 1600.0, 0.0);
+    draw_xo(&mut a, 400.0, -2.0, 480.0, 2.0);
+    draw_xo(&mut a, 1840.0, -2.0, 1920.0, 2.0);
+    assert_eq!(a.construct_all(), 0, "{}", a.issues());
+    auto_off(&mut a);
+    let l = a.new_line_id();
+    assert_eq!(a.set_line_with_trains(l, &[first, second], 4, 2, 1, DEFAULT_DWELL_S, 120.0, 4, 0xff0000, "Run".into()), 0, "{}", a.issues());
+    t7337_assert_runs_on_built_track(&mut a, l);
+    let drawn = draw_xo(&mut a, 1400.0, -2.0, 1480.0, 2.0);
+    let e = edge_at(&a, 1600.0, 0.0);
+    let at = a.w.net.station_data(second).unwrap().at;
+    let north = a.w.net.edge_recs[e as usize].recs().iter().map(|r| r.key).find(|&k| !at.all().any(|q| matches!(q, PlatformAt::On { key, .. } if *key == k))).expect("the track with no platform");
+    assert_eq!(a.add_station_platform(second, north, 1.0, 1, 1), 0, "{}", a.issues());
+    assert!(a.w.net.has_blueprint_platforms(second));
+
+    let view = View { planned_stations: false, ..View::Waiting };
+    let quickest = CycleInput::line(&a.w.net, l, View::Quickest).and_then(|i| a.w.net.route_cycle(&i.runs())).expect("quickest");
+    assert!(quickest.runs.iter().flatten().any(|&p| path_edge(p) == drawn), "the drawn crossover to the drawn platform is quickest");
+    let input = CycleInput::line(&a.w.net, l, view).unwrap();
+    assert!(a.w.net.cycle_past(&input.runs(), &quickest.runs), "and a last choice for the running line");
+    assert!(!a.w.net.route_cycle(&input.runs()).expect("a way").past);
+    assert!(a.needed_crossovers(l, &[second], view).is_empty(), "so it isn't brought");
+}
+
+/// T-7329's scene with a bypass drawn: the crossover Mid's platform takes the place of is laid again, and the line stays on
+/// built track, also where the line itself is constructed in the same act.
+fn t7339_moved_crossover_keeps_the_line_off_a_drawn_bypass() {
+    use super::reach_tests::t7329_scene_at;
+    for same_act in [false, true] {
+        let (mut a, mid, _, l) = t7329_scene_at(360.0, 440.0, 520.0);
+        let mut stations = vec![mid];
+        if same_act {
+            let x = t7339_place(&mut a, 1100.0, "X");
+            let stops = a.w.net.line_stops(l).to_vec();
+            assert_eq!(a.set_line_with_trains(l, &[stops[0], x, stops[1]], 4, 2, 1, 30.0, 120.0, 4, 0xff0000, "L".into()), 0, "{}", a.issues());
+            assert!(!a.w.net.line_constructed(l), "the line is planned");
+            stations.push(x);
+        }
+        assert_eq!(a.set_station_props(mid, 340, "Mid".into()), 0, "{}", a.issues());
+        let bypass = t7339_turn_beyond_first(&mut a, [-200.0, -280.0]);
+        t7339_construct_as_quoted(&mut a, &[], &stations);
+        t7337_assert_runs_on_built_track(&mut a, l);
+        assert!(bypass.iter().all(|&e| a.w.net.edge_ok(e) && !a.w.net.edge_built[e as usize]), "the bypass stays blueprint (same act: {same_act})");
+    }
+}
+
+/// A built station lengthened over a running line's crossover: the line stays on built track beside a drawn bypass.
+fn t7339_lengthened_station_keeps_the_line_off_a_drawn_bypass() {
+    let (mut a, l) = t7339_scene(false);
+    let turn_x = |a: &TrackApi| a.line_crossovers(l).into_iter().map(|x| a.crossover_spot(x)[0]).find(|&x| x < 1000.0);
+    let was = turn_x(&a).unwrap();
+    let bypass = t7339_turn_beyond_first(&mut a, [-200.0, -280.0]);
+    // (built out of the line's way, then lengthened over its crossover)
+    let past = t7339_place(&mut a, 900.0, "Past");
+    assert_eq!(a.construct(&[], &[past]), 0, "{}", a.issues());
+    assert_eq!(a.set_station_props(past, 400, "Past".into()), 0, "{}", a.issues());
+    t7337_assert_runs_on_built_track(&mut a, l);
+    let now = turn_x(&a).expect("still turns on a crossover past First");
+    assert!(now < was - 1.0, "laid again clear of the platform: {was} before, {now} after");
+    assert!(bypass.iter().all(|&e| a.w.net.edge_ok(e) && !a.w.net.edge_built[e as usize]), "the bypass stays blueprint");
+}
+
+/// The same at a Terminal: the scissors leg it loses is laid again and built, though one is drawn further out.
+fn t7339_lengthened_terminal_builds_its_leg_again_beside_a_drawn_one() {
+    use crate::track::upgrades::TERMINAL;
+    use crate::track::wasm::test_util::{api_rich, draw_xo};
+    let mut a = api_rich();
+    assert_eq!(route(&mut a, (0.0, 0.0), (2000.0, 0.0), 2), 0, "{}", a.issues());
+    let term = t7339_place(&mut a, 300.0, "Term");
+    let far = t7339_place(&mut a, 1600.0, "Far");
+    let lost = draw_xo(&mut a, 390.0, -2.0, 450.0, 2.0);
+    draw_xo(&mut a, 480.0, 2.0, 540.0, -2.0);
+    draw_xo(&mut a, 1420.0, 2.0, 1500.0, -2.0);
+    assert_eq!(a.construct_all(), 0, "{}", a.issues());
+    let mut d = a.w.net.station_data(term).unwrap();
+    d.upgrades |= TERMINAL;
+    assert_eq!(a.commit(Op::Station { node: term, data: Some(d) }, EditMode::free(false)), 0, "{}", a.issues());
+    let l = a.new_line_id();
+    assert_eq!(a.set_line_with_trains(l, &[far, term], 4, 2, 1, DEFAULT_DWELL_S, 120.0, 4, 0xff0000, "T".into()), 0, "{}", a.issues());
+    let turns_on_two = |a: &TrackApi| a.w.svc.lines[l as usize].ends.iter().any(|e| e.places() == 2);
+    t7337_assert_runs_on_built_track(&mut a, l);
+    assert!(turns_on_two(&a), "both legs in use");
+    let drawn = draw_xo(&mut a, 600.0, -2.0, 660.0, 2.0);
+    assert_eq!(a.set_station_props(term, 200, "Term".into()), 0, "{}", a.issues());
+    assert!(!a.w.net.edge_ok(lost), "the leg at 390 made room");
+    t7337_assert_runs_on_built_track(&mut a, l);
+    assert!(a.w.net.edge_ok(drawn) && !a.w.net.edge_built[drawn as usize], "the drawn leg stays blueprint");
+    assert!(turns_on_two(&a), "the leg laid again is built");
+}
+
+/// Two blueprint stations beside a built crossover, one constructed alone: the line runs on, also as the other is
+/// shortened or deleted.
+fn t7339_two_blueprint_stations_beside_a_built_crossover() {
+    use super::reach_tests::t7329_scene_at;
+    for delete in [false, true] {
+        let (mut a, mid, _, l) = t7329_scene_at(620.0, 700.0, 480.0);
+        let other = t7339_place(&mut a, 880.0, "Other");
+        assert_eq!(a.set_station_props(other, 400, "Other".into()), 0, "{}", a.issues());
+        t7337_assert_runs_on_built_track(&mut a, l);
+        t7339_construct_as_quoted(&mut a, &[], &[mid]);
+        t7337_assert_runs_on_built_track(&mut a, l);
+        let r = if delete { a.remove_station(other) } else { a.set_station_props(other, 80, "Other".into()) };
+        assert_eq!(r, 0, "{}", a.issues());
+        t7337_assert_runs_on_built_track(&mut a, l);
+    }
+}
+
+/// A station no line turns past costs Construct and its ground list no route search.
+fn t7339_construct_away_from_every_turn_searches_nothing() {
+    use crate::track::scans::{take, Scan};
+    let (mut a, _) = t7339_scene(false);
+    let x = t7339_place(&mut a, 1100.0, "X");
+    let ops = a.construct_ops(&[], &[x], &[]);
+    let _ = take();
+    assert!(a.construct_batch(ops).is_ok());
+    let _ = a.selection_ground(&[], &[x]);
+    assert_eq!(take()[Scan::RouteCycle as usize], 0);
+}
+
+fn t7339_ground_lists_the_waiting_crossover() {
+    let (mut a, _) = t7339_scene(false);
+    let (mid, laid) = t7339_place_mid(&mut a);
+    let ground = a.selection_ground(&[], &[mid]);
+    assert!(t7339_ground_lists(&a, &ground, laid[0]), "constructing Mid alone");
+    assert_eq!(a.set_blueprint_off(&laid, &[], true), 0, "{}", a.issues());
+    let ground = a.blueprint_ground();
+    assert!(t7339_ground_lists(&a, &ground, laid[0]), "Construct all with the crossover switched off");
+}
+
+/// The ground list names the crossover Construct brings for a line constructed in the same act.
+fn t7339_ground_lists_a_crossover_for_a_line_in_the_same_act() {
+    use crate::track::wasm::test_util::{api_rich, auto_off, draw_xo};
+    let mut a = api_rich();
+    assert_eq!(route(&mut a, (-700.0, 0.0), (2000.0, 0.0), 2), 0, "{}", a.issues());
+    let first = t7339_place(&mut a, 200.0, "First");
+    let near = draw_xo(&mut a, 640.0, -2.0, 720.0, 2.0);
+    draw_xo(&mut a, 1420.0, 2.0, 1500.0, -2.0);
+    assert_eq!(a.construct_all(), 0, "{}", a.issues());
+    auto_off(&mut a);
+    let second = t7339_place(&mut a, 1600.0, "Second");
+    let drawn = draw_xo(&mut a, -520.0, 2.0, -600.0, -2.0);
+    let l = a.new_line_id();
+    assert_eq!(a.set_line_with_trains(l, &[first, second], 4, 2, 1, DEFAULT_DWELL_S, 120.0, 4, 0xff0000, "Plan".into()), 0, "{}", a.issues());
+    let mid = t7339_place(&mut a, 460.0, "Mid");
+    assert!(!a.w.net.line_constructed(l) && a.line_crossovers(l).contains(&near), "planned, turning on the crossover past Mid");
+    let ground = a.selection_ground(&[], &[mid, second]);
+    assert!(t7339_ground_lists(&a, &ground, drawn), "listed");
+    t7339_construct_as_quoted(&mut a, &[], &[mid, second]);
+    assert!(t7339_is_built(&a, drawn), "and built");
+    t7337_assert_runs_on_built_track(&mut a, l);
+}
+
+/// And where another blueprint station stands between the turn and the crossover.
+fn t7339_ground_lists_a_crossover_past_another_blueprint_station() {
+    use crate::track::wasm::test_util::{auto_off, draw_xo};
+    let (mut a, l) = t7339_scene_at([900.0, 980.0], false);
+    auto_off(&mut a);
+    let mid = t7339_place(&mut a, 760.0, "Mid");
+    let drawn = draw_xo(&mut a, 580.0, -2.0, 660.0, 2.0);
+    let between = t7339_place(&mut a, 440.0, "Between");
+    let ground = a.selection_ground(&[], &[mid]);
+    assert!(t7339_ground_lists(&a, &ground, drawn), "listed");
+    t7339_construct_as_quoted(&mut a, &[], &[mid]);
+    assert!(t7339_is_built(&a, drawn) && !a.w.net.station_built(between), "and built");
+    t7337_assert_runs_on_built_track(&mut a, l);
+}
+
+/// More built double track from the track end at `from` to `to`, with a station at `x` and, given `xo`, a crossover.
+fn t7352_extend(a: &mut TrackApi, [from, to]: [f64; 2], name: &str, x: f64, xo: Option<[f64; 2]>) -> u32 {
+    use crate::track::wasm::test_util::{at_node, draw_xo, ends, node_near};
+    let before = live(a);
+    let end = node_near(a, from, 0.0);
+    assert_eq!(a.add_route(&ends(at_node(a, end), free(to, 0.0)), &[], 2, false), 0, "{}", a.issues());
+    let st = t7339_place(a, x, name);
+    if let Some([x0, x1]) = xo {
+        draw_xo(a, x0, 2.0, x1, -2.0);
+    }
+    let edges: Vec<u32> = live(a).into_iter().filter(|&e| !before.contains(&e) && !a.w.net.edge_built[e as usize]).collect();
+    assert_eq!(a.construct(&edges, &[st]), 0, "{}", a.issues());
+    st
+}
+
+/// A running line First (x = 200) to Second (1600) on a slower built arc beside a quicker blueprint bypass, and Third
+/// (2600) not on it yet: the line, the bypass and Third.
+fn t7352_scene(third_xo: bool) -> (TrackApi, u32, Vec<u32>, u32) {
+    let (mut a, l, bypass) = t7380_bypass_scene(true, 80.0);
+    let third = t7352_extend(&mut a, [2000.0, 3000.0], "Third", 2600.0, third_xo.then_some([2420.0, 2500.0]));
+    t7352_assert_off_bypass(&mut a, l, &bypass);
+    (a, l, bypass, third)
+}
+
+fn t7352_takes_bypass(a: &TrackApi, l: u32, bypass: &[u32]) -> bool {
+    let back = a.w.net.back_path(l).unwrap_or_default();
+    a.w.net.line_path(l).iter().chain(&back).any(|&p| bypass.contains(&path_edge(p)))
+}
+
+/// The bypass is quicker and stays blueprint, and the line doesn't take it: it runs on built track but for `waiting`,
+/// crossovers its edits laid.
+#[track_caller]
+fn t7352_assert_off_bypass_but(a: &TrackApi, l: u32, bypass: &[u32], waiting: &[u32]) {
+    use crate::track::net::{CycleInput, View};
+    let net = &a.w.net;
+    let quickest = CycleInput::line(net, l, View::Quickest).and_then(|i| net.route_cycle(&i.runs())).expect("quickest route");
+    assert!(quickest.runs.iter().flatten().any(|&p| bypass.contains(&path_edge(p))), "Quickest takes the bypass");
+    assert!(bypass.iter().all(|&e| net.edge_ok(e) && !net.edge_built[e as usize]), "the bypass stays blueprint");
+    let back = net.back_path(l).unwrap_or_default();
+    assert!(!net.line_broken[l as usize] && !net.line_path(l).is_empty());
+    assert!(net.line_path(l).iter().chain(&back).all(|&p| net.entry_built(p) || waiting.contains(&path_edge(p))), "off drawn track both ways");
+}
+
+#[track_caller]
+fn t7352_assert_off_bypass(a: &mut TrackApi, l: u32, bypass: &[u32]) {
+    t7337_assert_runs_on_built_track(a, l);
+    t7352_assert_off_bypass_but(a, l, bypass, &[]);
+}
+
+/// The crossovers laid automatically and not constructed.
+fn t7352_waiting(a: &TrackApi) -> Vec<u32> {
+    live(a).into_iter().filter(|&xo| a.is_blueprint_turnback(xo)).collect()
+}
+
+/// Hover then click: both give line `l` the same route.
+#[track_caller]
+fn t7352_click_as_hovered(a: &mut TrackApi, l: u32, hover: impl Fn(&mut TrackApi) -> Vec<f64>, click: impl Fn(&mut TrackApi) -> u32) {
+    use super::lines::{drawn_edges, tail_edges, tail_rows};
+    let hover = hover(a);
+    assert_eq!(click(a), 0, "{}", a.issues());
+    a.settle_owed();
+    let edges: Vec<f64> = drawn_edges(&a.w.net, l, &a.w.net.line_data(l).unwrap()).into_iter().map(f64::from).collect();
+    assert_eq!(tail_edges(&hover, 3), edges, "the hover's route is the click's");
+    assert_eq!(tail_rows(&hover, 3), a.line_polylines_of(&[l]));
+}
+
+#[test]
+fn t7352_stop_edits_keep_a_running_line_on_built_track() {
+    t7352_adding_removing_and_moving_a_stop_stay_on_built_track();
+    t7352_waypoint_and_one_way_stop_keep_a_running_line_on_built_track();
+    t7352_second_click_keeps_the_crossover_the_first_laid();
+    t7352_stop_edit_leaves_a_drawn_crossover_alone();
+    t7352_new_end_past_a_blueprint_station_keeps_running();
+    t7352_player_set_blueprint_and_new_lines_take_the_bypass();
+    t7352_a_line_with_no_way_is_not_running();
+    t7352_loop_turn_is_offered_on_the_track_it_is_routed_on();
+    t7352_a_one_way_station_is_served_the_way_built_track_does();
+    crate::track::wasm::crossovers::detour::detour_tests::t7352_no_offer_for_a_crossover_onto_blueprint_track();
+}
+
+fn t7352_adding_removing_and_moving_a_stop_stay_on_built_track() {
+    let (mut a, l, bypass, third) = t7352_scene(true);
+    let stops = a.w.net.line_stops(l).to_vec();
+    for _ in 0..2 {
+        t7352_click_as_hovered(&mut a, l, |a| a.click_path(l, third), |a| a.toggle_stop(l, third));
+        t7352_assert_off_bypass(&mut a, l, &bypass);
+    }
+    assert_eq!(a.w.net.line_stops(l), stops, "Third added, then taken out");
+    assert_eq!(a.toggle_stop(l, third), 0, "{}", a.issues());
+    assert_eq!(a.set_stops(l, &[stops[0], third, stops[1]]), 0, "{}", a.issues());
+    assert_eq!(a.w.net.line_stops(l), [stops[0], third, stops[1]], "Third moved in the order");
+    // (Second now ends the line from the other side, which may take a crossover of its own)
+    t7352_assert_off_bypass_but(&a, l, &bypass, &t7352_waiting(&a));
+    a.finalize_line_crossovers(l);
+    t7352_assert_off_bypass(&mut a, l, &bypass);
+}
+
+fn t7352_waypoint_and_one_way_stop_keep_a_running_line_on_built_track() {
+    let (mut a, l, bypass, third) = t7352_scene(true);
+    assert_eq!(a.toggle_stop(l, third), 0, "{}", a.issues());
+    let piece = edge_at(&a, 1300.0, 0.0);
+    t7352_click_as_hovered(&mut a, l, |a| a.via_path(l, piece, 0, 0.5), |a| a.add_line_via(l, piece, 0, 0.5));
+    t7352_assert_off_bypass(&mut a, l, &bypass);
+    assert_eq!(a.drop_line_via(l, 0), 0, "{}", a.issues());
+    t7352_assert_off_bypass(&mut a, l, &bypass);
+    let second = station_at(&a, 1600.0, 0.0);
+    assert_eq!(a.one_way_stop(l, second), 0, "{}", a.issues());
+    assert_eq!(a.line_one_stops(l), [second]);
+    t7352_assert_off_bypass(&mut a, l, &bypass);
+}
+
+/// Two clicks in one visit to Edit stops: the crossover the first lays counts as the line's own at the second.
+fn t7352_second_click_keeps_the_crossover_the_first_laid() {
+    for terminal in [false, true] {
+        let (mut a, l, bypass, third) = t7352_scene(false);
+        if terminal {
+            let mut d = a.w.net.station_data(third).unwrap();
+            d.upgrades |= crate::track::upgrades::TERMINAL;
+            assert_eq!(a.commit(Op::Station { node: third, data: Some(d) }, EditMode::free(false)), 0, "{}", a.issues());
+        }
+        assert_eq!(a.toggle_stop(l, third), 0, "{}", a.issues());
+        let laid = t7352_waiting(&a);
+        assert_eq!(laid.len(), if terminal { 2 } else { 1 }, "terminal {terminal}: {laid:?}");
+        assert!(a.w.net.edit_from(l).running, "running, but for its own crossovers");
+        t7352_assert_off_bypass_but(&a, l, &bypass, &laid);
+
+        let second = station_at(&a, 1600.0, 0.0);
+        assert_eq!(a.toggle_stop(l, second), 0, "{}", a.issues());
+        assert_eq!(t7352_waiting(&a), laid, "nothing more laid (terminal {terminal})");
+        t7352_assert_off_bypass_but(&a, l, &bypass, &laid);
+
+        assert_eq!(a.finalize_line_crossovers(l)[0] as usize, laid.len());
+        t7352_assert_off_bypass(&mut a, l, &bypass);
+    }
+}
+
+/// A drawn crossover is not the line's own, however much quicker it is.
+fn t7352_stop_edit_leaves_a_drawn_crossover_alone() {
+    use crate::track::net::{CycleInput, View};
+    use crate::track::wasm::test_util::draw_xo;
+    let (mut a, l, bypass, third) = t7352_scene(true);
+    let own = a.line_crossovers(l);
+    // (longer than its own, so trains slow less on it)
+    let drawn = draw_xo(&mut a, 265.0, -2.0, 385.0, 2.0);
+    let quickest = CycleInput::line(&a.w.net, l, View::Quickest).and_then(|i| a.w.net.route_cycle(&i.runs())).unwrap();
+    assert!(quickest.runs.iter().flatten().any(|&p| path_edge(p) == drawn), "Quickest turns on the drawn crossover");
+    assert_eq!(a.toggle_stop(l, third), 0, "{}", a.issues());
+    let first_turn = own.iter().copied().find(|&x| a.crossover_spot(x)[0] < 600.0).expect("its turn at First");
+    let now = a.line_crossovers(l);
+    assert!(now.contains(&first_turn) && !now.contains(&drawn));
+    t7352_assert_off_bypass(&mut a, l, &bypass);
+}
+
+/// A new end whose turn passes an unbuilt station: the line runs, and the crossover it will need waits for the station.
+fn t7352_new_end_past_a_blueprint_station_keeps_running() {
+    for earlier_click in [false, true] {
+        let (mut a, l, bypass) = t7380_bypass_scene(true, 80.0);
+        let west = earlier_click.then(|| t7352_extend(&mut a, [0.0, -1000.0], "West", -600.0, None));
+        let third = t7352_extend(&mut a, [2000.0, 3000.0], "Third", 2700.0, Some([2320.0, 2400.0]));
+        let mid = t7339_place(&mut a, 2480.0, "Mid");
+        let mut first_laid = vec![];
+        if let Some(west) = west {
+            assert_eq!(a.toggle_stop(l, west), 0, "{}", a.issues());
+            first_laid = t7352_waiting(&a);
+            assert_eq!(first_laid.len(), 1, "{first_laid:?}");
+        }
+        assert_eq!(a.toggle_stop(l, third), 0, "{}", a.issues());
+        let waits: Vec<u32> = t7352_waiting(&a).into_iter().filter(|x| !first_laid.contains(x)).collect();
+        assert_eq!(waits.len(), 1, "one crossover waits: {waits:?} (earlier click {earlier_click})");
+        t7352_assert_off_bypass_but(&a, l, &bypass, &first_laid);
+        if earlier_click {
+            assert_eq!(a.finalize_line_crossovers(l)[0], 1.0, "the first click's is built");
+            assert_eq!(t7352_waiting(&a), waits, "and the other still waits");
+        }
+        t7352_assert_off_bypass(&mut a, l, &bypass);
+        t7339_construct_as_quoted(&mut a, &[], &[mid]);
+        t7352_assert_off_bypass(&mut a, l, &bypass);
+        assert!(t7339_is_built(&a, waits[0]), "built with the station");
+    }
+}
+
+/// Where the player sets something unbuilt, or the line is new, the quickest route wins as before.
+fn t7352_player_set_blueprint_and_new_lines_take_the_bypass() {
+    let (mut a, l, bypass, _) = t7352_scene(true);
+    assert_eq!(a.add_line_via(l, bypass[0], 0, 0.5), 0, "{}", a.issues());
+    assert!(t7352_takes_bypass(&a, l, &bypass) && !a.w.net.line_constructed(l), "a waypoint on the bypass");
+
+    let (mut a, l, bypass, _) = t7352_scene(true);
+    let planned = t7339_place(&mut a, 1850.0, "Planned");
+    assert_eq!(a.toggle_stop(l, planned), 0, "{}", a.issues());
+    assert!(t7352_takes_bypass(&a, l, &bypass) && !a.w.net.line_constructed(l), "a blueprint stop");
+
+    let (mut a, l, bypass, _) = t7352_scene(true);
+    let stops = a.w.net.line_stops(l).to_vec();
+    let new = a.new_line_id();
+    assert_eq!(a.set_line_with_trains(new, &stops, 4, 2, 1, DEFAULT_DWELL_S, 120.0, 4, 0x00ff00, "New".into()), 0, "{}", a.issues());
+    assert!(t7352_takes_bypass(&a, new, &bypass), "a new line");
+}
+
+fn t7352_a_line_with_no_way_is_not_running() {
+    use crate::track::wasm::test_util::scenes;
+    let scenes::DoubleRing { mut a, st_a, st_b, st_c, st_d } = scenes::double_ring();
+    let l = a.new_line_id();
+    assert_eq!(a.set_line_with_trains(l, &[st_a, st_b, st_c, st_d, st_a], 6, 4, 2, 30.0, 180.0, 0, 0, "Ring".into()), 0, "{}", a.issues());
+    assert_eq!(a.set_line_one_way(l, true), 0, "{}", a.issues());
+    assert!(a.w.net.edit_from(l).running);
+    a.allow_invariant_breaks();
+    a.w.net.line_path[l as usize] = Default::default();
+    assert!(!a.w.net.edit_from(l).running, "a one-way loop with no stored path");
+
+    let (mut a, l, bypass) = t7380_bypass_scene(true, 80.0);
+    for e in bypass.into_iter().chain([edge_at(&a, 900.0, 260.0)]) {
+        assert_eq!(a.delete_edge(e), 0, "{}", a.issues());
+    }
+    assert!(a.w.net.line_broken[l as usize] && !a.w.net.edit_from(l).running, "a broken line");
+}
+
+/// The turn round an end loop is offered on the track the click routes it on. The loop is quicker than turning back
+/// where `quick`; otherwise only the blueprint bypass on the stem could make up for it.
+fn t7352_loop_turn_is_offered_on_the_track_it_is_routed_on() {
+    use crate::track::tests::{edge, edge_with, node, station, terminals_at_dead_ends, world};
+    for quick in [true, false] {
+        let mut w = world();
+        let s = if quick { 0.5 } else { 1.0 };
+        let n: Vec<u32> = [-6000.0, -4000.0, -3800.0, -1200.0, 1000.0 - 1000.0 * s, 1000.0].iter().map(|&x| node(&mut w, x, 0.0, 0)).collect();
+        let k = node(&mut w, 1000.0 + 1000.0 * s, 750.0 * s, 0);
+        edge(&mut w, n[0], n[1], &[], 0).unwrap();
+        edge(&mut w, n[1], n[2], &[], 0).unwrap();
+        edge(&mut w, n[2], n[3], &[(-3200.0, 0.0), (-3200.0, 2500.0), (-1800.0, 2500.0), (-1800.0, 0.0)], 0).unwrap();
+        edge(&mut w, n[3], n[4], &[], 0).unwrap();
+        edge(&mut w, n[4], n[5], &[], 0).unwrap();
+        edge(&mut w, n[5], k, &[(1000.0 + 200.0 * s, 0.0)], 0).unwrap();
+        edge(&mut w, k, n[5], &[(1000.0 + 1800.0 * s, 1500.0 * s), (1000.0 + 2500.0 * s, -750.0 * s), (1000.0 + 400.0 * s, 0.0)], 0).unwrap();
+        for st in [n[0], n[1], n[4], k] {
+            station(&mut w, st, 200);
+        }
+        terminals_at_dead_ends(&mut w);
+        let mut a = crate::track::wasm::test_util::api_rich();
+        a.w = w;
+        let l = a.new_line_id();
+        assert_eq!(a.set_line_with_trains(l, &[n[0], n[1], n[4]], 6, 4, 2, 30.0, 180.0, 0, 0, "L".into()), 0, "{}", a.issues());
+        if a.blueprint_cost() > 0.0 {
+            assert_eq!(a.construct_all(), 0, "{}", a.issues());
+        }
+        let bypass = [edge_with(&mut a.w, n[2], n[3], &[], 0, crate::track::tracks::Tracks::new(2), false).unwrap()];
+        t7352_assert_off_bypass(&mut a, l, &bypass);
+        let offered = a.stop_tiers(l).chunks_exact(3).any(|c| c[0] == n[4] as f64 && c[1] == 7.0);
+        assert_eq!(offered, quick, "only a loop that saves time on built track");
+        assert_eq!(a.turn_end(l, n[4]) == 0, quick, "{}", a.issues());
+        t7352_assert_off_bypass(&mut a, l, &bypass);
+    }
+}
+
+/// A one-way station both runs could serve: the way back passes it on slow built track, the way out only on quick
+/// blueprint track.
+fn t7352_a_one_way_station_is_served_the_way_built_track_does() {
+    use crate::track::tests::{edge_with, node, single, station, world};
+    let mut w = world();
+    let n: Vec<u32> = [-2000.0, -400.0, 1000.0, 2000.0, 3400.0, 5000.0].iter().map(|&x| node(&mut w, x, 0.0, 0)).collect();
+    let [s, mid, e] = [500.0, 1000.0, 1500.0].map(|y| node(&mut w, 1500.0, y, 0));
+    for p in n.windows(2) {
+        single(&mut w, p[0], p[1], &[], 0).unwrap();
+    }
+    let leg = [single(&mut w, s, mid, &[], 0).unwrap(), single(&mut w, mid, e, &[], 0).unwrap()];
+    let slow = [
+        single(&mut w, n[3], s, &[(1500.0, 0.0)], 0).unwrap(),
+        single(&mut w, e, n[1], &[(1500.0, 1900.0), (200.0, 1900.0), (200.0, 0.0)], 0).unwrap(),
+    ];
+    for st in [n[0], mid, n[5]] {
+        station(&mut w, st, 200);
+    }
+    let mut a = crate::track::wasm::test_util::api_no_auto();
+    a.w = w;
+    for x in leg {
+        assert_eq!(a.set_edge_oneway(x, 1), 0, "{}", a.issues());
+    }
+    assert_eq!(a.set_edges_limit(&slow, 40), 0, "{}", a.issues());
+    let l = a.new_line_id();
+    assert_eq!(a.set_line_with_trains(l, &[n[0], n[5]], 4, 2, 1, 30.0, 180.0, 0, 0, "L".into()), 0, "{}", a.issues());
+    let one = || crate::track::tracks::Tracks::new(1);
+    edge_with(&mut a.w, n[2], s, &[(1500.0, 0.0)], 0, one(), false).unwrap();
+    edge_with(&mut a.w, e, n[4], &[(1500.0, 1900.0), (2800.0, 1900.0), (2800.0, 0.0)], 0, one(), false).unwrap();
+    t7337_assert_runs_on_built_track(&mut a, l);
+    let new = a.new_line_id();
+    assert_eq!(a.set_line_with_trains(new, &[n[0], mid, n[5]], 4, 2, 1, 30.0, 180.0, 0, 0, "New".into()), 0, "{}", a.issues());
+    let served = |a: &TrackApi, l: u32| [0, 1].map(|r| a.w.net.line_runs(l)[r].iter().any(|st| st.serves == mid));
+    assert_eq!(served(&a, new), [true, false], "a new line takes the quicker drawn way");
+    assert_eq!(a.add_stop(l, mid), 0, "{}", a.issues());
+    assert_eq!(served(&a, l), [false, true], "served on the way back");
+    t7337_assert_runs_on_built_track(&mut a, l);
+}
+
+/// `laid_crossover` says no for a single-track bypass, which `path_crossover` takes for one.
+fn t7339_single_track_bypass_is_no_crossover() {
+    use crate::track::wasm::test_util::{api_rich, at_node, draw_xo, ends};
+    let mut a = api_rich();
+    assert_eq!(route(&mut a, (0.0, 0.0), (600.0, 0.0), 1), 0, "{}", a.issues());
+    let n600 = a.route_end();
+    assert_eq!(a.add_route(&ends(at_node(&a, n600), free(1200.0, 0.0)), &[], 1, false), 0, "{}", a.issues());
+    let n1200 = a.route_end();
+    assert_eq!(a.add_route(&ends(at_node(&a, n1200), free(2000.0, 0.0)), &[], 1, false), 0, "{}", a.issues());
+    let before = live(&a);
+    assert_eq!(a.add_route(&ends(at_node(&a, n600), at_node(&a, n1200)), &[900.0, 140.0, 0.0, 0.0], 1, false), 0, "{}", a.issues());
+    let bypass: Vec<u32> = live(&a).into_iter().filter(|e| !before.contains(e)).collect();
+    assert!(!bypass.is_empty() && bypass.iter().all(|&e| !a.w.net.laid_crossover(e)));
+
+    let (mut a, _) = t7339_scene(false);
+    let drawn = draw_xo(&mut a, 1000.0, -2.0, 1080.0, 2.0);
+    assert!(a.w.net.laid_crossover(drawn), "a drawn crossover is one");
 }

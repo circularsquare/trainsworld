@@ -1,15 +1,15 @@
 // Hand-made place rows, and `PLACE_GLSL` run in JS, for the tests that hold it to its CPU twins.
-import { PLACE_GLSL, PLACE_SCALE, PLACE_STRIDE, PLACE_TEXTURE_WIDTH } from "./linePlace";
+import { PLACE_GLSL, PLACE_KEYS, PLACE_SCALE, PLACE_STRIDE, PLACE_TEXTURE_WIDTH } from "./linePlace";
 
 type Three = [number, number, number];
 
-/** `count` points' rows, each by `place` (east, south, share), its move larger toward each next key so a wrong key or zoom shows. */
+/** `count` points' rows, each by `place` (east, south, share), its move larger toward each next one stored so a wrong one or a wrong scale shows. */
 export function placeRows(count: number, place: (i: number) => Three) {
   const rows = new Int16Array(count * PLACE_STRIDE);
   for (let i = 0; i < count; i++) {
     const [x, y, share] = place(i).map((v) => Math.round(v * PLACE_SCALE)), o = i * PLACE_STRIDE;
-    for (let k = 0; k < 7; k++) rows.set([x * (1 + k / 8), y * (1 + k / 8)], o + 2 * k), (rows[o + 14 + k] = share);
-    rows[o + 21] = 3 * PLACE_SCALE;
+    for (let k = 0; k <= PLACE_KEYS.length; k++) rows.set([x * (1 + k / 8), y * (1 + k / 8)], o + 2 * k);
+    rows.fill(share, o + 2 * PLACE_KEYS.length + 2, o + PLACE_STRIDE);
   }
   return rows;
 }
@@ -37,14 +37,13 @@ export function placeShader(table: Int16Array, look = 0) {
     vec3: (x: number, y = x, z = x) => [x, y, z],
     mix: (a: number | number[], b: number | number[], t: number) =>
       Array.isArray(a) ? a.map((x, i) => x + ((b as number[])[i] - x) * t) : a + ((b as number) - a) * t,
-    exp2: (x: number) => 2 ** x,
     clamp: (x: number, a: number, b: number) => Math.max(a, Math.min(b, x)),
     dot: (a: { x: number; y: number }, b: { x: number; y: number }) => a.x * b.x + a.y * b.y,
     unit: ({ x, y }: { x: number; y: number }) => { const l = Math.max(Math.hypot(x, y), 1e-9); return { x: x / l, y: y / l }; },
   });
   return { placeAt, placeBetween, placeOffset } as {
-    placeAt: (mark: number, row: number, zoom: number) => Three;
-    placeBetween: (ref: { x: number; y: number; z: number }, zoom: number) => Three;
+    placeAt: (mark: number, row: number, scale: number) => Three;
+    placeBetween: (ref: { x: number; y: number; z: number }, scale: number) => Three;
     placeOffset: (move: { x: number; y: number }, delta: { x: number; y: number }, dir: number, nrm: number, width: number) => number;
   };
 }

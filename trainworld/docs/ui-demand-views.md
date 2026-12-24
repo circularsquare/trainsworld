@@ -38,14 +38,14 @@ T-1138), walking the same green #1eaa3c as under Mode mix and planes orange #f07
 The local layers' modes are train, walk and car; "car" stands for every way of getting about but
 those two (T-854, [demand-mode.md](demand-mode.md) 4.3).
 
-**No route** [T-2215, notes/T-2207.md 4]: trips between two land parts no road joins and no line of the player's
-serves ([demand-mode.md](demand-mode.md) 4.3 "Between two land parts") are in no mode. Every bubble (local,
-nearby zones', a selection's own, the zone bubbles zoomed out) is pulled towards the No route grey by their share
+**Not traveling** [T-2215, notes/T-2207.md 4]: trips people don't make, since no road joins the two land parts and no line of the player's
+carries them (it may serve them and cost too much, T-5906; [demand-mode.md](demand-mode.md) 4.3 "Between two land parts") are in no mode. Every bubble (local,
+nearby zones', a selection's own, the zone bubbles zoomed out) is pulled towards the Not traveling grey by their share
 of its trips, under either colouring (`towardNone` in `game/palette.ts`: 214 in the dark theme, 182 in the light,
 lighter and flatter than the mix grey; a bubble of only such trips is that grey). Bars and swatches give them a
-fourth part after car, "No route", in the same grey (`--none-grey`, `modeColours().none`), shown only where there
-are any: the hover bars, the top bar's and the Cities tab's train share bars (the Cities tab's hover adds "No route 0.8%
-(86k)", the top bar's a No route column where it shows as 0.1% or more), the city view's Trips within bar and trip
+fourth part after car, "Not traveling", in the same grey (`--none-grey`, `modeColours().none`), shown only where there
+are any: the hover bars, the top bar's and the Cities tab's train share bars (the Cities tab's hover adds "Not traveling 0.8%
+(86k)", the top bar's a Not traveling column where it shows as 0.1% or more), the city view's Trips within bar and trip
 length graph, a selection's rows and the trip explorer. No legend entry.
 
 **Purpose colours** [T-142, T-143, T-192]: work blue, school and university blue-green,
@@ -105,10 +105,22 @@ its riders over the whole day shown, both directions together, linear: 0.5 times
 with no riders up to 6.6 times for the network's busiest stretch-day (`busiestDay`: the purpose
 shown, the larger of the days, so a weekend's or the average's lines are thinner), all of it drawn
 at 65% of the normal width (`TRAFFIC_WIDTH` = 0.85 / `LINE_VIEW_WIDTH`, T-1799, T-1821; a line
-demand has no figures for yet is that wide). The
+without figures is that wide). The
 width does not change as the periods pass. At zoom 15 the widest line is about 37 px. Lines sharing
 track sit side by side, each band its own width, so a trunk is their sum (ui-map.md "Lines sharing
 track side by side"). Stations keep their own width [T-239, T-1821], also where a ribbon runs through one.
+
+With `placesOn` (`map/linePlace.ts`) the widths drawn, of rail lines, buses and ferries alike, are always the ones the places on screen were
+laid out for (`map/trafficHold.ts`). A rail line has its riders' width while its bundle is closed; as bundles open it thins to Line
+view's width, its riders' width staying as a pale band behind it (ui-map.md "Close in, trains keep to their side"). Widths are worked out only when trips are final, or the purpose or the day shown changes, and kept with the stops they are
+of (`heldWidths` in `map/demandViews.ts`; not in the save). An edit leaves them: until new trips are final each line's last
+widths are read onto the stops it has now (`widthsOn` in `map/trafficHold.ts`, by the map and by the layout alike). A stretch
+between two stops the line had takes the widest it covered there, any other its nearest neighbor's. A line the final trips
+have nothing for keeps its last widths too, except a stopped bus or ferry. A line is that plain width when it shares no
+stretch with the widths held under its number, and every line is after a load or a repair that numbers lines again
+(`numberedAt`; a side switch doesn't). After a switch of purpose or day, only lines with figures for that choice have widths. They are sent to be laid out when Traffic is opened or they change, and the map
+keeps the old widths and places until the new layout is in. Until the first layout after a load the map stays in Line view. A layout that fails changes nothing, and is tried again at the next change. Through a station's box the lines take
+Line view's places, narrowed to fit.
 
 ## Station ridership circles
 
@@ -174,7 +186,7 @@ hover and clicks. They do not enlarge the station's click target.
   everyday purposes their outings across a zone line, longer trips only under All purposes.
   Rail is rail, walking walking, the car and the plane driving; the legs between zones on two
   landmasses with no plane (T-2216; the place's own and near places' zones, commutes and outings)
-  that rail does not carry are No route, as the city's figures count them. The all-mode legs need no
+  that rail does not carry are Not traveling, as the city's figures count them. The all-mode legs need no
   network and are kept in each worker per market and day; the rail comes with each round, and until
   a round's is in the bubbles keep the last. With no regional market (a game with no line yet) the
   bubbles are the local legs alone. The **Detail** setting (Settings, 4 steps, default the third) starts resolution 9 at zoom
@@ -221,7 +233,7 @@ hover and clicks. They do not enlarge the station's click target.
   Drawn over the network and capacity tags, under station names.
 - **Hover** [T-323, T-494]: "422 trips per day from here" (Homes; "to here" for
   Destinations, "to and from here" for Total and a Total selection's far end [T-1903], a purpose's name before "trips" under a filter), then a thin **mode bar**
-  (`map/modeBar.ts`): train blue, walking green (yellow under Train share), driving red, No route grey (T-2215), widths by share, no numbers; the count is the four together. These
+  (`map/modeBar.ts`): train blue, walking green (yellow under Train share), driving red, Not traveling grey (T-2215), widths by share, no numbers; the count is the four together. These
   bubbles' bars (a selection's ends too) are as wide as its count on a log scale, a quarter of the tag at 10 trips or
   fewer to the whole tag at 100,000 (`BAR_*` in `map/commuterView.ts`) [T-2271]. A far-end
   bubble adds "Click to explore this trip". Every demand hover with a mode split uses the bar (the
@@ -368,14 +380,14 @@ riders counters keep their own smoothing (Live feel).
   an earlier result); the selection's
   trip legs, local
   and with other places as its bubbles count them [T-3503] ("Trip legs per day"), and
-  split (Train, Walking, Driving, and No route where it has any, its hover "No road joins their two ends", T-2215; the
-  far-end bubbles show No route the same way, T-2256); no list of far-end places and no inter-city trips by place (the far end is on the map only) [T-1668]; for a single area the closest stations from its trip-weighted centre
+  split (Train, Walking, Driving, and Not traveling where it has any, its hover "No road joins their two ends", T-2215; the
+  far-end bubbles show Not traveling the same way, T-2256); no list of far-end places and no inter-city trips by place (the far end is on the map only) [T-1668]; for a single area the closest stations from its trip-weighted centre
   [T-312, [ui-inspectors.md](ui-inspectors.md)]; purpose counts and shares for Work, School,
   Errands, Leisure, Airports, Medical, Attractions and Inter-city trips [T-142, T-192, T-263, T-1253,
   T-3510] that add up to the selection's trip legs under All purposes: each purpose with its
   trips with other places (Work the commutes across a zone line, the everyday purposes their
   outings across one), Inter-city trips the longer trips with other places (what all purposes'
-  legs hold beyond every purpose's; `map/purposeRows.ts`); No route counts with driving; with a
+  legs hold beyond every purpose's; `map/purposeRows.ts`); Not traveling counts with driving; with a
   purpose pie and legend following All modes / Train only (hover: "Work: 12,400 trip legs per day,
   48%"; a zero-trip scope shows an empty neutral disc); hovers state the scope (matched public
   schools and degree-granting colleges, commercial airports with connecting passengers and staff
@@ -453,7 +465,7 @@ rest [T-576: an open zone's walking is green, from its split; a zone not loaded 
 has no walk split, so its walking counts in the red; of the regional trips only the everyday outings walk]. Labelled
 "Philadelphia · 187k trips" (plain text on the map with a halo, no box [T-824]; at most eight labels on screen, the biggest first [T-493], spaced as above [T-1050]). The hover
 has two lines, each with a mode bar [T-494]: "1.6m trips per day within Yamanashi" (bar from
-the zone's modelled split with its No route part [T-2215], none for a zone not loaded) and "120k trips per day between Yamanashi
+the zone's modelled split with its Not traveling part [T-2215], none for a zone not loaded) and "120k trips per day between Yamanashi
 and other places" (every kind: long trips, commutes and everyday trips across its edge; T-4720) (train blue, walking green, the rest red). One scale that depends on the zoom
 alone, never on what is on screen [T-525, T-530]: 60,000 trips a day per px² of bubble area at
 zoom 6.5 (`TRIPS_PER_PX2`, `SCALE_ZOOM`), before the size slider, the radius times
@@ -480,7 +492,7 @@ inspector (`ui/inspector/CityInspector.tsx`, T-600) has, under its title, an ico
 that moves the camera to its centre and clears the selection [T-220, T-1134], then the city view's
 own rows ([ui-inspectors.md](ui-inspectors.md#the-city-view), T-1438), then two figures, each with a thin mode bar
 under it (the game's mode colours; every segment and number has a hover with its count and share):
-"Trips within Philadelphia" [T-2365] (the zone's local trips and the market's trips between its own far-apart parts, T-3509: train, walking, car and, where there are any, No route, the
+"Trips within Philadelphia" [T-2365] (the zone's local trips and the market's trips between its own far-apart parts, T-3509: train, walking, car and, where there are any, Not traveling, the
 last part's hover adding "No road joins their two ends" [T-2215]; the count alone for a zone not loaded) and "To other places" (the inter-city trips, both directions, with the everyday outings across its
 lines [T-3503], train blue, walking green, car red and planes in the muted grey), then both by trip length as a graph ([ui-inspectors.md](ui-inspectors.md#the-city-view)), then the three places with the most trips, name and trips a day. No table of every place.
 For a zone with stations the city view goes on with its boardings by purpose and its top lines and stations.

@@ -36,17 +36,18 @@ export const GL = [...ANGLE, '--ignore-gpu-blocklist'];
 /** network noise that is not the game's: the basemap's tiles and fonts when offline, the favicon */
 export const NOISE = /favicon|openfreemap|AJAXError/;
 
-/** PLAYWRIGHT_MODULE (a file URL of playwright/index.mjs), else `playwright`, else the npx cache */
-export async function playwright() {
-  if (process.env.PLAYWRIGHT_MODULE) return import(process.env.PLAYWRIGHT_MODULE);
-  try { return await import('playwright'); } catch { /* not installed here */ }
+/** where Playwright is: PLAYWRIGHT_MODULE (a file URL of playwright/index.mjs), else `playwright`, else the npx cache */
+export function playwrightUrl() {
+  if (process.env.PLAYWRIGHT_MODULE) return process.env.PLAYWRIGHT_MODULE;
+  try { return import.meta.resolve('playwright'); } catch { /* not installed here */ }
   const npx = join(process.env.LOCALAPPDATA ?? '', 'npm-cache', '_npx');
   for (const d of existsSync(npx) ? readdirSync(npx) : []) {
     const p = join(npx, d, 'node_modules', 'playwright', 'index.mjs');
-    if (existsSync(p)) return import(pathToFileURL(p).href);
+    if (existsSync(p)) return pathToFileURL(p).href;
   }
   throw new Error('no Playwright: set PLAYWRIGHT_MODULE to a file URL of playwright/index.mjs');
 }
+export const playwright = async () => import(playwrightUrl());
 
 const TEMP_PROFILES = new Set();
 let EXIT_HOOKED = false;
@@ -185,8 +186,8 @@ export const demandFinal = async (page, { timeout = 300000, polling = 500, stric
  * A line of stations through `pts` ([lng, lat] each), built with the edit API: track between them,
  * a station at each, the track constructed, the line added. `wait` overrides the pauses in ms
  * (`route`, `station`, `settle`); `trains` sets the line's trains an hour by level when given.
- * Returns the addLine result: `.line` its number, `.ok` whether it was made and its track built
- * (a new game's cash covers about 60 km; `.issues` says `Money:<cost>:<cash>` when it falls short).
+ * Returns the addLine result: `.line` its number, `.ok` whether it was made, its track built and its
+ * trains taken (a new game's cash covers about 60 km; `.issues` says `Money:<cost>:<cash>` when it falls short).
  */
 export const buildLine = async (page, pts, { name = 'Check', colour = '#0a7d3b', trains = null, wait = {}, editNote = false } = {}) => {
   const nodes = await page.evaluate(async ([PTS, wait]) => {
@@ -220,9 +221,11 @@ export const buildLine = async (page, pts, { name = 'Check', colour = '#0a7d3b',
     // itself, so NothingToConstruct there is no refusal
     const more = built?.ok === false || !r?.ok ? null : await c.edit({ op: 'constructAll' });
     const left = more?.ok === false && !(more.issues.length === 1 && more.issues[0] === 'NothingToConstruct') ? more : built;
-    if (trains && r?.line !== undefined) await c.edit({ op: 'setTrainCount', line: r.line, trains });
+    // a refused count leaves the line running with no trains
+    const counted = trains && r?.ok ? await c.edit({ op: 'setTrainCount', line: r.line, trains }) : null;
     // T-1561: a line past the cash stays planned, so nothing is built and demand has nothing to solve
-    return left?.ok === false && r ? { ...r, ok: false, issues: [...(r.issues ?? []), ...left.issues] } : r;
+    const refused = [left, counted].filter((a) => a?.ok === false);
+    return refused.length && r ? { ...r, ok: false, issues: [...(r.issues ?? []), ...refused.flatMap((a) => a.issues)] } : r;
   }, [stops, name, colour, trains, wait, editNote]);
 };
 
@@ -230,7 +233,7 @@ export const buildLine = async (page, pts, { name = 'Check', colour = '#0a7d3b',
 export const acrossLine = async (page, [lng, lat], km = 2) => {
   const dLng = km / (111.32 * Math.cos((lat * Math.PI) / 180));
   const r = await buildLine(page, [-1, 0, 1].map((k) => [lng + k * dLng, lat]), { trains: [6, 4, 3], wait: { route: 300, station: 150, settle: 300 } });
-  return r?.line ?? null;
+  return r?.ok ? r.line : null;
 };
 
 function portFree(port) {

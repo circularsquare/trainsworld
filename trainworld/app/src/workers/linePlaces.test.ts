@@ -1,11 +1,11 @@
-// docs/architecture.md "Workers": with `?places=1` a layout shows only on the very rows it was made from.
+// docs/architecture.md "Workers": a layout shows only on the very rows it was made from.
 // Run with: npm run test:ts --prefix trainworld/app src/workers/linePlaces.test.ts
 import "../map/testLocation";
 import { placeLooks, PLACE_STRIDE, setPlaces } from "../map/linePlace";
 import { sameBytes } from "../same";
-import { askPlaces as askFor, placeFigures, setTrafficWidths, settlePass, whenPlaced, type PlaceAsk, type Placed, type PlacePass } from "./linePlaces";
-import type { ClockLine, LineRails, TrafficWidths } from "./protocol";
-import { drawnRows, joinLines, LINE_PT_STRIDE, LINE_STRIDE, lineRailsOf, linesById } from "./railPolylines";
+import { askPlaces as askFor, placeFigures, placesFinal, setTrafficWidths, settlePass, whenPlaced, type PlaceAsk, type Placed, type PlacePass } from "./linePlaces";
+import type { ClockLine, DrawnLineRow, LineRails, TrafficWidths } from "./protocol";
+import { drawnRows, joinLines, keepPlaces, LINE_PT_STRIDE, LINE_STRIDE, LINE_STROKE, lineRailsOf, linesById } from "./railPolylines";
 
 function assert(cond: unknown, msg: string): asserts cond {
   if (!cond) throw new Error(msg);
@@ -81,7 +81,9 @@ setPlaces(false);
 askPlaces(rails);
 await task();
 assert(!fetched && !FakeWorker.made.length, "with the switch off nothing starts");
+assert(placesFinal(rails), "with the switch off the drawing is checked at once");
 setPlaces(true);
+assert(placesFinal(new Map()) && !placesFinal(rails), "the drawing isn't checked before its layout");
 await nothingOwed(new Map(), "without lines");
 assert(!fetched, "without lines the module is not fetched");
 
@@ -105,14 +107,16 @@ assert(again.ended && taken() === 2, "a dropped pass is made again");
 // The next read asks while an answer still waits; taking the answer ends that second pass.
 askPlaces(rails);
 const spare = await worker(3);
+assert(!placesFinal(rails), "nor while the answer waits to be taken");
 const pass = passes[1], placed = settlePass(rails, pass, world);
+assert(placesFinal(rails), "it is checked once the layout is taken");
 assert(spare.ended, "a pass taken ends one of the same rows");
 await nothingOwed(rails, "once a pass is taken");
 assert(placed.size === 2, "both lines are placed");
 for (const [id, lr] of placed) {
   assert(lr.key === rails.get(id)!.key, "a placed line keeps the sim's rows as its key");
   for (const row of drawnRows(lr)) assert(row.places!.length / PLACE_STRIDE === row.pts.length / 3, "one place a point");
-  assert(drawnRows(lr).some((row) => row.places!.some((v, i) => v && i % PLACE_STRIDE < PLACE_STRIDE - 1)), `line ${id} is moved off its track`);
+  assert(drawnRows(lr).some((row) => row.places!.some((v) => v)), `line ${id} is moved off its track`);
 }
 
 const dropped = (why: string, now: Map<number, LineRails>) => assert(!settlePass(now, pass, world).size, `a pass is dropped after ${why}`);
@@ -149,15 +153,21 @@ assert(parted.size === 2 && parted.has(1) && parted.has(2), `lines 1 and 2 are p
 assert(parted.get(1) !== rails.get(1) && parted.get(1)!.key === one, "a line placed anew is a new object of the same rows");
 
 // A failure is not passed on to the page, nor tried again before a row changes.
-let handled = 0;
-const logged = console.error;
-console.error = () => { handled++; };
+function fail(w: FakeWorker) {
+  let handled = 0;
+  const logged = console.error;
+  console.error = () => { handled++; };
+  w.onerror({ message: "out of memory", preventDefault: () => { handled++; } });
+  console.error = logged;
+  assert(w.ended && handled === 2, "a failed pass is logged and ended");
+}
 rails.delete(3);
 askPlaces(rails);
 const failing = await worker(7);
-failing.onerror({ message: "out of memory", preventDefault: () => { handled++; } });
-console.error = logged;
-assert(failing.ended && handled === 2 && taken() === 4, "a failed pass is logged and ended");
+assert(!placesFinal(rails), "a changed drawing isn't checked before its own layout");
+fail(failing);
+assert(placesFinal(rails), "a layout that failed is final, so the drawing is checked");
+assert(taken() === 4, "a failed pass gives no places");
 await nothingOwed(rails, "for rows a pass failed on");
 rails.set(3, railsOf(far).get(3)!);
 askPlaces(rails);
@@ -166,8 +176,8 @@ await nothingOwed(new Map(), "once every line is gone");
 assert(last.ended, "the last line's deletion ends the pass under way");
 
 // Riders' widths are laid out with the lines' rows as they are, and their number comes back with the places.
-const riders = (figures: number, widths: [number, number[]][]): TrafficWidths =>
-  ({ kind: "trafficWidths", game: 1, figures, widths: new Map(widths.map(([id, w]) => [id, Float32Array.from(w)])), plain: 0.75, faded: 0.25 });
+const riders = (figures: number, widths: [number, number[], number[]?][]): TrafficWidths =>
+  ({ kind: "trafficWidths", game: 1, figures, widths: new Map(widths.map(([id, w, stops]) => [id, { stops: (stops ?? lines[id - 1].stops).map(String), own: Float32Array.from(w) }])), plain: 0.75, faded: 0.25 });
 const both = railsOf(one, two), was = Array.from(both.values(), (lr) => lr.key);
 askPlaces(both);
 const plain = await worker(9);
@@ -176,15 +186,16 @@ plain.finish();
 for (const [id, lr] of settlePass(both, passes[4], world)) both.set(id, lr);
 assert(placeFigures === undefined, "Line view's places alone have no figures");
 setTrafficWidths(riders(1, [[1, [2, 4]], [2, [3]]]));
+assert(placesFinal(both), "Line view's places are in, whatever Traffic still waits for");
 askPlaces(both);
 const older = await worker(10);
 assert(older.ask.riders?.join() === "2,4,3", `each row has its stretch's width, not ${older.ask.riders?.join()}`);
 older.finish();
-// Newer widths replace that pass, and its answer still waiting to be taken. Line 2's are of other stretches.
-setTrafficWidths(riders(2, [[1, [2, 4]], [2, [3, 3]]]));
+// Newer widths replace that pass, and its answer still waiting to be taken. Line 1 had another stop then, and line 2 no figures.
+setTrafficWidths(riders(2, [[1, [2, 5, 4], [1, 9, 2, 3]]]));
 askPlaces(both);
 const newer = await worker(11);
-assert(newer.ask.riders?.join() === "2,4,0.75", "a line with other stretches counts as one without figures");
+assert(newer.ask.riders?.join() === "5,4,0.75", `a line with other stops keeps its widths, and only one without figures is plain, not ${newer.ask.riders?.join()}`);
 assert(!settlePass(both, passes[5], world).size && placeFigures === undefined && !newer.ended, "a pass of older widths is dropped");
 setTrafficWidths(riders(3, [[1, [1, 4]], [2, [3]]]));
 askPlaces(both);
@@ -207,8 +218,114 @@ askPlaces(both);
 (await worker(13)).finish();
 console.warn = warn;
 assert(warned === 1, `places past their limit are told of once, not ${warned} times`);
+// Without rail lines the widths come back at once, so that buses take theirs.
+const passed = taken();
+setTrafficWidths(riders(5, []));
+await nothingOwed(new Map(), "without rail lines");
+assert(taken() === passed + 1 && !settlePass(new Map(), passes[passed], world).size && placeFigures === 5, "widths without rail lines are answered");
+await nothingOwed(new Map(), "once they are");
+assert(taken() === passed + 1, "and answered once");
 setTrafficWidths(undefined);
 askPlaces(both);
-assert(placeFigures === undefined && !(await worker(14)).ask.riders, "a load clears the riders");
+const loaded = await worker(14);
+assert(placeFigures === undefined && !loaded.ask.riders, "a load clears the riders");
+
+// When Traffic's first layout fails, Line view's places stay, and the next change to a line lays out both views.
+const take = () => { for (const [id, lr] of settlePass(both, passes[taken() - 1], world)) both.set(id, lr); };
+const looks = () => Array.from(both.values()).flatMap(drawnRows).map((row) => placeLooks(row.places!, row.pts.length / 3));
+loaded.finish();
+take();
+setTrafficWidths(riders(6, [[1, [2, 4]], [2, [3]]]));
+askPlaces(both);
+fail(await worker(15));
+await nothingOwed(both, "for widths a pass failed on");
+assert(placeFigures === undefined && looks().every((n) => n === 1), "Line view's places stay when Traffic's fail");
+both.set(2, railsOf(packedLine(2, 9, [6000, 0])).get(2)!);
+askPlaces(both);
+(await worker(16)).finish();
+take();
+assert(placeFigures === 6 && looks().every((n) => n === 2), "a changed line brings Traffic's places");
+
+// docs/architecture.md "Workers": until the next layout a changed line keeps its places where its track is the same.
+const laid = both.get(1)!, WORDS = 2 * PLACE_STRIDE;
+const edited = (buf: Float64Array, from: LineRails | undefined = laid) => keepPlaces(from, lineRailsOf(buf, world));
+const pointCount = (row: DrawnLineRow) => row.pts.length / 3;
+const wordsAt = (row: DrawnLineRow, i: number) => Array.from(row.places!.subarray(i * WORDS, (i + 1) * WORDS));
+/** The place the rows of `lr` have at `x`, along a line that runs east */
+function placeAtX(lr: LineRails, x: number): number[] {
+  const row = drawnRows(lr).find(({ pts }) => pts[0] <= x && pts[pts.length - 3] >= x)!;
+  let i = 0;
+  while (i < pointCount(row) - 2 && row.pts[3 * i + 3] < x) i++;
+  const f = (x - row.pts[3 * i]) / (row.pts[3 * i + 3] - row.pts[3 * i]), b = wordsAt(row, i + 1);
+  return wordsAt(row, i).map((v, w) => v + (b[w] - v) * f);
+}
+const far01px = 12; // table units
+const near = (a: number[], b: number[]) => a.every((v, w) => Math.abs(v - b[w]) <= far01px);
+const twoViews = (lr: LineRails) => assert(drawnRows(lr).every((row) => row.places!.length === pointCount(row) * WORDS), "a changed line keeps a place a point in each view");
+assert(drawnRows(laid).every((row) => row.places!.some((v) => v)), "the line begins off its track");
+
+const stop = one.slice();
+for (let k = 0; k < stop[0]; k++) stop[1 + k * LINE_STRIDE + 10] += 1;
+const stopped = edited(stop);
+assert(stopped.key === stop && stopped.rows.every((row, i) => row.stretch === laid.rows[i].stretch + 1), "the rest of a kept row is the new one's");
+assert(stopped.rows.every((row, i) => sameBytes(row.pts, laid.rows[i].pts) && sameBytes(row.places, laid.rows[i].places)), "a row on the same points keeps its places");
+
+const split = edited(packedLine(1, 0, [0, 1400, 3000, 6000]));
+twoViews(split);
+for (let x = 0; x <= 6000; x += 50) assert(near(placeAtX(split, x), placeAtX(laid, x)), `a split piece keeps its place at ${x} m`);
+assert(sameBytes(Int16Array.from(wordsAt(split.rows[0], pointCount(split.rows[0]) - 1)), Int16Array.from(wordsAt(split.rows[1], 0))), "its halves meet");
+
+const longer = edited(packedLine(1, 0, [0, 3000, 6000, 9000])), end = longer.rows[2];
+twoViews(longer);
+assert(laid.rows.every((row, i) => sameBytes(longer.rows[i].pts, row.pts) && sameBytes(longer.rows[i].places, row.places)), "an extended line keeps its old part");
+assert(near(wordsAt(end, 0), wordsAt(laid.rows[1], pointCount(laid.rows[1]) - 1)) && wordsAt(end, 0).some((v) => v), "its new part starts where the old one ends");
+assert(wordsAt(end, pointCount(end) - 1).every((v) => !v), "and ends on its own track");
+
+const beside = edited(packedLine(1, 4, [0, 3000, 6000]));
+twoViews(beside);
+assert(beside.rows.every((row) => row.places!.every((v) => !v)), "track 4 m away takes no place");
+
+const twice = edited(packedLine(1, 0, [0, 1400, 3000, 6000, 9000]), longer);
+for (let x = 0; x <= 6000; x += 50) assert(near(placeAtX(twice, x), placeAtX(laid, x)), `after two edits the place at ${x} m is kept`);
+assert(placesFinal(both), "nothing is owed before the edits");
+assert(!placesFinal(new Map([...both, [1, twice]])), "a layout is still owed after them");
+
+// Out and back over the same track, both drawn by one stroke row a piece. Only the stroke row has the points where a place bends.
+function outAndBack(xs: number[]): Float64Array {
+  const out = packedLine(1, 0, xs), back = packedLine(1, 0, [...xs].reverse()), strokes = out.slice(), n = out[0];
+  for (let k = 0; k < n; k++) {
+    const r = 1 + k * LINE_STRIDE;
+    out[r + 14] = k;
+    back[r + 1] = 1;
+    back[r + 3] = 10 + n - 1 - k;
+    back[r + 14] = n - 1 - k;
+    strokes[r + 8] = LINE_STROKE;
+  }
+  return joinLines([out, back, strokes]);
+}
+const flat = lineRailsOf(outAndBack([0, 6000]), world, new Int16Array(3 * 13 * WORDS)), [stroke] = flat.strokes;
+assert(flat.rows.length === 2 && flat.rows.every((row) => row.drawnBy === 0), "one stroke row draws both ways");
+const bent: LineRails = { ...flat, strokes: [{
+  ...stroke,
+  pts: Float64Array.from([...stroke.pts.subarray(0, 12), 1750, 0, 0, ...stroke.pts.subarray(12)]),
+  across: new Float32Array(14).fill(stroke.across[0]),
+  places: new Int16Array(14 * WORDS).fill(1000, 4 * WORDS, 5 * WORDS),
+}] };
+for (const [why, now] of [
+  ["a split piece", outAndBack([0, 3000, 6000])],
+  ["a line that now runs one way", packedLine(1, 0, [0, 6000])],
+] as const) {
+  const kept = edited(now, bent);
+  twoViews(kept);
+  for (let x = 0; x <= 6000; x += 50) assert(near(placeAtX(kept, x), placeAtX(bent, x)), `${why} keeps its stroke row's bend at ${x} m`);
+}
+
+const bare = lineRailsOf(one, world);
+assert(keepPlaces(undefined, bare) === bare && keepPlaces(lineRailsOf(stop, world), bare) === bare, "a line never laid out gets none");
+
+// World units are two to the metre at 60 degrees north.
+const north = (y: number) => packedLine(1, -8_399_738 + y, [0, 6000]), placedNorth = lineRailsOf(north(0), world, new Int16Array(13 * PLACE_STRIDE).fill(1000));
+assert(edited(north(7), placedNorth).rows[0].places!.every((v) => v === 1000), "3.5 m on the ground is the same track");
+assert(edited(north(8), placedNorth).rows[0].places!.every((v) => !v), "4 m on the ground is not");
 
 console.log("linePlaces: a layout's life, what drops it and what it changes; ok");

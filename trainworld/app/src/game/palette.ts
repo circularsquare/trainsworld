@@ -73,9 +73,9 @@ function rampColour(stops: [number, string][], v: number): string {
 export const speedColour = (kmh: number) => rampColour(SPEED_STOPS, kmh);
 
 /** T-2420, T-2440: the Profit view's colour by a stretch's fares over its costs: deep red at none,
- * orange at half, yellow just under break-even, pale green just over it, then light blue to deep blue
- * at three times (blue past green for red-green colour blindness), the same in both themes. */
-export const PROFIT_STOPS: [number, string][] = [[0, "#b2182b"], [0.5, "#e9853b"], [0.95, "#f1d54a"], [1.05, "#96d58f"], [1.6, "#8ecae6"], [3, "#2166ac"]];
+ * orange at half, yellow just under break-even, yellow-green just over it, then green, light blue, blue and
+ * indigo at ten times (blue past green for red-green colour blindness), the same in both themes. */
+export const PROFIT_STOPS: [number, string][] = [[0, "#b2182b"], [0.5, "#e9853b"], [0.95, "#f1d54a"], [1.1, "#a6d96a"], [1.6, "#5cd186"], [2.5, "#6ec5e6"], [5, "#2166ac"], [10, "#46389e"]];
 export const profitColour = (ratio: number) => rampColour(PROFIT_STOPS, ratio);
 
 /** T-2236, T-2688: crowding's colour by trains' load as a share of the rated load (the busiest hour's),
@@ -116,7 +116,7 @@ const MIX_MODE_COLOURS = { ...MODE_COLOURS, other: "var(--muted)", none: "var(--
 /** The scheme in force; a signal, so panels that read `modeColours()` follow a change. */
 export const modeScheme = signal<BubbleScheme>("mode");
 /** The mode colours for bars, swatches and hover tags under the bubble scheme in force; `none` is
- * "No route" (T-2215), the bubbles' `NONE_GREY` in both schemes (style.css `--none-grey`). */
+ * "Not traveling" (T-2215), the bubbles' `NONE_GREY` in both schemes (style.css `--none-grey`). */
 export const modeColours = (): { readonly train: string; readonly walk: string; readonly drive: string; readonly other: string; readonly none: string } =>
   modeScheme.value === "colorblind" ? CB_MODE_COLOURS : modeScheme.value === "ramp" ? SHARE_MODE_COLOURS : MIX_MODE_COLOURS;
 const CB_MODE_COLOURS = { ...SHARE_MODE_COLOURS, train: "#0072b2", drive: "#f2c200" } as const;
@@ -180,7 +180,7 @@ export function setBubbleColours(s: BubbleScheme, from: string, to: string) {
   purposeOn = s === "purpose";
   const ramp = baseScheme === "ramp";
   cbOn = s === "colorblind";
-  // the shade is in the key under either scheme: the No route grey (T-2215) follows it
+  // the shade is in the key under either scheme: the Not traveling grey (T-2215) follows it
   const key = (purposeOn ? "purpose-" : "") + (ramp ? `ramp${from}${to}` : "mode") + (lightMap ? "-light" : "");
   modeScheme.value = cbOn ? "colorblind" : ramp ? "ramp" : "mode";
   if (key === schemeKey) return;
@@ -217,7 +217,7 @@ const HEX =/^#[0-9a-f]{6}$/i;
 export function bubbleColour(train: number, walk: number, drive: number, none = 0): [number, number, number] {
   return towardNone(modeColour(train, walk, drive), train + walk + drive, none);
 }
-/** Colour `c` of `moved` trips pulled towards the No route grey by the share of `none` trips beside
+/** Colour `c` of `moved` trips pulled towards the Not traveling grey by the share of `none` trips beside
  * them (T-2215). */
 export function towardNone(c: [number, number, number], moved: number, none: number): [number, number, number] {
   if (!(none > 0)) return c;
@@ -233,7 +233,7 @@ function modeColour(train: number, walk: number, drive: number): [number, number
   const k = Math.round((train / all) * 255) * 3;
   return [rampLut[k], rampLut[k + 1], rampLut[k + 2]];
 }
-/** T-2215: the No route grey, its own, lighter and flatter than the mix grey (`MIX_GREY`); style.css
+/** T-2215: the Not traveling grey, its own, lighter and flatter than the mix grey (`MIX_GREY`); style.css
  * `--none-grey` is the same for bars. A visual call for Anita. */
 const NONE_GREY = 214;
 const NONE_GREY_LIGHT = 182;

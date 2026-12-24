@@ -139,8 +139,6 @@ export interface MoneyState {
     zones?: FareArea[];
     zoneNext?: number;
   };
-  /** running cost per game hour in each demand period on weekdays (T-3542: five, `PERIODS`) */
-  runningPerHour: number[];
   /** recent game days, oldest first; the last is today so far (as of the last whole hour; the
    * "cash" message carries today as fares land, T-284) */
   ledger: DayLedger[];
@@ -409,6 +407,8 @@ export interface ClockLine {
   restTph?: number[];
   /** T-3542: its trains an hour in each of the five periods, weekdays (`TrackApi::line_tph_by_period`) */
   tphP: number[];
+  /** its running cost, US$ a game hour at world prices, in each period on weekdays, then on weekends (`TrackApi::line_run_rates`) */
+  runRates: number[];
   /** T-3542: the rows it sets its trains in (3, 4 or 5; `line_period_count`) and its own choice (0:
    * the game's; `line_periods_own`) */
   periods: number;
@@ -417,6 +417,8 @@ export interface ClockLine {
    * (`line_hours_own`) */
   hours: number[];
   hoursOwn: boolean;
+  /** on an Exact timetable: its trains each way a day, weekdays then weekends (`TrackApi::line_daily_deps`); absent on Simple */
+  daily?: [number, number];
   /** T-3542: per row in the day's order (3, 4 or 5 rows) its figures (`line_rows`, five each), its headways
    * (`line_row_headways`, absent on counts) and its weekends (`line_row_weekend`, empty for a line never given trains) */
   rows: { figs: number[]; auto?: number[]; weekend: number[] };
@@ -910,8 +912,9 @@ export type FromClock =
    * hand (T-715, T-3734), which "clock", "money", "saveSlots" and stop edits carry; `slot`, the
    * slot the game goes into (a file's new slot is made active only after this message, T-2552) */
   // (`reason` "rebuilt", T-2848: the same game, on a model rebuilt after a panic; `skipLegacyPrompt`: the legacy station
-  // redraw is not offered, as this save was offered it already (T-5258) or is a network viewed from Community (T-5325))
-  | { kind: "loaded"; from: "autosave" | "file" | "new"; clock: number; error?: string; why?: string; converted?: boolean; game: number; slot?: string; reason?: "rebuilt"; skipLegacyPrompt?: true; changes?: number[] }
+  // redraw is not offered, as this save was offered it already (T-5258), is a network viewed from Community (T-5325) or
+  // isn't from v0.4; `changes`: `TrackApi::load_changes` of a v0.4 save, a viewed one's too)
+  | { kind: "loaded"; from: "autosave" | "file" | "new"; clock: number; error?: string; why?: string; converted?: boolean; game: number; slot?: string; reason?: "rebuilt"; sameNumbers?: true; skipLegacyPrompt?: true; changes?: number[] }
   /** T-3773: the game the page started with did not open (`error` a message key or text, `why` a panic's): the worker
    * holds no slot and the page goes to the start menu. `slot`: the saved game's slot, `from` what was opened, `name` it */
   | { kind: "openFailed"; from: "slot" | "file" | "restore" | "view" | "new"; slot?: string; name: string; error: string; why?: string }

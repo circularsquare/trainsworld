@@ -1,5 +1,5 @@
 import { placeRow, writePlace } from "./bandConstants";
-import { PLACE_COPY_ZOOM, PLACE_SCALE, PLACE_STRIDE, placeAt, placeZoom } from "./linePlace";
+import { PLACE_COPY_SCALE, PLACE_SCALE, PLACE_STRIDE, placeAt, placeScale } from "./linePlace";
 // T-5398: lines side by side on shared track tile their ribbon on every kind of track. Run with: npx vite-node src/map/bandConstants.test.ts
 import { bandGapPx, BAND_SHARE, bandWidth, copyBands, lineShiftPx, ribbonMember, newBand, readRailOff, sampleOnStroke, slotShift, strokeWalk, writeBandEnd, writeRailOff } from "./bandConstants";
 import { BAND_END, COUNT_RANGE, acrossAt, bandDiffers, curveRefs, joinBand, writeAcross, BAND_STRIDE, BEND_FLOATS, BEND_ROW, KNOT, widthRamp, bandAt, bendWriter, knotBand, profileWithBends, sameBands, writeTrackTangent } from "./bandConstants";
@@ -44,18 +44,19 @@ const near = (a: number, b: number) => Math.abs(a - b) < 1e-9;
   assert(runBreak(s, 1) && sig[1] === Infinity, "a split joint survives every tolerance");
   writePlace(band, 1, 0, 1);
   for (const bend of [0.01, 0.25]) {
-    places[PLACE_STRIDE + 1] = Math.round(bend * PLACE_SCALE);
+    // (the slot's part, and the same again at zoom 13)
+    places[PLACE_STRIDE + 1] = places[PLACE_STRIDE + 3] = Math.round(bend * PLACE_SCALE);
     significance(s, null, sig);
     assert(simplified(s, sig, 0, null).strokes.count === 2, "a bend survives fine tolerance");
-    for (let z = 10; z <= 14; z++) {
+    for (let z = 7; z <= 14; z++) {
       const copy = simplified(s, sig, LOD_TOL_PX / pxPerUnitAt(z), null).strokes;
       for (const size of [0.5, 1, 2]) {
-        const at = placeZoom(z, size);
-        if (at > PLACE_COPY_ZOOM) continue;
+        const at = placeScale(z, size);
+        if (at > PLACE_COPY_SCALE) continue;
         const move = (i: number, side: number) => placeAt(copy.places!, placeRow(copy.band!, i, side), at);
         const a = move(0, 0), b = move(0, 1), actual = placeAt(places, 1, at);
         const error = (j: number) => actual[j] - (copy.count === 1 ? (a[j] + b[j]) / 2 : b[j]);
-        assert(Math.hypot(error(0), error(1)) * lineRampPx(z, 1, size) <= 1, `copy strays at ${z}, size ${size}`);
+        assert(Math.hypot(error(0), error(1)) * lineRampPx(z, 1, size) <= 0.5, `copy strays at ${z}, size ${size}`);
       }
     }
   }
@@ -107,10 +108,10 @@ const block = (b: Int16Array, i: number) => {
 function shaderBand(b: Int16Array, side: number, bends: Float32Array, pitch: number) {
   const base = block(b, side * BAND_END), ref = block(b, side * BAND_END + 4);
   return shaderEnd({
-    base, ramp: { x: ref.z, y: ref.w }, start: shaderStart(ref, Math.trunc), pitch, widthRamp, u_stroke_bends: bends, int: Math.trunc,
+    base, loss: { x: ref.z, y: ref.w }, start: shaderStart(ref, Math.trunc), pitch, widthRamp, u_stroke_bends: bends, int: Math.trunc,
     abs: Math.abs, vec4: (x: number, y: number, z: number, w: number) => ({ x, y, z, w }),
     ivec2: (x: number, y: number) => x + Math.trunc(y) * BEND_ROW,
-    texelFetch: (table: Float32Array, i: number) => ({ rgb: { x: table[i * BEND_FLOATS], y: table[i * BEND_FLOATS + 1], z: table[i * BEND_FLOATS + 2] } }),
+    texelFetch: (table: Float32Array, i: number) => ({ x: table[i * BEND_FLOATS], y: table[i * BEND_FLOATS + 1], z: table[i * BEND_FLOATS + 2], w: table[i * BEND_FLOATS + 3] }),
   });
 }
 for (const start of [0, 1, 0x7fff, 0x8000, 0x8001, 0xffff, 0x10000, 0x1ffff, 2 ** 30 - 1]) for (const side of [0, 1]) {
@@ -123,12 +124,15 @@ for (const start of [0, 1, 0x7fff, 0x8000, 0x8001, 0xffff, 0x10000, 0x1ffff, 2 *
   assert(KNOT === 9 && BAND_STRIDE === 22, "pool counts and rail offsets fit in knots and both band ends");
   const head = new Float32Array(3 + 4 * KNOT);
   head.set([1, 0, 4]);
-  for (const [i, n] of [1, 2, 2, 4].entries()) head[3 + i * KNOT + 8] = n;
+  for (const [i, n] of [1, 2, 2, 4].entries()) {
+    head[3 + i * KNOT + 8] = n;
+    head[3 + i * KNOT + 7] = 0.1;
+  }
   const profile = profileWithBends(head, [
     [],
-    [{ weight: 1, bends: [{ at: 12, delta: 1, count: 2 }] }],
-    [{ weight: 1, bends: [{ at: -8, delta: 2, count: 4 }, { at: 14, delta: -1, count: 2 }, { at: 18, delta: 0.5, count: 1 }] }],
-    Array.from({ length: 4 }, () => ({ weight: 0.25, bends: Array.from({ length: 31 }, (_, i) => ({ at: i + 11, delta: 1, count: 2 })) })),
+    [{ weight: 1, bends: [{ at: 12, delta: 1 }] }],
+    [{ weight: 1, bends: [{ at: -8, delta: 2 }, { at: 14, delta: -1 }, { at: 18, delta: 0.5 }] }],
+    Array.from({ length: 4 }, () => ({ weight: 0.25, bends: Array.from({ length: 31 }, (_, i) => ({ at: i + 11, delta: 1 })) })),
   ]);
   // The first contact has a nonzero high word and a full low word. Its neighbour starts on the next row.
   const table = new Array<number>(BEND_FLOATS * 0x1ffff).fill(0);
@@ -136,7 +140,7 @@ for (const start of [0, 1, 0x7fff, 0x8000, 0x8001, 0xffff, 0x10000, 0x1ffff, 2 *
   const bands = newBand(3);
   for (const [seg, lo, hi] of [[0, 0, 1], [1, 1.25, 2], [2, 2.5, 3]]) {
     writeBandEnd(bands, seg, 0, 1.2, 0.1, -2, write, lo);
-    writeBandEnd(bands, seg, 1, -0.4, 0.2, 3, write, hi);
+    writeBandEnd(bands, seg, 1, -0.4, 0.1, 3, write, hi);
   }
   const bends = Float32Array.from(table);
   assert(bends.length === BEND_FLOATS * (0x1ffff + 1 + 3 + 124), "each knot's bends stored once");
@@ -165,21 +169,26 @@ for (const start of [0, 1, 0x7fff, 0x8000, 0x8001, 0xffff, 0x10000, 0x1ffff, 2 *
     }
   }
 
-  // A bend with count 0 shifts slot and metres without changing pool count n on CPU or shader,
-  // and a negative source weight (reversed stroke) flips delta without flipping count.
+  // Reversing travel changes the direction of a move but leaves both thinning weights alone.
   {
     const h0 = new Float32Array(3 + 2 * KNOT);
     h0.set([1, 0, 2]);
     h0[3 + 8] = 2;
     h0[3 + KNOT + 8] = 1;
+    h0[3 + KNOT + 2] = 0.1;
     const p0 = profileWithBends(h0, [
-      [{ weight: 1, bends: [{ at: 12, delta: 1.5, count: 0 }] }],
-      [{ weight: -1, bends: [{ at: 12, delta: 1, count: 2 }] }],
+      [{ weight: 1, bends: [{ at: 12, delta: 1.5 }] }],
+      [{ weight: -1, bends: [{ at: 12, delta: 1 }, { low: 8, high: 12, second: 1, third: 1 }] }],
     ]);
     const t0: number[] = [], b0 = newBand(2);
     const w0 = bendWriter(t0, { profile: p0, first: 3, count: 2, base: 0 });
-    for (const seg of [0, 1]) for (const side of [0, 1] as const) writeBandEnd(b0, seg, side, 0, 0, 0, w0, seg);
+    for (const seg of [0, 1]) for (const side of [0, 1] as const) writeBandEnd(b0, seg, side, 0, seg * 0.1, 0, w0, seg);
     const bends0 = Float32Array.from(t0);
+    for (const pitch of [0, 8, 10, 11, 12]) {
+      const cpu = bandAt(b0, 1, 0, bends0, pitch), gl = shaderBand(b0.subarray(BAND_STRIDE), 0, bends0, pitch);
+      const expected = pitch ? (pitch - 8) / 20 : Math.round(0.1 * 32767) / 32767;
+      assert(near(cpu.widthLoss, expected) && near(gl.z, expected) && near(knotBand(p0, 3 + KNOT, pitch).widthLoss, pitch ? expected : Math.fround(0.1)), "a half-complete thinning uses its fit only in Traffic");
+    }
     const kb = knotBand(p0, 3, 20), cpu = bandAt(b0, 0, 0, bends0, 20), gl = shaderBand(b0, 0, bends0, 20);
     assert(near(kb.n, 2) && near(cpu.n, 2) && near(gl.w, 0) && near(cpu.metres, -18) && near(gl.y, -18), "zero-count bend shifts without changing n");
     const kbR = knotBand(p0, 3 + KNOT, 20), cpuR = bandAt(b0, 1, 0, bends0, 20), glR = shaderBand(b0.subarray(BAND_STRIDE), 0, bends0, 20);
@@ -207,10 +216,11 @@ for (const start of [0, 1, 0x7fff, 0x8000, 0x8001, 0xffff, 0x10000, 0x1ffff, 2 *
     hMax[3 + 8] = 100;
     hMax[3 + KNOT + 8] = 100;
     const pMax = profileWithBends(hMax, [
-      [{ weight: 1, bends: Array.from({ length: 180 }, (_, i) => ({ at: -(1 + i * 0.04), delta: 0.01, count: 1 })) }],
+      [{ weight: 1, bends: Array.from({ length: 180 }, (_, i) => ({ at: -(1 + i * 0.04), delta: 0.01 })) }],
       [{ weight: 1, bends: [
-        ...Array.from({ length: 100 }, (_, i) => ({ at: -(1 + i * 0.05), delta: 0.02, count: 1 })),
-        ...Array.from({ length: 90 }, (_, i) => ({ at: 12 + i * 0.05, delta: 0.03, count: 1 })),
+        ...Array.from({ length: 100 }, (_, i) => ({ at: -(1 + i * 0.05), delta: 0.02 })),
+        ...Array.from({ length: 90 }, (_, i) => ({ at: 12 + i * 0.05, delta: 0.03 })),
+        ...Array.from({ length: 40 }, (_, i) => ({ low: 8 + i * 0.05, high: 12 + i * 0.05, second: i % 2 / 40, third: 1 / 40 })),
       ] }],
     ]);
     const tMax: number[] = [], bMax = newBand(1);
@@ -225,14 +235,14 @@ for (const start of [0, 1, 0x7fff, 0x8000, 0x8001, 0xffff, 0x10000, 0x1ffff, 2 *
     assert(refs[1] === 180 * 181 + 180, "max packed count survives Float32 curveRefs exactly");
     const fixedMax = bandAt(bMax, 0, 0);
     const cpuMax = bandAt(bMax, 0, 0, bendsMax, 50), glMax = shaderBand(bMax, 0, bendsMax, 50);
-    assert(near(cpuMax.slot, glMax.x) && near(cpuMax.metres, glMax.y) && near(cpuMax.n, fixedMax.n + glMax.w), "CPU and shader unpack max packed bend counts alike");
+    assert(near(cpuMax.slot, glMax.x) && near(cpuMax.metres, glMax.y) && near(cpuMax.n, fixedMax.n + glMax.w) && near(cpuMax.widthLoss, glMax.z), "CPU and shader unpack max packed bend counts alike");
     const cpuNeg = bandAt(bMax, 0, 0, bendsMax, 0.5), glNeg = shaderBand(bMax, 0, bendsMax, 0.5);
     assert(near(cpuNeg.slot, glNeg.x) && near(cpuNeg.metres, glNeg.y) && near(cpuNeg.n, fixedMax.n + glNeg.w), "CPU and shader agree below negative bends too");
     // Joining only same-sign closest bends preserves the exact total slot change far on each side.
     const t = Math.round(0.4 * 32767) / 32767;
     const posSum = t * 90 * 0.03, negSum = (1 - t) * 180 * 0.01 + t * 100 * 0.02;
     assert(Math.abs(cpuMax.slot - posSum * BAND_SHARE) < 1e-6 && Math.abs(cpuNeg.slot + negSum * BAND_SHARE) < 1e-6, "joined bends keep exact total delta on each side of the reference pitch");
-    assert(Math.abs(cpuMax.n - (100 + t * 90)) < 1e-5 && Math.abs(cpuNeg.n - (100 - (1 - t) * 180 - t * 100)) < 1e-5, "joined bends keep exact total count on each side of the reference pitch");
+    assert(Math.abs(cpuMax.n - (100 + t * 1.5)) < 1e-5 && Math.abs(cpuNeg.n - 100) < 1e-5 && Math.abs(cpuMax.widthLoss - t * 0.5 * (1 - BAND_SHARE)) < 1e-5, "joined thinnings keep their exact total count and loss");
   }
 
   const track = newBand(1);
@@ -295,7 +305,7 @@ const shaderShift = new Function("bandOn", "slotPx", "midPx", "lineW", "pairEdge
 ) => number;
 assert(STROKE_VS.includes("shift += lineShiftPx(bandOn, u_width.x * (tBand ? tShift : slot), band.y * u_band_m, u_width.x, tBand ? 0.0 : pairEdge, tBand ? 1.0 : bandCap, railOff * 16.0 * u_band_m, shiftGrowth, loneW, n);"),
   "STROKE_VS must call lineShiftPx verbatim");
-assert(oneWayMarksSrc.includes("loneW, a_more.w))") && oneWayMarksSrc.includes("nrm * lineShiftPx(u_band, u_line * band.x, band.y * u_band_m, u_line, 0.0, 1.0, a_along * u_band_m, lineGrowth("),
+assert(oneWayMarksSrc.includes("nrm * lineShiftPx(u_band, u_line * band.x, band.y * u_band_m, u_line, 0.0, 1.0, a_along * u_band_m, growth, loneW, a_more.w))"),
   "oneWayMarks chevron shader must call lineShiftPx verbatim");
 assert(TRAIN_VS.includes("lineShiftPx(u_bands > 0.0 ? 1.0 : 0.0, lb.y * u_bands, lb.z * u_bands_m, u_bands, 0.0, 1.0, 0.0, 1.0, u_bands, 0.0)"),
   "TRAIN_VS must call lineShiftPx verbatim");
@@ -367,7 +377,7 @@ assert(kFrom > 0 && kTo > kFrom && STROKE_VS.includes("bandWidth(lineK, bandOut)
 const lineKOf = new Function("env", `with (env) {\nlet trafficLine, builtLine, tk, lineK;\n${STROKE_VS.slice(kFrom, kTo).replace(/^\s*(bool|float)\s+/gm, "let ")}\nreturn lineK;\n}`) as (env: object) => number;
 for (const [tram, hsr] of [[false, false], [true, false], [false, true]]) {
   // (no `lfd` here: a built line's scale never reads its piece's track count, T-6066)
-  const env = (traffic: number) => ({ mix: (a: number, b: number, t: number) => a + (b - a) * t, u_kind: 1, u_band_traffic: traffic, tram, hsr, turnback: false, bpShape: false, bpLine: false, u_lanes: { z: 0 }, u_hsr: { x: HSR_WIDTH[0][1] } });
+  const env = (traffic: number) => ({ mix: (a: number, b: number, t: number) => a + (b - a) * t, u_kind: 1, u_band_traffic: traffic, u_place_closed: -1, tram, hsr, turnback: false, bpShape: false, bpLine: false, u_lanes: { z: 0 }, u_hsr: { x: HSR_WIDTH[0][1] } });
   assert(lineKOf(env(1)) === 1, `a Traffic view line is its riders' width (tram ${tram}, high speed ${hsr})`);
   assert(lineKOf(env(0)) === (tram ? LINE_K * TRAM_WIDTH : LINE_K), `Line view lineK is LINE_K * TRAM_WIDTH for tram, LINE_K for rail/HSR (tram ${tram}, high speed ${hsr})`);
 }

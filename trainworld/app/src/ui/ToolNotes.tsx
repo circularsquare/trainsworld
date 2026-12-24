@@ -1,7 +1,7 @@
 // Tool hints/messages at the map's bottom left; confirmations in a centered modal.
 
 import { useEffect, useLayoutEffect, useRef, useState } from "preact/hooks";
-import { ask, type AskRow, stopRowAdd, legacyPromptPending, lineDraft, loadChanges, loopTap, platformButtons, selection, tool, trackGhostRefusal, viaTap, VIDEO } from "../game/ui";
+import { ask, type AskRow, display, stopRowAdd, legacyPromptPending, lineDraft, loadChanges, loopTap, platformButtons, selection, tool, trackGhostRefusal, viaTap, VIDEO } from "../game/ui";
 import { edit, linesByNum, notice, say, stationNames, stationsById, stationsByNum, stopLabel, world } from "../game/world";
 import { choosing, startup } from "../game/loading";
 import { INVARIANTS_ON } from "../game/runtimeInvariants";
@@ -9,7 +9,9 @@ import { InvariantPill } from "./InvariantPill";
 import { savesOpen } from "./SavesPanel";
 import { cancelLink, fromBusStop, joining, linking } from "../game/links";
 import { live } from "../map/live";
-import { reachOn, pinned, calculating, readout } from "../map/trackReach";
+import { answer, reachOn, pinned, calculating, hoverM } from "../map/trackReach";
+import { REACH_END_M, REACH_GRADIENT, reachPercent } from "../map/reachColour";
+import { bigDistance, metresFromShown, shortDistance } from "../game/format";
 import { clickColour, clickMode, type ClickMode } from "./ToolBar";
 import { busDraft } from "../map/busDraw";
 import { ferryDraft } from "../map/ferryDraw";
@@ -111,6 +113,20 @@ function Ask() {
   );
 }
 
+/** Track coloring's color bar: round distances in the shown unit, each under its place on the scale, and a marker
+ * at the pointer's distance. */
+function ReachScale() {
+  const round = (display.value.usUnits ? [1, 30] : [2, 50]).map(metresFromShown);
+  const at = hoverM.value;
+  return (
+    <div class="reach-scale muted" dir="ltr">
+      <i style={{ background: REACH_GRADIENT }} />
+      {at !== null && <svg><rect x={reachPercent(at)} width="2" height="10" /></svg>}
+      {[0, ...round, REACH_END_M].map((m) => <span key={m} style={{ left: reachPercent(m) }}>{m ? bigDistance(m) : shortDistance(m)}</span>)}
+    </div>
+  );
+}
+
 const NOTICE_MS = 7000;
 
 function Notice() {
@@ -131,7 +147,7 @@ function Notice() {
   const looping = loopTap.value;
   const viaing = viaTap.value;
   const rowAdd = tl === "line" && stopRowAdd.value?.mode === "rail" && stopRowAdd.value.line === draft.line ? stopRowAdd.value : null;
-  const hint = reachOn.value ? (pinned.value ? readout.value : t("toolNotes.reachHint", { touch }))
+  const hint = reachOn.value ? (pinned.value ? "" : t("toolNotes.reachHint", { touch }))
     : looping ? t("toolNotes.loopTap", { what: tl === "bus" ? "point" : tl === "ferry" ? "port" : "stop" }) // i18n-ignore (select values)
     : viaing ? t("toolNotes.viaTap")
     : tl === "ferry" && stopRowAdd.value?.mode === "ferry" ? t("ferryDraw.addPortHint")
@@ -224,6 +240,7 @@ function Notice() {
         </p>
       )}
       {hint && <p class="muted">{hint}</p>}
+      {(pinned.value || answer.value) && <ReachScale />}
       {show && n.bad ? <p class="bad">{n.text}</p>
         : ghostBad ? <p class="bad">{ghostBad}</p>
         : show ? <p>{n.text}</p>
@@ -261,6 +278,9 @@ function changeRows(changes: number[]): AskRow[] {
     const count = ids.length;
     switch (kind) {
       case 0: rows.push({ icon: "alert", text: t("toolNotes.changesStopped", { count }), lines: ids }); break;
+      case 1: rows.push({ icon: "train", text: t("toolNotes.changesTrains", { count }), lines: ids }); break;
+      case 2: rows.push({ icon: "route", text: t("toolNotes.changesRoute", { count }), lines: ids }); break;
+      case 3: rows.push({ icon: "chevron", text: t("toolNotes.changesOneWay", { count }), lines: ids }); break;
       case 4: rows.push({ icon: "crossover", text: t("toolNotes.changesCrossovers", { count }), lines: ids }); break;
       case 5: rows.push({ icon: "station", text: t("toolNotes.changesPassing", { count }), stations: ids, lines: [] }); break;
     }

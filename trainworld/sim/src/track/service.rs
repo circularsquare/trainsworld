@@ -14,6 +14,7 @@ use super::moves::{self, Move, MoveKind, Moves, Pair, Train};
 use super::net::{path_dir, path_edge, LoopKind, Network, PlatformId};
 use super::params::*;
 use super::profile::{self, Hold, Profile};
+use super::timing::GroupKey;
 
 pub mod bends;
 pub mod tripkey;
@@ -510,10 +511,12 @@ impl LineSvc {
     pub fn trip_len(&self, net: &Network, line: u32, run: usize, level: usize) -> f64 {
         self.runs[run].prof[level].duration + self.close_stand(net, line, run)
     }
-    /// An exact daily line's `Lattice::lead`: a quarter of its Medium round trip's running, at most
-    /// `LEAD_MAX_S`.
-    pub fn daily_lead(&self) -> f64 {
-        (0.25 * (self.runs[0].prof[MEDIUM].duration + self.runs[1].prof[MEDIUM].duration)).clamp(0.0, lattice::LEAD_MAX_S)
+    /// `Lattice::lead` of this line `l`, s: half its one-way run at Medium (a loop's middle is half a lap from its first
+    /// stop, T-798: the same figure), at most `LEAD_MAX_S` and, off an exact daily timetable, half its shortest row.
+    pub fn lead(&self, net: &Network, l: usize) -> f64 {
+        let row = if net.daily_of(l).is_some() { None } else { net.mix(l) };
+        let most = row.map_or(lattice::LEAD_MAX_S, |m| m.lead_max_s.min(lattice::LEAD_MAX_S));
+        (0.25 * (self.runs[0].prof[MEDIUM].duration + self.runs[1].prof[MEDIUM].duration)).clamp(0.0, most)
     }
     /// The profile a trip with variant `var` runs (T-3346 stage 2): the slot's, or its own.
     pub fn prof_of(&self, run: usize, level: usize, var: u8) -> &Profile {
@@ -538,13 +541,12 @@ impl LineSvc {
     pub fn end_stand(&self, net: &Network, l: usize, lev: usize, r: usize) -> f64 {
         self.close_stand(net, l as u32, r) + self.gaps_s(net, l, lev, r)
     }
-    /// T-7202: trains of line `l` busy in slot `lev` at rate `tph` (trains/h) and round trip `trip`
-    /// (s), counting standing overtake-wait trains whole (`k`) and scaling the rest by `tph / 3600`.
-    /// With no stored gaps this is `tph * trip / 3600.0`.
-    pub fn busy_trains(&self, net: &Network, l: usize, lev: usize, trip: f64, tph: f64) -> f64 {
+    /// T-7202: round trip `trip` (s) of line `l` in slot `lev` (`round_trip_at`) as its running part (s) and the whole
+    /// headways its trains wait at the ends: it lasts the first plus the second times the headway.
+    pub fn trip_parts(&self, net: &Network, l: usize, lev: usize, trip: f64) -> (f64, f64) {
         let k = net.end_k_of(l)[lev].map_or(0, |[a, b]| a + b);
         if k == 0 {
-            return tph * trip / 3600.0;
+            return (trip, 0.0);
         }
         let gap = if let Some(hw) = net.auto_at(l, lev).filter(|&a| a > 0) {
             hw as f64
@@ -552,8 +554,13 @@ impl LineSvc {
             let n = net.trains_at(l, lev) as f64;
             if (k as f64) < n { trip / n } else { 0.0 }
         };
-        let run = (trip - k as f64 * gap).max(0.0);
-        tph * run / 3600.0 + k as f64
+        ((trip - k as f64 * gap).max(0.0), k as f64)
+    }
+    /// T-7202: trains of line `l` busy in slot `lev` at rate `tph` (trains/h) and round trip `trip`
+    /// (s), counting the trains waiting at the ends whole and scaling the rest by `tph / 3600`.
+    pub fn busy_trains(&self, net: &Network, l: usize, lev: usize, trip: f64, tph: f64) -> f64 {
+        let (run, k) = self.trip_parts(net, l, lev, trip);
+        tph * run / 3600.0 + k
     }
     /// `trip_len` for a trip with variant `var`: a train that ran its own timetable still takes
     /// its next departure as the slot's would, standing less at the end where it waited longer on
@@ -826,14 +833,14 @@ pub struct Service {
     pub cal: Vec<Cal>,
     /// T-3346 stage 2: the profiles `timing::retime` built last time, by what they were built
     /// from, so an edit elsewhere builds none of them again.
-    pub timing_memo: std::collections::HashMap<(u32, u8, Vec<u64>), Profile>,
+    pub timing_memo: super::timing::Memo,
     /// T-4132: per cluster of lines `timing::retime` times together, by its first line: what it read
     /// last time and the state it left its lines' variants in; both the same again keep them.
-    pub timing_keys: std::collections::HashMap<u32, (Vec<u64>, Vec<u64>)>,
+    pub timing_keys: std::collections::HashMap<u32, (GroupKey, GroupKey)>,
     /// T-6454: per cluster of lines `timing::spaced_pairs` timed at the player's spacing (without the
     /// game's gap/auto moves), by its first line: what it read and the pairs whose timed train ran a
     /// timetable of its own, sorted. Derived, never saved.
-    pub spaced: std::collections::HashMap<u32, (Vec<u64>, Vec<Pair>)>,
+    pub spaced: std::collections::HashMap<u32, (GroupKey, Vec<Pair>)>,
     /// T-4132: while a trial times no train (`TrackWorld::trial_with`), the variants each line it
     /// rebuilds had before it, to put back after (`timing::put_back`); None otherwise.
     pub timing_held: Option<Vec<(u32, super::timing::Held)>>,

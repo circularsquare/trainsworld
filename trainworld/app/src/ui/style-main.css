@@ -538,6 +538,15 @@ button.save-add:hover { color: var(--text); }
 .pane .price { margin-top: 4px; }
 #tool-notes { max-width: 640px; padding: 6px 10px; background: var(--bg); width: max-content; border: 1px solid var(--rule); }
 #tool-notes p + p { margin-top: 4px; }
+.reach-scale { position: relative; min-width: 180px; margin-top: 6px; padding-bottom: 13px; font-size: 10px; line-height: 12px; }
+.reach-scale i { display: block; height: 8px; border: 1px solid var(--rule); }
+/* the marker is an SVG shape because its edges blend at a fractional place; a box's round to whole pixels, so its width flips */
+.reach-scale svg { position: absolute; top: -1px; left: 0; width: 100%; height: 10px; overflow: visible; pointer-events: none; }
+.reach-scale rect { transform: translateX(-1px); fill: #000; stroke: none; }
+:root[data-shade="dark"] .reach-scale rect { fill: #fff; }
+.reach-scale span { position: absolute; bottom: 0; translate: -50%; white-space: nowrap; }
+.reach-scale span:first-of-type { translate: none; }
+.reach-scale span:last-of-type { translate: -100%; }
 .tool-pick > .btn, .tool-modes > .btn { padding: 0 6px; gap: 4px; }
 /* T-1802: the construct icons a tad bigger than the 14 px text-button glyph and the 16 px icon-button one */
 .tool-pick > .btn svg, .tool-modes > .btn svg { width: 17px; height: 17px; }
@@ -712,6 +721,8 @@ html.no-blueprints .stn-label.plan { display: none; }
 .rev-tag { position: absolute; left: 0; top: 0; z-index: 4; pointer-events: none; white-space: nowrap; }
 .stop-edit-head { display: flex; align-items: center; justify-content: space-between; gap: 12px; }
 .stop-tag { position: absolute; left: 0; top: 0; z-index: 4; pointer-events: none; white-space: nowrap !important; }
+/* a red row can arrive after the tag is up: it wraps to the other rows' width, so the tag never widens */
+.stop-tag > .bad { width: 0; min-width: 100%; white-space: normal; overflow-wrap: anywhere; }
 
 /* inspector extras */
 .swatch.on { border-color: var(--accent); }
@@ -778,9 +789,9 @@ html.no-blueprints .stn-label.plan { display: none; }
 .attraction-marks { position: absolute; inset: 0; z-index: 3; pointer-events: none; overflow: hidden; }
 .attraction-mark { position: absolute; left: 0; top: 0; width: 12px; height: 12px; margin: -6px 0 0 -6px; display: grid; place-items: center; }
 .attraction-mark svg { width: 12px; height: 12px; fill: var(--map-ink); stroke: var(--map-land); stroke-width: 1.6; paint-order: stroke; }
-.demand-tag { position: absolute; left: 0; top: 0; z-index: 4; pointer-events: none; white-space: nowrap !important; }
-/* T-305: the network tag wraps at 320 px (a complex's line list is long); a short tag is as wide as its text */
-.track-tag { width: max-content; max-width: 320px; white-space: normal !important; }
+.demand-tag { position: absolute; left: 0; top: 0; z-index: 4; pointer-events: none; width: max-content; }
+/* T-305: the network tag wraps at 320 px (a complex's line list is long) */
+.track-tag { max-width: 320px; }
 /* T-526: the track hover and a build tool's tag are never under a bubble's tag; with a build tool
    on, the demand views are drawn beneath the network */
 .track-tag, .build-tag { z-index: 5; }
@@ -788,7 +799,7 @@ html.no-blueprints .stn-label.plan { display: none; }
 .building #map canvas.overlay.demand, .building #map canvas.overlay.stations, .building .airport-marks, .building .attraction-marks, .building .intercity-labels { z-index: 0; }
 /* T-732: what else is under a resting pointer, under the hover tag; its entries take clicks */
 .rest-list { z-index: 6; pointer-events: auto; padding: 1px 0; }
-.rest-entry { display: flex; gap: 5px; align-items: center; padding: 1px 4px; cursor: pointer; }
+.rest-entry { display: flex; gap: 5px; align-items: center; padding: 1px 4px; cursor: pointer; white-space: nowrap; }
 .rest-entry > span:last-child { min-width: 0; overflow: hidden; text-overflow: ellipsis; }
 .rest-entry:hover { background: var(--tint); }
 /* a station's mark in the list, a small platform box */

@@ -324,8 +324,9 @@ impl TrackApi {
                     link_broken.dedup();
                 }
                 // (before `reroute_against_ways`, so mid-run reversals at headshunts and switchbacks keep their crossovers)
+                let mut unmended = vec![];
                 if self.w.net.cycle_lenient || level < save::LOOPS_LEVEL || !link_broken.is_empty() {
-                    self.mend_old_cycles(level < save::LOOPS_LEVEL, &link_broken);
+                    unmended = self.mend_old_cycles(level < save::LOOPS_LEVEL, &link_broken, &[]);
                 }
                 crate::progress::step("line repairs");
                 let was = self.lines_before_repairs();
@@ -339,9 +340,10 @@ impl TrackApi {
                     // T-5420: only a line a repair moved has its runs joined again, each on its own so one
                     // that cannot be leaves the others joined; every other line with a stored return stays as
                     // saved (rule 2; a two-way line saved without a return gets the load fill).
-                    let mut plan = super::crossovers::Laid { load_repair: true, ..Default::default() };
+                    let mut plan = super::crossovers::Laid::default();
                     for &l in &changed {
-                        self.write_cycle_runs(l, false, &mut plan, &mut None);
+                        let view = crate::track::net::View::of_built(self.w.was_built(l));
+                        self.write_cycle_runs(l, false, view, &mut plan, &mut None);
                     }
                     if !plan.ops.is_empty() {
                         self.w.settle_net();
@@ -364,9 +366,9 @@ impl TrackApi {
                 // Both old cycles and relayed lines need their original joins to place turnbacks.
                 if self.w.net.conns_old {
                     let broken = self.broken_by_joins(Network::settle_old_joins);
-                    if !broken.is_empty() {
-                        self.mend_old_cycles(false, &broken);
-                    }
+                    // A line can find its way back only now that the joins it needs are stored.
+                    unmended.retain(|&l| broken.binary_search(&l).is_err() && self.w.net.check_line(l).is_err());
+                    self.mend_old_cycles(false, &broken, &unmended);
                 }
                 self.w.net.old_side_joins.clear();
                 if level < save::MEETING_JOINS_LEVEL {
@@ -374,6 +376,9 @@ impl TrackApi {
                 }
                 if level < save::MET_PAIRS_LEVEL {
                     self.w.net.pair_met_ends();
+                }
+                if level <= save::LEGACY_04_LEVEL {
+                    self.one_way_old_loops();
                 }
                 if level < save::THROUGH_TRACK_LEVEL {
                     self.move_lines_once(reroute_off_passing_sides);
@@ -384,9 +389,6 @@ impl TrackApi {
                 }
                 if level < save::BUS_STATIONS_LEVEL {
                     crate::track::bus::keep_hand_stops(&mut self.w.net);
-                }
-                if self.w.net.link_split_pairs() {
-                    self.w.derive_pending();
                 }
                 self.w.rebuild_service();
                 crate::progress::step("trains and stops");
@@ -427,20 +429,38 @@ impl TrackApi {
                         self.w.svc.shifts.clear();
                     }
                 }
-                self.w.load_built = None;
+                self.mend.was = self.w.load_lines.take().unwrap_or_default();
                 true
             }
             Err(_) => false,
         }
     }
 
-    /// [kind, id, value] triples in display order. Kind 5 uses a station node, all others a line.
-    /// Kind 0, the lines that stopped, is the app's (`stoppedOnLoad`); kind 1 is reserved for growth in per mille.
-    pub fn load_changes(&self) -> Vec<u32> {
+    /// [kind, id, 0] triples in display order: 0 stopped, 1 lost over half its trains, 2 a longer route, 3 a loop
+    /// set One way, 4 crossovers laid, 5 a station that lost its passing tracks. `ran`: the lines that ran in the save, which its track bytes
+    /// don't say. Read before any edit.
+    pub fn load_changes(&self, ran: &[u32]) -> Vec<u32> {
         let m = &self.mend;
-        let mut out = Vec::new();
-        for &line in &m.laid {
-            out.extend([4, line, 0]);
+        let (mut stopped, mut fewer, mut longer) = (vec![], vec![], vec![]);
+        for &l in ran {
+            let (true, Some(was)) = (self.w.net.line_ok(l), m.was.get(l as usize)) else { continue };
+            if !self.w.svc_any(l).is_some_and(|s| s.running) {
+                stopped.extend([0, l, 0]);
+                continue;
+            }
+            let now = crate::track::world::LineNote::of(&self.w.net, l);
+            if was.lost_trains(&now) {
+                fewer.extend([1, l, 0]);
+            }
+            if was.longer(&now) {
+                longer.extend([2, l, 0]);
+            }
+        }
+        let mut out = [stopped, fewer, longer].concat();
+        for (kind, lines) in [(3, &m.one_way), (4, &m.laid)] {
+            for &line in lines {
+                out.extend([kind, line, 0]);
+            }
         }
         for &n in &m.no_passing {
             if self.w.net.node_ok(n) && self.w.net.is_station(n) {
