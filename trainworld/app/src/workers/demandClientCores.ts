@@ -6,9 +6,10 @@ import { around, zoneUnsettled } from "../game/zonePlace";
 import { footprintOf } from "./cityReach";
 import { BACK_DAY, DEMAND_DAYS, OUT_DAY, rushRun, type DemandDay } from "../game/days";
 import { display } from "../game/ui";
+import { lostCalculatingBefore } from "../map/graphicsInfo";
 import type { WorkPart } from "../game/demand";
 import { periodsOfWorker } from "./demandPack";
-import { addressLimited, deviceGB, memBudget, smallDevice } from "./deviceMemory";
+import { addressLimited, deviceGB, memBudget, mobileDevice, smallDevice } from "./deviceMemory";
 import { PERIODS } from "../game/periods";
 import type { FromDemand, QueryKind, SplitPlan } from "./demandProtocol";
 import { SPLIT } from "./exactSum";
@@ -128,8 +129,10 @@ export function coresMax(): number {
   return Math.max(1, Math.min(PERIODS.length, Math.floor((navigator.hardwareConcurrency || 4) / 2)));
 }
 /** T-3932: the count picked on the Cores slider (`display.cores`), within `coresMax`; null for Auto. Shared with
- * `CoresRow` so corrupted/out-of-range stored values always match what the pool runs. */
-export function coresPicked(raw: unknown = display.peek().cores): number | null {
+ * `CoresRow` so corrupted/out-of-range stored values always match what the pool runs. T-7628: Auto too on a phone that
+ * lost the map's graphics while calculating trips: more workers take memory its graphics share. */
+export function coresPicked(raw: unknown = display.peek().cores, phone = mobileDevice()): number | null {
+  if (phone && lostCalculatingBefore) return null;
   return typeof raw === "number" && Number.isInteger(raw) && raw >= 1 ? Math.min(raw, coresMax()) : null;
 }
 
@@ -271,6 +274,12 @@ export interface Solve {
   filled?: Set<CityId>;
   /** T-1533: a rough solve of the zone in view alone, sent while a whole solve waits for packs; never final */
   rough?: boolean;
+  /** T-7606: its network's figures came with a hole before, so this one keeps nothing (`solve.fresh`); and `refused`:
+   * its own had one too, so none of it is taken and the figures shown stay; or `holed`: there were none to keep, so
+   * they show as they are and are never cached (`DemandClientSolve.refuse`) */
+  fresh?: boolean;
+  refused?: boolean;
+  holed?: boolean;
   /** T-3373 B: the solving worker whose `plan` names what is solved (a rough solve's holder under `?split=1`), else 0 */
   lead?: number;
   /** T-3373 B: the holding plan it was sent with (`?split=1`), which its questions go by */

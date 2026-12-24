@@ -39,9 +39,15 @@ function setVisibility(state: "visible" | "hidden") {
   for (const fn of visListeners) fn();
 }
 
+// T-7628: an earlier page of this build lost the map's graphics while calculating slot-g's trips
+const { BUILD } = await import("./buildInfo");
+local.setItem("tw-graphics-refused", JSON.stringify({ build: BUILD, refused: true, slot: "slot-g", calc: 1 }));
+
 const loading = await import("./loading");
 const oomRetry = await import("./oomRetry");
 const ui = await import("./ui");
+const { coresPicked, forgetPoolCap } = await import("../workers/demandClientCores");
+const { calculateOnceMore } = await import("../map/graphicsInfo");
 
 // 1. Visibility toggle updates the stored record, and dying while hidden reopens normally with nothing lowered.
 loading.startGameWait("slot-a", { slot: "slot-a" });
@@ -94,4 +100,111 @@ loading.gameReady.value = true; // transitions to playing via markPlaying()
 const retryPlayingRec = JSON.parse(session.getItem("tw-load-started")!);
 assert(retryPlayingRec.playing === true && retryPlayingRec.retry === undefined, `expected retry cleared once playing, got ${JSON.stringify(retryPlayingRec)}`);
 
-console.log("oomRetry.test.ts ok (4 cases)");
+// 5. T-7630: out of memory on 1 worker, a slot loads without intercity trips in this tab; the player's setting stays.
+/** the page starts `slot` (main.ts `startWait`) on 1 worker, and plays if `play` */
+function start(slot: string | undefined, play: boolean) {
+  ui.startMarket(slot);
+  loading.startGameWait(slot ?? "pending", { slot });
+  loading.noteLoad("demand data", { workers: 1 });
+  loading.gameReady.value = play;
+}
+const dies = () => (loading.lastLoadDied() ? oomRetry.retryDiedLoad()?.slot ?? "screen" : "none");
+/** the tab's next page: nothing is fixed until its game starts */
+const nextPage = () => { ui.marketRun.value = null; loading.loadRetried.value = null; };
+start("slot-c", false);
+assert(!ui.marketOff(), "a game loads with intercity trips");
+nextPage();
+assert(dies() === "slot-c" && loading.loadRetried.peek() === "intercity", "a death on 1 worker retries without intercity trips");
+start("slot-c", true);
+assert(ui.marketOff() && ui.display.peek().intercityTrips, "the slot runs without them, the setting still on");
+
+// 6. It dies in play: less detail next, never the same retry again; then a retry that dies gets the screen.
+nextPage();
+assert(dies() === "slot-c" && loading.loadRetried.peek() === "detail", `expected the detail retry, got ${loading.loadRetried.peek()}`);
+start("slot-c", false);
+assert(ui.marketOff(), "still without intercity trips in less detail");
+nextPage();
+assert(dies() === "screen", "a retry that dies gets the out of memory screen");
+start("slot-c", true);
+nextPage();
+assert(dies() === "screen", "with nothing left to lower, a death in play gets the screen");
+
+// 7. A game with no slot yet takes the mark, and names it once in a slot; another slot drops it; so does Save and reload.
+ui.dropMarket(false);
+start(undefined, true);
+assert(ui.marketOff() && session.getItem("anitabuilder-no-intercity") === null, "a game with no slot uses the mark up");
+ui.marketSlot("slot-d");
+nextPage();
+start("slot-d", true);
+assert(ui.marketOff(), "the mark follows the game into its slot");
+ui.restoreMarket();
+ui.marketSlot("slot-d"); // a slot list that arrives while the page is leaving
+nextPage();
+start("slot-d", true);
+assert(!ui.marketOff(), "Save and reload brings intercity trips back");
+ui.dropMarket(true);
+nextPage();
+start("slot-d", true);
+nextPage();
+start("slot-e", true);
+assert(!ui.marketOff(), "another slot keeps the player's setting");
+nextPage();
+start("slot-d", true);
+assert(!ui.marketOff(), "and drops the mark");
+
+// 8. "Play without intercity trips" is not offered where the reload ends on the start menu, so no mark waits for another game.
+nextPage();
+start(undefined, false); // a new game from the menu, nothing in it yet
+assert(!ui.marketOff() && oomRetry.withoutIntercityUrl() === null, "an unsaved new game has nowhere to reload into");
+
+// 9. The out of memory screen after a tab death offers it for the slot that died, while that slot would load with trips.
+start("slot-f", false);
+loading.noteLoad("demand data", { workers: 2 });
+nextPage();
+assert(dies() === "slot-f" && loading.loadRetried.peek() === "cores", "2 workers: fewer cores first");
+start("slot-f", false);
+nextPage();
+loading.gameLoadSeq.value = 0; // the page has opened no game
+assert(dies() === "screen", "the retry died");
+assert(new URL(oomRetry.withoutIntercityUrl()!).searchParams.get("slot") === "slot-f", "the button goes to the slot that died");
+ui.dropMarket(true, "slot-f");
+ui.startMarket("slot-f");
+assert(oomRetry.withoutIntercityUrl() === null, "not for a game that already runs without them");
+
+// 10. T-7628: after graphics lost while calculating, a phone's picked core count is left out, a computer's is not.
+assert(coresPicked(2, true) === null, "a phone goes back to Auto");
+assert(coresPicked(2, false) === 2, "a computer keeps its pick");
+
+// 11. T-7628: a slot whose trips were being calculated at two losses running opens without them; at most one loss a page.
+const calc = () => JSON.parse(local.getItem("tw-graphics-refused")!).calc;
+const canvas: Record<string, () => void> = {};
+let afterWait: () => void = () => {};
+Object.assign(globalThis, { window: { setTimeout: (f: () => void) => { afterWait = f; return 1; } } });
+loading.watchGraphics({ addEventListener: (k: string, f: () => void) => { canvas[k] = f; } } as unknown as HTMLCanvasElement);
+const lose = () => { canvas.webglcontextlost(); afterWait(); };
+const light = (c: Parameters<typeof oomRetry.lightEnough>[0]) => !!oomRetry.lightEnough(c).noTrips;
+forgetPoolCap();
+start("slot-g", false);
+assert(!light({ slot: "slot-g" }), "one loss: with its trips");
+lose();
+canvas.webglcontextrestored();
+lose();
+assert(calc() === 2, `a page counts one loss, got ${calc()}`);
+local.setItem("anitabuilder-save-slot", "slot-g");
+assert(light({ slot: "slot-g" }) && light({ url: "http://localhost/?continue=1" }), "two losses: without them, by its name or as the last game");
+assert(!light({ fresh: true, newGame: true }) && !light({ newGame: true, newSlot: "New" }) && !light({ pending: "p" }), "never a game in no slot");
+ui.setDisplay("cores", 2);
+assert(!light({ slot: "slot-g" }), "with 2 workers fewer cores come first");
+ui.setDisplay("cores", null);
+
+// 12. Figures behind a lost map don't clear the losses, figures on a map that draws do; so does another slot.
+loading.finalFiguresIn();
+assert(calc() === 2, "the map is still lost");
+canvas.webglcontextrestored();
+assert(calc() === 0, "the map came back with the figures in");
+local.setItem("tw-graphics-refused", JSON.stringify({ build: BUILD, slot: "slot-g", calc: 2 }));
+calculateOnceMore("slot-g");
+assert(calc() === 1 && !light({ slot: "slot-g" }), "Calculate trips gets its try");
+assert(!light({ slot: "slot-h" }) && calc() === 0, "another slot forgets them");
+
+console.log("oomRetry.test.ts ok (12 cases)");

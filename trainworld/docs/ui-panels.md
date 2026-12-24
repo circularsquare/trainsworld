@@ -414,8 +414,8 @@ didn't hold is not compared. Buses and ferries are in neither group. A line that
 money record (`lineDays`) has fares or running cost for it in the record's last 7 days, so one the player broke in
 that week is listed too. A save whose record is missing or under other line ids counts every running or broken line as
 having run (`workers/ranInV04.ts`). Lines appear with
-their chips and names and can appear in more than one group. Stations appear by name. Only the lists scroll. The redraw
-question and its Keep legacy and Redraw all buttons stay visible below them. Without a redraw offer,
+their chips and names and can appear in more than one group, but the crossover group is only its count: nothing is wrong with those lines. Stations appear by name. Only the lists scroll. The redraw
+question and its Keep as is and Redraw all buttons stay visible below them. Without a redraw offer,
 the button is Close. Only the buttons dismiss the card. Opening a v0.5 save skips the card, even
 when the game lays crossovers while restoring routes. A v0.4 network viewed from Community shows the card without the
 redraw question. A copy saved from it is a v0.5 save.
@@ -760,10 +760,15 @@ game), else, where Auto's limit or a real out-of-memory holds the pool under wha
 in memory". The pick is read when the demand pool starts: a change mid-game changes nothing until the next load. "Calculate intercity trips" [T-2838,
 T-3630], on every device, remembered in the browser, on by default on a computer and off on a phone or tablet: off,
 no market pack opens, so there are no trips between zones and no demand cache (a solving worker about 174 MB lighter on
-New York's real save). Ticked mid-game it applies from the next solve; unticked mid-game, the market packs already
-open stay and keep their trips until the next load. The start menu's settings show the same box, and a game opened there has
-intercity trips as it says; "Play without intercity trips" (a memory failure) and "Load without intercity trips"
-(the start menu's memory warning) untick it. "Calculate trips in less detail" [T-4117], on every device, remembered in the browser, on by
+New York's real save). Only the player changes it. What a game runs with is fixed when it starts loading (`startMarket`,
+game/ui.ts): while the box differs from that, "Applies after a reload" with Save and reload is under it, as under Cores.
+The start menu's settings show the same box. Running out of memory, "Play without intercity trips" (a memory failure)
+and "Load without intercity trips" (the start menu's memory warning) leave the box alone and mark the game's slot in this
+tab (sessionStorage): that slot loads without intercity trips here until Save and reload under the box or until another
+game loads in the tab; other tabs and games follow the box. **Said on the map** [T-7630]: at the bottom, until the player
+closes it, a game that ran out of memory says it loaded without intercity trips, at each load that does; on a computer, a
+game loaded with the box off says "There are no intercity riders" and how to turn them on, once closed never again in that
+browser (not for a network opened without trips; a phone has its own note; `ui/RetryNote.tsx`). "Calculate trips in less detail" [T-4117], on every device, remembered in the browser, on by
 default on a phone or tablet and off on a computer: every zone held coarse ([demand-runtime.md](demand-runtime.md)
 "Levels of detail"); hover "Trips are calculated faster. Riders on each line can change by a few
 percent, at small stations by more." It applies at once, mid-game too (the figures stay until the new ones land). "Run in background"
@@ -794,7 +799,7 @@ track turned around, lines rerouted), each row a click that shows the place and 
 and closes the list; under the row "3 places to fix after the switch" (or "Nothing left to fix after the switch")
 with Show list, until another game opens. In a normal game a
 row "Tutorial" with a Start again button (restarts the [tutorial card](#tutorial-card))
-sits under the mode [T-1822, T-1835]. In a game with legacy stations, a "Redraw legacy stations" button comes next
+sits under the mode [T-1822, T-1835]. In a game with legacy stations, a "Redraw v0.4 stations" button comes next
 [T-6239]: the same free, one-undo redraw offered once on loading a v0.4 save (never in a Community
 view), with the same notice after; it goes once no legacy station is left. Then "Name new stations after their complex" [T-3759], off for a new player
 (on for one who had settings stored before T-3814) and remembered in the browser, shown before a game is loaded too ([ui-inspectors.md](ui-inspectors.md) "Renaming"). Then "Buses obey one-way streets" [T-3480; moved here from Show, T-3579; follows the Build tab's mode gear, T-4482], off by default and remembered
@@ -1756,8 +1761,8 @@ server `trainworld_community.go`, its `docs/trainworld-api.md` "Community"; note
   the t's bar are bare lines, no stations or train) [T-1593], the boxes 1 px smaller on every side
   than the platform so a parked train covers them, and 1 px shorter again at each end [T-1700, T-1711], the dots drawn as round circles at their placed centres, drawn by the game's own
   network renderer at zoom 15 in a canvas of its own straight over the map, scaled to the screen; the
-  menu's dialog is named "trainsworld". The trains are the only motion. `?logo=0` leaves the logo out: the card is then headed "Welcome to trainsworld!"
-  and only city, town and village names are hidden.
+  menu's dialog is named "trainsworld". The trains are the only motion. `?logo=0` leaves the logo out, as does a browser that refused the graphics before ("Loading"): the card is
+  then headed "Welcome to trainsworld!" and only city, town and village names are hidden.
 - **Foot** [T-3630, after Anita's pick of the footer line, 2026-11-18]: one line at the bottom left, on the menu and
   the new game sheet alike, 12 px muted: "build 786", About this game, Submit feedback (opens the feedback form, as
   in Settings), the language picker (the Settings row's globe and select; here only, so a new player who lands on
@@ -1997,23 +2002,35 @@ server `trainworld_community.go`, its `docs/trainworld-api.md` "Community"; note
   reloaded by the browser after a tab death, as iOS does on running out of memory (desktop Chrome's tab dies so too, and
   is reloaded by the player): if its game was in a slot and it was not already a retry, the page opens that slot again
   once with less — half the solving workers (at least 1, the tab's pool cap, as `memoryShort`'s) when it ran more than
-  one, else with intercity trips off (`dropMarket`), or with less detail on (`coarseDemand`) if intercity trips were
-  already off — and a note at the bottom of the map says so ("This game ran out of memory, so it loaded again with fewer
-  cores." / "... without intercity trips." / "... in less detail.") from the start of that load until 45 s after it
+  one, else without intercity trips in this tab (`dropMarket`), or with less detail on (`coarseDemand`) if it already ran
+  without them — and a note at the bottom of the map says so ("This game ran out of memory, so it loaded again with fewer
+  cores." / "... without intercity trips." / "... in less detail.") from the start of that load until 45 s after it, or
+  for intercity trips until the player closes it
   [T-3933, T-4396; `game/oomRetry.ts`, notes/T-3933.md, notes/T-4396.md]. A tab that dies while playing opens its game
   again the same way; one closed while hidden in the background reopens its slot normally, with nothing lowered [T-7121]. A load whose last solving worker fails for
   memory in the page's sight is saved and reloaded into the same retry. Otherwise, or when the retry runs out too, it
-  starts no game and shows the memory sentence with Try again (whose load then has the lower cap). A browser with no WebGL2 at all (no `WebGL2RenderingContext`;
+  starts no game and shows the memory sentence with Try again (whose load then has the lower cap) and, for a game in a slot that would load
+  with intercity trips, "Play without intercity trips", which opens it [T-7630]. That button is never offered where the
+  reload would end on the start menu (a new game with nothing in it). A browser with no WebGL2 at all (no `WebGL2RenderingContext`;
   MapLibre cannot start; `webgl2State`, `map/webgl2.ts`, asked at the top of main.ts) gets its own screen
   before anything else starts: one sentence saying to turn on hardware acceleration or update the browser,
   and no button, since a retry or a way on cannot help [T-3307]. A browser that has WebGL2 but refuses the
-  page a context gets the same screen with another sentence: the map's graphics stopped working, reloading
-  won't fix it, close every browser window and open the browser again, and failing that check hardware
-  acceleration (a browser can block a page's graphics after they were lost until it restarts). The browser's
+  page a context gets the same screen with another sentence: the map's graphics stopped working, reload from
+  the browser's menu, failing that close every browser window and open the browser again, and also try enabling hardware
+  acceleration. Chrome blocks a site's graphics after two losses within 2 minutes; a reload the player starts lifts that and
+  one the page starts doesn't, so the screen has no Reload button. The browser's
   creation-error message goes to the console and the failure's reason. The same screen covers a game mid-play
   when a lost context has not come back after the graphics notice's 6 s and a fresh probe context is refused
   too; the game is paused and its autosave asked for, and the screen goes if the context comes back after
-  all. A probe that works keeps the graphics notice, whose Reload will then work [T-3582]. A browser with no WASM SIMD (Safari before 16.4; `hasWasmSimd`,
+  all. A probe that works keeps the graphics notice, whose Reload will then work [T-3582]. The screen covers the start menu
+  too. A browser that refused the graphics gets a lighter page until the next version: no logo on the start menu, and
+  the network drawn without antialiasing (`graphicsRefusedBefore`, `map/graphicsInfo.ts`, one record a build in
+  localStorage). A phone or tablet that lost them for 6 s before a game's first final figures runs Cores on Auto until the
+  next version, whatever is picked (`coresPicked`). A game in a slot that lost them so on two pages running, on a device
+  that calculates on one worker, opens without its trips, as a light view saved to a slot does ("A light view";
+  `lightEnough`, `game/oomRetry.ts`), until its Calculate trips, which gives it one more try. Final figures on a map that still
+  draws, another slot opened and a new version each start the count again. The failure counts say where the graphics went (start, menu or game) and whether this browser had
+  refused them before on this version (first or again), one line a page [T-7628]. A browser with no WASM SIMD (Safari before 16.4; `hasWasmSimd`,
   `map/wasmSimd.ts`, asked right after WebGL2) gets the same screen with its own sentence: no WebAssembly
   SIMD, worded "missing a feature the game needs", update the browser (Safari 16.4 or later), Edge, Chrome or
   Firefox may work better [T-3315].

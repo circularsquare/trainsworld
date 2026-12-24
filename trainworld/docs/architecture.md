@@ -452,7 +452,10 @@ Web first, so it can be shared as a link.
   selected line and edge, the hovered line and edge, the colour view (height, speed), line width,
   dimming, crossing marks, the shade, the bus lines, and any GL upload or deletion made outside the
   per-frame passes (counted on the context: a network, highlight, demand view or traffic view change;
-  not the ghost's). The complex map's snapshot has a cache of its own.
+  not the ghost's). The complex map's snapshot has a cache of its own, whose buffers are freed when it closes.
+  **The picture is used only if the graphics card made it whole** [T-7650]: its buffers are checked when made (a new
+  canvas size, a new context). If they fail, it is made without antialiasing; if that fails too, track and lines are
+  drawn straight onto the canvas until the size changes. An error while drawing drops the picture, so the next frame draws it again.
 - **Fewer stroke instances** [T-1639; `map/strokeLod.ts`, notes/T-1618.md]: below zoom 15 (plus log2
   of the pixel ratio) the network's track and line strokes are drawn from a simplified copy per
   whole zoom band: each run of joined segments of one line or track, edge, level, flags, stretch
@@ -560,7 +563,7 @@ Web first, so it can be shared as a link.
   at most 2; a big game may then drop some by memory [T-1205, below]. Such a small device runs no
   focus pool ([demand-runtime.md](demand-runtime.md) "The focus pool"). A count picked on Settings' Cores slider (T-3932: 1 to half the threads,
   at most 5, one per period) replaces that rule at the next load, the pool keeping the pick it started with until then;
-  `?demandWorkers=N` overrides both. A 32-bit browser gets 1 whatever the setting, no focus pool (`addressLimited`, T-2867: a resizable ArrayBuffer's 4 GB maximum refused; its user agent cannot tell), and a declared WebAssembly memory maximum on the demand module (`demandMaxMemory`, `wasmInit.ts` `withMaxMemory`, T-2868: 1,024 MB for the solving worker and 384 MB for aux, stepping down by 128 MB to 256 MB if the address reservation fails, then unpatched) so 32-bit SpiderMonkey reserves contiguous space once instead of moving the memory on each grow. A worker that cannot get memory halves the solving workers, `memoryShort`, and the rest solve again; with one left it is replaced as after a panic (a load that runs out of memory opens again once in a fresh page with half the workers, or on one worker without intercity trips or in less detail, T-3933, T-4396, ui-panels.md "Loading"), and the failure offers "Play without intercity trips" (`dropMarket`, which unticks that setting, game/ui.ts; T-3630; notes/T-2867.md). Plus one auxiliary worker with no periods
+  `?demandWorkers=N` overrides both. A 32-bit browser gets 1 whatever the setting, no focus pool (`addressLimited`, T-2867: a resizable ArrayBuffer's 4 GB maximum refused; its user agent cannot tell), and a declared WebAssembly memory maximum on the demand module (`demandMaxMemory`, `wasmInit.ts` `withMaxMemory`, T-2868: 1,024 MB for the solving worker and 384 MB for aux, stepping down by 128 MB to 256 MB if the address reservation fails, then unpatched) so 32-bit SpiderMonkey reserves contiguous space once instead of moving the memory on each grow. A worker that cannot get memory halves the solving workers, `memoryShort`, and the rest solve again; with one left it is replaced as after a panic (a load that runs out of memory opens again once in a fresh page with half the workers, or on one worker without intercity trips or in less detail, T-3933, T-4396, ui-panels.md "Loading"), and the failure offers "Play without intercity trips" (`dropMarket`, for that game in this tab, game/ui.ts; T-7630; notes/T-2867.md). Plus one auxiliary worker with no periods
   that answers at once what needs no period's result (a city's cells, each bubble's commuters by
   mode). Worker i owns periods i, i + n, .... Every worker opens only the packs the game needs, each
   its own copy: the viewed zone first (only above zoom 7.5, docs/zones.md, T-871), and every zone with a built station inside its footprint or
@@ -1223,7 +1226,8 @@ all results are recomputed. Sizes: notes/T-040.md, notes/T-567.md.
   - **Conflicts** [T-2037, T-2030]: a slot with a player change here whose account game moved on, or
     which another device opened from the same rev, keeps its version. If the account's copy has no
     player change this slot's last sync lacked (its facts' `edit`; `editedThere`), the clock alone
-    moved it on and this slot is saved over it with `force` (the server keeps the copy written over
+    moved it on, or this slot's own upload did and a reload cut its answer off (the record's `sent`), and this slot is
+    saved over it with `force` (the server keeps the copy written over
     as a backup). Otherwise this slot is split off (`splitOff`): tied to a new account game of the
     same origin and name and uploaded, while the account's copy stays under the old id; both are
     versions of the one card, the later player change on top. A game being played carries on in

@@ -17,6 +17,7 @@ import { leftText, type BarPlace } from "./loadBar";
 import { clock } from "./clock";
 import { cityById, type CityId } from "./cities";
 import { webgl2State } from "../map/webgl2";
+import { clearCalcLosses, noteGraphicsRefused, noteLostCalculating } from "../map/graphicsInfo";
 
 export interface LoadProgress {
   /** the cities being loaded, the viewed one first */
@@ -216,9 +217,9 @@ export function loadComplete() {
   if (startup.peek() === "loading") startup.value = "ready";
 }
 
-/** T-3851: the page opened its game without calculating trips (`?trips=off`, a Community view's light load): no
- * demand pool starts, and the load is over once the network is in. Calculating trips reloads the page into the
- * game with the pool (workers/clockClient.ts `calculateTrips`). Set once, at startup. */
+/** T-3851: the page opened its game without calculating trips (`?trips=off`, a Community view's light load; T-7628:
+ * oomRetry.ts `lightEnough`): no demand pool starts, and the load is over once the network is in. Calculating trips
+ * reloads the page into the game with the pool (workers/clockClient.ts `calculateTrips`). Set once, as the game starts. */
 export const tripsOff = signal(false);
 export function startWithoutTrips() {
   tripsOff.value = true;
@@ -242,15 +243,35 @@ export const graphicsLost = signal(false);
 const GRAPHICS_BACK_MS = 6000;
 const lostCanvases = new Set<HTMLCanvasElement>();
 let graphicsTimer = 0;
+/** T-7628: a whole solve of the page's game has ended, its figures shown or (T-7606) refused with none left to come
+ * (workers/demandClientPublish.ts). Not `gameReady`, which is also set
+ * by a kept result, a load given up on and a game opened without trips. */
+let figuresIn = false;
+/** Figures that came in behind a lost map don't clear its loss: the player never got to them. */
+export function finalFiguresIn() {
+  if (figuresIn) return;
+  figuresIn = true;
+  if (!lostCanvases.size) clearCalcLosses();
+}
+/** this page's loss is counted: a context that comes back and goes again is not a second one */
+let calcLossNoted = false;
+const calculatingFirst = () => !figuresIn && !tripsOff.peek() && !loadFailure.peek() && !demandIdle.peek();
+/** T-7628: where the player was when the graphics went: a pick made while the page waits for them to come back does not
+ * move it. "calculating": in a game whose first final figures are not in. */
+export type GraphicsPlace = "start" | "menu" | "calculating" | "game";
+let lossPlace: GraphicsPlace = "start";
+export const graphicsLossPlace = () => lossPlace;
 /** T-2794: tell the player, and pause, when `canvas`'s context is lost and does not come back. */
 export function watchGraphics(canvas: HTMLCanvasElement) {
   canvas.addEventListener("webglcontextlost", () => {
+    if (!lostCanvases.size) lossPlace = choosing.peek() ? "menu" : !gameLoadSeq.peek() ? "start" : calculatingFirst() ? "calculating" : "game";
     lostCanvases.add(canvas);
     armGraphicsTimer();
   });
   canvas.addEventListener("webglcontextrestored", () => {
     lostCanvases.delete(canvas);
     if (lostCanvases.size) return;
+    if (figuresIn) clearCalcLosses();
     if (graphicsTimer) { clearTimeout(graphicsTimer); graphicsTimer = 0; }
     // the notice was for a context that never came back: this one did, so undo what the notice did
     if (graphicsLost.peek() || (graphicsGone.peek() && !gameFailed.peek())) {
@@ -261,13 +282,17 @@ export function watchGraphics(canvas: HTMLCanvasElement) {
     graphicsPaused = false;
   });
 }
-/** T-3582: the browser has WebGL2 but refuses this page a context, so a reload cannot help: the screen says to
- * restart the browser. At startup nothing else starts; mid-game it covers
- * the game, which is paused and saved (`onGraphicsGone`). */
+/** T-3582: the browser has WebGL2 but refuses this page a context: the screen says to reload from the browser's own menu
+ * (map/webgl2.ts has why). At startup nothing else starts; mid-game it covers the game, which is paused and saved
+ * (`onGraphicsGone`). */
 export const graphicsGone = signal(false);
+effect(() => { if (graphicsGone.value) noteGraphicsRefused(); });
+/** T-7628: the failure screen is up, over everything, so it alone holds the keyboard: the start menu under it gives way */
+export const failureScreenUp = computed(() => startup.value === "failed" || graphicsGone.value);
 let graphicsGoneSave: () => void = () => {};
 export function onGraphicsGone(save: () => void) { graphicsGoneSave = save; }
 export function loadGraphicsGone(reason: string) {
+  if (!graphicsGone.peek()) lossPlace = "start";
   graphicsGone.value = true;
   gameFailed.value = true;
   loadFailed(`WebGL2 context refused${reason ? ` (${reason})` : ""}`); // i18n-ignore: console and the failure's reason only
@@ -280,7 +305,11 @@ function armGraphicsTimer() {
   graphicsTimer = window.setTimeout(() => {
     graphicsTimer = 0;
     if (!lostCanvases.size || graphicsGone.peek()) return;
-    // T-3582: a fresh context refused too means the browser blocked the page, and a reload would land on that
+    if (lossPlace === "calculating" && !calcLossNoted) {
+      calcLossNoted = true;
+      noteLostCalculating(mark?.slot ?? "");
+    }
+    // T-3582: a fresh context refused too means the browser blocked the page, and a reload from the page would land on that
     const probe = webgl2State();
     if (probe.state !== "ok") {
       console.warn("graphics: the lost context did not come back and a new one was refused", probe.state === "refused" ? probe.reason : ""); // i18n-ignore
@@ -483,7 +512,7 @@ if (typeof document !== "undefined") {
 effect(() => {
   if (!(gameReady.value || demandIdle.value) || leavingForRetry) return;
   // T-3940: the slot that died loaded whole this time
-  if (mark?.slot && mark.slot === diedSlot() && !loadFailure.peek()) setDiedSlot(null);
+  if (mark?.slot && mark.slot === diedSlot() && !loadFailure.peek() && !tripsOff.peek()) setDiedSlot(null);
   markPlaying();
 });
 

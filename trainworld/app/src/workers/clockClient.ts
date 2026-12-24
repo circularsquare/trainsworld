@@ -21,12 +21,12 @@ import { setHiddenLinesSink, takeHiddenLines } from "../game/lineVisibility";
 import { takeDiagramCities } from "../game/diagramCities";
 import { hiddenZones, setGameStart } from "../game/realms";
 import { home } from "../game/home";
-import { clockStepNow, fitView, holdForGameLoad, loadCannotFinish, markAlive, networkInWithoutTrips, noteClockStep, noteConverting, noteLoad, noteLoadSlot, tripsOff } from "../game/loading";
+import { clockStepNow, fitView, holdForGameLoad, loadCannotFinish, markAlive, networkInWithoutTrips, noteClockStep, noteConverting, noteLoad, noteLoadSlot } from "../game/loading";
 import { lastSaved, liveMoney, setMoneyState } from "../game/money";
 import { chargeShares } from "../game/regionMoney";
 import { accountVersion } from "../game/boarding";
 import { demandUpdating } from "../game/demand";
-import { designSpeed, display, guideFinished, highSpeed, legacyPromptPending, levelReach, lineDraft, loadChanges, selection, tool } from "../game/ui";
+import { designSpeed, display, guideFinished, highSpeed, legacyPromptPending, levelReach, lineDraft, loadChanges, marketSlot, selection, tool } from "../game/ui";
 import { modelStopped } from "../game/modelStopped";
 import { afterStopEdits, flipSites, rightHand, say, setCrossoverOfferHandler, setEditContext, setEditSink, stopsQueued, wideTrack, world, worldIsRows } from "../game/world";
 import { showCrossoverOffer } from "../game/crossoverOffer";
@@ -63,7 +63,7 @@ import { breakRun, canLayPatch, pendingAnswer, pendingClear, pendingOutside, pen
 import { clickNetClear, clickUpTo, clickWorld, redrawClickBase, setClickBase } from "../map/clickMap";
 import { laidRows, nextWorld, sameObjects } from "./clockSnapshot";
 import {
-  downloadSave, endOpening, gameStamp, numberedAt, openEnded, openingFrom, openingSlots, resolveCopy, resolveShareExport, savedByHand, saveSlotsState, setClockHost,
+  downloadSave, endOpening, gameStamp, lastSlot, numberedAt, openEnded, openingFrom, openingSlots, resolveCopy, resolveShareExport, savedByHand, saveSlotsState, setClockHost,
   storageErrorText, toStartMenu, type GameChoice, type LeaveRequest,
 } from "./clockSaves";
 import { attachClockFeeds } from "../game/clockFeeds";
@@ -453,6 +453,7 @@ export class ClockClient {
     if (this.startState !== "idle") return;
     this.startState = "started";
     openingFrom(choice);
+    if (choice.noTrips) this.post({ kind: "moneyFrozen" }); // T-3851
     this.watchStart();
     // T-4725: the worker is made once its script and WASM are in the browser's cache; a download that gives up (45 s with
     // no byte, three tries) fails the load now
@@ -467,8 +468,7 @@ export class ClockClient {
     const fresh = !!choice.fresh;
     // T-320: a check page never writes over a saved game
     this.testPage = fresh;
-    let slot = choice.slot ?? "autosave";
-    if (!choice.slot) try { slot = localStorage.getItem("anitabuilder-save-slot") || slot; } catch { /* storage unavailable */ }
+    const slot = choice.slot || lastSlot();
     const backupMs = Number(q.get("backupMs")) || undefined;
     const readFails = q.get("debug") === "1" ? Number(q.get("readFails")) || undefined : undefined;
     const maskWaitMs = q.get("debug") === "1" && q.has("maskWaitMs") ? Number(q.get("maskWaitMs")) : undefined;
@@ -605,7 +605,6 @@ export class ClockClient {
     current = this;
     setClockHost(this);
     if (moddedWhy.length) this.post({ kind: "modded", why: moddedWhy });
-    if (tripsOff.peek()) this.post({ kind: "moneyFrozen" }); // T-3851
     const feeds = attachClockFeeds((msg, transfer) => this.post(msg, transfer), () => gameStamp.peek());
     const fed = attachDemandFeed((msg) => this.post(msg), gameStamp);
     this.sendClock = feeds.sendClock;
@@ -665,8 +664,9 @@ export class ClockClient {
     if (!request) return;
     this.abandonLeave();
     if (error) {
-      say(workerText(error), true);
-      if (!request.tolerant) return request.failed?.(error);
+      const why = workerText(error);
+      say(why, true);
+      if (!request.tolerant) return request.failed?.(why);
     } else if (request.save === "saved") askBeforeLeaving(false);
     request.go();
   }
@@ -1281,7 +1281,7 @@ export class ClockClient {
         lastSaved.value = msg.at;
         openingSlots(saveSlotsState.peek());
         // T-3933, T-7121: the slot a tab death reopens: the active slot once written (never a test page or viewed network)
-        if (!this.testPage && !msg.viewing && msg.active && msg.slots.some((s) => s.key === msg.active && !s.unreadable)) noteLoadSlot(msg.active);
+        if (!this.testPage && !msg.viewing && msg.active && msg.slots.some((s) => s.key === msg.active && !s.unreadable)) { noteLoadSlot(msg.active); marketSlot(msg.active); }
         if (msg.at > 0 && !this.testPage) void keepStorage(); // T-1214: a slot is written
         // a test page does not make its slot the one the next page opens, until it changes (T-320)
         if (msg.active && ((!this.sawSlots && !this.testPage) || before.active !== msg.active)) {

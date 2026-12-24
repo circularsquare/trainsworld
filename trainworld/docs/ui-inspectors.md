@@ -235,7 +235,8 @@ purpose filter the purpose drawn is ringed in the bar.
   group's row is dragged exactly as a line's, never into itself or a group inside it. Let go over
   the middle third of a group's row and the row joins that group; over a line's row in a group, it
   joins that line's group; over a line's row at the dragged row's own level (both outside any group,
-  or both straight in one group), the two make a new group there. Let go over the top or
+  or both straight in one group), the two make a new group there, unless they are all their group
+  holds, which changes nothing. Let go over the top or
   bottom third, and the row goes into the gap there: out of its group if it was in one, unless the
   gap is inside an open group (between its row and its first member, or between two of its members),
   where it goes into that group at that place; the gap under a group's last row counts as inside
@@ -299,7 +300,7 @@ purpose filter the purpose drawn is ringed in the bar.
   ([ui-building.md](ui-building.md)) and focuses its `Line m` name, text selected [T-813]; after a finger's tap the name is not focused, so the on-screen keyboard stays down [T-1756]. m is the lowest number no line stopping in the
   same city has as its name (any stop in the city's zone counts, so an intercity line from elsewhere
   takes its number there too; a line with no stops yet counts in the city being viewed), so a renamed
-  line frees its number. The line's colour
+  or deleted line frees its number at once; a new line's number is held while its edit is unanswered [T-7604]. The line's colour
   is the `LINE_PALETTE` colour farthest from the lines near it, ties at random [T-856, T-1278]; a
   city's first four lines take only red, blue, green, orange, purple or yellow, and later ones
   favour those six (their distance counted 1.3 times) [T-1894]; once its stops are picked, a colour
