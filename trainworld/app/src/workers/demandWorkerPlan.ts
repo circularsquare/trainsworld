@@ -102,10 +102,10 @@ export async function prepareJob(rawJob: SolveJob) {
   // keeps its populations' results, untouched
   for (const [id, a] of jobLocal) if (!boxes.has(id)) boxes.set(id, cellBox(a.cell_xy()));
   if (regional && !state.marketZones) state.marketZones = regional.zone_boxes();
-  // T-3373 B: under the split every worker joins clusters from every zone the solve covers and the market's zones
-  // as its holder composed them, so all split alike; the holder sends them, the others wait for them
+  // T-3373 B: the primary holder may have no market periods and no zone boxes. Use the first period's
+  // solver so all workers form the same clusters and agree on which peers to wait for.
   let zones = regional ? state.marketZones : null;
-  if (sp && sp.market !== null && sp.market === sp.me) {
+  if (sp && mSolver && mSolver[0] === sp.me) {
     const z = (state.marketZones ?? new Float64Array(0)).slice();
     sendMessage({ kind: "zones", version: job.version, zones: z }, [z.buffer]);
   } else if (sp && sp.market !== null && !regional) {
