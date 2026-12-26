@@ -3948,5 +3948,10 @@
   "changelog.area.community": "Community",
   "changelog.area.performance": "Performance",
   "changelog.area.other": "Other",
-  "changelog.area.bug": "Bug fixes"
+  "changelog.area.bug": "Bug fixes",
+  "linesTab.selectTip": "Ctrl/Cmd-click toggles rows, Shift-click selects a range, Ctrl/Cmd+G groups them, Esc clears",
+  "linesTab.selectedTitle": "{count, plural, one {# row selected} other {# rows selected}}",
+  "linesTab.selectedLines": "{count, plural, one {# line in all} other {# lines in all}}",
+  "linesTab.selectedMore": "and {count} more",
+  "linesTab.selectedHint": "Ctrl/Cmd+G groups them, Esc clears"
 }

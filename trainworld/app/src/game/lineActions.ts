@@ -2,7 +2,7 @@ import { t } from "../i18n";
 import { edit, lineById, linesById, queueStopEdit, refusalText, say, stationsById, world } from "./world";
 import { gameStamp, type EditAnswer } from "../workers/clockClient";
 import type { EditOp } from "../workers/protocol";
-import { closeNetworkView, inClickOrder, lineDraft, newLine, renameLinePrompt, selection, tool } from "./ui";
+import { closeNetworkView, inClickOrder, lineDraft, listSummary, newLine, renameLinePrompt, selection, tool } from "./ui";
 import { live } from "../map/live";
 import { freeStarted } from "../map/stationFree";
 import { busDraft } from "../map/busDraw";
@@ -127,7 +127,7 @@ export function newLineOn(e: TrackEdge) {
 
 /** The N key: a new line, starting on the selected track when no line runs on it. */
 export function newLineKey() {
-  const s = selection.peek();
+  const s = listSummary.peek() ? null : selection.peek(); // not a track the summary of rows chosen in the Lines tab hides
   const e = s?.kind === "track" ? world.peek()?.edges.find((x) => x.id === s.edge) : undefined;
   return createLine(e && e.lines.length === 0 ? e : undefined);
 }

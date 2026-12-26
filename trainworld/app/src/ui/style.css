@@ -535,8 +535,8 @@ body.resizing, body.resizing * { user-select: none; }
    the right-aligned columns stay in line and Money keeps its place */
 .lines-box .rows .val.w-riders.pending { width: auto; white-space: nowrap; }
 /* T-2392: a pending line's label sits small above its old riders figure, inside the row's height */
-.rows .val.pending.stacked { display: flex; flex-direction: column; align-items: flex-end; line-height: 13px; }
-.rows .val.pending .pending-label { font-size: 11px; line-height: 11px; }
+.rows .val.pending.stacked, .selected-figs .val.pending.stacked { display: flex; flex-direction: column; align-items: flex-end; line-height: 13px; }
+.rows .val.pending .pending-label, .selected-figs .val.pending .pending-label { font-size: 11px; line-height: 11px; }
 .h .pending-note { margin-left: auto; font-weight: 400; font-size: 12px; }
 @container lines (max-width: 360px) { .lines-box.with-city.near-on .w-city { display: none; } }
 /* T-3994: Money hides by what the shown columns need (LinesTab sets data-nomoney) */

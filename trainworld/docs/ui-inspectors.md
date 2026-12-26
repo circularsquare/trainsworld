@@ -138,6 +138,30 @@ purpose filter the purpose drawn is ringed in the bar.
 
 ### The Lines tab
 
+- **Selecting several rows** (`ui/lineSelection.ts`): Ctrl/Cmd-click toggles a line (its row or its bullet) or a group row in the list selection and
+  leaves the inspector's `selection` as it was; Shift-click selects the range from the anchor (the row last clicked without Shift, kept for the next Shift-click) to this one in the rows as drawn
+  (with Ctrl/Cmd also held, it adds the range). A range holds the rows drawn: lines inside a closed group and rows past
+  "more" are not in it, a group's row in it takes the group whole (the members drawn under it are not added on their
+  own), and when the anchor is no longer drawn, Shift-click selects just the one (with Ctrl/Cmd also held, it toggles that one). A line the filters hide stays
+  selected. A plain click on a line or a group selects it alone and opens its inspector as before; the first Ctrl/Cmd or Shift click counts the row the inspector holds as selected too (when it is drawn), and a selected group's
+  row is tinted open or closed. A selection made elsewhere (the map; a train of the same line, followed onto its next trip or picked, is not one), leaving the tab,
+  a loaded game and Escape end the list selection (with an inspector open, the game's own Escape closes it and the
+  selection goes with it; an Escape that closes the line diagram leaves it), and a line or group the game no longer has drops out of it. A row toggled off leaves the list in
+  its own selection, so the inspector's row is not tinted again until Escape. **Ctrl/Cmd+G** acts on two rows or more, not while a text field has focus or a question is open: one new top-level
+  group with every selected row straight in it, in one `groupMembers` edit and one undo, and only the selected rows leave
+  their old places. A selected group goes in with what was not selected of it; a line or group selected from inside a
+  selected group comes out of it, to sit beside it in the new group, and the group is gone only if all of it was
+  selected. A grouped selection ends; a refused edit keeps it. A press with Ctrl, Cmd or Shift neither drags a row nor locates it. The
+  Name header's hover tells of the shortcuts in a muted line (not on mobile). Touch has no way to select several rows yet, nor has the keyboard alone: the rows are not focusable, as before.
+  From two rows chosen on, the inspector shows them in place of the picked row's panel, whose buttons would look as if they were for all of them
+  (`inspector/LinesSelected.tsx`, read from `listSelected` in `game/ui.ts`): how many rows, the first eight by bullet and name (then "and n more"),
+  how many lines in all when counting a group's lines makes that differ from the rows, the riders, money and fleet added up as a group row's are
+  (`GroupFigures`, each line once even when a group and a line in it are both chosen; all three columns, whatever the gear hides), and the keys. With one row chosen, or when the tab
+  is left, the inspector shows `selection` as before; so it does while stops are being edited (the line tool), as the map still acts on that line.
+  The `selection` stays (`listSummary` in `game/ui.ts` is true while the summary shows), and a click on empty ground ends the list selection by
+  setting it to null, unless it was null already (Esc ends it then). The keys that act on `selection` leave it alone while the summary shows,
+  as its panel is not the one shown: S, G and Delete/Backspace on a picked station (a picked track has its own bar with Remove) in `main.ts`,
+  and N (a new line, which then does not start on a picked track). Dragging what the map draws as selected is not guarded.
 - **The Lines tab** has New line above its list (actions go above lists of any length; new bus and ferry lines are started from the Build tab or U and O, T-3420). The list
   sorts by clicking a column header [T-310]: Name, Type (T-3798, T-3808: train, high speed, tram, bus, ferry; a narrow column before Near of each line's type icon,
   `Icon.highSpeed` for high speed, its name in the hover, always shown; a group goes with the type most of its lines are), City (below), Riders (today), Money (the line's expected profit today, fares less running cost and its share of upkeep, in the money format with negatives red; its hover gives "Expected profit today", the fares, the running cost, the upkeep and, on a weekend or holiday, a line saying so) [T-735, T-1893], Trains and Near. A click sorts by that

@@ -354,6 +354,8 @@ const trackColour = (saved.v ?? 1) < 10
 
 export const tab = signal<Tab>(saved.tab && TABS.includes(saved.tab) ? saved.tab : "lines");
 export const selection = signal<Selection>(null);
+/** The row keys chosen in the Lines tab now (ui/lineSelection.ts). */
+export const listSelected = signal<readonly string[]>([]);
 export const troubleOpen = signal(false);
 
 /** T-2774: `?video=1`, the launch video's view (video.tsx). Its settings hold for that page only and
@@ -425,6 +427,9 @@ effect(() => setBubbleShade(mapShade.value));
  * remove what is clicked (T-096), pick a trip's two ends (T-195), give stations a fare zone (T-3740). */
 export type Tool = "select" | "track" | "station" | "line" | "delete" | "point" | "trip" | "blueprint" | "bus" | "ferry" | "building" | "fares";
 export const tool = signal<Tool>("select");
+/** From two rows chosen in the Lines tab on, the inspector shows them in place of `selection`'s panel, and the keys that act on `selection` leave it be.
+ * Not while stops are being edited: map clicks then act on that line, so its panel stays. */
+export const listSummary = computed(() => listSelected.value.length > 1 && tool.value !== "line");
 /** T-4214: a tool switch the player makes while map clicks wait for the map goes after them, in order (map/toolWait.ts) */
 let switchGate: ((f: () => void) => boolean) | null = null;
 export function setSwitchGate(g: (f: () => void) => boolean) { switchGate = g; }
