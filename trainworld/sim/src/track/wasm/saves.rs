@@ -38,25 +38,6 @@ pub(super) fn split_eras(bytes: &[u8]) -> (&[u8], Option<(&[u8], bool, bool, boo
     }
 }
 
-/// T-3122: every loop line of a loaded save (derived) stopping at every pass (`every_pass`); a save
-/// made before the rule can have a station a turned line stops at only one way. Adds the lines changed to `changed`.
-fn stop_every_pass(net: &mut Network, changed: &mut Vec<u32>) {
-    for l in 0..net.line_count() as u32 {
-        if !net.line_ok(l) || net.line_bus[l as usize].is_some() || net.line_ferry[l as usize].is_some() || net.line_exact[l as usize] {
-            continue;
-        }
-        let stops = every_pass(net, net.line_stops(l), net.line_path(l));
-        let mut d = net.line_data(l).unwrap();
-        if stops.len() != d.stops.len() {
-            d.stops = stops;
-            d.back = None;
-            if net.set_line(l, Some(d)).is_ok() {
-                changed.push(l);
-            }
-        }
-    }
-}
-
 /// T-3672: every rail line of a loaded save whose path runs against the way its track now takes (a
 /// save made before a way rule changed: legs that split and join again now run one way) through its
 /// same stops by a way that runs, as the single affected-line pass moves broken lines. A line
@@ -332,7 +313,6 @@ impl TrackApi {
                 let was = self.lines_before_repairs();
                 let mut changed = vec![];
                 reroute_against_ways(&mut self.w, &mut changed);
-                stop_every_pass(&mut self.w.net, &mut changed);
                 if !changed.is_empty() {
                     self.w.settle_net();
                     changed.sort_unstable();
@@ -362,7 +342,8 @@ impl TrackApi {
                 if level <= save::OLD_CYCLES && self.turnbacks_enabled() {
                     routed.extend(self.far_end_lines());
                 }
-                self.relay_load_lines(routed);
+                routed.retain(|l| self.mend.mended.binary_search(l).is_err());
+                self.relay_load_lines(routed, Some(super::crossovers::MidRun::UntilClosed));
                 // Both old cycles and relayed lines need their original joins to place turnbacks.
                 if self.w.net.conns_old {
                     let broken = self.broken_by_joins(Network::settle_old_joins);
@@ -377,6 +358,9 @@ impl TrackApi {
                 if level < save::MET_PAIRS_LEVEL {
                     self.w.net.pair_met_ends();
                 }
+                if level < save::CUT_JOINED_LEVEL && self.w.net.join_cut_singles() {
+                    self.route_broken_lines();
+                }
                 if level <= save::LEGACY_04_LEVEL {
                     self.one_way_old_loops();
                 }
@@ -387,13 +371,18 @@ impl TrackApi {
                 if level < save::LOCALS_OUT_LEVEL {
                     self.move_lines_once(move_off_through_tracks);
                 }
-                if level < save::BUS_STATIONS_LEVEL {
-                    crate::track::bus::keep_hand_stops(&mut self.w.net);
+                self.relay_detours(level > save::LEGACY_04_LEVEL && level < save::DETOURS_LEVEL);
+                if level <= save::LEGACY_04_LEVEL {
+                    self.build_old_returns();
+                }
+                if level < save::END_STATIONS_LEVEL {
+                    crate::track::bus::store_end_stations(&mut self.w.net);
+                }
+                if level < save::HAND_STATIONS_LEVEL {
+                    crate::track::bus::store_hand_stations(&mut self.w.net, level < save::BUS_STATIONS_LEVEL);
                 }
                 self.w.rebuild_service();
                 crate::progress::step("trains and stops");
-                // T-2669: the last game's lines' prices are not this one's; the app sends them again
-                self.run_factor.clear();
                 self.placed_turnbacks.clear();
                 if std::mem::take(&mut self.w.net.unmarked_crossovers) {
                     self.w.net.mark_laid_crossovers();
@@ -407,6 +396,7 @@ impl TrackApi {
                         }
                     }
                 }
+                self.joints_onto_track();
                 self.crossover_offer = None;
                 // lines saved at a frequency, not trains, are given trains (T-1146), and derived
                 // again with them
@@ -444,7 +434,7 @@ impl TrackApi {
         let (mut stopped, mut fewer, mut longer) = (vec![], vec![], vec![]);
         for &l in ran {
             let (true, Some(was)) = (self.w.net.line_ok(l), m.was.get(l as usize)) else { continue };
-            if !self.w.svc_any(l).is_some_and(|s| s.running) {
+            if !self.w.svc_any(l).is_some_and(|s| s.built) {
                 stopped.extend([0, l, 0]);
                 continue;
             }
@@ -554,9 +544,9 @@ impl TrackApi {
     pub fn line_built_days(&self) -> Vec<i32> {
         built_days(&self.w.net.line_day)
     }
-    /// T-4457: whether a model opened from `save` has this one's node, edge and line ids and hands out the same new ones:
+    /// T-4457: whether a model opened from `save` has this one's node and edge ids and hands out the same new ones:
     /// no id is free below the highest one in use (a save renumbers densely; the free ones past it are handed out lowest
-    /// first, as the opened model appends).
+    /// first, as the opened model appends). Line ids may differ: the clock worker translates those (clockPanic.ts).
     pub fn save_keeps_ids(&self) -> bool {
         fn prefix(count: usize, ok: impl Fn(u32) -> bool) -> bool {
             let mut gap = false;
@@ -570,7 +560,7 @@ impl TrackApi {
             true
         }
         let n = &self.w.net;
-        prefix(n.node_count(), |i| n.node_ok(i)) && prefix(n.edge_count(), |i| n.edge_ok(i)) && prefix(n.line_count(), |i| n.line_ok(i))
+        prefix(n.node_count(), |i| n.node_ok(i)) && prefix(n.edge_count(), |i| n.edge_ok(i))
     }
     pub(super) fn auto_xos(&self) -> Vec<u32> {
         self.placed_turnbacks

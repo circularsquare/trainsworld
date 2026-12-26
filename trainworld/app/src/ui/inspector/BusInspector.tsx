@@ -14,15 +14,18 @@ import { shown } from "../../game/pending";
 import { demandAt, lineSeconds } from "../../game/clock";
 import { periodAt } from "../../game/periods";
 import { count, distance, distUnit, duration, exact, metresFromShown, metresToShown, millions, money, perDistance, shortDistance, speed } from "../../game/format";
+import { sayConstructed } from "../../game/lineActions";
 import { moneyState } from "../../game/money";
 import { BOATS, boatOf, boatStock, type Boat } from "../../game/boats";
 import { BUSES, busSizeOf, busStock, type BusSize } from "../../game/buses";
 import { capacity } from "../../game/boarding";
-import { t } from "../../i18n";
+import { t, tRich } from "../../i18n";
+import { Price } from "../MoneyText";
 import { tipKeys } from "../tip";
 import { useToday } from "../../game/today";
 import { DEMAND_INDEX, type LineInput, type LineStats } from "../../game/types";
-import { vehicleOf } from "../../game/vehicle";
+import { idleWhy, inactiveText } from "../../game/lineRunning";
+import { ownsVehicles, vehicleOf } from "../../game/vehicle";
 import { ask, display, lineDraft, selection, stopRowAdd, tool } from "../../game/ui";
 import { live } from "../../map/live";
 import { editBusRoute, editFerryRoute, toggleEditStops } from "../../game/lineActions";
@@ -103,8 +106,9 @@ function stopRows(bus: ClockBus, named: ReadonlyMap<string, string>): StopRow[] 
   return rows;
 }
 
-/** Every stop of a route, the street stops included; a loop's first stop once. */
-const stopCount = (bus: ClockBus, loop: boolean) => bus.stops.length + (bus.street.length >> 1) - (loop ? 1 : 0);
+/** Every stop of a route, the street stops included, or a ferry's ports (`bus.stops` has none under two); a loop's first
+ * stop once. */
+const stopCount = (bus: ClockBus, loop: boolean) => (bus.ferry?.ports ?? bus.stops).length + (bus.street.length >> 1) - (loop ? 1 : 0);
 
 const endNames = new Map<string, string>();
 const endKey = (lng: number, lat: number) => `${lng.toFixed(4)},${lat.toFixed(4)}`;
@@ -353,7 +357,7 @@ function BoatSize({ l, st, bus }: { l: LineInput; st: LineStats; bus: ClockBus }
   const tip = (b: Boat) => {
     let s = t("busInspector.boatTip", { riders: exact(Math.round(capacity(BOATS[b].cars).crush)), speed: speed(BOATS[b].kmh) });
     const need = fleetOf(st);
-    if (m && b !== now && st.status === "running" && need > 0) {
+    if (m && b !== now && ownsVehicles(st) && need > 0) {
       const k = boatStock(m, b);
       s += "\n" + sizeBought("boat", { price: k.price, spare: Math.max(0, k.owned - k.needed) }, need);
     }
@@ -379,7 +383,7 @@ function BusSizeRow({ l, st, bus }: { l: LineInput; st: LineStats; bus: ClockBus
   const tip = (b: BusSize) => {
     let s = t("busInspector.busSizeTip", { riders: exact(Math.round(capacity(BUSES[b].cars).crush)) });
     const need = fleetOf(st);
-    if (m && b !== now && st.status === "running" && need > 0) {
+    if (m && b !== now && ownsVehicles(st) && need > 0) {
       const k = busStock(m, b);
       s += "\n" + sizeBought("bus", { price: k.price, spare: Math.max(0, k.owned - k.needed) }, need);
     }
@@ -409,7 +413,7 @@ function BrtRow({ l, bus }: { l: LineInput; bus: ClockBus }) {
   const built = on && asked === null && bus.brt && bus.built;
   // the Construct beside it: a constructed line whose lanes are in the blueprint
   const pending = asked === null && bus.built && bus.brtBp;
-  const q = useConstructQuote("line", pending ? l.num : null);
+  const q = useConstructQuote(pending ? { kind: "line", id: l.num } : null);
   // T-3907: paid and upkept over the road in town only; T-3378: lanes another BRT line has are not paid again
   const shared = bus.townM - bus.newM;
   const price = m ? (bus.newM / 1000) * m.brtRouteKm * 1e6 : 0;
@@ -425,7 +429,7 @@ function BrtRow({ l, bus }: { l: LineInput; bus: ClockBus }) {
   };
   const build = async () => {
     const a = await edit({ op: "constructLine", line: l.num }, false, false, "click");
-    if (a.ok) say(t("busInspector.brtBuilt", { name: l.name, price: money(a.charge * 1e6) }));
+    if (a.ok) sayConstructed(a, t("busInspector.brtBuilt", { name: l.name, price: money(a.charge * 1e6) }));
   };
   return (
     <li class="brt-up">
@@ -435,7 +439,7 @@ function BrtRow({ l, bus }: { l: LineInput; bus: ClockBus }) {
       <span class="grow" data-tip={tip}>{t("busInspector.brt")}</span>
       {pending && (
         <button class="btn text" data-tip={q?.estimate ? t("quote.estimateTip") : undefined} onClick={() => void build()}>
-          {q ? t("constructButton.priced", { price: quoteMoney(q.total, q.estimate) }) : t("constructButton.plain")}
+          {q ? <span>{tRich("constructButton.priced", { price: <Price dollars={q.total}>{quoteMoney(q.total, q.estimate)}</Price> })}</span> : t("constructButton.plain")}
         </button>
       )}
     </li>
@@ -466,7 +470,7 @@ export function BusInspector({ id }: { id: string }) {
 
   const build = async () => {
     const a = await edit({ op: "constructLine", line: l.num }, false, false, "click");
-    if (a.ok) say(t("busInspector.constructed", { name: l.name, price: money(a.charge * 1e6), ferry }));
+    if (a.ok) sayConstructed(a, t("busInspector.constructed", { name: l.name, price: money(a.charge * 1e6), ferry }));
   };
   const removeNow = () => void edit({ op: "removeLine", line: l.num }, false, false, "click").then((a) => {
     if (!a.ok) return;
@@ -540,9 +544,10 @@ export function BusInspector({ id }: { id: string }) {
   return (
     <>
       <LineTitle l={l} t={title} />
-      <LineSub construct={st.status === "planned" ? { num: l.num, build, kind: ferry ? "boat" : "bus" } : null}>
+      <LineSub construct={idleWhy(l.id)?.kind === "notBuilt" ? { num: l.num, build, kind: ferry ? "boat" : "bus" } : null}>
         {t("busInspector.sub", { count: stopCount(bus, !!st.loop), ferry, distance: distance(bus.roadM) })}
       </LineSub>
+      {st.status === "inactive" && <div class="sub muted">{inactiveText(w, l)}</div>}
 
       <div class="line-stop-actions">
         <button class={"btn text" + (drawing ? " on" : "")} data-tip={drawing ? tipKeys(t("busInspector.saveTip")) : bus.built && !ferry ? t("busInspector.changeTipBuilt") : t("busInspector.changeTip")} onClick={() => (ferry ? editFerryRoute(l) : editBusRoute(l))}><Icon.pencil />{drawing ? t("busInspector.save") : t("busInspector.edit")}</button>

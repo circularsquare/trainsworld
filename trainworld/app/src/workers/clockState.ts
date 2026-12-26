@@ -112,8 +112,6 @@ function syncRows(): boolean {
 }
 /** A line's kind of each local day, weekdays or weekends (game/holidayCalendar.ts `rowOfIn`). */
 export const rowOfLine = (id: number) => rowOfIn(holidayData, lineCountries.get(id));
-/** T-2926: a new tram line's sections, and the most a tram has (an 80 m platform) */
-export const TRAM_NEW_CARS = 2, TRAM_MAX_CARS = 4;
 /** T-3413: this game's lineage (`SaveHeader.lineage`): random origin id, ancestor Community shares, optional real id */
 export let lineage: SaveLineage | undefined;
 /** T-3115, T-3413: the immediate Community share this game is a copy of (derived from `lineage.hops`); undefined: the player's own */
@@ -249,9 +247,11 @@ export function pricesOf(p: ArrayLike<number>) {
   };
 }
 
+/** the track module's memory, MB; undefined before it starts */
+export const wasmMB = () => cs.freezeMemory && Math.round(cs.freezeMemory.buffer.byteLength / 1048576);
 export function freezeCheckpoint(event: string, detail: unknown = null) {
   if (!cs.freezePort) return;
-  try { cs.freezePort.postMessage({ event, detail, wasmMB: cs.freezeMemory ? Math.round(cs.freezeMemory.buffer.byteLength / 1048576) : undefined }); }
+  try { cs.freezePort.postMessage({ event, detail, wasmMB: wasmMB() }); }
   catch { /* diagnostics must not affect the game */ }
 }
 export type StopClick = Extract<ToClock, { kind: "edit" }> & { op: { op: "toggleStop" } };
@@ -328,7 +328,8 @@ export const cs = {
   holidaysSent: "",
   rowsSent: "",
   lineShares: new Map<number, { fare: [string, number][]; ride: [string, number][]; run: [string, number][] }>(),
-  upkeepRegions: [] as [string, number][],
+  /** `upkeepSharesFor` */
+  upkeep: [] as [string, number][],
   linePoints: new Map<number, [string, number[][]][]>(),
   stars: new Map<string, number>(),
   goals: new Map<string, Record<string, number>>(),

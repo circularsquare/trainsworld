@@ -16,17 +16,14 @@ export interface PlaceTrack { edge: number; slot: number | null; dir: 0 | 1 | nu
 
 /** The way track `slot` of piece `e` runs: 0 a to b, 1 b to a, null both ways. Single track by its `oneWay` (T-3094);
  * more by its own ways where the piece runs ways of its own (T-4038, `TrackEdge.ways`), else by the running side
- * (`defaultWay`). */
+ * (`trackWay`). */
 export function trackDir(e: Partial<Pick<TrackEdge, "tracks" | "oneWay" | "ways">>, slot: number): 0 | 1 | null {
   const way = trackWay(e, slot, rightHand.peek());
   return way === 1 ? 0 : way === 2 ? 1 : null;
 }
 
-/** T-4038, T-4024, T-5140, T-5186: the way (`TrackApi::set_tracks_way`: 1 a to b, 2 b to a, 3 both) track `slot` of a
- * piece of `n` tracks runs by the running side (the sim's `compile::default_way`): doubles side by side, 4 tracks
- * grouped by direction (`[W, W, E, E]`), and for odd `n >= 3` the middle track (`Math.floor(n / 2)`) runs both ways. */
-export function defaultWay(slot: number, n = 2): 1 | 2 | 3 {
-  return defaultWayFor(slot, n, rightHand.peek());
+export function defaultWay(slot: number, n: number, quadByDirection: boolean): 1 | 2 | 3 {
+  return defaultWayFor(slot, n, rightHand.peek(), quadByDirection);
 }
 
 /** Where trains on piece `e` running `dir` head, east or west unless the piece runs more north-south. */
@@ -35,6 +32,11 @@ export function boundOf(w: WorldView, e: TrackEdge, dir: 0 | 1): Bound {
   if (!a || !b) return "east";
   const east = (b.lng - a.lng) * Math.cos((a.lat * Math.PI) / 180), north = b.lat - a.lat;
   return Math.abs(east) >= Math.abs(north) ? (east >= 0 ? "east" : "west") : north >= 0 ? "north" : "south";
+}
+
+export function leftUp(w: WorldView, e: TrackEdge): boolean {
+  const b = boundOf(w, e, 0);
+  return b === "east" || b === "north";
 }
 
 /** The tracks of `edges` (the pieces of one place, the first the reference), ordered from the north side (west for
@@ -58,8 +60,7 @@ export function placeTracks(w: WorldView, edges: readonly number[]): PlaceTrack[
   // left normal looking a to b in local units (y south), the side the sim lays a positive offset
   const nx = dy / rl, ny = -dx / rl;
   // looking along a piece's a to b, its left side is north when it heads east (west when it heads north)
-  const leftUp = (e: TrackEdge) => { const b = boundOf(w, e, 0); return b === "east" || b === "north"; };
-  const refLeftUp = leftUp(ref);
+  const refLeftUp = leftUp(w, ref);
   const out: PlaceTrack[] = [];
   for (const e of rows) {
     const d = e === ref ? refDrawn : pieceDrawn(e.id);
@@ -79,7 +80,7 @@ export function placeTracks(w: WorldView, edges: readonly number[]): PlaceTrack[
     // break ties within one piece (busways, or a brief track-count mismatch) by slot using that piece's own heading
     if (d !== 0 || p.edge !== q.edge || p.slot === null || q.slot === null) return d;
     const e = rows.find((r) => r.id === p.edge)!;
-    return leftUp(e) ? p.slot - q.slot : q.slot - p.slot;
+    return leftUp(w, e) ? p.slot - q.slot : q.slot - p.slot;
   });
   return out;
 }

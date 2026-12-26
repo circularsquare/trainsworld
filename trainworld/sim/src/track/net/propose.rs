@@ -55,8 +55,6 @@ impl Candidate {
 pub enum MidPieces {
     #[default]
     Anywhere,
-    /// Anywhere, and at a bare track end the train then reverses at.
-    AndBareEnds,
     Only(Vec<u32>),
     Nowhere,
 }
@@ -72,7 +70,7 @@ impl MidPieces {
 
     pub fn allows(&self, piece: u32) -> bool {
         match self {
-            Self::Anywhere | Self::AndBareEnds => true,
+            Self::Anywhere => true,
             Self::Only(pieces) => pieces.binary_search(&piece).is_ok(),
             Self::Nowhere => false,
         }
@@ -85,15 +83,13 @@ pub struct Candidates {
     pub mid: MidPieces,
     /// Keep crossovers whose tightest S exceeds `room`, marked `short`, to diagnose a refusal.
     pub any_room: bool,
+    /// None where a train reverses partway off its stops, as at a bare track end.
+    pub not_partway: bool,
 }
 
 impl Candidates {
     pub fn turnbacks() -> Self {
         Self { mid: MidPieces::Nowhere, ..Self::default() }
-    }
-
-    pub fn and_bare_ends() -> Self {
-        Self { mid: MidPieces::AndBareEnds, ..Self::default() }
     }
 
     pub fn own_track() -> Self {
@@ -109,18 +105,24 @@ pub struct Proposal {
     pub laid: Vec<Candidate>,
 }
 
-/// The candidates a cycle crossing `uses` (in order) lays, and what it costs over what a pass charged it: each laid
-/// one's tie once, less the `XO_TIE_S` charged at each use of one not `prepaid`.
-pub(super) fn recount(uses: &[Candidate], prepaid: &[Candidate]) -> (Vec<Candidate>, f64) {
-    let mut laid: Vec<Candidate> = vec![];
-    for c in uses {
-        if !laid.contains(c) {
-            laid.push(*c);
+/// What laying a crossover costs a trip over its running time, s, by what trains do there: carry on (`mid`) or turn.
+pub(super) fn laying_s(mid: bool) -> f64 {
+    if mid { MID_XO_S } else { XO_TIE_S }
+}
+
+/// The candidates a cycle crossing `uses` (in order, each with its `laying_s`) lays, and what it costs over what a pass
+/// charged it: each laid one once, at its cheapest use, less the charge at each use of one not `prepaid`.
+pub(super) fn recount(uses: &[(Candidate, f64)], prepaid: &[Candidate]) -> (Vec<Candidate>, f64) {
+    let mut laid: Vec<(Candidate, f64)> = vec![];
+    for &(c, s) in uses {
+        match laid.iter_mut().find(|x| x.0 == c) {
+            Some(x) => x.1 = x.1.min(s),
+            None => laid.push((c, s)),
         }
     }
-    let charged = uses.iter().filter(|c| !prepaid.contains(c)).count();
-    let more = (laid.len() as f64 - charged as f64) * XO_TIE_S;
-    (laid, more)
+    let charged: f64 = uses.iter().filter(|x| !prepaid.contains(&x.0)).map(|x| x.1).sum();
+    let more = laid.iter().map(|x| x.1).sum::<f64>() - charged;
+    (laid.into_iter().map(|x| x.0).collect(), more)
 }
 
 /// A step over candidate `cand` onto entry `q`: `s` seconds before `q`'s own `time` (none where it does not turn, or
@@ -424,7 +426,7 @@ impl<'a> Pass<'a> {
             }
             // (of two that collide, the one whose cycle without it is cheaper goes, each judged by one pass)
             let mut without = |x: Candidate| {
-                let o = Candidates { disabled: off.disabled.iter().copied().chain([x]).collect(), mid: off.mid.clone(), any_room: off.any_room };
+                let o = Candidates { disabled: off.disabled.iter().copied().chain([x]).collect(), mid: off.mid.clone(), any_room: off.any_room, not_partway: off.not_partway };
                 self.with_cands(starts, &o, ub)
             };
             let (fa, fb) = (without(a), without(b));
@@ -452,8 +454,23 @@ impl<'a> Pass<'a> {
 impl Network {
     /// The cheapest full cycle of `c` over existing track and the unbuilt crossovers it may lay
     /// (`Candidates::disabled` apart); None where no cycle closes. Auto stops are free to move so no crossover is laid
-    /// just to keep one.
+    /// just to keep one. For any line, a crossover leads onto unbuilt track only where no way over built track, with
+    /// crossovers of its own, serves the stops.
     pub fn propose_cycle(&self, c: &CycleRuns, off: &mut Candidates) -> Option<Proposal> {
-        self.route_cycle_in(c, Some(off), CYCLE_SETTLE_MAX, f64::INFINITY)
+        self.propose_cycle_under(c, off, f64::INFINITY)
+    }
+
+    /// `propose_cycle` where only a trip able to tie one of `limit` real seconds is wanted; None where there is none.
+    pub fn propose_cycle_under(&self, c: &CycleRuns, off: &mut Candidates, limit: f64) -> Option<Proposal> {
+        // (no way over built track serves an unbuilt stop)
+        if !c.view.built_only && c.runs.iter().copied().flatten().all(|&s| self.station_built(s)) {
+            // Not bounded: a slower trip on built track still goes before a quicker one over unbuilt track.
+            let (built, mut tried) = (CycleRuns { view: View { built_only: true, ..c.view }, ..*c }, off.clone());
+            if let Some(p) = self.route_cycle_in(&built, Some(&mut tried), CYCLE_SETTLE_MAX, f64::INFINITY).filter(|p| !p.cycle.past) {
+                *off = tried;
+                return Some(p);
+            }
+        }
+        self.route_cycle_in(c, Some(off), CYCLE_SETTLE_MAX, c.search_ub(limit))
     }
 }

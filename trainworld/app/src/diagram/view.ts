@@ -10,10 +10,11 @@ import { noteStaleBuild } from "../game/staleBuild";
 // map's tags; what is selected draws full and the rest faded. The camera goes with the selection, or
 // the complex in the middle, between map and diagram; a build key goes back to the map.
 
-import { effect, signal } from "@preact/signals";
+import { computed, effect, signal } from "@preact/signals";
+import { inactiveText } from "../game/lineRunning";
 import type { ClockClient } from "../workers/clockClient";
 import { saveSlotsState } from "../workers/clockClient";
-import type { DiagramGraph } from "./graph";
+import { drawsBus, drawsRail, type DiagramGraph } from "./graph";
 import type { DiagramNames, FromDiagram, ToDiagram, ZoneFrame, ZoneOutlines } from "../workers/diagram.worker";
 import type { MultiPolygon } from "geojson";
 import { coarseOutlinesNow, ensureRealmOutlines, onOutlinesUpdate } from "../map/coarseOutlines";
@@ -25,6 +26,7 @@ import { cityById, isCity } from "../game/cities";
 import { placesOfZone } from "../game/placeList";
 import { EARTH_C, makeAnchor, toLngLat, toMerc01 } from "../map/geo";
 import { placeNameInk } from "../map/basemap";
+import { encodePngRows } from "../map/canvasRead";
 import { SHADES } from "../game/shadeTable";
 import { DATA_BASE } from "../game/dataBase";
 import { tPlace } from "../i18n/places";
@@ -40,20 +42,22 @@ import { bulletEpoch } from "../game/bullet";
 import { lineShapes, shapeOf } from "../game/lineShapeState";
 import { keyIsTheirs } from "../game/keys";
 import { live } from "../map/live";
+import { screenRatio } from "../map/graphicsInfo";
 import { toLocal } from "../map/geo";
 import { afterPaint, hideBusy, showBusy } from "../game/busy";
-import { world } from "../game/world";
+import { say, world } from "../game/world";
 import { complexes } from "../game/complexView";
 import { complexTitle } from "../game/complexLead";
 import { display, purposeFilter, selection, shade, shownDayPhrase, theme as colourTheme, tool } from "../game/ui";
-import type { LineInput, Selection } from "../game/types";
+import type { LineInput, Save, Selection } from "../game/types";
 import { lineGroups } from "../game/lineGroups";
 import { demandView } from "../game/demand";
-import { purposeName } from "../game/purposes";
+import { purposeBeforeTrips } from "../game/tripText";
 import { forecast } from "../game/format";
 import { activeCity } from "../game/cities";
 import { zoneAt } from "../game/zones";
-import { complexTip, type TipLine } from "../map/networkTips";
+import { complexTip, withPending, type TipLine } from "../map/networkTips";
+import { linesCalculating } from "../game/lineFigures";
 import { dailyRiders } from "../map/trackHover";
 import { lineNameRow } from "../map/trackTagRows";
 import { sortLines } from "../game/placeLineOrder";
@@ -127,6 +131,8 @@ const PICK_SLOP_PX = 3;
 const CLICK_PX = 4;
 /** the saved picture: a pitch of at most this many px, smaller where the picture would pass these */
 const PICTURE_PITCH_PX = 10, PICTURE_MAX_SIDE = 16000, PICTURE_MAX_AREA = 120e6, PICTURE_MARGIN_PX = 24;
+/** it is drawn and encoded this many px at a time (4 bytes each) */
+const PICTURE_STRIP_AREA = 4e6;
 
 /** keys that build, so go back to the map first (TOOL_KEYS, ACTION_KEYS, the route-mode keys and the trip key) */
 const BUILD_KEYS = new Set([...Object.keys(TOOL_KEYS), ...Object.keys(ACTION_KEYS), ...ROUTE_MODE_KEYS, ...Object.keys(MAP_KEYS)]);
@@ -374,7 +380,7 @@ function thinInputs(parts: readonly LaidOut[], inside: Inside | null): ThinIn[][
   });
   for (const l of w.save.lines) {
     const st = w.lineStats[l.id], b0 = st?.bus;
-    if (!b0 || st.status === "broken" || inGraph.has(l.num) || b0.stops.length < 2) continue;
+    if (!b0 || !drawsBus(st.status !== "broken", b0) || inGraph.has(l.num)) continue;
     // T-3409: with cities chosen, each run of its stops inside them, cut there with a stub
     const runs = inside ? busRuns(b0, (s) => (s.station >= 0 ? inside.stations.has(s.station) : inside.stops.has(s.id))) : "all";
     for (const r of runs === "all" ? [{ stops: b0.stops, routeLL: b0.routeLL }] : runs) {
@@ -448,7 +454,7 @@ function mergeBusesIntoGraphs(graphs: DiagramGraph[], inside: Inside | null): Di
   let any = false;
   for (const l of w.save.lines) {
     const st = w.lineStats[l.id], b0 = st?.bus;
-    if (!b0 || b0.ferry || st.status === "broken" || inGraph.has(l.num) || b0.stops.length < 2) continue;
+    if (!b0 || b0.ferry || !drawsBus(st.status !== "broken", b0) || inGraph.has(l.num)) continue;
     const runs = inside ? busRuns(b0, (s) => (s.station >= 0 ? inside.stations.has(s.station) : inside.stops.has(s.id))) : "all";
     for (const r of runs === "all" ? [{ stops: b0.stops, routeLL: b0.routeLL }] : runs) {
       let best = -1, score = 0;
@@ -491,6 +497,42 @@ function thinSig(ins: readonly ThinIn[]): string {
   return `${ins.length}:${h >>> 0}`;
 }
 
+type CityStops = Map<string, { lng: number; lat: number }[]>;
+// clockSnapshot keys both the line and its stats on the same row, so a changed status, path or bus also changes lines.
+let lastCityStops: Pick<Save, "stations" | "lines"> & { zones: number; byZone: CityStops } | undefined;
+
+// The choice needs the whole network even while the worker sends only the chosen cities.
+export const diagramStopsByCity = computed<CityStops>(() => {
+  const w = world.value, zones = zonesLoaded.value;
+  if (!w) return new Map();
+  const { lines, stations } = w.save;
+  if (lastCityStops?.lines === lines && lastCityStops.stations === stations && lastCityStops.zones === zones) return lastCityStops.byZone;
+  const byZone: CityStops = new Map();
+  const byId = stationsById(w), seen = new Set<string>();
+  const add = (p: { id: string; lng: number; lat: number } | undefined) => {
+    if (!p || seen.has(p.id)) return;
+    seen.add(p.id);
+    const z = stationZone(p);
+    if (!z || !isCity(z)) return;
+    let pts = byZone.get(z);
+    if (!pts) byZone.set(z, pts = []);
+    pts.push(p);
+  };
+  for (const l of lines) {
+    const st = w.lineStats[l.id];
+    if (!st) continue;
+    const ok = st.status !== "broken";
+    if (st.bus) {
+      if (!drawsBus(ok, st.bus)) continue;
+      for (const p of st.bus.stops) add(p.station >= 0 ? byId.get(String(p.station)) : { id: `bus ${p.id}`, lng: p.lng, lat: p.lat });
+    } else if (drawsRail(ok, st.path, l.stops)) {
+      for (const id of l.stops) add(byId.get(id));
+    }
+  }
+  lastCityStops = { lines, stations, zones, byZone };
+  return byZone;
+});
+
 /** T-3826: a city that a click beside the drawing adds to the chosen ones, at its spot in the drawing's units */
 type Ghost = { zone: string; x: number; y: number; /** for checks: how far past the box the fit alone would put it, in box sides */ raw?: number };
 /** a ghost sits this far past the drawn box: this share of the box's larger side, plus GHOST_PITCHES pitches */
@@ -505,11 +547,7 @@ const GHOST_PX = 16, GHOST_HIT_PX = 40;
 function ghostsOf(s: Shown, chosen: readonly string[]): Ghost[] {
   const w = world.peek();
   if (!w || !chosen.length) return [];
-  const want = new Set(chosen), byZone = new Map<string, { lng: number; lat: number }[]>();
-  const add = (z: string | null, p: { lng: number; lat: number }) => { if (z && isCity(z) && !want.has(z)) byZone.set(z, [...(byZone.get(z) ?? []), p]); };
-  for (const st of w.save.stations) if (st.built) add(stationZone(st), st);
-  for (const st of Object.values(w.lineStats)) for (const p of st.bus?.stops ?? []) if (p.station < 0) add(stationZone({ id: `bus ${p.id}`, lng: p.lng, lat: p.lat }), p);
-  if (!byZone.size) return [];
+  const want = new Set(chosen), byZone = diagramStopsByCity.peek();
   const all = stopsById(w), nodes: { k: number; lng: number; lat: number }[] = [];
   s.graph.key.forEach((key, k) => { if (key < 0) return; const st = all.get(String(key)); if (st) nodes.push({ k, lng: st.lng, lat: st.lat }); });
   if (!nodes.length) return [];
@@ -517,6 +555,7 @@ function ghostsOf(s: Shown, chosen: readonly string[]): Ghost[] {
   const fits = new Map<number, ReturnType<typeof similarity>>();
   const ghosts: Ghost[] = [];
   for (const [zone, pts] of byZone) {
+    if (want.has(zone)) continue;
     // the drawn station nearest any of the city's, by ground
     let best = -1, bd = Infinity;
     for (const p of pts) {
@@ -598,9 +637,11 @@ function lineTag(l: LineInput, s: Shown, drawn: number, at: number): TipLine[] {
   const name = lineNameRow(l);
   const status = world.peek()?.lineStats[l.id]?.status;
   if (status === "planned") return [name, t("trackHover.notRunningYet")];
+  if (status === "inactive") return [name, inactiveText(world.peek()!, l)];
   if (status === "broken") return [name, t("trackHover.notRunning")];
   const dv = demandView.peek();
-  if (!dv) return [name];
+  const out = [name, ...withPending([], [l])];
+  if (!dv) return out;
   // the stretch: the stops the line has made up to the last node passed, less one
   const gl = s.graph.lines[s.d.lineOf[drawn]], c = s.d.chainAt[drawn][at] ?? 0;
   // T-3409: a run of a line cut to the chosen cities counts from its first stop's place in the line
@@ -609,9 +650,11 @@ function lineTag(l: LineInput, s: Shown, drawn: number, at: number): TipLine[] {
   k = Math.max(0, Math.min(l.stops.length - 2, k));
   const purpose = purposeFilter.peek();
   const day = dailyRiders(dv, l.id, l.stops, k, purpose);
-  if (day === null) return [name];
+  if (day === null) return out;
   const count = t("trackHover.riders", { n: day < 0.5 ? "0" : forecast(day), when: shownDayPhrase.peek() });
-  return purpose === "all" ? [name, count] : [name, count, t("trackHover.tripsOnly", { purpose: purposeName(purpose) })];
+  out.push(count);
+  if (purpose !== "all") out.push(t("trackHover.tripsOnly", { purpose: purposeBeforeTrips(purpose) }));
+  return out;
 }
 
 export function startDiagramView(client: ClockClient, mapEl: HTMLElement): void {
@@ -634,9 +677,9 @@ export function startDiagramView(client: ClockClient, mapEl: HTMLElement): void 
   /** whether the view was panned, zoomed or the selection changed since it opened: only then does
    * going back move the map */
   let moved = false;
-  let tagShown = false;
+  let tagAt: [number, number] | null = null;
   const hideTag = () => {
-    if (tagShown) (tag.style.display = "none"), (tagShown = false);
+    if (tagAt) (tag.style.display = "none"), (tagAt = null);
     if (hot >= 0) (hot = -1), draw();
     if (ghostHot) (ghostHot = null), draw();
   };
@@ -677,7 +720,6 @@ export function startDiagramView(client: ClockClient, mapEl: HTMLElement): void 
   const send = (graphs: DiagramGraph[], cut = cutNow) => {
     lastGraphs = graphs;
     cutNow = cut;
-    if (choice === "asked") (choice = "laying"), (fitChoice = true);
     const water = diagramWater.peek(), busLayout = diagramBusLayout.peek();
     const effective = busLayout ? mergeBusesIntoGraphs(graphs, cut ? inside : null) : graphs;
     plan = planOf(effective);
@@ -780,6 +822,8 @@ export function startDiagramView(client: ClockClient, mapEl: HTMLElement): void 
   /** the regions laid out put together and shown: the plan's, then old ones whose stations a region still to come has
    * and none laid out has */
   const compose = () => {
+    // The previous plan can finish while the clock worker is building the new choice's graphs.
+    if (choice === "asked") return;
     const inPlan = new Set(plan.map((p) => p.sig)), list: LaidOut[] = [];
     for (const p of plan) {
       const got = parts.get(p.sig);
@@ -942,7 +986,11 @@ export function startDiagramView(client: ClockClient, mapEl: HTMLElement): void 
     const key = `${cities.join()}|${stations.join()}|${stops.join()}`;
     if (key === cutPosted) return;
     // T-3825: a change of cities (not a load's or an edit's new stations) shows the indicator until it is drawn
-    if (cutPosted && cutPosted.split("|")[0] !== cities.join() && diagramShown.peek() && shown) (choice = "asked"), drawingShare();
+    if (cutPosted && cutPosted.split("|")[0] !== cities.join() && diagramShown.peek()) {
+      choice = "asked";
+      fitChoice = true;
+      drawingShare();
+    }
     cutPosted = key;
     inside = cities.length ? { stations: new Set(stations), stops: new Set(stops) } : null;
     client.post({ kind: "diagramCut", cities: [...cities], stations, stops });
@@ -954,8 +1002,10 @@ export function startDiagramView(client: ClockClient, mapEl: HTMLElement): void 
     if (loads !== loadsSeen) (loadsSeen = loads), (cutPosted = ""), (diagramBusLayout.value = false);
     if (diagramShown.peek()) syncCut();
   });
-  client.onDiagram = (gs, cut, whole) => {
+  client.onDiagram = ({ graphs, cities, cut = false, whole }) => {
     if (!diagramShown.peek() && !forShare.length) return;
+    if (cities !== diagramCities.peek().join()) return;
+    if (choice === "asked") choice = "laying";
     if (!worker) {
       worker = new Worker(new URL("../workers/diagram.worker.ts", import.meta.url), { type: "module" });
       worker.addEventListener("error", (e) => { if (!e.message) noteStaleBuild(); giveShare(null); }); // no message: its script did not load
@@ -1013,7 +1063,7 @@ export function startDiagramView(client: ClockClient, mapEl: HTMLElement): void 
       wholePlan = planOf(whole);
       keepSigs = new Set(wholePlan.map((p) => p.sig));
     }
-    if (diagramShown.peek() || !cut) return send(gs, cut);
+    if (diagramShown.peek() || !cut) return send(graphs, cut);
     // a share with the diagram down and cities chosen: the whole network alone
     cutNow = true;
     queueWhole();
@@ -1114,7 +1164,7 @@ export function startDiagramView(client: ClockClient, mapEl: HTMLElement): void 
   const paintNow = () => {
     frame = 0;
     if (!diagramShown.peek()) return;
-    const dpr = devicePixelRatio || 1, w = canvas.clientWidth, h = canvas.clientHeight;
+    const dpr = screenRatio(), w = canvas.clientWidth, h = canvas.clientHeight;
     if (canvas.width !== Math.round(w * dpr) || canvas.height !== Math.round(h * dpr)) (canvas.width = Math.round(w * dpr)), (canvas.height = Math.round(h * dpr));
     const ctx = canvas.getContext("2d")!;
     const t = theme();
@@ -1288,14 +1338,17 @@ export function startDiagramView(client: ClockClient, mapEl: HTMLElement): void 
       if (l) lines = [lineNameRow(l)];
     }
     if (!lines) {
-      if (tagShown) (tag.style.display = "none"), (tagShown = false);
+      if (tagAt) (tag.style.display = "none"), (tagAt = null);
       return;
     }
     tagLines(tag, lines);
     tag.style.display = "";
     tag.style.transform = `translate(${Math.round(px + TAG_OFFSET_PX)}px, ${Math.round(py + TAG_OFFSET_PX)}px)`;
-    tagShown = true;
+    tagAt = [px, py];
   };
+  linesCalculating.subscribe(() => {
+    if (tagAt) hover(...tagAt);
+  });
   const click = (px: number, py: number) => {
     const s = shown;
     if (!s) return;
@@ -1374,40 +1427,41 @@ export function startDiagramView(client: ClockClient, mapEl: HTMLElement): void 
     diagramShown.value = !diagramShown.peek();
   });
 
-  saver = () => {
+  let saving = false;
+  saver = async () => {
     const s = shown;
-    if (!s) return;
+    if (!s || saving) return;
+    saving = true;
     const token = showBusy(t("diagramView.savingPicture"));
-    afterPaint(() => {
-      let blobbing = false;
-      try {
-        const out = picture(s, theme(), masked);
-        if (!out) return;
-        blobbing = true;
-        // for checks: the picture's size and pitch
-        (window as unknown as { twDiagramPicture: unknown }).twDiagramPicture = { w: out.canvas.width, h: out.canvas.height, pitchPx: out.pitchPx, levels: s.names.levels };
-        out.canvas.toBlob((blob) => {
-          hideBusy(token);
-          if (!blob) return;
-          const a = document.createElement("a");
-          a.href = URL.createObjectURL(blob);
-          const { slots, active } = saveSlotsState.peek();
-          const name = (slots.find((x) => x.key === active)?.name ?? "").replace(/[\\/:*?"<>|]/g, "").trim();
-          a.download = t("diagramView.pictureFile", { name: name || t("diagramView.unnamed") }) + ".png";
-          a.click();
-          setTimeout(() => URL.revokeObjectURL(a.href), 10_000);
-        }, "image/png");
-      } finally {
-        if (!blobbing) hideBusy(token);
-      }
-    });
+    // the game's name now: another may be loaded before the picture is done
+    const { slots, active } = saveSlotsState.peek();
+    const name = (slots.find((x) => x.key === active)?.name ?? "").replace(/[\\/:*?"<>|]/g, "").trim();
+    try {
+      const out = await picture(s, theme(), masked);
+      if (!out) return;
+      // for checks: the picture's size and pitch
+      (window as unknown as { twDiagramPicture: unknown }).twDiagramPicture = { w: out.w, h: out.h, pitchPx: out.pitchPx, levels: s.names.levels };
+      const a = document.createElement("a");
+      a.href = URL.createObjectURL(out.blob);
+      a.download = t("diagramView.pictureFile", { name: name || t("diagramView.unnamed") }) + ".png";
+      a.click();
+      setTimeout(() => URL.revokeObjectURL(a.href), 10_000);
+    } catch (err) {
+      console.warn("the diagram's picture was not made", err);
+      say(t("community.errDraw"), true);
+    } finally {
+      hideBusy(token);
+      saving = false;
+    }
   };
 }
 
-/** The whole diagram on a canvas of its own, unselected, at the largest names' level of at most
- * PICTURE_PITCH_PX a pitch that keeps it within PICTURE_MAX_SIDE and PICTURE_MAX_AREA. */
-function picture(s: Shown, t: { bg: string; ink: string; pill: string; selected: string; text: string; place: string; font: string; edge?: string; border?: string }, mask: (d: Drawing) => Drawing): { canvas: HTMLCanvasElement; pitchPx: number } | null {
-  const d = mask(widened(s.d, diagramWidth.peek())), levels = s.names.levels;
+/** The whole diagram as a PNG, unselected, at the largest names' level of at most
+ * PICTURE_PITCH_PX a pitch that keeps it within PICTURE_MAX_SIDE and PICTURE_MAX_AREA. What it draws is read
+ * before it first waits, so a change or another game loaded meanwhile is not in it. */
+async function picture(s: Shown, t: { bg: string; ink: string; pill: string; selected: string; text: string; place: string; font: string; edge?: string; border?: string }, mask: (d: Drawing) => Drawing): Promise<{ blob: Blob; w: number; h: number; pitchPx: number } | null> {
+  // copies: water, thin lines or city names that arrive between two strips would show in the later ones only
+  const d = { ...mask(widened(s.d, diagramWidth.peek())) }, names = { ...s.names }, levels = names.levels;
   let x0 = Infinity, y0 = Infinity, x1 = -Infinity, y1 = -Infinity;
   // only what is drawn: lines and stations the mode buttons or hidden lines leave out do not widen the frame
   const grow = (r: Float64Array) => { for (let j = 0; j + 1 < r.length; j += 2) (x0 = Math.min(x0, r[j])), (x1 = Math.max(x1, r[j])), (y0 = Math.min(y0, r[j + 1])), (y1 = Math.max(y1, r[j + 1])); };
@@ -1425,9 +1479,9 @@ function picture(s: Shown, t: { bg: string; ink: string; pill: string; selected:
     if (levels[li] > PICTURE_PITCH_PX * (1 + 1e-9)) continue;
     const at = levels[li] / d.pitch, b = [x0, y0, x1, y1];
     // the names stick out past the lines
-    for (let i = 0; i < s.names.at[li].node.length; i++) {
-      if (d.offNode?.[s.names.at[li].node[i]]) continue;
-      const n = placedBox(s.names, li, i, at);
+    for (let i = 0; i < names.at[li].node.length; i++) {
+      if (d.offNode?.[names.at[li].node[i]]) continue;
+      const n = placedBox(names, li, i, at);
       (b[0] = Math.min(b[0], n[0])), (b[1] = Math.min(b[1], n[1])), (b[2] = Math.max(b[2], n[2])), (b[3] = Math.max(b[3], n[3]));
     }
     const [W, H] = size(at, b);
@@ -1439,17 +1493,28 @@ function picture(s: Shown, t: { bg: string; ink: string; pill: string; selected:
     sc = Math.min((PICTURE_MAX_SIDE - 2 * PICTURE_MARGIN_PX) / span, Math.sqrt(PICTURE_MAX_AREA / area) * 0.95);
   }
   const [W, H] = size(sc, box);
-  const out = document.createElement("canvas");
-  out.width = W;
-  out.height = H;
-  const ctx = out.getContext("2d");
-  if (!ctx) return null;
+  const strip = document.createElement("canvas");
+  strip.width = W;
+  strip.height = Math.min(H, Math.ceil(PICTURE_STRIP_AREA / W));
+  // read back whole, and kept out of the graphics memory the map needs
+  const ctx = strip.getContext("2d", { willReadFrequently: true });
+  if (!ctx) throw new Error("no 2D canvas");
+  // the painters place names by the whole picture, so they are given all of it and only the transform moves to the strip
+  let top = 0;
+  const transform = ctx.setTransform as (a: number, b: number, c: number, d: number, e: number, f: number) => void;
+  ctx.setTransform = ((a: number, b: number, c: number, d: number, e: number, f: number) => transform.call(ctx, a, b, c, d, e, f - top)) as typeof ctx.setTransform;
   const mx = (box[0] + box[2]) / 2, my = (box[1] + box[3]) / 2;
-  const cn = s.names.cities;
-  paint(ctx, d, W, H, mx, my, sc, t, undefined, cn && ((c) => paintCityNames(c, cn, d.pitch, W, H, mx, my, sc, 1, { ink: t.place, font: t.font }, { d, plan: s.names })));
-  paintNames(ctx, s.names, d, W, H, mx, my, sc, 1, { ink: t.text, halo: t.bg, font: t.font });
-  if (diagramBullets.peek()) paintTerminalBullets(ctx, s.graph, d, s.names, W, H, mx, my, sc, 1, { bg: t.bg, font: t.font }, terminalLineInfo());
-  return { canvas: out, pitchPx: sc * d.pitch };
+  const cn = names.cities, bullets = diagramBullets.peek() ? terminalLineInfo() : null;
+  const blob = await encodePngRows(W, H, async (y) => {
+    // a frame before each strip: the page goes on, and the browser can free the last strip's pixels
+    await new Promise<void>(afterPaint);
+    top = y;
+    paint(ctx, d, W, H, mx, my, sc, t, undefined, cn && ((c) => paintCityNames(c, cn, d.pitch, W, H, mx, my, sc, 1, { ink: t.place, font: t.font }, { d, plan: names })));
+    paintNames(ctx, names, d, W, H, mx, my, sc, 1, { ink: t.text, halo: t.bg, font: t.font });
+    if (bullets) paintTerminalBullets(ctx, s.graph, d, names, W, H, mx, my, sc, 1, { bg: t.bg, font: t.font }, bullets);
+    return ctx.getImageData(0, 0, W, Math.min(strip.height, H - y)).data;
+  });
+  return { blob, w: W, h: H, pitchPx: sc * d.pitch };
 }
 
 /** T-5139: lookup of a rail/tram line's bullet fields (letter, colour, shape, order) by its numeric id */

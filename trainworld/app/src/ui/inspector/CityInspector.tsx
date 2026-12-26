@@ -12,14 +12,15 @@ import { count, exact } from "../../game/format";
 import { zoneLoads } from "../../game/loading";
 import { t, tSeries } from "../../i18n";
 import { tPlace } from "../../i18n/places";
-import { BUBBLE_ALPHA, bubbleColour, setBubbleColours, setBubbleShade } from "../../game/palette";
+import { BUBBLE_ALPHA, setBubbleColours, setBubbleShade } from "../../game/palette";
 import { display, purposeFilter, mapShade, shownDayPhrase } from "../../game/ui";
-import { MIN_PAIR_TRIPS } from "../../map/intercityView";
+import { MIN_PAIR_TRIPS, zoneColour } from "../../map/intercityView";
 import { localModes } from "../../map/modeBar";
 import { goTo } from "../Search";
 import { Icon, SegBar } from "../widgets";
 import { modeName, pctOf } from "../../game/tripText";
 import type { City } from "../../game/cities";
+import { isInactive } from "../../game/inactiveCities";
 import { builtCities } from "../../game/worldTotals";
 import { GoalTicks } from "../GoalTicks";
 import { CityFigures, CityNetwork } from "./CityDetails";
@@ -75,8 +76,6 @@ export function CityInspector({ id }: { id: string }) {
   const interAir = places.reduce((s, [, p]) => s + p.air, 0);
   // T-2216: trips with no road and no flight that no line carries (islands)
   const interNone = places.reduce((s, [, p]) => s + p.none, 0) + ev[3];
-  // T-378: both ways, as the corridors count them
-  const elsewhere = 2 * (market?.elsewhere?.[city.place] ?? 0);
   // within the zone: the open zone's modelled split, or only a count for a zone not opened
   const view = cityDemandViews.value.get(id as CityId);
   const lm = localModes(view);
@@ -87,7 +86,7 @@ export function CityInspector({ id }: { id: string }) {
   const d = display.value;
   setBubbleShade(mapShade.value);
   setBubbleColours(d.bubbleColours, d.rampFrom, d.rampTo);
-  const mix = bubbleColour(rail, walk, Math.max(0, interAll + localAll - rail - walk - none), none);
+  const mix = zoneColour(id, rail, walk, interAll + localAll, none);
   const filter = purposeFilter.value;
   const drawn = filter === "all";
   const top = places.filter(([, p]) => p.all >= MIN_PAIR_TRIPS).slice(0, 3); // T-2770
@@ -104,7 +103,9 @@ export function CityInspector({ id }: { id: string }) {
         </button>
       </div>
       <CityFigures city={city} built={built} />
-      {!market && !lm ? (
+      {isInactive(city.id) ? (
+        <p class="muted">{t("cities.inactive")}</p>
+      ) : !market && !lm ? (
         <p class="muted">{t("cityInspector.calculating")}</p>
       ) : (
         <>
@@ -161,7 +162,7 @@ export function CityInspector({ id }: { id: string }) {
               ))}
             </ul>
           )}
-          {market && !places.length && elsewhere <= 0 && <p class="muted small">{t("cityInspector.noInter")}</p>}
+          {market && !places.length && <p class="muted small">{t("cityInspector.noInter")}</p>}
           {!drawn && <p class="muted small">{t("cityInspector.notDrawn")}</p>}
         </>
       )}

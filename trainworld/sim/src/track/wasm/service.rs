@@ -1,12 +1,18 @@
 //! Service: stop times, profiles, trips, junctions, delays and markers.
 
 use super::*;
+use crate::track::net::EndWhy;
 use crate::track::timing::PROFILE_VARS;
 
+#[cfg(test)]
+mod rows_take_tests;
+
 /// Row layout for `line_held`, `line_row_held` and `line_row_limits_rest`; mirrored by `HELD_COL` in `app/src/workers/infoRows.ts`.
-pub(super) const HELD_STRIDE: usize = 13;
-pub(super) const HELD_LIMIT: usize = 7;
-pub(super) const HELD_CAP: usize = 12;
+pub(super) const HELD_STRIDE: usize = 14;
+pub(super) const HELD_LIMIT: usize = 8;
+pub(super) const HELD_CAP: usize = 13;
+/// Numbers per row of `markers`, `markers_in` and `flat_loads_in`; mirrored by `MARKER_STRIDE` in `app/src/workers/infoRows.ts`.
+pub(super) const MARKER_STRIDE: usize = 8;
 
 #[wasm_bindgen]
 impl TrackApi {
@@ -111,14 +117,16 @@ impl TrackApi {
     pub fn profile_slots(&self) -> u32 {
         SLOTS as u32
     }
-    /// T-3346 stage 2: profiles per (line, run, slot), the slot's and its train-by-train variants:
-    /// the innermost stride of a trip's profile index; the app's copy is map/profiles.ts `PROFILE_VARS`.
+    /// T-3346 stage 2: the numbers a profile index keeps per (line, run, slot), the slot's and its train-by-train
+    /// variants': the innermost stride of a trip's profile index; the app's copy is map/profiles.ts `PROFILE_VARS`.
     pub fn profile_vars(&self) -> u32 {
         PROFILE_VARS as u32
     }
-    /// Per profile `((line * 2 + run) * SLOTS + slot) * PROFILE_VARS + var`: first phase, phase
-    /// count, trip seconds (run plus turnaround), path length m. Absent lines, slots not worked out
-    /// and variants a run has not have count 0.
+    /// The profiles' table, rows of 4 numbers. One per line: its first profile's row, how many profiles its fullest slot
+    /// has (`width`), and how many lines there are. Then a row of zeros, which stands for every profile a line has not (all
+    /// of an absent line's, whose `width` is 0). Then per line its profiles, `width` for each run and slot in turn: first
+    /// phase, phase count, trip seconds (run plus turnaround), path length m; count 0 for one it has not. Read only
+    /// through the app's `metaAt` (map/profiles.ts), its shader twin `trainDist`, and the tests' `meta_row`.
     pub fn profile_meta(&mut self) -> Vec<f32> {
         // (T-4299: each line's rows kept, `wasm/kept.rs`)
         self.kept_now();
@@ -405,15 +413,16 @@ impl TrackApi {
                     None if cap.wire_kind(r) == 11 || x.node == u32::MAX => -1.0,
                     None => x.node as f64,
                 };
-                [cap.wire_kind(r) as f64, node, x.x, x.y, d]
+                [cap.display_kind(net, r) as f64, node, x.x, x.y, d]
             })
             .collect()
     }
 
 
     /// Capacity markers for a level (SPEC 6.2 shows 75% and up): x, y, utilisation, delay s, kind,
-    /// trains an hour through it, and 1 when it is full and holds back some line's trains (T-517). f64: x and y are world
-    /// metres, which f32 holds only to a metre or two far from the frame's origin (T-2262).
+    /// trains an hour through it, 1 when it is full and holds back some line's trains (T-517), and why its trains turn on
+    /// one platform (`EndWhy::code`). f64: x and y are world metres, which f32 holds only to a metre or two far from the
+    /// frame's origin (T-2262).
     pub fn markers(&self, level: usize) -> Vec<f64> {
         // `level` is a row (high, medium, low); every line of three rows keeps it in one slot
         self.markers_at(ROW_SLOT[level.min(ROWS - 1)])
@@ -466,11 +475,11 @@ impl TrackApi {
     fn limit_place(&self, r: u32) -> (f64, f64, f64, f64) {
         let cap = &self.w.svc.cap;
         let res = &cap.res[r as usize];
-        (cap.wire_kind(r as usize) as f64, if res.node == u32::MAX { -1.0 } else { res.node as f64 }, res.x, res.y)
+        (cap.display_kind(&self.w.net, r as usize) as f64, if res.node == u32::MAX { -1.0 } else { res.node as f64 }, res.x, res.y)
     }
 
     /// Per level (high, medium, low), `HELD_STRIDE` numbers each: held `[wait, kind, node or -1,
-    /// x, y, capacity tph, cross-turn flag]` (0 when nothing waits), limit `[the shortest
+    /// x, y, capacity tph, cross-turn flag, `EndWhy::code`]` (0 when nothing waits), limit `[the shortest
     /// headway the row's box takes with other lines as they run, s (inf when full), kind, node or -1, x, y]` (0 when unblocked),
     /// and cap in whole trains (single-track margin included for a lone train too; 0 when unblocked).
     pub fn line_held(&self, line: u32) -> Vec<f64> {
@@ -508,10 +517,10 @@ impl TrackApi {
                 (rho >= FULL_RHO && r != u32::MAX && w > 0.0).then_some((s, w, rho, r))
             }).max_by(|a, b| a.1.total_cmp(&b.1));
             if let Some((lev, wait, rho, r)) = held {
-                let res = &cap.res[r as usize];
+                let (kind, node, x, y) = self.limit_place(r);
                 let tph = cap.trains(net, r as usize, lev);
                 let base = row * HELD_STRIDE;
-                out[base..base + HELD_LIMIT].copy_from_slice(&[wait, cap.wire_kind(r as usize) as f64, if res.node == u32::MAX { -1.0 } else { res.node as f64 }, res.x, res.y, tph / rho, cap.cross_turn(r as usize) as u8 as f64]);
+                out[base..base + HELD_LIMIT].copy_from_slice(&[wait, kind, node, x, y, tph / rho, cap.cross_turn(r as usize) as u8 as f64, EndWhy::code(cap.end_why(r as usize))]);
             }
         }
         out
@@ -738,11 +747,11 @@ impl TrackApi {
     /// `markers`' rows for resources `rs` at slot `level`.
     fn marker_rows(&self, level: usize, rs: impl Iterator<Item = usize>) -> Vec<f64> {
         let (cap, net) = (&self.w.svc.cap, &self.w.net);
-        rs.flat_map(|r| {
+        rs.flat_map(|r| -> [f64; MARKER_STRIDE] {
             let (res, rho, d) = (&cap.res[r], cap.rho[r][level], cap.delay[r][level]);
             // T-2935: a whole train, as the line panel counts them; a part train still runs some of the time
             let held = rho >= FULL_RHO && cap.limits(r) && cap.users_of(r).iter().any(|u| cap.caps(r, u) && self.waiting(u.line, level) >= 0.99);
-            [res.x, res.y, rho, d, cap.wire_kind(r) as f64, cap.trains(net, r, level), held as u8 as f64]
+            [res.x, res.y, rho, d, cap.display_kind(net, r) as f64, cap.trains(net, r, level), held as u8 as f64, EndWhy::code(cap.end_why(r))]
         })
         .collect()
     }
@@ -753,7 +762,7 @@ impl TrackApi {
                 out.extend(l.runs[r].prof[k].phases.iter().flat_map(|p| [p.t as f32, p.s as f32, p.v as f32, p.a as f32]));
                 // T-3346 stage 2: its variants after it, as `profile_meta` counts them
                 if self.w.net.slot_worked(k) {
-                    for x in l.runs[r].vars[k].iter().take(PROFILE_VARS - 1) {
+                    for x in l.runs[r].vars[k].iter() {
                         out.extend(x.prof.phases.iter().flat_map(|p| [p.t as f32, p.s as f32, p.v as f32, p.a as f32]));
                     }
                 }
@@ -808,12 +817,13 @@ impl RunSampler<'_> {
                 let o2 = partner.off_at(cs);
                 let (x, y, th) = c.at_off(o1);
                 let (ox, oy, _) = c.at_off(o2);
-                (x, y, th, ox, oy, sgn * 0.5 * (o1 - o2))
+                (x, y, th, ox, oy, sgn * 0.5 * o1.gap(o2))
             } else {
                 let (x, y, th) = entry.rail.pos_at(cs);
                 let (ox, oy, _) = partner.pos_at(cs);
-                let side = sgn * 0.5 * (entry.rail.off_at(cs) - partner.off_at(cs));
-                (x, y, th, ox, oy, side)
+                // two pieces' lines may run apart, so the gap comes from where the rails lie
+                let (dx, dy) = (crate::track::frame::wrap_dx(x - ox), y - oy);
+                (x, y, th, ox, oy, sgn * 0.5 * (dy * th.cos() - dx * th.sin()) / self.net.k_at(y))
             };
             let travel_th = if entry.dir == 0 { th } else { th + std::f64::consts::PI };
             (SamplePt { x: 0.5 * (x + ox), y: 0.5 * (y + oy), side, own: (x, y), other: Some((ox, oy)) }, travel_th)
@@ -869,7 +879,7 @@ pub(super) fn sample_path_points(
     pts
 }
 
-/// The place in `profile_meta` of a trip of `line` on this run, slot and variant (T-3346 stage 2).
+/// The profile index of a trip of `line` on this run, slot and variant (T-3346 stage 2).
 fn profile_index(line: u32, (run, slot, var): (u8, u8, u8)) -> u32 {
     ((line * 2 + run as u32) * SLOTS as u32 + slot as u32) * PROFILE_VARS as u32 + var as u32
 }

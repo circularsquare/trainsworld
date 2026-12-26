@@ -442,15 +442,19 @@ def delivery_kind(name, inp):
         return "message"
 
 
-def deliveries(seg):
-    """What a transcript sent to its caller: successful SubagentHandback calls (a refused repeat is not one) and
-    SendMessage to main, in order. Returns [(kind, timestamp, text, tool_use_id)] and the last assistant text."""
+def deliveries(seg, include_pending=False):
+    """What a transcript sent to its caller: successful SubagentHandback calls (a refused repeat or hook error is not
+    one) and SendMessage to main, in order. With include_pending, calls with no tool_result yet count too (SubagentStop
+    runs before the harness appends the result). Returns [(kind, timestamp, text, tool_use_id)] and the last assistant text."""
     results = {}
     for e in seg:
         if e.get("type") == "user":
             for x in (e.get("message") or {}).get("content") or []:
                 if isinstance(x, dict) and x.get("type") == "tool_result":
-                    results[x.get("tool_use_id")] = json.dumps(x.get("content"), ensure_ascii=False)
+                    results[x.get("tool_use_id")] = (
+                        bool(x.get("is_error")),
+                        json.dumps(x.get("content"), ensure_ascii=False),
+                    )
     out, last_text = [], ""
     for e in seg:
         if e.get("type") != "assistant":
@@ -463,9 +467,16 @@ def deliveries(seg):
             if x.get("type") != "tool_use":
                 continue
             inp = x.get("input") or {}
-            res = results.get(x.get("id"), "")
             kind = delivery_kind(x.get("name"), inp)
-            if kind and res and (kind != "handback" or '\\"success\\":true' in res.replace(" ", "")):
+            if not kind:
+                continue
+            res = results.get(x.get("id"))
+            if res is None:
+                ok = include_pending
+            else:
+                is_err, body = res
+                ok = not is_err and (kind != "handback" or '\\"success\\":true' in body.replace(" ", ""))
+            if ok:
                 out.append((kind, e.get("timestamp"), inp.get("message", ""), x.get("id")))
     return out, last_text
 
@@ -518,7 +529,7 @@ def from_stop(box, data):
         return []                                # an agent's own helper reports to that agent, not to us
     es = entries(path)
     # Every delivery in the transcript: ids are content hashes, so ones already kept (or read) are skipped.
-    sent, _ = deliveries(es)
+    sent, _ = deliveries(es, include_pending=True)
     if not sent:
         # An agent told to report through SubagentHandback (the harness reminds it in the transcript) that stops
         # without one is pausing on its own background work, not reporting. Agents without the tool (headless
@@ -677,6 +688,14 @@ def main():
                   "reports.py show <id> --file-asks --by <you>")
         return 0
     if a.cmd in ("show", "read"):
+        if a.cmd == "show":
+            try:
+                if HERE not in sys.path:
+                    sys.path.insert(0, HERE)
+                import inbox
+                inbox.refresh(a.root)
+            except Exception:  # noqa: BLE001 (must never fail reports.py show)
+                pass
         pool = box.all() if a.cmd == "show" else box.unread()
         if getattr(a, "tree", None):
             names = {a.tree, *box.board_agents(None, a.tree, "")}

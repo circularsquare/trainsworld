@@ -9,14 +9,14 @@
 import { h, render } from "preact";
 import { useEffect, useLayoutEffect, useRef, useState } from "preact/hooks";
 import { clock } from "../game/clock";
+import { countGraphicsFailure } from "../game/account";
 import { world } from "../game/world";
 import { cardDismissed, cardEnding, clockStepNow, continueWithoutDemand, dismissLoadingCard, failureScreenUp, gameFailed, gameLoadSeq, graphicsGone, lastAlive, loadCannotFinish, loadFailure, loadGraphicsGone, loadingHeld, loadStepNow, loadStuck, loadProgress, noSimd, noWebgl2, quietLoad, unitQuietMs } from "../game/loading";
 import { contextsLost, freshContextWorks } from "../map/graphicsInfo";
 import { GL_LOST } from "../map/gl";
 import { leftText, STAGE_TEXT } from "../game/loadBar";
-import { isMemoryFailure, loadFailText } from "../game/loadText";
+import { loadFailText } from "../game/loadText";
 import { leaveToMenu, pageWith, reloadIntoGame, reloadTarget } from "../workers/clockClient";
-import { diedUnopened, playWithoutIntercity, withoutIntercityUrl } from "../game/oomRetry";
 import { FeedbackOpen, feedbackOpen, startFeedbackUi } from "./FeedbackPanel";
 import { blockKeysOutside } from "../game/keys";
 import { LoadBar } from "../map/LoadBar";
@@ -26,7 +26,8 @@ import { t } from "../i18n";
 
 function LoadingScreen() {
   const screen = useRef<HTMLDivElement>(null);
-  const up = failureScreenUp.value, noWayOn = graphicsGone.value || noWebgl2.value || noSimd.value;
+  const up = failureScreenUp.value, refused = graphicsGone.value, noWayOn = refused || noWebgl2.value || noSimd.value;
+  useEffect(() => { if (refused) countGraphicsFailure(); }, [refused]);
   // Tab only works from inside the screen (`blockKeysOutside` below)
   useLayoutEffect(() => { if (up) screen.current?.querySelector("button")?.focus(); }, [up, noWayOn]);
   // T-3582: the browser refuses the page graphics, at startup or mid-game: the same screen, its own sentence
@@ -34,7 +35,7 @@ function LoadingScreen() {
   // T-3307: no WebGL2: what to do about it, and no retry or way on (neither can help); T-3675: only a way to report it
   // T-3315: no WASM SIMD (Safari before 16.4): the same, with its own sentence
   if (noWayOn) {
-    const text = t(graphicsGone.value ? "loadText.graphicsGone" : noWebgl2.value ? "loadText.noWebgl2" : "loadText.noSimd");
+    const text = t(refused ? "loadText.graphicsGone" : noWebgl2.value ? "loadText.noWebgl2" : "loadText.noSimd");
     return <div class="loading-screen" role="alertdialog" aria-label={text} ref={screen}>
       <div class="loading-box failed">
         <p class="big">{text}</p>
@@ -58,11 +59,7 @@ function LoadingScreen() {
         {/* T-3630: where a failed load leaves the player; the report carries the failure's text */}
         <FeedbackOpen class="btn" />
         {named && <button class="btn" onClick={() => leaveToMenu(() => {}, true)}>{t("loadingScreen.backToStart")}</button>}
-        {/* T-2867: out of memory, the way on keeps demand and drops intercity trips, while there are any to drop; T-7630:
-            also where no game started because its last load took the tab down */}
-        {(game ? diedUnopened() : isMemoryFailure(why)) && withoutIntercityUrl()
-          ? <button class="btn" onClick={() => playWithoutIntercity()}>{t("loadingScreen.playWithoutIntercity")}</button>
-          : !game && <button class="btn" onClick={continueWithoutDemand}>{t("loadingScreen.playWithoutDemand")}</button>}
+        {!game && <button class="btn" onClick={continueWithoutDemand}>{t("loadingScreen.playWithoutDemand")}</button>}
       </div>
     </div>
   </div>;

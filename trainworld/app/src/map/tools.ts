@@ -35,7 +35,7 @@ import { type Removable } from "../game/remove";
 import { loadPlacesAt } from "../game/placeList";
 import { warmStreetNames } from "./stationNames";
 import { loadRealStationsAt } from "./realStations";
-import { clickNet, clickWorld } from "./clickMap";
+import { clickNet, clickWorld, plannedMap, type ToolMap } from "./clickMap";
 import { afterStopEdits, clearBadNotice, edit, stopsQueued, world } from "../game/world";
 import { hideBusy, showBusy } from "../game/busy";
 import { type RouteEnd, type RouteTrackPick } from "../workers/protocol";
@@ -433,6 +433,12 @@ export class Tools {
     return clickNet(this.overlay.renderer.net);
   }
 
+  /** What the tool in hand snaps to: for the track tool, moved track where its plan puts it, not where trains still run. */
+  get snapMap(): ToolMap {
+    const map = { w: clickWorld(), n: this.pickNet };
+    return tool.peek() === "track" ? plannedMap(map) : map;
+  }
+
   snap(px: number, py: number, lngLat: { lng: number; lat: number }, nodes = true): Snap { return snap(this, px, py, lngLat, nodes); }
   joinPoint(hit: Extract<Spot, { kind: "node" }>, px: number, py: number): { pick?: RouteTrackPick; dot?: [number, number]; dots?: [number, number][]; connect?: true } | undefined { return joinPoint(this, hit, px, py); }
   edgeById_: { edges: unknown; map: Map<number, TrackEdge> } | null = null;
@@ -534,7 +540,7 @@ export class Tools {
 
   move(e: MapMouseEvent) {
     const t = tool.peek();
-    if (t === "select") return;
+    if (t === "select" || t === "cities") return;
     if (t === "delete") return deleteHover(this, e.point.x, e.point.y, !!(e.originalEvent?.ctrlKey || e.originalEvent?.metaKey));
     const d = this.drawTool(t);
     if (d) return d.move(e);
@@ -601,7 +607,7 @@ export class Tools {
       this.carrying(stationClick(this, e));
     }
     else if (t === "line") lineClick(this, e);
-    else if (t === "point") this.carrying(pointClick(this, e));
+    else if (t === "point") this.carrying(pointClick(this, e.point.x, e.point.y));
     else if (t === "delete") this.carrying(deleteClick(this, e));
     else this.drawTool(t)?.click(e);
   }
@@ -835,7 +841,7 @@ export class Tools {
   shown: Verdict | null = null;
   /** the worker's last answer for each track or node (null: taken; undefined: refused for what the layout finds at
    * each spot itself) and where it was tried, for this network and platform length (T-695) */
-  tried: { scope: string; at: Map<string, { issues?: string[] | null; lx: number; ly: number; pick?: number[]; way?: Float32Array; pk?: string }> } = { scope: "", at: new Map() };
+  tried: { scope: string; at: Map<string, { issues?: string[] | null; lx: number; ly: number; pick?: number[]; way?: Float32Array; wayAt?: [number, number]; pk?: string }> } = { scope: "", at: new Map() };
   /** the track's layout as `layoutIssues` reads it, for the world it was made from, with the flat
    * crossings on each edge from the map's marks */
   lay: (Layout & { version: number }) | null = null;

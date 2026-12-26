@@ -7,8 +7,9 @@ import { applyRowGuesses } from "../../game/stopRowGuess";
 import { limitWhat, nearestStation } from "../../game/places";
 import { lineSeconds } from "../../game/clock";
 import { count, distance, duration, forecast, length, money, runCostLineFactor, speed, trainCostLine, trainKind } from "../../game/format";
+import { sayConstructed } from "../../game/lineActions";
 import { lineRunFactor } from "../../game/regionMoney";
-import { t as tr, tList, tNumber, tSeries } from "../../i18n";
+import { t as tr, tList, tListRich, tNumber, tRich, tSeries } from "../../i18n";
 import { tipKeys } from "../tip";
 import { mobileDevice } from "../../workers/deviceMemory";
 import { peakLoadText, today, useToday } from "../../game/today";
@@ -17,18 +18,20 @@ import { describeIssues } from "../../game/issues";
 import { complexOf } from "../../game/complexView";
 import { MAX_TYPED_VEHICLES, loopHalves, type LineInput, type LineStats, type StationInput } from "../../game/types";
 import { display, inClickOrder, lineDraft, purposeFilter, relatedLines, selection, setDisplay, shownDayPhrase, tool, TRAM_PLATFORM } from "../../game/ui";
-import { purposeName } from "../../game/purposes";
+import { purposeBeforeTrips } from "../../game/tripText";
 import { dailyRiders } from "../../map/trackHover";
 import { CROWD_LOAD_FROM, CROWD_LOAD_STRONG, FULL_FLOOR } from "../../map/rendererShaders";
 import { carsCost, liveMoney, moneyState } from "../../game/money";
-import { fullParts, fullTip, fullTitle, heldText, heldTip, heldTrains } from "../../game/capacityKinds";
+import { Price } from "../MoneyText";
+import { atStation, fullParts, fullTip, fullTitle, heldText, heldTip, heldTrains } from "../../game/capacityKinds";
 import { addPassedStops, queueLineStopEdit, toggleEditStops } from "../../game/lineActions";
-import { idleWhy } from "../../game/lineRunning";
+import { idleWhy, inactiveText } from "../../game/lineRunning";
 import { repeatedEdge } from "../../game/repeatTrack";
-import { brokenIssueText, faultText, routeFaults, showFault } from "../../game/routeFaults";
+import { brokenLineText, detourText, lineDetours, routeFaults, showFault } from "../../game/routeFaults";
+import { locatePoints } from "../locate";
 import { HELD_COL, HELD_STRIDE } from "../../workers/infoRows";
 import { shown as pendingShown } from "../../game/pending";
-import { noteHeadwayLimits, edit, linesAt, say, stationNames, stationsById, stationsByNum, setLineCars, stepLineCars, pendingCars, world, linesById, linesByNum, rowCount, fleetOf } from "../../game/world";
+import { noteHeadwayLimits, edit, linesAt, refusalText, say, stationNames, stationsById, stationsByNum, setLineCars, stepLineCars, pendingCars, world, linesById, linesByNum, rowCount, fleetOf } from "../../game/world";
 import { CUTS_DEFAULT, periodAt, rowAt } from "../../game/periods";
 import { linesStoppingAt } from "../../game/placeLineOrder";
 import { live } from "../../map/live";
@@ -43,7 +46,7 @@ import { BusInspector } from "./BusInspector";
 import { locateStation } from "../locate";
 import { demandView } from "../../game/demand";
 import { useClockQuery } from "../useClockQuery";
-import type { Vehicle } from "../../game/vehicle";
+import { ownsVehicles, type Vehicle } from "../../game/vehicle";
 import { drawnReversed } from "../../game/northUp";
 import { partwayReversals, turnedLine, type TurnRow } from "../../game/turnedLine";
 import { ScheduleButton } from "./SchedulePanel";
@@ -84,7 +87,7 @@ function spotsFrom(d: Float64Array, v: Vehicle): Spots {
     const text =
       kind === 11
         ? ahead ? tr("lineInspector.behindLine", { line: ahead, vehicle: v }) : tr("lineInspector.behindSlower", { vehicle: v })
-        : (kind === 2 || kind === 3 || kind === 6 || kind === 8 || kind === 9 || kind === 10 || kind === 14) && at
+        : atStation(kind) && at
           ? tr("lineInspector.spotAt", { name: at })
           : kind === 1
             ? tr("lineInspector.spotSingle", { hasNear: !!near, near: near ?? "" })
@@ -133,7 +136,7 @@ function heldFrom(v: Float64Array, vehicle: Vehicle): Held[] {
     const cross = v[o + HELD_COL.cross];
     const s = (node >= 0 ? st.get(node) : undefined) ?? nearestStation(x, y);
     const name = s?.name ?? "";
-    out.push({ row: lev, rows, wait, place: fullTitle(kind, name, vehicle), ...fullParts(kind, name, vehicle), name, at: s ? { id: s.id, lng: s.lng, lat: s.lat } : null, tip: fullTip(kind, most, vehicle, hasUpgrade(node >= 0 ? st.get(node)?.upgrades : undefined, UPGRADE.terminal), cross > 0) });
+    out.push({ row: lev, rows, wait, place: fullTitle(kind, name, vehicle), ...fullParts(kind, name, vehicle), name, at: s ? { id: s.id, lng: s.lng, lat: s.lat } : null, tip: fullTip(kind, most, vehicle, hasUpgrade(node >= 0 ? st.get(node)?.upgrades : undefined, UPGRADE.terminal), cross > 0, v[o + HELD_COL.why]) });
   }
   return out;
 }
@@ -200,9 +203,9 @@ function LoopDirection({ num, oneWay }: { num: number; oneWay: boolean }) {
   );
 }
 
-/** The round trip at the level in force, split into running, dwell, turnaround and delay (T-031),
- * and where the delay is. */
-export function RoundTrip({ num, st, lev, spots: { spots: busy, behindSpots, behind: behindAll, waits: waitsAll } = NO_SPOTS, waitSpots = [], standing }: { num: number; st: LineStats; lev: number; spots?: Spots; waitSpots?: Spot[]; standing?: number }) {
+/** The round trip at the level in force, split into running, dwell, turnaround, delay (T-031) and the waits at the
+ * ends, and where the delay is. `ends`: the names of the line's last and first stop, as `RowFigs.endWaits`. */
+export function RoundTrip({ num, st, lev, spots: { spots: busy, behindSpots, behind: behindAll, waits: waitsAll } = NO_SPOTS, waitSpots = [], standing, ends = ["", ""] }: { num: number; st: LineStats; lev: number; spots?: Spots; waitSpots?: Spot[]; standing?: number; ends?: [string, string] }) {
   // T-798: a loop shows its lap, one way round (run both ways, the longer way's, half its round
   // trip); a circle stands the dwell at its first stop and turns nowhere, a balloon turns there
   const runs = st.loop ? 1 : 2;
@@ -224,7 +227,9 @@ export function RoundTrip({ num, st, lev, spots: { spots: busy, behindSpots, beh
   // T-2232: and standing at passing tracks for faster ones
   const forFaster = Math.min(delay - behind, waitsAll / halves);
   const waiting = delay - behind - forFaster;
-  const running = Math.max(0, total - dwell - turn - reversing - delay);
+  const endWaits = st.rows.endWaits[lev] ?? [0, 0];
+  const atEnds = endWaits[0] + endWaits[1];
+  const running = Math.max(0, total - dwell - turn - reversing - delay - atEnds);
   // T-2232: each delay row with its own places right under it, the largest three
   const delayRow = (label: string, v: number, places: Spot[]) => v >= 0.5 && (
     <>
@@ -253,6 +258,7 @@ export function RoundTrip({ num, st, lev, spots: { spots: busy, behindSpots, beh
       {delayRow(tr(busy.reduce((n, p) => n + (p.single ? p.s : -p.s), 0) > 0 ? "lineInspector.busySingleTrack" : "lineInspector.busyTrack"), waiting, busy)}
       {delayRow(tr("lineInspector.behindSlower", { vehicle: vehicleOf(st) }), behind, behindSpots)}
       {delayRow(tr("lineInspector.fasterTrains", { vehicle: vehicleOf(st) }), forFaster, waitSpots)}
+      {delayRow(tr("lineInspector.endWaits", { vehicle: vehicleOf(st) }), atEnds, ends.map((name, i) => ({ text: tr("lineInspector.spotAt", { name }), s: endWaits[i] })))}
     </>
   );
 }
@@ -350,7 +356,7 @@ export function stretchLooks(l: LineInput, names: string[], crowded: (CrowdedStr
   return day.map((v, k) => {
     const c = crowded[k] ?? null;
     const full = c ? FULL_FLOOR + (1 - FULL_FLOOR) * Math.min(1, Math.max(0, (c.load - CROWD_LOAD_FROM) / (CROWD_LOAD_STRONG - CROWD_LOAD_FROM))) : 0;
-    const tip = tr("lineInspector.stretch", { from: names[k], to: names[k + 1], count: v < 0.5 ? "0" : forecast(v), phrase: per, filtered: purpose !== "all", purpose: purpose === "all" ? "" : purposeName(purpose) })
+    const tip = tr("lineInspector.stretch", { from: names[k], to: names[k + 1], count: v < 0.5 ? "0" : forecast(v), phrase: per, filtered: purpose !== "all", purpose: purpose === "all" ? "" : purposeBeforeTrips(purpose) })
       + (c ? `\n${peakLoadText(c)}` : "");
     return { w: STRETCH_MIN_PX + (STRETCH_MAX_PX - STRETCH_MIN_PX) * (most > 0 ? v / most : 0), full, tip };
   });
@@ -427,54 +433,90 @@ function TrainLength({ l, st }: { l: LineInput; st: LineStats }) {
   );
 }
 
+/** A station's name that moves the camera there and selects the station. */
+function StationPlace({ at, name }: { at: { id: string; lng: number; lat: number }; name: string }) {
+  return <span class="place-link" onClick={() => { locateStation(at.lng, at.lat); selection.value = { kind: "station", station: at.id }; }}>{name}</span>;
+}
+
+/** How many of `n` stations a shortened list names before "and 12 more". */
+const namesShown = (n: number) => (n > 4 ? 3 : n);
+
+/** The stations whose platforms have no room to be longer, all of them once "and 12 more" is clicked. */
+function NoRoom({ stations }: { stations: StationInput[] }) {
+  const [all, setAll] = useState(false);
+  const n = stations.length, shown = all ? n : namesShown(n);
+  const link = (i: number) => <StationPlace at={stations[i]} name={stations[i].name} />;
+  const [before, after] = tr("lineInspector.andMore", { list: "\u0000", count: n - shown }).split("\u0000");
+  const more = (words: string) => {
+    const [, lead, text, end] = /^(\s*)(.*?)(\s*)$/.exec(words)!;
+    return text && <>{lead}<span class="place-link" onClick={() => setAll(true)}>{text}</span>{end}</>;
+  };
+  const list = shown === n
+    ? <>{tListRich(stations.map((s) => s.name), link)}</>
+    : <>{more(before)}{stations.slice(0, shown).map((_, i) => <>{i > 0 && tSeries(["", ""])}{link(i)}</>)}{more(after)}</>;
+  return <span class="grow">{tRich("lineInspector.noRoomToExpand", { list })}</span>;
+}
+
 /** T-751: under a train length refused for short platforms, the stops that cannot take `to` cars and
  * one button that lengthens their platforms (each a station edit, paid at once for a built station)
- * and then the trains. Refused for want of cash before anything is changed. */
+ * and then the trains. Refused for want of cash before anything is changed; the longer trains need every
+ * station, so while any has no room the row names those and there is no button. */
 function LongerPlatforms({ l, st, stations, cars, to, onDone }: { l: LineInput; st: LineStats; stations: StationInput[]; cars: number; to: number; onDone: () => void }) {
   const metres = to * CAR_M;
   const short = [...new Map(stations.filter((s) => s.length < metres).map((s) => [s.id, s])).values()];
-  const key = short.map((s) => s.num).join(",");
-  const cost = useClockQuery(short.length ? { what: "platformCost", nodes: short.map((s) => s.num), platform: metres } : null, [key, metres], (d) => d[0]);
+  const [busy, setBusy] = useState(false);
+  // any edit can make or take the room; the row's own are asked about once they are all in
+  const quote = useClockQuery(short.length && !busy ? { what: "platformCost", nodes: short.map((s) => s.num), platform: metres } : null,
+    [short.map((s) => s.num).join(","), metres, world.value?.version, busy], (d) => ({ price: d[0], noRoom: new Set(d.slice(1)) }), true);
   const btn = useRef<HTMLButtonElement>(null);
-  const busy = useRef(false);
   const m = moneyState.value;
   const carsPrice = carsCost(l.id, (to - st.cars) * fleetOf(st));
   if (!short.length) return null;
   const n = short.length;
-  const price = cost === null ? null : cost;
-  const names = short.length > 4 ? tr("lineInspector.andMore", { list: tSeries(short.slice(0, 3).map((s) => s.name)), count: short.length - 3 }) : tList(short.map((s) => s.name));
+  const price = quote && quote.price;
+  const need = (price ?? 0) + carsPrice;
+  const minimumCash = need - 1e-6; // The car purchase allows a dollar of rounding.
+  const noRoom = short.filter((s) => quote?.noRoom.has(s.num));
+  const names = namesShown(n) < n ? tr("lineInspector.andMore", { list: tSeries(short.slice(0, namesShown(n)).map((s) => s.name)), count: n - namesShown(n) }) : tList(short.map((s) => s.name));
   const go = async () => {
-    if (busy.current) return;
-    const have = liveMoney.value.cash, need = (price ?? 0) + carsPrice;
-    if (m && m.mode !== "sandbox" && need > 1e-9 && need > have + 1e-6) {
+    const have = liveMoney.value.cash;
+    if (m && m.mode !== "sandbox" && need > 1e-9 && minimumCash > have) {
       // i18n-ignore
       say(describeIssues([`Money:${need.toFixed(1)}:${have.toFixed(1)}`]), true);
       shakeEl(btn.current);
       return;
     }
-    busy.current = true;
+    setBusy(true);
     try {
       for (let i = 0; i < short.length; i++) {
         const s = short[i];
-        const a = await edit({ op: "stationProps", node: s.num, platform: Math.max(s.length, metres), name: s.name }, false, i > 0);
-        if (!a.ok) return;
+        const op: EditOp = { op: "stationProps", node: s.num, platform: metres, name: s.name };
+        const a = await edit(op, true, i > 0);
+        if (!a.ok) {
+          // each had room alone, so one before it took this one's; the row then names it too
+          if (a.issues.length) say(a.issues.some((x) => x.startsWith("Money:")) ? refusalText(op, a.issues) : tr("lineInspector.noRoomToExpand", { list: s.name }), true);
+          return;
+        }
       }
       // the cash was checked above, and the platform edits may have bought the cars already
       setLineCars(l.id, cars, to, to, false);
       onDone();
     } finally {
-      busy.current = false;
+      setBusy(false);
     }
   };
   // i18n-ignore: a yes/no for the message
-  const label = tr("lineInspector.expand", { one: n === 1, priced: price !== null && price > 1e-9, price: price === null ? "" : money(price * 1e6) });
+  const label = <span>{tRich("lineInspector.expand", { one: n === 1, priced: price !== null && price > 1e-9,
+    price: price === null ? "" : <Price dollars={minimumCash * 1e6}>{money(price * 1e6)}</Price> })}</span>;
   const tip = tr("lineInspector.expandTip", { count: n, names, length: length(metres), cars: carsText(to), vehicle: vehicleOf(st) })
     + (price !== null && price <= 1e-9 ? "\n" + tr("lineInspector.free") : "")
     + (carsPrice > 0 ? "\n" + tr("lineInspector.extraCars", { price: money(carsPrice * 1e6) }) : "");
   return (
     <li class="offer">
       <span class="grow">{tr("lineInspector.tooShort", { count: n, to, vehicle: vehicleOf(st) })}</span>
-      <button ref={btn} class="btn text" data-tip={tip} onClick={() => void go()} onAnimationEnd={() => btn.current?.classList.remove("shake")}>{label}</button>
+      {noRoom.length > 0
+        ? <NoRoom stations={noRoom} />
+        : <button ref={btn} class="btn text" disabled={!quote} data-tip={tip} onClick={() => void go()} onAnimationEnd={() => btn.current?.classList.remove("shake")}>{label}</button>}
     </li>
   );
 }
@@ -488,7 +530,7 @@ function TrainType({ l, st, lev }: { l: LineInput; st: LineStats; lev: number })
     const k = m && trainKind(m, fast);
     let t = tr(fast ? "lineInspector.fastTip" : "lineInspector.normalTip");
     const need = fleetOf(st) * st.cars;
-    if (k && fast !== st.fast && st.status === "running" && need > 0) t += "\n" + carsBought(k, need);
+    if (k && fast !== st.fast && ownsVehicles(st) && need > 0) t += "\n" + carsBought(k, need);
     return t;
   };
   return (
@@ -587,7 +629,7 @@ function RailLineInspector({ id }: { id: string }) {
 
   const build = async () => {
     const a = await edit({ op: "constructLine", line: l.num }, false, false, "click");
-    if (a.ok) say(tr("lineInspector.constructed", { name: l.name, price: money(a.charge * 1e6), vehicle: vehicleOf(st) }));
+    if (a.ok) sayConstructed(a, tr("lineInspector.constructed", { name: l.name, price: money(a.charge * 1e6), vehicle: vehicleOf(st) }));
   };
   const passed = editingStops ? st.passed : [];
   const pending = pendingAt?.v === w.version ? pendingAt.gap : null;
@@ -867,19 +909,29 @@ function RailLineInspector({ id }: { id: string }) {
   const why = idleWhy(l.id);
   const broken = why?.kind === "broken";
   const fault = broken ? routeFaults.value.get(l.num) : undefined;
+  const problem = broken && brokenLineText(w, st, fault);
+  const detours = lineDetours.value;
 
   return (
     <>
       <LineTitle l={l} t={title} />
       <LineSub flush construct={why?.kind === "notBuilt" ? { num: l.num, build, kind: st.tram ? "tram" : "line" } : null}>
-        <span class="line-summary">{tr("lineInspector.sub", { kind: st.tram ? "tram" : st.fast ? "fast" : "train", count: displayedStopCount(l, st), distance: distance(st.km * 1000) })}</span>
+        <span class="line-summary">{tr(broken ? "lineInspector.brokenSub" : "lineInspector.sub", { kind: st.tram ? "tram" : st.fast ? "fast" : "train", count: displayedStopCount(l, st), distance: distance(st.km * 1000) })}</span>
       </LineSub>
-      {broken && (
+      {!broken && detours?.line === l.num && detours.rows.map(d => (
+        <div class="sub muted flush">
+          <button class="btn icon mini fault-locate" data-tip={tr("lineTitle.show")} aria-label={tr("lineTitle.show")} onClick={() => locatePoints(d.points, 15)}><Icon.locate /></button>
+          {detourText(w, d, st.tram)}
+        </div>
+      ))}
+      {why?.kind === "inactive" && <div class="sub muted">{inactiveText(w, l)}</div>}
+      {problem && (
         <>
-          <ul class="alerts"><Alert>{fault ? <>
-            <button class="btn icon mini fault-locate" data-tip={tr("lineTitle.show")} aria-label={tr("lineTitle.show")} onClick={() => showFault(fault)}><Icon.locate /></button>
-            {faultText(w, fault)}
-          </> : brokenIssueText(st.issue, st.tram)}</Alert></ul>
+          <ul class="alerts"><Alert>
+            {fault && <button class="btn icon mini fault-locate" data-tip={tr("lineTitle.show")} aria-label={tr("lineTitle.show")} onClick={() => showFault(fault)}><Icon.locate /></button>}
+            <span class="crowd-bad">{problem[0]}</span>
+            {problem[1] && <div class="detail"><small>{problem[1]}</small></div>}
+          </Alert></ul>
           {st.issue === "NoLapBack" && <ul class="rows"><LoopDirection num={l.num} oneWay={false} /></ul>}
         </>
       )}
@@ -904,7 +956,7 @@ function RailLineInspector({ id }: { id: string }) {
             const hs = held.filter((h) => h.place === place), h0 = hs[0];
             return (
               <Alert tip={h0.tip}>
-                {h0.head}{h0.at ? <span class="place-link" onClick={() => { locateStation(h0.at!.lng, h0.at!.lat); selection.value = { kind: "station", station: h0.at!.id }; }}>{h0.name}</span> : <span>{h0.name}</span>}{h0.tail}
+                {h0.head}{h0.at ? <StationPlace at={h0.at} name={h0.name} /> : <span>{h0.name}</span>}{h0.tail}
                 {hs.filter((h) => heldTrains(h.wait) > 0).map((h) => <div class="detail" data-tip={h.tip + "\n" + heldTip(vehicleOf(st))}>{tr("lineInspector.heldLevel", { level: rowLabel(h.rows, h.row), text: heldText(h.wait, vehicleOf(st)) })}</div>)}
               </Alert>
             );
@@ -915,7 +967,7 @@ function RailLineInspector({ id }: { id: string }) {
       {st.status === "running" && <div class="line-day"><PastDay l={l} st={st} periods={periods} kind={kind} extra={<PurposeSplit scope={[{ line: l.id }]} unit={tr("lineInspector.ridersUnit")} />} /></div>}
 
       {!editingStops && stopsBlock}
-      {st.status !== "broken" && l.stops.length >= 2 && <RoundTrip num={l.num} st={st} lev={lev} spots={spots} waitSpots={waitSpots} />}
+      {st.status !== "broken" && l.stops.length >= 2 && <RoundTrip num={l.num} st={st} lev={lev} spots={spots} waitSpots={waitSpots} ends={[name.get(l.stops[l.stops.length - 1]) ?? "", name.get(l.stops[0]) ?? ""]} />}
       {st.status !== "broken" && l.stops.length >= 2 && <LineTopSpeed l={l} st={st} />}
       {st.status !== "broken" && l.stops.length >= 2 && <LineProfile l={l} version={w.version} />}
       {st.status !== "broken" && <LineFare l={l} />}

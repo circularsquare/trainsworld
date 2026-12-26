@@ -20,12 +20,11 @@ import { mergeEveryday } from "./selectionMerge";
  * (T-1229) legs, rail and walking legs at the home end and at the activity end. */
 export const SEL_Z = 8 + 6 * CROSS_KINDS.length;
 /** T-2747: where a longer-trip answer's far zones start, with `m` market places. A selection
- * (`IntercityApi.selection_all_day`) has the matched share, 8 per place, the commutes 4 per place,
- * then (T-378) the trips with places that have no zone, starting and ending; a station 6 per place.
+ * (`IntercityApi.selection_all_day`) has the matched share, 8 per place, the commutes 4 per place. A station has 6 per place.
  * Then the count of far zones the answer reaches, and each (global zone ascending) as its gid, x,
  * y, market place and its numbers (`SEL_Z`; a station's: riders starting, ending). */
 export function intercityHead(kind: "icSel" | "icStation", m: number): number {
-  return kind === "icSel" ? 3 + 12 * m : 6 * m;
+  return kind === "icSel" ? 1 + 12 * m : 6 * m;
 }
 /** The numbers of one far zone of a longer-trip answer, its gid, x, y and place included. */
 export function intercityRow(kind: "icSel" | "icStation"): number {
@@ -110,7 +109,8 @@ export function selectionFlows(v: Float64Array, ctx: SumsCtx): Omit<IntercitySel
     const [x, y] = world.fromLonLat(centres[2 * p], centres[2 * p + 1]);
     return { x, y };
   };
-  const flows = (dir: number, longer: boolean, kinds: number[]): PlaceFlows => {
+  const flows = (dir: number, purpose: PurposeFilter, kinds: number[]): PlaceFlows => {
+    const longer = purpose === "all" || purpose === "longer", commute = purpose === "all";
     const places: PlaceTrips[] = [];
     const zones: ZoneTrips[] = [];
     // the everyday outings of `kinds` by far zone, then by place
@@ -132,7 +132,7 @@ export function selectionFlows(v: Float64Array, ctx: SumsCtx): Omit<IntercitySel
     let all = 0, rail = 0, air = 0, car = 0, walk = 0;
     for (let p = 0; p < P; p++) {
       const o = 1 + 8 * p + 4 * dir;
-      const ca = longer ? v[tail + 4 * p + 2 * dir] ?? 0 : 0, cr = longer ? v[tail + 4 * p + 2 * dir + 1] ?? 0 : 0;
+      const ca = commute ? v[tail + 4 * p + 2 * dir] ?? 0 : 0, cr = commute ? v[tail + 4 * p + 2 * dir + 1] ?? 0 : 0;
       const lo = longer ? LONG_LEGS * v[o] : 0, lr = longer ? LONG_LEGS * v[o + 1] : 0;
       const x = cp.get(p);
       const a = lo + ca + (x?.[0] ?? 0), r = lr + cr + (x?.[1] ?? 0), w = x?.[2] ?? 0;
@@ -147,20 +147,19 @@ export function selectionFlows(v: Float64Array, ctx: SumsCtx): Omit<IntercitySel
     for (let z = 0; z < nz; z++) {
       const r = r0 + w * z, l = r + 4 + 2 * dir, c = r + 8 + 2 * dir;
       const e = cz.get(z);
-      const a = (longer ? LONG_LEGS * v[l] + v[c] : 0) + (e?.[0] ?? 0);
-      if (a > 0) zones.push({ ...marketToWorld(v[r + 1], v[r + 2]), place: v[r + 3], gid: v[r], all: a, rail: (longer ? LONG_LEGS * v[l + 1] + v[c + 1] : 0) + (e?.[1] ?? 0), ...(e && e[2] > 0 ? { walk: e[2] } : {}) });
+      const a = (longer ? LONG_LEGS * v[l] : 0) + (commute ? v[c] : 0) + (e?.[0] ?? 0);
+      if (a > 0) zones.push({ ...marketToWorld(v[r + 1], v[r + 2]), place: v[r + 3], gid: v[r], all: a, rail: (longer ? LONG_LEGS * v[l + 1] : 0) + (commute ? v[c + 1] : 0) + (e?.[1] ?? 0), ...(e && e[2] > 0 ? { walk: e[2] } : {}) });
     }
-    return { all, rail, air, car, ...(walk > 0 ? { walk } : {}), elsewhere: longer ? LONG_LEGS * (v[h - 2 + dir] ?? 0) : 0, places: places.sort((a, b) => b.all - a.all), zones: zones.sort((a, b) => b.all - a.all) };
+    return { all, rail, air, car, ...(walk > 0 ? { walk } : {}), places: places.sort((a, b) => b.all - a.all), zones: zones.sort((a, b) => b.all - a.all) };
   };
   const every = CROSS_KINDS.map((_, i) => i);
-  // the filter's far end for each shown purpose: its kinds' outings alone (school counts university)
   const byPurpose = new Map<PurposeKey, { starts: PlaceFlows; ends: PlaceFlows }>();
-  for (const key of new Set(CROSS_KINDS.map((k) => shownKey(EVERYDAY_KEYS[k])))) {
+  for (const key of new Set<PurposeKey>(["longer", ...CROSS_KINDS.map((k) => shownKey(EVERYDAY_KEYS[k]))])) {
     const ks = every.filter((i) => shownKey(EVERYDAY_KEYS[CROSS_KINDS[i]]) === key);
-    const starts = flows(0, false, ks), ends = flows(1, false, ks);
+    const starts = flows(0, key, ks), ends = flows(1, key, ks);
     if (starts.all > 0 || ends.all > 0) byPurpose.set(key, { starts, ends });
   }
-  return { starts: flows(0, true, every), ends: flows(1, true, every), matched: v[0], byPurpose };
+  return { starts: flows(0, "all", every), ends: flows(1, "all", every), matched: v[0], byPurpose };
 }
 
 /** A station's longer-trip rail riders (game/demand.ts `IntercityStation`, T-118) from each member
@@ -194,7 +193,7 @@ export function stationFlows(answers: (Float64Array | null)[], ctx: SumsCtx): Pi
       const r = r0 + w * z, c = v![r + 4 + dir];
       if (c > 0) zones.push({ ...marketToWorld(v![r + 1], v![r + 2]), place: v![r + 3], gid: v![r], all: c, rail: c });
     }
-    return { all: rail, rail, air: 0, car: 0, elsewhere: 0, places: places.sort((a, b) => b.all - a.all), zones: zones.sort((a, b) => b.all - a.all) };
+    return { all: rail, rail, air: 0, car: 0, places: places.sort((a, b) => b.all - a.all), zones: zones.sort((a, b) => b.all - a.all) };
   };
   return { starts: flows(0), ends: flows(1) };
 }
@@ -274,7 +273,7 @@ export function flowsBody(p: Float32Array, purposeParts: PurposePart[]): Omit<Fl
 // ---------------------------------------------------------------- the views of each kind of day (T-1208)
 
 /** The parts of a period's result (`FromDemand` "result") the day views read. */
-export type DayResult = Pick<Extract<FromDemand, { kind: "result" }>, "summary" | "citySummary" | "cityParts" | "intercitySummary" | "intercityParts" | "corridorKey" | "corridorShares" | "corridorRail" | "elsewhere" | "everydayPlaces" | "seg" | "board" | "alight" | "arrive" | "loadOfCrush" | "fareX" | "baseX" | "xferIn" | "parts" | "fareSense"> & { corridorDay?: [number, number] };
+export type DayResult = Pick<Extract<FromDemand, { kind: "result" }>, "summary" | "citySummary" | "cityParts" | "intercitySummary" | "intercityParts" | "corridorKey" | "corridorShares" | "corridorRail" | "everydayPlaces" | "seg" | "board" | "alight" | "arrive" | "loadOfCrush" | "fareX" | "baseX" | "xferIn" | "parts" | "fareSense"> & { corridorDay?: [number, number] };
 type PeriodResult = Extract<FromDemand, { kind: "result" }>;
 /**
  * T-1543: one period's result from its parts (`result.part`, one from each solving worker, a part
@@ -386,7 +385,6 @@ export function addParts(parts: readonly PeriodResult[], order?: ReadonlyMap<Cit
     corridorBook: market.corridorBook,
     corridorShares: market.corridorShares,
     corridorRail: market.corridorRail,
-    elsewhere: market.elsewhere,
     everydayPlaces: market.everydayPlaces,
     seg: sum((r) => r.seg, (e) => e.seg)!,
     board,
@@ -406,8 +404,8 @@ export function addParts(parts: readonly PeriodResult[], order?: ReadonlyMap<Cit
 /** A result's fields `DayResult` names, without the rest (the corridor table and modes are large and
  * read elsewhere). */
 export function dayResultOf(r: DayResult): DayResult {
-  const { summary, citySummary, cityParts, intercitySummary, intercityParts, corridorKey, corridorShares, corridorRail, elsewhere, everydayPlaces, seg, board, alight, arrive, loadOfCrush, fareX, baseX, xferIn, parts, fareSense } = r;
-  return { summary, citySummary, cityParts, intercitySummary, intercityParts, corridorKey, corridorShares, corridorRail, elsewhere, everydayPlaces, seg, board, alight, arrive, loadOfCrush, fareX, baseX, xferIn, parts, fareSense };
+  const { summary, citySummary, cityParts, intercitySummary, intercityParts, corridorKey, corridorShares, corridorRail, everydayPlaces, seg, board, alight, arrive, loadOfCrush, fareX, baseX, xferIn, parts, fareSense } = r;
+  return { summary, citySummary, cityParts, intercitySummary, intercityParts, corridorKey, corridorShares, corridorRail, everydayPlaces, seg, board, alight, arrive, loadOfCrush, fareX, baseX, xferIn, parts, fareSense };
 }
 
 /** What a solve's views are worked out from: its version, the round published and whether it is
@@ -424,7 +422,6 @@ export interface DayInput {
   dayTable: number[];
   peakHourFactor: number[];
   solved: CityId[];
-  places: number;
   days: DemandDay[];
   noCorridors: boolean;
 }
@@ -615,7 +612,6 @@ function dayResult(dayTable: ArrayLike<number>, r: DayResult, q: number, day: De
   const fl = factor("longer"), fw = factor("work");
   const intercitySummary = summaryOnDay(r.intercitySummary, r.intercityParts ?? [], PURPOSE_KEYS, factor);
   const intercityParts = r.intercityParts?.map((v, i) => v * factor(PURPOSE_KEYS[i >> 2]));
-  const elsewhere = r.elsewhere?.map((v) => v * fl);
   const everydayPlaces = r.everydayPlaces?.map((v, i, rows) => (i % 6 < 2 ? v : v * factor(PURPOSE_KEYS[rows[i - (i % 6) + 1]])));
   const summary = r.summary.slice();
   summary[1] = summary[2] = summary[3] = 0;
@@ -625,7 +621,7 @@ function dayResult(dayTable: ArrayLike<number>, r: DayResult, q: number, day: De
   const by = (day: number, raw: number) => (raw > 0 ? day / raw : 1);
   const fareSense = r.fareSense && [r.fareSense[0] * by(railOf(citySummary), railOf(r.citySummary)), r.fareSense[1] * by(intercitySummary[2] ?? 0, r.intercitySummary[2] ?? 0), r.fareSense[2], r.fareSense[3]] as [number, number, number, number];
   // the corridors keep the weekday's numbers and their factors, applied as `dayCorridors` adds them (T-789)
-  return { ...r, fareSense, seg, board, alight, arrive, loadOfCrush, fareX, baseX, citySummary, intercitySummary, intercityParts, corridorDay: [fl, fw], elsewhere, everydayPlaces, summary, parts: { keys: p.keys, seg: ps, board: pb, alight: pa } };
+  return { ...r, fareSense, seg, board, alight, arrive, loadOfCrush, fareX, baseX, citySummary, intercitySummary, intercityParts, corridorDay: [fl, fw], everydayPlaces, summary, parts: { keys: p.keys, seg: ps, board: pb, alight: pa } };
 }
 
 /**
@@ -757,13 +753,11 @@ function dayViewsOf(input: DayInput, day: DemandDay, res: DayResult[]): DayViews
   }));
   // the regional layer between places: longer trips and (T-276) commutes between zones together
   let interTrips = 0, interRail = 0, commuteTrips = 0, commuteRail = 0;
-  const elsewhere = Array.from({ length: input.places }, () => 0);
   // T-3503: each place's everyday outings across a zone line: legs, rail legs, walking legs, (T-2216) legs with no way
   const everydayAt = new Map<number, [number, number, number, number]>();
   for (const r of res) {
     interTrips += r.intercitySummary[1] ?? 0; interRail += r.intercitySummary[2] ?? 0;
     commuteTrips += r.intercityParts?.[0] ?? 0; commuteRail += r.intercityParts?.[1] ?? 0;
-    r.elsewhere?.forEach((v, p) => { if (p < elsewhere.length) elsewhere[p] += v; });
     const e = r.everydayPlaces ?? [];
     for (let i = 0; i < e.length; i += 6) {
       const t = everydayAt.get(e[i]) ?? everydayAt.set(e[i], [0, 0, 0, 0]).get(e[i])!;
@@ -777,7 +771,7 @@ function dayViewsOf(input: DayInput, day: DemandDay, res: DayResult[]): DayViews
     const reach = (i: number, j: number) => { const d = sum(i); return d < 0 ? res.reduce((a, r) => a + r.fareSense![i] * (r.fareSense![j] ?? 1), 0) / d : 1; };
     network.fareSense = { local: sum(0), market: sum(1), localReach: reach(0, 2), marketReach: reach(1, 3), marketRail: interRail };
   }
-  return { view: network, cities, intercity: { version: input.version, round: input.round, tripsPerDay: interTrips, railTripsPerDay: interRail, commuteTripsPerDay: commuteTrips, commuteRailPerDay: commuteRail, corridors: input.noCorridors ? null : dayCorridors(res), elsewhere, everyday } };
+  return { view: network, cities, intercity: { version: input.version, round: input.round, tripsPerDay: interTrips, railTripsPerDay: interRail, commuteTripsPerDay: commuteTrips, commuteRailPerDay: commuteRail, corridors: input.noCorridors ? null : dayCorridors(res), everyday } };
 }
 
 /** T-260: each asked kind of day's views: the weekday is the solve itself; a weekend is worked out

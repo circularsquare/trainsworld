@@ -3,8 +3,11 @@
 // unanswered edit or read and the last hour of trips (main.ts registers its client), the demand pool's
 // newest solve and downloads, and how long the page has been open. Plain English, for Anita and agents.
 
-import { demandDiagnosis } from "../workers/demandClient";
+import { coresRunning, demandDiagnosis } from "../workers/demandClient";
+import { lighter } from "./lighter";
 import { loadStepNow } from "./loading";
+import { budgetGB, gbText, liveGB } from "./memoryEstimate";
+import { display, marketOff, tool } from "./ui";
 
 let clockLine: () => string = () => "";
 export function setClockDiagnosis(f: () => string) { clockLine = f; }
@@ -24,6 +27,19 @@ if (typeof window !== "undefined") {
 }
 const pageErrorLine = () => (pageError ? `${pageError.slice(0, 300)}, ${Math.round((performance.now() - pageErrorAt) / 1000)} s ago` : ""); // i18n-ignore
 
+/** T-7649: what the page is running, for the line kept when its graphics are lost (loading.ts `onGraphicsLoss`); `drawn`:
+ * the pixel ratio the map is drawn at. Only what app/public/privacy.html names goes in: not the screen's own ratio. */
+export function runningLine(drawn: number, antialias: boolean): string {
+  const gb = liveGB();
+  return [
+    `workers ${coresRunning() ?? "none"}, picked ${display.peek().cores ?? "auto"}`, // i18n-ignore
+    `about ${gb === null ? "?" : gbText(gb)} of ${gbText(budgetGB())} GB`, // i18n-ignore
+    `intercity ${marketOff() ? "off" : "on"}, step ${lighter().step}`, // i18n-ignore
+    `drawn at ratio ${Math.round(drawn * 100) / 100}, antialiasing ${antialias ? "on" : "off"}`, // i18n-ignore
+    `tool ${tool.peek() === "select" ? "none" : tool.peek()}`, // i18n-ignore
+  ].join("; ");
+}
+
 /** One block of text, at most `max` characters; never throws */
 export function stateReport(max = 1500): string {
   const part = (name: string, f: () => string) => {
@@ -34,6 +50,7 @@ export function stateReport(max = 1500): string {
     part("clock", clockLine),
     // T-4072: a game load still in hand: its last step, so a load that never ends says where
     part("load", loadStepNow),
+    part("lighter", () => (lighter().step ? `step ${lighter().step}` : "")), // i18n-ignore
     part("page error", pageErrorLine), // i18n-ignore
     part("demand", demandDiagnosis),
   ].filter(Boolean).join("\n").slice(0, max);

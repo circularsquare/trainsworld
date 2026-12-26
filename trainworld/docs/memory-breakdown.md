@@ -19,9 +19,9 @@ waits for the load's final, and reads:
   and in its cache (`graphics`), and with `--snap` the page's and clock worker's heap snapshot summaries: biggest
   constructors and who holds the ArrayBuffer bytes (`lib/heapsnap.mjs`);
 - **after pan**: the same after flying across 6 cities (`--pan na|asia`) and back;
-- with `--edit`, whether a train count edit's solve asks for the figures on screen (`ShownStore`, below).
+- with `--edit`, the same 20 s into a train count edit, without the forced collection.
 
-The T-5382 scorecard is a focus city alone against the same city inside a big save:
+The two players' saves are `typical` and `big`. The T-5382 scorecard is a focus city alone against the same city inside a big save:
 
     node trainworld/checks/memory-breakdown.mjs nyc --focus nyc --pan na --snap --label nyc-alone
     node trainworld/checks/memory-breakdown.mjs na --focus nyc --pan na --snap --edit --label na-nyc
@@ -41,7 +41,7 @@ difference. `compare` prints every bucket at each stage and the MB above the cit
 | Bucket | What it is | Grows with | Big save (Asia / North America, 1 solving worker, final + 30 s) |
 |---|---|---|---|
 | Solving worker WASM | every reached zone (fine or coarse), the market packs and corridor table, the network's set-up, its periods | zones reached, market packs, stops x samples | 1,489 (1,232 in use) / 1,325 (1,144) (T-3917) |
-| Aux worker WASM | a commute copy of every open zone, fine (bubbles' cells and modes), zones open bare | zones open | 225 / 385 (T-3917) |
+| Aux worker WASM | a commute copy of the zones on or near screen or selected, fine (bubbles' cells and modes), zones open bare | zones near screen | 225 / 385 (T-3917) |
 | Clock worker | the world: track model (WASM), lines, timetables, trains, ledgers, packed outlines copy | stations, track, trains, game days | JS 124 + buffers 168 + WASM 289 = 581 / 116 + 196 + 257 = 569 (T-3917) |
 | Page JS + ArrayBuffers | UI state, drawn network, results and bubble sums, outlines, corridor table | network, zones shown, results | 202 + 260 / 158 + 257 at load; 284 + 933 (up to 1,215) / 227 + 686 after 15 min (T-3917) |
 | GPU process | MapLibre's and the overlay's textures and buffers | tiles cached while flying, canvases | 426 -> 1,030 / 439 -> 1,019 over 15 min (T-3917) |
@@ -63,7 +63,7 @@ heap at the peak. WASM never shrinks (T-3472): 400-470 MB of Asia's sits empty o
 costs a whole re-solve (T-3492). Under the split pool (`?split`, on by default) each solving worker holds only its
 zones and the market's holder (T-3373 B), so this is per worker, not per pool.
 
-**Aux worker.** It opens every zone the solves cover, fine, with no everyday layer and no market (`demandWorkerPacks.ts`
+**Aux worker.** It opens the zones on or near screen or selected (`auxWanted`), fine, with no everyday layer and no market (`demandWorkerPacks.ts`
 `aux`), plus the zones open bare. It is never busy, so it answers the questions that need no period's result.
 Its consumers (all `demandQueries.ts`, worker `auxAt`):
 - `cityCells` (a zone's cell positions; the page keeps them per zone and frame): commuter bubbles for the zone in view
@@ -93,7 +93,7 @@ still held 0.37-0.41 GB more buffers than at load after 15 minutes (T-3917); `--
 (below): about 1,500 chained buffers and the track and sample tables.
 
 **GPU process and MapLibre.** MapLibre 6.13.0 (`app/package.json` `^6.13.0`). The map is made in `map/mapView.ts`
-`createMap` with no `maxTileCacheSize` or `maxTileCacheZoomLevels`, so MapLibre's defaults apply: each source keeps up
+`createMap` with `maxTileCacheSize` from `map/tileCache.ts` (below). By MapLibre's default each source would keep up
 to (tiles across + 1) x (tiles down + 1) x 5 tiles out of view (`TileManager.updateCacheSize`), 60 for a 512 px
 vector source at 1400 x 900, 100 at 1920 x 1080, 175 for a 256 px raster source at 1400 x 900. Every source has its
 own cache, the GeoJSON ones included, and a cached tile keeps its GPU buffers. Only `video.tsx` touches it (it raises
@@ -101,7 +101,7 @@ the private `_maxTileCacheZoomLevels` to 40 for recording). The GPU process grew
 between cities (T-3917); on a phone after five jumps 12-13 tiles were cached a source (T-3497).
 
 **Other workers.** The app's own: `clock`, `demand` (solving, aux; and the focus pool's while it runs), `demandSums`,
-`commuters`, `shade`, `focusShade`, `outlineTopo`, `demFlat`, `realRoute` (track and street snapping), `ferryWater`,
+`commuters`, `shadeMesh`, `outlineTopo`, `demFlat`, `realRoute` (track and street snapping), `ferryWater`,
 `countryNear`, `placeSearch`, `diagram`, `gzip`, `cacheWrite`, `freezeTrace`; plus MapLibre's workers, which parse
 vector tiles and hold every GeoJSON source's data and index. MapLibre's worker held up to 90 MB committed after the
 basemap's tiles parsed, collected late (T-2802). The harness lists every worker by file.
@@ -114,26 +114,18 @@ the memory-infra table below shows `malloc` and the partitions moving most.
 
 ## Code facts the T-5382 stages stand on
 
-- **`snapOn()` is false by default** (`demandClientSolve.ts` `snapOn`): it needs `!this.h.holding`, and the client
-  makes a `Holding` whenever `SPLIT === "plan"` (`exactSum.ts`: the default unless `?split=0`),
-  except a phone's one-worker pool, where `smallDevice()` turns it off instead. So no solve carries `snap`, no worker
-  sends `shown`, and `ShownStore` stays empty on every default pool; the T-4220 edit aside finds no snapshot and does
-  nothing (`demandAside.ts`, `asideNothing`). The worker side is shaped for the period split too: a local result's
-  copy of touched populations is taken only when the worker holds some periods, not all
-  (`demandWorkerSolve.ts`, `mine.length < PERIODS.length`), and the store keeps one worker's `zones` and
-  `marketZones` (the newest), not the union a split pool's holders would send. Stage 3 reusing the store needs these
-  three changed for holders that each send their own zones for every period. `--edit` shows it live (`lastSolve.snap`,
-  `demand.shownBytes`).
-- **MapLibre's tile cache** is the default above; Stage 2 sets `maxTileCacheSize` (and if wanted
-  `maxTileCacheZoomLevels`) in `createMap`'s options, both public 6.13 map options.
+- **No store of the figures on screen**: `ShownStore`, which Stage 3 would have reused, is deleted (T-7656). It stayed
+  empty on every default pool; git keeps it at b35c2121f (`demandShown.ts`). It was made for workers that each hold every
+  zone, so a new one needs each holder to send its own zones.
+- **MapLibre's tile cache** was the default above until Stage 2 set `maxTileCacheSize` in `createMap`'s options.
   *Stage 2 done:* `map/tileCache.ts`; Settings' Map tile cache (8-60 tiles per source, Auto 12 on a
   `smallDevice()`, else 28) sets `maxTileCacheSize` at creation and live on the map and each source's
   `tileManagers` entry (private fields, as video.tsx's); video recording lifts it. `demFlat`'s terrain
   PNG cache is 5 x that count (was 400).
 - **The aux worker's consumers** are the list above; none needs a zone off screen.
-  *Stage 1 done:* `demandClient.ts` (`holdersOf`/`holds` solving holders only; `auxFetching`/`auxOpen`/`onAuxOpen`),
+  *Stage 1 done:* `demandClient.ts` (`solvingHolders` solving holders only; `auxFetching`/`auxOpen`/`onAuxOpen`),
   `demandClientPacks.ts` (`auxWanted`/`auxKeepSet`/`ensureAux`/`fetchAux`/`whenAuxOpen`/`closeAux`, swept with
-  `CLOSE_MS` 60 s and `KEEP_SPARE` 2), `demandWorkerPlan.ts` (`setupAuxCity` from `auxJobs` kept to `KEEP_VERSIONS`)
+  `CLOSE_MS` 60 s and `KEEP_SPARE` 2), `demandWorkerPlan.ts` (`setupAuxCity` from `auxJobs`, kept by `pruneVersions`: the newest 6 and those on screen)
   and `demandWorkerQuery.ts` (lazy `cellModes` subzone setup on demand); `auxShared` (phones) unchanged.
 
 ## Recommendations for T-5382
@@ -153,8 +145,7 @@ decisions above:
    Approved, audit first.
 3. **Stage 3-5, ghosting, an opt-in setting** (solving WASM +623 / +357, plus the aux and focus pool): with it on, a
    save opens showing the previous session's distant figures, then refreshes a city at a time (everything after a
-   game update). Off, the game behaves as today. Needs the `ShownStore` changes above first (measured: store empty on
-   both big saves). This is what moves the target: the solving WASM and the load peak (+2.1 / +1.5 GB) are the largest
+   game update). Off, the game behaves as today. Needs a store of the figures on screen first (above). This is what moves the target: the solving WASM and the load peak (+2.1 / +1.5 GB) are the largest
    pieces, and nothing else in the table is as large and as removable.
 4. **Stage 6 targets**, now with holders, in order: (a) the clock's continent-wide tables: +378 / +322 settled, +535 /
    +362 after a flight, of which the 0.23-0.27 GB track WASM is the world itself; the removable part is the cached
@@ -267,12 +258,6 @@ Who holds the buffers (holder path = ArrayBuffer <- typed array <- property <- o
 - The page's `backing` in the context table (431 NA, 649 Asia after the flight) is far above what its snapshot reaches
   (253, 362): 178 and 287 MB of ArrayBuffer memory the snapshot cannot attribute, an open question for Stage 6.
 
-### Live check of the `snapOn()` finding
-
-`--edit` on both big saves: `holding` true (split pool), `curSnap` false, `lastSolve.snap` false, `ShownStore`
-`shownBytes` 0, at settled, after pan and 20 s into a train count edit (NA 363 zones open, Asia 388). So the code finding
-above holds on a real big game: no solve carries `snap` and the store never fills.
-
 ### Anita's product decisions (2026-12-04, `notes/T-5382-plan.md`)
 
 Run the full measurement and keep this doc (done); Stages 1 and 2 approved if audited to make sense; ghosting
@@ -306,6 +291,7 @@ Once an edit replaces a network, a demand result or an edge map, only what is st
 
 | Cache | File and symbol | Cap / eviction | Owner | Check together with |
 |---|---|---|---|---|
+| Last demand bubble colours by city and purpose filter | `game/cityBubbles.ts` `LastBubbles` | oldest first past `LAST_BYTES` = 32 MB of arrays, cleared on game change. Per cell, 32 bytes per distinct set of legs by mode (latest and any still needed by a saved split), plus 12 bytes per end with a purpose split | Main | `map/commuterView.ts` visible bubbles and Total sums |
 | MapLibre out-of-view tiles, per source | `map/tileCache.ts` `applyTileCache`, `tileCacheSize`; `map/mapView.ts` effect on `display.tileCache`; slider in `ui/SettingsTab.tsx` | the player's pick 8-60 tiles per source, step 4 (`TILE_CACHE_MIN/MAX/STEP`); Auto 12 on `smallDevice()`, else 28 (`tileCacheAuto`); `unboundTileCache` lifts it while `video.tsx` records | GPU (buffers) + Native (parsed tiles) | `demFlat` `tileBytes` (sized from the same count), MapLibre workers' GeoJSON data, `terrain-dem` |
 | Terrain PNG bytes | `map/demFlat.ts` `tileBytes`, `demBytes` | LRU by re-insertion; `tileCacheSize() * BYTES_PER_TILE` (5) entries | Main (page ArrayBuffers) | MapLibre tile cache above; `dem@rE` decoded copies |
 | Flattened DEM bitmaps | `map/demFlat.ts` (`ImageBitmap` from `workers/demFlat.worker.ts`) | none kept: a cancelled tile's bitmap is closed (`signal.aborted` -> `bitmap?.close()`), the worker's OffscreenCanvas leak was fixed in T-5382 6a | Main / Other worker (demFlat) | `tileBytes`, MapLibre `terrain-dem` cache |
@@ -316,7 +302,7 @@ Once an edit replaces a network, a demand result or an edge map, only what is st
 | Bus and rail road routing | `map/busRoads.ts` `BusRoads`: `tiles`, `legs`, `snaps` | `legs` cleared past 300, `snaps` past 400, all cleared on a graph reset; `MAX_TILES` 100 caps a leg's length, not the cache | Main | `RoadFeed`, `ferryWater` |
 | Ferry water | `workers/ferryWater.worker.ts` `tiles`, `rasters`, `legs`, `assembled` | `KEEP_TILES` 160, `KEEP_RASTERS` 12, `KEEP_LEGS` 200 | Other worker | `clockGround` `waterFetches`, `ferry/ferryWater.ts` (page side) |
 | Band memo | `map/lineBands.ts` `BandMemo` (`memo`): each sample's ribbon in typed columns (`RibbonPool`, `ShapePool`, `DepPool`, T-4310) | replaced when the network's bands are rebuilt (past 400 changed edges, the pools start again); interned ids never renumber while it lasts | Clock | `map/ribbonSlots.ts` `SlotState` (the lines' slots and Traffic ribbons) |
-| Demand worker zone and market state | `workers/demandWorkerState.ts` `cities`, `everyday`, `marketParts`, `sumsByRound`, `cityOn`, `auxJobs`; `capRatio` | by open zones (solving holders hold their assigned zones; dedicated aux holds only near-screen + bare zones, swept after `CLOSE_MS` 60 s, `KEEP_SPARE` 2); `auxJobs` capped at `KEEP_VERSIONS` (6); `capRatio` drops its oldest past 32 | Solving / Aux | `demandWorkerPacks.ts` `reopenLater`, `spareParts`; `snapOn()` and `ShownStore` (empty by default) |
+| Demand worker zone and market state | `workers/demandWorkerState.ts` `cities`, `everyday`, `marketParts`, `sumsByRound`, `cityOn`, `auxJobs`; `demandWorkerNet.ts` `capRatio`, `marketOn`, `sharedMkt`, `sharedTrail` (`Kept`) | by open zones, never an inactive city (T-7505) (solving holders hold their assigned zones; dedicated aux holds only near-screen + bare zones, swept after `CLOSE_MS` 60 s, `KEEP_SPARE` 2); `auxJobs` capped at the newest 6 and those on screen (`pruneVersions`); `capRatio` drops its oldest past 32 and those of clusters nothing holds as each solve starts; each figure in a `Kept` holds its network's lines and stops, and a copy on the network in hand until the next solve | Solving / Aux | `demandWorkerPacks.ts` `reopenLater`, `spareParts` |
 
 ### Past memory fixes and regressions
 
@@ -335,7 +321,7 @@ Newest last; MB are what the task recorded, not re-measured here. Where a row ha
 | 2026-12-21 | T-7397 | what an edit replaces is let go: replaced solves, the click grids' older networks, the marks' older results, the clock worker's edge maps | see `notes/T-7397.md` | page buffers over 12 minutes of play on a 5,884-station save: +158 -> +62 MB; the clock worker's share not measured |
 | 2026-12-22 | T-7423 | older trip results and replaced solves' networks: the money, achievement and station figures' keys, the lines list's kept rows, the zoomed-out station layer | see `notes/T-7423.md` | New York save, two edits with the panels opened: 1 of 26 results' figures still held, and only the current network; MB not measured |
 
-Measuring this again: `node trainworld/tools/perf_bench.mjs run <dist> --label L --saves nyc --pan na` records settled and
+Measuring this again: `node trainworld/tools/perf_bench.mjs run <dist> --label L --saves typical --pan asia` records settled and
 after-pan MB by bucket (GPU, page, clock, solving, aux, native) in `notes/perf-ledger.jsonl`; `perf_bench.mjs trend`
 prints them by release, and a big save against its city alone when both were run (`na-nyc` / `nyc-alone`,
 `asia-tyo` / `tyo-alone`). The bench's buckets are Windows private bytes of a production build, so they sit below

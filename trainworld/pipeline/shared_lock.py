@@ -20,7 +20,9 @@ use, always taken in this order when nested:
     batch-<batch>   held by a run for its life: its claimed rows are live while it is held
     sea             osm_water's coastline FlatGeobuf, while one process makes it from the zip
     wikidata-cache  data/raw/tier0/wikidata_students.json and wikidata_parents.json, read, merged and written (T-3217)
+    overpass        realnet query, from checking for a slot through the final response
     rebuildq        notes/rebuildq.json and data/work/rebuildq/state.json (tools/rebuildq.py); rebuildq-runner: held by its one runner
+    master-tests    data/work/master-tests.json (tools/master_tests.py)
     sim-cache       %TEMP%/tw-sim-cache/<tree-id>/ creation and pruning (simbin.freeze_sim, T-6175)
 """
 import contextlib
@@ -143,6 +145,14 @@ def is_held(name, root=None):
         return True
     finally:
         os.close(fd)
+
+
+def live_locks(root=None):
+    """[(name, who_dict)] for every lock currently held under `root`, sorted by name."""
+    d = _dir(root)
+    if not d.is_dir():
+        return []
+    return [(p.stem, who(p.stem, root=root) or {}) for p in sorted(d.glob("*.lock")) if is_held(p.stem, root=root)]
 
 
 _NO_POSIX_RENAME = {1, 50, 87}  # ERROR_INVALID_FUNCTION, ERROR_NOT_SUPPORTED, ERROR_INVALID_PARAMETER: the volume lacks the flag

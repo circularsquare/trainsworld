@@ -12,7 +12,7 @@ Logs, check outputs and images go in `../artifacts/trainworld/` (from the maps r
 ## Named runs
 
 From trainworld, use `python -I pipeline/world_run.py rebuild T-5548 JP,seo`.
-The queue gives these commands `locks: own` and `backup: false`.
+The queue gives these commands `locks: own` and `backup: true`.
 
 - `build TASK PLACES` builds planned and shipped rows, gates built rows and intact
   parked packs, and leaves gated rows ready for a later solve. Shipped rows reset
@@ -37,7 +37,9 @@ Retry the same job to reuse passed units after a failure, including a market
 failure. A different job cannot reuse the stage. Named runs settle fit only for their countries. Freeze still checks publication worldwide.
 
 **Rules for any data run** (moved here from trainworld/CLAUDE.md, 2026-11-11):
-- Start it detached (a `.cmd` or `start` that outlives the session, log to a file) and write its batch id,
+- A task that uses, finds or rules out a source updates that country's cell in `docs/data-register.md`.
+- A build, join or solve is a rebuild queue job (`tools/rebuildq.py`). Start any other long run detached (a `.cmd` or
+  `start` that outlives the session, log to a file) and write its batch id,
   log path, liveness check and restart command into the task's notes before waiting. Before it, check the
   copy's `data`/`app` junctions and the paths it will write; after it, report `status`'s shipped and parked
   counts with causes (T-613).
@@ -88,8 +90,8 @@ to 7 and 11 of `docs/adding-a-city-by-hand.md` for it, with the gate (its sectio
     venv\Scripts\python.exe -I trainworld\pipeline\world_run.py status
 
 Use `rebuild T-123 ES` to build and solve in one batch. See [Named runs](#named-runs) for place
-selection and retries. To change origins, apply the `{id: [lon, lat]}` values from
-`checks/zone_new_origins.py --out` to the plan under the plan lock before rebuilding.
+selection and retries. To change planned rows' origins, run `checks/zone_new_origins.py <ids> --apply`; for a
+built row, apply its `--out` values (`{id: [lon, lat]}`) to the plan under the plan lock before rebuilding.
 
 `--jobs N` gives the run N slots (default 2, up to 12 on an overnight run Anita approves).
 Each build takes one slot and runs each step on one thread. A gate chunk uses up to two
@@ -108,9 +110,10 @@ the run prints, and reports as a note, every file where an external copy is not 
 tree (a change not yet committed). Run it in the background and wait once for the process.
 
 **Code stands still while a job runs.** Jobs run from the checkout, and landings that touch
-`pipeline/` (except `.md` and `run_commit.OUTPUTS`), `checks/` `.py` files,
-`checks/pack_gate_fleet.json` or `app/src/game/countryIncome.json` (compiled into the frozen
-`sim/` build via junction, `sim/src/demand/api.rs`) are refused while a job runs. A queue job with a live running process or a world run holding a
+`pipeline/` (except `.md` and `run_commit.OUTPUTS`), the files under `checks/` that jobs use
+(`JOB_CHECKS` in `tools/rebuildq.py`) or `app/src/game/countryIncome.json` (compiled into the frozen
+`sim/` build via junction, `sim/src/demand/api.rs`) are refused while a job runs, before the landing's checks start
+and again at the landing itself. A queue job with a live running process or a world run holding a
 `batch-*` lock waits out any landing already in progress before running steps.
 If a landing is refused, run `rebuildq.py pause` and finish again once the named work ends.
 
@@ -148,7 +151,7 @@ The newest freeze carries the old shipped pack until its replacement passes. Onl
 - **Zone rows** (whole-country cover, T-723, docs/zones.md 2): `world_plan.py zones --countries ES`
   (run through `world_run.py step world_plan zones ...`, which puts the pipeline on the path) writes
   a country's zone rows into the plan; then `build T-123 ES`. A zone row builds as
-  a metro row does, with `kind` "zone" and the zone curve. The free units are grouped by the merge
+  a metro row does, with `kind` "zone". The free units are grouped by the merge
   rule (T-1140, docs/zones.md 2): a zone under the floor (0.5M, or 100,000 over 100,000 km²; 1M in
   China and Taiwan) joins a neighbour that is its biggest travel partner or gets half as much
   travel as the biggest, else one keeping the joined zone compact (75% of its convex hull) and not across mountains (T-4687), partners
@@ -203,7 +206,8 @@ state's units, not geoBoundaries read afresh, T-1239); give a new country one wh
   only goes in the report's notes. Every network request a build makes (those, GHSL tiles,
   `build_city.fetch`, ArcGIS layers, Wikidata) goes through `netget.request`: a reset connection, a
   timeout, a 429 or a 5xx waits 5, 20, 60, 120 and 240 s and asks again, so a server's bad minute
-  costs seconds, not the row.
+  costs seconds, not the row. `netget.settle` puts a download in the cache: an empty file, or a `.zip` that
+  isn't one (an outage page), is deleted and stops the build.
 - **Rows** go in plan order, a region at a time: rows sharing a Geofabrik extract, chained. The
   region's extracts are downloaded (four tries) unless their caches or `.osm.pbf` are on disk, and
   read once into the caches (`osm_features`, inland water, roads, admin relations). Regions overlap
@@ -214,7 +218,9 @@ state's units, not geoBoundaries read afresh, T-1239); give a new country one wh
   or whose build inputs changed since `run.built_on`, T-5931) first loses the
   per-city caches named after its id, which an earlier row of that id or its old outline left (T-1743, T-891, T-2437):
   `data/raw/tier0/osm_jobs_<id>`, `osm_education_<id>`, `lsoa2021_bgc_<id>.json`, `data/raw/<id>/<id>_plan_setores.gpkg`, `osm_*_<id>.json.gz` (older ones `.json`) in
-  `data/raw/t142b` and `t196`, `data/work/<id>`'s outline, units and tier 0 signals. Then
+  `data/raw/t142b` and `t196`, Australia's `sa1_<id>_*.json`, Canada's `da_<id>_*.json` and `ct_<id>_*.json`, `data/work/<id>`'s
+  outline, units and tier 0 signals. A country module's own outline and unit files (`<id>_kreise.geojson` and the like) stay, and are
+  made again when they don't hold exactly the row's units (`row_caches.holds_units`). Then
   `build_city`, `pack_gate stations` (the gate's station and water-points files, `docs/adding-a-city-by-hand.md` 8, T-5931), `places`,
   `routes --keep-pbf`, `merge_cells` (which runs `read_pack`'s checks on its output before it
   replaces the pack, and fails the step otherwise; over several ids it keeps going past a failing pack and names every failed id), `everyday_rates`, each its own process
@@ -299,8 +305,7 @@ state's units, not geoBoundaries read afresh, T-1239); give a new country one wh
   parks: the rows stay `built`. Sampled rows all failing one way, 1 or 2 of them too, have the same check run on `mcu`, already
   shipped (`pack_gate.CONTROL_ZONE`, `GATE_CONTROL_ZONE`; T-5708): if it fails too, the gate ends with no verdict, a
   run fault; if it passes, 1 or 2 rows park. `checks/smoke.mjs` runs the same check on one small zone (`mcu`, Macau;
-  `SMOKE_ZONE`, `SMOKE_NO_ZONE`; `pack_gate.py <id> --browser-only` by hand, BASE the Vite), so run smoke after an app change
-  and before a world run.
+  `SMOKE_ZONE`, `SMOKE_NO_ZONE`; `pack_gate.py <id> --browser-only` by hand, BASE the Vite), so run smoke after an app change.
 
 ### Joint gravity, freeze and clean up
 
@@ -358,15 +363,17 @@ state's units, not geoBoundaries read afresh, T-1239); give a new country one wh
   It reuses land in `data/work/shape_cache/realm_land.pkl` until the realm list, land sources or code change
   (T-6502, estimated 35 seconds with land kept, about two minutes from scratch). A zone without a realm always shows.
   Next `zone_outlines.py` writes `data/packs/outlines.json`, the coarse outline of every registered zone with the sea
-  off its coast, and splits it by the newly assigned realms (T-800, T-1145). It uses the run's `--jobs` and keeps
-  sea work in `data/work/zone_outlines_cache` (T-1977, under a minute when a few zones changed).
-  Both steps warn on failure. A new zone without an outline waits for its pack to load.
+  off its coast and the realms' clear shapes for the map's shade (T-5907), and splits it by the newly assigned
+  realms (T-800, T-1145). It uses the run's `--jobs` and keeps sea work in `data/work/zone_outlines_cache` (T-1977,
+  about two minutes when a few zones changed). It writes nothing when a clear shape is invalid, and an app build
+  stops on an `outlines.json` without them (the game takes such a file as missing: every zone shows, with no realm shade). A new zone without an outline waits for its pack to load.
   For hairline spikes in boundaries run `boundary_spikes.py scan` (T-4722). Then `zone_aliases.py` rewrites
-  `app/src/game/zone-aliases.json`, the search aliases of every zone (T-836, seconds; the same
-  warning-only failure, so the new zones are found by their own name only until it is rerun), then
+  `app/src/game/zone-aliases.json`, the search aliases of every zone (T-836, seconds; until it has run, the new zones are found by their own name only), then
   `place_index.py` rewrites `data/packs/place-index/`, the world name index the search box finds far
-  towns with (T-4004, about 2 minutes; the same warning-only failure, so the new zones' towns are found
-  only near them until it is rerun).
+  towns with (T-4004, about 2 minutes; until it has run, the new zones' towns are found only near them).
+  A failure of any of these four (T-7660) is a report problem naming the command that runs it again: the later ones still
+  run and the freeze goes on with the old files, so freeze again after the rerun. After rerunning `realms.py`, rerun
+  `zone_outlines.py` too.
   Status `shipped`; a shipped row's build hand-offs (`data/work/<id>.cells.*`, `walk_zone.u8*`) are deleted
   then, since nothing reads them after (T-2554).
 - **A joint solve runs in a stage** (T-5933, `pipeline/solve_stage.py`): the snapshot, pre-solve rates, `merge_cells
@@ -575,11 +582,11 @@ root, overnight (its gate's rates program builds from sim/ once at its start; no
     venv\Scripts\python.exe -I trainworld\pipeline\world_run.py step light_pass run --jobs 10
 
 Detached, as any data run. It holds the `packs` lock throughout (no world_run gate or solve starts), claims
-its cores in cores.py, and runs in order: a hard-link backup of data/packs and data/built/res9 into
-`data/work/pre-T3244/`; `campus_outlines.py split` (each pack's universities and colleges with outlines,
-from the world bands `campus_outlines.py fetch` fetched beforehand, so a cache made before T-3214 gets
-outlines with no extract read); `wikidata_prefill.py` (200 ids a query, the bands' ids too, then
-`campus_pools.py build`, the world table each institution's count is shared over, T-3273); `merge_cells --through` with
+its cores in cores.py, and makes a hard-link backup of data/packs and data/built/res9 into
+`data/work/pre-T3244/`. Then `wikidata_prefill.py` reads registered packs' education caches and airport
+audits, queries Wikidata 200 ids at a time and builds the world table for sharing student counts
+(`campus_pools.py build`, T-3273). It lists packs missing education caches and skips them in the table.
+Every build with an extract fills its cache, including hand packs. Next comes `merge_cells --through` with
 `--keep-going`, "tier0 {id} --education --airports" on the packs whose airport audit names an airport and
 "--education" on the rest (`--airports-only`: "tier0 {id} --airports" on the first alone; `--with lon,seo,sha` adds
 hand-made tier 0 packs; `--through "tier0 {id} --everyday"` runs that step on every pack instead, the everyday destinations
@@ -747,13 +754,13 @@ sources. Each field comes from the row or a rule:
 - **Jobs blend**: the population share is ILO's modelled vulnerable employment share (World Bank
   `SL.EMP.VULN.ZS`, cached per country), held to 0.2-0.5; the other two shares move with it from
   tier 0's `JOB_BLEND` (population 0.2) to Mumbai's and Lagos's (0.2, 0.3, 0.5).
-- **Curve** borrowed (T-314); **work from home** the country's share in `work_from_home.json` (0 with no entry; docs/demand-worldwide.md "Work from home"); airports from Wikidata, O&D share 1; hospitals
+- **Commute reach** the country's in `borders.json`; **work from home** the country's share in `work_from_home.json` (0 with no entry; docs/demand-worldwide.md "Work from home"); airports from Wikidata, O&D share 1; hospitals
   and the land-use cap tier 0's defaults; **Latin place names** when most of the units' OSM names
   are not in Latin script.
 - **Country keys** (T-555): when the row names a `module`, that module's `plan_hooks(row)` returns
   the keys it supplies for any city in the country, put over the defaults above (a country outline
   also drops the Latin names rule, which reads osm_units' names). A key a module has for one city
-  only (a typed-in table, a survey, a fitted curve, an airport's judgement) stays out. A module
+  only (a typed-in table, a survey, an airport's judgement) stays out. A module
   without `plan_hooks` stops the config: add one, `{}` if nothing carries. The keys join on the
   config's first lookup in `CITIES` (`build_city.Cities`), since the modules import build_city.
   After the build, `everyday_rates.py` takes a planned pack's country from its row (via `plan_config.country_of`).
@@ -768,7 +775,11 @@ sources. Each field comes from the row or a rule:
   | canada | everyday destinations by census tract of work | any province |
   | mexico | population by urban AGEB and rural locality (census 2020), DENUE jobs and everyday destinations (SCIAN 46 + 81 errands, 71 + 72 leisure; errand share of jobs allowed up to 30%) | every Mexican row, zones too (T-2080, T-2081, T-2558) |
   | australia | population by 2021 census SA1 (ABS ArcGIS layer, no account) | every Australian row, zones too (T-1857) |
-  | china, india, korea, nigeria | none | |
+  | china | population by township | every mainland row, zones too |
+  | korea | the 2025 census by si, gun and gu (`admin_totals` config KR) | every Korean row |
+  | district_jobs | jobs and jobs_url only. Each district gets its share from `district_jobs.csv` of population times the World Bank employment rate per resident. Tier 0 spreads jobs within districts, including airport staff. `district_jobs.py check hon sin` compares live packs with this split. | Hong Kong and Singapore |
+  | admin_totals | census totals by unit (`country_rules.ADMIN_TOTALS_CONFIGS`) | rows of a country with an entry and no module of its own |
+  | india, nigeria | none | |
 
   A country outline is the plan's own units in the census's polygons, so it needs no cut along
   packs: the plan gives every unit to one metro.

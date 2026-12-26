@@ -6,10 +6,10 @@ import { around, zoneUnsettled } from "../game/zonePlace";
 import { footprintOf } from "./cityReach";
 import { BACK_DAY, DEMAND_DAYS, OUT_DAY, rushRun, type DemandDay } from "../game/days";
 import { display } from "../game/ui";
-import { lostCalculatingBefore } from "../map/graphicsInfo";
+import { lighter } from "../game/lighter";
 import type { WorkPart } from "../game/demand";
 import { periodsOfWorker } from "./demandPack";
-import { addressLimited, deviceGB, memBudget, mobileDevice, smallDevice } from "./deviceMemory";
+import { addressLimited, deviceGB, memBudget, smallDevice } from "./deviceMemory";
 import { PERIODS } from "../game/periods";
 import type { FromDemand, QueryKind, SplitPlan } from "./demandProtocol";
 import { SPLIT } from "./exactSum";
@@ -79,14 +79,14 @@ export function busiestShare(n: number, barrier: boolean): number {
  * T-3932: a count picked on Settings' Cores slider (`picked`, `coresPicked`) is the count instead.
  * `?demandWorkers=N` (1-5) overrides everything. The pool is built once, so the setting counts at
  * the next load. T-2867: a 32-bit browser gets 1 whatever the setting (in 32-bit Firefox New York
- * reaches its final with 1 and runs out of memory with 2, notes/T-2867.md). T-3072: a pool that lost workers
- * to running out of memory stays that size for the tab's session (`rememberedPoolCap`).
+ * reaches its final with 1 and runs out of memory with 2, notes/T-2867.md). T-7765: a save on a step
+ * runs at most the step's (game/lighter.ts).
  */
 export function poolSize(picked = coresPicked()): number {
   const q = workersAsked();
   if (q !== null) return q;
   if (addressLimited()) return 1;
-  return Math.min(picked ?? coresByRule(), rememberedPoolCap());
+  return Math.min(picked ?? coresByRule(), lighter().cores ?? Infinity);
 }
 /** T-3373: the solving workers a game whose workers each need `perWorker` bytes (WASM and JS) runs here: the
  * pool, less any past `SOLVING_SHARE` of the budget (`capPool`'s rule) */
@@ -129,10 +129,8 @@ export function coresMax(): number {
   return Math.max(1, Math.min(PERIODS.length, Math.floor((navigator.hardwareConcurrency || 4) / 2)));
 }
 /** T-3932: the count picked on the Cores slider (`display.cores`), within `coresMax`; null for Auto. Shared with
- * `CoresRow` so corrupted/out-of-range stored values always match what the pool runs. T-7628: Auto too on a phone that
- * lost the map's graphics while calculating trips: more workers take memory its graphics share. */
-export function coresPicked(raw: unknown = display.peek().cores, phone = mobileDevice()): number | null {
-  if (phone && lostCalculatingBefore) return null;
+ * `CoresRow` so corrupted/out-of-range stored values always match what the pool runs. */
+export function coresPicked(raw: unknown = display.peek().cores): number | null {
   return typeof raw === "number" && Number.isInteger(raw) && raw >= 1 ? Math.min(raw, coresMax()) : null;
 }
 
@@ -155,32 +153,6 @@ export function rememberCoresMem(key: string, rec: CoresMemRecord) {
     const keep = Object.entries(all).slice(-11);
     localStorage.setItem(LAST_CORES_MEM, JSON.stringify(Object.fromEntries([...keep, [key, rec]])));
   } catch { /* storage unavailable */ }
-}
-
-/** T-3072: the solving workers a worker's running out of memory left this tab with. Kept for the tab's
- * session (it survives the reload that "Play without intercity trips" does) and not for the browser:
- * what memory is free depends on what else is open, and a stale low count would slow the game for good. */
-const POOL_CAP_KEY = "anitabuilder-pool-cap";
-function rememberedPoolCap(): number {
-  try { const n = Number(sessionStorage.getItem(POOL_CAP_KEY)); return Number.isInteger(n) && n >= 1 ? n : Infinity; } catch { return Infinity; }
-}
-/** (T-3933: also a load that took the tab down with it, game/oomRetry.ts) */
-export function rememberPoolCap(n: number) {
-  forgetCapAtLeave = false;
-  try { sessionStorage.setItem(POOL_CAP_KEY, String(Math.min(n, rememberedPoolCap()))); } catch { /* storage blocked */ }
-}
-/** T-3932: the player moved the Cores slider: the next load runs their pick, and a load that runs out of memory on it
- * is opened again with fewer (T-3933) */
-export function forgetPoolCap() {
-  forgetCapAtLeave = false;
-  try { sessionStorage.removeItem(POOL_CAP_KEY); } catch { /* storage blocked */ }
-}
-/** The slider moved while a game runs, whose pool still reads the cap: forget it when the page goes (a refresh or
- * another slot), unless a load that ran out of memory has set a cap since. */
-let forgetCapAtLeave = false;
-export function forgetPoolCapAtLeave() {
-  if (!forgetCapAtLeave) addEventListener("pagehide", () => { if (forgetCapAtLeave) forgetPoolCap(); });
-  forgetCapAtLeave = true;
 }
 
 /** T-3932: the Cores slider's estimates for `n` solving workers in the game in hand (`DemandClient.coresEstimate`):
@@ -314,15 +286,11 @@ export interface Solve {
   /** T-2188: the idle refresh, a whole solve of the network shown: quiet (no status, no clock cap) until an edit
    * waits on it (`shown`); the zones its lead worker solves (`plan.solving`), for the status once shown */
   refresh?: { shown: boolean; solving?: CityId[] };
-  /** T-4265: the zones its lead worker's plan solves: no worker holds their figures on screen past their clusters' set-up */
-  solving?: Set<CityId>;
   /** T-1790: local cluster results shown so far, and (T-1734) when the first was */
   localShown?: number;
   localShownAt?: number;
   /** solved with the round barrier (estimates by round); else after an edit, counted by stage */
   barrier?: boolean;
-  /** T-4220: its solving workers were asked for the figures on screen (`snap`), which a side job is planned against */
-  snap?: boolean;
   /** T-1734: networks held back while it ran, and when the first came */
   heldFrom?: number;
   /** T-3616: when the first of the edits' solves this one follows on from without a whole solve started between
@@ -490,8 +458,8 @@ export function serviceFromSnapshot(s: NetworkSnapshot): Service {
  * (stations built, then the line, a few seconds apart): until it starts, the next edit is solved locally too */
 export const EDIT_SETTLE_MS = 8000;
 /** T-2188: a city edit's solve ends at its local result, so figures drift a little edit by edit (the untouched cities
- * and the market keep their loads): this long after the last edit or level change, with a local result shown and no whole solve
- * of it since, the network is solved whole again, quietly (`refresh`). Its whole solve takes 3-5 minutes on a big
+ * and the market keep their loads): this long after the last edit or the end of its solve, with a local result shown and no whole
+ * solve of it since, or zones waiting to go coarse (T-7621), the network is solved whole again, quietly (`refresh`). Its whole solve takes 3-5 minutes on a big
  * connected save, and an edit made during it waits as for any whole solve (T-3925), so it waits for a real pause in
  * building rather than the next few seconds (notes/T-2188.md) */
 export const REFRESH_IDLE_MS = 120_000;
@@ -500,8 +468,8 @@ export const REFRESH_IDLE_MS = 120_000;
  * solve's final (T-1734), so a local solve slower than this (all of Japan's, about 2 minutes) never restarts */
 export const LOCAL_CHAIN_MS = 60000;
 /** T-3616: for this long after an edit's solve is sent, a network held behind its local solve is taken to go at
- * the local result: no zone is solved aside (T-2605) and the time left counts no second solve (T-3599); a slow
- * local solve gets both after it, so all of Japan's aside starts at most this much later */
+ * the local result: the zone in view is not refined aside (T-2605) and the time left counts no second solve (T-3599);
+ * a slow local solve (all of Japan's) gets both after it */
 export const HOLD_QUIET_MS = 10000;
 /** T-3925: a newer network stops an edit's whole solve and starts again while under this share of it has run (by
  * the time left, `unitsLeft`), and the edits solved one after another without a final began less than one such solve

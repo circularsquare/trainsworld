@@ -27,8 +27,7 @@ The rules behind these tools (geometry, levels, stations, costs, edits) are in
   switch here: Settings > Show > Terrain is the one ([ui-map.md](ui-map.md)) [T-1394, T-2282].
   The tool letters work from any tab and open the Build tab; the key of the tool already on does
   nothing. Each button shows its key. Three more letter keys work from any tab [T-670, `ACTION_KEYS` in
-  `ui/toolKeys.ts`]: C constructs all blueprints (the same as "Construct blueprints" below, nothing when
-  there is nothing to build), N makes a new line and S starts or finishes editing the selected line's
+  `ui/toolKeys.ts`]: C presses Construct on the selection bar when shown, otherwise Construct blueprints [T-6172], N makes a new line and S starts or finishes editing the selected line's
   stops; none fires while a text field has focus or a question is open. Full key list: Keys and focus in
   [ui-panels.md](ui-panels.md#keys-and-focus). There is no button for plain selecting: clicking the active tool again,
   leaving it with Esc or the descriptor's cross returns to selecting. The trip tool (key T) is in
@@ -114,18 +113,14 @@ the map's other controls', and the level buttons' numbers 15 px (also in the pho
   -5, -4, +4 and +5 have no key, T-3691) from
   any tab, by key code, 4 being 0 [T-1701, T-1834], and Shift+= / Shift+- raise or lower it by 1 within Settings' Track levels [T-5279], except that while the selection bar shows a blueprint pick
   with its level buttons they put the pick at that level, as the buttons do, and leave the drawing level alone [T-2285]; every segment's open-ground end takes the level
-  picked (`Tools.freeLevel`). Then the **ramp switch** (track humping over a line seen side on; hover
-  "Try to ramp over track you cross at the same level and build new junctions as flyovers"; on by
-  default) [T-1615, T-3092, [track-and-service.md](track-and-service.md) 6.1 "Ramping over track",
-  "Flyovers"], then the **keep placing** switch and **track reach** eyedropper (shown with every type, Busway too),
-  then the price: the picked
+  picked (`Tools.freeLevel`). Then the price: the picked
   level's price per km and multiplier, "$99M per km (1.1x cost)" (with High speed picked,
   high-speed track's: 1.5x, so 0.75x at ground), the multiplier on the track tool's tag colours:
   light yellow at 1x [T-2271], yellow growing above it, light green growing below it to 0.5 strong
   at 0.5x [T-2744] (`costTint` in
   `map/trackTagRows.ts`); its hover names the level [T-1159] (with ", high-speed track" after it)
   and gives the same upkeep line as the level buttons [T-2006].
-  The eyedropper [T-7205] ends the current drawing and paints track by shortest distance from the nearest
+  The **track reach** eyedropper in Advanced [T-7205] ends the current drawing and paints track by shortest distance from the nearest
   track point. Click or tap track to pin or move the point. Hover after pinning to see the distance.
   Click or tap off track, press Esc, use the cross or press the eyedropper again to resume placement.
   While colors show, the tool note has a color bar, labeled below at 0, 2, 50 and 3,000 km (0, 1, 30 and 1,864 mi)
@@ -156,9 +151,9 @@ the map's other controls', and the level buttons' numbers 15 px (also in the pho
   region to draw track parallel to another track" [T-1811]), off by default [T-1685, T-1756]: what it
   does is under [Drawing track](#drawing-track). The snap switches' icons are one family [T-3069]: the same
   magnet at the top left over what each snaps to, a line for the real network, a road for roads, a street
-  turning a corner for streets, two tracks for beside. Last, at the row's right end (not with Tram), the
-  **Advanced** expander (a chevron that turns down when open) [T-3169]: it adds a third row, right
-  aligned under it, of the two target speeds, the track count and the track spacing; whether it is open is remembered per browser
+  turning a corner for streets, two tracks for beside. In the bar's top right corner, on a phone too, a
+  gear opens **Advanced** [T-3169, T-6368, T-7875] under the bar's rows. Busway has only **keep placing**
+  and **track reach** there. Closing Advanced leaves the settings in effect. The browser remembers whether it is open
   (`build.advanced`), closed at first. **Target max speed** (hover "Attempt to draw
   track straight enough to reach this speed."), a stepper through 20, 40, 60, 80, 100, 120, 140, 160,
   200, 250 and 320 km/h whose value can be clicked and typed in the shown unit, any speed from 20 to
@@ -171,6 +166,10 @@ the map's other controls', and the level buttons' numbers 15 px (also in the pho
   reach this speed. Faster flyovers take more room."), the same stepper, 80 km/h by default
   (`build.fly`): the speed an automatic flyover's crossing leg is laid out for where it has the room,
   never over the target max speed ([track-and-service.md](track-and-service.md) 6.1 "Flyovers") [T-3169].
+  The second row of Advanced starts with the **ramp switch** (track humping over a line seen side on; hover
+  "Try to ramp over track you cross at the same level and build new junctions as flyovers"; on by
+  default) [T-1615, T-3092, [track-and-service.md](track-and-service.md) 6.1 "Ramping over track",
+  "Flyovers"], then the **keep placing** switch and **track reach** eyedropper.
   Then **Tracks**, a stepper from 1 to 16 showing the count the tool lays: 1 and 2 pick Single and Double track, 3 and up
   More with that count, which one stroke lays as one piece [T-3968, T-4776]. Beside the stepper sits the **Track directions**
   arrow picker (`WayPicker`, `TrackApi::set_route_ways`, `buildWays`, not saved) [T-6080]: one arrow per track from left to right looking the
@@ -181,8 +180,8 @@ the map's other controls', and the level buttons' numbers 15 px (also in the pho
   More (named with the count last picked, **6 tracks** say), each setting its count from any other; More lights for 3 to 16
   and shows the count, which the stepper sets [T-5033, T-5047]. Then **Track spacing** (hover "Space between parallel tracks."),
   a stepper through 4, 5, 6, 8, 10, 12, 16 and 20 m (any value from 4 to 20 m typed in the shown unit),
-  4 m by default (`build.spacing`, `TrackApi::set_track_spacing`, stored per track in `TrackRec::off`) [T-4865]. On a phone the speed
-  button (showing the target max speed) opens all four, one labelled stepper each.
+  4 m by default (`build.spacing`, `TrackApi::set_track_spacing`, stored per track in `TrackRec::off`) [T-4865]. The Tracks
+  row is as tall as its arrows need and its stepper stays put as the count changes.
   There is no crossover tool, and the game adds none: the player draws crossing track [T-733, T-1688,
   [track-and-service.md](track-and-service.md) 6.1]. Everything the player reads says level for the
   track's steps, never elevation ("Level", "Level +1", "Levels go from −30 to +30."; "ground
@@ -192,7 +191,7 @@ the map's other controls', and the level buttons' numbers 15 px (also in the pho
   on a phone one button showing the picked kind, which opens the four above the bar. **Station length** (the label left out on a phone) and its stepper, then the four template buttons **Side platforms**,
   **Island platform**, **Single platform** and **Side platforms on outer tracks** (T-3963, T-3979, T-5166, T-6316, track-and-service.md "Station templates"; `build.template`; hovering
   **Island platform** in a Y between diverging tracks of the same family and level auto-snaps a tapering wedge across
-  both legs when the clear platform width is over 5 m up to 30 m, and placing a **Side**, **Outer** or **Single** station facing an
+  both legs when the clear platform width is 4 m and over, up to 30 m, and placing a **Side**, **Outer** or **Single** station facing an
   existing side-platform station within that rule auto-joins them into an island platform with the hover tag *"Joins {name} as an island platform"*), and
   with Side platforms, Island platform or Side platforms on outer tracks picked, once the game has a piece of 3 or more tracks, the track count stepper
   (**2 platforms** to 16, hover "Platforms the station covers", or **3 tracks** to 16 under Outer with no count tooltip, picking Outer at 2 setting it to 4; `build.stationTracks`, T-4774, T-6316; picking 3 or more tracks in the
@@ -207,12 +206,12 @@ the map's other controls', and the level buttons' numbers 15 px (also in the pho
   not in the save) [T-468]; keep placing is on by default [T-942]. A browser with nothing remembered
   starts at +1, the first visit's level (ground track bridges water and ramps over other track, which
   brings refusals a new player has no reason to expect) [T-1822].
-- **On a phone** (at most 600 px wide and at least 560 px tall) the bar is one row of 36 px buttons on
-  the map's bottom edge, 10 px in, that fits 390 px (scrolling sideways when narrower): the chosen
-  level as one button in its colour, the track type as a button showing "Regular" or "High speed",
-  the ramp and keep placing switches, the snaps, and the target speed as a button showing "160"; a tap on the
-  level, type or speed button opens its choices above the bar (the selection bar's pattern, T-1263),
-  and a pick closes them. The price is not shown there. The tool notes sit right above the bar and
+- **On a phone** (at most 600 px wide and at least 560 px tall) the bar is two rows of 36 px buttons on
+  the map's bottom edge, 10 px in, that fit 320 px: the chosen
+  level as one button in its colour, the track type as its icon, the track counts, the target max speed as a button
+  showing "160" and Advanced's gear at the right end; then the snaps alone.
+  A tap on the level, type or speed button opens its choices above the bar (the selection bar's pattern, T-1263),
+  and a pick of a level or type closes them. Advanced opens inside the bar, one setting a line with the switches together [T-6368]. The price is not shown there. The tool notes sit right above the bar and
   give way while a choice is open.
 
 ## Click modes: the aura and the descriptor
@@ -261,7 +260,7 @@ the map: the handle calls `suppressTap` and the map's click asks `consumeHandled
   end or the handle, or confirm, places the segment, and with keep placing the next starts at its
   end. A tap on the start with no end waiting ends the run, as a click on it does.
 - **Track directions**: tap a track in the station panel's platform picture, the track picture in the selection
-  bar or the arrows in the track tool's speed pop-up or Advanced settings. Each track has its own row.
+  bar or the arrows in the track tool's Advanced settings. Each track has its own row.
   Tap to flip a one-way track, change
   between one-way and two-way, or restore automatic direction where available. In the selection bar,
   tap a row's arrow to pick that track alone or tap the picked track's arrow to pick the whole place.
@@ -302,7 +301,7 @@ Track is drawn through points, double and quad alike [T-418, T-422, T-423]. The 
   track can join each other. Drawing either over a busway crosses it, and a busway snaps only to another
   busway. The station tool matches the station's track family. Drawing beside track can follow any kind.
   The browser remembers one track type in `build.type`. The bar gets its choices from `TRACK_TYPES` in
-  `game/trackKinds.ts`. The simulation supplies the kinds, prices and join groups in `game/trackSpecs.ts`
+  `game/trackKinds.ts`; the station tool's come from `STATION_KINDS` in `game/modes.ts`. The simulation supplies the kinds, prices and join groups in `game/trackSpecs.ts`
   (`agent_cargo.py test write_track_specs --ignored`). Previews and edits send the same `track` number.
 - **Drawing beside track** [T-1685, T-1721]: with the beside switch on and the track tool in hand, a
   faint blue band 40 px either side of all track, blueprint or built, marks where drawing snaps beside
@@ -323,7 +322,7 @@ Track is drawn through points, double and quad alike [T-418, T-422, T-423]. The 
   yellow dot where it joins at a node (a track end, a junction, a station), a blue ring where the
   segment will end beside track. The red and yellow dots are 19 px across, the blue ring 30 px [T-3163, T-3204]. The pointer picks the nearest visible track at either end of a stroke, including a single beside other tracks and a piece as wide as the one being drawn. Where tracks appear as one, the map sends no pick unless separate arrow targets show which track the click takes [T-3956, T-6482]. Carrying on from a wider loose end with fewer tracks and no pick lays the new stretch at the wider count and narrows at its far end [R105]. At a node where a track ends connected to nothing (an added track's loose end, `ClockEdge.loose`), the track end nearest the pointer as drawn picks: a loose one takes the dot, the tag "Draw from here to connect this track" before the first click, and the route connects to it alone; the ghost's end meets it [T-4067]. When drawing several tracks, a pointer between adjacent tracks of one piece also names the neighbour as a tie-breaker. Adjacent picked tracks lay the route on their own line (shifted off the node's centre line, `TrackRec::off`), with no ghost offset or taper; the ghost draws the laid pieces from the same plan (parted singles where the picked tracks are not side by side, or the tracks on their shifted line), with a yellow dot on each picked track [T-4674, T-4994, T-5091].
 - **Which track single track joins** [T-3137, T-5121]: the single joins the picked track when branching off and merging onto. Multi-track pieces are picked across their
-  whole drawn width (outer track offset plus half a track's width, never under the usual 8 px) [T-3162, T-5121]. A bundle's loose end is picked the same way: the pointer over one track within a node radius of the end carries on that track (the node, with that track's join), zoomed out the nearest arrow target [T-3190, T-3956]. A single with a picked track links only to that track (`Join::Link`) and leaves tangent to that track's line [T-5121]. New tracks ease onto the rails they meet using the smooth ramp in [R6](track-rules.md), with 80 m ramps that stretch proportionally for jumps over 6 m. Overlapping bundle ramps shrink proportionally to fit. Singles and bundles narrower than both ends blend two off-centre ends over the whole piece [T-6233, T-6422]. Older double track whose tracks connect only to single track there (double branching off single track, or meeting a single with no join) narrows to the single's centre line over 40 m at that end, built (from the sim's track rows, T-3955) and as the ghost (`ghostStrokes`) [T-3171]; the sim treats the junction as before: no join, no flat badge, the single trunk both ways. The dot sits on that track (as far
+  whole drawn width (outer track offset plus half a track's width, never under the usual 8 px) [T-3162, T-5121]. A bundle's loose end is picked the same way: the pointer over one track within a node radius of the end carries on that track (the node, with that track's join), zoomed out the nearest arrow target [T-3190, T-3956]. A single with a picked track links only to that track (`Join::Link`) and leaves tangent to that track's line [T-5121]. New tracks ease onto the rails they meet using the smooth ramp in [R89](track-rules.md), with 80 m ramps that stretch proportionally for jumps over 6 m. Overlapping bundle ramps shrink proportionally to fit. Singles and bundles narrower than both ends blend two off-centre ends over the whole piece [T-6233, T-6422]. Older double track whose tracks connect only to single track there (double branching off single track, or meeting a single with no join) narrows to the single's centre line over 40 m at that end, built (from the sim's track rows, T-3955) and as the ghost (`ghostStrokes`) [T-3171]; the sim treats the junction as before: no join, no flat badge, the single trunk both ways. The dot sits on that track (as far
   off the centre line as the tracks are drawn), and the route's start and end send that track's identity `(piece, slot, s[, slot2])` as
   `RouteAsk.pick` (`TrackApi::set_route_pick`) with each preview and the click [T-5172]. Where the tracks appear as one without arrow targets, the dot stays
   on the centre line. Carrying on from a wider loose end with fewer tracks, the ghost shows the wider count
@@ -340,7 +339,7 @@ Track is drawn through points, double and quad alike [T-418, T-422, T-423]. The 
 - **Clicks**: the first click is the start, the second places a segment ending at it at once (one
   undo step), the track passing through the click, at the level selected. A click with Shift held
   places the segment and starts the next one at its end; without Shift the tool is ready for a new
-  start. The **keep placing** button (an icon right of the ramp switch) does the
+  start. The **keep placing** button in Advanced does the
   same for every click until it is switched off; it is on by default, and each press of Caps Lock
   (outside an input, textarea, select, or editable field) or click on the button flips it, whatever
   the lock's own light shows, announcing the new state via `say()`. While the track tool is active
@@ -624,22 +623,22 @@ lighter; at most 16 of each.
   keys (S or the panel's Edit stops button, shown while the line is manual; Enter or Stop editing ends it).
   The first time it starts from the route's two ends. A stop is the train editor's disc, and a hollow marker
   follows the pointer along the route. Stops go only on the route (T-2982): stations have no marker and take no
-  click. Within 120 m of the point on the route nearest a station the line can serve, the
-  marker snaps to that point and the tag names the station; a click there adds the station's stop, on the route (on a
-  Manual line, a station passed twice at least 1 km apart along the road snaps and takes a stop on each pass). Near a
+  click. Within 120 m of the point on the route nearest a station the line can serve (the nearest of several), the
+  marker snaps to that point and the tag names the station; a click there adds the station's stop, on the route, which
+  stays at it (T-6490; a station passed twice at least 1 km apart along the road takes a stop on each pass). Near a
   skipped bus station the marker does not snap, the tag names it and says it is unbuilt, and a click
-  adds a plain stop where clicked (which becomes the station's stop once built).
+  adds a plain stop where clicked, which becomes that station's once built.
   Away from stations, within 60 m of where the route passes nearest another bus line's stop that is within
   100 m of the route (`BUS_XFER_M`, demand's station merge; T-2992), the marker snaps there and the tag names
-  that line, so the stop is one place with the other line's. Outside both snaps the stop stays where clicked on
-  the route. The tag still names another line if its stop is within 100 m of the placed stop.
-  The marker skips a snap to another bus line if that would put the stop within 120 m of a station pass the line
-  can serve. On an open route the marker stays between the two end stops unless the first was removed, in which
-  case it can go back to the start of the route.
+  that line, so the stop is one place with the other line's. Unsnapped, the tag still names a line with a stop within
+  100 m. The marker skips a snap to another bus line if that would put the stop within 120 m of a station pass the
+  line can serve. On an open route it stays between the two end stops, or goes back to the start if the first was removed.
   Holding Ctrl (Cmd on a Mac) while placing (T-4069) turns both snaps off: the marker, and the stop, go where the
-  route is nearest the pointer, within 8 px of it, and the stop is never a station's (`BusRoute::exact`, saved in
+  route is nearest the pointer, within 8 px of it, and the stop is never a station's (`HandAt::Exact`, saved in
   `LBE1`; the Ctrl-placed point keeps that through a redraw). It still needs the route's road and stays 50 m
   from any other stop; demand still joins it to another line's stop within 100 m, and the tag names that line.
+  Where another stop is in the way there is no marker and the tag says why, on hover and on a click or tap: "Too close to
+  another stop" within 50 m of one, or the station's name and "Already a stop here" where the line stops at that station.
   The marker always sits where the stop will land, with or without Ctrl; where it is snapped the tag has a
   last row, "Ctrl+click to place without snapping", and holding or letting go of Ctrl moves the marker at once.
   A click on the route adds a stop, a click on a stop takes it out, each one edit and one undo; the
@@ -647,7 +646,7 @@ lighter; at most 16 of each.
   (the line still runs from it, its first stop is then the next one, `BusRoute::first_off`, saved in `LAF1`); a click on
   the route's start puts it back. A bus station within reach of another station is a stop of its own (T-4382): a stop
   at one station holds off no other station's, and two bus stations, or a bus station and a train station, are two stops
-  however close (train stations within 100 m of each other along the road are still one). On a loop (T-3123) the closing stop is the end, and the last stop between offers no removal
+  however close (train stations within 100 m of each other along the road are one stop on Auto, and on Manual each can have its own). On a loop (T-3123) the closing stop is the end, and the last stop between offers no removal
   (it has no tag and takes no click); on a route that loops back a stop on the way out is drawn on both passes,
   and a click on it takes out both. Choosing Auto (or any spacing) leaves Manual but the sim keeps the placed stops for the
   session (`BusRoute::hand_kept`, not saved): choosing Manual again gives them back, and a redraw in between
@@ -707,8 +706,8 @@ them the route is found over the basemap's water (track-and-service.md 6.8), nev
   whichever end is active. The other end's tag adds "Shift click to extend the route from here". Waypoints waiting
   after the last port are dropped by the switch. Mouse only; a finger has no Shift.
 - **Waypoints** (T-3809, T-3845, T-3837): a shift click on water puts a point the route passes through without stopping, so a
-  player steers it through an archipelago, around a peninsula the search's box misses, or splits a leg over the 400
-  km limit. On touch (no Shift key), once a port is placed, tapping open water (outside shore reach) or holding a
+  player steers it through an archipelago, or around a peninsula the search's box
+  misses. On touch (no Shift key), once a port is placed, tapping open water (outside shore reach) or holding a
   finger 500 ms on water near shore places a waypoint, tapping a waypoint removes it, and dragging a waypoint moves it
   (dropped on land it goes back; a second finger cancels the drag). While a new route is drawn it goes after the last point placed, and that leg alone is searched at once
   (port A, shift click, shift click, click port B: a long A to B is never searched whole; several in a row work); a
@@ -857,8 +856,8 @@ switch on, the track tool follows the real network the layer draws.
   short by more. It can be a track end, another station, a junction or tram track
   meeting train track. A red dot marks the node. Where no nearby spot fits, the tag says how long a
   platform fits there. A platform on a ramp is refused too (`PlatformNotLevel`). A click whose platform would reach a loose end,
-  or up to 30 m past it, puts the station against that end (E14). Resizing keeps the platform tip there and
-  moves the other end along the track (E31). A click over an existing platform adds platforms to its
+  or up to 30 m past it, puts the station against that end (E14).
+  A longer platform takes the place nearest to today's that fits while still covering all of today's, growing toward the side with room; shortening at a loose end keeps that end (E31). A click over an existing platform adds platforms to its
   station (E15). Holding Ctrl (Cmd on a Mac) only turns off the snap past a loose end.
 - **Placement help** [T-312, T-412]: with the pointer snapped to track the tag says how far the
   spot is, in a straight line, from the station placed last in this session ("1.2 km from W 46th
@@ -923,7 +922,7 @@ changing by any route, and a delete's late reply does not draw it again under an
 and 4 m either side, all of a terminus's; for a station inside a piece, an anchor, the stretch a removal keeps for it, over the tracks its platforms are on) [T-4988], rings and removes the station, with its own question, and the track stays; not
 zoomed out where stations are hidden; track under the station's box that does not touch its node (a siding) is the delete tool's pick instead [T-3629]. A station's short end piece [T-2797; `stationStub` in `game/remove.ts`], from the station to a bare end and at most 11 m past the platform, also takes the station under the delete tool (in All tracks mode, and in One track mode where the station keeps that track for its last platform, T-5232, T-5430), bare end included, so clicking a platform deletes the station instead of refusing; bare track beside a staggered anchor station still deletes straight through the station. **Keys** [T-2797]: with the Select tool's pick, Delete or Backspace removes it; with track or a station selected and no tool on,
 Delete or Backspace is its Remove button; with nothing selected, Delete picks the delete tool; while drawing, Delete takes the last segment back like Backspace. The red, and the length by the cursor, are what the click removes as the
-track model plans it [T-4870, T-5123, T-5164, T-5232; `TrackApi.removal_spans` / `track_removal_spans`, unified `plan_removal`]: a track with a platform keeps the platform plus a 4 m stub (for both node stations and anchor stations), while a track without a platform goes straight through (anchor checks are scoped per slot). The Delete tool's bar (`DeleteBar` in `ui/ToolBar.tsx`, `deleteMode` in `game/ui.ts`) switches between **All tracks** (default: every track in that segment) and **One track** (only the single track under the pointer); holding **Ctrl** temporarily flips between All tracks and One track (one-track mode skips flyovers, buses and buildings, and the track under the pointer is its pick even at a station [T-5430]; zoomed out past the station boxes a station dot is the pick before any track, in both modes [T-6168]: on a station's stretch it goes through that station, its platform there with it while the station keeps another, and at a by-track node station between two pieces the same track on the other piece too (`TrackApi::delete_station_track`, `through_station` in oneway.rs); where the red would not be under the pointer, the station's last platform keeping that track, or nothing but a stub would go, the click is the station's, T-5232), while holding **Shift** skips confirmation everywhere. A pick no station touches goes whole and is drawn at once; one a station touches or a single-track pick is asked
+track model plans it [T-4870, T-5123, T-5164, T-5232; `TrackApi.removal_spans` / `track_removal_spans`, unified `plan_removal`]: a track with a platform keeps the platform plus a 4 m stub (for both node stations and anchor stations), while a track without a platform goes straight through (anchor checks are scoped per slot). The Delete tool's bar (`DeleteBar` in `ui/ToolBar.tsx`, `deleteMode` in `game/ui.ts`) switches between **All tracks** (default: every track in that segment) and **One track** (only the single track under the pointer); holding **Ctrl** temporarily flips between All tracks and One track (one-track mode skips flyovers, buses and buildings, and the track under the pointer is its pick even at a station [T-5430]; zoomed out past the station boxes a station dot is the pick before any track, in both modes [T-6168]: on a station's stretch it goes through that station, its platform there with it while the station keeps another, and at a by-track node station between two pieces the same track on the other piece too (`TrackApi::delete_station_track`, `through_station` in oneway.rs); where the red would not be under the pointer, the station's last platform keeping that track, or nothing but a stub would go, the click is the station's, T-5232), while holding **Shift** skips confirmation everywhere. On a piece with a station inside it, the hover and the click each ask the track model which part of the piece is under the pointer (`TrackApi.part_at`, and `track_parts_at` for one track), since planned branches cut a piece into parts too. A pick no station touches goes whole and is drawn at once; one a station touches or a single-track pick is asked
 once and drawn when the answer lands; a removal the track model refuses shows no red, the tag saying why. Blueprint is
 removed at once (undoable; [T-2763] a piece no line runs over and no station touches skips the line-effects question to the clock worker); anything constructed only after a yes in the confirmation dialog
 ("Remove 1.2 km of built track? Nothing is refunded." with Remove and Keep; Esc is Keep). The
@@ -1005,10 +1004,14 @@ is the pan and Shift+drag is MapLibre's zoom box, so a box needs a mode.
   and the next click picks it whole again. Under a line, plain selecting's repeat click goes line, the whole, the one
   track, then the line again.
   The map highlights only the track picked, on its own track (each track of a piece of more than two picked whole).
+  On a stretch the bar shows the widest selected piece. The minus beside each plus fades the outer arrow on
+  hover and takes one track off that side of the widest selected pieces on click. The pieces stay selected.
+  The minus is hidden on single track. It uses Remove's confirmation and Shift-click shortcut [T-7387].
   The bar's **track picture** (`ui/TrackPicture.tsx`, `game/oneTrack.ts`) shows the place's tracks as short strokes
   from its north side (west for north-south track), in the order they are drawn across the place, red where trains head east (north), blue the other way, grey both
   ways, each with a small arrowhead at the end its trains head to (both ends two way; T-4848), the picked ones bold; a
-  click on a stroke picks that track, on the picked one the whole again. Right-click flips a one-way track or turns a
+  click on a stroke follows that track through the selected pieces until the track count changes or the trace ends.
+  Until the next edit or undo, another arrow follows its track within the original selection and clicking the picked arrow again restores that selection, including any stations [T-7387]. Right-click flips a one-way track or turns a
   two-way track one way (taking the way its one-way neighbours agree on, R65 [T-6135]); Shift-click toggles one-way and
   two-way; Alt-click (Option-click on Mac) makes a set track automatic again. With one track of a double picked, Remove
   takes that track alone (`TrackApi::delete_tracks`, by slot, on any count; T-4797): a double becomes single track running the other track's way, set as the player's, joined to that track at nodes of double track, and staying at that track's offset (`TrackRec::off`, T-5006); a piece of 3 or more keeps the other tracks' keys, ways and joins, and a station across it keeps its surviving platforms by key; its lines take
@@ -1026,9 +1029,9 @@ is the pan and Shift+drag is MapLibre's zoom box, so a box needs a mode.
   a loose end, so the bar's track picture then changes the whole span's way at once. Where that track does not get
   there (another track count, no connection, a detour as in "Runs") it adds the clicked track alone; a clicked single
   track follows "Runs" and the pick becomes whole pieces. Shift+click and a finger's tap otherwise add or take out
-  all the tracks of a place. The Delete tool removes the segment between stations under the pointer: its bar picks All tracks (default) or One track, holding Ctrl temporarily flips between the two (One track takes the track under the pointer, not the station, while station boxes are drawn), and Shift skips confirmation [T-4871, T-5123, T-5164]. The Delete key
+  all the tracks of a place. The Delete tool removes the segment under the pointer, which ends at stations and, on a piece with a station inside it, at planned branches and crossovers: its bar picks All tracks (default) or One track, holding Ctrl temporarily flips between the two (One track takes the track under the pointer, not the station, while station boxes are drawn), and Shift skips confirmation [T-4871, T-5123, T-5164]. The Delete key
   with 4 tracks picked removes them as the bar's Remove does.
-- **Runs** [T-1680; `runOf`, `pathTo` in `game/blueprintPick.ts`]: a double click on track picks
+- **Runs** [T-1680; `runOf`, `pathTo` in `game/blueprintPick.ts`]: by default a double click on track picks
   its run, every piece out each way to the next junction or track end (through stations and
   joints where only two pieces meet), stopping where built track meets blueprint; with Shift held
   it adds the run. Shift+click on unpicked track adds it and the shortest way there along track
@@ -1050,7 +1053,7 @@ is the pan and Shift+drag is MapLibre's zoom box, so a box needs a mode.
   constructed and lists track and stations), the picked track's total length (its hover: "Length of the selected
   track", then the picked track's upkeep a day, once built for blueprint [T-3746]), and the
   actions in two rows [T-7067].
-  Top row: count, length, the track picture (with a + above and below whenever one whole place or one unbranched stretch is picked — a double-click, or Shift-click or box pieces running through each shared node, single track included, with crossovers left out of mixed selections — adding a track along every segment of it on that side as blueprint, on built track too, paid on Construct, with its price in the hover [T-4024, T-4085, T-7067, T-7157]), the seven level buttons tinted as in the track bar (the one all the picked
+  Top row: count, length, the track picture (with a + above and below whenever one whole place or one unbranched stretch is picked — a double-click, or Shift-click or box pieces running through each shared node, single track included, with stations and crossovers left out when finding the stretch — adding a track along every segment of it on that side as blueprint, on built track too, paid on Construct, with its price in the hover [T-4024, T-4085, T-7067, T-7157]), the seven level buttons tinted as in the track bar (the one all the picked
   track is on solid), coloured mode icons (`ModeIcons`) for **Regular**, **High speed** and **Tram**
   [T-1898, T-3108, T-7067; `kindPicked`, `TrackApi::set_edges_kind`] (the kind all of it is solid, none when
   mixed; High speed's hover gives its name and 1.5x price): every picked piece to that kind in one
@@ -1062,7 +1065,7 @@ is the pan and Shift+drag is MapLibre's zoom box, so a box needs a mode.
   (its key too) becomes the track tool's as well, as if picked in the track bar (High speed with its top design
   speed, Regular with the speed before it), so the next track placed is laid the same way [T-2474]; a level
   no picked piece could take leaves the tool as it was. Then Add a point, the speedometer icon for **Speed limit**, and **Copy** ([below](#the-select-tool) "Copy", with `Icon.copyToSave`).
-  Bottom row: **Construct** with a wrench for a single piece with blueprint track in it (a blueprint piece, or a built one with tracks added, where it builds and prices only those [T-7431; `construct` in `pickedState`]; its price in the hover, "Construct for $77M" [T-7067]), **Rebuild** with a wrench for built track, **Enable** (when any picked blueprint piece is off) or **Disable** (when none is off; one button matching the E key, T-2338, T-7067), and **Remove** (key Delete or Backspace). Clicking empty map or pressing Esc clears the selection. E acts on the pick with the Select tool only, so
+  Bottom row: **Construct** with a wrench and one price for the selected blueprint stations and track, disabled ones included (on built pieces only the tracks added, even when one track is picked). The price is red if short of money. The hover reads "Construct for $77M (C)" and the Build tab drops its C while this button shows [T-7431, T-6172]. Then **Rebuild** with a wrench for built track, **Enable** (when any picked blueprint piece is off) or **Disable** (when none is off; one button matching the E key, T-2338, T-7067), and **Remove** (key Delete or Backspace). Clicking empty map or pressing Esc clears the selection. E acts on the pick with the Select tool only, so
   while plain selecting Disable's and Enable's hovers name no key [T-2397]; Delete and Esc act in both [T-3746]. The Build tab shows only "N disabled" while any blueprint is disabled, whatever the tool,
   and beside the blueprint total, in small muted type, what the disabled pieces would cost ("$1.54B
   disabled"; hover: the pieces and the exact sum, left out of the total, then "Double click to enable
@@ -1090,13 +1093,14 @@ is the pan and Shift+drag is MapLibre's zoom box, so a box needs a mode.
   on that level, one undoable edit: each piece's corners, and every node all of whose track is picked (a joint, a
   loose end, a
   junction, a blueprint station with its platform), so a picked run has no ramps at its joints. A
-  node with other track keeps its elevation and the picked piece ramps to it, except a blueprint
+  node with other track keeps its elevation and the picked piece ramps to it inside itself (straight or with corners),
+  except a blueprint
   station: it goes with the pick and ramps on the blueprint track beyond it (T-3241,
   [track-and-service.md](track-and-service.md) "Rebuilding constructed track"). Pieces that cannot
-  change are left as they are: a piece with no corners whose two ends cannot both
-  move, and pieces the track model refuses there (a ramp with no room, a crossing between levels)
+  change are left as they are: a piece with no room for its ramps to staying ends, and pieces the track model refuses
+  there (a ramp with no room, a crossing between levels)
   or that would make a flat crossing not there before; those are tried group by group (pieces
-  joined through moving nodes), then a refused group's pieces with corners one by one with their
+  joined through moving nodes), then a refused group's pieces one by one with their
   ends kept. The message says how many changed ("9 of 12 pieces set to level +1. 3 could not
   change."), or that none could. The phone bar's one button's hover is the level's name ("Viaduct"),
   or "Level of the selected track: mixed".
@@ -1112,11 +1116,12 @@ is the pan and Shift+drag is MapLibre's zoom box, so a box needs a mode.
   rail the other way. Every station on the picked track takes the new level, picked or not, and one at an end of
   the pick ramps on the track beyond it, outside the pick (T-3241, the rule in
   [track-and-service.md](track-and-service.md) "Rebuilding constructed track"): that stretch is drawn in the
-  pick's band as far as it changes, and counted in the hover's length, the question and the price. A piece the
-  track model refuses (no room to ramp to unpicked track or beyond a station, a crossing, a curve too tight for
+  pick's band as far as it changes, even when selecting normally, and counted in the hover's length, the
+  question and the price. A piece the track model refuses (no room to ramp inside it to an end that stays,
+  a crossing, a curve too tight for
   trains, track under a train line that would then run on tram track, one side of a station only) is **refused**: the quote names it, the map outlines it in red over the pick's band,
   and the hover and the question count it ("3 of 12 pieces can't change"); it stays as it was, and the rest
-  ramps to it (T-3087). While choices stand, the changed pieces are drawn on the map at their new track type, count
+  ramps to it (T-3087). While choices stand, the changed pieces are drawn on the map at their new track type
   and level (T-3060; `TrackApi::rebuild_quote_looks`, `game/pending.ts` `setPreview`): a piece that would end on a ramp keeps its
   look until rebuilt, and stations are not redrawn. When nothing can change, Rebuild asks nothing and says why (the track model's refusal, such
   as "Trains can't run on tram track."). The price is the full price of the changed track, and of the
@@ -1154,8 +1159,8 @@ is the pan and Shift+drag is MapLibre's zoom box, so a box needs a mode.
   2026-12-07: "its too easy to accidentalyl drag blueprint track around"): with the select tool, the
   ends of the selected track, the selected junction or station, and the points of a pick of several
   blueprint pieces. Anywhere else a drag on blueprint pans the map and a click selects.
-- With the select tool, a selected blueprint stretch shows its corners as small hollow diamonds
-  [T-2977]. The cursor is a grab cursor over a node or diamond
+- With the select tool, a selected blueprint stretch shows its corners as small diamonds
+  [T-2977], colored like the squares. The cursor is a grab cursor over a node or diamond
   that can be dragged, and a grabbing one anywhere while dragging [T-474]. A draggable node takes the drag
   over a demand bubble. A click on a node's square (drawn over the bubbles) acts on the point, never
   the bubble [T-486]; a click on a blueprint station under a bubble selects the station, as for any
@@ -1169,9 +1174,11 @@ is the pan and Shift+drag is MapLibre's zoom box, so a box needs a mode.
   in the selection bar. Click at the white square on blueprint or built track, or tap once. A selected
   piece under the pointer takes priority. A missed or refused click leaves the tool on. Esc or the cross
   restores the pick. Success returns to plain selecting with the piece picked. The new point can be
-  dragged immediately. One undo takes back the drag and another removes the point. A double click on track only picks, with the select
-  and Select tools alike, and never edits [T-5541]; with a mouse it never zooms the map (a finger's
-  double tap still zooms with the select tool). The track tool's double click ends a run.
+  dragged immediately. One undo takes back the drag and another removes the point. By default a double click on track only selects [T-5541].
+  With “Double click on track to split it” on in Settings under Game, a mouse double click on built or
+  blueprint track adds a point as P does, both with Select and with no tool [T-7825]. Shift keeps the
+  stretch selection. Station clicks, following trains, selecting or editing lines and touch are unchanged.
+  A mouse double click never zooms the map. A finger's double tap still zooms with no tool. The track tool's double click ends a run.
 - **Platform ends** [T-1869; `map/dragHandles.ts`, `map/nodeDrag.ts`]: with the select or track
   tool, from zoom 14, where platforms are drawn, both ends of a blueprint station's platform have a
   square (with the select tool, only while the station is selected). Dragging one moves the station as dragging its node does, by the pointer's move, so the
@@ -1211,7 +1218,7 @@ is the pan and Shift+drag is MapLibre's zoom box, so a box needs a mode.
   junctions (T-3957, [track-and-service.md](track-and-service.md) 6.1). When it went
   past the pieces picked the notice says how far: "Set one way for 1.7 km, out to the junctions." ("Reversed 1.7 km
   of track, ...", "Set both ways for ...", "Set the automatic way for ..."). Any pick containing track adds **Add point**
-  (hover "Add a point to split a track segment (P)"). One piece with blueprint track in it also gets **Construct** (that piece alone, at its own price).
+  (hover "Add a point to split a track segment (P)"). The same **Construct** button prices and builds the blueprint in the selection, one piece or many.
 - **Shift+click while plain selecting** [T-3746; `selectAt` in `main.ts`, `BlueprintBox.shiftClick`]: with anything
   picked, Shift+click adds to the pick by the Select tool's own rule (the track between, a station, a picked piece
   taken out; [below](#the-select-tool) "Runs"), a line on the track or not; a Shift+click on nothing pickable keeps
@@ -1299,7 +1306,11 @@ running line's trains stop at then wins over one they do; then the nearest.
   only by changing the route are 65% and grey;
   unreachable ones (no track joins them to the line) the same
   size and greyer. In the dark theme the greys are dark discs with lighter rings that fade
-  into the land, the unreachable ones dimmest (CSS tokens `--mk-*`, T-543). Away from the pointer,
+  into the land, the unreachable ones dimmest (CSS tokens `--mk-*`, T-543).
+  While a station is in the blueprint, the white or grey part of its marker takes a light blue tint,
+  including the ring around a stop. Individual platform buttons also take that tint for a blueprint
+  platform or a platform on blueprint track at a built station. The station marker stays white or grey
+  in that case. Away from the pointer,
   bulk tiers come from the clock worker reading the line's stored route and three track walks
   (`TrackApi::marker_tiers`, E25); on entering stop editing every station has its marker at once, the line's
   stops as stops and the others as the 65% grey one until the worker answers (T-7573), and after an edit
@@ -1310,13 +1321,15 @@ running line's trains stop at then wins over one they do; then the nearest.
   takes out every visit of it (`toggleStop`), and a loop that loses its first stop closes again on its new first stop.
   A **shift-click** (T-3711, mouse only; `oneWayStop`, `TrackApi::one_way_stop`) adds the station as a stop served
   one way only, or makes a stop one way, or serves a stop so made both ways again (track-and-service.md "One-way
-  stops the player sets"); its stop list row and marker show it as any stop served one way. On a station on one-way
-  track (T-3960) it adds the station served one way (no pick on the other leg), or drops a stop's pick, or makes it again
-  (track-and-service.md "Per-direction stops and smart allocation"). The tag offers it under
-  the click's row: "Shift click to add a one way stop" on a station that can be added (not on a loop), "Shift click
-  to stop one way only" on a stop served both ways of an open line with three stops or more, its ends too but for a half dot (an end
-  trains can't pass is refused on the click, T-7496), "Shift click to stop both
-  ways" on one made one way.
+  stops the player sets"); its stop list row and marker show it as any stop served one way. On a one-way station
+  (T-7764, `Network::one_way_station`) a plain click already adds it one way (and clicking a station standing in for
+  another promotes it to its own stop), so a shift-click adds it the same way when off the line, drops a stored
+  stand-in or keeps the quicker run when served both ways, and is refused (`OneTrackStop`) when already on the line
+  in one run. The tag offers "One way stop" above "Click to add a stop" on a one-way station that can be added
+  (dropping the shift-click line), "Shift click to add a one way stop" on other stations that can be added (not on a
+  loop), "Shift click to stop one way only" on a stop served both ways of an open line with three stops or more, its
+  ends too but for a half dot (an end trains can't pass is refused on the click, T-7496), and "Shift click to stop
+  both ways" on one made one way.
   **Waypoints** (T-4929, T-4984; `lineVia`, `dropVia`, `moveVia`, `TrackApi::add_line_via`, `drop_line_via`, `move_line_via`, `line_vias`; the rules in
   track-and-service.md "Waypoints"): Shift held over a track (a station's marker and a waypoint's dot come first, and a
   station drawn under the pointer is still a stop click) the tag says "Add waypoint", and a click puts a waypoint on the one track
@@ -1341,7 +1354,7 @@ running line's trains stop at then wins over one they do; then the nearest.
   and loop rail lines alike, each station that can serve one way gets a round button per platform in place of its marker, an arrow
   inside the way its trains run: a through station two, each set off from the middle to the side its trains keep to
   (right of their way, left with keep left), a one-way or one-track station one. A button is in the line's colour
-  where its trains stop there, white with a grey ring where they don't. A click turns that platform alone on or off
+  where its trains stop there, white with a grey ring where they don't, with the blueprint tint as above. A click turns that platform alone on or off
   (track-and-service.md "Platform stops"); it shows at once and the worker's answer replaces it. T-4773: a station with
   several platforms a way has a button for each, laid across in the order the tracks lie (the first to the left looking
   along side 0's way, whose `across` grows to the right) and arrowed by way; a track both ways has two side by side
@@ -1381,8 +1394,13 @@ running line's trains stop at then wins over one they do; then the nearest.
   the stop", "One-way track runs the wrong way" (tier 11 from hover, T-5193: a track's way is what blocks
   the route, so a click names one-way track and does not flash a missing-track gap), under the station's
   name; a click on a bulk-unreachable (`cut`) or hovered `oneWay`/`tram` station says why in its own tag for four seconds, while a hovered `LinePath` refusal goes to the worker and reports the refusal notice without flashing a stop.
-  When that dry click is refused for want of a route, or leaves a line that has a route without one, the tag's last
-  line is "Unreachable stop" in red (T-7556); it can arrive after the others, and moves none of them nor the tag's corner or width (T-7565). On a line already broken only a refusal shows it.
+  A refusal for want of a route adds "Unreachable stop" in red. If adding a stop would break a line
+  that already has stops, the red line reads "Unreachable stop. The line
+  will not run if this stop is added." On an already broken line only a refusal gets a warning.
+  A platform circle's hover has the same line when its click would add a stop, or move one to that platform, and leave
+  the line no route. It has none for taking a stop off, "Turn back on any platform", a refused click, or one that
+  brings up the crossover offer or costs too much (the stop can be reached).
+  The warning comes last and can arrive late without moving the other rows or changing the width (T-7565).
   Every four-second tag here stays on its map spot while the map moves, and hides while that spot is off screen (T-6907).
 - **Removing proposed crossovers** (T-6127 / T-5834; `droppableCrossovers`, `dropCrossover`, `TrackApi::droppable_crossovers`, `drop_auto_crossover`): hovering a blueprint auto-laid crossover used only by the line being edited draws it red with the "Remove crossover" tag (reusing `tools.removeWhat` and `trackInspector.kind` `crossover`); clicking it removes it (queued with stop edits, named by its spot) and records the spot on the line so the game never lays a crossover through that spot for that line again; if the line then has no way to turn back, it shows broken until fixed. Undo brings it back.
 - **The gap** (T-6515, `map/routeMarks.ts`, `TrackApi::route_faults`). A broken rail or tram line
@@ -1392,23 +1410,37 @@ running line's trains stop at then wins over one they do; then the nearest.
   sharing a piece on different tracks give no gap. From either side's loose ends (all ends if
   neither side has one), try the nearest point of the other side. Minimize the straight gap plus
   half the extra distance over going straight between stops via those points. Within 1 m prefer
-  less extra distance, then the lower node number.
-  From station zoom (9), a dotted line connects empty red rings the size of flat junction badges.
-  Overlapping rings merge at the middle. Hover shows the distance above 50 m. A refused stop
+  less extra distance, then the lower node number. Then project the picked other-side point back
+  onto the loose end's side and check for crossings between those two pieces (nearest along the
+  track first), taking the first crossing that the two tracks approach monotonically at 1/4, 1/2
+  and 3/4 of the way and whose score is at most twice the picked pair's (T-7844).
+  From station zoom (9), one quiet red badge the size of a flat junction badge sits at the midpoint.
+  A cut track means the tracks don't connect (50 m or less) or track is missing (over 50 m).
+  Only missing track has red dots between the loose ends and a distance in the hover. A refused stop
   frames an offscreen gap without zooming closer. A gap too wide to fit at zoom 9 centers on its first end.
   The mark follows the edited or selected line through tool changes and track edits until repaired,
   another line is chosen or Select has no line. Another stop click clears the refused addition.
-  Clicking a ring in Select or Edit stops dismisses that place across lines for this game until
-  its ends move or the player locates it again. Stations take priority. Track drawing ignores rings.
-- **One-way and turn-back marks** (T-6517, `map/routeMarks.ts`, `TrackApi::route_faults`). A joined pair
-  that only reaches against a track's way (reason 2) puts one red ring at the middle of the first
-  such track on the way with the fewest of them (hover: "One-way track runs the wrong way"), including
-  on a refused stop click. When every pair reaches on a broken line with a stored path
-  and `line_gap` finds a broken step (other than a loop's return lap, reason 3), one red ring sits at
+  Clicking a badge in Select or Edit stops dismisses that place across lines for this game until
+  its ends move or the player locates it again. Stations take priority. Track drawing ignores badges.
+- **One-way and turn-back marks** (T-6517, `map/routeMarks.ts`, `TrackApi::route_faults`). A red badge with opposing arrows
+  (reason 2, hover: "One-way track runs the wrong way") sits on the joint where tracks of opposite
+  directions meet, when that joint is all that keeps the line's trains from their next stop
+  (T-7736, `CycleInput::opposed_joint`). It may be at a station, where one-way track meets two-way, or
+  before an earlier stop. Of several it is the first on the way with the fewest, then with the least
+  track run against its arrows. Crossovers are no such joint, and where trains can't leave the stop they
+  turn back at, only joints on the way out count, so a missing crossover there keeps its own mark. On
+  a very large network the search may stop early and name none (`OPPOSED_JOINT_MAX`). With
+  no such joint, a joined pair that only reaches against a track's way puts the badge at the middle of
+  the first such track on the way with the fewest of them. A refused stop click gets either badge, the
+  joint's only for a hop to or from that stop. When every pair reaches on a broken line with a stored path
+  and `line_gap` finds a broken step (other than a loop's return lap, reason 3), a U-turn badge sits at
   that entry's end node (hover: "Trains can't turn back here"). Otherwise, when the line's cycle search
   finishes under its cap without closing (T-7199, `CycleInput::reach`), the last stop it reaches gives
-  reason 3 at an open line's turn-back end, or reason 6 (two red rings on that stop and the next joined
-  by the dotted line; hover: "No route between these stops"); a capped search gives no mark.
+  reason 3 at an open line's turn-back end, or reason 6 (a cut track halfway between that stop and the next
+  with hover: "No route between these stops"); a capped search gives no mark.
+- **Long detours** (T-7681). With Track issues on, the open line's shorter ways are dotted on the map.
+  A gray cut track marks a single junction where trains can't switch tracks. Hovering explains it. Clicking the
+  badge dismisses nothing. The line's locate button frames the shorter way.
 - **Bypassed gaps** (T-6516, `map/routeMarks.ts`, `TrackApi::route_faults`). A running rail or tram line
   selected or being edited walks straight on along joined non-crossover tracks (up to 2 km, stopping at
   its next/previous stop) from each automatic crossover it crosses (forward along the track it left,

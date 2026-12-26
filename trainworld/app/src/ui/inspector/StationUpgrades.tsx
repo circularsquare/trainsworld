@@ -9,7 +9,7 @@ import { BUILDING_PER_M2, offeredRectangle } from "../../game/buildings";
 import { buildingDraft, buildingOf } from "../../game/buildingView";
 import { complexOf } from "../../game/complexView";
 import { groundScale } from "../../game/coords";
-import { runStops } from "../../game/lineRuns";
+import { END_WHY, endWhyAt, endWhyText } from "../../game/endWhy";
 import { tool } from "../../game/ui";
 import { t } from "../../i18n";
 import { live } from "../../map/live";
@@ -18,6 +18,7 @@ import type { StationInput } from "../../game/types";
 import { inBuilding, oneTrackAny, upgradeCellState } from "../../game/upgradeEligibility";
 import { hasUpgrade, PASSAGE_BASE, PASSAGE_PER_KM, passingFromStationCost, UPGRADE, UPGRADE_BITS, UPGRADE_TEXT, upgradeUpkeep, type UpgradeText } from "../../game/upgrades";
 import { moneyState } from "../../game/money";
+import { stationVehicle } from "../../game/vehicle";
 import { edit, linesAt, say, stationsById, world } from "../../game/world";
 import { useClockQuery } from "../useClockQuery";
 import { ahead } from "../../game/pending";
@@ -60,14 +61,16 @@ export function StationUpgrades({ s, members }: { s: StationInput; members?: str
   // T-2308: a station building is its members' waiting room (T-2276), so one bought there adds nothing
   const housed = inBuilding([s.id]);
   const oneTrack = oneTrackAny(s, w);
-  // T-3972: passing tracks only where the sim can lay them (it prices the rest NaN), or where already laid (1 = planned, 2 = built)
+  // T-3972: passing tracks only where the sim can lay them, where already laid (1 = planned, 2 = built), or greyed where
+  // only the room to join the line is missing
   const passing = passingFromStationCost(prices);
-  const priceOf = (bit: number) => prices?.[UPGRADE_BITS.indexOf(bit)] ?? 0;
+  const priceOf = (bit: number) => (bit === UPGRADE.passing ? passing.price : prices?.[UPGRADE_BITS.indexOf(bit)] ?? 0);
+  const noRoom = (bit: number) => bit === UPGRADE.passing && passing.noRoom;
   const ctx = { oneTrack, housed, passingBarred: passing.passingBarred, passingState: passing.passingState };
   return (
     <div class="upgrades" role="group" aria-label={t("stationUpgrades.group")}>
-      {UPGRADE_TEXT.filter((u) => upgradeCellState(s, u.bit, ctx) !== "ineligible").map((u) => (
-        <UpgradeButton s={s} u={u} price={Number.isNaN(priceOf(u.bit)) ? 0 : priceOf(u.bit)} housed={housed} passingState={u.bit === UPGRADE.passing ? passing.passingState : 0} />
+      {UPGRADE_TEXT.filter((u) => upgradeCellState(s, u.bit, ctx) !== "ineligible" || noRoom(u.bit)).map((u) => (
+        <UpgradeButton s={s} u={u} price={priceOf(u.bit)} housed={housed} noRoom={noRoom(u.bit)} passingState={u.bit === UPGRADE.passing ? passing.passingState : 0} />
       ))}
       <PassageButton s={s} />
       {!s.tram && !s.port && !s.brt && <BuildingButton s={s} />}
@@ -75,16 +78,15 @@ export function StationUpgrades({ s, members }: { s: StationInput; members?: str
   );
 }
 
-function missingCrossover(s: StationInput): boolean {
-  return stationNodes(s.id).some((id) => linesAt(id).some((line) => {
-    const stats = world.value?.lineStats[line.id];
-    return stats?.runRows?.missingCrossover?.some((missing, run) =>
-      missing && runStops(line.stops, stats.backRun, run).at(-1) === id);
-  }));
+/** Why a line ending at `s`, which has a terminal, still turns on one platform; none while the sim has yet to count the terminal. */
+function terminalWhy(s: StationInput): string | undefined {
+  const ids = stationNodes(s.id);
+  const why = Math.max(0, ...ids.flatMap(linesAt).map((line) => endWhyAt(line, world.value?.lineStats[line.id], ids)));
+  return why === END_WHY.noTerminal ? undefined : endWhyText(why, stationVehicle(s));
 }
 
 /** One station's own upgrade as a toggle: build or add it, or take it away. */
-export function UpgradeButton({ s, u, price, housed = false, passingState = 0 }: { s: StationInput; u: UpgradeText; price: number; housed?: boolean; passingState?: number }) {
+export function UpgradeButton({ s, u, price, housed = false, noRoom = false, passingState = 0 }: { s: StationInput; u: UpgradeText; price: number; housed?: boolean; noRoom?: boolean; passingState?: number }) {
   const track = u.bit === UPGRADE.passing;
   const on = track ? passingState > 0 : hasUpgrade(s.upgrades, u.bit);
   const state = !on ? "" : (track ? passingState === 2 : s.built) ? " on" : " planned";
@@ -94,14 +96,19 @@ export function UpgradeButton({ s, u, price, housed = false, passingState = 0 }:
   const Ic = UPGRADE_ICONS[u.bit];
   if (track && passingState > 0) return (
     <button class={"btn icon upgrade" + state} aria-label={u.name} aria-pressed disabled
-      data-tip={`${u.name}\n${u.does(s.tram, !!s.port)}`}>
+      data-tip={`${u.name}\n${u.does(stationVehicle(s))}`}>
       <Ic />
     </button>
   );
   if (s.brt && u.bit === UPGRADE.waitingRoom) return (
     <button class={"btn icon upgrade" + " on"} aria-label={u.name} aria-pressed disabled data-tip={`${u.name}
-${u.does(s.tram, !!s.port)}
+${u.does(stationVehicle(s))}
 ${t("stationUpgrades.brtBuiltIn")}`}>
+      <Ic />
+    </button>
+  );
+  if (noRoom) return (
+    <button class="btn icon upgrade" aria-label={u.name} disabled data-tip={`${u.name}\n${t("issues.passingHere")}`}>
       <Ic />
     </button>
   );
@@ -114,12 +121,11 @@ ${t("stationUpgrades.brtBuiltIn")}`}>
     else if (s.built) say(t("stationUpgrades.removed", { name: u.name, station: s.name }));
   };
   if (u.bit === UPGRADE.waitingRoom && housed && !on) return (
-    <button class="btn icon upgrade" aria-label={u.name} disabled data-tip={`${u.name}\n${u.does(s.tram, !!s.port)}\n${housedText()}`}>
+    <button class="btn icon upgrade" aria-label={u.name} disabled data-tip={`${u.name}\n${u.does(stationVehicle(s))}\n${housedText()}`}>
       <Ic />
     </button>
   );
-  const description = on && u.bit === UPGRADE.terminal && missingCrossover(s)
-    ? t("upgrades.terminalMissingCrossover") : u.does(s.tram, !!s.port);
+  const description = (on && u.bit === UPGRADE.terminal && terminalWhy(s)) || u.does(stationVehicle(s));
   return (
     <button class={"btn icon upgrade" + state} aria-label={u.name} aria-pressed={on}
       data-tip={`${u.name}\n${description}\n${priceLines(price)}\n${act}`}

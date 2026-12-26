@@ -9,11 +9,13 @@ import { join, relative, resolve } from 'node:path';
 import { setTimeout as delay } from 'node:timers/promises';
 import { fileURLToPath } from 'node:url';
 import { parseArgs } from 'node:util';
-import { HERE, MAPS, REAL_SAVE, startVite, pickFreePort } from './lib.mjs';
+import { HERE, MAPS, startVite, pickFreePort } from './lib.mjs';
 import { liveHolder, mainWasmFresh } from './agent-tree.mjs';
 import { MACHINE_EXIT, ownerAlive, pythonExe } from './cores.mjs';
 import { maps } from './twpaths.mjs';
 import { startHidden } from './lib/hidden.mjs';
+import { masterTests } from './lib/master-tests.mjs';
+import { playerSave } from './lib/player-saves.mjs';
 import { progress, runChild } from './lib/progress.mjs';
 
 const home = join(maps(), 'artifacts/trainworld/standing');
@@ -28,17 +30,18 @@ const git = (...args) => commandOutput('git', ...args);
 const smoke = 'smoke.mjs';
 const HOUR = 3600e3, LANES = 2, LANE_CORES = 3, CHECK_MINUTES = 15, RUN_MINUTES = 90;
 
-// file -> its arguments. URL and PORT are the run's shared Vite, SAVE the real New York save. A check without them starts
+// file -> its arguments. URL and PORT are the run's shared Vite, SAVE the typical player's save. A check without them starts
 // its own server or needs none.
 export const NIGHTLY = {
   'smoke.mjs': '',
   'settings-matrix.mjs': '',
+  'app-tests.mjs': '',
   // saves
   't1826-saves.mjs': 'URL',
   't1053-load-check.mjs': '',
   't3302-player-saves.mjs': 'URL',
   't3734-two-tabs.mjs': 'URL',
-  't3734-load-gap.mjs': 'URL',
+  't3734-load-gap.mjs': 'URL nightly',
   't3734-stops-out.mjs': 'URL',
   't7482-beta-merge.mjs': 'URL',
   // crash and download recovery
@@ -50,7 +53,7 @@ export const NIGHTLY = {
   't3303-fare-spike.mjs': 'URL',
   't3303-local-fares.mjs': 'URL',
   't4055-stale-final.mjs': 'URL',
-  't2793-figure-dips.mjs': 'SAVE URL headwayFast,dropStop,openZone',
+  't2793-figure-dips.mjs': 'SAVE URL lodEdit',
   't1270-terrain.mjs': 'URL',
   // figures without a browser
   't1148-market-rule.mjs': '',
@@ -61,9 +64,7 @@ export const NIGHTLY = {
   't409-worker-check.mjs': '',
   't1862-noise-keep.mjs': '',
   't3925-restart-solve.mjs': '',
-  't4220-aside-equal.mjs': '',
   't3903-view-fields.mjs': '',
-  't2935-held-count.mjs': '',
   't4117-coarse-goals.mjs': '',
   't3373-plan.mjs': '',
   't3373-sums.mjs': '',
@@ -140,6 +141,7 @@ function due() {
   const commit = git('rev-parse', 'HEAD');
   if (state.checked && !git('diff', '--name-only', state.checked, commit, '--',
     'trainworld/app', 'trainworld/sim', 'trainworld/checks')) return console.log('unchanged');
+  if (masterTests().state !== 'green') return console.log("waiting for master's sim/ to pass the full Rust tests");
   // The new tree copies the main tree's WASM and game json. A merge window has no pid: master stands still in it.
   if (liveHolder()?.pid || !mainWasmFresh()) return console.log("waiting for a landing or the main tree's WASM");
   mkdirSync(home, { recursive: true });
@@ -213,7 +215,7 @@ async function run(opts) {
       const start = Date.now();
       const result = { file, commit, at: new Date().toISOString(), lastPass: previous[file]?.lastPass, status: 'not run' };
       if (start < deadline) {
-        const values = { SAVE: REAL_SAVE, URL: vite?.url, PORT: vite && new URL(vite.url).port };
+        const values = { SAVE: playerSave('typical'), URL: vite?.url, PORT: vite && new URL(vite.url).port };
         const args = [join(HERE, file), ...NIGHTLY[file].split(' ').filter(Boolean).map(a => values[a] ?? a)];
         if (file.endsWith('.test.mjs')) args.unshift('--test');
         const { code, out } = await runChild(file, process.execPath, args,

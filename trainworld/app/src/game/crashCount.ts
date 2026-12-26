@@ -9,7 +9,7 @@ import { effect, signal } from "@preact/signals";
 import { quiet } from "./playtime";
 import { BUILD } from "./buildInfo";
 import { graphicsGone, graphicsLossPlace, graphicsLost, loadFailureReport, type GraphicsPlace } from "./loading";
-import { graphicsRefusedBefore } from "../map/graphicsInfo";
+import { lighter } from "./lighter";
 import { figuresWhy } from "./figuresStopped";
 import { modelStopped } from "./modelStopped";
 import { mobileDevice } from "../workers/deviceMemory";
@@ -37,10 +37,9 @@ export function failureLine(raw: string): string {
     .slice(0, MAX_LINE);
 }
 
-/** T-7628: where the graphics went, and whether an earlier page of this build was refused them in this browser: many
- * "again" lines are a few devices losing them over and over. */
-export const graphicsLine = (what: "lost" | "refused", place: GraphicsPlace, before: boolean) =>
-  `graphics context ${what} (${place === "calculating" ? "game" : place}, ${before ? "again" : "first"})`;
+/** T-7628: where the graphics went, and the step the game was on (game/lighter.ts): lines on a step are saves that lost them
+ * before. */
+export const graphicsLine = (what: "lost" | "refused", place: GraphicsPlace) => `graphics context ${what} (${place}, step ${lighter().step})`;
 
 let started = false;
 /** Begin counting through `send`. Idempotent; does nothing on a page that sends nothing. A failure that already
@@ -57,7 +56,7 @@ export function startCrashCount(send: (r: CrashReport) => Promise<unknown>) {
   effect(() => { const why = loadFailureReport.value; if (why) report("load", failureLine(why)); });
   effect(() => {
     const what = graphicsGone.value ? "refused" : graphicsLost.value ? "lost" : null;
-    if (what) report("graphics", graphicsLine(what, graphicsLossPlace(), graphicsRefusedBefore));
+    if (what) report("graphics", graphicsLine(what, graphicsLossPlace()));
   });
   effect(() => { if (modelStopped.value) report("model", "track model stopped"); });
   effect(() => { const why = figuresWhy.value; if (why) report("figures", why); });

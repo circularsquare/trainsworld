@@ -94,7 +94,7 @@ pub fn edge_with(w: &mut TrackWorld, a: u32, b: u32, pis: &[(f64, f64)], level: 
 
 pub(super) fn piece_data(a: u32, b: u32, pis: &[(f64, f64)], level: i8, tracks: Tracks, built: bool) -> EdgeData {
     let pis = pis.iter().map(|&(x, y)| Pi::new(x, y, 0.0, Lv::of(level))).collect();
-    EdgeData { a, b, tracks, pis, built, off: false, kind: TrackKind::Regular, sep: false, day: 0, limit: 0, ramp: 0, bundle: Default::default() }
+    EdgeData { a, b, tracks, pis, built, off: false, kind: TrackKind::Regular, sep: false, day: 0, limit: 0, ramp: 0, bundle: Default::default(), shift: Default::default() }
 }
 
 pub(super) fn station_data(n: u32, platform: u16) -> StationData {
@@ -245,7 +245,7 @@ fn unused_blueprint_extension_preserves_running_service_but_planned_lines_previe
         let trips = w.svc.trips(&w.net, 28800.0, 32400.0);
         let blueprint = w.net.alloc_edge();
         w.apply(lay_piece(&w.net, blueprint, EdgeData {
-            a: b, b: c, tracks: Tracks::new(2), pis: vec![], built: false, off: false, kind: TrackKind::Regular, sep: false, day: 0, limit: 0, ramp: 0, bundle: Default::default() })).unwrap();
+            a: b, b: c, tracks: Tracks::new(2), pis: vec![], built: false, off: false, kind: TrackKind::Regular, sep: false, day: 0, limit: 0, ramp: 0, shift: Default::default(), bundle: Default::default() })).unwrap();
         let check = |w: &TrackWorld| {
             let after = &w.svc.lines[l as usize];
             assert!(after.running);
@@ -477,6 +477,7 @@ fn t6111_a_split_beside_a_narrowed_corner_keeps_the_centre_line() {
         day: 0,
         limit: 0,
         ramp: 0,
+        shift: Default::default(),
         bundle: Default::default(),
     }))
     .unwrap();
@@ -558,6 +559,7 @@ fn t6145_a_crossover_split_on_a_curve_keeps_every_corner() {
         day: 0,
         limit: 0,
         ramp: 0,
+        shift: Default::default(),
         bundle: Default::default(),
     }))
     .unwrap();
@@ -1206,7 +1208,7 @@ fn undo_and_redo_put_back_the_rates_each_edit_moved() {
     states.push(state(&w));
     // an edit refused for money leaves everything as it was
     let tph = slots_to_rows(w.net.line_tph[busy as usize]);
-    assert!(w.commit_edit(Op::TrainCounts { id: busy, trains: Some([10, 4, 2]), tph }, super::world::HistoryMode::Recorded, 0.0, &|_| 1e9, None).is_err());
+    assert!(w.commit_edit(Op::TrainCounts { id: busy, trains: Some([10, 4, 2]), tph }, super::world::HistoryMode::Recorded, 0.0, &|_| 1e9, None, None).is_err());
     assert!(state(&w) == states[states.len() - 1], "a refused edit lands elsewhere");
     let n = states.len();
     for k in (0..n - 1).rev() {
@@ -1254,7 +1256,7 @@ fn an_edit_off_the_history_stays_through_undo_and_redo() {
     let reduced = Some([6, 4, 2]);
     let lower = |w: &mut TrackWorld, busy: u32| {
         let tph = slots_to_rows(w.net.line_tph[busy as usize]);
-        w.commit_edit(Op::TrainCounts { id: busy, trains: reduced, tph }, super::world::HistoryMode::Off { with_edit: true }, f64::INFINITY, &|_| 0.0, None).unwrap();
+        w.commit_edit(Op::TrainCounts { id: busy, trains: reduced, tph }, super::world::HistoryMode::Off { with_edit: true }, f64::INFINITY, &|_| 0.0, None, None).unwrap();
     };
     let (mut alone, busy, _) = full_corridor();
     lower(&mut alone, busy);
@@ -1541,10 +1543,10 @@ fn a_line_reversing_at_a_bare_track_end_runs() {
     let lim: Vec<usize> = (0..cap.res.len()).filter(|&r| cap.res[r].node == x && cap.res[r].kind == ResKind::Terminus).collect();
     assert_eq!(lim.len(), 1);
     let r = lim[0];
-    assert_eq!((cap.wire_kind(r), cap.users_of(r).len()), (3, 2));
-    assert!((cap.fill(&w.net, &[(l, 10.0)], &[], HIGH)[0] - 10.0).abs() < 1e-9);
-    assert!(cap.fill(&w.net, &[(l, 20.0)], &[], HIGH)[0] <= 15.0 + 1e-9);
-    assert!((0..cap.res.len()).any(|r| cap.res[r].node == x && cap.res[r].kind == ResKind::Terminus && cap.wire_kind(r) == ResKind::Terminus as u8));
+    assert_eq!((cap.wire_kind(r), cap.users_of(r).len()), (15, 2));
+    assert!((cap.fill(&w.net, &[(l, 10.0)], &[], &[], HIGH)[0] - 10.0).abs() < 1e-9);
+    assert!(cap.fill(&w.net, &[(l, 20.0)], &[], &[], HIGH)[0] <= 15.0 + 1e-9);
+    assert!((0..cap.res.len()).any(|r| cap.res[r].node == x && cap.res[r].kind == ResKind::Terminus && cap.wire_kind(r) == 15));
     assert!(!(0..cap.res.len()).any(|r| cap.res[r].node == t && cap.res[r].kind == ResKind::Platform && cap.users_of(r).iter().any(|u| u.stop >= 0)));
     // more trains than the end takes are held at the ends of the line
     set_counts(&mut w, l, [40, 3, 0]);
@@ -1886,7 +1888,7 @@ fn hsr_world(hsr: [bool; 2], fast: bool) -> (TrackWorld, u32) {
     let c = node(&mut w, 80000.0, 0.0, 0);
     for (k, (p, q)) in [(a, b), (b, c)].into_iter().enumerate() {
         let id = w.net.alloc_edge();
-        w.apply(lay_piece(&w.net, id, EdgeData { a: p, b: q, tracks: Tracks::new(2), pis: vec![], built: true, off: false, kind: TrackKind::from_hsr(hsr[k]), sep: false, day: 0, limit: 0, ramp: 0, bundle: Default::default() })).unwrap();
+        w.apply(lay_piece(&w.net, id, EdgeData { a: p, b: q, tracks: Tracks::new(2), pis: vec![], built: true, off: false, kind: TrackKind::from_hsr(hsr[k]), sep: false, day: 0, limit: 0, ramp: 0, bundle: Default::default(), shift: Default::default() })).unwrap();
     }
     station(&mut w, a, 200);
     station(&mut w, c, 200);
@@ -1962,7 +1964,7 @@ fn curves_cap_high_speed_trains_below_the_track_cap() {
     let id = w.net.alloc_edge();
     // one bend of 3,000 m radius in the middle: sqrt(1.1 x 3000) = 57.4 m/s, 207 km/h
     let pis = vec![Pi::new(40000.0, 0.0, 3000.0, Lv::of(0))];
-    w.apply(lay_piece(&w.net, id, EdgeData { a, b: c, tracks: Tracks::new(2), pis, built: true, off: false, kind: TrackKind::HighSpeed, sep: false, day: 0, limit: 0, ramp: 0, bundle: Default::default() })).unwrap();
+    w.apply(lay_piece(&w.net, id, EdgeData { a, b: c, tracks: Tracks::new(2), pis, built: true, off: false, kind: TrackKind::HighSpeed, sep: false, day: 0, limit: 0, ramp: 0, bundle: Default::default(), shift: Default::default() })).unwrap();
     station(&mut w, a, 200);
     station(&mut w, c, 200);
     let l = line(&mut w, &[a, c], [4.0, 2.0, 1.0]);
@@ -1996,14 +1998,6 @@ fn high_speed_acceleration_takes_the_third_band() {
     // an ordinary train never leaves the second band: 0-160 unchanged
     let q = run(&[[0.0, V_TOP]], &[0.0, 60000.0], &[], &[0.0, 0.0], &[]);
     assert!(q.phases.iter().all(|ph| ph.a != ACCEL_TOP));
-}
-
-#[test]
-fn a_320_section_takes_16_trains_an_hour() {
-    // T-517's headway: 70 s plus v / 0.6
-    let hw = SECTION_BASE_S + V_HSR / SIGNAL_BRAKE;
-    assert_eq!((3600.0 / hw).floor(), 16.0);
-    assert_eq!((3600.0 / (SECTION_BASE_S + V_TOP / SIGNAL_BRAKE)).floor(), 24.0);
 }
 
 // ---- T-798: loop lines

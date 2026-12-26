@@ -31,8 +31,23 @@ export const NODE_COL = {
   heading: 9,
 } as const;
 
-/** `TrackApi::lines_info`: 25 numbers per live line. */
-export const LINE_INFO_STRIDE = 25;
+type Point = { lng: number; lat: number };
+export type Detour = { from: number; to: number; real: number; short: number; place?: Point; points: Point[] };
+
+export function decodeDetours(d: Float64Array): Detour[] {
+  const rows: Detour[] = [];
+  for (let i = 0; i < d.length;) {
+    const from = d[i++], to = d[i++], real = d[i++], short = d[i++];
+    const lng = d[i++], lat = d[i++], count = d[i++];
+    const points: Point[] = [];
+    for (let j = 0; j < count; j++) points.push({ lng: d[i++], lat: d[i++] });
+    rows.push({ from, to, real, short, place: Number.isNaN(lng) ? undefined : { lng, lat }, points });
+  }
+  return rows;
+}
+
+/** `TrackApi::lines_info`: 26 numbers per live line. */
+export const LINE_INFO_STRIDE = 26;
 export const LINE_COL = {
   id: 0,
   colour: 1,
@@ -51,15 +66,19 @@ export const LINE_COL = {
   lapM: 22,
   turnEnds: 23,
   stopDwellS: 24,
+  built: 25, // running, or stopped only because it runs through an inactive city
 } as const;
 
-/** `TrackApi::station_pick`: 3-number header (`joined`, `count`, `island`), then 8 numbers per track. */
-export const STATION_PICK_HEADER = 3;
+/** `TrackApi::preview_station_pick` rows past `ok`: 5-number header (`joined`, `count`, `island`, and the next
+ * track on another piece `left` and `right` in the rows' `off`, NaN for none), then 8 numbers per track. */
+export const STATION_PICK_HEADER = 5;
 export const STATION_PICK_STRIDE = 8;
 export const PICK_HDR = {
   joined: 0,
   count: 1,
   island: 2,
+  left: 3,
+  right: 4,
 } as const;
 export const PICK_COL = {
   x0: 0,
@@ -72,8 +91,11 @@ export const PICK_COL = {
   face: 7,
 } as const;
 
-/** `TrackApi::line_held` / `line_row_held` / `line_row_limits_rest`: 13 numbers per row; columns in `HELD_COL`. */
-export const HELD_STRIDE = 13;
+/** `TrackApi::line_rows`: 7 numbers per row of a line, read by `rowFigsOf` (`clockSnapshot.ts`). */
+export const ROW_FIGS_STRIDE = 7;
+
+/** `TrackApi::line_held` / `line_row_held` / `line_row_limits_rest`: 14 numbers per row; columns in `HELD_COL`. */
+export const HELD_STRIDE = 14;
 export const HELD_COL = {
   wait: 0,
   kind: 1,
@@ -82,10 +104,14 @@ export const HELD_COL = {
   y: 4,
   most: 5,
   cross: 6,
-  limitS: 7, // the shortest headway the row's box takes, Infinity on full track, 0 for no limit
-  limitKind: 8,
-  limitNode: 9,
-  limitX: 10,
-  limitY: 11,
-  cap: 12, // whole trains, where there is a limit
+  why: 7, // `END_WHY`
+  limitS: 8, // the shortest headway the row's box takes, Infinity on full track, 0 for no limit
+  limitKind: 9,
+  limitNode: 10,
+  limitX: 11,
+  limitY: 12,
+  cap: 13, // whole trains, where there is a limit
 } as const;
+
+/** `TrackApi::markers_in` / `flat_loads_in`: numbers per row, read by `markerRows` (`clockMain.ts`). */
+export const MARKER_STRIDE = 8;

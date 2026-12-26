@@ -28,6 +28,7 @@ os.environ.setdefault("OMP_NUM_THREADS", "1")
 import contextlib
 import csv
 import datetime
+import functools
 import glob
 import hashlib
 import io
@@ -59,20 +60,25 @@ R_EARTH = 6371008.8
 # Every threshold the gate uses. `fail`/`warn`: (low, high), None for an open side; a figure outside
 # `fail` FAILs, outside `warn` WARNs. Set on the 67 packs of 2026-10-16 (notes/T-538.md). A check
 # that compares a pack with another source than its own only WARNs (the `_other` variants): a
-# census pack against GHSL, a TIGER mask against OSM water, jobs from a table against the 1% rule.
+# census pack against GHSL, Toronto's StatCan mask against OSM water, jobs from a table against the 1% rule.
 THRESHOLDS = {
     # structural
     "water_points_in_water": {"fail": (0.95, None)},       # OSM water by polylabel, in an OSM mask
-    "water_points_in_water_other": {"warn": (0.95, None)},  # ... in a TIGER or StatCan mask
+    "water_points_in_water_other": {"warn": (0.95, None)},  # ... in Toronto's StatCan mask
     "stations_on_land": {"fail": (0.95, None)},            # OSM railway=station|halt, outside the mask
     "school_rate": {"fail": (0.06, 0.35)},                 # weekday outings a resident
     "university_rate": {"fail": (0.001, 0.08)},
     # plausibility
     "pop_vs_plan": {"fail": (0.7, 1.5), "warn": (0.85, 1.2)},    # pack people / the plan row's GHSL people
-    "pop_vs_fua": {"fail": (0.7, 1.5), "warn": (0.8, 1.3)},      # pack people / its FUAs' GHSL 2015 people
-    "pop_vs_fua_other": {"warn": (0.8, 1.3)},                    # census-built pack / the same
+    "pop_vs_fua": {"fail": (0.7, 1.5), "warn": (0.8, 1.3)},          # pack people / its FUAs' GHSL 2015 people
+    "pop_vs_fua_units": {"fail": (0.7, None), "warn": (0.8, None)},  # whole-unit row: lower limits only
+    "pop_vs_fua_other": {"warn": (0.8, 1.3)},                        # census-built pack / the same
+    "pop_vs_fua_other_units": {"warn": (0.8, None)},                 # census-built whole-unit row: lower limit only
     "pop_vs_ghsl": {"fail": (0.7, 1.4), "warn": (0.85, 1.2)},    # GHSL-built pack / GHSL 2025 in its outline
     "pop_vs_ghsl_other": {"warn": (0.7, 1.4)},                   # census-built pack / the same
+    # the worst plan unit's GHSL people inside the outline: 0.004 where the unit was left out (Mettmann), 0.25-0.67 where
+    # the next pack or the border holds a town on the unit's edge
+    "plan_unit_people_in_pack": {"fail": (0.2, None), "warn": (0.5, None)},
     "near_main_piece_pop_share": {"fail": (0.95, None)},         # a city's people within NEAR_KM of its main piece
     "area_km2": {"warn": (None, 40000)},                         # big zones are fine (Anita, T-903); flags a runaway outline
     "jobs_per_resident": {"fail": (0.25, 0.7)},
@@ -99,6 +105,7 @@ THRESHOLDS = {
     "osm_land_share": {"warn": (None, 0.8)},
     "osm_top_place_jobs_share": {"fail": (None, 0.01)},          # tier 0 proxy jobs only
 }
+UNIT_PEOPLE_MIN = 5000        # a plan unit under this many GHSL people is a handful of 1 km pixels: not judged
 NEAR_KM = 20.0               # pieces of a city's outline this near its main one count with it
 FLEET_WIDEN = 1.5             # a figure outside the fleet's [min / 1.5, max x 1.5] WARNs
 WATER_MIN_RADIUS_M = 40.0     # a water test point is the polylabel of a polygon at least 80 m across there
@@ -202,15 +209,17 @@ def to_moll(g):
 
 # ---------------------------------------------------------------- figures
 
-def fig_read_pack(city):
+def fig_read_pack(city, reg):
     import read_pack
     buf = io.StringIO()
     try:
         with contextlib.redirect_stdout(buf):
-            read_pack.check(city)
-        return {"ok": True, "detail": buf.getvalue().strip().splitlines()[0]}
+            mean_km = read_pack.check(city, PACKS)
+        result = {"ok": True, "detail": buf.getvalue().strip().splitlines()[0]}
     except Exception as e:  # AssertionError, a missing array: the pack is broken either way
-        return {"ok": False, "detail": f"{type(e).__name__}: {e}"}
+        mean_km = None
+        result = {"ok": False, "detail": f"{type(e).__name__}: {e}"}
+    return {"read_pack": result, "kind": reg.get("kind", "city"), "mean_commute_km": mean_km}
 
 
 def water_points_path(city):
@@ -437,6 +446,40 @@ def fua_people(moll, plan_row):
     return float(df.FUA_p_2015.sum()), [str(x) for x in df.eFUA_name]
 
 
+@functools.lru_cache(maxsize=4)
+def drawn_units(iso):
+    import plan_sources
+    return plan_sources.drawn_units(iso, read_json(PLAN)["unit_sources"][iso])
+
+
+def plan_unit_people(moll, plan_row):
+    """The share of its GHSL people inside the pack's outline, of the plan row's unit with the least: a unit the
+    pack was built without. In people, so water, islets and desert cut from the outline on purpose don't count."""
+    import shapely
+    import world_plan
+    if not (plan_row or {}).get("units"):
+        return {"skip": "no plan units"}
+    moll = shapely.make_valid(moll)
+    shapely.prepare(moll)
+    pop = world_plan.Pop(census=False)
+    shares, unread = [], []
+    for iso, ids in plan_row["units"].items():
+        drawn = drawn_units(iso)
+        for uid in ids:
+            if uid not in drawn:
+                unread.append(uid)
+                continue
+            name, g = drawn[uid]
+            x, y, p = pop.inside(shapely.make_valid(to_moll(g)))
+            if p.sum() >= UNIT_PEOPLE_MIN:
+                shares.append((float(p[shapely.contains_xy(moll, x, y)].sum() / p.sum()), name or uid, float(p.sum())))
+    note = f"; {len(unread)} units not in their source file: {', '.join(unread[:3])}" if unread else ""
+    if not shares:
+        return {"skip": f"no plan unit of {UNIT_PEOPLE_MIN:,} people" + note}
+    low = sorted(shares)[:3]
+    return {"value": low[0][0], "detail": f"of {len(shares)} units, least: " + ", ".join(f"{n} {s:.0%} of {p:,.0f}" for s, n, p in low) + note}
+
+
 _files = {}
 
 
@@ -448,6 +491,11 @@ def read_json(path):
     if _files.get(path, (None,))[0] != key:
         _files[path] = (key, shared_lock.read_json(path))
     return _files[path][1]
+
+
+def whole_units_row(row):
+    """True when a world_plan row is built from whole admin units."""
+    return bool((row or {}).get("units"))
 
 
 def plan_row(city, header):
@@ -506,7 +554,7 @@ def figures(city, reg, logs):
     """Every figure of one pack, or a reason it could not be read."""
     import shapely  # noqa: F401
     with timed(city, "read_pack"):
-        out = {"read_pack": fig_read_pack(city), "kind": reg.get("kind", "city")}
+        out = fig_read_pack(city, reg)
     with timed(city, "load"):
         header, a = load(city)
     out["header"] = header
@@ -530,7 +578,6 @@ def figures(city, reg, logs):
     gx, gy, zm = int(a["zone_gx"][iz]), int(a["zone_gy"][iz]), header["gravity"]["zone_m"]
     x0, y0 = header["gravity"]["grid_origin_m"]
     out["top_zone_at"] = [round(float(v), 4) for v in lonlat(header, x0 + (gx + 0.5) * zm, y0 + (gy + 0.5) * zm)]
-    out["mean_commute_km"] = header["gravity"].get("mean_trip_km")
     if "school_enrollment" in a:
         out["top_school_cell_pupils"] = float(a["school_enrollment"].max())
     out["university_enrollment"] = float(a["university_enrollment"].astype(np.float64).sum()) if "university_enrollment" in a else 0.0
@@ -554,6 +601,9 @@ def figures(city, reg, logs):
     row = plan_row(city, header)
     out["plan_people"] = row.get("people") if row else None
     out["gate_relax"] = (row or {}).get("gate_relax") or {}
+    out["whole_units"] = whole_units_row(row)
+    with timed(city, "plan_unit_people_in_pack"):
+        out["plan_units"] = plan_unit_people(of["moll"], row)
     if reg.get("kind") != "zone":
         with timed(city, "pop_vs_fua"):
             out["fua"] = fua_people(of["moll"], row)
@@ -728,13 +778,17 @@ def checks_of(city, f, rates, browser, joint=None):
                   "detail": (f"{len(browser.get('checks', []))} checks" if ok else f"failed: {bad or browser.get('error', 'no result')}") + note})
     pop = f["pop"]
     c.append(judge("pop_vs_plan", pop / f["plan_people"]) if f.get("plan_people") else skip("pop_vs_plan", "no world plan row"))
+    u = f.get("plan_units") or {"skip": "no plan units"}
+    c.append(skip("plan_unit_people_in_pack", u["skip"]) if "skip" in u else judge("plan_unit_people_in_pack", u["value"], u["detail"]))
     fua = f.get("fua")
     if fua is None:
         c.append(skip("pop_vs_fua", "a zone, not a metro"))
     elif not fua[0]:
         c.append(skip("pop_vs_fua", "no FUA in the outline"))
     else:
-        c.append(judge("pop_vs_fua" if f["ghsl_pop"] else "pop_vs_fua_other", pop / fua[0], f"{fua[0]:,.0f} in {', '.join(fua[1][:6])}"))
+        name = "pop_vs_fua" if f["ghsl_pop"] else "pop_vs_fua_other"
+        c.append(judge(name, pop / fua[0], f"{fua[0]:,.0f} in {', '.join(fua[1][:6])}",
+                       key=f"{name}_units" if f.get("whole_units") else None))
     c.append(judge("pop_vs_ghsl" if f["ghsl_pop"] else "pop_vs_ghsl_other", pop / f["ghsl"] if f["ghsl"] else None,
                    f"GHSL 2025 {f['ghsl']:,.0f}"))
     if f["kind"] == "zone":  # whole admin units: their islands are theirs
@@ -791,13 +845,12 @@ def joint_figures(city, reg, rated=False):
     station file, the audits) and was answered at the pack's own gate; the pack is held to the snapshot
     instead (own_pack_unchanged), so a change outside the gravity still FAILs and a newer cache cannot
     park its group (T-3656: Kuala Terengganu on a water cache rebuilt after its build)."""
-    out = {"read_pack": fig_read_pack(city), "kind": reg.get("kind", "city")}
+    out = fig_read_pack(city, reg)
     header = shared_lock.read_json(os.path.join(PACKS, f"{city}.json"))
     if rated:  # what tells a pack with no sites of a purpose from a rate of 0 (rate_checks)
         a = load(city)[1]
         out["university_enrollment"] = float(a["university_enrollment"].astype(np.float64).sum()) if "university_enrollment" in a else 0.0
         out["sites"] = purpose_sites(a)
-    out["mean_commute_km"] = header["gravity"].get("mean_trip_km")
     out["gate_relax"] = (plan_row(city, header) or {}).get("gate_relax") or {}
     return out, header
 

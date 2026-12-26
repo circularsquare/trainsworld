@@ -1,8 +1,7 @@
 import { activeCity, cityById, viewedZone } from "../game/cities";
-import { cityDemandViews } from "../game/demand";
 import { zoomedOut } from "../map/intercityView";
-import { loadProgress, tripsOff } from "../game/loading";
-import { asFilter, FILTER_PURPOSES, purposeColour } from "../game/purposes";
+import { loadProgress, mapBlank, tripsOff } from "../game/loading";
+import { asFilter, PURPOSES, purposeColour } from "../game/purposes";
 import { useState } from "preact/hooks";
 import { display, inClickOrder, purposeFilter, setDisplay, type MapRow } from "../game/ui";
 import { guideFolding, guideOpened } from "../game/guide";
@@ -66,8 +65,9 @@ function NorthButton() {
 const KEY = DEMAND_KEY.toUpperCase();
 const KEYED: Record<string, MessageKey> = { none: "demandSelector.tipNone", home: "demandSelector.tipHomes", work: "demandSelector.tipDestinations", both: "demandSelector.tipTotal" };
 
-/** T-801: zoomed out the zones' bubbles need no zone in view */
-const demandReady = () => zoomedOut.value || (!!viewedZone.value && cityDemandViews.value.has(activeCity.value));
+/** Once the opened game is on the map, its figures in or not: the bubbles come gray before them (T-7914). T-801: zoomed out
+ * the zones' bubbles need no zone in view */
+const demandReady = () => !mapBlank.value && (zoomedOut.value || !!viewedZone.value);
 
 const showEnd = (value: "none" | "home" | "work" | "both") => {
   const current = display.peek();
@@ -185,7 +185,7 @@ export function PurposeSelect() {
       onPointerDown={() => setMouse(true)} onKeyDown={() => setMouse(false)} onBlur={() => setMouse(false)}
       onChange={(e) => { purposeFilter.value = asFilter((e.currentTarget as HTMLSelectElement).value); }}>
       <option value="all">{t("demandSelector.allPurposes")}</option>
-      {FILTER_PURPOSES.map((p) => <option key={p.key} value={p.key}>{p.name}</option>)}
+      {PURPOSES.map((p) => <option key={p.key} value={p.key}>{p.name}</option>)}
     </select>
   </label>;
 }

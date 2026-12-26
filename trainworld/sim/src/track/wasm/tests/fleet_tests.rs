@@ -193,7 +193,7 @@ fn a_part_train_is_not_marked_as_held() {
     let (mut a, id) = four_minute_line();
     let trip = a.w.svc.lines[id as usize].round_trip[0];
     let up = auto_trains(trip, 240);
-    let marked = |a: &TrackApi| a.markers(0).chunks(7).any(|m| m[6] > 0.0);
+    let marked = |a: &TrackApi| a.markers(0).chunks(service::MARKER_STRIDE).any(|m| m[6] > 0.0);
     assert_eq!(a.set_train_counts(id, up, 1, 1), 0, "{}", a.issues());
     assert!(a.line_held(id)[0] > 0.0 && a.line_held(id)[0] < 0.99, "part of a train past the limit: {}", a.line_held(id)[0]);
     assert!(!marked(&a));
@@ -327,13 +327,13 @@ fn high_speed_trains_are_a_fleet_of_their_own() {
     let info = a.lines_info();
     let (len_km, tph, cars) = (info[9] / 1000.0, info[5], info[21]);
     let tk = tph * 2.0 * len_km;
-    assert!((a.running_cost(0) - (5.0 * tk + 3.0 * tk * cars) * ECONOMY / 1e6).abs() < 1e-9);
+    assert!((run_hour(&a, 0) - (5.0 * tk + 3.0 * tk * cars) * ECONOMY / 1e6).abs() < 1e-9);
     // back to ordinary trains and forward again: both kinds are owned, nothing is paid
     let cash = a.cash();
     assert_eq!(a.set_line_fast(id, false), 0);
     assert_eq!((a.fleet(), a.fleets()[1], a.cash()), (need, hs, cash));
     let tk = a.lines_info()[5] * 2.0 * len_km;
-    assert!((a.running_cost(0) - (4.0 * tk + 2.0 * tk * cars) * ECONOMY / 1e6).abs() < 1e-9);
+    assert!((run_hour(&a, 0) - (4.0 * tk + 2.0 * tk * cars) * ECONOMY / 1e6).abs() < 1e-9);
     // the spare high-speed cars never serve an ordinary line that grows
     assert_eq!(a.set_train_counts(id, 6, 4, 2), 0, "{}", a.issues());
     assert!((cash - a.cash() - (cars_needed(&a.w)[0] - need) as f64 * CAR_PRICE).abs() < 1e-6);
@@ -392,7 +392,7 @@ fn t4485_monorail_cars_are_a_fleet_of_their_own() {
     let info = a.lines_info();
     let (len_km, tph, cars) = (info[9] / 1000.0, info[5], info[21]);
     let tk = tph * 2.0 * len_km;
-    assert!((a.running_cost(0) - (4.0 * tk + 2.0 * tk * cars) * ECONOMY / 1e6).abs() < 1e-9);
+    assert!((run_hour(&a, 0) - (4.0 * tk + 2.0 * tk * cars) * ECONOMY / 1e6).abs() < 1e-9);
     // high-speed option is refused and the line stays ordinary
     assert_ne!(a.set_line_fast(id, true), 0);
     assert!(!a.line_fast(id));
@@ -408,6 +408,37 @@ fn t4485_monorail_cars_are_a_fleet_of_their_own() {
     let b_needed = b.fleet_needed();
     assert_eq!(b_needed[8], need);
     assert_eq!(b_needed[0], 0);
+}
+
+/// T-7691, docs/track-and-service.md "Trains and lines": what each type of train has, in numbers.
+#[test]
+fn t7691_type_rows_hold_todays_values() {
+    let rows = [
+        (TrainType::Train, 160.0, 30.0, 180.0, 1.0, 20, None, 4.0, 2.0, 0, 2.5, TrackKind::Regular),
+        (TrainType::HighSpeed, 320.0, 30.0, 180.0, 1.0, 20, None, 5.0, 3.0, 1, 3.75, TrackKind::HighSpeed),
+        (TrainType::Tram, 75.0, 30.0, 120.0, 0.75, 4, Some(2), 4.0, 2.0, 4, 2.0, TrackKind::Tram),
+        (TrainType::Monorail, 80.0, 30.0, 180.0, 1.0, 6, None, 4.0, 2.0, 8, 3.0, TrackKind::Monorail),
+    ];
+    assert_eq!(rows.map(|r| r.0), TrainType::ALL);
+    for (t, top_kmh, dwell_s, turnaround_s, riders_scale, max_cars, new_cars, run_train_km, run_car_km, fleet, car_price, track) in rows {
+        let s = t.spec();
+        assert_eq!((s.top_kmh, s.dwell_s, s.turnaround_s, s.riders_scale), (top_kmh, dwell_s, turnaround_s, riders_scale), "{t:?}");
+        assert_eq!((s.max_cars, s.new_cars), (max_cars, new_cars), "{t:?}");
+        assert_eq!((s.run_train_km, s.run_car_km), (run_train_km, run_car_km), "{t:?}");
+        assert_eq!((s.fleet, FLEET_ROWS[s.fleet].price), (fleet, car_price), "{t:?}");
+        assert_eq!(s.top_kmh, track.spec().v_cap_kmh, "{t:?} against its track's cap");
+        assert_eq!(s.max_cars as u16 * CAR_LEN as u16, track.spec().platform.1, "{t:?} against its track's longest platform");
+    }
+    #[cfg(feature = "demand")]
+    assert_eq!(TrainType::Tram.spec().riders_scale as f32, crate::demand::network::TRAM_CARS);
+}
+
+/// T-7691, docs/track-and-service.md "Trains and lines": a line's stops give its type, and high-speed trains come first.
+#[test]
+fn t7691_a_lines_type_follows_its_stops_and_fast() {
+    use TrainType::{HighSpeed, Monorail, Train, Tram};
+    assert_eq!([0, 1, 2, 3].map(|family| TrainType::of_line(family, false)), [Train, Tram, Train, Monorail]);
+    assert_eq!([0, 1, 2, 3].map(|family| TrainType::of_line(family, true)), [HighSpeed; 4]);
 }
 
 #[test]

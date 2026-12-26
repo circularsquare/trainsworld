@@ -763,7 +763,7 @@ fn t7326_line_planned_first_then_blueprint_scissors() {
     a.settle_owed();
     twin.settle_owed();
     assert_eq!(a.w.svc.lines[l as usize].ends[0].places(), 1);
-    assert!(a.w.svc.lines[l as usize].ends[0].missing_crossover);
+    assert_eq!(a.w.svc.lines[l as usize].ends[0].why, Some(crate::track::net::EndWhy::MissingCrossover));
     assert!(!a.w.svc.lines[l as usize].running && !twin.w.svc.lines[l as usize].running, "the line is planned");
 
     add_bp_and_twin_xo(&mut a, &mut twin, e_a, [len_e - 400.0, len_e - 250.0], [1, 0]);
@@ -1050,7 +1050,7 @@ fn t7326_running_terminal_x_keeps_second_platform_past_blueprint_station() {
     assert_eq!(a.add_station_as(3, e, 250.0, 0.0, 80, "Mid".into(), scenes::TEMPLATE_SIDE, 2, 250.0, 0.0), 0, "{}", a.issues());
     a.settle_owed();
     assert_eq!(a.w.svc.lines[l as usize].end_places(&a.w.net, l as usize), ep0, "running Terminal X must keep second platform past blueprint station");
-    assert!(!a.w.svc.lines[l as usize].ends[0].missing_crossover, "missing_crossover stays false");
+    assert_eq!(a.w.svc.lines[l as usize].ends[0].why, None, "no crossover is missing");
     assert!((alt_m(&a) - alt0).abs() <= 0.5, "alt rows must not shorten at blueprint station cut: {} vs {alt0}", alt_m(&a));
 }
 
@@ -1383,6 +1383,7 @@ fn crossovers_sharing(a: &TrackApi, xo: u32) -> Vec<u32> {
 fn legs_on_the_other_pair_share_a_drawn_crossovers_nodes() {
     let setup = || {
         let mut a = api();
+        a.set_quad_by_direction(true);
         a.set_cash(6000.0);
         // (joined in the middle, so the scissors the game splits East's piece for leave West's whole)
         assert_eq!(a.add_route(&ends(free(0.0, 0.0), free(2000.0, 0.0)), &[], 4, false), 0, "{}", a.issues());
@@ -1465,7 +1466,7 @@ fn a_load_repair_leaves_a_drawn_leg_planned() {
     let was = host(&a);
     assert_eq!((was.0.as_slice(), was.1), (&[drawn][..], 2));
 
-    a.relay_load_lines(vec![l]);
+    a.relay_load_lines(vec![l], Some(crate::track::wasm::crossovers::MidRun::UntilClosed));
     a.w.rebuild_service();
     assert!(a.line_running(l) && a.w.net.line_constructed(l) && a.w.svc.lines[l as usize].running, "the line runs after the load, on built track");
     assert!(!a.w.net.edge_built[drawn as usize], "the drawn crossover is still planned");
@@ -1555,6 +1556,8 @@ fn t7227_longer_platform_drops_blueprint_crossover() {
         let em = edge_under(&m, 1000.0, 0.0);
         assert_eq!(m.add_station_as(3, em, 1000.0, 0.0, 120, "Mid".into(), TEMPLATE_SIDE, 2, 1000.0, 0.0), 0, "{}", m.issues());
         let stm = node_near(&m, 1000.0, 0.0);
+        // Block the west side at equal clearance to the east crossover so lengthening stays put and hits the crossover.
+        assert_eq!(m.add_station_as(3, em, 841.0, 0.0, 120, "West".into(), TEMPLATE_SIDE, 2, 841.0, 0.0), 0, "{}", m.issues());
         assert_eq!(m.construct_all(), 0, "{}", m.issues());
         m.settle_owed();
         let em = edge_under(&m, 1000.0, 0.0);

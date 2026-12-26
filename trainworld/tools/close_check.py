@@ -1,5 +1,5 @@
 """The close check before a task is archived as done (T-5851): an outside read-only reviewer reads the task's goal, its
-newest worker report, later agent reports, its notes and the tree's diff, and answers "done" or "not done: <missing item>".
+newest builder report, later agent reports, its notes and the tree's diff, and answers "done" or "not done: <missing item>".
 
     venv\\Scripts\\python.exe trainworld/tools/close_check.py T-1 --tree <tree dir> [--notes notes/T-1.md] [--rest T-9] [--goal-ok <ask id>]
     venv\\Scripts\\python.exe trainworld/tools/close_check.py T-1 --tree <tree dir> --skip "<why>"
@@ -93,21 +93,8 @@ def _newest_file(paths, after_ts=None):
     return max(hits)[1]
 
 
-def task_launches(root, tid):
-    return [row for row in run_history.jsonl(Path(root) / run_history.LAUNCHES) if tid in row.get("tasks", [])]
-
-
-def builder_launch(row):
-    return not (run_history.readonly_kind(row) or row.get("bench_only"))
-
-
 def builder_reports(r, tid):
-    by_name = {row["name"]: row for row in task_launches(r.root, tid)}
-    return [rec for rec in reports.Box(r.root).all()
-            if rec.get("task") == tid
-            and (rec.get("kind") in tasks.WORKER_KINDS or
-                 (rec.get("agent_type") == "tw-builder" and rec.get("kind") in ("handback", "final-text")))
-            and builder_launch(by_name.get(rec.get("name"), {}))]
+    return [rec for rec, built in tasks.task_reports(r, tid) if built]
 
 
 def verdict(path):
@@ -137,8 +124,8 @@ def reviewed_patch(art, name, tid, since, *, any_stage=False):
 
 def review_pending(root, tid, name, *, any_stage=False):
     """A fresh tree may acquire sim changes only after the runner hands it to the worker."""
-    launch = next((row for row in reversed(task_launches(root, tid))
-                   if row.get("tree") == name and builder_launch(row)), {})
+    launch = next((row for row in reversed(tasks.task_launches(root, tid))
+                   if row.get("tree") == name and tasks.builder_launch(row)), {})
     since = run_history.iso_epoch(launch.get("t")) or 0
     return not reviewed_patch(Path(root).parent / "artifacts/trainworld", name, tid, since, any_stage=any_stage)
 
@@ -268,6 +255,8 @@ def write_brief(r, tid, tree, notes, patch, untracked, path, post_review=None, r
         *([f"New files not in the diff (read them in the tree): {', '.join(untracked)}"] if untracked else []), "",
         "Check the goal item by item against the diff and the files it touches; claims in reports count only where "
         "the diff or the files bear them out. Keep the answer short: a few lines of evidence, then the closing line.",
+        "The goal has to work for players. If all that is missing is a rare case no player has reported, the task is done: "
+        "name that case on its own line, \"left: <the case>\", above the closing line.",
         *(["Also check what was added after the \"Code written\" review: is any of it a new special case, a changed "
            "rule, or something the plan did not have? Calls made mid-build at the top of master's plan count. If so, "
            "answer \"not done: <the first such addition, in one line>\" instead of \"done\"."] if post_review else []),
@@ -417,21 +406,17 @@ def check(r, tid, tree, notes=None, rest=None, skip=None, reviewers=None, maps=N
                f"(the reason goes in the archive line).")
 
 
-def helium_reads(art, stem, context):
-    def read(kind):
-        path = art / "review" / f"{stem}-helium-{kind}.md"
-        why = run_tool("gemini_audit.py", ["--model", "helium", "--effort", "xhigh",
-                       "--brief", art / "gemini" / f"helium-code-{kind}.md", "--out", path,
-                       "--timeout", REVIEW_TIMEOUT, context])
-        if why or not path.is_file():
-            return None, f"Helium {kind} failed: {why or 'no answer'}"
-        return path, None
-
-    with ThreadPoolExecutor(2) as pool:
-        return list(pool.map(read, ("leftovers", "readers")))
+def helium_read(art, stem, context, kind):
+    path = art / "review" / f"{stem}-helium-{kind}.md"
+    why = run_tool("gemini_audit.py", ["--model", "helium", "--effort", "xhigh",
+                   "--brief", art / "gemini" / f"helium-code-{kind}.md", "--out", path,
+                   "--timeout", REVIEW_TIMEOUT, context])
+    if why or not path.is_file():
+        return None, f"Helium {kind} failed: {why or 'no answer'}"
+    return path, None
 
 
-def act_on_review(r, tid, tree, rec, out, hold):
+def act_on_review(r, tid, tree, rec, out, hold, reads):
     result, changes, findings = verdict(out)
     if changes:
         return 1, "\n".join([*changes, "Settle the plan before resuming. Nothing sent."])
@@ -444,8 +429,13 @@ def act_on_review(r, tid, tree, rec, out, hold):
     elif not fix and not tasks.is_code_written(rec):
         details.append("Passed, ready for finish.")
     else:
-        note = (f"Review findings in {out}. Check each against the code, fix the real ones and name the others."
-                if fix else f"Review passed ({out}). Finish the tests, notes and changelog.")
+        note = f"Review findings in {out}." if fix else f"Review passed ({out})."
+        if reads:
+            note += " Independent Helium reads: " + ", ".join(map(str, reads)) + "."
+        if fix or reads:
+            note += " Check each finding against the code, fix the real ones and name the others."
+        if not fix:
+            note += " Finish the tests, notes and changelog."
         if rec["kind"] not in tasks.WORKER_KINDS:
             import brief
             details.extend([f"Send to the builder: {note}", *brief.closing_lines(tree, tid)])
@@ -516,15 +506,9 @@ def review(r, tid, tree, *, ask=None, hold=False, reviewer=None, notes=None):
             "For each fix in the change, ask whether it treats the place a fault showed (one more case, guard, "
             "flag or branch) instead of its cause; if so, start that finding with PATCH:, name the cause, and "
             "the one rule or stored fact that would remove it."]
-    messages = []
-    with progress.Progress(f"{tid} review") as status:
-        if cw and sim:
-            status.label = "Helium reads"
-            for path, error in helium_reads(art, stem, context):
-                if error:
-                    messages.append(error)
-                else:
-                    text.append(f"Judge each finding in this Helium read: {path}")
+    messages, reads = [], []
+    with progress.Progress(f"{tid} review") as status, ThreadPoolExecutor(2) as pool:
+        quick = [pool.submit(helium_read, art, stem, context, kind) for kind in ("leftovers", "readers")] if cw and sim else []
         if ask:
             text.append(ask)
         text.append("Number findings (1. ...). End with exactly VERDICT: PASS or VERDICT: FIX <numbers> "
@@ -533,10 +517,18 @@ def review(r, tid, tree, *, ask=None, hold=False, reviewer=None, notes=None):
         status.label = who
         pending = out.with_suffix(".pending")
         why = {"neon": neon, "opus": opus, "astra": astra}[who](brief, patch, pending, REVIEW_TIMEOUT)
+        status.label = "Helium reads"
+        for future in quick:
+            path, error = future.result()
+            if error:
+                messages.append(error)
+            else:
+                reads.append(path)
+                messages.append(f"Helium: {path}")
         if why or not pending.is_file():
             return 2, "\n".join([*messages, f"{who} failed: {why or 'no answer'}. Nothing sent."])
         shared_lock.replace_atomic(pending, out)
-    code, message = act_on_review(r, tid, tree, rec, out, hold)
+    code, message = act_on_review(r, tid, tree, rec, out, hold, reads)
     builder = worker_models.display_name(model)
     return code, "\n".join([*messages, f"{tid} ({builder}, {stage}): {who.title()} says {message}", f"Review: {out}"])
 

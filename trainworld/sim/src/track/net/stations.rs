@@ -6,6 +6,10 @@
 use super::*;
 use crate::track::compile::{TrackId, WAY_AB, WAY_BA};
 
+mod beside;
+mod shift;
+pub(crate) use shift::END_PAD;
+
 /// Picked home piece, end, heading-flip flag and laid `Where::End` platforms for a by-axis node station.
 #[derive(Clone, Debug, PartialEq)]
 pub struct HomePick {
@@ -490,14 +494,16 @@ impl Network {
             return false;
         }
         let c = self.node_ports[n as usize].ends()[0];
-        let (e, at_b) = (c >> 1, c & 1 == 1);
+        self.anchors_at_end(n, c >> 1).next().is_some()
+    }
+    pub(crate) fn anchors_at_end(&self, n: u32, e: u32) -> impl Iterator<Item = u32> + '_ {
+        let at_b = self.edge_b[e as usize] == n;
         let len = self.edge_len[e as usize];
-        let k = self.k_at(self.node_y[n as usize]);
-        let reach = self.edge_ramps(e).per_level * k;
-        self.stops_cut_on(e).any(|st| {
-            let Some((_, mid)) = self.anchor_of(st) else { return false };
-            let half = self.platform_len(st) as f64 / 2.0 * k;
-            if at_b { len - (mid + half) < reach } else { mid - half < reach }
+        let reach = self.edge_ramps(e).per_level;
+        self.cuts_of(e).iter().filter_map(move |&(_, mid, st)| {
+            let half = self.platform_len(st) as f64 / 2.0;
+            let gap = if at_b { len - (mid + half) } else { mid - half };
+            (gap < reach).then_some(st)
         })
     }
     /// T-4037: where an anchor's platforms go on piece `e`, their middle at `mid`, for `one` (`StationData::one`):
@@ -668,7 +674,7 @@ impl Network {
     }
     /// Drawn lateral offsets (m, left looking a to b) of every slot of station `n`'s piece at the station (`slot_place`).
     pub fn station_slot_offs(&self, n: u32) -> Vec<f64> {
-        self.slot_place(n).map_or(vec![], |(e, s)| self.slot_offs_at(e, s))
+        self.slot_place(n).map_or(vec![], |(e, s)| self.slot_offs_at(e, s).into_iter().map(|o| o.own_line_m()).collect())
     }
     /// T-5429: the slot on piece `e` (from the left looking a to b) of station `n`'s platform at `a`, or across `n`
     /// through the node's axis slots when `e` is another piece ending at `n`; None where it has none on `e`.
@@ -909,14 +915,8 @@ impl Network {
         let before: Vec<Option<(bool, Option<f64>)>> = seen_at.iter().map(|&n| seen(self, n)).collect();
         // T-4043: no platform is no station: the node leaves its record, so no record is left on a node that is no
         // station (a node freed and used again would join it)
-        let removal = data.is_none();
         match data.filter(|d| d.platform > 0) {
             None => {
-                for l in (0..self.line_count() as u32).filter(|_| removal) {
-                    if self.line_ok(l) && (self.line_stops(l).contains(&node) || (self.exact_asymmetric(l) && self.line_runs[l as usize][1].iter().any(|s| s.node == node))) {
-                        return Err(Issue::StationInUse { node, line: l });
-                    }
-                }
                 // (a station a run stops at in place of a stop of its line, its pick, is picked again in the
                 // same edit: `TrackWorld::pick_ops`, T-3960)
                 nodes.extend(self.leave_station(node));
@@ -1091,11 +1091,7 @@ impl Network {
             return;
         }
         let reach = self.platform_reach(n);
-        // per end, the room for the platform's reach: the piece less 1 m and the reach of a station at its far end
-        let spare = |c: u32| {
-            let other = self.end_node(c >> 1, 1 - (c & 1));
-            self.edge_len[(c >> 1) as usize] - 1.0 - if self.platform_len(other) > 0 { self.platform_reach(other) } else { 0.0 }
-        };
+        let spare = |c: u32| self.reach_room(c);
         // a station at a node cannot slide: the longest platform that fits it where it stands, a terminal's on its one
         // piece, a through station's twice its shorter side
         let shorter = p.ends().iter().map(|&c| spare(c)).fold(f64::INFINITY, f64::min);
@@ -1113,8 +1109,7 @@ impl Network {
                 if geom::on_ramp(self.edge_vert(e), a, b) {
                     out.push(Issue::PlatformNotLevel { node: n });
                 }
-                for x in &self.crossings {
-                    let s = if x.e1 == e { x.s1 } else if x.e2 == e { x.s2 } else { continue };
+                for (s, _) in self.crossed_at(e) {
                     if crossing_hits_span(s, a, b) {
                         out.push(Issue::PlatformCrossing { node: n });
                     }
@@ -1128,6 +1123,13 @@ impl Network {
             }
         }
         self.check_ground_water(n, out);
+    }
+
+    /// The room for a platform's reach on the piece at piece end `c`: its length less 1 m and the reach of a station at its
+    /// far end, m.
+    fn reach_room(&self, c: u32) -> f64 {
+        let other = self.end_node(c >> 1, 1 - (c & 1));
+        self.edge_len[(c >> 1) as usize] - 1.0 - if self.platform_len(other) > 0 { self.platform_reach(other) } else { 0.0 }
     }
 
     /// A station at ground level over water: nearer the ground than a whole level, as flat track is (`geom::low_over_water`),
@@ -1181,35 +1183,21 @@ impl Network {
         // another anchor's platform on the same tracks of a piece this one stands on
         let overlap = |other: u32| Issue::PlatformRoom { node: n, meets: Meets::Station, at: other, room: -1.0 };
         for span in covers {
-            if geom::on_ramp(self.edge_vert(span.piece), span.from, span.to) {
+            let (mut ramp, mut bp_xo) = (false, false);
+            for obs in self.span_obstacles(n, span.piece, span.from, span.to, &span.keys, idx) {
+                match obs.kind {
+                    shift::ObstacleKind::Ramp => ramp = true,
+                    shift::ObstacleKind::Crossing => out.push(Issue::PlatformCrossing { node: n }),
+                    shift::ObstacleKind::BpCrossover => bp_xo = true,
+                    shift::ObstacleKind::BpBranch => {}
+                    shift::ObstacleKind::Station(other) => out.push(overlap(other)),
+                }
+            }
+            if ramp {
                 out.push(Issue::PlatformNotLevel { node: n });
             }
-            for x in &self.crossings {
-                let s = if x.e1 == span.piece { x.s1 } else if x.e2 == span.piece { x.s2 } else { continue };
-                if crossing_hits_span(s, span.from, span.to) {
-                    out.push(Issue::PlatformCrossing { node: n });
-                }
-            }
-            if self.bp_crossover_hits_span(span.piece, span.from, span.to, &span.keys) {
+            if bp_xo {
                 out.push(Issue::PlatformCrossing { node: n });
-            }
-            // T-5067: single track is the only real unit; anchors on disjoint tracks of the same piece may overlap lengthwise
-            if let Some(idx) = idx {
-                for &(other, ofrom, oto, ref okeys) in idx.on_piece(span.piece) {
-                    if other != n && okeys.iter().any(|k| span.keys.contains(k)) && span.from < oto && ofrom < span.to {
-                        out.push(overlap(other));
-                    }
-                }
-            } else {
-                for other in self.platforms_on(span.piece, 0.0) {
-                    if other.node == n || !other.keys.iter().any(|k| span.keys.contains(k)) {
-                        continue;
-                    }
-                    let oh = self.platform_len(other.node) as f64 / 2.0;
-                    if span.from < other.mid + oh && other.mid - oh < span.to {
-                        out.push(overlap(other.node));
-                    }
-                }
             }
         }
         // T-5294: refuse an anchor platform on a crossover host piece if a crossover spanning
@@ -1260,12 +1248,11 @@ impl Network {
     /// Whether crossover `xo` touches or spans any track in `keys` on host piece `e`.
     pub(crate) fn crossover_touches_keys(&self, xo: u32, e: u32, keys: &[u8]) -> bool {
         let Some(run) = self.crossover(xo) else { return false };
-        let Some(step) = run.chain.iter().find(|s| s.piece == e) else { return true };
-        let sgn = if step.same_dir { 1.0 } else { -1.0 };
-        let (a, b) = (sgn * run.offs[0], sgn * run.offs[1]);
+        let Some(host) = run.spans(self).0.into_iter().find(|s| s.piece == e) else { return true };
+        let [a, b] = run.offs.map(|o| host.off_in_host(o).own_line_m());
         let (lo, hi) = (a.min(b) - 1e-3, a.max(b) + 1e-3);
         let recs = &self.edge_recs[e as usize];
-        keys.iter().filter_map(|&k| recs.slot_of(k)).any(|sl| (lo..=hi).contains(&recs.slot_off_m(sl as usize)))
+        keys.iter().filter_map(|&k| recs.slot_of(k)).any(|sl| (lo..=hi).contains(&recs.slot_off_m(sl as usize).own_line_m()))
     }
 
     /// Whether any blueprint crossover on `piece` touches `keys` and overlaps `[from - 1.0, to + 1.0]`.

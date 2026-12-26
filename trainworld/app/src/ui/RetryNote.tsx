@@ -1,60 +1,71 @@
-// What the game runs without, at the bottom of the map as DeviceNote is; taps go through the words. T-3933, T-4396: a load
-// that ran out of memory opened again with less (game/oomRetry.ts), said from the start of that load. T-7630: a game never
-// runs without intercity trips unsaid, so those notes stay until the player closes them; the setting being off is said
-// once ever in a browser, on a computer only (a phone has DeviceNote's).
+// What the game runs without or short of, one note at a time at the bottom of the map; taps go through the words.
+// T-2839: the browser reports 4 GB or less, said once ever in a browser. T-7630, T-7733: a game never runs without intercity
+// trips unsaid, so the setting being off stays until the player closes it, and is not said again in that browser. A save on a
+// step (game/lighter.ts) says so under the top bar (ui/TopBar.tsx).
 
 import type { ComponentChildren } from "preact";
 import { computed, effect, signal } from "@preact/signals";
 import { t } from "../i18n";
-import { choosing, demandIdle, gameReady, loadFailure, loadRetried, tripsOff, type RetryKind } from "../game/loading";
+import { choosing, gameReady, loadFailure, tripsOff } from "../game/loading";
 import { display, marketRun } from "../game/ui";
 import { mobileDevice } from "../workers/deviceMemory";
 import { Icon } from "./widgets";
 
-type Note = RetryKind | "off";
-const AFTER_READY_MS = 45_000;
-const OFF_CLOSED = "anitabuilder-intercity-note";
-const offClosedBefore = () => { try { return localStorage.getItem(OFF_CLOSED) === "1"; } catch { return false; } };
-const closed = signal<readonly Note[]>(offClosedBefore() ? ["off"] : []);
-const close = (note: Note) => { closed.value = [...closed.peek(), note]; };
+/** the memory note goes by itself, after this long in view */
+const MEMORY_NOTE_MS = 45_000;
+
+/** the notes a browser remembers (localStorage keys) */
+const STORE = { memory: "anitabuilder-device-note", off: "anitabuilder-intercity-note" };
+type Note = keyof typeof STORE;
+const seenBefore = (n: Note) => { try { return localStorage.getItem(STORE[n]) === "1"; } catch { return false; } };
+const remember = (n: Note) => { try { localStorage.setItem(STORE[n], "1"); } catch { /* this page load only */ } };
+const closed = signal<readonly Note[]>((["memory", "off"] as const).filter(seenBefore));
+const close = (n: Note) => { closed.value = [...closed.peek(), n]; };
+
+/** never a guess: Firefox and Safari do not say */
+const reportsLowMemory = () => {
+  const gb = (navigator as Navigator & { deviceMemory?: number }).deviceMemory;
+  return typeof gb === "number" && gb <= 4;
+};
 
 const note = computed<Note | null>(() => {
-  if (loadFailure.value || tripsOff.value) return null;
-  const run = marketRun.value, playing = gameReady.value && !choosing.value;
-  const due: (Note | null | false | undefined)[] = [
-    loadRetried.value,
-    run?.mark?.ranOut && "intercity",
-    run?.off && !run.mark && !display.value.intercityTrips && playing && !mobileDevice() && "off",
-  ];
-  return due.find((n): n is Note => !!n && !closed.value.includes(n)) ?? null;
+  // both are about calculating trips
+  if (loadFailure.value || tripsOff.value || !gameReady.value || choosing.value) return null;
+  const run = marketRun.value, open = (n: Note) => !closed.value.includes(n);
+  if (reportsLowMemory() && open("memory")) return "memory";
+  return run?.off && !run.mark && !display.value.intercityTrips && open("off") ? "off" : null;
 });
 
-let timer = 0;
+/** a note's time starts over when the player comes back to the tab: one that ran out behind it was never read */
+const visible = signal(document.visibilityState !== "hidden");
+document.addEventListener("visibilitychange", () => { visible.value = document.visibilityState !== "hidden"; });
 effect(() => {
-  const kind = loadRetried.value;
-  if (!kind || kind === "intercity" || !(gameReady.value || demandIdle.value) || timer) return;
-  timer = window.setTimeout(() => close(kind), AFTER_READY_MS);
+  if (note.value !== "memory" || !visible.value) return;
+  remember("memory"); // on show, so a tab that dies meanwhile doesn't say it at every load
+  const timer = window.setTimeout(() => close("memory"), MEMORY_NOTE_MS);
+  return () => clearTimeout(timer);
 });
 
 /** the note is on show (the other notes wait for it: they share a place) */
 export const retryNoteShown = computed(() => !!note.value);
 
 const TEXT: Record<Note, () => ComponentChildren> = {
-  cores: () => t("retryNote.text"),
-  intercity: () => t("retryNote.intercity"),
-  detail: () => t("retryNote.detail"),
-  off: () => <>{t("help.qIntercity")}<br />{t("help.aIntercity", { setting: t("settingsTab.mobileIntercity") })}</>,
+  memory: () => t("noMarketNote.memory"),
+  off: () => mobileDevice() ? t("noMarketNote.text")
+    : <>{t("help.qIntercity")}<br />{t("help.aIntercity", { setting: t("settingsTab.mobileIntercity") })}</>,
 };
 
 export function RetryNote() {
   const n = note.value;
   if (!n) return null;
   const onClose = () => {
-    if (n === "off") try { localStorage.setItem(OFF_CLOSED, "1"); } catch { /* this page load only */ }
+    remember(n);
     close(n);
   };
   return <div class="no-market-note" role="status">
     <span>{TEXT[n]()}</span>
-    <button class="btn icon" aria-label={t("modal.close")} onClick={onClose}><Icon.cross /></button>
+    <span class="note-acts">
+      <button class="btn icon" aria-label={t("modal.close")} onClick={onClose}><Icon.cross /></button>
+    </span>
   </div>;
 }

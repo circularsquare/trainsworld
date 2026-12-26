@@ -88,21 +88,25 @@ async function extract({ js, wasm }, savePath, layout) {
   const info = Array.from(api.lines_info());
   for (const row of rows(info, now ? layout.LINE_INFO_STRIDE : 22)) {
     const id = row[col.id];
+    const figs = Array.from(api.line_rows(id)); // the two builds may give a different number of figures a period
     const mode = api.is_ferry(id) ? 'ferry' : api.is_bus(id) ? 'bus' : api.line_tram(id) ? 'tram' : 'train';
     const cars = mode === 'bus' ? (now ? [7 / 24, 1 / 2][api.bus_size(id)] : 1 / 3) : mode === 'ferry' ? [1, 2, 8][api.ferry_boat(id)] : row[col.carsFit];
     lines[id] = {
       mode, cars, runs: row[col.running] === 1, length: row[col.length], stops: Array.from(api.line_stops(id)),
       issue: now ? api.line_issue(id) : row[col.broken] ? 'broken' : '',
       set: api.line_auto(id).length ? null : Array.from(api.line_row_trains(id)), // null: the trains follow a headway
-      periods: rows(api.line_rows(id), 5).map(([trip, trains, held, tph, weekendTph]) => ({ trip, trains, held, tph, weekendTph })),
+      periods: rows(figs, figs.length / api.line_period_count(id)).map(([trip, trains, held, tph, weekendTph]) => ({ trip, trains, held, tph, weekendTph })),
     };
   }
-  const hours = layout.PERIOD_HOURS;
+  // US$M an hour in a weekday period. 0.4's figure leaves out the trains finishing after service ends, so 'costs more a
+  // day' can list a save for that alone
+  const rates = typeof api.line_run_rates === 'function' && Object.keys(lines).map(id => api.line_run_rates(Number(id)));
+  const runCost = i => (rates ? rates.reduce((sum, r) => sum + r[i], 0) / 1e6 : api.running_cost_period(i));
   return {
     ok: true, seconds, city: head.city, level: head.level, day: Math.floor(head.clock / 86400), sandbox: head.mode === 'sandbox',
     stations, edges, lines,
     needed: Array.from(api.fleet_needed()), owned: layout.FLEET_FIELDS.map(k => head[k] ?? 0),
-    running: hours.reduce((sum, h, i) => sum + h * api.running_cost_period(i), 0), upkeep: Array.from(api.upkeep()),
+    running: layout.PERIOD_HOURS.reduce((sum, h, i) => sum + h * runCost(i), 0), upkeep: Array.from(api.upkeep()),
     changes: now ? Array.from(api.load_changes(Uint32Array.from(await ranBefore(head.lineDays, info)))) : [], legacy: now ? api.legacy_station_count() : 0,
     lowered: now ? api.take_counts_lowered() : false,
   };

@@ -1,13 +1,13 @@
 // T-5382 stage 0: where a game's memory lives (docs/memory-breakdown.md), by Chrome process, JS context and worker role,
 // at a save's load peak, 30 s after its final, and after flying across several cities; a focus city alone against the
 // same city inside a big save is the T-5382 scorecard (`compare`). Measure only: it changes no game code.
-//   node trainworld/checks/memory-breakdown.mjs <save file | nyc | tyo | na | asia | new> [--focus nyc|tyo|sel|<lng,lat,zoom>]
+//   node trainworld/checks/memory-breakdown.mjs <save file | typical | big | nyc | tyo | na | asia | new> [--focus nyc|tyo|sel|<lng,lat,zoom>]
 //        [--pan na|asia|<lng,lat,zoom;...>] [--label name] [--qs "demandWorkers=2&..."] [--edit] [--snap] [--no-dump] [--port n]
 //   node trainworld/checks/memory-breakdown.mjs compare <alone label> <big label>
 // Its own Vite (dev server: about 30 MB a context above production, T-2485) and a headless Chrome with a throwaway
 // profile, 1400 x 900, pinned to TW_CORES_WANT cores (default 4) claimed by launchChrome; `?demandWorkers=auto`, so the
 // page's own pool rule runs (`--qs` overrides). --snap adds a heap snapshot summary of the page and the clock worker
-// (lib/heapsnap.mjs); --edit adds a train count edit to see whether the figures on screen (`ShownStore`) fill.
+// (lib/heapsnap.mjs); --edit adds a stage 20 s into a train count edit.
 // Writes artifacts/trainworld/t5382/<label>.json.
 import { readFile, writeFile, mkdir } from 'node:fs/promises';
 import { existsSync } from 'node:fs';
@@ -15,6 +15,7 @@ import { join, resolve } from 'node:path';
 import { GAME_NAVIGATION, ARTIFACTS, GL, MAPS, REAL_SAVE, collectErrors, demandFinal, importSave, launchChrome, startVite } from './lib.mjs';
 import { PANS, PLACES, chromeMemory, graphics, heaps, matchDemand, mb, memoryDump, points, rawCdp } from './lib/memory.mjs';
 import { summarise, takeSnapshot } from './lib/heapsnap.mjs';
+import { playerSave } from './lib/player-saves.mjs';
 
 const OUT = join(ARTIFACTS, 't5382');
 const SAVES = { nyc: REAL_SAVE, tyo: join(MAPS, 'trainworld/data/packs/real/tyo.save'), na: join(MAPS, 'artifacts/trainworld/saves/na-day-491.save'), asia: join(MAPS, 'artifacts/trainworld/t3600-asianita-1852.save') };
@@ -76,7 +77,7 @@ async function run(args) {
     else if (['--focus', '--pan', '--label', '--qs', '--port'].includes(a)) opt[a.slice(2)] = args[++i];
     else throw new Error('unknown argument ' + a);
   }
-  const file = what === 'new' ? null : SAVES[what] ?? resolve(what);
+  const file = what === 'new' ? null : playerSave(what) ?? SAVES[what] ?? resolve(what);
   if (file && !existsSync(file)) throw new Error('no save at ' + file);
   const focus = opt.focus ? PLACES[opt.focus] ?? points(opt.focus)[0] : null;
   const pans = opt.pan ? PANS[opt.pan] ?? points(opt.pan) : null;
@@ -96,7 +97,7 @@ async function run(args) {
     const c = window.twDemand?.client;
     if (!c) return null;
     // (`computeN`, `holding`, `cur` are the client's private fields, read for measuring only)
-    return { computeN: c.computeN, mem: c.memory?.() ?? [], holding: !!c.holding, curSnap: !!c.cur?.snap, shownBytes: c.shownSnap?.bytes?.() ?? null };
+    return { computeN: c.computeN, mem: c.memory?.() ?? [], holding: !!c.holding };
   }).catch(() => null);
   const sampler = (async () => {
     while (sampling) {
@@ -116,7 +117,7 @@ async function run(args) {
     assignRoles(ctx, demand?.mem);
     const extra = await page.evaluate(() => {
       const w = window.tw?.world?.value, log = window.twDemand?.log ?? [];
-      return { lines: w?.save?.lines?.length ?? 0, stations: w?.save?.stations?.length ?? 0, zonesOpen: window.twDemand?.client?.packs?.opened?.size ?? null, lastSolve: log.length ? { version: log.at(-1).version, snap: !!log.at(-1).snap, cities: log.at(-1).cities?.length } : null };
+      return { lines: w?.save?.lines?.length ?? 0, stations: w?.save?.stations?.length ?? 0, zonesOpen: window.twDemand?.client?.packs?.opened?.size ?? null, lastSolve: log.length ? { version: log.at(-1).version, cities: log.at(-1).cities?.length } : null };
     }).catch(() => null);
     const s = { where, s: at(), ...(await chromeMemory(chrome.profile)), demand, ...extra, gfx: await graphics(page), naturalPage: natural.filter((h) => h.name === 'page').map((h) => [mb(h.used), mb(h.backing)])[0] };
     s.ctx = ctx.map(({ session, targetId, url, ...c }) => c);
@@ -173,7 +174,7 @@ async function run(args) {
       });
       await page.waitForTimeout(20000);
       const s = await measure('20 s into an edit', false);
-      console.log(`edit on line ${e.line} (ok ${e.ok}): split pool ${s.demand?.holding}, last solve v${s.lastSolve?.version} snap ${s.lastSolve?.snap}, ShownStore ${s.demand?.shownBytes} bytes`);
+      console.log(`edit on line ${e.line} (ok ${e.ok}): split pool ${s.demand?.holding}, last solve v${s.lastSolve?.version}`);
     }
     console.log('times (s from the import)', JSON.stringify(times), '| errors', errors.length, errors.slice(0, 3).join(' | '));
   } catch (e) {

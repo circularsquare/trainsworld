@@ -124,8 +124,8 @@ button.status-tag:hover { background: var(--shade); color: var(--text); }
 .holiday-dot.btn-dot::before { content: ""; position: absolute; inset: -7px; }
 .holiday-dot.btn-dot.on { box-shadow: 0 0 0 2px var(--bg), 0 0 0 3.5px var(--accent); }
 .save-notice { flex: none; padding: 6px 10px; border-bottom: 1px solid var(--accent);
-  background: var(--tint); display: flex; align-items: center; gap: 8px; font-size: 12px; }
-.save-notice span { flex: 1; min-width: 0; }
+  background: var(--tint); display: flex; flex-wrap: wrap; align-items: center; gap: 4px 8px; font-size: 12px; }
+.save-notice span { flex: 1 1 200px; min-width: 0; }
 .save-notice button { flex: none; }
 
 #map { position: relative; flex: 1; min-height: 0; background: var(--map-land); }
@@ -151,15 +151,16 @@ button.status-tag:hover { background: var(--shade); color: var(--text); }
 /* T-2657: demand stopped for good, stacked under any top-centre bar; the error is the small line under it */
 .demand-stopped-note { position: relative; z-index: 8; zoom: var(--ui, 1); width: max-content; max-width: calc(100% - 20px);
   padding: 8px 10px; background: var(--bg); border: 1px solid var(--bad); color: var(--text); font-size: 13px; }
-/* T-2802: low on the map and clear of the tutorial's card; taps go through the words, only the close button takes them */
-.no-market-note { position: absolute; left: 8px; right: 8px; bottom: 26px; z-index: 8; zoom: var(--ui, 1); display: flex; align-items: center; justify-content: space-between; gap: 8px;
-  padding: 4px 4px 4px 10px; background: var(--bg); border: 1px solid var(--accent); color: var(--text); font-size: 13px; pointer-events: none; }
+/* T-2802, T-7713: the startup notes, stacked over the tool notes in #tools; taps go through the words, only the buttons
+   take them. Lowest in the stack, a note clears the trouble and attribution buttons in the corner. */
+.no-market-note { margin-bottom: 6px; display: flex; align-items: center; justify-content: space-between; gap: 8px;
+  padding: 4px 4px 4px 10px; background: var(--bg); border: 1px solid var(--accent); color: var(--text); font-size: 13px; }
+.no-market-note:last-child { margin-bottom: 30px; }
 .no-market-note .btn { flex: none; pointer-events: auto; }
-/* T-4106: the install note, clear of the map's attribution button under it, its Install and close buttons side by
-   side. Never over the tutorial card: hidden while the whole card is out, which is always except on a phone held
-   upright with the card folded (the card's rules below). */
-.install-banner { bottom: 40px; }
-.install-acts { flex: none; display: flex; align-items: center; gap: 4px; }
+/* a note's buttons side by side */
+.note-acts { flex: none; display: flex; align-items: center; gap: 4px; }
+/* T-4106: the install note. Never over the tutorial card: hidden while the
+   whole card is out, which is always except on a phone held upright with the card folded (the card's rules below). */
 body:has(.guide.open) .install-banner { display: none; }
 @media not ((max-width: 600px) and (min-height: 560px)) { body:has(.guide) .install-banner { display: none; } }
 .dsn-row { display: flex; flex-wrap: wrap; align-items: center; gap: 6px 10px; }
@@ -408,8 +409,9 @@ button.save-add:hover { color: var(--text); }
 .stn-label.bld.inside { font-size: calc(14px * var(--ui, 1)); font-weight: 700; color: #2b2926; text-shadow: 0 0 2px #f9f7f3, 0 0 2px #f9f7f3, 0 0 3px #f9f7f3; }
 
 #tools {
-  position: absolute; left: 10px; bottom: 10px; z-index: 3; max-width: calc(100% - 20px);
+  position: absolute; left: 10px; bottom: 10px; z-index: 3; max-width: calc(100% - 20px); pointer-events: none;
 }
+#tools > :not(.no-market-note) { pointer-events: auto; }
 .pane.build-pane { display: flex; flex-direction: column; overflow: hidden; padding: 0; }
 /* T-2282: with the track options on the map, the blueprint follows the tools and takes the rest of the pane */
 .build-options { flex: none; padding: 10px 14px 12px; }
@@ -473,9 +475,12 @@ button.save-add:hover { color: var(--text); }
 .directions-pop svg:not(.track-arrows) { width: 20px; height: 20px; }
 /* T-4024: a small + above and below the strokes adds a track on that side */
 .blueprint-bar .track-picture.with-add { flex-direction: column; gap: 1px; }
-.blueprint-bar .track-picture .btn.icon.tp-add { width: 36px; height: 12px; min-height: 0; padding: 0; border-color: transparent; background: transparent; display: flex; align-items: center; justify-content: center; }
-.blueprint-bar .track-picture .btn.icon.tp-add:hover:not(:disabled) { border-color: var(--rule); }
-.blueprint-bar .track-picture .tp-add svg { width: 10px; stroke: currentColor; stroke-width: 1.5; fill: none; }
+.blueprint-bar .tp-controls { display: flex; width: 40px; }
+.blueprint-bar .tp-controls .btn.icon { flex: 1; width: 0; height: 14px; min-height: 0; padding: 0; border-color: transparent; background: transparent; display: flex; align-items: center; justify-content: center; }
+.blueprint-bar .tp-controls .btn.icon:hover:not(:disabled) { border-color: var(--rule); }
+.blueprint-bar .track-picture .tp-controls svg { width: 10px; stroke: currentColor; stroke-width: 1.5; fill: none; }
+.track-picture:has(.tp-controls:first-child .tp-remove:hover) .tp-track:first-child,
+.track-picture:has(.tp-controls:last-child .tp-remove:hover) .tp-track:last-child { opacity: 0.25; }
 .blueprint-bar .btn.lv { min-width: 27px; }
 .blueprint-bar .bp-limit { display: inline-flex; align-items: center; gap: 6px; }
 /* the bar's buttons are 28 px: the stepper as tall, so their edges line up */
@@ -486,12 +491,26 @@ button.save-add:hover { color: var(--text); }
 .tool-bar, .tool-bar-pop, .tool-chip { font: 12px/1.45 var(--font); }
 .tool-bar .btn.lv, .tool-bar-pop .btn.lv { font-size: 15px; }
 .tool-bar { border-top: 2px solid var(--mode); } /* T-2446: the mode's colour, 2 px */
+/* T-7505: as wide whatever is picked, so its buttons stay put */
+.cities-bar { width: 340px; white-space: normal; }
+.cities-bar .cb-head { display: flex; align-items: center; justify-content: space-between; gap: 6px; }
+.cities-bar .cb-lines, .cities-bar .cb-actions { display: flex; flex-wrap: wrap; align-items: center; gap: 4px 6px; }
+.cities-bar .cb-actions { justify-content: flex-end; }
+.cities-bar .cb-actions .btn:first-child { margin-right: auto; }
 .tool-bar .tb-row { display: flex; flex-wrap: wrap; align-items: center; gap: 6px 8px; }
 .tool-bar .tb-speed, .tool-bar-pop .tb-speed { display: inline-flex; align-items: center; gap: 4px; }
-.tool-bar .btn.tb-advanced { margin-left: auto; gap: 4px; padding: 0 6px 0 4px; }
-.tool-bar .btn.tb-advanced svg { width: 12px; height: 12px; }
-.tool-bar .btn.tb-advanced.open svg { transform: rotate(90deg); }
-.tool-bar .tb-adv-row { justify-content: flex-end; column-gap: 10px; }
+/* Advanced keeps the bar's top corner however the rows wrap */
+.tool-bar .btn.tb-advanced { position: absolute; top: 6px; inset-inline-end: 10px; }
+.track-bar > .tb-row:first-child { padding-inline-end: 36px; }
+/* the arrows grow past the Tracks stepper's line from its edge, so the stepper stays under the pointer as the count changes */
+.tb-adv { --adv-line: 24px; display: flex; flex-direction: column; gap: 6px; }
+.tb-adv .tb-row { align-items: flex-start; column-gap: 10px; }
+.tb-adv .tb-speed { align-items: flex-start; }
+.tb-adv .tb-speed > span:first-child { line-height: var(--adv-line); }
+.tb-adv .way-picker { min-height: var(--adv-line); }
+/* the finger's button reaches into the gaps around the row, not into its height */
+.tb-adv .directions-toggle { position: relative; align-self: stretch; min-height: 0; }
+.tb-adv .directions-toggle::before { content: ""; position: absolute; inset: -5px 0; }
 .tool-bar .price { margin: 0; }
 /* T-2664: text buttons in a group sat about 1 px high (descenders count in the centring); level digits and icons are centred */
 .tool-bar .group .btn:not(.lv):not(.icon) { padding-top: 2px; }
@@ -502,8 +521,7 @@ button.save-add:hover { color: var(--text); }
 .tool-bar .tb-narrow, .tool-bar-pop { display: none; }
 .tool-chip { position: relative; z-index: 7; padding: 2px 8px; background: var(--bg); border: 1px solid var(--rule); color: var(--muted); white-space: nowrap; }
 /* T-4330: the Select tool's modes, her icons: track in the blueprint blue (game/shadeTable.ts markBlueprint), track in grey, the purple bubble */
-.select-bar .sm-blueprint { color: #2f62b3; }
-:root[data-shade="dark"] .select-bar .sm-blueprint { color: #8db6ee; }
+.select-bar .sm-blueprint { color: var(--bp-ink); }
 .select-bar .sm-track { color: var(--muted); }
 /* T-2284: the click mode's colour round the map, full at the edge and gone 8 px in; nothing at the
    map's edges sits within it (the tool notes, the attribution, the phone bars are 10 px in) */
@@ -558,7 +576,9 @@ button.save-add:hover { color: var(--text); }
 .tool-marks { position: absolute; inset: 0; z-index: 2; pointer-events: none; overflow: hidden; }
 .tool-marks > div { position: absolute; left: 0; top: 0; white-space: nowrap; }
 /* an even size, so the square's centre sits on the whole pixel it is placed at (an odd one ends half a pixel short) */
-.pi-mark { width: 10px; height: 10px; margin: -5px 0 0 -5px; background: #fff; border: 2px solid var(--net-ink); z-index: 1; }
+/* a square handle and a curve corner's diamond (`.drag`) share their colours */
+.pi-mark, .pi-mark.drag::before { background: #fff; border: 2px solid var(--net-ink); }
+.pi-mark { width: 10px; height: 10px; margin: -5px 0 0 -5px; z-index: 1; }
 /* T-1485: a hollow ring in the accent, the snap ring's colour, so a loose end never reads as a station */
 .end-mark { width: 10px; height: 10px; margin: -5px 0 0 -5px; border: 2px solid var(--accent); border-radius: 50%; z-index: 1; }
 /* T-1811: the track tool's square at a blueprint loose end, in the ring's colour */
@@ -612,15 +632,15 @@ button.save-add:hover { color: var(--text); }
 .tag-chip { background: linear-gradient(var(--chip-bg), var(--chip-bg)) no-repeat 0 0 / 100% calc(100% - 2px); }
 /* T-210: the same tag for the panels and controls (ui/tip.ts), over everything, never in the way */
 .ui-tag { position: fixed; left: 0; top: 0; right: auto; bottom: auto; margin: 0; height: auto; overflow: visible; z-index: 1000; pointer-events: none; width: max-content; }
-/* T-2977: a curve's corner is a hollow diamond, so it never reads as a node's square; the element is the hit area,
-   the pseudo-element the diamond (the element's own transform places it) */
 /* T-3897: the square under the pointer, the point a press drags: larger, with a ring of the land's colour round it */
-.pi-mark.hot { width: 12px; height: 12px; margin: -6px 0 0 -6px; background: var(--tint); box-shadow: 0 0 0 2px var(--map-land); }
+.pi-mark.hot { width: 12px; height: 12px; margin: -6px 0 0 -6px; box-shadow: 0 0 0 2px var(--map-land); }
+.pi-mark.hot, .pi-mark.drag:hover::before { background: var(--handle-hot); }
+/* T-2977: a curve's corner is a diamond, so it never reads as a node's square; the element is the hit area,
+   the pseudo-element the diamond (the element's own transform places it) */
 .pi-mark.drag { width: 14px; height: 14px; margin: -7px 0 0 -7px; background: none; border: 0; pointer-events: auto; cursor: grab; }
-.pi-mark.drag::before { content: ""; position: absolute; inset: 3px; border: 2px solid var(--net-ink); transform: rotate(45deg); }
+.pi-mark.drag::before { content: ""; position: absolute; inset: 3px; transform: rotate(45deg); }
 /* T-474: while a point is dragged, wherever the pointer goes */
 .grabbing, .grabbing * { cursor: grabbing !important; }
-.pi-mark.drag:hover::before { background: var(--tint); }
 .snap-ring { width: 16px; height: 16px; margin: -8px 0 0 -8px; border: 2px solid var(--accent); border-radius: 50%; }
 /* T-4048: a passage's or connection's remove button while a passage is placed (map/joinButtons.ts); hovered, the
    delete tool's ring round a station about to go */
@@ -687,26 +707,28 @@ html.no-blueprints .stn-label.plan { display: none; }
    bubbles stay, faint and beneath the network, and their tags, the trip route and the capacity tags
    go. Markers take no pointer events; the map's own clicks pick them. */
 .stop-editing #map canvas.overlay.trip, .stop-editing .cap-marks,
-.stop-editing .demand-tag, .stop-editing .demand-box { display: none !important; }
+.stop-editing .demand-tag:not(.track-tag), .stop-editing .demand-box { display: none !important; }
 .stop-editing #map canvas.overlay.demand, .stop-editing .intercity-labels, .stop-editing .airport-marks,
 .stop-editing .attraction-marks { z-index: 0; opacity: 0.35; }
 .stop-marks { position: absolute; inset: 0; z-index: 3; pointer-events: none; overflow: hidden; --c: #888; --ms: 20px; }
+.stop-mark, .plat-btn { --mk-neutral: var(--mk-base, #fff); }
+.stop-mark.blueprint, .plat-btn.blueprint { --mk-neutral: color-mix(in srgb, var(--mk-blue) 75%, var(--mk-base, var(--mk-blue))); }
 .stop-mark { position: absolute; left: 0; top: 0; box-sizing: border-box; width: var(--ms); height: var(--ms);
              margin: calc(var(--ms) / -2) 0 0 calc(var(--ms) / -2); border-radius: 50%;
-             background: #fff; border: 3px solid var(--c); box-shadow: 0 0 0 1px var(--net-ink); z-index: 2; }
-.stop-mark.on { background: var(--c); border: 2px solid #fff; z-index: 3; }
+             background: var(--mk-neutral); border: 3px solid var(--c); box-shadow: 0 0 0 1px var(--net-ink); z-index: 2; }
+.stop-mark.on { background: var(--c); border: 2px solid var(--mk-neutral); z-index: 3; }
 /* reachable stations are drawn smaller than the line's own stops (T-239); sizes as FAR_SCALE and
    NEAR_SCALE in stopMarkers.ts */
 .stop-mark.route { width: calc(var(--ms) * 0.8); height: calc(var(--ms) * 0.8);
              margin: calc(var(--ms) * -0.4) 0 0 calc(var(--ms) * -0.4);
              border: 2px solid var(--mk-route-ring); box-shadow: none; }
 .stop-mark.reroute, .stop-mark.cut { width: calc(var(--ms) * 0.65); height: calc(var(--ms) * 0.65);
-             margin: calc(var(--ms) * -0.325) 0 0 calc(var(--ms) * -0.325); background: var(--mk-reroute-fill); border: 2px solid var(--mk-reroute-ring);
+             margin: calc(var(--ms) * -0.325) 0 0 calc(var(--ms) * -0.325); --mk-base: var(--mk-reroute-fill); border: 2px solid var(--mk-reroute-ring);
              box-shadow: none; opacity: 0.8; z-index: 1; }
-.stop-mark.cut { background: var(--mk-cut-fill); border-color: var(--mk-cut-ring); opacity: 0.6; z-index: 0; }
+.stop-mark.cut { --mk-base: var(--mk-cut-fill); border-color: var(--mk-cut-ring); opacity: 0.6; z-index: 0; }
 /* T-797: adding it makes trains reverse there; grey like a reroute, with a U-turn inside */
 .stop-mark.reverse { width: calc(var(--ms) * 0.65); height: calc(var(--ms) * 0.65);
-             margin: calc(var(--ms) * -0.325) 0 0 calc(var(--ms) * -0.325); background: var(--mk-reroute-fill);
+             margin: calc(var(--ms) * -0.325) 0 0 calc(var(--ms) * -0.325); --mk-base: var(--mk-reroute-fill);
              border: 2px dashed var(--mk-reroute-ring); box-shadow: none; opacity: 0.85; z-index: 1; }
 /* reversal icons (T-797, T-1772, map/reversalMarks.ts): the built flat junction badge's look (casing
    fill, thin ring and glyph), amber, floating above the station; --rs is the diameter, set by zoom */
@@ -825,18 +847,18 @@ html.no-blueprints .stn-label.plan { display: none; }
    ring's width, which the chevron inside matches (T-5293) */
 .plat-btn { --ring: 2px; position: absolute; left: 0; top: 0; box-sizing: border-box; width: var(--pd); height: var(--pd);
   margin: calc(var(--pd) / -2) 0 0 calc(var(--pd) / -2); border-radius: 50%;
-  background: color-mix(in srgb, var(--lv, #fff) 25%, #fff);
+  background: var(--mk-neutral);
   border: var(--ring) solid var(--mk-route-ring); z-index: 2; display: flex; align-items: center; justify-content: center; }
 .plat-btn.reroute { border-color: var(--mk-reroute-ring); opacity: 0.8; }
 .plat-btn.reverse { border: var(--ring) dashed var(--mk-reroute-ring); opacity: 0.85; }
-.plat-btn.discouraged { background: var(--mk-cut-fill); border-color: var(--mk-cut-ring); opacity: 0.62; }
+.plat-btn.discouraged { --mk-base: var(--mk-cut-fill); border-color: var(--mk-cut-ring); opacity: 0.62; }
 .plat-btn.discouraged > .heading-chevron { color: var(--mk-reroute-ring); }
 .plat-btn.via { opacity: 0.7; }
 .plat-btn.discouraged.hot, .plat-btn.via.hot { opacity: 0.92; }
-.plat-btn.cut { background: var(--mk-cut-fill); border-color: var(--mk-cut-ring); opacity: 0.5; }
+.plat-btn.cut { --mk-base: var(--mk-cut-fill); border-color: var(--mk-cut-ring); opacity: 0.5; }
 .plat-btn.cut > .heading-chevron { color: var(--mk-cut-ring); }
 .plat-btn.cut.hot { box-shadow: 0 0 0 3px var(--map-casing, #fff), 0 0 0 5px var(--mk-cut-ring); opacity: 0.85; }
-.plat-btn.on, .stop-mark.on.tinted { background: var(--c); border-color: color-mix(in srgb, var(--lv, #fff) 30%, #fff); }
+.plat-btn.on, .stop-mark.on.tinted { --mk-base: color-mix(in srgb, var(--lv, #fff) 30%, #fff); background: var(--c); border-color: var(--mk-neutral); }
 .plat-btn.on { box-shadow: 0 0 0 1px var(--net-ink); z-index: 3; }
 .plat-btn.on.auto { border-style: dashed; } /* T-5416: an Auto stop's platform, chosen by the game, not the player */
 .plat-btn.hot { box-shadow: 0 0 0 3px var(--map-casing, #fff), 0 0 0 5px var(--c); z-index: 999; }
@@ -864,7 +886,7 @@ html.no-blueprints .stn-label.plan { display: none; }
 .plat-btn > .visit-num, .stop-mark > .visit-num { font-size: calc(var(--pd, var(--ms)) * 0.52); font-weight: 700;
   line-height: 1; color: var(--ct, #fff); letter-spacing: -0.03em; pointer-events: none; white-space: nowrap; }
 .plat-btn > .visit-num.tight, .stop-mark > .visit-num.tight { font-size: calc(var(--pd, var(--ms)) * 0.38); }
-.stop-mark.tinted { background: color-mix(in srgb, var(--lv, #fff) 25%, #fff); }
+.plat-btn, .stop-mark.tinted { --mk-base: color-mix(in srgb, var(--lv, #fff) 25%, #fff); }
 .stop-mark.on.numbered { display: flex; align-items: center; justify-content: center; }
 .stop-mark > .heading-chevron { position: absolute; left: 50%; top: 50%; margin: -8px 0 0 -8px; pointer-events: none;
   color: var(--map-chev) !important; filter: drop-shadow(0 0 1px var(--map-chev-halo)); }
@@ -888,6 +910,33 @@ html.no-blueprints .stn-label.plan { display: none; }
 .intercity-label { position: absolute; left: 0; top: 0; white-space: nowrap; font-size: 12px;
   padding: 0 2px; color: var(--map-ink);
   text-shadow: 0 0 2px var(--map-land), 0 0 2px var(--map-land), 0 0 3px var(--map-land); }
+/* T-7505: the bubbles that pick inactive cities (map/cityPicks.ts, whose distances are these); the element is the tap area */
+.city-picks { position: absolute; inset: 0; z-index: 3; pointer-events: none; overflow: hidden; --off-fill: #fff; --off-rim: #7d7d7d; }
+.city-picks[data-shade="dark"] { --off-fill: #26282b; --off-rim: #c4c4c4; }
+.city-pick { position: absolute; left: -12px; top: -12px; width: 24px; height: 24px; pointer-events: auto; cursor: pointer; font-size: 12px; }
+.city-pick[hidden] { display: none; }
+#game:has(.cities-bar) .realm-button { display: none; }
+.city-pick::before { content: ""; position: absolute; inset: 4px; box-sizing: border-box; border-radius: 50%; background: var(--accent);
+  border: 2px solid #fff; box-shadow: 0 0 0 1px rgb(0 0 0 / .35); }
+.city-pick.off::before { background: var(--off-fill); border-color: var(--off-rim); box-shadow: none; }
+.city-pick:hover { z-index: 1; }
+.city-pick:hover::before { inset: 2px; }
+.city-pick span { position: absolute; top: 50%; left: 25px; transform: translateY(-50%); white-space: nowrap; padding: 0 2px; color: var(--map-ink);
+  text-shadow: 0 0 2px var(--map-land), 0 0 2px var(--map-land), 0 0 3px var(--map-land); }
+.city-pick.off span { color: var(--off-rim); }
+.city-pick[data-name="left"] span { left: auto; right: 25px; }
+.city-pick[data-name="below"] span, .city-pick[data-name="above"] span { left: 50%; top: 25px; transform: translateX(-50%); }
+.city-pick[data-name="above"] span { top: auto; bottom: 25px; }
+.city-pick[data-name="hover"]:not(:hover) span { visibility: hidden; }
+@media (pointer: coarse) {
+  .city-pick { left: -20px; top: -20px; width: 40px; height: 40px; }
+  .city-pick::before { inset: 12px; }
+  .city-pick:hover::before { inset: 10px; }
+  .city-pick span { left: 33px; }
+  .city-pick[data-name="left"] span { right: 33px; }
+  .city-pick[data-name="below"] span { top: 33px; }
+  .city-pick[data-name="above"] span { bottom: 33px; }
+}
 
 #debug {
   position: absolute; right: 0; top: var(--bar-h); z-index: 3; margin: 0;

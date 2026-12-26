@@ -1,15 +1,14 @@
-// T-1665: what holds back while demand is worked out. The clock runs no faster than DEMAND_CAP while the
-// player's edits are not yet in the figures, and a line the player just changed is pending (Lines tab,
-// line panel) until the result that counts it lands (T-1733: its cluster's local result, or the final;
-// T-2658: of a network made after the change, never an older one finishing first).
+// A local result releases the clock and payment holds even when intercity riders are still due.
 
-import { computed, effect, signal } from "@preact/signals";
+import { batch, computed, effect, signal } from "@preact/signals";
 import { clock } from "./clock";
+import { gameStamp } from "../workers/clockSaves";
 import { editStamp, lineStopped, quietEdits, resetEdits, wideCovered, wideEdits } from "./editCap";
 import { demandBehindFrom, demandHeld, demandUpdating, finalWorld, networkWorld } from "./demand";
 import { demandStopped, loadProgress, tripsOff } from "./loading";
 import { openedZones } from "./openedZones";
-import { world } from "./world";
+import { nowInactiveText } from "./lineRunning";
+import { say, world } from "./world";
 import type { LineInput, LineStats } from "./types";
 import { t } from "../i18n";
 
@@ -19,6 +18,11 @@ export type PendingKind = "build" | "change";
 
 /** Lines whose riders are being worked out again after an edit, and why. */
 export const linesPending = signal<ReadonlyMap<string, PendingKind>>(new Map());
+const linesOwed = signal<ReadonlyMap<string, PendingKind>>(new Map());
+export const linesCalculating = computed(() => {
+  const pending = linesPending.value, owed = linesOwed.value;
+  return owed.size ? new Map([...pending, ...owed]) : pending;
+});
 
 /** The label over a pending line's riders: one word for a new line and a changed one (Anita, 2026-11-06). */
 export const pendingLabel = (_k: PendingKind) => t("lineFigures.pendingNew");
@@ -32,22 +36,32 @@ export const pendingFirst = (id: string): number | undefined => first.get(id);
 
 /** T-1733: these lines' riders have landed (a cluster's result, local or whole), solved for the world
  * as it was at version `at` (T-2658): a line changed after it stays pending */
-export function linesSettled(ids: Iterable<string>, at = Infinity) {
+export function linesSettled(ids: Iterable<string>, at = Infinity, owes = false) {
   const set = new Map(linesPending.peek());
-  let changed = false;
+  let owed: Map<string, PendingKind> | undefined;
   for (const id of ids) {
     if ((since.get(id) ?? -1) > at) continue;
-    since.delete(id);
+    const kind = set.get(id);
+    if (owes) {
+      if (!kind) continue;
+      (owed ??= new Map(linesOwed.peek())).set(id, kind);
+    } else {
+      if (linesOwed.peek().has(id)) (owed ??= new Map(linesOwed.peek())).delete(id);
+      since.delete(id);
+    }
     first.delete(id);
-    changed = set.delete(id) || changed;
+    set.delete(id);
   }
-  if (changed) linesPending.value = set;
+  batch(() => {
+    if (set.size !== linesPending.peek().size) linesPending.value = set;
+    if (owed) linesOwed.value = owed;
+  });
 }
-const settleAll = (at = Infinity) => linesSettled([...linesPending.peek().keys()], at);
+const settleAll = (at = Infinity) => linesSettled(since.keys(), at);
 
 /** Wall ms to wait for a solve to start before deciding the edit needs none (a line with no riders, or
  * demand idle), so the label never sticks. */
-const NO_SOLVE_MS = 8000;
+export const NO_SOLVE_MS = 8000;
 /** Wall ms after an edit with no demand update under way, when the edits noted are forgotten */
 const FORGET_EDITS_MS = 30000;
 
@@ -105,22 +119,37 @@ export function startLineFigures() {
     }
     const loading = clock.held.peek();
     if (prev && !loading) for (const [id, was] of prev) if (was.running && !next.get(id)?.running) { lineStopped(); break; }
+    if (prev && !loading) for (const { l, st } of next.values()) {
+      if (st?.status !== "inactive" || prev.get(l.id)?.st?.status === "inactive") continue;
+      const text = nowInactiveText(w, l);
+      if (text) say(text);
+      break;
+    }
     prev = next;
     // a loaded game starts with nothing pending (its world versions are its own)
-    if (loading) { since.clear(); first.clear(); if (linesPending.peek().size) linesPending.value = new Map(); }
+    if (loading) settleAll();
     if (loading || !changed.length) return;
     const set = new Map(linesPending.peek());
+    const owed = new Map(linesOwed.peek());
     // a line still constructing stays so until its riders land
     for (const [id, k] of changed) {
+      owed.delete(id);
       if (!set.has(id)) first.set(id, w.version);
       if (set.get(id) !== "build") set.set(id, k);
       since.set(id, w.version);
     }
-    linesPending.value = set;
+    batch(() => {
+      if (owed.size !== linesOwed.peek().size) linesOwed.value = owed;
+      linesPending.value = set;
+    });
     // T-2658: an edit no network came for (nothing demand reads changed) leaves the figures as they are
-    setTimeout(() => {
-      if (!demandUpdating.peek() && !demandHeld.peek() && networkWorld.peek() < w.version) settleAll(w.version);
-    }, NO_SOLVE_MS);
+    const game = gameStamp.peek(), version = w.version;
+    const check = () => {
+      if (gameStamp.peek() !== game || networkWorld.peek() >= version || !since.size) return;
+      if (demandUpdating.peek() || demandHeld.peek()) setTimeout(check, NO_SOLVE_MS);
+      else settleAll(version);
+    };
+    setTimeout(check, NO_SOLVE_MS);
   });
 
   // T-2658: the whole final for the world as it is settles every line; a final of an older network (another

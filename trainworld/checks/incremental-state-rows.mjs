@@ -41,9 +41,12 @@ import { fileURLToPath } from 'node:url';
 import { gunzipSync } from 'node:zlib';
 import init, { TrackApi } from '../app/src/wasm/track/sim.js';
 import { loadApp, REAL_SAVE, ARTIFACTS } from './lib.mjs';
+import { terrainBlock } from './lib/edit-steps.mjs';
 
-const { StateRows, upgradesOf, Regions, PlatformLines } = await loadApp("export { StateRows, upgradesOf } from '@app/src/workers/stateRows.ts'; export { Regions } from '@app/src/workers/regions.ts'; export { PlatformLines } from '@app/src/workers/platformLines.ts';");
+const { StateRows, upgradesOf, Regions, PlatformLines, LINE_COL, LINE_INFO_STRIDE, MARKER_STRIDE } = await loadApp("export { LINE_COL, LINE_INFO_STRIDE, MARKER_STRIDE } from '@app/src/workers/infoRows.ts';export { StateRows, upgradesOf } from '@app/src/workers/stateRows.ts'; export { Regions } from '@app/src/workers/regions.ts'; export { PlatformLines } from '@app/src/workers/platformLines.ts';");
 await init({ module_or_path: readFileSync(new URL('../app/src/wasm/track/sim_bg.wasm', import.meta.url)) });
+const { makeFrame } = await loadApp("export { makeFrame } from '@app/src/game/frame.ts';");
+const FRAME_LL = makeFrame({ kind: 'merc', lon: 0, lat: 0 });
 const { nearestNode, toLocal } = await loadApp("export { nearestNode } from '@app/src/map/snapIndex.ts'; export { toLocal } from '@app/src/map/geo.ts';");
 
 const SELF = process.argv.includes('--self-test-tracks') ? 'tracks' : process.argv.includes('--self-test-tables') ? 'tables' : process.argv.includes('--self-test-touched') ? 'touched' : process.argv.includes('--self-test') ? 'lines' : process.argv.includes('--self-test-names') ? 'names' : process.argv.includes('--self-test-phases') ? 'phases' : process.argv.includes('--self-test-trials') ? 'trials' : null;
@@ -140,7 +143,7 @@ function phaseDifference(a, b) {
  * `line_phases`, for every line; asked between an edit and its read, after a focus read and after a trial too */
 function tablesDifference(rows, api, where) {
   const t = rows.phaseTablesNow(api), li = api.lines_info();
-  for (let i = 0; i < li.length; i += 25) {
+  for (let i = 0; i < li.length; i += LINE_INFO_STRIDE) {
     const d = phaseDifference(t(li[i]), api.line_phases(li[i]));
     tableChecks++;
     if (d) return `${where}: line ${li[i]}'s kept phase tables differ from the model's: ${d}`;
@@ -157,7 +160,7 @@ async function nearDifference(rows, api, rnd) {
   // (`save`: the page's world diff reads its lists, none here)
   const w = { nodes: new Map(all.map((n) => [n.id, n])), save: {} }, at = all.map((n) => toLocal(n.lng, n.lat));
   const pts = [], m = api.markers_in(0);
-  for (let k = 0; k < m.length && pts.length < 150; k += 7) pts.push(toLocal(...ll(m[k], m[k + 1])));
+  for (let k = 0; k < m.length && pts.length < 150; k += MARKER_STRIDE) pts.push(toLocal(...ll(m[k], m[k + 1])));
   for (let k = 0; k < 40; k++) { const [x, y] = at[Math.floor(rnd() * at.length)]; pts.push([x + (rnd() - 0.5) * 4000, y + (rnd() - 0.5) * 4000]); }
   const sets = { track: (n) => !n.bus && !n.port && !n.brtStation, junction: (n) => n.ports >= 3 };
   // a small set's grid is built when the thread is next idle
@@ -175,8 +178,9 @@ async function nearDifference(rows, api, rnd) {
 }
 let nearChecks = 0;
 
-let crossCleared = 0, crossJunctions = 0, failures = 0, reads = 0, rowsKept = 0, rowsTotal = 0, phasesSame = 0;
+let blocksPriced = 0, crossCleared = 0, crossJunctions = 0, failures = 0, reads = 0, rowsKept = 0, rowsTotal = 0, phasesSame = 0;
 let focusReads = 0, focusDeferred = 0, workDone = 0, workWhole = 0, leavesTaken = 0, msBounded = 0, msFull = 0, leavesEnd = 0;
+const leftReads = { click: 0, back: 0 };
 const pick2 = (r, a) => a[Math.floor(r() * a.length)];
 const applied = {}, refused = {};
 
@@ -208,7 +212,7 @@ function makeModel(seed) {
     const nodes = [], stations = [], edges = [], lines = [];
     for (let i = 0; i < ni.length; i += 10) { nodes.push({ id: ni[i], x: ni[i + 1], y: ni[i + 2], platform: ni[i + 7], built: ni[i + 8] === 1, ports: ni[i + 4], builtPorts: ni[i + 5] }); if (ni[i + 7] > 0) stations.push(nodes[nodes.length - 1]); }
     for (let i = 0; i < ei.length; i += 10) edges.push({ id: ei[i], a: ei[i + 1], b: ei[i + 2], tracks: ei[i + 3], built: ei[i + 4] === 1 });
-    for (let i = 0; i < li.length; i += 25) lines.push({ id: li[i], running: li[i + 3] === 1, ok: li[i + 2] === 1, bus: api.is_bus(li[i]) });
+    for (let i = 0; i < li.length; i += LINE_INFO_STRIDE) lines.push({ id: li[i], running: li[i + LINE_COL.running] === 1, ok: li[i + LINE_COL.ok] === 1, bus: api.is_bus(li[i]) });
     return { nodes, stations, edges, lines };
   };
   const free = (x, y) => [0, 0, x, y, 0];
@@ -264,7 +268,14 @@ function makeModel(seed) {
     // T-4130: a piece of some train line's track, built or not, deleted (the line stops counting, with its path kept)
     breakLine: (m) => { const ls = m.lines.filter((l) => l.ok && !l.bus && api.line_path(l.id).length); if (!ls.length) return -1; const p = api.line_path(pick(ls).id); return api.delete_edge(p[Math.floor(rnd() * p.length)] >> 1); },
   };
-  return { api, model, water, edit: (kind) => ops[kind](model()) };
+  /** a terrain block of class `cls` lands under an edge, picked by `at` (0 to 1) */
+  const terrain = (at, cls) => {
+    const m = model(), e = m.edges[Math.floor(at * m.edges.length)], n = m.nodes.find((x) => x.id === e.a);
+    const was = api.total_cost();
+    if (!api.add_terrain(terrainBlock(...FRAME_LL.toLonLat(n.x, n.y), cls))) throw new Error('the terrain block was refused');
+    return api.total_cost() !== was;
+  };
+  return { api, model, water, terrain, edit: (kind) => ops[kind](model()) };
 }
 
 const kinds = ['routeFree', 'routeFromNode', 'stationAtNode', 'stationOnEdge', 'removeStation', 'rename', 'setStops', 'addLine', 'copyLine', 'removeLine', 'trains', 'headway', 'lineFast', 'lineCars', 'lineLook', 'construct', 'constructLine', 'constructAll', 'blueprintOff', 'addTrack', 'deleteEdge', 'flying', 'moveNode', 'link', 'upgrade', 'undo', 'redo', 'preview', 'busLine', 'busRoute', 'fleet', 'oneWay', 'edgeKind', 'breakLine'];
@@ -296,7 +307,7 @@ for (let seed = Number(process.env.FROM ?? 1); seed <= SEEDS; seed++) {
   const eA = envFor(A.api), eB = envFor(B.api);
   if (SELF === 'tracks') A.api.take_track_changes = () => new Uint32Array();
   if (SELF === 'touched') A.api.take_touched = () => Uint32Array.of(0);
-  if (SELF === 'lines' || SELF === 'phases') A.api.take_changed_lines = () => [];
+  if (SELF === 'lines' || SELF === 'phases') A.api.take_changed_lines = A.api.take_edited_lines = () => [];
   if (SELF === 'names') A.api.take_name_changes = () => [];
   if (SELF === 'trials' || SELF === 'phases') A.api.peek_changed_lines = () => [];
   const choose = rng(seed * 7919);
@@ -316,6 +327,8 @@ for (let seed = Number(process.env.FROM ?? 1); seed <= SEEDS; seed++) {
     if (!m.nodes.length || !m.stations.length || !m.edges.length || !m.lines.length) break;
     let r, rB;
     if (step === 14) { A.water(1); B.water(1); }
+    // T-7737: terrain names only the edges it re-prices (its own random numbers: the edits stay the ones each seed always made)
+    if (step % 10 === 6) { const g = rng(seed * 7901 + step), at = g(), cls = 1 + Math.floor(g() * 3); if (A.terrain(at, cls)) blocksPriced++; B.terrain(at, cls); }
     try { r = A.edit(kind); rB = B.edit(kind); } catch (e) { console.log(`FAIL  seed ${seed} step ${step} ${kind}: the model threw ${e.message}`); failures++; break; }
     if (r !== rB) { console.log(`FAIL  seed ${seed} step ${step} ${kind}: the two models answered ${r} and ${rB}`); failures++; break; }
     if (process.env.VERBOSE) console.log('seed', seed, 'step', step, kind, r === 0 ? 'applied' : 'refused ' + r);
@@ -382,6 +395,65 @@ for (let seed = Number(process.env.FROM ?? 1); seed <= SEEDS; seed++) {
     before = now;
   }
   leavesEnd = rows.regions.size;
+  if (!SELF) leftDone(seed, rows, A, B, eA, eB);
+}
+
+/** T-7575's case, for the seed's models: a stop click whose train work is done but not read, then the same stop again (which
+ * gives a left line's stamp back) or two more clicks with the last taken back, and a rows state. It must leave the lines only
+ * the train work moved as they were, and the full read after must be a fresh one's. */
+function leftDone(seed, rows, A, B, eA, eB) {
+  const both = (what, f) => {
+    const r = f(A.api), rB = f(B.api);
+    if (r === rB) return r;
+    console.log(`FAIL  seed ${seed} left lines, ${what}: the two models answered ${r} and ${rB}`);
+    failures++;
+    return null;
+  };
+  const settle = () => { for (const a of [A.api, B.api]) a.settle_owed(); };
+  const compare = (what) => {
+    const now = read(rows, A.api, eA), full = read(new StateRows(), B.api, eB);
+    reads++;
+    const d = firstDifference(now, full) ?? phaseDifference(rows.phases(A.api), B.api.phases());
+    if (d) { console.log(`FAIL  seed ${seed} left lines, ${what}: ${d}`); failures++; }
+    return d ? null : now;
+  };
+  // (built, so that lines run; and each line clicked shares its track with one more, whose trains its stops move)
+  both('construct all', (a) => a.construct_all());
+  settle();
+  let was = compare('before');
+  if (!was) return;
+  const ids = was.lines.filter((l) => l.ok && l.running && !l.bus && l.stops.length >= 4).slice(0, 4).map((l) => l.id);
+  for (const id of ids) {
+    both(`line ${id}'s mate`, (a) => a.set_line_with_trains(a.new_line_id(), a.line_stops(id), 6, 6, 3, 30, 180, 8, 0x3366cc, `Mate ${id}`));
+  }
+  settle();
+  was = compare('mates added');
+  if (!was) return;
+  for (const [k, id] of ids.flatMap((x) => [x, x]).entries()) {
+    const l = was.lines.find((x) => x.id === id);
+    if (l.stops.length < 4) continue;
+    const click = (stop) => both(`line ${l.id}`, (a) => a.toggle_stop(l.id, stop));
+    const r = click(l.stops[1]);
+    if (r === null) return;
+    if (r !== 0) continue;
+    settle();
+    // (T-7859: the same stop clicked straight back only takes the click back; an edit in between makes it a click of its own)
+    if (k % 2 === 0) both('its colour', (a) => a.set_line_look(l.id, a.line_name(l.id), a.line_colour(l.id) ^ 1));
+    const next = k % 2 ? click(l.stops[2]) || click(l.stops[1]) || both('take back', (a) => (a.take_back(), 0)) : click(l.stops[1]);
+    if (next === null || failures) return;
+    if (next === 0 && A.api.owes()) {
+      const st = was.nodes.find((n) => n.id === l.stops[1]);
+      const some = read(rows, A.api, eA, { rect: [st.x - 3000, st.y - 3000, st.x + 3000, st.y + 3000] });
+      const kept = new Map(was.lines.map((x) => [x.id, x]));
+      const moved = some.lines.find((x) => rows.left.has(x.id) && kept.get(x.id) !== x);
+      if (moved || rows.left.has(l.id)) { console.log(`FAIL  seed ${seed} left lines: line ${moved?.id ?? l.id} ${moved ? 'was left with another row' : 'was clicked and left'}`); failures++; return; }
+      read(new StateRows(), B.api, eB);
+      if (rows.left.size) leftReads[k % 2 ? 'back' : 'click']++;
+    }
+    settle();
+    was = compare(`line ${l.id} after ${k % 2 ? 'a click taken back' : 'a second click'}`);
+    if (!was) return;
+  }
 }
 
 /** T-4130's case, for the seed's models: the last read, or null on a failure. A built junction's crossing taken away
@@ -435,7 +507,7 @@ if (SELF) {
 }
 const keptShare = rowsKept / Math.max(1, rowsTotal);
 // (the crossing case must have happened where the save has a built junction with a crossing: Asia's has, New York's none)
-const bad = failures || keptShare < 0.9 || phasesSame === 0 || (crossJunctions > 0 && crossCleared === 0);
-console.log(`T-4113 work: ${workDone} records read again of ${workWhole} (${(100 * workDone / Math.max(1, workWhole)).toFixed(1)}%), regions of at most ${StateRows.regionCap} stations (${leavesEnd} at the end, ${(leavesTaken / Math.max(1, reads)).toFixed(1)} read again per read); a bounded read ${(msBounded / Math.max(1, reads)).toFixed(1)} ms against a fresh full one's ${(msFull / Math.max(1, reads)).toFixed(1)} ms (the check's env); ${focusReads} focus reads, ${focusDeferred} of them left regions for the next read`);
-console.log(`${bad ? 'FAIL' : 'PASS'}  incremental-state-rows (${SETUP}): ${reads} incremental reads equal a full read; ${crossCleared} of ${SEEDS} seeds cleared a junction's crossing from far away${crossJunctions ? '' : ' (the save has no built junction with a crossing)'}; ${(100 * keptShare).toFixed(1)}% of the rows were the kept ones (the cache is used); the phase tables equal the whole ones and were the kept array in ${phasesSame} of ${reads}; ${tableChecks} kept line tables equal the model's; ${nearChecks} nearest nodes from the page's grids equal a scan's`);
+const bad = failures || (STEPS > 6 && !blocksPriced) || keptShare < 0.9 || phasesSame === 0 || (crossJunctions > 0 && crossCleared === 0) || !leftReads.click || !leftReads.back;
+console.log(`T-4113 work: ${workDone} records read again of ${workWhole} (${(100 * workDone / Math.max(1, workWhole)).toFixed(1)}%), regions of at most ${StateRows.regionCap} stations (${leavesEnd} at the end, ${(leavesTaken / Math.max(1, reads)).toFixed(1)} read again per read); a bounded read ${(msBounded / Math.max(1, reads)).toFixed(1)} ms against a fresh full one's ${(msFull / Math.max(1, reads)).toFixed(1)} ms (the check's env); ${focusReads} focus reads, ${focusDeferred} of them left regions for the next read; ${leftReads.click} rows states after a second stop click and ${leftReads.back} after a click taken back left lines`);
+console.log(`${bad ? 'FAIL' : 'PASS'}  incremental-state-rows (${SETUP}): ${reads} incremental reads equal a full read; ${blocksPriced} terrain blocks re-priced track; ${crossCleared} of ${SEEDS} seeds cleared a junction's crossing from far away${crossJunctions ? '' : ' (the save has no built junction with a crossing)'}; ${(100 * keptShare).toFixed(1)}% of the rows were the kept ones (the cache is used); the phase tables equal the whole ones and were the kept array in ${phasesSame} of ${reads}; ${tableChecks} kept line tables equal the model's; ${nearChecks} nearest nodes from the page's grids equal a scan's`);
 process.exit(bad ? 1 : 0);

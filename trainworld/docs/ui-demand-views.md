@@ -32,9 +32,9 @@ blue, half and half magenta). A bubble's mix is pulled towards a grey (190, 190,
 mode share rises to a third (`modeMix`; fully grey at a third each, unchanged when a mode has none), so an
 even three-way mix is not white [T-653, T-1450]. Bars and swatches by mode follow the bubble colours chosen
 (the Colours setting, "Local trip bubbles"; `modeColours()` in `game/palette.ts`, the CSS
-variables `--mode-*`): under Mode mix (the default, T-1724) they are the colours above with planes muted grey, under Train share
+variables `--mode-*`): under 3-color (the default, T-1724) they are the colours above with planes muted grey, under 2-color
 car is #ff4d4d and train #4d4dff (the default ramp's ends, lighter than the mode colours,
-T-1138), walking the same green #1eaa3c as under Mode mix and planes orange #f07a14 [T-833, T-1724]. Planes are the longer-trip tables' plane column icon.
+T-1138), walking the same green #1eaa3c as under 3-color and planes orange #f07a14 [T-833, T-1724]. Planes are the longer-trip tables' plane column icon.
 The local layers' modes are train, walk and car; "car" stands for every way of getting about but
 those two (T-854, [demand-mode.md](demand-mode.md) 4.3).
 
@@ -44,18 +44,18 @@ nearby zones', a selection's own, the zone bubbles zoomed out) is pulled towards
 of its trips, under either colouring (`towardNone` in `game/palette.ts`: 214 in the dark theme, 182 in the light,
 lighter and flatter than the mix grey; a bubble of only such trips is that grey). Bars and swatches give them a
 fourth part after car, "Not traveling", in the same grey (`--none-grey`, `modeColours().none`), shown only where there
-are any: the hover bars, the top bar's and the Cities tab's train share bars (the Cities tab's hover adds "Not traveling 0.8%
+are any: the hover bars, the top bar's and the Cities tab's transit share bars (the Cities tab's hover adds "Not traveling 0.8%
 (86k)", the top bar's a Not traveling column where it shows as 0.1% or more), the city view's Trips within bar and trip
 length graph, a selection's rows and the trip explorer. No legend entry.
 
 **Purpose colours** [T-142, T-143, T-192]: work blue, school and university blue-green,
-social/leisure purple, shopping/errands red, airport olive, medical pink, attractions orange [T-263] (CIEDE2000 22 apart at the
+social/leisure purple, shopping/errands red, airport olive, medical pink, attractions orange, Long trips dark green [T-7841] (CIEDE2000 22 apart at the
 closest pair), the same in the pie, bars, filter swatch and purpose split.
 
 ## The demand selector and purpose filter
 
 - **None / Homes / Destinations / Total** [T-132, T-1903, `ui/DemandSelector.tsx`], always at the map's upper left,
-  remembered per browser, None by default [T-1101]; starting a new game turns Destinations on, a start on the world map included [T-801, T-1441], and opening a saved game leaves the setting as it is. Destinations is every activity end (work, shopping, social, school and
+  remembered per browser, None by default [T-1101]; starting a new game turns Homes on with the tutorial, else Destinations, a start on the world map included [T-801, T-1441, T-2685], and opening a saved game leaves the setting as it is. Destinations is every activity end (work, shopping, social, school and
   university, airport, medical, attractions); Total is both ends summed per bubble, trips to and from
   the place (`commuterEnd` "both"). The D key steps through the four in turn; the hovers name it ("Hide demand
   bubbles (D)", "Show homes (D)", "Show destinations (D)", "Show homes and destinations (D)") [T-2338]. While the
@@ -63,15 +63,15 @@ closest pair), the same in the pie, bars, filter swatch and purpose split.
   built too, for the zone in view and the nearby zones, and kept while those figures stand; a switch
   shows them at once, also while a newer result's bubbles are on their way, which then replace them
   (T-1904, `buildRest` in map/commuterView.ts). Before the buttons, joined to them, the row's icon [T-1137]: a selected
-  demand bubble, filled with the default Train share ramp's middle purple mixed 38% toward white
+  demand bubble, filled with the default 2-color ramp's middle purple mixed 38% toward white
   (`.hint-cell .bubble`), no outline [T-1835]; a click folds the row (Folding, below).
 - **Track display** [T-703, `ui/DemandSelector.tsx`]: right below None / Homes / Destinations, in the
-  same style, four buttons (Line, Traffic, Level, Speed; [ui-map.md](ui-map.md) "Lines and track")
-  after the track icon; no key for the height or speed colours (T-1499), the track hover says.
+  same style, six buttons (Line, Traffic, Level, Speed, Profit, Direction; [ui-map.md](ui-map.md) "Track display")
+  after the track icon; no key for the level or speed colours (T-1499), the track hover says.
 - **Station ridership** [T-1448, T-1477, `ui/DemandSelector.tsx`]: below the track display, in the same style, None, Origins, Transfers and Total ("Station ridership circles" below; hovers "Show riders starting a trip at each station", "Show transfers at each station",
   "Show riders at each station"), after the interchange icon (two station boxes crossing, one outline) with a big blue station
   circle centred on the boxes' crossing [T-1851, T-1865]. The track display's hovers read "Show line colors", "Show line colors, thickness by traffic",
-  "Show track elevation colors", "Show track speed", and its icon has a short yellow line along its lower right.
+  "Show track level colors", "Show track speed", "Show track profit colors", "Show track direction colors", and its icon has a short yellow line along its lower right.
 - **Folding** [T-1448]: each row's icon is a button that folds the row down to the icon and opens it
   again (its hover "Hide demand bubble choices" or "Show ...", likewise "station ridership" and
   "track colour"); folded rows are remembered per browser (`foldedRows`) and the choices in them
@@ -79,21 +79,19 @@ closest pair), the same in the pie, bars, filter swatch and purpose split.
   colour rows show folded (ui-panels.md "Tutorial card") [T-2123, T-2263].
 - **Day** [T-464, T-703]: a Settings choice under the bubbles' Opacity, not on the map; see "Demand
   shown for" in [ui-panels.md](ui-panels.md).
-- **Readiness** [T-143]: while the focused zone has no published result, Homes and Destinations fade
-  (their text only), keeping the stored choice, with "Calculating demand" on hover; while its pack
-  is still loading the hover says "Loading Boston, 37%" [T-149]. Over dead space they say "Nothing
-  modelled here" [T-318].
+- **Readiness** [T-143, T-7914]: the choices work once the opened game is on the map (`mapBlank`), its trips calculated or not
+  (the bubbles are gray until then). Before that, and over dead space, Homes, Destinations and Total fade (their text
+  only), keeping the stored choice; over dead space the hover says "Nothing modelled here" [T-318].
 - **Purpose filter** [T-158, T-192, T-305; `game/purposes.ts`]: a dropdown at the end of the bar (not shown on a phone, which has the settings tab's Purpose choice only [T-2548]):
-  All purposes (default), Work, School, Errands, Leisure, Medical, Airports, Attractions [T-263,
-  T-1253]. School and university are one shown purpose everywhere, "School", though the model keeps
+  All purposes (default), Work, School, Errands, Leisure, Medical, Airports, Attractions, Long trips
+  [T-7841]. School and university are one shown purpose everywhere, "School", though the model keeps
   them apart (`membersOf`). With one chosen, a swatch in its colour sits before the name, the
   control takes the accent border, and every demand drawing counts that purpose only: line widths,
-  station circles, the bubbles and their hovers ("12,400 school trips per day at
+  the bubbles and their hovers ("12,400 school trips per day at
   homes here"), a selection's own and far-end bubbles, the track tag. Scales stay as they are, so
-  purposes stay comparable. Work is every zone's commutes (commutes between zones included); the
-  others are each zone's everyday layer, with their outings across a zone line [T-1229]: under
-  Shopping and errands the far end holds those errands' places in the next zone too. Inter-city
-  trips are not an option: they show only under All purposes. Train fill and crowding always
+  purposes stay comparable. Work includes commutes between zones. Long trips counts the regional
+  market's long trips there and back, including in the trip explorer. The everyday purposes
+  include outings across a zone line [T-1229]. Station circles, train fill and crowding always
   count everyone.
   A selection's counts and far-end places follow the filter; its pie and timing charts keep every
   purpose. Switching purpose clears the bubbles until that purpose's are ready. Not remembered.
@@ -102,7 +100,7 @@ closest pair), the same in the pie, bars, filter swatch and purpose split.
 
 [T-227, T-267, T-274] In the Traffic track display, each stretch between two stops is as wide as
 its riders over the whole day shown, both directions together, linear: 0.5 times the normal width
-with no riders up to 6.6 times for the network's busiest stretch-day (`busiestDay`: the purpose
+with no riders up to 6.6 times for the network's busiest stretch-day (the purpose
 shown, the larger of the days, so a weekend's or the average's lines are thinner), all of it drawn
 at 65% of the normal width (`TRAFFIC_WIDTH` = 0.85 / `LINE_VIEW_WIDTH`, T-1799, T-1821; a line
 without figures is that wide). The
@@ -176,14 +174,12 @@ hover and clicks. They do not enlarge the station's click target.
   the trip rule gives from their side (`Market::residents`) [T-5624], so no longer trip is at both
   the homes and the destinations of one zone. The market's trips between two parts of one zone (its
   longer trips and long commutes, T-3509) count the same way (under Homes where the traveller lives,
-  under Destinations where they go);
-  trips with places that have no zone are left out, as the zone
-  figures leave them out. Each 600 m square takes its 6 km zone's
+  under Destinations where they go). Each 600 m square takes its 6 km zone's
   share as a selection counts it, by people at the homes, attraction at the destinations, jobs at a
   commute's work end (`IntercityApi::zone_legs_day`), and its cells their share of it by their own
   commuters at that end, so a selected bubble's count is its far end's, local and regional.
   Under the purpose filter each purpose counts its own: Work the market's commutes, the
-  everyday purposes their outings across a zone line, longer trips only under All purposes.
+  everyday purposes their outings across a zone line, Long trips the longer journeys in both directions.
   Rail is rail, walking walking, the car and the plane driving; the legs between zones on two
   landmasses with no plane (T-2216; the place's own and near places' zones, commutes and outings)
   that rail does not carry are Not traveling, as the city's figures count them. The all-mode legs need no
@@ -204,17 +200,18 @@ hover and clicks. They do not enlarge the station's click target.
   the whole set is still under 1), so every level adds up to the zone's legs. The bubble that took
   them counts them in its hover and selects their cells with its own; a selection's own bubbles
   fold the same way among themselves; the purpose colouring takes the same fold. Display only.
-- **Colour** by the **Colors** setting: **2-color** (the old Train share) (default since T-833; a stored Mode mix
-  from before settings version 6 is reset once) colours by the train share of the bubble's legs along a ramp from a start colour
+- **Colour** by the **Colors** setting: **2-color** (a stored 3-color
+  from before settings version 6 is reset to it once) colours by the transit share of the bubble's legs along a ramp from a start colour
   at 0% (default #ff4d4d) to an end colour at 100% (default #4d4dff; Anita, T-1138, lighter than
   the mode colours so the middling purples are not dark; a stored end still at the old default
   #e61e1e or #1e3ce6 is dropped once, settings version 9, and any other stays), blended in OKLab and
   skewed towards the end colour (position = share^0.576, so 30% train is halfway and 70% is 81% of
-  the way; Anita, T-812), with two colour pickers shown while it is chosen (`game/palette.ts` `bubbleColour`). **3-color** (the old Mode mix)
+  the way; Anita, T-812), with two colour pickers shown while it is chosen (`game/palette.ts` `bubbleColour`). **3-color** (the default)
   blends the mode colours by share. **Color blind** (T-3005) is 2-color with fixed ends, a deeper Okabe-Ito yellow #f2c200 at 0% train and blue #0072b2 at 100%, no pickers; the player's own 2-color ends are kept for when they switch back, and the mode bars and swatches follow (train blue, car yellow). **Purpose** (T-2886) colours by what the trips are for, the same three colours blended by
   share with no grey pull: work and school blue, errands and leisure red, everything else green (medical, airports, attractions, longer trips);
-  the purposes' legs are asked for only while it is on (`commuterView.ts` `attachPurp`), and until they are in,
-  the mix or ramp chosen before is used. A selection's own and far-end bubbles are coloured the same way (T-2892). The hover on a bubble so coloured has its bar and a row per group by purpose, not by mode; a share that rounds to 0% has no row (T-2908, T-2911). Any of the three colours the local
+  the purposes' legs are asked for only while it is on (`commuterView.ts` `attachPurp`). Homes, Destinations and Total
+  each keep their own last purpose colours and hover figures. Until an end has a split, its local bubbles are gray.
+  A selection's own and far-end bubbles are coloured the same way (T-2892). The hover on a bubble so coloured has its bar and a row per group by purpose, not by mode; a share that rounds to 0% has no row (T-2908, T-2911). Any of the three colours the local
   bubbles, the zone bubbles zoomed out and the zone inspector's mark; bars, swatches by mode and
   the hovers use the mode colours of the scheme (Colours, above) and state the shares. Drawn at 80% opacity times the Opacity
   setting (90% by default, T-470), biggest bubbles under smaller ones. While a bubble (local or
@@ -233,11 +230,15 @@ hover and clicks. They do not enlarge the station's click target.
   Drawn over the network and capacity tags, under station names.
 - **Hover** [T-323, T-494]: "422 trips per day from here" (Homes; "to here" for
   Destinations, "to and from here" for Total and a Total selection's far end [T-1903], a purpose's name before "trips" under a filter), then a thin **mode bar**
-  (`map/modeBar.ts`): train blue, walking green (yellow under Train share), driving red, Not traveling grey (T-2215), widths by share, no numbers; the count is the four together. These
+  (`map/modeBar.ts`): train blue, walking green, driving red, Not traveling grey (T-2215), widths by share, no numbers; the count is the four together.
+  While trips are calculated, bubbles keep the last colours and hover figures drawn for that city and purpose filter
+  in this game. The day in the hover is the day of those figures.
+  With no previous figures available and transit share unknown, they are gray, with "Transit share still calculating" in the bar's place
+  ([demand-runtime.md](demand-runtime.md) "The first drawing"). These
   bubbles' bars (a selection's ends too) are as wide as its count on a log scale, a quarter of the tag at 10 trips or
   fewer to the whole tag at 100,000 (`BAR_*` in `map/commuterView.ts`) [T-2271]. A far-end
   bubble adds "Click to explore this trip". Every demand hover with a mode split uses the bar (the
-  airport badges too). A bubble's hover has no split by trip purpose (Anita, 2026-10-19, T-697).
+  airport badges too). Only Purpose shows the split by trip purpose.
 - **Airports** [T-448, T-674, `map/airportMarks.ts`]: a small black plane (14 px, a thin white
   halo) on each airport's busiest terminal cell, found from the terminals' own legs (a terminal is a
   Homes bubble too, as the airport's visitors are counted: below); no bubble of its own. Shown while
@@ -265,11 +266,16 @@ hover and clicks. They do not enlarge the station's click target.
   purpose filter on Attractions (each mark follows its attraction every frame while the camera
   moves, T-1657); about the 15 biggest within a screen around each show, more as the map zooms in,
   and panning never changes which. Hidden in the city
-  overview. No clicks (a click reaches what is under). The hover, within 8 px: the name, "About
+  overview. Single clicks reach what is under the mark. With no tool open a mouse double click
+  within 8 px opens the attraction's Wikipedia article in a new tab if available. Following a
+  train and tracing track come first. A double tap still zooms. The article uses the game's
+  language, then English, then the place's country edition or another available edition [T-7822].
+  The hover, within 8 px: the name, "About
   17,700 visits per weekday" (the year's visitors on the day shown, the weekend's at social's
   factors), and with a result "34% by train" with the mode bar, from the attractions purpose's legs
   at the attraction's cell (the nearest within 2 km, as the demand layer places it; attractions
-  sharing a cell share it), read again with each demand result.
+  sharing a cell share it), read again with each demand result. When the mouse double click is
+  available, the last line reads "Double click to open Wikipedia" [T-7834].
 
 **The bubbles show a new result as soon as it lands** [T-906]: the local bubbles, nearby zones'
 and the zoomed-out overview, like the inspectors, selections and the top bar. Money and the
@@ -302,10 +308,9 @@ riders counters keep their own smoothing (Live feel).
   still without its final after the card went at the zone in view's (its figures, if any, estimates
   or the cache's), is grey inside its boundary.
   It is the one grey of "not the zone in view" [T-350]: the shade outside the focused zone
-  (`map/cityBoundaries.ts`, `shadePaint`; #182536 at 7.5% in the light theme, black at 35% in the dark one, T-543) is the same colour and opacity, so a loading zone looks
-  like an unselected one. Only the zone in view gets the loading fill (over the basemap, under the
-  labels and the network, whether or not a demand view is on); every other loading zone already lies
-  under the outside shade, and a second fill would darken it. A thin bar sits a little under the zone's centre, kept inside the zone's on-screen part,
+  (`map/shadeLayer.ts`; #182536 at 7.5% in the light theme, black at 35% in the dark one, T-543) covers the zone
+  in view and its sea too until it has loaded, whether or not a demand view is on, so a loading zone looks
+  like an unselected one. Every other loading zone lies under that shade already. A thin bar sits a little under the zone's centre, kept inside the zone's on-screen part,
   at most half the zone's width on screen, 24 to 96 px [T-2694],
   filling as it loads (the top bar's load for the zones in it, a
   loaded game's zone still solving its solve's rounds and time against its expected final, else
@@ -383,12 +388,11 @@ riders counters keep their own smoothing (Live feel).
   split (Train, Walking, Driving, and Not traveling where it has any, its hover "No road joins their two ends", T-2215; the
   far-end bubbles show Not traveling the same way, T-2256); no list of far-end places and no inter-city trips by place (the far end is on the map only) [T-1668]; for a single area the closest stations from its trip-weighted centre
   [T-312, [ui-inspectors.md](ui-inspectors.md)]; purpose counts and shares for Work, School,
-  Errands, Leisure, Airports, Medical, Attractions and Inter-city trips [T-142, T-192, T-263, T-1253,
+  Errands, Leisure, Airports, Medical, Attractions and Long trips [T-142, T-192, T-263, T-1253,
   T-3510] that add up to the selection's trip legs under All purposes: each purpose with its
   trips with other places (Work the commutes across a zone line, the everyday purposes their
-  outings across one), Inter-city trips the longer trips with other places (what all purposes'
-  legs hold beyond every purpose's; `map/purposeRows.ts`); Not traveling counts with driving; with a
-  purpose pie and legend following All modes / Train only (hover: "Work: 12,400 trip legs per day,
+  outings across one), Long trips the same legs as the filtered bubbles (`map/purposeRows.ts`).
+  Not traveling counts with driving. The purpose pie and legend follow All modes / Train only (hover: "Work: 12,400 trip legs per day,
   48%"; a zero-trip scope shows an empty neutral disc); hovers state the scope (matched public
   schools and degree-granting colleges, commercial airports with connecting passengers and staff
   left out, OSM hospitals, clinics, doctors and dentists, Wikidata attractions sized by visitor figures or by page views; private schools are not modelled).
@@ -410,16 +414,9 @@ inspector lists no commuters or inter-city riders [T-1812].
 [T-118, T-120, T-135, T-136, T-139, T-222; the market in [regional.md](regional.md)]
 
 - Neither a station's inspector [T-1812] nor a local bubble's [T-1668] has an "Inter-city trips"
-  section. A selection's inter-city section, were it shown, would list trips leaving its areas and trips arriving there, each by place with all modes, then by
-  train, car and plane [T-378] (column heads are the modes' icons, `Icon.train`, `Icon.ride`,
-  `Icon.plane` in `map/icons.tsx`; every number's hover gives the exact count and its share), then
-  an "Elsewhere" row for trips with places that have no zone (all modes only; counted in the
-  direction's total); its own zone's row reads "Other New York places". Each direction lists its 15 biggest places, the rest
-  summed in one "To other places" (or "From other places") row whose hover counts them [T-1165].
-  A selection's lists also hold its errands, visits, school and medical trips across a zone line
-  [T-1229], which add a walking column (the walking icon, hover "on foot") where some walk.
-- On the map a bubble selection's are always drawn (no setting), except under a local purpose
-  filter, which draws only that purpose's outings across a zone line [T-1229] (none under Work,
+  section.
+- On the map a bubble selection's far end shows only long trips under Long trips. Under a local purpose
+  filter it shows only that purpose's outings across a zone line [T-1229] (none under Work,
   Airport and Attractions): the far end of its own end (Homes: where the trips go; Destinations:
   where they come from; Total: both summed by place and zone, hover "to and from" [T-1903]). Every kind
   is counted in legs, there and back, a long trip twice (`selectionFlows`, `LONG_LEGS`) [T-5594]: Homes has the trips
@@ -430,7 +427,7 @@ inspector lists no commuters or inter-city riders [T-1812].
   labelled bubbles [T-4140].
 - Above zoom 9.5 every far 6 km zone with trips is a disc at its position. At 9.5 and below they
   become one labelled bubble per other zone at its registry centre, names and
-  daily totals as labels that avoid each other and stay on screen, at most eight at once, the biggest
+  daily totals as labels placed to avoid each other and fit on screen, at most eight at once, the biggest
   first (T-493), no two labelled bubbles closer than 130 px and no two labels closer than 28 px
   sideways or 16 px up and down (T-1050). Both are drawn as the selection's far end in its own
   zone is [T-1246, `farAreaPerTrip` in `map/intercityView.ts`]: on its area per trip at twice the
@@ -454,7 +451,7 @@ is open: reached, near a station or selected [T-801]; the longer trips and commu
 places from the corridors, the everyday outings across its lines with other places from the
 market's result, at both ends [T-3503]; with no market result yet, as on a start on
 the world map, local trips alone), drawn as a red dot (all its trips; car, plane and walking all
-red) with a concentric blue dot inside whose area is the train share, so its radius is the square
+red) with a concentric blue dot inside whose area is the transit share, so its radius is the square
 root of the share times the red one's [T-901], with no minimum size, so the dot says what the
 hover's bars say: no train draws no blue and a share of a few in a thousand a speck (Anita
 2026-10-24, T-1217). The share is kept to 1/100,000 (`SPLIT_SHARE` in `map/demandOverlay.ts`); a
@@ -470,6 +467,13 @@ and other places" (every kind: long trips, commutes and everyday trips across it
 alone, never on what is on screen [T-525, T-530]: 60,000 trips a day per px² of bubble area at
 zoom 6.5 (`TRIPS_PER_PX2`, `SCALE_ZOOM`), before the size slider, the radius times
 2^(0.35 x (zoom - 6.5)) (`ZOOM_GROWTH`), so bubbles shrink somewhat as the map zooms out.
+While panning, names move with their bubbles and may slide off screen. They settle again after
+a quarter of the view, at each rounded tenth of zoom and when movement stops [T-7817].
+
+Inactive cities have no bubble hover, including with another city selected. Their bubbles keep
+their size and opacity but are plain grey, as are their lines to the selection and their city
+inspector title marks. An unopened inactive city keeps its white overview dot [T-7817].
+
 A zone the game has not opened (not the start zone, not reached by a station and not crossed by built track: `openedZones`, game/openedZones.ts, T-1047) is not a bubble but a dot, half the radius it would have, floored to whole CSS px and at least 2 px, then 1.25 times that (`UNBUILT_GROW`, T-1886), filled white, opaque, with a 1 px medium grey outline, #8c8c8c in both themes (`UNBUILT_RIM`; hover unchanged) [T-976, T-1120, T-2391]; it turns into a bubble when the zone opens. Until the game has a line set up (running, with a train or bus at some level: `lineSetUp`, game/startDifficulty.ts) the dot is filled by its start tier instead of white, green easy, yellow medium, red hard (`START_TIER_FILL`: #62ad61, the crowding ramp's #d8b425 and #e95f5a, the green and red lighter than the ramp's so they sit nearer the yellow [T-2748]), and its hover ends "Easy start", "Medium start" or "Hard start" (zones.md "Start tiers") [T-2690]. A dot within 20 px (centre to centre) of a bigger zone's dot or bubble is left out (`DOT_GAP`) [T-1133], so a dense realm zoomed out shows its biggest cities and more appear closer in; opened zones' bubbles are never left out. With a zone selected the bubbles are the trips to and from it as before, none for a zone of under half a trip with it [T-1246].
 Homes and Destinations look the same, and both work zoomed out even over dead space, where
 the buttons are otherwise off; a start on the world map turns the bubbles on [T-801], as does every new game: on Homes in a new game with the tutorial, else on Destinations [T-1441, T-2685]. Under a local purpose the focused zone's own

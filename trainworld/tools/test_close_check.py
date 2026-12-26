@@ -234,6 +234,16 @@ class CloseCheck(unittest.TestCase):
         ])
         self.assertIn("fate: left: tests", tasks.open_work(self.r, "T-7")[0])
 
+    def test_brief_uses_read_builder_handback_after_worker_left(self):
+        self.report("Fate: left: tests", kind="gemini")
+        rec = self.report("Fate: done", kind="handback", name="b7", agent_type="tw-builder")
+        box = reports.Box(str(self.tw))
+        box.mark_read(rec, "orch")
+        self.check([("Neon", answering("done", self.log))])
+        brief = Path(self.log[0][0]).read_text(encoding="utf-8")
+        self.assertIn(f"Newest worker report (b7): {Path(box.readdir) / 'r-2.json'}", brief)
+        self.assertNotIn("r-1.json", brief)
+
     def test_not_done_refuses_even_with_rest(self):
         nd = answering("not done: the y half", self.log)
         code, msg = self.check([("Neon", nd)])
@@ -387,14 +397,16 @@ class CloseCheck(unittest.TestCase):
         box.write(rec)
         return rec
 
-    def review(self, answer="VERDICT: PASS", resume_error=None, busy=None, **options):
+    def review(self, answer="VERDICT: PASS", resume_error=None, busy=None, together=None, **options):
         def run(script, args):
             self.log.append((script, args))
             if script.endswith("_agent.py"):
                 return resume_error
+            if together:
+                together.wait(timeout=10)
             dest = Path(args[args.index("--out") + 1])
             if "helium" in args:
-                if "readers" in dest.name:
+                if "readers" in dest.name and not together:
                     return "quota"
                 dest.write_text("Finding")
             elif answer is None:
@@ -448,6 +460,19 @@ class CloseCheck(unittest.TestCase):
         self.review(hold=True, reviewer="astra")
         self.assertEqual(self.log[0][0], "codex_audit.py")
 
+    def test_independent_reads_join_a_pass_before_one_resume(self):
+        from threading import Barrier
+        sim = self.tree / "trainworld/sim"
+        sim.mkdir()
+        (sim / "new.rs").write_text("fn new() {}")
+        self.report()
+        code, msg = self.review(together=Barrier(3))
+        self.assertEqual(code, 0, msg)
+        self.assertEqual(len(self.log), 4)
+        note = self.log[-1][1][-1]
+        for path in ("helium-leftovers.md", "helium-readers.md", msg.split("Review: ")[-1]):
+            self.assertIn(path, note)
+
     def test_code_written_diff_and_suite_permission(self):
         self.git("checkout", "-q", "-b", "tw/t7")
         game = self.tree / "trainworld/app/src/game"
@@ -468,15 +493,18 @@ class CloseCheck(unittest.TestCase):
         self.assertEqual(code, 0)
         self.assertIn("Helium readers failed", msg)
         self.assertIn("1. Missed reader", msg)
-        self.assertEqual([s for s, _ in self.log], ["gemini_audit.py"] * 2 + ["claude_audit.py", "gemini_agent.py"])
-        args = self.log[2][1]
+        self.assertCountEqual([s for s, _ in self.log[:-1]], ["gemini_audit.py"] * 2 + ["claude_audit.py"])
+        self.assertEqual(self.log[-1][0], "gemini_agent.py")
+        self.assertIn("helium-leftovers.md", self.log[-1][1][-1])
+        args = dict(self.log)["claude_audit.py"]
         patch = args[args.index("--diff") + 1]
         diff = patch.read_text(encoding="utf-8")
         self.assertIn("+x = 2", diff)
         self.assertIn("edited", diff)
         self.assertNotIn("registry.json", diff)
         brief = args[args.index("--brief") + 1].read_text(encoding="utf-8")
-        for want in ("helium-leftovers.md", "new.rs", str(patch), "readers list"):
+        self.assertNotIn("helium-leftovers.md", brief)
+        for want in ("new.rs", str(patch), "readers list"):
             self.assertIn(want, brief)
         self.assertEqual(close_check.code_written_info(self.r, "T-7", self.tree, self.maps), ("gemini", None, str(patch)))
         self.assertFalse(pending())

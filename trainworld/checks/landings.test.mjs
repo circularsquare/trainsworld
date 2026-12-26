@@ -6,7 +6,7 @@ import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
-import { commitWipAndFlattenMerges, ffMerge, preflight, settleText, stageResolved, trackRulesNotice, workerRefusal } from './agent-tree.mjs';
+import { commitWipAndFlattenMerges, ffMerge, preflight, settleText, stageResolved, workerRefusal } from './agent-tree.mjs';
 import { pythonExe } from './cores.mjs';
 import { restarts, worldTables } from './landing-checks.mjs';
 import { gitRaw } from './lib/tree-files.mjs';
@@ -122,7 +122,7 @@ test('external source inputs restart checks except stamped Rust world tables', (
     assert.ok(seen.has(input), input);
 });
 
-test('dry rounds never land and each non-simulation turn releases its lock', async (t) => {
+test('dry rounds never land and each turn releases its lock', async (t) => {
   const root = fs.mkdtempSync(path.join(os.tmpdir(), 'landing-round-'));
   const previous = process.env.TW_TEST_ROOT;
   t.after(() => {
@@ -135,14 +135,14 @@ test('dry rounds never land and each non-simulation turn releases its lock', asy
   process.env.TW_TEST_ROOT = root;
   const { runLandingRound } = await import('./agent-tree.mjs?landing-round');
   const lock = path.join(root, 'trainworld/data/work/landing.lock');
-  const names = ['app', 'sim1', 'sim2'];
+  const names = ['app1', 'app2', 'sim'];
   const round = dry => {
     const events = [];
     runLandingRound(names, {
       names, dry,
       onTree(name, { acquireLanding }) {
         assert.equal(fs.existsSync(lock), false);
-        acquireLanding(false, name);
+        acquireLanding();
         assert.equal(JSON.parse(fs.readFileSync(lock, 'utf8')).pid, process.pid);
         events.push('land ' + name);
       },
@@ -234,46 +234,6 @@ test('rebase merges neighbouring track rules by id and leaves disputed rows and 
   assert.equal(merge(a + two, row('R1', 'other') + two), undefined);
   assert.equal(merge(a + two, two), undefined);
   assert.equal(merge('Heading\n' + one, 'Other\n' + one), undefined);
-});
-
-test('growth in rule rows or words prompts a direct alert with both landed counts', (t) => {
-  const cwd = fs.mkdtempSync(path.join(os.tmpdir(), 'landing-rules-'));
-  t.after(() => fs.rmSync(cwd, { recursive: true, force: true }));
-  const git = (...args) => execFileSync('git', args, { cwd, encoding: 'utf8', windowsHide: true }).trim();
-  git('init', '-q');
-  const file = 'trainworld/docs/track-rules.md';
-  fs.mkdirSync(path.dirname(path.join(cwd, file)), { recursive: true });
-  const snapshot = (text) => {
-    fs.writeFileSync(path.join(cwd, file), text);
-    git('add', file);
-    return git('write-tree');
-  };
-  const base = snapshot('one | two');
-  const longer = snapshot('one | two\nthree');
-  const same = snapshot('three\t| four');
-  const notice = trackRulesNotice(cwd, base, longer);
-  assert.match(notice, /Tell Anita .*docs\/track-rules\.md grew from 3 to 4 words/);
-  assert.match(notice, /0 to 0 rule rows/);
-  const compact = snapshot('|R1|x|rule||none yet|');
-  const expanded = snapshot('|R1|x|rule||none yet|\n|E1|y|exception to R1||none yet|');
-  assert.match(trackRulesNotice(cwd, base, compact), /Tell Anita .*grew from 0 to 1 rule rows \(3 to 2 words\)/);
-  assert.match(trackRulesNotice(cwd, compact, expanded), /grew from 1 to 2 rule rows \(2 to 6 words\)/);
-  assert.match(trackRulesNotice(cwd, compact, base), /grew from 2 to 3 words \(1 to 0 rule rows\)/);
-  assert.match(trackRulesNotice(cwd, longer, same), /0 to 0 rule rows \(4 to 3 words\)/);
-  assert.match(trackRulesNotice(cwd, base, same), /0 to 0 rule rows \(3 to 3 words\)/);
-  const replaced = snapshot('|R1|z|rule||none yet|\n|D2|d|divergence||none yet|');
-  const plans = path.join(cwd, 'trainworld/notes');
-  fs.mkdirSync(plans);
-  fs.writeFileSync(path.join(plans, 'T-1-plan.md'), 'R10 E10 D20');
-  const finish = { tasks: ['T-1'], left: [{ id: 'T-2' }] };
-  const report = () => trackRulesNotice(cwd, expanded, replaced, finish, cwd);
-  assert.match(report(), /2 to 2 rule rows .*changed R1 \(z\), removed E1 \(y\), added D2 \(d\)/);
-  fs.writeFileSync(path.join(plans, 'T-1-plan.md'), 'Change R1.');
-  fs.writeFileSync(path.join(plans, 'T-2-plan.md'), 'Remove E1.');
-  assert.match(report(), /plan did not list added D2 \(d\)/);
-  fs.writeFileSync(path.join(plans, 'other-plan.md'), 'Add D2.');
-  finish.notes = 'notes/other-plan.md';
-  assert.doesNotMatch(report(), /did not list/);
 });
 
 test('dayLine sums only the given day, by kind, gross and net', () => {

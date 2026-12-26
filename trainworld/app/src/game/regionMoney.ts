@@ -6,7 +6,7 @@
 // each region (its stations go with it), new trains by the line the edit started.
 
 import { computed } from "@preact/signals";
-import { mainDemandByDay, type DemandView } from "./demand";
+import { demandByDay, type DemandView } from "./demand";
 import { stationZone } from "./listScope";
 import { liveMoney, moneyState, moneyTerms, moneyWorld, type MoneyTerms } from "./money";
 import { placeAt, zonesLoaded } from "./zones";
@@ -21,7 +21,7 @@ import type { PaidFor } from "../workers/protocol";
 import { newDay, newHour, type DayLedger, type HourLedger } from "../workers/saveFile";
 
 export type { Shares };
-export { nodeUpkeepOf, stationUpkeep, stationUpkeepOf } from "./regionRules";
+export { edgeUpkeepHere, nodeUpkeepHere, stationUpkeep, stationUpkeepOf } from "./regionRules";
 
 let sharesMemo: { w: WorldView; m: MoneyTerms; zl: number; dv: WeakRef<DemandView> | null; out: LineShares } | null = null;
 /** Each running line's split of its fares, its train rides (by where they board, T-565) and its
@@ -31,7 +31,7 @@ export const lineShares = computed<LineShares>(() => {
   const w = moneyWorld.value, m = moneyTerms.value;
   if (!w || !m) return new Map();
   const zl = zonesLoaded.value; // boundaries arriving re-place the stations
-  const dv = mainDemandByDay.value[0]?.view ?? null;
+  const dv = demandByDay.value[0]?.view ?? null;
   const was = sharesMemo;
   if (was && was.w === w && was.m === m && was.zl === zl && dv === (was.dv && was.dv.deref())) return was.out;
   const got = lineSharesFor(w, m, dv);

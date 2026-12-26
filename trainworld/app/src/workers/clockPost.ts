@@ -1,13 +1,14 @@
 // The network diagram's graph, and posting to the main thread only what changed (T-2374).
 
 import { TrackApi } from "../wasm/track/sim"; // the track model only (T-051)
+import { packMeta } from "../map/profiles";
 import { anchor, worldToLocal, EARTH_C, localToMerc, WORLD_ANCHOR, toLngLat, makeAnchor, toMerc01, type Anchor } from "../map/geo";
 import { cutEdgeLinks, drawSetSince, localEdges, localNetwork, pointsSetSince, writesOf } from "../map/network";
 import { DrawMap, type DrawnEdge, type NetworkBuffers } from "../map/networkTypes";
 import { fault } from "../map/selfTest";
 import { besideSamples } from "../map/corridors";
 import { sameSlotTable } from "../map/ribbonSlots";
-import { bandEdges, diagramGraph, placedOnPieces, type DiagramGraph } from "../diagram/graph";
+import { bandEdges, diagramGraph, drawsBus, placedOnPieces, type DiagramGraph } from "../diagram/graph";
 import { nodeLngLat, regionGroups } from "../diagram/regions";
 import { busGraph, stopsIn } from "../diagram/busGraph";
 import { cutLines } from "../diagram/cut";
@@ -69,7 +70,7 @@ export function postDiagram() {
   const graphs = none ? [] : diagramGraphs(c ? { ...diagramIn, lines: c.lines, pts: c.pts } : diagramIn, c ? c.complexOf : cx, ends, keep, on);
   const whole = c && postCfg.diagramWhole ? diagramGraphs(diagramIn, cx, ends, keep, on) : undefined;
   diagramPts = keep;
-  send({ kind: "diagramGraph", graphs, ms: performance.now() - t0, ...(c || none ? { cut: true } : {}), ...(whole ? { whole } : {}) }, [...graphs, ...(whole ?? [])].flatMap((g) => [g.key.buffer, g.x.buffer, g.y.buffer, g.ea.buffer, g.eb.buffer, g.first.buffer, g.on.buffer]));
+  send({ kind: "diagramGraph", cities: cs.diagramCities.join(), graphs, ms: performance.now() - t0, ...(c || none ? { cut: true } : {}), ...(whole ? { whole } : {}) }, [...graphs, ...(whole ?? [])].flatMap((g) => [g.key.buffer, g.x.buffer, g.y.buffer, g.ea.buffer, g.eb.buffer, g.first.buffer, g.on.buffer]));
 }
 /** the graphs of the network `diagramIn`, stations by `cx` (T-3409: a cut network's has those outside made no station),
  * `on` the stations placed on pieces (graph.ts `placedOnPieces`) */
@@ -115,7 +116,7 @@ function diagramGraphs(diagramIn: DiagramIn, cx: Uint32Array, ends: Map<number, 
   }
   // T-3360: bus and ferry lines with no stop near a rail region's stations are a network of their own, laid out as rail is;
   // the rest are drawn thin into the rail layout by the page (diagram/thin.ts) and change no graph
-  const buses = lines.filter((l) => l.ok && l.bus && l.bus.stops.length >= 2);
+  const buses = lines.filter((l) => l.bus && drawsBus(l.ok, l.bus));
   if (buses.length) {
     const { lng, lat } = nodeLngLat(whole), boxes = (whole.key.length ? groups : []).map((nodes) => {
       const b = [Infinity, Infinity, -Infinity, -Infinity];
@@ -146,7 +147,7 @@ const runKey = (l: { id: number; from?: number }): number | string => (l.from ==
 // ---------------------------------------------------------------- posting only what changed (T-1029)
 
 /** the network's typed arrays that, when as last posted, are left out of the message (`NetPatch.same`) */
-export const SAME_FIELDS = ["phases", "meta", "samples", "lineTable", "sampleBend", "bends", "lineCars", "lineCapacity", "lineTail", "lineColours", "sampleLane", "sampleBand", "sampleCurve", "sampleSide", "corridor", "sampleStretch", "sampleStroke", "sampleStrokeBase", "stations", "stationAxis", "stationShape", "stationLine", "stationPlatforms", "stationLength", "stationLinkIdx", "stationLinks", "lots", "junctions", "marks", "oneWay", "oneWayTrack"] as const;
+export const SAME_FIELDS = ["phases", "meta", "samples", "lineTable", "sampleBend", "bends", "lineCars", "lineCapacity", "lineTail", "lineColours", "sampleLane", "sampleBand", "sampleCurve", "sampleSide", "corridor", "sampleStretch", "sampleStroke", "sampleStrokeBase", "stations", "stationAxis", "stationShape", "stationLine", "stationTracks", "stationPlatforms","stationLength", "stationLinkIdx", "stationLinks", "lots", "junctions", "marks", "oneWay", "oneWayTrack"] as const;
 type SameField = (typeof SAME_FIELDS)[number];
 /** The last network's world sources and the rows held by the page. */
 export const posted = {
@@ -220,6 +221,7 @@ export function localLoads() {
 
 /** the phase tables of a state that does not use them (the network's are posted as changes) */
 export const NO_PHASES = new Float32Array(0);
+export const NO_META = packMeta(0, []);
 
 /** The network as it is posted: whole (a copy of its edges' points in one buffer), or with
  * `patch` and the fields the client already has left out. */
@@ -366,7 +368,9 @@ export function checkRows(got: { edges: ClockEdge[]; nodes: ClockNode[]; lines: 
   if (tracks) console.error(`T-6556 check: track records differ from a whole read (${tracks})`);
   const planned = got.lines.some((l) => l.ok && !l.running);
   const keys: ("edges" | "nodes" | "lines")[] = planned ? ["edges", "nodes"] : ["edges", "nodes", "lines"];
-  const bad = keys.filter((k) => !sameValue(got[k], full[k]));
+  // (a rows state's lines whose train work is owed are as before it, until the full state)
+  const read = (l: ClockLine) => !stateRows.left.has(l.id);
+  const bad = keys.filter((k) => !(k === "lines" ? sameValue(got.lines.filter(read), full.lines.filter(read)) : sameValue(got[k], full[k])));
   if (bad.length) console.error(`T-1382 check: the ${bad.join(", ")} read from changes differ from a full read`);
   const names = stateRows.namesDiffer(fresh);
   if (names) console.error(`T-4300 check: the complexes' names kept from changes differ from a full read's (${names})`);

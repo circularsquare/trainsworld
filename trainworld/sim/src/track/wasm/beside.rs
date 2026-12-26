@@ -34,16 +34,17 @@ impl TrackApi {
     /// stretch the route is beside, `BesideEnds::Folds` when the offset line itself crosses the run (on the inside of
     /// a curve tighter than the spacing), or `BesideEnds::None` when there is no beside line (e.g. an end is on track
     /// or no turn-in place clears the run).
-    pub(super) fn beside_ends(&self, ends: &[f64], eb: u32, spacing: f64) -> BesideEnds {
+    pub(super) fn beside_ends(&self, ends: &[f64], eb: u32, spacing: f64, tracks: u8) -> BesideEnds {
         let net = &self.w.net;
-        let at = |c: &[f64]| -> Option<(f64, f64, bool)> {
+        let at = |k: usize| -> Option<(f64, f64, bool)> {
+            let c = &ends[5 * k..5 * k + 5];
             match c[0] as i32 {
                 0 => Some((c[2], c[3], false)),
-                1 if net.node_ok(c[1] as u32) => Some((net.node_x[c[1] as usize], net.node_y[c[1] as usize], true)),
+                1 if net.node_ok(c[1] as u32) => Some(self.node_end_at(c[1] as u32, k)).map(|(x, y)| (x, y, true)),
                 _ => None,
             }
         };
-        let (Some(a), Some(b)) = (at(&ends[0..5]), at(&ends[5..10])) else {
+        let (Some(a), Some(b)) = (at(0), at(1)) else {
             return BesideEnds::None;
         };
         let scaled = net.frame().scaled();
@@ -56,7 +57,16 @@ impl TrackApi {
         if f.pieces.is_empty() {
             return BesideEnds::None;
         }
-        let (mut pa, mut pb) = (along(&f, a.0, a.1), along(&f, b.0, b.1));
+        // an end at a node of the run is on it, whichever of its rails it takes
+        let onto = |p: (f64, f64, bool), c: &[f64]| {
+            if !p.2 || !net.ports_at(c[1] as u32).ends().iter().any(|&q| run.contains(&(q >> 1))) {
+                return p;
+            }
+            let (x, y, _) = geom::pos_at(&f.pieces, along(&f, p.0, p.1).0);
+            (x, y, true)
+        };
+        let (a, b) = (onto(a, &ends[0..5]), onto(b, &ends[5..10]));
+        let (mut pa, mut pb) =(along(&f, a.0, a.1), along(&f, b.0, b.1));
         if pb.0 < pa.0 {
             v.reverse();
             f = geom::fit_in(&v, scaled);
@@ -76,59 +86,115 @@ impl TrackApi {
         let pinned = !a.2 && self.beside_from.is_some();
         let on_line = if pinned { exact } else { (da - gap).abs() <= gap / 2.0 || !a.2 && da <= gap * 3.0 };
         let start_on = on_line && (a.2 || exact);
-        // the line from chainage `from` to the end, and its own ends
-        let line = |from: f64| -> Option<(Vec<Pi>, (f64, f64), (f64, f64))> {
+        // the line from chainage `from` to the end, its own ends, and whether any arcs were joined
+        let line = |from: f64, join: bool| -> Option<(Vec<Pi>, (f64, f64), (f64, f64), bool)> {
             if pb.0 - from < 1.0 {
                 return None;
             }
-            let sub = cut(&f, from, pb.0, level, scaled);
+            let (sub, joined) = cut(&f, from, pb.0, level, scaled, join);
             let oa = if start_on { (a.0, a.1) } else { line_at(from) };
             let ob = line_at(pb.0);
             let (ex, _, _) = express_verts(&sub, 1, sub.len() - 2, scaled, side, spacing, MIN_RADIUS, Some((oa.0, oa.1, false)), Some((ob.0, ob.1, false)))?;
-            Some((ex, oa, ob))
+            Some((ex, oa, ob, joined))
         };
+        let min_r = draw::route_min_radius(self.route_kind_of(tracks), tracks, self.route_pitch);
         // a start on the track meets it there, which is no crossing
         let crosses = |route: &[Pi]| route_crosses(route, &f.pieces, scaled, if da <= gap / 2.0 { gap } else { 0.0 });
+        let find_stored = || -> Result<(Vec<Pi>, (f64, f64), (f64, f64)), BesideEnds> {
+            if on_line {
+                let Some((ex, oa, ob, _)) = line(pa.0, false) else {
+                    return Err(BesideEnds::None);
+                };
+                if crosses(&ex) {
+                    return Err(BesideEnds::Folds);
+                }
+                Ok((ex, oa, ob))
+            } else {
+                // T-1781: coming in, the turn onto the line where its auto radius is largest (to the
+                // design radius, then the nearest), the line's corners still fitting and the way in
+                // clear of the track; at the least the start's own distance along
+                let near = pa.0 + (da / k).min((pb.0 - pa.0) / 2.0);
+                let mut best: Option<(f64, (Vec<Pi>, (f64, f64), (f64, f64)))> = None;
+                for t in 0..=TURN_IN_TRIES {
+                    let l = near + (pb.0 - near) * 0.9 * t as f64 / TURN_IN_TRIES as f64;
+                    let Some((ex, oa, ob, _)) = line(l, false) else { continue };
+                    // the route's own fit sizes the turn, the line's corners keeping their radii
+                    let mut route = vec![Pi::new(a.0, a.1, 0.0, level)];
+                    route.extend(ex.iter().map(|p| Pi { level, ..*p }));
+                    route[1].radius = 0.0;
+                    let g = geom::fit_capped(&route, scaled, self.route_cap);
+                    if (!g.issues.is_empty() || !g.clamped.is_empty()) && t > 0 || crosses(&route) {
+                        continue;
+                    }
+                    let r = g.radius[1];
+                    if best.as_ref().map_or(true, |b| r > b.0 + 1.0) {
+                        best = Some((r, (ex, oa, ob)));
+                    }
+                }
+                match best {
+                    Some((_, c)) => Ok(c),
+                    None => {
+                        // Check whether the offset line itself folds across the run; skip = 0 because
+                        // `c.0` starts on the offset line at `line_at(near)`, never on the track.
+                        if line(near, false).is_some_and(|c| route_crosses(&c.0, &f.pieces, scaled, 0.0)) {
+                            Err(BesideEnds::Folds)
+                        } else {
+                            Err(BesideEnds::None)
+                        }
+                    }
+                }
+            }
+        };
         let (ex, oa, ob) = if on_line {
-            let Some(c) = line(pa.0) else {
-                return BesideEnds::None;
-            };
-            if crosses(&c.0) {
-                return BesideEnds::Folds;
-            }
-            c
-        } else {
-            // T-1781: coming in, the turn onto the line where its auto radius is largest (to the
-            // design radius, then the nearest), the line's corners still fitting and the way in
-            // clear of the track; at the least the start's own distance along
-            let near = pa.0 + (da / k).min((pb.0 - pa.0) / 2.0);
-            let mut best: Option<(f64, (Vec<Pi>, (f64, f64), (f64, f64)))> = None;
-            for t in 0..=TURN_IN_TRIES {
-                let l = near + (pb.0 - near) * 0.9 * t as f64 / TURN_IN_TRIES as f64;
-                let Some(c) = line(l) else { continue };
-                // the route's own fit sizes the turn, the line's corners keeping their radii
-                let mut route = vec![Pi::new(a.0, a.1, 0.0, level)];
-                route.extend(c.0.iter().map(|p| Pi { level, ..*p }));
-                route[1].radius = 0.0;
-                let g = geom::fit_capped(&route, scaled, self.route_cap);
-                if (!g.issues.is_empty() || !g.clamped.is_empty()) && t > 0 || crosses(&route) {
-                    continue;
-                }
-                let r = g.radius[1];
-                if best.as_ref().map_or(true, |b| r > b.0 + 1.0) {
-                    best = Some((r, c));
-                }
-            }
-            match best {
-                Some((_, c)) => c,
-                None => {
-                    // Check whether the offset line itself folds across the run; skip = 0 because
-                    // `c.0` starts on the offset line at `line_at(near)`, never on the track.
-                    if line(near).is_some_and(|c| route_crosses(&c.0, &f.pieces, scaled, 0.0)) {
+            match line(pa.0, true) {
+                Some((ex, oa, ob, false)) => {
+                    if crosses(&ex) {
                         return BesideEnds::Folds;
                     }
-                    return BesideEnds::None;
+                    (ex, oa, ob)
                 }
+                Some((ex, oa, ob, true)) if !crosses(&ex) && geom::fit_min(&ex, scaled, R_CAP, min_r).issues.is_empty() => (ex, oa, ob),
+                _ => match find_stored() {
+                    Ok(c) => c,
+                    Err(e) => return e,
+                },
+            }
+        } else {
+            let near = pa.0 + (da / k).min((pb.0 - pa.0) / 2.0);
+            let joined = cut(&f, near, pb.0, level, scaled, true).1.then(|| {
+                let mut best: Option<(f64, usize, (Vec<Pi>, (f64, f64), (f64, f64)))> = None;
+                for t in 0..=TURN_IN_TRIES {
+                    let l = near + (pb.0 - near) * 0.9 * t as f64 / TURN_IN_TRIES as f64;
+                    let Some((ex, oa, ob, _)) = line(l, true) else { continue };
+                    let mut route = vec![Pi::new(a.0, a.1, 0.0, level)];
+                    route.extend(ex.iter().map(|p| Pi { level, ..*p }));
+                    route[1].radius = 0.0;
+                    let g = geom::fit_min(&route, scaled, self.route_cap, min_r);
+                    if !g.issues.is_empty() || !g.clamped.is_empty() || crosses(&route) {
+                        continue;
+                    }
+                    let r = g.radius[1];
+                    if best.as_ref().map_or(true, |b| r > b.0 + 1.0) {
+                        best = Some((r, t, (ex, oa, ob)));
+                    }
+                }
+                let (r_join, t_join, c_join) = best?;
+                if t_join > 0 {
+                    // A later turn-in with a smaller radius must not beat the stored look's nearest one.
+                    if let Some((ex0, _, _, _)) = line(near, false) {
+                        let mut route0 = vec![Pi::new(a.0, a.1, 0.0, level)];
+                        route0.extend(ex0.iter().map(|p| Pi { level, ..*p }));
+                        route0[1].radius = 0.0;
+                        if !crosses(&route0) && geom::fit_capped(&route0, scaled, self.route_cap).radius[1] > r_join {
+                            return None;
+                        }
+                    }
+                }
+                Some(c_join)
+            }).flatten();
+            match joined.ok_or(()).or_else(|()| find_stored()) {
+                Ok(c) => c,
+                Err(e) => return e,
             }
         };
         let mut e = ends.to_vec();
@@ -189,24 +255,42 @@ impl TrackApi {
         Some(e)
     }
 
+    /// Where a stroke's end `k` (0 its start) at node `n` lies: on the rail picked there, else on the line of the one piece
+    /// there, else at the node.
+    fn node_end_at(&self, n: u32, k: usize) -> (f64, f64) {
+        let net = &self.w.net;
+        let ports = net.ports_at(n);
+        let ends = ports.ends();
+        if let Some((c, pk)) = self.pick_at[k].and_then(|pk| Some((*ends.iter().find(|&&c| c >> 1 == pk.piece)?, pk))) {
+            if net.edge_recs[pk.piece as usize].slot_of(pk.key).is_some() {
+                let (x, y, _) = net.track_pos_at(pk.piece, pk.key, net.port_s(n, c));
+                return (x, y);
+            }
+        }
+        match ends {
+            &[c] if net.end_node(c >> 1, c & 1) == n => net.line_end(c >> 1, (c & 1) as usize),
+            _ => (net.node_x[n as usize], net.node_y[n as usize]),
+        }
+    }
+
     /// The run of track holding both `ea` and `eb`, through plain joints and stations (or joined across branch nodes
-    /// between them when they lie on different runs), as one vertex list with every curve's radius as fitted (so a cut
-    /// leg keeps its curves' size), and its pieces. None if `eb` is unreachable from `ea`.
+    /// between them when they lie on different runs), as one vertex list on `ea`'s line and its parallels past it, with
+    /// every curve's radius as fitted (so a cut leg keeps its curves' size), and its pieces. None if `eb` is unreachable
+    /// from `ea`.
     pub(super) fn beside_run(&self, ea: u32, eb: u32, side: f64, scaled: bool) -> Option<(Vec<Pi>, Vec<u32>)> {
         let net = &self.w.net;
         let run = self.beside_pieces(ea, eb, side)?;
         let mut v: Vec<Pi> = vec![];
-        for &(e, rev) in &run {
-            let mut d = net.edge_data(e)?;
+        for (&(e, rev), aside) in run.iter().zip(self.run_asides(&run, ea)) {
+            let mut s = net.edge_vertices(e);
             if rev {
-                d.pis.reverse();
-                std::mem::swap(&mut d.a, &mut d.b);
+                s.reverse();
             }
-            let mut s = vertices_of(net, &d, &[]);
-            let f = geom::fit_in(&s, scaled);
+            let r = geom::fit_in(&s, scaled).radius;
+            let (mut s, r) = line_beside(net, s, r, -aside);
             for i in 1..s.len() - 1 {
-                if f.radius[i] > 0.0 {
-                    s[i].radius = quant(f.radius[i]);
+                if r[i] > 0.0 {
+                    s[i].radius = quant(r[i]);
                 }
             }
             if !v.is_empty() {
@@ -220,8 +304,8 @@ impl TrackApi {
     /// How far from the run of track holding `ea` and `eb` (or through `eb` when they don't connect)
     /// a route of `tracks` is drawn beside it, m (`route_pitch` between their nearest tracks).
     pub(super) fn beside_gap(&self, ea: u32, eb: u32, side: f64, tracks: u8) -> f64 {
-        let run = self.beside_pieces(ea, eb, side).or_else(|| self.beside_pieces(eb, eb, 0.0));
-        let near_outer = run.map_or(0.0, |r| self.run_outer(&r.iter().map(|x| x.0).collect::<Vec<_>>()));
+        let run = self.beside_pieces(ea, eb, side).map(|r| (r, ea)).or_else(|| Some((self.beside_pieces(eb, eb, 0.0)?, eb)));
+        let near_outer = run.map_or(0.0, |(r, on)| self.run_outer(&r, on));
         let new_outer = outer_offset_at(tracks as usize, self.route_pitch);
         pair_gap(self.route_pitch, near_outer, new_outer)
     }
@@ -245,7 +329,10 @@ impl TrackApi {
         };
         let s = match ends[0] as i32 {
             0 => side_of(ends[2], ends[3]),
-            1 if net.node_ok(ends[1] as u32) => side_of(net.node_x[ends[1] as usize], net.node_y[ends[1] as usize]),
+            1 if net.node_ok(ends[1] as u32) && !net.ports_at(ends[1] as u32).ends().iter().any(|&c| c >> 1 == ea) => {
+                let (x, y) = self.node_end_at(ends[1] as u32, 0);
+                side_of(x, y)
+            }
             _ => 0.0,
         };
         if s != 0.0 || ends.len() < 10 || ends[5] as i32 != 0 {
@@ -255,9 +342,19 @@ impl TrackApi {
         }
     }
 
-    /// The outermost track of pieces `run` from their centre lines, m.
-    fn run_outer(&self, run: &[u32]) -> f64 {
-        run.iter().map(|&e| self.w.net.edge_recs[e as usize].outer_off_m()).fold(0.0, f64::max)
+    /// How far left of `on`'s line, carried along `run`, the line of each of its pieces runs, m looking along the run.
+    fn run_asides(&self, run: &[(u32, bool)], on: u32) -> Vec<f64> {
+        let asides = self.w.net.line_asides(run.iter().map(|&(e, rev)| (e, !rev)));
+        let base = run.iter().position(|r| r.0 == on).map_or(0.0, |i| asides[i]);
+        asides.into_iter().map(|a| a - base).collect()
+    }
+
+    /// The outermost track of `run` from the line `beside_run` gives it, `on`'s, m.
+    fn run_outer(&self, run: &[(u32, bool)], on: u32) -> f64 {
+        run.iter().zip(self.run_asides(run, on)).fold(0.0, |out, (&(e, rev), aside)| {
+            let recs = &self.w.net.edge_recs[e as usize];
+            (0..recs.n() as usize).map(|s| (recs.slot_off_m(s).on_copy(!rev).own_line_m() + aside).abs()).fold(out, f64::max)
+        })
     }
 
     /// The pieces of the run holding both `ea` and `eb`: `run_through(ea)` when it holds `eb`, else the fewest-piece
@@ -339,7 +436,8 @@ impl TrackApi {
         for back in [false, true] {
             while run.len() < BESIDE_WALK {
                 let (from, rev) = if back { run[0] } else { *run.last().unwrap() };
-                let node = net.end_node(from, if back == rev { 1 } else { 0 });
+                let w = u32::from(back == rev);
+                let node = net.end_node(from, w);
                 let p = &net.node_ports[node as usize];
                 if net.port_count(node) != 2 || p.side[0] == p.side[1] {
                     break;
@@ -371,6 +469,12 @@ impl TrackApi {
 const TURN_IN_TRIES: usize = 16;
 /// A curve cut shorter than this at an end of the line is left out, m.
 const MIN_CUT_ARC: f64 = 0.5;
+/// Max lateral drift (ground m) allowed when joining consecutive arcs of one curve in `cut`.
+const JOIN_ARC_TOL: f64 = 0.02;
+/// Max relative plane-radius difference allowed between a joined circle and each stored arc.
+const JOIN_RADIUS_REL: f64 = 0.01;
+/// Max heading drift (rad) from intervening short arcs (`< MIN_CUT_ARC`) before rejecting a join.
+const JOIN_KINK_RAD: f64 = 1e-4;
 
 /// The line's point at chainage `s` along alignment `f`, `spacing` to `side` of it (`k` plane units per ground
 /// m): the one rule placing a start, an end and every point between, so a start put on the line stays there however
@@ -388,27 +492,190 @@ fn along(f: &geom::Fit, x: f64, y: f64) -> (f64, f64) {
     (s, if th.cos() * (y - py) - th.sin() * (x - px) >= 0.0 { d } else { -d })
 }
 
+struct CutSlice<'a> {
+    p: &'a geom::Piece,
+    a: f64,
+    b: f64,
+    da: f64,
+    db: f64,
+}
+
+/// Fit one circular arc in the plane to `group` (first and last are eligible arcs `>= MIN_CUT_ARC`
+/// of the same sign), returning `((cx, cy), r_plane, delta, single_pi)` when every eligible arc's
+/// plane radius matches within `JOIN_RADIUS_REL`, intervening short arcs do not bend the heading
+/// past `JOIN_KINK_RAD`, and every slice in `group` stays within `JOIN_ARC_TOL` ground m of that
+/// circle all along.
+fn joined_circle(group: &[CutSlice<'_>], scaled: bool) -> Option<((f64, f64), f64, f64, Option<(f64, f64)>)> {
+    let is_arc = |s: &CutSlice<'_>| s.p.k != 0.0 && s.b - s.a >= MIN_CUT_ARC;
+    let sign = group[0].p.k.signum();
+    let delta: f64 = group.iter().filter(|s| is_arc(s)).map(|s| (s.db - s.da) * s.p.k).sum();
+    let turn = delta.abs();
+    if turn < 1e-12 || delta * sign <= 0.0 {
+        return None;
+    }
+    let (x0, y0, th0) = group[0].p.at_plane(group[0].da);
+    let last = group.last().unwrap();
+    let (x1, y1, th1) = last.p.at_plane(last.db);
+    let kink = ((th1 - (th0 + delta)) + PI).rem_euclid(2.0 * PI) - PI;
+    if kink.abs() > JOIN_KINK_RAD {
+        return None;
+    }
+    let mut single_pi = None;
+    let chord_circle = || -> Option<((f64, f64), f64)> {
+        let sin_half = (turn / 2.0).sin();
+        if sin_half.abs() < 1e-12 {
+            return None;
+        }
+        let r = (x1 - x0).hypot(y1 - y0) / (2.0 * sin_half);
+        Some(((x0 - sign * r * th0.sin(), y0 + sign * r * th0.cos()), r))
+    };
+    let ((cx, cy), r) = if turn <= PI / 2.0 + 1e-9 {
+        let (u0x, u0y) = (th0.cos(), th0.sin());
+        let (u1x, u1y) = (th1.cos(), th1.sin());
+        let denom = u0x * u1y - u0y * u1x;
+        if denom.abs() > 1e-12 {
+            let (dx, dy) = (x1 - x0, y1 - y0);
+            let t0 = (dx * u1y - dy * u1x) / denom;
+            let t1 = (u0x * dy - u0y * dx) / denom;
+            if t0 <= 0.0 || t1 <= 0.0 {
+                return None;
+            }
+            let t_min = t0.min(t1);
+            let r = t_min / (turn / 2.0).tan();
+            let (px, py) = (x0 + t0 * u0x, y0 + t0 * u0y);
+            single_pi = Some((px, py));
+            ((px - t_min * u0x - sign * r * u0y, py - t_min * u0y + sign * r * u0x), r)
+        } else {
+            chord_circle()?
+        }
+    } else {
+        chord_circle()?
+    };
+    let ok_pt = |x: f64, y: f64| ((x - cx).hypot(y - cy) - r).abs() <= JOIN_ARC_TOL * kk(scaled, y);
+    for s in group {
+        if is_arc(s) && (s.p.radius() - r).abs() > JOIN_RADIUS_REL * r {
+            return None;
+        }
+        let (xa, ya, tha) = s.p.at_plane(s.da);
+        let (xb, yb, _) = s.p.at_plane(s.db);
+        let (xm, ym, _) = s.p.at_plane((s.da + s.db) / 2.0);
+        if !ok_pt(xa, ya) || !ok_pt(xb, yb) || !ok_pt(xm, ym) {
+            return None;
+        }
+        if s.p.k == 0.0 {
+            let foot = ((cx - xa) * tha.cos() + (cy - ya) * tha.sin()).clamp(0.0, s.db - s.da);
+            let (xf, yf, _) = s.p.at_plane(s.da + foot);
+            if !ok_pt(xf, yf) {
+                return None;
+            }
+        } else {
+            let (c1x, c1y) = s.p.center();
+            let (dx, dy) = (c1x - cx, c1y - cy);
+            if dx.hypot(dy) > 1e-12 {
+                let th_ext = (-dx).atan2(dy);
+                let sg = s.p.k.signum();
+                for th_e in [th_ext, th_ext + PI] {
+                    let d_rel = ((th_e - tha) * sg).rem_euclid(2.0 * PI) / s.p.k.abs();
+                    if d_rel > 0.0 && d_rel < s.db - s.da {
+                        let (xe, ye, _) = s.p.at_plane(s.da + d_rel);
+                        if !ok_pt(xe, ye) {
+                            return None;
+                        }
+                    }
+                }
+            }
+        }
+    }
+    Some(((cx, cy), r, delta, single_pi))
+}
+
 /// Alignment `f` from chainage `s0` to `s1` as corners at `level`: a point at each end, and for
 /// each curve (or part of one) between, a corner where the tangents at that part's ends cross,
 /// with the curve's radius set. Fitted, it is the same track, cut inside a curve if need be.
-fn cut(f: &geom::Fit, s0: f64, s1: f64, level: Lv, scaled: bool) -> Vec<Pi> {
+/// When `join` is true, consecutive arcs of the same plane circle are merged into one arc before
+/// corners are made (split into equal sub-arcs of at most 90 degrees when a joined curve turns
+/// past that); unjoined arcs keep their single stored corner. Returns `(verts, any_joined)`.
+pub(super) fn cut(f: &geom::Fit, s0: f64, s1: f64, level: Lv, scaled: bool, join: bool) -> (Vec<Pi>, bool) {
     let pt = |s: f64| {
         let (x, y, _) = geom::pos_at(&f.pieces, s);
         Pi::new(quant(x), quant(y), 0.0, level)
     };
-    let mut out = vec![pt(s0)];
-    for p in &f.pieces {
-        let (a, b) = (p.s0.max(s0), (p.s0 + p.len).min(s1));
-        if p.k == 0.0 || b - a < MIN_CUT_ARC {
-            continue;
-        }
-        let (da, db) = (p.plane_d(a - p.s0), p.plane_d(b - p.s0));
+    let stored_corner = |p: &geom::Piece, a: f64, b: f64, da: f64, db: f64| {
         let (x, y, th) = p.at_plane(da);
         let t = p.radius() * ((db - da) * p.k.abs() / 2.0).tan();
-        out.push(Pi::new(quant(x + t * th.cos()), quant(y + t * th.sin()), quant(p.radius() / p.scale_mid(a - p.s0, b - p.s0, scaled)), level));
+        Pi::new(quant(x + t * th.cos()), quant(y + t * th.sin()), quant(p.radius() / p.scale_mid(a - p.s0, b - p.s0, scaled)), level)
+    };
+    let mut out = vec![pt(s0)];
+    if !join {
+        for p in &f.pieces {
+            let (a, b) = (p.s0.max(s0), (p.s0 + p.len).min(s1));
+            if p.k == 0.0 || b - a < MIN_CUT_ARC {
+                continue;
+            }
+            out.push(stored_corner(p, a, b, p.plane_d(a - p.s0), p.plane_d(b - p.s0)));
+        }
+        out.push(pt(s1));
+        return (out, false);
+    }
+    let slices: Vec<CutSlice<'_>> = f
+        .pieces
+        .iter()
+        .filter_map(|p| {
+            let (a, b) = (p.s0.max(s0), (p.s0 + p.len).min(s1));
+            (b > a).then(|| CutSlice { p, a, b, da: p.plane_d(a - p.s0), db: p.plane_d(b - p.s0) })
+        })
+        .collect();
+    let is_arc = |s: &CutSlice<'_>| s.p.k != 0.0 && s.b - s.a >= MIN_CUT_ARC;
+    let mut joined = false;
+    let mut i = 0;
+    while i < slices.len() {
+        if !is_arc(&slices[i]) {
+            i += 1;
+            continue;
+        }
+        let sign = slices[i].p.k.signum();
+        let mut end = i;
+        let mut best = None;
+        for j in (i + 1)..slices.len() {
+            if is_arc(&slices[j]) {
+                if slices[j].p.k * sign > 0.0 {
+                    if let Some(fit) = joined_circle(&slices[i..=j], scaled) {
+                        end = j;
+                        best = Some(fit);
+                    } else {
+                        break;
+                    }
+                } else {
+                    break;
+                }
+            }
+        }
+        if let Some(((cx, cy), r, delta, single_pi)) = best {
+            joined = true;
+            let (_, _, th0) = slices[i].p.at_plane(slices[i].da);
+            if let Some((px, py)) = single_pi {
+                let y_mid = cy - sign * r * (th0 + delta / 2.0).cos();
+                out.push(Pi::new(quant(px), quant(py), quant(r / kk(scaled, y_mid)), level));
+            } else {
+                let n = (delta.abs() / (PI / 2.0) - 1e-9).ceil().max(1.0) as usize;
+                let step = delta / n as f64;
+                let t = r * (step.abs() / 2.0).tan();
+                for j in 0..n {
+                    let ha = th0 + step * j as f64;
+                    let hb = th0 + step * (j + 1) as f64;
+                    let (ax, ay) = (cx + sign * r * ha.sin(), cy - sign * r * ha.cos());
+                    let y_mid = cy - sign * r * ((ha + hb) / 2.0).cos();
+                    out.push(Pi::new(quant(ax + t * ha.cos()), quant(ay + t * ha.sin()), quant(r / kk(scaled, y_mid)), level));
+                }
+            }
+        } else {
+            let s = &slices[i];
+            out.push(stored_corner(s.p, s.a, s.b, s.da, s.db));
+        }
+        i = end + 1;
     }
     out.push(pt(s1));
-    out
+    (out, joined)
 }
 
 /// Whether `route`, fitted, crosses the track `pieces` anywhere past `skip` along it.

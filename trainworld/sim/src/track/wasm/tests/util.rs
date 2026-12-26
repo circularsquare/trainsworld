@@ -2,10 +2,13 @@
 
 use super::stations::{TEMPLATE_OUTER, TEMPLATE_SIDE, TEMPLATE_SINGLE};
 use super::TrackApi;
+use crate::track::bus::HandAt;
 use crate::track::ends::LaidEnds;
 use crate::track::world::Op;
 use crate::track::net::{EdgeData, Network, SavedStops};
+use crate::track::params::SLOTS;
 use crate::track::runs::ones_of;
+use crate::track::timing::PROFILE_VARS;
 
 #[path = "scenes.rs"]
 pub(crate) mod scenes;
@@ -30,13 +33,28 @@ pub(crate) fn lay_piece(net: &Network, id: u32, data: EdgeData) -> Op {
                 let same_eases = stored.eases().iter().filter(|e| e.key == r.key)
                     .eq(data.tracks.eases().iter().filter(|e| e.key == r.key));
                 assert!(old.end == r.end && old.off == r.off && same_eases,
-                    "piece {id} changed ends, offset or eases of kept key {}. Edit edge_data with recs_mut or use set_tracks_way, set_parts_tracks or add_track", r.key);
+                    "piece {id} changed ends, offset or eases of kept key {}. Edit edge_data with recs_mut or use set_tracks_way or add_track", r.key);
             }
         }
     }
     let mut ops = vec![Op::Edge { id, data: Some(data) }];
     if !laid.is_empty() { ops.push(Op::Laid(laid)); }
     Op::Batch(ops)
+}
+
+/// Write an Auto stand-in `(serves -> stand_in)` into whichever run of line `l` doesn't list `serves`,
+/// as a save would hold it, and re-route the line.
+pub(crate) fn store_stand_in(a: &mut TrackApi, l: u32, serves: u32, stand_in: u32) {
+    let mut d = a.w.net.line_data(l).expect("line data");
+    let k = d.stops.iter().position(|&s| s == serves).expect("serves in stops");
+    let r = (0..2).find(|&r| !d.runs[r].iter().any(|s| s.serves == serves)).expect("a run missing serves");
+    let pos = d.runs[r].iter().position(|s| {
+        d.stops.iter().position(|&x| x == s.serves).is_some_and(|i| if r == 0 { i > k } else { i < k })
+    }).unwrap_or(d.runs[r].len());
+    d.runs[r].insert(pos, crate::track::runs::RunStop { serves, ..crate::track::runs::RunStop::auto(stand_in) });
+    assert!(crate::track::net::CycleInput::on_track(&a.w.net, l, &mut d, crate::track::net::View::Planned), "route with stored stand-in");
+    a.w.apply(Op::Line { id: l, data: Some(d) }).unwrap();
+    a.settle_owed();
 }
 
 /// Only for an older save's shape or a break a rule check must catch, never for track the player's tools can lay.
@@ -48,6 +66,26 @@ pub(crate) fn mid_of(a: &TrackApi, e: u32) -> (f64, f64) {
     let len = a.w.net.edge_len[e as usize];
     let (x, y, _) = crate::track::geom::pos_at(a.w.net.edge_pieces(e), len / 2.0);
     (x, y)
+}
+
+/// `profile_meta`'s row of a profile index (the app's `metaAt`, map/profiles.ts).
+pub(crate) fn meta_row(meta: &[f32], profile: usize) -> [f32; 4] {
+    let row = |i: usize| -> [f32; 4] { meta[i * 4..][..4].try_into().unwrap() };
+    let lines = meta[2] as usize;
+    let [first, width, ..] = row((profile / (2 * SLOTS * PROFILE_VARS)).min(lines)).map(|x| x as usize);
+    let (slot, var) = (profile / PROFILE_VARS % (2 * SLOTS), profile % PROFILE_VARS);
+    row(if var < width { first + slot * width + var } else { lines })
+}
+
+/// Line `l`'s profiles' rows in `profile_meta`, in the order of their index.
+pub(crate) fn meta_line(meta: &[f32], l: usize) -> impl Iterator<Item = [f32; 4]> + '_ {
+    let block = 2 * SLOTS * PROFILE_VARS;
+    (l * block..(l + 1) * block).map(move |p| meta_row(meta, p))
+}
+
+/// The phases `profile_meta` counts over every line.
+pub(crate) fn meta_phases(meta: &[f32]) -> usize {
+    (0..meta[2] as usize).flat_map(|l| meta_line(meta, l)).map(|r| r[1] as usize).sum()
 }
 
 /// The api at the tests' place, with a new game's money.
@@ -69,6 +107,11 @@ pub(crate) fn meets_of(kinds: &str) -> String {
         (1, Some((meets, ..))) => meets,
         _ => kinds.to_string(),
     }
+}
+
+/// The lines' running cost an hour in demand period `k % 5` on kind of day `k / 5`, US$M (`TrackApi::line_run_rates`).
+pub(crate) fn run_hour(a: &TrackApi, k: usize) -> f64 {
+    (0..a.w.svc.lines.len() as u32).map(|l| a.line_run_rates(l)[k]).sum::<f64>() / 1e6
 }
 
 /// `api_bare`, money no object.
@@ -142,6 +185,12 @@ pub(crate) fn tool_station(a: &mut TrackApi, n: u32, platform: u16, name: &str) 
     };
     assert_eq!(a.add_station_as(1, n, x, y, platform, name.into(), template, count, px, py), 0, "station {name}: {}", a.issue_text());
     a.last_stations()[0]
+}
+
+/// Click the platform line `l`'s way out ends at, which sets it there.
+pub(crate) fn set_end(a: &mut TrackApi, l: u32) {
+    let end = *a.w.net.line_runs(l)[0].last().unwrap();
+    assert_eq!(a.platform_stop(l, end.node, end.side as u32, end.place.unwrap() as u32), 0, "{}", a.issues());
 }
 
 /// T-6267: a line of three rows in a game of three at the default hours, built and run.
@@ -652,13 +701,13 @@ fn append_copy(net: &mut Network, base: &Copy0, k: usize, step: f64) {
             for p in &mut br.points {
                 p[0] += dx;
             }
-            if let Some(h) = &mut br.hand {
-                for p in h {
-                    p[0] += dx;
-                }
+            for h in br.placed_mut() {
+                h.p[0] += dx;
             }
-            for p in br.hand_kept.iter_mut().chain(&mut br.exact) {
-                p[0] += dx;
+            for at in br.stations_mut() {
+                if let HandAt::Station(n) = at {
+                    *n += n_off;
+                }
             }
             for (p, _) in &mut br.only {
                 p[0] += dx;
@@ -752,4 +801,166 @@ pub(crate) fn copied_city(copies: usize) -> TrackApi {
     let saved = api.save();
     let _ = std::fs::write(&path, &saved);
     api
+}
+
+/// Station tool preview rows past `ok` (`preview_station_pick[1..]`).
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn pick_rows(a: &mut TrackApi, edge: u32, x: f64, y: f64, platform: u16, template: u8, count: u8, px: f64, py: f64) -> Vec<f64> {
+    let v = a.preview_station_pick(edge, x, y, platform, template, count, px, py);
+    if v.len() > 1 { v[1..].to_vec() } else { vec![] }
+}
+
+/// Hover (`preview_station_pick`) then click (`add_station_as`) the same spot, assert the click succeeds and matches
+/// the hover's new platforms (same tracks and middles) and joined station, and return the hover's rows past `ok`.
+#[track_caller]
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn hover_is_click(
+    a: &mut TrackApi,
+    edge: u32,
+    x: f64,
+    y: f64,
+    platform: u16,
+    template: u8,
+    count: u8,
+    px: f64,
+    py: f64,
+    name: &str,
+) -> Vec<f64> {
+    let preview = a.preview_station_pick(edge, x, y, platform, template, count, px, py);
+    assert_eq!(preview.first().copied(), Some(1.0), "hover refused: {}", a.issue_kinds());
+    let way = a.preview_platform_way();
+    let rows = preview[1..].to_vec();
+    let h = super::stations::STATION_PICK_HEADER;
+    let st = super::stations::STATION_PICK_STRIDE;
+    let hover_joined = rows[0];
+    let hover_new: Vec<(f64, f64)> = rows[h..]
+        .chunks_exact(st)
+        .filter(|r| r[5] == 1.0)
+        .map(|r| ((r[0] + r[2]) * 0.5, (r[1] + r[3]) * 0.5))
+        .collect();
+    assert!(!hover_new.is_empty(), "hover drew no new platforms: {rows:?}");
+    let hover_tracks: Vec<(u32, u8, f64)> = hover_new
+        .iter()
+        .map(|&(hx, hy)| {
+            let net = &a.w.net;
+            let mut best: Option<(f64, u32, u8, f64)> = None;
+            for pe in 0..net.edge_count() as u32 {
+                if !net.edge_ok(pe) {
+                    continue;
+                }
+                let (ps, _) = net.project(pe, hx, hy);
+                let (cx, cy, th) = crate::track::geom::pos_at(net.edge_pieces(pe), ps);
+                let k = net.k_at(cy);
+                for r in net.edge_recs[pe as usize].recs() {
+                    let off = net.rail(pe, r.key).off_at(ps).own_line_m() * k;
+                    let d = crate::track::frame::wrap_dx(hx - (cx - off * th.sin())).hypot(hy - (cy + off * th.cos())) / k;
+                    if best.is_none_or(|b| d < b.0) {
+                        best = Some((d, pe, r.key, ps));
+                    }
+                }
+            }
+            let (d, pe, key, ps) = best.expect("hover row must lie on a live track");
+            assert!(d < 0.25, "hover row ({hx}, {hy}) not on any track (nearest piece {pe} key {key}, d={d})");
+            (pe, key, ps)
+        })
+        .collect();
+    let before_have: Vec<(u32, Vec<(u32, u8)>)> = (0..a.w.net.node_count() as u32)
+        .filter(|&n| a.w.net.node_ok(n) && a.w.net.platform_len(n) > 0)
+        .map(|n| {
+            let ks = a.w.net.station_data(n).map_or(vec![], |d| {
+                d.at.all().map(|&crate::track::net::PlatformAt::On { piece, key, .. }| (piece, key)).collect()
+            });
+            (n, ks)
+        })
+        .collect();
+
+    assert_eq!(a.add_station_as(3, edge, x, y, platform, name.into(), template, count, px, py), 0, "click refused: {}", a.issues());
+    let placed = a.last_stations();
+    assert!(!placed.is_empty(), "click placed no stations");
+
+    // `preview_platform_way` middle (half arc length of the first track's polyline) must match the placed anchor on the
+    // hovered piece (or `placed[0]` after a hop).
+    let n_rows = way.first().copied().unwrap_or(0.0) as usize;
+    let pt_base = 1 + n_rows * 4;
+    if n_rows >= 1 && way.len() >= pt_base + 3 {
+        let first_pt = way[3] as usize;
+        let pt_count = way[4] as usize;
+        if pt_count >= 2 && way.len() >= pt_base + (first_pt + pt_count) * 3 {
+            let pt = |i: usize| {
+                let b = pt_base + (first_pt + i) * 3;
+                (way[b], way[b + 1])
+            };
+            let total: f64 = (1..pt_count)
+                .map(|i| {
+                    let (ax, ay) = pt(i - 1);
+                    let (bx, by) = pt(i);
+                    crate::track::frame::wrap_dx(bx - ax).hypot(by - ay)
+                })
+                .sum();
+            let mut acc = 0.0;
+            let (mut wx, mut wy) = pt(0);
+            for i in 1..pt_count {
+                let (ax, ay) = pt(i - 1);
+                let (bx, by) = pt(i);
+                let seg = crate::track::frame::wrap_dx(bx - ax).hypot(by - ay);
+                if acc + seg >= total * 0.5 && seg > 0.0 {
+                    let t = (total * 0.5 - acc) / seg;
+                    wx = ax + crate::track::frame::wrap_dx(bx - ax) * t;
+                    wy = ay + (by - ay) * t;
+                    break;
+                }
+                acc += seg;
+            }
+            let primary = placed
+                .iter()
+                .copied()
+                .find(|&m| a.w.net.anchor_of(m).is_some_and(|(pe, _)| pe == edge))
+                .unwrap_or(placed[0]);
+            if let Some((home, mid)) = a.w.net.anchor_of(primary) {
+                let (proj_s, _) = a.w.net.project(home, wx, wy);
+                assert!((proj_s - mid).abs() < 0.2, "preview_platform_way mid {proj_s} != placed mid {mid} on piece {home}");
+            }
+        }
+    }
+
+    if hover_joined >= 0.0 {
+        let j = hover_joined as u32;
+        let j_sid = a.w.net.station_of(j);
+        assert!(
+            placed.iter().any(|&m| m == j || a.w.net.station_of(m) == j_sid),
+            "hover joined {j} ({j_sid:?}) but click placed {placed:?}"
+        );
+    } else {
+        for &m in &placed {
+            assert!(!before_have.iter().any(|&(n, _)| n == m), "hover said new station (-1), but click joined existing {m}");
+        }
+    }
+
+    let net = &a.w.net;
+    let mut click_new: Vec<(u32, u8, f64)> = vec![];
+    for &m in &placed {
+        let prev = before_have.iter().find(|&&(n, _)| n == m).map(|x| x.1.as_slice()).unwrap_or(&[]);
+        let Some((_, mid)) = net.anchor_of(m) else { continue };
+        let Some(d) = net.station_data(m) else { continue };
+        for &crate::track::net::PlatformAt::On { piece, key, .. } in d.at.all() {
+            if !prev.contains(&(piece, key)) {
+                click_new.push((piece, key, mid));
+            }
+        }
+    }
+    assert_eq!(hover_tracks.len(), click_new.len(), "hover new count {} != click new count {}", hover_tracks.len(), click_new.len());
+    let mut used = vec![false; hover_tracks.len()];
+    for &(piece, key, mid) in &click_new {
+        let idx = hover_tracks
+            .iter()
+            .enumerate()
+            .find(|&(i, &(hp, hk, hs))| !used[i] && hp == piece && hk == key && (hs - mid).abs() < 0.05)
+            .map(|(i, _)| i);
+        assert!(
+            idx.is_some(),
+            "no hover row matched click platform on piece {piece} key {key} mid {mid}; hover_tracks={hover_tracks:?}"
+        );
+        used[idx.unwrap()] = true;
+    }
+    rows
 }

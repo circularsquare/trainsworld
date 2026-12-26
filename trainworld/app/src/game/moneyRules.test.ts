@@ -6,11 +6,7 @@ import type { DemandView, LineDemand } from "./demand";
 import type { WorldView } from "./types";
 import type { Fares } from "./fareCurve";
 
-(globalThis as { location?: unknown }).location ??= { search: "", hash: "", href: "http://localhost/" };
-(globalThis as { localStorage?: unknown }).localStorage ??= { getItem: () => null, setItem() {}, removeItem() {} };
-(globalThis as { document?: unknown }).document ??= { documentElement: { dataset: {}, style: { setProperty() {} } }, addEventListener() {} };
-(globalThis as { window?: unknown }).window ??= { location, matchMedia: () => ({ matches: false, addEventListener() {} }), addEventListener() {} };
-(globalThis as { addEventListener?: unknown }).addEventListener ??= () => {};
+import "./testBrowser";
 
 const { meanScale } = await import("./fareDefault");
 const { EVERY } = await import("./income");
@@ -144,4 +140,55 @@ const coverOf = (runCost?: number[]) => coverFor(losing, paid, { lines: new Map(
 const near = (a: number, b: number) => Math.abs(a - b) < 1e-12;
 assert(near(coverOf(solved), 24 / weekdayCost(solved, 1)), "cover is over the running cost its figures were solved with");
 assert(near(coverOf(), 24 / weekdayCost(line.runCost, 1)), "a cached result's cover is over the line's running cost now");
+
+// T-7505: what is built in an inactive city is free, so the active cities share all that is charged
+const { upkeepSharesFor } = await import("./regionRules");
+const { setInactive } = await import("./inactiveCities");
+const { CITIES } = await import("./cities");
+const { stationZone } = await import("./zonePlace");
+// (no server here: with no outline in, the nearest city's centre places each station)
+globalThis.fetch = () => new Promise(() => {});
+const stations = CITIES.slice(0, 3).map((c, i) => ({ id: String(i), lng: c.center[0], lat: c.center[1], level: i === 0 ? -1 : 0, built: true }));
+const built = { edges: [], nodes: new Map(), save: { stations, lines: [] }, lineStats: {} } as unknown as WorldView;
+const upkeep = { economy: 1, upkeepStation: 100, upkeepStationUnder: 300, upkeepOnePlatform: 1 } as Parameters<typeof upkeepSharesFor>[1];
+const [one, ...others] = stations.map((s) => stationZone(s as never)!);
+assert(new Set([one, ...others]).size === 3, "each station is in a city of its own");
+setInactive([one]);
+assert(near(upkeepSharesFor(built, upkeep).reduce((n, [z, v]) => n + (z === one ? NaN : v), 0), 1), "the active cities share all that is charged");
+// a city with only a bus line in it, built or blueprint, still has something in it, so an inactive one stays on the list
+const { placesUsed } = await import("./regionRules");
+const { lngLatToPack } = await import("./coords");
+for (const isBuilt of [true, false]) {
+  const [lng, lat] = CITIES[0].center, at = { lng, lat, ...lngLatToPack(lng, lat) };
+  const busOnly = {
+    edges: [], nodes: new Map(), save: { stations: [], lines: [] },
+    lineStats: { bus: { bus: { built: isBuilt, stops: [{ id: 1, station: -1, ...at }, { id: 2, station: -1, ...at }] } } },
+  } as unknown as WorldView;
+  assert([...placesUsed(busOnly)].join() === one, `a ${isBuilt ? "built" : "blueprint"} bus line's stops count as something in their city`);
+}
+// so does one a bus route only passes through, and one with only a station building
+const nowhere = { edges: [], nodes: new Map(), save: { stations: [], lines: [] }, lineStats: {} } as unknown as WorldView;
+const [lng, lat] = CITIES[0].center;
+assert([...placesUsed(nowhere, [[lng, lat]])].join() === one, "a building's corner counts as something in its city");
+const from = lngLatToPack(lng - 0.01, lat), to = lngLatToPack(lng + 0.01, lat);
+const passing = { ...nowhere, lineStats: { bus: { bus: { built: true, roadM: 1000, stops: [], route: [from.x, from.y, to.x, to.y], routeLL: [lng - 0.01, lat, lng + 0.01, lat] } } } } as unknown as WorldView;
+assert([...placesUsed(passing)].join() === one, "a bus route's road counts as something in the city it passes through");
+// T-7848: a city with only built track is one to pick, one with only blueprint track is not; a line has the city of a piece
+// once its trains reach the piece's middle
+const { trackCities } = await import("./regionRules");
+const { lineCities } = await import("./lineRunning");
+const ends = CITIES.slice(0, 2).flatMap((c, i) => [0, 0.001].map((d, k) => [i * 2 + k, { lng: c.center[0] + d, lat: c.center[1] }] as const));
+const ranTo = (w1: number) => ({ runRows: { own: [1, 0, 0, w1, 0, 0, -1], back: [] } });
+const tracked = { ...nowhere, nodes: new Map(ends), edges: [{ id: 1, a: 0, b: 1, built: true }, { id: 2, a: 2, b: 3, built: false }],
+  lineStats: { past: ranTo(0.9), short: ranTo(0.4) } } as unknown as WorldView;
+assert([...trackCities(tracked)].join() === `1,${one}`, "only built track makes a city one to pick");
+// a piece over the 180° line, its middle in the city nearest that line
+const far = CITIES.reduce((m, c) => Math.abs(c.center[0]) > Math.abs(m.center[0]) ? c : m).center, half = 181 - Math.abs(far[0]);
+const over = [far[0] - half, far[0] + half].map((x, i) => [i, { lng: x > 180 ? x - 360 : x < -180 ? x + 360 : x, lat: far[1] }] as const);
+const farCity = stationZone({ ...stations[0], lng: far[0], lat: far[1] } as never);
+assert(farCity && [...trackCities({ ...tracked, nodes: new Map(over) } as unknown as WorldView)].join() === `1,${farCity}`, "track over 180° has its middle there");
+for (const [id, want] of [["past", one], ["short", ""]]) {
+  const { stops, all } = lineCities(tracked, { id, stops: [] as string[] } as Parameters<typeof lineCities>[1]);
+  assert(stops.size === 0 && [...all].join() === want, `the ${id} line's cities by its track: ${[...all]}`);
+}
 console.log("moneyRules.test: ok");

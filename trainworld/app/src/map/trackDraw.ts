@@ -409,7 +409,7 @@ function leaveStart(tk: Tools, st: Placed, h: Snap): Leave {
 /** T-7247: `o` from a node moved onto the drawn ends of the rails its picked track carries on, each rail easing to the
  * tool's spacing by `h`: only the worker knows how long the ramp is, so until it answers the ghost's two ends are right */
 function onRails(tk: Tools, st: Placed, o: Leave, h: Snap): Leave {
-  const w = clickWorld(), n = tk.pickNet, node = endNode(st.end), e = w && st.pick && edgeById(tk, w).get(st.pick.piece);
+  const { w, n } = tk.snapMap, node = endNode(st.end), e = w && st.pick && edgeById(tk, w).get(st.pick.piece);
   if (!o.dir || !n || !e || !st.pick || (e.a !== node && e.b !== node)) return o;
   const { tracks, spacing } = tangentSpec(tk), ends = tk.trackEndPts(n, e, node), { slot, slot2 = slot } = st.pick;
   const p = ends[slot], q = ends[slot2];
@@ -420,7 +420,7 @@ function onRails(tk: Tools, st: Placed, o: Leave, h: Snap): Leave {
   const [ux, uy] = o.dir, left = rails.map((r) => Math.round(((r.x - lx) * uy - (r.y - ly) * ux) / kAtY(ly) * 100) / 100).sort((a, b) => b - a);
   const ramp = Math.hypot(h.lx - lx, h.ly - ly) / kAtY(ly);
   const rows = left.flatMap((d, k) => { const own = ((tracks - 1) / 2 - k) * spacing; return [own, d - own, 0, ramp, 0]; });
-  return { ...o, lx, ly, startRows: tracks > 1 ? Float64Array.of(0, ...rows) : undefined };
+  return { ...o, lx, ly, startRows: tracks > 1 ? Float64Array.from(rows) : undefined };
 }
 
 /** whether track can leave start `st` both ways along it (as the worker resolves it, draw.rs `resolve`): on a piece
@@ -510,7 +510,7 @@ export function drawOnward(tk: Tools) {
 /** T-4143: the way track leaves a start on track before any answer says (local units, unit length): along the track
  * there, toward the pointer; none on open ground */
 export function trackHeading(tk: Tools, st: Placed, sx: number, sy: number, h: Snap): [number, number] | undefined {
-  const n = tk.pickNet;
+  const { n } = tk.snapMap;
   if (st.end.kind === "free" || !n) return undefined;
   let best = 5 * kAtY(sy), dir: [number, number] | undefined;
   for (const { pts } of edgesNear(n, sx, sy, best) ?? [])
@@ -529,8 +529,8 @@ export function trackHeading(tk: Tools, st: Placed, sx: number, sy: number, h: S
 /** a route end's height as the page knows it, m: a node's level, the track's height at (lx, ly), the level picked */
 export function heightOf(tk: Tools, e: RouteEnd, lx: number, ly: number): number {
   const node = endNode(e);
-  if (node !== undefined) return (clickWorld()?.nodes.get(node)?.level ?? tk.freeLevel()) * 8;
-  const n = tk.pickNet;
+  const { w, n } = tk.snapMap;
+  if (node !== undefined) return (w?.nodes.get(node)?.level ?? tk.freeLevel()) * 8;
   if (e.kind === "edge" && n) {
     let best = Infinity, z = tk.freeLevel() * 8;
     for (const { edge, pts } of edgesNear(n, lx, ly, kAtY(ly)) ?? []) {

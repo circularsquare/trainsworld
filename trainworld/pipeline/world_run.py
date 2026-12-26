@@ -370,8 +370,12 @@ class Run(Rebuild):
         try:
             body = run_report.end_body(self.report, self.logs, code, err)
             print(run_report.end_line(body), flush=True)
+            sent = None
             if not os.environ.get("REBUILDQ_JOB") and not self.o.get("dry"):
-                return self.tell(body)
+                sent = self.tell(body)
+            if self.logs.is_dir():
+                shared().write_atomic(self.logs / run_report.END_FILE, body + "\n")
+            return sent
         except Exception as e:  # noqa: BLE001 (messaging must never mask the run's exit code)
             print(f"world_run.tell_end failed ({type(e).__name__}: {e})", file=sys.stderr)
             return None
@@ -1407,7 +1411,7 @@ class Run(Rebuild):
             except Exception as e:
                 ok, tail = False, e
             if not ok:
-                print(f"  warning: {what} not rebuilt: {str(tail)[-200:]}", flush=True)
+                self.problem(f"{what} not rebuilt (again: world_run.py step {' '.join([name, *args])}): {str(tail)[-300:]}")
 
     def market_step(self, ids, L):
         """The solve's market and trips step for `ids` (registry order). Its limit grows with the registry,

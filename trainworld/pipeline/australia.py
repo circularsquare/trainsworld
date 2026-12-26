@@ -17,6 +17,7 @@ from shapely.validation import make_valid
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 from geom import unite  # noqa: E402
 import arcgis  # noqa: E402
+import row_caches  # noqa: E402
 
 G01_SA1 = "https://geo.abs.gov.au/arcgis/rest/services/Hosted/ABS_2021_Census_G01_SA1/FeatureServer/0"
 # the polygons generalised to about 20 m: they only sort GHSL cells and test points against the outline
@@ -27,7 +28,7 @@ SOURCE = ("ABS 2021 Census of Population and Housing, G01 persons by SA1 (ASGS E
 
 def sa1s(city, bounds):
     """[(SA1 code, polygon, people)] of every SA1 meeting the box, cached in data/raw/tier0/australia/."""
-    feats = arcgis.features(os.path.join("tier0", "australia", f"sa1_{city}"), G01_SA1, fields="objectid,sa1_code_2021,tot_p_p",
+    feats = arcgis.features(os.path.join("tier0", "australia", row_caches.AU_SA1.format(city)), G01_SA1, fields="objectid,sa1_code_2021,tot_p_p",
                             bbox=bounds, page=2000, params={"orderByFields": "objectid", "maxAllowableOffset": SIMPLIFY_DEG})
     out = []
     for f in feats:
@@ -56,8 +57,8 @@ def plan_population(city, boundary, sig):
 
 
 def plan_hooks(row):
-    """Any planned Australian row, metro or zone: population by SA1. Jobs, work from home and the
-    curve stay tier 0's (the 2021 census's place of work and its journey-to-work flows were taken in
+    """Any planned Australian row, metro or zone: population by SA1. Jobs and work from home
+    stay tier 0's (the 2021 census's place of work and its journey-to-work flows were taken in
     the Sydney and Melbourne lockdowns, and the flows are in TableBuilder only)."""
     return {"population": plan_population}
 

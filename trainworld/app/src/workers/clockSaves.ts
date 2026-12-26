@@ -2,7 +2,7 @@
 
 import { t } from "../i18n";
 import { signal } from "@preact/signals";
-import { ask } from "../game/ui";
+import { ask, display } from "../game/ui";
 import { otherChannelHref } from "../game/trackBuild";
 import { afterStopEdits, say, stopsQueued, world } from "../game/world";
 import type { WorldView } from "../game/types";
@@ -11,7 +11,7 @@ import { loadFailText } from "../game/loadText";
 import { decodeSave, dropPending, isDamagedError, isNewerError, isUncheckedError, newPending, readStored, writePending, type NewGameSpec, type Pending, type SaveSlot } from "./saveFile";
 import { markDownloaded } from "../game/keepState";
 import { memoryRefusal, saveRefusal, zonesOf } from "../game/memoryCheck";
-import { calculateOnceMore } from "../map/graphicsInfo";
+import { stepBack } from "../game/lighter";
 
 export interface LeaveRequest {
   go: () => void;
@@ -19,6 +19,8 @@ export interface LeaveRequest {
   pending?: Pending;
   instead?: ToClock;
   tolerant?: boolean;
+  /** T-7505: the inactive cities the game opens with next */
+  inactive?: string[];
 }
 
 /** Narrow handle to the live `ClockClient` (set by `ClockClient`'s constructor). */
@@ -33,6 +35,9 @@ let host: ClockHost | null = null;
 export function setClockHost(h: ClockHost) { host = h; }
 
 export const saveSlotsState = signal<Omit<Extract<FromClock, { kind: "saveSlots" }>, "kind">>({ slots: [], active: "autosave", game: 0, writable: true, at: 0, backups: [] });
+/** The game in hand is being saved to leave it (`ClockHost.leave`): on until that fails or is given up on, so it stays on
+ * while the page goes. */
+export const leavingGame = signal(false);
 /** When the game was last saved by hand in this page (T-1251). */
 export const savedByHand = signal<number | null>(null);
 /** T-3734: the stamp of the game in hand, `loaded`'s `game` (the worker's load count): per-game page state starts
@@ -56,7 +61,7 @@ export interface GameChoice {
   game?: NewGameSpec;
   /** T-1196: the game is the one the saves panel left in storage before the page reloaded, under this id (T-6180) */
   pending?: string;
-  /** T-3851: the game opens without calculating trips (no demand pool): `?trips=off`, or oomRetry.ts `lightEnough` */
+  /** T-3851: the game opens without calculating trips (no demand pool): `?trips=off`, or oomRetry.ts */
   noTrips?: boolean;
   /** T-6180: the address the choice was read from, before the page stripped its game switches */
   url?: string;
@@ -202,7 +207,7 @@ export async function calculateTrips(): Promise<string> {
     if (!key) return t("clockWorker.noStorage");
     const why = await saveRefusal({ key });
     if (why && !why.soft) return why.text;
-    return new Promise((failed) => switchNow({ slot: key }, undefined, { saved: () => calculateOnceMore(key), failed }));
+    return new Promise((failed) => switchNow({ slot: key }, undefined, { saved: () => stepBack(key, display.peek().intercityTrips), failed }));
   }
   const bytes = await exportForShare();
   if (!bytes) return t("clockClient.reopenFailed");
@@ -325,13 +330,13 @@ function slotToReload(st: typeof saveSlotsState.value, w: () => WorldView | null
  * `before` runs only once the save has succeeded, right before navigating. `{ save: false }` skips `leave()` (when the
  * model is down or setup failed before a game started) and goes straight to `reloadTarget()`. T-6180: the target is read
  * at navigation, since a tolerant wait can outlast the open; `before` may return another. */
-export function reloadIntoGame(before?: (() => string | void) | { save?: boolean; before?: () => string | void; tolerant?: boolean }, tolerant = false) {
+export function reloadIntoGame(before?: (() => string | void) | { save?: boolean; before?: () => string | void; tolerant?: boolean; inactive?: string[] }, tolerant = false) {
   const opts = typeof before === "function" ? { before, tolerant } : { tolerant, ...before };
   const go = () => {
     const to = opts.before?.() || reloadTarget();
     afterDrops(() => { if (to === location.href) location.reload(); else location.replace(to); });
   };
-  if (opts.save !== false && host) host.leave({ go, tolerant: opts.tolerant });
+  if (opts.save !== false && host) host.leave({ go, tolerant: opts.tolerant, inactive: opts.inactive });
   else go();
 }
 /** The one address every in-game reload uses: the game being opened or viewed (`opening`), else the game in hand's slot,

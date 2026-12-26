@@ -49,7 +49,6 @@ import {
   demandHeld,
 } from "../game/demand";
 import { DemandAside } from "./demandAside";
-import { ShownStore } from "./demandShown";
 import { tracing } from "../game/freezeTrace";
 import { startDemandTrace } from "./demandTrace";
 import { addressLimited, phoneLoad } from "./deviceMemory";
@@ -97,14 +96,11 @@ import { flushZonesIn, onZonesIn } from "../game/zonePlace";
 import {
   coresMax,
   coresPicked,
-  forgetPoolCap,
-  forgetPoolCapAtLeave,
   keyOf,
   marketsOfWorkers,
   missingStationFootprints,
   poolBytes,
   poolSize,
-  rememberPoolCap,
   serviceFromSnapshot,
   STATE_HOLD_MS,
   workersFor,
@@ -126,12 +122,9 @@ import { replaceSolve } from "./solveGot";
 export {
   coresMax,
   coresPicked,
-  forgetPoolCap,
-  forgetPoolCapAtLeave,
   marketsOfWorkers,
   poolBytes,
   poolSize,
-  rememberPoolCap,
   workersFor,
   type CoresEstimate,
   type Download,
@@ -192,8 +185,6 @@ export class DemandClient {
    * network: that solve keeps the hold's barrier, and the levels of detail wait for it */
   cacheSolve: Service | null = null;
   private statusBefore = "";
-  /** T-4220: the figures on screen as the solving workers hold them (`shown`), until a final replaces them */
-  readonly shownSnap = new ShownStore();
 
   // --- Sub-controllers ---
   readonly levels = new DemandLod({
@@ -201,7 +192,6 @@ export class DemandClient {
     withoutBroken: (ids) => this.packs.withoutBroken(ids),
     viewedSet: () => this.packs.viewedSet(),
     waiting: () => this.failed || this.packs.inGameLoad() || !!this.cacheSolve,
-    clearSums: () => { this.queries.lastReg.clear(); this.queries.lastAir.clear(); },
     isOpen: (id) => this.packs.opened.has(id),
     relevelable: (id) => this.packs.opened.has(id) && this.packs.fetching.has(id),
     reopen: (id) => {
@@ -337,7 +327,6 @@ export class DemandClient {
       const v = this.viewMsg();
       for (const w of this.workers) w.postMessage(v);
       this.asides.fpool?.postAll(v);
-      this.asides.apool?.postAll(v);
     });
     // T-1533: a game load's first figures for the zone in view show the map behind the card
     effect(() => {
@@ -570,6 +559,7 @@ export class DemandClient {
 
     this.packs.onOpen.splice(0).forEach(w => w.f(false));
     this.packs.onAuxOpen.splice(0).forEach(w => w.f(false));
+    this.packs.onBareOpen.splice(0).forEach(w => w.f(false));
     for (const q of this.queries.pendingQueries.values()) q.done([]);
     this.queries.pendingQueries.clear();
     this.memCtrl.releaseRespawnWaits();
@@ -577,9 +567,6 @@ export class DemandClient {
     this.hold = null;
     this.cacheSolve = null;
     this.asides.endFocus();
-    this.asides.endAside();
-    this.asides.dropSide();
-    this.shownSnap.clear(this.version); // (T-4220)
     this.pub.pushed.clear();
     zoneLoads.value = new Map();
     console.error("demand:", why);
@@ -671,7 +658,6 @@ export class DemandClient {
     }
     this.lastKey = key;
     this.pub.netWorld.set(svc, wv);
-    this.asides.netSeq.set(svc, ++this.asides.netCount); // (T-4220)
     // T-2560: an edit after the cache's card went is an edit like any other
     this.cacheSolve = null;
     this.memCtrl.lastStir = performance.now();
@@ -681,10 +667,7 @@ export class DemandClient {
     if (this.pub.uncovered.length > 50) this.pub.uncovered.splice(1, 1); // (the oldest's minute is what counts)
     demandBehindFrom.value = this.pub.uncovered[0]?.minute ?? null;
     if (gameLoad) {
-      this.asides.endAside();
-      this.asides.dropSide();
       this.versionBeforeGame = this.version;
-      this.shownSnap.clear(this.version);
       this.pub.pushed.clear();
     } else this.asides.endFocus();
     demandUpdating.value = true;
@@ -707,7 +690,9 @@ export class DemandClient {
     this.asides.focusSoon();
     // T-328: a whole game's network: its last final result may be kept beside the save (shown
     // already if it was found ahead of the network, T-1539)
-    if (this.hold && this.cache.cacheOn && !(early?.shown && svc === early.svc)) void this.cache.tryCache(svc);
+    const kept = !!early?.shown && svc === early.svc;
+    if (gameLoad && kept && this.cache.cacheShown()) figuresKept.value++; // (T-7914: nothing new is published for it, `map/gameDemand.ts`)
+    if (this.hold && this.cache.cacheOn && !kept) void this.cache.tryCache(svc);
     else if (this.hold && this.cache.cacheShown()) this.checkHold(); // (T-2560: shown ahead of the network)
   }
 
@@ -794,7 +779,7 @@ export function startDemand(city = HOME_CITY, newGame = false) {
   setRowsSource((key, place) => c.queries.corridorRows(key, place)); // T-2136
   setEverydaySource((place) => c.queries.everydayPartners(place)); // T-4610
   setZoneSource((place, x, y, max) => c.queries.zoneNear(place, x, y, max)); // T-4753
-  setDemandQueries({ transfers: (members) => c.queries.transfers(members), platformTransfers: () => c.queries.platformTransfers(), cityCells: (city) => c.queries.cityCells(city), cellModes: (purpose, city, terminals) => c.queries.purposeModes(purpose ?? "all", city, terminals), stationRiders: (id, top, members) => c.queries.stationRiders(id, top, members), flows: (end, cells) => c.queries.flows(end, cells), intercitySelection: (end, cells, still) => c.queries.intercitySelection(end, cells, still), intercityStation: (id, members) => c.queries.intercityStation(id, members), tripLengths: (zone) => c.queries.tripLengths(zone), legsKey: (zone) => c.pub.legsKey(zone), askedStale: (p) => c.queries.askedStale(p), solving: () => !c.failed && c.memCtrl.solving() });
+  setDemandQueries({ transfers: (members) => c.queries.transfers(members), platformTransfers: () => c.queries.platformTransfers(), cityCells: (city) => c.queries.cityCells(city), cellModes: (purpose, city, terminals) => c.queries.purposeModes(purpose ?? "all", city, terminals), firstModes: (purpose, city) => c.queries.firstModes(purpose, city), bubblesDone: (city) => c.packs.bubbleCopyDone(city), stationRiders: (id, top, members) => c.queries.stationRiders(id, top, members), flows: (end, cells) => c.queries.flows(end, cells), intercitySelection: (end, cells, still) => c.queries.intercitySelection(end, cells, still), intercityStation: (id, members) => c.queries.intercityStation(id, members), tripLengths: (zone) => c.queries.tripLengths(zone), legsKey: (zone) => c.pub.legsKey(zone), askedStale: (p) => c.queries.askedStale(p), solving: () => !c.failed && c.memCtrl.solving() });
   if (tracing()) startDemandTrace(c); // T-4206
   if (new URLSearchParams(location.search).get("debug") === "1") (window as any).twDemand = { addressLimited, poolSize, marketOff, cores: { max: coresMax, auto: coresAuto, running: coresRunning, changed: coresChanged, estimate: coresEstimate }, client: c, log: c.log, days: () => demandByDay.peek(), start: c.start, resubmit: () => c.resubmit(), view: () => demandView.peek(), cities: () => cityDemandViews.peek(), nearby: () => nearbyZones.peek(), intercity: () => intercityDemand.peek(), activeCity, cellModes: () => c.queries.cellModes(), stationRiders: (id: string) => c.queries.stationRiders(id), cityCells: () => c.queries.cityCells(), flows: (end: "home" | "work", cells: Uint32Array) => c.queries.flows(end, cells), intercitySelection: (end: "home" | "work", cells: Uint32Array) => c.queries.intercitySelection(end, cells), intercityStation: (id: string) => c.queries.intercityStation(id), transfers: (members: string[]) => c.queries.transfers(members), trip: (from: [number, number], to: [number, number], purpose?: number) => c.queries.trip(from, to, purpose), tripLengths: (zone?: CityId) => c.queries.tripLengths(zone) };
   return c;

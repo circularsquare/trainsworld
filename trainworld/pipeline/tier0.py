@@ -49,11 +49,8 @@ census or registers then upgrade single inputs by replacing one function. What e
 - Water: the config's `water_source` (lon/lat polygons, as water.build_mask takes); for any country
   `osm_water.source([<Geofabrik extracts>])` (T-041: OSM coastline sea plus the extracts' inland
   water).
-- Gravity curve: the country's commute reach (`commute_reach_km`, else `commute_reach_default_km` 10 km)
-  takes precedence with factor 1. Otherwise use decay_pow and decay_km, borrow a fitted curve ("borrowed"
-  for cities, "borrowed_zone" for other zones), or fit to published stats (fit_curve, fit_curve_bands).
-- Regions: one region, no border factor; or each cell's admin-1 region from the config's `regions`
-  hook, with its `border_factor` across them (the US states, T-1016).
+- Builds use the country's commute reach in borders.json. Existing packs use their header curve.
+- Regions: one region or each cell's admin-1 region from the config's `regions` hook (the US states).
 
 Config keys (a CITIES entry with "tier0": True): origin, water, boundary_file (GeoJSON, any
 polygons, dissolved; or a callable returning its path, as england.itl3_boundary), water_source, extract (Geofabrik path), iso2 (World Bank country),
@@ -68,8 +65,8 @@ telework, the share of the rest teleworking on a day), jobs (callable (city, bou
 (jobs per signal cell, source name), optional: a country's workplace counts by small area, spread
 inside each area by the proxy; jobs_url), population (callable (city, boundary, signals) ->
 (people per signal cell, source name), optional: census counts by small area), od_share ({OurAirports ident: share}, optional), boardings ({OurAirports
-ident: (boardings a year, "year, source")}, optional: a national figure in place of Wikidata's), unless listed, curve or
-decay_pow/decay_km, region_name (optional), epoch (GHSL epoch, default 2020), job_blend (the proxy's
+ident: (boardings a year, "year, source")}, optional: a national figure in place of Wikidata's),
+region_name (optional), epoch (GHSL epoch, default 2020), job_blend (the proxy's
 blend in place of JOB_BLEND, or a callable returning it, optional: a larger population share where
 much work is informal),
 land_cap_km2 and land_spread_deg (optional, default LAND_CAP_KM2 and LAND_SPREAD_DEG, 0 for none: the
@@ -179,9 +176,6 @@ NOT_CAMPUS = re.compile(
     r"centre de recherche|centro de investigaci|instituto de investigaci|forschungszentrum|national laborator|"
     r"university farm|experimental (?:forest|farm)|research (?:forest|farm)|experiment station|arboretum|"
     r"實驗林|实验林|林場|林场|農場|农场|演習林|試驗場|试验场", re.I)
-DEFAULT_CURVE_POW = 1.4               # between Toronto's fit (1.2) and London's (1.5-1.85); only the length is fitted (T-360)
-ZONE_M = 2000.0
-INTRAZONAL_KM = 1.04                  # the game's same-zone distance
 # GHS-POP's people per residential m3 is one figure inside each of GHSL's own census units, which in
 # China are old and coarse enough to step 10-30x between neighbours; each pixel's figure is held
 # within POP_BOUND of its neighbourhood's, a Gaussian of POP_BOUND_SIGMA_M (T-1150).
@@ -215,14 +209,14 @@ def _tile_path(kind, epoch, r, c):
     os.makedirs(os.path.dirname(path), exist_ok=True)
     print(f"  downloading {url}", flush=True)
     resp = netget.request(url, timeout=600, ok=(404,))
-    if resp.status_code == 404:  # GHSL has no tile over open ocean
+    # GHSL has no tile over open ocean; a 404 at another address is a redirect to an outage page, which settle refuses
+    if resp.status_code == 404 and resp.url.split("?")[0].endswith(os.path.basename(path)):
         open(path + ".none", "w").close()
         return None
-    resp.raise_for_status()
     tmp = f"{path}.{os.getpid()}.part"  # builds at once may fetch the same tile (T-1065)
     with open(tmp, "wb") as f:
         f.write(resp.content)
-    return b.settle(tmp, path)
+    return netget.settle(tmp, path, url)
 
 
 def _read_tile_window(path, r0, r1, c0, c1, tile_x0=None, tile_y0=None, dtype=np.float64):
@@ -919,172 +913,6 @@ def osm_signal_line(city, sig, jobs, blend=None):
             + f" top_place_name={urllib.parse.quote(top['name']) or '-'}")
 
 
-# ---------------------------------------------------------------- the curve without flows
-
-def zones_of(x_m, y_m):
-    gx, gy = np.floor(x_m / ZONE_M).astype(np.int64), np.floor(y_m / ZONE_M).astype(np.int64)
-    # offset to non-negative, or the key's decoding folds zones south of the origin far away (T-360)
-    gx0, gy0 = gx.min(), gy.min()
-    key = (gx - gx0) * 100000 + (gy - gy0)
-    u, zone = np.unique(key, return_inverse=True)
-    return zone, (u // 100000 + gx0).astype(np.float64), (u % 100000 + gy0).astype(np.float64)
-
-
-def gravity(home, work, d, pw, km, iters=300, tol=1e-4):
-    """Doubly constrained gravity in numpy (Furness), the game's form: f(d) = d^-pw exp(-d/km)."""
-    F = (np.exp(-d / np.float32(km)) * d ** np.float32(-pw)).astype(np.float32)
-    o = home * work.sum() / home.sum()
-    col = work.astype(np.float32)
-    has = o > 0
-    row = np.ones(len(o), np.float32)
-    for it in range(iters):
-        s = (F @ col).astype(np.float64)
-        if it > 0 and np.max(np.abs(row[has] * s[has] / o[has] - 1)) < tol:
-            break
-        row = np.where(has, o / np.maximum(s, 1e-30), 0.0).astype(np.float32)
-        t = (row @ F).astype(np.float64)
-        col = np.where(work > 0, work / np.maximum(t, 1e-30), 0.0).astype(np.float32)
-    return F * row[:, None] * col[None, :]
-
-
-def zone_distances(gx, gy):
-    d = ZONE_M / 1000.0 * np.sqrt((gx[:, None] - gx[None, :]) ** 2 + (gy[:, None] - gy[None, :]) ** 2).astype(np.float32)
-    d[d == 0] = INTRAZONAL_KM
-    return d
-
-
-def trip_stats(T, d):
-    w = T.ravel().astype(np.float64)
-    dd = d.ravel()
-    order = np.argsort(dd)
-    c = np.cumsum(w[order])
-    return float((w * dd).sum() / w.sum()), float(dd[order][np.searchsorted(c, c[-1] / 2)])
-
-
-def fit_curve(x_m, y_m, home, work, target, pw=DEFAULT_CURVE_POW):
-    """The curve's length (km) at power pw so the model's median (or mean) commute between 2 km
-    zones matches a published figure, by bisection on log km. target: {"median_km": x} or
-    {"mean_km": x}; straight-line distances, so a road-distance figure should be divided by ~1.3."""
-    zone, gx, gy = zones_of(x_m, y_m)
-    H = np.bincount(zone, weights=home)
-    J = np.bincount(zone, weights=work)
-    d = zone_distances(gx, gy)
-    key, want = ("median_km", target["median_km"]) if "median_km" in target else ("mean_km", target["mean_km"])
-    lo, hi = math.log(2.0), math.log(300.0)
-    got = None
-    for _ in range(18):
-        km = math.exp((lo + hi) / 2)
-        mean, med = trip_stats(gravity(H, J, d, pw, km), d)
-        got = med if key == "median_km" else mean
-        if got < want:
-            lo = math.log(km)
-        else:
-            hi = math.log(km)
-    km = math.exp((lo + hi) / 2)
-    mean, med = trip_stats(gravity(H, J, d, pw, km), d)
-    print(f"curve fitted to the published {key} {want} km: d^-{pw:g} exp(-d/{km:.1f} km), model median {med:.1f} km, "
-          f"mean {mean:.1f} km over {len(H):,} zones", flush=True)
-    return pw, round(km, 1)
-
-
-FITTED_CURVES = os.path.join(os.path.dirname(os.path.abspath(__file__)), "fitted_curves.json")
-
-
-def choose_curve(cfg, x=None, y=None, home=None, work=None):
-    if "decay_km" in cfg or b.listed_reach(cfg) is not None:
-        return
-    curve = cfg["curve"]
-    if curve in ("borrowed", "borrowed_zone"):
-        cfg["decay_pow"], cfg["decay_km"] = borrowed_curve(zones=curve == "borrowed_zone")
-    elif "bands" in curve:
-        cfg["decay_pow"], cfg["decay_km"] = fit_curve_bands(x, y, home, work, curve)
-    else:
-        cfg["decay_pow"], cfg["decay_km"] = fit_curve(x, y, home, work, curve, curve.get("pow", DEFAULT_CURVE_POW))
-
-
-def borrowed_curve(path=FITTED_CURVES, zones=False):
-    """Return (power, length km) minimizing extra misplaced commuters over local fits,
-    averaged by country (T-314). Countryside zones borrow only from fitted Japanese
-    prefecture zones (T-723)."""
-    with open(path) as f:
-        t = json.load(f)
-    cities = t["cities"]
-    if zones:
-        with open(os.path.join(os.path.dirname(path), "japan_zones.json"), encoding="utf-8") as f:
-            zids = set(json.load(f)["zones"])
-        cities = {k: c for k, c in cities.items() if k in zids}
-    cands = [tuple(c) for c in t["candidates"]]
-    excess = {}
-    for c in cities.values():
-        own = c["misplaced"][cands.index((c["pow"], c["km"]))]
-        excess.setdefault(c["country"], []).append(np.asarray(c["misplaced"]) - own)
-    score = np.mean([np.mean(v, axis=0) for v in excess.values()], axis=0)
-    pw, km = cands[int(np.argmin(score))]
-    print(f"curve borrowed{' from fitted zones (T-723)' if zones else ''} (T-314): d^-{pw:g} exp(-d/{km:g} km), "
-          f"{100 * score.min():.1f} points over each fitted {'zone' if zones else 'city'}'s own "
-          f"on average by country ({len(cities)} {'zones' if zones else 'cities'}, {len(excess)} countries)", flush=True)
-    return pw, km
-
-
-def fit_curve_bands(x_m, y_m, home, work, target):
-    """Both parameters (power, length) fitted to a census table of commuters by distance band
-    (T-292, India's B-28): the model's share of trips in each band against the table's, by the
-    Kullback-Leibler divergence, between 2 km zones. target["bands"]: a callable returning (band
-    edges in km, commuters per band, ...); target["road_factor"] divides reported (travel)
-    distances into straight-line ones (default 1, for a table already straight-line)."""
-    edges, counts = target["bands"]()[:2]
-    edges = np.asarray(edges, np.float64) / target.get("road_factor", 1.0)
-    obs = np.asarray(counts, np.float64) / sum(counts)
-    zone, gx, gy = zones_of(x_m, y_m)
-    H = np.bincount(zone, weights=home)
-    J = np.bincount(zone, weights=work)
-    d = zone_distances(gx, gy)
-    band = np.clip(np.searchsorted(edges, d.ravel(), side="right") - 1, 0, len(obs) - 1)
-
-    def shares(pw, km):
-        w = gravity(H, J, d, pw, km).ravel().astype(np.float64)
-        return np.bincount(band, weights=w, minlength=len(obs)) / w.sum()
-
-    def kl(pw, km):
-        m = np.maximum(shares(pw, km), 1e-12)
-        return float((obs * np.log(obs / m)).sum())
-
-    def best_km(pw):
-        g = (math.sqrt(5) - 1) / 2
-        a, c = math.log(2.0), math.log(300.0)
-        x1, x2 = c - g * (c - a), a + g * (c - a)
-        f1, f2 = kl(pw, math.exp(x1)), kl(pw, math.exp(x2))
-        for _ in range(14):
-            if f1 < f2:
-                c, x2, f2 = x2, x1, f1
-                x1 = c - g * (c - a)
-                f1 = kl(pw, math.exp(x1))
-            else:
-                a, x1, f1 = x1, x2, f2
-                x2 = a + g * (c - a)
-                f2 = kl(pw, math.exp(x2))
-        km = math.exp((a + c) / 2)
-        return km, kl(pw, km)
-
-    fits = {round(pw, 2): best_km(pw) for pw in np.arange(0.2, 2.41, 0.2)}
-    p0 = min(fits, key=lambda p: fits[p][1])
-    for pw in np.arange(p0 - 0.15, p0 + 0.151, 0.05):
-        if pw > 0 and round(pw, 2) not in fits:
-            fits[round(pw, 2)] = best_km(pw)
-    for pw in sorted(fits):
-        print(f"  bands fit: d^-{pw:g} best length {fits[pw][0]:.1f} km, KL {fits[pw][1]:.4f}", flush=True)
-    pw = min(fits, key=lambda p: fits[p][1])
-    km = fits[pw][0]
-    if DEFAULT_CURVE_POW not in fits:
-        fits[DEFAULT_CURVE_POW] = best_km(DEFAULT_CURVE_POW)
-    for label, (p, k) in (("fitted", (pw, km)), (f"power {DEFAULT_CURVE_POW:g}", (DEFAULT_CURVE_POW, fits[DEFAULT_CURVE_POW][0]))):
-        mean, med = trip_stats(gravity(H, J, d, p, k), d)
-        print(f"curve {label}: d^-{p:g} exp(-d/{k:.1f} km), KL {kl(p, k):.4f}, band shares "
-              + " ".join(f"{s:.3f}" for s in shares(p, k)) + " against " + " ".join(f"{s:.3f}" for s in obs)
-              + f"; model mean {mean:.1f} km, median {med:.1f} km over {len(H):,} zones", flush=True)
-    return float(pw), round(km, 1)
-
-
 # ---------------------------------------------------------------- everyday destinations (T-453, T-456)
 
 EVERYDAY_SHARE = {"errand": ERRAND_SHARE, "leisure": LEISURE_SHARE}
@@ -1314,8 +1142,6 @@ def main(city):
     y = b.R_EARTH * np.radians(sig["lat"][keep] - lat0)
     print(f"tier 0: {len(cells):,} cells, pop {P:,.0f}, jobs {J:,.0f} ({jpr:.3f} a resident, World Bank {wb_year}), "
           f"commuters {work_c.sum():,.0f} (work from home {wfh:.1%})", flush=True)
-    choose_curve(cfg, x, y, home_c[keep], work_c[keep])
-    cfg.setdefault("border_factor", 1.0)
     totals = {"pop": int(round(P)), "jobs": int(round(jobs.sum())),
               "commute_home": int(round(home_c.sum())), "commute_work": int(round(work_c.sum()))}
     sources = [
@@ -1351,13 +1177,12 @@ def finish(city, kids=None):
     cfg = b.CITIES[city]
     if kids is None:
         kids = worldbank(cfg["iso2"])[1]
-    cfg.setdefault("border_factor", 1.0)
     b.add_gravity(os.path.join(b.WORK, f"{city}.cells.json"), city)
     import enrich_medical
     import enrich_parks
     print("everyday:", everyday_pack(city), flush=True)  # needs the gravity's 2 km zones
     boundary = build_boundary(city, cfg)
-    education_osm(city, boundary, kids)
+    education_osm(city, boundary, kids, cfg["extract"])
     airports(city, boundary)
     enrich_medical.main(city)
     enrich_parks.main(city)
@@ -1365,30 +1190,33 @@ def finish(city, kids=None):
 
 # ---------------------------------------------------------------- schools and universities
 
-def osm_education(city, boundary, extract):
-    """OSM schools, universities and colleges: (kind, name, lat, lon, site m2 or 0, wikidata, wkt),
-    wkt a university's or college's outline (T-3214), "" for points and schools. A cache made before
-    it keeps its schools and takes its universities and colleges from Overpass's answer in
-    data/raw/tier0/campus (campus_outlines.py, T-3244) when there is one, else stays at their points."""
+CAMPUS_KINDS = ("university", "college")
+SPLIT_CAMPUSES = os.path.join(os.path.dirname(os.path.abspath(__file__)), "split_campuses.csv")
+
+
+def pack_outline(city):
+    import market_pull
+    geoms, _, _ = market_pull.outlines([city])
+    if not geoms:
+        raise FileNotFoundError(f"{city}: missing pack outline")
+    return unite(geoms)
+
+
+def osm_education(city, boundary=None, extract=None):
+    """Schools and campuses with outlines. Only a build supplying an extract may fill a missing cache."""
     cache = raw(row_caches.OSM_EDUCATION.format(city))
     if os.path.exists(cache):
-        out = pd.read_csv(cache, keep_default_na=False)
-        if "wkt" not in out.columns:
-            out["wkt"] = ""
-            import campus_outlines
-            staged = campus_outlines.rows(city)
-            if staged is not None:
-                out = pd.concat([out[out.kind == "school"], staged], ignore_index=True)
-                print(f"  OSM education: schools from the cache, {len(staged):,} universities and colleges from "
-                      f"Overpass ({(staged.wkt != '').sum():,} outlines)", flush=True)
-        return out
+        return pd.read_csv(cache, keep_default_na=False)
+    if extract is None:
+        return None
     import osm_features
     import overpass
     t0 = time.time()
     bb = boundary.bounds
-    kinds = ("school", "university", "college")
+    kinds = ("school", *CAMPUS_KINDS)
+    # A campus way can carry the institution's only Wikidata link (Chiba University).
     mp = osm_features.read(extract, "multipolygons", columns=["name", "amenity", "other_tags"], bbox=bb,
-                           where="amenity IN ('school','university','college')")
+                           where=f"amenity IN {kinds}", keep_member_amenities=CAMPUS_KINDS)
     pts = osm_features.read(extract, "points", columns=["name", "other_tags"], bbox=bb,
                             where=" OR ".join(f"other_tags LIKE '%\"amenity\"=>\"{k}\"%'" for k in kinds))
     import routes as rt
@@ -1406,6 +1234,15 @@ def osm_education(city, boundary, extract):
             wkt = shapely.to_wkt(g.simplify(0.00003), rounding_precision=6)  # ~3 m
         rows.append((r.amenity, r.name or "", c.y, c.x, a, rt.tag(r.other_tags, "wikidata"), wkt))
         polys[r.amenity].append(g)
+    split = pd.read_csv(SPLIT_CAMPUSES, comment="#", keep_default_na=False)
+    for s in split[split["pack"] == city].drop(columns="pack").itertuples(index=False, name=None):
+        kind, _, lat, lon, _, q, wkt = s
+        # By id alone where there is one: another institution's outline can hold the point (La Doua, Lyon 1's).
+        if any(r[0] in CAMPUS_KINDS and r[5] == q for r in rows) if q else any(shapely.intersects_xy(g, lon, lat) for g in polys[kind]):
+            continue
+        print(f"  OSM education: {city}'s campus split between extracts added from {os.path.basename(SPLIT_CAMPUSES)}", flush=True)
+        rows.append(s)
+        polys[kind].append(shapely.make_valid(shapely.from_wkt(wkt)))
     trees = {k: shapely.STRtree(v) for k, v in polys.items() if v}
     n_dup = 0
     for r in pts.itertuples():
@@ -1415,7 +1252,8 @@ def osm_education(city, boundary, extract):
             continue
         rows.append((k, r.name or "", r.geometry.y, r.geometry.x, 0.0, rt.tag(r.other_tags, "wikidata"), ""))
     out = pd.DataFrame(rows, columns=["kind", "name", "lat", "lon", "m2", "wikidata", "wkt"])
-    out.to_csv(cache, index=False)
+    with shared_lock.staged(cache, suffix=".gz") as part:
+        out.to_csv(part, index=False)
     print(f"  OSM education: {len(mp):,} sites, {len(pts):,} points ({n_dup} inside a site); {time.time() - t0:.0f} s", flush=True)
     return out
 
@@ -1586,7 +1424,7 @@ def not_campus(name):
     return pd.Series(name).fillna("").astype(str).str.contains(NOT_CAMPUS).to_numpy()
 
 
-def institution_of(q, counts, parents):
+def institution_of(q, counts, parents, pools=None):
     """(institution, its count, how) of a site's Wikidata id: the id when it has a count, else its
     smallest counted parent (T-3216), else ("", nan, "area")."""
     own = (counts.get(q) or (None,))[0] if q else None
@@ -1594,8 +1432,10 @@ def institution_of(q, counts, parents):
         return q, float(own), "count"
     ps = (parents.get(q) or {}) if q else {}
     if ps:
-        p = min(ps, key=ps.get)
-        return p, float(ps[p]), f"parent {p}"
+        def size(p):
+            return pools[p]["raw"] if pools and p in pools else ps[p]
+        p = min(ps, key=lambda k: (size(k), k))
+        return p, float(size(p)), f"parent {p}"
     return "", np.nan, "area"
 
 
@@ -1727,10 +1567,12 @@ def campus_fill(total, weight, cap):
     return out, max(left, 0.0)
 
 
-def education_osm(city, boundary, kids):
+def education_osm(city, boundary, kids, extract=None):
     import canada
     cfg = b.CITIES[city]
-    ed = osm_education(city, boundary, cfg["extract"])
+    ed = osm_education(city, boundary, extract)
+    if ed is None:
+        raise SystemExit(f"{city}: missing education cache, rebuild the pack first")
     stem, header, buf, cells = canada.pack_cells(city)
     arr = {a["name"]: a for a in header["arrays"]}
     pop = np.frombuffer(buf, "<f4", arr["pop"]["count"], arr["pop"]["offset"]).astype(np.float64)
@@ -1774,7 +1616,7 @@ def education_osm(city, boundary, kids):
             enr = (enr + children * (near_home / max(children.sum(), 1e-9))).astype("<f4")
             coverage += f"; the {near_home / pupils:.1%} of pupils the sites cannot hold by children, at school where they live"
     # universities and colleges: Wikidata students by institution (or its parent's), other sites by area
-    uni = ed[ed.kind.isin(["university", "college"]).to_numpy() & inb].copy()
+    uni = ed[ed.kind.isin(CAMPUS_KINDS).to_numpy() & inb].copy()
     ids = uni.wikidata[uni.wikidata != ""].tolist()
     wd = wikidata_students(ids)
     parents = wikidata_parents([q for q in set(ids) if not wd.get(q, (None,))[0]])

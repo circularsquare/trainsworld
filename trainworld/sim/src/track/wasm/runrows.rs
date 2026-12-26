@@ -3,21 +3,21 @@
 
 use super::*;
 use crate::track::compile::TrackId;
-use crate::track::net::{part_field, path_dir, path_edge, path_key, PathEntry};
+use crate::track::net::{part_field, path_dir, path_edge, path_key, EndWhy, PathEntry};
 use crate::track::service::Run;
 
 /// Numbers per row: piece, track, w0, w1, dir, stretch, pair.
 pub const ROW: usize = 7;
 /// `line_run_rows`' flags: run 1 is run 0 backward on each track's partner (its rows are not sent), trains carry on
-/// forward into the next run at the end of run 0 / run 1 (else they reverse there), and the end of run 0 / run 1
-/// spreads its turn across its Terminal's platforms or lacks a crossover to do so (32/64 for run 0/1).
+/// forward into the next run at the end of run 0 / run 1 (else they reverse there), the end of run 0 / run 1 spreads
+/// its turn across its Terminal's platforms, and, 3 bits each, why it uses one platform (`EndWhy::code`).
 pub const MIRROR: f64 = 1.0;
 pub const RUNS_ON_0: f64 = 2.0;
 pub const RUNS_ON_1: f64 = 4.0;
 pub const SPREADS_0: f64 = 8.0;
 pub const SPREADS_1: f64 = 16.0;
-pub const MISSING_CROSSOVER_0: f64 = 32.0;
-pub const MISSING_CROSSOVER_1: f64 = 64.0;
+pub const WHY_0: f64 = 32.0;
+pub const WHY_1: f64 = 256.0;
 
 /// The rows of `path`, one per track per stretch: the parts of a track a path runs in a row within one stretch are one row
 /// (a stretch is the way from a stop to the next, `stretch` per entry). `[piece, track, w0, w1, dir, stretch, pair]`:
@@ -128,15 +128,52 @@ fn way_windows(net: &Network, way: &[PathEntry], stub_win: [f64; 2], stub_idx: u
         .collect()
 }
 
+/// A range advances both indices together. Separate ranges starting on the same folded entry
+/// keep its parts in travel order even when they straddle a turn and a spine.
+fn drawing(out: &mut Vec<f64>, net: &Network, id: u32, runs: &[Run], paths: &[Vec<PathEntry>]) {
+    let spines = super::polylines::line_spines(net, id).map(|s| {
+        let mut by_seg = std::collections::BTreeMap::new();
+        if let Some(s) = s {
+            for (i, seg) in s.d_entries.into_iter().enumerate() {
+                by_seg.entry(seg).or_insert_with(Vec::new).push(i);
+            }
+        }
+        by_seg
+    });
+    for (r, path) in paths.iter().enumerate() {
+        let mut ranges: Vec<[usize; 4]> = vec![];
+        for (j, group) in crate::track::net::app_groups(path).into_iter().enumerate() {
+            for k in group {
+                let seg = runs[r].segs[k];
+                let (source, entry) = [r, 1 - r].into_iter().find_map(|s| {
+                    let positions = spines[s].get(&seg)?;
+                    let i = positions.partition_point(|&i| i < k);
+                    Some((s, positions[i.min(positions.len() - 1)]))
+                }).unwrap_or((2 + r, k));
+                if let Some([a, s, b, n]) = ranges.last_mut() {
+                    if *s == source && *a + *n == j && *b + *n == entry {
+                        *n += 1;
+                        continue;
+                    }
+                }
+                ranges.push([j, source, entry, 1]);
+            }
+        }
+        out.push(ranges.len() as f64);
+        out.extend(ranges.into_iter().flatten().map(|x| x as f64));
+    }
+}
+
 #[wasm_bindgen]
 impl TrackApi {
     /// T-4811: where each run of a rail line's trains runs, as `[flags, n0, rows of run 0, n1, rows of run 1, throat0,
-    /// throat1, nWays, ways..., nWalks, walks...]`; `ROW` numbers a row (`rows`). `flags` is `MIRROR` (run 1's rows are
+    /// throat1, nWays, ways..., nWalks, walks..., drawing per sent run]`; `ROW` numbers a row (`rows`). `flags` is `MIRROR` (run 1's rows are
     /// then not sent, nor are they for a line run one way round), `RUNS_ON_0` and `RUNS_ON_1` (at the end of that run,
     /// trains carry on forward into the other run; else they reverse), `SPREADS_0` and `SPREADS_1` (the end of that
-    /// run turns across its Terminal's platforms, `LineSvc::ends`), and `MISSING_CROSSOVER_0` and `MISSING_CROSSOVER_1`
-    /// (32/64, a missing crossover prevents that turn from spreading). Each way is `(run, end, s0, s1, n, pts...)`; each
+    /// run turns across its Terminal's platforms, `LineSvc::ends`), and 3 bits from `WHY_0` and from `WHY_1` (why that
+    /// turn uses one platform, `EndWhy::code`). Each way is `(run, end, s0, s1, n, pts...)`; each
     /// walk is `(run, end, place, s0, s1, n, pts...)` (`place` 0 own, 1 other), the platform rail past a turning stop.
+    /// Drawing is a count and ranges (folded entry, source 0/1 spine or 2/3 turn, raw entry, count).
     /// Empty for a line with no track run: a bus, a ferry, one not running.
     pub fn line_run_rows(&self, id: u32) -> Vec<f64> {
         let net = &self.w.net;
@@ -145,12 +182,9 @@ impl TrackApi {
         let r0 = &ls.runs[0];
         let (p0, st0) = (r0.piece_path(net), stretches(r0));
         let own = rows(net, &p0, &windows(net, r0), &st0);
-        let mut flags = 0.0;
+        let mut flags = EndWhy::code(ls.ends[0].why) * WHY_0;
         if ls.ends[0].spreads() {
             flags += SPREADS_0;
-        }
-        if ls.ends[0].missing_crossover {
-            flags += MISSING_CROSSOVER_0;
         }
         let mut back = vec![];
         if let Some(r1) = self.drawn_geom(id, 1) {
@@ -170,9 +204,7 @@ impl TrackApi {
             if ls.ends[1].spreads() {
                 flags += SPREADS_1;
             }
-            if ls.ends[1].missing_crossover {
-                flags += MISSING_CROSSOVER_1;
-            }
+            flags += EndWhy::code(ls.ends[1].why) * WHY_1;
         }
         let mut out = vec![flags];
         push(&mut out, &own);
@@ -290,6 +322,7 @@ impl TrackApi {
             out.extend([run as f64, end as f64, place as f64, s0, s1, (pts.len() / 2) as f64]);
             out.extend(pts);
         }
+        drawing(&mut out, net, id, &ls.runs, &run_paths[..if back.is_empty() { 1 } else { 2 }]);
         out
     }
 }

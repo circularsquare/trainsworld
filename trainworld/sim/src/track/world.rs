@@ -23,23 +23,28 @@ mod impact;
 pub(crate) mod join;
 mod load;
 mod ops;
+#[cfg(feature = "track-api")]
+mod put_back;
 mod remap;
 mod reroute;
 mod settle;
 
+pub(crate) use history::CostReader;
 pub use history::HistoryMode;
 pub(crate) use history::KeptTrial;
 pub use impact::{to_triples as impact_triples, Impact, LineImpact};
 pub(crate) use ops::{cluster_spread_ops, edge_set_in, merge_dirty};
 #[cfg(test)]
 pub(crate) use ops::last_line_mut;
+#[cfg(feature = "track-api")]
+pub(crate) use put_back::LineClick;
 pub use remap::JoinPart;
 pub(crate) use remap::{carry_lines, home_saved, TrackRemap};
 use ops::{collect_set_rates, merge_results, op_lines, pairs_as_set, plan_spread_edits, put_at, rates_moved, sets_rates, SPLIT_NONE};
 use reroute::{merge_derived, same_issue};
 pub use settle::{auto_trains, fleet_for, SETTLE_UPDATES};
 pub(crate) use settle::{shown_headway, AUTO_SLACK};
-use settle::{FirstCome, PaceIn};
+use settle::FirstCome;
 #[cfg(test)]
 use settle::{SETTLED,hold_circles, repeat_period, Swing, CYCLE_MAX, SETTLE_ROUNDS, SWING_NEAR, SWING_SHARE};
 
@@ -134,16 +139,12 @@ impl Op {
 
 /// T-3646: what a settle and the departures' placing leave on one line, weekdays and weekends, as
 /// an undo or redo puts it back: re-settling from the edited state lands elsewhere, since a line's
-/// place on full track and the pacing's sets depend on the way there. A table not reaching the
+/// place on full track depends on the way there. A table not reaching the
 /// line reads as its default, as the code that grows it fills it.
 #[derive(Clone, Debug, PartialEq)]
 struct LineRates {
     tph: [f32; SLOTS],
     tph_rest: [f32; SLOTS],
-    pace: [f32; SLOTS],
-    pace_rest: [f32; SLOTS],
-    pace_in: [PaceIn; SLOTS],
-    pace_in_rest: [PaceIn; SLOTS],
     ask: LineAsk,
     /// phase, split, and the weekends' (`TrackWorld::phases`)
     phases: [[f32; SLOTS]; 4],
@@ -175,6 +176,8 @@ struct Rates {
     /// T-7202: lines searched for `line_end_k` in a multi-click run (`owed_worked`), so undoing one
     /// click as an edit owes them too.
     searched: Vec<u32>,
+    /// The edit was made under another setting of what a line edit lays (`TrackWorld::line_edits_changed`); its undo and redo keep it.
+    other_setting: bool,
 }
 
 #[cfg(test)]
@@ -198,14 +201,12 @@ enum OwedFrom {
     Redo { first: usize, back: Rates },
 }
 
-/// T-7316: what the old trains are read from (`Service::line_state`, `Network::line_tables`) and the pacing as they were
+/// T-7316: what the old trains are read from (`Service::line_state`, `Network::line_tables`) as they were
 /// before an owed run (and before an edit on the whole path, `Ahead`), so what an edit moved is found by comparison and only
 /// changed lines' old trains are read at the end.
 struct RunSnap {
     lines: super::service::LineSvcs,
     moves: Vec<super::moves::Moves>,
-    pace_in: Vec<[PaceIn; SLOTS]>,
-    pace_in_rest: Vec<[PaceIn; SLOTS]>,
     line_ok: Vec<bool>,
     rest_none: bool,
     tables: LineTables,
@@ -217,8 +218,6 @@ impl RunSnap {
         RunSnap {
             lines,
             moves,
-            pace_in: w.pace_in.clone(),
-            pace_in_rest: w.pace_in_rest.clone(),
             line_ok: (0..w.net.line_count() as u32).map(|l| w.net.line_ok(l)).collect(),
             rest_none: w.svc_rest.is_none(),
             tables: w.net.line_tables(),
@@ -235,14 +234,9 @@ impl RunSnap {
         }
         let (t, i) = (&self.tables, l as usize);
         let z = [0.0; SLOTS];
-        let p = [PaceIn::default(); SLOTS];
         Some(LineRates {
             tph: t.line_tph[i],
             tph_rest: t.line_tph_rest.get(i).copied().unwrap_or(z),
-            pace: t.line_pace.get(i).copied().unwrap_or(z),
-            pace_rest: t.line_pace_rest.get(i).copied().unwrap_or(z),
-            pace_in: self.pace_in.get(i).copied().unwrap_or(p),
-            pace_in_rest: self.pace_in_rest.get(i).copied().unwrap_or(p),
             ask: t.schedule().ask_of(i),
             phases: [(&t.line_phase, z), (&t.line_split, SPLIT_NONE), (&t.line_phase_rest, z), (&t.line_split_rest, SPLIT_NONE)]
                 .map(|(v, d)| v.get(i).copied().unwrap_or(d)),
@@ -254,12 +248,10 @@ impl RunSnap {
     /// Whether line `l`'s rates (`LineRates`) moved since `self`, and whether anything else its old trains are read from did.
     #[deny(unused_variables)]
     fn line_moved(&self, w: &TrackWorld, l: usize) -> (bool, bool) {
-        let RunSnap { lines, moves, pace_in, pace_in_rest, line_ok: _, rest_none: _, tables } = self;
-        let p = [PaceIn::default(); SLOTS];
-        let paced = |was: &[[PaceIn; SLOTS]], now: &[[PaceIn; SLOTS]]| was.get(l).copied().unwrap_or(p) != now.get(l).copied().unwrap_or(p);
+        let RunSnap { lines, moves, line_ok: _, rest_none: _, tables } = self;
         let (was, now) = (self.line_ok(l as u32), w.net.line_ok(l as u32));
         let (rates, setup) = tables.line_moved(&w.net, l);
-        let rates = was != now || was && (rates || paced(pace_in, &w.pace_in) || paced(pace_in_rest, &w.pace_in_rest));
+        let rates = was != now || was && rates;
         let rebuilt = match (lines.get_arc(l), w.svc.lines.get_arc(l)) {
             (Some(a), Some(b)) => !std::sync::Arc::ptr_eq(a, b),
             (None, None) => false,
@@ -282,14 +274,12 @@ impl RunSnap {
         }).collect()
     }
 
-    /// T-7316/T-7267: exchange `self`'s services, moves, pacing and tables with `w`'s in one place.
+    /// T-7316/T-7267: exchange `self`'s services, moves and tables with `w`'s in one place.
     #[deny(unused_variables)]
     fn swap_into(&mut self, w: &mut TrackWorld) {
-        let RunSnap { lines, moves, pace_in, pace_in_rest, line_ok: _, rest_none: _, tables } = self;
+        let RunSnap { lines, moves, line_ok: _, rest_none: _, tables } = self;
         std::mem::swap(&mut w.svc.lines, lines);
         std::mem::swap(&mut w.svc.moves, moves);
-        std::mem::swap(&mut w.pace_in, pace_in);
-        std::mem::swap(&mut w.pace_in_rest, pace_in_rest);
         w.net.swap_line_tables(tables);
     }
 
@@ -360,6 +350,14 @@ struct Begun {
     mixed: Vec<u32>,
 }
 
+impl Begun {
+    /// Whether no train runs otherwise after the edit, so the pieces after `services_begin` have nothing to do.
+    fn idle(&self, w: &TrackWorld, t: &super::net::Touch, snap: &RunSnap, edit: &EditAhead) -> bool {
+        !self.settles && !self.has_settle && t.weekend.is_empty() && edit.nudged.is_empty() && w.end_k_owed.is_empty()
+            && self.restored.as_ref().is_none_or(|(set, _)| set.is_empty() && w.net.rest_solved == snap.tables.rest_solved)
+    }
+}
+
 /// T-4272: how an edit answered from what it touches went (`commit_local`).
 pub enum Local {
     /// applied and checked, its services owed
@@ -375,7 +373,7 @@ struct EditAhead {
     switch: Option<(u32, [bool; SLOTS])>,
     /// T-3542: the game's hours, which move every line (`reslot`)
     hours_game: bool,
-    /// T-3742: the lines the edit's nudges move (`nudge::lines_of`)
+    /// T-3742: the lines whose trains the edit moves with nothing to rebuild or settle (`nudge::lines_of`)
     nudged: Vec<u32>,
 }
 
@@ -450,7 +448,8 @@ pub struct EditResult {
 
 #[derive(Default)]
 pub(super) struct StopMemo {
-    pub(super) pick: Option<((u32, u32, bool, bool), Result<super::wasm::platforms::StopPick, Option<super::runs::Runs>>)>,
+    pub(super) pick: Option<((u32, u32, bool), Result<super::wasm::platforms::StopPick, Option<super::net::LineData>>)>,
+    pub(super) via: Option<(super::wasm::vias::ViaAsk, Option<super::wasm::vias::ViaSlot>)>,
     pub(super) outcome: Option<(super::wasm::platforms::CommitKey, super::wasm::platforms::CommitOutcome)>,
 }
 
@@ -459,7 +458,8 @@ pub(super) struct StopMemo {
 pub(crate) struct LineNote {
     /// Whether its route was all built.
     pub built: bool,
-    /// Its run's and its return's length, m. None where no path is stored, as on a bus or ferry.
+    /// Its run's and its return's length, m. As loaded with no return, the run's where 0.4 ran back along it
+    /// (`Network::retraced`). None where no path is known, as on a bus or ferry.
     pub len: [Option<f64>; 2],
     /// Each schedule row's trains, and its trains an hour. Empty for a bus or ferry.
     pub rows: Vec<(u32, f32)>,
@@ -515,12 +515,6 @@ pub struct TrackWorld {
     /// T-4249: every edit rebuilds every bus line and way back, as before `lines_touched` took only those it
     /// reached (tests and timings compare with it).
     pub rebuild_all: bool,
-    /// T-3388: per line and level, what `pace_merges` last paced it from. Not saved: a load takes
-    /// the saved pacing as it is.
-    pace_in: Vec<[PaceIn; SLOTS]>,
-    /// T-3584: `pace_in` of the weekends' pacing (`Network::line_pace_rest`). Not saved: a load notes it from the saved
-    /// weekend pacing (`note_weekend_pace`).
-    pace_in_rest: Vec<[PaceIn; SLOTS]>,
     /// T-4272: the services edits answered from what they touch left owed (`commit_local`, `settle_owed`)
     owed: Option<Owed>,
     /// T-4272: what owed services, once worked out, touched (`take_owed_done`)

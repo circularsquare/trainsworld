@@ -6,23 +6,22 @@
 import type { ComponentChildren } from "preact";
 import { useEffect, useRef, useState } from "preact/hooks";
 import { lineMoneyTip, Money } from "../MoneyText";
-import { count, duration, headway, headwaySet, money, speed, trainKind } from "../../game/format";
-import { boatFleet } from "../../game/boats";
-import { busFleet } from "../../game/buses";
-import { lowerWord, t, tDurationMin, tList, tSeries } from "../../i18n";
+import { count, duration, headway, headwaySet, money, speed } from "../../game/format";
+import { fleetKind, fleetStock } from "../../game/fleets";
+import { lowerWord, t, tDurationMin, tList, tNumber, tSeries } from "../../i18n";
 import { pctWhole } from "../../game/tripText";
 import { crowdColour } from "../../game/palette";
 import { CUTS_DEFAULT, hourSpan, levelHours, PERIODS, rowAt, rowHourSpans, rowHoursText, rowsOf, typedHours, type Cuts, type Row as PeriodRow } from "../../game/periods";
 import { lineReversed } from "../../game/northUp";
 import { rowDot, dayNote, endNames, hasTrains, PERIOD_STRIDE, pendingOf, pendingRiders, profitKnown, runningToday, today, upkeepToday } from "../../game/today";
 import { accountVersion, capacity } from "../../game/boarding";
-import { onRails, vehicleCars, vehicleOf, type Vehicle } from "../../game/vehicle";
+import { onRails, ownsVehicles, vehicleCars, vehicleOf, type Vehicle } from "../../game/vehicle";
 import { lineSeconds } from "../../game/clock";
 import { DAY_KIND_NAME } from "../../game/days";
 import { kindIn, lineCountry, rowIn } from "../../game/holidays";
 import { ask, display, setDisplay } from "../../game/ui";
 import { useClockQuery } from "../useClockQuery";
-import { DEMANDS, loopHalves, type Demand, type LineInput, type LineStats } from "../../game/types";
+import { DEMANDS, loopHalves, type DailyTrains, type Demand, type LineInput, type LineStats } from "../../game/types";
 import { pendingLabel } from "../../game/lineFigures";
 import { rowNow, rowRuns } from "../../game/lineRunning";
 import { headwaysFor, lineKind, makeDefaultHeadway, newHeadway, applyDefaultHeadway } from "../../game/newHeadway";
@@ -69,16 +68,12 @@ export const sizeBought = (v: "boat" | "bus", k: { price: number; spare: number 
 
 /** What a schedule change draws on: a train's cars of its kind (T-631), or buses or boats. */
 function stockOf(m: MoneyState, st: LineStats, v: Vehicle): { unit: (n: number) => string; per: number; price: number; spare: number } | null {
-  if (onRails(v)) {
-    if (!st.cars) return null;
-    const k = trainKind(m, st.fast, st.tram);
-    return { unit: carsText, per: st.cars, price: k.carPrice, spare: k.spare };
-  }
-  const [owned, needed, price] = v === "boat" ? boatFleet(m, st) : busFleet(m, st);
-  return { unit: (n) => vehiclesText(v, n), per: 1, price, spare: Math.max(0, owned - needed) };
+  const rail = onRails(v), { owned, needed, price } = fleetStock(m, fleetKind(st));
+  if (rail && !st.cars) return null;
+  return { unit: rail ? carsText : (n) => vehiclesText(v, n), per: rail ? st.cars : 1, price, spare: Math.max(0, owned - needed) };
 }
 
-/** What a stepper's button leads to: the vehicle count, and for a running line what it needs beyond
+/** What a stepper's button leads to: the vehicle count, and for a built line what it needs beyond
  * its busiest level, bought unless the depot has spare ones, or what it frees, which stays owned for
  * any line to use. `others`: the other kind of day's counts (T-3521), as the fleet is the most of
  * either. */
@@ -86,7 +81,7 @@ function changeTip(counts: readonly number[], lev: number, to: number, st: LineS
   const v = vehicleOf(st);
   const head = vehiclesText(v, to);
   const m = moneyState.value;
-  const k = m && st.status === "running" ? stockOf(m, st, v) : null;
+  const k = m && ownsVehicles(st) ? stockOf(m, st, v) : null;
   if (!k) return head;
   const next = [...counts];
   next[lev] = to;
@@ -96,6 +91,11 @@ function changeTip(counts: readonly number[], lev: number, to: number, st: LineS
 }
 
 // ---------------------------------------------------------------- the schedule table
+
+/** Whether an Exact line's day has one count: its two ways' match, or it runs one way alone. */
+export const oneCount = (n: DailyTrains, st: Pick<LineStats, "oneWay">): boolean => st.oneWay || n[0] === n[1];
+/** An Exact line's trains each way a day: "10", or each way's where they differ, run 0's first ("11 and 10"). */
+export const dailyCount = (n: DailyTrains, st: Pick<LineStats, "oneWay">): string => (oneCount(n, st) ? tNumber(n[0]) : tList(n.map((x) => tNumber(x))));
 
 /** What limits a rail line per level (T-679): the shortest headway its box takes, in seconds, with the other
  * lines as they run (Infinity: full), and the spot named as the capacity alerts name it ("Turning at West"). */
@@ -363,7 +363,7 @@ export function Schedule({ l, st, limits = NO_LIMITS, caps = [], restLimits = li
     return (
       <>
         <div class="h">{t("schedule.title")}{canAuto && copy}</div>
-        <ul class="rows"><Row label={t("schedulePanel.dailyTrains")}>{count(st.daily[rowNow(l.id) ?? 0])}</Row></ul>
+        <ul class="rows"><Row label={t("schedulePanel.dailyTrains")}>{dailyCount(st.daily[rowNow(l.id) ?? 0], st)}</Row></ul>
       </>
     );
   }

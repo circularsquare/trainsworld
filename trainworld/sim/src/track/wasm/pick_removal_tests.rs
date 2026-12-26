@@ -122,7 +122,7 @@ fn t7190_delete_parts_clears_broken_line_path_and_undo_restores() {
     assert_eq!(a.delete_parts(&[piece], &[], &[]), 0, "{}", a.issues());
     assert!(a.line_broken(id), "line should be broken after deleting its track");
     assert!(a.w.net.line_path(id).is_empty(), "broken line path must be cleared");
-    assert!(a.w.net.line_back[id as usize].is_none(), "broken line back must be cleared");
+    assert_eq!(a.w.net.back_run(id), Some((vec![stations[1], stations[0]], vec![])));
     assert!(a.w.net.line_breaks(id).is_empty(), "no I1 break: {:?}", a.w.net.line_breaks(id));
     let faults = a.route_faults(&[id], &[u32::MAX]);
     assert!(faults.chunks_exact(9).all(|c| c[1] as u32 != 3), "no reason-3 fault: {faults:?}");
@@ -148,7 +148,7 @@ fn t7190_delete_pick_chain_with_station_clears_broken_line_path() {
     assert!(a.w.net.station_data(stations[1]).is_none(), "middle station M removed with its piece");
     assert!(a.line_broken(id), "line should be broken after pick-deleting a chain with a station");
     assert!(a.w.net.line_path(id).is_empty(), "broken line path must be cleared");
-    assert!(a.w.net.line_back[id as usize].is_none(), "broken line back must be cleared");
+    assert_eq!(a.w.net.back_run(id), Some((vec![stations[2], stations[0]], vec![])));
     assert!(a.w.net.line_breaks(id).is_empty(), "no I1 break: {:?}", a.w.net.line_breaks(id));
 }
 
@@ -179,7 +179,7 @@ fn t7190_mend_after_clear_by_redraw_and_station_removal() {
     assert_eq!(a.delete_parts(&[mid_piece], parts, &[]), 0, "{}", a.issues());
     assert!(a.line_broken(id));
     assert!(a.w.net.line_path(id).is_empty());
-    assert!(a.w.net.line_back[id as usize].is_none());
+    assert_eq!(a.w.net.back_run(id), Some((vec![stations[1], stations[0]], vec![])));
 
     let end_w = stub_end(&a, stations[0], true);
     let end_e = stub_end(&a, stations[1], false);
@@ -198,7 +198,7 @@ fn t7190_mend_after_clear_by_redraw_and_station_removal() {
     assert_eq!(a.delete_parts(&[piece], parts, &[]), 0, "{}", a.issues());
     assert!(a.line_broken(id));
     assert!(a.w.net.line_path(id).is_empty());
-    assert!(a.w.net.line_back[id as usize].is_none());
+    assert_eq!(a.w.net.back_run(id), Some((vec![stations[2], stations[1], stations[0]], vec![])));
 
     assert_eq!(a.remove_station(stations[0]), 0, "{}", a.issues());
     assert!(!a.line_broken(id), "removing unreachable station must mend empty-path broken line");
@@ -340,6 +340,7 @@ fn t7195_broken_line_counts_at_no_junction_while_owed() {
 #[test]
 fn t7260_delete_past_platform_across_joint() {
     use crate::track::wasm::test_util::{at_node, ends, node_near, scenes::{piece_between, TEMPLATE_SIDE}};
+    use crate::track::wasm::stations::TEMPLATE_SINGLE;
     for left in [false, true] {
         let mut a = api();
         assert_eq!(a.add_route(&ends(free(0.0, 0.0), free(1000.0, 0.0)), &[], 2, false), 0, "{}", a.issues());
@@ -357,6 +358,33 @@ fn t7260_delete_past_platform_across_joint() {
         let kept: f64 = live_edges(&a).into_iter().filter(|&e| e != home).map(|e| a.w.net.edge_len[e as usize]).sum();
         assert!((kept - (len - (hi - lo))).abs() < 1e-5, "kept {kept}");
     }
+
+    // T-7762: parts are cut at planned branches as well as stations, so a click past both names the part under it.
+    let scene = |template: u8, platforms: u8| {
+        let mut a = api();
+        assert_eq!(a.add_route(&ends(free(0.0, 0.0), free(1000.0, 0.0)), &[], 2, false), 0, "{}", a.issues());
+        let e = live_edges(&a)[0];
+        assert_eq!(a.add_station_as(3, e, 500.0, 0.0, 200, "Mid".into(), template, platforms, 500.0, 4.0), 0, "{}", a.issues());
+        a.construct_all();
+        assert_eq!(a.add_route(&ends([2.0, e as f64, 200.0, 0.0, 0.0], free(700.0, 450.0)), &[], 2, false), 0, "{}", a.issues());
+        assert_eq!(a.w.net.edge_recs[e as usize].blueprint_nodes().len(), 1, "the branch is planned on the whole piece");
+        (a, e)
+    };
+
+    let (mut a, e) = scene(TEMPLATE_SIDE, 2);
+    let k = a.part_at(e, 700.0, 0.0);
+    let spans = a.removal_spans(&[e], &[k], &[], true);
+    assert_eq!(spans.len(), 3, "{}", a.issues());
+    assert!(spans[1] > 500.0 && spans[1] < 700.0 && spans[2] == a.w.net.edge_len[e as usize], "{spans:?}");
+    for slot in 0..2 {
+        assert_eq!(a.track_parts_at(e, slot, 700.0, 0.0), vec![k], "both tracks have a platform");
+    }
+
+    // One platform: the track without it goes on past the station, up to the branch.
+    let (a, e) = scene(TEMPLATE_SINGLE, 1);
+    let mut parts = [0, 1].map(|slot| a.track_parts_at(e, slot, 700.0, 0.0));
+    parts.sort_unstable();
+    assert_eq!(parts, [vec![1, 2], vec![2]]);
 }
 
 #[test]

@@ -57,7 +57,7 @@ export const CLOCK_MSG_CLASS: { readonly [K in ToClock["kind"]]: MsgClassifier<K
   previewNodes: "preview",
   previewStation: "preview",
 
-  // Edit: may stand aside a waiting follow-up (see `holdCapped` for the 5 s cap split)
+  // Edit: may stand aside a waiting follow-up (`holdCapped`: which of them the hold limit covers)
   edit: "edit",
   stationName: "edit",
 
@@ -67,7 +67,7 @@ export const CLOCK_MSG_CLASS: { readonly [K in ToClock["kind"]]: MsgClassifier<K
   trafficWidths: "wait",
   demandFeed: "wait",
   epoch: (m, env) => (env?.parked ? "preQueue" : m.epoch >= (env?.epoch ?? Infinity) + EPOCH_OVERDUE_S ? "flush" : "wait"),
-  query: (m) => (m.q.what === "removal" || m.q.what === "removalSpans" ? "preview" : "wait"),
+  query: (m) => (m.q.what === "removal" || m.q.what === "removalSpans" || m.q.what === "partsAt" ? "preview" : "wait"),
 
   // Flush: run any waiting follow-up whole first
   init: "flush",
@@ -99,6 +99,7 @@ export const CLOCK_MSG_CLASS: { readonly [K in ToClock["kind"]]: MsgClassifier<K
   newHeadway: "flush",
   bindNew: "flush",
   autoCrossovers: "flush",
+  quadByDirection: "flush",
   clearCrossoverOffer: "flush",
   levelReach: "flush",
   hideLines: "flush",
@@ -112,11 +113,13 @@ export function clockMsgClass(m: ToClock, env?: ClockMsgEnv): ClockMsgClass {
   return typeof entry === "function" ? entry(m, env) : entry;
 }
 
-/** Cap follow-up hold to half a game hour at fast clock rates so the renderer never runs past its buffered trips. */
-export const holdLimitMs = (rate: number, maxMs: number): number =>
-  rate > 0 ? Math.min(maxMs, Math.max(250, Math.floor(1_800_000 / rate))) : maxMs;
+/** How long after a follow-up's first edit later edits may still go ahead of it, wall ms: half a game hour, so the renderer
+ * never runs past its buffered trips (this game hour's and the next's). A paused clock, or one slower than 1x (60 game s/s),
+ * counts as 1x, so an unbroken run of edits holds at most 30 s of them. */
+export const holdLimitMs = (rate: number): number =>
+  Math.max(250, Math.floor(1_800_000 / (rate > 60 ? rate : 60)));
 
-/** Whether the `HOLD_MS` cap forces `m` to flush instead of standing aside.
+/** Whether `holdLimitMs` forces `m` to flush instead of standing aside.
  * Split out from `clockMsgClass(m) === "edit"` because `stationName` is intentionally uncapped
  * (the station edits that send names are themselves capped; changing that is a separate behaviour change). */
 export const holdCapped = (m: ToClock): boolean => m.kind === "edit";

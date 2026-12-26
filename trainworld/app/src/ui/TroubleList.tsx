@@ -6,7 +6,7 @@
 import { h, render, type ComponentChildren } from "preact";
 import { useEffect, useMemo, useRef } from "preact/hooks";
 import { accountVersion } from "../game/boarding";
-import { capacityKind } from "../game/capacityKinds";
+import { atStation, capacityKind } from "../game/capacityKinds";
 import { clock } from "../game/clock";
 import { lngLatToPack } from "../game/coords";
 import { hasUpgrade, UPGRADE } from "../game/upgrades";
@@ -16,7 +16,7 @@ import { readToday, type LineToday } from "../game/today";
 import type { LineInput, Selection, WorldView } from "../game/types";
 import { PERIOD_CODE } from "../game/periods";
 import { display, selection, tool, troubleOpen } from "../game/ui";
-import { brokenIssueText, faultText, REASON, routeFaults, showFault, type RouteFault } from "../game/routeFaults";
+import { brokenLineText, routeFaults, showFault, type RouteFault } from "../game/routeFaults";
 import { pickTool } from "./toolKeys";
 import { sortLines } from "../game/placeLineOrder";
 import { world } from "../game/world";
@@ -31,9 +31,6 @@ import { Chip, Icon } from "./widgets";
 import { t, tNumber } from "../i18n";
 
 const STORE = "anitabuilder-trouble-open";
-
-/** capacity kinds tied to one station (`CAPACITY_KINDS`): platform, terminus, turning, reversing, sidings, a terminus on one platform */
-const AT_STATION = new Set([2, 3, 6, 8, 9, 10, 14]);
 
 /** Whether a station (by id) has a terminal, for advice that differs where it does. */
 const hasTerminal = (w: WorldView, id: string) => hasUpgrade(w.save.stations.find((s) => s.id === id)?.upgrades, UPGRADE.terminal);
@@ -74,9 +71,7 @@ function itemsOf(w: WorldView, level: number, day: Map<string, LineToday> | null
     if (!st) continue;
     if (st.status === "broken") {
       const fault = faults?.get(l.num);
-      const text = fault ? faultText(w, fault) : brokenIssueText(st.issue, st.tram);
-      const showTry = fault ? fault.reason === REASON.gap || fault.reason === REASON.noRoute : st.issue !== "NoWayBack" && st.issue !== "NoLapBack";
-      const tip = showTry ? text + "\n" + t("troubleList.fixBroken") : text;
+      const tip = brokenLineText(w, st, fault).join("\n");
       const go = fault ? () => {
         if (!selecting()) pickTool("select");
         pick({ kind: "line", line: l.id });
@@ -106,7 +101,7 @@ function itemsOf(w: WorldView, level: number, day: Map<string, LineToday> | null
     const ls = r.lines.map((x) => lines.get(x.id)).filter((x): x is LineInput => !!x);
     out.push({ key: "r" + r.station, tier: 1, size: ls.length, lead: <i class="trouble-rev"><Icon.uturn /></i>, label: r.name,
       value: <span class="trouble-chips">{sortLines(ls).slice(0, 3).map((l) => <Chip line={l} size="sm" plain />)}</span>,
-      tip: [...r.lines.map((x) => t("troubleList.reverses", { name: x.name, n: Math.floor(x.tph * 10) / 10, vehicle: x.tram ? "tram" : "train" })), capacityKind(3, lineVehicle(w, r.lines[0]?.id), hasTerminal(w, r.station)).fix].join("\n"),
+      tip: [...r.lines.map((x) => t("troubleList.reverses", { name: x.name, n: Math.floor(x.tph * 10) / 10, vehicle: x.tram ? "tram" : "train" })), capacityKind(r.station.startsWith("end:") ? 15 : 3, lineVehicle(w, r.lines[0]?.id), hasTerminal(w, r.station)).fix].filter((x) => x !== undefined).join("\n"),
       go: () => { locateStation(r.lng, r.lat); if (r.lines[0]) pick({ kind: "line", line: r.lines[0].id }); } });
   }
   // the orange and red tags only (90% and up) that are over capacity or make trains wait; a kind's tags by one station are one row, the worst
@@ -119,15 +114,16 @@ function itemsOf(w: WorldView, level: number, day: Map<string, LineToday> | null
     // the tags are in the draw anchor's local units, the stations in the pack's
     const [lng, lat] = toLngLat(m.x, m.y), p = lngLatToPack(lng, lat);
     const near = nearestStation(p.x, p.y);
-    const k = capacityKind(m.kind, vehicle, AT_STATION.has(m.kind) && !!near && hasTerminal(w, near.id));
-    const place = AT_STATION.has(m.kind) ? near?.name ?? "" : stationNameNear(p.x, p.y);
-    const key = `c${m.kind},${place || m.x + "," + m.y}`;
+    const k = capacityKind(m.kind, vehicle, atStation(m.kind) && !!near && hasTerminal(w, near.id), false, m.why);
+    const place = atStation(m.kind) ? near?.name ?? "" : stationNameNear(p.x, p.y);
+    // (by its words: turning is several kinds, which one station can have together)
+    const key = `c${k.name},${k.prep},${place || m.x + "," + m.y}`;
     if (spots.has(key)) continue;
     const cls = over ? "over" : "near";
     const tip = [t("troubleList.capacity", { name: k.name, pct: tNumber(Math.round(m.rho * 100)) })];
     if (m.held) tip.push(t("troubleList.held", { vehicle }));
     if (d >= 2) tip.push(t("troubleList.waitsIn", { time: duration(d), period: PERIOD_CODE[level] ?? "other", vehicle }));
-    tip.push(k.fix); // T-2933: the last line of a hover is what to try
+    if (k.fix) tip.push(k.fix); // T-2933: the last line of a hover is what to try
     spots.set(key, { key, tier: over ? 2 : 4, size: d + m.rho, lead: <i class={"trouble-mark " + cls}><Icon.alert /></i>,
       label: place ? t("troubleList.spot", { name: k.name, prep: k.prep, place }) : k.name,
       value: <span class={"trouble-tag " + cls}>{d >= 2 ? `+${Math.floor(d / 60)}:${String(d % 60).padStart(2, "0")}` : `${Math.round(m.rho * 100)}%`}</span>,
@@ -136,7 +132,7 @@ function itemsOf(w: WorldView, level: number, day: Map<string, LineToday> | null
         locateStation(lng, lat);
         const j = m.kind === 4 ? nearestJunction(w, m.x, m.y) : null;
         if (j !== null) pick({ kind: "junction", node: j });
-        else if (AT_STATION.has(m.kind) && near) pick({ kind: "station", station: near.id });
+        else if (atStation(m.kind) && near) pick({ kind: "station", station: near.id });
       } });
   }
   out.push(...spots.values());

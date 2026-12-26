@@ -1,6 +1,6 @@
 use super::*;
 use crate::track::net::{PlatformAt, StationData};
-use crate::track::wasm::test_util::{api_rich as api, at_node, auto_off, ends, free, node_near, ones_at, plat_of, tool_station};
+use crate::track::wasm::test_util::{api_rich as api, at_node, auto_off, ends, free, node_near, ones_at, plat_of, set_end, tool_station};
 use super::platforms::ANY_PLACE;
 use crate::track::wasm::test_util::scenes;
 
@@ -126,7 +126,7 @@ fn real_auto_beats_departing_copy() {
     assert_eq!(old.node, t);
     let others: Vec<_> = a.w.net.side_places(t, old.side).into_iter().filter(|&p| Some(p) != old.place).collect();
     d.runs[1].insert(1, RunStop { pin: Pin::Auto, place: Some(others[0]), ..old });
-    let at = super::platforms::move_target(&a.w.net, l, &d, t, old.side, others[1] as u32, &crate::track::complexes::ComplexesOnce::new());
+    let at = super::platforms::move_target(&a.w.net, l, &d, t, old.side, others[1] as u32);
     assert_eq!(at, Some((1, 1)));
     super::platforms::move_visit(&mut d.runs, at.unwrap(), t, old.side, Some(others[1]), false);
     assert_eq!(d.runs[1][2], old);
@@ -134,7 +134,7 @@ fn real_auto_beats_departing_copy() {
 
     let chosen = d.runs[1][1];
     d.runs[1].insert(2, RunStop { pin: Pin::Auto, place: Some(others[0]), ..old });
-    let at = super::platforms::move_target(&a.w.net, l, &d, t, old.side, others[2] as u32, &crate::track::complexes::ComplexesOnce::new());
+    let at = super::platforms::move_target(&a.w.net, l, &d, t, old.side, others[2] as u32);
     assert_eq!(at, Some((1, 2)));
     super::platforms::move_visit(&mut d.runs, at.unwrap(), t, old.side, Some(others[2]), false);
     assert_eq!(d.runs[1][1..], [chosen, RunStop::pinned(t, old.side, Some(others[2])), old]);
@@ -176,6 +176,7 @@ fn t6901_any_marks_the_platforms_it_uses() {
     };
     check(&mut a);
     assert_eq!(a.set_line_exact(l, true), 0);
+    set_end(&mut a, l);
     let (side, _) = any_button(&a, l, east).unwrap();
     assert_eq!(a.platform_stop(l, east, side, ANY_PLACE), 0);
     check(&mut a);
@@ -184,13 +185,15 @@ fn t6901_any_marks_the_platforms_it_uses() {
     let (side, place) = check(&mut b);
     assert_eq!(b.platform_stop(l, east, side, place), 0);
     b.w.settle_owed();
-    assert!(b.line_platforms(l).chunks_exact(7).all(|r| r[6] != 2.0));
+    assert!(b.line_platforms(l).chunks_exact(7).filter(|r| r[0] as u32 == east).all(|r| r[6] != 2.0));
 }
 
 #[test]
 fn t6543_exact_end_uses_all_turning_room() {
     let scenes::DoubleLine { mut a, line: l, east, mid, .. } = scenes::double_line();
     assert_eq!(a.set_line_exact(l, true), 0);
+    assert!(any_button(&a, l, east).unwrap().1, "open after the switch, no platform was set");
+    set_end(&mut a, l);
     let (side, lit) = any_button(&a, l, east).unwrap();
     assert!(!lit);
     let open = |a: &mut TrackApi| {
@@ -217,6 +220,34 @@ fn t6543_exact_end_uses_all_turning_room() {
     b.w.settle_owed();
     assert_eq!(any_button(&b, l, east), Some((side, false)));
     assert_eq!(b.w.svc.lines[l as usize].end_places(&b.w.net, l as usize)[0], 1);
+}
+
+/// T-7908 (R48): a line whose trains fill two platforms at its ends keeps them all when it is switched to exact stops and
+/// back, and an end the player set a platform at stays there.
+#[test]
+fn t7908_a_switch_leaves_ends_open() {
+    use crate::track::runs::Pin;
+    let scenes::DoubleLine { mut a, line: l, .. } = scenes::double_line();
+    let runs = |a: &mut TrackApi| {
+        a.w.settle_owed();
+        let svc = &a.w.svc.lines[l as usize];
+        (a.w.net.trains_of(l as usize), a.w.net.line_tph[l as usize], svc.end_places(&a.w.net, l as usize))
+    };
+    assert_eq!(a.set_line_row_trains(l, vec![40; 3]), 0, "{}", a.issues());
+    let before = runs(&mut a);
+    assert!(before.1[0] > 15.5, "premise: more trains than one platform turns: {before:?}");
+    for on in [true, false, true] {
+        assert_eq!(a.set_line_exact(l, on), 0, "{}", a.issues());
+        assert_eq!(runs(&mut a), before, "exact {on}");
+    }
+    assert_eq!(a.remove_exact_stop(l, 0, 1), 0, "{}", a.issues());
+    assert!(a.w.net.line_runs(l).iter().all(|r| r.last().unwrap().pin == Pin::Any), "a click elsewhere leaves the ends open");
+
+    let scenes::DoubleLine { mut a, line: l, .. } = scenes::double_line();
+    set_end(&mut a, l);
+    assert_eq!(a.set_line_exact(l, true), 0, "{}", a.issues());
+    let ends = a.w.net.line_runs(l).each_ref().map(|r| r.last().unwrap().pin);
+    assert_eq!(ends, [Pin::Pinned, Pin::Any]);
 }
 
 #[test]
@@ -263,6 +294,7 @@ fn t6902_any_end_turns_from_the_quicker_side() {
     let plan = a.plan_crossover(tail, [lo, hi], slots, 3, true, Fit::Normal).expect("east tail crossover");
     assert_eq!(a.commit(Op::Batch(plan.ops), EditMode::free(false)), 0, "{}", a.issues());
     assert_eq!(a.set_line_exact(l, true), 0, "{}", a.issues());
+    set_end(&mut a, l);
     let old = *a.w.net.line_runs(l)[0].last().unwrap();
     let side1_place = a.w.net.side_places(east, 1)[0];
     assert_eq!(a.platform_stop(l, east, 1, side1_place as u32), 0, "{}", a.issues());
@@ -454,6 +486,11 @@ fn t5199_explicit_platform_pick_never_overrides_terminus_or_other_picks() {
     // 1. 2-track corridor e0 - A - B - C - e1 (tail past C allows arriving at C on the opposite side via turnback).
     // Removing terminus C and clicking C's opposite platform must arrive on that opposite side in both Pick platforms
     // (!exact) and Exact mode (exact), never snapping back to the incoming side.
+    let singles = |a: &TrackApi| -> Vec<u32> {
+        let net = &a.w.net;
+        (0..net.edge_count() as u32).filter(|&e| net.edge_ok(e) && net.edge_tracks[e as usize] == 1).collect()
+    };
+    let past_c = |a: &TrackApi| singles(a).iter().filter(|&&e| a.w.net.node_x[a.w.net.edge_a[e as usize] as usize] > 3000.0).count();
     for (exact, two_way) in [(false, false), (true, false), (false, true), (true, true)] {
         let (mut a, [na, nb, nc], e_tail) = platform_corridor(two_way);
         let l = a.new_line_id();
@@ -476,13 +513,16 @@ fn t5199_explicit_platform_pick_never_overrides_terminus_or_other_picks() {
             continue;
         }
 
-        // On one-way tracks without a crossover, clicking C's opposite platform commits unrouted on opp_side (broken)
-        // instead of snapping back to orig_side (T-7162).
+        // On one-way tracks, clicking C's opposite platform lays the crossover trains need to come back to it from the
+        // track end past C (T-7460), instead of snapping back to orig_side (T-7162).
+        assert_eq!(past_c(&a), 0, "exact={exact}");
         assert_eq!(a.platform_stop(l, nc, opp_side as u32, 255), 0, "exact={exact}: {}", a.issues());
-        assert!(a.line_broken(l), "exact={exact}: unreachable without crossover commits broken");
+        assert!(runs(&a, l), "exact={exact}: {}", a.issues());
+        assert_eq!(past_c(&a), 1, "exact={exact}: one crossover past C");
         let added = a.w.net.line_runs(l).iter().flatten().find(|s| s.node == nc).copied().expect("C added");
         assert_eq!(added.side, opp_side, "exact={exact}: C must keep clicked opp_side, not snap back to orig_side");
         assert_eq!(a.undo(), 0);
+        assert_eq!(past_c(&a), 0, "exact={exact}: undo takes the crossover back");
         a.clear_crossover_offer();
 
         // With a crossover on the tail past C, clicking C's opposite platform succeeds and stays on opp_side.
@@ -503,6 +543,46 @@ fn t5199_explicit_platform_pick_never_overrides_terminus_or_other_picks() {
             assert_eq!(a.platform_stop(l, nc, opp_side as u32, 255), 0, "{}", a.issues());
             assert_eq!(a.w.net.arrive_side(*a.w.net.line_path(l).last().unwrap()), Some(orig_side));
         }
+    }
+
+    // C taken off an exact line: trains turn at B over one new crossover, and none is left unused. The one they turned
+    // over at C goes with it while it is a blueprint, and stays once built.
+    for built in [false, true] {
+        let (mut a, [na, nb, nc], _) = platform_corridor(false);
+        let l = line(&mut a, &[na, nb, nc]);
+        assert_eq!(a.set_line_exact(l, true), 0, "{}", a.issues());
+        if built {
+            assert_eq!(a.construct_all(), 0, "{}", a.issues());
+        }
+        let opp_side = 1 - a.w.net.arrive_side(*a.w.net.line_path(l).last().unwrap()).unwrap();
+        let had = singles(&a);
+        assert_eq!(a.take_stop(l, nc), 0, "{}", a.issues());
+        let now = singles(&a);
+        assert_eq!((had.len(), now.len()), (2, 2 + usize::from(built)), "built={built}: {had:?} {now:?}");
+        assert_eq!(a.unneeded_turnbacks(&now), Vec::<u32>::new(), "built={built}");
+        if !built {
+            continue;
+        }
+        let mut b = api();
+        b.set_auto_crossovers(true);
+        assert!(b.load(&a.save()));
+        b.set_cash(1e9);
+        b.set_fleets(&a.fleets());
+        let new = *singles(&b).iter().find(|&&e| !b.w.net.edge_built[e as usize]).expect("a blueprint crossover");
+        // (its track, and a junction where it leaves each of the two tracks)
+        let cost = b.w.net.edge_cost[new as usize] + 2.0 * crate::track::cost::junction_cost(crate::track::lv::Lv::GROUND, false, false);
+        let quote: f64 = b.blueprint_quote()[1..].chunks_exact(7).map(|r| r[6]).sum();
+        let cash = b.cash();
+        assert_eq!(b.construct_all(), 0, "{}", b.issues());
+        let paid = cash - b.cash();
+        assert!(cost > 0.0 && (quote - cost).abs() < 1e-6 && (paid - cost).abs() < 1e-6, "quote {quote}, paid {paid}, crossover {cost}");
+
+        assert_eq!(past_c(&a), 0);
+        assert_eq!(a.platform_stop(l, nc, opp_side as u32, 255), 0, "{}", a.issues());
+        assert!(runs(&a, l), "{}", a.issues());
+        assert_eq!(past_c(&a), 1, "one crossover past C");
+        assert_eq!(a.undo(), 0);
+        assert_eq!(past_c(&a), 0, "undo takes the crossover back");
     }
 
     // 2. Exact mode on 4-track with no crossovers between s[0] and s[1]: clicking s[1]'s other platform must NOT

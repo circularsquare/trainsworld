@@ -562,7 +562,7 @@ fn a_change_inside_a_zone_run_pays_no_transfer_fare() {
     }
 }
 
-/// T-3740: a population's fare zones reach the graph through `put_fare_curve` on a straight curve
+/// T-3740: a population's fare zones reach the graph through `FareInputs::put` on a straight curve
 /// too: its base and rate set, the fare km filled, every price in minutes and held to the base; the
 /// merge gives a demand station the first zone among the stations merged into it.
 #[test]
@@ -574,7 +574,8 @@ fn fare_zones_reach_the_graph_on_a_straight_curve() {
     let z = crate::demand::api::demand_fare_zones(&[0, 1, 1, 2, 3], 4, &[0, 0, 1 << 8 | 3, 1 << 8 | 1, 1 << 8 | 2], &[0, 2], &[1.0, 3.0], &[0; 8], &[], &[]);
     assert!(z.dist.is_empty() && z.pass.is_empty());
     assert_eq!(z.st, vec![0, 1 << 8 | 3, 1 << 8 | 1, 1 << 8 | 2]);
-    crate::demand::api::put_fare_curve(&mut g, &[], &z, &hop, 6.0, 0.6, 3.0);
+    crate::demand::api::FareInputs { per_km: 0.6, km: hop, zones: z, ..Default::default() }
+        .put(&mut g, &Params { fare_min: 6.0, fare_w: 3.0, ..p.clone() });
     assert!(g.fare_curve.is_line() && !g.fare_curve.flat());
     assert_eq!((g.fare_curve.base, g.fare_curve.rate), (6.0, 0.6));
     assert_eq!(g.fare_curve.zones.min, vec![6.0, 9.0]);
@@ -1520,11 +1521,12 @@ fn an_inter_city_start_waits_the_planned_wait() {
     let sk = skims(&g, &p);
     let (plain_slow, planned_slow) = (first_two(2.0, 18.0, 60.0).1, first_two(2.0, 18.0, 30.0).1);
     let mut a = DestAssign::new(&g, 0, false);
-    assert!(a.take(1, |x| if x == 0 { 100.0 } else { 0.0 }) && a.take_entry(1, |x| if x == 0 { 100.0 } else { 0.0 }));
+    assert!(a.take(1, |x| [if x == 0 { 100.0 } else { 0.0 }]) && a.take_entry(1, |x| [if x == 0 { 100.0 } else { 0.0 }]));
     a.walk(&g, 1, sk.strategy(sk.slot[1] as usize), None);
     let want = 100.0 * (plain_slow + planned_slow);
-    assert!((a.l.rn_board[4] - want).abs() < 1e-3 && (a.l.rn_board[0] + a.l.rn_board[4] - 200.0).abs() < 1e-3, "{} against {want}", a.l.rn_board[4]);
-    assert!((a.l.seg[4] - want).abs() < 1e-3 && (a.l.board[0] - 200.0).abs() < 1e-3);
+    let [l] = &a.l;
+    assert!((l.rn_board[4] - want).abs() < 1e-3 && (l.rn_board[0] + l.rn_board[4] - 200.0).abs() < 1e-3, "{} against {want}", l.rn_board[4]);
+    assert!((l.seg[4] - want).abs() < 1e-3 && (l.board[0] - 200.0).abs() < 1e-3);
     assert!((planned_board_cost(240.0, 1.0, 1.0, &p) - p.transfer_min - 30.0).abs() < 1e-5);
     // every 10 minutes, then a change onto an hourly line: the change waits 30 as before
     let sk = skims(&build_graph(&common_test_net(&[&[0, 1], &[1, 2]], &[6.0, 1.0], &[2.0, 2.0]), &p), &p);
@@ -1533,6 +1535,37 @@ fn an_inter_city_start_waits_the_planned_wait() {
     assert_eq!(entry(&sk)[2], sk.r[2]);
     assert!(sk.entry.iter().flatten().all(|&(src, _)| src != 0), "only starts on the hourly line are cheaper");
     assert!((entry(&sk)[s + 2] - 17.0).abs() < 1e-4);
+}
+
+/// T-7842: two columns in one walk load as two walks of one column each, to the bit, one of them signed (a lean's),
+/// empty towards a station or starting where the other doesn't. docs/demand-kernel.md "Loading and crowding".
+#[test]
+fn two_lanes_in_one_walk_equal_two_walks() {
+    let p = Params { xfer_walk_m: 2500.0, ..common_test_params() };
+    let g = build_graph(&common_test_net(&[&[0, 1, 2], &[0, 1], &[1, 3]], &[1.0, 1.5, 6.0], &[2.0, 7.0, 3.0]), &p);
+    let sk = skims(&g, &p);
+    let plain = |x: usize, dst: usize| [(3 * x + dst) as f32 * 1.1, if x == 0 { -0.7 } else { 0.0 }];
+    let planned = |x: usize, dst: usize| [if x == 1 { 0.0 } else { 7.3 + x as f32 }, if dst == 2 { 0.0 } else { x as f32 * 0.37 - 0.5 }];
+    let mut both = DestAssign::<2>::new(&g, 0, false);
+    let mut apart = [DestAssign::<1>::new(&g, 0, false), DestAssign::<1>::new(&g, 0, false)];
+    for dst in 0..sk.s {
+        let st = sk.strategy(sk.slot[dst] as usize);
+        let on = |f: [f32; 2], x: usize| if x == dst { [0.0; 2] } else { f };
+        assert!(both.take(dst, |x| on(plain(x, dst), x)) | both.take_entry(dst, |x| on(planned(x, dst), x)));
+        both.walk(&g, dst, st, None);
+        for (i, a) in apart.iter_mut().enumerate() {
+            a.take(dst, |x| [on(plain(x, dst), x)[i]]);
+            a.take_entry(dst, |x| [on(planned(x, dst), x)[i]]);
+            a.walk(&g, dst, st, None);
+        }
+    }
+    for (l, a) in both.l.iter().zip(&apart) {
+        let [a] = &a.l;
+        for (x, y) in [(&l.seg, &a.seg), (&l.board, &a.board), (&l.alight, &a.alight), (&l.rn_board, &a.rn_board), (&l.rn_alight, &a.rn_alight), (&l.entry, &a.entry), (&l.exit, &a.exit)] {
+            assert!(x.iter().any(|v| *v != 0.0) && x == y, "{x:?} {y:?}");
+        }
+        assert_eq!(l.pax_min, a.pax_min);
+    }
 }
 
 /// T-1281: a change through a passage walks the straight line at 2 m/s; between other stations
@@ -2760,17 +2793,12 @@ fn mixed_zones() {
 
 /// T-1091: the flat near end weighs a job in the home square as one in the next square and
 /// leaves pairs 2 km apart and more as they were; a block's pairs take the mean over its
-/// squares of the flat curve; the US curve and Japanese packs take none; a pack solved with it keeps fewer
-/// commutes at home and opens from its factors only for the same flat near end.
+/// squares of the flat curve; a pack solved with it keeps fewer commutes at home and opens from
+/// its factors only for the same flat near end.
 #[test]
 fn flat_near_end() {
     let (mut city, z0, z) = mixed_city();
-    assert_eq!(flat_near_km(US_DECAY_KM, US_DECAY_POW, "US"), 0.0);
-    assert_eq!(flat_near_km(80.0, 1.8, "KR"), FLAT_NEAR_KM);
-    assert_eq!(flat_near_km(10.0, 1.0, "FR"), FLAT_NEAR_KM);
-    // T-5548 B: none on any Japanese pack, whatever its curve
-    assert_eq!((flat_near_km(10.0, 1.0, "JP"), flat_near_km(80.0, 2.2, "jp")), (0.0, 0.0));
-    let c = Curve { km: 16.0, pow: 1.4, flat_km: FLAT_NEAR_KM };
+    let c = Curve { km: 16.0, pow: 1.4, flat_km: 2.0 };
     let c0 = Curve { flat_km: 0.0, ..c };
     let (f, d) = decay_table(z0.w, z0.h, z0.zone_m, c);
     let (f0, _) = decay_table(z0.w, z0.h, z0.zone_m, c0);
@@ -3054,8 +3082,8 @@ fn trip_limit_agrees_in_choice_income_and_routes() {
             let zones = if zoned {
                 FareZones { st: vec![257, 258, 257, 258], off: vec![0, 2], min: vec![base + 1., base + 3.], ..Default::default() }
             } else { FareZones::default() };
-            crate::demand::api::put_fares(&mut g, &[0., base, 5., base + 1., 45., base + 4.], &zones,
-                &km, &mul, &mul, &[1., 2., 2., 1.], base * w, 0.2 * w, w, None);
+            crate::demand::api::FareInputs { per_km: 0.2 * w, km: km.to_vec(), mul: mul.clone(), base_mul: mul, base_at: vec![1., 2., 2., 1.], zones, curve: vec![0., base, 5., base + 1., 45., base + 4.], limit: None }
+                .put(&mut g, &Params { fare_min: base * w, ..p.clone() });
             set_crowding(&mut g, &[1.; 10]);
             let off = skims(&g, &p);
             g.fare_curve.limit = Some((500. * w, 5. * w));
@@ -3096,7 +3124,8 @@ fn trip_limit_agrees_in_choice_income_and_routes() {
     }
     let mut g = build_graph(&net, &p);
     let mul: Vec<f32> = g.rn_line.iter().map(|&l| l as f32).collect();
-    crate::demand::api::put_fares(&mut g, &[], &FareZones::default(), &km, &mul, &mul, &[], 800. * w, w, w, Some((500., 5.)));
+    crate::demand::api::FareInputs { per_km: w, km: km.to_vec(), mul: mul.clone(), base_mul: mul, limit: Some((500., 5.)), ..Default::default() }
+        .put(&mut g, &Params { fare_min: 800. * w, ..p.clone() });
     set_crowding(&mut g, &[1.; 10]);
     let l = assign(&g, &skims(&g, &p), &[1.; 16]);
     assert!(l.rn_fare_x.iter().all(|x| x.is_finite()));

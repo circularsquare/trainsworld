@@ -9,7 +9,8 @@ use super::lines::HopWay;
 use super::*;
 use crate::track::compile::TrackId;
 use crate::track::complexes::ComplexesOnce;
-use crate::track::net::{path_dir, CycleInput, Reach};
+use crate::track::cross;
+use crate::track::net::{path_dir, path_edge, path_key, CycleInput, Reach, View};
 use crate::track::params::LEVEL_H;
 use crate::track::runs::{autofill_in, departing, exact_closed, PathHint, Runs};
 
@@ -246,10 +247,9 @@ fn build_side_pieces(net: &Network, tracks: &[TrackId]) -> Vec<SidePiece> {
     by_edge
         .into_iter()
         .map(|(edge, keys)| {
-            let a = net.edge_a[edge as usize] as usize;
-            let b = net.edge_b[edge as usize] as usize;
+            let [a, b] = [0, 1].map(|w| net.line_end(edge, w)).map(|(x, y)| [x, y]);
             let plen = net.edge_pieces(edge).iter().map(|p| p.plen).sum();
-            SidePiece { edge, a: [net.node_x[a], net.node_y[a]], b: [net.node_x[b], net.node_y[b]], plen, keys }
+            SidePiece { edge, a, b, plen, keys }
         })
         .collect()
 }
@@ -305,8 +305,8 @@ fn collect_side_ends(parts: &Parts, ids: &[u32], from_b: bool, loose_only: bool,
     }
 }
 
-fn nearest_on(net: &Network, parts: &Parts, target_ids: &[u32], x: f64, y: f64, cap: f64, pad: f64) -> Option<([f64; 2], f64)> {
-    let mut best: Option<([f64; 2], f64)> = None;
+fn nearest_on(net: &Network, parts: &Parts, target_ids: &[u32], x: f64, y: f64, cap: f64, pad: f64) -> Option<([f64; 2], f64, u32, f64)> {
+    let mut best: Option<([f64; 2], f64, u32, f64)> = None;
     let mut lim = cap;
     for &id in target_ids {
         for sp in parts.side_pieces_of(id) {
@@ -320,7 +320,7 @@ fn nearest_on(net: &Network, parts: &Parts, target_ids: &[u32], x: f64, y: f64, 
                 let d = (pt[0] - x).hypot(pt[1] - y);
                 if d < lim {
                     lim = d;
-                    best = Some(([pt[0], pt[1]], d));
+                    best = Some(([pt[0], pt[1]], d, sp.edge, s));
                 }
             }
         }
@@ -340,6 +340,9 @@ struct Best {
     score: f64,
     extra: f64,
     node: u32,
+    from_b: bool,
+    other_edge: u32,
+    other_s: f64,
     pt_a: [f64; 2],
     pt_b: [f64; 2],
 }
@@ -458,7 +461,7 @@ impl TrackApi {
             }
             let cap = if min_score.is_finite() { (min_score + TIE_M + 1e-6 - c.lb) * k0 } else { f64::INFINITY };
             let target = if c.from_b { &parts_a } else { &parts_b };
-            let Some((other, d)) = nearest_on(net, parts, target, c.pt[0], c.pt[1], cap, pad) else {
+            let Some((other, d, other_edge, other_s)) = nearest_on(net, parts, target, c.pt[0], c.pt[1], cap, pad) else {
                 continue;
             };
             let (pt_a, pt_b) = if c.from_b { (other, c.pt) } else { (c.pt, other) };
@@ -470,7 +473,7 @@ impl TrackApi {
                 near_best.retain(|b| b.score <= min_score + TIE_M);
             }
             if score <= min_score + TIE_M {
-                near_best.push(Best { score, extra, node: c.node, pt_a, pt_b });
+                near_best.push(Best { score, extra, node: c.node, from_b: c.from_b, other_edge, other_s, pt_a, pt_b });
             }
         }
 
@@ -480,6 +483,56 @@ impl TrackApi {
         else {
             return PairGap::Unnamed;
         };
+
+        let other_pt = if b.from_b { b.pt_a } else { b.pt_b };
+        let own_target = if b.from_b { &parts_b } else { &parts_a };
+        if let Some((_, _, own_edge, own_s)) = nearest_on(net, parts, own_target, other_pt[0], other_pt[1], f64::INFINITY, pad) {
+            let (edge_a, s_a, edge_b, s_b) = if b.from_b {
+                (b.other_edge, b.other_s, own_edge, own_s)
+            } else {
+                (own_edge, own_s, b.other_edge, b.other_s)
+            };
+            let p = net.edge_pieces(edge_a);
+            let q = net.edge_pieces(edge_b);
+            let moved = cross::same_copy(p, q);
+            let q_same = moved.as_deref().unwrap_or(q);
+            let mut hits = vec![];
+            cross::intersect_alignments(p, q_same, false, &mut hits);
+            hits.sort_by(|&(sa, ta, _), &(sb, tb, _)| {
+                ((sa - s_a).abs() + (ta - s_b).abs())
+                    .total_cmp(&((sb - s_a).abs() + (tb - s_b).abs()))
+                    .then_with(|| sa.total_cmp(&sb))
+                    .then_with(|| ta.total_cmp(&tb))
+            });
+            let sep = |sa: f64, sb: f64| {
+                let (xa, ya, _) = geom::pos_at(p, sa);
+                let (xb, yb, _) = geom::pos_at(q_same, sb);
+                (xa - xb).hypot(ya - yb)
+            };
+            let d0 = sep(s_a, s_b);
+            for &(sx, tx, _) in &hits {
+                let mut prev = d0;
+                let mut closer = true;
+                for frac in [0.25, 0.5, 0.75] {
+                    let d = sep(s_a + frac * (sx - s_a), s_b + frac * (tx - s_b));
+                    if d > prev + 1e-9 {
+                        closer = false;
+                        break;
+                    }
+                    prev = d;
+                }
+                if !closer {
+                    continue;
+                }
+                let (hx, hy, _) = geom::pos_at(p, sx);
+                let x_pt = [hx, hy];
+                let extra = (dist(pa, x_pt) + dist(x_pt, pb) - direct).max(0.0);
+                if 0.5 * extra <= 2.0 * b.score {
+                    return PairGap::Gap(0.0, x_pt, x_pt);
+                }
+            }
+        }
+
         let k_gap = net.k_at(0.5 * (b.pt_a[1] + b.pt_b[1]));
         let metres = (b.pt_a[0] - b.pt_b[0]).hypot(b.pt_a[1] - b.pt_b[1]) / k_gap;
         PairGap::Gap(metres, b.pt_a, b.pt_b)
@@ -540,6 +593,22 @@ impl TrackApi {
         let view = from.see_stops(net, &Runs::default(), first, net.line_vias(line));
         let runs = autofill_in(net, net.line_runs(line), first, self.line_one_way(line), PathHint::Search(view), cx);
         Some((runs, net.stops_tram(first)))
+    }
+
+    /// The stops of the hop an opposed joint alone keeps `line` from running over `runs` (`line_runs_for`), and where the
+    /// rails meet. For a refused `station`, only a hop that touches it: any other the line already has.
+    fn opposed_place(&self, line: u32, station: u32, runs: &Runs) -> Option<(u32, u32, [f64; 2])> {
+        let net = &self.w.net;
+        let from = net.edit_from(line);
+        let view = if station == u32::MAX { View::of_built(net.line_constructed(line)).into() } else { from.see_stops(net, runs, &[], net.line_vias(line)) };
+        let joint = CycleInput::opposed_joint(net, line, runs, view)?;
+        let (a, b) = (runs[joint.run][joint.stop].serves, runs[joint.run][joint.stop + 1].serves);
+        if station != u32::MAX && a != station && b != station {
+            return None;
+        }
+        let (lo, hi) = net.path_window(joint.into)?;
+        let pt = net.rail(path_edge(joint.into), path_key(joint.into)).point(if path_dir(joint.into) == 0 { hi } else { lo });
+        Some((a, b, [pt[0], pt[1]]))
     }
 
     /// Walk straight on from track `start` out of end `start_w` along joined non-crossover tracks until reaching a loose
@@ -617,7 +686,7 @@ impl TrackApi {
         let pt_a = [x, y];
         let h_me = head_in(net, e, w);
         let off_me = rail_me.off_at(s_me);
-        let side_me = if w == 0 { off_me } else { -off_me };
+        let side_me = net.place_past(node, e << 1 | w as u32, off_me);
 
         // Same joint: a free end of another piece at this node facing us within `JOINT_SIDE_M`.
         let mut best_joint: Option<(f64, [f64; 2])> = None;
@@ -637,7 +706,7 @@ impl TrackApi {
                 }
                 let rail_o = net.rail(oe, net.track(ot).key);
                 let off_o = rail_o.off_at(s_o);
-                let side_o = if ov == 0 { off_o } else { -off_o };
+                let side_o = net.place_past(node, c, off_o);
                 let g = (side_me + side_o).abs();
                 if g <= JOINT_SIDE_M && best_joint.is_none_or(|(bg, _)| g < bg) {
                     let p = rail_o.point(s_o);
@@ -864,6 +933,8 @@ impl TrackApi {
     /// - `stations[k]` is the refused station node id for `lines[k]`, or `u32::MAX` for the line as it stands.
     /// - `reason`: `1` = missing track (gap), `2` = one-way track running the wrong way, `3` = can't turn back,
     ///   `4` = gap bypassed by an automatic crossover, `5` = gap bypassed by a reversal, `6` = no route.
+    /// - Reason 2 marks the joint where opposite directions meet when that alone stops the line (`CycleInput::opposed_joint`),
+    ///   with the hop it stops; else the middle of the first track of a hop that runs the wrong way.
     /// - `from`, `to`: station node ids (`RunStop::serves`) in travel order (swapped on the return run; equal for reason 3).
     /// - `metres`: straight-line ground metres between point a and point b (`k_at` at the gap); `0` for reasons 2, 3 and 6.
     /// - `lon a, lat a` is on `from`'s side (or the loose end for reasons 4-5, or `from` for reason 6);
@@ -909,10 +980,12 @@ impl TrackApi {
                         PairGap::Joined => {
                             let end_xo = open && i == 0 && self.turnbacks_enabled();
                             if let HopWay::Against(tk) = self.hop_way(runs[r][i].node, runs[r][i + 1].node, tram, end_xo) {
-                                let tr = net.track(tk);
-                                let pt = net.rail(tr.piece, tr.key).point(0.5 * net.edge_len[tr.piece as usize]);
-                                let pt = [pt[0], pt[1]];
-                                push(line, REASON_ONE_WAY, runs[r][i].serves, runs[r][i + 1].serves, 0.0, pt, pt);
+                                let (from, to, pt) = self.opposed_place(line, station, &runs).unwrap_or_else(|| {
+                                    let tr = net.track(tk);
+                                    let pt = net.rail(tr.piece, tr.key).point(0.5 * net.edge_len[tr.piece as usize]);
+                                    (runs[r][i].serves, runs[r][i + 1].serves, [pt[0], pt[1]])
+                                });
+                                push(line, REASON_ONE_WAY, from, to, 0.0, pt, pt);
                                 found = true;
                                 break 'line;
                             }
@@ -921,10 +994,15 @@ impl TrackApi {
                     }
                 }
             }
-            if !found && station == u32::MAX {
+            if found {
+                continue;
+            }
+            if let Some((from, to, pt)) = self.opposed_place(line, station, &runs) {
+                push(line, REASON_ONE_WAY, from, to, 0.0, pt, pt);
+            } else if station == u32::MAX {
                 if let Some((stop, pt)) = self.turn_place(line, &runs) {
                     push(line, REASON_NO_TURN, stop, stop, 0.0, pt, pt);
-                } else if let Some(Reach::Fails { run, stop, next, turn }) = CycleInput::reach(net, line, crate::track::net::View::of_built(net.line_constructed(line))) {
+                } else if let Some(Reach::Fails { run, stop, next, turn }) = CycleInput::reach(net, line, View::of_built(net.line_constructed(line))) {
                     let a = runs[run][stop];
                     let b = runs[run][next];
                     if net.node_ok(a.node) && net.node_ok(b.node) {

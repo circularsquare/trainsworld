@@ -19,7 +19,7 @@ import { membersOf } from "../game/complexes";
 import { demandView } from "../game/demand";
 import { exact, forecast } from "../game/format";
 import type { LineInput, WorldView } from "../game/types";
-import { nameBeforeNoun, vehicleCars, vehicleOf } from "../game/vehicle";
+import { nameBeforeNoun, stationVehicle, vehicleCars, vehicleOf } from "../game/vehicle";
 import { hasUpgrade, UPGRADE, UPGRADE_TEXT } from "../game/upgrades";
 import { display, purposeFilter, shownDayPhrase } from "../game/ui";
 import { tripAt } from "./networkEval";
@@ -27,24 +27,38 @@ import type { Overlay } from "./overlay";
 import { circleColour, circleColours, circleList, stationCircles, type Circle } from "./stationCircles";
 import { factRow, lineBullet, lineBullets } from "./trackTagRows";
 import { shapeOf } from "../game/lineShapeState";
-import { linesAtMap } from "../game/world";
+import { linesAtMap, world } from "../game/world";
+import { linesCalculating, pendingLabel } from "../game/lineFigures";
 import { headingOnScreen } from "./stopHeading";
 import { profileRun } from "./profiles";
 
 /** A line of a tag: plain text, or a row built as DOM. */
 export type TipLine = string | HTMLElement;
 
+export function withPending(rows: TipLine[], lines: readonly LineInput[]): TipLine[] {
+  const calculating = linesCalculating.peek();
+  if (!calculating.size || rows.includes(t("trackHover.calculating"))) return rows;
+  for (const l of lines) {
+    const kind = calculating.get(l.id);
+    if (kind) return [Object.assign(document.createElement("div"), { className: "muted", textContent: pendingLabel(kind) }), ...rows];
+  }
+  return rows;
+}
+
 /** A ridership circle's riders (T-482, T-722, T-1448), as the station ridership choice counts: under
  * Total its entries and transfers apart, each after a dot in its end colour, and the total after a
  * dot in the circle's own, between them (T-1531). The circles count every
  * purpose, whatever the purpose filter says. */
-function circleLines(c: Pick<Circle, "riders" | "transfers">): TipLine[] {
+function circleLines(c: Pick<Circle, "station" | "riders" | "transfers">): TipLine[] {
   const m = display.peek().stationUse, day = shownDayPhrase.peek(), col = circleColours();
   const out: TipLine[] = m === "total"
     ? [part(circleColour(c.transfers / c.riders, col), t("networkTips.riders", { n: forecast(c.riders), when: day })), part(col.entries, t("networkTips.entries", { n: forecast(c.riders - c.transfers) })), part(col.transfers, t("networkTips.transfers", { n: forecast(c.transfers) }))]
     : [part(m === "origins" ? col.entries : col.transfers, t("networkTips.use", { mode: m, n: forecast(c.riders), when: day }))];
   if (purposeFilter.peek() !== "all") out.push(t("networkTips.allPurposes"));
-  return out;
+  const w = world.peek();
+  if (!w || !linesCalculating.peek().size) return out;
+  const at = linesAtMap(w);
+  return withPending(out, membersOf(complexes.peek(), c.station).flatMap((id) => at.get(id) ?? []));
 }
 
 /** A tag row: a dot in a circle's colour, then its count. */
@@ -77,8 +91,6 @@ export function trainTip(ov: Overlay, w: WorldView, line: string, profile: numbe
   // the guard holds behind its timetable (T-1965)
   const at = tripAt(net, profile, dep + r.tripLag(i), clock.now(), i >= 0 && r.board && r.tripEnds ? r.tripEnds[i] + r.tripsEpoch : -Infinity);
   if (!at || !st) return [name];
-  const dv = demandView.peek();
-  if (!dv) return [name, t("networkTips.calculating")];
   const run = profileRun(profile);
   const stopS = st.stopS[run] ?? [];
   const n = stopS.length;
@@ -90,7 +102,7 @@ export function trainTip(ov: Overlay, w: WorldView, line: string, profile: numbe
   const { crush } = capacity(vehicleCars(st));
   // full: drawn with a red edge (T-207)
   // T-324: a new or changed line's first figures, from an estimate the solve is still refining
-  const est = !!dv.lines.get(l.id)?.estimate;
+  const est = !!demandView.peek()?.lines.get(l.id)?.estimate;
   if (own !== null) return [name, t("networkTips.onBoard", { n: exact(own), cap: exact(crush), full: own >= crush - 0.5, est })];
   // no account for this train yet (its line's stops just changed): no gauge either, and no
   // forecast average in its place (T-230, Anita)
@@ -115,12 +127,12 @@ function waitRow(bullet: HTMLElement | null, label: string, count: string, full:
 function crowdLines(ov: Overlay, w: WorldView, id: string, i: number): TipLine[] {
   const r = ov.renderer, b = r.board;
   if (!b || !r.crowds.shown) return [];
+  const vehicle = stationVehicle(w.save.stations.find((x) => x.id === id));
   // zoomed out, the dot's pie (T-228, T-553): everyone waiting at it and its fullest platform
   const dot = r.dotCrowd(i);
   if (dot) {
-    const tram = !!w.save.stations.find((x) => x.id === id)?.tram;
-    if (dot.waiting < 1) return [t("networkTips.nobody", { tram })];
-    const fullest = dot.share >= 1 ? t("networkTips.fullestFull", { tram }) : t("networkTips.fullestPct", { share: tNumber(Math.round(dot.share * 100)), tram });
+    if (dot.waiting < 1) return [t("networkTips.nobody", { vehicle })];
+    const fullest = dot.share >= 1 ? t("networkTips.fullestFull", { vehicle }) : t("networkTips.fullestPct", { share: tNumber(Math.round(dot.share * 100)), vehicle });
     return [waitRow(null, "", t("networkTips.waiting", { n: exact(dot.waiting) }), dot.share >= 1), fullest];
   }
   const node = Number(id), now = clock.now() - r.tripsEpoch;
@@ -137,7 +149,7 @@ function crowdLines(ov: Overlay, w: WorldView, id: string, i: number): TipLine[]
     const to = names.get(stops[stops.length - 1]) ?? "";
     out.push(waitRow(lineBullet(l, true), to ? t("networkTips.toStation", { name: to }) : t("networkTips.toEnd"), t("networkTips.waiting", { n: exact(waiting) }),(r.queueShare(q) ?? 0) >= 1));
   }
-  return out.length ? out : [t("networkTips.nobody", { tram: !!w.save.stations.find((x) => x.id === id)?.tram })];
+  return out.length ? out : [t("networkTips.nobody", { vehicle })];
 }
 
 /** T-3111: the screen angle (degrees clockwise from right) the trains of line `l` head in at station `id`,

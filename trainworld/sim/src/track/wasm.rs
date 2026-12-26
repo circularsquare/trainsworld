@@ -17,14 +17,14 @@ use super::ends::LaidEnds;
 use super::cost::{BlockIndex, ClassGrid, GeoMask, MaskSet, NoWater, RunMask, TransformedMask, UnionMask, WaterMask, WorldWater};
 use super::frame::FrameKind;
 use super::geom::{self, design_radii, GeomIssue, Lv, Pi, Ramps};
-use super::net::{app_path, path_edge, CrossKind, Bundle, EdgeData, GroupLook, Issue, Join, Tracks, OuterGroup, LineData, LoopKind, Network, NodeData, StationData, StopRules, Weekend, Where, CUT_ROOM, SPLIT_ROOM};
+use super::net::{app_path, path_edge, CrossKind, Bundle, EdgeData, EndShift, GroupLook, Issue, Join, Tracks, OuterGroup, LineData, LoopKind, Network, NodeData, RailEnd, StationData, StopRules, Weekend, Where, CUT_ROOM, SPLIT_ROOM};
 use super::params::*;
 use super::profile;
 use super::roads::{self, RoadTile, Roads};
 use super::save;
 use super::streets::StreetGrid;
 use super::throat::Fit;
-use super::world::join::{concat_part_pis, vertices_of};
+use super::world::join::{concat_part_pis, line_beside, vertices_of};
 use super::world::{auto_trains, ChargeError, EditResult, KeptTrial, Local, Op, TrackWorld};
 use std::collections::{HashMap, HashSet};
 use std::f64::consts::PI;
@@ -94,6 +94,7 @@ pub struct TrackApi {
     /// T-5049 / T-5120: auto-build crossovers during Edit stops (temporary blueprints until `finalize_line_crossovers`),
     /// ON by default in tests too so they route as the game does; tests of bare routing call `set_auto_crossovers(false)`.
     pub(super) auto_crossovers: bool,
+    quad_by_direction: bool,
     /// T-4798: auto-laid turnback crossovers keyed by `(edge_id, single_end_id_0)` (end ids are never
     /// reused), holding any buffer-stop track ways and station pin changed when laid so cleanup restores them and
     /// never deletes a player-drawn two-way crossover.
@@ -186,9 +187,6 @@ pub struct TrackApi {
     pick_at: [Option<TrackPick>; 2],
     #[cfg(test)]
     test_join: Option<[f64; 4]>,
-    /// T-6452: start and end offsets (m left of the centre line looking from the start) of the last route, for preview
-    /// vertices (`verts`) to sit on the drawn line.
-    route_shift: [f64; 2],
     route_pieces: Vec<u32>,
     route_ways: Vec<u8>,
     /// T-6080: per-slot effective ways (1/2/3, left to right in drawing order) of the last route preview (`route_slot_ways`).
@@ -261,8 +259,6 @@ pub struct TrackApi {
     edit_at: f64,
     /// Pieces the last batch level change left out (T-815).
     skipped: u32,
-    /// T-4608: the last pick's cuts (`last_cuts`) and the pieces it came to (`last_cut_pick`), `rebuild::windows`.
-    cuts: (Vec<f64>, Vec<u32>),
     /// What the last `link_stations` paid, US$M (T-1281).
     link_charge: f64,
     /// The node of the port the last `add_port` added (T-2193), `u32::MAX` if refused.
@@ -271,9 +267,6 @@ pub struct TrackApi {
     last_brt_station: u32,
     /// T-4080: the kept stop the last `name_keep` or `connect_keep` left (`last_keep`).
     last_keep: u32,
-    /// T-2669: per line id, its running cost over the world price list (its countries' prices,
-    /// `set_line_run_factors`); 1 for a line not listed. Never saved: the app sends it.
-    run_factor: Vec<f64>,
     /// T-3647: the save level of the game the next `load` opens (`set_load_level`), else this build's.
     load_level: u32,
     /// What the last `load`'s one-time cycle mend did (`mend.rs`).
@@ -304,13 +297,14 @@ thread_local! {
 #[wasm_bindgen(start)]
 fn start() {
     std::panic::set_hook(Box::new(|info| {
+        crate::heap::clear_failed_alloc();
         let text = info.to_string();
         LAST_PANIC.with(|p| if let Ok(mut p) = p.try_borrow_mut() { *p = text; });
     }));
 }
 
-/// T-2820: the last panic's message, empty if none. Borrows no exported object, so it can be called
-/// after a panic has left a `TrackApi` unusable.
+/// T-2820: the last panic's message, empty if none (a failed allocation leaves none: `heap::failed_alloc`). Borrows no
+/// exported object, so it can be called after a panic has left a `TrackApi` unusable.
 #[cfg(all(target_arch = "wasm32", not(feature = "demand")))]
 #[wasm_bindgen]
 pub fn last_panic() -> String {
@@ -374,9 +368,19 @@ impl TrackApi {
         panic!("a test panic (T-1007)");
     }
 
+    /// The dev probe for a full memory: two blocks of the largest size there is never fit in WASM's 4 GB beside
+    /// anything else.
+    pub fn debug_fill_memory(&mut self) {
+        for _ in 0..2 {
+            std::mem::forget(std::hint::black_box(Vec::<u8>::with_capacity(isize::MAX as usize)));
+        }
+    }
+
     /// An empty network for a city: its origin and running side (right in the US).
     #[wasm_bindgen(constructor)]
     pub fn new(origin_lon: f64, origin_lat: f64, right_hand: bool) -> TrackApi {
+        #[cfg(all(target_arch = "wasm32", not(feature = "demand")))]
+        crate::heap::clear_failed_alloc();
         TrackApi {
             w: TrackWorld::new(Network::new(origin_lon, origin_lat, right_hand)),
             last: None,
@@ -405,6 +409,7 @@ impl TrackApi {
             #[cfg(test)]
             auto_turnbacks: true,
             auto_crossovers: true,
+            quad_by_direction: false,
             placed_turnbacks: HashMap::new(),
             crossover_offer: None,
             dry: None,
@@ -441,7 +446,6 @@ impl TrackApi {
             pick_at: [None; 2],
             #[cfg(test)]
             test_join: None,
-            route_shift: [0.0; 2],
             route_pieces: vec![],
             route_ways: vec![],
             route_slot_ways: vec![],
@@ -477,12 +481,10 @@ impl TrackApi {
             lead: 0.0,
             edit_at: f64::NAN,
             skipped: 0,
-            cuts: (vec![], vec![]),
             link_charge: 0.0,
             last_port: u32::MAX,
             last_brt_station: u32::MAX,
             last_keep: u32::MAX,
-            run_factor: vec![],
             load_level: save::LEVEL,
             mend: Default::default(),
             bind_new: true,
@@ -511,9 +513,11 @@ mod world_data;
 mod route_search;
 pub(super) mod order_table;
 mod stroke;
+mod stroke_fit;
 mod money;
 mod edits;
 mod draw;
+mod end_join;
 mod route;
 mod bridges;
 mod stations;
@@ -523,8 +527,9 @@ mod flyover;
 use draw::Ramp;
 use money::{
     bus_upkeep_with, cars_needed, edge_upkeep, fleet_kind,
-    port_upkeep, station_upkeep, trains_to_buy, upkept_port, upkept_station, FLEET_ROWS, FLEETS,
+    port_upkeep, station_upkeep, trains_to_buy, upkept_port, upkept_station, FLEETS,
 };
+pub(crate) use money::FLEET_ROWS;
 use route_search::*;
 #[cfg(test)]
 use saves::ERAS_TAG;
@@ -556,12 +561,14 @@ pub use snapshot::LINE_INFO_STRIDE;
 mod runrows;
 mod demand;
 mod stopchip;
+mod stop_places;
 mod platpic;
 mod joins;
 mod service;
 mod upgrades;
 mod related;
 mod move_plan;
+mod move_draw;
 #[cfg(test)]
 mod clicked_tests;
 #[cfg(test)]
@@ -586,7 +593,7 @@ mod kept;
 mod copy;
 mod trip_memo;
 pub(super) mod platforms;
-mod vias;
+pub(super) mod vias;
 mod reach;
 #[cfg(test)] mod reach_tests;
 mod places;
@@ -611,7 +618,6 @@ fn issue_kind(net: &Network, i: &Issue) -> String {
         Issue::OneTrackStop { line, .. } => format!("OneTrackStop:{line}"),
         Issue::JoinsOwnOnly { kind, .. } => format!("JoinsOwnOnly:{kind:?}"),
         Issue::KeepsKind { kind, .. } => format!("KeepsKind:{kind:?}"),
-        Issue::NoSingle { why, .. } => format!("NoSingle:{why}"),
         Issue::AddTrack { why, .. } => format!("AddTrack:{why}"),
         Issue::NoRoomToSpread { split: true, .. } => "NoRoomToSpread:Split".into(),
         // T-6067: what the platform meets, the node it meets it at (-1 for none), and m of room (-1: moving fits)
@@ -670,7 +676,7 @@ impl TrackApi {
         if self.w.net.edge_ok(id) && self.w.net.edge_built[id as usize] {
             return self.refuse(Issue::NoSuchEdge { edge: id });
         }
-        self.run(Op::Batch(Op::lay(id, EdgeData { a, b, tracks: Tracks::new(tracks), pis: pis_from(pis), built: false, off: false, kind: TrackKind::Regular, sep: false, day: 0, limit: 0, ramp: 0, bundle: Default::default() }).to_vec()))
+        self.run(Op::Batch(Op::lay(id, EdgeData { a, b, tracks: Tracks::new(tracks), pis: pis_from(pis), built: false, off: false, kind: TrackKind::Regular, sep: false, day: 0, limit: 0, ramp: 0, bundle: Default::default(), shift: Default::default() }).to_vec()))
     }
     pub fn set_station(&mut self, node: u32, platform: u16, name: String) -> u32 {
         self.run(Op::Station { node, data: Some(StationData { platform, name, named: false, built: false, off: false, upgrades: 0, berth: None, day: 0, one: 0, fare: 0, own: String::new(), road: None, at: Default::default(), id: None }) })

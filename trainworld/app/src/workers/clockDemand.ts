@@ -1,6 +1,7 @@
 // Boarding and the hour's trips, and the snapshot demand runs on (T-2374).
 
 import { TrackApi } from "../wasm/track/sim"; // the track model only (T-051)
+import { asProfileMeta } from "../map/profiles";
 import { mercK } from "../game/frame";
 import { PERIODS } from "../game/periods";
 import { headwaysFor, headwaysIn } from "../game/newLine";
@@ -24,6 +25,7 @@ import { gameNow, moneyNow, shapeHour, todayState } from "./clockMoney";
 import { dayEntry, hourEntry, regionEntries } from "./ledgerStore";
 import { quiet } from "./clockPanic";
 import { postCfg } from "./clockPost";
+import { inactiveAt, inactiveCities } from "../game/inactiveCities";
 import { city, cs, heldCharges, lapped, ledgerDay, packLngLat, send, SNAPSHOT_DEBOUNCE_MS, syncHolidays } from "./clockState";
 import { LINE_COL, LINE_INFO_STRIDE, NODE_COL, NODE_INFO_STRIDE } from "./infoRows";
 import { sameNumbers } from "../same";
@@ -251,7 +253,7 @@ function bayTimes() {
     const bad = [...termEnds.keys()].filter((l) => !sameNumbers(a.line_phases(l), tables(l)));
     if (bad.length) console.error(`T-4149 check: the kept phase tables of lines ${bad.slice(0, 8).join(", ")} differ from the model's`);
   }
-  const out = profileTimes(a.profile_meta(), termEnds.keys(), tables);
+  const out = profileTimes(asProfileMeta(a.profile_meta()), termEnds.keys(), tables);
   cs.timing.bays = (cs.timing.bays ?? 0) + performance.now() - t0;
   return out;
 }
@@ -403,8 +405,7 @@ export function keptStops(a: TrackApi): KeepInput[] {
   return list;
 }
 export const forgetKeeps = () => { keepsRead = null; nodeArr = null; };
-/** T-3793: an edit that changes only what a station or line is called (asked before it is applied): no train's run
- * changes, and the network drawn has no names in it. T-4147: and a new line with no stops. */
+/** Names, badges and colours change no train's run. The edit word carries the only change to the drawn network. */
 export function nameOnly(op: EditOp): boolean {
   const t = TRAITS[op.op].nameOnly;
   return t === "when" ? nameOnlyWhen(op) : !!t;
@@ -417,7 +418,6 @@ function nameOnlyWhen(op: EditOp): boolean {
     case "stationProps": return op.platform === stateRows.nodeRow(op.node)?.platform;
     // T-4147: a line with no stops draws nothing and carries no train, so its list entry needs only the rows
     case "addLine": return op.stops.length === 0;
-    case "lineLook": return op.colour === undefined && op.letter === undefined;
     default: return false;
   }
 }
@@ -432,8 +432,10 @@ export function buildSnapshot(): NetworkSnapshot {
   for (let k = 0; k + 1 < zl.length; k += 2) fz.set(zl[k], zl[k + 1]);
   // T-3962: the rows are the stop nodes of the constructed stations, each with its complex among them (T-161: a
   // blueprint platform carries nobody, so it joins nothing), from the track model's one rule
-  const rows = a.demand_stations();
+  const rows = a.demand_stations(), paused = inactiveCities().length > 0;
   for (let i = 0; i < rows.length; i += DEMAND_ROW) {
+    // T-7505: a station in an inactive city takes no trips, and the passages and complexes below leave it out with it
+    if (paused && inactiveAt(...packLngLat(rows[i + 1], rows[i + 2]))) continue;
     const id = rows[i], u = ups.get(id), z = fz.get(id);
     // T-4041: a tram stop on street track (`TrackKind::StreetTram`) at ground
     const street = rows[i + 3] === 0 && a.node_kind(id) === 2;
@@ -677,8 +679,8 @@ export function busRow(a: TrackApi, id: number, nodes: ClockNode[]): ClockBus {
   // T-3944: the lanes' runs with their points as longitude, latitude
   const marks = a.bus_lane_marks(id), lanes: number[] = [];
   for (let k = 0; k + 1 < marks.length; k += 2 + 2 * marks[k + 1]) lanes.push(marks[k], marks[k + 1], ...ll(Array.from(marks.subarray(k + 2, k + 2 + 2 * marks[k + 1]))));
-  const [buswayM = 0, plannedBuswayM = 0, ...busways] = a.bus_busways(id);
-  return { built: r[0] === 1, route, kinds, roadM: a.bus_road_m(id), stops, street, spacing: a.bus_spacing(id), hand, firstOff: a.bus_first_off(id), brt: a.bus_brt(id), brtBp: a.bus_brt_bp(id), lanes, townM: townM ?? 0, newM: newM ?? 0, laneM: laneM ?? 0, reach, routeLL, streetLL: ll(street), ...(a.bus_size(id) === 1 ? { size: 1 as const } : {}), ...(busways.length ? { busways, buswayM, plannedBuswayM } : {}) };
+  const [buswayM = 0, plannedBuswayM = 0, ...busways] = a.bus_busways(id), paidShare = a.bus_paid_share(id);
+  return { built: r[0] === 1, route, kinds, roadM: a.bus_road_m(id), stops, street, spacing: a.bus_spacing(id), hand, firstOff: a.bus_first_off(id), brt: a.bus_brt(id), brtBp: a.bus_brt_bp(id), lanes, townM: townM ?? 0, newM: newM ?? 0, laneM: laneM ?? 0, reach, routeLL, streetLL: ll(street), ...(a.bus_size(id) === 1 ? { size: 1 as const } : {}), ...(paidShare !== 1 ? { paidShare } : {}), ...(busways.length ? { busways, buswayM, plannedBuswayM } : {}) };
 }
 /** a bus route's longitude, latitude pairs by line, until the route changes */
 const busRouteLL = new Map<number, { route: number[]; ll: number[] }>();
@@ -705,15 +707,14 @@ function ferryRow(a: TrackApi, id: number): ClockBus {
     for (let k = 0; k + 1 < route.length; k += 2) routeLL.push(...packLngLat(route[k], route[k + 1]));
     busRouteLL.set(id, { route, ll: routeLL });
   }
-  // each port's landing is its stop (`ferry::plan`, in route order); its berth the kind 1 point
+  // each port's landing is its node (`stops` has none under two ports); its berth the kind 1 point
   const ports: FerryRow["ports"] = [];
-  const nodes = a.line_stops(id);
-  let p = 0;
+  const nodes = a.line_stops(id), ni = a.nodes_info_of(nodes);
   kinds.forEach((kd, i) => {
+    const p = ports.length;
     if (kd !== 1 || p >= nodes.length) return;
-    const node = nodes[p], s = stops[p++];
-    const berth: [number, number] = [routeLL[2 * i], routeLL[2 * i + 1]];
-    ports.push({ node, landing: s && s.id === node ? [s.lng, s.lat] : berth, berth });
+    const row = p * NODE_INFO_STRIDE;
+    ports.push({ node: nodes[p], landing: packLngLat(ni[row + NODE_COL.x], ni[row + NODE_COL.y]), berth: [routeLL[2 * i], routeLL[2 * i + 1]] });
   });
   return { built: r[0] === 1, route, kinds, roadM: a.ferry_m(id), stops, street: [], spacing: 0, hand: false, firstOff: false, brt: false, brtBp: false, lanes: [], townM: 0, newM: 0, laneM: 0, reach: [], routeLL, streetLL: [], ferry: { speeds, ports, boat: a.ferry_boat(id) as Boat } };
 }

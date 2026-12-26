@@ -305,6 +305,12 @@ fn auto_space_evens_out_lines_at_eleven_and_fourteen_minutes() {
     w.undo().unwrap();
     w.retime();
     assert!(w.svc.moves_of(b as usize).iter().all(|m| m.kind != MoveKind::Auto));
+    // (T-7738: the edit alone, with no other timing after it)
+    let auto_moves = |w: &TrackWorld| w.svc.moves_of(b as usize).iter().any(|m| m.kind == MoveKind::Auto);
+    w.apply(Op::AutoSpace { id: b, on: true }).unwrap();
+    assert!(auto_moves(&w), "on moves the trains");
+    w.undo().unwrap();
+    assert!(!auto_moves(&w), "undone puts them back");
     w.gap_on = false;
     w.retime();
     assert_eq!(stop_deps(&w, &[a, b]), before, "to the bit");
@@ -768,7 +774,7 @@ fn t7412_a_shifted_train_keeps_its_stand() {
     // move aside
     let a = headway_line(&mut w, &n, [3.0; 3]);
     let deps: Vec<u32> = (0..86400).step_by(1200).collect();
-    let daily = super::daily::DailySchedule { deps: [deps.clone(), deps], weekend: None };
+    let daily = super::daily::DailySchedule { deps: [deps.clone(), deps], ..Default::default() };
     w.apply(Op::DailySchedule { id: a, daily: Some(std::rc::Rc::new(daily)) }).unwrap();
 
     // (an hour in from each end of the day, where a train's opposite may be outside it)

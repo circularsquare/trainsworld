@@ -61,6 +61,12 @@ test('the gates refuse what a change adds to docs and process starts, not what m
   git('commit', '-qm', 'base');
   const gates = (...files) => sourceGates(dir, files.map((f) => `trainworld/${f}`), 'master', null);
   put('docs/track-rules.md', '| R1 | x | rule | | none yet |');
+  put('tools/large.py', 'x\n'.repeat(2001));
+  assert.throws(() => gates('tools/large.py'), /2000-line source limit/);
+  put('notes/change.md', '## Deletes\nnet lines: <= 0');
+  put('tools/extra.py', 'x\n');
+  assert.throws(() => sourceGates(dir, ['trainworld/tools/extra.py'], 'master',
+    { deletes: 'trainworld/notes/change.md' }), /net non-test source lines are 1/);
   const css = 'app/src/ui/panel.css';
   for (const selector of ['.sub:has(.alert-mark) > :first-child', '.a:has(.b)>*', '.a:not(:has(.b)) li:last-child']) {
     put(css, selector + ' {}');
@@ -70,9 +76,12 @@ test('the gates refuse what a change adds to docs and process starts, not what m
   assert.doesNotThrow(() => gates(css));
   const track = 'sim/src/track/x_tests.rs';
   put(track, '#[test] fn keeps_rails() {}');
-  assert.throws(() => gates(track), /New track tests no rule row names: trainworld\/sim\/src\/track\/x_tests.rs keeps_rails/);
+  assert.throws(() => gates(track), /no rule row names went from 0 to 1[\s\S]*keeps_rails\.\n/);
   put('docs/track-rules.md', '| R1 | x | rule | | `x_tests.rs` `keeps_rails` |');
-  assert.doesNotThrow(() => gates(track));
+  assert.doesNotThrow(() => gates(track, 'docs/track-rules.md'));
+  put(track, '');
+  assert.throws(() => gates(track), /symbol keeps_rails not in x_tests.rs/);
+  put(track, '#[test] fn keeps_rails() {}');
   const demand = 'sim/src/demand/x.rs';
   const added = '#[test] fn checks_fares() {}';
   put(demand, added);
@@ -119,8 +128,6 @@ test('the gates refuse what a change adds to docs and process starts, not what m
   assert.throws(() => gates('app/src/ui/bad.tsx'), /raw navigation[\s\S]*trainworld\/app\/src\/ui\/bad\.tsx[\s\S]*reloadIntoGame/);
   put('app/src/workers/clockSaves.ts', 'location.reload();\n');
   assert.doesNotThrow(() => gates('app/src/workers/clockSaves.ts'));
-  put('app/src/game/loading.ts', 'location.reload();\n');
-  assert.doesNotThrow(() => gates('app/src/game/loading.ts'));
 });
 
 test('a raw navigation counts; strings, comments and href reads do not', () => {

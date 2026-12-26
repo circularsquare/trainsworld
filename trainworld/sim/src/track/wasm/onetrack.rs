@@ -231,14 +231,16 @@ impl TrackApi {
             if pinned_ok && super::platforms::routes_simply(&d) && !d.path.is_empty() {
                 let once = net.runs_once(l, &d.stops, &d.path);
                 let back = net.line_back[l as usize].as_ref();
+                let back_path = net.back_path(l).unwrap_or_default();
                 let old_runs = d.runs.clone();
-                let next_runs = crate::track::runs::autofill_in(net, &d.runs, &d.stops, d.one_way, crate::track::runs::PathHint::Run0(&d.path), &cx);
+                let hint = crate::track::runs::PathHint::Run0(&d.path, (!back_path.is_empty() && net.path_runs(&back_path)).then_some(&back_path));
+                let next_runs = crate::track::runs::autofill_in(net, &d.runs, &d.stops, d.one_way, hint, &cx);
                 if net.check_route_with(l, &d.stops, &d.path, once, back, net.line_rules(l), &next_runs).is_ok() {
                     d.runs = next_runs;
                     d.sync_stops(net);
                     let balloon = d.balloon();
-                    let back_path = net.back_path(l).unwrap_or_default();
                     crate::track::runs::settle_auto(net, &mut d.runs, &[d.path.clone(), back_path.clone()], balloon, d.exact, &d.vias);
+                    d.sync_kept(net);
                     if !net.runs_off_path(&d.runs, [&d.path, &back_path], balloon) {
                         if d.runs != old_runs {
                             ops.push(Op::Line { id: l, data: Some(d) });
@@ -247,7 +249,7 @@ impl TrackApi {
                     }
                 }
             }
-            crate::track::runs::drop_station(&mut d.runs, d.exact, stop_valid);
+            d.drop_stops(net, |_, _, s| stop_valid(s));
             for run in &mut d.runs {
                 for rs in run.iter_mut() {
                     if rs.node == node && !rs.is_pinned() && rs.side < 2 {
@@ -286,7 +288,7 @@ impl TrackApi {
                 }
             };
             let auto_here = |s: &crate::track::runs::RunStop| s.node == node && s.pin == crate::track::runs::Pin::Auto;
-            if plan_bad && d.runs.iter().flatten().any(auto_here) && crate::track::runs::drop_station(&mut d.runs, d.exact, |s| !auto_here(s)) {
+            if plan_bad && d.runs.iter().flatten().any(auto_here) && d.drop_stops(&self.w.net, |_, _, s| !auto_here(s)) {
                 planned = self.plan_removal_ops(l, d, view);
             }
             ops.extend(planned);

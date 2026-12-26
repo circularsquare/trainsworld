@@ -1,6 +1,6 @@
 use super::*;
 
-use crate::track::wasm::test_util::{api_bare as api, free, live as live_edges, meets_of, room_kind, tool_station};
+use crate::track::wasm::test_util::{api_bare as api, free, live as live_edges, meets_of, room_kind, run_hour, tool_station};
 
 /// T-244: the corners of a stroke, and the same stroke as one edge (set directly).
 const CLICKS: [(f64, f64); 4] = [(1500.0, 300.0), (2600.0, -400.0), (4800.0, 1200.0), (6200.0, 900.0)];
@@ -141,7 +141,7 @@ mod related_tests;
 
 /// T-1382: the changes the clock worker reads its state rows again for.
 #[path = "changed_tests.rs"]
-mod changed_tests;
+pub(super) mod changed_tests;
 
 /// T-4299: the kept money against a whole rebuild after each kind of edit.
 #[path = "kept_tests.rs"]
@@ -155,8 +155,6 @@ mod station_sweep_tests;
 mod pick_removal_tests;
 #[path = "rebuild_tests.rs"]
 mod rebuild_tests;
-#[path = "double_tests.rs"]
-mod double_tests;
 #[path = "onetrack_tests.rs"]
 mod onetrack_tests;
 #[path = "passloop_tests.rs"]
@@ -221,6 +219,8 @@ mod plats_tests;
 /// T-4067: an added track connected manually.
 #[path = "connect_tests.rs"]
 mod connect_tests;
+#[path = "stroke_direct_tests.rs"]
+mod stroke_direct_tests;
 /// T-4116: panics found by replaying random edits on real saves.
 #[path = "t4116_tests.rs"]
 mod t4116_tests;
@@ -231,7 +231,7 @@ mod t4112_tests;
 #[path = "move_tests.rs"]
 mod move_tests;
 #[path = "crossover_tests.rs"]
-mod crossover_tests;
+pub(super) mod crossover_tests;
 /// T-3980: exact stops.
 #[path = "exact_tests.rs"]
 pub(super) mod exact_tests;

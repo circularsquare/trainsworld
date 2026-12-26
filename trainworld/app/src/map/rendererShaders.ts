@@ -3,7 +3,7 @@ import { PLACE_GLSL } from "./linePlace";
 // outline, trains and the position probe, with the constants they and the renderer share.
 
 import { CAR_M, CRUSH_PER_CAR, RATED_PER_CAR, SEATS_PER_CAR } from "../game/boarding";
-import { LANE_ONE, F_PAIR_XO, LOOK_SHIFT, PAIR_LOOK_GLSL, RAIL_GLSL } from "./networkTypes";
+import { FADED_ALPHA, LANE_ONE, F_PAIR_XO, LOOK_SHIFT, PAIR_LOOK_GLSL, RAIL_GLSL } from "./networkTypes";
 import { PROFIT_STOPS, rgb, SPEED_STOPS } from "../game/palette";
 import { PSI_PER_UNIT } from "./geo";
 import { ACROSS_GLSL, COUNT_RANGE, BAND_GLSL, trainBandGLSL, FIXED_PITCH, BAND_SHARE, BAND_WIDTH_GLSL, LINE_SHIFT_GLSL, RAIL_OFF_RANGE_M, TRACK_TANGENT_GLSL } from "./bandConstants";
@@ -39,7 +39,7 @@ export const SEL_STRIDE = 3 + Math.ceil(PLATFORM_POINTS / 2);
 const QV = Math.ceil(PLATFORM_POINTS / 2);
 // filled element by element: PowerVR's compiler (Pixel 10) rejects an array constructor in a
 // fragment shader, "no default precision defined for variable 'vec2[13]'" (T-952)
-const qUnpack = (p: string) => `vec2 q[${PLATFORM_POINTS}]; ${Array.from({ length: PLATFORM_POINTS }, (_, j) => `q[${j}] = ${p}${j >> 1}.${j & 1 ? "zw" : "xy"};`).join(" ")}`;
+const qFill = (at: (j: number) => string) => `vec2 q[${PLATFORM_POINTS}]; ${Array.from({ length: PLATFORM_POINTS }, (_, j) => `q[${j}] = ${at(j)};`).join(" ")}`;
 const CENTRE_VARS = (dir: "in" | "out") => `flat ${dir} vec4 v_at;\nflat ${dir} highp int v_inst;`;
 /** Point i of a station's centre line in the frame at its platform's middle, px: the same arithmetic in
  * the station program's two shaders, so they agree (needs u_stline, u_viewport and PROJECT_GLSL). */
@@ -383,8 +383,9 @@ void main() {
   v_stroke_flags = 0;
   v_profit_at = 0.0;
   int flags = int(a_flags);
-  // T-4262: a slot of a network's set no segment holds (strokeSlots.ts F_HOLE)
-  if ((flags & ${F_HOLE}) != 0) { gl_Position = vec4(2.0, 2.0, 2.0, 1.0); return; }
+  // T-4262: a slot of a network's set no segment holds (strokeSlots.ts F_HOLE); T-7650: nor one whose write the card lost,
+  // which would paint a dot at the network's origin and pass for drawn (strokeCheck.ts)
+  if ((flags & ${F_HOLE}) != 0 || a_seg == vec4(0.0)) { gl_Position = vec4(2.0, 2.0, 2.0, 1.0); return; }
   hsr = (flags & 256) != 0;
   bool tram = (flags & 4096) != 0;
   // T-3378: a busway, drawn as tram track (its flag is set too) in a road's grey with a dashed white centre line
@@ -582,7 +583,7 @@ void main() {
   // segments overlap at every joint and see-through blueprint would show a bead there. Lines
   // that do not run (faded) stay see-through.
   bool bp = blueprint && !placement;
-  v_alpha = (!placement && !bp && (flags & 2) != 0 ? 0.55 : 1.0) * (u_kind == 1 && !sel ? u_dim : 1.0) * clamp(mix(e0.faint * shown0, e1.faint * shown1, u), 0.0, 1.0);
+  v_alpha = (!placement && !bp && (flags & 2) != 0 ? ${FADED_ALPHA} : 1.0) * (u_kind == 1 && !sel ? u_dim : 1.0) * clamp(mix(e0.faint * shown0, e1.faint * shown1, u), 0.0, 1.0);
   if (pairXo && lm < 2) {
     // Open only past the pair's white casing (~0.14 * u_width.x per side) and fade over ~0.3 * u_width.x so colour appears with master's grey crossover in both views.
     float casHalf = casing ? 0.0 : 0.14 * u_width.x;
@@ -720,7 +721,6 @@ void main() {
 // phone, where mediump is 16-bit (T-953)
 export const STROKE_FS = `#version 300 es
 precision highp float;
-precision highp int;
 in vec3 v_color;
 in vec3 v_color_l;
 flat in int v_stroke_flags;
@@ -927,6 +927,7 @@ in vec4 a_crowd;         // riders waiting (T-219): how full the platform's + an
 in vec2 a_dcrowd;        // zoomed out (T-228): the station's fullest platform side, 0-1, and 1 if
                          // it is full
 in float a_idx;          // T-1763: canonical station index (for u_stline and u_hot_st when gathered)
+in float a_tracks;       // the middle of its tracks across from its box's middle, local units; unset (0) where no riders are drawn
 uniform highp sampler2D u_stline; // RG32F, per station ${PLATFORM_POINTS} texels: its track's centre line from the node (T-254)
 out vec2 v_p;            // in the platform's frame at its middle, px
 flat out vec3 v_size;    // half length, half width; 1 a waiting room, 3 a terminal
@@ -938,6 +939,7 @@ flat out vec4 v_scr;     // a dot's frame on the screen (T-553): where its x and
 flat out float v_lane;   // 1 on double track: a platform each side of its two tracks close in (T-658); 2 with passing tracks (T-2249);
                          // a one-platform station (T-3332, T-5891): +3 or -3, its platform's side
 flat out vec2 v_bulge;   // a one-platform station's bulge: how far it sticks out and its half length, px, 0 none
+flat out float v_tracks; // the middle of its tracks across from its drawn box's middle, px
 uniform highp int u_hot_st[${HOT_STATIONS}]; // the hovered stations (T-730), u_hot_n of them
 uniform highp int u_hot_n;
 flat out float v_hot;
@@ -996,6 +998,7 @@ void main() {
   float posSide = boxSidePx(a_shape.w * perLoc, perLoc, mPx, flags, ${ST_OPEN_POS}, boxes);
   float hw = 0.5 * (posSide + neg);
   vec2 boxOrigin = cs - across * (0.5 * (posSide - neg));
+  v_tracks = a_tracks * perLoc - 0.5 * (posSide - neg);
   float hl = max(len, hw);
   // zoomed out every station is its own dot at its platform's middle (T-313)
   if (!boxes) v_dot = dotRadius(flags, u_radius, u_line, u_ring, u_pixel);
@@ -1101,6 +1104,7 @@ flat out vec4 v_crowd;
 flat out vec4 v_scr;
 flat out float v_lane;
 flat out vec2 v_bulge;
+flat out float v_tracks;
 uniform highp int u_hot_st[${HOT_STATIONS}]; // the bridges between hovered stations (T-730)
 uniform highp int u_hot_n;
 flat out float v_hot;
@@ -1112,6 +1116,7 @@ void main() {
   v_dot = 0.0;
   v_lane = 0.0;
   v_bulge = vec2(0.0);
+  v_tracks = 0.0;
   v_scr = vec4(1.0, 0.0, 0.0, 1.0);
   v_crowd = vec4(0.0);
   v_alpha = a_bflag.y > 0.5 ? 0.6 : 1.0;
@@ -1136,7 +1141,6 @@ void main() {
 
 export const STATION_FS = `#version 300 es
 precision highp float;
-precision highp int;
 uniform float u_ring;
 uniform vec3 u_ink;
 uniform vec3 u_bad;
@@ -1160,6 +1164,7 @@ flat in vec4 v_crowd;
 flat in vec4 v_scr;
 flat in float v_lane;
 flat in vec2 v_bulge;
+flat in float v_tracks;
 flat in float v_hot;
 ${CENTRE_VARS("in")}
 ${CENTRE_GLSL}
@@ -1170,11 +1175,7 @@ void main() {
   // along and across the platform's own centre line (T-254), as the vertex shader has it; a dot's own frame
   vec2 f = v_p;
   if (v_dot <= 0.0) {
-    vec2 q[${PLATFORM_POINTS}];
-    for (int i = 0; i < ${PLATFORM_POINTS}; i++) {
-      q[i] = v_inst < 0 ? vec2(-v_size.x + 2.0 * v_size.x * float(i) / ${(PLATFORM_POINTS - 1).toFixed(1)}, 0.0)
-        : centrePoint(v_inst, i, v_at.xy, v_at.zw, v_scr.xz, v_scr.yw);
-    }
+    ${qFill((j) => `v_inst < 0 ? vec2(-v_size.x + 2.0 * v_size.x * ${j}.0 / ${(PLATFORM_POINTS - 1).toFixed(1)}, 0.0) : centrePoint(v_inst, ${j}, v_at.xy, v_at.zw, v_scr.xz, v_scr.yw)`)}
     f = polyFrame(v_p, q);
   }
   float d = v_dot > 0.0 ? length(v_p) - v_dot : boxSdf(f, v_size.xy);
@@ -1226,15 +1227,15 @@ void main() {
     vec2 p = f;
     float reach = v_size.x - (terminal && p.x < 0.0 ? cap : u_ring);
     // on double track (T-658) each side's riders stand on their own platform, from its track's outer edge, where that
-    // track is drawn (2 m off the middle), out to the rim: the + side's trains travel along the axis, keeping right, so
+    // track is drawn (2 m off the middle of the two), out to the rim: the + side's trains travel along the axis, keeping right, so
     // their track and platform are on the + side
     // a one-platform station (T-3332): its one platform's riders over the whole of its box
     bool one = abs(v_lane) > 2.5;
     vec4 cr = !one ? v_crowd : v_lane < 0.0 ? v_crowd.yyww : v_crowd.xxzz;
     float tl = one ? 0.0 : min(v_lane, 1.0);
-    float yin = tl * (0.5 * u_lanes.x + u_lanes.y);
-    float ap = inner * clamp(p.y - yin + 0.5, 0.0, 1.0) * clamp(cr.x * reach - abs(p.x) + 0.5, 0.0, 1.0);
-    float am = inner * clamp(0.5 - p.y - yin, 0.0, 1.0) * clamp(cr.y * reach - abs(p.x) + 0.5, 0.0, 1.0);
+    float yin = tl * (0.5 * u_lanes.x + u_lanes.y), y = p.y - v_tracks;
+    float ap = inner * clamp(y - yin + 0.5, 0.0, 1.0) * clamp(cr.x * reach - abs(p.x) + 0.5, 0.0, 1.0);
+    float am = inner * clamp(0.5 - y - yin, 0.0, 1.0) * clamp(cr.y * reach - abs(p.x) + 0.5, 0.0, 1.0);
     o = vec4((cr.z > 0.5 ? u_bad : u_crowd_rgb) * ap + (cr.w > 0.5 ? u_bad : u_crowd_rgb) * am, ap + am);
   }
   if (u_pass == 0) o.rgb = mix(o.rgb, u_fade.rgb * o.a, u_fade.w);
@@ -1457,7 +1458,7 @@ void main() {
     if (length(r) - max(b.z, c2.z) - max(b.w, c2.w + abs(c2.y)) > d) continue;
     // its own centre line (T-254)
     ${Array.from({ length: QV }, (_, i) => `vec4 t${i} = texelFetch(u_shapes, ivec2(k + ${3 + i}, 0), 0);`).join("\n    ")}
-    ${qUnpack("t")}
+    ${qFill((j) => `t${j >> 1}.${j & 1 ? "zw" : "xy"}`)}
     vec2 pf = polyFrame(vec2(dot(r, a.zw), dot(r, b.xy)), q);
     d = min(d, boxSdf(pf, b.zw));
     // T-3332: a one-track station's bulge: its middle across (y), half length (z), half width (w)
@@ -1474,7 +1475,7 @@ void main() {
 const POS_GLSL = `
 uniform float u_time;        // game seconds since the render epoch
 uniform highp sampler2D u_phases;  // RGBA32F: t, s, v, a
-uniform highp sampler2D u_meta;    // RGBA32F per profile: first phase, count, trip s, length m
+uniform highp sampler2D u_meta;    // RGBA32F, the profile table (profiles.ts metaAt)
 uniform highp sampler2D u_samples; // RG32F: run 0 of each line, x/y local units
 uniform highp sampler2D u_lines;   // RGBA32F per line: first sample, count, length m, step m
 uniform highp sampler2D u_bend_at; // R32F per sample: its bend points' first times 32 plus their count (T-4075, network.ts bendAt)
@@ -1711,11 +1712,11 @@ void main() {
   int si = int(L.x + clamp(i, 0.0, L.y - 1.0));
   vec2 f = texelFetch(u_fill, tc(si, ${TEX_W}), 0).xy;
   v_fill = run == 0 ? f.x : f.y;
-  // Its own load from the boarding account where there is one (T-164); the fill above then only
-  // says whether train loads are shown for this line. At its last stop, from the riders it keeps
+  // Its own load from the boarding account where there is one (T-164); the fill above only says how
+  // a train without one is drawn, striped or solid. At its last stop, from the riders it keeps
   // (none where it turns back) to those it leaves with, as the platform empties (boarding.ts \`standLoad\`).
   float st = texelFetch(u_stretch, tc(si, ${TEX_W}), 0).x;
-  if (v_fill >= 0.0 && a_load.x >= 0.0 && st >= 0.0) {
+  if (a_load.x >= 0.0 && st >= 0.0) {
     float aboard;
     if (u_time - a_trip.y - a_lag >= a_load.y) {
       aboard = mix(a_stand.z, a_stand.w, clamp((u_time - a_stand.x) / max(a_stand.y - a_stand.x, 1.0), 0.0, 1.0));

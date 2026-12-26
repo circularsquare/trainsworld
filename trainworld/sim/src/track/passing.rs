@@ -54,7 +54,7 @@ fn passing_allowed(net: &Network, n: u32) -> Result<(), Issue> {
 fn legacy_windows(net: &Network, n: u32) -> Result<Windows, Issue> {
     let wins = if net.anchor_of(n).is_some() {
         best_windows(n, net.station_reach(n, passing_sides)?, |r, clear| {
-            let wins: Windows = net.anchor_stretch(n, net.platform_reach(n) + r, &|j| station_joint(passing_sides, net, j))
+            let wins: Windows = net.anchor_stretch(n, net.platform_reach(n) + r, &|j| station_joint(passing_sides, net, j, &net.ports_at(j)))
                 .into_iter().map(|(e, w)| (e, vec![snap_window(net.edge_len[e as usize], w)])).collect();
             let blocked = wins.iter().any(|&(e, ref spans)| spans.iter().any(|&(a, b)| net.crowded(n, e, a, b, clear, 0.0)));
             (!blocked).then_some(wins)
@@ -72,14 +72,21 @@ fn legacy_windows(net: &Network, n: u32) -> Result<Windows, Issue> {
 impl Network {
     pub fn passing_quote(&self, n: u32) -> f64 {
         if passing_allowed(self, n).is_err() { return f64::NAN; }
-        self.station_add_quote(n, passing_sides)
+        self.station_add_quote(n, passing_sides, false)
+    }
+
+    /// Whether passing tracks are refused at station `n` only because a junction leaves them no room to join the line.
+    pub(crate) fn passing_no_room(&self, n: u32) -> bool {
+        passing_allowed(self, n).is_ok()
+            && self.station_add_quote(n, passing_sides, false).is_nan()
+            && !self.station_add_quote(n, passing_sides, true).is_nan()
     }
 }
 
 impl TrackWorld {
     pub(crate) fn passing_ops(&mut self, n: u32, free: bool) -> Result<(Vec<Op>, (Vec<u32>, Vec<u32>)), Issue> {
         passing_allowed(&self.net, n)?;
-        let wins = if free { legacy_windows(&self.net, n)? } else { self.net.station_segment(n, passing_sides)? };
+        let wins = if free { legacy_windows(&self.net, n)? } else { self.net.station_segment(n, passing_sides, false)? };
         let wins = wins.into_iter().map(|(e, spans)| (e, false, spans)).collect();
         self.station_add_ops(n, |t, rh, _| passing_sides(t, rh), wins, false, free, |net, laid, built_planned, ops| {
             Self::passing_platforms(net, n, laid, ops)?;
@@ -123,7 +130,8 @@ impl TrackWorld {
 
     /// At each of `stations` with usable passing tracks, an `Auto` stop goes on the outer passing platform if its line is
     /// the only one there that way or a faster line shares the way, unless that faster line already runs on the passing
-    /// track. Faster: a line passing without stopping, then fewest stops, then Fast trains; equals stay where they are.
+    /// track. Faster: a line passing without stopping, then fewest stops, then Fast trains, with every line that ends there
+    /// (`ends_at`) after the others; equals stay where they are.
     /// Reads the lines' stored `runs`, so it runs once those are settled (`apply_rerouted_inner`, and the load step
     /// `move_off_through_tracks`).
     pub(crate) fn outer_plat_ops(&self, stations: &[u32]) -> Vec<Op> {
@@ -169,13 +177,14 @@ impl TrackWorld {
                     Some((true, l, stop.place))
                 });
                 let passing = through.get(&n).into_iter().flatten().filter(|x| x.1 == side).map(|x| (false, x.0, x.2));
-                // each line this way: its rank (least is fastest; the first part is whether it stops this way), id and platform
-                let users: Vec<((bool, usize, bool), u32, Option<u8>)> = stopping.chain(passing)
-                    .map(|(stops, l, place)| ((stops, net.line_stops(l).len(), !net.line_fast[l as usize]), l, place)).collect();
+                // each line this way: its rank (least is fastest; the first parts are whether it ends here and whether it
+                // stops this way), id and platform
+                let users: Vec<((bool, bool, usize, bool), u32, Option<u8>)> = stopping.chain(passing)
+                    .map(|(stops, l, place)| ((net.ends_at(l, n), stops, net.line_stops(l).len(), !net.line_fast[l as usize]), l, place)).collect();
                 let Some(fastest) = users.iter().map(|u| u.0).min() else { continue };
                 let faster_outside = users.iter().any(|u| u.0 == fastest && u.2 == Some(outer));
                 for &(rank, l, place) in &users {
-                    if rank.0 && place != Some(outer) && (users.len() == 1 || (rank > fastest && !faster_outside)) {
+                    if rank.1 && place != Some(outer) && (users.len() == 1 || (rank > fastest && !faster_outside)) {
                         by_line.entry(l).or_default().push((n, side, outer));
                     }
                 }

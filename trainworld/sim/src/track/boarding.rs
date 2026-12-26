@@ -22,7 +22,6 @@ use super::net::Network;
 use super::params::*;
 use super::service::{Era, LineSvc, Service, Trip};
 use super::span::{self, Mask};
-use super::timing::PROFILE_VARS;
 use crate::clock::now_ms;
 use std::cell::RefCell;
 use std::collections::HashMap;
@@ -245,10 +244,9 @@ pub struct RunTrains {
     pub deps: Vec<f64>,
     pub levels: Vec<u8>,
     pub vars: Vec<u8>,
-    /// The departure times from each stop, from the trip's start, per slot and variant
-    /// (`slot * PROFILE_VARS + var`; empty for a variant the run has not). T-3346 stage 2: `vars`,
-    /// each departure's timetable variant (`Trip::var`).
-    pub stop_dep: Vec<Vec<f64>>,
+    /// Per slot, the departure times from each stop, from the trip's start: the slot's own timetable's, then its
+    /// variants'. T-3346 stage 2: `vars`, each departure's timetable variant (`Trip::var`).
+    pub stop_dep: [Vec<Vec<f64>>; SLOTS],
     /// Per stop, the trips in the order they leave it in a day (`stop * trips + k`); `RunAccount::stop_times`
     /// gives the time of day each leaves it.
     pub order: TripOrder,
@@ -267,8 +265,7 @@ impl RunTrains {
             && bits(&self.deps, &o.deps)
             && bits(&self.dep0, &o.dep0)
             && self.order == o.order
-            && self.stop_dep.len() == o.stop_dep.len()
-            && self.stop_dep.iter().zip(&o.stop_dep).all(|(a, b)| bits(a, b))
+            && self.stop_dep.iter().zip(&o.stop_dep).all(|(a, b)| a.len() == b.len() && a.iter().zip(b).all(|(x, y)| bits(x, y)))
     }
 }
 
@@ -689,6 +686,11 @@ impl Boarding {
         let given = self.holidays.get(&(line as u32)).and_then(|d| d.iter().find(|x| x.0 == day)).map(|x| x.1);
         self.kind(given.unwrap_or_else(|| day_kind_at(t)))
     }
+    /// The kind of day a trip of `line` belongs to, to its last stop: that of the local day whose timetable it runs
+    /// (`Trip::day`). Its loads, boardings and shares are that day's; a platform's crowd is the hour's (`kind_at`).
+    fn trip_kind(&self, line: usize, day: i64) -> usize {
+        self.kind_at(day as f64 * DAY, line)
+    }
     /// T-3521: which of a line's trains a kind of day's account runs (`Service::run_deps_as`): a
     /// Saturday's and a Sunday's (a public holiday's too) the weekends', every other kind (a
     /// superholiday's days among them) the weekdays' (`rowOfIn` in the app's
@@ -842,9 +844,7 @@ impl Boarding {
             if hours.is_some_and(|es| !es.iter().any(|&e| self.kind_at(e + ls.shift, l) == day)) {
                 continue;
             }
-            let lr = self.riders[day].get(l).and_then(|r| r.as_ref());
-            let want = [ls.run_stop_count(0), ls.run_stop_count(1)];
-            let ok = ls.running && l < net.line_count() && lr.map_or(false, |r| r.n == want && r.n[0] >= 2 && r.n[1] >= 2);
+            let ok = ls.running && l < net.line_count() && self.fitting_riders(day, l, ls).is_some();
             if !ok {
                 if self.accounts[day][l].take().is_some() {
                     self.lost[day][l] = true;
@@ -888,6 +888,32 @@ impl Boarding {
             }
         }
         false
+    }
+
+    /// Kind of day `day`'s riders for line `l`, where their stop counts are its service's.
+    fn fitting_riders(&self, day: usize, l: usize, ls: &LineSvc) -> Option<&LineRiders> {
+        let want = [ls.run_stop_count(0), ls.run_stop_count(1)];
+        self.riders[day].get(l)?.as_ref().filter(|r| r.n == want && r.n[0] >= 2 && r.n[1] >= 2)
+    }
+
+    /// Line `l`'s boardings on the day its run `r`'s train leaving at `departure` belongs to (`trip_kind`), then the
+    /// share of the riders arriving at each stop who get off there, each laid out as `LineRiders::slot`; empty
+    /// without riders for that day.
+    pub fn line_alight(&self, net: &Network, svc: &Service, l: usize, r: usize, departure: f64) -> Vec<f64> {
+        let Some(ls) = svc.lines.get(l) else { return vec![] };
+        let Some(lr) = self.fitting_riders(self.trip_kind(l, svc.trip_day(net, l, r, departure)), l, ls) else { return vec![] };
+        let (rides_on, feeder) = line_carry(ls, lr.n);
+        let mut out = lr.board.clone();
+        out.resize(2 * lr.board.len(), 0.0);
+        let shares = &mut out[lr.board.len()..];
+        for r in 0..2 {
+            let alpha = alight_shares(lr, r, feeder[r].is_some(), rides_on[r]);
+            for p in 0..PERIODS {
+                let from = lr.slot(p, r, 0);
+                shares[from..from + lr.n[r]].copy_from_slice(&alpha[p * lr.n[r]..(p + 1) * lr.n[r]]);
+            }
+        }
+        out
     }
 
     fn account_key(&self, base: u64, day: usize) -> u64 {
@@ -1406,7 +1432,7 @@ impl Boarding {
                 for ra in acc.runs.iter().chain(beside.flat_map(|w| w.iter())) {
                     let t = &ra.trains;
                     if trains_seen.insert(Arc::as_ptr(t)) {
-                        add("deps, levels, stop_dep", size_of::<RunTrains>() + v(t.deps.capacity(), 8) + 2 * t.levels.capacity() + v(t.stop_dep.capacity(), size_of::<Vec<f64>>()) + t.stop_dep.iter().map(|x| x.capacity() * 8).sum::<usize>());
+                        add("deps, levels, stop_dep", size_of::<RunTrains>() + v(t.deps.capacity(), 8) + 2 * t.levels.capacity() + t.stop_dep.iter().map(|s| v(s.capacity(), size_of::<Vec<f64>>()) + s.iter().map(|x| x.capacity() * 8).sum::<usize>()).sum::<usize>());
                         add("order, dep0", t.order.heap_bytes() + v(t.dep0.capacity(), 8));
                     }
                     add("load", v(ra.load.capacity(), 4));
@@ -1440,13 +1466,12 @@ impl Boarding {
         out
     }
 
-    /// Riders aboard a trip leaving each stop, in its own stop order (checks and inspectors).
-    pub fn trip_account(&self, line: u32, run: usize, dep: f64) -> Option<Vec<f32>> {
+    /// Riders aboard a trip of timetable day `day` leaving each stop, in its own stop order (checks and inspectors).
+    pub fn trip_account(&self, line: u32, run: usize, dep: f64, day: i64) -> Option<Vec<f32>> {
         // the line's local time (T-309): both kinds of day's accounts carry the same shift
         let shift = self.accounts[0].get(line as usize).and_then(|a| a.as_ref()).map_or(0.0, |a| a.shift);
-        let dep = dep + shift;
-        let ra = &self.accounts[self.kind_at(dep, line as usize)].get(line as usize)?.as_ref()?.runs[run];
-        let i = ra.find(dep)?;
+        let ra = &self.accounts[self.trip_kind(line as usize, day)].get(line as usize)?.as_ref()?.runs[run];
+        let i = ra.find(dep + shift)?;
         Some(ra.load[i * ra.n..(i + 1) * ra.n].to_vec())
     }
 }
@@ -1458,7 +1483,7 @@ pub const PERIOD_STRIDE: usize = 11;
 impl RunAccount {
     /// Departure `j`'s times leaving each stop, from its start (its variant's, T-3346 stage 2).
     pub fn stop_dep_of(&self, j: usize) -> &[f64] {
-        self.trains.stop_dep.get(self.trains.levels[j] as usize * PROFILE_VARS + self.trains.vars.get(j).copied().unwrap_or(0) as usize).map_or(&[], |v| &v[..])
+        self.trains.stop_dep[self.trains.levels[j] as usize].get(self.trains.vars.get(j).copied().unwrap_or(0) as usize).map_or(&[], |v| &v[..])
     }
 
     /// The time of day departure `j` leaves stop `k` (the same sum `simulate_with` orders by).
@@ -1765,7 +1790,7 @@ pub fn simulate_with(net: &Network, svc: &Service, l: usize, r: usize, lr: &Line
         deps: keep.iter().map(|&i| trips[i].draw.rem_euclid(DAY)).collect(),
         levels: keep.iter().map(|&i| trips[i].level).collect(),
         vars: keep.iter().map(|&i| trips[i].var).collect(),
-        stop_dep: (0..SLOTS * PROFILE_VARS).map(|x| { let (lev, v) = (x / PROFILE_VARS, x % PROFILE_VARS); if v == 0 || v <= ls.runs[r].vars[lev].len() { ls.prof_of(r, lev, v as u8).dep.clone() } else { vec![] } }).collect(),
+        stop_dep: std::array::from_fn(|lev| (0..=ls.runs[r].vars[lev].len()).map(|v| ls.prof_of(r, lev, v as u8).dep.clone()).collect()),
         order: TripOrder::zeros(mk * n, mk),
         dep0: keep.iter().map(|&i| trips[i].draw).collect(),
     };

@@ -25,7 +25,52 @@ pub(super) struct PairTables {
     chunk: f64,
 }
 
+/// The rail figures an answer reads, with the pairs they index: the network's in hand or the kept final's.
+struct RailView<'a> {
+    mask: u32,
+    pairs: &'a [Pair],
+    served: &'a [usize],
+    served_at: &'a [u32],
+    served_comp: &'a [Vec<u32>],
+    cpairs: &'a [CPair],
+    epairs: &'a [EPairOn],
+    chunk: f64,
+    periods: [Option<RailShares<'a>>; PERIODS],
+}
+
+#[derive(Clone, Copy)]
+struct RailShares<'a> {
+    pair_rail: &'a [f32],
+    c_frac: &'a [f32],
+    e_frac: &'a [f32],
+}
+
+impl RailView<'_> {
+    /// Everyday pair `i`'s share by rail in a period.
+    fn e_share(&self, per: RailShares<'_>, i: usize) -> f64 {
+        per.e_frac.get(setup::epair_of(self.epairs, i) as usize).copied().unwrap_or(0.) as f64
+    }
+}
+
 impl IntercityApi {
+    fn rail_view<'a>(&'a self, shown: Option<&'a Shown>) -> RailView<'a> {
+        let periods = std::array::from_fn(|q| match shown {
+            Some(h) => h.periods[q].as_ref().map(|p| RailShares { pair_rail: &p.pair_rail, c_frac: &p.c_frac, e_frac: &p.e_frac }),
+            None => self.per(q).map(|p| RailShares { pair_rail: &p.pair_rail, c_frac: &p.c_frac, e_frac: &p.e_frac }),
+        });
+        let mask = shown.map_or_else(|| self.solved_mask(), |h| h.mask);
+        match shown.and_then(|h| h.tables.as_deref()) {
+            Some(t) => RailView {
+                mask, periods, pairs: &t.pairs, served: &t.served, served_at: &t.served_at, served_comp: &t.served_comp,
+                cpairs: &t.cpairs, epairs: &t.epairs, chunk: t.chunk,
+            },
+            None => RailView {
+                mask, periods, pairs: &self.pairs, served: &self.served, served_at: &self.served_at, served_comp: &self.served_comp,
+                cpairs: &self.cpairs, epairs: &self.epairs, chunk: self.chunk,
+            },
+        }
+    }
+
     // The kept figures use the live indices until the first rebuild.
     pub(super) fn displace_pairs(&mut self) {
         use std::mem::take;
@@ -100,15 +145,17 @@ impl<const W: usize> ByGid<W> {
 }
 
 /// T-2747: a selection's longer trips, commutes and everyday outings: `head` holds the matched
-/// share, 8 numbers per place (as `selection_flows`), the commutes 4 per place, then the trips
-/// with places that have no zone, starting and ending; `zones` the far zones (`SEL_Z`).
+/// share, 8 numbers per place (as `selection_flows`), the commutes 4 per place. `zones` holds the far zones (`SEL_Z`).
 pub(super) struct Selection {
     head: Vec<f64>,
     zones: ByGid<SEL_Z>,
 }
 impl Selection {
+    pub(super) fn head_len(np: usize) -> usize {
+        1 + 12 * np
+    }
     fn empty(np: usize) -> Self {
-        Selection { head: vec![0.; 3 + 12 * np], zones: ByGid::new() }
+        Selection { head: vec![0.; Self::head_len(np)], zones: ByGid::new() }
     }
     /// What the app is sent: `head`, then the zones as `ByGid::pack`.
     pub(super) fn pack(&self, m: &Market) -> Vec<f64> {
@@ -122,11 +169,9 @@ impl Selection {
         let head = 1 + 8 * np;
         let tail = head + 7 * ng;
         let etail = tail + 4 * np + 4 * ng;
-        let mut out = vec![0.; etail + E_CROSS.len() * 6 * ng + 2];
-        let n = out.len();
+        let mut out = vec![0.; etail + E_CROSS.len() * 6 * ng];
         out[..head].copy_from_slice(&self.head[..head]);
-        out[tail..tail + 4 * np].copy_from_slice(&self.head[head..head + 4 * np]);
-        out[n - 2..].copy_from_slice(&self.head[head + 4 * np..]);
+        out[tail..tail + 4 * np].copy_from_slice(&self.head[head..]);
         m.write_zone_xy(&mut out[head + 4 * ng..tail]);
         for (&g, v) in self.zones.gid.iter().zip(&self.zones.v) {
             let g = g as usize;
@@ -218,7 +263,7 @@ impl IntercityApi {
     /// T-2747: a `selection_all_day` or `selection_rail_day` answer in `selection_flows`'s layout.
     #[cfg(test)]
     pub(super) fn unpack_selection(&self, v: &[f64]) -> Vec<f64> {
-        let h = 3 + 12 * self.m.places.len();
+        let h = Selection::head_len(self.m.places.len());
         Selection { head: v[..h].to_vec(), zones: ByGid::unpack(&v[h..]) }.dense(&self.m)
     }
     /// `unpack_selection` of a `selection_rail_day` answer, its zones' x, y and place zero (they
@@ -323,8 +368,7 @@ impl IntercityApi {
         let np = m.places.len();
         let mut sel = Selection::empty(np);
         let (head, zones) = (&mut sel.head, &mut sel.zones);
-        // the commutes per place, then the trips with places that have no zone
-        let (tail, away) = (1 + 8 * np, 1 + 12 * np);
+        let tail = 1 + 8 * np;
         if xy.len() != 2 * share.len() || market as usize >= np {
             return sel;
         }
@@ -377,9 +421,6 @@ impl IntercityApi {
         let closed: Vec<usize> = (0..np).filter(|&p| m.places[p].has && !m.places[p].open).collect();
         let closed_rules = m.closed_places(market as usize, &closed);
         let mut rows: HashMap<usize, (Vec<(u32, u32, u32, f64, usize, f64)>, Vec<(usize, [f64; 2])>)> = HashMap::new();
-        // T-378: each zone's trips each way with places that have no zone: its departures less
-        // its trips with every place, as `Market::leaving_by` is a place's
-        let mut away_z: HashMap<usize, f64> = HashMap::new();
         for z in (0..nz).filter(|&z| pop_w[z] > 0. || attr_w[z] > 0.) {
             let at = |a: usize, b: usize| self.pair_at(a, b);
             let mut lumped_by: HashMap<usize, [f64; 2]> = HashMap::new();
@@ -394,13 +435,8 @@ impl IntercityApi {
             });
             let row: Vec<_> = kept.into_iter().map(|(b, trips, res)| (b as u32, at(z, b), at(b, z), trips, zones.at(m.zones[b].gid as usize), res)).collect();
             let shut: Vec<_> = closed_rules.iter().map(|c| c.eachway(m, &m.zones[z])).filter(|f| f.1 > 0.).collect();
-            let known = row.iter().map(|r| r.3).sum::<f64>() + shut.iter().map(|f| f.1).sum::<f64>() + lumps.iter().map(|f| f.1).sum::<f64>();
             let mut far: Vec<(usize, [f64; 2])> = shut.iter().map(|&(p, t, res)| (p, end_shares(res).map(|s| t * s))).collect();
             far.extend(lumps.iter().map(|&(p, _)| (p, lumped_by[&p])));
-            // (T-4632: its trips with places that have no zone stay the rule's across a border `Borders` moves)
-            let shift = m.known_shift(z, &closed);
-            let known = if shift != 0. { known + shift } else { known };
-            away_z.insert(z, (m.zones[z].dep - known).max(0.));
             rows.insert(z, (row, far));
         }
         // a far zone with no pair over the cut joins the answer only where its bubble is drawn (0.5 trips, the app's
@@ -427,8 +463,6 @@ impl IntercityApi {
             for (dir, weights) in [(0usize, &pop_w), (1usize, &attr_w)] {
                 for (z, &w) in weights.iter().enumerate().filter(|(_, w)| **w > 0.) {
                     let (row, far) = &rows[&z];
-                    // (which end a place with no zone's travellers live at is not known: half each)
-                    head[away + dir] += w * away_z[&z] * sh * 0.5;
                     if !spread.is_empty() {
                         spread.fill((0., 0.));
                         for &(b, out_i, in_i, trips, ..) in row {
@@ -500,8 +534,10 @@ impl IntercityApi {
         // outings of the selection's residents by where they go; activity end: by where they live):
         // legs a day, rail legs and walking legs. Without rail (`with_rail` off) the walking legs are
         // the pairs' own, and with it the walkers rail takes, negative.
+        let view = self.rail_view(None);
         for q in 0..PERIODS {
             let Some(per) = per_of(q) else { continue };
+            let share = |i: u32| per.and(view.periods[q]).map(|p| view.e_share(p, i as usize));
             for (end, weights) in [(0usize, &pop_w), (1usize, &attr_w)] {
                 let (off, items) = if end == 0 { &m.e_home } else { &m.e_act };
                 for (z, &w) in weights.iter().enumerate().filter(|(_, w)| **w > 0.) {
@@ -513,7 +549,7 @@ impl IntercityApi {
                             continue;
                         }
                         let far = if end == 0 { pair.a as usize } else { m.zones[pair.h as usize].gid as usize };
-                        let v = self.e_legs(i as usize, w, day, q, per);
+                        let v = self.e_legs(i as usize, w, day, q, share(i));
                         let s = zones.at(far);
                         let e = &mut zones.v[s][8 + 6 * ki + 3 * end..8 + 6 * ki + 3 * end + 3];
                         e[0] += v[0];
@@ -531,7 +567,7 @@ impl IntercityApi {
                     if pair.kind as usize != E_AIRPORT {
                         continue;
                     }
-                    let v = self.e_legs(i as usize, w, day, q, per);
+                    let v = self.e_legs(i as usize, w, day, q, share(i));
                     let s = zones.at(m.zones[pair.h as usize].gid as usize);
                     let e = &mut zones.v[s][8 + 6 * ki + 3..8 + 6 * ki + 6];
                     e[0] += v[0];
@@ -590,7 +626,7 @@ impl IntercityApi {
             return sel;
         }
         let (head, zones) = (&mut sel.head, &mut sel.zones);
-        let (tail, away) = (1 + 8 * np, 1 + 12 * np);
+        let tail = 1 + 8 * np;
         let (mshare, sel_z) = Self::selected_weights(m, market as usize, xy, share);
         head[0] = mshare;
         if mask == 0 {
@@ -610,7 +646,6 @@ impl IntercityApi {
                     continue;
                 }
                 let za = &m.zones[z];
-                let (mut known_kept, mut known_lump) = (0., 0.);
                 // the lumped pairs of the far place being scanned, by end
                 let lumped = std::cell::Cell::new([0f64; 2]);
                 m.zone_row_each(
@@ -619,7 +654,6 @@ impl IntercityApi {
                         let zb = &m.zones[b];
                         let by_end = end_shares(res).map(|s| t * s);
                         let into = if kept {
-                            known_kept += t;
                             has_kept[b] = true;
                             &mut by_kept[b]
                         } else {
@@ -633,8 +667,7 @@ impl IntercityApi {
                             }
                         }
                     },
-                    |p, trips| {
-                        known_lump += trips;
+                    |p, _| {
                         let by_end = lumped.replace([0.; 2]);
                         let pl = &m.places[p];
                         for dir in 0..2 {
@@ -648,11 +681,9 @@ impl IntercityApi {
                         }
                     },
                 );
-                let mut known = known_kept + known_lump;
                 for c in &closed_rules {
                     let (p, trips, res) = c.eachway(m, za);
                     if trips > 0. {
-                        known += trips;
                         let pl = &m.places[p];
                         for dir in 0..2 {
                             if w[dir] > 0. {
@@ -664,17 +695,6 @@ impl IntercityApi {
                             }
                         }
                     }
-                }
-                let shift = m.known_shift(z, &closed);
-                if shift != 0. {
-                    known += shift;
-                }
-                let az = (za.dep - known).max(0.);
-                if w[0] > 0. {
-                    head[away] += w[0] * az * share_sum * 0.5;
-                }
-                if w[1] > 0. {
-                    head[away + 1] += w[1] * az * share_sum * 0.5;
                 }
             }
             let n_far = (0..nz).filter(|&b| has_kept[b] || LEGS_OF_LONG * (by_lump[b][0] + by_lump[b][1]) >= 0.5).count();
@@ -779,15 +799,7 @@ impl IntercityApi {
         let day = day as usize;
         let np = m.places.len();
         let mut sel = Selection::empty(np);
-        let mask = shown.map_or_else(|| self.solved_mask(), |h| h.mask);
-        let (pairs, served, served_at, served_comp, cpairs, epairs, chunk) = match shown.and_then(|h| h.tables.as_deref()) {
-            Some(t) => (&t.pairs, &t.served, &t.served_at, &t.served_comp, &t.cpairs, &t.epairs, t.chunk),
-            None => (&self.pairs, &self.served, &self.served_at, &self.served_comp, &self.cpairs, &self.epairs, self.chunk),
-        };
-        let period = |q: usize| match shown {
-            Some(h) => h.periods[q].as_ref().map(|p| (&p.pair_rail, &p.c_frac, &p.e_frac)),
-            None => self.per(q).map(|p| (&p.pair_rail, &p.c_frac, &p.e_frac)),
-        };
+        let RailView { mask, pairs, served, served_at, served_comp, cpairs, epairs, chunk, periods } = self.rail_view(shown);
         if xy.len() != 2 * share.len() || market as usize >= np || mask == 0 || (pairs.is_empty() && cpairs.is_empty() && epairs.is_empty()) {
             return sel;
         }
@@ -829,7 +841,7 @@ impl IntercityApi {
                 }
                 if chunk <= 0. {
                     for q in 0..PERIODS {
-                        let Some((pair_rail, _, _)) = period(q) else { continue };
+                        let Some(RailShares { pair_rail, .. }) = periods[q] else { continue };
                         let f = load_factor(day, LONGER, q) as f64;
                         for dir in 0..2usize {
                             for (slot, &(z, w_arr)) in served_sel.iter().enumerate() {
@@ -868,7 +880,7 @@ impl IntercityApi {
                     let mut solvable_cache: HashMap<(usize, usize), (f64, Vec<(usize, f64)>)> = HashMap::new();
                     let mut spread_r: Vec<(usize, f64)> = vec![];
                     for q in 0..PERIODS {
-                        let Some((pair_rail, _, _)) = period(q) else { continue };
+                        let Some(RailShares { pair_rail, .. }) = periods[q] else { continue };
                         let f = load_factor(day, LONGER, q) as f64;
                         for dir in 0..2usize {
                             for (slot, &(z, w_arr)) in served_sel.iter().enumerate() {
@@ -963,7 +975,7 @@ impl IntercityApi {
             }
             if !cm[0].is_empty() || !cm[1].is_empty() {
                 for q in 0..PERIODS {
-                    let Some((_, c_frac, _)) = period(q) else { continue };
+                    let Some(RailShares { c_frac, .. }) = periods[q] else { continue };
                     let rail_legs = (TO_WORK[q] + TO_HOME[q]) as f64 * load_factor(day, WORK, q) as f64;
                     for (end, list) in cm.iter().enumerate() {
                         for &(ci, far, wn) in list {
@@ -1027,7 +1039,7 @@ impl IntercityApi {
             }
             if !em[0].is_empty() || !em[1].is_empty() || !am.is_empty() {
                 for q in 0..PERIODS {
-                    let Some((_, _, e_frac)) = period(q) else { continue };
+                    let Some(RailShares { e_frac, .. }) = periods[q] else { continue };
                     for (end, list) in em.iter().enumerate() {
                         for &(ei, i, ki, far, w) in list {
                             let frac = e_frac.get(ei as usize).copied().unwrap_or(0.) as f64;
@@ -1061,18 +1073,16 @@ impl IntercityApi {
         sel
     }
     /// T-1229: everyday pair `i`'s legs in period `q` of a kind of day at weight `w`: legs, rail
-    /// legs and walking legs. Without `per` (all modes) the walking legs are the pair's own with no
-    /// rail; with it the rail is that network's and the walking legs the walkers rail takes, negative.
-    fn e_legs(&self, i: usize, w: f64, day: usize, q: usize, per: Option<&Period>) -> [f64; 3] {
+    /// legs and walking legs. Without `share` (all modes) the walking legs are the pair's own with no
+    /// rail; with it (the pair's by rail) the walking legs are the walkers rail takes, negative.
+    fn e_legs(&self, i: usize, w: f64, day: usize, q: usize, share: Option<f64>) -> [f64; 3] {
         let pair = &self.m.everyday[i];
         let k = pair.kind as usize;
         let n = w * pair.trips as f64;
         let legs = n * (share_out(day, everyday_purpose(k), q) + share_ret(day, everyday_purpose(k), q)) as f64;
-        match per {
+        match share {
             None => [legs, 0., legs * pair.walk as f64],
-            Some(per) => {
-                let ei = self.epair_of(i);
-                let frac = if ei == u32::MAX { 0. } else { per.e_frac.get(ei as usize).copied().unwrap_or(0.) as f64 };
+            Some(frac) => {
                 let rail = n * (OUTWARD[k][q] + RETURN[k][q]) as f64 * load_factor(day, everyday_purpose(k), q) as f64 * frac;
                 [legs, rail, -(rail * pair.walk as f64)]
             }
@@ -1081,9 +1091,10 @@ impl IntercityApi {
     /// T-3500: the airport trips across zone lines at points `xy` (market metres) of place
     /// `market`, at end `end` (0 the homes, 1 the airports), on a kind of day over the periods of
     /// `mask`: each point's zone's legs, rail legs and walking legs (as `selection`'s blocks: all
-    /// modes without `rail`, that network's rail with it, its legs then zero) times the point's
+    /// modes without `rail`, its rail with it, its legs then zero) times the point's
     /// weight `w` over its zone's points'. Three numbers a point.
-    pub(super) fn airport_legs(&self, market: u32, end: u32, xy: &[f32], w: &[f32], day: u32, mask: u32, rail: bool) -> Vec<f64> {
+    #[allow(clippy::too_many_arguments)]
+    fn airport_legs(&self, market: u32, end: u32, xy: &[f32], w: &[f32], day: u32, mask: u32, rail: Option<&RailView<'_>>) -> Vec<f64> {
         let m = &self.m;
         let (n, day) = (w.len(), day as usize);
         let mut out = vec![0.; 3 * n];
@@ -1105,16 +1116,14 @@ impl IntercityApi {
         let (off, items) = if end == 0 { &m.e_home } else { &m.e_act };
         for (&z, (_, e)) in by.iter_mut() {
             for q in (0..PERIODS).filter(|&q| mask >> q & 1 == 1) {
-                let per = match (rail, self.per(q)) {
-                    (false, _) => None,
-                    (true, Some(p)) => Some(p),
-                    (true, None) => continue,
-                };
+                if rail.is_some_and(|v| v.periods[q].is_none()) {
+                    continue;
+                }
                 for &i in &items[off[z] as usize..off[z + 1] as usize] {
                     if m.everyday[i as usize].kind as usize != E_AIRPORT {
                         continue;
                     }
-                    let v = self.e_legs(i as usize, 1., day, q, per);
+                    let v = self.e_legs(i as usize, 1., day, q, rail.and_then(|v| Some(v.e_share(v.periods[q]?, i as usize))));
                     e[0] += v[0];
                     e[1] += v[1];
                     e[2] += v[2];
@@ -1125,7 +1134,7 @@ impl IntercityApi {
             let Some(z) = z else { continue };
             let (t, e) = by[z];
             let f = w[i] as f64 / t;
-            out[3 * i] = if rail { 0. } else { e[0] * f };
+            out[3 * i] = if rail.is_some() { 0. } else { e[0] * f };
             out[3 * i + 1] = e[1] * f;
             out[3 * i + 2] = e[2] * f;
         }
@@ -1133,8 +1142,7 @@ impl IntercityApi {
     }
     /// T-3503: the regional layer's legs at 600 m squares `xy` (market metres) of place `market` on a
     /// kind of day over the periods of `mask`, as the zone figures count them: with other places, and
-    /// (T-3509) the longer trips and long commutes between the place's own zones; places with no zone
-    /// left out. Eight numbers a square: at
+    /// (T-3509) the longer trips and long commutes between the place's own zones. Eight numbers a square: at
     /// the home end (longer trips, commutes and everyday outings of the
     /// people living there, there and back) legs, rail legs and walking legs, then the same at the destination end
     /// (other zones' people's longer trips there, commutes of the people working there, outings coming there; airports'
@@ -1143,10 +1151,10 @@ impl IntercityApi {
     /// the rest of the figures count as driving (rail's, negative, takes back what rail carries of them). A square takes its zone's legs by
     /// its site's share of the zone's people, attraction or jobs, as `selection` weighs them. `kinds`:
     /// bit 0 longer trips, bit 1 commutes, bit 2 + k everyday kind k. Without `rail` all modes and
-    /// the walking with no rail; with it this network's rail legs and the walkers rail takes
+    /// the walking with no rail; with it its rail legs and the walkers rail takes
     /// (negative), the legs zero.
     #[allow(clippy::too_many_arguments)]
-    pub(super) fn zone_legs(&self, market: u32, xy: &[f32], day: u32, mask: u32, kinds: u32, rail: bool) -> Vec<f64> {
+    fn zone_legs(&self, market: u32, xy: &[f32], day: u32, mask: u32, kinds: u32, rail: Option<&RailView<'_>>) -> Vec<f64> {
         let m = &self.m;
         let (n, day) = (xy.len() / 2, day as usize);
         let mut out = vec![0f64; 8 * n];
@@ -1178,21 +1186,21 @@ impl IntercityApi {
                 *e += x;
             }
         };
-        let periods: Vec<usize> = (0..PERIODS).filter(|&q| mask >> q & 1 == 1 && (!rail || self.per(q).is_some())).collect();
+        let periods: Vec<usize> = (0..PERIODS).filter(|&q| mask >> q & 1 == 1 && rail.is_none_or(|v| v.periods[q].is_some())).collect();
         if kinds & 1 != 0 {
-            if !rail {
+            if rail.is_none() {
                 let sh: f64 = periods.iter().map(|&q| share_out(day, LONGER, q) as f64).sum();
                 self.zone_longer_all(&need, sh, day, |z, dir, v, nw| add(&mut zl, z, dir, [v, 0., 0., nw]));
-            } else {
+            } else if let Some(view) = rail {
                 for &q in &periods {
-                    let per = self.per(q).unwrap();
+                    let per = view.periods[q].unwrap();
                     let f = load_factor(day, LONGER, q) as f64;
-                    for p in 0..self.pairs.len() {
+                    for p in 0..view.pairs.len() {
                         let r = per.pair_rail.get(p).copied().unwrap_or(0.) as f64;
                         if r <= 0. {
                             continue;
                         }
-                        let base = &self.pairs[p & !1];
+                        let base = &view.pairs[p & !1];
                         let (a, b) = if p & 1 == 0 { (base.a as usize, base.b as usize) } else { (base.b as usize, base.a as usize) };
                         let (za, zb) = (&m.zones[a], &m.zones[b]);
                         if !need[a] && !need[b] {
@@ -1215,9 +1223,9 @@ impl IntercityApi {
             for &q in &periods {
                 let legs = (share_out(day, WORK, q) + share_ret(day, WORK, q)) as f64;
                 let rail_legs = (TO_WORK[q] + TO_HOME[q]) as f64 * load_factor(day, WORK, q) as f64;
-                if rail {
-                    let per = self.per(q).unwrap();
-                    for (i, cp) in self.cpairs.iter().enumerate() {
+                if let Some(view) = rail {
+                    let per = view.periods[q].unwrap();
+                    for (i, cp) in view.cpairs.iter().enumerate() {
                         let (h, wg, nc) = m.commutes[cp.c as usize];
                         let (h, w) = (h as usize, m.comp_of_gid[wg as usize]);
                         if w == u32::MAX {
@@ -1249,15 +1257,15 @@ impl IntercityApi {
             let want = |k: usize| kinds >> (2 + k) & 1 == 1;
             let same = |pair: &EPair| m.gid_place[pair.a as usize] as usize == m.zones[pair.h as usize].place;
             for &q in &periods {
-                if rail {
-                    let per = self.per(q).unwrap();
-                    for ep in &self.epairs {
+                if let Some(view) = rail {
+                    let per = view.periods[q].unwrap();
+                    for ep in view.epairs {
                         let pair = &m.everyday[ep.e as usize];
                         let k = pair.kind as usize;
                         if !want(k) || same(pair) {
                             continue;
                         }
-                        let v = self.e_legs(ep.e as usize, 1., day, q, Some(per));
+                        let v = self.e_legs(ep.e as usize, 1., day, q, Some(view.e_share(per, ep.e as usize)));
                         let (h, a) = (pair.h as usize, m.comp_of_gid[pair.a as usize]);
                         let none = if ep.trip.apart { -v[1] } else { 0. };
                         if need[h] {
@@ -1291,7 +1299,7 @@ impl IntercityApi {
                 out[8 * i + j] = pop * (v[j] + v[8 + j] + v[16 + j]);
                 out[8 * i + 4 + j] = attr * (v[4 + j] + v[20 + j]) + jobs * v[12 + j];
             }
-            if rail {
+            if rail.is_some() {
                 out[8 * i] = 0.;
                 out[8 * i + 4] = 0.;
             }
@@ -1318,18 +1326,18 @@ impl IntercityApi {
         let rush = lean_sign(day) != 0.;
         let tilt = tour_tilt(day, LONGER) as f64;
         // per own place, once: its near places, its far places' rules both ways, and their sums
-        // (the coefficients of a zone's g, t, a and ta; then the same weighted by each far place's
-        // touristiness)
+        // (the coefficients of a zone's `pair_rates`; then the same weighted by each far place's
+        // touristiness), those abroad and those in its country apart, as a zone's rates may differ
         struct Own {
             near: Vec<usize>,
             far: Vec<(usize, PairRule, PairRule)>,
-            sums: [f64; 8],
+            sums: [[f64; 8]; 2],
         }
         let mut own: HashMap<usize, Own> = HashMap::new();
         for (z, zz) in m.zones.iter().enumerate().filter(|(z, _)| need[*z]) {
             let i = zz.place;
             let o = own.entry(i).or_insert_with(|| {
-                let mut o = Own { near: vec![], far: vec![], sums: [0.; 8] };
+                let mut o = Own { near: vec![], far: vec![], sums: [[0.; 8]; 2] };
                 for j in (0..np).filter(|&j| j != i && m.places[j].has) {
                     let r = m.pr(i, j);
                     if r.near {
@@ -1340,10 +1348,12 @@ impl IntercityApi {
                     let (g, t) = (m.rule.ground(r.km), m.rule.tail(r.km));
                     let (wg, wt) = (r.bg, r.bt * (1. + r.pull));
                     let (wbg, wbt) = (bk.bg, bk.bt * (1. + bk.pull));
-                    let s = [wg * g * q.a, wt * t * q.ta * r.rel, wbg * g * q.g, wbt * t * q.t * bk.rel];
+                    let there = q.pair_rates(r.home);
+                    let s = [wg * g * there.a, wt * t * there.ta * r.rel, wbg * g * there.g, wbt * t * there.t * bk.rel];
+                    let sums = &mut o.sums[r.home as usize];
                     for k in 0..4 {
-                        o.sums[k] += s[k];
-                        o.sums[4 + k] += s[k] * q.tour as f64;
+                        sums[k] += s[k];
+                        sums[4 + k] += s[k] * q.tour as f64;
                     }
                     if rush {
                         o.far.push((j, r, bk));
@@ -1377,20 +1387,22 @@ impl IntercityApi {
             // `directed` figures whose mean is `zone_place_eachway`
             if rush {
                 for (j, r, bk) in &o.far {
-                    let q = &m.places[*j];
-                    out += m.directed_by(r.bg, r.bt, r.rel, r.pull, zz.g, zz.t, q.a, q.ta, r.km) * m.day_weight(day, 0, zz, None, *j);
-                    back += m.directed_by(bk.bg, bk.bt, bk.rel, bk.pull, q.g, q.t, zz.a, zz.ta, r.km) * m.day_weight(day, 1, zz, None, *j);
+                    let (here, there) = (zz.pair_rates(r.home), m.places[*j].pair_rates(r.home));
+                    out += m.directed_by(r, &here, &there, r.km) * m.day_weight(day, 0, zz, None, *j);
+                    back += m.directed_by(bk, &there, &here, r.km) * m.day_weight(day, 1, zz, None, *j);
                 }
             } else {
-                let s = &o.sums;
-                let (go, come) = (zz.g * s[0] + zz.t * s[1], zz.a * s[2] + zz.ta * s[3]);
-                if tilt == 0. {
-                    out += go;
-                    back += come;
-                } else {
-                    let here = 1. + tilt * zz.tour as f64;
-                    out += here * go + tilt * (zz.g * s[4] + zz.t * s[5]);
-                    back += here * come + tilt * (zz.a * s[6] + zz.ta * s[7]);
+                for (s, home) in o.sums.iter().zip([false, true]) {
+                    let w = zz.pair_rates(home);
+                    let (go, come) = (w.g * s[0] + w.t * s[1], w.a * s[2] + w.ta * s[3]);
+                    if tilt == 0. {
+                        out += go;
+                        back += come;
+                    } else {
+                        let here = 1. + tilt * zz.tour as f64;
+                        out += here * go + tilt * (w.g * s[4] + w.t * s[5]);
+                        back += here * come + tilt * (w.a * s[6] + w.ta * s[7]);
+                    }
                 }
             }
             f(z, 0, out * sh, nw_out * sh);
@@ -1477,11 +1489,21 @@ impl IntercityApi {
     }
     /// T-3500: `airport_legs` (the airport trips across zone lines at points of a place, one end).
     pub fn airport_legs_day(&self, market: u32, end: u32, xy: &[f32], w: &[f32], day: u32, mask: u32, rail: bool) -> Vec<f64> {
-        self.airport_legs(market, end, xy, w, day, mask, rail)
+        self.airport_legs(market, end, xy, w, day, mask, rail.then(|| self.rail_view(None)).as_ref())
+    }
+    /// The kept final's rail part of `airport_legs_day`.
+    pub fn shown_airport_legs_day(&self, market: u32, end: u32, xy: &[f32], w: &[f32], day: u32) -> Vec<f64> {
+        let Some(h) = &self.shown else { return vec![] };
+        self.airport_legs(market, end, xy, w, day, h.mask, Some(&self.rail_view(Some(h))))
     }
     /// T-3503: `zone_legs` (the regional layer's legs at a place's squares, both ends).
     pub fn zone_legs_day(&self, market: u32, xy: &[f32], day: u32, mask: u32, kinds: u32, rail: bool) -> Vec<f64> {
-        self.zone_legs(market, xy, day, mask, kinds, rail)
+        self.zone_legs(market, xy, day, mask, kinds, rail.then(|| self.rail_view(None)).as_ref())
+    }
+    /// The kept final's rail part of `zone_legs_day`.
+    pub fn shown_zone_legs_day(&self, market: u32, xy: &[f32], day: u32, kinds: u32) -> Vec<f64> {
+        let Some(h) = &self.shown else { return vec![] };
+        self.zone_legs(market, xy, day, h.mask, kinds, Some(&self.rail_view(Some(h))))
     }
     /// T-3503: the everyday outings across a zone line with another place, by place and purpose, in period `q`
     /// (a weekday): for each with any, the place's index, the purpose's, then the legs with an end there (both ends

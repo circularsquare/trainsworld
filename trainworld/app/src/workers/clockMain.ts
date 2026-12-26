@@ -14,21 +14,22 @@ import { terminalEnds } from "../map/terminalBays";
 import { packCross } from "../map/markData";
 import { alignList, StateRows, upgradesOf, type RowEnv } from "./stateRows";
 import { PlatformLines } from "./platformLines";
+import { parseMovePlan } from "../map/movePlan";
 import type { CapacityMarker, ClockEdge, ClockLine, ClockNode, ClockState, LineRails, TrafficWidths } from "./protocol";
 import { askPlaces, placeFigures, setTrafficWidths, settlePass, type PlacePass } from "./linePlaces";
 import { keepPlaces, lineRailsOf, linesById, railReach, railsByPiece, sameRails, type PlaneRails } from "./railPolylines";
 import { publishSlots, saves } from "./slots";
-import { META_PER_LINE, profileOf } from "../map/profiles";
+import { asProfileMeta, metaAt, metaLines, pathLength, profileOf, type ProfileMeta } from "../map/profiles";
 import { buildSnapshot, busRow, complexOfNodes, demandState, forgetKeeps, loadsLater, keptStops, sendTrips, shownBuildings, snapTimer, takeSnapWhy } from "./clockDemand";
 import { pinFareRef } from "./clockFares";
-import { forgetWorked } from "./clockWorked";
+import { forgetWorked, inactiveAtLoad } from "./clockWorked";
 import { lineDays, moneyState } from "./clockMoney";
 import { keep } from "./clockPanic";
 import { patchOutside } from "./clockPatch";
-import { checkRows, DiagramIn, localLoads, netForPost, NO_PHASES, postCfg, postDiagram, posted, postState, postWhole, SAME_FIELDS } from "./clockPost";
+import { checkRows, DiagramIn, localLoads, netForPost, NO_META, NO_PHASES, postCfg, postDiagram, posted, postState, postWhole, SAME_FIELDS } from "./clockPost";
 import { sameBytes } from "../same";
 import { anchorSpec, cs, freezeCheckpoint, hourShape, packLngLat, packLocal, pinDayShift, placeLineCountries, SAMPLE_STEP, send, startZone, syncHolidays, wallNow, worldXY } from "./clockState";
-import { EDGE_INFO_STRIDE, NODE_INFO_STRIDE } from "./infoRows";
+import { EDGE_COL, EDGE_INFO_STRIDE, MARKER_STRIDE, NODE_INFO_STRIDE } from "./infoRows";
 import { ranInV04 } from "./ranInV04";
 
 /** T-867: hours a day in each demand period, which weigh each line's trains a day for its upkeep share
@@ -135,6 +136,8 @@ function bendTables(nSamples: number, runs: [number, Float32Array][]): { sampleB
 export function forget(all = false) {
   if (all) {
     railStale = null;
+    planned.clear();
+    planReadAt = -1;
     edgeSpeedDrawn.clear();
     edgeMerc.clear();
     lineMerc.clear();
@@ -309,9 +312,9 @@ function checkSamples(a: TrackApi, lines: readonly Pick<ClockLine, "id" | "ok" |
 /** `TrackApi.markers_in`'s rows (`flat_loads_in`'s too), their places in local units. */
 export function markerRows(m: Float64Array): CapacityMarker[] {
   const out: CapacityMarker[] = [];
-  for (let k = 0; k < m.length; k += 7) {
+  for (let k = 0; k < m.length; k += MARKER_STRIDE) {
     const [x, y] = packLocal(m[k], m[k + 1]);
-    out.push({ x, y, rho: m[k + 2], delayS: m[k + 3], kind: m[k + 4], tph: m[k + 5], held: m[k + 6] > 0 });
+    out.push({ x, y, rho: m[k + 2], delayS: m[k + 3], kind: m[k + 4], tph: m[k + 5], held: m[k + 6] > 0, why: m[k + 7] });
   }
   return out;
 }
@@ -342,12 +345,52 @@ export const rowEnv: RowEnv = { lngLat: packLngLat, periodHours: PERIOD_HOURS, b
 /** the rows of the last states, read again only where the track model says something changed (T-1382) */
 export const stateRows = new StateRows();
 
+/** Track not built yet that a pending move bends is on the map only where the plan puts it, so its points and rails (world
+ * units) are the plan's wherever a piece's are read. Built track keeps its own: trains run on it. */
+const planned = new Map<number, { shape?: { pts: Float64Array; speeds: Float32Array }; rails: PlaneRails }>();
+let planReadAt = -1, planRows: Float64Array | undefined;
+/** The pending moves' rows as the model has them now, `planned` brought up to them; read once per edit. */
+export function readPlan(a: TrackApi): Float64Array | undefined {
+  if (planReadAt === cs.changes) return planRows;
+  planReadAt = cs.changes;
+  planRows = a.has_move_plan() ? a.move_plan_rows() : undefined;
+  if (!planRows && !planned.size) return undefined;
+  const plan = parseMovePlan(planRows), was = new Map(planned);
+  planned.clear();
+  if (plan) {
+    const ei = a.edges_info_of(Uint32Array.from(plan.rails.keys()));
+    for (let i = 0; i < ei.length; i += EDGE_INFO_STRIDE) {
+      if (ei[i + EDGE_COL.built] !== 0) continue;
+      const id = ei[i + EDGE_COL.id], moved = plan.edges.get(id);
+      planned.set(id, { ...(moved ? { shape: { pts: worldOf(moved.pts), speeds: moved.speeds } } : {}), rails: worldRails(plan.rails.get(id)!) });
+    }
+  }
+  for (const id of new Set([...was.keys(), ...planned.keys()])) {
+    const x = was.get(id), y = planned.get(id);
+    if (x && y && sameBytes(x.shape?.pts, y.shape?.pts) && sameBytes(x.shape?.speeds, y.shape?.speeds) && sameRails(x.rails, y.rails)) continue;
+    edgeMerc.delete(id);
+    edgeSpeedDrawn.delete(id);
+    railStale?.add(id);
+  }
+  return planRows;
+}
+/** `pieces`' rails now, in local units (clockPatch.ts). */
+export function drawnRailsNow(a: TrackApi, pieces: Iterable<number>): Map<number, { tracks: Float32Array[]; order: number[] }> {
+  const out = new Map<number, { tracks: Float32Array[]; order: number[] }>();
+  for (const [id, r] of railsByPiece(a.rail_polylines_of(Uint32Array.from(pieces)))) {
+    const { tracks, order } = planned.get(id)?.rails ?? worldRails(r);
+    out.set(id, { tracks: tracks.map((p) => worldToLocal(p)), order });
+  }
+  return out;
+}
+
 function worldEdge(a: TrackApi, id: number): Float64Array {
   let m = edgeMerc.get(id);
   if (!m) {
-    m = worldOf(a.edge_render(id));
+    const moved = planned.get(id)?.shape;
+    m = moved?.pts ?? worldOf(a.edge_render(id));
     edgeMerc.set(id, m);
-    if (!edgeSpeedDrawn.has(id)) edgeSpeedDrawn.set(id, a.edge_render_speeds(id));
+    if (!edgeSpeedDrawn.has(id)) edgeSpeedDrawn.set(id, moved?.speeds ?? a.edge_render_speeds(id));
   }
   return m;
 }
@@ -437,11 +480,13 @@ function worldOf(p: Float64Array): Float64Array {
 /** sim plane points (x, y, height each) to local units at the current draw anchor */
 export const planeToLocal = (p: Float64Array): Float32Array => worldToLocal(worldOf(p));
 
+const worldRails = (r: PlaneRails): PlaneRails => ({ ...r, tracks: r.tracks.map(worldOf), leads: r.leads.map(worldOf) });
+
 const putRails = (got: Map<number, PlaneRails>, want: Iterable<number>) => {
   for (const id of want) if (!got.has(id)) railMerc.delete(id);
   for (const [piece, r] of got) {
     const prev = railMerc.get(piece);
-    const next = { ...r, tracks: r.tracks.map(worldOf), leads: r.leads.map(worldOf) };
+    const next = planned.get(piece)?.rails ?? worldRails(r);
     if (!prev || !sameRails(prev, next)) railMerc.set(piece, next);
   }
 };
@@ -554,8 +599,8 @@ function layRuns(runs: Float64Array[], runBends: RunBends[], lineTable: Float32A
 }
 let runTables: { runs: Float64Array[]; runBends: RunBends[]; tables: ReturnType<typeof layRuns> } | undefined;
 
-function tablesForRuns(a: TrackApi, lines: ClockState["lines"], meta: Float32Array) {
-  const nLines = meta.length / META_PER_LINE;
+function tablesForRuns(a: TrackApi, lines: ClockState["lines"], meta: ProfileMeta) {
+  const nLines = metaLines(meta);
   const backs = lines.filter((l) => l.ok && l.runRows?.back.length && l.id < nLines);
   const lineTable = new Float32Array(Math.max(1, nLines) * (backs.length ? 8 : 4));
   const runs: Float64Array[] = [], runBends: RunBends[] = [];
@@ -573,7 +618,7 @@ function tablesForRuns(a: TrackApi, lines: ClockState["lines"], meta: Float32Arr
     if (d.length < 6) continue;
     runs.push(d);
     runBends.push([nSamples, backDrawn.get(l.id)!.bends]);
-    lineTable.set([nSamples, d.length / 3, meta[profileOf(l.id, 1, 0) * 4 + 3] || l.lengthM, SAMPLE_STEP], (nLines + l.id) * 4);
+    lineTable.set([nSamples, d.length / 3, pathLength(meta, metaAt(meta, profileOf(l.id, 1, 0))) || l.lengthM, SAMPLE_STEP], (nLines + l.id) * 4);
     nSamples += d.length / 3;
   }
   if (postCfg.patchMode === "check") checkSamples(a, lines);
@@ -645,6 +690,7 @@ function* buildStateSteps(rowsOnly: boolean, pieces: boolean) {
     if (n !== ni || e !== ei) console.error(`T-4299 check: the regions hold ${n} nodes and ${e} edges, the model ${ni} and ${ei}`);
   }
   const edges = stateRows.edges(a);
+  const movePlanRows = readPlan(a)?.slice();
   const { world, speeds: speedParts } = rowsOnly ? { world: [], speeds: [] } : drawnLists(a, edges);
   const rails = rowsOnly ? {} : railLists(a, edges);
   const tq1 = performance.now(); cs.timing.sEdges = tq1 - tq0;
@@ -697,7 +743,7 @@ function* buildStateSteps(rowsOnly: boolean, pieces: boolean) {
   // The change lists taken by begin must reach the row log and its readers before an edit can interrupt.
   const tablesAt = yield* resume(ROWS_PIECES.tables, tq3c);
   // Only a build in pieces can be interrupted by edits. Otherwise stateSteps can wait until after the preview.
-  const meta = a.profile_meta();
+  const meta = asProfileMeta(a.profile_meta());
   const tables = !rowsOnly && pieces ? tablesForRuns(a, lines, meta) : { samples: NO_SAMPLES, lineTable: NO_PHASES };
   const tq3d = performance.now(); cs.timing.sSamples = tq3d - tablesAt;
   const marksAt = yield* resume(ROWS_PIECES.marks, tq3d);
@@ -738,7 +784,6 @@ function* buildStateSteps(rowsOnly: boolean, pieces: boolean) {
   const phases = rowsOnly ? NO_PHASES : stateRows.phases(a, meta);
   cs.timing.sPhases = performance.now() - phasesAt; cs.timing.nPhaseLines = rowsOnly ? 0 : stateRows.phaseReads;
   if (postCfg.patchMode === "check" && !rowsOnly && !sameBytes(phases, a.phases())) console.error("T-1540 check: the phase tables read per line differ from a whole read");
-  const movePlanRows = a.has_move_plan() ? a.move_plan_rows() : undefined;
   const since = posted.read !== undefined ? stateRows.log.since(posted.read) : null;
   const heldRailsRows = !since
     ? a.held_rails_rows(new Uint32Array(0), new Uint32Array(0))
@@ -846,6 +891,7 @@ export function restart(t: number, from: "autosave" | "file" | "new", source?: "
   if (saves.loadingInto === null) { saves.slotGame = game; void publishSlots(); }
   mainState.convertedOnLoad = false;
   sendState();
+  inactiveAtLoad();
   clearTimeout(snapTimer);
   takeSnapWhy();
   send({ kind: "snapshot", snapshot: buildSnapshot(), why: "load" });
@@ -876,7 +922,7 @@ function postRows(s: ClockState, t0: number) {
   s.ghostFirst = undefined;
   s.rows = true;
   s.noTrips = true;
-  s.render = { phases: NO_PHASES, meta: NO_PHASES, samples: NO_SAMPLES, lineTable: NO_PHASES };
+  s.render = { phases: NO_PHASES, meta: NO_META, samples: NO_SAMPLES, lineTable: NO_PHASES };
   s.ms = [performance.now() - t0, 0];
   cs.timing.rows = s.ms[0];
   const t1 = performance.now();
@@ -960,8 +1006,10 @@ export function* stateSteps(service = false, effectiveAt?: number, trips = true,
   const r = s.render;
   // the per-edge arrays stay here (T-1029): the network carries what the main thread needs of them.
   // `r.phases` is the rows' own array (T-1540), never transferred: a copy goes where it is wanted.
-  s.render = { phases: NO_PHASES, meta: NO_PHASES, samples: NO_SAMPLES, lineTable: NO_PHASES };
+  s.render = { phases: NO_PHASES, meta: NO_META, samples: NO_SAMPLES, lineTable: NO_PHASES };
   if (service && running === runningLines && posted.net) {
+    // A light state can change which lines share a colour in the diagram.
+    if (diagramIn) diagramIn.lines = s.lines;
     s.service = true;
     s.ms = [t1 - t0, 0];
     cs.timing.state = t1 - t0;

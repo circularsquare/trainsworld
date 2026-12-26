@@ -1,7 +1,11 @@
 //! Line schedules: train counts, headways, weekends, periods, hours, nudges and train moves.
 
 use super::*;
+use crate::track::daily::{DailySchedule, Spacing};
 use crate::track::net::Extra;
+
+/// Numbers per row of `line_rows`; mirrored in `app/src/workers/infoRows.ts`.
+pub(super) const ROW_FIGS_STRIDE: usize = 7;
 
 pub(super) fn weekend_share(share: u32) -> Weekend {
     Weekend { share: share.clamp(WEEKEND_SHARE_MIN, WEEKEND_SHARE_MAX) as u16, counts: None, headways: [0; 3] }
@@ -407,11 +411,12 @@ impl TrackApi {
             _ => self.refuse(Issue::LineSchedule { line: id }),
         }
     }
-    /// T-3542: line `id`'s figures per row in the day's order (`line_period_count` rows), 5
+    /// T-3542: line `id`'s figures per row in the day's order (`line_period_count` rows), `ROW_FIGS_STRIDE`
     /// numbers each: round trip s, trains the service runs, capacity delay over the round trip s,
-    /// trains an hour on weekdays, and on weekends. A row over several slots (rush; a row of three
-    /// in a game of five) shows the longest round trip, the most trains and delay, and the fewest
-    /// trains an hour (its longest headway) of them. Empty for no line.
+    /// trains an hour on weekdays, and on weekends, then the parts of that round trip waited at the last stop
+    /// and at the first for faster trains, s (`LineSvc::end_waits`). A row over several slots (rush; a row of three
+    /// in a game of five) shows the longest round trip and that trip's end waits, the most trains and delay, and the
+    /// fewest trains an hour (its longest headway) of them. Empty for no line.
     pub fn line_rows(&self, id: u32) -> Vec<f64> {
         let (net, l) = (&self.w.net, id as usize);
         if !net.line_ok(id) { return vec![] }
@@ -420,8 +425,9 @@ impl TrackApi {
         // T-4227: a slot its hours share between rows shares a weekend rate out by the weekend's
         // trains, as its weekend departures do
         let fleet = net.mix(l).and_then(|_| self.w.svc.fleet_on(net, l, WEEKEND));
-        let mut out = vec![];
-        for (k, slots) in net.row_slots(l) {
+        let rows = net.row_slots(l);
+        let mut out = Vec::with_capacity(rows.len() * ROW_FIGS_STRIDE);
+        for (k, slots) in rows {
             let most = |f: &dyn Fn(usize) -> f64| slots.iter().map(|&s| f(s)).fold(f64::NEG_INFINITY, f64::max).max(0.0);
             let least = |f: &dyn Fn(usize) -> f64| slots.iter().map(|&s| f(s)).fold(f64::INFINITY, f64::min);
             match svc {
@@ -437,6 +443,8 @@ impl TrackApi {
                 fleet.as_ref().map_or(t, |f| net.place_tph_in(l, x, k, t, trip(x), f)) as f64
             });
             out.extend([if tph.is_finite() { tph } else { 0.0 }, if rest.is_finite() { rest } else { 0.0 }]);
+            let longest = slots.iter().copied().max_by(|&a, &b| trip(a).total_cmp(&trip(b)));
+            out.extend(svc.zip(longest).map_or([0.0; 2], |(s, x)| s.end_waits(net, l, x)));
         }
         out
     }
@@ -542,7 +550,7 @@ impl TrackApi {
         out
     }
 
-    /// T-5116: switch line `id` into (`on = true`, materializing its current departures) or out of
+    /// T-5116: switch line `id` into (`on = true`, its current departures as its trains can run them: T-7586) or out of
     /// (`on = false`, returning to period mode) Exact daily train count mode. One undoable edit.
     pub fn set_line_daily_mode(&mut self, id: u32, on: bool) -> u32 {
         let net = &self.w.net;
@@ -559,53 +567,30 @@ impl TrackApi {
         if net.daily_of(l).is_some() {
             return 0;
         }
-        let one_way = self.w.svc.lines.get(l).is_some_and(|ls| ls.one_way);
-        let daily = match self.w.svc.lattice(net, l) {
+        let svc = &self.w.svc;
+        let daily = match svc.lattice(net, l) {
             Some(lat) => {
-                let mv = crate::track::moves::player(&self.w.svc.moves_of(l));
-                crate::track::daily::DailySchedule::from_lattice(&lat, &mv, one_way)
+                let mv = crate::track::moves::player(&svc.moves_of(l));
+                let weekend = self.w.weekend_own().into_iter().find(|x| x.0 == l).map(|x| x.1);
+                let trains = super::money::trains_needed(&self.w, l, weekend);
+                let ls = &svc.lines[l];
+                DailySchedule::from_lattice(&lat, &mv, ls.one_way, ls.is_loop(), trains, svc.exact_turn(net, l))
             }
-            None => crate::track::daily::DailySchedule::default(),
+            None => DailySchedule::default(),
         };
         let op = self.enter_daily_op(id, daily);
         self.run(op)
     }
 
-    /// T-5116: set line `id` to an exact count of `count` evenly spaced daily trains each way
-    /// (run 0 alone on a one-way loop). Switches the line into Exact daily mode if not already.
-    /// When `weekend` is true, sets the custom weekend list; otherwise sets weekdays. One undoable edit.
+    /// T-5116: set line `id` to `count` daily trains each way (run 0 alone on a one-way loop; `DailySchedule::set_count`),
+    /// on weekends' own list when `weekend`. Switches the line into Exact daily mode if not already. One undoable edit.
     pub fn set_line_daily_count(&mut self, id: u32, count: u32, weekend: bool) -> u32 {
-        let net = &self.w.net;
-        let l = id as usize;
-        if !net.line_ok(id) || net.is_bus(id) || net.is_ferry(id) {
-            return self.refuse(Issue::NoSuchLine { line: id });
-        }
-        let one_way = self.w.svc.lines.get(l).is_some_and(|ls| ls.one_way);
-        let ls = self.w.svc.lines.get(l).filter(|ls| ls.ok);
-        let trip0 = ls.map_or(600.0, |ls| ls.trip_len(net, id, 0, MEDIUM));
-        let loop_meet = ls.and_then(|ls| ls.loop_meet_times(MEDIUM));
-        let spaced = crate::track::daily::DailySchedule::spaced(count, trip0, one_way, loop_meet);
-        let was_daily = net.daily_of(l).is_some();
-        let next = if weekend {
-            let mut cur = net.daily_of(l).map(|d| (**d).clone()).unwrap_or_else(|| spaced.clone());
-            cur.weekend = Some(spaced.deps);
-            cur.normalize(one_way);
-            cur
-        } else {
-            let mut cur = net.daily_of(l).map(|d| (**d).clone()).unwrap_or_default();
-            cur.deps = spaced.deps;
-            cur.normalize(one_way);
-            cur
-        };
-        if net.daily_of(l).is_some_and(|d| **d == next) {
-            return 0;
-        }
-        let op = if was_daily {
-            Op::DailySchedule { id, daily: Some(std::rc::Rc::new(next)) }
-        } else {
-            self.enter_daily_op(id, next)
-        };
-        self.run(op)
+        self.edit_daily_count(id, weekend, |d, row, sp| d.set_count(row, count, sp))
+    }
+
+    /// T-7587: `by` more daily trains each way on line `id` (fewer when negative; `DailySchedule::step`), as `set_line_daily_count`.
+    pub fn step_line_daily_count(&mut self, id: u32, by: i32, weekend: bool) -> u32 {
+        self.edit_daily_count(id, weekend, |d, row, sp| d.step(row, by, sp))
     }
 
     /// T-5116: add a single departure at local second `sec` (`0..86400`) on `run` (0 or 1) of exact
@@ -708,15 +693,38 @@ impl TrackApi {
             return 0;
         }
         let mut next = (**daily).clone();
-        next.weekend = if same { None } else { Some(next.deps.clone()) };
+        next.set_weekend_same(same);
         self.run(Op::DailySchedule { id, daily: Some(std::rc::Rc::new(next)) })
     }
 }
 
 impl TrackApi {
+    fn edit_daily_count(&mut self, id: u32, weekend: bool, change: impl Fn(&mut DailySchedule, usize, &Spacing)) -> u32 {
+        let net = &self.w.net;
+        let l = id as usize;
+        if !net.line_ok(id) || net.is_bus(id) || net.is_ferry(id) {
+            return self.refuse(Issue::NoSuchLine { line: id });
+        }
+        let ls = self.w.svc.lines.get(l).filter(|ls| ls.ok);
+        let sp = Spacing {
+            trip0: ls.map_or(600.0, |ls| ls.trip_len(net, id, 0, MEDIUM)),
+            one_way: self.w.svc.lines.get(l).is_some_and(|ls| ls.one_way),
+            loop_meet: ls.and_then(|ls| ls.loop_meet_times(MEDIUM)),
+        };
+        let was = net.daily_of(l);
+        let mut next = was.map(|d| (**d).clone()).unwrap_or_default();
+        change(&mut next, if weekend { WEEKEND } else { WEEKDAYS }, &sp);
+        let op = match was {
+            Some(d) if **d == next => return 0,
+            Some(_) => Op::DailySchedule { id, daily: Some(std::rc::Rc::new(next)) },
+            None => self.enter_daily_op(id, next),
+        };
+        self.run(op)
+    }
+
     /// T-5116: enter Exact daily mode in one undoable batch, clearing stored Simple-mode moves and
     /// auto-space so they cannot shift Exact departures (and are restored on undo).
-    fn enter_daily_op(&self, id: u32, daily: crate::track::daily::DailySchedule) -> Op {
+    fn enter_daily_op(&self, id: u32, daily: DailySchedule) -> Op {
         let l = id as usize;
         let mut ops = vec![Op::DailySchedule { id, daily: Some(std::rc::Rc::new(daily)) }];
         if !self.w.net.stored_moves(l).is_empty() {

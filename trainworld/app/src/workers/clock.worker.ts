@@ -27,16 +27,18 @@ import { readOutlinesForPlaces } from "../map/coarseOutlines";
 import { isBorderPair, isMercTrack, isNewerError, SAVE_LEVEL, readStored, failReads, StorageReadError, START_CLOCK, writeStored, listSlots, leaseSlot, ORIGINAL_SLOT, SAVE_DAMAGED, NO_CITIES, isDamagedError, unreadableKey, setNetworkCheck, markDamaged, rescueGood, BACKUP_STEPS, newGameName, slotName, backupSlot, readPending, sweepDeleted, readClip, writeClip, deleteClips, refuseSaveBuffers } from "./saveFile";
 import type { EditOp, RouteAsk, StationAt, ToClock } from "./protocol";
 import { stampAll } from "./cloud";
-import { loadFailKey } from "../game/loadText";
+import { isMemoryFailure, loadFailKey } from "../game/loadText";
 import { autosave, bindSlots, CLOUD_RETRY_MS, initSlotChannel, notePasted, stay, cloudFlush, cloudKick, cloudUp, heldFrom, heldNew, hold, intoNewSlot, intoView, leave, letGoSlot, manageSlot, markEdited, noteUnsaved, pendingGame, pendingName, publishSlots, saves } from "./slots";
 import { setBetaChannel } from "../game/trackBuild";
 import { setPublished } from "../game/localExtras";
 import { rowsFirst } from "./clockWordLines";
 import { TRAITS } from "./editTraits";
+import { applyColours } from "./protocolState";
+import { keepDemandCosts, keepDemandFine } from "../game/inactiveCities";
 import { bookCharge, buildSnapshot, demandState, editSteps, nameOnly, scheduleSnapshot, sendTrips, stationsMoved, stepBoarding, turnHour } from "./clockDemand";
-import { apply, designOf, FOLD_SPLIT, holdClip, freeEnds, issues, newLineShape, paidFor, pisArr, reshapeFor, routeArgs, STATION_KIND } from "./clockEdits";
-import { newLineFare, pinFareRef, tidyLineFares, tidyStationFares } from "./clockFares";
-import { dropKeptSuperseded, EARLY_WAIT_MS, followUp, followUpState, goesAhead, guardedFollowUp, HOLD_MS, holdCapped, holdLimitMs, isPreview, isServiceOp, jumpsAhead, keepUntilState, later, passesFollowUp, rowsOwed, sendStale, settleOwedNow, stale, standAside, startNow, takeForced, waitForState, waitsFollowUp, Waiting, whenNoneWaits, whenStateWent } from "./clockFollowUp";
+import { apply, copyLineShape, designOf, FOLD_SPLIT, holdClip, freeEnds, issues, paidFor, pisArr, reshapeFor, routeArgs, STATION_KIND } from "./clockEdits";
+import { pinFareRef, tidyLineFares, tidyStationFares } from "./clockFares";
+import { dropKeptSuperseded, EARLY_WAIT_MS, followUp, followUpState, goesAhead, guardedFollowUp, holdCapped, holdLimitMs, isPreview, isServiceOp, jumpsAhead, keepUntilState, later, passesFollowUp, rowsOwed, sendStale, settleOwedNow, stale, standAside, startNow, takeForced, waitForState, waitsFollowUp, Waiting, whenNoneWaits, whenStateWent } from "./clockFollowUp";
 import { blocksIn, blueprintPolylines, ensureBlocks, ensureMasks, ensureStreets, fetchWater, groundForBlueprint, groundState, masksComplete, masksForClip, masksIn, nodePoints, pumpBlocks, retryGroundNow, roadFeed, roadsUnder, routePoints, terrainIndexIntoModel, tintSent, VIEW_MARGIN_M, VIEW_SPAN_M, wakeStale, withMasks, worldWaterIntoModel, zonesOfPoints } from "./clockGround";
 import { STATION_PICK_HEADER, STATION_PICK_STRIDE } from "./infoRows";
 import { forget, game, mainState, planeToLocal, previewMarkRows, redrawNetwork, restart, rowsCanGo, sendHome, sendOpened, sendRows, sendState, takePlaces, takeTrafficWidths } from "./clockMain";
@@ -378,8 +380,11 @@ async function dispatch(msg: ToClock) {
               if (panicked === null) console.error("real network did not load:", err);
               return;
             }
-            if (isPanic(err)) send({ kind: "loaded", from: "new", clock: START_CLOCK, error: SAVE_PANIC, why: afterLoadPanic(err), game });
-            else send({ kind: "loaded", from: "new", clock: START_CLOCK, error: (console.error("real network did not load:", err), loadFailKey(String(err))), game });
+            if (isPanic(err)) {
+              const why = afterLoadPanic(err);
+              if (!cs.api) throw err; // out of memory: no empty game goes on in its place
+              send({ kind: "loaded", from: "new", clock: START_CLOCK, error: SAVE_PANIC, why, game });
+            } else send({ kind: "loaded", from: "new", clock: START_CLOCK, error: (console.error("real network did not load:", err), loadFailKey(String(err))), game });
           }
         }
         const empty = msg.game && { ...msg.game, real: undefined };
@@ -426,7 +431,7 @@ async function dispatch(msg: ToClock) {
       // T-2820: after a panic nothing more is asked of the model, and the error is the first one
       const panic = isPanic(err);
       const error = panic ? panicWhy(err) : String(err);
-      send({ kind: "failed", error, detail: panic ? stopModel("startup", panicDetail(err, "init")) : undefined });
+      send({ kind: "failed", error, detail: panic ? stopModel(isMemoryFailure(error) ? error : "startup",panicDetail(err, "init")) : undefined });
     });
     // T-988: the game in hand claimed on the account, the other slots settled
     void ready.then(() => { saves.initDone = true; if (import.meta.env.DEV && msg.loadPanic === "late") panicState.panicOnLoad = true; void cloudKick(); });
@@ -440,9 +445,9 @@ async function dispatch(msg: ToClock) {
   if (!cs.api) await repairPending();
   // T-4214: a name its stations took when applied (or for a station refused, or another game's) has nothing left to do
   if (msg.kind === "stationName" && !nameOwed(msg.ticket, game)) return;
-  // T-3803: a follow-up's first edit HOLD_MS ago: an edit neither joins it nor goes ahead of it any more, so its state
-  // still comes at most then however quickly edits keep coming
-  const due = !!followUp && holdCapped(msg) && performance.now() - followUp.ask.at >= holdLimitMs(cs.clk.rate, HOLD_MS);
+  // Past the limit an edit neither joins the follow-up nor goes ahead of it, so new trips come before the drawn ones run
+  // out and the edits held stay few. Otherwise the follow-up waits for a pause in the clicks (Anita 12-24).
+  const due = !!followUp && holdCapped(msg) && performance.now() - followUp.ask.at >= holdLimitMs(cs.clk.rate);
   // T-4272: demand's results wait for the state; the page's money figures and the clock pass
   if (followUp && waitsFollowUp(msg, { epoch: cs.epoch })) return keepUntilState(msg);
   if (followUp && !jumpsAhead(msg) && !passesFollowUp(msg)) {
@@ -726,7 +731,7 @@ async function handleEdit(msg: Extract<ToClock, { kind: "edit" }>) {
   const applyN = noteApplied(), appliedAt = gameNow();
   cs.changes++;
   // T-4272: trains owed services needed, bought as the edit began (their services worked out first)
-  bookTrains(a.take_trains_bought());
+  const purchase = bookTrains(a.take_trains_bought(), applied.r === 0 && TRAITS[msg.op.op].constructionNotice);
   const moved = a.take_service_moved();
   const { r, noop, dirty, line, node, stations, skipped, charge: charged, trainCharge, why, pasted, crossovers, autoSpaceWhy, clickTier } = applied;
   if (noop) {
@@ -754,7 +759,7 @@ async function handleEdit(msg: Extract<ToClock, { kind: "edit" }>) {
   const op = msg.op, seq = msg.seq;
   // Capture refusal issues synchronously before `later()` yields so a preview in between cannot clobber them.
   const editIssues = why ?? (r === 0 ? [] : issues());
-  for (const v of editViolations(msg.op.op, msg.seq, r, editIssues, skipped)) invariants.event(v);
+  for (const v of editViolations(msg.op.op, msg.seq, r, editIssues)) invariants.event(v);
   // The first read can search for a shorter route. Post the line first, but read before yielding to another edit.
   const readOffer = () => {
     if (r !== 0 && !editIssues.some((k) => k.startsWith("NeedCrossovers:"))) return;
@@ -764,7 +769,7 @@ async function handleEdit(msg: Extract<ToClock, { kind: "edit" }>) {
     return { line: info[0], count: info[1], price: info[2], verts: Array.from(a.crossover_offer_verts()), ...(savedS > 0 ? { savedS } : {}) };
   };
   let crossoverOffer: ReturnType<typeof readOffer>;
-  const answer = (early?: boolean) => send({ kind: "edited", seq, ok: r === 0, issues: editIssues, charge, line, node, stations, paid: paidFor(op), skipped, pasted, crossovers, crossoverOffer, autoSpaceWhy, clickTier, ms: { apply: tB - tA, ...cs.timing, ...forced, ...waited, total: performance.now() - tA }, early }); // i18n-ignore
+  const answer = (early?: boolean) => send({ kind: "edited", seq, ok: r === 0, issues: editIssues, charge, purchase, line, node, stations, paid: paidFor(op), skipped, pasted, crossovers, crossoverOffer, autoSpaceWhy, clickTier, ms: { apply: tB - tA, ...cs.timing, ...forced, ...waited, total: performance.now() - tA }, early }); // i18n-ignore
   if (r !== 0 && !dirty) {
     crossoverOffer = readOffer();
     return answer();
@@ -773,8 +778,11 @@ async function handleEdit(msg: Extract<ToClock, { kind: "edit" }>) {
   placedNameless(a, msg.op, game);
   // T-4145: what the page can show of the edit, before its rows and network (a stop click's line path, T-4114)
   // T-4170: and whether a network follows (`later`'s `net` below: none for a service edit or a rename sent as rows)
-  const noNet = service || (named && !msg.early && !msg.rows && rowsCanGo());
   const word = wordAfter(a, op, applied, posted, before, charge);
+  // A copy still being drawn ahead needs its colour until the shared network arrives.
+  const noNet = service || (named && !msg.early && !msg.rows && rowsCanGo() && !followUp?.ask.net);
+  // Redo can arrive before undo's network. Compare against the colour sent with its word.
+  applyColours(posted.net, word);
   // T-4214: and the records it touched, which the page patches the map its tools click on with (none for an edit whose
   // network is not drawn, a service edit's, a rename's or a stop click's: no click waits for a stop click, and its rows
   // follow at once)
@@ -787,10 +795,16 @@ async function handleEdit(msg: Extract<ToClock, { kind: "edit" }>) {
   cs.timing.patch = performance.now() - tP;
   if (!patch) cs.timing.noPatch = 1;
   if (import.meta.env.DEV && !patch && !skipPatch) console.debug(`T-4214: no patch for ${op.op}: ${patchMiss}`);
+  const picture = msg.picture;
+  if (patch && picture && (patch.nodes.some(n => picture.stations.includes(n.id)) || patch.goneNodes.some(id => picture.stations.includes(id)))) {
+    word.picture = { id: picture.id, data: new Float64Array(a.station_picture(picture.node)) };
+  }
+  const patchFirst = !!patch && TRAITS[op.op].patchFirst;
+  if (patchFirst) word.canRedo = a.can_redo();
   send({ kind: "applied", seq, word, ...(noNet ? { noNet: true as const } : {}), ...(patch ? { patch } : {}) });
   crossoverOffer = readOffer();
   markEdited();
-  if (line !== undefined) { newLineShape(op, line); newLineFare(op, line); }
+  if (op.op === "copyLine" && line !== undefined) copyLineShape(op.line, line);
   // T-3581: a line deleted or brought back by an undo or redo has its fare multiple dropped or given back in the
   // state this edit sends, not only at the next network for demand
   if (op.op === "removeLine" || op.op === "undo" || op.op === "redo") tidyLineFares(a, op.op === "removeLine" ? op.line : undefined);
@@ -828,7 +842,7 @@ async function handleEdit(msg: Extract<ToClock, { kind: "edit" }>) {
   // A map click's patched edit (`click`: a station, a delete, a Construct) is answered now: the map the tools pick on
   // holds it, and paid edits require a non-empty rail patch so `chargeShares` reads an exact patched click-world pair
   // (empty patches and bus/BRT/building edits wait cleanly for their own full state).
-  const patched = !!patch && !!msg.click && (charge <= 0 || patch.edges.length + patch.nodes.length > 0) && !early && !panelRows && !stops;
+  const patched = !!patch && (msg.click || patchFirst) && (charge <= 0 || patch.edges.length + patch.nodes.length > 0) && !early && !panelRows && !stops;
   if (patched) answer();
   // T-1407: the state, the trips and the boarding hour (and the answer, so the world is up to
   // date when it arrives) after the previews asked meanwhile
@@ -944,12 +958,11 @@ const MESSAGE_HANDLERS: MessageHandlers = {
     saves.dirty = true;
   },
   demandFine: (msg) => {
-    cs.demandFine = [...msg.zones];
-    cs.demandBuilt = msg.built.map((b) => [...b]);
+    Object.assign(cs, keepDemandFine(cs, msg.zones, msg.built));
     saves.dirty = true;
   },
   demandCosts: (msg) => {
-    cs.demandCosts = Object.fromEntries(Object.entries(msg.costs).map(([k, v]) => [k, [...v]]));
+    cs.demandCosts = keepDemandCosts(cs.demandCosts, msg.costs);
     saves.dirty = true;
   },
   lineShape: (msg) => {
@@ -966,6 +979,9 @@ const MESSAGE_HANDLERS: MessageHandlers = {
   },
   autoCrossovers: (msg) => {
     cs.api!.set_auto_crossovers(msg.on);
+  },
+  quadByDirection: (msg) => {
+    cs.api!.set_quad_by_direction(msg.on);
   },
   clearCrossoverOffer: () => {
     cs.api!.clear_crossover_offer();
@@ -1096,6 +1112,7 @@ const MESSAGE_HANDLERS: MessageHandlers = {
     if (msg.when === "afterEdit") panicState.panicAfterEdit = true;
     else if (msg.when === "preview") panicState.panicOnPreview = true;
     else if (msg.when === "read") cs.api!.edge_polyline(0xffffffff, 0);
+    else if (msg.when === "memory") cs.api!.debug_fill_memory();
     else panicNow();
   },
   debugCash: (msg) => {
@@ -1129,14 +1146,14 @@ const MESSAGE_HANDLERS: MessageHandlers = {
       const res = a.preview_station_pick(at.edge, at.x, at.y, msg.platform, p.template, p.count, p.x, p.y);
       const ok = res.length > 0 && res[0] === 1;
       const pick = res.length > 1 ? stationPickLocal(res.subarray(1)) : undefined;
-      const way = platformWayLocal(a.preview_platform_way());
-      send({ kind: "stationCheck", seq: msg.seq, ok, issues: ok ? [] : issues(), cost: 0, ...(pick ? { pick } : {}), ...(way ? { way } : {}) });
+      const wl = platformWayLocal(a.preview_platform_way());
+      send({ kind: "stationCheck", seq: msg.seq, ok, issues: ok ? [] : issues(), cost: 0, ...(pick ? { pick } : {}), ...(wl ? { way: wl.way, wayAt: wl.wayAt } : {}) });
       return;
     }
     const r = at.kind === "node" ? (p ? a.preview_station_as(1, at.node, 0, 0, msg.platform, p.template, p.count, p.x, p.y) : a.preview_station(1, at.node, 0, 0, msg.platform))
       : at.kind === "edge" ? a.preview_station(STATION_KIND, at.edge, at.x, at.y, msg.platform)
       : a.preview_free_station(freeEnds(a, at), at.tracks, msg.platform);
-    const way = at.kind === "edge" ? platformWayLocal(a.preview_platform_way()) : undefined;
+    const wl = at.kind === "edge" ? platformWayLocal(a.preview_platform_way()) : undefined;
     let drawn: { rails: Float32Array[]; offs: Float64Array } | undefined;
     if (at.kind === "free" && r === 0) {
       const rails: Float32Array[] = [];
@@ -1146,7 +1163,7 @@ const MESSAGE_HANDLERS: MessageHandlers = {
       }
       if (rails.length) drawn = { rails, offs: a.preview_slot_offs() };
     }
-    send({ kind: "stationCheck", seq: msg.seq, ok: r === 0, issues: r === 0 ? [] : issues(), cost: r === 0 ? a.station_cost() : 0, ...(way ? { way } : {}), ...(drawn ? { drawn, anchor: anchor().version } : {}) });
+    send({ kind: "stationCheck", seq: msg.seq, ok: r === 0, issues: r === 0 ? [] : issues(), cost: r === 0 ? a.station_cost() : 0, ...(wl ? { way: wl.way, wayAt: wl.wayAt } : {}), ...(drawn ? { drawn, anchor: anchor().version } : {}) });
   },
   previewNode: handlePreviewMove,
   previewNodes: handlePreviewMove,
@@ -1219,7 +1236,7 @@ function sendNodePreview(seq: number, out: Float64Array) {
 // T-2710: the script has loaded (every import with it); the page posts its held messages on this
 send({ kind: "booted" });
 
-/** T-3963: `TrackApi::station_pick` with each track's platform ends in local units (8 numbers a track after header: ends, way, state, offset, face). */
+/** T-3963: `TrackApi::preview_station_pick` rows with each track's platform ends in local units (8 numbers a track after header: ends, way, state, offset, face). */
 function stationPickLocal(v: Float64Array): number[] | undefined {
   if (v.length < STATION_PICK_HEADER) return undefined;
   const out = Array.from(v);
@@ -1230,8 +1247,8 @@ function stationPickLocal(v: Float64Array): number[] | undefined {
   return out;
 }
 
-/** T-5770: convert `TrackApi::preview_platform_way` (world frame) to `2 * PLATFORM_POINTS` local `(dx, dy)` offsets from the station's middle. */
-function platformWayLocal(raw: Float64Array): Float32Array | undefined {
+/** T-5770: convert `TrackApi::preview_platform_way` (world frame) to `2 * PLATFORM_POINTS` local `(dx, dy)` offsets from the station's middle, plus that middle `[mx, my]` in local units. */
+function platformWayLocal(raw: Float64Array): { way: Float32Array; wayAt: [number, number] } | undefined {
   const ptBase = 1 + Math.round(raw[0] ?? 0) * PLATFORM_WAY_STRIDE;
   if (raw.length <= ptBase + 1) return undefined;
   // T-5827: offsets from a point of the way itself, as world positions (millions of m) lose 0.5 m in float32
@@ -1246,5 +1263,5 @@ function platformWayLocal(raw: Float64Array): Float32Array | undefined {
     out[i] = qx - mx;
     out[i + 1] = qy - my;
   }
-  return out;
+  return { way: out, wayAt: [mx, my] };
 }

@@ -159,6 +159,7 @@ fn two_km_of_two_way_single_track_takes_about_eight_trains_an_hour_each_way() {
     set_counts(&mut w, only, [2, 0, 0]);
     let cap = &w.svc.cap;
     let r = cap.res.iter().position(|r| r.kind == ResKind::SingleTrack).expect("a single-track stretch");
+    assert_eq!(cap.display_kind(&w.net, r), 1);
     let users = cap.users_of(r);
     assert_eq!(users.len(), 2, "one user per direction");
     let occ = users[0].occ;
@@ -231,6 +232,70 @@ fn a_line_alone_on_single_track_does_not_queue_against_itself() {
     w.apply(Op::TrainCounts { id: o, trains: Some([1, 0, 0]), tph }).unwrap();
     let r = single(&w);
     assert!(w.svc.cap.delay[r][0] > 0.0, "two lines on one stretch wait for each other (rho {})", w.svc.cap.rho[r][0]);
+}
+
+/// T-7557: a run that comes back over a stretch later holds it for each pass, not for the time between. The first line
+/// goes A - single - Q - B, turns back and ends at P, over the single track again 60 km later; the second goes on from M
+/// to B twice, so it loads that track twice, and the track before M once.
+#[test]
+fn a_run_holds_a_stretch_for_each_pass() {
+    use super::super::tests::{edge, line, node, single, station, world};
+    let mut w = world();
+    let [a, p, q, m, b] = [0.0, 10_000.0, 12_000.0, 27_000.0, 42_000.0].map(|x| node(&mut w, x, 0.0, 0));
+    edge(&mut w, a, p, &[], 0).unwrap();
+    single(&mut w, p, q, &[], 0).unwrap();
+    edge(&mut w, q, m, &[], 0).unwrap();
+    edge(&mut w, m, b, &[], 0).unwrap();
+    for n in [a, p, q, m, b] {
+        station(&mut w, n, 200);
+    }
+    let l = line(&mut w, &[a, q, b, q, p], [1.0, 0.0, 0.0]);
+    assert!(w.net.check_line(l).is_ok() && w.svc.lines[l as usize].running);
+    let cap = &w.svc.cap;
+    let r = cap.res.iter().position(|r| r.kind == ResKind::SingleTrack).expect("a single-track stretch");
+    let us: Vec<_> = cap.users_of(r).iter().map(|u| (u.run, u.occ)).collect();
+    assert_eq!(us.iter().map(|u| u.0).collect::<Vec<_>>(), [0, 0, 1, 1], "two passes a run");
+    assert!(us.iter().all(|u| (SINGLE_TRACK_MARGIN_S + 30.0..400.0).contains(&u.1)), "each held for its own 2 km: {us:?}");
+    let tph = w.net.line_tph[l as usize][HIGH] as f64;
+    assert!(tph > 0.0 && (cap.trains(&w.net, r, HIGH) - 4.0 * tph).abs() < 1e-9, "the trains shown count each pass, as the load does");
+    let twice = line(&mut w, &[a, b, m, b], [1.0, 0.0, 0.0]);
+    assert!(w.net.check_line(twice).is_ok() && w.svc.lines[twice as usize].running);
+    same_as_global(&w, "two lines over it");
+    let cap = &w.svc.cap;
+    let mut most = 0;
+    for r in (0..cap.res.len()).filter(|&r| cap.res[r].kind == ResKind::Section) {
+        let Tag::Section { first, count } = cap.tag[r] else { continue };
+        for run in 0..2u8 {
+            let users = cap.users_of(r).iter().filter(|u| (u.line, u.run) == (twice, run)).count();
+            most = most.max(users);
+            for &k in &cap.keys[first as usize..(first + count) as usize] {
+                let took = |way: u32| w.svc.lines[twice as usize].runs[run as usize].segs.iter().filter(|&&p| key_of(p) == k && p.dir() == way && !turn_holds(&w.net, p)).count();
+                assert_eq!(users, took(0).max(took(1)), "run {run}: every track of a section is passed as often as it is counted");
+            }
+        }
+    }
+    assert_eq!(most, 2, "M - B is passed twice one way");
+}
+
+/// T-7557: a track section carries on past a passing station, and a train passes it once however many such stations it has.
+#[test]
+fn a_section_past_passing_stations_is_one_pass() {
+    use super::super::overtake::tests::{set_passing, shinkansen};
+    let (mut w, n, local, _) = shinkansen();
+    set_passing(&mut w, &n[1..6], true);
+    let cap = &w.svc.cap;
+    let segs = &w.svc.lines[local as usize].runs[0].segs;
+    let mut past = 0;
+    for r in (0..cap.res.len()).filter(|&r| cap.res[r].kind == ResKind::Section) {
+        let us: Vec<_> = cap.users_of(r).iter().map(|u| (u.line, u.run)).collect();
+        assert!((1..us.len()).all(|i| !us[..i].contains(&us[i])), "{us:?}");
+        if let Tag::Section { first, count } = cap.tag[r] {
+            let ks = &cap.keys[first as usize..(first + count) as usize];
+            let on: Vec<usize> = (0..segs.len()).filter(|&i| ks.contains(&key_of(segs[i]))).collect();
+            past += on.windows(2).filter(|x| x[1] > x[0] + 1).count();
+        }
+    }
+    assert!(past > 0, "the local leaves a section for its platform track and comes back to it");
 }
 
 /// T-3526: a shuttle on one stretch of single track goes from one train (no margin, T-3201) to two;
@@ -354,7 +419,7 @@ fn blueprint_extension_does_not_change_dead_end_turnaround_capacity() {
     super::super::tests::terminals_at_dead_ends(&mut w);
     let c = node(&mut w, 6000.0, 0.0, 0);
     let id = w.net.alloc_edge();
-    w.apply(lay_piece(&w.net, id, super::super::net::EdgeData { a: b, b: c, tracks: Tracks::new(2), pis: vec![], built: false, off: false, kind: TrackKind::Regular, sep: false, day: 0, limit: 0, ramp: 0, bundle: Default::default() })).unwrap();
+    w.apply(lay_piece(&w.net, id, super::super::net::EdgeData { a: b, b: c, tracks: Tracks::new(2), pis: vec![], built: false, off: false, kind: TrackKind::Regular, sep: false, day: 0, limit: 0, ramp: 0, bundle: Default::default(), shift: Default::default() })).unwrap();
     assert_eq!(w.net.built_ports(b), 1);
     let cap = &w.svc.cap;
     let term = cap.res.iter().position(|r| r.node == b && r.kind == ResKind::Terminus).unwrap();
@@ -407,7 +472,7 @@ fn double_track_blueprint_cannot_double_single_track_terminal_capacity() {
     single(&mut w, a, b, &[], 0).unwrap();
     station(&mut w, a, 200); station(&mut w, b, 200); line(&mut w, &[a,b], [8.0,4.0,2.0]);
     let c = node(&mut w, 6000.0, 0.0, 0); let extension = w.net.alloc_edge();
-    w.apply(lay_piece(&w.net, extension, super::super::net::EdgeData { a:b,b:c,tracks: Tracks::new(2),pis:vec![],built:false,off:false,kind: crate::track::params::TrackKind::Regular, sep: false, day: 0, limit: 0, ramp: 0, bundle: Default::default() })).unwrap();
+    w.apply(lay_piece(&w.net, extension, super::super::net::EdgeData { a:b,b:c,tracks: Tracks::new(2),pis:vec![],built:false,off:false,kind: crate::track::params::TrackKind::Regular, sep: false, day: 0, limit: 0, ramp: 0, bundle: Default::default(), shift: Default::default() })).unwrap();
     assert_eq!(w.net.node_tracks(b), 1, "the station stays on its single home piece beside the proposed double track");
     assert_eq!(active_node_tracks(&w.net,b),1, "active capacity sees only constructed track");
     let r = w.svc.cap.res.iter().position(|r|r.node==b&&r.kind==ResKind::Terminus).unwrap();
@@ -711,7 +776,7 @@ fn a_tram_section_takes_about_40_trains_an_hour() {
     let c = node(&mut w, 6000.0, 0.0, 0);
     for (x, y) in [(a, b), (b, c)] {
         let e = w.net.alloc_edge();
-        let d = super::super::net::EdgeData { a: x, b: y, tracks: Tracks::new(2), pis: vec![], built: true, off: false, kind: super::super::params::TrackKind::StreetTram, sep: false, day: 0, limit: 0, ramp: 0, bundle: Default::default() };
+        let d = super::super::net::EdgeData { a: x, b: y, tracks: Tracks::new(2), pis: vec![], built: true, off: false, kind: super::super::params::TrackKind::StreetTram, sep: false, day: 0, limit: 0, ramp: 0, bundle: Default::default(), shift: Default::default() };
         w.apply(lay_piece(&w.net, e, d)).unwrap();
     }
     for n in [a, b, c] { station(&mut w, n, 40); }
@@ -996,7 +1061,7 @@ fn high_speed_behind_ordinary_trains() {
     let a = node(&mut w, 0.0, 0.0, 0);
     let b = node(&mut w, 60000.0, 0.0, 0);
     let id = w.net.alloc_edge();
-    w.apply(lay_piece(&w.net, id, super::super::net::EdgeData { a, b, tracks: Tracks::new(2), pis: vec![], built: true, off: false, kind: TrackKind::HighSpeed, sep: false, day: 0, limit: 0, ramp: 0, bundle: Default::default() })).unwrap();
+    w.apply(lay_piece(&w.net, id, super::super::net::EdgeData { a, b, tracks: Tracks::new(2), pis: vec![], built: true, off: false, kind: TrackKind::HighSpeed, sep: false, day: 0, limit: 0, ramp: 0, bundle: Default::default(), shift: Default::default() })).unwrap();
     station(&mut w, a, 200);
     station(&mut w, b, 200);
     let slow = line(&mut w, &[a, b], [8.0, 0.0, 0.0]);
@@ -1119,7 +1184,7 @@ fn single_track_counts_never_exceed_unit_rho_after_fill() {
 }
 
 /// T-5511: a rate cut by `Capacity::fill` and stored as `f32` (as `world/settle.rs` does) never rounds upward past
-/// `rho = 1.0 + 1e-9` (which previously tripped `own_over`).
+/// `rho = 1.0 + 1e-9` (which previously tripped `own_over`). T-7877: the room goes to `base`, then `next`, then all who want more.
 #[test]
 fn fill_cut_rate_cast_to_f32_does_not_overshoot_capacity() {
     use super::super::tests::{line, node, single, station, world};
@@ -1133,11 +1198,29 @@ fn fill_cut_rate_cast_to_f32_does_not_overshoot_capacity() {
         let l = line(&mut w, &[a, b], [2.0, 0.0, 0.0]);
         set_counts(&mut w, l, [2, 0, 0]);
         let r = w.svc.cap.res.iter().position(|r| r.kind == ResKind::SingleTrack).expect("a single-track stretch");
-        let got = w.svc.cap.fill(&w.net, &[(l, 40.0)], &[], HIGH);
+        let got = w.svc.cap.fill(&w.net, &[(l, 40.0)], &[], &[], HIGH);
         w.net.line_tph[l as usize][HIGH] = got[0] as f32;
         solve(&mut w.svc.cap, &w.net);
         assert!(w.svc.cap.rho[r][HIGH] <= 1.0 + 1e-12, "len {len}: rho {} after f32 store", w.svc.cap.rho[r][HIGH]);
         assert!(w.svc.cap.rho[r][HIGH] >= FULL_RHO, "len {len}: rho {} fell below FULL_RHO", w.svc.cap.rho[r][HIGH]);
+        let ids = [l; 3].map(|_| {
+            let l = line(&mut w, &[a, b], [2.0, 0.0, 0.0]);
+            set_counts(&mut w, l, [2, 0, 0]);
+            l
+        });
+        w.net.line_tph[l as usize][HIGH] = 0.0;
+        let room: f64 = w.svc.cap.fill(&w.net, &ids.map(|l| (l, 40.0)), &[], &[], HIGH).iter().sum();
+        // (what the three want, have a place for, ran before the edit moved them, and get, as shares of the room)
+        for (want, base, next, gets) in [
+            ([4.0, 4.0, 4.0], [0.5, 0.0, 0.0], [0.0, 0.5, 0.0], [0.5, 0.5, 0.0]), // one line moved: it keeps what it ran
+            ([4.0, 4.0, 4.0], [0.5, 0.0, 0.0], [0.0, 0.5, 0.25], [0.5, 1.0 / 3.0, 1.0 / 6.0]), // two that don't both fit
+            ([0.5, 0.45, 4.0], [0.5, 0.0, 0.0], [0.0, 0.25, 0.0], [0.5, 0.25 + 0.2 * 0.25 / 4.2, 4.0 * 0.25 / 4.2]), // what is left goes by what each asks
+        ] {
+            let got = w.svc.cap.fill(&w.net, &[0, 1, 2].map(|i| (ids[i], want[i] * room)), &base.map(|b| b * room), &next.map(|n| n * room), HIGH);
+            for (got, share) in got.iter().zip(gets) {
+                assert!((got - share * room).abs() < 1e-4 * room, "len {len}: {got} of {room}, not {share}");
+            }
+        }
     }
 }
 
@@ -1207,7 +1290,7 @@ fn passing_train_holds_before_platform() {
 /// turns together; turning delay is deduplicated per (line, run, node); incremental update matches a full build.
 #[test]
 fn t6542_terminal_platforms_turn_separately() {
-    use crate::track::wasm::test_util::{api_bare as api, free};
+    use crate::track::wasm::test_util::{api_bare as api, free, set_end};
     use crate::track::wasm::TrackApi;
     let node_near = |a: &TrackApi, x: f64| {
         let n = &a.w.net;
@@ -1239,15 +1322,14 @@ fn t6542_terminal_platforms_turn_separately() {
     let l2 = a.new_line_id();
     assert_eq!(a.set_line_with_trains(l2, &[ws, es], 1, 2, 0, 30.0, 180.0, 0, 0, "L2".into()), 0, "{}", a.issue_text());
     assert_eq!(a.set_line_exact(l1, true), 0, "{}", a.issue_text());
+    set_end(&mut a, l1);
     let p_edge = a.w.net.home_of(es).unwrap().0;
     let keys: Vec<u8> = a.w.net.edge_recs[p_edge as usize].recs().iter().map(|r| r.key).collect();
     assert_eq!(keys.len(), 2);
     let end1 = *a.w.net.line_runs(l1)[0].last().unwrap();
     let (side0, k0) = (end1.side as u32, end1.place.expect("L1 pinned at E"));
     let k1 = keys.iter().copied().find(|&k| k != k0).unwrap();
-    if a.w.net.line_runs(l2)[0].last().unwrap().place != Some(k1) {
-        assert_eq!(a.platform_stop(l2, es, side0, k1 as u32), 0, "move L2 to k1 ({side0}, {k1}): {}", a.issue_text());
-    }
+    assert_eq!(a.platform_stop(l2, es, side0, k1 as u32), 0, "set L2 at k1 ({side0}, {k1}): {}", a.issue_text());
     assert_eq!(a.set_line_exact(l2, true), 0, "{}", a.issue_text());
     assert!(!a.line_broken(l2) && a.w.svc.lines[l2 as usize].running, "L2 must run on k1");
     assert!(a.w.net.blueprint_edges().is_empty(), "no blueprint track left");
@@ -1279,9 +1361,7 @@ fn t6542_terminal_platforms_turn_separately() {
     // Deduplicated turning delay: add a 3rd line on the other platform so both {p} and {all} have positive delay.
     let l3 = a.new_line_id();
     assert_eq!(a.set_line_with_trains(l3, &[ws, es], 1, 2, 0, 30.0, 180.0, 0, 0, "L3".into()), 0, "{}", a.issue_text());
-    if a.w.net.line_runs(l3)[0].last().unwrap().place != Some(k1) {
-        assert_eq!(a.platform_stop(l3, es, side0, k1 as u32), 0, "move L3 to k1: {}", a.issue_text());
-    }
+    assert_eq!(a.platform_stop(l3, es, side0, k1 as u32), 0, "set L3 at k1: {}", a.issue_text());
     assert_eq!(a.set_line_exact(l3, true), 0, "{}", a.issue_text());
     a.w.settle_owed();
     let ts3 = terms_at(&a, es);
@@ -1315,9 +1395,7 @@ fn t6542_terminal_platforms_turn_separately() {
     assert!(eq_occ(&ts[1].0, &[(l1, occ_2), (l2, occ_2)]), "whole station: {:?}", ts[1]);
 
     // 4. Same two picks without Terminal: one station room (1 place) holds both, as on master.
-    if a.w.net.line_runs(l2)[0].last().unwrap().place != Some(k1) {
-        assert_eq!(a.platform_stop(l2, es, side0, k1 as u32), 0, "move L2 to k1 again: {}", a.issue_text());
-    }
+    assert_eq!(a.platform_stop(l2, es, side0, k1 as u32), 0, "set L2 at k1 again: {}", a.issue_text());
     assert_eq!(a.set_line_exact(l2, true), 0, "{}", a.issue_text());
     assert_eq!(a.set_station_upgrade(&[es], upgrades::TERMINAL, false), 0, "{}", a.issue_text());
     a.w.settle_owed();
@@ -1344,7 +1422,7 @@ fn t6542_turn_limits_no_self_tie() {
     let r = (0..cap.res.len()).find(|&r| cap.res[r].node == t && cap.res[r].kind == ResKind::Terminus).unwrap();
     let (x, us, rho, delay) = (cap.res[r].clone(), cap.users_of(r).to_vec(), cap.rho[r], cap.delay[r]);
     let k = cap.res.len();
-    push_res(&mut cap, ResKind::Terminus, x.x, x.y, t, u32::MAX, &us, Tag::Terminus { cross: false });
+    push_res(&mut cap, ResKind::Terminus, x.x, x.y, t, u32::MAX, &us, Tag::Terminus { cross: false, at: TurnAt::Station, why: None });
     (cap.rho[k], cap.delay[k]) = (rho, delay);
     cap.index_attach(k);
     let lines = &w.svc.lines;

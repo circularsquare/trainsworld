@@ -6,9 +6,11 @@ Run from the maps root:
 import io
 import json
 import os
+import shutil
 import subprocess
 import sys
 import tempfile
+import time
 import unittest
 from pathlib import Path
 from unittest import mock
@@ -19,6 +21,62 @@ if str(TOOLS) not in sys.path:
 
 import agent_cargo  # noqa: E402
 import testroot  # noqa: E402
+
+
+class FigureClaimTests(unittest.TestCase):
+    def run_fake(self, *, reduction_error=None, build_error=False):
+        events = []
+        name = "rust-" + os.path.basename(agent_cargo.TREE)
+
+        def fake_run(cmd, **kwargs):
+            if cmd[0] == "cargo":
+                events.append("build")
+                self.assertEqual(cmd[1:8], ["build", "--profile", "agent", "--features", "demand", "--bin", "demand_mem"])
+                self.assertEqual(kwargs["env"]["CARGO_BUILD_JOBS"], "3")
+                if build_error:
+                    raise subprocess.CalledProcessError(101, cmd)
+                return subprocess.CompletedProcess(cmd, 0, b'{"executable":"built.exe"}')
+            self.assertEqual(cmd[1], agent_cargo.MAPS_CORES)
+            if cmd[2] == "release":
+                self.assertEqual(cmd[3], name)
+                events.append("release")
+                return
+            self.assertEqual(cmd[4:7], [name, "--pid", str(os.getpid())])
+            events.append(cmd[2:4])
+            if cmd[3] == "1":
+                self.assertEqual(cmd[7:9], ["--timeout", "0"])
+                self.assertGreater(kwargs["timeout"], 0)
+                if reduction_error:
+                    raise reduction_error
+            return subprocess.CompletedProcess(cmd, 0, cmd[3])
+
+        def fake_call(cmd, **kwargs):
+            events.append(cmd)
+            self.assertEqual(kwargs["env"]["RAYON_NUM_THREADS"], "1")
+            self.assertEqual(kwargs["env"]["TW_GAME_JSON"], "master-json")
+            return 7
+
+        with mock.patch.object(agent_cargo, "seed_target"), \
+                mock.patch.object(agent_cargo, "master_game_json", return_value="master-json"), \
+                mock.patch.object(agent_cargo, "cargo_exe", return_value="cargo"), \
+                mock.patch.object(agent_cargo, "_find_lld_link", return_value=None), \
+                mock.patch.object(agent_cargo.win_pin, "pin_claimed", events.append), \
+                mock.patch.object(agent_cargo.win_pin, "release_claimed", lambda: events.append("unpin")), \
+                mock.patch.object(subprocess, "run", fake_run), mock.patch.object(subprocess, "call", fake_call), \
+                self.assertRaises(SystemExit) as exit_code:
+            agent_cargo._run("figures", ["--rounds", "3"])
+        self.assertEqual(exit_code.exception.code, 101 if build_error else 7)
+        return events
+
+    def test_run_never_depends_on_reduction(self):
+        for error in (None, subprocess.CalledProcessError(2, "claim"), subprocess.TimeoutExpired("claim", 5), OSError()):
+            with self.subTest(error=error):
+                self.assertEqual(self.run_fake(reduction_error=error), [
+                    ["claim", "3"], 3, "build", 1, ["claim", "1"], ["built.exe", "--rounds", "3"], "unpin", "release",
+                ])
+
+    def test_build_failure_releases_without_running(self):
+        self.assertEqual(self.run_fake(build_error=True), [["claim", "3"], 3, "build", "unpin", "release"])
 
 
 class DemandTouchedTests(unittest.TestCase):
@@ -115,7 +173,7 @@ class TestPlanTests(unittest.TestCase):
         self.assertIn(["--all-targets", "--features", "demand"], agent_cargo.CHECKS)
         self.assertIn(["--lib", "--bins", "--no-default-features", "--features", "demand"], agent_cargo.CHECKS)
 
-    def _run_main(self, argv, changed=(), stamped=False, checks=1):
+    def _run_main(self, argv, changed=(), stamped=False, checks=0, worker="", passed=False, check_rc=0, after="abc123", code=None):
         testroot.make(self)   # the run record goes under the maps root's artifacts/ when git is mocked
         orig_sim = agent_cargo.SIM
         with tempfile.TemporaryDirectory() as tmp:
@@ -127,12 +185,15 @@ class TestPlanTests(unittest.TestCase):
                      mock.patch.object(agent_cargo.win_pin, "pin_self"), \
                      mock.patch.object(agent_cargo.win_pin, "pin_claimed"), \
                      mock.patch.object(agent_cargo.win_pin, "release_claimed"), \
-                     mock.patch.object(agent_cargo, "sim_tree", return_value="abc123"), \
+                     mock.patch.object(agent_cargo, "sim_tree", side_effect=lambda: after if m_run.called or m_check.called and check_rc else "abc123"), \
                      mock.patch.object(agent_cargo, "sim_changed_files", return_value=list(changed)), \
                      mock.patch.object(agent_cargo, "stamp_matches", return_value=stamped), \
+                     mock.patch.object(agent_cargo.twpaths, "worker_run", return_value=worker), \
+                     mock.patch.object(agent_cargo.master_tests, "passed", return_value=passed), \
                      mock.patch.object(agent_cargo, "cargo_exe", return_value="cargo"), \
-                     mock.patch.object(agent_cargo.subprocess, "call", return_value=0) as m_check, \
+                     mock.patch.object(agent_cargo.subprocess, "call", return_value=check_rc) as m_check, \
                      mock.patch.object(agent_cargo, "write_stamp") as m_write, \
+                     mock.patch.object(agent_cargo.master_tests, "record") as self.m_record, \
                      mock.patch.object(agent_cargo.subprocess, "run", return_value=done), \
                      mock.patch.object(agent_cargo.progress, "run_child", return_value=done) as m_run, \
                      mock.patch("builtins.print"), \
@@ -140,7 +201,7 @@ class TestPlanTests(unittest.TestCase):
                     agent_cargo.main(argv)
             finally:
                 agent_cargo.SIM = orig_sim
-        self.assertEqual(ex.exception.code, 0)
+        self.assertEqual(ex.exception.code, check_rc if code is None else code)
         self.assertEqual([c.args[0][4:] for c in m_check.call_args_list], list(agent_cargo.CHECKS[:checks]))
         return m_write, [c.args[0] for c in m_run.call_args_list if c.args and c.args[0][:2] == ["cargo", "test"]]
 
@@ -179,7 +240,8 @@ class TestPlanTests(unittest.TestCase):
             self._run_main(["test", "--full"], (), checks=3)
 
     def test_main_full_run_stamps_tested(self):
-        full = [["cargo", "test", "--profile", "agent", "--lib", "--", "--test-threads=2"]]
+        full = [["cargo", "test", "--profile", "agent", "--lib", "--", "--test-threads=2"],
+                ["cargo", "test", "--profile", "agent", "--features", "demand", "--lib", "--", "--test-threads=2"]]
         for argv, changed in ((["test", "--full"], ()), (["test"], ["trainworld/sim/src/lib.rs"]),
                               (["test"], ["trainworld/sim/build.rs"])):
             with self.subTest(argv=argv, changed=changed):
@@ -187,16 +249,31 @@ class TestPlanTests(unittest.TestCase):
                 self.assertEqual(m_write.call_args_list, [mock.call(agent_cargo.CHECKED, "abc123"),
                                                           mock.call(agent_cargo.TESTED, "abc123")])
                 self.assertEqual(cmds, full)
-        # T-5781: the landing's --full on a sim/ the full suite already passed on runs nothing, the check included
-        m_write, cmds = self._run_main(["test", "--full"], stamped=True, checks=0)
-        m_write.assert_not_called()
-        self.assertEqual(cmds, [])
+                self.assertEqual(self.m_record.call_args_list, [mock.call("abc123", [])])
+        self._run_main(["test", "--full", "--ignored"], checks=3)[0].assert_called_once_with(agent_cargo.CHECKED, "abc123")
+        self.m_record.assert_not_called()
+        # A worker's run leaves out the demand suite when it changed nothing there, so its stamp doesn't stand in for a recorded run.
+        self.assertEqual(self._run_main(["test", "--full"], checks=3, worker="run-a")[1], full[:1])
+        self.assertEqual(self._run_main(["test", "--full"], stamped=True, checks=0)[1], full)
+        # T-5781: --full on a sim/ the full suite already passed on runs nothing, the check included
+        for done in ({"passed": True}, {"stamped": True, "worker": "run-a"}):
+            m_write, cmds = self._run_main(["test", "--full"], checks=0, **done)
+            m_write.assert_not_called()
+            self.assertEqual(cmds, [])
+        self._run_main(["test", "--full"], checks=1, check_rc=101)
+        self.m_record.assert_called_once_with("abc123", ["it does not compile"])
+
+    def test_a_run_during_which_sim_changed_counts_for_neither_version(self):
+        self._run_main(["test", "--full"], checks=3, after="newer")[0].assert_called_once_with(agent_cargo.CHECKED, "abc123")
+        self.m_record.assert_not_called()
+        self._run_main(["test", "--full"], checks=1, check_rc=101, after="newer")
+        self.m_record.assert_not_called()
 
     def test_main_runs_the_changed_modules_tests(self):
-        """T-5781: no test names -> the changed modules' tests, never stamped; no sim/src change -> only the check."""
+        """T-5781: no test names -> the changed modules' tests, never stamped; no sim/src change -> nothing runs."""
         base = ["cargo", "test", "--profile", "agent", "--lib", "--", "--test-threads=2"]
         mods = {"track/wasm/across.rs": "track::wasm::across", "track/wasm/across_tests.rs": "track::wasm::tests::across_tests"}
-        with mock.patch.object(agent_cargo, "sim_modules", return_value=mods):
+        with mock.patch.object(agent_cargo, "sim_modules", return_value=(mods, set(mods.values()))):
             m_write, cmds = self._run_main(["test", "--", "--nocapture"], ["trainworld/sim/src/track/wasm/across.rs"])
         m_write.assert_not_called()
         self.assertEqual(cmds, [base + ["--nocapture", "track::wasm::across::", "track::wasm::tests::across_tests::"]])
@@ -213,20 +290,20 @@ class TestPlanTests(unittest.TestCase):
             "track/mod.rs": "#[cfg(test)]\nmod frame_tests;\npub mod wasm;\n#[path = \"derived_tests.rs\"] mod tests;\n",
             "track/frame_tests.rs": "",
             "track/derived_tests.rs": "#[path = \"derived_route_tests.rs\"]\nmod route;\n",
-            "track/derived_route_tests.rs": "",
+            "track/derived_route_tests.rs": "#[test] fn route() {}",
             "track/wasm.rs": "pub(crate) mod across;\n#[cfg(test)]\nmod tests;\n",
             "track/wasm/across.rs": "",
             "track/wasm/tests.rs": "#[path = \"across_tests.rs\"]\nmod across_tests;\n",
-            "track/wasm/across_tests.rs": "",
+            "track/wasm/across_tests.rs": "#[test] fn across() {}",
         }
         with tempfile.TemporaryDirectory() as src:
             for rel, text in files.items():
                 Path(src, rel).parent.mkdir(parents=True, exist_ok=True)
                 Path(src, rel).write_text(text, encoding="utf-8")
-            mods = agent_cargo.sim_modules(src)
+            mods, tested = agent_cargo.sim_modules(src)
         self.assertEqual(mods["track/derived_route_tests.rs"], "track::tests::route")
         self.assertEqual(mods["track/wasm/across_tests.rs"], "track::wasm::tests::across_tests")
-        f = lambda paths: agent_cargo.changed_test_filters(paths, mods)   # noqa: E731
+        f = lambda paths: agent_cargo.changed_test_filters(paths, (mods, tested))   # noqa: E731
         self.assertEqual(f(["trainworld/sim/src/track/wasm/across.rs", "trainworld/sim/src/track/derived_route_tests.rs",
                             "trainworld/app/src/main.ts"]),
                          ["track::tests::route::", "track::wasm::across::", "track::wasm::tests::across_tests::"])
@@ -241,11 +318,36 @@ class TestPlanTests(unittest.TestCase):
         self.assertEqual(f(["trainworld/sim/src/track/derived_route_tests.rs"]),
                          ["track::tests::route::", "track::wasm::tests::edit_table_tests::"])
 
+    def test_folder_test_filters(self):
+        modules = agent_cargo.sim_modules()
+        table = "track::wasm::tests::edit_table_tests::"
+        cases = [
+            ("demand/intercity/pass.rs", ["demand::intercity::"]),
+            ("demand/intercity/drives.rs", ["demand::intercity::drives::"]),
+            ("demand/kernel/assign.rs", ["demand::kernel::"]),
+            ("demand/everyday/selection.rs", ["demand::everyday::"]),
+            ("demand/api/pass.rs", ["demand::api::"]),
+            ("track/save/blocks/early.rs", ["track::save::", table]),
+            ("track/net/stations/shift.rs", ["track::net::stations::", table]),
+            ("track/net/spread/lanes.rs", ["track::net::spread::", table, "track::wasm::tests::lanes_tests::"]),
+            ("track/places/near.rs", ["track::places::", table]),
+            ("track/wasm/across.rs", ["track::wasm::across::", "track::wasm::tests::across_tests::", table]),
+            ("track/wasm/crossovers.rs", ["track::wasm::crossovers::", table]),
+            ("track/wasm/flip.rs", ["track::wasm::flip::", table, "track::wasm::tests::flip_tests::"]),
+            ("track/wasm/route.rs", ["track::wasm::route::", table, "track::wasm::tests::route_tests::"]),
+            ("track/gap_pass/auto.rs", ["track::gap_pass::", table]),
+        ]
+        for path, expected in cases:
+            with self.subTest(path=path):
+                self.assertEqual(agent_cargo.changed_test_filters(["trainworld/sim/src/" + path], modules), expected)
+
     def test_check_first_and_unclaimed(self):
-        """T-5753/T-5755: a compile error ends `test` before any claim or test build; `check` never claims, and stamps
+        """T-5753/T-5755: a compile error ends a full `test` before any claim or test build; `check` never claims, and stamps
         tw-sim-checked (with the hash from before it ran) only when all of CHECKS passed with no extra arguments."""
         testroot.make(self)
         with tempfile.TemporaryDirectory() as tmp, mock.patch.object(agent_cargo, "SIM", tmp), \
+                mock.patch.object(agent_cargo.twpaths, "worker_run", return_value=""), \
+                mock.patch.object(agent_cargo.master_tests, "record"), \
                 mock.patch.object(agent_cargo, "claim") as claim, mock.patch.object(agent_cargo, "seed_target"), \
                 mock.patch.object(agent_cargo.win_pin, "pin_self"), mock.patch.object(agent_cargo, "cargo_exe", return_value="cargo"), \
                 mock.patch.object(agent_cargo, "sim_tree", return_value="abc123"), \
@@ -268,7 +370,6 @@ class TestPlanTests(unittest.TestCase):
             self.assertTrue(agent_cargo.stamp_matches(agent_cargo.CHECKED, "abc123"))
             with mock.patch.object(agent_cargo.subprocess, "call") as call:
                 self.assertEqual(agent_cargo.compile_check(), 0)
-                self.assertEqual(agent_cargo.compile_check(checks=agent_cargo.CHECKS[:1]), 0)
                 call.assert_not_called()
             for changed, want in (([], 0), (["trainworld/sim/src/lib.rs"], 0)):
                 with mock.patch.object(agent_cargo, "sim_changed_files", return_value=changed):
@@ -327,8 +428,16 @@ class TestPlanTests(unittest.TestCase):
                 m_write.assert_not_called()
                 self.assertEqual(cmds, [want])
 
-    def test_filtered_demand_checks_both_suites_without_stamping(self):
-        write, cmds = self._run_main(["test", "--demand", "t5418_"], checks=2)
+    def test_filtered_run_with_compile_errors_is_not_logged_as_a_test_run(self):
+        for out, logged in (("error[E0425]: cannot find value `nope`\n", 0), ("running 1 test\ntest a ... FAILED\n", 1)):
+            failed = subprocess.CompletedProcess([], 101, stdout=out)
+            with self.subTest(out=out), mock.patch.object(agent_cargo, "run_cargo_captured", return_value=failed), \
+                    mock.patch.object(agent_cargo, "log_run") as log:
+                self._run_main(["test", "t5418_"], code=101)
+            self.assertEqual(log.call_count, logged)
+
+    def test_filtered_demand_runs_both_suites_without_stamping(self):
+        write, cmds = self._run_main(["test", "--demand", "t5418_"])
         write.assert_not_called()
         self.assertEqual(len(cmds), 2)
 
@@ -404,6 +513,38 @@ class TestPlanTests(unittest.TestCase):
 
 
 class WasmPlanTests(unittest.TestCase):
+    def test_landing_pins_through_compile_even_without_a_grant(self):
+        testroot.make(self)
+        for modules, script, grant, rc in [
+            (["track", "demand"], "wasm:agent", 2, 1),
+            (["demand"], "wasm:agent:demand", 0, 0),
+            (["track"], "wasm:agent:track", 1, 0),
+        ]:
+            events = []
+
+            def ledger(cmd, **kwargs):
+                events.append(cmd[2])
+                if cmd[2] == "claim":
+                    self.assertEqual(cmd[cmd.index("--min") + 1], "1")
+                    self.assertLessEqual(int(cmd[cmd.index("--timeout") + 1]), 10)
+                    return subprocess.CompletedProcess(cmd, 0 if grant else 2, stdout=str(grant))
+
+            def compile_wasm(cmd, env, *args, **kwargs):
+                events.append(cmd[2])
+                for key in ("CARGO_BUILD_JOBS", "BINARYEN_CORES", "RAYON_NUM_THREADS"):
+                    self.assertEqual(env[key], str(grant or 1))
+                return subprocess.CompletedProcess(cmd, rc, stdout="")
+
+            with self.subTest(modules=modules), mock.patch.object(agent_cargo.subprocess, "run", ledger), \
+                    mock.patch.object(agent_cargo, "_find_lld_link", return_value=None), \
+                    mock.patch.object(agent_cargo, "run_cargo_captured", compile_wasm), \
+                    mock.patch.object(agent_cargo.win_pin, "pin_claimed", events.append), \
+                    mock.patch.object(agent_cargo.win_pin, "release_claimed", lambda: events.append("unpin")), \
+                    self.assertRaises(SystemExit) as ex:
+                agent_cargo._run("landing-wasm", modules)
+            self.assertEqual(ex.exception.code, rc)
+            self.assertEqual(events, ["claim", grant or 1, script, "unpin"] + (["release"] if grant else []))
+
     def test_parse_wasm_args(self):
         self.assertFalse(agent_cargo.parse_wasm_args([]))
         self.assertTrue(agent_cargo.parse_wasm_args(["--demand"]))
@@ -759,6 +900,29 @@ class SeedCopyTests(unittest.TestCase):
                   "agent/deps/serde-1.d", "agent/deps/sim-1.exe", "agent/deps/sim-1.pdb", "agent/.cargo-lock"):
             self.assertEqual(f(p), "copy", p)
         self.assertEqual(f("agent/deps/trainworld_sim-1.0abc.1pytlo9.rcgu.o"), "skip")
+
+    @unittest.skipUnless(shutil.which("robocopy"), "the warm copy needs robocopy")
+    def test_seeded_output_is_older_than_the_trees_crate_roots(self):
+        maps = testroot.make(self).parent
+        tree = maps / ".tw-trees" / "t1"
+        sim = tree / "trainworld" / "sim"
+        out = Path("agent", "build", "sim-1", "output")
+        seeded = maps / ".tw-trees" / "_seed" / "target" / out
+        roots = [sim / "build.rs", sim / "src" / "lib.rs"]
+        now = time.time()
+        for path, age_s in ((seeded, 1000), *((r, 2000) for r in roots)):
+            path.parent.mkdir(parents=True, exist_ok=True)
+            path.write_text("x")
+            os.utime(path, (now - age_s, now - age_s))
+        with mock.patch.object(agent_cargo, "TREE", str(tree)), mock.patch.object(agent_cargo, "SIM", str(sim)), \
+             mock.patch.object(agent_cargo, "free_disk_gb", return_value=100.0), \
+             mock.patch.dict(os.environ), mock.patch("sys.stdout", new_callable=io.StringIO):
+            os.environ.pop("TW_NO_SEED", None)
+            agent_cargo.seed_target()
+        copied = (sim / "target" / out).stat().st_mtime
+        self.assertAlmostEqual(copied, now - 1000, delta=5)
+        for root in roots:
+            self.assertGreater(root.stat().st_mtime, copied, root)
 
     def test_passthrough_adds_agent_profile(self):
         f = agent_cargo.cargo_passthrough_args

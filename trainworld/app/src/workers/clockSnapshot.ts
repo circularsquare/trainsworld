@@ -4,8 +4,10 @@
 import { isTram } from "../game/trackKinds";
 import { ascendingBy, checkPatches, freshNow, noteStep, sameBuilt } from "../game/worldDiff";
 import { timed } from "../game/stepTimes";
-import type { LineInput, LineStats, LineVia, RowFigs, StationInput, StopPicks, TrackEdge, TrackNode, WorldView } from "../game/types";
+import { packToLngLat } from "../game/coords";
+import type { LineInput, LineStats, LineVia, MovePlanView, RowFigs, StationInput, StopPicks, TrackEdge, TrackNode, WorldView } from "../game/types";
 import type { ClockLine, ClockState } from "./protocol";
+import { ROW_FIGS_STRIDE } from "./infoRows";
 import { backPathOf } from "../map/runRows";
 import { parseHeldRails, parseMovePlan } from "../map/movePlan";
 import type { PlaneRails } from "./railPolylines";
@@ -15,10 +17,10 @@ import { PERIODS } from "../game/periods";
 /** T-3542: a line's figures per row (`ClockLine.rows`) as the panels read them. A line never given trains has no
  * weekends in the sim (`line_row_weekend` empty): they show as its weekdays at 100%. */
 function rowFigsOf(r: ClockLine["rows"]): RowFigs {
-  const n = Math.floor(r.figs.length / 5), f = (k: number) => Array.from({ length: n }, (_, i) => r.figs[i * 5 + k]);
-  const trains = f(1);
+  const n = Math.floor(r.figs.length / ROW_FIGS_STRIDE), f = (k: number) => Array.from({ length: n }, (_, i) => r.figs[i * ROW_FIGS_STRIDE + k]);
+  const trains = f(1), firstStop = f(6);
   const weekend = r.weekend.length ? r.weekend : [100, 0, ...trains, ...trains.map(() => 0)];
-  return { roundTrip: f(0), trains, delay: f(2), tph: f(3), restTph: f(4), auto: r.auto ?? null, weekend };
+  return { roundTrip: f(0), trains, delay: f(2), tph: f(3), restTph: f(4), endWaits: f(5).map((last, i) => [last, firstStop[i]]), auto: r.auto ?? null, weekend };
 }
 
 /** T-4929, T-4984, T-5175: `TrackApi.line_vias`, six numbers a waypoint */
@@ -443,7 +445,7 @@ const stationOf = (n: NodeRow): StationInput => {
 };
 const nodeOf = (n: NodeRow): TrackNode => {
   let v = nodeViews.get(n);
-  if (!v) nodeViews.set(n, v = { id: n.id, x: n.x, y: n.y, lng: n.lng, lat: n.lat, level: n.level as any, ports: n.ports, builtPorts: n.builtPorts, flying: n.flying, platform: n.platform, ...(n.bus ? { bus: true as const } : {}), ...(n.port ? { port: true as const } : {}), ...(n.brtStation ? { brtStation: true as const } : {}), ...(n.kind ? { kind: n.kind } : {}), ...(n.anchor !== undefined ? { anchor: n.anchor, anchorM: n.anchorM } : {}), ...(n.slotsOn !== undefined ? { slotsOn: n.slotsOn } : {}), ...(n.placeSlots ? { placeSlots: n.placeSlots } : {}), ...(n.slots ? { slots: n.slots } : {}), ...(n.slotOffs ? { slotOffs: n.slotOffs } : {}), ...(n.lineOffs ? { lineOffs: n.lineOffs } : {}), ...(n.faces ? { faces: n.faces } : {}) });
+  if (!v) nodeViews.set(n, v = { id: n.id, x: n.x, y: n.y, lng: n.lng, lat: n.lat, level: n.level as any, ports: n.ports, builtPorts: n.builtPorts, flying: n.flying, platform: n.platform, ...(n.bus ? { bus: true as const } : {}), ...(n.port ? { port: true as const } : {}), ...(n.brtStation ? { brtStation: true as const } : {}), ...(n.kind ? { kind: n.kind } : {}), ...(n.anchor !== undefined ? { anchor: n.anchor, anchorM: n.anchorM } : {}), ...(n.slotsOn !== undefined ? { slotsOn: n.slotsOn } : {}), ...(n.placeSlots ? { placeSlots: n.placeSlots } : {}), ...(n.slots ? { slots: n.slots } : {}), ...(n.slotOffs ? { slotOffs: n.slotOffs } : {}), ...(n.beside ? { beside: n.beside } : {}), ...(n.lineOffs ? { lineOffs: n.lineOffs } : {}), ...(n.faces ? { faces: n.faces } : {}) });
   return v;
 };
 /** whether `lastStations` ascend by number (a laid list does when the one it was laid on did) */
@@ -494,6 +496,25 @@ function laidNodes(rows: readonly NodeRow[], ids: NodeStep): Map<number, TrackNo
   return m;
 }
 
+const placedNodes = new WeakMap<TrackNode, TrackNode>();
+/** `nodes` with those a pending move puts elsewhere and nothing is built at in their planned place, the only one they have
+ * on the map (their track is drawn there, clockMain.ts `planned`). */
+function nodesAsPlanned(nodes: Map<number, TrackNode>, plan: MovePlanView): Map<number, TrackNode> {
+  let out = nodes;
+  for (const p of plan.nodes.values()) {
+    const n = nodes.get(p.id);
+    if (!n || n.builtPorts > 0 || n.platform > 0) continue;
+    let at = placedNodes.get(n);
+    if (!at || at.x !== p.x || at.y !== p.y) {
+      const [lng, lat] = packToLngLat(p.x, p.y);
+      placedNodes.set(n, at = { ...n, x: p.x, y: p.y, lng, lat });
+    }
+    if (out === nodes) out = new Map(nodes);
+    out.set(p.id, at);
+  }
+  return out;
+}
+
 /** `keep` false (T-4214, the tools' patched world): the views made are not kept for the next state's to reuse. `step`
  * (T-4284): the edge and node ids its rows may differ by from the last kept world's, whose edges, stations and nodes it is
  * then laid on */
@@ -537,7 +558,7 @@ export function toWorld(s: ClockState, keep = true, step?: RowStep | null): Worl
     const lapKm = l.lapM / 1000;
     const whole = l.loopKind ? l.oneWay : l.turnEnds === 0;
     return {
-      status: l.running ? "running" : l.ok || (!l.broken && l.stops.length < 2) ? "planned" : "broken",
+      status: l.running ? "running" : l.inactive ? "inactive" : l.ok || (!l.broken && l.stops.length < 2) ? "planned" : "broken",
       issue: l.issue,
       km: whole ? lapKm : lapKm / 2,
       lapKm,
@@ -623,6 +644,7 @@ export function toWorld(s: ClockState, keep = true, step?: RowStep | null): Worl
     }
   }
   if (keep) lastHeldRails = heldRails;
+  const movePlan = parseMovePlan(s.movePlanRows);
   return {
     version: s.version,
     periods: s.periods,
@@ -634,15 +656,20 @@ export function toWorld(s: ClockState, keep = true, step?: RowStep | null): Worl
     save: { cash: s.cash * 1e6, stations, lines, links: pairsKept(s.links ?? [], "links", keep), ...(s.apart?.length ? { apart: pairsKept(s.apart, "apart", keep) } : {}), ...(s.joins?.length ? { joins: pairsKept(s.joins, "joins", keep) } : {}), ...(s.buildings?.length ? { buildings: buildingsKept(s.buildings, keep) } : {}), ...(s.keeps?.length ? { keeps: keepsKept(s.keeps, keep) } : {}) },
     lineStats,
     edges,
-    nodes,
+    nodes: movePlan ? nodesAsPlanned(nodes, movePlan) : nodes,
     money: {
       builtValue: s.builtCost * 1e6, blueprintCost: s.blueprintCost * 1e6,
     },
     canUndo: s.canUndo,
     canRedo: s.canRedo,
-    ...(s.movePlanRows?.length ? { movePlan: parseMovePlan(s.movePlanRows) } : {}),
+    ...(movePlan ? { movePlan } : {}),
     ...(heldRails.size ? { heldRails } : {}),
   };
+}
+
+/** A step's node ids also get the nodes either world's plan puts elsewhere (`nodesAsPlanned`): their rows don't show it. */
+export function notePlanned(ids: Set<number>, ...worlds: (WorldView | null)[]) {
+  for (const w of worlds) for (const id of w?.movePlan?.nodes.keys() ?? []) ids.add(id);
 }
 
 /** The world kept from state `s`, built on this thread's last kept world `before` with `ids` the edges and nodes the states
@@ -651,6 +678,7 @@ export function nextWorld(before: WorldView | null, s: ClockState, ids: { edges:
   const next = timed("take.toWorld", () => toWorld(s, true, ids));
   const movedLines = lastEdgeLinesMoved();
   if (ids && movedLines) for (const p of movedLines) ids.edges.add(p);
+  if (ids) notePlanned(ids.nodes, before, next);
   noteStep(before, next, ids && { edges: movedLines ? ids.edges : null, nodes: ids.nodes });
   return next;
 }

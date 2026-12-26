@@ -119,7 +119,7 @@ fn t6439_an_outer_rail_past_30_m_keeps_its_place() {
     let e = scenes::piece_near(&a, 2000.0, 0.0);
     let net = &a.w.net;
     let (s, _) = net.project(e, 1000.0, 0.0);
-    assert!(net.rail(e, 0).off_at(s).abs() > 30.0);
+    assert!(net.rail(e, 0).off_at(s).own_line_m().abs() > 30.0);
     let end = net.edge_len[e as usize];
     let y = |slot: usize| net.track_pos_at(e, net.edge_recs[e as usize].recs()[slot].key, end).1;
     let join = [2000.0, (y(6) + y(7)) / 2.0, 2600.0, 0.0];
@@ -388,7 +388,7 @@ fn i3_on_split_then_delete_or_downgrade() {
         // (the part's data as one track, from the piece it is cut from before the split, from itself after)
         let then = |net: &super::net::Network, from: u32, part: u32| match (arm, net.edge_data(from)) {
             ("keep one", Some(mut d)) => {
-                d.tracks = d.tracks.single_at(0);
+                d.tracks = d.tracks.keep_one(d.tracks.recs()[0].key, 0).unwrap();
                 from_old_save(part, d)
             }
             ("re-centre", Some(mut d)) => {
@@ -421,7 +421,7 @@ fn i3_on_split_then_delete_or_downgrade() {
         let e = (0..t.w.net.edge_count() as u32).find(|&e| t.w.net.edge_ok(e)).unwrap();
         let (node, new_edge, len1) = (t.w.net.alloc_node(), t.w.net.alloc_edge(), t.w.net.edge_len[e as usize] / 2.0);
         let mut d = t.w.net.edge_data(e).unwrap();
-        d.tracks = tracks.unwrap_or_else(|| d.tracks.single_at(0));
+        d.tracks = tracks.unwrap_or_else(|| d.tracks.keep_one(d.tracks.recs()[0].key, 0).unwrap());
         let op = from_old_save(e, d);
         let mut p = EditProbe::before(&t.w.net, &op, false, (0, 0), 0).unwrap();
         t.unchecked(|t| {

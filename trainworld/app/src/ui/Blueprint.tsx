@@ -3,15 +3,17 @@ import { lowerWord, t, tNumber, tSeries, type MessageKey } from "../i18n";
 import { inkOn, levelColour } from "../game/palette";
 import type { Level } from "../game/types";
 import { distUnit, distance, levelLabel, levelName, millions, money, moneyCash, perDistance, speed, unitShort, upkeepText } from "../game/format";
-import { edgeUpkeep, nodeUpkeepOf } from "../game/regionMoney";
-import { bpPicked, enableAll, limitPieces, kindPicked, levelPicked, offTotals, pickedState, removePicked, switchPicked } from "../game/blueprintPick";
+import { edgeUpkeepHere, nodeUpkeepHere } from "../game/regionMoney";
+import { barPick, bpPicked, constructAllKeyed, type ConstructSelection, enableAll, limitPieces, kindPicked, levelPicked, offTotals, pickWorld, removePicked, switchPicked } from "../game/blueprintPick";
 import { TrackPicture } from "./TrackPicture";
 import { canRebuild, type RebuildKind, rebuildKind, rebuildLevel, rebuildPicked, rebuildQuote, rebuildTip, tramOffered } from "../game/rebuild";
-import { busUpkeepDay, liveMoney, moneyState } from "../game/money";
+import { busUpkeepDay, moneyState } from "../game/money";
+import { Price } from "./MoneyText";
 import { tool } from "../game/ui";
 import type { BlueprintItem } from "../game/types";
-import { constructBlueprints } from "../game/lineActions";
-import { edit, say, world } from "../game/world";
+import { constructBlueprints, constructPick } from "../game/lineActions";
+import { edit, world } from "../game/world";
+import { shown } from "../game/pending";
 import { tipGrid, tipKeys } from "./tip";
 import { heldPlatformVersion, quoteMoney, useConstructQuote, useBlueprintPieces, useBlueprintQuote, useMovePlanGroups, type MovePlanGroupInfo } from "../game/quotes";
 import { blueprintParts, bpHover, switchRow, type BpPart } from "../game/blueprintStretches";
@@ -145,12 +147,15 @@ function rowTip(r: BlueprintItem) {
 
 export function ConstructTotal({ total, estimate }: { total: number; estimate: boolean }) {
   const tip = t("blueprint.totalTip") + (estimate ? "\n" + t("quote.estimateTip") : "");
-  const short = moneyState.value?.mode !== "sandbox" && total > liveMoney.value.cash * 1e6;
-  return <b class={"num construct-total" + (short ? " bad" : "")} data-tip={tip}>{quoteMoney(total, estimate)}</b>;
+  return <b class="num" data-tip={tip}><Price dollars={total}>{quoteMoney(total, estimate)}</Price></b>;
 }
+
+const constructTip = (name: string) => tipKeys(t("dock.tabTip", { name, key: "C" }));
 
 /** Build's quote and undo controls. Every item is priced by the clock worker's track model. */
 export function BlueprintControls() {
+  const keyed = constructAllKeyed.value;
+  const tip = t("blueprint.constructTip");
   const w = world.value;
   const quote = useBlueprintQuote(), items = quote?.items ?? [];
   const total = items.reduce((sum, r) => sum + r.cost, 0);
@@ -158,14 +163,14 @@ export function BlueprintControls() {
   // T-867: what the blueprint will cost a day once constructed, the pieces switched off left out
   let upkeep = 0;
   if (w && m && total > 0) {
-    for (const e of w.edges) if (!e.built && !e.off) upkeep += edgeUpkeep({ ...e, built: true }, m);
+    for (const e of w.edges) if (!e.built && !e.off) upkeep += edgeUpkeepHere(w, { ...e, built: true }, m);
     // T-4085: and the tracks still in the blueprint on constructed track
-    else if (e.plannedSlots) upkeep += edgeUpkeep({ ...e, plannedSlots: undefined }, m) - edgeUpkeep(e, m);
+    else if (e.plannedSlots) upkeep += edgeUpkeepHere(w, { ...e, plannedSlots: undefined }, m) - edgeUpkeepHere(w, e, m);
     // T-2194: a port's upkeep is its own, a fifth of a station's
-    for (const s of w.save.stations) if (!s.built && !s.off) upkeep += nodeUpkeepOf(m, s);
+    for (const s of w.save.stations) if (!s.built && !s.off) upkeep += nodeUpkeepHere(m, s);
     for (const { bus } of Object.values(w.lineStats)) {
       if (!bus || bus.ferry || (bus.built && !bus.plannedBuswayM)) continue;
-      upkeep += (busUpkeepDay(m, bus, true) - (bus.built ? busUpkeepDay(m, bus) : 0)) * m.economy;
+      upkeep += (busUpkeepDay(m, bus, true) - (bus.built ? busUpkeepDay(m, bus) : 0)) * m.economy * (bus.paidShare ?? 1);
     }
   }
   return (
@@ -176,8 +181,8 @@ export function BlueprintControls() {
           {quote && <><ConstructTotal total={total} estimate={quote.estimate} /><OffCost cost={quote.offCost} /></>}
         </span>
         <div class="group">
-          <button class="btn icon" data-tip={tipKeys(t("blueprint.undoTip"))} aria-label={t("blueprint.undo")} disabled={!w?.canUndo} onClick={() => void undo()}><Icon.undo /></button>
-          <button class="btn icon" data-tip={tipKeys(t("blueprint.redoTip"))} aria-label={t("blueprint.redo")} disabled={!w?.canRedo} onClick={() => void redo()}><Icon.redo /></button>
+          <button class="btn icon" data-tip={tipKeys(t("blueprint.undoTip"))} aria-label={t("blueprint.undo")} disabled={!shown("history", "canUndo", w?.canUndo)} onClick={() => void undo()}><Icon.undo /></button>
+          <button class="btn icon" data-tip={tipKeys(t("blueprint.redoTip"))} aria-label={t("blueprint.redo")} disabled={!shown("history", "canRedo", w?.canRedo)} onClick={() => void redo()}><Icon.redo /></button>
         </div>
       </div>
       {m && upkeep > 0 && (
@@ -186,7 +191,7 @@ export function BlueprintControls() {
         </p>
       )}
       <BlueprintBreakdown items={items} />
-      <button class="btn text blueprint-construct" data-guide="construct" data-tip={tipKeys(t("blueprint.constructTip", { key: "C" }))} disabled={!items.length && heldPlatformVersion.value !== w?.version} onClick={() => void constructBlueprints()}>{t("blueprint.construct")}<span class="key muted">C</span></button>
+      <button class="btn text blueprint-construct" data-guide="construct" data-tip={keyed ? constructTip(tip) : tip} disabled={!items.length && heldPlatformVersion.value !== w?.version} onClick={() => void constructBlueprints()}>{t("blueprint.construct")}{keyed && <span class="key muted">C</span>}</button>
     </div>
   );
 }
@@ -212,15 +217,13 @@ export function BlueprintPick() {
   );
 }
 
-function ConstructPiece({ id }: { id: number }) {
-  const q = useConstructQuote("piece", id);
-  const construct = async () => {
-    const a = await edit({ op: "construct", edges: [id], stations: [] }, false, false, "click");
-    if (a.ok) say(t("trackInspector.constructed", { price: money(a.charge * 1e6) }));
-  };
+function ConstructPick({ pick }: { pick: ConstructSelection }) {
+  const q = useConstructQuote({ kind: "pick", ...pick }, true);
+  const price = q && quoteMoney(q.total, q.estimate);
+  const label = t("constructButton.plain");
   return (
-    <button class="btn text" data-tip={q ? t("trackInspector.construct", { price: quoteMoney(q.total, q.estimate) }) : undefined} onClick={() => void construct()}>
-      <Icon.wrench /><span class="bp-label">{t("constructButton.plain")}</span>
+    <button class="btn text" data-tip={constructTip(price ? t("trackInspector.construct", { price }) : label)} onClick={() => void constructPick(pick)}>
+      <Icon.wrench /><span class="bp-label">{label}{q && price && <> <Price dollars={q.total}>{price}</Price></>}</span>
     </button>
   );
 }
@@ -228,7 +231,7 @@ function ConstructPiece({ id }: { id: number }) {
 /** T-3525: the speed limit for every picked piece but a crossover, one edit and one undo; T-3746: while plain
  * selecting too, one piece included, since the track panel has no controls. */
 function PickLimit() {
-  const p = bpPicked.value, w = world.value;
+  const p = bpPicked.value, w = pickWorld.value;
   const pieces = withShown(useMemo(() => limitPieces(p), [p, w]));
   const { value, on, toggle, step } = usePieceLimit(pieces);
   if (!pieces.length) return null;
@@ -244,13 +247,11 @@ function PickLimit() {
 /** T-353, T-815, T-829: while the pick holds anything, a two-row bar at the map's top centre, the selection's
  * inspector and the one place its track is changed (T-3746: the track panel only informs). Appears and goes in one step. */
 export function BlueprintBar() {
-  const s = pickedState.value;
-  const n = s.edges + s.stations;
+  const s = barPick.value;
+  const n = s ? s.edges + s.stations : 0;
   const [levels, setLevels] = useState(false);
   useEffect(() => { if (n === 0) setLevels(false); }, [n]);
-  // T-2283, T-3746: plain selecting's pick is the track clicked and Shift+clicked (game/blueprintPick.ts)
-  const shownBar = (tool.value === "blueprint" || tool.value === "select") && n > 0;
-  if (!shownBar) return null;
+  if (!s || !n) return null;
   // T-3950: the count and length by the shared pick (4 tracks picked whole: one piece, its stretch's length)
   const shown = s.places + s.stations;
   const piece = t("blueprint.piece", { built: s.built, pieces: pieces(s.places, s.stations) });
@@ -281,8 +282,7 @@ export function BlueprintBar() {
   const m = moneyState.value, w = world.value;
   let upkeep = 0;
   if (m && w && s.edges > 0) {
-    const picked = new Set(bpPicked.value.edges);
-    for (const e of w.edges) if (picked.has(e.id)) upkeep += edgeUpkeep({ ...e, built: true, plannedSlots: undefined }, m);
+    for (const e of limitPieces(bpPicked.value)) upkeep += edgeUpkeepHere(w, { ...e, built: true, plannedSlots: undefined }, m);
   }
   const lengthTip = m ? `${t("blueprint.lengthTip")}\n${tipGrid([[t("trackInspector.upkeep"), t("inspector.perDay", { value: money(upkeep) })]])}` : t("blueprint.lengthTip");
   return (
@@ -310,7 +310,7 @@ export function BlueprintBar() {
           <button class="btn text" data-tip={t("blueprint.copyTip")} onClick={() => { copying.value = bpPicked.peek(); savesOpen.value = true; }}><Icon.copyToSave /><span class="bp-label">{t("blueprint.copy")}</span></button>
         </div>
         <div class="bp-row bp-actions">
-          {s.construct !== null && <ConstructPiece id={s.construct} />}
+          {s.construct && <ConstructPick pick={s.construct} />}
           {s.built && (
             <button class="btn text" data-tip={rebuildTip(q)} disabled={!canRebuild(q)} onClick={() => rebuildPicked()}><Icon.wrench /><span class="bp-label">{t("blueprint.rebuild")}</span></button>
           )}
@@ -332,7 +332,7 @@ export function BlueprintBar() {
 }
 
 // The track picture can be taller than the other controls. The phone's notices live outside the map.
-function watchSelectionHeight(bar: HTMLDivElement | null) {
+export function watchSelectionHeight(bar: HTMLDivElement | null) {
   const main = bar?.closest<HTMLElement>("#main");
   if (!bar || !main) return;
   const observer = new ResizeObserver(() => main.style.setProperty("--selection-height", bar.offsetHeight + "px"));
@@ -391,8 +391,7 @@ function moveGroupLabel(g: MovePlanGroupInfo): string {
   const w = world.peek();
   const stByNum = new Map<number, string>();
   if (w) for (const s of w.save.stations) stByNum.set(s.num, s.name);
-  const stNums = new Set<number>(g.anchors);
-  for (const n of g.nodes) if (stByNum.has(n)) stNums.add(n);
+  const stNums = new Set([...g.anchors, ...g.nodes].filter((n) => stByNum.has(n)));
   if (g.edges.length === 0 && stNums.size === 1) {
     const name = stByNum.get([...stNums][0]);
     if (name) return t("blueprint.moveStation", { name });

@@ -19,7 +19,7 @@ export type LineId = string;
 export type StationId = string;
 export type EdgeId = number;
 export type NodeId = number;
-/** A height in levels, 8 m apart, in fifths: -LEVEL_CAP to +LEVEL_CAP (T-4711, T-4754). */
+/** A height in levels, `LEVEL_M` apart, in fifths: -LEVEL_CAP to +LEVEL_CAP (T-4711, T-4754). */
 export type Level = number;
 /** The level buttons' levels, top first (T-3691: -5 to +5); each has its own colour and Show levels toggle, which
  * also stand for the levels past them (`LEVEL_MAX`). */
@@ -27,7 +27,9 @@ export const LEVELS: readonly Level[] = [5, 4, 3, 2, 1, 0, -1, -2, -3, -4, -5];
 export const LEVEL_MAX = 5;
 /** T-4711: the farthest up or down, Settings' Any level: the sim's `MAX_LEVEL`. */
 export const LEVEL_CAP = 30;
-/** T-4754: a height in levels brought to the nearest fifth, the sim's `Lv` step (0.2 of a level, 1.6 m). */
+/** Height of one level, m: the sim's `LEVEL_H`. */
+export const LEVEL_M = 8;
+/** T-4754: a height in levels brought to the nearest fifth, the sim's `Lv` step (0.2 of a level). */
 export const fifths = (l: number): number => Math.round(l * 5) / 5;
 /** The level buttons' levels with Settings' Track levels at -3 to +3 (`DisplaySettings.trackLevels`), the sim's `BASE_REACH`. */
 export const BASE_LEVELS: readonly Level[] = [3, 2, 1, 0, -1, -2, -3];
@@ -213,6 +215,8 @@ export interface TrackNode {
   slots?: number[];
   /** Drawn lateral offsets (m, left looking a to b) of every slot of `anchor` / `slotsOn` at the station (`ClockNode.slotOffs`) */
   slotOffs?: number[];
+  /** The next track on another piece, left and right (`ClockNode.beside`) */
+  beside?: [number | null, number | null];
   lineOffs?: Float32Array;
   /** Laid platform faces `(slot, faces)` pairs on `anchor` / `slotsOn` (`ClockNode.faces`) */
   faces?: number[];
@@ -268,6 +272,8 @@ export type LineStatus =
   | "running"
   /** stops and path fine, some of it still blueprint */
   | "planned"
+  /** T-7505: all built, but it runs through an inactive city, so its trains don't run */
+  | "inactive"
   /** its path lost track, or a stop went */
   | "broken";
 
@@ -286,6 +292,9 @@ export const withOnlyFor = (packed: number | undefined, r: 0 | 1, kind: 0 | Stop
 export type StopPicks = { heading: number; at: [string | null, string | null]; choices: [string[], string[]] };
 /** T-4929, T-4984, T-5175: a waypoint of a rail line, as `TrackApi::line_vias` lists it; `gap` is its exact hop index in `run` (0 forward, 1 return; -1 if none) */
 export interface LineVia { edge: number; slot: number; at: number; index: number; gap: number; run: number }
+
+/** an Exact line's trains a day on run 0 and run 1 */
+export type DailyTrains = readonly [number, number];
 
 export interface LineStats {
   status: LineStatus;
@@ -388,8 +397,8 @@ export interface LineStats {
   /** T-3542: the hours it splits its day at (five, `Cuts`), and whether they are its own */
   hours: number[];
   hoursOwn: boolean;
-  /** on an Exact timetable: its trains each way a day, weekdays then weekends (`ClockLine.daily`); absent on Simple */
-  daily?: [number, number];
+  /** on an Exact timetable: its trains a day by run, weekdays then weekends (`ClockLine.daily`); absent on Simple */
+  daily?: [DailyTrains, DailyTrains];
   /** T-3542: its figures per row in the day's order (`RowFigs`), 3, 4 or 5 rows */
   rows: RowFigs;
   /** T-1464: a bus line's route and stops (its stops that are no station are in `nodes` only,
@@ -408,6 +417,8 @@ export interface RowFigs {
   /** trains an hour on weekdays, its shares' with it (as `restTph` on weekends) */
   tph: number[];
   restTph: number[];
+  /** the parts of `roundTrip` trains wait at the line's last stop and at its first for faster trains, s */
+  endWaits: [number, number][];
   /** headway in seconds when the trains follow it, else null (as `autoS`) */
   auto: number[] | null;
   /** weekends as `LineStats.weekend`: percent, 1 set by hand, counts per row, headways per row */
@@ -468,6 +479,8 @@ export interface MovePlanEdge {
   kind: number;
   /** pack metres, x, y, z triples */
   pts: Float64Array;
+  /** km/h on each stretch between them */
+  speeds: Float32Array;
 }
 
 export interface MovePlanNode {
@@ -513,7 +526,7 @@ export interface WorldView {
   /** the clock worker's state version */
   version: number;
   /** busy resources per demand period (SPEC 6.2; T-3542: five, `PERIODS`), local units */
-  capacity: { x: number; y: number; rho: number; delayS: number; kind: number; tph: number; held: boolean }[][];
+  capacity: { x: number; y: number; rho: number; delayS: number; kind: number; tph: number; held: boolean; why: number }[][];
   /** T-4794: per demand period, every flat junction and crossing with trains through it, as `capacity` has them, at any
    * utilisation */
   flatLoads: WorldView["capacity"];

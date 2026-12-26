@@ -38,7 +38,7 @@ Comparison with how another game does it: notes/architecture-history.md.
 
 ### 2.1 No signals, with the door left open
 
-Trains do not block each other: two lines on one track pass through each other. Tangles are
+Running times never depend on another train's position; the map holds a train back on screen only (`map/trainGuard.ts`). Tangles are
 discouraged by capacity and junction delays computed from scheduled frequencies
 ([track-and-service.md](track-and-service.md) 6.2), and by the price of junctions and crossings.
 If blocking trains are wanted later:
@@ -50,9 +50,6 @@ If blocking trains are wanted later:
   table and carries only its departure time (format in notes/T-040.md); an event-driven block
   simulator could give each train its own phases without touching renderer or demand code.
 - The simulation is deterministic and event-driven, so "wait for block" is a new event type.
-
-An idea for later: signals simulated by clumps of shared track with a stored repeating pattern
-(T-265, notes/T-170.md).
 
 ## 7. Technology
 
@@ -105,7 +102,8 @@ Web first, so it can be shared as a link.
   carried over through the same runs instead of built again (T-1030), their old items renumbered by the runs
   themselves and each edit's new segments put in a small grid of their own (the small grids merged into one past
   eight, T-4284), so a carry costs the runs and that edit's segments, never a pass over every segment.
-  Whole pick levels build in timer slices sharing about 4 ms per task. After a load or re-anchor the previous
+  A level is carried when a pick first asks for it. One not asked for before the next edit is built anew, since
+  the older network's arrays are rewritten by then. Whole pick levels build in timer slices sharing about 4 ms per task. After a load or re-anchor the previous
   levels warm first, or the coarsest on a fresh load. Until the requested level is ready, picks use the nearest
   completed coarser level or scan the segments. Snap grids build synchronously because some readers need
   immediate candidates for every mark. The snap grids (`map/snapIndex.ts`) are the
@@ -118,7 +116,8 @@ Web first, so it can be shared as a link.
   context (phones drop them) is taken on both our canvases; on restore the renderer and the demand
   canvas compile again and upload what they last drew, and the camera layer is added back to
   MapLibre's restored style (T-953). Shaders are written to WebGL2's guaranteed limits and highp
-  floats in every fragment shader that measures px (notes/T-953.md), and each program's varyings to
+  floats in every fragment shader that measures px (notes/T-953.md), highp whole numbers in every
+  fragment shader (`compile` in map/gl.ts adds the line), and each program's varyings to
   8 vectors, what Firefox with fingerprinting resistance allows (`checks/shader-varyings.mjs`). A
   decorative layer's program the browser refuses is logged and the layer left out (`compileOptional`
   in map/gl.ts); a view wider than the context's largest renderbuffer draws its strokes every frame
@@ -159,15 +158,18 @@ Web first, so it can be shared as a link.
   follow-up waits (`keepUntilState`; a question from a game no
   longer in hand is answered empty, riders are dropped); trips from a timer (the boarding account's last step, the
   next hour) go after its state (`whenNoneWaits`); a held follow-up keeps its own passes and the rest end it; anything
-  else runs it first, as above (a state sent from outside, an edit 5 s after the follow-up's first, a question that is
+  else runs it first, as above (a state sent from outside, an edit past the hold limit below, a question that is
   no pass under a hold). Each edit's answer names the blocks run
   whole since the edit before it and what ran each (`ms["forced:…"]`). **An edit goes ahead** [T-3803]: one of
   the main path that changes no service, coming before or between the pieces of a follow-up that
   builds the network (`goesAhead`, `standAside`). An edit in that follow-up still waiting for a world
   holding it (its answer, or the page's split of an early answer's money) gets the rows built so far,
   or new ones, as a rows state and then its answer; the rest of the follow-up joins the new edit's
-  (one state for both, not held), or goes on its own when the new edit makes none. An edit 5 s or more after a
-  follow-up's first edit neither joins it nor goes ahead, so its state still comes at least that often. The network cache
+  (one state for both, not held), or goes on its own when the new edit makes none. So in a run of quick
+  clicks the redrawn network, new trips and autosave wait for a pause [T-7575], up to a limit
+  (`holdLimitMs`): an edit half a game hour or more after the follow-up's first edit (30 s at 1x, 7.5 s at 4x) runs it
+  whole first, since the page holds trips only for this game hour and the next. A clock paused or slower than 1x counts
+  as 1x, so the edits held stay few. The network cache
   is written only at the end of a build, so one dropped part way leaves it as the last finished build
   did. The track tool's blueprint segment that changes no line for demand asks `early`: it is
   answered before its state, the tool asks the next ghost from the answer's node, and the ghost
@@ -178,7 +180,9 @@ Web first, so it can be shared as a link.
   first** [T-2766]: the line tool's stop clicks ask `rows`; the worker applies the edit, posts a state
   of the rows alone (`rows`: world and money, no network, no trips; the renderer keeps its network)
   and then answers, so a refusal for money comes at its click. The rows go a task after the edit through the message
-  queue, so queued clicks share one rows state and each gets an answer after it [T-4114]. Consecutive plain stop
+  queue, so queued clicks share one rows state and each gets an answer after it [T-4114]. While train work is owed, a
+  rows state reads only the lines edits changed [T-7575]: the lines that work moved keep their last whole rows until the
+  next full state reads them. Consecutive plain stop
   clicks waiting on the same line in the same game with the same automatic speed setting go to the sim together.
   It places them in one undo step, skips a group that cancels out, or asks the worker to retry each click in order
   [T-6426]. A click already being placed cannot join a group. Its
@@ -226,9 +230,12 @@ Web first, so it can be shared as a link.
   agree [T-4506] (clockPatch.ts `patchOutside`). Each state read makes the same test first, since a road tile prices
   track as it lands while its burst's patch waits for the burst's end [T-4534]; since the last state posted, not the
   last read, as a read whose state was dropped for an edit between its pieces leaves the page its patches [T-4363].
-  A station or delete clicked on the map (`edit`'s "click") whose edit was patched and cost nothing is answered right
-  after its word; any other edit once `world` holds it, as before; a paid one after its state, whose world its money's
-  split is read off. **Blueprint track, stations, track deletes, line deletes and line copies are applied from what they touch** [T-4272, T-6559, T-6567, T-7238]. Each click is applied and checked where it lands (the edit, its geometry, crossings and platforms), charged no
+  A station or delete clicked on the map, a platform side change and a blueprint level change can answer with the patch.
+  Paid edits need rail records for the money split. The panel gets the station picture or the picked levels and the undo
+  controls with the patch. A patch touching any station in the open picture, including undo or redo, brings a new
+  picture. The inspector keeps the latest picture from a patch or query until it closes. Replies for a closed inspector
+  expire with it. The blueprint price waits for a pause after the state arrives [T-7738].
+  **Blueprint track, stations, track deletes, line deletes and line copies are applied from what they touch** [T-4272, T-6559, T-6567, T-7238]. Each click is applied and checked where it lands (the edit, its geometry, crossings and platforms), charged no
   construction (it builds nothing: a split's or a join's re-pricing is no purchase) and never refused for money; it goes
   on the undo history and is answered at once (`commit_local`). Services follow the answer. When nothing running trains
   read changed, trips and boarding stay as they were; the undo and redo of such an edit are answered the same way
@@ -252,7 +259,7 @@ Web first, so it can be shared as a link.
   (`owed_left`), and for a quiet moment (1.5 s with no edit, nothing waiting; 3 minutes after the game first went unsaved
   it goes anyway; a paid edit's save waits for it too; never while a panic's rebuild runs, T-4457). Clicks are owed together, those that can move a running line's trains too (Anita 11-27): one that comes
   before the work of those before it ends joins it, and the work begins again over all of them (after the settle, with
-  every line's rates, trains, pacing and departures put back as before the run, `put_back_run`; where that settle
+  every line's rates, trains and departures put back as before the run, `put_back_run`; where that settle
   dropped the weekend service it began from, the work is finished before the click instead), so a quick run is worked
   out as the whole path's one edit making all of it, with its trains noted and bought once. Lie: on shared track a settle depends on where it starts, so a line
   there can end a train up or down from the same clicks made slowly. The run's first click's undo puts back exactly
@@ -317,7 +324,10 @@ Web first, so it can be shared as a link.
   rebuilds no demand layers (`worldIsRows`) [T-3159]. **A name edit's rows go first too** (`nameOnly`: a station,
   complex or line renamed, a station bound): rows, then the answer, then a state at once, unheld, with no trips and
   the renderer's network left as it is (a train count's kind, the schematic's graph sent again for its names), since
-  the network drawn has no names and no train's run changed [T-3793, T-3803]. The clicks wait in the page in order (`queueStopEdit` in
+  the network drawn has no names and no train's run changed [T-3793, T-3803]. Line colours and badges follow the same
+  rule. The diagram takes the new line rows. The worker and page both apply colours from edit words to the last posted
+  network, including the changed colours on undo and redo.
+  The clicks wait in the page in order (`queueStopEdit` in
   game/world.ts), each holding its line and game stamp from the click; a plain click goes at once by station
   (`toggleStop`, `sendStopEdit`: the worker takes the station out when it is a stop, else puts it in where
   `TrackApi::add_stop` fits it), still counted with the queue so what waits for clicks waits for it [T-4114]: stop editing ending sends them all (the busy
@@ -362,8 +372,9 @@ Web first, so it can be shared as a link.
   line whose stamp (everything the worker reads of it) is unchanged is left off the list (T-4113).
   An interruptible full state stamps noted lines in slices before reading rows so a queued edit can go first.
   Peeks and the read reuse those stamps and drawn rows while the kept money's generation and the noted list
-  still match, finishing any lines left [T-6760]. A load and a repricing for
-  water or terrain still look at every record. Each read goes in a numbered log of the ids whose rows
+  still match, finishing any lines left [T-6760]. A load and a water mask
+  that moves a price still look at every record; a terrain block or road tile names the edges it re-prices
+  (`Network::priced`), and only those are read again [T-7737]. Each read goes in a numbered log of the ids whose rows
   changed or went (`workers/rowLog.ts`): the post sends the rows the reads since the page's last state changed, and the
   lists, the platforms' tracks and line counts (`platformLines.ts`), the line ends and each edge's drawn points kept beside
   the edges' list are patched by those ids; a whole read among them, or a state built before a later read, compares every
@@ -385,15 +396,17 @@ Web first, so it can be shared as a link.
   run profiles' phase tables are kept per line the same way and laid end to end only when a line's
   differ; what the track model prices (the cost sums, the construct-all quote) asks the water mask
   once for a node while the node and the mask stay as they are (T-1540). The money and the lists a state reads whole
-  (upkeep, the cost sums, fleet needs, running cost, each line's upkeep share, the station upgrades' upkeep, the junction
+  (upkeep, the cost sums, fleet needs, each line's upkeep share, the station upgrades' upkeep, the junction
   conflicts, crossings, busy stations, `profile_meta` and the 15 flag lists) are kept per record in the track model
   (`wasm/kept.rs`): a record's old part comes off and its new one goes on, summed exactly (steps of 2^-64), so a
-  fresh build gives the same bits and the old float sums agree to a part in 1e9. Parts move for the records an edit names (applied edits, the ends of
-  their edges, re-priced edges, the lines the service noted), the lines whose price factor the app moved and the
+  fresh build gives the same bits and the old float sums agree to a part in 1e9. Player edits charge from these kept
+  sums (subtracting in the exact `i128` totals before converting to float), rather than re-summing the whole network
+  before and after each edit [T-7738]. Parts move for the records an edit names (applied edits, the ends of
+  their edges, re-priced edges, the lines the service noted) and the
   passages and buildings (set outside an edit). A station with platform faces follows nearby track before and after
   the edit, changed spread pushes and both its old and current spread groups. Built stations with held sides and
   their partners need fresh prices after any edge or node change because planned curves can reach farther.
-  Fleet needs and running costs follow service notes and changes to line money. A load, a reload or a water mask
+  Fleet needs follow service notes and changes to line money. A load, a reload or a water mask
   change builds everything whole. Each state's
   first read also compares every line's money key and the passages and buildings, a net for a namer missing. The worker patches its flag lists from the
   model's log of records whose flags moved (`take_flag_changes`). The track limits, markers, full track and turn limits
@@ -410,7 +423,7 @@ Web first, so it can be shared as a link.
   (Mercator 0..1 to clip space) and, while MapLibre draws its globe (out to zoom 12), the globe's
   matrix (unit sphere to clip space), the horizon's plane and how far the view has blended to flat.
   Every vertex shader of ours (the renderer's, the crossing marks', the transfer bubbles', the demand
-  canvas's and the realm shade's) places points with `project()` (`PROJECT_GLSL`): on the flat map
+  canvas's and the shade's) places points with `project()` (`PROJECT_GLSL`): on the flat map
   exactly `u_matrix * p`, on the globe MapLibre's own sphere, horizon depth and blend (its
   `_projection_globe.vertex.glsl`), computed from the anchor's Mercator position plus the local
   offset in float32, which holds to a few metres where the globe is drawn (zoom 12 and out; closer in
@@ -473,16 +486,28 @@ Web first, so it can be shared as a link.
   drawing them range by range rebinds ten attribute buffers per range per pass, hundreds of ranges
   at zoom 15, which cost more than the strokes. More are drawn by ranges, gaps under 512 instances
   drawn through.
+  **Track and lines in view are always painted** [T-7650; `map/strokeCheck.ts`]: on some computers the copies and the
+  gathered buffer come out empty, with no error. A network of at most 3,000 track and line segments (`WHOLE_MAX`) is
+  drawn from its own buffers at every zoom and makes neither. For a bigger one each redraw of the map asks the graphics
+  card (an occlusion query each) whether the track and the lines it drew from the second buffers painted anything. One that
+  painted nothing is drawn again, once, from the network's own buffers, if the view is still the same; if that paints, it
+  keeps to those in that view (zoom and centre). Once a second view fails, both use only those until the page closes, and the second
+  buffers are freed. A paused map stays awake for an answer for a second at most.
 - **Culled stations, bridges and trains** [T-1763; `map/stationCull.ts`, `map/trainCull.ts`, notes/T-1763.md]:
   stations keep their canonical buffers and are indexed in 16-bit Hilbert order into 16-station `ChunkBoxes`
   (reusing `strokeLod.ts`'s `visibleRanges`, stopping at 128-station boxes below zoom 11). Up to 4,096 visible
   stations (capped at 75% of the network), their platform rectangles, bridges, connectors and wedges are gathered
   in ascending canonical order into small `DYNAMIC_DRAW` VAOs (`StationGather`, `PlatGather`, `BridgeGather`)
   with 0-byte static uploads while the camera is still; Pass 1 gathers only `selectedDrawn()` and selected pairs,
-  and `stationAt()` queries the same index on both flat and globe cameras. Trains are culled in two levels: line
-  AABBs (cached while the camera is still) and per-trip active time plus 16-sample `LineBlocks` for multi-block
-  lines; up to 2,048 active visible trips (75% cap) are packed into `TrainGather` with a per-frame `visMaxCars`
-  vertex count and a 1-instance selected-train VAO.
+  and `stationAt()` queries the same index on both flat and globe cameras. Trains test only shown lines with trips,
+  then the 16-sample blocks under running trains on those lines (the line box suffices for up to two blocks).
+  Each answer lasts until the camera or network changes. Up to 2,048 active visible trips (75% cap) are packed
+  into `TrainGather` with a per-frame `maxCars` vertex count and a 1-instance selected-train VAO.
+  Stations, trains, track, lines and the beside band share one visibility test [T-7817]. A box is out only
+  when its centre plus its full reach falls outside a single padded view edge or beyond the horizon.
+  The edges blend flat and globe positions as the shader does. The horizon applies only on the full globe.
+  On the sphere the reach uses the latitude nearest the equator in the box, since a projected edge can
+  bow into view between two hidden corners.
 - **While the camera moves** [T-1207; `map/moving.ts`]: work done for each MapLibre frame that need
   not be runs at most every 100 ms (`MOVING_PLACE_MS`) and in full on the frame after the move ends:
   the DOM placers (station names, capacity tags, attraction marks), whose marks
@@ -490,6 +515,11 @@ Web first, so it can be shared as a link.
   resources one by one every frame, station names too for any camera change but a flat pan,
   T-1614, T-1657, T-1621; zone loading bars are placed on every move, so they hold their spot through a zoom, T-1804); the platform crowds; the station sounds and faces sample
   half as often; the Lines tab's live counts wait.
+  Intercity bubbles [T-7817] rebuild on input changes, a zoom change of 1/50 level, a change
+  of zoom band or rounded tenth, and at move end. The rounded tenth controls dot spacing.
+  Names keep their pixel offsets between placements. They settle on input or font changes,
+  resize, a change of band or rounded tenth, a quarter-view pan, and at move end.
+  Station and intercity names share up to 4,096 measured widths for the current font.
 - **A hidden page** [T-826; notes/T-826.md]: the browser stops animation frames and slows the main
   thread's timers to once a second (once a minute after five hidden minutes); worker timers run on
   at nearly full rate. With "Run in background" off (the default) the clock freezes while hidden, so
@@ -558,21 +588,21 @@ Web first, so it can be shared as a link.
   question the rest of an edit's full state (edits come between its pieces, T-3803; questions wait for it, T-4281).
 - **The demand pool** [T-149, T-173, `workers/demandClient.ts`][T-381]: 3 solving workers on 12 or more
   logical threads, 2 on 6 to 11, 1 on fewer; then a phone or tablet (by its user agent), or a device
-  of 4 GB or less, gets 1 (T-2794 adds the same check's lean ways: pixel ratio at most 2, coarse outlines held only near the view; notes/T-2794.md; T-2802: the WASM memories grow 8 MB at a time, not 32, notes/T-2802.md; a phone or tablet by user agent, not a 4 GB desktop, also has no demand cache; no device opens market packs (trips between zones) while "Calculate intercity trips" is off, which is its default on a phone or tablet only, T-2833, T-2838, T-3630; a device reporting 4 GB or less gets a note at the bottom of the map, T-2839, `ui/DeviceNote.tsx`) (`workers/deviceMemory.ts` `smallDevice`, T-2122: a phone's tab holds far
+  of 4 GB or less, gets 1 (T-2794 adds the same check's lean ways: pixel ratio at most 2, coarse outlines held only near the view; notes/T-2794.md; T-2802: the WASM memories grow 8 MB at a time, not 32, notes/T-2802.md; a phone or tablet by user agent, not a 4 GB desktop, also has no demand cache; no device opens market packs (trips between zones) while "Calculate intercity trips" is off, which is its default on a phone or tablet only, T-2833, T-2838, T-3630; a device reporting 4 GB or less gets a note at the bottom of the map, T-2839, `ui/RetryNote.tsx`) (`workers/deviceMemory.ts` `smallDevice`, T-2122: a phone's tab holds far
   less than the phone, an iPhone's killed near 2 GB), and unreported memory (desktop Firefox, Safari)
   at most 2; a big game may then drop some by memory [T-1205, below]. Such a small device runs no
   focus pool ([demand-runtime.md](demand-runtime.md) "The focus pool"). A count picked on Settings' Cores slider (T-3932: 1 to half the threads,
   at most 5, one per period) replaces that rule at the next load, the pool keeping the pick it started with until then;
-  `?demandWorkers=N` overrides both. A 32-bit browser gets 1 whatever the setting, no focus pool (`addressLimited`, T-2867: a resizable ArrayBuffer's 4 GB maximum refused; its user agent cannot tell), and a declared WebAssembly memory maximum on the demand module (`demandMaxMemory`, `wasmInit.ts` `withMaxMemory`, T-2868: 1,024 MB for the solving worker and 384 MB for aux, stepping down by 128 MB to 256 MB if the address reservation fails, then unpatched) so 32-bit SpiderMonkey reserves contiguous space once instead of moving the memory on each grow. A worker that cannot get memory halves the solving workers, `memoryShort`, and the rest solve again; with one left it is replaced as after a panic (a load that runs out of memory opens again once in a fresh page with half the workers, or on one worker without intercity trips or in less detail, T-3933, T-4396, ui-panels.md "Loading"), and the failure offers "Play without intercity trips" (`dropMarket`, for that game in this tab, game/ui.ts; T-7630; notes/T-2867.md). Plus one auxiliary worker with no periods
+  `?demandWorkers=N` overrides both. A 32-bit browser gets 1 whatever the setting, no focus pool (`addressLimited`, T-2867: a resizable ArrayBuffer's 4 GB maximum refused; its user agent cannot tell), and a declared WebAssembly memory maximum on the demand module (`demandMaxMemory`, `wasmInit.ts` `withMaxMemory`, T-2868: 1,024 MB for the solving worker and 384 MB for aux, stepping down by 128 MB to 256 MB if the address reservation fails, then unpatched) so 32-bit SpiderMonkey reserves contiguous space once instead of moving the memory on each grow. A worker that cannot get memory halves the solving workers, `memoryShort`, and the rest solve again; with one left it is replaced as after a panic (a game in a slot that runs out of memory opens again in a fresh page one step lighter, T-7765, ui-panels.md "A game that stops"). Plus one auxiliary worker with no periods
   that answers at once what needs no period's result (a city's cells, each bubble's commuters by
-  mode). Worker i owns periods i, i + n, .... Every worker opens only the packs the game needs, each
-  its own copy: the viewed zone first (only above zoom 7.5, docs/zones.md, T-871), and every zone with a built station inside its footprint or
+  mode). Each zone and the market opens in the workers that hold it, any of which may solve any period
+  ([demand-runtime.md](demand-runtime.md)), and only the packs the game needs open: the viewed zone first (only above zoom 7.5, docs/zones.md, T-871), and every zone with a built station inside its footprint or
   within 4.5 km of it, since only those can put a rider on a line (`workers/cityReach.ts`); a zone
   viewed or on screen, or crossed by built track [T-1047], that no station reaches opens bare in the
   auxiliary worker alone [T-325, [demand-runtime.md](demand-runtime.md) "Bare zones"], the viewed zone of a new game from the start [T-351]. Solving
   workers also open the regional market once a market zone is viewed or reached or a station lies
   within its reach [T-396]. A solve waits until every pack it needs is open in
-  every worker, so a published result never leaves out a constructed city; a pack that starts opening
+  its holders, so a published result never leaves out a constructed city; a pack that starts opening
   while a solve runs (a zone reached, a market, a zone at another level) leaves that solve's figures
   shown but its network waiting, and the next solve's final is the final [T-4055]. Each worker solves the
   network's clusters (populations and the lines they reach, sharing no rider) apart, and after an
@@ -613,8 +643,9 @@ Where a big game's memory lives, by process, worker and holder, and how to measu
   its opening: a new game (no station) opens its viewed zone bare, its solve covers the market
   alone, and the card goes when the bare figures arrive (T-351). The cached result
   (section 11) releases it as soon as the game's network is in and the zone in view has figures
-  (`cacheDone`, T-2560): it is the final of that very network. The zone in view's first figures
-  from a rough solve or an estimate are drawn behind the card without releasing it (T-1533,
+  (`cacheDone`, T-2560): it is the final of that very network. The first game opened in a tab is
+  drawn behind the card from its first state (T-7914), and the zone in view's first figures from a rough solve or an
+  estimate are too, for any game, without releasing it (T-1533,
   [demand-runtime.md](demand-runtime.md) "The zone in view first"). A city opened later (a pan,
   construction) is a load without a hold and counts as done at its first estimate (`READY_ROUND`).
   **Startup order** (main.ts) [T-677]: the page sets up the map, overlay and UI, then waits on the
@@ -628,11 +659,12 @@ Where a big game's memory lives, by process, worker and holder, and how to measu
   [T-889]: the clock worker reads the save's built stations (`TrackApi.save_stations`) before it
   derives the track and sends them (`stationsAhead`); the pool
   downloads and opens the zones they reach and those zones' markets at once, as prefetched zones, so
-  no solve covers one the network does not reach, and a market the network does not want closes. **The registry is split** [T-776]: `game/registry.json`, bundled,
+  no solve covers one the network does not reach, and a market the network does not want closes. **The registry is split** [T-776]: `game/registry.json`,
+  bundled with `zone-aliases.json` in one module shared by the page and workers,
   is the index of what is needed before a zone opens (each zone's id, name, kind, country, origin,
   centre, zoom, box, place, UTC offset and `localTrips`; the market's frame, rule and place names);
   the world market's rows, the only per-zone detail, are `game/market-rows.json` (a hashed file in
-  a build), downloaded once by the page beside the first market pack and sent with it to the
+  a build, with each nearby pair kept once in its last row in registry order), downloaded once by the page beside the first market pack and sent with it to the
   solving workers, which cannot open a market pack before them. The regional market goes to the workers as bytes and is decoded there; each zone's
   boundary file is fetched once, shared by the reach test, the focus and the outlines
   (`game/boundaries.ts`). The clock worker is ready without any water mask: masks, outlines, place
@@ -673,23 +705,35 @@ Where a big game's memory lives, by process, worker and holder, and how to measu
   [T-6178]. Nothing is uploaded. Background throttling and sleep can also produce
   heartbeat gaps. `game/freezeTrace.ts`, `workers/freezeTrace.worker.ts`; use and limits in
   [notes/T-3385.md](../notes/T-3385.md).
-- **A Rust panic in the track model** [T-1007] leaves its wasm-bindgen borrow held, so the clock
+
+#### Rust panics
+
+- **A Rust panic in the track model** [T-1007] (a failed allocation is the next rule) leaves its wasm-bindgen borrow held, so the clock
   worker makes a new `TrackApi` and opens the network of the last load or edit in it as a load
   does (an edit's panic always goes back to before the edit; any other uses the live network when it
   can still be read). The network copy it opens (`kept`, clockPanic.ts) is taken at a quiet moment (1.5 s with no
   edit, nothing owed or waiting; the once-a-second tick) and not after every edit [T-4457]: the edits of
   tracks and stops since it (route, station, remove, stop clicks without a line type change; at most 40) are written
   down and made again in order on the new model. They name nodes, edges and lines by id and a save renumbers ids
-  densely, so the journal is used only while no id is free below the highest in use (`save_keeps_ids`; new ids are
-  handed out lowest first); otherwise, and for any other or paid edit, the edit takes a whole copy as it ends. An edit
-  made again that is refused, waits over 20 s for a mask, or panics (the copy is then opened again alone) loses it and
-  the ones after it: the notice says so and the slot is not written until the next edit. Then the main thread logs the panic and says so in the notice area. Undo
+  densely. For nodes and edges the journal is used only while no id is free below the highest in use (`save_keeps_ids`; new
+  ids are handed out lowest first); otherwise, and for any other or paid edit, the edit takes a whole copy as it ends.
+  A line's id is used once until the game is reopened [T-7578]: a new line never takes a deleted line's (`alloc_line`), so
+  what the app holds by line id is always that line's own, and an undo gives a deleted line its id back. Deleting a line
+  therefore leaves a gap, and the copy goes with a table from each line's id to its id in the copy (`Kept.lineIds`): once
+  the copy is open, the worker's records by line and the journal's lines go to the copy's ids together (`adoptCopy`),
+  before any edit is made again. An edit that names a line the copy lacks, or that when made again is refused, waits over
+  20 s for a mask, or panics (the copy is then opened again alone), is lost with the ones after it: the notice says so and the slot is not written until the next edit. Then the main thread logs the panic and says so in the notice area. Undo
   history and the draft are lost. Four panics in a minute or nine overall stop the model and prompt a reload from autosave.
   A preview panic counts toward neither limit and disables previews until the next edit. On the dev server, `?debug=1` has
-  `tw.client.debugPanic("now" | "read" | "afterEdit" | "preview")`. The first panic's own message comes from
+  `tw.client.debugPanic("now" | "read" | "afterEdit" | "preview" | "memory")`. The first panic's own message comes from
   `last_panic()` (T-2820), since "recursive use of an object" is only the next call on the stopped model. A panic while
   a game opens replaces the model before anything else runs: the player gets `clockWorker.savePanic` with
   that message, and the game they had, or a new one, goes on.
+- **A track model out of memory is never rebuilt** [T-7599]: it stops at once and the player is asked to reload (a game
+  that was opening goes back to the start menu, which reloads the page). The memory stays full, so a rebuild would put
+  a second copy beside the first; only a new page gives it back. A failed allocation leaves no panic message, so the
+  allocator notes its size and both modules give it as a plain number, which a full memory can still answer
+  (`failed_alloc`, sim/src/heap.rs); the app words it ("out of memory: N bytes could not be allocated", `allocFailed`).
 - **A Rust panic in a demand worker** [T-1174] (out of memory aborts the same way) leaves the
   objects it was in borrowed, so the worker posts `dead` with `last_panic()`'s text (the panic
   message, or the allocation that failed) and does nothing more; a pack that fails to open with a
@@ -706,6 +750,9 @@ Where a big game's memory lives, by process, worker and holder, and how to measu
   started again with all of them after 1 s, then 4 s; a third failure is the failure screen's "The
   train simulation could not start" [T-2710; `spawnWorker`]. The focus pool's workers are not
   retried (a failed focus pool falls back to the main pool).
+
+#### WASM memory
+
 - **Growing a WASM module's memory** [T-1594, T-2699, T-2716] (`sim/src/heap.rs`): a WASM memory
   grow costs about as much as the memory already held, not the bytes added, and dlmalloc on its own
   grows by what a request lacks (64 KB for a small one). So the modules run dlmalloc over a system
@@ -796,7 +843,7 @@ all results are recomputed. Sizes: notes/T-040.md, notes/T-567.md.
   worker is replaced (the memory they held is free until the replacements reopen it; half the solving workers go
   for the session, as at T-2867); an autosave has them replaced at most once in 10 minutes. The header keeps `city: nyc` and adds optional region and pack metadata. The header's per-line records (`fares.lines`, `lineDays`, `notes`, `shapes`, `madeSymbols`, `hidden`) are written under the line ids a load will give, as the track bytes number lines densely [T-4713]; a panic recovery reopens such a copy too, so it moves the worker's own records to the new ids before it restarts [T-4764]. The
   network bytes are TWT7 [T-3953, level 44; notes/T-3444-design/07-saves.md]: the magic and origin as TWT6's, then
-  a body level (its layout, counted on its own; a higher one is a newer save), the frame (Mercator in the game,
+  a body level (its layout, counted on its own, every level at `BODY_LEVEL` in `sim/src/track/save.rs`; a higher one is a newer save), the frame (Mercator in the game,
   T-306) and the running side, then nodes, stations naming their node, from body level 3 [T-3959] the
   stations' platforms (each its station, the track beside it by the node's axis when it has no track, or its track on a
   bundle at an end or chainage [T-5862], and its length; before that a
@@ -816,7 +863,7 @@ all results are recomputed. Sizes: notes/T-040.md, notes/T-567.md.
   body level 3 each stop has its stored picks [T-3960]: 1 plus their count. A save since T-5678 writes 1 (none), its
   stand-ins being in the runs (`LRS1`); older saves' picks are read into the load table (0 also reads as none). TWT6 (TWT5
   byte for byte but for the magic, the Mercator frame) and older are the model from before the rework; its origin
-  fields keep the game's home origin, unused by the frame, and its radii are ground metres. After the lines come optional trailing blocks (`sim/src/track/save.rs`): `LUI1` (custom
+  fields keep the game's home origin, unused by the frame, and its radii are ground metres. After the lines come optional trailing blocks (all in `BLOCKS`, `sim/src/track/save.rs`), among them `LUI1` (custom
   badge symbols and the line-name counter, T-110/T-111), then, each only when there are any, `LNK1`
   links [T-197], `LAU1` lines kept by headway [T-625] and `LHS1` lines running high-speed trains
   [T-817], then `LRT1`, the settled rates of the lines with trains to the bit and the lines the
@@ -830,7 +877,7 @@ all results are recomputed. Sizes: notes/T-040.md, notes/T-567.md.
   build day of each constructed station, edge and line in dense order, as deltas (0 is never
   written: 1 is before recording began, otherwise the game day + 2), written only when some day is
   known [T-2871], then `LBP1` the bus lines' own stop spacings [T-2885] and in older saves `LHO1` the lines whose
-  stop order the player set (count, then line indices, now ignored) [T-2895, T-6283] and `LBH1` the stops placed by hand on bus lines (count, then per line its index, stop count and stops) [T-2891], and with `LRT1` when any line is paced, `LPC1` the count lines' pacing at merges (count, then per line its index and three f32 bits), which a load keeps instead of pacing again [T-3233], and `LTW1` / `LTW2` legacy twin-line and share blocks (folded into plain lines on load, T-5476), and last `LGN1` the line groups that sit in another group (each such group's number, the number of the group around it and that one's name, bullet text and colour) [T-3423, level 30], and `LEK1` the whole-gap overtake end stands for headway and count lines (`Network::line_end_k`: count, then per entry line index, slot, k0, k1, written always; saves below `save::END_GAPS_LEVEL` work it out once on load) [T-7192, T-7202]; a save without one loads with none. While a line's trains change over after a service
+  stop order the player set (count, then line indices, now ignored) [T-2895, T-6283] and `LBH1` the stops placed by hand on bus lines (count, then per line its index, stop count and stops) [T-2891], and, read from older saves only, `LPC1` the count lines held to another line's headway at a merge (count, then per line its index and three f32 bits), whose weekends a load settles again, as it does for a line with a nonzero third number for a slot in `LPD1` or `LWP1` [T-7654], and `LTW1` / `LTW2` legacy twin-line and share blocks (folded into plain lines on load, T-5476), and last `LGN1` the line groups that sit in another group (each such group's number, the number of the group around it and that one's name, bullet text and colour) [T-3423, level 30], and `LEK1` the whole-gap overtake end stands for headway and count lines (`Network::line_end_k`: count, then per entry line index, slot, k0, k1, written always; saves below `save::END_GAPS_LEVEL` work it out once on load) [T-7192, T-7202], and when any piece's line ends beside its node, `LES1` those pieces (count, then per piece its index and both ends' shifts in 0.1 mm) [T-7617]; a save without one loads with none. While a line's trains change over after a service
   edit, the network bytes end with the service's eras and shifts, their length and the tag `ERA1`
   (`Service::encode_eras`, T-1071), so the trains load where they were; the network decoder stops
   before them. Formats older than TWT4 (TWT2, TWT3) no longer open: the load says the save is from
@@ -926,7 +973,8 @@ all results are recomputed. Sizes: notes/T-040.md, notes/T-567.md.
   `read_old_body`, into today's records). Opening a writable TWT4–TWT6 slot triggers an immediate TWT7 autosave.
   When a save with a release replaces a TWT4–TWT6 save without a release or damage flag, `writeSlot` keeps the
   outgoing record under `old-model-<slot>` in the same transaction. If both do not fit, the slot stays as it was.
-  A later 0.4 original replaces the kept copy unless marked damaged. Deleting the slot removes the copy. A file
+  A later 0.4 original replaces the kept copy unless marked damaged. The kept copy is one of the slot's backups
+  ("Backups" below) [T-7593]: opening it converts it again, with the running build, into a new version. A file
   converts as it loads and keeps nothing, and so does a real network's start still in an older format. A release
   has none: `freeze.py build` puts the starts in the build already converted to its format (`realnet.py resave`, T-6338).
   `data/packs/real/`, the freezes and 8800 hold them as they were shipped there, so a new game on 8800 can still convert one.
@@ -939,7 +987,8 @@ all results are recomputed. Sizes: notes/T-040.md, notes/T-567.md.
   opens the slot opened last. `?new=1` starts a game that reads no slot and owns none, and
   does not autosave until Make a copy gives it one [T-320]. A network viewed from Community (T-3257) comes as a
   `pending-load` import marked `view`: the worker loads it into no slot (`intoView`, `viewing` its
-  name), nothing autosaves it, and Save (`saveView`, the copy path) gives it a slot under that name.
+  name), nothing autosaves it, and Save (`saveView`, the copy path) gives it a slot under that name,
+  as does saving a pick of inactive cities (`leave` with `inactive`) [T-7740].
   The page asks before anything replaces it (`leaveViewed` in `switchGame` and `leaveToMenu`).
 - **No slot is written over with another game** [T-743]: New game (the start menu's beside saved
   games, and the saves panel's), Open a file and a backup's Open as a copy each put the game in a
@@ -964,7 +1013,7 @@ all results are recomputed. Sizes: notes/T-040.md, notes/T-567.md.
   saved (T-728); the original slot `autosave` is only ever an old one.
 - **Real networks** [T-731]: `packs/real/<id>.save` for New York, London, Paris, Tokyo, Seoul,
   Toronto and Sendai, made by hand from timetables, and [T-3225] the cities in `pipeline/realauto.json`
-  (the 30 biggest metros by annual riders that have a pack), made with no hand work from noritetsu's OSM
+  (big metros that have a pack), made with no hand work from noritetsu's OSM
   extract: route relations cut to the pack, intercity, high-speed and heritage trains left out (Kansai and Nagoya
   also get the lines OSM maps only as track, from N02 [T-3935, `pipeline/realtracks.py`]), stations
   by name within 400 m, trains an hour from OSM's `interval` else a default by kind of line (a suburban
@@ -972,7 +1021,9 @@ all results are recomputed. Sizes: notes/T-040.md, notes/T-567.md.
   stops at least 1 km apart, as OSM maps Berlin's S-Bahn, runs commuter trains at commuter speed on its
   own track [T-3265]), names in Latin letters where OSM has them (Cyrillic
   transliterated, Chinese in pinyin), and a route whose line the track model cannot run (a terminal
-  with more tracks than a node takes) left out (`pipeline/realnet.py ship` copies them from realnet's game
+  with more tracks than a node takes) left out. A line of either kind with no room to turn back at its real last stop
+  ends at the station `pipeline/realnet_ends.json` names, and a row that no longer fits its network stops the
+  build (`pipeline/realnet.py ship` copies them from realnet's game
   files into `data/packs/real/`, `realauto.py ship` writes the app's list, and the build copies that folder). Between stations it follows the
   real track [T-1303]: each hop routed over the real-network graph (the track tool's router and fit,
   run when the saves are built, never in the game); lines on the same real track share double-track
@@ -988,7 +1039,7 @@ all results are recomputed. Sizes: notes/T-040.md, notes/T-567.md.
   dead-end station has a terminal, as real termini turn trains on all their platforms [T-3233]. A
   sandbox started from one loads it as a new game: its network, fleet and fares, with the clock,
   cash, ledgers and stars of a new game. They are built and settled in the game's Mercator frame
-  and saved with their settled rates and pacing, so a start loads them without settling again
+  and saved with their settled rates, so a start loads them without settling again
   (a converted save loses its rates and settles in full, 40 s and more for London) [T-3233].
 - **Backups** [T-744, T-1826]: in the same store, the slot's record without its picture, in four
   tiers `backup:<slot>:t0` to `:t3` (`writeBackup`, `planBackups` in workers/saveFile.ts). An
@@ -1002,12 +1053,25 @@ all results are recomputed. Sizes: notes/T-040.md, notes/T-567.md.
   fails the save check (then it goes to `unreadable-<at>:<slot>`, never into a backup, and is deleted with the slot) [T-3395].
   `backup:<slot>:good` is the newest copy known to pass the check, outside the tiers and the 8 MB
   trim: each tier 0 write (or any backup write while it is missing) puts the autosave there too, and a
-  pull that passes and is newer replaces it. It is listed only for a damaged slot.
-  Backups from before T-1826 (`:0`, `:1`) seed the tiers at the next backup write. Each slot's
-  backups, and the account's of each of its game's account games, are listed among the card's other
-  versions (T-2037; ui-panels.md "Saved games"); opening one makes a new slot, a version of the same
-  game. A backup keeps the slot's `origin` and `edit`. Deleting a slot deletes them. `?backupMs=`
+  pull that passes and is newer replaces it.
+  `old-model-<slot>`, the 0.4 save a slot was converted from, is a backup too, also outside the tiers and the trim,
+  and only in the browser that converted it (`backupSlot`) [T-7593].
+  Backups from before T-1826 (`:0`, `:1`) seed the tiers at the next backup write. Opening a backup
+  makes a new slot, a version of the same game. A backup keeps the slot's `origin` and `edit`. `?backupMs=`
   sets the 10-minute step for checks, the others scaled with it.
+- **Each copy holds its backups** [T-7596; `groupVersions` in `workers/versions.ts`]: a copy is a slot (with its account
+  game, if tied to one) or an account game not in this browser, and its `backups` are what goes when it is deleted: one
+  for each save time among the slot's records other than the slot's own, and one for each earlier rev the account keeps.
+  The saves list, its counts, both delete questions and `deleteVersions` read those same objects. `counted` is false, and
+  the questions give no number, until the slot's backups are read and, for a tied slot, the account's list is at least as
+  new as the slot's last upload (so always while signed out). A backup with no slot is never listed or deleted.
+- **Old backups go** [T-7596; `dropOldBackups` in `workers/saveFile.ts`]: those saved over 30 days ago, all of a slot's
+  together, once a newer save of that slot is a day old, so a player who comes back after months keeps the ones from
+  before for a day. The clock worker goes through the slots once a day a page, at most one game after each autosave: the
+  full check of a big game stops the clock for half a second or so. Never on the start menu, whose check does not read
+  the network and would call some damaged slots whole. A 0.4 original always stays, and so do the backups of a slot that
+  does not pass the full check. The delete reads the slot and each backup again in its own transaction and leaves any
+  that changed.
 - **Damaged saves** [T-3395; `checkSave` in workers/saveFile.ts]: the check unpacks the gzip to its end
   with its checksum, reads the header and, in the clock worker only (the main thread has no track
   model), decodes the network (`TrackApi.save_stations`). A gzip that fails, a header cut short or a
@@ -1017,7 +1081,7 @@ all results are recomputed. Sizes: notes/T-040.md, notes/T-567.md.
   and a later check tries again; a file opened that way says the load failed (or ran out of memory). A slot found damaged (its load failed so, or the account
   refused it) is marked `damaged` on its record, bytes unchanged, until it is next written; its newest
   backup that passes becomes its good copy (`rescueGood`). A damaged slot is never uploaded. Its card
-  says it is damaged, and its other versions start open with the last undamaged copy first: the newer of
+  says it is damaged, and its versions list starts open with the last undamaged copy first: the newer of
   its good copy and the account's pinned copy (`GET .../pinned`, shonei-server's docs/trainworld-api.md),
   opened as a new version of the game ("Open a copy") like a backup, the damaged slot kept. With
   neither, the card says "No undamaged copy of this game is left", except for an account game whose
@@ -1060,7 +1124,7 @@ all results are recomputed. Sizes: notes/T-040.md, notes/T-567.md.
 - **Deleting is for good** [T-1827 removed]: deleting a slot (saves panel, start menu, or a
   deletion from the account taking off an unchanged copy, `settleSlot`) deletes it, its backups,
   sync record and demand cache. A card's delete deletes every slot and account game of its origin
-  (T-2037); one version is deleted from the card's list of other versions. T-1827 had kept deleted slots 30 days under `deleted:<ms>-<id>`;
+  (T-2037); one copy, with its backups, is deleted from the card's list of other versions. T-1827 had kept deleted slots 30 days under `deleted:<ms>-<id>`;
   Anita removed it the same day, and `sweepDeleted` clears any such keys at every start. On the account,
   the server keeps a deleted game 7 days for an admin restore under a new id (T-3789); the browser never sees it.
 - **Copied selections** [T-1447; `Clip` in `workers/saveFile.ts`, `game/clips.ts`, `sim/src/track/wasm/copy.rs`;
@@ -1071,7 +1135,7 @@ all results are recomputed. Sizes: notes/T-040.md, notes/T-567.md.
   track is picked is left out; a line keeps the periods and hours it runs by, as its own where the game it is pasted into has others, T-7430). A game of that origin opening in a tab that holds its slot pastes each clip, oldest
   first, as one undoable edit (`pasteClip`, `TrackApi::paste`) once the masks under it are in: what the checks refuse
   is left out by name and the rest tried again, and a line name or symbol the game uses already is stepped as Copy
-  line's. The clip is deleted once an autosave holding the paste is written (`pastedClips` in slots.ts), at once when
+  line's. The clip is deleted once an autosave holding the paste is written (`takeClips` in slots.ts), at once when
   nothing went in or it does not read; one above this build's level, with a newer network magic or bytes this build
   does not read (`clip_check`) waits. No other slot is written by a copy, clips are never uploaded, and a card's delete
   of a whole game deletes its clips.
@@ -1157,7 +1221,7 @@ all results are recomputed. Sizes: notes/T-040.md, notes/T-567.md.
   same network as on any load, under the load's barrier (`cacheSolve`), their estimates not shown;
   until that final the levels of detail stay as they are (as under a load's card, T-1223), and an
   edit meanwhile is an edit like any other, its solve replacing that one. The status tag says
-  "Trips in 81 cities being recomputed…" until the zone in view's cluster has its final (ui-panels.md
+  "Calculating trips in 81 cities…" until the zone in view's cluster has its final (ui-panels.md
   "Status and busy tags"); other purposes' or days' bubbles wait for the workers. A question about the zone in
   view (a station's riders, a bubble's far end) can go to the focus pool. For a zone covered by
   the cache it answers from round 0 until the main pool has a round of the zone. For a missing
@@ -1178,8 +1242,7 @@ all results are recomputed. Sizes: notes/T-040.md, notes/T-567.md.
   page shows the result through the same key checks, on the stored network; the network that
   arrives is compared with it: the same one takes its place with no second look, a different one
   takes the result down and is looked up as on any load.
-- **Old saves are a nicety** (Anita, 2026-10-12): only Anita has saves, so no real effort goes into
-  migrations.
+- **Old saves convert on load** and their lines keep running (goal Saves 1 in `GOALS.md`).
 - **The beta's saves** [T-5215, T-7482; `game/trackBuild.ts`, `workers/saveFile.ts` `betaSavesMoved`]: a beta series keeps its
   games under a name of its own (`BETA_CHANNEL`: its database, its localStorage prefix and the mark on its account games), so
   the main game never lists them. Once the series is released, `MERGED_BETA` names it and the main game takes its games in: the page moves each slot,
@@ -1243,8 +1306,8 @@ all results are recomputed. Sizes: notes/T-040.md, notes/T-567.md.
     a game the account deleted, under a tombstone, never comes back under its id (410): a kept
     copy gets a new id. A game opened unchanged after another device deleted it is kept in this
     browser only.
-  - **The account's backups** (up to three a game, made by the server) are listed among the card's
-    other versions and opened as a new version of the game through Open a file's path, the origin
+  - **The account's backups** (up to three a game, made by the server) are listed under the
+    game's copy and opened as a new version of the game through Open a file's path, the origin
     passed with it (`filePending`); the route names a
     backup by place, so the page checks its `X-Rev`.
   - **Signing out with Remove** marks the account in sessionStorage (`trainworld.signout-remove`),
@@ -1265,4 +1328,3 @@ all results are recomputed. Sizes: notes/T-040.md, notes/T-567.md.
   Nothing is sent with `notrack` in localStorage (the website's owner opt-out; `?notrack` sets it,
   `?track` clears it), on localhost or from an automated browser (smoke, screenshots) unless the address
   has `?track`, and a localhost page also needs `?acct=local` to have a server. Failures are silent.
-- **Later**: sharing a game by link (T-989).

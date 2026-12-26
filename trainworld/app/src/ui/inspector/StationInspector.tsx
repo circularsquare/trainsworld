@@ -21,11 +21,12 @@ import { shiftAt } from "../../game/localTime";
 import { copyStationLayout } from "../../game/stationLayout";
 import { display, selection, TRAM_PLATFORM } from "../../game/ui";
 import { TRAM_STOP_UPKEEP } from "../../game/trackKinds";
-import { vehicleOf } from "../../game/vehicle";
+import { stationVehicle, vehicleOf } from "../../game/vehicle";
 import { edit, linesAt, linesAtMap, say, stationNames, stationsById, stopLabel, world } from "../../game/world";
 import { platformRefusal } from "../../game/issues";
 import { live } from "../../map/live";
 import { removeThing } from "../../game/remove";
+import { constructPieces, sayConstructed } from "../../game/lineActions";
 import { heldPlatformVersion, refreshBlueprintQuote, useConstructQuote } from "../../game/quotes";
 import { ConstructTotal } from "../Blueprint";
 import { heldStationBox, shownStation } from "../../map/stationAhead";
@@ -35,7 +36,7 @@ import { lineBoardingsAt, today, useToday, type LineToday } from "../../game/tod
 import { stationLineOrder } from "../stationLines";
 import { sortByLine, sortLines } from "../../game/placeLineOrder";
 import { moneyState } from "../../game/money";
-import { nodeUpkeepOf } from "../../game/regionMoney";
+import { nodeUpkeepHere } from "../../game/regionMoney";
 import { Actions, Built, Chip, Icon, Row, Stepper } from "../widgets";
 import { nextSuggestion } from "../../map/stationNames";
 import { NameEdit } from "./NameEdit";
@@ -47,7 +48,7 @@ import { ComplexMap } from "./ComplexMap";
 import { ClosestStations } from "./ClosestStations";
 import { PurposeSplit } from "./PurposeSplit";
 import { StationUpgrades, TerminalButton } from "./StationUpgrades";
-import { PlatformPicture, pictureHeld, pictureStations, usePicture, type Picture } from "./PlatformPicture";
+import { PlatformPicture, pictureHeld, usePicture, type Picture } from "./PlatformPicture";
 import { scheduleShown } from "./SchedulePanel";
 import { DeparturesToday, hasRunningAt, linesAt as timetableLinesAt, timetableNodes } from "./StationTimetable";
 import { FareZoneRow } from "../FareZoneParts";
@@ -98,7 +99,7 @@ function complexRows(members: string[], atMap: Map<string, LineInput[]> | null, 
     }
     const own = sortLines([...byName.values()]);
     const first = own[0] && world.peek()?.lineStats[own[0].id];
-    const vehicle = first ? vehicleOf(first) : "train";
+    const vehicle = first ? vehicleOf(first) : stationVehicle(station);
     const qs = (now?.queues ?? []).filter((q) => q.station === m);
     const waiting = now && now.platforms.size && own.length ? qs.reduce((a, q) => a + q.waiting, 0) : null;
     const p = now?.platforms.get(m);
@@ -211,7 +212,7 @@ export function BoardingsToday({ lines, stations }: { lines: LineInput[]; statio
 }
 
 function StationConstruct({ s, construct }: { s: StationInput; construct: () => void }) {
-  const q = useConstructQuote("station", s.num);
+  const q = useConstructQuote({ kind: "pick", edges: [], stations: [s.num] });
   return (
     <Actions>
       <button class="btn text" onClick={construct}>{tr(s.port ? "stationInspector.constructPort" : "stationInspector.constructStation")}</button>
@@ -229,7 +230,7 @@ export function StationInspector({ id }: { id: string }) {
   // T-4146: its figures as edited, before the world holds them
   const s = s0 ? shownStation(s0) : null;
   // (the answer kept from the station shown before is not this one's)
-  const pic = asked && s && !s.port && !s.brt && asked.groups.some((g) => g.station === s.num) ? asked : null;
+  const pic = asked && s && !s.port && !s.brt && asked.stations.includes(s.num) ? asked : null;
   // T-3964: a joined station's lines stop at any of its stop nodes
   const nodes = s0 ? stationNodes(id) : [];
   const hasFacePlan = !!(pic && pictureHeld(pic, nodes));
@@ -238,7 +239,6 @@ export function StationInspector({ id }: { id: string }) {
     if (!w || !s || !pic) return;
     if (s.built && hasFacePlan) {
       heldPlatformVersion.value = w.version;
-      refreshBlueprintQuote();
     } else if (heldPlatformVersion.peek() === w.version) {
       heldPlatformVersion.value = -1;
     }
@@ -256,7 +256,7 @@ export function StationInspector({ id }: { id: string }) {
   const members = complexOf(id);
   const asComplex = members.length > 1 && inComplexView(id);
   // T-3964: a complex that is this station and its twin on quad's other pair shows their picture too
-  const twins = asComplex && !!pic && members.every((m) => pictureStations(pic).includes(m));
+  const twins = asComplex && !!pic && members.every((m) => pic.stations.includes(Number(m)));
   const lines = nodes.length > 1 ? [...new Set(nodes.flatMap((m) => linesAt(m)))] : linesAt(id);
   // T-4146: the platform drawn and shown at its new length at the click (map/stationAhead.ts); what it costs comes off with the worker's word
   const props = (platform: number, name = s.name) => edit({ op: "stationProps", node: s.num, platform, name }).then((a) => a.ok);
@@ -280,12 +280,9 @@ export function StationInspector({ id }: { id: string }) {
     }
   };
   const construct = async () => {
-    const a = await edit({ op: "construct", edges: [], stations: [s.num] }, false, false, "click");
+    const a = await constructPieces([], [s.num]);
     if (a.ok) {
-      for (const n of nodeNums) live.overlay?.renderer.setHeldStation(n, null);
-      live.overlay?.invalidate();
-      refreshBlueprintQuote();
-      say(tr("stationInspector.constructed", { name: (world.peek() && stationNames(world.peek()!).get(s.id)) || s.name, price: money(a.charge * 1e6) }));
+      sayConstructed(a, tr("stationInspector.constructed", { name: (world.peek() && stationNames(world.peek()!).get(s.id)) || s.name, price: money(a.charge * 1e6) }));
     }
   };
   const byId = stationsById(w);
@@ -521,7 +518,7 @@ function StationDetails({ s, lines, props, pic }: {
               ? tr("stationInspector.portUpkeep", { price: money(m.upkeepPort * m.economy) })
               : tr("stationInspector.stationUpkeep", { under: money(m.upkeepStationUnder * m.economy), other: money(m.upkeepStation * m.economy) }),
               ...(s.upgradeUpkeep ? [tr("stationInspector.upgradesUpkeep", { amount: money(s.upgradeUpkeep) })] : [])].join("\n")}>
-              {tr("inspector.perDay", { value: money(nodeUpkeepOf(m, s)) })}
+              {tr("inspector.perDay", { value: money(nodeUpkeepHere(m, s)) })}
             </span>
           </Row>
         )}

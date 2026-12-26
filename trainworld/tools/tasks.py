@@ -7,7 +7,7 @@
   venv\Scripts\python.exe trainworld/tools/tasks.py add <id> --line <slug> --title "..." --context "..." [--priority P3] [--goal "..."] [--need "..."] [--after "T-1 and T-2"] [--other "..."] [--section "..."] [--dry-run]
   venv\Scripts\python.exe trainworld/tools/tasks.py check
 add: files a new task with an id the brief gave you, from anywhere (an agent's tree too): written into the main tree's TASKS.md, beside the
-line's other open tasks (or under --section; Someday takes P4 only). Builds the head line and fields in the format CLAUDE.md gives and refuses,
+line's other open tasks (or under --section; Someday takes P4 only). Builds the head line and fields in the format docs/orchestrator/tasks.md gives and refuses,
 changing nothing, over the word limits, a title that breaks the rules, an id already open or archived, or a line not in LINES.md. --need adds
 {waits:Anita}. --after takes open task ids, open ask ids and future releases in one tag. Priority defaults to P3.
 A line marked done in LINES.md loses the mark.
@@ -37,7 +37,7 @@ without --diagnosis "<the premise the failed runs assumed + the observation that
 --diagnosis is refused unless --anita-ok "<her words>" is also given (hard ceiling, Anita 12-06). --design (a design round
 that builds nothing), --review and --bench-only "<why>" (benchmarks without edits, no file claims or overlap check)
 skip that gate, are never counted, and are stored as the row's and
-the board entry's "readonly". A finished run that changed no source file isn't counted either, flagged or not. Runs before a task's or tree's last landing (notes/landings.jsonl, written by
+the board entry's "readonly". A finished run that changed no source file isn't counted either, flagged or not. Runs whose tree landed, even with --left (notes/landings.jsonl, written by
 agent-tree.mjs finish) don't count. A task's "Folds in" ids in TASKS.md count with it. --anita-ok is stored on the row. A task PIECES_WARN landings have left open gets a split-it warning; the launch goes ahead.
 A launch that would put more than MAX_AGENTS on the board is refused without --her-ok "<her words>".
 release <name or tree> ...: takes the agent off the board and clears its taking marks. agent-tree.mjs finish/remove and the
@@ -47,7 +47,7 @@ done / close: moves the task block to the top of ARCHIVE.md, drops the id from o
 goes when no item is left), sets the line's done: in LINES.md when it was the
 line's last open task, drops the agent from board-live.json when it has no other taken task, and marks the task's
 agent reports read (tools/reports.py). Both first refuse, changing nothing, while any unread report for the task has an
-unfiled Ask Anita line (reports.unfiled_refusal; runs before --dry-run too). done also refuses while the task's newest worker report says
+unfiled Ask Anita line (reports.unfiled_refusal; runs before --dry-run too). done also refuses while the task's newest builder report says
 "Fate: left" (an older one without a Fate line: a line starting "Not done") or notes/T-<id>.md or --notes (also in --tree's
 trainworld/) has a heading saying "not done" (T-5839), unless --rest names open tasks holding the rest (the archive line
 gets "Rest: T-y."); --dry-run runs only those guards, without the lock. close --declined (closed on her no) also dismisses the player-request groups whose
@@ -97,9 +97,9 @@ TITLE_WORDS = 10  # a task title, without its tags and taking mark; the board la
 STALE_MIN = 45  # a board agent whose run log stays unchanged this many minutes is quiet (check, the board watch)
 PARTIAL_SUBJECT = re.compile(r"^(T-\d+) (?:parts?|stages?)\b", re.I)   # a commit that did part of a task (T-4666)
 PARTIAL_DAYS = 1  # check flags an open task whose partial landing is older than this and whose text was not edited since
-# The agent count (her 12-06, "1-7"): the board watch's idle line asks for another agent while fewer than TARGET_AGENTS
+# The agent count (at most 9, hers 12-24; all nine are never a must): the board watch's idle line asks for another agent while fewer than TARGET_AGENTS
 # run. Up next keeps UPNEXT_MIN startable tasks. These are the only copy; docs/orchestrator.md "Current settings" names them.
-TARGET_AGENTS, MAX_AGENTS, UPNEXT_MIN = 5, 7, 3
+TARGET_AGENTS, MAX_AGENTS, UPNEXT_MIN = 5, 9, 3
 REASON_MIN_CHARS = 5
 # The retry circuit-breaker (T-5502, Anita 12-05): a launch for a task or tree that already had RETRY_RUNS runs needs
 # --diagnosis (the premise the failed runs assumed, the observation that tested it, what changed); it then tells the orchestrator to notify Anita, and is not held for her answer.
@@ -110,7 +110,15 @@ PIECES_WARN = 2   # launch warns once this many landings have left the task open
 PLAN_OLD_DAYS = 2   # upnext add and launch caution over a plan older than this
 HANDOFF_LINES = 70   # check flags a longer notes/handoff.md (Anita 12-16)
 HANDOFF_WORLD_LINES = 60   # check flags a longer notes/handoff-world.md (Anita 12-10)
-FIELD_WORDS = {"Need from Anita": 30, "Context": 60, "Goal": 30}   # CLAUDE.md Tasks rules
+# The rule files agents and orchestrators load whole, and the most characters each (a pattern: its files together) may hold.
+# A full file is cut before anything is added.
+RULE_FILE_CHARS = (
+    ("CLAUDE.md", 15000),
+    ("docs/orchestrator.md", 22500),
+    ("docs/orchestrator/*.md", 70000),
+    ("docs/orchestrator-world.md", 13000),
+)
+FIELD_WORDS = {"Need from Anita": 30, "Context": 60, "Goal": 30}   # docs/orchestrator/tasks.md "Task fields"
 # The lines whose tasks the world-data orchestrator owns (docs/orchestrator-world.md "What you own" names them)
 WORLD_LINES = ("world-tooling", "world-rebuild", "new-countries", "borders")
 
@@ -442,18 +450,10 @@ def plan_check(plan):
     return plan.removesuffix(".md").removesuffix("-plan") + "-check.md"
 
 
-def _plan_git(root, *args):
-    for attempt in range(6):
-        result = subprocess.run(["git", "-C", root, *args], capture_output=True, text=True, encoding="utf-8",
-                                errors="replace", timeout=60, creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0))
-        if not result.returncode:
-            return
-        if "index.lock" not in result.stderr or attempt == 5:
-            raise RuntimeError((result.stderr or result.stdout).strip()[-300:])
-        time.sleep(2)
+PLAN_WAIT_SECONDS = 120
 
 
-def add_plan_call(r, tid, line, msg):
+def add_plan_call(r, tid, line, msg, *, deadline=None):
     if not PURE_ID.fullmatch(tid):
         return f"plan: invalid task id {tid!r}"
     rel = tid
@@ -477,14 +477,17 @@ def add_plan_call(r, tid, line, msg):
                 text = text.lstrip("\n")
             write(path, head + line + "\n\n" + text, eol)
             written = True
-        branch = git_out(r.root, "rev-parse", "--abbrev-ref", "HEAD").strip()
-        if branch != "master":
-            return f"plan: wrote {rel}, not on master ({branch or 'no Git branch'}), commit it by hand"
-        if not git_out(r.root, "ls-files", "--", rel):
-            _plan_git(r.root, "add", "--", rel)
-        _plan_git(r.root, "commit", "-m", msg, "--", rel)
-        commit = git_out(r.root, "rev-parse", "--short", "HEAD").strip()
-        return f"plan: committed {commit} {rel}"
+        if Path(r.root).resolve() != twpaths.main().resolve():
+            raise RuntimeError("outside the main tree")
+        wait = PLAN_WAIT_SECONDS if deadline is None else max(0, int(deadline - time.monotonic()))
+        script = Path(HERE).parent / "checks" / "agent-tree.mjs"
+        result = subprocess.run(["node", script, "commit", "--wait-seconds", str(wait), "-m", msg, "--", f"trainworld/{rel}"],
+                                cwd=Path(r.root).parent, capture_output=True, text=True, encoding="utf-8", errors="replace",
+                                timeout=wait + 60, creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0))
+        if result.returncode:
+            why = (result.stderr or result.stdout).strip()[-300:]
+            raise RuntimeError(f"note written but uncommitted ({why})")
+        return f"plan: committed {rel}"
     except (OSError, RuntimeError, UnicodeError, PlanError, subprocess.SubprocessError) as exc:
         action = "commit it by hand" if written else "add the message by hand"
         return f"plan: {rel}: {' '.join(str(exc).splitlines())}, {action}"
@@ -923,7 +926,7 @@ def retry_gate(r, ids, tree, diagnosis, anita_ok=None):
     """False (launch refused) when this would be run RETRY_RUNS + 1 or later and no --diagnosis of DIAGNOSIS_MIN_CHARS or
     more is given; with one, RECONSIDER WORKFLOW + NOTIFY ANITA lines and True.
     At HARD_RETRY_RUNS runs, False even with a diagnosis unless anita_ok has her words."""
-    h = run_history.history(r.root, ids, tree)
+    h = run_history.history(r.root, ids, tree, unlanded=True)
     if h["runs"] < RETRY_RUNS:
         return True
     what = f"{', '.join(ids) or 'no task'} / tree {tree}: {h['runs']} run(s) so far, {h['hours']:.1f} h of agent time"
@@ -1147,7 +1150,7 @@ def build_task(lines, bounds, ltext, atexts, a, tw=None):
 
 
 def cmd_add(r, a):
-    """File a new task in the main tree's TASKS.md under the format and word limits (CLAUDE.md Tasks)."""
+    """File a new task in the main tree's TASKS.md under the format and word limits (docs/orchestrator/tasks.md "Task fields")."""
     text, eol = read(r.tasks)
     lines = text.split("\n")
     ltext, leol = read(r.lines)
@@ -1172,7 +1175,7 @@ def cmd_add(r, a):
 
 
 def cmd_left(r, a):
-    """A landing left the task open: rewrite its title, Context and Goal to the part that is left (CLAUDE.md Tasks)."""
+    """A landing left the task open: rewrite its title, Context and Goal to the part that is left (docs/orchestrator/tasks.md "Task fields")."""
     text, eol = read(r.tasks)
     lines = text.split("\n")
     res, err = rewrite_open(lines, a.id, a.title, a.context, a.goal)
@@ -1207,8 +1210,29 @@ def is_code_written(rec):
     return bare(reports.first_line(rec)).startswith("code written")
 
 
+def task_launches(root, tid):
+    return [row for row in run_history.jsonl(Path(root) / run_history.LAUNCHES) if tid in row.get("tasks", [])]
+
+
+def builder_launch(row):
+    return not (run_history.readonly_kind(row) or row.get("bench_only"))
+
+
+def task_reports(r, tid):
+    """Task reports in time order, paired with whether they came from a builder."""
+    import builder
+    import reports
+    by_name = {row["name"]: row for row in task_launches(r.root, tid)}
+    for rec in reports.Box(r.root).all():
+        kind = rec.get("kind")
+        if rec.get("task") != tid or kind == "message":
+            continue
+        worker = kind in WORKER_KINDS or (rec.get("agent_type") == builder.AGENT_TYPE and kind in ("handback", "final-text"))
+        yield rec, worker and builder_launch(by_name.get(rec.get("name"), {}))
+
+
 def closing_reports(r, tid):
-    """Newest worker report and subsequent agent reports in time order, each paired with its relative path."""
+    """Newest completed builder report and later supporting reports, each with its relative path."""
     import reports
     box = reports.Box(r.root)
 
@@ -1220,17 +1244,16 @@ def closing_reports(r, tid):
         return rec, os.path.relpath(path, r.root)
 
     later = []
-    for rec in reversed(box.all()):
-        if rec.get("task") != tid or rec.get("kind") == "message" or is_code_written(rec):
+    for rec, built in reversed(list(task_reports(r, tid))):
+        if is_code_written(rec):
             continue
-        if rec.get("kind") in WORKER_KINDS:
+        if built:
             return located(rec), later[::-1]
         later.append(located(rec))
     return (None, None), later[::-1]
 
 
 def newest_report(r, tid):
-    """Only the worker decides Fate, even when a builder reports later."""
     worker, _ = closing_reports(r, tid)
     return worker
 
@@ -1251,7 +1274,7 @@ def fate_done(text):
 
 def open_work(r, tid, notes=None, tree=None):
     """Why task tid is not done, one reason per finding with its file and line; [] when nothing says so. Reads the newest
-    worker report for the task (its Fate line; an older report without one: a line starting "Not done") and the headings
+    builder report for the task (its Fate line; an older report without one: a line starting "Not done") and the headings
     of notes/T-<id>.md and the --notes file (in the main tree, and in tree's trainworld/ when given)."""
     rec, where = newest_report(r, tid)
     out = []
@@ -1647,6 +1670,11 @@ def cmd_check(r, a):
             n = len(read(path)[0].split("\n"))
             if n > cap:
                 problems.append(f"{name} is {n} lines (keep it to at most {cap})")
+    for pattern, cap in RULE_FILE_CHARS:
+        n = sum(len(read(p)[0].replace("\r\n", "\n")) for p in glob.glob(os.path.join(r.root, pattern)))
+        if n > cap:
+            problems.append(f"{pattern}: {n} characters, over its {cap}. Cut before adding: drop a rule a tool enforces or another "
+                            "file states, merge two, or move a story, date or quote to notes/rule-history.md")
     legacy = 0
     if os.path.exists(r.decisions):
         for n, l in enumerate(read(r.decisions)[0].split("\n"), 1):

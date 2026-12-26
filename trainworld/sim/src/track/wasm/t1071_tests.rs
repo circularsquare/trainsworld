@@ -441,6 +441,7 @@ fn a_percent_for_every_line_is_one_edit() {
 #[test]
 fn t3521_accounts_and_running_costs_per_kind_of_day() {
     use crate::track::boarding::Boarding;
+    use crate::track::wasm::test_util::run_hour;
     assert_eq!([0, 1, 2, AWAY, 4, BACK].map(Boarding::kind_row), [WEEKDAYS, WEEKEND, WEEKEND, WEEKDAYS, WEEKDAYS, WEEKDAYS]);
     let (mut a, id) = line_api();
     let deps = |a: &TrackApi, row: usize| {
@@ -456,15 +457,16 @@ fn t3521_accounts_and_running_costs_per_kind_of_day() {
 
     // two trains at every level, well within what the track takes (more are held, at the same rate)
     let (mut a, id) = line_api();
-    let week: Vec<f64> = (0..3).map(|lev| a.running_cost(lev)).collect();
-    for lev in 0..3 {
-        assert_eq!(a.running_cost(3 + lev).to_bits(), week[lev].to_bits(), "level {lev} at 100%");
+    let periods = [0, 3, 4];
+    let week = periods.map(|q| run_hour(&a, q));
+    for (q, week) in periods.into_iter().zip(week) {
+        assert_eq!(run_hour(&a, 5 + q).to_bits(), week.to_bits(), "period {q} at 100%");
     }
     assert_eq!(a.set_line_weekend_share(id, 50), 0, "{}", a.issues());
-    for lev in 0..3 {
-        assert_eq!(a.running_cost(lev).to_bits(), week[lev].to_bits(), "level {lev}'s weekdays");
-        let r = a.running_cost(3 + lev) / week[lev];
-        assert!(r > 0.4 && r < 0.65, "level {lev}: a weekend costs {r} of a weekday at 50%");
+    for (q, week) in periods.into_iter().zip(week) {
+        assert_eq!(run_hour(&a, q).to_bits(), week.to_bits(), "period {q}'s weekdays");
+        let r = run_hour(&a, 5 + q) / week;
+        assert!(r > 0.4 && r < 0.65, "period {q}: a weekend costs {r} of a weekday at 50%");
     }
 }
 
@@ -476,7 +478,8 @@ fn a_periods_run_rate_has_the_trains_finishing_after_service_ends() {
     let check = |a: &TrackApi, id: u32, dry: [bool; 2]| {
         let (n, l, slots, rates) = (&a.w.net, id as usize, a.w.net.period_slot(), a.line_run_rates(id));
         let s = &a.w.svc.lines[l];
-        let trip = s.lap_m() / 1000.0 * (RUN_COST_TRAIN_KM + s.cars as f64 * RUN_COST_CAR_KM) * ECONOMY;
+        let train = TrainType::Train.spec();
+        let trip = s.lap_m() / 1000.0 * (train.run_train_km + s.cars as f64 * train.run_car_km) * ECONOMY;
         let half_run_h = (s.runs[0].prof[MEDIUM].duration + s.runs[1].prof[MEDIUM].duration) / 4.0 / 3600.0;
         assert!(half_run_h > 0.0);
         for (row, dry) in dry.into_iter().enumerate() {
@@ -653,6 +656,7 @@ fn t7517_lost_room_cuts_every_line_alike_and_undo_puts_it_back() {
     for owed in [false, true] {
         let (mut a, x, stops) = long_line();
         crate::track::tests::terminals_at_dead_ends(&mut a.w); // both platforms at each end
+        a.reset_kept();
         run_every(&mut a, x, vec![300; 3]);
         let b = second_line(&mut a, x);
         run_every(&mut a, b, vec![225; 3]);
@@ -696,6 +700,90 @@ fn t7517_a_line_rerouted_onto_full_track_takes_nothing() {
     let now = first_row_tph(&a, x);
     assert!((now[0] - was.0[0]).abs() < 0.001 * was.0[0], "{now:?}, not {:?}", was.0);
     assert_eq!(a.line_row_headways(x), was.1);
+
+    // T-7877: a line keeps what it ran when a stop comes off: one waiting for room for its last train gets only what is over
+    let (mut a, x, stops) = long_line();
+    assert_eq!(a.set_line_row_trains(x, vec![4; 3]), 0, "{}", a.issues());
+    let [b, c] = [0; 2].map(|_| second_line(&mut a, x));
+    run_every(&mut a, b, vec![600; 3]);
+    assert_eq!(a.set_line_weekend_share(b, 80), 0, "{}", a.issues());
+    assert_eq!(a.set_line_row_trains(c, vec![40; 3]), 0, "{}", a.issues());
+    assert_eq!(a.set_line_weekend_share(c, 200), 0, "{}", a.issues());
+    assert!(a.line_held(c)[0] > 0.1, "part of a train waits: {:?}", a.line_held(c));
+    let runs = |a: &TrackApi| [x, b, c].map(|l| first_row_tph(a, l));
+    let (was, set) = (runs(&a), a.line_row_trains(x));
+    assert_eq!(a.set_stops(x, &[stops[0], stops[2]]), 0, "{}", a.issues());
+    a.settle_owed();
+    let now = runs(&a);
+    for (now, was) in now.iter().flatten().zip(was.iter().flatten()) {
+        assert!((now - was).abs() <= 0.001 * was, "{now} trains an hour, not {was}");
+    }
+    assert_eq!(a.line_row_trains(x), set);
+    assert_eq!(a.undo(), 0);
+    a.settle_owed();
+
+    // T-7859: the stop clicked back takes the click back: every line's rates, trains, route and platforms, as one more edit
+    let whole = |a: &TrackApi| [x, b, c].map(|l| (runs_and_boxes(a, l), format!("{:?}", a.w.net.line_data(l))));
+    let mid = stops[1];
+    let click = |a: &mut TrackApi, settle: bool| {
+        assert_eq!(a.toggle_stop(x, mid), 0, "{}", a.issues());
+        if settle { a.settle_owed(); }
+    };
+    let was = whole(&a);
+    for (owed, settled) in [(false, true), (true, true), (true, false)] {
+        a.set_answer_first(owed);
+        click(&mut a, settled);
+        a.set_cash(0.0);
+        click(&mut a, true);
+        a.set_cash(1e9);
+        assert_eq!(whole(&a), was, "clicked back, owed {owed}, settled between {settled}");
+        assert_eq!(a.undo(), 0);
+        a.settle_owed();
+        let off = whole(&a);
+        assert_eq!(a.line_stops(x), [stops[0], stops[2]]);
+        assert_eq!(a.redo(), 0);
+        a.settle_owed();
+        assert_eq!(whole(&a), was, "redone");
+        for _ in 0..2 { assert_eq!(a.undo(), 0); }
+        a.settle_owed();
+        assert_eq!(whole(&a), was, "both undone");
+        assert_ne!(off, was);
+    }
+
+    // what the player did in between stays: another platform, a waypoint
+    let pinned = |a: &TrackApi| a.line_platforms(x).chunks_exact(7).filter(|r| r[0] as u32 == stops[2] && r[6] == 1.0).map(|r| [r[1] as u32, r[4] as u32]).collect::<Vec<_>>();
+    click(&mut a, true);
+    let other = a.line_platforms(x).chunks_exact(7).find(|r| r[0] as u32 == stops[2] && r[3] == 0.0).map(|r| [r[1] as u32, r[4] as u32]).expect("another platform at the end");
+    assert_eq!(a.platform_stop(x, stops[2], other[0], other[1]), 0, "{}", a.issues());
+    assert_eq!(pinned(&a), [other]);
+    click(&mut a, true);
+    assert_eq!((a.line_stops(x), pinned(&a)), (stops.to_vec(), vec![other]));
+    for _ in 0..3 { assert_eq!(a.undo(), 0); }
+    a.settle_owed();
+    click(&mut a, true);
+    let long = (0..a.w.net.edge_count() as u32).find(|&e| a.w.net.edge_ok(e) && a.w.net.edge_len[e as usize] > 10000.0).unwrap();
+    assert_eq!(a.add_line_via(x, long, 0, 0.5), 0, "{}", a.issues());
+    click(&mut a, true);
+    assert_eq!((a.line_stops(x), a.line_vias(x).len()), (stops.to_vec(), 6));
+    for _ in 0..3 { assert_eq!(a.undo(), 0); }
+    a.settle_owed();
+    assert_eq!(whole(&a), was);
+
+    // a waypoint just added and taken out again
+    assert_eq!(a.add_line_via(x, long, 0, 0.5), 0, "{}", a.issues());
+    a.settle_owed();
+    assert_eq!(a.drop_line_via(x, 0), 0, "{}", a.issues());
+    a.settle_owed();
+    assert_eq!(whole(&a), was, "the waypoint out again");
+
+    // a station placed and stopped at in one action stays when its stop is clicked off
+    let new = station_midway(&mut a);
+    a.join_edit(true);
+    assert_eq!(a.toggle_stop(x, new), 0, "{}", a.issues());
+    a.join_edit(false);
+    a.settle_owed();
+    assert_eq!(a.toggle_stop(x, new), 0, "{}", a.issues());
+    assert!(a.w.net.is_station(new) && !a.line_stops(x).contains(&new));
 }
 
 #[test]
@@ -1131,6 +1219,16 @@ fn load_lowers_two_lines_together_for_free_off_history() {
     assert!(a.load(&saved));
     assert!(!a.take_counts_lowered());
     assert_eq!([id, copy].map(|l| a.line_row_trains(l)), counts);
+    // T-7852: `saved` with the `LWT1` that builds of 2026-12-25 wrote last: each line's 20 trains to go back to
+    let runs = [id, copy].map(|l| runs_and_boxes(&a, l));
+    let net_len = saves::split_eras(&saved).0.len();
+    let targets = [0u8, 1].map(|line| [vec![line, 0], vec![20; 5], vec![0; 10]].concat()).concat();
+    let waiting = [&saved[..net_len], b"LWT1\x02", &targets, &saved[net_len..]].concat();
+    assert_eq!(TrackApi::save_unread(&waiting), 0);
+    assert!(a.load(&waiting));
+    assert!(!a.take_counts_lowered());
+    assert_eq!([id, copy].map(|l| runs_and_boxes(&a, l)), runs);
+    assert!(!a.save().windows(4).any(|w| w == b"LWT1"));
 }
 
 /// T-4149: the weekend reads of many lines at once, the track limits worked out once, are each line's own reads, number

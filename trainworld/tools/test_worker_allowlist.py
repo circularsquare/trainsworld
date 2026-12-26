@@ -55,6 +55,7 @@ ALLOWED = [venv(c) for c in [
     "python trainworld/tools/test_tasks.py",
     "python trainworld/pipeline/test_solve_stage.py",
     "venv\\Scripts\\python.exe -I trainworld\\pipeline\\world_plan.py airports",
+    "python trainworld/pipeline/hotel_rooms.py --dry",
     "python trainworld/pipeline/zone_successors.py --dry",
     "python trainworld/board/linecounts.py --dry-run",
     "python -u trainworld/checks/old/x.py",   # any script under board/ and checks/, any option
@@ -83,6 +84,7 @@ DENIED = [venv(c) for c in [
     "python trainworld/pipeline/world_run.py",
     "python trainworld/pipeline/world_plan.py",
     "python trainworld/pipeline/world_plan.py zones --countries FR",
+    "python trainworld/pipeline/hotel_rooms.py",
     "python trainworld/pipeline/zone_successors.py",
     "python trainworld/notes/T-3455/kit/plan_edit.py x.json --go",
     "python trainworld/tools/../pipeline/world_run.py",
@@ -369,6 +371,14 @@ class SharedRules(Rooted):
                          {"gemini": True, "claude": True})
         self.assertIn(f"write_file({mine})", gemini_agent.settings("mine")["permissions"]["allow"])
         self.assertIn(f"Write(/{wl._bash_path(mine)}/**)", claude_agent.worker_settings("mine")["permissions"]["allow"])
+
+    def test_only_the_new_zones_map_runs_from_release(self):
+        run = f"{wl.VENV_PY} trainworld/tools/release/"
+        cmd = f"{run}new_zones_map.py --version v0.5.0"
+        self.assertEqual(wl.verdict(cmd, "mine"), {"gemini": True, "claude": True})
+        self.assertTrue(wl.verdict(f"{cmd} --out {wl.scratch_dir('mine')}/a.png", "mine")["claude"])
+        for name in ("builds.py", "sub/new_zones_map.py"):
+            self.assertEqual(wl.verdict(run + name, "mine"), {"gemini": False, "claude": False}, name)
 
     def test_sweep_12_07_rules(self):
         """The 12-07 permission sweep (artifacts/trainworld/review/worker-permission-sweep.md): each rule allowed, and its

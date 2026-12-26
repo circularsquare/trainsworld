@@ -11,10 +11,11 @@ import { sortLines } from "../../game/placeLineOrder";
 import { BUS_KEY } from "../toolKeys";
 import { newLineOn } from "../../game/lineActions";
 import { moneyState } from "../../game/money";
-import { edgeUpkeep } from "../../game/regionMoney";
+import { edgeUpkeepHere } from "../../game/regionMoney";
 import { trackBuilt } from "../../game/remove";
 import { PieceLimit } from "./PieceLimit";
-import { bpPicked, pickedTracks, pickPlace } from "../../game/blueprintPick";
+import { bpPicked, limitPieces, pickedTracks, pickPlace, pickWorld } from "../../game/blueprintPick";
+import { edgeOf } from "../../game/worldDiff";
 import { boundOf, placeTracks, trackDir } from "../../game/oneTrack";
 import type { Level, LineInput, TrackEdge } from "../../game/types";
 import { runsOnTrack } from "../../map/runRows";
@@ -27,12 +28,13 @@ import { touchInput } from "../../map/touch";
 
 export function TrackInspector({ edge }: { edge: number }) {
   const w = world.value;
-  const e = w?.edges.find((e) => e.id === edge);
+  const current = pickWorld.value;
+  const e = current && edgeOf(current, edge);
   if (!w || !e) return null;
   // T-3950: 4 tracks picked whole (the pick holds the double beside it too) are one panel: its title, and the cost,
   // upkeep and lines of all of them
   const picked = bpPicked.value.edges;
-  const whole = picked.includes(e.id) && pairedIn(w, picked).has(e.id) ? w.edges.filter((x) => picked.includes(x.id)) : [e];
+  const whole = picked.includes(e.id) && pairedIn(w, picked).has(e.id) ? limitPieces(bpPicked.value) : [e];
   // T-4024: one piece of three or more tracks is titled by its count too
   const four = whole.length > 1 || (e.tracks > 2);
   // T-3956: one track picked (the second click): its way as its title, the place it is part of under it
@@ -65,7 +67,7 @@ export function TrackInspector({ edge }: { edge: number }) {
         {m && (
           <Row label={t("trackInspector.upkeep")}>
             <span class="money-neg" data-tip={t(e.kind === 4 ? "trackInspector.buswayUpkeepTip" : "trackInspector.upkeepTip", { text: upkeepTip })}>
-              {t("inspector.perDay", { value: money(whole.reduce((s, x) => s + edgeUpkeep({ ...x, built: true }, m), 0)) })}
+              {t("inspector.perDay", { value: money(whole.reduce((s, x) => s + edgeUpkeepHere(w, { ...x, built: true }, m), 0)) })}
             </span>
           </Row>
         )}
@@ -121,7 +123,7 @@ function OneTrackPanel({ e, slot, tracks }: { e: TrackEdge; slot: number; tracks
   const place = placeTracks(w, pickPlace(bpPicked.value) ?? [e.id]);
   const count = place.length;
   const idx = place.findIndex((tr) => tr.edge === e.id && tr.slot === slot);
-  const rows = w.edges.filter((x) => tracks.some((o) => o.edge === x.id));
+  const rows = limitPieces({ edges: tracks.map(o => o.edge) });
   const lo = Math.min(...rows.map((x) => x.levelMin)) as Level, hi = Math.max(...rows.map((x) => x.levelMax)) as Level;
   const lv = lo === hi ? t("trackInspector.level", { level: levelLabel(lo) }) : t("trackInspector.levels", { from: levelLabel(lo), to: levelLabel(hi) });
   const dir = trackDir(e, slot);

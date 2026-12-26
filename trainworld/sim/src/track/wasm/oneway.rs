@@ -255,6 +255,10 @@ pub(super) fn effect_rows(rows: &[crate::track::world::LineImpact]) -> Vec<f64> 
     lines.sort_unstable();
     lines.dedup();
     for l in lines {
+        // it did not run before the edit, so the edit takes nothing from it
+        if rows.iter().any(|r| r.line == l && r.kind == Impact::Mended) {
+            continue;
+        }
         let mut broken = false;
         let mut moved = false;
         let mut stop_at: Vec<u32> = vec![];
@@ -352,11 +356,14 @@ impl TrackApi {
                         })
                         .unwrap_or(&net.edge_recs[pe as usize]);
                     let ways = pe_tracks.run_ways(net.right_hand);
+                    let recs = pe_tracks.recs();
+                    // an end's slot is its place before the edit, which a removal shifts: go by the track's key
+                    let old = net.edge_recs[pe as usize].recs();
                     let fits = |x: &crate::track::net::conns::NodeEnd| {
                         if x.at.loose || x.at.id == 0 {
                             return false;
                         }
-                        ways.get(x.slot).is_some_and(|&sw| crate::track::ways::fits_single(away, x.w, sw))
+                        recs.iter().position(|r| r.key == old[x.slot].key).is_some_and(|s| crate::track::ways::fits_single(away, x.w, ways[s]))
                     };
                     let mates: Vec<_> = ends
                         .iter()
@@ -374,13 +381,12 @@ impl TrackApi {
                         }
                         continue;
                     }
-                    let recs = pe_tracks.recs();
                     for m in mates {
                         let partner = recs
-                            .get(m.slot)
+                            .iter()
+                            .find(|r| r.key == old[m.slot].key)
                             .and_then(|r| r.partner)
-                            .and_then(|pk| recs.iter().position(|r| r.key == pk))
-                            .and_then(|ps| ends.iter().find(|x| x.edge == pe && x.w == m.w && x.slot == ps))
+                            .and_then(|pk| ends.iter().find(|x| x.edge == pe && x.w == m.w && old[x.slot].key == pk))
                             .filter(|x| fits(x));
                         let target = partner.or_else(|| {
                             ends.iter()
@@ -433,7 +439,9 @@ impl TrackApi {
             if d.tracks.n() == 1 || !tracks {
                 d.tracks.set_way(way);
             } else {
-                d.tracks.set_slot_way(slot as usize, way, net.right_hand);
+                let slot = slot as usize;
+                let auto = self.quad_ways(d.tracks.n()).map(|ways| ways[slot]);
+                d.tracks.set_slot_way_with_auto(slot, way, net.right_hand, auto);
             }
         }
         Ok(Op::Batch(pieces.into_iter().map(|(id, d)| Op::Edge { id, data: Some(d) }).collect()))

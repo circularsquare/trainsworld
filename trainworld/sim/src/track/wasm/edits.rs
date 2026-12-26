@@ -5,7 +5,8 @@ use super::*;
 /// Numbers per PI in `edge_pis`.
 pub const EDGE_PI_N: usize = 10;
 
-use super::super::world::HistoryMode;
+use super::super::net::StraightJoint;
+use super::super::world::{HistoryMode, LineClick};
 
 /// How `TrackApi::commit` records an edit in undo/redo history.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -16,6 +17,8 @@ pub(crate) enum EditHistory {
     Final,
     /// Off-history follow-up: ignores `self.join` and restores `self.fleet` when no trains were bought.
     Off { with_edit: bool },
+    /// The newest edit's own inverse, undoable as an edit of its own (`TrackApi::row_back`).
+    PutBack,
 }
 
 /// How `TrackApi::commit` prices construction and trains.
@@ -70,10 +73,14 @@ impl TrackApi {
     }
 
     pub(super) fn done(&mut self, r: Result<EditResult, Vec<Issue>>) -> u32 {
+        self.done_with(r, false)
+    }
+
+    fn done_with(&mut self, r: Result<EditResult, Vec<Issue>>, kept_fresh: bool) -> u32 {
         self.money_short = None;
         match r {
             Ok(r) => {
-                self.note_model_change(kept::ModelChange::Edit(&r.dirty));
+                self.note_model_change(kept::ModelChange::Edit(&r.dirty, kept_fresh));
                 self.last = Some(r);
                 self.issues.clear();
                 self.impact = self.w.take_impact();
@@ -99,7 +106,7 @@ impl TrackApi {
             self.resolved_offer();
         }
         if self.dry.is_some() {
-            return self.dry_commit(op);
+            return self.dry_commit(op, None);
         }
         self.pay_owed();
         let fleet = self.fleet;
@@ -111,15 +118,17 @@ impl TrackApi {
             EditHistory::Recorded => HistoryMode::Recorded,
             EditHistory::Final => HistoryMode::Final,
             EditHistory::Off { with_edit } => HistoryMode::Off { with_edit },
+            EditHistory::PutBack => HistoryMode::PutBack,
         };
+        let mut reader = kept::PriceReader::new(&mut self.kept, &mut self.touched);
         let r = match mode.price {
-            EditPrice::Paid => self.w.commit_edit(op, history, cash, &|w| trains_to_buy(w, fleet), None),
-            EditPrice::Fixed(charge) => self.w.commit_edit(op, history, cash, &|w| trains_to_buy(w, fleet), Some(&|_, _| charge)),
-            EditPrice::Replacement(moved) => self.w.commit_edit(op, history, cash, &|w| trains_to_buy(w, fleet), Some(&|_, r| r.replacement_charge(moved))),
+            EditPrice::Paid => self.w.commit_edit(op, history, cash, &|w| trains_to_buy(w, fleet), None, Some(&mut reader)),
+            EditPrice::Fixed(charge) => self.w.commit_edit(op, history, cash, &|w| trains_to_buy(w, fleet), Some(&|_, _| charge), Some(&mut reader)),
+            EditPrice::Replacement(moved) => self.w.commit_edit(op, history, cash, &|w| trains_to_buy(w, fleet), Some(&|_, r| r.replacement_charge(moved)), Some(&mut reader)),
         };
         // Off-history edits buying nothing must not fill a pre-existing fleet shortfall for free (f1fc40b25).
         let restore_fleet = matches!(mode.history, EditHistory::Off { .. }) && matches!(r, Ok((_, t)) if t <= 0.0);
-        let out = self.settle(r, Some(&before));
+        let out = self.settle_with(r, Some(&before), true);
         if restore_fleet {
             self.fleet = fleet;
         }
@@ -155,7 +164,7 @@ impl TrackApi {
     pub(super) fn run_answered(&mut self, op: Op) -> u32 {
         let op = self.fit_kind_op(op);
         self.crossover_offer = None;
-        if self.dry.is_some() { return self.dry_commit(op); }
+        if self.dry.is_some() { return self.dry_commit(op, None); }
         if self.join {
             return self.unrefused(|a| a.run(op));
         }
@@ -317,8 +326,14 @@ impl TrackApi {
 
     // Owed services also change the rows and trips, without changing the model used for stop picks.
     pub(super) fn note_dirty(&mut self, d: &crate::track::world::Dirty) {
+        self.note_dirty_with(d, false);
+    }
+
+    pub(super) fn note_dirty_with(&mut self, d: &crate::track::world::Dirty, kept_fresh: bool) {
         self.touched.note(d);
-        self.kept.note(d);
+        if !kept_fresh {
+            self.kept.note(d);
+        }
         let s = &d.service;
         self.service_moved |= !(d.lines.is_empty() && s.rebuilt.is_empty() && s.recomputed.is_empty() && s.shared.is_empty() && s.demand.is_empty());
     }
@@ -354,6 +369,10 @@ impl TrackApi {
     /// `before`: the services before the edit, for the trains running on (`note_changes`); None for an answered edit,
     /// whose services and trains are owed (`run_answered`).
     pub(super) fn settle(&mut self, r: Result<(EditResult, f64), ChargeError>, before: Option<&crate::track::service::Before>) -> u32 {
+        self.settle_with(r, before, false)
+    }
+
+    pub(super) fn settle_with(&mut self, r: Result<(EditResult, f64), ChargeError>, before: Option<&crate::track::service::Before>, kept_fresh: bool) -> u32 {
         debug_assert!(self.dry.is_none(), "a commit point without the dry guard");
         self.last_trains = 0.0;
         if let (Ok(_), Some(before)) = (&r, before) {
@@ -368,7 +387,10 @@ impl TrackApi {
                     crate::track::world::merge_dirty(&mut r.dirty, d);
                     self.settled_demand.clear();
                 }
-                if let Some(d) = self.w.take_owed_done() { crate::track::world::merge_dirty(&mut r.dirty, d); }
+                if let Some(d) = self.w.take_owed_done() {
+                    if kept_fresh { self.kept.note(&d); }
+                    crate::track::world::merge_dirty(&mut r.dirty, d);
+                }
                 self.cash -= r.charge + trains;
                 // an answered edit's services are owed, and so are its cars: `pay_owed` buys what the running lines lack
                 // once they are worked out, a shortfall from before the click included, against the need after them as
@@ -377,7 +399,7 @@ impl TrackApi {
                     let need = cars_needed(&self.w);
                     self.fleet = std::array::from_fn(|k| self.fleet[k].max(need[k]));
                 }
-                let out = self.done(Ok(r));
+                let out = self.done_with(Ok(r), kept_fresh);
                 self.last_trains = trains;
                 out
             }
@@ -535,8 +557,9 @@ impl TrackApi {
                 if (near_old.x, near_old.y) == (near_new.x, near_new.y) || moved.iter().any(|m| m.0 == node) {
                     continue;
                 }
-                let Some((o, which, od, far, t)) = self.free_joint(node, id, near_old, built_ok) else { continue };
-                moved.push((node, quant(near_new.x + t * (far.x - near_new.x)), quant(near_new.y + t * (far.y - near_new.y))));
+                let Some((o, which, od, far, joint)) = self.free_joint(node, id, near_old, built_ok) else { continue };
+                let Some((x, y)) = joint.node_at((near_new.x, near_new.y), (far.x, far.y)) else { continue };
+                moved.push((node, quant(x), quant(y)));
                 others.push((o, which, od));
             }
         }
@@ -590,8 +613,8 @@ impl TrackApi {
     /// (neither constructed unless `built_ok`), on the straight between `near` and the other
     /// piece's corner next to it. Returns
     /// that edge, which of its ends is at the joint, its data, that corner (or its far node, if it
-    /// has none) and how far along from `near` to it the joint lies (0..1).
-    pub(super) fn free_joint(&self, node: u32, e: u32, near: Pi, built_ok: bool) -> Option<(u32, u32, EdgeData, Pi, f64)> {
+    /// has none) and how the joint lies on the straight from `near` to it.
+    pub(super) fn free_joint(&self, node: u32, e: u32, near: Pi, built_ok: bool) -> Option<(u32, u32, EdgeData, Pi, StraightJoint)> {
         let net = &self.w.net;
         let i = node as usize;
         let p = &net.node_ports[i];
@@ -605,20 +628,14 @@ impl TrackApi {
         let od = net.edge_data(o)?;
         let far = match od.pis.len() {
             0 => {
-                let f = net.end_node(o, 1 - which) as usize;
-                Pi::new(net.node_x[f], net.node_y[f], 0.0, net.node_level[f])
+                let (x, y) = net.line_end(o, 1 - which as usize);
+                Pi::new(x, y, 0.0, net.node_level[net.end_node(o, 1 - which) as usize])
             }
             n => od.pis[if which == 0 { 0 } else { n - 1 }],
         };
-        let (dx, dy) = (far.x - near.x, far.y - near.y);
-        let l = dx.hypot(dy);
-        if l < 1.0 {
-            return None;
-        }
-        let (jx, jy) = (net.node_x[i] - near.x, net.node_y[i] - near.y);
-        let t = (jx * dx + jy * dy) / (l * l);
-        let off = (jx * dy - jy * dx).abs() / l;
-        (t > 0.0 && t < 1.0 && off < 0.05).then_some((o, which, od, far, t))
+        let c = p.ends().iter().copied().find(|&c| c >> 1 == e)?;
+        let joint = net.straight_joint(node, c, o << 1 | which, (near.x, near.y), (far.x, far.y))?;
+        Some((o, which, od, far, joint))
     }
 
     /// An edge's PIs for editing (T-064): per PI (`EDGE_PI_N` numbers) x, y, set radius (0 = auto),
@@ -631,17 +648,7 @@ impl TrackApi {
             d.pis = pis.clone();
             d.kind = *kind;
         }
-        let mut verts = vertices_of(net, &d, &[]);
-        if let Some(&(x, y, lv)) = net.move_plan.nodes.get(&d.a) {
-            if let Some(v) = verts.first_mut() {
-                (v.x, v.y, v.level) = (x, y, lv);
-            }
-        }
-        if let Some(&(x, y, lv)) = net.move_plan.nodes.get(&d.b) {
-            if let Some(v) = verts.last_mut() {
-                (v.x, v.y, v.level) = (x, y, lv);
-            }
-        }
+        let verts = net.line_points([d.a, d.b], d.shift, &d.pis, |n| net.planned_at(&net.move_plan, n));
         let f = net.fit_edge(id, &verts);
         let ramps: Vec<(f64, f64, f64)> = geom::ramp_limits(&f.vert, net.edge_ramps(id).old).collect();
         let mut out = Vec::with_capacity(d.pis.len() * EDGE_PI_N);
@@ -714,6 +721,22 @@ impl TrackApi {
                 }
             }
         }
+        fn op_station_pieces(op: &Op, nodes: &[u32], net: &Network, out: &mut Vec<u32>) {
+            match op {
+                Op::Station { node, data: Some(d) }
+                    if nodes.contains(node) && net.station(*node).is_some_and(|s| !s.built) =>
+                {
+                    for crate::track::net::PlatformAt::On { piece, .. } in d.at.all() {
+                        if net.edge_ok(*piece) && net.edge_built[*piece as usize] {
+                            out.push(*piece);
+                        }
+                    }
+                }
+                Op::Batch(v) => v.iter().for_each(|o| op_station_pieces(o, nodes, net, out)),
+                _ => {}
+            }
+        }
+        op_station_pieces(&op, nodes, &self.w.net, &mut touched);
         if touched.is_empty() {
             return self.run(op);
         }
@@ -938,14 +961,25 @@ impl TrackApi {
 
     /// The edit moving `nodes` by (dx, dy), and each changed edge's vertices.
     pub(super) fn moved_by(&self, nodes: &[u32], dx: f64, dy: f64) -> Result<(Op, Vec<(u32, Vec<Pi>, TrackKind, u8, Ramps)>), Issue> {
-        self.moved_by_inner(nodes, dx, dy, false).map(|(op, shapes, _)| (op, shapes))
+        self.moved_by_inner(nodes, dx, dy, None, false).map(|(op, shapes, _)| (op, shapes))
     }
 
-    /// `moved_by` parameterized by `built_ok`, also returning the edges shifted rigidly (both ends moved).
-    pub(super) fn moved_by_inner(&self, nodes: &[u32], dx: f64, dy: f64, built_ok: bool) -> Result<(Op, Vec<(u32, Vec<Pi>, TrackKind, u8, Ramps)>, Vec<u32>), Issue> {
+    /// `moved_by` parameterized by `built_ok`, also returning the edges shifted rigidly (both ends moved). `ways`: the way,
+    /// rad, of the track the nodes stand on before the move and after it, where it turns: the corners holding their
+    /// heading turn with it. A planned branch's joint moves with its piece where both the piece's ends do.
+    pub(super) fn moved_by_inner(&self, nodes: &[u32], dx: f64, dy: f64, ways: Option<(f64, f64)>, built_ok: bool) -> Result<(Op, Vec<(u32, Vec<Pi>, TrackKind, u8, Ramps)>, Vec<u32>), Issue> {
         let net = &self.w.net;
+        let turn = ways.map_or(0.0, |(was, now)| geom::wrap(now - was));
         let all = nodes;
-        let kept: Vec<u32> = nodes.iter().copied().filter(|&n| net.anchor_of(n).is_none()).collect();
+        let mut kept: Vec<u32> = nodes.iter().copied().filter(|&n| net.anchor_of(n).is_none()).collect();
+        let ridden: Vec<u32> = kept
+            .iter()
+            .filter(|&&n| net.node_ok(n))
+            .flat_map(|&n| net.node_ports[n as usize].ends())
+            .filter(|&&c| kept.contains(&net.end_node(c >> 1, 1 - (c & 1))))
+            .flat_map(|&c| net.joints_on(c >> 1))
+            .collect();
+        kept.extend(ridden);
         let nodes = &kept[..];
         let mut ops = vec![];
         // (the pieces reshaped, not moved whole: their index in `shapes`)
@@ -965,7 +999,7 @@ impl TrackApi {
             moves.push((node, nd.x, nd.y));
             ops.push(Op::Node { id: node, data: Some(nd) });
         }
-        if quant(dx) == 0.0 && quant(dy) == 0.0 {
+        if quant(dx) == 0.0 && quant(dy) == 0.0 && turn == 0.0 {
             for &node in all {
                 if net.anchor_of(node).is_none() {
                     continue;
@@ -993,13 +1027,20 @@ impl TrackApi {
             return Ok((Op::Batch(vec![]), shapes, vec![]));
         }
         let moving = |n: u32| moves.iter().any(|m| m.0 == n);
+        // A joint's stored heading is averaged with its branch's way, which is still the old one where the piece turned.
+        let heading = |n: u32| {
+            let h = net.node_heading[n as usize];
+            let along = net.blueprint_host(n).map(|(e, _, b)| geom::pos_at(net.edge_pieces(e), b.chainage()).2);
+            let now = ways.filter(|_| moving(n)).map(|w| w.1).or(along);
+            now.map_or(h, |way| if (way - h).cos() < 0.0 { way + PI } else { way })
+        };
         let mut shapes = vec![];
         let mut rigid = vec![];
         let mut done: Vec<u32> = vec![];
         for &(node, x, y) in &moves {
             let i = node as usize;
             let ports = &net.node_ports[i];
-            let h = net.node_heading[i];
+            let h = heading(node);
             // A node where two or more edge ends meet keeps its heading; a track end's follows.
             let keep = net.port_count(node) >= 2;
             for (k, &c) in ports.ends().iter().enumerate() {
@@ -1043,17 +1084,21 @@ impl TrackApi {
                 let (scaled, cap) = (net.frame().scaled(), edit_cap(self.route_cap, self.route_hsr, d.kind));
                 if keep && (v.len() >= 2 || (v.len() == 1 && !far_keep)) {
                     // its first PI holds the heading: it moves with the node
-                    v[0].x = quant(v[0].x + dx);
-                    v[0].y = quant(v[0].y + dy);
+                    let (ox, oy) = (v[0].x - net.node_x[i], v[0].y - net.node_y[i]);
+                    v[0].x = quant(v[0].x + dx + (ox * turn.cos() - oy * turn.sin() - ox));
+                    v[0].y = quant(v[0].y + dy + (ox * turn.sin() + oy * turn.cos() - oy));
                     made[0] = Some(old_r[0]);
                 } else {
                     // a far end keeping its heading gets a lead-in only where the edge has no PI
                     let fp = &net.node_ports[fi];
                     let side = fp.find(e, 1 - which).map_or(1, |q| fp.side[q]);
-                    let fdir = if side == 1 { net.node_heading[fi] } else { net.node_heading[fi] + PI };
-                    let far_lead = |t| if v.is_empty() && far_keep { lead_in_capped(fx, fy, net.node_level[fi], fdir, t, scaled, cap) } else { None };
-                    let near_lead = |t| if keep { lead_in_capped(x, y, net.node_level[i], leave, t, scaled, cap) } else { None };
-                    let (near, far) = end_leads(near_lead, far_lead, (x, y), (fx, fy), &v);
+                    let fdir = if side == 1 { heading(far) } else { heading(far) + PI };
+                    let ends = [((x, y), net.node_level[i], leave, which), ((fx, fy), net.node_level[fi], fdir, 1 - which)]
+                        .map(|(at, level, dir, w)| RailEnd::of_end(at, level, dir, d.shift[w as usize], w, scaled));
+                    let lead = |r: &RailEnd, t| lead_in_capped(r.x, r.y, r.level, r.dirs[0], t, scaled, cap);
+                    let far_lead = |t| lead(&ends[1], t).filter(|_| v.is_empty() && far_keep);
+                    let near_lead = |t| lead(&ends[0], t).filter(|_| keep);
+                    let (near, far) = end_leads(near_lead, far_lead, (ends[0].x, ends[0].y), (ends[1].x, ends[1].y), &v);
                     if let Some(p) = far {
                         v.push(p);
                         made.push(Some(0.0));
@@ -1255,7 +1300,7 @@ pub(super) fn lane_of(tracks: u8) -> u8 {
 /// Active state for a dry run (`TrackApi::dry`): each trial commit pushes its inverse, op, replayable mark, and placed turnbacks here.
 pub(super) struct DryRun {
     mend: bool,
-    tried: bool,
+    pub(super) tried: bool,
     undo: Vec<Op>,
     ops: Vec<(Op, bool, Vec<((u32, u32), super::crossovers::TurnbackRecord)>)>,
 }
@@ -1317,10 +1362,33 @@ impl TrackApi {
         (d.ops.len() == 1 && d.ops[0].1).then(|| (d.ops[0].0.clone(), d.ops[0].2.clone()))
     }
 
-    fn dry_commit(&mut self, op: Op) -> u32 {
+    /// T-7859: `click` on line `id`, where it only turns back the edit just made: that edit's inverse, so the line's
+    /// route and every line's trains are as they were before it. Where it isn't that, or is refused, false, and the
+    /// click goes on as any other; one that is no match leaves the services owed, for the click to join.
+    pub(super) fn row_back(&mut self, id: u32, click: LineClick) -> bool {
+        if self.join || !self.untried() {
+            return false;
+        }
+        let Some(op) = self.w.click_undone(id, &click) else { return false };
+        self.crossover_offer = None;
+        let r = if self.dry.is_some() {
+            self.dry_commit(op, Some(false))
+        } else {
+            self.pay_owed();
+            self.unrefused(|a| a.commit(op, EditMode { history: EditHistory::PutBack, ..EditMode::free(false) }))
+        };
+        if r != 0 {
+            self.issues.clear();
+            if let Some(d) = self.dry.as_mut() { d.tried = false; }
+        }
+        r == 0
+    }
+
+    /// `mend`: the dry run's own unless given.
+    fn dry_commit(&mut self, op: Op, mend: Option<bool>) -> u32 {
         let dry = self.dry.as_mut().unwrap();
         dry.tried = true;
-        match self.w.dry_apply(op.clone(), dry.mend) {
+        match self.w.dry_apply(op.clone(), mend.unwrap_or(dry.mend)) {
             Ok((inv, rows)) => {
                 dry.undo.push(inv);
                 dry.ops.push((op, false, vec![]));

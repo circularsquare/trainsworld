@@ -33,6 +33,7 @@ import {
   type StrokeAdd,
 } from "./networkEdges";
 import { strokeRuns } from "./networkEval";
+import { packMeta } from "./profiles";
 import {
   buildLines,
   buildSpeeds,
@@ -420,6 +421,7 @@ function stationShapes(sb: StationsBuildResult) {
   return {
     stationShape: sb.stationShape,
     stationLine: sb.stationLine,
+    stationTracks: sb.stationTracks,
     stationPlatforms: sb.stationPlatforms,
     platformOffsets: sb.platformOffsets,
     ...(sb.stationWedges.length ? { stationWedges: sb.stationWedges } : {}),
@@ -476,7 +478,7 @@ function trackAheadOf(s: ClockState, cache: NetCache, eb: EdgesBuildResult, sb: 
     junctions: new Float64Array(0),
     junctionIds: [],
     phases: new Float32Array(0),
-    meta: new Float32Array(0),
+    meta: packMeta(0, []),
     samples: new Float64Array(0),
     lineTable: new Float32Array(0),
     edgePts: new Map(),

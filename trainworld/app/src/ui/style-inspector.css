@@ -4,9 +4,9 @@
 .title { display: flex; align-items: center; gap: 10px; min-height: 30px; }
 /* T-5131: keep adjacent title-bar icon buttons tighter (4 px) so 4-5 buttons don't squeeze the name */
 .title > .btn.icon + .btn.icon { margin-left: -6px; }
-/* T-1812: the panel's title row stays at the top of the scrolled panel; it covers the panel's padding
-   (12 px above, 14 px at the sides) and gives back the 6 px it takes below, so nothing moves */
-#inspector > .title:first-child { position: sticky; top: -12px; z-index: 3; background: var(--bg); margin: -12px -14px -6px; padding: 12px 14px 6px; }
+/* T-1812: the panel's title row stays at the top of the scrolled panel and covers the panel's padding (12 px
+   above, 14 px at the sides). Nothing below it: it would paint over whatever follows without a top margin */
+#inspector > .title:first-child { position: sticky; top: -12px; z-index: 3; background: var(--bg); margin: -12px -14px 0; padding: 12px 14px 0; }
 .title .name { font-size: 18px; font-weight: 700; flex: 1; min-width: 0; overflow-wrap: anywhere; }
 /* T-3416: a very long group name makes a long bullet; it shrinks (ellipsis) so the buttons stay in the panel */
 .title > .badge-edit:has(.group-pill) { flex: 0 1 auto; min-width: 0; max-width: 96px; }
@@ -17,9 +17,7 @@
              background: var(--bg); border: 1px solid var(--accent); border-radius: 0; padding: 0 4px; height: 30px; }
 .sub { margin: 2px 0 0 40px; }
 .title:has(.name:first-child) + .sub { margin-left: 0; }
-/* T-5697: the row keeps the Construct button's height without it. Its margin matches how far the pinned title
-   reaches below itself on a line panel, which would otherwise cover the button's top edge */
-#inspector > .title:first-child:has(~ .line-sub) { margin-bottom: -3px; padding-bottom: 3px; }
+/* T-5697: the row keeps the Construct button's height without it */
 .line-sub { display: flex; align-items: center; gap: 8px; min-height: 22px; margin-top: 3px; }
 .line-sub > .sub { flex: 1; min-width: 0; margin-top: 0; }
 .line-sub > .sub:has(.alert-mark) { display: flex; align-items: center; gap: 5px; white-space: nowrap; }
@@ -258,9 +256,12 @@ rect.now { fill-opacity: .45; }
 .hist-col:hover { fill-opacity: .07; }
 .hist-x { display: flex; justify-content: space-between; margin-top: 2px; }
 /* T-2684: a label at the column each year starts in, over the history's dates */
-.hist-years { position: relative; height: 1.2em; margin-top: 2px; }
+/* tabular: the last year's label, the one measured, is then as wide as any */
+.hist-years { position: relative; height: 1.2em; margin-top: 2px; font-variant-numeric: tabular-nums; }
 .hist-years span { position: absolute; top: 0; padding-left: 3px; border-left: 1px solid currentColor; white-space: nowrap; }
 .hist-years span.late { transform: translateX(-100%); padding: 0 3px 0 0; border-left: 0; border-right: 1px solid currentColor; }
+/* measured for the labels' width, never shown */
+.hist-years span.widest { visibility: hidden; }
 /* T-264: holidays under the history, SkyBanner.tsx HOLIDAY_COLOUR; going out and coming back paler */
 .hist-hols { display: block; width: 100%; height: 4px; margin-top: 3px; }
 .hist-hol { fill: #ff5fa2; stroke: none; }
@@ -289,6 +290,16 @@ rect.now { fill-opacity: .45; }
 .fare-rows .fr-what button.v { cursor: text; }
 .fare-rows .fr-what button.v:hover { background: var(--shade); }
 .fare-rows .fr-what input.v { width: 44px; text-align: center; border-color: var(--accent); outline: 0; }
+/* T-7679: the vehicles owned: name, bar, count, one grid so the bars start at one edge. The bar and count's cells fill the
+   row, so their hover has no gaps */
+.rows.vehicles { display: grid; grid-template-columns: auto minmax(60px, 1fr) auto; grid-auto-rows: minmax(24px, auto); }
+.rows.vehicles > li { display: contents; }
+.vehicles .vh-name { align-self: center; }
+.vehicles .vh-bar { display: flex; align-items: center; padding: 0 10px; }
+.vehicles .val { display: flex; align-items: center; justify-content: flex-end; }
+.bar.fleet-bar { border: 0; background: none; }
+/* a part of a few vehicles among thousands still shows */
+.fleet-bar .seg { min-width: 2px; }
 /* T-2679: the reference country's 1.00x, where the other countries' stepper value sits */
 .fare-rows .fr-ref { justify-self: center; font-variant-numeric: tabular-nums; }
 
@@ -423,10 +434,8 @@ button.split-half:hover .so-semi, button.split-half:hover .so-arrow { stroke: va
 .platform-picture .pp-gap { height: 6px; }
 /* T-4829: an edge held until Construct in the blueprint's blue; a block being dragged, the gap it can go to, and two edges
    facing each other across a gap drawn as one island */
-.platform-picture .pp-platform.held { background: #2f62b3; }
-.platform-picture .pp-platform.add.held { background: none; border-color: #2f62b3; }
-:root[data-shade="dark"] .platform-picture .pp-platform.held { background: #8fb6ec; }
-:root[data-shade="dark"] .platform-picture .pp-platform.add.held { background: none; border-color: #8fb6ec; }
+.platform-picture .pp-platform:is(.planned, .held):not(.add) { background: var(--bp-fill); }
+.platform-picture .pp-platform.add.held { border-color: var(--bp-fill); }
 .platform-picture .pp-platform { touch-action: none; }
 .platform-picture .pp-platform.moving { opacity: 0.4; }
 .platform-picture .pp-slot.drop { background: var(--tint); border-radius: 2px; }

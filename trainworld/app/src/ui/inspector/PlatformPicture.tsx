@@ -1,7 +1,7 @@
 // T-3964 (track rework stage 4e, notes/T-3444-design/03-tools.md "The station panel's platform picture"): the station
 // across its tracks, turned to run left to right with north up (west up on north-south track). Trains heading right
-// (east, or north) are red, the other way blue, both ways grey; each track's stopping lines at its right end. A
-// platform is a grey block, a place one could go a dashed box: a click adds or removes one. On quad the pair beside
+// (east, or north) on built track are red, the other way blue, both ways grey; each track's stopping lines at its right end. A
+// platform is a block, a place one could go a dashed box: a click adds or removes one. On quad the pair beside
 // shows too, with its twin station or the dashed boxes that place one.
 
 import { t } from "../../i18n";
@@ -11,56 +11,27 @@ import { DirectionToggle } from "../TrackArrows";
 import { boundOf, compass, trackDir } from "../../game/oneTrack";
 import { money } from "../../game/format";
 import { describeIssues, platformRefusal, shownLine } from "../../game/issues";
-import { removeThing } from "../../game/remove";
+import { removeThing, trackBuilt } from "../../game/remove";
 import { stationNodes } from "../../game/links";
 import { selection } from "../../game/ui";
 import { sortLines } from "../../game/placeLineOrder";
 import type { LineInput, StationInput } from "../../game/types";
-import { clearBadNotice, edit, say, world } from "../../game/world";
+import { clearBadNotice, edit, say, stationsById, world } from "../../game/world";
 import { refreshBlueprintQuote } from "../../game/quotes";
+import { useStationPicture, type Group, type Picture, type Row } from "../../game/stationPicture";
+export type { Picture } from "../../game/stationPicture";
 import type { EditOp } from "../../workers/protocol";
 import { touchInput } from "../../map/touch";
 import { directionRow, pickPictureTrack, useAddTrack } from "../TrackPicture";
-import { useClockQuery } from "../useClockQuery";
+import { useClockRead } from "../useClockQuery";
 import { Chip } from "../widgets";
 import { useRef, useState } from "preact/hooks";
 
-/** `edges` (T-3977): its platform's edge above the track (bits 0-1) and below it (bits 2-3), each 0 none, 1 boarding and disembarking,
- * 2 boarding only, 3 disembarking only, as Construct will leave them; `held` (T-4829): the edge above (bit 0) and below (bit 1)
- * that a constructed station lays or takes away only at Construct; `edgePrice` (T-4998): US$M Construct will add if the missing edge is added */
-interface Row { piece: number; key: number; slot: number; way: 1 | 2 | 3; platform: number; x: number; y: number; edges: number; held: number; edgePrice: number; lines: number[] }
-/** `station` -1: none yet (the pair beside); `kind` 0 a station by its node's axis, 3 by track, 1 or 2
- * where a station would go (on node `id`, on piece `id`); `moves` (T-5444): its platforms may move between its tracks,
- * as the sim's `move_platform` takes them; `price` US$M a constructed station pays for its second platform */
-interface Group { station: number; kind: number; moves: boolean; id: number; price: number; rows: Row[] }
-export interface Picture { right: number; groups: Group[] }
-
-function parse(d: Float64Array): Picture | null {
-  if (d.length < 2) return null;
-  const groups: Group[] = [];
-  let k = 2;
-  for (let g = 0; g < d[1]; g++) {
-    const group: Group = { station: d[k], kind: d[k + 1] & 3, moves: (d[k + 1] & 4) > 0, id: d[k + 2], price: d[k + 3], rows: [] };
-    const n = d[k + 4];
-    k += 5;
-    for (let r = 0; r < n; r++) {
-      const start = k + 11, end = start + d[k + 7];
-      group.rows.push({ piece: d[k], key: d[k + 1], way: d[k + 2] as Row["way"], platform: d[k + 3], x: d[k + 4], y: d[k + 5],
-        edges: d[k + 8] & 15, held: d[k + 8] >> 4, edgePrice: d[k + 9], slot: d[k + 10], lines: Array.from(d.subarray(start, end)) });
-      k = end;
-    }
-    groups.push(group);
-  }
-  return k === d.length ? { right: d[0], groups } : null;
-}
-
 /** The picture of station `node`, asked again after each edit. */
 export function usePicture(node: number | null): Picture | null {
-  return useClockQuery(node === null ? null : { what: "stationPicture", node }, [node, world.value?.version], parse);
+  useClockRead(node === null ? null : { what: "stationPicture", node }, [node, world.value?.version]);
+  return useStationPicture(node);
 }
-
-/** The stations a picture shows: the station and its twin on the pair beside. */
-export const pictureStations = (p: Picture) => p.groups.filter((g) => g.station >= 0).map((g) => String(g.station));
 
 /** T-4829: a station (its stop nodes, `stationNodes`) has platform edges that change only when it is constructed. */
 export const pictureHeld = (p: Picture, nodes: string[]) => p.groups.some((g) => nodes.includes(String(g.station)) && g.rows.some((r) => r.held));
@@ -103,7 +74,10 @@ function UseMark({ state, edge }: { state: number; edge: 0 | 1 }) {
 /** A platform change sent quietly, so a refusal can name the line that needs the platform. */
 async function change(op: EditOp): Promise<void> {
   const a = await edit(op, true);
-  if (a.ok) { clearBadNotice(); refreshBlueprintQuote(); }
+  if (a.ok) {
+    clearBadNotice();
+    if (op.op !== "platformEdges") refreshBlueprintQuote();
+  }
   else if (a.issues.length) say(platformRefusal(a.issues), true);
 }
 
@@ -249,9 +223,11 @@ export function PlatformPicture({ s, p }: { s: StationInput; p: Picture }) {
 
   // T-3964: a joined station's stop nodes, each a group with Make a separate station beside its upper platform
   const nodes = stationNodes(s.id);
+  const stations = stationsById(w);
   const out = [];
   for (let gi = 0; gi < p.groups.length; gi++) {
     const g = p.groups[gi];
+    const planned = stations.get(String(g.station))?.built === false;
     const fixed = g.kind === 3;
     if (out.length) out.push(<div key={`${g.station}:gap`} class="pp-gap" />, <span key={`${g.station}:gapx`} />);
     const separable = nodes.length > 1 && nodes.includes(String(g.station));
@@ -307,7 +283,7 @@ export function PlatformPicture({ s, p }: { s: StationInput; p: Picture }) {
       return (
         <div key={key} class={"pp-slot" + (drag?.moved && drag.targets.has(gap) ? (drag.over === gap ? " drop over" : " drop") : "")} data-gap={gap}>
           {sl && (
-            <span class={"pp-platform" + (sl.on ? "" : " add") + (still ? " fixed" : "") + (isHeld(sl) ? " held" : "") + (moving ? " moving" : "") + (sl.on ? island : "")}
+            <span class={"pp-platform" + (sl.on ? "" : " add") + (still ? " fixed" : "") + (isHeld(sl) ? " held" : sl.on && planned ? " planned" : "") + (moving ? " moving" : "") + (sl.on ? island : "")}
               role={still ? undefined : "button"} aria-label={tip} data-tip={drag?.moved ? undefined : tip}
               onPointerDown={draggable ? grab(sl, row, gap, targets, clickable) : undefined} onPointerMove={draggable ? pull : undefined} onPointerUp={draggable ? drop : undefined} onPointerCancel={draggable ? () => setDrag(null) : undefined}
               onClick={!clickable ? undefined : () => {
@@ -340,7 +316,9 @@ export function PlatformPicture({ s, p }: { s: StationInput; p: Picture }) {
       const shown = new Map<string, LineInput>();
       for (const num of r.lines) { const l = shownLine(num); if (l) shown.set(l.id, l); }
       const lines = sortLines([...shown.values()]);
-      const wayColour = r.way === 3 ? "var(--none-grey)" : r.way === 1 ? "var(--dl-high)" : "var(--dl-low)"; // i18n-ignore: CSS colours
+      const track = edgeOf(w, r.piece);
+      const blueprint = track && !trackBuilt(track, r.slot);
+      const wayColour = blueprint ? "var(--bp-fill)" : r.way === 3 ? "var(--none-grey)" : r.way === 1 ? "var(--dl-high)" : "var(--dl-low)"; // i18n-ignore: CSS colours
       const stroke = (
         <>
           {arrows && n >= 2 && <span class="pp-num" aria-hidden="true">{i + 1}</span>}

@@ -8,16 +8,16 @@ import { useState } from "preact/hooks";
 import type { JSX } from "preact";
 import { distUnit, kmhFromShown, kmhToShown, levelLabel, levelName, millions, shortFromShown, shortLength, shortToShown, speed } from "../game/format";
 import { linking } from "../game/links";
-import { stationKindShown, trackTypeShown } from "../game/modes";
+import { STATION_KINDS, stationKindShown, trackTypeShown } from "../game/modes";
 import { moneyState } from "../game/money";
-import { CLICK_MODE_COLOURS, inkOn, levelColour, legibleOn, MODE_ICON_COLOURS, TRACK_TYPE_COLOURS } from "../game/palette";
+import { CLICK_MODE_COLOURS, inkOn, levelColour, legibleOn, TRACK_TYPE_COLOURS } from "../game/palette";
 import { buildMode } from "../game/buildMode";
 import { linesByNum, rightHand, wideTrack, world } from "../game/world";
 import { defaultWayFor } from "../game/trackShare";
 import { TrackArrows, type TrackArrowRow } from "./TrackArrows";
 import { CAR_M, stepPlatform } from "../game/boarding";
 import { carsText } from "./inspector/schedule";
-import { autoRamp, buildAdvanced, buildLevel, buildPlatform, buildTramPlatform, buildWays, clampDesign, clampSpacing, deleteMode, DESIGN_SPEEDS, designSpeed, flyoverSpeed, inClickOrder, keepPlacing, lineDraft, MAX_TRACKS, moreTracks, previewSlotWays, setQuadTrack, setTrackCount, setTrackType, shade, besideOn, snapBeside, snapReal, snapRealTram, snapRoads, snapStreets, selectMode, selectScope, stationChoice, stationKind, stationOnTram, stationTemplate, stationTracks, TRACK_SPACINGS, trackSpacing, TRAM_PLATFORM, tool, trackType, type SelectMode, type StationChoice, type StationKind, type StationTemplate, type TrackScope } from "../game/ui";
+import { autoRamp, buildAdvanced, buildLevel, buildPlatform, buildTramPlatform, buildWays, clampDesign, clampSpacing, deleteMode, DESIGN_SPEEDS, designSpeed, display, flyoverSpeed, inClickOrder, keepPlacing, lineDraft, MAX_TRACKS, moreTracks, previewSlotWays, setQuadTrack, setTrackCount, setTrackType, shade, besideOn, snapBeside, snapReal, snapRealTram, snapRoads, snapStreets, selectMode, selectScope, stationChoice, stationKind, stationOnTram, stationTemplate, stationTracks, TRACK_SPACINGS, trackSpacing, TRAM_PLATFORM, tool, trackType, type SelectMode, type StationChoice, type StationKind, type StationTemplate, type TrackScope } from "../game/ui";
 import { bpPicked, clearBpPicked, onlyOneKind } from "../game/blueprintPick";
 import { showBubbles } from "./DemandSelector";
 import { costBackground } from "../map/trackTagRows";
@@ -28,7 +28,9 @@ import { t, tNumber, tRich, type MessageKey } from "../i18n";
 import { tipKeys } from "./tip";
 import { mobileDevice } from "../workers/deviceMemory";
 import { toggleKeepPlacing } from "../game/keys";
+import { watchSelectionHeight } from "./Blueprint";
 import { FareBar } from "./FareZoneParts";
+import { CitiesBar } from "./CitiesBar";
 
 export type ClickMode = keyof typeof CLICK_MODE_COLOURS | "select";
 /** What a click on the map does now: the tool, or picking a passage's other station (T-197). */
@@ -46,8 +48,6 @@ export function clickColour(mode: ClickMode): string {
   }
   return CLICK_MODE_COLOURS[mode];
 }
-
-const speedTip = () => t("toolBar.speedTip");
 
 /** T-3121: the next step up or down from the speed set, which may be a typed one between steps. */
 function stepSpeed(sig: Signal<number>, s: number) {
@@ -104,7 +104,7 @@ function WayPicker() {
   const rh = rightHand.value;
   const picked = buildWays.value;
   const pv = previewSlotWays.value;
-  const defWay = (i: number): 1 | 2 | 3 => (n === 1 ? 3 : defaultWayFor(i, n, rh));
+  const defWay = (i: number): 1 | 2 | 3 => (n === 1 ? 3 : defaultWayFor(i, n, rh, display.value.quadByDirection));
   const setSlot = (i: number, w: number) => {
     const next = Array.from({ length: n }, (_, k) => picked[k] ?? 0);
     next[i] = w;
@@ -142,31 +142,49 @@ function WayPicker() {
   );
 }
 
-function AdvancedSettings() {
+function TargetSpeed() {
   return (
-    <>
-      <div class="tb-row tb-wide tb-adv-row">
-        <span class="tb-speed">
-          <span data-tip={speedTip()}>{t("toolBar.targetSpeed")}</span>
-          <SpeedStepper />
-        </span>
+    <span class="tb-speed">
+      <span data-tip={t("toolBar.speedTip")}>{t("toolBar.targetSpeed")}</span>
+      <SpeedStepper />
+    </span>
+  );
+}
+
+function AdvancedSettings({ plain }: { plain: boolean }) {
+  return (
+    <div class="tb-adv">
+      {!plain && <div class="tb-row">
+        <TargetSpeed />
         <span class="tb-speed">
           <span data-tip={t("toolBar.flyoverSpeedTip")}>{t("toolBar.flyoverSpeed")}</span>
           <SpeedStepper sig={flyoverSpeed} label={t("toolBar.flyoverSpeedLabel")} />
         </span>
-      </div>
-      <div class="tb-row tb-wide tb-adv-row">
-        <span class="tb-speed">
-          <span>{t("toolBar.trackCount")}</span>
-          <TrackCountStepper />
-          <WayPicker />
+      </div>}
+      <div class="tb-row">
+        <span class="build-toggles">
+          {!plain && <button class={"btn icon" + (autoRamp.value ? " on" : "")} aria-label={t("toolBar.ramp")} aria-pressed={autoRamp.value}
+            data-tip={t("toolBar.rampTip")}
+            onClick={() => (autoRamp.value = !autoRamp.peek())}><Icon.autoRamp /></button>}
+          <button class={"btn icon" + (keepPlacing.value ? " on" : "")} aria-label={t("toolBar.keepPlacing")} aria-pressed={keepPlacing.value}
+            data-tip={tipKeys(t(mobileDevice() ? "toolBar.keepPlacingTipTouch" : "toolBar.keepPlacingTip"))}
+            onClick={toggleKeepPlacing}><Icon.keepPlacing /></button>
+          <button class={"btn icon" + (reachOn.value ? " on" : "")} aria-label={t("toolBar.reach")} aria-pressed={reachOn.value}
+            data-tip={t("toolBar.reachTip")} onClick={() => inClickOrder(toggleReach)}><Icon.eyedropper /></button>
         </span>
-        <span class="tb-speed">
-          <span data-tip={t("toolBar.trackSpacingTip")}>{t("toolBar.trackSpacing")}</span>
-          <SpacingStepper />
-        </span>
+        {!plain && <>
+          <span class="tb-speed">
+            <span>{t("toolBar.trackCount")}</span>
+            <TrackCountStepper />
+            <WayPicker />
+          </span>
+          <span class="tb-speed">
+            <span data-tip={t("toolBar.trackSpacingTip")}>{t("toolBar.trackSpacing")}</span>
+            <SpacingStepper />
+          </span>
+        </>}
       </div>
-    </>
+    </div>
   );
 }
 
@@ -186,20 +204,12 @@ function TrackBar() {
   const pickedType = typeOptions.find((o) => o.value === tt) ?? typeOptions[0];
   return (
     <>
-      <div class="tool-bar track-bar" role="group" aria-label={t("toolBar.track")} style={{ "--mode": clickColour("track") }}>
+      <div ref={watchSelectionHeight} class="tool-bar track-bar" role="group" aria-label={t("toolBar.track")} style={{ "--mode": clickColour("track") }}>
         <div class="tb-row">
           <span class="muted tb-wide">{t("toolBar.level")}</span>
           <div class="tb-wide"><LevelButtons value={lv} tip={(l) => levelTip(l, tt, m, n)} onPick={(l) => (buildLevel.value = l)} /></div>
           <button class="btn lv on tb-narrow tb-level" style={{ "--lc": levelColour(lv), "--lk": inkOn(levelColour(lv)) }}
             data-tip={levelTip(lv, tt, m, n)} aria-label={t("toolBar.level")} aria-expanded={open === "level"} onClick={() => toggle("level")}>{levelLabel(lv)}</button>
-          {!plain && <button class={"btn icon tb-ramp" + (autoRamp.value ? " on" : "")} aria-label={t("toolBar.ramp")} aria-pressed={autoRamp.value}
-            data-tip={t("toolBar.rampTip")}
-            onClick={() => (autoRamp.value = !autoRamp.peek())}><Icon.autoRamp /></button>}
-          <button class={"btn icon tb-keep" + (keepPlacing.value ? " on" : "")} aria-label={t("toolBar.keepPlacing")} aria-pressed={keepPlacing.value}
-            data-tip={tipKeys(t(mobileDevice() ? "toolBar.keepPlacingTipTouch" : "toolBar.keepPlacingTip"))}
-            onClick={toggleKeepPlacing}><Icon.keepPlacing /></button>
-          <button class={"btn icon tb-reach" + (reachOn.value ? " on" : "")} aria-label={t("toolBar.reach")} aria-pressed={reachOn.value}
-            data-tip={t("toolBar.reachTip")} onClick={() => inClickOrder(toggleReach)}><Icon.eyedropper /></button>
           <p class="muted small price tb-wide" data-tip={t(plain ? "toolBar.priceTipBusway" : tram ? "toolBar.priceTipTram" : "toolBar.priceTip", { level: levelName(lv), hsr: look === "hsr", street: tram && snapStreets.value }) + (upkeep ? "\n" + upkeep : "")}>
             {tRich("toolBar.price", { price: millions(unitPrice(lv, tt, n)), unit: distUnit(), cost: <span class={costBackground(mult) ? "cost-mult tinted" : "cost-mult"} style={{ background: costBackground(mult) }}>{t("toolBar.cost", { mult: multText(lv, tt, n) })}</span> })}
           </p>
@@ -235,12 +245,12 @@ function TrackBar() {
               data-tip={t("toolBar.snapBesideTip")}
               onClick={() => { const on = !besideOn.peek(); batch(() => { snapBeside.value = on; if (on) snapReal.value = snapRoads.value = snapRealTram.value = false; }); }}><Icon.snapBeside /></button>}
           </span>
-          {!plain && <button class={"btn text tb-wide tb-advanced" + (adv ? " open" : "")} aria-expanded={adv}
-            onClick={() => (buildAdvanced.value = !buildAdvanced.peek())}><Icon.chevron />{t("toolBar.advanced")}</button>}
-          {!plain && <button class="btn tb-narrow tb-speed-btn" data-tip={`${t("toolBar.targetSpeed")}\n${speedTip()}`} aria-label={t("toolBar.targetSpeed")} aria-expanded={open === "speed"}
+          <button class={"btn icon tb-advanced" + (adv ? " on" : "")} aria-label={t("toolBar.advanced")} data-tip={t("toolBar.advanced")} aria-expanded={adv}
+            onClick={() => (buildAdvanced.value = !buildAdvanced.peek())}><Icon.gear /></button>
+          {!plain && <button class="btn tb-narrow tb-speed-btn" aria-label={t("toolBar.targetSpeed")} aria-expanded={open === "speed"}
             onClick={() => toggle("speed")}>{speedShown(designSpeed.value).split(" ")[0]}</button>}
         </div>
-        {!plain && adv && <AdvancedSettings />}
+        {adv && <AdvancedSettings plain={plain} />}
       </div>
       {!keepPlacing.value && <div class="tool-chip" role="status">{t("toolBar.keepPlacingOffChip", { touch: mobileDevice() })}</div>}
       {open === "level" && (
@@ -254,18 +264,20 @@ function TrackBar() {
         </div>
       )}
       {!plain && open === "speed" && (
-        <div class="tool-bar-pop tb-pop-speeds">
-          <AdvancedSettings />
+        <div class="tool-bar-pop tb-pop-speed">
+          <TargetSpeed />
         </div>
       )}
     </>
   );
 }
 
-/** T-3999, T-4010: what the station tool places, a train station, a tram stop, a BRT station or a port. */
-const allStationKinds = (): [StationKind, string, () => JSX.Element][] => [["rail", t("toolBar.kindRail"), Icon.train], ["tram", t("toolBar.kindTram"), Icon.tram], ["bus", t("stationInspector.brtStation"), Icon.brt], ["port", t("stationInspector.port"), Icon.anchor]];
 /** T-4205: the kind's mode colour for its icon; "auto" keeps the button's own. */
-const KIND_COLOUR: Partial<Record<StationChoice, string>> = { rail: MODE_ICON_COLOURS.rail, tram: MODE_ICON_COLOURS.tram, bus: MODE_ICON_COLOURS.brt, port: MODE_ICON_COLOURS.ferry };
+function stationOption(k: StationChoice): { value: StationChoice; label: string; icon: () => JSX.Element; colour?: string } {
+  if (k === "auto") return { value: k, label: t("toolBar.kindAuto"), icon: Icon.auto };
+  const { name, icon, colour } = STATION_KINDS[k];
+  return { value: k, label: t(name), icon: Icon[icon], colour };
+}
 
 function StationBar() {
   const tram = stationOnTram.value;
@@ -273,21 +285,21 @@ function StationBar() {
   const kind = stationChoice.value;
   const applies = kind === "auto" || stationKind.value === "rail" || stationKind.value === "tram";
   const [open, setOpen] = useState(false);
-  const visible = allStationKinds().filter(([k]) => stationKindShown(k));
+  const visible = (Object.keys(STATION_KINDS) as StationKind[]).filter(stationKindShown);
   const hasKinds = visible.length > 1;
-  const choices: [StationChoice, string, () => JSX.Element][] = hasKinds ? [["auto", t("toolBar.kindAuto"), Icon.auto], ...visible] : visible;
-  const kindOptions = choices.map(([k, label, icon]) => ({ value: k, label, icon, colour: KIND_COLOUR[k] }));
+  const choices: StationChoice[] = hasKinds ? ["auto", ...visible] : visible;
+  const kindOptions = choices.map(stationOption);
   const kinds = (pick: (k: StationChoice) => void, cls = "") => (
     <ModeIcons options={kindOptions} isOn={(k) => kind === k} onPick={pick} label={t("toolBar.stationKind")} cls={"tb-kind" + cls} />
   );
-  const [, kindLabel, KindIcon] = choices.find(([k]) => k === kind) ?? choices[0];
+  const { label: kindLabel, icon: KindIcon, colour: kindColour } = kindOptions.find((o) => o.value === kind) ?? kindOptions[0];
   return (
     <>
     <div class="tool-bar station-bar" role="group" aria-label={t("toolBar.station")} style={{ "--mode": CLICK_MODE_COLOURS.station }}>
       <div class="tb-row">
         {hasKinds && kinds((k) => inClickOrder(() => (stationChoice.value = k)), " tb-wide")}
         {/* on a phone the kind is one button that opens the choices above the bar, as the track type; hidden when only Train is left (T-4481) */}
-        {hasKinds && <button class="btn icon tb-narrow" aria-label={kindLabel} aria-expanded={open} style={{ color: KIND_COLOUR[kind] }} onClick={() => setOpen(!open)}><KindIcon /></button>}
+        {hasKinds && <button class="btn icon tb-narrow" aria-label={kindLabel} aria-expanded={open} style={{ color: kindColour }} onClick={() => setOpen(!open)}><KindIcon /></button>}
         {/* T-5033, T-5251: under an explicit kind with no platforms (a BRT station, a port) the length and templates stay, greyed, so the bar does not move; Auto keeps them active */}
         <>
           <span class={"tb-wide" + (applies ? "" : " dim")}>{t("toolBar.platformLength")}</span>
@@ -412,5 +424,5 @@ export function ModeAura() {
 /** The map's tool bar for the track, station, Delete and Select tools (the selection bar is `BlueprintBar`). */
 export function MapToolBar() {
   const tl = tool.value;
-  return tl === "track" ? <TrackBar /> : tl === "station" ? <StationBar /> : tl === "fares" ? <FareBar /> : tl === "blueprint" ? <SelectBar /> : tl === "delete" ? <DeleteBar /> : null;
+  return tl === "track" ? <TrackBar /> : tl === "station" ? <StationBar /> : tl === "fares" ? <FareBar /> : tl === "cities" ? <CitiesBar /> : tl === "blueprint" ? <SelectBar /> : tl === "delete" ? <DeleteBar /> : null;
 }

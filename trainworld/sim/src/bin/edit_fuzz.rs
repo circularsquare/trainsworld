@@ -163,6 +163,16 @@ fn gen(a: &TrackApi, vw: &View, r: &mut Rng) -> Option<Op> {
             v.extend(to);
             v.push([1.0, 2.0, 2.0, 4.0][r.below(4)]);
             v.push(r.below(5) as f64); // 3 tram, 4 high speed, 2 with ramps, else plain rail
+            // half the time from one picked track, usually off its piece's middle
+            let net = &a.world().net;
+            let on = match from {
+                [1.0, n, ..] => vw.edges.iter().find(|e| f(e.1) == n || f(e.2) == n).map(|e| (e.0, if f(e.1) == n { 0.0 } else { net.edge_len[e.0 as usize] })),
+                [2.0, e, x, y, _] => Some((e as u32, net.project(e as u32, x, y).0)),
+                _ => None,
+            };
+            if let Some((e, s)) = on.filter(|_| r.below(2) == 0) {
+                v.extend([f(e), r.below(net.edge_tracks[e as usize].max(1) as usize) as f64, s, -1.0, -1.0, -1.0]);
+            }
             Op::new(if r.below(3) == 0 { "previewRoute" } else { "route" }, v)
         }
         25..=31 => {
@@ -185,9 +195,8 @@ fn gen(a: &TrackApi, vw: &View, r: &mut Rng) -> Option<Op> {
         41..=43 => Op::new("deleteEdge", vec![f(ed?.0)]),
         44..=45 => Op::new("deletePieces", vec![f(ed?.0)]),
         46..=49 => Op::new("addTrack", vec![f(ed?.0), [1.0, -1.0, 0.0][r.below(3)]]),
-        50..=51 => Op::new("deleteTrack", vec![f(ed?.0), r.below(3) as f64]),
-        52 => Op::new("edgesTracks", vec![f(ed?.0), (1 + r.below(2)) as f64]),
-        53..=54 => Op::new("rebuild", vec![f(ed?.0), [99.0, -1.0, 0.0, 1.0][r.below(4)], r.below(4) as f64, r.below(3) as f64]),
+        50..=52 => Op::new("deleteTrack", vec![f(ed?.0), r.below(3) as f64]),
+        53..=54 => Op::new("rebuild", vec![f(ed?.0), [99.0, -1.0, 0.0, 1.0][r.below(4)], r.below(4) as f64]),
         55..=57 => Op::new("construct", vec![f(ed?.0)]),
         58 => Op::new("constructAll", vec![]),
         59..=64 => {
@@ -285,7 +294,7 @@ fn apply(a: &mut TrackApi, op: &Op, now: f64) {
             a.set_route_hsr(v[11] == 4.0);
             a.set_route_ramp(v[11] == 2.0);
             a.set_route_beside(u32::MAX, u32::MAX);
-            a.set_route_pick(&[-1.0; 6]);
+            a.set_route_pick(v.get(12..18).unwrap_or(&[-1.0; 6]));
             let ends = &v[..10];
             if op.k == "route" {
                 a.add_route(ends, &[], v[10] as u8, v[11] == 2.0);
@@ -343,11 +352,8 @@ fn apply(a: &mut TrackApi, op: &Op, now: f64) {
         "deleteTrack" => {
             a.delete_tracks(&[u(0)], &[v[1] as u8]);
         }
-        "edgesTracks" => {
-            a.set_edges_tracks(&[u(0)], v[1] as u8);
-        }
         "rebuild" => {
-            a.rebuild_pieces(&[u(0)], &[], v[1] as f64, v[2] as i32, v[3] as i32);
+            a.rebuild_pieces(&[u(0)], &[], v[1] as f64, v[2] as i32);
         }
         "construct" => {
             let e = u(0);
@@ -521,7 +527,7 @@ fn reads(a: &mut TrackApi, now: f64, all: bool) {
 }
 
 fn line_reads(a: &mut TrackApi, l: u32, now: f64) {
-    let _ = (a.line_shift(l), a.line_cars_cap(l), a.line_summary(l), a.line_dwell_split(l), a.line_tram(l), a.line_run_factor(l), a.line_train_cost(l), a.line_fast(l));
+    let _ = (a.line_shift(l), a.line_cars_cap(l), a.line_summary(l), a.line_dwell_split(l), a.line_tram(l), a.line_run_rates(l), a.line_train_cost(l), a.line_fast(l));
     let _ = a.line_stretch_speeds(l);
     let _ = a.passed_stations(l);
     // stop_tiers is left out: tens of seconds a line on Vienna's longest lines natively (T-4116 notes), which

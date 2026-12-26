@@ -3,7 +3,7 @@
 use super::*;
 use crate::track::addtrack::{added_track_way, Addition, Laying, NewTrack};
 use crate::track::ends::MEET_M;
-use crate::track::lateral::{ramp_lens, Shape, TrackEase};
+use crate::track::lateral::{spacing_ramps, LineOff};
 
 /// T-4024: what `TrackApi::add_track` would do: the ops of one edit (tracks, lines moved),
 /// each picked segment's piece ids and outcome (`None` when it takes a track, `Some(issue)` when skipped).
@@ -162,17 +162,8 @@ impl TrackApi {
         out
     }
 
-    /// T-4024, T-6954, T-6962: `add_track`'s plan. Tries the whole pick first (first-choice side, joined), then once
-    /// more without blamed segments; remaining segments are tried on top of what was accepted so clashing segments are
-    /// skipped instead of refusing the whole Add.
-    pub(super) fn add_track_plan(&mut self, edges: &[u32], side: i32) -> Result<AddPlan, Issue> {
-        let segs = self.segments_of(edges);
+    fn segment_sides(&self, edges: &[u32], side: i32, segs: &[(Vec<(u32, bool)>, Vec<u32>)]) -> Vec<bool> {
         let total = segs.len();
-        if total == 0 {
-            let edge = edges.iter().copied().find(|&e| self.w.net.edge_ok(e)).ok_or(Issue::NoSuchEdge { edge: edges.first().copied().unwrap_or(0) })?;
-            self.w.net.can_add_track(edge)?;
-            return Err(Issue::AddTrack { edge, why: "NoFit" });
-        }
         // Carry the side across shared end nodes where the two segments run through (opposite port sides);
         // segments not reached start their own walk from the heading rule.
         let (first, first_rev) = segs[0].0[0];
@@ -231,7 +222,45 @@ impl TrackApi {
                 }
             }
         }
-        let lfts: Vec<bool> = walked.into_iter().map(Option::unwrap).collect();
+        walked.into_iter().map(Option::unwrap).collect()
+    }
+
+    pub(super) fn outer_targets(&self, edges: &[u32], side: i32) -> Result<Vec<super::links::RemoveTarget>, Issue> {
+        let net = &self.w.net;
+        let mut segs = Vec::with_capacity(edges.len());
+        let mut widest = 0;
+        for &e in edges {
+            if !net.edge_ok(e) {
+                return Err(Issue::NoSuchEdge { edge: e });
+            }
+            let i = e as usize;
+            widest = widest.max(net.edge_tracks[i]);
+            // A narrower piece still carries the side across a bend.
+            segs.push((vec![(e, false)], vec![net.edge_a[i], net.edge_b[i]]));
+        }
+        if segs.is_empty() {
+            return Err(Issue::NoSuchEdge { edge: u32::MAX });
+        }
+        let sides = self.segment_sides(edges, side, &segs);
+        let (pieces, slots): (Vec<_>, Vec<_>) = edges.iter().copied().zip(sides)
+            .filter(|&(e, _)| net.edge_tracks[e as usize] == widest)
+            .map(|(e, left)| (e, if left { 0 } else { widest - 1 }))
+            .unzip();
+        self.track_remove_targets(&pieces, &slots, &[])
+    }
+
+    /// T-4024, T-6954, T-6962: `add_track`'s plan. Tries the whole pick first (first-choice side, joined), then once
+    /// more without blamed segments; remaining segments are tried on top of what was accepted so clashing segments are
+    /// skipped instead of refusing the whole Add.
+    pub(super) fn add_track_plan(&mut self, edges: &[u32], side: i32) -> Result<AddPlan, Issue> {
+        let segs = self.segments_of(edges);
+        let total = segs.len();
+        if total == 0 {
+            let edge = edges.iter().copied().find(|&e| self.w.net.edge_ok(e)).ok_or(Issue::NoSuchEdge { edge: edges.first().copied().unwrap_or(0) })?;
+            self.w.net.can_add_track(edge)?;
+            return Err(Issue::AddTrack { edge, why: "NoFit" });
+        }
+        let lfts = self.segment_sides(edges, side, &segs);
         let mut piece_to_seg: HashMap<u32, usize> = HashMap::new();
         for (idx, (run, _)) in segs.iter().enumerate() {
             for &(e, _) in run {
@@ -307,7 +336,7 @@ impl TrackApi {
 
         if !reasons.iter().any(Option::is_none) {
             let why = reasons.into_iter().flatten().next();
-            return Err(why.unwrap_or(Issue::AddTrack { edge: first, why: "NoFit" }));
+            return Err(why.unwrap_or(Issue::AddTrack { edge: segs[0].0[0].0, why: "NoFit" }));
         }
         let mut ops = batch_ops.clone();
         for (_, seg) in &step2_placed {
@@ -480,8 +509,8 @@ impl TrackApi {
         Ok(ops)
     }
 
-    /// T-6186 (R70): a single drawn with no corners between the two end nodes of an existing piece `P` whose centre line
-    /// it follows (`trial_verts` from the plain route) joins `P` as one more track on the side both its ends lie, keeping
+    /// T-6186 (R70): a single drawn with no corners between the two end nodes of an existing piece `P` that runs all along
+    /// it (`trial_verts` from the plain route) joins `P` as one more track on the side both its ends lie, keeping
     /// every existing rail and way put.
     pub(super) fn drawn_added_track(&mut self, ends: &[f64], pis: &[f64], tracks: u8, trial_verts: &[Pi]) -> Option<Result<(Op, Vec<Pi>, Vec<u32>, Vec<u32>), Issue>> {
         if tracks != 1 || !pis.is_empty() {
@@ -505,10 +534,10 @@ impl TrackApi {
             rev: bool,
             left: bool,
             targets: [(u32, usize, usize); 2],
-            laid_in_p: [f64; 2],
+            laid_in_p: [LineOff; 2],
         }
 
-        let pick_side = |p: u32, w: usize, node: u32, pk: TrackPick| -> Option<((u32, usize, usize), f64, bool)> {
+        let pick_side = |p: u32, w: usize, node: u32, pk: TrackPick| -> Option<((u32, usize, usize), LineOff, bool)> {
             if pk.piece == p || !net.edge_ok(pk.piece) {
                 return None;
             }
@@ -532,14 +561,14 @@ impl TrackApi {
             }
             let (_, ow) = best?;
             let os = if ow == 0 { 0.0 } else { olen };
-            let sign = if (ow == 1) == (w == 0) { 1.0 } else { -1.0 };
-            let picked_drawn = sign * net.rail(pk.piece, pk.key).off_at(os);
-            let picked_laid = sign * net.track_laid_at(pk.piece, pk.key, os);
+            let in_p = |off| net.off_across(node, pk.piece << 1 | ow as u32, off, p << 1 | w as u32);
+            let picked_drawn = in_p(net.rail(pk.piece, pk.key).off_at(os)).own_line_m();
+            let picked_laid = in_p(net.track_laid_at(pk.piece, pk.key, os));
             let ps = if w == 0 { 0.0 } else { net.edge_len[p as usize] };
             let mut p_min = f64::INFINITY;
             let mut p_max = f64::NEG_INFINITY;
             for r in net.edge_recs[p as usize].recs() {
-                let o = net.rail(p, r.key).off_at(ps);
+                let o = net.rail(p, r.key).off_at(ps).own_line_m();
                 p_min = p_min.min(o);
                 p_max = p_max.max(o);
             }
@@ -597,8 +626,16 @@ impl TrackApi {
                 (x, y)
             })
             .collect();
+        // Where the track would lie in `P`, on the way from one picked rail to the other.
         let cand = cands.into_iter().find(|c| {
-            samples.iter().all(|&(x, y)| self.w.net.project(c.p, x, y).1 <= TRACK_PITCH_M * self.w.net.k_at(y))
+            let net = &self.w.net;
+            let [from, to] = c.laid_in_p;
+            samples.iter().all(|&(x, y)| {
+                let s = net.project(c.p, x, y).0;
+                let (px, py, th) = geom::pos_at(net.edge_pieces(c.p), s);
+                let o = (from.own_line_m() + to.gap(from) * s / net.edge_len[c.p as usize]) * net.k_at(y);
+                crate::track::frame::wrap_dx(x - px + th.sin() * o).hypot(y - py - th.cos() * o) <= TRACK_PITCH_M * net.k_at(y)
+            })
         })?;
 
         let p = cand.p;
@@ -617,16 +654,19 @@ impl TrackApi {
 
         // Only the remainder beyond the copied neighbour ramps needs a Smooth ramp.
         let p_len = self.w.net.edge_len[p as usize];
-        let ease_d = [cand.laid_in_p[0] - new_own_off, cand.laid_in_p[1] - new_own_off];
+        let ease_d = cand.laid_in_p.map(|o| o.gap(new_own_off));
         let adj_own = self.w.net.track_own(p, adj_key);
         let rem = [
-            ease_d[0] - (self.w.net.track_laid_at(p, adj_key, 0.0) - adj_own),
-            ease_d[1] - (self.w.net.track_laid_at(p, adj_key, p_len) - adj_own),
+            ease_d[0] - self.w.net.track_laid_at(p, adj_key, 0.0).gap(adj_own),
+            ease_d[1] - self.w.net.track_laid_at(p, adj_key, p_len).gap(adj_own),
         ];
-        let rlen = ramp_lens(rem.map(f64::abs), p_len, |_| true);
-        if rem.iter().any(|v| v.abs() > 1e-4) && rlen.iter().any(|&x| x > 1e-6) {
+        // (the tracks already there stay, so the line does too)
+        let lie = widened.tracks.recs().iter().map(|r| (r.key, if r.key == new_key { rem.map(LineOff::left) } else { [LineOff::ZERO; 2] }));
+        let (line, ramps) = spacing_ramps(&lie.collect::<Vec<_>>(), p_len);
+        debug_assert_eq!(line, [LineOff::ZERO; 2]);
+        if !ramps.is_empty() {
             let mut eases = widened.tracks.eases().to_vec();
-            eases.push(TrackEase::from_m(new_key, rem, [0.0, p_len], rlen, Shape::Smooth));
+            eases.extend(ramps);
             widened.tracks.set_eases(eases);
         }
 
@@ -676,7 +716,6 @@ impl TrackApi {
         self.route_junctions = vec![(n0, [x0, y0]), (n1, [x1, y1])];
         self.route_end = n1;
         self.route_tracks = 1;
-        self.route_shift = [0.0; 2];
         self.route_arc.clear();
         self.route_bridged.clear();
         self.route_express.clear();

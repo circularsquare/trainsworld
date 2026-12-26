@@ -1,8 +1,7 @@
 import { effect } from "@preact/signals";
-import { distance } from "../game/format";
 import { linking } from "../game/links";
 import { BAD_RED } from "../game/palette";
-import { dismissFault, REASON, visibleFault } from "../game/routeFaults";
+import { dismissFault, faultText, missingTrack, REASON, visibleDetours, visibleFault } from "../game/routeFaults";
 import { world } from "../game/world";
 import { shadeColours } from "../game/shades";
 import { stopEditing, stopRowAdd, tool, viaTap } from "../game/ui";
@@ -19,6 +18,7 @@ export class RouteMarks {
   private canvas = document.createElement("canvas");
   private ctx = this.canvas.getContext("2d")!;
   private rings: { x: number; y: number }[] = [];
+  private detourRings: { x: number; y: number }[] = [];
   private radius = 0;
 
   constructor(private tk: Tools) {
@@ -28,17 +28,25 @@ export class RouteMarks {
     overlay.canvas.after(this.canvas);
     map.on("resize", () => this.draw());
     overlay.afterMapFrame.push(() => {
-      if (visibleFault.peek()) this.draw();
+      if (visibleFault.peek() || visibleDetours.peek()) this.draw();
     });
-    effect(() => { visibleFault.value; this.draw(); });
+    effect(() => { visibleFault.value; visibleDetours.value; this.draw(); });
+  }
+
+  private hit(rings: typeof this.rings, x: number, y: number) {
+    if (!rings.some(p => Math.hypot(x - p.x, y - p.y) <= this.radius + 3)) return false;
+    if (linking.peek() !== null || live.nodeDrag?.dragging) return false;
+    const tk = this.tk, { overlay } = tk;
+    if (overlay.renderer.stationAt(x, y, (a, b) => overlay.toScreen(a, b), SLOP_PX) >= 0) return false;
+    return !stopEditing.peek() || !(viaTap.peek() || stopRowAdd.peek() || tk.stops?.pick(x, y) || tk.stops?.viaAt(x, y) || xoAt(tk, x, y));
   }
 
   at(x: number, y: number) {
-    if (!this.rings.some(p => Math.hypot(x - p.x, y - p.y) <= this.radius + 3)) return null;
-    if (linking.peek() !== null || live.nodeDrag?.dragging) return null;
-    const { overlay } = this.tk;
-    if (overlay.renderer.stationAt(x, y, (a, b) => overlay.toScreen(a, b), SLOP_PX) >= 0) return null;
-    return visibleFault.peek();
+    return this.hit(this.rings, x, y) ? visibleFault.peek() : null;
+  }
+
+  detourAt(x: number, y: number) {
+    return this.hit(this.detourRings, x, y) ? visibleDetours.peek() : null;
   }
 
   dismissAt(x: number, y: number) {
@@ -51,24 +59,19 @@ export class RouteMarks {
   hoverAt(x: number, y: number) {
     if (tool.peek() !== "select" && !stopEditing.peek()) return null;
     const f = this.at(x, y);
-    if (!f) return null;
-    const tk = this.tk;
-    if (stopEditing.peek() && (viaTap.peek() || stopRowAdd.peek() || tk.stops?.pick(x, y) || tk.stops?.viaAt(x, y) || xoAt(tk, x, y))) return null;
-    if (f.reason === REASON.oneWay) return [t("stopMarkers.wrongWay")];
-    const vehicle = world.peek()?.lineStats[String(f.line)]?.tram ? "tram" : "train";
-    if (f.reason === REASON.noTurn) return [t("routeFault.noTurn", { vehicle })];
-    if (f.reason === REASON.noRoute) return [t("lineInspector.brokenNoRoute")];
-    const head = f.metres > 50 ? t("routeFault.missing", { distance: distance(f.metres) }) : t("routeFault.disconnected");
-    if (f.reason === REASON.byCrossover) return [head, t("routeFault.byCrossover", { vehicle })];
-    if (f.reason === REASON.byReversal) return [head, t("routeFault.byReversal", { vehicle })];
-    return [head];
+    const mark = f ?? this.detourAt(x, y);
+    if (!mark) return null;
+    const tram = world.peek()?.lineStats[String(mark.line)]?.tram;
+    if (!f) return [t("routeFault.noSwitch", { vehicle: tram ? "tram" : "train" })];
+    return faultText(f, tram);
   }
-
   private draw() {
     const { map, overlay } = this.tk;
     const f = visibleFault.peek();
+    const detours = visibleDetours.peek();
     this.rings = [];
-    const shown = f && !overlay.renderer.stationStyle.hidden;
+    this.detourRings = [];
+    const shown = (f || detours) && !overlay.renderer.stationStyle.hidden;
     fitSparse(this.canvas, map, !!shown);
     if (!shown) return;
     const ctx = this.ctx, dpr = this.canvas.width / Math.max(1, overlay.cssW);
@@ -76,35 +79,79 @@ export class RouteMarks {
     ctx.clearRect(0, 0, this.canvas.width, this.canvas.height);
     ctx.setTransform(dpr, 0, 0, dpr, 0, 0);
     ctx.globalAlpha = QUIET_ALPHA;
-    const { casing } = shadeColours();
-    const [a, b] = f.ends.map(p => map.project(p));
+    const { casing, stationInk } = shadeColours();
     const r = this.radius = quietBadgeRadius(map.getZoom());
-    const dx = b.x - a.x, dy = b.y - a.y, span = Math.hypot(dx, dy);
-    if (span <= 2 * r) {
-      this.rings = [{ x: a.x + dx / 2, y: a.y + dy / 2 }];
-    } else {
-      this.rings = [a, b];
-      const inset = Math.min((r + 1.5) / span, 0.5);
-      ctx.beginPath();
-      ctx.moveTo(a.x + dx * inset, a.y + dy * inset);
-      ctx.lineTo(b.x - dx * inset, b.y - dy * inset);
+    const dots = (ink: string) => {
       ctx.lineCap = "round";
       ctx.setLineDash([0.1, 5]);
-      for (const [colour, width] of [[casing, 3], [BAD_RED, 1.5]] as const) {
+      for (const [colour, width] of [[casing, 3], [ink, 1.5]] as const) {
         ctx.strokeStyle = colour;
         ctx.lineWidth = width;
         ctx.stroke();
       }
       ctx.setLineDash([]);
-    }
-    ctx.strokeStyle = BAD_RED;
-    ctx.fillStyle = casing;
-    ctx.lineWidth = 1;
-    for (const p of this.rings) {
+    };
+    const badge = (x: number, y: number, ink: string, reason?: number) => {
+      ctx.save();
+      ctx.translate(x, y);
+      ctx.strokeStyle = ink;
+      ctx.fillStyle = casing;
+      ctx.lineWidth = 1;
       ctx.beginPath();
-      ctx.arc(p.x, p.y, r, 0, 2 * Math.PI);
+      ctx.arc(0, 0, r - 0.5, 0, 2 * Math.PI);
       ctx.fill();
       ctx.stroke();
+      ctx.scale(r, r);
+      ctx.lineWidth = Math.max(1.6 / r, 0.2);
+      ctx.lineCap = ctx.lineJoin = "round";
+      ctx.beginPath();
+      if (reason === REASON.noTurn) {
+        ctx.moveTo(-0.36, 0.5);
+        ctx.arc(0, -0.14, 0.36, Math.PI, 2 * Math.PI);
+        ctx.lineTo(0.36, 0.42);
+        ctx.moveTo(0.08, 0.14);
+        ctx.lineTo(0.36, 0.42);
+        ctx.lineTo(0.64, 0.14);
+      } else {
+        for (const side of [-1, 1]) {
+          ctx.moveTo(side * 0.7, 0);
+          ctx.lineTo(side * 0.2, 0);
+          if (reason === REASON.oneWay) {
+            ctx.moveTo(side * 0.46, -0.24);
+            ctx.lineTo(side * 0.2, 0);
+            ctx.lineTo(side * 0.46, 0.24);
+          } else {
+            ctx.moveTo(side * 0.2, -0.36);
+            ctx.lineTo(side * 0.2, 0.36);
+          }
+        }
+      }
+      ctx.stroke();
+      ctx.restore();
+    };
+    if (detours) {
+      ctx.beginPath();
+      for (const d of detours.rows) {
+        d.points.forEach((point, i) => {
+          const p = map.project(point);
+          if (i === 0) ctx.moveTo(p.x, p.y);
+          else ctx.lineTo(p.x, p.y);
+        });
+        if (d.place) this.detourRings.push(map.project(d.place));
+      }
+      dots(stationInk);
+      for (const p of this.detourRings) badge(p.x, p.y, stationInk);
     }
+    if (!f) return;
+    const [a, b] = f.ends.map(p => map.project(p));
+    const x = (a.x + b.x) / 2, y = (a.y + b.y) / 2;
+    this.rings.push({ x, y });
+    if (missingTrack(f)) {
+      ctx.beginPath();
+      ctx.moveTo(a.x, a.y);
+      ctx.lineTo(b.x, b.y);
+      dots(BAD_RED);
+    }
+    badge(x, y, BAD_RED, f.reason);
   }
 }

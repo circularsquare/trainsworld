@@ -1,6 +1,6 @@
 // The train inspector (SPEC 8): where the train is and who is aboard.
 
-import { figuresFit, run0Stretch, runStops } from "../../game/lineRuns";
+import { run0Stretch, runStops } from "../../game/lineRuns";
 import { clock } from "../../game/clock";
 import { demandView, lineDemand } from "../../game/demand";
 import { loadFailure, tripsOff } from "../../game/loading";
@@ -11,7 +11,9 @@ import type { LineInput } from "../../game/types";
 import { linesById, stationNames, world } from "../../game/world";
 import { live } from "../../map/live";
 import { tripAt } from "../../map/networkEval";
-import { capacity, standLoad, tripLoad } from "../../game/boarding";
+import { accountVersion, capacity, standLoad, tripLoad } from "../../game/boarding";
+import type { LineAlight } from "../../game/riderSample";
+import { useClockQuery } from "../useClockQuery";
 import { nameBeforeNoun, vehicleCars, vehicleOf, type Vehicle } from "../../game/vehicle";
 import { following, toggleFollow } from "../../map/cameraFollow";
 import { Chip, Icon, Row } from "../widgets";
@@ -32,6 +34,7 @@ export function TrainInspector({ line, profile, dep }: { line: string; profile: 
   // a train standing at a terminal for its next departure is drawn past its trip (T-206)
   const ren = live.overlay!.renderer, ti = ren.tripIndex(profile, dep - ren.tripsEpoch);
   const at = tripAt(net, profile, dep + ren.tripLag(ti), clock.now(), ti >= 0 && ren.tripEnds ? ren.tripEnds[ti] + ren.tripsEpoch : -Infinity);
+  void ren.tripHour.value; // and when another hour's loads arrive, paused or not
   const name = stationNames(w);
   const run = profileRun(profile);
   const stops = runStops(l.stops, st.backRun, run);
@@ -63,7 +66,8 @@ export function TrainInspector({ line, profile, dep }: { line: string; profile: 
       ) : (
         <p class="muted">{t("trainInspector.finished", { vehicle: vehicleOf(st) })}</p>
       )}
-      {at && <OnBoard line={l} run={run} s={at.s} stopS={stopS} cars={vehicleCars(st)} what={vehicleOf(st)} profile={profile} dep={dep} />}
+      {/* keyed by the train's departure day, so that midnight changes nothing in it */}
+      {at && <OnBoard key={`${l.id}:${Math.floor((dep + (st.shift ?? 0)) / 86400)}`} line={l} run={run} s={at.s} stopS={stopS} cars={vehicleCars(st)} what={vehicleOf(st)} profile={profile} dep={dep} />}
     </>
   );
 }
@@ -79,16 +83,21 @@ function OnBoard({ line, run, s, stopS, cars, what, profile, dep }: { line: Line
   const n = stopS.length;
   // T-309: the period in the line's own local time
   const p = periodAt(clock.minute.value * 60 + (st?.shift ?? 0));
-  const tph = line.tphP[p];
-  const trains = tph * (PERIODS[p].to - PERIODS[p].from);
   let seg = 0;
   while (seg + 1 < n - 1 && stopS[seg + 1] <= s + 1) seg++;
-  const loads = dm?.loads[p];
   const r = live.overlay?.renderer;
   const i = r?.board ? r.tripIndex(profile, dep - r.tripsEpoch) : -1;
   const stretch = run0Stretch(line.stops, st?.backRun, run, seg);
   const own = r?.board && i >= 0 ? tripLoad(r.board, i, stretch) : null;
-  if (!demandView.value || own === null || !loads || !figuresFit([loads], line.stops.length, st?.backRun?.length) || trains <= 0)
+  const answer = useClockQuery({ what: "lineAlight", line: line.num, run, dep },[accountVersion.value], (d) => d);
+  // (an answer from before an edit changed the line's stops no longer fits)
+  const nodes = line.stops.length + (st?.backRun?.length ?? line.stops.length);
+  let riders: LineAlight | null = null;
+  if (answer && answer.length === 2 * PERIODS.length * nodes) {
+    const rows = (from: number) => PERIODS.map((_, k) => answer.subarray((from + k) * nodes, (from + k + 1) * nodes));
+    riders = { board: rows(0), shares: rows(PERIODS.length) };
+  }
+  if (own === null)
     return (
       <ul class="rows">
         <Row label={t("trainInspector.riders")}>
@@ -137,8 +146,8 @@ function OnBoard({ line, run, s, stopS, cars, what, profile, dep }: { line: Line
         </li>
         <Row label={t("trainInspector.fullAt")}>{exact(crush)}</Row>
       </ul>
-      {!atEnd && dm && <TrainStops line={line} dm={dm} board={b} trip={i} run={run} seg={seg} stopS={stopS} profile={profile} dep={dep} />}
-      {!atEnd && dm && aboard > 0.5 && <OneRider key={`${profile}:${dep}`} line={line} dm={dm} run={run} seg={seg} p={p} vehicle={what} />}
+      {!atEnd && riders && <TrainStops line={line} shares={riders.shares} board={b} trip={i} run={run} seg={seg} stopS={stopS} profile={profile} dep={dep} />}
+      {!atEnd && riders && demandView.value && aboard > 0.5 && <OneRider key={`${profile}:${dep}`} line={line} riders={riders} run={run} seg={seg} p={p} vehicle={what} />}
     </>
   );
 }

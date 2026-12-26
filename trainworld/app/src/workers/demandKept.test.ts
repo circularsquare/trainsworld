@@ -1,17 +1,15 @@
-// docs/demand-runtime.md "Solving clusters" (T-7598, T-7606): which figures an edit keeps, and that figures with a hole
-// in them never reach the page.
+// docs/demand-runtime.md "Solving clusters" (T-7598, T-7606): which figures an edit keeps, that figures with a hole
+// in them never reach the page, that a city left alone solves nothing by itself (T-7621), and when an edit held behind
+// a whole solve has its zone refined aside (T-7656); and when the map shows a game being opened (T-7914).
 // Run with: npm run test:ts --prefix trainworld/app src/workers/demandKept.test.ts
 
-import type { FromDemand, ToDemand } from "./demandProtocol";
+import type { PopView } from "./demandClusters";
+import type { DemandNetwork, FromDemand, ToDemand } from "./demandProtocol";
 import type { DemandClient } from "./demandClient";
 import type { Service, Solve } from "./demandClientCores";
 import type { JobCluster, Population } from "./demandWorkerState";
 
-(globalThis as { location?: unknown }).location ??= { search: "", hash: "" };
-(globalThis as { localStorage?: unknown }).localStorage ??= { getItem: () => null, setItem() {}, removeItem() {} };
-(globalThis as { document?: unknown }).document ??= { documentElement: { dataset: {}, style: { setProperty() {} } }, addEventListener() {} };
-(globalThis as { addEventListener?: unknown }).addEventListener ??= () => {};
-(globalThis as { window?: unknown }).window ??= { location, setTimeout, matchMedia: () => ({ matches: false, addEventListener() {} }), addEventListener() {} };
+import "../game/testBrowser";
 
 function assert(cond: unknown, msg: string): asserts cond {
   if (!cond) throw new Error(msg);
@@ -19,23 +17,66 @@ function assert(cond: unknown, msg: string): asserts cond {
 
 const { DemandApi, EverydayApi, IntercityApi } = await import("../wasm/demand/sim");
 const { heldQ, holeIn, keptIn, LOCAL, setOn } = await import("./demandWorkerState");
+const { sameView } = await import("./demandView");
+const { TIMES_PER_STOP } = await import("../game/periods");
 const ALL = 0b11111, DAY = [0, 1, 2, 3, 4];
 /** a population of a kind holding the periods of `mask` solved */
 const pop = (kind: { prototype: object }, mask = ALL) => Object.assign(Object.create(kind.prototype) as object, { solved_mask: () => mask }) as unknown as Population;
 
+/** a zone's view of two lines: 3 stops of one running on past it, then 5 stops of one of its own */
+const LINES = [3, 5], STOPS = 8, NODES = 2 * STOPS;
+const zoneView = (): PopView => ({
+  net: {
+    stXY: Float32Array.from({ length: 2 * STOPS }, (_, k) => 1000 * k), complex: new Uint32Array(0), lineN: Uint32Array.from(LINES), stops: Uint32Array.from({ length: STOPS }, (_, k) => k),
+    times: new Float32Array(TIMES_PER_STOP * STOPS).fill(100), tph: new Float32Array(DAY.length * LINES.length).fill(10), cars: Float32Array.of(8, 8), hopKm: new Float32Array(NODES).fill(1),
+    fare: { base: 1, perKm: 0.1 }, span: new Float32Array(DAY.length * NODES).fill(0.5), gaps: new Float32Array(DAY.length * NODES).fill(1.5),
+  } as unknown as DemandNetwork,
+  stLocal: new Int32Array(0), nodeGlobal: new Uint32Array(NODES), pads: Uint32Array.of(0),
+});
+/** that view with line `l`'s `key` doubled in period `q` */
+type Timed = "tph" | "times" | "span" | "gaps";
+const moved = (key: Timed, l: number, q: number): PopView => {
+  const v = zoneView(), a = v.net[key]!, o = l === 0 ? 0 : LINES[0], m = LINES[l], P = DAY.length;
+  if (key === "tph") a[P * l + q] *= 2;
+  else if (key === "times") for (const run of [0, 1]) for (let k = 0; k < m; k++) a[TIMES_PER_STOP * o + (run * P + q) * m + k] *= 2;
+  else for (let k = 0; k < 2 * m; k++) a[q * NODES + 2 * o + k] *= 2;
+  return v;
+};
+
 // what is kept
 {
-  const before = DAY.map((q) => `${q}`), now = before.map((s, q) => (q === 0 ? "0 fewer trains" : s));
-  const a = pop(DemandApi), b = pop(DemandApi);
-  const c = { pops: [a, b], psig: now } as unknown as JobCluster;
+  const before = zoneView(), view = moved("tph", 1, 0);
+  const a = pop(DemandApi), b = pop(DemandApi), now = DAY.map((q) => `cluster ${q}`);
+  const c = { pops: [a, b], psig: now, views: new Map([[a, view], [b, view]]) } as unknown as JobCluster;
   // both accepted for the network as it is now; `b` was last set up on the one before
   for (const p of [a, b]) heldQ.set(p, now.map((s) => s + LOCAL));
-  setOn.set(a, now);
+  setOn.set(a, view);
   setOn.set(b, before);
   assert(keptIn(c, DAY, [b]) === 0b11110, "a period accepted on this network but set up on another is not kept once its zone is set up again");
   assert(keptIn(c, DAY, [a]) === ALL, "it is kept while the zone is left alone");
-  setOn.set(b, now);
+  setOn.set(b, view);
   assert(keptIn(c, DAY, [a, b]) === ALL, "and when the zone was last set up on this network");
+  setOn.set(b, moved("tph", 1, 0));
+  assert(keptIn(c, DAY, [b]) === ALL, "a period moved only elsewhere in the cluster is kept: the zone's own view is as it was");
+  for (const key of ["tph", "times", "span", "gaps"] as const) for (const q of DAY) {
+    c.views.set(a, moved(key, 0, q));
+    setOn.set(a, before);
+    assert(keptIn(c, DAY, [a]) === (ALL & ~(1 << q)), `${key} moved in the view drop period ${q} alone, on a line that only crosses it too, as the sim does`);
+  }
+}
+
+// which lines count for a zone
+for (const key of ["tph", "times", "span", "gaps"] as const) for (const q of DAY) {
+  assert(!sameView(zoneView(), moved(key, 1, q)), `${key} of the zone's own line in period ${q} count`);
+  assert(sameView(zoneView(), moved(key, 0, q)), `${key} of a line that only crosses it in period ${q} do not`);
+}
+// (an array of all 1s is left out of a view)
+for (const key of ["span", "gaps"] as const) for (const l of [0, 1]) {
+  const on = zoneView(), off = zoneView();
+  on.net[key]!.fill(1);
+  on.net[key]![l === 0 ? 0 : 2 * LINES[0]] = 0.5;
+  off.net[key] = key === "span" ? new Float32Array(0) : undefined;
+  assert(sameView(on, off) === (l === 0) && sameView(off, on) === (l === 0), `${key} gone from the view count by their line`);
 }
 
 // what is a hole
@@ -82,8 +123,8 @@ function page(finalShown: boolean) {
     hold: null, failed: "", holding: null, cacheSolve: null, idle: no, checkHold: none, latest: () => h.waiting?.svc ?? h.cur?.svc,
     fail(why: string) { h.failed = why; },
     packs: lax({ opened: new Set<string>(), solveNeed: () => new Set(), allOpen: () => true, firstZones: () => [], marketWanted: [], fetching: new Set(), fetchingUndecided: new Set(), fetchingBare: new Set(), bareOpen: new Set(), auxFetching: new Set(), auxOpen: new Set(), bareKept: new Map() }),
-    levels: lax({ coarseOf: () => [], levelPosted: new Map() }), bars: lax({ job: null }), shownSnap: lax({}),
-    asides: lax({ withFocus: <T,>(d: T) => d, sideOver: <T,>(d: T) => d }),
+    levels: lax({ coarseOf: () => [], levelPosted: new Map(), leaving: () => [] }), bars: lax({ job: null }),
+    asides: lax({ withFocus: <T,>(d: T) => d }),
     queries: lax({ pendingQueries: new Map(), aheadP: new Map(), modesP: null, inSums: <T,>(_m: unknown, _t: unknown, inline: () => T) => Promise.resolve(inline()), staleDone: () => { did.staleDone++; } }),
     solver: null as unknown as InstanceType<typeof DemandClientSolve>,
     pub: null as unknown as InstanceType<typeof DemandClientPublish>,
@@ -188,6 +229,20 @@ const lossPlace = () => { canvas.webglcontextlost(); canvas.webglcontextrestored
   h.cache.packHashOf(zone).set("pack"); // (a write waits for it)
   h.solver.dispatch(network(), 0);
   const row = (round: number, trips = 10, rail = 5) => [round, trips, rail, 1, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0];
+  // Publication schedules the cache check on a later task, and hashing finishes asynchronously.
+  const writeCache = h.cache.writeCache.bind(h.cache);
+  const cacheChecked = () => new Promise<void>((resolve, reject) => {
+    const timer = setTimeout(() => reject(new Error("No cache decision for the final result")), 5000);
+    const version = h.version;
+    h.cache.writeCache = async (solve) => {
+      // A worker finishing with local figures can ask for a write before publication.
+      const view = h.pub.days[0].view;
+      await writeCache(solve);
+      if (solve.version !== version || view?.version !== version || !view.final) return;
+      clearTimeout(timer);
+      resolve();
+    };
+  });
   const rounds = (holes: boolean) => {
     for (let r = 0; r <= ROUNDS; r++) for (const q of DAY) {
       if (holes && q === 1) result(q, { hole: "total not a number", summary: row(r, NaN, NaN), citySummary: { [zone]: row(r, NaN, NaN) } });
@@ -199,9 +254,10 @@ const lossPlace = () => { canvas.webglcontextlost(); canvas.webglcontextrestored
   result(1, HOLE);
   assert(asked() === 2 && went.length === 0, "the first hole asks again here too");
   const solve = h.cur!;
+  const incomplete = cacheChecked();
   rounds(true);
   done();
-  await settled();
+  await incomplete;
   assert(asked() === 2 && !h.failed && !solve.refused, "the second does not stop the load");
   assert(solve.published === ROUNDS && went.map((g) => g.round).join() === "1,2,3", "its rounds go on in step");
   const view = h.pub.days[0].view!;
@@ -214,8 +270,9 @@ const lossPlace = () => { canvas.webglcontextlost(); canvas.webglcontextrestored
   assert(!did.wrote, "nor as an edit's stand-in");
   h.waiting = null;
   h.solver.dispatch(network(), 0);
+  const complete = cacheChecked();
   rounds(false);
-  await settled();
+  await complete;
   assert(h.pub.days[0].view!.railTripsPerDay === 25 && wrote() === 1, "a whole result after them is");
   h.waiting = { svc: network(2), arrivedAt: 0 };
   await h.cache.writeStandIn();
@@ -237,6 +294,204 @@ const lossPlace = () => { canvas.webglcontextlost(); canvas.webglcontextrestored
   assert(h.cur!.cities.length === 1, "the solve covers the zone");
   for (const q of DAY) result(q, q === 3 ? {} : { citySummary: { [zone]: [0, 1, 1, 0] } });
   assert(asked() === 2 && solves[1].fresh, "a zone one period lacks is a hole");
+}
+
+// a city left alone (docs/demand-runtime.md "Levels of detail"): it goes coarse with the quiet refresh, never by itself
+const { DemandLod } = await import("./demandLodState");
+const { LOD_COARSE, LOD_FINE } = await import("./demandLod");
+const { setDisplay } = await import("../game/ui");
+const clockAt = await import("../game/clock");
+(await import("../game/loading")).takeGameLoadHold(); // (the page's first load is over)
+{
+  const [near, left, other] = CITIES.map((c) => c.id);
+  /** a page whose first whole solve is over, `near` and `left` open fine and `other` coarse, `left` no longer wanted fine */
+  const waiting = async () => {
+    const p = page(true), { h, result } = p, reopened: string[] = [], all = [near, left, other];
+    const levels = new DemandLod({
+      knownReach: () => new Set(all), withoutBroken: (ids) => ids, viewedSet: () => new Set(), waiting: no, refineAside: none,
+      isOpen: (id) => h.packs.opened.has(id), relevelable: (id) => h.packs.opened.has(id),
+      reopen: (id) => { h.packs.opened.delete(id); reopened.push(id); levels.levelPosted.set(id, levels.openLevel(id)); },
+    });
+    (h as { levels: unknown }).levels = levels;
+    for (const id of all) { h.packs.opened.add(id); levels.levelPosted.set(id, id === other ? LOD_COARSE : LOD_FINE); }
+    levels.lodZones = new Set(all);
+    levels.fine = new Set([near, left]);
+    Object.assign(h.packs, { solveNeed: () => new Set(all), allOpen: (need: Set<string>) => [...need].every((id) => h.packs.opened.has(id)) });
+    const solved = async (localHeld: boolean) => {
+      const row = (r: number) => [r, 10, 5, 1, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0];
+      for (let r = 0; r <= ROUNDS; r++) for (const q of DAY) result(q, { summary: row(r), citySummary: Object.fromEntries(all.map((id) => [id, row(r)])) });
+      h.solver.receive(0, { kind: "done", version: h.version, memBytes: 5, localHeld } as unknown as FromDemand);
+      await settled();
+    };
+    h.solver.dispatch(network(), 0);
+    await solved(false);
+    const pub = h.pub as unknown as { localAt: number; refreshTimer: unknown; refreshNow(): void };
+    assert(p.asked() === 1 && !demandUpdating.peek(), "the first solve is over");
+    levels.fine = new Set([near]);
+    const check = () => { (levels as unknown as { lodApply(): void }).lodApply(); h.solver.flush(); };
+    /** the zones opened again are open in every worker */
+    const open = () => { for (const id of reopened) { h.packs.opened.add(id); levels.releveling.delete(id as typeof near); } h.solver.flush(); };
+    return { ...p, levels, reopened, solved, pub, check, open };
+  };
+  {
+    const { h, levels, reopened, check, open, asked, solves } = await waiting();
+    check();
+    assert(!reopened.length && asked() === 1 && levels.leaving().join() === left, "a city left alone waits and sends nothing by itself");
+    assert(levels.openLevel(left) === LOD_FINE, "sent to the workers again meanwhile, it stays fine");
+    Object.defineProperty(navigator, "deviceMemory", { value: 1e-9, configurable: true });
+    check();
+    delete (navigator as { deviceMemory?: number }).deviceMemory;
+    assert(reopened.join() === left && !h.packs.opened.has(left), "over the budget it goes at once");
+    open();
+    assert(asked() === 2 && !solves[1].refresh && demandUpdating.peek(), "with an ordinary solve");
+  }
+  {
+    const { h, pub, levels, reopened, check, open, solved, asked, solves } = await waiting();
+    check();
+    h.solver.dispatch(network(2), 0);
+    pub.localAt = 0;
+    await solved(false);
+    assert(pub.refreshTimer && pub.localAt > 0, "a whole solve with a city waiting owes a refresh, 2 minutes from its end");
+    pub.refreshNow();
+    assert(asked() === 2 && reopened.join() === left, "the city opens again first: a solve now would leave it out");
+    h.solver.flush();
+    assert(asked() === 2, "nothing goes until it is open");
+    open();
+    assert(asked() === 3 && !!solves[2].refresh && !demandUpdating.peek(), "then one solve goes, quietly");
+    assert(h.cur!.cities.includes(left) && h.cur!.coarse!.includes(left), "with the city in it, coarse");
+    pub.refreshTimer = 0;
+    await solved(false);
+    h.solver.flush();
+    assert(asked() === 3 && !levels.leaving().length && !pub.refreshTimer, "and none after it");
+  }
+  {
+    const { pub, open, asked, solves, h, solved } = await waiting();
+    h.solver.dispatch(network(2), 0);
+    await solved(false);
+    pub.refreshNow();
+    clockAt.startClock(0);
+    clockAt.clock.setRunning(false);
+    setDisplay("recalcWhilePaused", false);
+    open();
+    pub.refreshNow();
+    assert(asked() === 2, "paused while it opens, nothing goes");
+    clockAt.clock.setRunning(true);
+    pub.refreshNow();
+    assert(asked() === 3 && !!solves[2].refresh, "until the game runs");
+    setDisplay("recalcWhilePaused", true);
+  }
+  {
+    const { pub, levels, check, open, asked, solves, h, solved } = await waiting();
+    h.solver.dispatch(network(2), 0);
+    await solved(false);
+    pub.refreshNow();
+    levels.fine.add(other);
+    check();
+    open();
+    assert(asked() === 3 && !solves[2].refresh && demandUpdating.peek(), "with another city gone fine meanwhile, an ordinary solve goes");
+  }
+  {
+    const { pub, levels, check, open, asked, solves, h, solved } = await waiting();
+    h.solver.dispatch(network(2), 0);
+    await solved(false);
+    pub.refreshNow();
+    levels.fine.add(left);
+    levels.levelPosted.set(left, LOD_FINE); // (looked at again before its pack was sent)
+    open();
+    assert(asked() === 2, "looked at again while it opens, it needs no solve");
+    setDisplay("coarseDemand", true);
+    check();
+    open();
+    assert(asked() === 3 && !solves[2].refresh && demandUpdating.peek(), "and that refresh is over: the player's less detail is an ordinary solve");
+    setDisplay("coarseDemand", false);
+  }
+  {
+    const { pub, levels, asked, solves, h, solved } = await waiting();
+    levels.fine.add(left);
+    h.solver.dispatch(network(2), 0);
+    pub.localAt = 0;
+    await solved(true);
+    assert(pub.localAt > 0 && pub.refreshTimer, "an edit ending at its local result starts the 2 minutes at its end");
+    pub.refreshNow();
+    assert(asked() === 3 && !!solves[2].refresh, "and its refresh goes with no city waiting");
+  }
+}
+
+// an edit held behind a whole solve: its zone in view is refined aside once edits have been quiet for a second
+{
+  const { DemandAside } = await import("./demandAside");
+  const { activeCity } = await import("../game/cities");
+  activeCity.value = zone;
+  /** a page with an edit of the zone in view held behind an edit's solve that `plan` clusters go locally in */
+  const held = (plan: number) => {
+    const { h } = page(true), asides = new DemandAside(h as unknown as DemandClient);
+    const starts: number[] = [];
+    (asides as unknown as { startFocus(): void }).startFocus = () => void starts.push(performance.now());
+    asides.focusSoon = none;
+    (h as { asides: unknown }).asides = asides;
+    Object.assign(h.levels, { lod: "auto", edited: new Map([[zone, Date.now() + 1000]]), levelFor: () => LOD_FINE });
+    h.packs.opened.add(zone);
+    h.solver.dispatch(network(), 0);
+    Object.assign(h.packs, { solveNeed: () => new Set([zone]) });
+    Object.assign(h.cur!, { barrier: false, localPlans: [plan] });
+    /** an edit made `ago` ms ago */
+    const edit = (ago: number) => {
+      h.pub.editAt = performance.now() - ago;
+      h.waiting = { svc: network(2), arrivedAt: performance.now() };
+      h.solver.flush();
+    };
+    return { h, asides, starts, edit };
+  };
+  const after = (ms: number) => new Promise((r) => setTimeout(r, ms));
+  const { h, asides, starts, edit } = held(0);
+  edit(800);
+  assert(h.waiting && h.solver.firm() && !starts.length, "the edit waits, and nothing starts at once");
+  asides.refineAside();
+  assert(!starts.length, "nor when the zone's level is looked at meanwhile");
+  await after(100);
+  edit(700);
+  await after(200);
+  assert(!starts.length, "a second edit starts the second again");
+  await after(300);
+  assert(starts.length === 1 && starts[0] >= h.pub.editAt + 1000, "then the zone is asked for once, a second after the last edit");
+  const quick = held(1);
+  quick.edit(900);
+  await after(250);
+  assert(quick.h.waiting && quick.h.solver.firm() && !quick.starts.length, "an edit that will go at the solve's local result asks for none");
+  const loaded = held(0);
+  loaded.edit(800);
+  loaded.asides.endFocus(); // (as a new game does)
+  delete (loaded.asides as { focusSoon?: unknown }).focusSoon;
+  Object.assign(loaded.asides, { focusTarget: () => zone });
+  loaded.asides.focusSoon();
+  assert(loaded.starts.length === 1, "a new game's zone in view does not wait for the last game's edit to be quiet");
+  await after(300);
+  assert(loaded.starts.length === 1, "and that edit asks for nothing any more");
+}
+
+// the first game opened in a tab is on the map from its own state, its figures still to come; for a later one the page still
+// holds the last game's, so the map waits for its figures (T-7914)
+{
+  const { choosing, gameLoadSeq, gameStateIn, holdForGameLoad, loadComplete, mapBlank, startGameWait, takeGameLoadHold, viewFiguresIn } = await import("../game/loading");
+  holdForGameLoad(); // (as a page starts: held, no game picked yet)
+  gameLoadSeq.value = 0;
+  startGameWait("a");
+  holdForGameLoad("a");
+  assert(!choosing.peek() && mapBlank.peek(), "nothing shows before the first game's state");
+  gameStateIn();
+  assert(!mapBlank.peek(), "the first game shows from its state, without figures");
+  takeGameLoadHold();
+  loadComplete();
+  holdForGameLoad("a", true);
+  gameStateIn();
+  assert(!mapBlank.peek(), "the same game loaded again stays on the map");
+  takeGameLoadHold();
+  loadComplete();
+  holdForGameLoad("b");
+  gameStateIn();
+  assert(mapBlank.peek(), "a second game stays off the map while its figures are not in");
+  viewFiguresIn();
+  assert(!mapBlank.peek(), "and shows with them");
 }
 
 console.log("demandKept.test.ts: ok");

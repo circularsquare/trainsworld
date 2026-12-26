@@ -95,6 +95,16 @@ pub(super) struct Ahead {
     pub rows: Vec<f64>,
 }
 
+/// T-4299: the edges re-priced outside an edit (a road tile, water, terrain) named to both readers: the rows (an
+/// edge's row holds its price; T-4291 named none of them) and the kept money.
+pub(super) fn drain_priced_into(net: &mut Network, touched: &mut Touched, kept: &mut kept::Kept) {
+    let p = net.take_priced();
+    if !p.is_empty() {
+        touched.note_edges(&p);
+        kept.note_records(&p, &[]);
+    }
+}
+
 impl TrackApi {
     /// T-4113: a line's stamp: everything the clock worker reads of its row, phase tables and drawn rows
     /// (workers/stateRows.ts `heavy`, its own calls, `line_phases`, `line_polylines_of` — the worker's kept rows), so equal stamps are equal rows.
@@ -109,25 +119,27 @@ impl TrackApi {
         for k in 0..outer.len() as u32 {
             s!(self.line_group_outer_name(l, k), self.line_group_outer_symbol(l, k), self.line_group_outer_colour(l, k));
         }
-        s!(outer, self.back_stamp(l), self.line_back_stops(l), self.line_exact_asymmetric(l), self.line_back_run_stops(l), self.stop_times(l, 0, 0), self.stop_times(l, 0, 1), self.stop_times(l, 0, 2),
+        s!(outer, self.line_back_stops(l), self.line_exact_asymmetric(l), self.line_back_run_stops(l), self.stop_times(l, 0, 0), self.stop_times(l, 0, 1), self.stop_times(l, 0, 2),
             self.line_stop_s(l, 0), self.line_stop_s(l, 1), self.line_stretch_speeds(l), self.line_water_m(l), self.passed_stations(l), self.line_reversals(l),
             self.line_end_turns(l), self.line_stop_ways(l), self.line_stop_runs(l), self.line_one_stops(l), self.line_stop_only(l), self.line_exact(l), self.line_visits(l), self.line_auto(l),
             self.line_fast(l), self.line_tram(l), self.line_loop(l), self.line_one_way(l), self.line_limit(l),
             self.line_fare_dist(l), self.line_weekend(l), self.line_tph_rest(l), self.line_shift(l), self.line_period_count(l), self.line_periods_own(l),
             self.line_tph_by_period(l), self.line_hours(l), self.line_hours_own(l), self.line_row_headways(l), self.line_rows(l), self.line_row_trains(l),
             self.line_row_weekend(l));
+        // Either run can still use the old track while the edited spines are already drawn.
+        if let Some(ls) = self.svc_geom(l).filter(|x| !x.is_bus()) {
+            s!(ls.one_way);
+            for run in &ls.runs[..ls.live_runs()] {
+                s!(run.segs.len());
+                for seg in &run.segs { s!(seg.raw()); }
+            }
+        } else {
+            s!(self.line_back_path(l));
+        }
         let rows = self.line_polylines_of(&[l]);
         s!(rows);
         self.stamp_phases(l, &mut h);
         (h.0, rows)
-    }
-
-    /// The return rows follow the trains still drawn, even when the edited route has a new way back.
-    fn back_stamp(&self, l: u32) -> Vec<u32> {
-        match self.svc_geom(l).filter(|x| !x.is_bus()) {
-            Some(ls) => std::iter::once(ls.one_way as u32).chain(ls.runs[1].segs.iter().map(|x| x.raw())).collect(),
-            None => self.line_back_path(l),
-        }
     }
 
     /// T-4299: `line_phases` into the stamp as it reads them (f32), from the profiles in place: the copy was most of a
@@ -145,7 +157,7 @@ impl TrackApi {
             for k in 0..SLOTS {
                 one(&ls.runs[r].prof[k]);
                 if self.w.net.slot_worked(k) {
-                    for x in ls.runs[r].vars[k].iter().take(crate::track::timing::PROFILE_VARS - 1) {
+                    for x in ls.runs[r].vars[k].iter() {
                         one(&x.prof);
                     }
                 }
@@ -216,11 +228,7 @@ impl TrackApi {
     /// T-4299: the edges re-priced outside an edit (a road tile, water, terrain) named to both readers: the rows (an
     /// edge's row holds its price; T-4291 named none of them) and the kept money.
     pub(super) fn drain_priced(&mut self) {
-        let p = self.w.net.take_priced();
-        if !p.is_empty() {
-            self.touched.note_edges(&p);
-            self.kept.note_records(&p, &[]);
-        }
+        drain_priced_into(&mut self.w.net, &mut self.touched, &mut self.kept);
     }
 
     /// T-4299: the kept money (`wasm/kept.rs`) brought up to the model.
@@ -230,9 +238,7 @@ impl TrackApi {
 
     /// `kept_now` with every line's money numbers compared too (`Kept::refresh`'s `full`).
     pub(super) fn kept_with(&mut self, full: bool) {
-        self.drain_priced();
-        let noted = self.w.svc.take_kept();
-        self.kept.refresh(&self.w, &self.run_factor, noted, full);
+        self.kept.sync(&mut self.touched, &mut self.w, full);
     }
 
     /// a live train line's stamp; none for a bus or ferry line (whose rows read more) or a line gone
@@ -320,12 +326,22 @@ impl TrackApi {
         self.kept.peek_flag_nodes()
     }
 
-    /// T-4299: per live node among `ids`, 11 numbers: id, off, named, unbound, one track (0, 1, 2), one platform, fare zone,
-    /// upgrades, upgrade upkeep a game day US$M, complex, distance group.
+    /// T-4299: per live node among `ids`, 13 numbers: id, off, named, unbound, one track (0, 1, 2), one platform, fare zone,
+    /// upgrades, upgrade upkeep a game day US$M, complex, distance group, next track left and right (`station_besides`).
     pub fn node_flags_of(&mut self, ids: &[u32]) -> Vec<f64> {
         self.kept_now();
         let n = &self.w.net;
-        ids.iter().filter(|&&v| n.node_ok(v)).flat_map(|&v| std::iter::once(v as f64).chain(super::kept::node_flags(n, v).map(|x| x as f64)).chain([self.kept.up_of(v)]).chain(self.kept.groups.get(&v).map_or([v, v], |g| [g[0], g[1]]).map(f64::from))).collect()
+        ids.iter().filter(|&&v| n.node_ok(v)).flat_map(|&v| {
+            let (flags, beside) = self.kept.node_flags_kept(v);
+            std::iter::once(v as f64).chain(flags.map(f64::from)).chain([self.kept.up_of(v)]).chain(self.kept.groups.get(&v).map_or([v, v], |g| [g[0], g[1]]).map(f64::from)).chain(beside)
+        }).collect()
+    }
+
+    /// T-7894: per station with a track of another piece all along its platforms: id, that track's offset left and right
+    /// of the station's piece (`station_slot_offs`'s frame, m; NaN for none).
+    pub fn station_besides(&mut self) -> Vec<f64> {
+        self.kept_now();
+        self.kept.besides()
     }
 
     /// T-4214: `take_touched` without taking: what the edits since the last take touched, for the page's clickable map

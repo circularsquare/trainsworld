@@ -637,7 +637,7 @@ fn met_old_joins(before: &Network, net: &Network) -> std::collections::HashMap<(
         let find = |id| ends.iter().find(|x| x.at.id == id && net.edge_tracks[x.edge as usize] >= 2);
         for &(a, b) in net.conns_at(n) {
             let (Some(ea), Some(eb)) = (find(a), find(b)) else { continue };
-            if (net.end_pos_m(n, ea) - net.end_pos_m(n, eb)).abs() > LEAD_M {
+            if (net.end_pos_m(n, ea).node_left_m() - net.end_pos_m(n, eb).node_left_m()).abs() > LEAD_M {
                 continue;
             }
             let key_of = |edge: u32, slot: usize| net.edge_recs[edge as usize].recs()[slot].key;
@@ -646,7 +646,7 @@ fn met_old_joins(before: &Network, net: &Network) -> std::collections::HashMap<(
                 x.edge == edge && x.w == w && before.edge_recs[edge as usize].recs()[x.slot].key == key
             });
             if let (Some(sa), Some(sb)) = (before_end(ea.edge, ea.w, ka), before_end(eb.edge, eb.w, kb)) {
-                if (before.end_pos_m(n, sa) - before.end_pos_m(n, sb)).abs() > LEAD_M {
+                if (before.end_pos_m(n, sa).node_left_m() - before.end_pos_m(n, sb).node_left_m()).abs() > LEAD_M {
                     for (e, w, k) in [(ea.edge, ea.w, ka), (eb.edge, eb.w, kb)] {
                         if eases_of(net, e, k) != eases_of(before, e, k) {
                             let ws = met.entry((e, k)).or_default();
@@ -727,9 +727,9 @@ fn t6518_held_saves_keep_station_pushes() {
             // The extension must take the ramp even when the station piece comes first.
             for key in [0, 1] {
                 let station = saved.rail(441, key);
-                let want = station.stored_at(station.len());
+                let want = station.stored_at(station.len()).own_line_m();
                 for (e, s) in [(441, world.net.edge_len[441]), (442, 0.0)] {
-                    let got = world.net.track_off_at(e, key, s);
+                    let got = world.net.track_off_at(e, key, s).own_line_m();
                     assert!((got - want).abs() < 1e-3, "{name} piece {e} key {key}: {got} m instead of {want} m");
                 }
             }
@@ -849,7 +849,7 @@ fn t6592_real_saves_two_track_strokes() {
                     if end - start > SAME_S && !window(q) && neighbouring_tracks(net, e, r[4] as u8, q[4] as u8, (start + end) / 2.0) {
                         let rail_of = |key: u8| net.piece_tracks(e).find(|&t| net.track(t).key == key).map(|t| net.track_rail(t));
                         let fits = rail_of(r[4] as u8).zip(rail_of(q[4] as u8)).is_none_or(|(ra, rb)| {
-                            mid_chainages(&ra, &rb, start, end).iter().all(|&s| (ra.off_at(s) - rb.off_at(s)).abs() <= PAIR_COVER_M)
+                            mid_chainages(&ra, &rb, start, end).iter().all(|&s| (ra.off_at(s).own_line_m() - rb.off_at(s).own_line_m()).abs() <= PAIR_COVER_M)
                         });
                         if fits {
                             mismatches += 1;
@@ -884,14 +884,14 @@ fn t6592_real_saves_two_track_strokes() {
                         let mid = (start + end) * 0.5;
                         let s_mid = h.to_single(mid, e_len, chain_len);
                         let s_off = {
-                            let raw = net.track_off_at(se, r[4] as u8, s_mid);
+                            let raw = net.track_off_at(se, r[4] as u8, s_mid).own_line_m();
                             if h.same_dir { raw } else { -raw }
                         };
-                        let h_off = net.track_off_at(h.piece, q[4] as u8, mid);
+                        let h_off = net.track_off_at(h.piece, q[4] as u8, mid).own_line_m();
                         let (lo, hi) = (s_off.min(h_off), s_off.max(h_off));
                         let neighbour = !net.piece_tracks(h.piece).any(|t| {
                             let k = net.track(t).key;
-                            k != q[4] as u8 && { let z = net.track_off_at(h.piece, k, mid); lo < z && z < hi }
+                            k != q[4] as u8 && { let z = net.track_off_at(h.piece, k, mid).own_line_m(); lo < z && z < hi }
                         });
                         if !neighbour {
                             continue;
@@ -1105,7 +1105,7 @@ fn t6098_bastioni_last_stop_round_trips() {
                     let end_s = if tag == "p" { if r[5] == 0.0 { r[7] } else { r[6] } } else { if r[5] == 0.0 { r[6] } else { r[7] } };
                     let t = net.piece_tracks(e).find(|&t| net.track(t).key == key);
                     let own = t.map(|t| net.track(t).off);
-                    let drawn = net.track_off_at(e, key, end_s);
+                    let drawn = net.track_off_at(e, key, end_s).own_line_m();
                     format!("{tag}: run={} br={} entry={} piece={e} (a={},b={},len={len:.1},tracks={}) key={key} dir={} win=[{:.2},{:.2}] moved={} t={t:?} own={own:?} track_off_at({end_s:.2})={drawn:.2} eases={:?}", r[1], r[13], r[2], net.edge_a[e as usize], net.edge_b[e as usize], net.edge_tracks[e as usize], r[5], r[6], r[7], r[8] as u32 & 3, net.edge_recs[e as usize].eases())
                 };
                 eprintln!("T6098 {label} GAP {gap:.3} m at line {} node {node}:", p[0]);
@@ -1462,16 +1462,112 @@ fn t7118_her_warsaw_joints_heal_on_load() {
         assert!(missing.pairs.iter().any(|&(n, _)| n == node), "unhealed load finds n{node}: {:?}", missing.pairs);
         assert!(skipped.w.net.track_on(ea, end, slot).is_none(), "n{node} e{ea} slot {slot} stays cut when heal is skipped");
     }
+    // T-7847: line 6 has a detour, and only the healed joints give `relay_detours` a shorter way for it.
+    let trip_m = [&healed, &skipped].map(|a| a.stored_trip(6).1);
+    assert!(!healed.line_broken(6) && !skipped.line_broken(6), "line 6 runs in both loads");
+    assert!(trip_m[0] < 80_000.0 && trip_m[1] > 94_000.0, "line 6's round trip, healed and not: {trip_m:?} m");
     for l in 0..healed.w.net.line_count() as u32 {
-        if healed.w.net.line_ok(l) {
+        if healed.w.net.line_ok(l) && l != 6 {
             assert_eq!(healed.w.net.line_path(l), skipped.w.net.line_path(l), "line {l} path unchanged");
             assert_eq!(healed.w.net.back_path(l), skipped.w.net.back_path(l), "line {l} back path unchanged");
         }
     }
 }
 
+/// Joins cut by deleting the track beside them (saves below `CUT_JOINED_LEVEL`): single pieces alone at a node are
+/// joined again, and a line the cut broke runs again; one already running by another way keeps it.
+fn cut_singles_join_on_load() {
+    use crate::track::compile::{WAY_AB, WAY_BA};
+    use crate::track::save::CUT_JOINED_LEVEL;
+    use crate::track::tracks::Join;
+    use crate::track::wasm::test_util::{api_rich_side, at_node, ends, tool_station};
+    let mut a = api_rich_side(true);
+    auto_off(&mut a);
+    // a straight run of singles, each row apart from the others
+    let run = |a: &mut TrackApi, y: f64, xs: &[f64]| -> Vec<u32> {
+        assert_eq!(a.add_route(&ends(free(xs[0], y), free(xs[1], y)), &[], 1, false), 0, "{}", a.issues());
+        for k in 2..xs.len() {
+            let from = node_near(a, xs[k - 1], y);
+            assert_eq!(a.add_route(&ends(at_node(a, from), free(xs[k], y)), &[], 1, false), 0, "{}", a.issues());
+        }
+        xs.iter().map(|&x| node_near(a, x, y)).collect()
+    };
+    // W - p - m - q - E, and a way round from p to q: m is the joint the running line can do without
+    let main = run(&mut a, 0.0, &[0.0, 1000.0, 2000.0, 3000.0, 4000.0]);
+    assert_eq!(a.add_route(&ends(at_node(&a, main[1]), free(2000.0, 150.0)), &[], 1, false), 0, "{}", a.issues());
+    let top = node_near(&a, 2000.0, 150.0);
+    assert_eq!(a.add_route(&ends(at_node(&a, top), at_node(&a, main[3])), &[], 1, false), 0, "{}", a.issues());
+    let loose = run(&mut a, 1000.0, &[0.0, 500.0, 1000.0]);
+    let opposed = run(&mut a, 2000.0, &[0.0, 500.0, 1000.0]);
+    let wide = run(&mut a, 3000.0, &[0.0, 500.0]);
+    assert_eq!(a.add_route(&ends(at_node(&a, wide[1]), free(1000.0, 3000.0)), &[], 2, false), 0, "{}", a.issues());
+    let led = run(&mut a, 4000.0, &[500.0, 1000.0, 1500.0]);
+    assert_eq!(a.add_route(&ends(free(0.0, 4000.0), at_node(&a, led[0])), &[], 2, false), 0, "{}", a.issues());
+
+    let stops = [tool_station(&mut a, main[0], 200, "W"), tool_station(&mut a, main[4], 200, "E")];
+    let line = |a: &mut TrackApi, name: &str| {
+        let l = a.new_line_id();
+        assert_eq!(a.set_line_with_trains(l, &stops, 4, 2, 0, 30.0, 180.0, 0, 0, name.into()), 0, "{}", a.issues());
+        l
+    };
+    let direct = line(&mut a, "direct");
+    assert_eq!(a.construct_all(), 0, "{}", a.issues());
+
+    // cut before the ways are set: a way set on a joined run takes the whole run
+    a.w.net.set_conns(opposed[1], vec![]);
+    for (x, way) in [(0.0, WAY_BA), (1000.0, WAY_AB)] {
+        let e = a.w.net.node_ports[node_near(&a, x, 2000.0) as usize].ends()[0] >> 1;
+        assert_eq!(a.set_tracks_way(&[e], &[0], &[way]), 0, "{}", a.issues());
+    }
+    let joints = [main[2], loose[1], opposed[1], wide[1], led[1]];
+    // (these cuts come last: an edit would route the broken line round)
+    for n in [main[2], loose[1], wide[1], led[1]] {
+        a.w.net.set_conns(n, vec![]);
+    }
+    let c = a.w.net.node_ports[loose[1] as usize].ends()[0];
+    a.w.net.edge_recs[(c >> 1) as usize].recs_mut()[0].join[(c & 1) as usize] = Join::Loose;
+    // `one_way` has no way set and runs one way only because it is linked to one track of the double before it; the
+    // single past the joint is set both ways
+    let at_double = a.w.net.node_ends(led[0]);
+    let single = at_double.iter().find(|x| a.w.net.edge_tracks[x.edge as usize] == 1).unwrap();
+    let from = at_double.iter().find(|x| x.edge != single.edge && a.w.net.slot_way(x.edge, x.slot) == if x.w == 1 { WAY_AB } else { WAY_BA }).unwrap();
+    let (one_way, one_way_w, link) = (single.edge, single.w, (single.at.id.min(from.at.id), single.at.id.max(from.at.id)));
+    let both_ways = a.w.net.node_ports[led[2] as usize].ends()[0] >> 1;
+    a.w.net.set_conns(led[0], vec![link]);
+    a.w.net.edge_recs[one_way as usize].recs_mut()[0].join[one_way_w] = Join::Link;
+    a.w.net.edge_recs[both_ways as usize].set_way(3);
+    let t = a.w.net.take_touch();
+    a.w.net.derive(&t);
+    assert!(a.w.net.check_line(direct).is_err(), "the cut breaks the direct line");
+    let round = line(&mut a, "round");
+    let raw = a.save();
+
+    let open = |level: u32| {
+        let mut b = api_rich_side(true);
+        b.set_load_level(level);
+        assert!(b.load(&raw), "{}", b.issues());
+        b
+    };
+    let old = open(CUT_JOINED_LEVEL - 1);
+    let joined = |b: &TrackApi| joints.map(|n| !b.w.net.conns_at(n).is_empty());
+    assert_eq!(joined(&old), [true, false, false, false, false]);
+    assert_eq!([one_way, both_ways].map(|e| (old.w.net.oneway_of(e), old.w.net.edge_way(e) != 0)), [(0, true), (3, false)]);
+    assert!(old.w.net.check_line(direct).is_ok(), "{}", old.issues());
+    let new = open(CUT_JOINED_LEVEL);
+    // (against the same load without the joins: any load can rename a station's track, and the path with it)
+    assert_eq!(old.w.net.line_path(round), new.w.net.line_path(round), "a running line keeps its way");
+    let pieces = |b: &TrackApi, l: u32| b.w.net.line_path(l).iter().map(|&p| crate::track::net::path_edge(p)).collect::<Vec<_>>();
+    let (via_joint, round_now) = (pieces(&old, direct), pieces(&old, round));
+    let beside_joint: Vec<u32> = old.w.net.node_ports[main[2] as usize].ends().iter().map(|&c| c >> 1).collect();
+    let passes = |path: &[u32]| beside_joint.iter().all(|e| path.contains(e));
+    assert!(passes(&via_joint) && !passes(&round_now), "only the mended line takes the joint: {via_joint:?}, the way round {round_now:?}");
+    assert_eq!(joined(&new), [false; 5]);
+    assert!(new.w.net.check_line(direct).is_err());
+}
+
 #[test]
 fn t7209_her_legionowo_split_joins_on_load() {
+    cut_singles_join_on_load();
     let Some((level, raw)) = load_fixture_save("t7209-warsaw-day-378.save") else { return };
     let mut healed = TrackApi::new(21.0, 52.23, true);
     healed.set_load_level(level);
@@ -1815,7 +1911,7 @@ fn t7350b_singapore_split_lines_run() {
         assert!(!a.line_broken(l), "L{l} must run (issue={})", a.line_issue(l));
         assert!(a.w.net.check_line(l).is_ok(), "L{l} check_line failed: {}", a.line_issue(l));
         assert_eq!(a.line_stops(l).len(), stops, "L{l} stop count");
-        let len = info.chunks_exact(25).find(|r| r[0] as u32 == l).map_or(0.0, |r| r[9]);
+        let len = info.chunks_exact(LINE_INFO_STRIDE).find(|r| r[0] as u32 == l).map_or(0.0, |r| r[9]);
         assert!((len - want_len).abs() <= 50.0, "L{l} route length {len:.0} m vs pre-T-7286 {want_len:.0} m");
     }
 
@@ -1886,7 +1982,7 @@ fn t7350b_singapore_split_lines_run() {
     let b_info = b.lines_info();
     for &(l, stops, want_len) in expected {
         assert_eq!(b.line_stops(l).len(), stops, "beta L{l} stop count");
-        let len = b_info.chunks_exact(25).find(|r| r[0] as u32 == l).map_or(0.0, |r| r[9]);
+        let len = b_info.chunks_exact(LINE_INFO_STRIDE).find(|r| r[0] as u32 == l).map_or(0.0, |r| r[9]);
         assert!((len - want_len).abs() <= 50.0, "beta L{l} route length {len:.0} m vs 0.4 {want_len:.0} m");
     }
     let after_singles: usize = (0..b.w.net.edge_count() as u32)

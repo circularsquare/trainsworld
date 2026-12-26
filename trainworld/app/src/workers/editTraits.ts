@@ -16,9 +16,10 @@ export interface Traits {
   /** Sets the Simple schedule of the line it names: nothing on an Exact line, which keeps that schedule for going back
    * (clockEdits `apply`) */
   simple?: true;
-  /** Changes only what a station or line is called (asked before it is applied): no train's run changes, and the network
-   * drawn has no names. "when": by the op's content (clockDemand `nameOnly`) */
+  /** Rows and the edit word cover the change without rebuilding the network. "when": by content (clockDemand `nameOnly`) */
   nameOnly?: true | "when";
+  /** The panel can answer from the same patch as a map click. */
+  patchFirst?: true;
   /** Its panel and list entries are all in the rows: they go before the full state, and the answer with them (T-4147) */
   rowsFirst?: true;
   /** Turnbacks may leave blueprint crossovers to finalize outside Edit stops. The panel can answer from rows alone. */
@@ -39,6 +40,7 @@ export interface Traits {
   history?: "off" | "drawn";
   /** What an edit refused for money would have paid for (game/world.ts) */
   buys?: "trains" | "construction";
+  constructionNotice?: boolean;
   /** What demand reads of it, for the page's "calculating" marks (game/editCap.ts): "neutral" changes nothing it reads, "wide"
    * shows on no running line's stops, trains, cars or times (T-2622) */
   demand?: "neutral" | "wide";
@@ -54,6 +56,7 @@ const SIMPLE: Traits = { ...SERVICE, ...TRAINS, simple: true };
 const LINE_STOPS: Traits = { ...TRAINS, lineStops: true };
 const STOP: Traits = { ...LINE_STOPS, replayable: true };
 const BUILD: Traits = { buys: "construction" };
+const CONSTRUCT: Traits = { ...BUILD, snapshot: "paid", constructionNotice: true };
 const NAME: Traits = { nameOnly: true };
 const LINE_ROWS: Traits = { rowsFirst: true };
 
@@ -65,9 +68,8 @@ export const TRAITS: Record<OpName, Traits> = {
   moveNode: { replayable: true },
   addPoint: { replayable: true },
   moveNodes: { replayable: true },
-  edgesLevel: {},
+  edgesLevel: { patchFirst: true },
   edgesKind: {},
-  edgesTracks: {},
   rebuild: BUILD,
   removePieces: { replayable: true },
   pasteClip: {},
@@ -94,11 +96,11 @@ export const TRAITS: Record<OpName, Traits> = {
   unbindAll: {},
   stationTracks: {},
   stationWay: {},
-  platformEdges: {},
+  platformEdges: { patchFirst: true },
   upgradeLegacyStation: {},
   upgradeAllLegacyStations: {},
   removeStation: { replayable: true },
-  construct: { ...BUILD, snapshot: "paid" },
+  construct: CONSTRUCT,
   // buses and ferries
   addBusLine: {},
   busRoute: {},
@@ -110,12 +112,12 @@ export const TRAITS: Record<OpName, Traits> = {
   addFerryLine: {},
   ferryRoute: {},
   ferryBoat: { snapshot: true },
-  constructAll: { ...BUILD, snapshot: "paid" },
-  constructMoveGroup: { ...BUILD, snapshot: "paid" },
+  constructAll: CONSTRUCT,
+  constructMoveGroup: CONSTRUCT,
   discardMoveGroup: { replayable: true },
   movePlanOff: {},
   blueprintOff: {},
-  constructLine: { ...BUILD, snapshot: "paid" },
+  constructLine: CONSTRUCT,
   // lines
   // (one with stops answers with its rows too: the line tool it opens reads the line from the world, not the patch)
   addLine: { nameOnly: "when", ...LINE_ROWS },
@@ -124,7 +126,7 @@ export const TRAITS: Record<OpName, Traits> = {
   oneWayStop: LINE_STOPS,
   lineVia: LINE_STOPS,
   dropVia: LINE_STOPS,
-  moveVia: TRAINS,
+  moveVia: LINE_STOPS,
   platformStop: LINE_STOPS,
   toggleStop: STOP,
   toggleStops: { ...TRAINS, replayable: true },
@@ -157,15 +159,16 @@ export const TRAITS: Record<OpName, Traits> = {
   autoSpace: { ...SERVICE, simple: true },
   setDailyMode: { ...SERVICE, ...TRAINS },
   setDailyCount: { ...SERVICE, ...TRAINS },
+  stepDailyCount: { ...SERVICE, ...TRAINS },
   addDailyTrain: { ...SERVICE, ...TRAINS },
   removeDailyTrain: { ...SERVICE, ...TRAINS },
   moveDailyTrain: { ...SERVICE, ...TRAINS },
   setDailyWeekendSame: { ...SERVICE, ...TRAINS },
-  lineLook: { nameOnly: "when", rowsFirst: true, demand: "neutral" },
+  lineLook: { ...NAME, demand: "neutral" },
   removeLine: { demand: "wide" },
   lineCars: { ...LINE_ROWS, ...TRAINS },
   lineFast: LINE_ROWS,
-  lineOneWay: LINE_ROWS,
+  lineOneWay: { ...LINE_ROWS, lineStops: true },
   lineLimit: LINE_ROWS,
   lineFareDist: { ...LINE_ROWS, snapshot: true, demand: "wide" },
   groupMembers: { ...LINE_ROWS, demand: "neutral" },

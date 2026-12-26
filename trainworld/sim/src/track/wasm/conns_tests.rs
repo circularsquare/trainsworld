@@ -1,6 +1,7 @@
 use super::trackpaths_tests::{api, at_node, ends, free, lay_auto, node_near};
 use crate::track::wasm::test_util::scenes::{chain, piece_between as piece, Chain};
 use super::*;
+use crate::track::wasm::lines::HopWay;
 use crate::track::compile::{WAY_AB, WAY_BA};
 use crate::track::wasm::test_util::{api_rich, api_rich_side, tool_station};
 
@@ -208,20 +209,62 @@ fn t4993_tracks_drawn_off_a_doubles_end() {
     }
 }
 
-/// T-5186: bare drawn 4-track bundles default to W,W,E,E (same-direction local/express pairs); merging two double
-/// tracks into a quad track preserves the incoming tracks' directions (side-by-side -> W,E,W,E; inner+outer -> W,W,E,E).
 #[test]
 fn t5186_bare_quad_defaults_wwee_and_double_merges_preserve_directions() {
     for rh in [true, false] {
         let (left_w, right_w) = if rh { (WAY_BA, WAY_AB) } else { (WAY_AB, WAY_BA) };
 
-        // 1. Bare 4-track defaults to [left, left, right, right] with partners 0-3 and 1-2.
         let mut a = api_rich_side(rh);
+        assert_eq!(a.add_route(&ends(free(0.0, 1000.0), free(3000.0, 1000.0)), &[], 4, false), 0);
+        let alt = a.route_pieces[0];
+        let abab = [left_w, right_w, left_w, right_w];
+        let aabb = [left_w, left_w, right_w, right_w];
+        assert_eq!(a.w.net.slot_ways(alt), abab);
+        let recs = a.w.net.edge_recs[alt as usize].recs();
+        assert!(recs.iter().all(|r| !r.set));
+        assert_eq!(recs.iter().map(|r| r.partner).collect::<Vec<_>>(), [Some(1), Some(0), Some(3), Some(2)]);
+        assert_eq!(a.set_tracks_way(&[alt], &[1], &[left_w]), 0);
+        assert_eq!(a.set_tracks_way(&[alt], &[1], &[0]), 0);
+        assert_eq!(a.w.net.slot_ways(alt), abab);
+        assert!(!a.w.net.edge_recs[alt as usize].recs()[1].set);
+
+        a.set_quad_by_direction(true);
         assert_eq!(a.add_route(&ends(free(0.0, 0.0), free(3000.0, 0.0)), &[], 4, false), 0, "{}", a.issues());
         let q = piece(&a, node_near(&a, 0.0, 0.0), node_near(&a, 3000.0, 0.0));
         assert_eq!(a.w.net.slot_ways(q), vec![left_w, left_w, right_w, right_w], "rh {rh}: bare 4-track default");
         let partners: Vec<Option<u8>> = a.w.net.edge_recs[q as usize].recs().iter().map(|r| r.partner).collect();
         assert_eq!(partners, vec![Some(3), Some(2), Some(1), Some(0)], "rh {rh}: partners 0-3 and 1-2");
+
+        a.set_quad_by_direction(false);
+        let end = node_near(&a, 3000.0, 0.0);
+        assert_eq!(a.add_route(&ends(at_node(&a, end), free(6000.0, 0.0)), &[], 4, false), 0);
+        let carried = a.route_pieces[0];
+        assert_eq!(a.w.net.slot_ways(carried), vec![left_w, left_w, right_w, right_w]);
+        a.set_route_ways(&[right_w, 0, 0, 0]);
+        assert_eq!(a.add_route(&ends(free(0.0, 2000.0), free(3000.0, 2000.0)), &[], 4, false), 0);
+        let picked = a.route_pieces[0];
+        assert_eq!(a.w.net.slot_ways(picked), vec![right_w, right_w, left_w, right_w]);
+        assert!(a.w.net.edge_recs[picked as usize].recs()[0].set);
+        let mut loaded = api_rich_side(rh);
+        assert!(loaded.load(&a.save()));
+        for e in [alt, q, carried, picked] {
+            assert_eq!(loaded.w.net.slot_ways(e), a.w.net.slot_ways(e));
+        }
+
+        for (grouped, picks, expected, mates) in [
+            (false, [left_w, 0, 0, right_w], abab, [1, 0, 3, 2]),
+            (true, abab, abab, [1, 0, 3, 2]),
+            (false, aabb, aabb, [3, 2, 1, 0]),
+        ] {
+            let mut api = api_rich_side(rh);
+            api.set_quad_by_direction(grouped);
+            api.set_route_ways(&picks);
+            assert_eq!(api.add_route(&ends(free(0.0, 0.0), free(3000.0, 0.0)), &[], 4, false), 0);
+            let e = api.route_pieces[0];
+            assert_eq!(api.w.net.slot_ways(e), expected);
+            let recs = api.w.net.edge_recs[e as usize].recs();
+            assert_eq!(recs.iter().map(|r| r.partner).collect::<Vec<_>>(), mates.map(Some));
+        }
 
         // 2. Side-by-side merge of two double tracks into a 4-track bundle preserves W,E,W,E (no flat crossings).
         let mut b = api_rich_side(rh);
@@ -240,6 +283,7 @@ fn t5186_bare_quad_defaults_wwee_and_double_merges_preserve_directions() {
 
         // 3. Inner + outer merge of two doubles onto a 4-track end preserves W,W,E,E.
         let mut c = api_rich_side(rh);
+        c.set_quad_by_direction(true);
         assert_eq!(c.add_route(&ends(free(0.0, 0.0), free(3000.0, 0.0)), &[], 4, false), 0, "{}", c.issues());
         let q_io = piece(&c, node_near(&c, 0.0, 0.0), node_near(&c, 3000.0, 0.0));
         let end = node_near(&c, 3000.0, 0.0);
@@ -382,6 +426,26 @@ fn t6150_a_wider_end_meets_a_narrower_one_in_a_fan() {
 /// pairing unchanged, and pairs in lateral order even when the drawn double is wider spaced than the quad.
 #[test]
 fn t6188_t6189_branch_joins_picked_pair_and_copies_its_ways() {
+    // The click points west, but after sliding west past the platform the target
+    // lies east of the junction. Clearance still forces the branch to leave west.
+    let mut a = api_rich_side(true);
+    a.set_quad_by_direction(true);
+    assert_eq!(a.add_route(&ends(free(0.0, 0.0), free(6000.0, 0.0)), &[], 4, false), 0);
+    let host = a.route_pieces[0];
+    assert_eq!(a.add_station_as(3, host, 3000.0, 0.0, 200, "S".into(), draw::TEMPLATE_ISLAND, 4, 3000.0, 0.0), 0, "{}", a.issues());
+    let stroke = ends([2.0, host as f64, 3000.0, 0.0, 0.0], free(2950.0, -2000.0));
+    a.set_route_pick(&[host as f64, 1.0, 3000.0, -1.0, -1.0, f64::NAN]);
+    assert_eq!(a.add_route(&stroke, &[], 2, false), 0, "{}", a.issues());
+    let branch = a.route_pieces[0];
+    let net = &a.w.net;
+    assert!(net.node_x[net.edge_a[branch as usize] as usize] < 2950.0);
+    let pairs = [0, 1].map(|i| {
+        let joined = net.joined_ends(branch, 0, i);
+        assert_eq!(joined.len(), 1);
+        (i, joined[0].2)
+    });
+    assert_eq!(pairs, [(0, 2), (1, 1)]);
+
     let rail_pt = |a: &TrackApi, e: u32, slot: usize, node: u32| -> [f64; 2] {
         let net = &a.w.net;
         let s = if net.edge_a[e as usize] == node { 0.0 } else { net.edge_len[e as usize] };
@@ -395,15 +459,18 @@ fn t6188_t6189_branch_joins_picked_pair_and_copies_its_ways() {
         let q_ways = [left_w, left_w, right_w, right_w];
 
         // Picked windows (0,1), (1,2), (2,3)
-        for (s0, s1) in [(0usize, 1usize), (1, 2), (2, 3)] {
+        let inner = if side > 0.0 { 0 } else { 1 };
+        for (s0, s1, only_inner) in [(0usize, 1usize, false), (1, 2, false), (2, 3, false), (inner, inner + 1, true)] {
             let mut a = api_rich_side(rh);
+            a.set_quad_by_direction(true);
             assert_eq!(a.add_route(&ends(free(0.0, 0.0), free(6000.0, 0.0)), &[], 4, false), 0, "{}", a.issues());
             let q = piece(&a, node_near(&a, 0.0, 0.0), node_near(&a, 6000.0, 0.0));
             let stroke = ends([2.0, q as f64, 1000.0, 0.0, 0.0], free(3500.0, side * 1500.0));
-            let pick = [q as f64, s0 as f64, 1000.0, s1 as f64, -1.0, -1.0, f64::NAN, -1.0];
+            let (first, second) = if only_inner { (1.0, -1.0) } else { (s0 as f64, s1 as f64) };
+            let pick = [q as f64, first, 1000.0, second, -1.0, -1.0, f64::NAN, -1.0];
 
             // Preview ways match laid ways (checked on one window per (rh, side))
-            let preview_ways = if (s0, s1) == (0, 1) {
+            let preview_ways = if only_inner || (s0, s1) == (0, 1) {
                 a.set_route_pick(&pick);
                 let pv = a.preview_route(&stroke, &[], 2, false);
                 assert_eq!(pv[0], 1.0, "rh {rh}, side {side}, ({s0},{s1}) preview: {}", a.issues());
@@ -412,6 +479,7 @@ fn t6188_t6189_branch_joins_picked_pair_and_copies_its_ways() {
                 None
             };
 
+            let dots = a.preview_dots();
             a.set_route_pick(&pick);
             assert_eq!(a.add_route(&stroke, &[], 2, false), 0, "rh {rh}, side {side}, ({s0},{s1}): {}", a.issues());
             let j = node_near(&a, 1000.0, 0.0);
@@ -468,6 +536,12 @@ fn t6188_t6189_branch_joins_picked_pair_and_copies_its_ways() {
             for (bi, qi) in [(0, s0), (1, s1)] {
                 let p_br = rail_pt(&a, br, bi, j);
                 let p_q = rail_pt(&a, q_behind, qi, j);
+                if only_inner {
+                    assert_eq!(dots.len(), 6);
+                    let dot = &dots[3 * bi..];
+                    assert_eq!(dot[2], 0.0);
+                    assert!((dot[0] - p_q[0]).hypot(dot[1] - p_q[1]) <= 1e-3);
+                }
                 let d = (p_br[0] - p_q[0]).hypot(p_br[1] - p_q[1]);
                 assert!(d <= 1e-3, "rh {rh}, side {side}, ({s0},{s1}): track {bi} starts on rail {qi}, gap {d:.4} m");
             }
@@ -501,6 +575,7 @@ fn t6188_t6189_branch_joins_picked_pair_and_copies_its_ways() {
     for rh in [true, false] {
         let (left_w, right_w) = if rh { (WAY_BA, WAY_AB) } else { (WAY_AB, WAY_BA) };
         let mut a = api_rich_side(rh);
+        a.set_quad_by_direction(true);
         assert_eq!(a.add_route(&ends(free(0.0, 0.0), free(6000.0, 0.0)), &[], 4, false), 0, "{}", a.issues());
         let q = piece(&a, node_near(&a, 0.0, 0.0), node_near(&a, 6000.0, 0.0));
         assert_eq!(a.set_tracks_way(&[q, q], &[1, 2], &[right_w, left_w]), 0, "{}", a.issues());
@@ -588,6 +663,38 @@ fn t6551_delete_tracks_keeps_straight_joins() {
                     }
                 }
             }
+        }
+    }
+
+    // T-7868: a stretch of double narrowed in one edit, by either delete tool, keeps every joint of the kept track
+    for minus in [false, true] {
+        for side in 0..2u8 {
+            let case = format!("minus={minus} side={side}");
+            // auto crossovers on: a line between end stations gets its turnbacks, as in the game
+            let mut a = api_rich_side(true);
+            a.set_auto_crossovers(true);
+            assert_eq!(a.add_route(&ends(free(0.0, 0.0), free(1000.0, 0.0)), &[], 2, false), 0, "{}", a.issues());
+            for k in 1..5 {
+                let from = node_near(&a, k as f64 * 1000.0, 0.0);
+                assert_eq!(a.add_route(&ends(at_node(&a, from), free((k + 1) as f64 * 1000.0, 0.0)), &[], 2, false), 0, "{}", a.issues());
+            }
+            let n: Vec<u32> = (0..6).map(|k| node_near(&a, k as f64 * 1000.0, 0.0)).collect();
+            let stops = [tool_station(&mut a, n[0], 200, "W"), tool_station(&mut a, n[5], 200, "E")];
+            let l = a.new_line_id();
+            assert_eq!(a.set_line_with_trains(l, &stops, 4, 2, 0, 30.0, 180.0, 0, 0, "L".into()), 0, "{}", a.issues());
+            assert_eq!(a.construct_all(), 0, "{}", a.issues());
+            // the turnbacks split the end pieces; the three middle ones are whole
+            let mid: Vec<u32> = (1..4).map(|k| piece(&a, n[k], n[k + 1])).collect();
+            // how many of the four inner joints pass a train from one piece to another
+            let joined = |a: &TrackApi| (1..5).filter(|&k| moves(a, n[k]).iter().any(|&((x, _), (y, _))| x != y)).count();
+            let runs = |a: &TrackApi| [(0, 1), (1, 0)].map(|(i, j)| a.hop_way(stops[i], stops[j], false, true) == HopWay::Reaches);
+            assert_eq!((joined(&a), runs(&a)), (4, [true, true]), "{case}");
+            let r = if minus { a.remove_outer_track(&mid, side as i32 * 2 - 1) } else { a.delete_tracks(&mid, &[side; 3]) };
+            assert_eq!(r, 0, "{case}: {}", a.issues());
+            assert!(mid.iter().all(|&x| a.w.net.edge_tracks[x as usize] == 1), "{case}");
+            // one one-way track is left in the middle, so trains still get through, one way only
+            let after = runs(&a);
+            assert_eq!((joined(&a), after[0] != after[1]), (4, true), "{case}: {after:?}");
         }
     }
 }
@@ -946,8 +1053,15 @@ fn t7526_a_04_stop_on_one_way_track_stays_one_way() {
         let mut again = api_rich_side(true);
         assert!(again.load(&b.save()));
         assert_eq!(middle(&again), want, "kept by the next save");
-        assert_eq!(b.one_way_stop(l, st), 0, "{}", b.issues());
-        assert_eq!(middle(&b), [vec![(bot, st, false)], vec![(top, st, false)]], "shift-click serves it both ways");
+        // R44: the station's only platform is on a one-way leg, so a shift-click can't have it served both ways.
+        let line = |b: &TrackApi| {
+            let net = &b.w.net;
+            (net.line_stops(l).to_vec(), net.line_runs(l).clone(), net.line_path(l).to_vec(), net.line_back[l as usize].as_ref().map(|x| x.path.clone()))
+        };
+        let before = line(&b);
+        assert_ne!(b.one_way_stop(l, st), 0);
+        assert!(b.issue_kinds().starts_with("OneTrackStop"), "{}", b.issue_kinds());
+        assert_eq!(line(&b), before, "a refused shift-click changes nothing");
     }
 }
 
@@ -1172,6 +1286,15 @@ fn t7530_a_line_turning_on_a_split_leg_runs_after_loading() {
     assert!(!b.line_broken(l) && against(&b), "it still does: {}", b.line_issue(l));
 }
 
+/// No pair of pieces is marked as lying one on the other.
+#[track_caller]
+fn assert_no_overlap(a: &TrackApi) {
+    let on_top: Vec<_> = a.w.net.crossings.iter().filter(|c| matches!(c.kind, crate::track::net::CrossKind::Overlap))
+        .map(|c| (c.e1, c.e2, [c.e1, c.e2].map(|p| a.w.net.edge_recs[p as usize].recs().iter().map(|r| r.join).collect::<Vec<_>>())))
+        .collect();
+    assert!(on_top.is_empty(), "pieces and their joins: {on_top:?}");
+}
+
 /// T-7360: a 0.4 split leg meeting a terminus spur or bare-end siding at an all-single junction stays automatic
 /// two-way as in 0.4; a split leg with a bypass stores only the leg (leaving the bypass automatic) so changing
 /// the running side after load flips both the whole leg and its bypass.
@@ -1197,7 +1320,8 @@ fn t7360_04_split_with_spur_siding_and_bypass() {
             a.w.net.set_conns(n, vec![]);
         }
         for e in 0..a.w.net.edge_count() as u32 {
-            if !a.w.net.edge_ok(e) || a.w.net.edge_tracks[e as usize] != 1 {
+            // (the line's own crossovers keep their joins: 0.4 laid none, and this is about the legs)
+            if !a.w.net.edge_ok(e) || a.w.net.edge_tracks[e as usize] != 1 || a.w.net.is_crossover_single(e) {
                 continue;
             }
             a.w.net.edge_recs[e as usize].set_eases(vec![]);
@@ -1277,6 +1401,7 @@ fn t7360_04_split_with_spur_siding_and_bypass() {
         let mut b = api_rich_side(true);
         b.set_load_level(crate::track::save::LEGACY_04_LEVEL);
         assert!(b.load(&bytes), "level-41 spur/siding save loads");
+        assert_no_overlap(&b);
         let j0_b = node_near(&b, 2000.0, 0.0);
         let j1_b = node_near(&b, 4000.0, 0.0);
         let bare_b = node_near(&b, mx + 600.0, my - 300.0);
@@ -1315,7 +1440,7 @@ fn t7360_04_split_with_spur_siding_and_bypass() {
     let (p1x, p1y, _) = crate::track::geom::pos_at(a.w.net.edge_pieces(south_leg), slen * 0.3);
     let (p2x, p2y, _) = crate::track::geom::pos_at(a.w.net.edge_pieces(south_leg), slen * 0.7);
     assert_eq!(
-        a.add_route(&ends(on_edge(south_leg, p1x, p1y), on_edge(south_leg, p2x, p2y)), &[3000.0, -350.0, 0.0], 1, false),
+        a.add_route(&ends(on_edge(south_leg, p1x, p1y), on_edge(south_leg, p2x, p2y)), &[3000.0, -350.0, 0.0, 0.0], 1, false),
         0,
         "{}",
         a.issues()
@@ -1366,6 +1491,7 @@ fn t7360_04_split_with_spur_siding_and_bypass() {
     let mut b = api_rich_side(true);
     b.set_load_level(crate::track::save::LEGACY_04_LEVEL);
     assert!(b.load(&bytes), "level-41 bypass save loads");
+    assert_no_overlap(&b);
     let m1_b = node_near(&b, p1x, p1y);
     let m2_b = node_near(&b, p2x, p2y);
     let between_b: Vec<u32> = (0..b.w.net.edge_count() as u32)
@@ -1393,6 +1519,7 @@ fn t7360_04_split_with_spur_siding_and_bypass() {
     let mut r = api_rich_side(true);
     r.set_load_level(crate::track::save::LEVEL);
     assert!(r.load(&saved_again), "reloading converted save succeeds");
+    assert_no_overlap(&r);
     let j0_b = node_near(&b, 2000.0, 0.0);
     let j1_b = node_near(&b, 4000.0, 0.0);
     let j0_r = node_near(&r, 2000.0, 0.0);
@@ -1477,6 +1604,7 @@ fn t7360_04_split_with_spur_siding_and_bypass() {
         let mut b = api_rich_side(true);
         b.set_load_level(crate::track::save::LEGACY_04_LEVEL);
         assert!(b.load(&bytes), "level-41 connection-to-spur save loads");
+        assert_no_overlap(&b);
         let js_b = node_near(&b, 1800.0, -700.0);
         let k_conn_b = node_near(&b, cx, cy);
         let conn_b = piece(&b, js_b, k_conn_b);
@@ -1505,7 +1633,7 @@ fn t7360_04_split_with_spur_siding_and_bypass() {
         let (q1x, q1y, _) = crate::track::geom::pos_at(a.w.net.edge_pieces(south_leg), slen * 0.3);
         let (q2x, q2y, _) = crate::track::geom::pos_at(a.w.net.edge_pieces(south_leg), slen * 0.7);
         assert_eq!(
-            a.add_route(&ends(on_edge(south_leg, q1x, q1y), on_edge(south_leg, q2x, q2y)), &[3000.0, -350.0, 0.0], 1, false),
+            a.add_route(&ends(on_edge(south_leg, q1x, q1y), on_edge(south_leg, q2x, q2y)), &[3000.0, -350.0, 0.0, 0.0], 1, false),
             0,
             "{}",
             a.issues()
@@ -1536,6 +1664,7 @@ fn t7360_04_split_with_spur_siding_and_bypass() {
         let mut b = api_rich_side(true);
         b.set_load_level(crate::track::save::LEGACY_04_LEVEL);
         assert!(b.load(&bytes), "level-41 bypass-with-siding save loads");
+        assert_no_overlap(&b);
         let j0_b = node_near(&b, 2000.0, 0.0);
         let j1_b = node_near(&b, 4000.0, 0.0);
         let m1_b = node_near(&b, q1x, q1y);
@@ -1731,7 +1860,7 @@ fn t7381_beta_split_singles_and_auto_crossovers() {
         let (p1x, p1y, _) = crate::track::geom::pos_at(a.w.net.edge_pieces(south), slen * 0.3);
         let (p2x, p2y, _) = crate::track::geom::pos_at(a.w.net.edge_pieces(south), slen * 0.7);
         assert_eq!(
-            a.add_route(&ends(on_edge(south, p1x, p1y), on_edge(south, p2x, p2y)), &[3000.0, -350.0, 0.0], 1, false),
+            a.add_route(&ends(on_edge(south, p1x, p1y), on_edge(south, p2x, p2y)), &[3000.0, -350.0, 0.0, 0.0], 1, false),
             0,
             "{}",
             a.issues()

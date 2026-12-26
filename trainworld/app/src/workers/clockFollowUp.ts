@@ -34,9 +34,6 @@ export function sendStale(seq: number) {
 
 /** how long an `early` edit's state waits for the ghost the track tool asks on its answer, ms */
 export const EARLY_WAIT_MS = 30;
-/** T-3803: an edit this long after a follow-up's first edit neither joins it nor goes ahead of it, so its state still
- * comes at least this often however quickly edits keep coming, ms */
-export const HOLD_MS = 5000;
 /** What a follow-up's state is, so two edits' can be one: `net`, the renderer's network built again (not for a train
  * count or a name, T-229, T-3803); `name`, a name edit's (the schematic's graph sent again; a full state after all if
  * the drawn pieces are to move to a new anchor); `service`, a train count's (its lead is timed from `at`, when the edit
@@ -61,6 +58,18 @@ function schedulePiece(f: FollowUp, next: (f: FollowUp) => void, delay = 0) {
     if (cs.editsQueued > 0 && !resumeQueue) return schedulePiece(f, next);
     next(f);
   }, delay) as unknown as number;
+}
+const WORKING_MS = 1000;
+let workingAt = -Infinity;
+/** after a slice of `f`'s work that left more: the next one, and the page told the worker is not stuck, as the questions
+ * kept until the state are answered only after the last slice */
+function sliceDone(f: FollowUp, next: (f: FollowUp) => void) {
+  const now = performance.now();
+  if (now - workingAt >= WORKING_MS) {
+    workingAt = now;
+    send({ kind: "working" });
+  }
+  schedulePiece(f, next);
 }
 export function later(ask: StateAsk, after: () => void, fail: () => void, waiting: Waiting | null, waitMs: number, step?: () => boolean) {
   const prev = followUp;
@@ -162,7 +171,7 @@ function followPanic(err: unknown) {
 export function stepThenRun(f: FollowUp) {
   if (followUp !== f) return;
   try {
-    if (lapped("board", () => f.step?.())) return schedulePiece(f, stepThenRun);
+    if (lapped("board", () => f.step?.())) return sliceDone(f, stepThenRun);
   } catch (err) {
     if (followPanic(err)) return;
     send({ kind: "error", message: String(err) });
@@ -198,7 +207,7 @@ function pump(f: FollowUp) {
   if (done) return stateWent();
   if (followUp) return;
   followUp = f;
-  schedulePiece(f, pump);
+  sliceDone(f, pump);
 }
 /** T-3803: whether edit `m` goes ahead of follow-up `f`'s state, not after it: an edit of the main path that changes no
  * service (a train count's lead is sized to a train count's state, T-1071) when `f` builds the network and its rows can

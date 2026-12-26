@@ -10,7 +10,9 @@
 // each hour's trips (and the next hour's, ahead); when the hour turns, only that buffer is
 // re-uploaded. Phase tables change only on edits.
 
+import { signal } from "@preact/signals";
 import { levelColour, rgbf } from "../game/palette";
+import { phasesInOrder, type ProfileMeta } from "./profiles";
 import { LEVELS } from "../game/types";
 import { ST_ROOM, BOX_WIDTH_ZOOM, PLATFORM_POINTS, platformPoints, TRAINS_ZOOM, stationRadii, stationRing, type Project, type StationShape, type StationStyle } from "./stationGeometry";
 import { shadeColours } from "../game/shades";
@@ -25,6 +27,7 @@ import { compile, GpuTimer, interp, PROJECT_UNIFORMS, uniforms, type Camera } fr
 import { GradeMarks } from "./gradeMarks";
 import { OneWayChevrons } from "./oneWayMarks";
 import { StrokeCache } from "./strokeCache";
+import { StrokeCheck, type StrokeSet } from "./strokeCheck";
 import { StrokeGather } from "./strokeGather";
 import { TrainGather, TrainIndex } from "./trainCull";
 import { BridgeGather, PlatGather, StationGather, StationIndex } from "./stationCull";
@@ -36,14 +39,14 @@ import { placeReach, placesOn } from "./linePlace";
 import { BOATS } from "../game/boats";
 import { BUSES } from "../game/buses";
 import { BOAT_CAR, BUS_CAR, carsOf, F_BLUEPRINT, type NetworkBuffers, type Strokes } from "./networkTypes";
-import { phaseRows, phasesFromFirst, type SlotLayout, type SlotTex } from "./trainSlots";
+import type { SlotLayout, SlotTex } from "./trainSlots";
 import type { EditTouched, StationBox } from "../workers/protocol";
 import { aheadChevrons, aheadEmpty, aheadParts, joinStations, noAhead, standInStations, type AheadModel, type RawStations } from "./lineAhead";
 import { BAND_ATTRS, bandBounds, BAND_M_RANGE } from "./bandConstants";
 import { TRAFFIC_PICK_DIV, type TrafficBands } from "./trafficBands";
 import type { Reach } from "./trackReach";
 import { BRIDGE_VS, HOT_STATIONS, LINES_W, PLATFORM_FS, PLATFORM_VS, SEL_FS, SEL_MAX, SEL_STRIDE, SEL_VS, STATION_FS, STATION_VS, STROKE_FS, STROKE_VS, STROKE_STATION_UNITS, TEX_W, TRACK_PAINT_UNIFORMS, TRAIN_FS, TRAIN_VS, WEDGE_FILL_FS, WEDGE_FILL_VS, WEDGE_RIM_FS, WEDGE_RIM_VS } from "./rendererShaders";
-import { TripArgs, LINE_PX, noBays, StationGroups, DrawOptions, StrokeVao, TexName, plainWmul, fullAttr, STROKE_ATTRIBS, STILL_MAX_MS, StrokeLodState, NetworkLayers, TRAIN_MAX_MPS, type GameTimeLayer, type PickShape, type StrokeBand } from "./rendererParts";
+import { TripArgs, LINE_PX, noBays, StationGroups, DrawOptions, StrokeVao, TexName, plainWmul, fullAttr, STROKE_ATTRIBS, STILL_MAX_MS, StrokeLodState, NetworkLayers, TRAIN_MAX_MPS, type GameTimeLayer, type PickedStrokes, type PickShape, type StrokeBand, WHOLE_MAX } from "./rendererParts";
 export { EPOCH_S, laneState, CROWD_ZOOM, CONFLICT_ZOOM } from "./rendererParts";
 export type { StationGroups, DrawOptions, NetworkLayers } from "./rendererParts";
 import { texture, buffer, attrib, strokes, strokeBends, drawsPlaces, checkStrokes, checkFull, checkTextures, carryLod, dropLodOf, keptBoxes, keepTexture, changedRows, unchangedRuns, writeSegs, writeSegRange, type KeptTex, type TexKind } from "./rendererStrokes";
@@ -306,8 +309,11 @@ export class NetworkRenderer {
   textureMax = WEBGL2_TEXTURE_MIN;
   /** trips per epoch from the worker, newest version kept, with the boarding account's hour */
   tripsBy = new Map<number, { version: number; data: Float32Array; ends?: Float32Array; nexts?: Float32Array; bays?: Float32Array; board?: BoardHour }>();
-  /** what the trip buffer holds */
-  tripEpoch = NaN;
+  /** what the trip buffer holds; a signal, so a panel reading the loads of that hour is drawn again with them,
+   * paused too */
+  readonly tripHour = signal(NaN);
+  get tripEpoch() { return this.tripHour.peek(); }
+  set tripEpoch(epoch: number) { this.tripHour.value = epoch; }
   tripVersion = -1;
   tripCount = 0;
   /** the trips in the buffer, profile and departure - epoch (for picking) */
@@ -352,6 +358,14 @@ export class NetworkRenderer {
   lodCarried: { worked: number; of: number; wrote: number; bands: number; ms: number } | null = null;
   /** T-4262 stage 2: stroke sets laid out whole (a network posted whole, or room run out near an edit) */
   slotLayouts = 0;
+  /** T-7649: when another network was last set, and when one's track or lines were last laid out whole (performance.now()) */
+  netAt: number | null = null;
+  laidOutAt: number | null = null;
+  /** T-7649: how long ago those were, for the line kept when the graphics are lost */
+  lastChanges(): string {
+    const ago = (at: number | null) => (at === null ? "never" : `${Math.round((performance.now() - at) / 1000)} s before`);
+    return `network changed ${ago(this.netAt)}, lines laid out whole ${ago(this.laidOutAt)}`; // i18n-ignore: sent in a report
+  }
   lodOf = new Map<StrokeVao, StrokeLodState>();
   trainIndex = new TrainIndex();
   trainGather: TrainGather | null = null;
@@ -394,12 +408,21 @@ export class NetworkRenderer {
   strokeRedraws = 0;
   /** stroke instances the last stroke redraw drew, and ms spent simplifying (checks read them) */
   strokeInstances = 0;
+  /** T-7665: those of the map's own last stroke redraw, without the ghost's or the complex map's (`Overlay.report`) */
+  mapStrokes = 0;
+  /** T-7650: what that redraw drew each set from; null for one it didn't draw */
+  mapStrokesFrom: Record<StrokeSet, PickedStrokes["from"] | null> = { track: null, lines: null };
+  /** T-7650: whether the second buffers paint on this computer */
+  strokeCheck!: StrokeCheck;
+  /** `WHOLE_MAX`; a check sets 0 to have a small game drawn from the second buffers */
+  wholeMax = WHOLE_MAX;
   lodMs = 0;
   strokeLoc: Record<string, number> = {};
 
   init(gl: WebGL2RenderingContext) {
     this.gl = gl;
     this.mainCache = this.snapCache = null;
+    this.strokeCheck = new StrokeCheck(gl, this.strokeCheck?.wholeOnly);
     this.trainGather = null;
     this.lagBufStale = false;
     this.stationGather = this.selStationGather = null;
@@ -751,6 +774,8 @@ export class NetworkRenderer {
     this.res = [];
     this.probeVao = null;
     this.net = n;
+    // (`restore` sets the same one again, which changes nothing)
+    if (n !== was) this.netAt = t0;
     this.profitRedrawn();
     timed("guard.net", () => this.guard.setNetwork(n, touched));
     if (this.checkPatch && this.guard.lastPatched) {
@@ -892,6 +917,7 @@ export class NetworkRenderer {
     attrib(this, this.stationProg, "a_dcrowd", this.dotCrowdBuf, 2, gl.FLOAT, 1);
     attrib(this, this.stationProg, "a_crowd", this.crowdBuf, 4, gl.FLOAT, 1);
     attrib(this, this.stationProg, "a_idx", buffer(this, seqFloats(n.stationCount)), 1, gl.FLOAT, 1);
+    attrib(this, this.stationProg, "a_tracks", buffer(this, n.stationTracks?.length ? n.stationTracks : new Float32Array(Math.max(1, n.stationCount))), 1, gl.FLOAT, 1);
     this.stationSelFlags = new Float32Array(Math.max(1, n.stationCount));
     this.selVersion++;
     this.crowdVersion++;
@@ -1077,7 +1103,7 @@ export class NetworkRenderer {
     if (this.checkPatch) {
       this.texturesRead = checkTextures(this);
       checkTrains(this, ["samples", "bendAt", "bends", "phases", "stretch", "lane", "curve"], n);
-      if (!phasesFromFirst(n.meta, phaseRows(n.meta))) console.error("T-4274 check: a line's phases do not start at its first profile's first phase");
+      if (!phasesInOrder(n.meta)) console.error("T-4274 check: a line's phases do not follow its first profile's in order");
     }
     this.netMs = performance.now() - t0;
   }
@@ -1150,7 +1176,7 @@ export class NetworkRenderer {
 
   /** Only the service changed (a train count, T-229): the run profiles' phase tables and meta are
    * replaced and every other buffer kept, rather than uploading the whole network again. */
-  setService(phases: Float32Array, meta: Float32Array, touched?: EditTouched | null) { setService(this, phases, meta, touched); }
+  setService(phases: Float32Array, meta: ProfileMeta, touched?: EditTouched | null) { setService(this, phases, meta, touched); }
 
   /** T-4274: the trains' tables' layouts (trainSlots.ts): per line's run its samples' slot and its bend points', per line
    * its phases'; and the tables written through them */
@@ -1251,6 +1277,8 @@ export class NetworkRenderer {
   /** T-3420: the network and the `vis.v` the line colours' alphas, the station flags and the picks' skips were set for */
   hiddenFor: NetworkBuffers | null = null;
   hiddenV = -1;
+  /** T-7650: some line of the network isn't hidden: with none, that the lines paint nothing says nothing */
+  linesShown = true;
   /** per station: hidden (`hideStations`) */
   stationHid = new Uint8Array(0);
   shownColours(n: NetworkBuffers): Uint8Array { return shownColours(this, n); }
@@ -1328,6 +1356,8 @@ export class NetworkRenderer {
     for (const k of Object.keys(this.tex) as TexName[]) this.tex[k] = null;
     this.track = this.lines = null;
     this.lodOf.clear();
+    this.gathers.clear();
+    this.aheadRes = []; // (`setNetwork` below draws what is ahead again)
     this.previewRes = [];
     this.placedRes = []; // the stand-ins go with the old context; their state is on its way
     this.placed = [];

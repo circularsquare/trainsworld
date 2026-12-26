@@ -4,7 +4,7 @@ use crate::track::wasm::test_util::api_bare as api;
 
 #[test]
 fn t7198_list_edits_keep_the_line_broken() {
-    use crate::track::wasm::test_util::{ends, free, scenes};
+    use crate::track::wasm::test_util::{ends, free, meta_phases, scenes};
 
     let mut s = scenes::double_line();
     assert_eq!(s.a.add_route(&ends(free(0.0, 1000.0), free(1500.0, 1000.0)), &[], 2, false), 0);
@@ -14,8 +14,7 @@ fn t7198_list_edits_keep_the_line_broken() {
     }
     s.a.construct_all();
     let check_phases = |a: &mut TrackApi| {
-        let count: usize = a.profile_meta().chunks_exact(4).map(|row| row[1] as usize).sum();
-        assert_eq!(count * 4, a.phases().len());
+        assert_eq!(meta_phases(&a.profile_meta()) * 4, a.phases().len());
     };
     s.a.set_answer_first(true);
     check_phases(&mut s.a);
@@ -42,35 +41,43 @@ fn t7198_list_edits_keep_the_line_broken() {
 
 #[test]
 fn t7165_removal_keeps_two_platforms_of_one_station() {
-    use crate::track::runs::{drop_station, reclose_exact_loop, Pin, RunStop};
-    let a = RunStop::pinned(1, 0, Some(0));
+    use crate::track::ring::{cut, ring as ring_of};
+    use crate::track::runs::{drop_stops_where, reclose_exact_loop, Pin, RunStop, Runs};
+    // (an open line's way out and back is a ring, which the line takes its stops off)
+    let drop_b = |runs: &mut Runs| {
+        let Some(ring) = ring_of(runs) else { return drop_stops_where(runs, true, |_, _, s| s.node != 2) };
+        let edit = ring.without(|i| ring.stops[i].node != 2);
+        *runs = cut(&edit.stops, edit.ends).0;
+        edit.stops.len() < ring.stops.len()
+    };
+    let a= RunStop::pinned(1, 0, Some(0));
     let b = RunStop::pinned(2, 0, Some(0));
     let c = RunStop::pinned(3, 1, Some(0));
     let other = RunStop::pinned(1, 0, Some(1));
     for (next, expected) in [(other, vec![a, other, c]), (a, vec![a, c])] {
         let mut runs = [vec![a, b, next, c], vec![]];
-        assert!(drop_station(&mut runs, true, |s| s.node != b.node));
+        assert!(drop_b(&mut runs));
         assert_eq!(runs[0], expected);
     }
     for leave in [RunStop { side: 1, ..a }, other] {
         let mut ring = [vec![leave, b, a], vec![]];
-        assert!(drop_station(&mut ring, true, |s| s.node != b.node));
+        assert!(drop_b(&mut ring));
         assert_eq!(ring[0], [a]);
     }
     let mut ring = [vec![a, other, b, c], vec![]];
     reclose_exact_loop(&mut ring[0], true);
     let leave = ring[0][0];
-    assert!(drop_station(&mut ring, true, |s| s.node != b.node));
+    assert!(drop_b(&mut ring));
     assert_eq!(ring[0], [leave, other, c, a]);
 
     for pin in [Pin::Any, Pin::Auto] {
         let open = RunStop { pin, ..RunStop::auto(a.node) };
         let mut single = [vec![open, b, a, c], vec![]];
-        assert!(drop_station(&mut single, true, |s| s.node != b.node));
+        assert!(drop_b(&mut single));
         assert_eq!(single[0], [a, c]);
 
         let mut shared = [vec![RunStop::auto(a.node), a, b, c], vec![c, open]];
-        assert!(drop_station(&mut shared, true, |s| s.node != b.node));
+        assert!(drop_b(&mut shared));
         assert_eq!(shared[0], [RunStop { pin: Pin::Auto, ..a }, c]);
         assert_eq!(shared[1].last(), Some(&a));
     }
@@ -126,44 +133,377 @@ fn y_fixture() -> (TrackWorld, [u32; 8]) {
     (w, [s0, s1, t, j, m, b1, b2, b3])
 }
 
-fn y_line() -> (TrackApi, u32, [u32; 8]) {
-    let (w, nodes @ [s0, _, t, _, _, b1, b2, b3]) = y_fixture();
-    let mut a = api();
-    a.w = w;
-    let id = a.new_line_id();
-    assert_eq!(a.set_line_with_trains(id, &[s0, t], 6, 4, 2, 30.0, 180.0, 0, 0, "L".into()), 0);
-    for s in [b3, b1, b2] {
-        assert_eq!(a.toggle_stop(id, s), 0, "{}", a.issues());
+/// Adding a stop to a line with a one-way stop on a loop off its main track, which the other way doesn't go by: every
+/// place's floor is under its price (`choose_slots` checks it), and leaving places out by it changes no pick.
+#[test]
+fn t7618_a_bound_drops_no_winner() {
+    use crate::track::net::{with_bound, Bound, NewStop};
+    use crate::track::wasm::test_util::scenes;
+    let click = |mode| {
+        let scenes::Straight { mut a, stations } = scenes::straight(2, 8000.0, &[(500.0, "A"), (6300.0, "Q"), (7500.0, "C")]);
+        let [st_a, q, c] = stations[..] else { unreachable!() };
+        let main = |a: &TrackApi, x: f64| [2.0, scenes::piece_near(a, x, 0.0) as f64, x, 0.0, 0.0];
+        let ends = [main(&a, 1500.0), main(&a, 5500.0)].concat();
+        assert_eq!(a.add_route(&ends, &[2600.0, 700.0, 0.0, 0.0, 4400.0, 700.0, 0.0, 0.0], 2, false), 0, "{}", a.issues());
+        let e = scenes::piece_near(&a, 3500.0, 700.0);
+        assert_eq!(a.add_station(3, e, 3500.0, 700.0, 120, "P".into()), 0, "{}", a.issues());
+        let p = scenes::station_named(&a, "P");
+        let l = a.new_line_id();
+        assert_eq!(a.set_line_with_trains(l, &[st_a, c], 6, 4, 2, 30.0, 180.0, 0, 0, "L".into()), 0, "{}", a.issues());
+        assert_eq!(a.one_way_stop(l, p), 0, "{}", a.issues());
+        assert_eq!(a.line_one_stops(l), [p]);
+        with_bound(mode, || assert_eq!(a.toggle_stop(l, q), 0, "{}", a.issues()));
+        assert!(!a.line_broken(l) && a.line_one_stops(l) == [p]);
+        a.w.net.line_runs(l).clone()
+    };
+    let [on, off, checked] = [Bound::On, Bound::Off, Bound::Check].map(click);
+    assert_eq!(on, off);
+    assert_eq!(on, checked);
+
+    // The quickest place for D needs a crossover. With Auto-build off it goes in where trains get to it on existing track.
+    use crate::track::wasm::crossovers::detour::detour_tests::{add_west_feeder_station, trunk_with_detour_loop};
+    let click = |mode, auto: bool| {
+        let (mut a, _, b) = trunk_with_detour_loop(2000.0, 400.0, 3600.0, 1000.0, 0);
+        let w = add_west_feeder_station(&mut a);
+        let e = scenes::piece_near(&a, 3000.0, -400.0);
+        assert_eq!(a.add_station_as(3, e, 3000.0, -400.0, 120, "D".into(), scenes::TEMPLATE_SINGLE, 1, 3000.0, -400.0), 0, "{}", a.issues());
+        let d = scenes::station_named(&a, "D");
+        assert_eq!(a.set_line_with_trains(1, &[w, b], 2, 2, 2, 30.0, 60.0, 4, 0, "L".into()), 0, "{}", a.issues());
+        a.set_auto_crossovers(auto);
+        let code = with_bound(mode, || a.toggle_stop(1, d));
+        assert!(code == 0 && !a.line_broken(1), "Auto-build {auto}: {}", a.issues());
+        a.w.net.line_stops(1).iter().map(|&n| a.w.net.station_name(n)).collect::<Vec<_>>().join(" ")
+    };
+    assert_eq!(click(Bound::Check, true), "W D B", "premise: the quickest place");
+    assert_eq!([Bound::On, Bound::Off, Bound::Check].map(|mode| click(mode, false)), ["W B D"; 3]);
+
+    // A stop whose platform serves one direction, with every kind of place it can have.
+    let same_pick = |s: &mut OneWayStop, tag: &str| {
+        let pick = |mode| with_bound(mode, || {
+            assert_eq!(s.a.toggle_stop(s.line, s.stop), 0, "{tag}: {}", s.a.issues());
+            let runs = s.a.w.net.line_runs(s.line).clone();
+            assert_eq!(s.a.undo(), 0, "{tag}");
+            runs
+        });
+        let [on, off, checked] = [Bound::On, Bound::Off, Bound::Check].map(pick);
+        assert_eq!(on, off, "{tag}");
+        assert_eq!(on, checked, "{tag}");
+    };
+    // The runs the platform button gives: both runs stop at the new end, or one run stops there and the other passes.
+    let (end, passed, legs, one_leg) = (["A B C D E", "E D C B A"], ["A B", "B E A"], ["T B C D S", "S D C B T"], ["T B C S D", "D C B T"]);
+    type Scene = (&'static str, fn(bool) -> OneWayStop, [[&'static str; 2]; 3]);
+    for right_hand in [true, false] {
+        let scenes: [Scene; 6] = [
+            ("a platform for each direction", |rh| pair_past_the_end(rh, 2, true, false), [end; 3]),
+            ("one direction only", |rh| pair_past_the_end(rh, 2, false, false), [end; 3]),
+            ("four tracks", |rh| pair_past_the_end(rh, 4, true, false), [end; 3]),
+            ("another platform not built yet", |rh| pair_past_the_end(rh, 2, true, true), [end; 3]),
+            ("one-way legs", legs_past_the_end, if right_hand { [one_leg, legs, legs] } else { [legs, one_leg, legs] }),
+            ("only the way back passes it", bypassed_pair, [passed; 3]),
+        ];
+        for (tag, scene, buttons) in scenes {
+            let mut s = scene(right_hand);
+            let tag = format!("{tag}, right hand {right_hand}");
+            let net = &s.a.w.net;
+            let d = net.line_data(s.line).unwrap();
+            let cx = crate::track::complexes::ComplexesOnce::new();
+            let places = stop_places::StopPlaces::new(net, s.line, &d, s.stop, &cx);
+            let (won, ..) = with_bound(Bound::On, || places.choose(&[], true)).unwrap();
+            let filled: Vec<usize> = (0..places.orders.len()).filter(|&i| places.filled[i].get().is_some()).collect();
+            let is_end = |i: usize| [places.orders[i].first(), places.orders[i].last()].contains(&Some(&s.stop));
+            if tag.starts_with("one-way legs") {
+                assert!(filled.contains(&won), "{tag}: won {won} not in filled {filled:?}");
+            }
+            for (i, floor) in places.floors().unwrap().into_iter().enumerate().filter(|&(i, _)| !is_end(i)) {
+                let without = net.order_floor(s.line, &places.orders[i], |_| true, &NewStop { station: s.stop, ways: vec![[None; 2]] }).unwrap();
+                assert!(if tag.starts_with("four") { floor == without } else { floor > without + 1.0 }, "{tag}: place {i}, {floor} over {without}");
+                if let Some((_, cost, ..)) = super::platforms::choose_runs_in(net, s.line, &d, std::slice::from_ref(places.line(i)), true, None) {
+                    assert!(floor <= cost.cost.secs + 0.001, "{tag}: place {i}, {floor} over its price {cost:?}");
+                }
+            }
+            for (side, want) in buttons.iter().enumerate() {
+                assert_eq!(s.a.platform_stop(s.line, s.stop, side as u32, 255), 0, "{tag}: {}", s.a.issues());
+                let net = &s.a.w.net;
+                let runs = net.line_runs(s.line).each_ref().map(|r| r.iter().map(|x| net.station_name(x.node)).collect::<Vec<_>>().join(" "));
+                assert_eq!(runs, *want, "{tag}: side {side}");
+                assert_eq!(s.a.undo(), 0, "{tag}");
+            }
+            same_pick(&mut s, &tag);
+            assert_eq!(s.a.set_line_exact(s.line, true), 0, "{tag}: {}", s.a.issues());
+            same_pick(&mut s, &format!("{tag}, exact"));
+        }
+
+        // t3348's line (one-way legs, both passed) and R44's line with linked M not passed.
+        let passed_legs = || {
+            let (mut a, p, q, n, s) = super::perdir_tests::split_world(right_hand, 2);
+            assert_eq!(a.link_stations(n, s), 0, "{}", a.issues());
+            one_way_line(a, &[p, q], n)
+        };
+        let unpassed_m = || {
+            use crate::track::wasm::test_util::{at_node, ends, free, node_near, scenes};
+            let mut u = scenes::double_line();
+            if !right_hand { let _ = u.a.flip_right_hand(); }
+            let east_y = if right_hand { -10.0 } else { 10.0 };
+            let e_edge = scenes::piece_near(&u.a, 900.0, 0.0);
+            u.a.set_station_one(&[900.0, east_y]);
+            assert_eq!(u.a.add_station(2, e_edge, 900.0, 0.0, 60, "E".into()), 0, "{}", u.a.issues());
+            u.a.set_station_one(&[]);
+            let ue = scenes::station_named(&u.a, "E");
+            assert_eq!(u.a.add_route(&ends(free(750.0, 80.0), free(1050.0, 80.0)), &[], 2, false), 0, "{}", u.a.issues());
+            let (jw, je) = (node_near(&u.a, 750.0, 80.0), node_near(&u.a, 1050.0, 80.0));
+            let ew = scenes::piece_near(&u.a, 500.0, 0.0);
+            assert_eq!(u.a.add_route(&ends([2.0, ew as f64, 500.0, 0.0, 0.0], at_node(&u.a, jw)), &[], 2, false), 0, "{}", u.a.issues());
+            let ee = scenes::piece_near(&u.a, 1300.0, 0.0);
+            assert_eq!(u.a.add_route(&ends(at_node(&u.a, je), [2.0, ee as f64, 1300.0, 0.0, 0.0]), &[], 2, false), 0, "{}", u.a.issues());
+            let m_edge = scenes::piece_near(&u.a, 900.0, 80.0);
+            assert_eq!(u.a.add_station(2, m_edge, 900.0, 80.0, 60, "M".into()), 0, "{}", u.a.issues());
+            let um = scenes::station_named(&u.a, "M");
+            assert_eq!(u.a.link_stations(ue, um), 0, "{}", u.a.issues());
+            assert_eq!(u.a.construct_all(), 0, "{}", u.a.issues());
+            one_way_line(u.a, &[u.west, u.east], ue)
+        };
+        for (tag, mut s) in [("t3348 passed legs", passed_legs()), ("R44 unpassed M", unpassed_m())] {
+            let tag = format!("{tag}, right hand {right_hand}");
+            let net = &s.a.w.net;
+            let d = net.line_data(s.line).unwrap();
+            let cx = crate::track::complexes::ComplexesOnce::new();
+            let places = stop_places::StopPlaces::new(net, s.line, &d, s.stop, &cx);
+            let (won, ..) = with_bound(Bound::On, || places.choose(&[], true)).unwrap();
+            let filled: Vec<usize> = (0..places.orders.len()).filter(|&i| places.filled[i].get().is_some()).collect();
+            assert!(filled.contains(&won), "{tag}: won {won} not in filled {filled:?}");
+            same_pick(&mut s, &tag);
+            assert_eq!(s.a.set_line_exact(s.line, true), 0, "{tag}: {}", s.a.issues());
+            same_pick(&mut s, &format!("{tag}, exact"));
+        }
     }
-    a.settle_owed();
-    (a, id, nodes)
+
+    let ring = |one_way: bool| {
+        let scenes::DoubleRing { a, st_a, st_b, st_c, st_d } = scenes::double_ring();
+        let mut s = one_way_line(a, &[st_a, st_b, st_d, st_a], st_c);
+        assert_eq!(s.a.set_line_one_way(s.line, one_way), 0, "{}", s.a.issues());
+        s
+    };
+    let balloon = || {
+        let (scenes::TeardropTail { mut a, .. }, line) = super::balloon_tests::end_loop();
+        let e = scenes::piece_near(&a, 3400.0, 0.0);
+        assert_eq!(a.add_station_as(3, e, 3400.0, 0.0, 120, "X".into(), scenes::TEMPLATE_SIDE, 2, 3400.0, 0.0), 0, "{}", a.issues());
+        assert_eq!(a.construct_all(), 0, "{}", a.issues());
+        let stop = scenes::station_named(&a, "X");
+        OneWayStop { a, line, stop }
+    };
+    // The lap starts and ends at a platform of another station than the one its first stop is listed as.
+    let moved_ring = || {
+        let build = || {
+            let scenes::DoubleRing { mut a, st_b, st_c, st_d, .. } = scenes::double_ring();
+            // (trains come to P2 right before P: where they pass it elsewhere, a click adds it as a stop)
+            let [first, beside] = [(-50.0, "P"), (-300.0, "P2")].map(|(x, name)| one_track_station(&mut a, x, 1500.0, true, name));
+            assert_eq!(a.link_stations(first, beside), 0, "{}", a.issues());
+            assert_eq!(a.construct_all(), 0, "{}", a.issues());
+            let mut s = one_way_line(a, &[first, st_b, st_d, first], st_c);
+            assert_eq!(s.a.set_line_one_way(s.line, true), 0, "{}", s.a.issues());
+            (s, first, beside, st_b, st_d)
+        };
+        let listed = |s: &OneWayStop| s.a.w.net.line_runs(s.line)[0].iter().map(|x| (x.node, x.serves)).collect::<Vec<_>>();
+        // Copy 1: clicking P2 adds P2 as its own stop right before P.
+        let (mut clicked, first, beside, st_b, st_d) = build();
+        let side = clicked.a.w.net.line_runs(clicked.line)[0].last().unwrap().side;
+        assert_eq!(clicked.a.platform_stop(clicked.line, beside, side as u32, 255), 0, "{}", clicked.a.issues());
+        assert_eq!(listed(&clicked), [(first, first), (st_b, st_b), (st_d, st_d), (beside, beside), (first, first)]);
+        // Copy 2 (older-save shape): P2 stored as stand-in for P at both ends of run 0, passed to the floor checks.
+        let (mut s, first, beside, st_b, st_d) = build();
+        let mut d = s.a.w.net.line_data(s.line).unwrap();
+        let side = d.runs[0].last().unwrap().side;
+        let end_stop = crate::track::runs::RunStop { serves: first, ..crate::track::runs::RunStop::pinned(beside, side, None) };
+        let last = d.runs[0].len() - 1;
+        d.runs[0][0] = end_stop;
+        d.runs[0][last] = end_stop;
+        assert!(crate::track::net::CycleInput::on_track(&s.a.w.net, s.line, &mut d, crate::track::net::View::Planned), "route moved_ring stand-in");
+        s.a.w.apply(crate::track::world::Op::Line { id: s.line, data: Some(d) }).unwrap();
+        s.a.settle_owed();
+        assert_eq!(listed(&s), [(beside, first), (st_b, st_b), (st_d, st_d), (beside, first)]);
+        s
+    };
+    for (tag, mut s) in [("ring both ways", ring(false)), ("ring one way", ring(true)), ("ring with its first stop moved", moved_ring()), ("balloon", balloon())] {
+        let net = &s.a.w.net;
+        let d = net.line_data(s.line).unwrap();
+        let cx = crate::track::complexes::ComplexesOnce::new();
+        let places = stop_places::StopPlaces::new(net, s.line, &d, s.stop, &cx);
+        assert_eq!(places.floors(), None, "{tag}: floors come from the runs");
+        let from = net.edit_from(s.line);
+        for i in 0..places.orders.len() {
+            let floor = super::platforms::Placed::new(net, s.line, places.line(i), &from).unwrap().floor(net, s.line, &from);
+            let price = super::platforms::choose_runs_in(net, s.line, &d, std::slice::from_ref(places.line(i)), true, None).map(|c| c.1.cost.secs);
+            assert!(floor > 0.0 && price.is_none_or(|p| floor <= p + 0.001), "{tag}: place {i}, floor {floor}, price {price:?}");
+        }
+        same_pick(&mut s, tag);
+    }
 }
 
-#[test]
-fn t6342_bounded_pick_matches() {
-    use crate::track::net::{with_bound, Bound};
-    use crate::track::wasm::platforms::{beats_choice, take_end_skips, take_slot_cuts};
+/// A line, and a station off it, in most scenes one whose platform serves one direction.
+struct OneWayStop {
+    a: TrackApi,
+    line: u32,
+    stop: u32,
+}
 
-    let click = |mode| with_bound(mode, || {
-        let (mut a, id, [s0, s1, t, _, _, b1, b2, b3]) = y_line();
-        let before = a.w.net.line_data(id).unwrap();
-        take_slot_cuts();
-        take_end_skips();
-        assert_eq!(a.toggle_stop(id, s1), 0, "{}", a.issues());
-        assert_eq!(take_slot_cuts() > 0, mode == Bound::On, "only the bounded click prunes slots");
-        assert_eq!(take_end_skips() > 0, mode == Bound::On, "only the bounded click skips losing end gaps");
-        let net = &a.w.net;
-        assert_eq!(net.line_stops(id), &[s0, s1, t, b1, b2, b3]);
-        let near = net.line_data(id).unwrap();
-        let mut far = near.runs.clone();
-        far[0].swap(1, 3);
-        // Equal proposal prices have no routed spread. The farther, earlier slot was tried last.
-        let c = crate::track::net::RouteCost::new(false, 100.0);
-        assert!(beats_choice(net, id, &before, (3, c, &near.runs, None), &mut None, (1, c, &far, None)));
-        assert!(beats_choice(net, id, &before, (3, c, &near.runs, Some(&near)), &mut None, (1, c, &near.runs, Some(&near))));
-        near.runs
-    });
-    assert_eq!(click(Bound::On), click(Bound::Off));
+fn one_way_line(mut a: TrackApi, stops: &[u32], stop: u32) -> OneWayStop {
+    let line = a.new_line_id();
+    assert_eq!(a.set_line_with_trains(line, stops, 6, 4, 2, 30.0, 180.0, 0, 0, "L".into()), 0, "{}", a.issues());
+    a.settle_owed();
+    OneWayStop { a, line, stop }
+}
+
+/// A station on one track alone, the one trains take east (`east`) or west.
+fn one_track_station(a: &mut TrackApi, x: f64, y: f64, east: bool, name: &str) -> u32 {
+    use crate::track::wasm::test_util::scenes;
+    let e = scenes::piece_near(a, x, y);
+    let south = east == a.w.net.right_hand;
+    let tracks = a.w.net.edge_tracks[e as usize] as f64;
+    let py = y + if south { -2.0 } else { 2.0 } * (tracks - 1.0) * a.w.net.k_at(y);
+    assert_eq!(a.add_station_as(3, e, x, y, 120, name.into(), scenes::TEMPLATE_SINGLE, 1, x, py), 0, "{}", a.issues());
+    scenes::station_named(a, name)
+}
+
+/// A line A, B, C, D, and past its end E, a platform for one direction, and W beside it for the other (`partner`).
+fn pair_past_the_end(right_hand: bool, tracks: u8, partner: bool, unbuilt: bool) -> OneWayStop {
+    use crate::track::wasm::test_util::{api_rich_side, scenes};
+    let at = [(500.0, "A"), (1500.0, "B"), (2500.0, "C"), (3500.0, "D")];
+    let scenes::Straight { mut a, stations } = scenes::straight_on(api_rich_side(right_hand), tracks, 9000.0, &at);
+    let e = one_track_station(&mut a, 6500.0, 0.0, true, "E");
+    if partner {
+        let w = one_track_station(&mut a, 6750.0, 0.0, false, "W");
+        assert_eq!(a.link_stations(e, w), 0, "{}", a.issues());
+    }
+    if unbuilt {
+        assert_eq!(a.construct_all(), 0, "{}", a.issues());
+        let (piece, _) = a.w.net.anchor_of(e).unwrap();
+        let y = if right_hand { 8.0 } else { -8.0 } * a.w.net.k_at(0.0);
+        assert_eq!(a.add_station_as(3, piece, 6500.0, 0.0, 120, "E2".into(), scenes::TEMPLATE_SINGLE, 1, 6500.0, y), 0, "{}", a.issues());
+        assert!(a.w.net.has_blueprint_platforms(e));
+    }
+    assert!(a.w.net.way_limited(e));
+    one_way_line(a, &stations, e)
+}
+
+/// The same on one-way legs that rejoin past the stations N and S, one on each.
+fn legs_past_the_end(right_hand: bool) -> OneWayStop {
+    use crate::track::wasm::test_util::scenes;
+    let (mut a, west, _, n, s) = super::perdir_tests::split_world(right_hand, 2);
+    assert_eq!(a.link_stations(n, s), 0, "{}", a.issues());
+    let mut stops = vec![west];
+    for (x, name) in [(500.0, "B"), (900.0, "C"), (1300.0, "D")] {
+        let e = scenes::piece_near(&a, x, 0.0);
+        assert_eq!(a.add_station_as(3, e, x, 0.0, 120, name.into(), scenes::TEMPLATE_SIDE, 2, x, 0.0), 0, "{}", a.issues());
+        stops.push(scenes::station_named(&a, name));
+    }
+    one_way_line(a, &stops, n)
+}
+
+/// Trains go east by a short one-way track and come back by a long double, past E, whose platform is for trains going
+/// east there, and W, for those going west.
+fn bypassed_pair(right_hand: bool) -> OneWayStop {
+    use crate::track::wasm::test_util::{api_rich_side, at_node, ends, free, node_near, scenes};
+    let mut a = api_rich_side(right_hand);
+    for (x0, x1) in [(0.0, 2000.0), (12000.0, 14000.0)] {
+        assert_eq!(a.add_route(&ends(free(x0, 0.0), free(x1, 0.0)), &[], 2, false), 0, "{}", a.issues());
+    }
+    let (j0, j1) = (node_near(&a, 2000.0, 0.0), node_near(&a, 12000.0, 0.0));
+    let up = if right_hand { 1.0 } else { -1.0 };
+    let long = [4500.0, 1250.0 * up, 300.0, 0.0, 4500.0, 24000.0 * up, 500.0, 0.0, 9500.0, 24000.0 * up, 500.0, 0.0, 9500.0, 1250.0 * up, 300.0, 0.0];
+    assert_eq!(a.add_route(&ends(at_node(&a, j0), at_node(&a, j1)), &long, 2, false), 0, "{}", a.issues());
+    scenes::pick_leg(&mut a, j0, j1, -up);
+    a.set_route_ways(&[1]);
+    assert_eq!(a.add_route(&ends(at_node(&a, j0), at_node(&a, j1)), &[7000.0, -400.0 * up, 0.0, 0.0], 1, false), 0, "{}", a.issues());
+    a.set_route_ways(&[]);
+    let mut stops = vec![];
+    for (x, name) in [(500.0, "A"), (13500.0, "B")] {
+        let e = scenes::piece_near(&a, x, 0.0);
+        assert_eq!(a.add_station_as(3, e, x, 0.0, 120, name.into(), scenes::TEMPLATE_SIDE, 2, x, 0.0), 0, "{}", a.issues());
+        stops.push(scenes::station_named(&a, name));
+    }
+    let e = one_track_station(&mut a, 2800.0, 400.0 * up, true, "E");
+    let w = one_track_station(&mut a, 3040.0, 520.0 * up, false, "W");
+    if !a.w.net.complex_of(e).contains(&w) {
+        assert_eq!(a.link_stations(e, w), 0, "{}", a.issues());
+    }
+    one_way_line(a, &stops, e)
+}
+
+/// Where the quickest place for a stop can't be built, a click takes the next that can, and the line runs on.
+#[test]
+fn t7618_a_click_takes_a_place_it_can_build() {
+    use crate::track::wasm::test_util::scenes;
+    let click = |refuse: bool| {
+        let mut s = scenes::y_junction();
+        stop_places::REFUSE_PLACES.set(refuse.into());
+        let hover = s.a.click_path(s.main_line, s.branch);
+        assert_eq!(stop_places::REFUSE_PLACES.get(), 0);
+        // (the stop order looked for after a click is no part of the hover)
+        let picks = s.a.w.stop_memo.pick.clone();
+        let code = order_table::with_order(false, || s.a.toggle_stop(s.main_line, s.branch));
+        assert!(picks.is_some_and(|(_, p)| p.is_ok_and(|p| p.retried == refuse)), "the click takes the hover's place");
+        assert_eq!(code, 0, "{}", s.a.issues());
+        s.a.settle_owed();
+        assert!(!s.a.line_broken(s.main_line) && s.a.issue_kinds().is_empty(), "{}", s.a.issues());
+        assert_eq!(lines::tail_rows(&hover, 3), s.a.line_polylines_of(&[s.main_line]).as_slice(), "refused {refuse}: the hover shows the click");
+        let name = |&n: &u32| s.a.w.net.station_name(n).to_string();
+        s.a.w.net.line_stops(s.main_line).iter().map(name).collect::<Vec<_>>()
+    };
+    assert_eq!(click(false), ["Branch", "Trunk", "Main"]);
+    assert_eq!(click(true), ["Trunk", "Main", "Branch"]);
+
+    // So does a shift-click for a one-way stop.
+    let mut s = scenes::y_junction();
+    assert!(s.a.w.net.can_one_stop(s.branch) && !s.a.w.net.line_stops(s.main_line).contains(&s.branch));
+    stop_places::REFUSE_PLACES.set(1);
+    let code = s.a.one_way_stop(s.main_line, s.branch);
+    assert_eq!((code, stop_places::REFUSE_PLACES.replace(0)), (0, 0), "{}", s.a.issues());
+    s.a.settle_owed();
+    assert!(!s.a.line_broken(s.main_line) && s.a.w.net.line_stops(s.main_line).contains(&s.branch), "{}", s.a.issues());
+
+    // Where no place can be built, the stop goes in at the first one and the line stops, after a hover or without one.
+    for hovered in [false, true] {
+        let mut s = scenes::y_junction();
+        stop_places::REFUSE_PLACES.set(usize::MAX);
+        let hover = hovered.then(|| s.a.click_path(s.main_line, s.branch));
+        let code = s.a.toggle_stop(s.main_line, s.branch);
+        stop_places::REFUSE_PLACES.set(0);
+        assert_eq!(code, 0, "{}", s.a.issues());
+        assert!(s.a.line_broken(s.main_line) && s.a.w.net.line_path(s.main_line).is_empty());
+        let names: Vec<_> = s.a.w.net.line_stops(s.main_line).iter().map(|&n| s.a.w.net.station_name(n).to_string()).collect();
+        assert_eq!(names, ["Branch", "Trunk", "Main"]);
+        if let Some(hover) = hover {
+            assert_eq!(lines::tail_rows(&hover, 3), s.a.line_polylines_of(&[s.main_line]).as_slice(), "the hover shows the click");
+        }
+    }
+
+    // A stop whose quickest place is in the middle, over a crossover not laid yet, though trains could go the long way
+    // around without one.
+    use crate::track::wasm::crossovers::detour::detour_tests::{add_west_feeder_station, trunk_with_detour_loop};
+    let line = || {
+        let (mut a, mid, b) = trunk_with_detour_loop(2000.0, 400.0, 3600.0, 2200.0, 0);
+        let w = add_west_feeder_station(&mut a);
+        assert_eq!(a.set_line_with_trains(1, &[w, b], 2, 2, 2, 30.0, 60.0, 4, 0, "L".into()), 0, "{}", a.issues());
+        (a, [w, mid, b])
+    };
+    let secs = |a: &TrackApi| route_search::line_cycle_cost(&a.w.net, 1, &a.w.net.line_data(1).unwrap()).unwrap();
+    let crossovers = |a: &TrackApi| (0..a.w.net.edge_count() as u32).filter(|&e| a.w.net.edge_ok(e) && a.w.net.is_crossover_single(e)).count();
+    let (mut a, [w, mid, b]) = line();
+    assert_eq!(a.set_stops(1, &[w, mid, b]), 0, "{}", a.issues());
+    let around = secs(&a);
+    let (mut a, _) = line();
+    a.set_auto_crossovers(true);
+    assert_eq!(a.toggle_stop(1, mid), 0, "{}", a.issues());
+    let trip = secs(&a);
+    assert_eq!((a.w.net.line_stops(1), a.line_broken(1)), (&[w, mid, b][..], false));
+    assert!(crossovers(&a) > 0 && trip < around, "{trip} s with the stop, {around} without a crossover");
+    for order in [[mid, w, b], [w, b, mid]] {
+        let (mut a, _) = line();
+        a.set_auto_crossovers(true);
+        if a.set_stops(1, &order) == 0 && !a.line_broken(1) {
+            assert!(trip <= secs(&a) + 0.001, "{trip} s in the middle, {} as {order:?}", secs(&a));
+        }
+    }
 }
 
 /// T-1899: A - JA, then from JA to JB a direct stretch (10 km) and a long way round north through
@@ -196,21 +536,20 @@ fn t6972_refused_click_after_hover_reuses_its_answer() {
     use crate::track::net::{with_bound, Bound, Network};
     use crate::track::wasm::test_util::{at_node, ends, free, scenes};
 
-    // Standard double-track line West--East plus a 2-track one-way spur off East's loose end to B.
+    // Standard double-track line West--East plus a 2-track spur off East's loose end with a one-way approach to two-way B.
     let s = scenes::double_line();
     let mut a = s.a;
-    let [st_a, st_c] = [s.west, s.east];
     let l = s.line;
     assert_eq!(a.take_stop(l, s.mid), 0, "{}", a.issues());
-    assert_eq!(a.add_route(&ends(at_node(&a, s.east_end), free(3800.0, 0.0)), &[], 2, false), 0, "{}", a.issues());
-    let spur = (0..a.w.net.edge_count() as u32)
-        .filter(|&e| a.w.net.edge_ok(e))
-        .min_by(|&p, &q| a.w.net.project(p, 3400.0, 0.0).1.total_cmp(&a.w.net.project(q, 3400.0, 0.0).1))
-        .unwrap();
-    assert_eq!(a.add_station_as(3, spur, 3400.0, 0.0, 120, "B".into(), scenes::TEMPLATE_SIDE, 2, 3400.0, 0.0), 0, "{}", a.issues());
+    assert_eq!(a.add_route(&ends(at_node(&a, s.east_end), free(4000.0, 0.0)), &[], 2, false), 0, "{}", a.issues());
+    let whole = scenes::piece_near(&a, 3500.0, 0.0);
+    // Split the spur at x=3300 with a stub so the approach piece (3000..3300) is separate from B's two-way piece (3300..4000).
+    assert_eq!(a.add_route(&ends([2.0, whole as f64, 3300.0, 0.0, 0.0], free(3300.0, 300.0)), &[], 1, false), 0, "{}", a.issues());
+    let approach = scenes::piece_near(&a, 3150.0, 0.0);
+    let spur = scenes::piece_near(&a, 3600.0, 0.0);
+    assert_eq!(a.add_station_as(3, spur, 3600.0, 0.0, 120, "B".into(), scenes::TEMPLATE_SIDE, 2, 3600.0, 0.0), 0, "{}", a.issues());
     let st_b = scenes::station_named(&a, "B");
-    let spur_b = a.w.net.anchor_of(st_b).expect("B anchor").0;
-    assert_eq!(a.set_tracks_way(&[spur_b, spur_b], &[0, 1], &[1, 1]), 0, "{}", a.issues());
+    assert_eq!(a.set_tracks_way(&[approach, approach], &[0, 1], &[1, 1]), 0, "{}", a.issues());
 
     with_bound(Bound::On, || {
         // 1. Hover (`click_path`) then `toggle_stop` on the refused stop B (one-way blocked).
@@ -229,8 +568,21 @@ fn t6972_refused_click_after_hover_reuses_its_answer() {
         assert_eq!(a.issue_kinds(), "OneWayReach");
         assert!(Network::take_search_counts().0 > 0, "toggle_stop after an edit must search again");
 
-        // Moving B to another eastbound platform adds no hop. The old return is blocked,
+        // 2. Moving B to another eastbound platform adds no hop. The old return is blocked,
         // so the click can reuse the failed route search and keep the line broken.
+        let s = scenes::double_line();
+        let mut a = s.a;
+        let [st_a, st_c] = [s.west, s.east];
+        assert_eq!(a.take_stop(s.line, s.mid), 0, "{}", a.issues());
+        assert_eq!(a.add_route(&ends(at_node(&a, s.east_end), free(3800.0, 0.0)), &[], 2, false), 0, "{}", a.issues());
+        let spur = (0..a.w.net.edge_count() as u32)
+            .filter(|&e| a.w.net.edge_ok(e))
+            .min_by(|&p, &q| a.w.net.project(p, 3400.0, 0.0).1.total_cmp(&a.w.net.project(q, 3400.0, 0.0).1))
+            .unwrap();
+        assert_eq!(a.add_station_as(3, spur, 3400.0, 0.0, 120, "B".into(), scenes::TEMPLATE_SIDE, 2, 3400.0, 0.0), 0, "{}", a.issues());
+        let st_b = scenes::station_named(&a, "B");
+        let spur_b = a.w.net.anchor_of(st_b).expect("B anchor").0;
+        assert_eq!(a.set_tracks_way(&[spur_b, spur_b], &[0, 1], &[1, 1]), 0, "{}", a.issues());
         assert_eq!(a.set_tracks_way(&[spur_b], &[0], &[3]), 0, "{}", a.issues());
         let l_spur = a.new_line_id();
         assert_eq!(a.set_line_with_trains(l_spur, &[st_c, st_b], 4, 2, 1, 30.0, 180.0, 0, 0, "Spur".into()), 0, "{}", a.issues());
@@ -280,6 +632,8 @@ fn t6972_accepted_click_after_hover_replays_its_op() {
         super::order_table::with_order(false, || {
             let (mut s, l, [a, b, c, d]) = t5916_one_way_double_line();
             assert_eq!(s.a.take_stop(l, d), 0, "{}", s.a.issues());
+            // (an edit in between, so putting D back searches for its route)
+            assert_eq!(s.a.set_station_props(d, 400, "D1".into()), 0, "{}", s.a.issues());
             let xo_before = crossovers(&s.a);
             let placed_before = s.a.placed_turnbacks.len();
 
@@ -304,6 +658,7 @@ fn t6972_accepted_click_after_hover_replays_its_op() {
 
             let (mut twin, l2, [a2, b2, c2, d2]) = t5916_one_way_double_line();
             assert_eq!(twin.a.take_stop(l2, d2), 0, "{}", twin.a.issues());
+            assert_eq!(twin.a.set_station_props(d2, 400, "D1".into()), 0, "{}", twin.a.issues());
             Network::take_search_counts();
             assert_eq!(twin.a.toggle_stop(l2, d2), 0, "{}", twin.a.issues());
             let no_hover_states = Network::take_search_counts().0;
@@ -419,13 +774,15 @@ fn t5685_click_path_is_the_commit() {
         assert!(t_r0_before.is_pinned());
         for s in [b3, b1, b2, s1] {
             check_click(&mut a, id, s, &format!("y_fixture exact s={s}"));
+            // (b3 goes past the end t, the others between two stops)
+            assert!(s == b3 || a.w.net.line_runs(id).iter().all(|run| run.iter().any(|x| x.node == s)), "{s} is served both ways");
         }
         assert_eq!(a.w.net.line_stops(id), &[s0, s1, t, b1, b2, b3]);
         let runs = a.w.net.line_runs(id);
         let t_r0_after = runs[0].iter().find(|s| s.node == t).expect("t in run 0");
         assert_eq!(t_r0_after.side, t_r0_before.side, "run 0's t keeps its pinned side");
         assert!(t_r0_after.is_pinned(), "run 0's t stays pinned");
-        assert!(runs[1].iter().any(|s| s.node == t), "t is in run 1");
+        assert!(runs[1].iter().all(|s| s.node != t), "the click on b3 adds no stop at t on the way back");
         assert!(a.line_reversals(id).is_empty(), "no reversals");
     }
 
@@ -498,7 +855,7 @@ fn t5685_click_path_is_the_commit() {
         let east_r0_after = runs[0].iter().find(|s| s.node == sl.east).expect("East in run 0");
         assert_eq!(east_r0_after.side, east_r0_before.side, "East keeps its pinned side in run 0");
         assert!(east_r0_after.is_pinned(), "East stays pinned in run 0");
-        assert!(runs[1].iter().any(|s| s.node == sl.east), "East is in run 1");
+        assert!(runs[1].iter().all(|s| s.node != sl.east), "the click on Far adds no stop at East on the way back");
     }
 
     // 7. stand-in swap, pick and out
@@ -533,6 +890,30 @@ fn t5685_click_path_is_the_commit() {
         assert!(check_click(&mut a, ls, east_only, "eastbound move"), "eastbound move: non-empty hover");
         assert_eq!(a.w.net.line_stops(ls), &[term[0], both, term[1]]);
     }
+
+    // 8. E25: unpassed one-way station added between stops: hover answers -1 with no rows, click still adds it.
+    {
+        use crate::track::wasm::test_util::{at_node, ends, free, node_near, scenes};
+        let mut s = scenes::double_line();
+        assert_eq!(s.a.add_route(&ends(free(750.0, 120.0), free(1050.0, 120.0)), &[], 2, false), 0, "{}", s.a.issues());
+        let (jw, je) = (node_near(&s.a, 750.0, 120.0), node_near(&s.a, 1050.0, 120.0));
+        let ew = scenes::piece_near(&s.a, 550.0, 0.0);
+        assert_eq!(s.a.add_route(&ends([2.0, ew as f64, 550.0, 0.0, 0.0], at_node(&s.a, jw)), &[], 2, false), 0, "{}", s.a.issues());
+        let ee = scenes::piece_near(&s.a, 1250.0, 0.0);
+        assert_eq!(s.a.add_route(&ends(at_node(&s.a, je), [2.0, ee as f64, 1250.0, 0.0, 0.0]), &[], 2, false), 0, "{}", s.a.issues());
+        let m_edge = scenes::piece_near(&s.a, 900.0, 120.0);
+        s.a.set_station_one(&[900.0, 110.0]);
+        assert_eq!(s.a.add_station(2, m_edge, 900.0, 120.0, 60, "Off1".into()), 0, "{}", s.a.issues());
+        s.a.set_station_one(&[]);
+        let off1 = scenes::station_named(&s.a, "Off1");
+        assert_eq!(s.a.construct_all(), 0, "{}", s.a.issues());
+        let hover = s.a.click_path(s.line, off1);
+        assert_eq!(hover[0], -1.0, "unpassed one-way mid hover answers -1: {hover:?}");
+        assert!(super::lines::tail_edges(&hover, 3).is_empty(), "no hover edges");
+        assert!(super::lines::tail_rows(&hover, 3).is_empty(), "no hover rows");
+        assert_eq!(s.a.toggle_stop(s.line, off1), 0, "click still adds stop: {}", s.a.issues());
+        assert!(s.a.w.net.line_stops(s.line).contains(&off1));
+    }
 }
 
 fn t5916_one_way_double_line() -> (crate::track::wasm::test_util::scenes::Straight, u32, [u32; 4]) {
@@ -547,7 +928,7 @@ fn t5916_one_way_double_line() -> (crate::track::wasm::test_util::scenes::Straig
     assert_eq!(s.a.set_line_with_trains(l, &[a, b, c, d], 6, 4, 2, 30.0, 180.0, 0, 0, "L".into()), 0, "{}", s.a.issues());
     // Premise: runs A-B-C close no cycle on existing track before C gets its own turnback.
     let mut cand = s.a.w.net.line_data(l).unwrap();
-    cand.runs = super::lines::removal_runs(&s.a.w.net, l, &cand, |rs| rs.node != d && rs.serves != d);
+    cand = super::lines::line_without(&s.a.w.net, l, &cand, |rs| rs.node != d && rs.serves != d);
     assert!(
         crate::track::net::CycleInput::route(&s.a.w.net, l, &cand, crate::track::net::View::Planned).is_none(),
         "premise: A-B-C must close no cycle on existing track"
@@ -559,13 +940,36 @@ fn t5916_one_way_double_line() -> (crate::track::wasm::test_util::scenes::Straig
 /// the line not running with no path stored.
 #[test]
 fn t5916_end_stop_removed_auto_off_commits_unrouted() {
+    // T-7859: with them on, the stop clicked on again brings back the route it had, with the crossovers the first click took and
+    // without those it laid, and the hover shows that route
+    let (mut s, l, [_, _, _, d]) = t5916_one_way_double_line();
+    let track = |a: &TrackApi| -> Vec<(u32, String)> {
+        (0..a.w.net.edge_count() as u32).filter(|&e| a.w.net.edge_ok(e)).map(|e| (e, format!("{:?}", a.w.net.edge_data(e)))).collect()
+    };
+    let whole = |a: &TrackApi| (format!("{:?}", a.w.net.line_data(l)), track(a));
+    let was = whole(&s.a);
+    for toggles in [false, true] {
+        assert_eq!(s.a.toggle_stop(l, d), 0, "{}", s.a.issues());
+        let off = whole(&s.a);
+        let crossovers = |w: &(String, Vec<(u32, String)>)| w.1.iter().map(|e| e.0).collect::<Vec<_>>();
+        assert_ne!(crossovers(&off), crossovers(&was), "premise: D's crossover goes with its stop");
+        let hover = s.a.click_path(l, d);
+        assert_eq!(whole(&s.a), off, "a hover changes nothing");
+        let there: Vec<u32> = crossovers(&off);
+        assert_eq!(if toggles { s.a.toggle_stops(l, &[d, d, d]) } else { s.a.toggle_stop(l, d) }, 0, "{}", s.a.issues());
+        assert_eq!(whole(&s.a), was);
+        let ld = s.a.w.net.line_data(l).unwrap();
+        let drawn: Vec<f64> = super::lines::drawn_edges(&s.a.w.net, l, &ld).into_iter().filter(|e| there.contains(e)).map(f64::from).collect();
+        assert_eq!(super::lines::tail_edges(&hover, 3), drawn, "the hover's route is the click's");
+    }
+
     let (mut s, l, [a, b, c, d]) = t5916_one_way_double_line();
     s.a.set_auto_crossovers(false);
     s.a.auto_turnbacks = false;
     assert_eq!(s.a.take_stop(l, d), 0, "{}", s.a.issues());
     assert_eq!(s.a.w.net.line_stops(l), &[a, b, c]);
     assert!(s.a.w.net.line_path(l).is_empty(), "no path stored when removal cannot close a cycle");
-    assert!(s.a.w.net.line_back[l as usize].is_none());
+    assert_eq!(s.a.w.net.back_run(l), Some((vec![c, b, a], vec![])));
 }
 
 /// T-6094 (R35): removing a stop or ending a line at a stop drops those stations from both runs, on simple and exact lines.
@@ -707,6 +1111,20 @@ fn t6966_ghost_rows_are_the_clicks_rows() {
         assert_eq!(super::lines::tail_rows(&with_path, 6), after.as_slice(), "platform ({label}) hover rows must equal post-click rows");
         assert_eq!(a.undo(), 0);
         a.settle_owed();
+    }
+
+    // 4. A circle with several numbers names the stop its click takes off: each stop's hover shows that stop gone.
+    for run in 0..2 {
+        for idx in 0..a.w.net.line_runs(s.local)[run].len() as u32 {
+            let before = snap(a);
+            let hover = a.exact_drop_at(s.local, 0, 0, run as u32, idx);
+            assert_eq!(snap(a), before, "exact_drop_at must not mutate game state");
+            assert_eq!(a.remove_exact_stop(s.local, run as u32, idx), 0, "{}", a.issues());
+            a.settle_owed();
+            assert_eq!(super::lines::tail_rows(&hover, 6), a.line_polylines_of(&[s.local]).as_slice(), "stop {idx} of run {run}: hover rows must equal post-click rows");
+            assert_eq!(a.undo(), 0);
+            a.settle_owed();
+        }
     }
 }
 

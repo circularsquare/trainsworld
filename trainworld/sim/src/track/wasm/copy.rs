@@ -82,7 +82,7 @@ fn named(i: &Issue) -> (Vec<u32>, Vec<u32>, Vec<u32>) {
     use Issue::*;
     match *i {
         Geom { edge, .. } | GroundOverWater { edge, .. } | WaterTooLong { edge } | NoSuchEdge { edge } | StationTrack { edge } | EdgeLoop { edge }
-        | Tracks { edge } | KeepsKind { edge, .. } | SplitPoint { edge } | PointOnCrossover { edge } | NoRoomForCrossover { edge } | CrossoverOnPlatform { edge } | SplitRamp { edge } | NoSingle { edge, .. } | NodeHeading { edge, .. }
+        | Tracks { edge } | KeepsKind { edge, .. } | SplitPoint { edge } | PointOnCrossover { edge } | NoRoomForCrossover { edge } | CrossoverOnPlatform { edge } | SplitRamp { edge } | NodeHeading { edge, .. }
         | AddTrack { edge, .. } => (vec![edge], vec![], vec![]),
         Crossing { e1, e2, .. } | FlatCrossing { e1, e2 } => (vec![e1, e2], vec![], vec![]),
         NoSuchNode { node } | NodeOneSided { node } | NodeLevel { node } | NodeInUse { node } | StationPorts { node }
@@ -95,8 +95,7 @@ fn named(i: &Issue) -> (Vec<u32>, Vec<u32>, Vec<u32>) {
         PassageTooLong { a, b } => (vec![], vec![a, b], vec![]),
         NoSuchLine { line } | LineStops { line } | StopTwice { line, .. } | StopNotStation { line, .. } | StopsOffPath { line } | LinePath { line }
         | TramTrack { line } | NoTrackStop { line, .. } | NoWayBack { line } | NoLapBack { line } | OneWayReach { line } | PlatformTwice { line } | OneTrackStop { line, .. } | TurnsBackHere { line } | LineSchedule { line }
-        | NeedCrossovers { line } | NoRoomForCrossovers { line, .. }
-        | StationInUse { line, .. } => (vec![], vec![], vec![line]),
+        | NeedCrossovers { line } | NoRoomForCrossovers { line, .. } => (vec![], vec![], vec![line]),
         _ => (vec![], vec![], vec![]),
     }
 }

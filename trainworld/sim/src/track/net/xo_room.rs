@@ -189,7 +189,7 @@ impl Network {
         let recs = &self.edge_recs[e as usize];
         let (k0, k1) = (recs.recs()[slots[0]].key, recs.recs()[slots[1]].key);
         let (r0, r1) = (self.rail(e, k0), self.rail(e, k1));
-        let base_d = (r1.own - r0.own).abs();
+        let base_d = r1.own.gap(r0.own).abs();
         Fit::Tight.least_len(base_d, self.edge_kind[e as usize].spec().min_radius)
     }
 
@@ -660,7 +660,7 @@ impl Network {
         });
         let split = last.is_some_and(|st| {
             let walked = st.dist + if st.fwd { self.edge_len[st.edge as usize] - st.start_s } else { st.start_s };
-            THROAT_MAX_M - walked > 0.0 && split_pair(self, st.edge, st.fwd as u32, st.slots).is_some()
+            THROAT_MAX_M - walked > 0.0 && split_pair(self, st.edge, st.fwd as u32, st.slots, None).is_some()
         });
         TurnRoom { walk, mate, split }
     }

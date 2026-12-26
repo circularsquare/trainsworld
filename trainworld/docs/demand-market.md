@@ -11,10 +11,7 @@ follow T-376's rule: ground and tail departures, each over its own normaliser ag
 field (T-1603 / T-6732: the ground curve hands over smoothly to the tail via a log-distance
 smoothstep over 300-700 km, so past 700 km only the tail carries trips; its normaliser stays the
 plain curve, and `Rule::ground` and marketRule.ts's `ground` do the same), both stored per 6 km zone
-in the place's pack (alongside the domestic shares `zone_dg`, `zone_dt` for scaling `dep`), so the
-departures to places with no zone
-(`info()[4]`, by place `elsewhere(q)`, a selection's in its last two numbers) need no outside
-world. The car's perceived minutes add 15 cents a road km and the destination zone's parking
+in the place's pack. The car's perceived minutes add its country's fuel and tolls a road km (`carUsdPerKm`) and the destination zone's parking
 (`site_park`: the local parking rule's mean over drivers at each site's 2 km zone, job-weighted), both halved for two occupants
 (`routed_car`, a `Cost` of minutes and dollars). T-378: the plane (`air_cost`, [regional.md](regional.md) 5.1) is priced per pair of
 places (`PairRule`: car or not, the flight's minutes and fare, the crossings, the routed drive, and
@@ -30,7 +27,7 @@ at the longer trips' work-end stations unless a fare factor is set. **What is ke
 pair** (T-1204, T-1558): a composition keeps the rules of the pairs between two open places (a
 table of the open places by the open places); any other pair's is worked out when asked, as
 `corridor_modes`, the trip explorer and the rows' near lists do. The corridors' figures that depend on the places alone (each
-place pair's longer trips and commutes a day, kept for the pairs with any, the departures to places with no zone, the totals:
+place pair's longer trips and commutes a day, kept for the pairs with any, and the totals:
 `Corridors`) are the same whichever packs are open, given the world's rows. A worker works them out at its first composition (about 1.2 s natively, 3 s in a
 worker), unless the page sends it the market's corridor file, `app/src/game/market-corridors.bin` (T-4199:
 `tools/corridor_file.mjs` works them and the book below out once in the demand WASM). The file is keyed by the
@@ -66,7 +63,7 @@ York's 5.9M rows, against 188 MB in full columns. The bubbles' split for the zon
 with no row has no trips to split. Each period keeps its rail by corridor for the open places' corridors alone.
 Before, every composition built all 6.6 million pair rules and dense corridor tables again: 450 MB
 and 3-13 s in each solving worker, and 50 MB more for each period held. The figures are the same
-to the bit (`t1204_signature` over four sets of places); a composition now takes 15-90 ms and
+to the bit; a composition now takes 15-90 ms and
 holds 12-25 MB beside the 34 MB kept. A served pair's rail share is `sum / (rest + sum)` against its zones' car time (or the
 plane's, with no car), per income group, and the split of the rest by plane and car is the pair's
 (`corridor_modes`), which the client applies to every figure it shows. Commutes between zones: in the home place's pack,
@@ -82,8 +79,7 @@ loads (`commute_loads`; the worker moves it from longer trips to work), with the
 (`commute_corridors`), their row of the market's totals (`part_summary`, [zones.md](zones.md) "Totals by purpose")
 and a tail on `selection_flows` (legs of commuters living in the selection by work zone, of those
 working there by home zone). A station's far-zone rows hold both parts and take the longer trips'
-weekend factor (a known approximation: commuters are counted 1.58x rather than 0.30x on a weekend
-there, T-296). Measurements on the real New York network: notes/T-276.md.
+weekend rates (a known approximation: the commuters in them follow those too, T-296). Measurements on the real New York network: notes/T-276.md.
 
 ## A superholiday's lean and the zone pairs
 
@@ -124,7 +120,7 @@ that reaches it most) and the trip explorer weigh each pair by `day_weight`; the
 **A composition opens without its zone pairs** (T-174, T-377). A market is the world (the
 registry's frame, rule and every place's row) plus the packs of the places a worker holds
 (`MarketPacks`, each parsed once). The figures that need all pairs (the day's trips, each
-corridor's, the departures to places with no zone) come from the rows, the same in every
+corridor's total) come from the rows, the same in every
 composition, so opening one parses its packs and visits no pair.
 `set_network_ll` takes stations as longitude and latitude; each place's sites see them in the
 place's own frame for access and rides (each place on its own, so its figures never depend on which
@@ -154,14 +150,6 @@ frame to the unit sphere and zone pairs are measured by great circle (`zone_km`;
 An old single pack (`sites` with a market column, the tests' fixtures) opens as a
 closed world over its own zones with the ground curve alone.
 
-The Northeast recomputes every open city population and the separate regional market on service or
-fare changes; per-city dirty filtering remains future work. At each period's crowding round, the
-worker freezes their combined segment flows and feeds that same vector to all three populations.
-Capacities and busiest-hour factors agree, so shared crowding affects every rider. The free-flow
-estimate lands when all five periods agree on version and round; three refinements replace it the
-same way. A faster worker cannot mix a later round with another worker's first estimate. A newer
-network supersedes work after the population in progress (a pass is up to a second of one call).
-
 Longer-trip queries (T-118, [regional.md](regional.md) 5.2) come from the regional API, not the local ones. Each period
 keeps rail trips per directed served zone pair (T-174) and, per station, rail trips starting and ending there by
 far zone (T-120; one f32 per station, direction and served zone, the only zones a rail trip reaches, T-398;
@@ -179,11 +167,3 @@ worker holds, versioned and round-aware like `flows`. Tests: place and zone tota
 selection's trips, rail never above all, zone positions are the zones', station rows equal entries
 and exits.
 
-Each solving worker holds both local APIs and the regional API; stations transform from the loaded
-game's world frame (T-125) through longitude and latitude into each pack's own frame (the regional
-market takes longitude and latitude and puts them in each place's frame, T-377; its zone distances
-are great circles, T-128). Line and station loads and fares include all
-populations. The top bar's denominator and the cell, flow and station-catchment queries remain the
-focused city's local commutes. Query XY is returned in world coordinates; cell and zone ids remain
-pack-local. Focus changes reset caches, layers and commuter selections, and reject late replies,
-including a switch away and back.

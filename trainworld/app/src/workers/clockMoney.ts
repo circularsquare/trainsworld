@@ -1,6 +1,7 @@
 // Money and the ledger: the day and hour entries, regions, settling, and what the Money panel reads (T-2374).
 
-import { TrackApi } from "../wasm/track/sim"; // the track model only (T-051)
+import type { TrackApi } from "../wasm/track/sim";
+import { TRAIN_TYPES } from "../game/trackSpecs";
 import { PERIODS } from "../game/periods";
 import { boardedBy, QUEUE_STRIDE, readBoardHour } from "../game/boarding";
 import { loanDrain } from "../game/loan";
@@ -10,7 +11,7 @@ import { runFactorOf } from "../game/income";
 import { zoneCountry } from "../game/cities";
 import type { Vehicle } from "../game/vehicle";
 import { newDay, newHour, addEntry, type DayLedger, type HourLedger, type SaveHeader } from "./saveFile";
-import type { MoneyBody, MoneyState, RegionNow } from "./protocol";
+import type { MoneyBody, RegionNow, VehiclePurchase } from "./protocol";
 import { dayEntry, entryIn, hourEntry, ledgerDays, ledgerHours, ledgerRegions, LEDGER_HOURS, regionEntries, replaceLedgers } from "./ledgerStore";
 import { saves } from "./slots";
 import { followUpState } from "./clockFollowUp";
@@ -37,12 +38,11 @@ export function serviceLeadS(): number {
 }
 
 /** T-4272: the trains bought once what answered edits owed was worked out (`TrackApi::take_trains_bought`: line and US$M
- * each, line -1 for none), on the ledger now: each line's in the regions its trains run in (`lineShares`), the rest in "";
- * and told to the page, which says what they cost (no answer carries it: the click was answered before) and names the
- * vehicle bought */
-export function bookTrains(bought: ArrayLike<number>) {
+ * each, line -1 for none), on the ledger now: each line's in the regions its trains run in (`lineShares`), the rest in "".
+ * A construction includes the purchase in its own notice so the two cannot replace each other. */
+export function bookTrains(bought: ArrayLike<number>, withConstruction = false): VehiclePurchase | undefined {
   const vehicle = BOUGHT_VEHICLE[cs.api!.take_bought_vehicle()] ?? "train";
-  if (!bought.length) return;
+  if (!bought.length) return undefined;
   const d = dayEntry(ledgerDay(moneyNow())), e = hourEntry(Math.floor(moneyNow() / 3600));
   let cost = 0;
   for (let i = 0; i + 1 < bought.length; i += 2) {
@@ -53,7 +53,10 @@ export function bookTrains(bought: ArrayLike<number>) {
     if (shares?.length) for (const [z, s] of shares) for (const x of regionEntries(z, d.day, e.hour)) x.trains += v * s;
     else for (const x of regionEntries("", d.day, e.hour)) x.trains += v;
   }
-  if (cost > 0) send({ kind: "trainsBought", cost, vehicle });
+  if (cost <= 0) return undefined;
+  if (withConstruction) return { cost, vehicle };
+  send({ kind: "trainsBought", cost, vehicle });
+  return undefined;
 }
 /** `TrackApi::take_bought_vehicle`'s codes */
 const BOUGHT_VEHICLE: readonly (Vehicle | undefined)[] = [undefined, "train", "tram", "bus", "boat"];
@@ -217,13 +220,9 @@ export function unsettleAfter(clockT: number): number {
   return back + upBack - net.fares;
 }
 
-/** T-867: the network's upkeep, US$M a game hour: it drains evenly through the day, trains or none. */
+/** T-867: the upkeep charged, US$M a game hour: it drains evenly through the day, trains or none. */
 function upkeepPerHour(): number {
   return (cs.api?.upkeep()[0] ?? 0) / 24;
-}
-function upkeepNow(): MoneyState["upkeep"] {
-  const u = cs.api!.upkeep();
-  return { total: u[0], track: u[1], stations: u[2], km: u[3], count: u[4], buses: u[5] ?? 0, busKm: u[6] ?? 0, ports: u[7] ?? 0, portCount: u[8] ?? 0, upgrades: u[9] ?? 0 };
 }
 
 export function moneyState(): MoneyBody {
@@ -250,9 +249,9 @@ export function moneyState(): MoneyBody {
     fleetFerrySmall, boatsNeededSmall,
     fleetFerryLarge, boatsNeededLarge,
     fleetTram, tramsNeeded,
-    tramPrice: TrackApi.kind_defaults(3)[4],
+    tramPrice: TRAIN_TYPES.tram.carPrice,
     ...cs.prices,
-    upkeep: upkeepNow(),
+    upkeep: { total: a.upkeep()[0] },
     loan: cs.loan && { ...cs.loan },
     fares: { ...cs.fares },
     lineDays: savedLineDays(),
@@ -299,6 +298,7 @@ export function settle(): boolean {
     cs.partFare = cs.partCost = 0;
   }
   if (now <= cs.settledT) return false;
+  saves.dirty = true; // the date moved, whether or not money does
   // T-3851: with trips off the trains run empty, so nothing is settled: the clock moves past, cash and ledgers stay
   if (cs.moneyFrozen) {
     const ended = Math.floor(now / 3600) > Math.floor(cs.settledT / 3600);
@@ -307,7 +307,7 @@ export function settle(): boolean {
     return ended;
   }
   const rl = regionLines(), up = upkeepPerHour(), sum = (v: number[]) => v.reduce((s, x) => s + x, 0);
-  const upShares: [string, number][] = cs.upkeepRegions.length ? cs.upkeepRegions : [["", 1]];
+  const upShares: [string, number][] = cs.upkeep.length ? cs.upkeep : [["", 1]];
   const pl = [...cs.linePoints].map(([id, regs]) => ({ shift: a.line_shift(id), kindOf: kindOfLine(id), regs }));
   let cash = a.cash(), ended = false;
   while (cs.settledT < now) {
@@ -371,7 +371,6 @@ export function settle(): boolean {
   }
   a.set_cash(cash);
   if (kept) kept.cash = cash;
-  saves.dirty = true;
   return ended;
 }
 

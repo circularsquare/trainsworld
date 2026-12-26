@@ -13,7 +13,7 @@ import type { JSX } from "preact";
 import { COUNT_MS, countingRiders, openings } from "../game/openingDay";
 import { createLine } from "../game/lineActions";
 import { boatsText, busesText, count, money } from "../game/format";
-import type { Demand, LineInput, LineStats, StationInput } from "../game/types";
+import type { Demand, LineInput, LineStats, LineStatus, StationInput } from "../game/types";
 import { lineSort, selection, uiScale } from "../game/ui";
 import { busStopsById, edit, renameLine, stationsById } from "../game/world";
 import { closedGroups, directGroup, groupName, groupTree, lineGroups, setAllGroups, toggleGroup } from "../game/lineGroups";
@@ -40,17 +40,17 @@ import { lineMoneyTip, Money } from "./MoneyText";
 import { locateLine } from "./locate";
 import { byNear, linesFind, linesFindOpen, ListFind, ListFindButton, MoreRows, nameHas, natural, Near, ScopeToggle, useRowLimit } from "./listParts";
 import { normalise } from "../game/nameMatch";
-import { linesPending, pendingLabel, type PendingKind } from "../game/lineFigures";
+import { linesCalculating, linesPending, pendingLabel, type PendingKind } from "../game/lineFigures";
 import { hiddenLines, setLinesHidden, showAllLines, visToggles } from "../game/lineVisibility";
 import { vehicleOf } from "../game/vehicle";
-import { lineTypeRank } from "../game/placeLineOrder";
+import { lineTypeRank, typeOfLines } from "../game/placeLineOrder";
 import { stationCity } from "../game/money";
 import { linesView, type LineCol } from "../game/linesView";
 import { LinesGear, TYPE_ICONS, typeName } from "./LinesGear";
 import { composing } from "../game/keys";
 
 /** the word for a line that is not running; nothing for a running one */
-const statusText = (s: string) => (s === "planned" ? t("linesTab.planned") : s === "broken" ? t("linesTab.broken") : "");
+const statusText = (s: LineStatus) => (s === "planned" ? t("linesTab.planned") : s === "inactive" ? t("linesTab.inactive") : s === "broken" ? t("linesTab.broken") : "");
 /** T-3808: a row's type, its icon with its name in the hover */
 function TypeCell({ rank }: { rank: number }) {
   const I = TYPE_ICONS[rank];
@@ -120,7 +120,7 @@ function TrainsNow({ d, n, period, at, bus, ferry, tram, v, lev, stops, flip, en
 function GroupFigures({ ls, w, figure, period, col }: { ls: LineInput[]; w: WorldView; figure: (l: LineInput) => Figures; period: string; col: (c: LineCol) => boolean }) {
   const run = ls.filter((l) => w.lineStats[l.id]?.status === "running");
   if (!run.length) {
-    const st = ls.some((l) => w.lineStats[l.id]?.status === "planned") ? "planned" : "broken";
+    const st = (["planned", "inactive"] as const).find((s) => ls.some((l) => w.lineStats[l.id]?.status === s)) ?? "broken";
     return <span class="val muted">{statusText(st)}</span>;
   }
   const by = (f: (l: LineInput) => string) => run.map((l) => `${l.name}: ${f(l)}`).join("\n");
@@ -333,13 +333,6 @@ function buildFiltered(
   return { leftOut, passes, shows, cityOf, showCity, listedItems };
 }
 
-/** T-3798: a group goes with the type most of its lines are, the earlier type on a tie */
-function typeOfLines(ls: readonly LineInput[], lineStats: WorldView["lineStats"]): number {
-  const n = [0, 0, 0, 0, 0];
-  for (const l of ls) n[lineTypeRank(lineStats[l.id])]++;
-  return n.indexOf(Math.max(...n));
-}
-
 function nearOfLines(ls: readonly LineInput[], lineDist: ReadonlyMap<string, number>): number | undefined {
   return ls.reduce<number | undefined>((m, l) => { const d = lineDist.get(l.id); return d === undefined ? m : m === undefined ? d : Math.min(m, d); }, undefined);
 }
@@ -533,6 +526,7 @@ export function LinesTab() {
   if (!w || !listed || !sc || !meta || !groupData || !filtered) return null;
   const tod = today.value;
   void todayService.value;
+  void linesCalculating.value;
   void demandView.value; // (read in `lineRow`, not held here: rows kept from an earlier draw keep this scope, T-7423)
   const figures = new Map<string, Figures>();
   // Lazy per-line figures; stay untracked so reading world/moneyState does not subscribe LinesTab to edits.

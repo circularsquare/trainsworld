@@ -72,6 +72,14 @@ fn a_line_with_no_other_way_breaks_it_naming_the_line() {
     assert_eq!(a.edit_impact(), vec![l as f64, 1.0, 0.0]);
     assert_eq!(a.undo(), 0);
     assert_eq!(a.edge_oneway(e[0]), 0, "undo restores");
+    // turning a broken line's track back to both ways takes nothing from it
+    assert_eq!(a.set_edge_oneway(e[0], 1), 0, "{}", a.issues());
+    assert!(a.line_broken(l));
+    assert_eq!(a.track_way_effects(&[e[0]], &[0], &[3]), Vec::<f64>::new());
+    assert_eq!(a.oneway_effects_many(&[e[0]], &[3]), Vec::<f64>::new());
+    assert_eq!(a.set_edge_oneway(e[0], 3), 0, "{}", a.issues());
+    assert!(!a.line_broken(l));
+    assert!(a.w.svc.lines[l as usize].running);
 }
 
 #[test]
@@ -123,6 +131,7 @@ fn a_line_does_not_run_while_its_way_back_is_blueprint() {
     let mut d = a.w.net.edge_data(e[1]).unwrap();
     d.built = false;
     a.w.apply(lay_piece(&a.w.net, e[1], d)).unwrap();
+    a.reset_kept();
     assert!(a.w.net.back_only_edges(l).contains(&e[1]));
     assert!(!a.w.net.line_constructed(l), "its way back is blueprint");
     assert!(!a.w.svc.lines[l as usize].running);
@@ -133,17 +142,17 @@ fn a_line_does_not_run_while_its_way_back_is_blueprint() {
 }
 
 /// T-4098: a double line splitting into a one-way loop (J to Pa to K out, K to Pb to J back) and joining
-/// again before a terminus T; nodes S0, J, Pa, Pb, K, T, stations at S0, Pa, Pb and T.
-fn loop_past(a: &mut TrackApi) -> [u32; 6] {
+/// again before a terminus T, along `y`; nodes S0, J, Pa, Pb, K, T, stations at S0, Pa, Pb and T.
+pub(super) fn loop_past(a: &mut TrackApi, y: f64) -> [u32; 6] {
     let w = &mut a.w;
-    let n = [node(w, 0.0, 0.0, 0), node(w, 2000.0, 0.0, 0), node(w, 5000.0, 600.0, 0), node(w, 5000.0, -600.0, 0), node(w, 8000.0, 0.0, 0), node(w, 10000.0, 0.0, 0)];
+    let n = [(0.0, 0.0), (2000.0, 0.0), (5000.0, 600.0), (5000.0, -600.0), (8000.0, 0.0), (10000.0, 0.0)].map(|(x, dy)| node(w, x, y + dy, 0));
     let [s0, j, pa, pb, k, t] = n;
     single(w, s0, j, &[], 0).unwrap();
     let one = [
-        single(w, j, pa, &[(2300.0, 0.0), (2900.0, 600.0)], 0).unwrap(),
-        single(w, pa, k, &[(7100.0, 600.0), (7700.0, 0.0)], 0).unwrap(),
-        single(w, k, pb, &[(7700.0, 0.0), (7100.0, -600.0)], 0).unwrap(),
-        single(w, pb, j, &[(2900.0, -600.0), (2300.0, 0.0)], 0).unwrap(),
+        single(w, j, pa, &[(2300.0, y), (2900.0, y + 600.0)], 0).unwrap(),
+        single(w, pa, k, &[(7100.0, y + 600.0), (7700.0, y)], 0).unwrap(),
+        single(w, k, pb, &[(7700.0, y), (7100.0, y - 600.0)], 0).unwrap(),
+        single(w, pb, j, &[(2900.0, y - 600.0), (2300.0, y)], 0).unwrap(),
     ];
     single(w, k, t, &[], 0).unwrap();
     for x in [s0, pa, pb, t] {
@@ -161,13 +170,14 @@ fn loop_past(a: &mut TrackApi) -> [u32; 6] {
 fn t5356_oneway_effects_ignores_unrelated_lines() {
     let mut a = api();
     // Northwest corridor with a one-way loop (gives `l_nw` both `way_beside` and a kept `line_back`).
-    let [s0, _, pa, pb, _, t] = loop_past(&mut a);
+    let [s0, _, pa, pb, _, t] = loop_past(&mut a, 0.0);
     let l_nw = line(&mut a.w, &[s0, pa, pb, t], [8.0, 4.0, 2.0]);
     assert!(a.w.net.way_beside(l_nw) && a.w.net.line_back[l_nw as usize].is_some());
     // Separate southwest spur (like Kadaka tee), unused by `l_nw`.
     let sw_a = node(&mut a.w, -5000.0, -5000.0, 0);
     let sw_b = node(&mut a.w, -4000.0, -5000.0, 0);
     let e_spur = single(&mut a.w, sw_a, sw_b, &[], 0).unwrap();
+    a.reset_kept();
     let nw_before = (a.w.net.line_path(l_nw).to_vec(), a.w.net.line_back[l_nw as usize].clone());
     assert!(a.oneway_effects(e_spur, 1).is_empty(), "unrelated line must not be warned on one-way");
     assert_eq!(a.set_edge_oneway(e_spur, 1), 0, "{}", a.issues());

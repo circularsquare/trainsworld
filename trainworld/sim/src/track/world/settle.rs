@@ -16,7 +16,8 @@ pub(super) const SETTLE_ROUNDS: usize = 80;
 const EDITED_SETTLED_TPH: f32 = 0.01;
 
 /// T-7517: what each line ran just before an edit, which is its place on full track: `Capacity::fill` gives each line
-/// that first, and only the room left to what it wants past it. Nothing about it is saved: the saved rates are it.
+/// that first, then each line whose stops or route the edit changed what it ran, and only the room left to what a line
+/// wants past it. Nothing about it is saved: the saved rates are it.
 pub(super) struct FirstCome {
     /// trains an hour per slot, 0 for a line that ran nothing or whose stops or route the edit changed
     rates: Vec<[f32; SLOTS]>,
@@ -29,6 +30,8 @@ pub(super) struct FirstCome {
     /// line with no trains before finds its share. The timing settles both kinds of day again, from these.
     placed: Option<Vec<[f32; SLOTS]>>,
     placed_rest: Option<Vec<[f32; SLOTS]>>,
+    /// the lines whose stops or route the edit changed, sorted, with what they ran on this kind of day and on the other
+    moved: Vec<(u32, [[f32; SLOTS]; 2])>,
 }
 
 impl FirstCome {
@@ -37,21 +40,34 @@ impl FirstCome {
         set.sort_unstable();
         set.dedup();
         let was = snap.tables.schedule();
+        let ran = |l: usize| snap.line_ok.get(l) == Some(&true) && snap.lines.get(l).is_some_and(|s| s.ok && s.running);
+        let rates = |l: usize, row: usize| -> [f32; SLOTS] { std::array::from_fn(|s| was.line_tph_on(l, row, s)) };
         let on = |row: usize| (0..snap.line_ok.len()).map(|l| {
-            let ran = snap.line_ok[l] && snap.lines.get(l).is_some_and(|s| s.ok && s.running) && routed.binary_search(&(l as u32)).is_err();
-            if ran { std::array::from_fn(|s| was.line_tph_on(l, row, s)) } else { [0.0; SLOTS] }
+            if ran(l) && routed.binary_search(&(l as u32)).is_err() { rates(l, row) } else { [0.0; SLOTS] }
         }).collect();
-        FirstCome { rates: on(WEEKDAYS), rest: on(WEEKEND), set, placed: None, placed_rest: None }
+        let moved = routed.iter().filter(|&&l| ran(l as usize)).map(|&l| (l, [WEEKDAYS, WEEKEND].map(|row| rates(l as usize, row)))).collect();
+        FirstCome { rates: on(WEEKDAYS), rest: on(WEEKEND), set, placed: None, placed_rest: None, moved }
     }
 
     /// A load's: every line's place is its saved rates, and every line is set to what it runs.
     pub(super) fn saved(net: &Network) -> FirstCome {
         let on = |row: usize| (0..net.line_count()).map(|l| std::array::from_fn(|s| net.line_tph_on(l, row, s))).collect();
-        FirstCome { rates: on(WEEKDAYS), rest: on(WEEKEND), set: (0..net.line_count() as u32).collect(), placed: None, placed_rest: None }
+        FirstCome { rates: on(WEEKDAYS), rest: on(WEEKEND), set: (0..net.line_count() as u32).collect(), placed: None, placed_rest: None, moved: vec![] }
     }
 
     fn base(&self, l: u32, lev: usize) -> f32 {
         self.rates.get(l as usize).map_or(0.0, |r| r[lev])
+    }
+
+    /// What line `l` ran, where the edit changed its stops or route; 0 for any other.
+    fn before(&self, l: u32, lev: usize) -> f32 {
+        self.moved.binary_search_by_key(&l, |m| m.0).map_or(0.0, |i| self.moved[i].1[0][lev])
+    }
+
+    /// `Capacity::fill`'s `next` for `ids`: in the first settle only, after which what a line got is its place.
+    fn next(&self, ids: &[u32], lev: usize) -> Vec<f64> {
+        if self.placed.is_some() || self.moved.is_empty() { return vec![]; }
+        ids.iter().map(|&id| self.before(id, lev) as f64).collect()
     }
 
     /// The rate line `l` has first call on.
@@ -68,6 +84,7 @@ impl FirstCome {
     fn swap_days(&mut self) {
         std::mem::swap(&mut self.rates, &mut self.rest);
         std::mem::swap(&mut self.placed, &mut self.placed_rest);
+        for m in &mut self.moved { m.1.swap(0, 1); }
     }
 }
 
@@ -197,36 +214,6 @@ pub(super) fn hold_circles(swings: &mut [[Swing; SLOTS]], mut back: Vec<(usize, 
 
 /// Most rounds of "count from round trip, settle" a headway line's counts get per edit (T-625).
 const AUTO_ROUNDS: usize = 5;
-/// T-2973: count lines at a merge run one headway when theirs are within this share of the longest
-/// (Anita, 2026-11-10: "3% seems like a reasonable cap"), and the pacing settles in at most this
-/// many rounds.
-const PACE_SHARE: f64 = 0.03;
-/// T-2973: and keep the longest's headway this much over it (as a headway line may run 0.5% over).
-const PACE_SLACK: f64 = 0.002;
-const PACE_ROUNDS: usize = 3;
-/// T-3388: a count line's headway moving by no more than this share keeps its merge's pacing, while
-/// the line can still run its pace. A line on the edge of a set moves its own round trip by about
-/// 0.2% as it joins or leaves it.
-const PACE_HOLD: f64 = 0.005;
-
-/// T-3388: what one line's pacing at one level was last worked out from (`TrackWorld::pace_in`):
-/// its headway (0 when it took no part), its group (least line, line
-/// count), the set it was put in (the set's longest line), and whether it was paced in this
-/// settle, so its headway has not yet moved with its own pacing.
-#[derive(Clone, Copy, Debug, PartialEq)]
-pub(super) struct PaceIn {
-    h: f64,
-    group: (u32, u32),
-    set: u32,
-    fresh: bool,
-}
-const NO_SET: u32 = u32::MAX;
-impl Default for PaceIn {
-    fn default() -> Self {
-        PaceIn { h: 0.0, group: (NO_SET, 0), set: NO_SET, fresh: false }
-    }
-}
-
 /// How far over the chosen headway the real one may run: a line's round trip moves a little with
 /// its own train count, and a train more for a few seconds would be noise (T-625).
 pub(crate) const AUTO_SLACK: f64 = 1.005;
@@ -279,13 +266,81 @@ pub(crate) fn shown_headway(run_s: f64, ran: bool) -> u32 {
 }
 
 impl TrackWorld {
+    /// `services_end` up to the timing: the settle and the departures placed. T-4442: it sets rates, so a click owed
+    /// together after it begins the train work again with them put back (`put_back_run`).
+    pub(super) fn services_settle(&mut self, b: &mut Begun, t: &super::net::Touch, snap: &RunSnap, edit: &EditAhead) {
+        #[cfg(test)]
+        let mut t_step = crate::track::scans::start();
+        let Begun { lines, changed, has_settle, restored, svc, scope, .. } = b;
+        let (lines, changed) = (&*lines, &*changed);
+        self.settle_scope = Some(scope.clone());
+        // (an undo or redo puts back rates already settled; a nudge settles only in the timing)
+        let settles = restored.is_none() && (*has_settle || !t.weekend.is_empty() || !edit.nudged.is_empty() || !self.end_k_owed.is_empty());
+        self.first = settles.then(|| FirstCome::new(snap, &t.route_lines, changed.iter().chain(&t.weekend).copied().collect()));
+        if *has_settle {
+            // T-752: a switch between counts and headways never buys or sells a train
+            self.switching = edit.switch;
+            let counts = match &restored {
+                // T-3646: put back as settled, so not settled again: a settle from there is no
+                // no-op where a line is kept off its fleet by having been left out of a scope (a
+                // switch to headways keeps its counts, T-752, until a settle steps it)
+                Some((_, l)) => {
+                    // as a settle leaves them (a rebuilt service starts from the counts set)
+                    self.trains_from_counts(&self.scope().lines);
+                    self.sync_daily_rates();
+                    self.svc.note_changed(l);
+                    l.clone()
+                }
+                None => self.settle_train_counts(false),
+            };
+            self.switching = None;
+            for id in counts {
+                // T-1805: what the settle moved on other lines counts for demand once it shows
+                // there: a train more or less, a rate or a stop-to-stop time past demand's tolerance
+                if self.demand_moved(id, snap) {
+                    svc.demand.push(id);
+                }
+                svc.recomputed.push(id);
+            }
+            svc.demand.sort_unstable(); svc.demand.dedup();
+            svc.recomputed.sort_unstable(); svc.recomputed.dedup();
+            #[cfg(test)]
+            crate::track::scans::lap(&mut t_step, "tw.settle");
+        } else if !t.weekend.is_empty() {
+            // T-3521: an edit of weekends alone settles only them, the weekdays left to the bit
+            svc.recomputed.extend(self.settle_weekend_with(false, &t.weekend));
+            svc.recomputed.sort_unstable(); svc.recomputed.dedup();
+            #[cfg(test)]
+            crate::track::scans::lap(&mut t_step, "tw.settle");
+        }
+        if let Some((set, _)) = &restored {
+            // History omits unchanged lines, so placing them again would lose their original slots.
+            self.put_phases(set);
+            self.clear_weekend_if_shared();
+        } else {
+            let mut direct = lines.clone();
+            direct.extend_from_slice(&t.schedules);
+            direct.sort_unstable();
+            direct.dedup();
+            self.place_departures(&direct);
+            #[cfg(test)]
+            crate::track::scans::lap(&mut t_step, "tw.place_week");
+            direct.extend_from_slice(&t.weekend);
+            direct.sort_unstable();
+            direct.dedup();
+            self.place_weekend(&direct, &edit.nudged);
+            #[cfg(test)]
+            crate::track::scans::lap(&mut t_step, "tw.place_weekend");
+        }
+        self.settle_scope = None;
+    }
+
     fn drawn_trip(&self, l: usize) -> [f64; SLOTS] {
         self.svc_week.as_deref().unwrap_or(&self.svc).lines[l].round_trip
     }
 
     /// `full`: every line of an unsettled level is stepped, as a load without saved rates needs;
-    /// otherwise (an edit) only the lines off their fleet are (T-1787). Then count lines meeting at
-    /// a merge are put in step (T-2973) and settled again, until they hold.
+    /// otherwise (an edit) only the lines off their fleet are (T-1787).
     pub(super) fn settle_train_counts(&mut self, full: bool) -> Vec<u32> {
         #[cfg(test)]
         let mut t = crate::track::scans::start();
@@ -297,22 +352,9 @@ impl TrackWorld {
         }
         #[cfg(test)]
         crate::track::scans::lap(&mut t, "stc.sync");
-        affected.extend(self.settle_unpaced(full));
+        affected.extend(self.settle_weekdays(full));
         #[cfg(test)]
-        crate::track::scans::lap(&mut t, "stc.unpaced");
-        for _ in 0..PACE_ROUNDS {
-            if !self.pace_merges(false) {
-                #[cfg(test)]
-                crate::track::scans::lap(&mut t, "stc.pace_merges");
-                break;
-            }
-            #[cfg(test)]
-            crate::track::scans::lap(&mut t, "stc.pace_merges");
-            affected.extend(self.settle_unpaced(full));
-            #[cfg(test)]
-            crate::track::scans::lap(&mut t, "stc.unpaced");
-        }
-        self.pacing_done();
+        crate::track::scans::lap(&mut t, "stc.weekdays");
         affected.extend(self.settle_weekend(full));
         self.sync_daily_rates();
         #[cfg(test)]
@@ -352,186 +394,6 @@ impl TrackWorld {
         scope
     }
 
-    /// T-2973: count lines (a whole-line fleet) meeting at a merge, with or through each other,
-    /// whose headways (round trip over trains) are within `PACE_SHARE` of the longest of them, all
-    /// run that one: the faster stand the difference at their ends, as a headway line does, so the
-    /// lines take even turns at the merge all day instead of drifting past each other. A headway
-    /// line there counts with its set headway and is never moved. Into `Network::line_pace`; true
-    /// when it changed.
-    ///
-    /// T-3388: a merge's lines at one level are paced again only when what they were paced from
-    /// has changed: a line's headway by more than `PACE_HOLD` or past its pace, a line joining or
-    /// leaving (`pace_in`). Then the lines that have not moved keep
-    /// their sets and a set its pace where it still fits. Otherwise each pacing slows the lines a
-    /// little and moves the next one's headways and set edges, and London's 130 lines at one merge
-    /// never settle. `adopt`: take the pacing as it stands (a load's) and only note what it was
-    /// paced from.
-    ///
-    /// T-7313: only the lines in scope are paced. The lines at a merge share it, so its group is in scope whole or not
-    /// at all; a group left out keeps its pace until an edit reaches it.
-    pub(super) fn pace_merges(&mut self, adopt: bool) -> bool {
-        let scope = self.scope();
-        // the groups, `was`, `pace` and `hs` go by place in `ids`; `pace_in` and the sets it names go by line
-        let ids = &scope.lines;
-        let at = |l: u32| ids.binary_search(&l).ok();
-        let mut root: Vec<usize> = (0..ids.len()).collect();
-        fn top(root: &mut [usize], mut x: usize) -> usize {
-            while root[x] != x {
-                root[x] = root[root[x]];
-                x = root[x];
-            }
-            x
-        }
-        let cap = &self.svc.cap;
-        let mut met = vec![false; ids.len()];
-        for r in cap.resources_of_lines(ids.iter().copied(), false).into_iter().map(|r| r as usize).filter(|&r| cap.wire_kind(r) == 12) {
-            let us = cap.users_of(r);
-            let Some(first) = us.first().and_then(|u| at(u.line)) else { continue };
-            for k in us.iter().filter_map(|u| at(u.line)).filter(|&k| k != first) {
-                let (a, b) = (top(&mut root, first), top(&mut root, k));
-                root[a] = b;
-                met[k] = true;
-                met[first] = true;
-            }
-        }
-        let was: Vec<[f32; SLOTS]> = ids.iter().map(|&l| self.net.line_pace_of(l)).collect();
-        let mut pace = vec![[0.0f32; SLOTS]; ids.len()];
-        let mut groups: std::collections::BTreeMap<usize, Vec<usize>> = Default::default();
-        for p in (0..ids.len()).filter(|&p| met[p]) {
-            let g = top(&mut root, p);
-            groups.entry(g).or_default().push(p);
-        }
-        let n = self.net.line_count();
-        let line = |p: usize| ids[p] as usize;
-        self.pace_in.resize(n, [PaceIn::default(); SLOTS]);
-        for lines in groups.values() {
-            // lines are pushed in id order, so the first is the group's least
-            let group = (ids[lines[0]], lines.len() as u32);
-            for lev in self.net.slots() {
-                // (headway, the line's place, set by the player, the set it was in when last paced: NO_SET
-                // when it has moved since); a count line's headway within `PACE_HOLD` of the one it
-                // was last paced from, and no longer than its pace, counts as that one
-                let mut hs: Vec<(f64, usize, bool, u32)> = vec![];
-                for &p in lines {
-                    let l = line(p);
-                    let ls = &self.svc.lines[l];
-                    // T-3542: a slot its hours share between rows runs no one headway to pace
-                    if !self.net.line_ok(l as u32) || !ls.ok || !ls.running || ls.is_loop() || ls.is_bus() || self.net.mixed(l, lev).is_some() || self.net.daily_of(l).is_some() {
-                        continue;
-                    }
-                    let last = self.pace_in[l][lev];
-                    let c = self.net.trains_at(l, lev);
-                    if let Some(a) = self.net.auto_at(l, lev) {
-                        if a > 0 {
-                            let h = a as f64;
-                            hs.push((h, p, true, if last.h == h { last.set } else { NO_SET }));
-                        }
-                    } else if self.net.line_trains[l].is_some() {
-                        let trip = self.drawn_trip(l)[lev];
-                        if c > 0 && trip > 0.0 {
-                            let h = trip / c as f64;
-                            let keeps = was[p][lev] == 0.0 || h <= was[p][lev] as f64;
-                            if !adopt && last.fresh && last.h > 0.0 && keeps {
-                                // just paced: its headway moved with its own pacing, which is what
-                                // it is now paced from
-                                self.pace_in[l][lev].h = h;
-                                self.pace_in[l][lev].fresh = false;
-                                hs.push((h, p, false, last.set));
-                            } else if !adopt && last.h > 0.0 && keeps && (h - last.h).abs() <= PACE_HOLD * last.h {
-                                hs.push((last.h, p, false, last.set));
-                            } else {
-                                hs.push((h, p, false, NO_SET));
-                            }
-                        }
-                    }
-                }
-                let h_of = |p: usize| hs.iter().find(|x| x.1 == p).map_or(0.0, |x| x.0);
-                let same = lines.iter().all(|&p| {
-                    let last = self.pace_in[line(p)][lev];
-                    last.h == h_of(p) && last.group == group
-                });
-                if adopt {
-                    // the sets the loaded pacing has: count lines at one pace, and a headway line
-                    // whose headway is that pace
-                    let mut set_of: std::collections::HashMap<u32, u32> = Default::default();
-                    for x in hs.iter().filter(|x| !x.2 && was[x.1][lev] > 0.0) {
-                        set_of.entry(was[x.1][lev].to_bits()).or_insert(ids[x.1]);
-                    }
-                    for &p in lines {
-                        self.pace_in[line(p)][lev] = PaceIn { h: 0.0, group, set: NO_SET, fresh: false };
-                    }
-                    for x in &hs {
-                        let key = if x.2 { (x.0 as f32).to_bits() } else { was[x.1][lev].to_bits() };
-                        let set = set_of.get(&key).copied().unwrap_or(ids[x.1]);
-                        self.pace_in[line(x.1)][lev] = PaceIn { h: x.0, group, set, fresh: false };
-                    }
-                }
-                if adopt || same {
-                    for &p in lines {
-                        pace[p][lev] = was[p][lev];
-                    }
-                    continue;
-                }
-                for &p in lines {
-                    self.pace_in[line(p)][lev] = PaceIn { h: 0.0, group, set: NO_SET, fresh: false };
-                }
-                hs.sort_by(|a, b| b.0.total_cmp(&a.0));
-                let mut i = 0;
-                while i < hs.len() {
-                    let top_h = hs[i].0;
-                    // a line that has not moved stays out of a set it was not in: the sets' edges
-                    // stay where they were, or one line moving shifts every edge below it
-                    let mut set = hs[i].3;
-                    let mut j = i + 1;
-                    while j < hs.len() && hs[j].0 * (1.0 + PACE_SHARE) >= top_h {
-                        if hs[j].3 != NO_SET {
-                            if set == NO_SET {
-                                set = hs[j].3;
-                            } else if set != hs[j].3 {
-                                break;
-                            }
-                        }
-                        j += 1;
-                    }
-                    // every count line of the set, the slowest too, a little over the longest, so a
-                    // round trip drifting by a second as the others' holds move keeps them in step
-                    let mut keep = if hs[i].2 { top_h } else { top_h * (1.0 + PACE_SLACK) };
-                    // a set that ran one pace keeps it while every line can run it and it is
-                    // within `PACE_HOLD` of the new one
-                    let old = was[hs[i].1][lev] as f64;
-                    if !hs[i].2 && old >= top_h && old <= keep * (1.0 + PACE_HOLD) && (i..j).all(|k| !hs[k].2 && was[hs[k].1][lev] as f64 == old) {
-                        keep = old;
-                    }
-                    for k in i..j {
-                        if !hs[k].2 && j - i > 1 {
-                            pace[hs[k].1][lev] = keep as f32;
-                        }
-                        self.pace_in[line(hs[k].1)][lev] = PaceIn { h: hs[k].0, group, set: ids[hs[i].1], fresh: true };
-                    }
-                    i = j;
-                }
-            }
-        }
-        if adopt || was == pace {
-            return false;
-        }
-        // T-4239: a line paced otherwise runs other trains over the same round trip
-        // (`running_trains`): what a settle kept it by at that level no longer holds
-        self.net.settle_kept.retain(|e| at(e.0).map_or(true, |p| was[p][e.1] == pace[p][e.1]));
-        self.net.line_pace.resize(n, [0.0; SLOTS]);
-        for (p, new) in pace.into_iter().enumerate() {
-            self.net.line_pace[line(p)] = new;
-        }
-        true
-    }
-
-    /// The settle is over: the paced lines' headways have moved with their own pacing (`PaceIn::fresh`).
-    fn pacing_done(&mut self) {
-        for &l in &self.scope().lines {
-            self.pace_in[l as usize].iter_mut().for_each(|p| p.fresh = false);
-        }
-    }
-
     /// The lines `settle_counts`, `auto_counts` and `snap_once` work on: running with trains set, not daily.
     pub(crate) fn settled_line(&self, l: usize) -> bool {
         self.net.line_ok(l as u32) && self.net.line_trains[l].is_some() && self.net.daily_of(l).is_none() && self.svc.lines.get(l).is_some_and(|s| s.ok)
@@ -551,8 +413,8 @@ impl TrackWorld {
         self.svc.note_changed(&moved);
     }
 
-    /// The settle without `pace_merges`.
-    pub(super) fn settle_unpaced(&mut self, full: bool) -> Vec<u32> {
+    /// The weekdays' settle.
+    pub(super) fn settle_weekdays(&mut self, full: bool) -> Vec<u32> {
         let first: Vec<_> = self.scope().lines.iter().map(|&l| (l, self.net.trains_of(l as usize))).collect();
         let auto = first.iter().any(|&(l, _)| self.net.line_auto[l as usize].is_some());
         let mut affected = self.cut_to_capacity();
@@ -619,7 +481,8 @@ impl TrackWorld {
     /// T-625: each headway line's counts, the fewest trains that keep its headway over the round
     /// trip as it stands, with no track-limit clamp. `last`: no further rounds follow, so only counts
     /// that come down are taken (a count that keeps rising round after round is on shared track that
-    /// fills up).
+    /// fills up). An inactive line's never come down (`LineSvc::inactive`): off the track it waits for nobody, so it would
+    /// seem to need fewer than once it runs again.
     fn auto_counts(&mut self, last: bool) -> bool {
         let lines: Vec<u32> = self.scope().lines.iter().copied().filter(|&l| self.net.auto_of(l as usize).is_some() && self.settled_line(l as usize)).collect();
         let mut moved = false;
@@ -633,6 +496,7 @@ impl TrackWorld {
             let trip = self.drawn_trip(l);
             // a loop's two directions each keep the headway with half its trains (T-798)
             let each = if self.svc.lines[l].paired() { 2 } else { 1 };
+            let reserved = self.svc.lines[l].inactive();
             let mut counts = old;
             for (k, slots) in self.net.row_slots(l).into_iter().filter(|(k, _)| !keep[*k]) {
                 // T-3542: a row over several slots takes the most any of them needs
@@ -640,7 +504,8 @@ impl TrackWorld {
                     let slack = if timed[l][lev] { 1.0 } else { AUTO_SLACK };
                     fleet_for(trip[lev], each, auto[k], slack)
                 }).max().unwrap_or(0);
-                if want < old[k] || !last { counts[k] = want; }
+                let takes = if want < old[k] { !reserved } else { !last };
+                if takes { counts[k] = want; }
             }
             if counts != old {
                 self.net.set_trains_of(l, Some(counts));
@@ -666,8 +531,9 @@ impl TrackWorld {
     /// it uses can't give it: its headway becomes the one it runs, rounded up as the panel rounds, and its trains the
     /// whole trains that takes. Every line in scope outside an edit. A row over several slots takes the fullest, so its
     /// headway is kept all through it. Track exact daily trains alone fill keeps what ran, held out of service (T-752).
+    /// An inactive line runs nothing and keeps what it is set to.
     fn snap_once(&mut self) -> Vec<u32> {
-        let lines: Vec<u32> = self.scope().lines.iter().copied().filter(|&l| self.settled_line(l as usize)).collect();
+        let lines: Vec<u32> = self.scope().lines.iter().copied().filter(|&l| self.settled_line(l as usize) && !self.svc.lines[l as usize].inactive()).collect();
         let worst = self.svc.cap.bottlenecks_of(self.net.line_count(), &lines);
         let mut changed = vec![];
         for &id in &lines {
@@ -681,7 +547,7 @@ impl TrackWorld {
             for (k, slots) in self.net.row_slots(l) {
                 let (n, h) = (fleet.trains[k], fleet.auto.map_or(0, |a| a[k]));
                 if n == 0 && h == 0 { continue; }
-                let ran = self.first.as_ref().map_or(true, |f| slots.iter().any(|&s| f.base(id, s) > 0.0));
+                let ran = self.first.as_ref().map_or(true, |f| slots.iter().any(|&s| f.base(id, s) > 0.0 || (self.net.line_tph[l][s] > 0.0 && f.before(id, s) > 0.0)));
                 // per slot that can't run what is set: the headway it runs, and the whole trains that takes
                 let short: Vec<(f64, u32, bool)> = slots.iter().filter(|&&s| !Self::over_full(worst[l][s].0)).filter_map(|&s| {
                     let tph = self.net.place_tph(l, s, k, self.net.line_tph[l][s], trip[s]) as f64;
@@ -840,24 +706,6 @@ impl TrackWorld {
         }
     }
 
-    /// T-7462: a load's weekends: the daily timetables' rates set, as `sync_daily_rates` sets the weekdays', since a later
-    /// settle sets only those in its scope; and what the saved weekend pacing goes with, noted as `pace_merges(true)` does for the weekdays'
-    /// (`pace_in_rest`): on the weekend trains (`own`), rates and pace, over the weekdays' service, whose round trips and
-    /// merge crossings weekends run too. Read before any edit moves a headway, or the edit would count as already paced for.
-    fn note_weekend_pace(&mut self, own: &[(usize, [u32; 5])]) {
-        let pace: Vec<_> = (0..self.net.line_count() as u32).map(|l| self.net.line_pace_rest_of(l)).collect();
-        let week = self.swap_in_weekend(own);
-        let week_pace = std::mem::replace(&mut self.net.line_pace, pace);
-        let week_pace_in = std::mem::take(&mut self.pace_in);
-        std::mem::swap(&mut self.net.line_tph, &mut self.net.line_tph_rest);
-        self.set_daily_weekend(0..self.net.line_count() as u32);
-        self.pace_merges(true);
-        std::mem::swap(&mut self.net.line_tph, &mut self.net.line_tph_rest);
-        self.pace_in_rest = std::mem::replace(&mut self.pace_in, week_pace_in);
-        self.net.line_pace = week_pace;
-        self.put_back_weekdays(week);
-    }
-
     /// T-3521: the weekend service (`svc_rest`) follows an edit's rebuild of the weekdays'
     /// (`Service::update_scoped`, the same lines and track) on the weekends' rates and counts, so the
     /// next weekend settle starts from it rather than working every line out again. `scope`: the lines the edit's settle
@@ -886,7 +734,8 @@ impl TrackWorld {
     }
 
     /// The lines whose saved weekends need settling: rates sized on a different round trip from the one drawn or past what
-    /// the track carries (older saves), or a headway or trains full track can't give them (`snap_once`).
+    /// the track carries (older saves), a headway or trains full track can't give them (`snap_once`), or a headway an older
+    /// version held them to at a merge (`Network::held_rest_old`), which can be within the bounds here.
     pub(crate) fn stale_weekend_lines(&self) -> Vec<u32> {
         if !self.net.rest_solved { return vec![]; }
         let most = self.weekend_limits(true);
@@ -895,6 +744,7 @@ impl TrackWorld {
         let kept: std::collections::HashSet<_> = self.net.settle_kept_rest.iter()
             .map(|&(id, lev, rate, _, _)| (id, lev, rate)).collect();
         (0..self.net.line_count()).filter(|&l| self.settled_line(l)).filter_map(|l| {
+            if self.net.held_rest_old.contains(&(l as u32)) { return Some(l as u32); }
             if self.net.slots().any(|lev| Self::over_full(self.net.line_tph_on(l, WEEKEND, lev) as f64 / most[l][lev].0)) { return Some(l as u32); }
             let on_full = |lev: usize| self.net.line_tph_on(l, WEEKEND, lev) as f64 >= most[l][lev].0 * FULL_RHO;
             let run_s = |lev: usize| Self::limit_s(self.net.line_tph_on(l, WEEKEND, lev) as f64);
@@ -952,7 +802,10 @@ impl TrackWorld {
             return vec![];
         }
         if any && self.weekend_as_saved {
-            self.note_weekend_pace(&self.weekend_own());
+            // every daily timetable's: a later settle sets only those in its scope
+            std::mem::swap(&mut self.net.line_tph, &mut self.net.line_tph_rest);
+            self.set_daily_weekend(every);
+            std::mem::swap(&mut self.net.line_tph, &mut self.net.line_tph_rest);
             return vec![];
         }
         let before = (self.net.line_tph_rest.clone(), self.net.rest_solved);
@@ -1003,31 +856,12 @@ impl TrackWorld {
                 self.even_loops(&walk);
                 self.trains_from_counts(&walk);
             }
-            // T-3584: lines sharing track are paced on the weekends' headways too, from the weekends' own
-            // pacing (a save's as its load noted it), at first from the weekdays'
-            let (pace, pace_in) = if before.1 {
-                let pace = (0..n as u32).map(|l| self.net.line_pace_rest_of(l)).collect();
-                (pace, std::mem::take(&mut self.pace_in_rest))
-            } else {
-                (self.net.line_pace.clone(), self.pace_in.clone())
-            };
-            let (week_pace, week_pace_in) = (std::mem::replace(&mut self.net.line_pace, pace), std::mem::replace(&mut self.pace_in, pace_in));
             if let Some(f) = &mut self.first { f.swap_days(); }
             self.cut_to_capacity();
             self.settle_counts(full);
             if let Some(f) = &mut self.first { f.place_at(&self.net.line_tph); }
             snapped.extend(self.snap_to_runs(full, &mut vec![]));
-            for _ in 0..PACE_ROUNDS {
-                if !self.pace_merges(false) {
-                    break;
-                }
-                self.settle_counts(full);
-                snapped.extend(self.snap_to_runs(full, &mut vec![]));
-            }
-            self.pacing_done();
             if let Some(f) = &mut self.first { f.swap_days(); }
-            self.net.line_pace_rest = std::mem::replace(&mut self.net.line_pace, week_pace);
-            self.pace_in_rest = std::mem::replace(&mut self.pace_in, week_pace_in);
             self.net.line_tph_rest.clone_from(&self.net.line_tph);
             // a loop's counts set by hand were made even (as its weekday counts are), which it keeps; a line whose
             // weekend doesn't fit keeps what runs as if set by hand, with the headways where the settle moved them
@@ -1068,8 +902,9 @@ impl TrackWorld {
     fn fill_rates(&mut self, ids: &[u32], active: &[bool; SLOTS], probe: bool) {
         for lev in (0..SLOTS).filter(|&lev| active[lev]) {
             let want: Vec<(u32, f64)> = ids.iter().map(|&id| (id, self.net.line_tph[id as usize][lev] as f64)).collect();
-            let base: Vec<f64> = self.first.as_ref().filter(|_| !probe).map_or(vec![], |f| ids.iter().map(|&id| f.place(id, lev) as f64).collect());
-            for (&id, got) in ids.iter().zip(self.svc.cap.fill(&self.net, &want, &base, lev)) {
+            let (base, next): (Vec<f64>, Vec<f64>) = self.first.as_ref().filter(|_| !probe)
+                .map_or((vec![], vec![]), |f| (ids.iter().map(|&id| f.place(id, lev) as f64).collect(), f.next(ids, lev)));
+            for (&id, got) in ids.iter().zip(self.svc.cap.fill(&self.net, &want, &base, &next, lev)) {
                 self.net.line_tph[id as usize][lev] = got as f32;
             }
         }
@@ -1341,5 +1176,52 @@ impl TrackWorld {
             m.dedup();
             m
         }).collect()
+    }
+
+    /// Of the listed `lines`, those the edit leaves running as they are, sorted: rail lines not in `named`, over none of
+    /// the track it touched, with nothing set for them changed since `snap`, whose build comes out as the one they have.
+    pub(super) fn lines_as_they_were(&self, lines: &[u32], named: &[&[u32]], der: &super::net::Derived, cap_nodes: &[u32], snap: &RunSnap) -> Vec<u32> {
+        if self.rebuild_all || lines.is_empty() {
+            return vec![];
+        }
+        let sorted = |lists: &[&[u32]]| {
+            let mut v = lists.concat();
+            v.sort_unstable();
+            v
+        };
+        let (named, pieces, nodes) = (sorted(named), sorted(&[&der.edges, &der.rails, &der.moved]), sorted(&[cap_nodes]));
+        let net = &self.net;
+        let touched = |ls: &LineSvc| ls.runs.iter().any(|r| {
+            r.segs.iter().any(|p| !net.d_live(p.edge()) || pieces.binary_search(&net.d_piece(p.edge())).is_ok())
+                || r.nodes.iter().any(|n| nodes.binary_search(n).is_ok())
+        });
+        lines.iter().copied().filter(|&l| {
+            let i = l as usize;
+            net.line_ok(l) && net.line_bus[i].is_none() && net.line_ferry[i].is_none() && named.binary_search(&l).is_err()
+                && self.svc.lines.get(i).is_some_and(|ls| !touched(ls))
+                && snap.line_moved(self, i) == (false, false)
+                && self.svc.builds_same(net, l)
+        }).collect()
+    }
+
+    /// The lines `lines_as_they_were` left out are as a rebuild would leave them.
+    #[cfg(test)]
+    pub(super) fn test_left_alone(&self, same: &[u32]) {
+        if same.is_empty() {
+            return;
+        }
+        let want: Vec<bool> = (0..self.svc.lines.len() as u32).map(|l| same.binary_search(&l).is_ok()).collect();
+        for (l, holds) in crate::track::capacity::holds_for(&self.svc.cap, &self.svc.lines, Some(&want)) {
+            let ls = &self.svc.lines[l as usize];
+            if !ls.ok {
+                continue;
+            }
+            assert!(super::service::laid_afresh(&self.net, l, ls), "line {l} was left alone, and a rebuild lays it otherwise");
+            for (r, slots) in holds.iter().enumerate() {
+                for s in self.net.slots() {
+                    assert!(slots[s].0 == ls.runs[r].holds[s] && slots[s].1 == ls.runs[r].stop_holds[s], "line {l} run {r} slot {s} was left alone, and its holds moved");
+                }
+            }
+        }
     }
 }

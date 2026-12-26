@@ -18,7 +18,6 @@ and everything below is national.
 - **Work at home**: per cell, the census's "working at home" share of workers by place of work in
   the cell's municipality (T-465), plus the pack's telework share of the rest on a given day
   (config `telework`).
-- **Curve**: the same census table, municipality to municipality (curves/t420_curve.py).
 - **Schools**: KSJ P29 (2023) elementary, junior high, compulsory and secondary schools as points;
   each mesh's children 0-14 x tier0.SCHOOL_ENROL go to the nearest such school.
 - **Names**: `kana_romaji`, Hepburn romaji from a kana reading, and `kanji_romaji`, the kana
@@ -45,6 +44,7 @@ from shapely.geometry import mapping
 from geom import clip, overlay, poly_parts, unite
 import build_city as b
 import england
+import row_caches
 
 ESTAT_MESH = "https://www.e-stat.go.jp/gis/statmap-search/data?statsId={sid}&code={code}&downloadType=2"
 POP_MESH, JOBS_MESH = "T001141", "T001162"   # census 2020 and economic census 2021, 500 m, JGD2011
@@ -304,7 +304,7 @@ def boundary_file(city, prefs, far_islets=True, neighbours=None, refresh=False):
     (`osm_units.reclaimed`, T-3530), as one GeoJSON for tier0's `boundary_file`; its path.
     far_islets=False (stage 3 zones) leaves out uninhabited far islets."""
     out = raw(f"{city}_prefectures.geojson")
-    if not refresh and _has_reclaimed(out):
+    if not refresh and _has_reclaimed(out) and row_caches.holds_units(out, lambda p: p["pref"], prefs):
         return out
     if neighbours is None:
         neighbours = b.CITIES.get(city, {}).get("neighbours", ())

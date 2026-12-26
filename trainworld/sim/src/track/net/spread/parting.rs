@@ -1,6 +1,8 @@
 use super::*;
 
 pub(super) const EVEN_M: f64 = 1e-3;
+/// Two loose ends within this longitudinal distance count as level with each other for open-end grouping.
+const LOOSE_LEVEL_M: f64 = 20.0;
 
 pub(super) enum Ahead {
     Station(u32),
@@ -12,7 +14,7 @@ impl Ahead {
     fn together(&self, next: &Self) -> bool {
         match (self, next) {
             (Self::Station(a), Self::Station(b)) => a == b,
-            (Self::Loose(a), Self::Loose(b)) => (a - b).abs() <= SPREAD_CLEAR_M,
+            (Self::Loose(a), Self::Loose(b)) => (a - b).abs() <= LOOSE_LEVEL_M,
             _ => false,
         }
     }
@@ -113,7 +115,7 @@ impl Network {
             Stop::Loose(end) => {
                 let g = way.legs.last().unwrap();
                 let connected = !self.is_loose_end(g.piece, g.fwd as usize, g.slot);
-                return (Ahead::Loose(end), connected || (end - SPREAD_CLEAR_M).min(full) < least - 1e-9);
+                return (Ahead::Loose(end), connected || (end - SPREAD_OPEN_CLEAR_M).min(full) < least - 1e-9);
             }
             Stop::Hard(_) => {}
         }
@@ -146,11 +148,11 @@ pub(super) fn fit_room(room: f64, d: f64, vt: f64, full: f64, least: f64, clamp_
     }
 }
 
-pub(super) fn even_profile(start: f64, stop: Stop, d: f64, vt: f64, full: f64, least: f64, clamp_room: bool) -> Option<(f64, f64, f64)> {
+pub(super) fn even_profile(start: f64, stop: Stop, d: f64, vt: f64, full: f64, least: f64, clear: f64, clamp_room: bool) -> Option<(f64, f64, f64)> {
     if let Stop::Loose(end) = stop {
         return Some((end, 0.0, vt));
     }
-    let room = stop.dist() - SPREAD_CLEAR_M;
+    let room = stop.dist() - clear;
     if let Some((length, speed)) = fit_room((room - start).min(full), d, vt, full, least, false) {
         return Some((room - length, length, speed));
     }
@@ -163,7 +165,7 @@ pub(super) fn even_profile(start: f64, stop: Stop, d: f64, vt: f64, full: f64, l
 }
 
 pub(super) fn is_held(p: &Push, end: usize, s: f64) -> bool {
-    p.d.abs() > 1e-6
+    p.d.out() > 1e-6
         && (p.s[0] - 1e-6..=p.s[1] + 1e-6).contains(&s)
         && if end == 0 { s > p.s[0] + 1e-6 || p.l[0] <= 0.0 } else { s < p.s[1] - 1e-6 || p.l[1] <= 0.0 }
 }
@@ -181,7 +183,7 @@ impl Network {
         if same {
             Push { piece: g.piece, key, s: [a, b], ..push }
         } else {
-            Push { piece: g.piece, key, s: [b, a], d: -push.d, l: [push.l[1], push.l[0]], v: [push.v[1], push.v[0]] }
+            Push { piece: g.piece, key, s: [b, a], d: push.d.on_copy(false), l: [push.l[1], push.l[0]], v: [push.v[1], push.v[0]] }
         }
     }
 
@@ -208,7 +210,7 @@ impl Leaving {
 
     pub(super) fn first_even(&self, net: &Network, way: &Way, stop: Stop, full: f64) -> Option<usize> {
         way.legs.iter().position(|g| {
-            if !g.leaves || g.at >= stop.dist() || g.at >= full + SPREAD_CLEAR_M { return false; }
+            if !g.leaves || g.at >= stop.dist() || g.at >= full + SPREAD_OPEN_CLEAR_M { return false; }
             let slots = 0..net.edge_recs[g.piece as usize].recs().len();
             even_push(slots.map(|slot| self.0.get(&(g.piece, slot)).copied())).is_some()
         })
@@ -292,7 +294,7 @@ impl Network {
             let (x, y, h) = geom::pos_at(self.edge_pieces(g.piece), s);
             let key = self.edge_recs[g.piece as usize].recs()[g.slot].key;
             let off = if laid { self.track_laid_at(g.piece, key, s) } else { self.track_own(g.piece, key) };
-            let o = off * self.k_at(y);
+            let o = off.own_line_m() * self.k_at(y);
             (x - h.sin() * o, y + h.cos() * o)
         };
         let (x, y) = pos(prev, prev.fwd, false);

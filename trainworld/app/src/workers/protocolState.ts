@@ -1,6 +1,7 @@
 // Messages from the clock worker to the main thread: state rows, money, patches, and replies (T-025).
 
-import type { BuildingInput, KeepInput, OuterGroup } from "../game/types";
+import type { BuildingInput, DailyTrains, KeepInput, OuterGroup } from "../game/types";
+import type { ProfileMeta } from "../map/profiles";
 import type { LineShape } from "../game/lineShape";
 import type { Loan } from "../game/loan";
 import type { FareArea } from "../game/fareCurve";
@@ -67,11 +68,9 @@ export interface MoneyState {
   upkeepOnePlatform: number;
   upkeepSingle: number;
   upkeepHsr: number;
-  /** T-867: the network's upkeep a game day, US$M (track and stations), the route-km and stations
-   * behind it; T-1464: bus routes' upkeep, US$M, and their road-km; `total` is all of it, what the clock charges */
-  upkeep: { total: number; track: number; stations: number; km: number; count: number; buses: number; busKm: number; ports: number; portCount: number; upgrades: number };
-  /** T-3922: upkeep a game day of what is bought on a station (upgrades, passages, buildings) over its price (0.002);
-   * in the stations' and ports' figures above, and `upgrades` alone */
+  /** T-867: the network's upkeep a game day, US$M, as the clock charges it (`TrackApi.upkeep`) */
+  upkeep: { total: number };
+  /** T-3922: upkeep a game day of what is bought on a station (upgrades, passages, buildings) over its price (0.002) */
   upkeepUpgradeShare: number;
   /** T-1464: buses owned and needed; a bus's price US$M, its running cost a bus-km and a route's
    * upkeep a road-km a day (real US$), a route's price a road-km US$M */
@@ -269,6 +268,9 @@ export interface ClockNode {
   slots?: number[];
   /** Drawn lateral offsets (m, left looking a to b) of every slot of `anchor` / `slotsOn` at the station (`TrackApi.station_slot_offs`) */
   slotOffs?: number[];
+  /** Where the next track on another piece lies left and right of an anchor along its whole platform, in `slotOffs`' frame,
+   * null for none within reach (`TrackApi.station_besides`); absent with none on either side */
+  beside?: [number | null, number | null];
   /** T-5066: on a constructed anchor, the slots of platforms added as blueprint (`TrackApi.station_planned_slots`),
    * drawn as blueprint boxes beside the built station until Construct */
   plannedSlots?: number[];
@@ -319,6 +321,8 @@ export interface ClockLine {
   colour: string;
   ok: boolean;
   running: boolean;
+  /** T-7505: built, and not running because it runs through an inactive city */
+  inactive?: true;
   broken: boolean;
   /** T-5414: sim `check_line` failure variant name (e.g. `"NoWayBack"`) when broken, absent otherwise */
   issue?: string;
@@ -417,9 +421,9 @@ export interface ClockLine {
    * (`line_hours_own`) */
   hours: number[];
   hoursOwn: boolean;
-  /** on an Exact timetable: its trains each way a day, weekdays then weekends (`TrackApi::line_daily_deps`); absent on Simple */
-  daily?: [number, number];
-  /** T-3542: per row in the day's order (3, 4 or 5 rows) its figures (`line_rows`, five each), its headways
+  /** on an Exact timetable: its trains a day by run, weekdays then weekends (`TrackApi::line_daily_deps`); absent on Simple */
+  daily?: [DailyTrains, DailyTrains];
+  /** T-3542: per row in the day's order (3, 4 or 5 rows) its figures (`line_rows`, `ROW_FIGS_STRIDE` each), its headways
    * (`line_row_headways`, absent on counts) and its weekends (`line_row_weekend`, empty for a line never given trains) */
   rows: { figs: number[]; auto?: number[]; weekend: number[] };
   /** T-1464: a bus line's route and stops; absent for a rail line, whose `path` this replaces
@@ -438,6 +442,9 @@ export interface ClockBus {
   kinds: number[];
   /** road length, m: the drawn length, times 1.2 on the straight stretches */
   roadM: number;
+  /** T-7662: the share of the road outside the inactive cities, which alone is paid upkeep (`TrackApi.bus_paid_share`);
+   * absent for 1 */
+  paidShare?: number;
   /** the stops demand sees, in run 0's order: kind 0 an end, 1 a train station (`station` its
    * node), 2 a stop between, 3 where it crosses another bus route; `station` -1 for no station. Every
    * stop is on the route (T-2982); at a station `at` is the station's own longitude and latitude */
@@ -524,7 +531,7 @@ export interface ClockRender {
    * m), run 0 of each line resampled (x, y, world units), per line id (first sample, count,
    * length m, step m). Only service posts need phases and meta here. The network carries the full tables. */
   phases: Float32Array;
-  meta: Float32Array;
+  meta: ProfileMeta;
   samples: Float64Array;
   sampleSide?: Float32Array;
   lineTable: Float32Array;
@@ -536,9 +543,8 @@ export interface ClockRender {
   bends?: Float32Array;
 }
 
-/** A busy resource (SPEC 6.2: 75% and up), local units. `kind`: 0 track, 1 single track,
- * 2 platform, 3 terminus, 4 junction, 5 flat crossing, 7 track several lines share, 12 merge
- * (`Capacity::wire_kind` in sim/src/track/capacity.rs; words in game/capacityKinds.ts). */
+/** A busy resource (SPEC 6.2: 75% and up), local units. `kind` comes from
+ * `Capacity::display_kind` in sim/src/track/capacity.rs, with words in game/capacityKinds.ts. */
 export interface CapacityMarker {
   x: number;
   y: number;
@@ -549,6 +555,8 @@ export interface CapacityMarker {
   tph: number;
   /** full, with some line's trains waiting at its ends for room (T-517) */
   held: boolean;
+  /** why its trains turn on one platform (`END_WHY` in game/endWhy.ts), 0 for no reason */
+  why: number;
 }
 
 export interface RowsDelta<T> {
@@ -726,11 +734,14 @@ export const tracksLook = (was: number, now: number): number | undefined => ((wa
 /** T-4214 stage C: the records the edits since the last state read touched, as the model has them right after an edit
  * (workers/clockPatch.ts): rows as the next state's, each live edge's points in local units at draw anchor `anchor`
  * (its version), and the ids gone. The page patches the map its tools click on with it until the next state. */
+/** `movePlanRows`: the pending moves `pts` were read with, undefined for none; absent where the patch has no points. */
 /** `lines`: the paths of lines whose path the edits moved (a station on their track splits an edge), as their rows have them */
-export interface MapPatch { edges: ClockEdge[]; nodes: ClockNode[]; goneEdges: number[]; goneNodes: number[]; pts: Float32Array[]; draw?: (DrawnEdge | null)[]; anchor: number; lines?: PatchLine[]; goneLines?: number[]; newLines?: ClockLine[] }
+export interface MapPatch { edges: ClockEdge[]; nodes: ClockNode[]; goneEdges: number[]; goneNodes: number[]; pts: Float32Array[]; draw?: (DrawnEdge | null)[]; movePlanRows?: Float64Array; anchor: number; lines?: PatchLine[]; goneLines?: number[]; newLines?: ClockLine[] }
 export interface PatchLine { id: number; path: number[]; back?: number[]; broken?: true; ok?: boolean; running?: boolean }
 /** T-4145: what an applied edit changed, as the page draws it (ids are the ones drawn now unless said); every part optional */
 export interface EditWord {
+  picture?: { id: number; data: Float64Array };
+  canRedo?: boolean;
   /** a rail line's strokes now draw these edges (its plan's path and its return run's); null: the line is gone */
   lines?: { line: number; edges: Uint32Array | null }[];
   /** edges not drawn (their track and the line strokes on them) until the next network */
@@ -745,6 +756,17 @@ export interface EditWord {
   charge?: number;
   /** T-4181: an undo right after takes back less than this edit, or nothing: none is drawn at that undo's click */
   noUndo?: true;
+}
+
+/** Both ends must compare the next network against the colour already drawn, even when undo restores the original. */
+export function applyColours(net: Pick<NetworkBuffers, "lineColours"> | null, word: EditWord) {
+  if (!net || !word.colours) return;
+  // The GPU upload compares against the previous array by identity and then by bytes.
+  net.lineColours = net.lineColours.slice();
+  for (const { line, rgb } of word.colours) {
+    const at = line * 4;
+    if (net.lineColours[at + 3]) net.lineColours.set(rgb, at);
+  }
 }
 
 /** T-5054: counts and US$M costs returned by `finalize_line_crossovers`. */
@@ -764,6 +786,8 @@ export interface InvariantBreak {
 }
 
 export type ClockDelivery = Extract<FromClock, { kind: "state" }> | (Exclude<FromClock, { kind: "state" }> & { upTo: number });
+
+export interface VehiclePurchase { cost: number; vehicle: Vehicle }
 
 export type FromClock =
   | { kind: "ready"; initMs: number; drawParams?: number[] }
@@ -793,6 +817,7 @@ export type FromClock =
       ok: boolean;
       issues: string[];
       charge: number;
+      purchase?: VehiclePurchase;
       line?: number;
       node?: number;
       /** station node ids placed by addStation (`TrackApi.last_stations`) */
@@ -894,7 +919,7 @@ export type FromClock =
   /** T-2159: the network diagram's graph, after a network state while the diagram is shown */
   /** one graph per region of the network (T-3448), each in a frame of its own */
   /** T-3409: `cut`: the graphs are of the chosen cities alone; `whole`: the whole network's, when asked for */
-  | { kind: "diagramGraph"; graphs: DiagramGraph[]; ms: number; cut?: boolean; whole?: DiagramGraph[] }
+  | { kind: "diagramGraph"; cities: string; graphs: DiagramGraph[]; ms: number; cut?: boolean; whole?: DiagramGraph[] }
   /** money changed without a network change (an hour settled, fares set) */
   | { kind: "money"; money?: MoneyState; moneySerial?: number; moneyPatch?: MoneyPatch; checkMoney?: MoneyState }
   /** T-284: the cash and today's ledger as fares land and running costs drain, several times a wall
@@ -902,9 +927,11 @@ export type FromClock =
   | { kind: "cash"; cash: number; today: MoneyState["ledger"][number]; hour: HourLedger; regions: RegionNow }
   /** T-5630: answered with a "clock" message, up to which the money is then settled */
   | { kind: "clockAsk" }
+  /** a slice of an edit's follow-up done with more to do, at most once a second (`ClockClient.unansweredSince`) */
+  | { kind: "working" }
   /** T-4272: trains bought for a click's services once they were worked out, after its answer: what they cost, US$M, and
    * what they were ("train" when of several kinds), for the page's notice */
-  | { kind: "trainsBought"; cost: number; vehicle: Vehicle }
+  | ({ kind: "trainsBought" } & VehiclePurchase)
   /** a game was loaded or started (`from`), at game time `clock`; a failed import says why in
    * `error` and changes nothing;
    * `converted`: its save was in an older frame and was
@@ -953,14 +980,16 @@ export type FromClock =
   | { kind: "opened"; zones: string[] | null; start?: string }
   /** T-1813: the loaded game's hand order of lines and of stations, sent with "opened" */
   | { kind: "listOrder"; lines: number[]; stations: number[] }
-  /** T-3319: the game's line shapes (`SaveHeader.shapes`), sent with "opened" and after a new line or a copy */
+  /** T-3319: the game's line shapes (`SaveHeader.shapes`), sent with "opened" and after a line is copied */
   | { kind: "lineShapes"; shapes: Record<string, LineShape> }
   /** T-3543: the game's new-line headways (`SaveHeader.newHeadway`), sent with "opened" */
   | { kind: "newHeadway"; seconds: NewHeadways }
-  /** T-3420: the game's hidden lines (`SaveHeader.hidden`), sent with "opened" and after a new line takes a hidden one's id */
+  /** T-3420: the game's hidden lines (`SaveHeader.hidden`), sent with "opened" */
   | { kind: "hiddenLines"; lines: string[] }
   /** T-3409: the game's schematic cities, on a load */
   | { kind: "diagramCities"; cities: string[] }
+  /** T-7505: the inactive cities of the game being opened, before anything of its network */
+  | { kind: "inactiveCities"; ids: string[] }
   /** T-2395: the home of the game in hand (`SaveHeader.home`), sent with "opened" */
   | { kind: "home"; home: string | null }
   /** the save file, for the player to keep: `bytes` for a share, else in `parts` (T-3869: never one buffer); `error`
@@ -974,7 +1003,7 @@ export type FromClock =
   | { kind: "room" }
   /** a station placement's check (T-311): `issues` as an edit's; `cost` what it adds to the
    * blueprint, US$M */
-  | { kind: "stationCheck"; seq: number; ok: boolean; issues: string[]; cost: number; /** T-3963: `TrackApi::station_pick`, its ends in local units */ pick?: number[]; /** T-5770: platform centre line from `TrackApi::platform_way`, `2 * PLATFORM_POINTS` local `(dx, dy)` offsets from the station middle */ way?: Float32Array; /** T-5858: open-ground station's sim rails (in slot order, local units) and its station's `station_slot_offs` */ drawn?: { rails: Float32Array[]; offs: Float64Array }; /** the draw anchor version `drawn.rails` are relative to */ anchor?: number }
+  | { kind: "stationCheck"; seq: number; ok: boolean; issues: string[]; cost: number; /** T-3963: `TrackApi::preview_station_pick` rows, ends in local units */ pick?: number[]; /** T-5770: platform centre line from `TrackApi::preview_platform_way`, `2 * PLATFORM_POINTS` local `(dx, dy)` offsets from the station middle */ way?: Float32Array; /** local `[lx, ly]` middle of `way`, where the hover box is drawn */ wayAt?: [number, number]; /** T-5858: open-ground station's sim rails (in slot order, local units) and its station's `station_slot_offs` */ drawn?: { rails: Float32Array[]; offs: Float64Array }; /** the draw anchor version `drawn.rails` are relative to */ anchor?: number }
   /** a query's answer, in the track model's flat layout (pack metres); `ms`, the worker's own time for it (T-3801) */
   | { kind: "answer"; seq: number; data: Float64Array; ms?: number; skipped?: true }
   /** an autosave was written (Date.now()), its size, and worker ms to encode and to write */

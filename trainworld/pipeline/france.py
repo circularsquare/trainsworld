@@ -7,7 +7,6 @@
 - **Jobs**: INSEE Mobilités professionnelles 2022 (census, base flux domicile-lieu de travail,
   every flow), employed people 15+ summed by commune of work: jobs held by residents of France,
   whatever their place of residence. Teleworkers count at their usual workplace.
-- **Curve**: the same flows, commune to commune (curves/t289_curve.py).
 
 All open (Licence Ouverte / Etalab). Cached in data/raw/tier0/france/.
 """
@@ -23,6 +22,7 @@ from shapely.geometry import mapping, shape
 from geom import unite
 import build_city as b
 import england
+import row_caches
 
 GEO_API = ("https://geo.api.gouv.fr/communes?codeDepartement={dep}&fields=code,nom,population,codeDepartement"
            "&format=geojson&geometry=contour")
@@ -66,7 +66,7 @@ def departements_boundary(city, deps):
     """Write the départements, each dissolved from its communes, as one GeoJSON for tier0's
     `boundary_file`; its path."""
     out = raw(f"{city}_departements.geojson")
-    if os.path.exists(out):
+    if row_caches.holds_units(out, lambda p: p["code"], deps):
         return out
     cs = communes(deps)
     feats = []
@@ -136,7 +136,7 @@ def nuts_departements(nuts_ids):
 
 def plan_hooks(row):
     """T-555: Paris's country keys for any planned row of French NUTS-3 units (départements). Not
-    carried: the curve (Paris's own fit on the flows) and Charles de Gaulle's O&D share."""
+    carried: Charles de Gaulle's O&D share."""
     cid, units = row["id"], row["units"]["FRA"]
     deps = lambda: nuts_departements(units)  # noqa: E731
     return {

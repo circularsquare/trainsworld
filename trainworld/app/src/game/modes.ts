@@ -6,7 +6,9 @@
 import { effect } from "@preact/signals";
 import type { DiagramMode } from "../diagram/view";
 import type { MessageKey } from "../i18n";
+import type { Icon } from "../map/icons";
 import { MODE_ICON_COLOURS } from "./palette";
+import { TRACK_TYPES } from "./trackKinds";
 import type { TransitMode } from "./transitModes";
 import { autoKind, buildModes, setTrackType, stationChoice, trackType, type StationKind, type TrackType } from "./ui";
 import type { Vehicle } from "./vehicle";
@@ -35,16 +37,15 @@ export interface ModeSpec {
   vehicle?: Vehicle;
 }
 
-export const MODES: readonly ModeSpec[] = [
-  { id: "train", name: "transitModes.train", icon: "train", colour: MODE_ICON_COLOURS.rail, diagram: { mode: "train", tip: "diagramButton.showTrains" }, vehicle: "train" },
-  { id: "hsr", name: "transitModes.hsr", icon: "highSpeed", colour: MODE_ICON_COLOURS.hsr },
-  { id: "tram", name: "transitModes.tram", icon: "tram", colour: MODE_ICON_COLOURS.tram, gear: true, diagram: { mode: "tram", tip: "diagramButton.showTrams" }, vehicle: "tram" },
-  { id: "bus", name: "transitModes.bus", icon: "bus", colour: MODE_ICON_COLOURS.bus, gear: true, key: "u", keyHelp: "help.newBusLine", diagram: { mode: "bus", tip: "diagramButton.showBuses" }, vehicle: "bus" },
-  { id: "ferry", name: "transitModes.ferry", icon: "ferry", colour: MODE_ICON_COLOURS.ferry, gear: true, key: "o", keyHelp: "help.newFerryLine", diagram: { mode: "ferry", tip: "diagramButton.showFerries" }, vehicle: "boat" },
-];
+export const MODE_BY_ID: { readonly [K in TransitMode]: ModeSpec & { id: K } } = {
+  train: { id: "train", name: "transitModes.train", icon: "train", colour: MODE_ICON_COLOURS.rail, diagram: { mode: "train", tip: "diagramButton.showTrains" }, vehicle: "train" },
+  hsr: { id: "hsr", name: "transitModes.hsr", icon: "highSpeed", colour: MODE_ICON_COLOURS.hsr },
+  tram: { id: "tram", name: "transitModes.tram", icon: "tram", colour: MODE_ICON_COLOURS.tram, gear: true, diagram: { mode: "tram", tip: "diagramButton.showTrams" }, vehicle: "tram" },
+  bus: { id: "bus", name: "transitModes.bus", icon: "bus", colour: MODE_ICON_COLOURS.bus, gear: true, key: "u", keyHelp: "help.newBusLine", diagram: { mode: "bus", tip: "diagramButton.showBuses" }, vehicle: "bus" },
+  ferry: { id: "ferry", name: "transitModes.ferry", icon: "ferry", colour: MODE_ICON_COLOURS.ferry, gear: true, key: "o", keyHelp: "help.newFerryLine", diagram: { mode: "ferry", tip: "diagramButton.showFerries" }, vehicle: "boat" },
+};
 
-export const MODE_BY_ID: Readonly<Record<TransitMode, ModeSpec>> =
-  Object.fromEntries(MODES.map((m) => [m.id, m])) as Record<TransitMode, ModeSpec>;
+export const MODES: readonly ModeSpec[] = Object.values(MODE_BY_ID);
 
 /** Index in `MODES` (the Lines tab's Type column sort order). */
 export const MODE_RANK: Readonly<Record<TransitMode, number>> =
@@ -99,19 +100,20 @@ export function modeShown(m: TransitMode): boolean {
   return spec.gear === undefined || modeChecked(m as GearMode);
 }
 
-/** Gear mode owning each track type (regular and high-speed are always shown). */
-export const TRACK_TYPE_MODE: Readonly<Partial<Record<TrackType, TransitMode>>> = { tram: "tram", busway: "bus" };
-
-/** Mode owning each station kind. */
-export const STATION_KIND_MODE: Readonly<Record<StationKind, TransitMode>> = { rail: "train", tram: "tram", bus: "bus", port: "ferry" };
+/** What the station tool places, in the bar's order (track types are `TRACK_TYPES`, game/trackKinds.ts). */
+export const STATION_KINDS: Readonly<Record<StationKind, { mode: TransitMode; name: MessageKey; icon: keyof typeof Icon; colour: string }>> = {
+  rail: { mode: "train", name: "toolBar.kindRail", icon: "train", colour: MODE_ICON_COLOURS.rail },
+  tram: { mode: "tram", name: "toolBar.kindTram", icon: "tram", colour: MODE_ICON_COLOURS.tram },
+  bus: { mode: "bus", name: "stationInspector.brtStation", icon: "brt", colour: MODE_ICON_COLOURS.brt },
+  port: { mode: "ferry", name: "stationInspector.port", icon: "anchor", colour: MODE_ICON_COLOURS.ferry },
+};
 
 export function trackTypeShown(t: TrackType): boolean {
-  const m = TRACK_TYPE_MODE[t];
-  return !m || modeShown(m);
+  return modeShown(TRACK_TYPES[t].mode);
 }
 
 export function stationKindShown(k: StationKind): boolean {
-  return modeShown(STATION_KIND_MODE[k]);
+  return modeShown(STATION_KINDS[k].mode);
 }
 
 // When a mode is unticked, a hidden track type falls back to Regular and a hidden station kind to Train, as does Auto
@@ -119,7 +121,7 @@ export function stationKindShown(k: StationKind): boolean {
 effect(() => {
   if (!trackTypeShown(trackType.value)) setTrackType(2);
   const choice = stationChoice.value;
-  const shown = choice === "auto" ? (["tram", "bus", "port"] as const).some(stationKindShown) : stationKindShown(choice);
+  const shown = choice === "auto" ? (Object.keys(STATION_KINDS) as StationKind[]).some((k) => k !== "rail" && stationKindShown(k)) : stationKindShown(choice);
   if (!shown) stationChoice.value = "rail";
   if (autoKind.value && !stationKindShown(autoKind.value)) autoKind.value = null;
 });

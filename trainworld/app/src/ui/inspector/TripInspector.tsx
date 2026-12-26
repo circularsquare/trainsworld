@@ -94,7 +94,7 @@ const schoolExtra = (t: TripPeriod) => t.roadPerceived - t.drivePerceived - t.pa
  * minutes, or whatever it takes when walking has a share. */
 const WALK_ROW_MIN = 30;
 
-/** T-1148: what the model's walking and driving stand for (demand-plain.md). */
+/** T-1148: what the model's walking and driving stand for (wiki/driving.md). */
 const STANDS_FOR: Partial<Record<ModeId, "tripInspector.standsWalk" | "tripInspector.standsDrive" | "tripInspector.standsNone">> = {
   walk: "tripInspector.standsWalk",
   drive: "tripInspector.standsDrive",
@@ -432,6 +432,7 @@ export function TripInspector() {
   if (!sel.to) return head;
   if (market) return <>{head}<MarketTrip m={market} /></>;
   const trip = v?.trip;
+  if (!trip && v?.purpose === "longer" && !v.asking && !v.failed) return <>{head}<p class="muted">{tr("purposeBreakdown.noTrips")}</p></>;
   if (!trip) return <>{head}<p class="muted">{v?.failed ? tr("tripInspector.failed") : v?.asking ? tr("tripInspector.asking") : tr("cityInspector.calculating")}</p></>;
   if (trip.outside) return <>{head}<p class="muted">{tr("tripInspector.outside")}</p></>;
   const t = trip.periods[q];

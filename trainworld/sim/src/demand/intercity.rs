@@ -15,7 +15,7 @@
 //! A pack in the old single-pack form (`sites` with a market column: the tests' fixtures) opens as
 //! a closed world over its own zones with the ground curve alone.
 use super::{
-    api::{check_fare_curve, fare_x_usd, put_fares, check_fare_mul, same_bits, scale_triples, DemandApi, Service, FARE_MIN_PER_USD, PEAK_HOUR_FACTOR, TO_HOME, TO_WORK},
+    api::{fare_x_usd, same_bits, FareInputs, scale_triples, DemandApi, Service, FARE_MIN_PER_USD, PEAK_HOUR_FACTOR, TO_HOME, TO_WORK},
     clock::now_ms,
     days::{lean_sign, load_factor, share_out, share_ret, tour_tilt, WEEKDAY},
     everyday::KIND_COUNT,
@@ -331,11 +331,6 @@ struct ZoneRaw {
     zone_ng: Vec<f64>,
     #[serde(default)]
     zone_nt: Vec<f64>,
-    /// T-6732: domestic share of each zone's ground and tail normalisers (absent in pre-pass packs)
-    #[serde(default)]
-    zone_dg: Vec<f64>,
-    #[serde(default)]
-    zone_dt: Vec<f64>,
     /// `[x, y, people, jobs, zone]`, x and y in `frame`
     sites: Vec<[f64; 5]>,
     #[serde(default)]
@@ -346,6 +341,10 @@ struct ZoneRaw {
     /// T-3240: the place's pull excess (`Rule`'s pull)
     #[serde(default)]
     px: f64,
+    /// T-7797: its nearby normaliser over the same sum with no border weights, over 0 and at most 1 (0: a
+    /// file written before it)
+    #[serde(default)]
+    near_open: f64,
     /// T-3280: each 6 km zone's resort-town attraction in people (none where the pack holds no resort town)
     #[serde(default)]
     zone_tw: Vec<f64>,
@@ -528,12 +527,11 @@ struct ZoneIn {
     zones: Vec<[i32; 2]>,
     zone_ng: Vec<f64>,
     zone_nt: Vec<f64>,
-    zone_dg: Vec<f64>,
-    zone_dt: Vec<f64>,
     sites: Sites,
     site_park: Vec<f32>,
     cell_pop: Col,
     px: f64,
+    near_open: f64,
     zone_tw: Vec<f64>,
     tw_beta: f64,
     commute_home: Ix,
@@ -587,12 +585,11 @@ impl From<ZoneRaw> for ZoneIn {
             zones: tight(z.zones),
             zone_ng: z.zone_ng,
             zone_nt: z.zone_nt,
-            zone_dg: z.zone_dg,
-            zone_dt: z.zone_dt,
             sites,
             site_park: tight(z.site_park),
             cell_pop: Col::of(z.cell_pop),
             px: z.px,
+            near_open: z.near_open,
             zone_tw: z.zone_tw,
             tw_beta: z.tw_beta,
             commute_home: Ix::of(z.commute_home),
@@ -624,13 +621,12 @@ pub struct Row {
     inc: f64,
     road: i64,
     /// people times ground and tail departures over their normalisers (`sum O/N`), attraction for
-    /// each (ground, tail), people, departures a day, 6 km zones
+    /// each (ground, tail), people, 6 km zones
     g: f64,
     t: f64,
     a: f64,
     ta: f64,
     pop: f64,
-    dep: f64,
     zones: u32,
     /// trips a day each way to each place under `near_km` (itself included)
     #[serde(default)]
@@ -648,6 +644,9 @@ pub struct Row {
     /// T-3240: its pull excess (`Rule`'s pull); absent: 0
     #[serde(default, skip_serializing_if = "is_zero")]
     px: f64,
+    /// T-7797: its zone file's `near_open`; absent where the file has none
+    #[serde(default, skip_serializing_if = "is_zero")]
+    near_open: f64,
     /// T-1277: perceived minutes a fare dollar costs people leaving here (the app adds it to the
     /// row from its country's income, game/income.ts); 0 or absent: `FARE_MIN_PER_USD`. Never
     /// written to market-rows.json
@@ -704,12 +703,12 @@ struct Place {
     country: u32,
     inc: f64,
     road: i64,
-    g: f64,
-    t: f64,
-    a: f64,
-    ta: f64,
+    /// its row's `g`, `t`, `a` and `ta`, read through `pair_rates`
+    rate_g: f64,
+    rate_t: f64,
+    draw_a: f64,
+    draw_ta: f64,
     pop: f64,
-    dep: f64,
     zones: u32,
     off: u32,
     zone: String,
@@ -727,11 +726,42 @@ struct Place {
     tour: f32,
     /// T-3240: its pull excess (its row's or pack's)
     px: f64,
+    /// T-7797: its row's or pack's `near_open` (0: none)
+    near_open: f64,
 }
 /// T-1431: the most income groups a place's travellers come in.
 pub const GROUPS: usize = 3;
 const ONE_GROUP: [(f32, f32); 1] = [(1., 1.)];
+/// What a zone or place brings to its longer trips with one other: what its people leave at for nearby (`g`)
+/// and faraway trips (`t`), and what it draws of each (`a`, `ta`).
+#[derive(Clone, Copy, Default)]
+struct PairRates {
+    g: f64,
+    t: f64,
+    a: f64,
+    ta: f64,
+}
+impl PairRates {
+    /// The stored numbers as a pair takes them, `home`: within one country (`PairRule::home`). Every trip
+    /// figure reads them here, so a rate that differs by pair is set in one place; app/src/game/marketRule.ts
+    /// `pairRates` is the same.
+    #[inline(always)]
+    fn of(_home: bool, g: f64, t: f64, a: f64, ta: f64) -> PairRates {
+        PairRates { g, t, a, ta }
+    }
+    fn plus(self, o: PairRates) -> PairRates {
+        PairRates { g: self.g + o.g, t: self.t + o.t, a: self.a + o.a, ta: self.ta + o.ta }
+    }
+    /// The share of `whole`'s nearby trips, leaving and arriving, that these are.
+    fn share_in(&self, whole: &PairRates) -> f64 {
+        0.5 * (if whole.g > 0. { self.g / whole.g } else { 0. } + if whole.a > 0. { self.a / whole.a } else { 0. })
+    }
+}
 impl Place {
+    #[inline(always)]
+    fn pair_rates(&self, home: bool) -> PairRates {
+        PairRates::of(home, self.rate_g, self.rate_t, self.draw_a, self.draw_ta)
+    }
     /// Perceived minutes a dollar costs a rider of average income leaving here.
     fn w(&self) -> f32 {
         if self.fw > 0. { self.fw as f32 } else { FARE_MIN_PER_USD }
@@ -799,6 +829,8 @@ struct PairRule {
     rel: f64,
     /// T-6732: the second place's resort factor on far trips from the first, less 1 (0: none)
     pull: f64,
+    /// both places in one country
+    home: bool,
     near: bool,
     km: f64,
     car: bool,
@@ -926,10 +958,9 @@ impl PairRule {
         if !self.car && self.fl.is_some() { self.fl.at(w) } else { split.at(w) }
     }
 }
-/// The ordered pair (i, j)'s ground and far factors, the tail's income factor, j's resort factor on
-/// i's far trips (less 1), near or not, and the distance between their centres (`pair_rule`'s first part).
+/// The ordered pair (i, j)'s rule (`PairRule`) as far as its trips go, its modes left out.
 #[inline]
-fn pair_trip_rule(places: &[Place], countries: &[String], rule: &Rule, borders: &Borders, ground: bool, i: usize, j: usize) -> (f64, f64, f64, f64, bool, f64) {
+fn pair_trip_rule(places: &[Place], countries: &[String], rule: &Rule, borders: &Borders, ground: bool, i: usize, j: usize) -> PairRule {
     let (p, q) = (&places[i], &places[j]);
     let km = if i == j {
         0.
@@ -939,7 +970,8 @@ fn pair_trip_rule(places: &[Place], countries: &[String], rule: &Rule, borders: 
         ((p.x - q.x).hypot(p.y - q.y) / 1000.) as f64
     };
     let (pc, qc) = (&countries[p.country as usize], &countries[q.country as usize]);
-    let (bg, bt) = if p.country == q.country {
+    let home = p.country == q.country;
+    let (bg, bt) = if home {
         let [kr, kt] = rule.domestic_of(pc);
         (kr, kt)
     } else {
@@ -948,13 +980,13 @@ fn pair_trip_rule(places: &[Place], countries: &[String], rule: &Rule, borders: 
     };
     let rel = if p.inc > 0. { (q.inc / p.inc).min(1.).powf(rule.eps_t) } else { 1. };
     let pull = if q.px > 0. { (rule.pull_gamma_of(pc, qc) * q.px).exp_m1() } else { 0. };
-    (bg, bt, rel, pull, km < rule.near_km, km)
+    PairRule { bg, bt, rel, pull, home, near: km < rule.near_km, km, ..PairRule::default() }
 }
 /// The ordered pair (i, j)'s rule (`PairRule`).
 #[allow(clippy::too_many_arguments)]
 fn pair_rule(places: &[Place], countries: &[String], rule: &Rule, borders: &Borders, ground: bool, drives: &Drives, i: usize, j: usize) -> PairRule {
-    let (bg, bt, rel, pull, near, km) = pair_trip_rule(places, countries, rule, borders, ground, i, j);
-    pair_mode_rule(places, countries, drives, i, j, near, km, PairRule { bg, bt, rel, pull, near, km, ..PairRule::default() })
+    let r = pair_trip_rule(places, countries, rule, borders, ground, i, j);
+    pair_mode_rule(places, countries, drives, i, j, r.near, r.km, r)
 }
 /// `pair_rule`'s modes for the ordered pair (i, j), near or not, `km` apart, into `r`: whether a car
 /// can go, the flight, the crossings, the routed drive, and the share of the trips not by rail that
@@ -1008,17 +1040,15 @@ struct Zone {
     pop: f64,
     w_attr: f64,
     jobs: f64,
-    /// people over the normalisers (ground, tail) and attraction (ground, tail)
-    g: f64,
-    t: f64,
-    a: f64,
-    ta: f64,
+    /// people over the normalisers (ground, tail) and attraction (ground, tail), read through `pair_rates`
+    rate_g: f64,
+    rate_t: f64,
+    draw_a: f64,
+    draw_ta: f64,
     place: usize,
     /// parking for a car arriving here, perceived minutes (its sites' `site_park`, jobs-weighted)
     park: f32,
     gid: u32,
-    /// departures a day, to anywhere (T-378: those to places with no zone are what is left)
-    dep: f64,
     /// T-1374: how touristy it is (`touristy`)
     tour: f32,
     /// T-2216 stage 2: its land (`zone_lands`): `MAIN_LAND` (its place's `road`), a world landmass,
@@ -1026,6 +1056,12 @@ struct Zone {
     land: i64,
     /// T-4721: its streets where its commutes and outings across a zone line start or end
     streets: Streets,
+}
+impl Zone {
+    #[inline(always)]
+    fn pair_rates(&self, home: bool) -> PairRates {
+        PairRates::of(home, self.rate_g, self.rate_t, self.draw_a, self.draw_ta)
+    }
 }
 /// T-4721: a 6 km zone's streets where its commutes and everyday outings across a zone line start or
 /// end, as the local car meets them (`Params::place_min_per_km`: minutes a km on local streets, on
@@ -1085,8 +1121,6 @@ struct Market {
     /// T-4632, T-4634: the factors by country pair beyond the rule's (`borders.rs`)
     borders: Borders,
     near: HashMap<(u32, u32), f64>,
-    /// the near totals `Market::scale_near` moved, as the rows had them (the rule's)
-    near_was: HashMap<(u32, u32), f64>,
     zones: Vec<Zone>,
     n_gid: usize,
     gid_place: Vec<u32>,
@@ -1143,15 +1177,13 @@ struct Rules {
 /// T-1204: the market's corridors (unordered place pairs a <= b, numbered as a loop over a then
 /// b: `Market::corridor`) and their figures that depend on the places alone: their longer trips a
 /// day, both ways; the commutes between zones on each, both ways (corridor ascending, those with
-/// any); each place's departures to places with no zone; the totals.
+/// any); the totals.
 struct Corridors {
     /// distinct for each set worked out (`IntercityApi::corridors_id`)
     id: u32,
     commute: Vec<(u32, f64)>,
     commuters: f64,
-    leaving_by: Vec<f64>,
     daily: f64,
-    leaving: f64,
     place_pairs: usize,
     /// each corridor's longer trips, worked out with the totals, or (T-4199: the totals from the market's
     /// corridor file) when first asked for all of them (`Market::table`)
@@ -1310,5 +1342,8 @@ mod t2216;
 #[cfg(test)]
 mod t4199;
 #[cfg(test)]
-mod t4632;#[cfg(test)]
+mod t4632;
+#[cfg(test)]
 mod t4720;
+#[cfg(test)]
+mod t7789;

@@ -39,15 +39,26 @@ Generate **total** all-mode trips, then let the player's network earn rail's sha
   - **within a country** (T-6732, `domestic` in `pipeline/longhaul.json`, flattened into
     `registry.market.rule` as `domestic` and `domestic_by_country`): the origin country's `[kR, kT]`
     multiplies the ground and far parts after the normalisers (US `[0.910, 2.001]`, Japan
-    `[0.802, 1.833]`, Europe's 32 `open_area` countries `[1.149, 3.899]`,
-    and the US-Japan blend `[0.856, 1.917]` everywhere else). Each zone file stores the domestic share
-    of its ground and far normalisers (`zone_dg`, `zone_dt`) so its total departures (`dep`) and
-    "elsewhere" residual scale by the same domestic levels;
+    `[0.802, 1.2]`, Europe's 32 `open_area` countries `[1.149, 3.899]`,
+    China, India, Indonesia, Pakistan, Bangladesh, Egypt and the Philippines `[0.856, 1.3]`,
+    and `[0.856, 1.917]` everywhere else, the mean of the US's and Japan's surveyed levels; the 1.2 and
+    1.3 are interim, near v0.4.7.4's trips past 300 km, until T-7600).
   - **across a border**: `b_g = b_t = max(floor, 0.26 x min(y_i / y_US, 1)^1.5)`
     where `floor` is `border_floors["A|B"]` if listed in `pipeline/longhaul.json`, else `open_area_border`
     (0.5) between two countries of `open_area` (the EU 27, Norway, Iceland, Switzerland, Liechtenstein
     and the UK, by the rows' `country`; all 32 codes in `pipeline/longhaul.json`, copied into
     `registry.market.rule`), else 0. Each 6 km zone's two normalisers are computed offline at its centre.
+    Each place also stores `near_open` in its pack and its row (T-7797): at its people's centre, the ground
+    normaliser over the same sum with every `b` at 1 (New York 0.99, Singapore 0.26). No trip reads it yet.
+- **Holiday places** (T-6846; in the zone files, read by no trip yet): a place's hotel rooms beyond its country's usual
+  number a resident, times the country's share of guests from home, count as 100 extra people a room for faraway trips
+  and 50 for nearby ones. A place listed in `pipeline/holiday_places.csv` goes 70% of the way from that to its listed
+  faraway number and takes a listed nearby number whole. Japan's resort towns take their nearby number at the hotels
+  within 5 km, which leave the nearby count of the place they are in. `pipeline/holiday_places.py` has the rule,
+  `pipeline/hotel_rooms.py` the rooms. A zone file's `hol` has its zones' extras in people before the income factor
+  (faraway, nearby, a resort town's visits a year), `hol_sq` the rooms by 600 m square, `zone_nh` each zone's ground
+  normaliser with every place's nearby extra in it. `near_open` counts those extras too. `market_zones.py --holidays`
+  makes them again in the files as they are, after a change to the rooms or the list.
 - **Closed borders** (T-4634): `b` is 0 between two countries `pipeline/borders.json` gives a commute factor of
   0 (the two Koreas, India and Pakistan, Ukraine with Russia and Belarus, Armenia with Azerbaijan and Turkey,
   Azerbaijan with Georgia and Russia, Algeria and Morocco, Finland and Russia), which reach the market as the world's `closed`
@@ -58,8 +69,7 @@ Generate **total** all-mode trips, then let the player's network earn rail's sha
   pair's `b` is times the first, held at 1 (on a closed pair the rule's `b`), and the near totals the rows carry
   times what that does to the pair's trips both ways at the places' centres; its commutes and everyday outings
   across a zone line are times the second. Every market part is composed again under a new table, without the
-  corridor file. With a table or a closed border, a place's trips with places that have no zone (`leaving_by`,
-  a selection's away) stay the rule's. The table is a sandbox's border multipliers (T-4617, game/borderMults.ts):
+  corridor file. The table is a sandbox's border multipliers (T-4617, game/borderMults.ts):
   the player's long-trip factor v for a pair over the pair's own s (the share of its long trips with no border that
   the rule keeps, both ways, weighed by trips, as if open on a closed pair) is the first ratio, 10^6 for v = 1 (no
   border at all), and the same held at 1 / today's commute factor the second. A hand-listed pair of packs across the
@@ -123,8 +133,8 @@ Generate **total** all-mode trips, then let the player's network earn rail's sha
   outlines come within 50 km of each other (T-539), spread from 2 km gravity zones to the
   market's zones and kept where at least one a day travels between two 6 km zones (each home zone's
   dropped commuters given to its kept pairs). They travel at the local commute's timing (70/12/6/4/8%
-  to work, the return 2/18/58/16/6% on the same station pair reversed) and 0.30 of a weekday's at
-  the weekend.
+  to work, the return 2/18/58/16/6% on the same station pair reversed) and at work's
+  Saturday and Sunday rates ([demand-timing.md](demand-timing.md)).
 - **Everyday outings across a zone line** (T-1175, T-1176; [zones.md](zones.md) 4a): errands,
   social, school, university and medical outings drawn offline over the neighbouring packs' zones,
   by 6 km pair and purpose with each pair's walking share with no rail, kept at one a day or more.
@@ -139,9 +149,9 @@ Generate **total** all-mode trips, then let the player's network earn rail's sha
   bridge that is not there (all up to 3 times its cost, none from 4, linear between), the rest no
   way. Commutes and outings between two landmasses the same against their own car, with no walkers.
   Zones on two lands count as two landmasses (T-2216 stage 2, `Market::zone_rule`): a zone's land is
-  its main part's (`zone_parts`; the pack's most populous part is its place's landmass, another part
-  its world landmass where it reaches the grid's edge or lies on another landmass than the main
-  part, else an island of its own), so the pair loses the car, keeps its places' plane, and with
+  its main part's (`zone_parts`; the pack's most populous part is its place's landmass, the
+  landmass most of that part's people live on, another part its world landmass where it
+  reaches the grid's edge or lies on another landmass than the main part, else an island of its own), so the pair loses the car, keeps its places' plane, and with
   none takes the bound. A zone's sites walk and ride only to stations on its land, a station's land
   being its nearest site's own part's (the local layer's rule, demand-mode.md 4.3).
   Where that cut-off leaves rail at 0 the trip explorer still gives the best route, at share 0 (T-5906). The city
@@ -170,8 +180,6 @@ Generate **total** all-mode trips, then let the player's network earn rail's sha
   others again; a far place pair's run depends on the served origin zones before it. Mode and station choice within a pair are unchanged. A
   selection's rail with a place is its sampled pairs' rail spread over the place's zones it could
   ride to, by their trips; a station's far-zone rows stay the sampled pairs'.
-- **Elsewhere**: a place's or a 6 km zone's departures less its trips with every place are its
-  trips with places that have no zone; shown, never solved, their modes not modelled.
 
 ### Mode choice
 
@@ -291,7 +299,7 @@ longer trips': its fitted 24 minutes at the ends are what the street speeds stan
 over its 6 km zone's sites, each at its 2 km zone's homes and jobs per km² of land (a 600 m site counting 0.36 km²),
 weighed as the access lists weigh the sites: people at the home end, jobs at the work end, people plus twice the jobs
 at an outing's activity end (`Streets`). Inter-city trips' period
-shares are 30/35/20/10/5%; their weekend factor 1.58.
+shares are 30/35/20/10/5%; their weekend rates are in [demand-timing.md](demand-timing.md).
 
 Not modelled yet: coach, a car carried by ferry between landmasses (car ferries count as no road,
 T-2216), flights within a place (Naha - Ishigaki is Okinawa's own: boat only), induced travel, traffic

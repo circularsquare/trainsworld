@@ -121,9 +121,8 @@ export { lineLoadsFor } from "./carryLoads";
 
 /** The regional layer (T-117, T-276): trips a day include the commutes between zones; each
  * corridor's trips and rail are both parts together, `commutes` and `commuteRail` the commute legs;
- * T-378: `air` and `car` the rest by plane and by car, `elsewhere` each place's longer trips with
- * places that have no zone, each way. */
-export interface IntercityDemand { version: number; round: number; tripsPerDay: number; railTripsPerDay: number; commuteTripsPerDay?: number; commuteRailPerDay?: number; corridors: Corridors; elsewhere?: number[];
+ * T-378: `air` and `car` the rest by plane and by car. */
+export interface IntercityDemand { version: number; round: number; tripsPerDay: number; railTripsPerDay: number; commuteTripsPerDay?: number; commuteRailPerDay?: number; corridors: Corridors;
   /** T-3503: each place's everyday outings across a zone line with other places, five numbers a
    * place with any (place, legs with an end there, rail legs, walking legs, and (T-2216) legs between two
    * lands that no rail takes, which have no way) */
@@ -302,12 +301,8 @@ export interface DayDemand {
   intercity: IntercityDemand | null;
 }
 const noDay = (): DayDemand => ({ view: null, cities: new Map(), intercity: null });
-const firstDays = DEMAND_DAYS.map(noDay);
-/** The newest finished solve for each day, `DemandDay` order: weekday, Saturday, Sunday, average: the figures shown,
- * with an edit's quick figures from a side job over the main pool's while it lasts (T-4220). */
-export const demandByDay = signal<DayDemand[]>(firstDays);
-/** T-4307: money, the boarding account's riders and points use the main pool's figures without side jobs. */
-export const mainDemandByDay = signal<DayDemand[]>(firstDays);
+/** The newest finished solve for each day, `DemandDay` order: weekday, Saturday, Sunday, average. */
+export const demandByDay = signal<DayDemand[]>(DEMAND_DAYS.map(noDay));
 /** T-6641: for achievements, stars and goals, DemandClientPublish.showSettled exposes only the latest
  * whole final's average day for the network demand holds in this game, or null. */
 export const settledDemand = signal<DayDemand | null>(null);
@@ -386,8 +381,9 @@ export const demandUpdating = signal(false);
  * second reaches it. -1 before any. */
 export const networkWorld = signal(-1);
 export const finalWorld = signal(-1);
-/** T-5494: moved when a whole game's network reaches demand reading the same as the one in hand, whose figures are then
- * that game's with none published for it (a reload of the same save, a second empty new game) */
+/** T-5494: moved when a whole game's network reaches demand and the figures in hand are that game's, with none published
+ * for it: they are for the same network (a reload of the same save, a second empty new game), or its kept result, shown
+ * before the network came (T-7914) */
 export const figuresKept = signal(0);
 /** T-2409: the game minute (world time) of the oldest edit no final result covers yet, or null */
 export const demandBehindFrom = signal<number | null>(null);
@@ -507,6 +503,10 @@ export interface CellModes {
    * each end; in none of the three above */
   homeNone: Float32Array;
   workNone: Float32Array;
+  /** T-7552: a first drawing: the zone's trips with no train in them, shown until the full answer is in */
+  first?: true;
+  /** and its lines reach the zone, or may: the train share is unknown, not 0 */
+  noShare?: true;
 }
 
 /** Cells and the commuters from each, most first. */
@@ -644,8 +644,6 @@ export interface PlaceFlows {
   air: number;
   car: number;
   walk?: number;
-  /** T-378: longer trips with places that have no zone (not in `all`) */
-  elsewhere: number;
   /** the places with trips, biggest (all modes) first */
   places: PlaceTrips[];
   /** the far zones with trips, biggest first; their sums equal the places' */
@@ -666,8 +664,7 @@ export interface IntercitySelection {
   ends: PlaceFlows;
   /** share of the selected squares that the market has sites for (1 = all) */
   matched: number;
-  /** T-1229: each shown purpose's everyday outings across a zone line alone, which the purpose
-   * filter draws as the far end (the longer trips and the commutes have no entry) */
+  /** The long trips and each shown purpose’s outings across a zone line, for the filtered far end. */
   byPurpose?: Map<PurposeKey, { starts: PlaceFlows; ends: PlaceFlows }>;
 }
 
@@ -707,6 +704,8 @@ export interface DemandQueries {
   platformTransfers(): Promise<Float32Array | null>;
   cityCells(city?: CityId): Promise<CityCells | null>;
   cellModes(purpose?: PurposeFilter, city?: CityId, terminals?: boolean): Promise<CellModes | null>;
+  firstModes(purpose: PurposeFilter, city: CityId): Promise<CellModes | null>;
+  bubblesDone(city: CityId): void;
   stationRiders(stationId: string, top?: number, members?: string[]): Promise<StationRiders | null>;
   flows(end: "home" | "work", cells: Uint32Array): Promise<Flows | null>;
   intercitySelection(end: "home" | "work", cells: Uint32Array, still?: () => boolean): Promise<IntercitySelection | null>;
@@ -752,6 +751,10 @@ export const zoneTripLengths = (zone?: CityId): Promise<TripLengths | null> => q
  * `city`: a nearby zone's (T-276), not cached; null while that zone is not in the solve shown. `terminals` (T-4658): the
  * airport purpose with its terminals alone at the destination end, not its visitors' cells too. */
 export const cellModes = (purpose: PurposeFilter = "all", city?: CityId, terminals = false): Promise<CellModes | null> => queries?.cellModes(purpose, city, terminals) ?? Promise.resolve(null);
+/** T-7552: a zone's bubbles for their first drawing, which no solving worker is asked for; null: ask again later */
+export const firstModes = (purpose: PurposeFilter, city: CityId): Promise<CellModes | null> => queries?.firstModes(purpose, city) ?? Promise.resolve(null);
+/** T-7552: a zone's bubbles need no first drawing any more: what was opened for it may close */
+export const bubblesDone = (city: CityId) => queries?.bubblesDone(city);
 /** T-2508: which solve `cellModes` would read the zone's legs from now (bubbles built from another are stale) */
 export const legsKey = (city?: CityId): string => queries?.legsKey(city) ?? "";
 /** A station's catchment and where its riders go, for the solve `demandView` shows; `top` zones

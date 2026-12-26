@@ -28,11 +28,7 @@ What Canada's data changed, rule by rule (sources in notes/T-277.md, the adapter
   24.7%), applied as "the same fraction of 2021's at-home workers commutes again" at both ends,
   Hamilton and Oshawa included (28.3% and 27.3% at home in 2021; their own current share is
   probably a little lower). US packs use ACS by tract and industry.
-- **The distance curve** fitted on Canada's census flows between municipalities is much steeper
-  than the US one: d^-1.2 exp(-d/20 km) (notes/T-277.md). Partly real (a strongly
-  centred city, as the "distance curve shape" entry below predicted), partly the lockdown: the
-  commuters of May 2021 were the ones still going in, more local than office commuters. Recheck
-  on the 2026 census flows.
+- **Curve**: Canada's national reach (see `data-register.md` "Commuting").
 - **Everyday destinations** are jobs by sector by census tract of work (98-10-0492-01, NAICS 44-45
   and 81, 71 and 72; T-453), with the lockdown caveat of the jobs above.
 - **Job places within a tract** are 80% OSM job places (with commercial and industrial land at one
@@ -121,23 +117,7 @@ of its proxies where it has them. Measured by building Toronto from tier 0 again
   the proxy's core against any published central job count.
 - **Where workers live** is population x one rate (no source by residence), so student and
   retiree areas send too many commuters.
-- **National reach** takes precedence over local fits and borrowed curves. See "Commutes between zones".
-- **Without a national reach**, a city with no flow table or distance bands
-  borrows one curve (`"curve": "borrowed"`, `tier0.borrowed_curve`): of the fitted cities'
-  curves (`pipeline/fitted_curves.json`), the one that misplaces the fewest commuters beyond each
-  city's own, averaged by country; today d^-1.8 exp(-d/80 km). Held out a country at a time it
-  beat nearest by population and vehicles, by income group, a world median and a length scaled to
-  the city's size (T-314). Why it may not carry over: no fitted country has a flat d^-0.8
-  curve like the US's before T-6814, so a sprawling car city would be served worst. A **non-city zone** with no flow table (a
-  countryside zone of a covered country, T-723; Anita, T-719 decision 5) borrows by the same rule
-  over the fitted Japanese prefecture zones only (`"curve": "borrowed_zone"`): today d^-1.4
-  exp(-d/16 km), where the metros' curve would send rural commuters far too far. Why it may not carry over:
-  every fitted zone is Japanese, so a country with longer rural commutes (Spain's interior,
-  dispersed farm work) may sit on too short a curve. Where a distance distribution exists (India's census bands, a travel
-  survey), fit both parameters; reported (road) distances are divided by 1.3, the routed drive
-  factor of Mumbai's commutes at the band edges (T-292). A published median or mean alone fits
-  only the length at power 1.4 (`tier0.fit_curve`); medians are often of exact or road distances
-  and fit too flat a curve (Toronto's 10.5 km gave 95 km), so check one against any flow table.
+- **Curve**: the country's national reach, which every country has. See "Commutes between zones".
 - **Schools** are OSM sites sized by the square root of site area with pupils from the national
   share aged 0-14 (OSM's school polygons are uneven, and site area is a weak guide to pupils:
   London's came out far more misplaced than Toronto's). Public and private alike. One site holds at most 3,000 pupils (`SCHOOL_SITE_MAX`, T-574, about a large
@@ -153,13 +133,18 @@ of its proxies where it has them. Measured by building Toronto from tier 0 again
   hook) matter little for commuting. **District totals matter in old dense centres**: GHSL put
   12-19% too many people in London's central boroughs before scaling (T-288).
 - **Universities** are OSM campuses with Wikidata student counts, which few OSM campuses carry,
-  so most are sized by area. A campus item with no count takes its institution's (part of, parent
+  so most are sized by area. The education cache keeps university and college ways even when
+  they form part of a larger relation, since a member may hold the only Wikidata link.
+  A relation split between two extracts is in neither one's read: `pipeline/split_campuses.csv` holds eight of the
+  nine known ones (the ninth's parts carry its id), and a pack's fresh read takes its row when it has no campus with that Wikidata id (T-7837).
+  A campus item with no count takes its institution's (part of, parent
   organisation, occupant or operator: UBC Vancouver's is UBC's 71,201; T-3216), and a campus with
   no count whose name holds a counted institution's Wikidata label takes that one's (two words or
   four CJK characters at least, a label no sister institution's name also holds, within 500 km of
-  one of its tagged sites: Ming Chuan's untagged Taipei campus); of several, the smallest count. An
-  institution's count is shared over all its campuses in the world (`campus_pools.py`, from the
-  worldwide campus bands; T-3273), by area, every campus but the main one (its own tagged site,
+  one of its tagged sites: Ming Chuan's untagged Taipei campus); of several, the smallest count.
+  Use the largest of the institution's own cached figure and all figures reported for it as a
+  parent across its sites. Share that count over its campuses inside registered pack outlines (`campus_pools.py`,
+  from each pack's education cache, T-3273), by area, every campus but the main one (its own tagged site,
   else its biggest) at most 1,872 x hectares^0.31 and the rest on the main, so no count is placed
   twice and a branch takes a branch's share (UBC Okanagan 8,625, Vancouver 62,342). A counted
   member's count comes off its parents' (a system's count holds its universities': the Texas A&M
@@ -201,7 +186,7 @@ Tier 0 with two INSEE upgrades; notes/T-289.md has the tables.
   well short in Paris's core, if less than in London's.
 - **Population**: the legal population by commune (geo.api.gouv.fr serves the latest), GHSL
   inside each commune. Filosofi's 200 m squares would refine it (T-384).
-- **Curve**: France's national reach (16 km).
+- **Curve**: France's national reach (see `data-register.md` "Commuting").
 - **Work from home**: France's national share (tier 0's rule above). Ile-de-France works at home
   more than France as a whole; not modelled.
 - **Schools**: tier 0's OSM sites; the ministry's files with pupils are T-385.
@@ -232,9 +217,7 @@ Tier 0 with district totals; notes/T-291.md has the tables.
   province's bulletin no. 1 has the table), the proxy inside each. Individual businesses are left
   out of that table. The proxy alone has London's old-core shortfall and overdraws the industrial
   outer districts.
-- **Curve**: power 1.4, length fitted to the published mean commute (10.2 km, the city's 2024-2025
-  transport survey) taken as straight-line, as CAUPD-Baidu's yearly commute report (location data,
-  about 45 cities) confirms; that report is the general source for other Chinese cities.
+- **Curve**: China's national reach (see `data-register.md` "Commuting").
 - **Work from home**: 0.
 - **Airports**: CAAC's yearly airport bulletin (passengers / 2) in place of Wikidata, for every
   Chinese zone (`pipeline/airport_passengers.csv`, the 2025 bulletin; T-2896).
@@ -245,7 +228,7 @@ Tier 0 with district totals; notes/T-291.md has the tables.
 
 ## India (Mumbai, `pipeline/india.py`, T-292, 2026-10-15)
 
-Tier 0 with sub-district totals and a curve fitted to distance bands; notes/T-292.md has the tables.
+Tier 0 with sub-district totals; notes/T-292.md has the tables.
 
 - **Units**: OSM boundary relations by name, districts at admin_level 5 and talukas at 6. OSM's lines
   between neighbouring talukas need not follow the 2011 ones (Kalyan, Bhiwandi, Ulhasnagar and
@@ -258,11 +241,8 @@ Tier 0 with sub-district totals and a curve fitted to distance bands; notes/T-29
 - **Jobs**: no workplace table; the proxy with population 0.5 of the blend (`job_blend`) for
   informal and home-based work. It puts Greater Mumbai's share of jobs below its share of workers
   and overdraws port and industrial talukas (T-388 would add the economic census).
-- **Curve**: Census 2011 table B-28 ('other workers' by distance band and mode, by district) for
-  the pack's districts; both parameters fitted (`tier0.fit_curve_bands`), the reported distances
-  read as travel distance and divided by 1.3: d^-1.65 exp(-d/32.7 km). Every Indian district has
-  this table, so this is the rule for India.
-- **Work from home**: B-28's 'no travel' share of other workers (20.1% in Mumbai's districts).
+- **Curve**: India's national reach (see `data-register.md` "Commuting").
+- **Work from home**: Census 2011 table B-28's 'no travel' share of other workers (20.1% in Mumbai's districts; local figure, so Mumbai takes no `vulnerable_at_home` share on top). The plan rows take `vulnerable_at_home` 0.5 (T-6992, T-7041).
 - **Airports**: the operator's yearly total via the press (passengers / 2) through `boardings`.
 - **Names**: OSM `name` is usually already Latin in Maharashtra.
 - **OSM is thin**: few school sites for the pupils, one hospital with beds (the rest sized by the
@@ -286,8 +266,8 @@ Tier 0 from global sources alone, the data-poor test; notes/T-459.md has the tab
   only from the population share.
 - **Everyday destinations**: OSM maps very few errand and leisure places, so the destinations rest
   almost wholly on jobs and residents (completeness 0.02, "Everyday destinations" below).
-- **Curve**: no flows or distance table; borrowed by the rule (T-314), d^-1.8 exp(-d/80 km).
-- **Work from home**: 0 (no source); informal work near home is in the population share instead.
+- **Curve**: Nigeria's national reach (see `data-register.md` "Commuting").
+- **Work from home**: `vulnerable_at_home` 0.5 (farm share in `data-register.md`); Lagos had no neighbour in its solve unit and kept its old curve and no stay-home share until rebuilt. Informal work near home is also in the population share of the jobs blend.
 - **Universities**: the World Bank's tertiary rate is from 2011 (0.0088 a resident).
 - **Medical**: no OSM hospital carries beds; all are sized by the "Medical" rule below, to Nigeria's
   World Bank figure of 2004.
@@ -299,12 +279,10 @@ Tier 0 with census tracts and a household travel survey; notes/T-458.md has the 
 - **Units, population**: IBGE's 2022 census tracts with their people (the "malha com atributos"
   GeoPackage, one per state, open); the pack's municipalities by code, the outline their tracts
   dissolved (GHSL alone runs low in the fast-growing western suburbs).
-- **Jobs, work from home, curve: a household travel survey** (the Metro's OD 2017 microdata), the
+- **Jobs, work from home: a household travel survey** (the Metro's OD 2017 microdata), the
   rule for any city with one: workers by survey zone of their first job, scaled from the survey's
   population to the census's, spread inside each zone by the proxy; work from home is the share of
-  workers whose job is at home (9.1%); both curve parameters fitted to workers' home-to-job
-  straight-line distances, with the bands under 4 km as one (2 km zones cannot split them):
-  d^-1.8 exp(-d/19 km), mean 8.5 km as the survey's. Other Brazilian metros have published OD
+  workers whose job is at home (9.1%, local figure so sao takes no `vulnerable_at_home` share on top); the curve is Brazil's national reach (see `data-register.md` "Commuting"). Plan rows take PNAD 2024 work from home (7.9%) plus `vulnerable_at_home` 0.5. Other Brazilian metros have published OD
   surveys (the odbr R package gathers them); IBGE's census has no workplace table by small area.
 - **Jobs of the plan rows** (T-3747; every row but sao): RAIS's active jobs by establishment (MTE, 2025). A
   firm's jobs sit at its CEP's work addresses in IBGE's CNEFE 2022 (schools, health, farms, other non-dwellings; a CEP
@@ -334,7 +312,7 @@ Tier 0 with three national upgrades; notes/T-290.md has the tables.
   (in-commuters plus those working where they live), so civil servants and the self-employed are
   in, unlike the BA's insured employees. Spread by tier 0's blend inside each Gemeinde, so inside
   Berlin the jobs have the proxy's shape.
-- **Curve**: Germany's national reach (12 km).
+- **Curve**: Germany's national reach (see `data-register.md` "Commuting").
 - **Work from home**: Germany's national share (tier 0's rule above).
 - **Schools and universities**: tier 0 (schools are per Land in Germany). Berlin holds more than
   its share of Germany's students, so the national tertiary rate likely leaves it short (no
@@ -354,9 +332,7 @@ Tier 0 with one national upgrade; notes/T-457.md has the sources.
   district totals matter here.
 - **Jobs**: tier 0's proxy (the Census on Establishments by si-gun-gu is on KOSIS only, behind a
   key or the interactive site).
-- **Curve**: length fitted to Statistics Korea's mobile-data mean commute (20.4 km in the capital
-  area, read as one way along the route, 15.7 km straight-line): at tier 0's power 1.4 that needs
-  a 156 km length, close to a pure power curve.
+- **Curve**: Korea's national reach (see `data-register.md` "Commuting").
 - **Work from home**: South Korea has no entry (telework is uncommon; no figure checked), so 0.
 - **Universities**: Wikidata has student counts for few sites; the national tertiary rate scales
   the total, so only the spread by site area is weak.
@@ -369,7 +345,7 @@ Tier 0 with one national upgrade, for every row; notes/T-1857.md has the sources
 - **Jobs**: tier 0's proxy. The 2021 census's place of work and journey to work were counted in the
   Sydney, Melbourne and Canberra lockdowns (August 2021), with home workers coded at home, so they would
   empty the city centres; the flows are also behind TableBuilder's account.
-- **Curve**: borrowed (metros) and the zone curve (zones); **work from home** 0, as tier 0.
+- **Curve**: Australia's national reach (see `data-register.md` "Commuting"); **work from home** 0, as tier 0.
 
 ## Mexico (world plan rows, `pipeline/mexico.py`, T-2080, T-2081, 2026-11-05)
 
@@ -404,14 +380,9 @@ notes/T-420.md has the tables.
   inside each mesh by tier 0's proxy and scaled per municipality to the 2020 census's employed
   people by place of work (the economic census counts dispatched and multiple jobholders and no
   farms).
-- **Curve**: one for every Japanese pack, d^-1.0 exp(-d/10 km) with no flat near end
-  (`borders.json commute_reach_km`, T-5548 B, Anita 2026-12-09), set against MLIT's travel survey by
-  straight-line distance band: the census fits below sent 1.78x the survey's commutes at 2-5 km
-  and 0.72x at 10-20 km (notes/T-5548.md H, J). Before it, each pack's own fit on the census's
-  municipality flows with its own margins: Tokyo d^-2.2 exp(-d/80 km), which Keihanshin, Chukyo
-  and Sapporo shared (T-431); Fukuoka d^-2.0 exp(-d/32), Sendai d^-1.8 exp(-d/50), Hiroshima
-  d^-1.9 exp(-d/32) (T-432); each non-city zone over a grid (power 1.2-2.4, length 16-160 km),
-  most d^-1.4 exp(-d/16) (its `curve_fit` in pipeline/japan_zones.json).
+- **Curve**: one for every Japanese pack, d^-1.0 exp(-d/R) with no flat near end
+  (`borders.json commute_reach_km`, T-5548 B, Anita 2026-12-09; see `data-register.md` "Commuting"), set against MLIT's travel survey by
+  straight-line distance band (notes/T-5548.md H, J).
 - **Work from home**, per cell: the census's share working at home in the cell's municipality of
   work (table 4; 0.5% in Chiyoda, 21% in Suginami: shopkeepers and farmers work at home in the
   suburbs, office workers do not, T-465), then MLIT's 2024 telework survey share of the region's
@@ -419,7 +390,7 @@ notes/T-420.md has the tables.
   (Kinki's 24.4%), Chukyo 0.078 (19.6%), every other pack 0.067 (16.8% outside the three).
 - **Commutes between packs**: Japan's packs are one joint commute gravity (docs/zones.md 4), each
   pair across packs on the home pack's curve, cut at 150 km, with no cut at the lines between packs
-  (`commute_reach_km` JP 10 km, T-5548). With the curve above the solve sends
+  (`commute_reach_km`, T-5548). With the curve above the solve sends
   1.72x the 2020 census's commuters between packs (less telework; notes/T-5548.md J), shipped so.
   Prefecture lines inside a pack take no factor. Why it may not carry over: a
   symmetric crow-flies gravity misses one-way pulls (Shiga into Kyoto and Osaka) and mountain ranges.
@@ -460,29 +431,13 @@ notes/T-420.md has the tables.
 
 ## Commute flows (SPEC 4, docs/demand-kernel.md 4.4)
 
-- **Distance curve shape.** Work gravity uses a curve d^-a exp(-d/L) carried in each pack: in every
-  country with a commute reach (`commute_reach_km`, else `commute_reach_default_km`) d^-1 exp(-d/R km),
-  the US's R being 25 km (T-6814: Anita's round number near the sweep's 26 km, where California's commutes
-  between its 17 packs gave 3.10 per 100 residents against the ACS's 3.12, notes/T-6293-us.md; before it d^-0.8 exp(-d/30 km), T-198, from T-185,
-  notes/T-198.md). London uses the UK's 12 km reach. Why it may not carry over: centre-heavy cities fit
-  steeper curves (Toronto d^-1.2 exp(-d/20 km)), and sprawling car cities (Los Angeles,
-  Houston) may need both parameters longer; informal-job cities have no workplace register to fit
-  to. Check: one commuting-flow table per new country, fit the two parameters, compare with
-  T-185's relative measures (local job ratio, nearest-job rank), not absolute density.
-- **The curve flat inside 2 km** (T-1091). The older city and zone curves were fitted
-  on units coarser than the 2 km squares (boroughs, municipalities, communes, distance bands with
-  everything under 4 km in one), so nothing fitted its near end; extended inward from there, the
-  steep ones kept two to three times the census's walking commutes in the home square (London
-  18.5% walking against the census's 9.4%, Tokyo 23.9% against 7.5%). So a job in the home square
-  weighs as one in the next square, f(d) = f(max(d, 2 km)), except on national reach curves.
-  The US's old curve, fitted on LODES block pairs, matched short commutes
-  already (3.2% in the home square against LODES's 3.5%) and kept its near end. Why it may not
-  carry over: where the units are small enough to see the near end (Japan's municipalities, the
-  Mumbai and Sao Paulo surveys' bands), the flows want more short commutes than the flat end gives
-  (2-3 points more commuters misplaced in Japan, 4-8 in Mumbai and Sao Paulo, under 1 in Europe and
-  Toronto); the gap between those flows and the census's walking is the short-trip modes the game
-  lacks (bikes, buses: T-634). Check, for a country with fine flows: its own-unit share with and
-  without the flat end.
+- **Distance curve shape.** Builds use d^-1 exp(-d/R km), with R from the country's
+  `commute_reach_km` or `commute_reach_default_km` in `borders.json` (each country's reach and
+  source is in `data-register.md` "Commuting"). Check the reach against observed flows
+  between packs where available.
+- **Older packs.** Readers use the curve in the pack header. Packs that had a flat end keep it
+  until their next solve. In those packs a job in the home square weighs as much as one in
+  the next square, f(d) = f(max(d, 2 km)). National reach curves have no flat end.
 - **No trips under 500 m** (T-5980, Anita 2026-12-09). Commutes and outings shorter than 500 m
   straight line are left out of demand, after the balancing, so no farther pair gains them; for a
   commute, the share of its zone pair's even spread under 500 m (about a sixth of the home
@@ -556,9 +511,9 @@ notes/T-420.md has the tables.
   longer trips, commutes and outings, each against its own car's cost on that bridge. It takes it
   too between 6 km zones on two lands (T-2216 stage 2, Anita's yes 2026-11-20; Sado in Niigata's
   place, Okinawa's outer islands, Aegina in Athens's): a zone's land is its main part's (T-2213's
-  `zone_parts`), its place's landmass on the pack's most populous part, else the part's world
-  landmass where the part reaches the grid's edge or lies on another landmass than the main part,
-  else an island of its own. A plane between the two places stays; there is none within a place. A
+  `zone_parts`), its place's landmass on the pack's most populous part (the landmass
+  most of that part's people live on), else the part's world landmass where the part reaches the
+  grid's edge or lies on another landmass than the main part, else an island of its own. A plane between the two places stays; there is none within a place. A
   zone's people walk and ride only to stations on its land (a station's land is its nearest site's).
   Why it may not carry over: where road ferries are part of
   the road network (Sweden's vägfärjor, Norway's riksvei ferries, the Philippines' RoRo routes,
@@ -678,7 +633,7 @@ notes/T-420.md has the tables.
   within the bound is no walk), with every OSM way a person may walk on that is a bridge opened
   at the plain cost. The 3 is one number for every place, standing for the bus, ferry and bike
   that cross water in real cities. Why it may not
-  carry over: the water mask is TIGER's in the US and OSM's elsewhere (T-041; within 0.6% of TIGER at New York); OSM's `foot=` tagging
+  carry over: the water mask is OSM's everywhere but Toronto (StatCan's); OSM's `foot=` tagging
   on bridges is good in Europe and patchy elsewhere, and trunk bridges are assumed to have no
   footway unless `foot=yes`, which drops real footways in countries that tag them on the road
   itself; walking ferries (Istanbul, Hong Kong's Star Ferry, Venice) are no walk; a bridge
@@ -998,12 +953,13 @@ notes/T-420.md has the tables.
   Singapore 0.7 by judgement), else DB1B for a US airport (Atlanta 0.45), else 1. The national table
   also holds an operator's or statistics office's newer year where Wikidata's is old (T-4657: Doha,
   Jeddah, Riyadh, Dammam, Kuala Lumpur, Sydney, 2024).
-- **Airport staff** (T-4657, Anita 2026-11-28). Where jobs are tier 0's proxy (no workplace counts),
+- **Airport staff** (T-4657, Anita 2026-11-28). Where tier 0 spreads jobs across a pack or within a district (`district_jobs`),
   each airport's land (the points within 3 km of its OurAirports point) is topped up to its staff:
   a published count in `enrich_airports.AIRPORT_STAFF` (Incheon 94,000, Hong Kong 60,000), else 800
   a million passengers both ways (published counts run 500-1,300). The jobs come from the rest of the
-  pack, so its total stays; an airport the proxy already gives more keeps them. Staff are ordinary
-  commuters. Packs with workplace counts (LODES, BRES, INSEE, the Pendleratlas, DENUE, Japan's census
+  pack or, in Hong Kong and Singapore, from other cells in the airport's district. Its share stays fixed.
+  An airport that already has more jobs keeps them. Staff are ordinary
+  commuters. Other packs with workplace counts (LODES, BRES, INSEE, the Pendleratlas, DENUE, Japan's census
   mesh, Shanghai's census) have them already and are left alone, as are airports on a guest's land
   (Gibraltar's), whose published jobs count them. It is in tier 0's jobs step, so a pack gets
   it when it is built again (a world run's row, a hand pack's `build_city.py`); the light pass does
@@ -1117,9 +1073,8 @@ notes/T-420.md has the tables.
   Saturday's rises; and where public holidays cluster (Golden Week, Chuseok, Chinese New
   Year) the long-distance factor is a holiday matter, not a weekend one (T-264, below). The calendar's
   game day 1 being a Monday is a game choice, not a rule. The weekend also keeps the weekday's
-  crowded route choices, which matters more where weekday crowding is extreme (Tokyo, Mumbai), and
-  runs the weekday's trains (T-2335): where real weekend service is much thinner than a weekday's,
-  its crowding reads lighter than real. Check: each new country's national travel survey by day of week and purpose (most publish it:
+  crowded route choices, which matters more where weekday crowding is extreme (Tokyo, Mumbai), but
+  runs its own trains (T-3521). Check: each new country's national travel survey by day of week and purpose (most publish it:
   MiD Germany, ENTD France, the Japanese person trip surveys, the Korean household travel survey),
   and its legal weekend days.
 - **Superholidays' days away** (T-264, docs/world.md "Calendar"): a Sunday with local outings
@@ -1276,7 +1231,7 @@ notes/T-420.md has the tables.
   A home within 500 m of a bus route walks its distance to the route plus 100 m to the nearest of its stops, every stop
   the line draws (T-3924, Anita: "if people are seeing bus stops the bus stops have to be real"; Auto's about every 400 m),
   and rides at the bus's run time (T-2904: a hop takes the
-  car's time at 85% of its speed, never under 30 km/h for a bus lane, plus 28 s for the stop; about 19 km/h at
+  car's time at 85% of its speed, never under 25 km/h for a bus lane, plus 28 s for the stop; about 17 km/h at
   400 m stops in a dense centre, 22 in open country), on the network's fare curve, bus kilometres included. Boarding a
   bus costs what boarding a train does, the wait alone (Anita, T-3856: buses should be viable for short trips; a
   boarding cost of 6 perceived minutes from T-1576, 4 from T-3522, was dropped). Two things set a bus apart (Anita
@@ -1328,8 +1283,8 @@ notes/T-420.md has the tables.
   and a long-haul tail (0.00473, rising over 300-700 km, d^-0.70, toward dense places), both scaled by
   GDP per head^0.7, a poorer destination damped by its income over the origin's, per-country domestic
   levels `[kR, kT]` multiplying domestic ground and far trips after the normalisers (US `[0.910, 2.001]`,
-  Japan `[0.802, 1.833]`, Europe's 32 open-area countries `[1.149, 3.899]`,
-  US-Japan blend `[0.856, 1.917]` everywhere else; `pipeline/longhaul.json`), a border factor
+  Japan `[0.802, 1.2]`, Europe's 32 open-area countries `[1.149, 3.899]`,
+  seven big countries `[0.856, 1.3]` (docs/regional.md names them; interim, T-7600), `[0.856, 1.917]` everywhere else; `pipeline/longhaul.json`), a border factor
   `max(floor, 0.26 x origin income^1.5)` where `floor` comes from `pipeline/longhaul.json`
   (`border_floors` per country pair if set, else `open_area_border` = 0.5 between two countries of
   `open_area`: the EU 27, Norway, Iceland, Switzerland, Liechtenstein and the UK; T-809), and 0 across
@@ -1358,8 +1313,8 @@ notes/T-420.md has the tables.
   day (3.5% of its local), driving unless by rail. Before a game's first line there is no market, and
   the figure is the local trips alone.
 - **Resort towns** (T-3280, docs/regional.md 5.1 "Resort towns"; Anita 2026-11-12, a local factor for Japan).
-  79 Japanese resort municipalities' published visitors a year, each visit a day counting as 4 people, join the
-  ground attraction of their sites; fitted under Hakone's and Atami's rail counts. Why it may not carry over:
+  79 Japanese resort municipalities' published visitors a year, each visit a day counting as 13 people, join the
+  ground attraction of their sites; fitted on all modes (docs/regional.md). Why it may not carry over:
   the counts are prefectures' own (mostly summed visits, a site visited twice counted twice; Yamanashi and
   Nagasaki unique persons; Nagano a sum of its spots), so towns are not counted alike; only listed towns get
   it, so an unlisted resort (Kaga, Wajima, Misasa, Onna) keeps the people rule; nothing outside Japan has a
@@ -1453,8 +1408,6 @@ notes/T-420.md has the tables.
   An optional near-line domestic commute taper (`borders.json` `domestic_taper_km`, 0 off by default until fitted;
   US and `domestic_taper_off` off) smoothly eases domestic pack-line pairs near the boundary via
   `base + (1 - base) * exp(-(d_g + d_h) / L)` and records `taper_km` in each solved pack's `gravity.joint`.
-  Why it may not carry over: GHS-POP's 1 km grid and the 1,500 threshold find dense
-  cities cut by county lines but no low-density suburb-to-suburb line.
   Checked against LODES jobs between packs (notes/T-268.md). Check cross-border flows against
   published worker counts, especially around Basel, Geneva and Luxembourg.
   **Cross-border job-magnet hubs** (`pipeline/net_commuting.json`, `sim/src/demand/border_slice.rs`,
@@ -1474,8 +1427,8 @@ notes/T-420.md has the tables.
   **Which packs share a gravity** (T-539): those whose outlines come within 50 km of each other,
   chained, formed by `intercity.py --group auto` (pairs more than 50 km apart carry well under 1%
   of the commuters crossing a pack line). Why it may not carry over: two cities 50-150 km apart
-  with nothing between them exchange no one, and an unlisted country with no fitted factor takes
-  the default 0.5. Check the country's census commuting flows between the packs
+  with nothing between them exchange no one, and a pair of countries with no listed factor takes
+  0.05. Check the country's census commuting flows between the packs
   when one is fitted.
 - **Everyday outings across zone lines** (T-1163, T-1175, docs/zones.md 4a). The everyday draw
   (errands, social, school, university, medical) runs over the neighbouring packs' zones within

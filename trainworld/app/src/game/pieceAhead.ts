@@ -1,5 +1,5 @@
 // T-4148: Construct and the select tool's edits drawn at the click (game/pending.ts): the pieces built, switched off,
-// raised, made single or double, or removed, and the track panel's speed limit and one way. Guessed from the op and the
+// raised or removed, and the track panel's speed limit and one way. Guessed from the op and the
 // world when it is sent (game/editGuess.ts); the worker's word (workers/clockWordPieces.ts) replaces the guess with what
 // the model did.
 
@@ -8,7 +8,6 @@ import type { NetworkBuffers, Strokes } from "../map/networkTypes";
 import { drawnEdgesOf, type RawStations } from "../map/lineAhead";
 import { PLATFORM_POINTS } from "../map/stationGeometry";
 import type { EdgeLook, EditOp } from "../workers/protocol";
-import { tracksLook } from "../workers/protocolState";
 import { ahead, shown, type Show } from "./pending";
 import { blueprintTotalNow, constructTotalNow } from "./quotes";
 import { LIMIT_MIN } from "./pieceLimit";
@@ -89,8 +88,7 @@ export function pieceGuess(op: EditOp): Show | null {
   switch (op.op) {
     case "construct": {
       const { edges, stations, buses } = op;
-      const single = edges.length + stations.length === 1 && !buses?.length;
-      const quote = single ? constructTotalNow(edges.length ? "piece" : "station", edges[0] ?? stations[0], w.version) : undefined;
+      const quote = buses?.length ? undefined : constructTotalNow({ kind: "pick", edges, stations }, w.version);
       return constructShow(w, edges, stations, quote);
     }
     case "constructAll": return constructShow(w, null, null, blueprintTotalNow(w.version));
@@ -98,7 +96,7 @@ export function pieceGuess(op: EditOp): Show | null {
       const l = linesByNum(w).get(op.line), n = live.overlay?.renderer.net;
       if (!l || !n || w.lineStats[l.id]?.bus) return null;
       const stops = new Set(l.stops), byStation = stationsById(w);
-      return constructShow(w, drawnEdgesOf(n, op.line), [...stops].map((s) => byStation.get(s)?.num).filter((x): x is number => x !== undefined), constructTotalNow("line", op.line, w.version));
+      return constructShow(w, drawnEdgesOf(n, op.line), [...stops].map((s) => byStation.get(s)?.num).filter((x): x is number => x !== undefined), constructTotalNow({ kind: "line", id: op.line }, w.version));
     }
     case "blueprintOff": {
       const b = byId(), edges = new Map<number, { off: boolean }>();
@@ -115,11 +113,6 @@ export function pieceGuess(op: EditOp): Show | null {
     case "edgesLevel": {
       const b = byId(), edges = new Map<number, { level: [number, number] }>();
       for (const id of op.edges) { const e = b.get(id); if (e && !e.built) edges.set(id, { level: [op.level, op.level] }); }
-      return edges.size ? { edges } : null;
-    }
-    case "edgesTracks": {
-      const b = byId(), edges = new Map<number, { tracks: number }>();
-      for (const id of op.edges) { const e = b.get(id), tracks = e && tracksLook(e.tracks, op.tracks); if (e && !e.built && tracks !== undefined) edges.set(id, { tracks }); }
       return edges.size ? { edges } : null;
     }
     case "removePieces": {

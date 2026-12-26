@@ -16,17 +16,22 @@ import { computed, effect, signal } from "@preact/signals";
 import type { Map as MlMap } from "maplibre-gl";
 import { activeCity, cityById, getWorldFrame, viewedZone, type CityId } from "../game/cities";
 import { lngLatToPack } from "../game/coords";
-import { nearbyZones } from "../game/zones";
-import { cellModes, cityCells, demandAskTurn, demandUpdating, demandView, flows, legsKey, retryStale, type CellModes, type CityCells, type DemandView, type FarEnd, type Flows, type PurposeTrips } from "../game/demand";
+import { nearbyZones, zonesLoadForView } from "../game/zones";
+import { isActive, isInactive } from "../game/inactiveCities";
+import { CityBubbles, LastBubbles, bubblePurposes, cityBubbles, sameResult, type BubbleAsk, type PurposeCells } from "../game/cityBubbles";
+import { DEMAND_DAY_PHRASE } from "../game/days";
+import { numberedAt } from "../workers/clockSaves";
+import { cellModes, cityCells, demandAskTurn, demandUpdating, flows, legsKey, retryStale, type CellModes, type CityCells, type DemandView, type FarEnd, type Flows, type PurposeTrips } from "../game/demand";
+import { gameDemandView } from "./gameDemand";
 import { count, wholeDistance } from "../game/format";
-import { BUBBLE_ALPHA, bubbleSchemeKey, purposeColour3, purposeSchemeOn, setBubbleColours, setBubbleShade } from "../game/palette";
+import { BUBBLE_ALPHA, bubbleSchemeKey, purposeColour3, purposeSchemeOn, setBubbleColours, setBubbleShade, shareUnknown } from "../game/palette";
 import { dealFlows } from "../game/farChunks";
 import { GROUP_SAMPLE_SIDE, openFarTrip, tripOpenedFrom, type TripPlaces } from "../game/trip";
 import { compass, stationNameNear } from "../game/places";
-import { PURPOSE_CLASS, type PurposeFilter } from "../game/purposes";
+import { PURPOSE_CLASS, PURPOSES, type PurposeFilter } from "../game/purposes";
 import { tripWords } from "../game/tripText";
 import type { BubbleEnd, CommutersOneWay, Selection } from "../game/types";
-import { display, purposeFilter, selection, mapShade, selectMode, shownDayPhrase, tool } from "../game/ui";
+import { display, purposeFilter, selection, mapShade, selectMode, shownDay, shownDayPhrase, tool } from "../game/ui";
 import { world } from "../game/world";
 import { BUBBLE_DENSITY, DISC, RES_AREA_M2, type BubbleLevel, type Bubbles, type FromCommuters, type Moved, type Ready, type Summed, type ToCommuters } from "../workers/commutersProtocol";
 import { aggregate, applyFold, discs, foldedInto, foldSmall, recolour, type Groups } from "./bubbles";
@@ -37,7 +42,7 @@ import { logShare, modeBar, purposeLines, type PurposeSplit } from "./modeBar";
 import { addFinder, discAt, pointerAt, type Pointer } from "./demandHover";
 import { bubbleLevel, LINE, type DemandOverlay } from "./demandOverlay";
 import { anchor, anchorShift, kAtY, toLocal, type Anchor } from "./geo";
-import { purposeRows, ROW_PURPOSES, rowModes } from "./purposeRows";
+import { purposeRows, rowModes } from "./purposeRows";
 import { totalFlows, type Shared } from "./selectionTotal";
 
 
@@ -59,7 +64,7 @@ const focusShown = signal(false);
 /** T-1493: Homes or Destinations is on over a zone with figures whose bubbles are not drawn yet
  * (being asked for or built): the status tag says it is loading, as it does for the figures. */
 export const bubblesWaiting = computed(() => display.value.commuters && !cityOverview.value && selection.value?.kind !== "commuters"
-  && viewedZone.value !== null && viewedZone.value === activeCity.value && !focusShown.value && !!demandView.value
+  && zonesLoadForView.value && viewedZone.value !== null && viewedZone.value === activeCity.value && isActive(activeCity.value) && !focusShown.value && !!gameDemandView.value
   && !loadFailure.value && !zoneFailures.value.has(activeCity.value));
 /** T-1216, T-2523: a bubble selection whose far end is still to come; never where demand or the zone failed to
  * load, which leaves the answer never coming */
@@ -68,7 +73,6 @@ export const farWaiting = computed(() => {
   const failed = !!loadFailure.value || zoneFailures.value.has(activeCity.value);
   return sel?.kind === "commuters" && !failed && (pick?.sel !== sel || !pick.far);
 });
-const RETRY_MS = 1000, RETRY_MAX_MS = 8000;
 /** T-2271: a bubble hover's mode bar is a quarter of the tag wide at 10 trips or fewer, the whole
  * tag at 100,000 or more, log scaled between */
 const BAR_FLOOR = 0.25, BAR_LO = 10, BAR_HI = 100_000;
@@ -140,8 +144,6 @@ function farOf(f: Flows, purpose: PurposeFilter): FarEnd | null {
   return purpose === "all" ? f : f.byPurpose?.get(purpose) ?? null;
 }
 
-type PurposeSplitArrays = { work: Float32Array; other: Float32Array; errands: Float32Array };
-
 /** T-2892: `fe`'s trips per far cell, in `fe`'s order, for work and school, the rest, and errands and leisure.
  * `f` is the far end as dealt, so every purpose's cells line up with `fe`'s (game/farChunks.ts). */
 function farPurposes(f: Flows, fe: FarEnd, purpose: PurposeFilter) {
@@ -181,8 +183,6 @@ export const commuterStats = { nearbyMs: 0, nearbyBuilds: 0, nearbyShown: {} as 
   /** T-285: performance.now() when a selection's far end was asked for, its answer came, the
    * bubble worker's sums came and the far end was handed to the overlay */
   pickAt: 0, flowsAt: 0, summedAt: 0, farAt: 0,
-  /** T-2756, dev server: the last focus change's kept legs against the result shown */
-  kept: "",
   /** ?debug=1 (T-317): the city's bubbles on show, with the anchor their positions are relative to */
   probe: null as null | (() => { anchor: Anchor; totals: [number, number, number, number]; ms: number; levels: { discs: Float32Array; group: Uint32Array; purp: boolean; legs: Float32Array; fold: Uint32Array | null; shade: boolean; purpLegs: Float32Array | null }[] } | null),
   farProbe: null as null | (() => { anchor: Anchor; discs: Float32Array; near: Float32Array | null; group: Uint32Array; train: Float32Array; walk: Float32Array; drive: Float32Array } | null) };
@@ -264,18 +264,21 @@ export function startCommuterView(map: MlMap, view: DemandOverlay) {
     })());
 
   // ---- the city's bubbles ----
-  /** `src`: the solve the legs came from (`legsKey`, T-2508) */
-  type ZoneShown = { dv: DemandView; end: BubbleEnd; purpose: PurposeFilter; bubbles: Bubbles; modes: CellModes; src: string };
+  type Drawing = { bubbles: Bubbles; modes: CellModes };
+  // The purpose split may arrive later than the modes. Keep the old drawing whole so the
+  // hover, selection and disc sizes agree with its colours until the new split arrives.
+  type ZoneShown = BubbleAsk & Drawing & { end: BubbleEnd; src: string; base: Drawing; previous?: Drawing };
   /** A zone's legs per cell for one result and purpose, and each end's bubbles built from them
    * (T-1904: kept per end, so Homes, Destinations and Total switch without a worker round trip) */
-  type Built = { dv: DemandView; purpose: PurposeFilter; modes: CellModes; ends: Map<BubbleEnd, Promise<Bubbles>>; done: Map<BubbleEnd, Bubbles> };
-  const newBuilt = (dv: DemandView, purpose: PurposeFilter, modes: CellModes): Built => ({ dv, purpose, modes, ends: new Map(), done: new Map() });
+  type Built = { dv: BubbleAsk["dv"]; purpose: PurposeFilter; modes: CellModes; src: string; ends: Map<BubbleEnd, Promise<Bubbles>>; done: Map<BubbleEnd, Bubbles> };
+  const newBuilt = (dv: BubbleAsk["dv"], purpose: PurposeFilter, modes: CellModes, src: string): Built => ({ dv, purpose, modes, src, ends: new Map(), done: new Map() });
   /** `b`'s bubbles of one end, built in worker `w` once per draw anchor */
   function endBubbles(b: Built, end: BubbleEnd, w: Worker): Promise<Bubbles> {
     const p = b.ends.get(end);
     if (p) return p.then((r) => (r.anchor.version === anchor().version ? r : (b.ends.get(end) === p && (b.ends.delete(end), b.done.delete(end)), endBubbles(b, end, w))));
     const t0 = performance.now();
     const q = buildOn(w, end, endCells(b.modes, end)).then((r) => {
+      if (b.modes.noShare) r.noShare = true;
       if (b.ends.get(end) === q) b.done.set(end, r);
       if (w !== worker) return r; // a nearby zone's (its own counts below)
       commuterStats.workerMs = r.ms;
@@ -292,7 +295,7 @@ export function startCommuterView(map: MlMap, view: DemandOverlay) {
   function buildRest(b: Built, w: Worker, live: () => boolean) {
     void (async () => {
       for (const e of ENDS) {
-        if (!live() || !demandView.peek()?.final) return;
+        if (!live() || !gameDemandView.peek()?.final) return;
         if (!b.ends.has(e)) await endBubbles(b, e, w);
       }
     })();
@@ -300,55 +303,147 @@ export function startCommuterView(map: MlMap, view: DemandOverlay) {
   /** whether bubbles already shown are the ones the current result, end and purpose would build */
   // (T-2508: while updating, a view of the same version may carry the zone's figures of another solve: a game load's
   // focus pool or an edit's local result put into the result shown before)
-  const isCurrent = (s: ZoneShown, dv: DemandView, end: BubbleEnd, purpose: PurposeFilter, updating: boolean, zone?: CityId) =>
-    s.dv.version === dv.version && s.dv.day === dv.day && s.end === end && s.purpose === purpose && (s.dv === dv || (updating && s.src === legsKey(zone))) && s.bubbles.anchor.version === anchor().version;
+  const isCurrent = (s: ZoneShown, dv: DemandView | null, end: BubbleEnd, purpose: PurposeFilter, updating: boolean, zone?: CityId) =>
+    !s.base.modes.first && !!s.dv && !!dv && sameResult(s.dv, dv) && s.end === end && s.purpose === purpose && (s.dv === dv || (updating && s.src === legsKey(zone))) && s.base.bubbles.anchor.version === anchor().version;
   let shown: ZoneShown | null = null;
   let built: Built | null = null;
-  /** T-2756: zones focused before, newest last: their legs and bubbles of a final result, and the solve the legs came from */
-  const keptBuilt = new Map<CityId, { built: Built; src: string }>();
-  const KEPT_ZONES = 6;
+  const last = new LastBubbles();
+  let game = numberedAt.peek();
   commuterStats.probe = () => (shown ? { anchor: shown.bubbles.anchor, totals: shown.bubbles.totals, ms: shown.bubbles.ms, levels: shown.bubbles.levels.map((l) => ({ discs: l.discs, group: l.group, purp: !!l.purp, legs: l.train.map((v, i) => v + l.walk[i] + l.drive[i] + l.none[i]), fold: l.fold ?? null,
     shade: !!l.shade, purpLegs: l.purp ? l.purp.work.map((v, i) => v + l.purp!.other[i] + l.purp!.errands[i]) : null })) } : null);
-  let wanted = 0;
-  // T-1493: an ask that ended without bubbles, and is still the newest, is made again after a wait
-  // that doubles up to RETRY_MAX_MS, so the zone in view's bubbles always arrive
-  const retry = signal(0);
-  let tries = 0, retryTimer = 0;
-  const again = (ask: number) => {
-    if (ask !== wanted || retryTimer) return;
-    retryTimer = window.setTimeout(() => {
-      retryTimer = 0;
-      if (ask !== wanted || shown) return;
-      tries++;
-      retry.value++;
-    }, Math.min(RETRY_MAX_MS, RETRY_MS * 2 ** tries));
-  };
-
   // ---- nearby zones' bubbles (T-276, docs/zones.md 6) ----
   // Up to three zones beside the focused one (game/zones.ts `nearbyZones`) show their bubbles too,
   // with the same look, end, purpose filter and day, so a zone line is not a cliff. Each has a
   // bubble worker of its own, built as the focused zone's are, and nothing else: no selection,
   // far end or inspector. A click on one focuses
   // its zone, which takes over its worker and bubbles.
-  /** The worker builds the mode mix; bubbles are painted in the chosen scheme here (T-804). */
+  const waitingColour = (noShare: boolean | undefined, split: PurposeCells | Groups | null | undefined) =>
+    noShare || (purposeSchemeOn() && !split) ? shareUnknown() : undefined;
   const painted = (b: Bubbles): Bubbles => {
-    const key = bubbleSchemeKey() + (purposeSchemeOn() && b.levels[0]?.purp ? "+p" : "");
+    const gray = waitingColour(b.noShare, b.levels[0]?.purp);
+    const key = bubbleSchemeKey() + (gray ? "+?" : "");
     if ((b.coloured ?? "mode") !== key) {
-      recolour(b.levels);
+      recolour(b.levels, gray);
       b.coloured = key;
     }
     return b;
   };
-  const zones = new Map<CityId, { worker: Worker | null; city: Ready | null; cellsWorld: Float32Array | null; start?: Promise<boolean> | null; ask: number; shown: ZoneShown | null; built: Built | null }>();
+  const zones = new Map<CityId, { worker: Worker | null; city: Ready | null; cellsWorld: Float32Array | null; start?: Promise<boolean> | null; shown: ZoneShown | null; built: Built | null }>();
   const dropZone = (id: CityId) => {
     zones.get(id)?.worker?.terminate();
     zones.delete(id);
     view.setNearbyBubbles(id, null);
   };
+  /** A nearby zone's bubble worker; its pack may still be loading (workers/demandClient.ts opens nearby zones). */
+  const startNearby = (id: CityId, z: NonNullable<ReturnType<typeof zones.get>>): Promise<boolean> =>
+    (z.start ??= (async () => {
+      const cells = await cityCells(id);
+      if (!cells || zones.get(id) !== z) return (z.start = null), false;
+      const sp = spawn(cells);
+      z.worker = sp.worker;
+      z.cellsWorld = cells.xy;
+      z.city = await sp.ready;
+      return true;
+    })());
+
+  /** Where zone `id`'s bubbles are kept and shown: the zone in view's, or a nearby zone's; null for any other. */
+  const slotOf = (id: CityId) => {
+    if (id === focusSeen) {
+      const epoch = focusEpoch;
+      return {
+        shown, built, cells: () => city?.cellX.length, start: startWorker, worker: () => (epoch === focusEpoch ? worker : null), holds: (b: Built) => built === b,
+        show: (s: ZoneShown, b: Built) => {
+          built = b;
+          showBubbles(s);
+          if (selection.peek()?.kind === "commuters") refreshPick();
+        },
+      };
+    }
+    const z = zones.get(id);
+    if (!z) return null;
+    const t0 = performance.now();
+    return {
+      shown: z.shown, built: z.built, cells: () => z.city?.cellX.length, start: () => startNearby(id, z), worker: () => (zones.get(id) === z ? z.worker : null), holds: (b: Built) => z.built === b,
+      show: (s: ZoneShown, b: Built) => {
+        z.built = b;
+        z.shown = s;
+        view.setNearbyBubbles(id, painted(s.bubbles).levels.map((l) => l.discs), s.bubbles.anchor);
+        ensurePurp();
+        commuterStats.nearbyMs = performance.now() - t0;
+        commuterStats.nearbyBuilds++;
+        commuterStats.nearbyShown[id] = performance.now();
+      },
+    };
+  };
+  /** Build zone `id`'s bubbles of the chosen end from `modes` and show them (game/cityBubbles.ts `BubbleHost.draw`). */
+  const draw = async (id: CityId, modes: CellModes, { dv, purpose, src }: BubbleAsk & { src: string }, still: () => boolean): Promise<boolean> => {
+    const started = game;
+    const slot = slotOf(id);
+    if (!slot || !(await slot.start())) return false;
+    // T-1544: the zone's part can change between its worker being ready and this, in the same task (a loaded game's
+    // first state moves the draw anchor, then fits the camera): its worker is gone
+    const w = slot.worker();
+    const n = slot.cells();
+    if (!w || n === undefined || started !== numberedAt.peek() || cityOverview.peek()) return false;
+    if (modes.homeRail.length !== n) {
+      last.checkCells(id, purpose, n);
+      return false;
+    }
+    // the same legs (a result whose zone kept its figures) keep the ends already built
+    const had = slot.built;
+    const entry = had?.modes === modes && had.purpose === purpose ? (had.dv === dv ? had : { ...had, dv, src }) : newBuilt(dv, purpose, modes, src);
+    const end = display.peek().commuterEnd;
+    const bubbles = await endBubbles(entry, end, w);
+    const base = { modes, bubbles };
+    const s: ZoneShown = {
+      dv, purpose, end, src, base,
+      get modes() { return (this.previous ?? base).modes; },
+      get bubbles() { return (this.previous ?? base).bubbles; },
+    };
+    if (purposeSchemeOn() && slot.worker() === w && still()) await restorePurp(s, w, id);
+    if (slot.worker() !== w || started !== numberedAt.peek() || cityOverview.peek()) return false;
+    if (display.peek().commuterEnd !== end) return draw(id, modes, { dv, purpose, src }, still);
+    if (!still()) return true;
+    if (!purposeSchemeOn()) s.previous = undefined;
+    last.put(id, entry);
+    slot.show(s, entry);
+    buildRest(entry, w, () => slot.worker() === w && slot.holds(entry));
+    return true;
+  };
+  /** Zone `id`'s bubbles, wanted for the result, end, purpose and draw anchor chosen now and not on show as such: what is
+   * in hand of an earlier result or the other end stands in at once (T-1533, T-1904), and the result's own replace it. */
+  const want = (id: CityId, dv: DemandView | null, end: BubbleEnd, purpose: PurposeFilter) => {
+    const s = slotOf(id);
+    if (!s) return;
+    void s.start(); // (beside the question for its legs)
+    const had = s.built?.purpose === purpose && s.shown ? s.built : null;
+    const hit = last.get(id, purpose);
+    const have = !dv ? null : had?.dv === dv && !had.modes.first ? had.modes
+      : hit?.dv && sameResult(hit.dv, dv) && hit.src === legsKey(id) ? hit.modes : null;
+    if (had && !have && !(s.shown?.end === end && s.shown.bubbles.anchor.version === anchor().version)) void draw(id, had.modes, had, () => s.holds(had));
+    let b = cityBubbles.get(id);
+    if (!b) {
+      const drawn = () => { const now = slotOf(id)?.shown; return !now ? "none" : now.modes.first ? "first" : "full"; };
+      cityBubbles.set(id, (b = new CityBubbles(id, { drawn, last: (p) => last.get(id, p), draw: (modes, ask, still) => draw(id, modes, ask, still) })));
+    }
+    b.want({ dv, purpose }, have);
+  };
+  const unwant = (id: CityId) => {
+    cityBubbles.get(id)?.stop();
+    cityBubbles.delete(id);
+  };
 
   effect(() => {
     const focus = activeCity.value;
-    if (focus !== focusSeen) {
+    const changed = game !== numberedAt.value;
+    if (changed) {
+      game = numberedAt.peek();
+      for (const id of cityBubbles.keys()) unwant(id);
+      for (const id of zones.keys()) dropZone(id);
+      pending.clear();
+      last.forget();
+    }
+    if (changed || focus !== focusSeen) {
       // T-276: across a zone line the new focus's bubbles are usually built already as a nearby
       // zone's, and the old focus's become a nearby zone's: their workers and bubbles change hands
       const adopted = zones.get(focus);
@@ -357,18 +452,11 @@ export function startCommuterView(map: MlMap, view: DemandOverlay) {
         view.setNearbyBubbles(focus, null);
       }
       const old = focusSeen, was = shown;
-      // T-2756: the zone left keeps its final legs and bubbles for a return
-      if (was && built && built.dv === was.dv && was.dv.final) {
-        keptBuilt.delete(old);
-        keptBuilt.set(old, { built, src: was.src });
-        while (keptBuilt.size > KEPT_ZONES) keptBuilt.delete(keptBuilt.keys().next().value!);
-      }
-      if (worker && city && cellsWorld && !zones.has(old)) {
-        const keep = was ? { dv: was.dv, end: was.end, purpose: was.purpose, bubbles: was.bubbles, modes: was.modes, src: was.src } : null;
-        zones.set(old, { worker, city, cellsWorld, start: Promise.resolve(true), ask: 0, shown: keep, built });
-        if (keep) view.setNearbyBubbles(old, painted(keep.bubbles).levels.map((l) => l.discs), keep.bubbles.anchor);
+      if (!changed && worker && city && cellsWorld && !zones.has(old)) {
+        zones.set(old, { worker, city, cellsWorld, start: Promise.resolve(true), shown: was, built });
+        if (was) view.setNearbyBubbles(old, painted(was.bubbles).levels.map((l) => l.discs), was.bubbles.anchor);
       } else worker?.terminate();
-      focusSeen = focus; focusEpoch++; wanted++;
+      focusSeen = focus; focusEpoch++;
       worker = null; workerReady = null; city = null; cellsWorld = null;
       shown = built = null;
       focusShown.value = false;
@@ -377,47 +465,15 @@ export function startCommuterView(map: MlMap, view: DemandOverlay) {
       if (adopted?.worker && adopted.city && adopted.cellsWorld) {
         worker = adopted.worker; city = adopted.city; cellsWorld = adopted.cellsWorld;
         workerReady = Promise.resolve(true);
-        const a = adopted.shown;
-        if (a) {
-          if (adopted.built?.modes === a.modes) built = adopted.built;
-          else {
-            built = newBuilt(a.dv, a.purpose, a.modes);
-            built.ends.set(a.end, Promise.resolve(a.bubbles));
-            built.done.set(a.end, a.bubbles);
-          }
-          showBubbles(a);
-        }
-      } else {
-        adopted?.worker?.terminate();
-        // T-2756: a return to a zone whose legs are kept for the result shown takes them, so its bubbles need no worker's
-        // answer (after a memory restart those come only once the whole game is solved again: minutes on a big game)
-        const k = keptBuilt.get(focus), dv = demandView.peek();
-        if (import.meta.env.DEV) commuterStats.kept = k ? `${k.built.dv.version}/${k.built.dv.day}/${k.src} now ${dv?.version}/${dv?.day}/${legsKey(focus)}` : `none of ${[...keptBuilt.keys()]}`; // i18n-ignore
-        if (k && dv && k.built.dv.day === dv.day && k.built.purpose === purposeFilter.peek()) {
-          if (k.built.dv.version === dv.version && k.src === legsKey(focus)) {
-            built = newBuilt(dv, k.built.purpose, k.built.modes);
-            for (const [e, b] of k.built.done) { built.ends.set(e, Promise.resolve(b)); built.done.set(e, b); }
-          }
-          else if (!cityOverview.peek()) {
-            // of an earlier result: shown while the result shown's are asked for, as a nearby zone's stay (T-1533); the
-            // zone's cells are kept too (demandClient `cityCells`), so this asks the pool nothing
-            const old = newBuilt(k.built.dv, k.built.purpose, k.built.modes), end = display.peek().commuterEnd, epoch = focusEpoch;
-            for (const [e, b] of k.built.done) { old.ends.set(e, Promise.resolve(b)); old.done.set(e, b); }
-            void (async () => {
-              if (!(await startWorker()) || epoch !== focusEpoch || shown || !worker || cityOverview.peek()) return;
-              const b = await endBubbles(old, end, worker);
-              if (epoch !== focusEpoch || shown || display.peek().commuterEnd !== end || purposeFilter.peek() !== old.purpose || cityOverview.peek()) return;
-              showBubbles({ dv: old.dv, end, purpose: old.purpose, bubbles: b, modes: old.modes, src: k.src });
-            })();
-          }
-        }
-      }
+        built = adopted.built;
+        if (adopted.shown) showBubbles(adopted.shown);
+      } else adopted?.worker?.terminate();
       commuterPick.value = null;
       if (selection.peek()?.kind === "commuters") selection.value = null;
     }
     anchorVersion.value; // the bubbles are measured from the draw anchor (T-317): again when it moves
     const d = display.value;
-    const dv = demandView.value;
+    const dv = gameDemandView.value;
     const updating = demandUpdating.value;
     const sel = selection.value;
     const overview = cityOverview.value;
@@ -426,63 +482,29 @@ export function startCommuterView(map: MlMap, view: DemandOverlay) {
     view.setBubblesVisible(d.commuters && sel?.kind !== "commuters" && !overview);
     // one purpose's legs only under the map's purpose filter (T-158)
     const purpose = purposeFilter.value;
-    if (shown && shown.purpose !== purpose) {
-      // another purpose's bubbles would mislead while this one's are asked for: none meanwhile
+    if (shown && (shown.purpose !== purpose || isInactive(focus))) {
+      // another purpose's bubbles would mislead while this one's are asked for: none meanwhile (none at all in an inactive city)
       shown = null;
       focusShown.value = false;
       view.setBubbles([]);
       drawPick();
     }
     // T-879: do not spawn bubble workers or recolour hidden local bubbles while the city overview is on show
-    if (!d.commuters || !dv || overview) return;
+    if (!d.commuters || overview || isInactive(focus)) return unwant(focus);
     const end = d.commuterEnd;
     // a solve's first estimate, and its refined result once the crowding rounds are done
     const settled = !!dv?.final;
     if (shown && isCurrent(shown, dv, end, purpose, updating)) {
       // T-1904: the other ends, once the figures on show are final
-      if (settled && built && built.dv === shown.dv && worker) {
+      if (settled && built && worker) {
         const entry = built, w = worker, epoch = focusEpoch;
         buildRest(entry, w, () => built === entry && worker === w && epoch === focusEpoch);
       }
       return;
     }
-    // T-1904: a switch to an end already built for the result on show takes it at once, also while a
-    // newer result's legs are on their way (which then replace it as they would the other end's)
-    if (shown && shown.end !== end) tries = 0; // a pick starts its retries at the shortest pause
-    const stand = shown && shown.end !== end && built?.purpose === purpose && built.dv === shown.dv ? built.done.get(end) : undefined;
-    if (stand && stand.anchor.version === anchor().version) showBubbles({ dv: built!.dv, end, purpose, bubbles: stand, modes: built!.modes, src: shown!.src });
-    retry.value; // T-1493: asked again after an answer that did not come
     demandAskTurn.value; // (T-4501: a bare copy opened for a zone reached since the solve shown)
-    const ask = ++wanted, epoch = focusEpoch;
-    // T-1533: an answer overtaken by a newer ask still shows while the zone has no bubbles at all, so
-    // estimates landing faster than bubbles are built do not keep the zone bare until the last one
-    const overtaken = () => ask !== wanted && (!!shown || epoch !== focusEpoch || purposeFilter.peek() !== purpose);
-    void (async () => {
-      const src = legsKey();
-      const same = built?.dv === dv && built.purpose === purpose;
-      let modes = same ? built!.modes : null;
-      if (!modes) {
-        if (!(await startWorker())) return again(ask);
-        modes = await cellModes(purpose);
-        // null: the workers moved on (the next demandView asks again and the last bubbles stay), or
-        // the zone is not in the result yet, or a worker was replaced meanwhile: asked again soon
-        if (!modes) return again(ask);
-        if (overtaken()) return;
-        // the same legs (a result whose zone kept its figures) keep the ends already built
-        built = built?.modes === modes && built.purpose === purpose ? { ...built, dv } : newBuilt(dv, purpose, modes);
-      }
-      const entry = built!;
-      if (!(await startWorker())) return again(ask);
-      // T-1544: the focus can move between the worker being ready and this, in the same task (a
-      // loaded game's first state moves the draw anchor, then fits the camera): its worker is gone
-      if (epoch !== focusEpoch || !worker || cityOverview.peek()) return;
-      const w = worker;
-      const b = await endBubbles(entry, end, w);
-      if (overtaken() || display.peek().commuterEnd !== end || cityOverview.peek()) return;
-      showBubbles({ dv, end, purpose, bubbles: b, modes, src });
-      if (selection.peek()?.kind === "commuters") refreshPick();
-      buildRest(entry, w, () => built === entry && worker === w && epoch === focusEpoch);
-    })();
+    zonesLoadForView.value; // (zoomed out past it a zone's pack is not opened)
+    want(focus, dv, end, purpose);
   });
 
   /** One end's legs per cell (rail, walking, driving, no route), copies to transfer to a worker. */
@@ -503,76 +525,36 @@ export function startCommuterView(map: MlMap, view: DemandOverlay) {
     const ids = nearbyZones.value;
     const focus = activeCity.value;
     const d = display.value;
-    const dv = demandView.value;
+    const dv = gameDemandView.value;
     const updating = demandUpdating.value;
     const settled = !!dv?.final;
     const purpose = purposeFilter.value;
     anchorVersion.value; // again at a new draw anchor (T-317)
+    numberedAt.value; // (another game: the effect above let go of these)
     demandAskTurn.value; // (T-4501: as the zone in view's)
     const overview = cityOverview.value;
     // the focused zone's own entry is left for the focus change to take over (above)
     for (const id of [...zones.keys()]) if (!ids.includes(id) && id !== focus) dropZone(id);
-    if (!d.commuters || !dv || overview) return;
+    const off = !d.commuters || overview;
+    for (const id of [...cityBubbles.keys()]) if (id !== focus && (off || !ids.includes(id))) unwant(id);
+    if (off) return;
     const end = d.commuterEnd;
     for (const id of ids) {
       if (id === focus) continue;
       let z = zones.get(id);
-      if (!z) zones.set(id, (z = { worker: null, city: null, cellsWorld: null, ask: 0, shown: null, built: null }));
+      if (!z) zones.set(id, (z = { worker: null, city: null, cellsWorld: null, shown: null, built: null }));
       const s = z.shown;
       if (s && isCurrent(s, dv, end, purpose, updating, id)) {
         const b = z.built, w = z.worker, entry = z;
-        if (settled && b && b.dv === s.dv && w) buildRest(b, w, () => zones.get(id) === entry && entry.built === b && entry.worker === w);
+        if (settled && b && w) buildRest(b, w, () => zones.get(id) === entry && entry.built === b && entry.worker === w);
         continue;
       }
-      // another purpose's or end's bubbles would mislead: none meanwhile (a new result keeps the last)
-      // (T-1904: an end already built for the result on show stands in at once)
-      if (s && (s.purpose !== purpose || s.end !== end)) {
-        const st = s.purpose === purpose && z.built?.dv === s.dv ? z.built.done.get(end) : undefined;
-        if (st && st.anchor.version === anchor().version) {
-          z.shown = { ...s, end, bubbles: st };
-          view.setNearbyBubbles(id, painted(st).levels.map((l) => l.discs), st.anchor);
-          ensurePurp();
-        } else {
-          z.shown = null;
-          view.setNearbyBubbles(id, null);
-        }
+      // another purpose's bubbles would mislead: none meanwhile (a new result keeps the last)
+      if (s && s.purpose !== purpose) {
+        z.shown = null;
+        view.setNearbyBubbles(id, null);
       }
-      const entry = z, ask = ++entry.ask;
-      const live = () => zones.get(id) === entry && entry.ask === ask;
-      void (async () => {
-        const t0 = performance.now();
-        // its pack may still be loading (workers/demandClient.ts opens nearby zones); one worker a zone
-        entry.start ??= (async () => {
-          const cells = await cityCells(id);
-          if (!cells || zones.get(id) !== entry) return (entry.start = null), false;
-          const sp = spawn(cells);
-          entry.worker = sp.worker;
-          entry.cellsWorld = cells.xy;
-          entry.city = await sp.ready;
-          return true;
-        })();
-        if (!(await entry.start) || !live() || !entry.city) return;
-        const src = legsKey(id);
-        let kept = entry.built?.dv === dv && entry.built.purpose === purpose ? entry.built : null;
-        if (!kept) {
-          // null: the zone is not in the solve shown yet (opened since); the next result asks again
-          const modes = await cellModes(purpose, id);
-          if (!modes || !live() || !entry.worker) return;
-          kept = entry.built = newBuilt(dv, purpose, modes);
-        }
-        const w = entry.worker, mine = kept;
-        if (!w) return;
-        const b = await endBubbles(mine, end, w);
-        if (!live()) return;
-        const modes = mine.modes;
-        buildRest(mine, w, () => zones.get(id) === entry && entry.built === mine && entry.worker === w);
-        entry.shown = { dv, end, purpose, bubbles: b, modes, src };
-        view.setNearbyBubbles(id, painted(b).levels.map((l) => l.discs), b.anchor);
-        ensurePurp();
-        commuterStats.nearbyMs = performance.now() - t0;
-        commuterStats.nearbyBuilds++;
-        commuterStats.nearbyShown[id] = performance.now();
-      })();
+      want(id, dv, end, purpose);
     }
   });
   // a new draw anchor goes to every worker at once, so their cells are measured from it for the
@@ -585,22 +567,59 @@ export function startCommuterView(map: MlMap, view: DemandOverlay) {
   const showBubbles = (s: NonNullable<typeof shown>) => {
     shown = s;
     focusShown.value = true;
-    tries = 0;
     view.setBubbles(painted(s.bubbles).levels.map((l) => l.discs), s.bubbles.anchor);
     commuterStats.uploadMs = view.uploadMs;
     ensurePurp();
   };
 
   // ---- colour by purpose (T-2886) ----
-  // Only while the setting is on: the purposes' legs are asked for, one more build is made in the bubble worker
-  // with work, the rest and errands and leisure as its three channels, and each disc takes its figures by group.
-  // Bubbles keep their look until those are in. Turned off, every bubble drops them.
   const purpInflight = new WeakMap<Bubbles, Promise<boolean>>();
-  /** the per-cell figures behind each bubbles' `purp`, for the selection's near discs (T-2892) */
-  const cellPurp = new WeakMap<Bubbles, { end: BubbleEnd; work: Float32Array; other: Float32Array; errands: Float32Array }>();
-  const attachPurp = (b: Bubbles, end: BubbleEnd, purpose: PurposeFilter, all: CellModes, w: Worker, zone?: CityId): Promise<boolean> => {
+  const cellPurp = new WeakMap<Bubbles, PurposeCells>();
+  async function buildPurp(b: Bubbles, cells: PurposeCells, w: Worker) {
+    // buildOn transfers its arrays. The originals also serve the selection and later visits.
+    const { work, other, errands } = cells;
+    const pb = await buildOn(w, b.end, [work.slice(), other.slice(), errands.slice(), new Float32Array(work.length)], true, false);
+    if (!purposeSchemeOn() || pb.anchor.version !== b.anchor.version || pb.levels.length !== b.levels.length) return false;
+    cellPurp.set(b, cells);
+    b.levels.forEach((l, li) => {
+      // The purpose groups must follow exactly the same folds as the discs.
+      const q = applyFold(pb.levels[li], l.fold), at = new Map<number, number>();
+      q.group.forEach((g, j) => at.set(g, j));
+      const n = l.group.length;
+      const p = { work: new Float32Array(n), other: new Float32Array(n), errands: new Float32Array(n) };
+      l.group.forEach((g, i) => {
+        const j = at.get(g);
+        if (j === undefined) return;
+        p.work[i] = q.train[j];
+        p.other[i] = q.walk[j];
+        p.errands[i] = q.drive[j];
+      });
+      l.purp = p;
+    });
+    return true;
+  }
+  async function restorePurp(s: ZoneShown, w: Worker, zone: CityId) {
+    if (s.bubbles.levels[0]?.purp) return;
+    const saved = last.purpose(zone, s.purpose, s.end);
+    if (!saved || saved.modes.homeRail.length !== s.base.modes.homeRail.length) return;
+    if (saved.modes.homeRail === s.base.modes.homeRail) {
+      await buildPurp(s.base.bubbles, saved.cells, w);
+      return;
+    }
+    const old = slotOf(zone)?.shown;
+    if (old && cellPurp.get(old.bubbles) === saved.cells && old.bubbles.anchor.version === anchor().version) {
+      s.previous = { bubbles: old.bubbles, modes: old.modes };
+      return;
+    }
+    const bubbles = await buildOn(w, s.end, endCells(saved.modes, s.end));
+    if (await buildPurp(bubbles, saved.cells, w)) s.previous = { bubbles, modes: saved.modes };
+  }
+  const attachPurp = (s: ZoneShown, w: Worker, zone: CityId): Promise<boolean> => {
+    const { base: { bubbles: b, modes: all }, end, purpose, src } = s;
     const had = purpInflight.get(b);
     if (had) return had;
+    const dv = gameDemandView.peek();
+    if (all.first || !dv || !sameResult(all, dv)) return Promise.resolve(false);
     if (b.levels[0]?.purp) return Promise.resolve(false);
     const run = (async () => {
       const total = endTotal(all, end);
@@ -609,8 +628,9 @@ export function startCommuterView(map: MlMap, view: DemandOverlay) {
       const errands = new Float32Array(n);
       const cls = PURPOSE_CLASS[purpose];
       if (purpose === "all") {
-        const [mw, mc, ms, ml] = await Promise.all([cellModes("work", zone), cellModes("school", zone), cellModes("errands", zone), cellModes("social", zone)]);
-        if (!mw || !mc || !ms || !ml) return false;
+        const parts = await bubblePurposes(all, src, zone);
+        if (!parts || slotOf(zone)?.worker() !== w || !purposeSchemeOn()) return false;
+        const [mw, mc, ms, ml] = parts;
         work = endTotal(mw, end);
         const c = endTotal(mc, end), s = endTotal(ms, end), l = endTotal(ml, end);
         for (let i = 0; i < n; i++) (work[i] += c[i]), (errands[i] = s[i] + l[i]);
@@ -618,48 +638,42 @@ export function startCommuterView(map: MlMap, view: DemandOverlay) {
       else if (cls === "errands") errands.set(total);
       const other = new Float32Array(n);
       for (let i = 0; i < n; i++) other[i] = Math.max(0, total[i] - work[i] - errands[i]);
-      const perCell = { end, work: work.slice(), other: other.slice(), errands: errands.slice() }; // `buildOn` hands its arrays to the worker
-      const pb = await buildOn(w, end, [work, other, errands, new Float32Array(n)], true, false);
-      if (!purposeSchemeOn() || pb.anchor.version !== b.anchor.version || pb.levels.length !== b.levels.length) return false;
-      cellPurp.set(b, perCell);
-      b.levels.forEach((l, li) => {
-        // T-3505: the groups the bubbles fold, folded the same way
-        const q = applyFold(pb.levels[li], l.fold), at = new Map<number, number>();
-        q.group.forEach((g, j) => at.set(g, j));
-        const take = (src: { train: Float32Array; walk: Float32Array; drive: Float32Array }) => {
-          const o = { work: new Float32Array(l.group.length), other: new Float32Array(l.group.length), errands: new Float32Array(l.group.length) };
-          l.group.forEach((g, i) => {
-            const j = at.get(g);
-            if (j === undefined) return;
-            o.work[i] = src.train[j];
-            o.other[i] = src.walk[j];
-            o.errands[i] = src.drive[j];
-          });
-          return o;
-        };
-        l.purp = take(q);
-      });
+      const cells = { work, other, errands };
+      if (!(await buildPurp(b, cells, w))) return false;
+      last.putPurpose(zone, purpose, end, all, cells);
       return true;
     })().catch(() => false).finally(() => purpInflight.delete(b));
     purpInflight.set(b, run);
     return run;
   };
-  const ensurePurp = () => {
+  const ensurePurp = (restore = false) => {
     if (!purposeSchemeOn()) return;
-    const done = (ok: boolean) => ok && purposeSchemeOn() && repaint();
-    if (shown && worker) void attachPurp(shown.bubbles, shown.end, shown.purpose, shown.modes, worker).then(done);
-    for (const [id, z] of zones) if (z.shown && z.worker) void attachPurp(z.shown.bubbles, z.shown.end, z.shown.purpose, z.shown.modes, z.worker, id).then(done);
+    const ensure = async (s: ZoneShown, w: Worker, id: CityId) => {
+      if (restore && !s.bubbles.levels[0]?.purp) {
+        await restorePurp(s, w, id);
+        if (slotOf(id)?.shown !== s || !purposeSchemeOn()) return;
+        if (s.bubbles.levels[0]?.purp) repaint();
+      }
+      if (await attachPurp(s, w, id) && purposeSchemeOn()) {
+        s.previous = undefined;
+        repaint();
+      }
+    };
+    if (shown && worker) void ensure(shown, worker, focusSeen);
+    for (const [id, z] of zones) if (z.shown && z.worker) void ensure(z.shown, z.worker, id);
     if (shown) ensureFarPurp();
   };
   const dropPurp = () => {
     const bubbles = new Set<Bubbles>();
-    const add = (x: { built?: Built | null; shown?: { bubbles: Bubbles } | null }) => {
-      if (x.shown) bubbles.add(x.shown.bubbles);
+    const add = (x: { built: Built | null; shown: ZoneShown | null }) => {
+      if (x.shown) {
+        x.shown.previous = undefined;
+        bubbles.add(x.shown.bubbles);
+      }
       for (const b of x.built?.done.values() ?? []) bubbles.add(b);
     };
     add({ built, shown });
     for (const z of zones.values()) add(z);
-    for (const k of keptBuilt.values()) add({ built: k.built });
     for (const b of bubbles) {
       cellPurp.delete(b);
       for (const l of b.levels) delete l.purp;
@@ -681,7 +695,7 @@ export function startCommuterView(map: MlMap, view: DemandOverlay) {
     setBubbleColours(d.bubbleColours, d.rampFrom, d.rampTo);
     if (!purposeSchemeOn()) dropPurp();
     repaint();
-    ensurePurp();
+    ensurePurp(true);
   });
   function repaint() {
     for (const [id, z] of zones) if (z.shown) view.setNearbyBubbles(id, painted(z.shown.bubbles).levels.map((l) => l.discs), z.shown.bubbles.anchor);
@@ -693,14 +707,15 @@ export function startCommuterView(map: MlMap, view: DemandOverlay) {
 
   // ---- hover ----
   // T-2271: the bar's width says the count's size too, on a log scale, never under a quarter
-  // T-2908: `purp`, the bubble's trips by purpose where its colour is by purpose; without it the bar is by mode, as the colour is
-  const bubbleTag = (end: BubbleEnd, tr: number, w: number, d: number, u: number, purp: PurposeSplit | null, ...rest: string[]) => {
+  // T-7552: a first drawing's train share is still unknown (`noShare`): it says so in the bar's place
+  const bubbleTag = (m: CellModes, end: BubbleEnd, tr: number, w: number, d: number, u: number, purp: PurposeSplit | null, ...rest: string[]) => {
     const width = BAR_FLOOR + (1 - BAR_FLOOR) * logShare(tr + w + d + u, BAR_LO, BAR_HI);
-    const split = purp && purp.work + purp.other + purp.errands > 0 ? purposeLines(purp, width) : [modeBar(tr, w, d, u, width)];
-    return [t("commuterView.bubble", { end, count: count(tr + w + d + u), words: tripWords(purposeFilter.peek()), when: shownDayPhrase.peek() }), ...split, ...rest];
+    const split = m.noShare ? [t("commuterView.shareComing")] : purp ? purposeLines(purp, width) : purposeSchemeOn() ? [] : [modeBar(tr, w, d, u, width)];
+    const when = m.day === shownDay.peek() ? shownDayPhrase.peek() : DEMAND_DAY_PHRASE[m.day];
+    return [t("commuterView.bubble", { end, count: count(tr + w + d + u), words: tripWords(purposeFilter.peek()), when }), ...split, ...rest];
   };
   /** disc `i` of a bubble level's figures by purpose, under the Purpose scheme */
-  const levelPurp = (L: { purp?: PurposeSplitArrays }, i: number): PurposeSplit | null =>
+  const levelPurp = (L: { purp?: PurposeCells }, i: number): PurposeSplit | null =>
     purposeSchemeOn() && L.purp ? { work: L.purp.work[i], other: L.purp.other[i], errands: L.purp.errands[i] } : null;
   /** group `g.group[i]`'s figures in `p`, summed as `tintByPurpose` takes them */
   const groupPurp = (g: Groups, i: number, p: Groups | null): PurposeSplit | null => {
@@ -713,15 +728,15 @@ export function startCommuterView(map: MlMap, view: DemandOverlay) {
     const sel = selection.peek();
     if (sel?.kind === "commuters") {
       let i = discAt(nearDiscs, p, nearAnchor, view.bubbleSize);
-      if (i >= 0 && near) return bubbleTag(sel.end, near.train[i], near.walk[i], near.drive[i], near.none[i], groupPurp(near, i, nearByPurpose));
+      if (i >= 0 && near) return bubbleTag(shown.modes, sel.end, near.train[i], near.walk[i], near.drive[i], near.none[i], groupPurp(near, i, nearByPurpose));
       i = discAt(farDiscs, p, farAnchor, view.bubbleSize);
-      if (i >= 0 && far) return bubbleTag(otherEnd(sel.end), far.train[i], far.walk[i], far.drive[i], far.none[i], groupPurp(far, i, farByPurpose), t("commuterView.exploreTrip"));
+      if (i >= 0 && far) return bubbleTag(shown.modes, otherEnd(sel.end), far.train[i], far.walk[i], far.drive[i], far.none[i], groupPurp(far, i, farByPurpose), t("commuterView.exploreTrip"));
       return null;
     }
     const L = shown.bubbles.levels[bubbleLevel(map.getZoom())];
     const i = discAt(L.discs, p, shown.bubbles.anchor, view.bubbleSize);
     if (i < 0) return null;
-    return bubbleTag(shown.end, L.train[i], L.walk[i], L.drive[i], L.none[i], levelPurp(L, i), ...cityHint());
+    return bubbleTag(shown.modes, shown.end, L.train[i], L.walk[i], L.drive[i], L.none[i], levelPurp(L, i), ...cityHint());
   });
   /** T-885: with a city selected, a bubble in another place opens the trips between them. */
   const cityHint = (): string[] => {
@@ -746,7 +761,7 @@ export function startCommuterView(map: MlMap, view: DemandOverlay) {
     const hit = nearbyAt(p);
     if (!hit) return null;
     const L = hit.s.bubbles.levels[bubbleLevel(map.getZoom())], i = hit.i;
-    return bubbleTag(hit.s.end, L.train[i], L.walk[i], L.drive[i], L.none[i], levelPurp(L, i), ...cityHint());
+    return bubbleTag(hit.s.modes, hit.s.end, L.train[i], L.walk[i], L.drive[i], L.none[i], levelPurp(L, i), ...cityHint());
   });
 
   // ---- selecting bubbles ----
@@ -1087,10 +1102,10 @@ export function startCommuterView(map: MlMap, view: DemandOverlay) {
     const nf = foldSmall(aggregate(g, city.cellX, city.cellY, sel.cells, t, w, d, u));
     near = nf.groups;
     nearAnchor = city.anchor;
-    nearDiscs = discs(near, 1 / BUBBLE_DENSITY[sel.end], BUBBLE_ALPHA, 2, nearAnchor);
-    const nearPurp = purposeSchemeOn() ? cellPurp.get(shown.bubbles) : undefined;
+    const nearPurp = purposeSchemeOn() && shown.end === sel.end ? cellPurp.get(shown.bubbles) : undefined;
+    nearDiscs = discs(near, 1 / BUBBLE_DENSITY[sel.end], BUBBLE_ALPHA, 2, nearAnchor, waitingColour(m.noShare, nearPurp));
     nearByPurpose = null;
-    if (nearPurp && nearPurp.end === sel.end) {
+    if (nearPurp) {
       const of = (a: Float32Array) => Float32Array.from(sel.cells, (c) => a[c]);
       nearByPurpose = applyFold(aggregate(g, city.cellX, city.cellY, sel.cells, of(nearPurp.work), of(nearPurp.other), of(nearPurp.errands)), nf.fold);
       tintByPurpose(nearDiscs, near, nearByPurpose);
@@ -1102,8 +1117,8 @@ export function startCommuterView(map: MlMap, view: DemandOverlay) {
       let max = 0;
       for (let i = 0; i < far.group.length; i++) max = Math.max(max, far.train[i] + far.walk[i] + far.drive[i] + far.none[i]);
       const perTrip = max > 0 ? (0.6 * RES_AREA_M2[level]) / max : 0;
-      farDiscs = discs(far, perTrip, BUBBLE_ALPHA, 0, farAnchor);
-      farByPurpose = purposeSchemeOn() && farPurp?.of === farCells ? farPurp.levels[level] : null;
+      farByPurpose = !m.noShare && purposeSchemeOn() && farPurp?.of === farCells ? farPurp.levels[level] : null;
+      farDiscs = discs(far, perTrip, BUBBLE_ALPHA, 0, farAnchor, waitingColour(m.noShare, farByPurpose));
       if (farByPurpose) tintByPurpose(farDiscs, far, farByPurpose);
       view.setDiscs("far", farDiscs, farAnchor);
       farAreaPerTrip.value = perTrip;
@@ -1149,18 +1164,18 @@ export function startCommuterView(map: MlMap, view: DemandOverlay) {
 
   /** T-3510: the selection's purpose rows with its trips with other places (map/purposeRows.ts); its
    * local rows alone when every purpose's legs cannot be had for one result after a few tries; null
-   * while a solve is under way, when a purpose's regional part may lag all purposes' (each is kept
-   * apart while the workers are busy) and the difference would show as inter-city trips: the rows
+   * while a solve is under way, when the purposes may be from different rounds. The rows
    * on show stay, and the result's final asks again (`refreshPick`) */
   const regionalRows = async (sel: Extract<Selection, { kind: "commuters" }>, f: Flows, parts: Parts | undefined): Promise<PurposeTrips[] | null> => {
     for (let tries = 0; tries < 5; tries++) {
-      if (!demandView.peek()?.final || demandUpdating.peek()) return null;
-      const [all, ...ms] = await Promise.all([cellModes("all"), ...ROW_PURPOSES.map((k) => cellModes(k))]);
+      if (!gameDemandView.peek()?.final || demandUpdating.peek()) return null;
+      const ms = await Promise.all(PURPOSES.map(({ key }) => cellModes(key)));
+      const first = ms[0];
       if (selection.peek() !== sel) return f.purposes;
-      if (all && ms.every((m) => m && m.version === all.version && m.day === all.day)) {
-        const by = new Map(ROW_PURPOSES.map((k, i) => [k, ms[i]!]));
+      if (first && ms.every((m) => m && sameResult(m, first))) {
+        const by = new Map(PURPOSES.map(({ key }, i) => [key, ms[i]!]));
         const legs = (m: CellModes, key: PurposeFilter) => rowModes(selectionLegs(m, sel, key, parts));
-        return purposeRows(f.purposes, legs, all, by, all.day);
+        return purposeRows(f.purposes, legs, by, first.day);
       }
       await new Promise((done) => setTimeout(done, 1500));
     }
@@ -1199,14 +1214,16 @@ export function startCommuterView(map: MlMap, view: DemandOverlay) {
     const kept = prev?.sel === sel && prev.purpose === purpose ? prev : null;
     // a Total's totals come only with its far end (below): `shown`'s legs may be of an earlier result
     // than the one that says what its two ends share. Until then those on show stay
-    const totals = sel.end !== "both" ? selectionLegs(m, sel, purpose, undefined) : kept?.totals ?? null;
+    // (T-7552: and none while the train share is unknown)
+    const totals = m.noShare ? null : sel.end !== "both" ? selectionLegs(m, sel, purpose, undefined) : kept?.totals ?? null;
     commuterPick.value = { sel, totals, far: kept?.far ?? null, purposes: prev?.sel === sel ? prev.purposes : undefined, purpose, at };
     drawPick();
     commuterStats.selectMs = performance.now() - t0;
     // the far end: asked again when the selection or the demand result changes, and summed
     // again for another purpose filter from the answer in hand (T-158)
-    const dv = demandView.peek();
-    const key = [sel, dv, purpose, anchor().version, flowRetry.peek()]; // the far end is summed again at a new draw anchor (T-317)
+    const dv = gameDemandView.peek();
+    if (!dv) return; // (a far end now would be the last game's)
+    const key = [sel, dv, purpose, anchor().version, flowRetry.peek(), m.noShare]; // the far end is summed again at a new draw anchor (T-317)
     if ((lastFlowKey as unknown[] | null)?.every((v, i) => v === key[i])) return;
     lastFlowKey = key;
     const ask = ++flowAsk;
@@ -1252,8 +1269,8 @@ export function startCommuterView(map: MlMap, view: DemandOverlay) {
       farAnchor = summed.anchor;
       // T-3510: the purpose rows with the trips with other places come after the far end (the rows
       // already shown for this selection stay meanwhile)
-      commuterPick.value = { ...cur, totals: bothLegs ? selectionLegs(bothLegs, sel, purpose, got.parts) : cur.totals, far: { totals: ft, places: places(farCells, farAnchor) } };
-      void regionalRows(sel, f, got.parts).then((rows) => {
+      commuterPick.value = { ...cur, totals: bothLegs && !bothLegs.noShare ? selectionLegs(bothLegs, sel, purpose, got.parts) : cur.totals, far: { totals: ft, places: places(farCells, farAnchor) } };
+      if (!m.noShare) void regionalRows(sel, f, got.parts).then((rows) => {
         const cur = commuterPick.peek();
         if (ask !== flowAsk || selection.peek() !== sel || cur?.sel !== sel || (!rows && cur.purposes)) return;
         commuterPick.value = { ...cur, purposes: rows ?? f.purposes };
@@ -1267,7 +1284,7 @@ export function startCommuterView(map: MlMap, view: DemandOverlay) {
   };
   effect(() => {
     const sel = selection.value;
-    demandView.value;
+    gameDemandView.value;
     anchorVersion.value;
     flowRetry.value;
     if (sel?.kind !== "commuters") {

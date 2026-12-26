@@ -29,6 +29,30 @@ use super::net::{entry, entry_field, part_field, path_dir, path_edge, path_key, 
 /// Unbuilt track a stub walk went past: a station's node, or none for a crossover.
 type Passed = Option<u32>;
 
+/// What a stub move goes past on every walk offering it: a station counts before a crossover.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub(in crate::track) enum StubPast {
+    Nothing,
+    Crossover,
+    Station,
+}
+
+impl StubPast {
+    /// Whether it stands in the move's way in `view`.
+    pub fn in_way(self, view: View) -> bool {
+        view.planned_stations && self.counts(view)
+    }
+
+    /// `in_way` where unbuilt stations count as there, whether they do in `view` or not.
+    pub fn counts(self, view: View) -> bool {
+        match self {
+            StubPast::Nothing => false,
+            StubPast::Crossover => view.crossovers_in_way,
+            StubPast::Station => true,
+        }
+    }
+}
+
 /// One single's contributions, or the sorted, deduplicated network table.
 #[derive(Clone, Debug, Default, PartialEq)]
 pub struct StubTurns {
@@ -382,7 +406,7 @@ impl Network {
     fn stub_walk(&self, start: PathEntry) -> Vec<(Vec<PathEntry>, Vec<Passed>)> {
         let mut walks = vec![];
         let mut pending = vec![(start, Vec::new(), 0.0, false, Vec::new())];
-        while let Some((p, mut out, distance, forked, mut passed)) = pending.pop() {
+        while let Some((p, mut out, distance, mut forked, mut passed)) = pending.pop() {
             let (e, end, key) = (path_edge(p), path_dir(p), path_key(p));
             let count = self.line_slots(e, false).len();
             if !self.stub_track(e, count) || out.iter().any(|&q| path_edge(q) == e && part_field(q) == part_field(p)) {
@@ -422,8 +446,14 @@ impl Network {
                 }
                 passed.push(Some(n));
             } else if self.turn_end(n) {
-                walks.push((out, passed));
-                continue;
+                if self.port_count(n) == 1 {
+                    walks.push((out, passed));
+                    continue;
+                }
+                // (blueprint goes on past the end of built track, for planned lines. From built track only inside the
+                // throat, as at a fork, so running trains that turn here are not slowed by the longer walk.)
+                walks.push((out.clone(), passed.clone()));
+                forked |= self.entry_built(p);
             }
             let Some(slot) = self.edge_recs[e as usize].slot_of(key) else { continue };
             let slot = slot as usize;
@@ -581,14 +611,24 @@ impl Network {
         m[m.partition_point(|x| x.0 < p)..].iter().take_while(move |x| x.0 == p).map(|x| x.1)
     }
 
+    pub(in crate::track) fn stub_past(&self, p: PathEntry, q: PathEntry) -> StubPast {
+        let mut past = StubPast::Nothing;
+        for u in self.stub_move_passed(p, q) {
+            if u.is_some() {
+                return StubPast::Station;
+            }
+            past = StubPast::Crossover;
+        }
+        past
+    }
+
     /// `stub_from` for a search: each entry with its derived edge, what the move costs on top of running it (the turn
-    /// at R `turn_s`, none where the train may not turn there; between W and its crossover W's `slow_s`), and whether
-    /// it goes past an unbuilt station/crossover in `view`.
-    pub(crate) fn stub_steps(&self, p: PathEntry, turn_s: Option<f64>, view: View) -> impl Iterator<Item = (PathEntry, u32, f64, bool)> + '_ {
+    /// at R `turn_s`, none where the train may not turn there; between W and its crossover W's `slow_s`), and what
+    /// unbuilt it goes past.
+    pub(in crate::track) fn stub_steps(&self, p: PathEntry, turn_s: Option<f64>) -> impl Iterator<Item = (PathEntry, u32, f64, StubPast)> + '_ {
         self.stub_from(p).filter_map(move |q| {
-            let past = view.planned_stations && self.stub_move_past(p, q);
             let c = if self.turns_back(p, q) { turn_s? } else { self.stub_w(p, q).map_or(0.0, |w| w.slow_s) };
-            Some((q, self.entry_d(q)?, c, past))
+            Some((q, self.entry_d(q)?, c, self.stub_past(p, q)))
         })
     }
 

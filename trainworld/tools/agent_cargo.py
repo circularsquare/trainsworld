@@ -3,15 +3,16 @@ cores claimed in the ledger for the run and released after (not for `check`, bel
 Diagnosis workers may rerun only failing tests by full path (automatic --exact), at most three runs in total.
 
     python trainworld/tools/agent_cargo.py [--tree <name>] test [--full] [--demand|--all-features] [--verbose|-v|-q|--quiet]
-                                                   check the selected suites before claiming cores (all checks for full runs),
-                                                   refusing any #[test] or #[cfg(test)] under sim/src/bin/ (tests live only in the lib);
-                                                   then cargo test --profile agent --lib; also --features demand --lib when
+                                                   cargo test --profile agent --lib; also --features demand --lib when
                                                    sim/src/demand or sim/Cargo.toml changed (or with --demand/--all-features);
                                                    summarizes passing output by default (full output in target/agent-test.log;
                                                    --verbose/-v streams full output).
                                                    T-5781: without --full, only the tests of the modules whose files the tree
-                                                   changed (changed_test_filters); the landing runs --full on the rebased tree.
-                                                   --full stamps tw-sim-tested and is skipped when the stamp holds this sim/
+                                                   changed (changed_test_filters); the landing runs --full once it is on master.
+                                                   --full runs `check` (below) before it claims cores; a filtered run doesn't: its own
+                                                   build finds the same errors
+                                                   --full is skipped when it passed on this sim/ before: a worker's by its tree's stamp
+                                                   tw-sim-tested, others (every suite, whatever changed) by master_tests.py's record
     python trainworld/tools/agent_cargo.py [--tree <name>] test [--lib] <name> [--save <path>] [--skip <name>] [--ignored] [--nocapture] [--secs N]
                                                    Astra runs a command with a bare -- inside the sandbox. Pass test flags directly.
                                                    a filtered run (names: letters, digits, _ and :: only)
@@ -28,21 +29,23 @@ Diagnosis workers may rerun only failing tests by full path (automatic --exact),
                                                    the tree's WASM bindings (only needed when running the game or typechecking
                                                    app/ against sim/ changes; skips demand WASM when demand/Cargo.toml untouched);
                                                    stamps app/src/wasm/.sim-tree so agent-tree.mjs knows when they are stale
+    python trainworld/tools/agent_cargo.py landing-wasm <module> ...
+                                                   build only the modules the landing couldn't reuse; agent-tree owns the stamp
     python trainworld/tools/agent_cargo.py [--tree <name>] check
                                                    cargo check of everything the two suites and the two WASM modules compile (T-4996):
                                                    no code generation (lib tests after an edit: 17 s, where the test build takes
-                                                   minutes, T-5738); run once before reporting a sim/ change.
+                                                   minutes, T-5738); run once before reporting a sim/ change. Refuses any
+                                                   #[test] or #[cfg(test)] under sim/src/bin/ (tests live only in the lib).
                                                    It claims no cores and so never waits for them (T-5753): CHECK_JOBS jobs at
                                                    the below-normal priority of every agent build. A pass with no extra
-                                                   arguments stamps tw-sim-checked; tests and checks reuse it for unchanged sim/
+                                                   arguments stamps tw-sim-checked; full tests and checks reuse it for unchanged sim/
     python trainworld/tools/agent_cargo.py [--tree <name>] checked
                                                    whether sim/ is as on the merge-base with master or as the last passing
                                                    `check` saw it; a worker's runner asks it before taking a report (T-5755)
     python trainworld/tools/agent_cargo.py [--tree <name>] figures <args>
                                                    the figure diff: demand_mem (agent profile) on master's committed game json, e.g.
-                                                   figures --zones nyc --save <save_net.py output> --rounds 3 --lines FILE (T-5046);
-                                                   a relative FILE is from where you run it
-    python trainworld/tools/agent_cargo.py save-size  export simulation coverage for checks/edit-size.mjs
+                                                   figures --player typical --rounds 3 --lines FILE (T-5046, T-7590);
+                                                   a relative FILE is from where you run it. After building, request just one core.
     python trainworld/tools/agent_cargo.py warm-seed [--force] [--bg] [--dry-run]
                                                    refresh .tw-trees/_seed/target for master's sim/ when stale (60 GB free-disk guard)
     python trainworld/tools/agent_cargo.py [--tree <name>] cargo <args>
@@ -51,14 +54,16 @@ Diagnosis workers may rerun only failing tests by full path (automatic --exact),
                                                    only, on the worker's own target folder and the agent profile (worker_refusal)
 
 Run from anywhere; it works on the tree this file is in (or `.tw-trees/<name>` when `--tree <name>` is passed).
-Never ships: landing, 8800 and deploy use release/wasm.
+Never ships: 8800 and deploy use release/wasm.
 
 A tree made by agent-tree.mjs has no Rust build folder yet (T-4672): the first run here copies the warm one kept from an earlier
 tree (.tw-trees/_seed/target) into the tree's trainworld/sim/target, so the first build recompiles only the sim crate. Each tree
 builds in its own folder; they are never shared (see agent-tree.mjs for why). TW_NO_SEED=1 skips the copy.
 """
 
+from contextlib import ExitStack
 from datetime import datetime, timezone
+import gzip
 import json
 import os
 import posixpath
@@ -74,6 +79,7 @@ _TOOLS_DIR = os.path.dirname(os.path.abspath(__file__))
 if _TOOLS_DIR not in sys.path:
     sys.path.insert(0, _TOOLS_DIR)
 import twpaths  # noqa: E402
+import master_tests  # noqa: E402
 import progress  # noqa: E402
 import win_pin  # noqa: E402
 
@@ -170,7 +176,7 @@ def master_sim_info(maps):
         return (None, None)
 
 
-def _live_owner(path, stale_sec, read_only):
+def _live_owner(path, stale_sec, read_only, *, action=None):
     """The pid in lock or marker `path` while its owner lives, -1 while it can't be read (being written; with read_only,
     whatever is unclear), None once it is free. The owner started before the file's last write, or its id was reused."""
     try:
@@ -178,6 +184,8 @@ def _live_owner(path, stale_sec, read_only):
             written = os.fstat(f.fileno()).st_mtime  # age and pid of the one file opened: a new owner can replace it any time
             data = json.load(f)
         pid = data.get("pid") if isinstance(data, dict) else None
+        if action and (not pid or data.get("action") != action):
+            return None
     except FileNotFoundError:
         return None
     except ValueError:
@@ -377,6 +385,13 @@ def seed_parts(wasm):
     return parts
 
 
+def touch_crate_roots(sim):
+    """Makes cargo run build.rs and compile the sim crate again: it compares timestamps only, so output copied from another
+    tree passes for this one's when this tree's sources are older."""
+    for root in ("build.rs", "src/lib.rs"):
+        os.utime(os.path.join(sim, root))
+
+
 def seed_target(wasm=False):
     """Copies the warm Rust target's parts (seed_parts) into a tree that has not built them yet (a main-tree run, or a tree
     with its own, is left alone), hard-linking the files seed_file_action allows."""
@@ -408,6 +423,7 @@ def seed_target(wasm=False):
             return
         t0 = time.time()
         os.makedirs(tgt, exist_ok=True)
+        touch_crate_roots(SIM)   # before the copy: one cut short is still never trusted
         rc = 0
         linked = 0
         no_robocopy = ["*" + s for s in SEED_LINK_SUFFIXES] + list(SEED_LINK_SESSION_FILES)
@@ -490,7 +506,9 @@ def worker_main_refusal(cmd, rest, tree=None):
         return "a worker builds only its own tree (no --tree <other>)"
     if cmd == "warm-seed":
         return "warm-seed refreshes the seed every tree shares; the orchestrator runs it"
-    if cmd in ("wasm", "figures", "save-size") and twpaths.worker_diagnosis():
+    if cmd == "landing-wasm":
+        return "only the landing builds the main tree's WASM"
+    if cmd in ("wasm", "figures") and twpaths.worker_diagnosis():
         return f"a diagnosis cannot run {cmd} with temporary changes in the builder's tree"
     if cmd == "check":
         return worker_refusal("check", rest)
@@ -615,9 +633,32 @@ def master_game_json():
 FIGURE_FILE_FLAGS = ("--lines", "--meta", "--save", "--snapshot")
 
 
+def player_figures(name):
+    """`figures --player typical|big`: the flags that run demand_mem on that players' save (checks/player-saves.json), its
+    zones fine and no market. The network goes in sim/target/figures-<name>.net."""
+    with open(os.path.join(TREE, "trainworld", "checks", "player-saves.json"), encoding="utf-8") as f:
+        saves = json.load(f)
+    if name not in saves:
+        raise SystemExit(f"agent_cargo.py figures --player: {' or '.join(saves)}, not {name}")
+    art = Path(twpaths.maps()) / "artifacts" / "trainworld"
+    kept, source = art / "perfbench" / "saves" / saves[name]["file"], art / saves[name]["from"]
+    raw = gzip.decompress((kept if kept.exists() else source).read_bytes())
+    end = 8 + int.from_bytes(raw[4:8], "little")
+    header = json.loads(raw[8:end])
+    net = os.path.join(SIM, "target", f"figures-{name}.net")
+    os.makedirs(os.path.dirname(net), exist_ok=True)
+    with open(net, "wb") as f:
+        f.write(raw[end:])
+    return ["--save", net, "--save-level", str(header.get("level", 0)), "--zones", ",".join(header["opened"]),
+            "--net", header["opened"][0], "--market", ","]
+
+
 def figure_args(argv):
     """demand_mem runs in trainworld/sim, so a relative FILE is made absolute from where `figures` was run. Its --lines
     and --meta files are written by Rust, outside the venv's write guard, so the guard's rule is asked here."""
+    if "--player" in argv:
+        i = argv.index("--player")
+        argv = argv[:i] + player_figures("".join(argv[i + 1:i + 2])) + argv[i + 2:]
     out, roots = list(argv), twpaths.writable()
     for i, a in enumerate(argv[:-1]):
         if a in FIGURE_FILE_FLAGS and not argv[i + 1].startswith("--"):
@@ -628,10 +669,18 @@ def figure_args(argv):
     return out
 
 
-def claim(name):
-    r = subprocess.run([sys.executable, MAPS_CORES, "claim", str(WANT), name, "--pid", str(os.getpid()),
-                        "--min", "2", "Rust build"], stdout=subprocess.PIPE, text=True)   # stderr: the waiting line
+def _request_cores(name, count, limits, note, **kwargs):
+    return subprocess.run([sys.executable, MAPS_CORES, "claim", str(count), name, "--pid", str(os.getpid()),
+                           *limits, note], stdout=subprocess.PIPE, text=True, creationflags=CREATE_NO_WINDOW, **kwargs)
+
+
+def claim(name, *, landing=False):
+    limits = ["--min", "1", "--timeout", "10"] if landing else ["--min", "2"]
+    r = _request_cores(name, WANT, limits, "Rust build")
     if r.returncode:
+        if landing:
+            print("no core grant for the landing; rebuilding on one pinned core", file=sys.stderr)
+            return 0
         sys.exit("no cores from the ledger (see above); not building")
     last = (r.stdout.strip().splitlines() or ["1"])[-1]
     try:
@@ -660,7 +709,15 @@ def bin_tests(sim=None):
     return found
 
 
-def compile_check(extra_args=(), *, checks=CHECKS):
+def still_on(sim_hash):
+    """Whether sim/ is as it was when a run began: a landing or an edit during the run mixes two versions in one result."""
+    if sim_hash and sim_tree() == sim_hash:
+        return True
+    print("result not recorded: trainworld/sim/ changed during the run, or could not be hashed", file=sys.stderr)
+    return False
+
+
+def compile_check(extra_args=()):
     """Only a complete pass certifies the sim/ hash taken before the checks started."""
     bad = bin_tests()
     if bad:
@@ -675,13 +732,13 @@ def compile_check(extra_args=(), *, checks=CHECKS):
         print("compile check already passed on this sim/")
         return 0
     env = _cargo_env(CHECK_JOBS)
-    with progress.Progress("cargo check", len(checks)) as status:
-        for extra in checks:
+    with progress.Progress("cargo check", len(CHECKS)) as status:
+        for extra in CHECKS:
             status.step(" ".join(extra))
             rc = subprocess.call([cargo_exe(env), "check", "--profile", "agent"] + extra + list(extra_args), cwd=SIM, env=env)
             if rc:
                 return rc
-    if checked_on and checks == CHECKS:
+    if checked_on and still_on(checked_on):
         write_stamp(CHECKED, checked_on)
     return 0
 
@@ -859,13 +916,15 @@ _NARROW_FLAGS = ("--skip", "--exact", "--ignored")
 # `mod name;` with its attributes (a #[path] among them) on the lines before or the same line
 _MOD_DECL = re.compile(r"^[ \t]*((?:#\[[^\]]*\]\s*)*)(?:pub(?:\([^)]*\))?\s+)?mod\s+(\w+)\s*;", re.M)
 _PATH_ATTR = re.compile(r'#\[path\s*=\s*"([^"]+)"\]')
+_TEST_ATTR = re.compile(r"^[ \t]*#\[\s*test\s*\]", re.M)
 
 
 def sim_modules(src=None):
-    """{file under sim/src/ (forward slashes): its module path}, following the `mod name;` declarations from lib.rs as
-    rustc does (a #[path] is relative to the declaring file's folder). Test names are `<module path>::<fn>`."""
+    """Return the file-to-module map under sim/src/ and the modules with tests anywhere in their subtree.
+    A #[path] is relative to the declaring file's folder. Test names are `<module path>::<fn>`."""
     src = src or os.path.join(SIM, "src")
     out = {}
+    tested = set()
 
     def walk(rel, modpath):
         if rel in out:
@@ -876,6 +935,11 @@ def sim_modules(src=None):
                 text = f.read()
         except OSError:
             return
+        if _TEST_ATTR.search(text):
+            parent = modpath
+            while parent and parent not in tested:
+                tested.add(parent)
+                parent = parent.rpartition("::")[0]
         here, stem = posixpath.split(rel)
         stem = stem[:-3]
         own = here if stem in ("lib", "mod") else posixpath.join(here, stem)
@@ -890,15 +954,14 @@ def sim_modules(src=None):
             walk(child, f"{modpath}::{name}" if modpath else name)
 
     walk("lib.rs", "")
-    return out
+    return out, tested
 
 
 def changed_test_filters(paths, modules=None):
-    """T-5781: the test-name filters for the changed sim/ files: each .rs file's module (`M::`: its inline tests and the
-    test files it declares) and the module of every `<its name>_tests.rs`, wherever that is declared (most under
-    track::wasm::tests). None when a change may reach every test or can't be placed (lib.rs, Cargo.toml, build.rs, a
-    non-Rust file the tests may read, a file no `mod` declares such as a deleted one) or git failed: the full suite then.
-    A module's dependents are not followed; the landing's full run catches what this misses."""
+    """Run each changed module or, when it lacks tests of its own, its nearest tested parent below demand or track.
+    Include every `<name>_tests.rs`, but only local matches count as the module's own tests.
+    None requests the full suite for shared, crate-wide or unmapped changes, or when git failed.
+    The landing's full run covers dependents."""
     if paths is None:
         return None
     out = set()
@@ -910,14 +973,22 @@ def changed_test_filters(paths, modules=None):
             return None
         if modules is None:
             modules = sim_modules()
+        files, tested = modules
         rel = p[len("trainworld/sim/src/"):]
-        if rel.startswith("shared/") or not modules.get(rel):
+        if rel.startswith("shared/") or not files.get(rel):
             return None
-        tests = posixpath.basename(rel)[:-3] + "_tests.rs"
-        out.add(modules[rel] + "::")
-        if rel.startswith("track/") and (table := modules.get("track/wasm/edit_table_tests.rs")):
+        module = files[rel]
+        folder, name = posixpath.split(rel)
+        tests = name[:-3] + "_tests.rs"
+        matches = {m for f, m in files.items() if posixpath.basename(f) == tests}
+        out.update(m + "::" for m in matches)
+        local = {files.get(posixpath.join(folder, tests)), module.rpartition("::")[0] + "::tests::" + tests[:-3]}
+        if rel.startswith(("demand/", "track/")) and not (matches & local & tested):
+            while module not in tested and module.count("::") > 1:
+                module = module.rpartition("::")[0]
+        out.add(module + "::")
+        if rel.startswith("track/") and (table := files.get("track/wasm/edit_table_tests.rs")):
             out.add(table + "::")
-        out.update(m + "::" for f, m in modules.items() if posixpath.basename(f) == tests)
     if not all(_TEST_NAME.fullmatch(f) for f in out):
         return None
     return sorted(out)
@@ -1055,11 +1126,30 @@ DIAGNOSIS_RUNS = 3
 RERUN_HARD = int(os.environ.get("TW_CARGO_RERUN_HARD", "6"))
 RERUN_WINDOW_MIN = 90
 _FAILED_TEST = re.compile(r"^test (\S+) \.\.\. FAILED", re.M)
+_TESTS_BEGAN = re.compile(r"^(?:running \d+ tests?$|test \S+ \.\.\. )", re.M)
 
 
 def runs_log(sim=None):
     """One JSON line per `test` run, in the tree's gitignored target/ (rerun_gate reads it for its [spinning, automatic] message)."""
     return os.path.join(sim or SIM, "target", "agent-cargo-runs.jsonl")
+
+
+def _test_lock(sim=None):
+    return runs_log(sim) + ".lock"
+
+
+FULL_RUN = "agent_cargo.py test --full"
+
+
+def rust_claim(tree):
+    return "rust-" + os.path.basename(tree)
+
+
+def full_run(tree):
+    lock = _test_lock(Path(tree) / "trainworld" / "sim")
+    pid = _live_owner(lock, float("inf"), read_only=True, action=FULL_RUN)
+    if pid and pid > 0:
+        return f"{FULL_RUN} in {Path(tree).name} (pid {pid})"
 
 
 def run_key(harness):
@@ -1580,54 +1670,32 @@ def set_tree(tree_path):
     APP = os.path.join(TREE, "trainworld", "app")
 
 
-def save_size(env):
-    target = Path(SIM, "target", "save-size")
-    out = target / "counts"
-    out.mkdir(parents=True, exist_ok=True)
-    env.update(CARGO_TARGET_DIR=str(target), RUSTFLAGS="-C instrument-coverage --cfg tw_save_size",
-               LLVM_PROFILE_FILE=os.devnull, TW_SIZE_OUT=str(out))
+def _build_binary(env, command, *args):
+    build = subprocess.run([cargo_exe(env), command, "--profile", "agent", *args, "--message-format=json-render-diagnostics"],
+                           cwd=SIM, env=env, check=True, stdout=subprocess.PIPE, creationflags=CREATE_NO_WINDOW)
+    binary, = [msg["executable"] for msg in map(json.loads, build.stdout.splitlines()) if msg.get("executable")]
+    return binary
 
-    def run(*args, **kwargs):
-        return subprocess.run(args, cwd=SIM, env=env, check=True, **kwargs)
 
+def run_figures(name, env, args):
+    env["TW_GAME_JSON"] = master_game_json()
+    argv = figure_args(args)
     try:
-        if "TW_SIZE_RATIO" not in env:
-            env.update(json.loads(run("node", "../checks/edit-size.mjs", "--limits", stdout=subprocess.PIPE).stdout))
-        lib = run("rustc", "--print", "target-libdir", capture_output=True, text=True).stdout.strip()
-        tools = Path(lib).parent / "bin"
-        build = run(cargo_exe(env), "test", "--profile", "agent", "--lib", "--no-run",
-                    "--message-format=json-render-diagnostics", stdout=subprocess.PIPE)
-        binary, = [msg["executable"] for msg in map(json.loads, build.stdout.splitlines())
-                   if msg.get("executable")]
-        for old in out.iterdir():
-            if old.suffix in (".profraw", ".json", ".profdata", ".txt"):
-                old.unlink()
-        run(binary, "save_size_tests::count::", "--test-threads=1", "--nocapture")
-        sources = {}
-        for raw in out.glob("*.profraw"):
-            profile = raw.with_suffix(".profdata")
-            run(tools / "llvm-profdata", "merge", "-sparse", raw, "-o", profile)
-            data = run(tools / "llvm-cov", "export", binary, "-instr-profile", profile, stdout=subprocess.PIPE)
-            rows = []
-            for fn in json.loads(data.stdout)["data"][0]["functions"]:
-                # A loop can grow even when its entry count is zero. Include closures under their source function.
-                region = max(fn["regions"], key=lambda r: r[4], default=None)
-                if not region or not region[4]:
-                    continue
-                path = Path(fn["filenames"][region[5]])
-                # Macro expansions can point into a virtual rustc/.../library/std tree.
-                if not path.is_relative_to(Path(SIM, "src")) or path.name == "save_size_tests.rs":
-                    continue
-                if path not in sources:
-                    sources[path] = [(i, m[1]) for i, line in enumerate(path.read_text(encoding="utf-8").splitlines(), 1)
-                                     if (m := re.search(r"\bfn\s+(\w+)", line))]
-                name = next((n for i, n in reversed(sources[path]) if i <= region[0] and n in fn["name"]), fn["name"])
-                rows.append([path.relative_to(SIM).as_posix(), name, region[0], region[4]])
-            raw.with_suffix(".json").write_text(json.dumps(rows), encoding="utf-8")
-        print(f"Simulation counts: {out}")
+        binary = _build_binary(env, "build", "--features", "demand", "--bin", "demand_mem")
     except subprocess.CalledProcessError as e:
         return e.returncode
-    return 0
+
+    # The build grant already covers the run. Never queue for a reduction or release it between phases.
+    win_pin.pin_claimed(1)
+    try:
+        _request_cores(name, 1, ["--timeout", "0"], "Trip figures", timeout=5, check=True)
+    except (OSError, subprocess.SubprocessError) as e:
+        print(f"Could not reduce the build claim, continuing on one core ({e})", file=sys.stderr)
+    env["RAYON_NUM_THREADS"] = "1"
+    sys.stdout.flush()
+    # Named, or a windowless child prints nowhere when no console is attached.
+    return subprocess.call([binary, *argv], cwd=SIM, env=env, stdout=sys.stdout, stderr=sys.stderr,
+                           creationflags=CREATE_NO_WINDOW)
 
 
 def main(argv=None):
@@ -1638,7 +1706,7 @@ def main(argv=None):
     except ValueError as e:
         print(str(e), file=sys.stderr)
         sys.exit(2)
-    if not args or args[0] not in ("test", "check", "wasm", "cargo", "figures", "checked", "warm-seed", "save-size", "sim-tree"):
+    if not args or args[0] not in ("test", "check", "wasm", "landing-wasm", "cargo", "figures", "checked", "warm-seed", "sim-tree"):
         sys.exit(__doc__)
     if tree_name is not None:
         try:
@@ -1668,25 +1736,22 @@ def main(argv=None):
         sys.exit(checked())
     if cmd == "warm-seed":
         sys.exit(warm_seed(rest))
-    if cmd == "test" and twpaths.worker_diagnosis():
-        # The log counts completed runs. Two simultaneous commands must not both take the last slot.
-        lock = runs_log() + ".lock"
-        if not _acquire_lock(lock, "diagnosis", stale_sec=float("inf")):
-            print("Not run: wait for the current diagnosis test to finish.", file=sys.stderr)
-            sys.exit(3)
-        try:
-            return _run(cmd, rest, diagnosis=True)
-        finally:
-            _release_lock(lock)
     return _run(cmd, rest)
 
 
-def _run(cmd, rest, diagnosis=False):
+def _run(cmd, rest):
+    with ExitStack() as cleanup:
+        return _execute(cmd, rest, cleanup)
+
+
+def _execute(cmd, rest, cleanup):
+    landing = cmd == "landing-wasm"
     force_demand = False
     verbose = False
     cargo_args, harness = [], []
     tested_on = None
     if cmd == "test":
+        diagnosis = twpaths.worker_diagnosis()
         force = "--force" in rest
         if force and twpaths.worker_run():
             print("--force is the orchestrator's; a worker reports the blocker instead", file=sys.stderr)
@@ -1703,6 +1768,13 @@ def _run(cmd, rest, diagnosis=False):
         except ValueError as e:
             print(str(e), file=sys.stderr)
             sys.exit(2)
+        # The log only counts completed runs. Protect the last diagnosis slot and the full run's input tree.
+        if diagnosis or full:
+            lock = _test_lock()
+            if not _acquire_lock(lock, "diagnosis" if diagnosis else FULL_RUN, stale_sec=float("inf")):
+                print("Not run: wait for the current Rust test to finish.", file=sys.stderr)
+                sys.exit(3)
+            cleanup.callback(_release_lock, lock)
         if diagnosis:
             key = run_key(harness)
             refusal = diagnosis_refusal(key, full, read_runs(runs_log()))
@@ -1710,9 +1782,8 @@ def _run(cmd, rest, diagnosis=False):
                 harness.append("--exact")
         else:
             if full:
-                # before the run: sim/ edited while it runs leaves a stamp that no longer matches
                 tested_on = sim_tree()
-                if tested_on and stamp_matches(TESTED, tested_on):
+                if tested_on and (stamp_matches(TESTED, tested_on) if twpaths.worker_run() else master_tests.passed(tested_on)):
                     print("the full Rust tests (and the compile check before them) already passed on this sim/: not run again")
                     sys.exit(0)
             elif key == "(changed)":
@@ -1732,36 +1803,40 @@ def _run(cmd, rest, diagnosis=False):
                                        "run": os.environ.get("TW_WORKER_RUN", "")})
                 print(refusal, file=sys.stderr)
                 sys.exit(3)
+    elif landing:
+        modules = set(rest)
+        if not modules or not modules <= {"track", "demand"}:
+            sys.exit("landing-wasm needs track, demand or both")
     elif cmd == "wasm":
         try:
             force_demand = parse_wasm_args(rest)
         except ValueError as e:
             print(str(e), file=sys.stderr)
             sys.exit(2)
-    with progress.Progress("preparing build folder"):
-        seed_target(wasm=cmd == "wasm")
-    if cmd in ("check", "test"):
-        if cmd == "test":
-            suites, skip_note = test_suites(force_demand, changed)
-            # CHECKS begins with the test suites in order, followed by demand-only WASM.
-            rc = compile_check(checks=CHECKS if full else CHECKS[:len(suites)])
-        else:
-            rc = compile_check(rest)
-        if rc and cmd == "test":
-            print("compile errors (above): no test was built or run", file=sys.stderr)
-        if rc or cmd == "check":
-            sys.exit(rc)
+    if cmd == "test":
         if harness is None:
             print("no sim/src module changed against master: no test to run (--full runs them all)")
             sys.exit(0)
-    name = "rust-" + os.path.basename(TREE)
+        suites, skip_note = test_suites(force_demand or (full and not twpaths.worker_run()), changed)
+    if not landing:
+        with progress.Progress("preparing build folder"):
+            seed_target(wasm=cmd == "wasm")
+    if cmd == "check":
+        sys.exit(compile_check(rest))
+    if cmd == "test" and full and (rc := compile_check()):
+        print("compile errors (above): no test was built or run", file=sys.stderr)
+        if still_on(tested_on):
+            master_tests.record(tested_on, ["it does not compile"])
+        sys.exit(rc)
+    name = f"landing-wasm-{os.getpid()}" if landing else rust_claim(TREE)
     with progress.Progress("waiting for cores"):
-        jobs = claim(name)
-    win_pin.pin_claimed(jobs)
-    env = _cargo_env(jobs)
-    sh = os.name == "nt"
-    rc = 0
+        granted = claim(name, landing=landing)
+    jobs = granted or 1
     try:
+        win_pin.pin_claimed(jobs)
+        env = _cargo_env(jobs)
+        sh = os.name == "nt"
+        rc = 0
         if cmd == "test":
             env.update(test_env)
             if skip_note:
@@ -1786,6 +1861,9 @@ def _run(cmd, rest, diagnosis=False):
                 if summary:
                     print(summary)
                 print(f"full output: {os.path.relpath(log_path, TREE)}")
+            if rc and not full and not _TESTS_BEGAN.search(chunks[-1]):   # not a test run: rerun limits and notes don't count it
+                print("compile errors (above): no test was run", file=sys.stderr)
+                sys.exit(rc)
             all_failed = sorted(set(_FAILED_TEST.findall(combined)))
             failed = all_failed[:20]
             times = {"compile_s": round(timing.compile_s, 2), "run_s": round(timing.run_s, 2)}
@@ -1800,16 +1878,19 @@ def _run(cmd, rest, diagnosis=False):
                 ahead = note_refusal(entries + [rec], text)
                 if ahead:
                     print("Note: " + ahead.replace("Not run: ", "", 1))
-            if rc == 0 and full:
-                if tested_on:
+            if full and run_covers(harness) == [] and still_on(tested_on):   # --ignored and --exact run only some of the suite
+                if rc == 0:
                     write_stamp(TESTED, tested_on)
-                else:
-                    print("warning: tests passed, but could not hash trainworld/sim/ to write tw-sim-tested", file=sys.stderr)
-        elif cmd == "wasm":
-            built_from = sim_tree()   # before the build: sim/ edited while it runs leaves a stamp that no longer matches
-            script, skip_note = wasm_script(force_demand, sim_changed_files(), demand_wasm_fresh())
-            if skip_note:
-                print(skip_note)
+                master_tests.record(tested_on, (all_failed or ["no test named"]) if rc else [])
+        elif cmd == "wasm" or landing:
+            if landing:
+                built_from = None
+                script = "wasm:agent" if len(modules) == 2 else "wasm:agent:" + rest[0]
+            else:
+                built_from = sim_tree()   # before the build: sim/ edited while it runs leaves a stamp that no longer matches
+                script, skip_note = wasm_script(force_demand, sim_changed_files(), demand_wasm_fresh())
+                if skip_note:
+                    print(skip_note)
             proc = run_cargo_captured(
                 ["npm", "run", script, "--prefix", APP], env, sh,
                 cwd=TREE, target="wasm32-unknown-unknown",
@@ -1822,12 +1903,8 @@ def _run(cmd, rest, diagnosis=False):
             if rc == 0 and built_from:
                 with open(os.path.join(APP, "src", "wasm", ".sim-tree"), "w") as f:
                     f.write(built_from + "\n")
-        elif cmd == "save-size":
-            rc = save_size(env)
         elif cmd == "figures":
-            env["TW_GAME_JSON"] = master_game_json()
-            rc = subprocess.call([cargo_exe(env), "run", "--profile", "agent", "--features", "demand", "--bin", "demand_mem", "--"]
-                                 + figure_args(rest), cwd=SIM, env=env)
+            rc = run_figures(name, env, rest)
         else:
             try:
                 env["TW_GAME_JSON"] = master_game_json()
@@ -1836,7 +1913,8 @@ def _run(cmd, rest, diagnosis=False):
             rc = subprocess.call([cargo_exe(env)] + cargo_passthrough_args(rest), cwd=SIM, env=env)
     finally:
         win_pin.release_claimed()
-        subprocess.run([sys.executable, MAPS_CORES, "release", name], capture_output=True)
+        if granted:
+            subprocess.run([sys.executable, MAPS_CORES, "release", name], capture_output=True, creationflags=CREATE_NO_WINDOW)
     sys.exit(rc)
 
 

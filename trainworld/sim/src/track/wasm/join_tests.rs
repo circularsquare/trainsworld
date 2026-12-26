@@ -4,7 +4,7 @@ use crate::track::ends::MEET_M;
 fn assert_meet(a: &TrackApi, node: u32) {
     let net = &a.w.net;
     let ends = net.node_ends(node);
-    let pos = |id| net.end_pos_m(node, ends.iter().find(|e| e.at.id == id).unwrap());
+    let pos = |id| net.end_pos_m(node, ends.iter().find(|e| e.at.id == id).unwrap()).node_left_m();
     assert!(!net.conns_at(node).is_empty());
     for &(x, y) in net.conns_at(node) {
         assert!((pos(x) - pos(y)).abs() <= MEET_M, "{node}: {x} at {} vs {y} at {}", pos(x), pos(y));
@@ -35,19 +35,6 @@ fn t6726_an_unmarked_join_gets_its_ramp() {
     assert_eq!(a.run(Op::Conns { node: n, conns }), 0, "{}", a.issues());
     assert!(a.w.net.conns_at(n).contains(&pair));
     assert_meet(&a, n);
-}
-
-#[test]
-fn t7118_an_edit_joins_rails_that_meet() {
-    let mut a = api();
-    assert_eq!(a.add_route(&ends(free(0.0, 0.0), free(2000.0, 0.0)), &[], 2, false), 0, "{}", a.issues());
-    let n = node_near(&a, 2000.0, 0.0);
-    assert_eq!(a.add_route(&ends(at_node(&a, n), free(4000.0, 0.0)), &[], 2, false), 0, "{}", a.issues());
-    let before = a.w.net.conns_at(n).to_vec();
-    assert_eq!(before.len(), 2);
-    let cut = before[..1].to_vec();
-    assert_eq!(a.run(Op::Conns { node: n, conns: cut }), 0, "{}", a.issues());
-    assert_eq!(a.w.net.conns_at(n), &before[..]);
 }
 
 #[test]

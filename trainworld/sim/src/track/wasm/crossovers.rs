@@ -6,6 +6,7 @@
 //! Which crossovers a line needs is one rule, its cheapest cycle (`turns.rs`, T-5415).
 
 use super::*;
+use crate::track::lateral::LineOff;
 use crate::track::net::{path_dir, path_edge, path_key, path_part, EditFrom, PathEntry, View, DAY_UNKNOWN};
 use crate::track::pair_walk::placement::{split_pair, Walk};
 use crate::track::shunt::{FarTurn, WalkAction, WalkStep, XoStretch, WALK_LEGS};
@@ -13,7 +14,7 @@ use crate::track::throat::{SNAP_SLACK_M, THROAT_MAX_M};
 pub(super) use manual_crossover::{invert_map, ChainSeg, ManualCrossoverReq, NodeEnd, XoEnd};
 use manual_crossover::{XoCut, XoCuts, XoSingle};
 pub(super) use turns::CycleInput;
-pub(super) use turns::{propose_cands, CycleSeed, Laid, LayErr, MidRun, Relay};
+pub(super) use turns::{CycleSeed, Laid, LayErr, MidRun, Relay};
 
 #[derive(Default)]
 pub(super) struct MovedCrossovers {
@@ -82,14 +83,15 @@ pub(super) fn crossover_single_data(
     built: bool,
     kind: TrackKind,
     ramp: u16,
+    shift: [EndShift; 2],
 ) -> EdgeData {
     let mut tracks = Tracks::single(way, [Join::Link; 2]);
     tracks.mark_crossover();
     tracks.recs_mut()[0].end = [single_id, single_id + 1];
     let mid_cm = ((off_a + off_b) * 50.0).round() as i16;
-    tracks.recs_mut()[0].off = (mid_cm != 0).then_some(mid_cm);
+    tracks.recs_mut()[0].off = (mid_cm != 0).then(|| LineOff::from_cm(mid_cm));
     let day = if built { DAY_UNKNOWN } else { 0 };
-    EdgeData { a, b, tracks, pis, built, off: false, kind, sep: false, day, limit: 0, ramp, bundle: Default::default() }
+    EdgeData { a, b, tracks, pis, built, off: false, kind, sep: false, day, limit: 0, ramp, bundle: Default::default(), shift }
 }
 
 /// Metadata recorded for an auto-laid turnback crossover so cleanup only removes game-laid crossovers
@@ -282,7 +284,7 @@ impl TrackApi {
             return Err(no_room);
         }
         let recs = net.edge_recs[e as usize].recs();
-        let d = (net.track_off_at(e, recs[slots[1]].key, clicks[1]) - net.track_off_at(e, recs[slots[0]].key, clicks[0])).abs();
+        let d = net.track_off_at(e, recs[slots[1]].key, clicks[1]).gap(net.track_off_at(e, recs[slots[0]].key, clicks[0])).abs();
         let least = fit.least_len(d, net.edge_kind[e as usize].spec().min_radius);
         let (lo, hi) = (clicks[0].min(clicks[1]), clicks[0].max(clicks[1]));
         let (lo_at, hi_at) = (split_point_ok(net, e, lo, Some(slots))?, split_point_ok(net, e, hi, Some(slots))?);
@@ -337,7 +339,7 @@ impl TrackApi {
         let ((nd0, _, _, at0), (nd1, _, _, at1)) = (net.split_plan_at(e, s[0])?, net.split_plan_at(e, s[1])?);
         let off = |slot: usize, at: f64| {
             let o = net.track_off_at(e, net.edge_recs[e as usize].recs()[slot].key, at);
-            if fwd { o } else { -o }
+            o.on_copy(fwd).own_line_m()
         };
         let offs = [off(slots[0], at0), off(slots[1], at1)];
         let end = |k: usize| XoEnd::Split { edge: e, s: s[k], slot: slots[k] };
@@ -384,7 +386,7 @@ impl TrackApi {
         if fit.len <= 1e-6 || gap <= 0.5 || ma.level != mb.level {
             return Err(Issue::NoRoomForCrossover { edge: a_edge });
         }
-        let offs = [if a_fwd { -o_a } else { o_a }, if b_fwd { -o_b } else { o_b }];
+        let offs = [o_a.on_copy(!a_fwd).own_line_m(), o_b.on_copy(!b_fwd).own_line_m()];
         let [ka, kb] = [a_edge, b_edge].map(|e| net.edge_kind[e as usize]);
         let s = XoSingle {
             verts: self.crossover_s_along(&fit.pieces, fit.len, [ma.level, mb.level], offs),
@@ -394,6 +396,7 @@ impl TrackApi {
             built,
             kind: if ka.spec().v_cap_kmh <= kb.spec().v_cap_kmh { ka } else { kb },
             ramp: 0,
+            shift: Default::default(),
         };
         let mut cuts = XoCuts::new(net, XoCut::Real);
         let meets = self.cut_end(&mut cuts, a_edge, a_s, (at_a, ma), 0, a_fwd)
@@ -433,7 +436,7 @@ impl TrackApi {
         let recs = &net.edge_recs[e as usize];
         let (k0, k1) = (recs.recs()[slots[0]].key, recs.recs()[slots[1]].key);
         let (r0, r1) = (net.rail(e, k0), net.rail(e, k1));
-        let base_d = (r1.own - r0.own).abs();
+        let base_d = r1.own.gap(r0.own).abs();
         let v_cap = net.v_cap(e);
         let r_min = net.edge_kind[e as usize].spec().min_radius;
         let lengths = |gap| {
@@ -452,7 +455,7 @@ impl TrackApi {
             }
             let s0 = (b - a).min(want);
             let (lo0, hi0) = if near_hi { (b - s0, b) } else { (a, a + s0) };
-            let d_true = (r1.off_at(hi0) - r0.off_at(lo0)).abs().max(base_d);
+            let d_true = r1.off_at(hi0).gap(r0.off_at(lo0)).abs().max(base_d);
             lengths(d_true).1
         };
         let len = net.edge_len[e as usize];
@@ -531,8 +534,8 @@ impl TrackApi {
         None
     }
 
-    /// T-6889: where a double ends within `THROAT_MAX_M` and splits into two singles, find the nearest free spot
-    /// between them for an arrival-side turnback crossover.
+    /// T-6889: where a double ends within `THROAT_MAX_M` and splits into two singles (`trip`'s, at a fork: `split_pair`),
+    /// find the nearest free spot between them for an arrival-side turnback crossover.
     pub(super) fn spot_past_split(
         &self,
         station: u32,
@@ -540,6 +543,7 @@ impl TrackApi {
         start_s: f64,
         fwd: bool,
         slots: [usize; 2],
+        trip: Option<&[PathEntry]>,
         fit: Fit,
     ) -> Option<SplitSpot> {
         let net = &self.w.net;
@@ -560,7 +564,7 @@ impl TrackApi {
         if remain <= 0.0 {
             return None;
         }
-        let [(ea, wa, _), (eb, wb, _)] = split_pair(net, st.edge, st.fwd as u32, st.slots)?;
+        let [(ea, wa, _), (eb, wb, _)] = split_pair(net, st.edge, st.fwd as u32, st.slots, trip)?;
         let chain_a = single_chain(net, ea, wa, remain, station, fit);
         let chain_b = single_chain(net, eb, wb, remain, station, fit);
         if chain_a.is_empty() || chain_b.is_empty() {
@@ -832,15 +836,6 @@ impl TrackApi {
         rec
     }
 
-    /// T-4798 / T-5049 / T-5415: run a rail stop/platform/via edit (`Op::Line`),
-    /// laying as blueprints the crossovers each line of it needs for its cheapest cycle and Terminal scissors
-    /// (`turns.rs`), writing its runs as that cycle where they did not join, and removing blueprint turnbacks no line
-    /// uses any more, in one undoable edit without charging construction. Refuses with `NoRoomForCrossovers` where a
-    /// crossover the line needs finds no room and it closed a cycle before.
-    pub(super) fn run_line_turnbacks(&mut self, id: u32, d: LineData) -> u32 {
-        self.with_detour_offer(id, |a| a.run_line_turnbacks_inner(id, d, vec![], false))
-    }
-
     pub(super) fn with_detour_offer(&mut self, id: u32, f: impl FnOnce(&mut Self) -> u32) -> u32 {
         let before_hops = if self.dry.is_none() { self.snapshot_line_hops(id) } else { HashSet::new() };
         let r = f(self);
@@ -850,12 +845,13 @@ impl TrackApi {
         r
     }
 
-    pub(super) fn run_line_turnbacks_inner(&mut self, id: u32, d: LineData, pre_ops: Vec<Op>, allow_dup: bool) -> u32 {
-        self.run_line_turnbacks_kind(id, d, pre_ops, allow_dup, EditKind::Add, None)
-    }
-
+    /// T-4798 / T-5049 / T-5415: run a rail stop/platform/via edit (`Op::Line`),
+    /// laying as blueprints the crossovers each line of it needs for its cheapest cycle and Terminal scissors
+    /// (`turns.rs`), writing its runs as that cycle where they did not join, and removing blueprint turnbacks no line
+    /// uses any more, in one undoable edit without charging construction. Refuses with `NoRoomForCrossovers` where a
+    /// crossover the line needs finds no room and it closed a cycle before.
     pub(super) fn run_line_turnbacks_kind(&mut self, id: u32, d: LineData, pre_ops: Vec<Op>, allow_dup: bool, kind: EditKind, seed: Option<CycleSeed>) -> u32 {
-        match self.run_line_turnbacks_core(id, d, pre_ops, allow_dup, kind, seed) {
+       match self.run_line_turnbacks_core(id, d, pre_ops, allow_dup, kind, seed) {
             Ok(r) => r,
             Err(issue) => self.refuse(issue),
         }
@@ -1432,20 +1428,17 @@ impl TrackApi {
         let Some(inp) = CycleInput::of(&self.w.net, id, d, from.see(&self.w.net, d)) else { return (PlacerOutcome::Unreachable, None) };
         let inp = if via { inp.without_plats() } else { inp };
         let mut laid = Laid { from, ..Laid::default() };
-        let mut known = turns::seed_known(&laid, seed);
-        let res = self.lay_input(&inp, false, MidRun::Lay, true, &mut laid, &mut known);
-        let verified = (!laid.ops.is_empty()).then(|| build_pending_line(&self.w.net, &edit, &laid)).flatten().and_then(|(lid, mut ld)| {
-            self.w.net.fit_kind(lid, &mut ld);
-            self.w.sketch(Op::Line { id: lid, data: Some(ld) }, true).ok()
+        let (mut seed, mut res) = (seed, Ok(()));
+        let verified = self.lay_used(id, &mut laid, |api, laid, again| {
+            if !again {
+                let mut known = turns::seed_known(laid, seed.take());
+                res = api.lay_input(&inp, false, MidRun::Lay, true, laid, &mut known);
+            }
+            api.sketch_pending(&edit, laid)
         });
-        let price: f64 = laid.singles.iter().map(|&s| self.w.net.edge_cost[s as usize]).sum();
-        if let Some(inv) = verified.as_ref() {
-            self.w.unsketch(inv.clone());
-        }
-        self.unsketch_laid(&mut laid);
-        self.release(&laid.nodes, &laid.edges);
+        let price = self.price_laid(&mut laid, verified);
         match (verified, res) {
-            (Some(_), _) if laid.specs.len() == laid.singles.len() => (
+            (true, _) if laid.specs.len() == laid.singles.len() => (
                 PlacerOutcome::Offer,
                 Some(CrossoverOffer { line: id, price, previews: laid.previews, specs: laid.specs, edit, pre_ops: vec![], saved_s: None }),
             ),
@@ -1498,6 +1491,49 @@ impl TrackApi {
         }
     }
 
+    /// Lays each of `specs` as a blueprint crossover; false at the first that does not fit.
+    pub(super) fn lay_specs(&mut self, specs: &[CrossoverSpec], laid: &mut Laid) -> bool {
+        specs.iter().all(|spec| {
+            if let Some(n) = spec.node {
+                find_join_for_spec(&self.w.net, n, spec).is_some_and(|(c, slots, length)| self.lay_join(n, c, slots, length, false, laid))
+            } else {
+                let plan = if let Some((e, clicks, slots)) = find_piece_for_spec(&self.w.net, spec) {
+                    Fit::ORDER.into_iter().find_map(|fit| self.plan_crossover(e, clicks, slots, spec.way, false, fit).ok())
+                } else {
+                    find_singles_for_spec(&self.w.net, spec).and_then(|(a, b)| self.plan_crossover_across(a, b, spec.way, false).ok())
+                };
+                plan.is_some_and(|plan| self.lay_plan(plan, spec.keys, spec.turn, laid))
+            }
+        })
+    }
+
+    /// Sketches the line of `edit` over the crossovers in `laid`; false where there are none or it can't run on them.
+    pub(super) fn sketch_pending(&mut self, edit: &PendingLineEdit, laid: &mut Laid) -> bool {
+        if laid.singles.is_empty() {
+            return false;
+        }
+        let Some((id, mut d)) = build_pending_line(&self.w.net, edit, laid) else { return false };
+        self.w.net.fit_kind(id, &mut d);
+        self.w.sketch(Op::Line { id, data: Some(d) }, true).map(|inv| laid.sketched.push(inv)).is_ok()
+    }
+
+    /// Takes `laid` off and answers what the player pays for the blueprint its ops lay, junctions included
+    /// (`trial_cost`); 0 where no player sees the figure or the ops are refused. `offered`: whether the plan is kept as
+    /// an offer.
+    pub(super) fn price_laid(&mut self, laid: &mut Laid, offered: bool) -> f64 {
+        self.unsketch_laid(laid);
+        // automatic crossovers lay the offer without asking, and a hover only asks whether there is one
+        let shown = offered && !self.auto_crossovers && self.dry.is_none();
+        let price = if shown {
+            let mut reader = super::kept::PriceReader::new(&mut self.kept, &mut self.touched);
+            self.w.trial_cost(Op::Batch(laid.ops.clone()), &mut reader).unwrap_or(0.0)
+        } else {
+            0.0
+        };
+        self.release(&laid.nodes, &laid.edges);
+        price
+    }
+
     fn apply_offer_inner(&mut self, offer: CrossoverOffer) -> Result<u32, Issue> {
         let line = offer.line;
         let abort = |this: &mut Self, mut laid: Laid| -> Result<u32, Issue> {
@@ -1511,23 +1547,12 @@ impl TrackApi {
             laid.sketched.push(inv);
             laid.ops.extend(offer.pre_ops.iter().cloned());
         }
-        for spec in &offer.specs {
-            let ok = if let Some(n) = spec.node {
-                find_join_for_spec(&self.w.net, n, spec).is_some_and(|(c, slots, length)| self.lay_join(n, c, slots, length, false, &mut laid))
-            } else {
-                let plan = if let Some((e, clicks, slots)) = find_piece_for_spec(&self.w.net, spec) {
-                    Fit::ORDER.into_iter().find_map(|fit| self.plan_crossover(e, clicks, slots, spec.way, false, fit).ok())
-                } else {
-                    find_singles_for_spec(&self.w.net, spec).and_then(|(a, b)| self.plan_crossover_across(a, b, spec.way, false).ok())
-                };
-                plan.is_some_and(|plan| self.lay_plan(plan, spec.keys, spec.turn, &mut laid))
-            };
-            if !ok {
-                return abort(self, laid);
-            }
-            if !(self.auto_crossovers || spec.turn) {
-                laid.placed.pop();
-            }
+        if !self.lay_specs(&offer.specs, &mut laid) {
+            return abort(self, laid);
+        }
+        if !self.auto_crossovers {
+            let mut specs = offer.specs.iter();
+            laid.placed.retain(|_| specs.next().is_some_and(|s| s.turn));
         }
         let Some((id, mut d)) = build_pending_line(&self.w.net, &offer.edit, &laid) else { return abort(self, laid) };
         self.w.net.fit_kind(id, &mut d);
@@ -1564,7 +1589,9 @@ impl TrackApi {
     /// T-5049 / T-5120: set whether stop/platform/via edits auto-build crossovers as temporary blueprints
     /// (charged on built host track when `finalize_line_crossovers` is called on exiting Edit stops).
     pub fn set_auto_crossovers(&mut self, on: bool) {
-        self.auto_crossovers = on;
+        if std::mem::replace(&mut self.auto_crossovers, on) != on {
+            self.w.line_edits_changed();
+        }
     }
 
     /// T-5049 / T-5120: whether auto-build crossovers is enabled.
@@ -1576,6 +1603,7 @@ impl TrackApi {
     /// Cleans up stale unused temporary auto-blueprints; promotes crossovers on built host track to `built = true` and
     /// charges immediately (leaving them in blueprint if cash is short); keeps crossovers on blueprint host track in blueprint.
     /// Returns `[built_count, built_cost, unpaid_count, unpaid_cost, blueprint_count, cleaned_count]`, or empty if `line` is invalid.
+    /// `built_cost` is the construction alone; `unpaid_cost` is all the edit needs, trains included.
     pub fn finalize_line_crossovers(&mut self, line: u32) -> Vec<f64> {
         self.issues.clear();
         self.money_short = None;
@@ -1617,13 +1645,6 @@ impl TrackApi {
         if to_build.is_empty() {
             return vec![0.0, 0.0, 0.0, 0.0, stay_bp as f64, cleaned as f64];
         }
-        let cost: f64 = to_build.iter().map(|&xo| self.w.net.edge_cost[xo as usize]).sum();
-        let cash = self.spendable();
-        if cost > cash + 1e-6 {
-            // Insufficient cash on built track: do not revert stop edits; leave unpaid crossovers in blueprint.
-            self.money_short = Some((cost, cash));
-            return vec![0.0, 0.0, to_build.len() as f64, cost, stay_bp as f64, cleaned as f64];
-        }
         let ops: Vec<Op> = to_build
             .iter()
             .filter_map(|&xo| {
@@ -1637,12 +1658,14 @@ impl TrackApi {
             return vec![0.0, 0.0, 0.0, 0.0, stay_bp as f64, cleaned as f64];
         }
         let op = if ops.len() == 1 { ops[0].clone() } else { Op::Batch(ops) };
-        let cash_before = self.cash;
-        let r = self.commit(op, EditMode::charged());
-        if r != 0 {
-            return vec![0.0, 0.0, to_build.len() as f64, cost, stay_bp as f64, cleaned as f64];
+        if self.commit(op, EditMode::charged()) != 0 {
+            // a refused commit changes nothing, so the crossovers stay blueprint: unpaid only where money was the reason
+            return match self.money_short {
+                Some((need, _)) => vec![0.0, 0.0, to_build.len() as f64, need, stay_bp as f64, cleaned as f64],
+                None => vec![0.0, 0.0, 0.0, 0.0, (stay_bp + to_build.len()) as f64, cleaned as f64],
+            };
         }
-        let charged = (cash_before - self.cash).max(0.0);
+        let charged = self.last.as_ref().map_or(0.0, |r| r.charge);
         // Keep `placed_turnbacks` entry intact (`is_blueprint_turnback` checks `!edge_built`), so if an edge
         // ever returns to blueprint it keeps its record.
         vec![to_build.len() as f64, charged, 0.0, 0.0, stay_bp as f64, cleaned as f64]

@@ -93,7 +93,7 @@ fn t6028_corner_squares_sit_on_the_drawn_middle() {
     // the middle of the outermost tracks as drawn at chainage s
     let mid_at = |a: &TrackApi, e: u32, s: f64| -> [f64; 2] {
         let net = &a.w.net;
-        let mut by: Vec<(f64, u8)> = net.edge_recs[e as usize].recs().iter().map(|r| (net.track_off_at(e, r.key, s), r.key)).collect();
+        let mut by: Vec<(f64, u8)> = net.edge_recs[e as usize].recs().iter().map(|r| (net.track_off_at(e, r.key, s).own_line_m(), r.key)).collect();
         by.sort_by(|x, y| x.0.total_cmp(&y.0));
         let (p, q) = (net.track_pos_at(e, by[0].1, s), net.track_pos_at(e, by[by.len() - 1].1, s));
         [(p.0 + q.0) / 2.0, (p.1 + q.1) / 2.0]
@@ -106,7 +106,7 @@ fn t6028_corner_squares_sit_on_the_drawn_middle() {
     assert_eq!(a.add_track(&[alive(&a)[0]], 1), 0, "{}", a.issue_kinds());
     let [e] = alive(&a)[..] else { panic!("one piece: {:?}", alive(&a)) };
     let len = a.w.net.edge_len[e as usize];
-    let offs = a.w.net.slot_offs_at(e, len / 2.0);
+    let offs = a.w.net.slot_offs_m(e, len / 2.0);
     let centre = (offs.iter().copied().fold(f64::INFINITY, f64::min) + offs.iter().copied().fold(f64::NEG_INFINITY, f64::max)) / 2.0;
     assert!(offs.len() == 2 && centre.abs() > 1.0, "a shifted double: {offs:?}");
     let pcs = a.w.net.edge_pieces(e);
@@ -239,7 +239,9 @@ fn t5858_previews_draw_the_trial_rails() {
 }
 
 fn t6081_loose_quad_setup() -> (TrackApi, u32, u32, u32, u32, u32) {
-    let mut a = straight(4, 2000.0, &[(1600.0, "St")]).a;
+    let mut a = api();
+    a.set_quad_by_direction(true);
+    let mut a = test_util::scenes::straight_on(a, 4, 2000.0, &[(1600.0, "St")]).a;
     let mid = node_near(&a, 2000.0, 0.0);
     assert_eq!(a.add_route(&ends(at_node(&a, mid), free(2500.0, 0.0)), &[], 4, false), 0, "extend quad: {}", a.issues());
     let far = node_near(&a, 2500.0, 0.0);
@@ -537,4 +539,24 @@ fn t6081_opposite_ways_join_shows_unusable_badge() {
     let lid = b.new_line_id();
     assert_ne!(b.set_line_with_trains(lid, &[st_w, st_e], 4, 2, 1, 30.0, 180.0, 0, 0, "L".into()), 0, "line across dead 2+ join refused");
     assert!(b.issue_kinds().contains("OneWayReach"), "dead 2+ join reports OneWayReach, got: {}", b.issue_kinds());
+
+    // 3. T-7829: two double pieces with one track deleted from each on opposite sides leave two unjoined singles and no badge
+    let mut c = api();
+    assert_eq!(c.add_route(&ends(free(0.0, 0.0), free(2000.0, 0.0)), &[], 2, false), 0, "{}", c.issues());
+    let mid_c = node_near(&c, 2000.0, 0.0);
+    assert_eq!(c.add_route(&ends(at_node(&c, mid_c), free(4000.0, 0.0)), &[], 2, false), 0, "{}", c.issues());
+    let pieces = alive(&c);
+    assert_eq!(pieces.len(), 2, "two double pieces meet at mid_c");
+    let (e_w, e_e) = if c.w.net.node_x[c.w.net.end_node(pieces[0], 0) as usize] < 1000.0
+        || c.w.net.node_x[c.w.net.end_node(pieces[0], 1) as usize] < 1000.0
+    {
+        (pieces[0], pieces[1])
+    } else {
+        (pieces[1], pieces[0])
+    };
+    assert_eq!(c.delete_tracks(&[e_w], &[0]), 0, "delete one track from west double: {}", c.issues());
+    assert_eq!(c.delete_tracks(&[e_e], &[1]), 0, "delete opposite track from east double: {}", c.issues());
+    assert!(!c.w.net.one_sided(mid_c), "mid_c remains two-sided");
+    assert!(c.w.net.one_way_single(e_w) && c.w.net.one_way_single(e_e), "both remaining pieces are one-way singles");
+    assert_eq!(c.w.net.node_unusable(mid_c), 0, "unjoined opposite-side singles show no converging/diverging badge");
 }

@@ -4,8 +4,8 @@ The design, with its references and stages: [notes/T-2146.md](../notes/T-2146.md
 graph (T-2159), the layout (T-2160), the view and its drawing (T-2161), names (T-2162), and clicks, the
 camera and the picture (T-2163), city blocks (T-2407; notes/T-2407.md), the zones' borders (T-2464;
 notes/T-2464.md) and city and zone names (T-2438, T-2640); water is T-2169. The diagram is laid out on the **rubber sheet**
-(T-2566 to T-2580; its section at the end): the sheet's stages replace The layout's A and blocks' stage, and the sheet's
-map draws Zone borders and Water below; the old layout's code is deleted (T-2590, T-3446).
+(T-2566 to T-2580; its section at the end): The layout's stages run on it, and the sheet's map draws the zone borders and
+the water. The old layout's first stage and block placing are still in `layout.ts` and `blocks.ts`, unused.
 
 ## The button and key M
 
@@ -159,18 +159,19 @@ instant.
 `diagram/cut.ts`, `ui/DiagramButton.tsx` `CityChoice` (T-3409; Anita, 2026-11-19: "they should be redrawn so that they can
 get full precision as if they were the only things in the world. we shouldnt just take the world map and hide the stuff
 outside"). A button on the top row (the cities icon, hover "Choose cities", pressed while cities are chosen; shown when the
-game has stations or stops in two zones or more, or a choice; a thin divider before it when the mode buttons show, T-3825)
+schematic has stops in two zones or more, or a choice; a thin divider before it when the mode buttons show, T-3825)
 opens a list under it: "All cities" first (the whole network, the default), then the regions (the realms the map shows
 and hides as one, `game/realms.ts`, by name; Anita, 2026-11-20), each with a chevron and a tick box: ticked when all its
 listed cities are chosen, a minus when some are, ticking it chooses them all and unticking clears them. Opened, a region
-lists its cities, each zone with a built station or a stop, by name, each with a tick box; a list of one region opens on
-it. Cities in no realm follow the regions, bare. A city is the zone a station is in (`stationZone`, as the Cities tab and
+lists its cities by name, each with a tick box. A city qualifies when a line the whole schematic can draw stops there,
+including a blueprint line. A chosen city stays listed so it can be unticked. A list of one region opens on it.
+Cities in no realm follow the regions, bare. A city is the zone a station is in (`stationZone`, as the Cities tab and
 fares by city). The choice is the game's, kept in the save's header (`schematic`, zone ids; absent for the whole network,
 so older saves open on it); Esc or a click outside closes the list. When the choice changes the camera fits the new
 drawing as it comes (with the spots below), unless the player pans or zooms meanwhile.
 
 - **Adding a neighbour** (T-3826; Anita, 2026-11-20: "i can select new york in the drop down, then just mouse over philly
-  and add it"). With cities chosen, each other city with a built station or stop within `REGION_JOIN_KM` (500 km) of a
+  and add it"). With cities chosen, each other listed city with a qualifying stop within `REGION_JOIN_KM` (500 km) of a
   drawn station has a spot beside the drawing: from the drawn station nearest it, the way the city lies on the ground
   turned as the layout turns that region (a turn, scale and mirroring fitted over its stations), as far as the fit puts
   it but no further than just past the drawn box (6% of its larger side plus 3 pitches), and clear of every drawn station
@@ -207,22 +208,7 @@ the page sends the outlines of the zones near the network once each, in mercator
 from the stations' own places. The layout worker makes the borders with the sheet's map (and again, alone, for outlines
 that arrive after a layout).
 
-- **The region**: on a grid of one pitch, every cell within 5 pitches of a line's casing or a pill; then grown by
-  50 pitches and shrunk by 50 again (never inside the 5), so gaps and bays under about 100 pitches close and the
-  outline keeps well clear of the lines instead of hugging them (T-2488, T-2491); then every gap
-  the network encloses filled. So each zone with stations is a closed outline around its own stations and lines, with
-  no holes.
-- **The zones**: each cell takes the zone of the pill nearest it through the region (steps of a cell, straight or
-  diagonal, from the cells under each pill), so every station is on its own zone's side and a line leaving a zone
-  crosses the border between its two stations, near the middle. A station passed and never stopped at has no pill
-  and no say.
-- **Shape**: the grid's boundaries, each run between the points where borders meet traced once, are fitted with
-  runs at 0, 45 and 90 degrees: from each point the farthest one reachable by one run or two (one straight, one
-  diagonal) staying within the point's tolerance of every point between, and moving no pill across. The tolerance is
-  the point's clearance less 0.3 pitch, at least 0.7: on the region's edge, clearance from the lines and pills, at
-  most 3, and outward (away from the lines) up to 10, so the edge fills notches and steps with long runs (T-2491);
-  between zones, clearance from those and the region's edge, at most 12. Corners are rounded with a radius of 3
-  pitches (less on short runs).
+- **Which borders, and their shape**: The rubber sheet, below.
 - **Drawn** under everything, the lines' casings cutting it, in the map's outline grey (#73798b) at 0.126 opacity,
   0.4 of a pitch wide (Anita, 2026-11-07: twice as wide, 18% as visible); below a device px, a px wide and fainter by its width's share, never below half (the lines'
   rule, T-2408, with a higher floor). One path; a border two zones share is drawn once.
@@ -269,34 +255,7 @@ worker finds the sea on the ground (the coarse and far grids and the land masses
   round its middle (the far grid's land, its own included): so Shodoshima, Okushiri and the small islands of the Seto
   Inland Sea go, while Awaji, Amakusa and Sado stay. Each one kept is drawn once, by the stations within 15 km of the
   station nearest it (by the far grid's steps), on that station's land mass.
-- **The sea in the drawing**: on a grid over the drawing (1.5 pitches a cell, coarser for a big drawing, at most a
-  million cells; 40 pitches past the network's box), each cell is sea where its four nearest drawn stations, voting by
-  nearness, find the sea on the ground at the place each carries the cell's offset back to through its local map. So
-  the coast between stations is the real one carried into the drawing, and open sea stays sea however far it lies.
-  Past its hops' mean drawn length a station carries the rest of the offset by its region's map (the similarity that
-  best fits its land mass's stations within 50 km of the middle of its 10 km square), where that draws the ground
-  smaller than its own (T-2550: a city's map carried out over empty land drew it at the city's scale, a spit 180
-  pitches long east of Hakodate and Awaji at Kobe's scale). A voter finding land of another land mass with stations on
-  it, or an island with no station that is not its own to draw (above), counts it as sea, since those stations draw
-  it. So does land it carries the cell to across the sea (a run of 2 km and 30% of the way on the ground) nearest a
-  station of the far shore within 8 km that is not among the cell's voters (T-2528: that shore is drawn where its own
-  stations are; Connecticut's maps carried the middle of Long Island Sound, drawn wider than the Sound at their scale,
-  onto Long Island, drawing it as land with lakes). Every pill and the 2.5 pitches around it is land. Smoothed (a 3 by 3 majority, twice; then opened and closed by 4
-  pitches, so inlets and notches under about 8 pitches across go, the land around the pills kept).
-- **Straits**: then a cell is sea where it meets a cell nearest another station, and the two nearest stations are on
-  different land masses, or the straight way between them on the ground crosses at least 2 km of sea in one run and
-  30% of its length; only a pill and half a pitch (and half a cell) around it stays land. So **land masses are drawn
-  apart** wherever the drawing leaves room between their stations, and a bay or strait the drawing squeezes (Tokyo Bay)
-  stays open as a channel.
-- Sea under 60 square pitches (but a strait) and land without a station under 30 dropped, and land without a station
-  of any size too unless most of its cells' land votes found an island with no station (T-2550: a piece of a land mass
-  drawn again far from its own stations, off another station's map, goes), the coast is drawn the way a
-  line is: fitted with runs at 0, 45 and 90 degrees, straying seaward up to 12 pitches but at most 0.35 of the way
-  across the sea to the next land straight out from it (within a cell of a strait, half a pitch or 0.4 of a cell), and
-  landward up to its clearance from the lines and pills less a pitch (between 1 and 8), never moving a pill across it,
-  so it runs straight for long stretches (T-2497) without closing a bay or strait the grid has open. A ring that, with
-  another fitted near it, still leaves a station in the sea is fitted again tight. Corners rounded at 4 pitches, filled
-  even-odd. **Every station is on land**, even where the coast departs from the real one. Each connected piece of
+- **The coast in the drawing**: The rubber sheet, below. **Every station is on land**, even where the coast departs from the real one. Each connected piece of
   drawn sea takes the body most of its cells' votes found.
 - Drawn under the zone borders and the lines' casings: the sea filled, the rivers stroked at least a device px wide.
 
@@ -379,6 +338,8 @@ layout worker after the borders (names and anchors), chosen, sized and placed on
   no list or no place left) the block has no name.
 - The saved picture, too big for station names at any level, is the lines alone at the largest scale that fits, with
   the city names under them (the count by the picture's size, at most 40).
+- The saved picture is drawn and encoded in strips (`PICTURE_STRIP_AREA`, `encodePngRows`), outside graphics memory, so a
+  big one doesn't cost the map its graphics. One that can't be made says so and the game goes on.
 
 ## The graph
 
@@ -409,85 +370,38 @@ graph at a time, the newest waiting one next; the last drawing stays up meanwhil
 and names use no maths beyond `+ - * /` and square roots (`diagram/fmath.ts` has atan2 and powers from
 those), so every browser, and the Node checks, lay a graph out to the same bits.
 
-- **The distortion dial** (T-2556, `DISTORT` in layout.ts, from 0 to 1; set at 0.5, T-2528): the terms that draw the network
-  off its real scale each go to the dial's power: a hop's target over its real length (`(length / 1000 m)^-0.7` at 1,
-  so its target is `1000 m x (length / 1000 m)^(1 - 0.7 x dial)`), the lonely and local hops' share (0.4 at 1) and
-  the big sparse regions' floor (0.25 at 1). So 1 evens hop lengths fully and 0 draws every hop at its real length;
-  the room for bundles and pills, the gaps the water and the blocks keep, the octilinear snapping and the routing are
-  the same at any setting, so dense cores still open up. At 0.5 the power is 0.65, the lonely and local share 0.63 and
-  the floor 0.5; the figures below are the dial's 1.
-- **A**: real directions, each hop's length `1000 m x (length / 1000 m)^0.3`, 10 rounds up to 2,000
-  complexes, rising evenly to 40 at 8,000 and over (a country's long stretches only reach their targets in
-  that many; T-2289). With two blocks or more (below), A lays out each block as if alone: the hops between
-  blocks or touching a station between them, and sides across blocks, are left out, and the complexes counted
-  for its rounds are the biggest block's.
-- **Blocks** (T-2407, `diagram/blocks.ts`): cities as `cityParts` finds them, joined where their stations lie
+- **The distortion dial** (T-2556, `dial` in `diagram/sheet.ts`, set at 0.5) stretches the sheet. The layout
+  adds none of its own: each hop's target is its length on the sheet.
+- **Blocks** (T-2407, `diagram/blocks.ts`), found only for the city names: cities (3 other stations within 2.5 km, `cityParts`), joined where their stations lie
   within 15 km of each other, are blocks when they have 10 stations or more. Other stations, joined by their
   hops into groups: a group whose hops reach one block is taken into it (a branch out of a city), one reaching
   none is taken into the block with a station nearest it within 15 km (a piece of the city with no track to the
   rest, such as Staten Island's railway), else it is a block of its own (a small network alone); a group
-  reaching two blocks or more stays between blocks. A block's box is its stations' bounding box. With one
-  block nothing below happens, so a single city lays out as without blocks.
-- **The blocks' stage**, between A and B, with two blocks or more: each block moves as one, and each station
-  between blocks on its own, by one least squares solve: each hop between them runs its real bearing for its
-  target plus, at each end in a block, the way from that station past the block's farthest station within 16
-  pitches either side of the bearing, plus half the gap (weight 1); each crossing (below) between them is held
-  (weight 1); blocks no track joins and no crossing ties are linked, the
-  shortest links that join them all (each between the nearest pair of up to 64 stations a network), at a
-  lonely hop's target for the real length (so islands and separate networks pack close); each block held to
-  where it is at 0.001 times the root of its stations, each station between blocks at 0.001, which only picks
-  where the hops leave a choice, the big cities staying. Then up to 11 more solves keep boxes apart (10): any
-  two overlapping, grown by a fifth and padded by a gap of 16 pitches, are pushed apart along the axis they
-  overlap less on until the spacing is met; two blocks a crossing ties are not, since one is drawn over the
-  other's line. The hops between blocks then keep the length placed as their
-  target, so B and the drawing do not pull cities together; a station between blocks on a hop 4 median hops
-  long or more ends a segment. After B, boxes B brought within 12 pitches of each other are moved apart to the
-  gap again, the hops between blocks held as B left them.
+  reaching two blocks or more stays between blocks.
 - **Crossings** (T-2534): two hops cross on the ground when they share no station and no line and their tracks
   cross an odd number of times, at 20 degrees or more, at least 100 m from every end of either. Outside dense
   places, where fewer than 12 stations lie within 2.5 km of the crossing, each crossing is held in the drawing:
-  the point at its share of the shorter hop's track lies on the longer hop's line (A: its real way, weight 3,
-  crossings within one block; the blocks' stage: 1, crossings between blocks; B: its direction, 10; the snap: its
-  way after B, 30), and in the blocks' stage (0.3), B (3) and the snap (10) that point and the one at its share of
+  the point at its share of the shorter hop's track lies on the longer hop's line (B: its direction, 10; the snap: its
+  way after B, 30), and in B (3) and the snap (10) that point and the one at its share of
   the longer hop are the same. So a city slides along a long hop drawn short and keeps its own scale. A hop
   crossing others at two places or more is at least as long as the span between them at the crossed hops' scale,
   plus 4 pitches each side. Each station within 1.5 km of a crossing's longer hop, outside dense places, stays on
   its side of it in B and the snap (weight 3, its half width and 2 pitches off). So a long-distance line passing
   through a small city's network, stopping at none of its stations, is drawn through it; a dense core is left
   free, where holding every crossing would bend its lines about.
-- **Big sparse regions** (T-2550): a region's scale round each 10 km square is the targets over the real lengths of
-  the hops with middles within 60 km of it, each weighted by (1 - d^2 / 60 km^2)^2; where that is under 0.25 (a hop of
-  1 km has its own length as its target, so this is a quarter of the scale of a core of kilometre hops), each hop there
-  has its target raised by the shortfall. So a big region with few stations is drawn more by its area than by its
-  stations (Anita, 2026-11-05: "the sparse big regions of tohoku and hokkaido ar e a bit small"): on all Japan, at the
-  dial's 0.5, Hokkaido is drawn at about 0.25 to 0.26 of the Kanto core's scale and northern Tohoku 0.25 to 0.27,
-  while a single city's network is hardly touched (its sparsest edges only). After the lonely, local, parallel and crossing hops.
 - **Water**: straits and bays get room before land does, by the sheet's water-gap pairs (The rubber sheet): Japan's four main
-  islands are drawn apart, Tokyo Bay is open, and Boso and Izu read as peninsulas by the water around them, while a
-  small piece of land with few stations keeps the lonely and local hops' short targets (Anita, 2026-11-05: peninsulas
-  need not be big).
-- **Lonely hops** (T-2289): a station is in a city when 3 others lie within 2.5 km of it in reality, a city
-  being such stations within 2.5 km of each other (`cityParts`). A hop whose lines are all of one colour,
-  between two stations with two hops or fewer each, that leaves a city or joins two, with an end alone (no
-  station within 4 km whose lines share no colour with its own) has 0.4 of its target, at least 4 pitches
-  (never more than it had), so the long thin single-line stretches between cities draw short while parallel
-  suburban branches and junctions keep theirs. The pitch is set from the targets before this.
-- **Local hops** (T-2491): a hop between two local stops (The drawing, Pills), not lonely, has 0.4 of its target, at
-  least 3 pitches (never more than it had), so a long branch of plain stops is not drawn longer than the core it
-  leaves, while interchanges keep their room. Also after the pitch is set.
-- **Sides** (in A and B, each round): two stations that share no edge and lie nearer in reality than 1.5 times
+  islands are drawn apart, Tokyo Bay is open, and Boso and Izu read as peninsulas by the water around them.
+- **Sides** (in B, each round): two stations that share no edge and lie nearer in reality than 1.5 times
   either one's mean real hop keep at least their spacing (their half widths plus half the median hop) between
   them along their real bearing (weight 3), so a line of short hops beside one of long hops cannot carry its
-  stations past the other's to the wrong side (T-2290). In A's last three rounds such a pair's offset across its
-  real bearing is also held at nothing (weight 1), so lines side by side are not sheared against each other (T-2520). The separation keeps them too (T-2293, below).
+  stations past the other's to the wrong side (T-2290). The separation keeps them too (T-2293, below).
 - **Parallel hops** (T-2520): two hops are parallel on the ground when they share no station and no line, their
   bearings are within 15 degrees, each one's middle lies within 1 km of the other's line, and they overlap along it
   by at least half the shorter (Manhattan's avenue lines). Their targets are drawn at one scale: each hop's drawn
-  length per real metre is averaged with its partners' (weighted by real length) three times, after the lonely and
-  local hops and before the room for bundles. In B each edge's angle, for choosing its direction, is the mean of its
+  length per real metre is averaged with its partners' (weighted by real length) three times, before the room for bundles. In B each edge's angle, for choosing its direction, is the mean of its
   own and its partners', so lines side by side take the same direction.
-- **B**: 30 rounds of octilinear least squares from A: each edge toward the nearest free 45 degree
-  direction at both ends, straight through two-edge stations, near the last round (0.1) and A (0.01),
+- **B**: 10 rounds of octilinear least squares from the sheet's places: each edge toward the nearest free 45 degree
+  direction at both ends, straight through two-edge stations, near the last round (0.1) and the sheet's places (2),
   unconnected stations nearer than 1.12 times their spacing (their half widths plus half the median
   hop) pushed out to that (3.5), and a line through a junction keeping its real turn there (1). A stroke
   pitch is the median hop over 9; a node's half width is its widest bundle's; every edge is at least 1.4
@@ -525,13 +439,10 @@ those), so every browser, and the Node checks, lay a graph out to the same bits.
   pass whose drawing folds a line its start did not is done again with both legs of those bent pieces
   kept so); unconnected stations within 1.25 times their spacing are pushed to 1.15
   times it, a pair of the Sides drawn nearer than their spacing along their real bearing (and not on one piece)
-  pushed to it (a first layout gives a pair at most 100 median hops in all, so pairs that cannot both be met, such
-  as two lines crossing on the ground, do not push the drawing apart), and stations within their half width, the
-  leg's and a pitch of another piece's leg are pushed off it. These are linearised about the drawing, 10 rounds a pass. A first layout meets them by
-  sweeps of projections (each term not met moves its variables the least way); a rebuild by Hildreth's
-  method from the last drawing (a new piece end, such as a line extended, starting at a neighbour's last place plus
-  its routed offset from it, T-2556), which finds the drawing nearest it, each term's correction at most 0.3
-  of a hop, so an edit moves little. Drawn after it, a station keeps only its order (a tenth of an even
+  pushed to it, and stations within their half width, the
+  leg's and a pitch of another piece's leg are pushed off it. These are linearised about the drawing, 10 rounds a pass,
+  and met by Hildreth's method from the sheet's places, which finds the drawing nearest them, each term's correction at
+  most 2 median hops. Drawn after it, a station keeps only its order (a tenth of an even
   share of its piece).
 - **The spread**: stations still nearer than their spacing slide along their pieces, each the least
   that clears the pair, between its neighbours, only where it leaves fewer close pairs; failing that
@@ -540,19 +451,9 @@ those), so every browser, and the Node checks, lay a graph out to the same bits.
   left to right by `lineBands.ts`' pairwise rule on
   the diagram's own places (follow two lines ahead to where they part, the one turning left goes left;
   else look back), with a fixed order where three or more go around in a circle.
-- **A rebuild** starts from the last layout's B places by node key, skipping A, with 10 B rounds held
-  to the last layout at 0.05 in place of A's 0.01: a new complex starts
-  at its placed neighbours plus its real offset at the hop's scale, or failing any at its real place
-  at the old layout's overall scale. Its separation keeps near the last drawing only when at least 90%
-  of its nodes were in it; otherwise it separates as a first layout does. With blocks, the stage runs only
-  where the hops between blocks and the links (by node keys) differ from the last layout's, or two boxes
-  overlap: each hop and link the last layout had is held as it is drawn, the new ones get their targets, and
-  boxes within the gap but not overlapping at the start are left so; each block's last places, B's and the
-  drawing's, move by the block's move, so an edit inside a city moves no block.
-- **Exposed** (`layout.blocks`, for the city names and T-2169's water): per node its block (or none), per
-  block its drawn box, its move, and an affine fit from real places to drawn ones over its stations.
-
-`LAYOUT_R2` keeps round 2's options (alpha 0.35, pitch the median hop over 12, edges 1.6 half widths).
+- **Every layout starts afresh** from the stations' sheet places (The rubber sheet), not from the last drawing.
+- **Exposed** (`layout.blocks`, for the city names): per node its block (or none) and whether it is of the block's
+  city, per block its lowest node key.
 
 ## The rubber sheet
 
@@ -564,7 +465,7 @@ the ground (as Water does, kept between graphs) and solves the rubber sheet (`di
 notes/T-2568.md): each station's place on a sheet of the ground stretched so the network has room where it is dense,
 land kept near its shape and water giving way. The lines are then laid out on the sheet, and the water and the zone
 borders drawn from the ground carried with them (`diagram/sheetLines.ts`, `diagram/sheetThin.ts`, notes/T-2567.md,
-notes/T-2580.md; below), in place of The layout's A and blocks' stage, the Zone borders above and the Water above. The
+notes/T-2580.md; below). The
 sheet is posted as a `sheet` message too, which the page keeps as `window.twSheet` for checks. The loading bar follows
 the sheet (a tenth), the lines and the carry (seven tenths) and the map.
 
@@ -604,12 +505,12 @@ the sheet (a tenth), the lines and the carry (seven tenths) and the map.
   ground one vote) rather than from every station's place. Without it the squeeze between far-apart cities turned
   whole cities by 10 to 57 degrees (Beijing 20) and the octilinear stages snapped their grids onto the diagonals. A
   city map is unchanged.
-- **The lines on the sheet**: the layout's octilinear stages (B, the snap, the routing, the separation, the order) run as a
-  rebuild from the stations' sheet places, on the graph with those places (a pitch the sheet's pitch): each hop's target
-  its length on the sheet (the dial at 0), no A and no blocks' stage, B holding each station to its sheet place at 2 (a
-  rebuild's 0.05), multi-colour interchanges carrying extra half-width (`0.6` pitches per extra colour, up to `2.5`) and
-  the separation keeping near the sheet's places with a 2-hop cap (T-2246; an edit rebuild's is 0.3) so busy hubs clear
-  overlapping pills and leave pockets for their names. None of the layout's own water terms; instead
+- **The lines on the sheet**: the layout's octilinear stages (B, the snap, the routing, the separation, the order) run
+  from the stations' sheet places, on the graph with those places (a pitch the sheet's pitch): each hop's target
+  its length on the sheet, B holding each station to its sheet place at 2, multi-colour interchanges carrying extra
+  half-width (`0.6` pitches per extra colour, up to `2.5`) and
+  the separation keeping near the sheet's places with a 2-hop cap (T-2246) so busy hubs clear
+  overlapping pills and leave pockets for their names. Water is kept open by
   **water-gap pairs**: each station (on land: its real place's, or the nearest land within 1 km) with its 6 nearest
   stations within 40 pitches on the sheet with water on the straight way between them on the ground keeps at least 0.8
   of their sheet gap along the sheet's direction between them, in B (weight 3) and as a term of the separation. So

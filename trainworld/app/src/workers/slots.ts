@@ -5,7 +5,7 @@
 
 import type { MessageKey } from "../i18n"; // type only: this worker sends keys, the page words them (docs/localization.md "Workers")
 import type { TrackApi } from "../wasm/track/sim";
-import { LEGACY_SAVE_CITY as city, listSlots, writeSlot, SlotTakenError, renameSlot, leaseSlot, ORIGINAL_SLOT, readStored, listBackups, writeBackup, backupSlot, BACKUP_STEPS, slotName, writePending, readSync, writeSync, withRoom, lastSync, deleteClipsOf, type PendingLoad, type SlotBackup, type SlotLease, type SlotSummary, type StoredSave } from "./saveFile";
+import { LEGACY_SAVE_CITY as city, listSlots, writeSlot, SlotTakenError, renameSlot, leaseSlot, ORIGINAL_SLOT, readStored, listBackups, writeBackup, dropOldBackups, backupSlot, BACKUP_STEPS, slotName, writePending, readSync, writeSync, withRoom, lastSync, deleteClipsOf, type PendingLoad, type SlotBackup, type SlotLease, type SlotSummary, type StoredSave } from "./saveFile";
 import type { FromClock, ToClock } from "./protocol";
 import { claim, editedHere, editedThere, fetchGame, GAP_MS, lastListFailure, listGames, newGameId, onTokenGone, removeSlot, sendDeletes, settle as settleCloud, splitOff, tieNew, tiedTo, upload, writeFetched, type CloudContext } from "./cloud";
 import { editOf, slotOrigins, syncedEditOf } from "./versions";
@@ -93,6 +93,9 @@ export const saves = {
    * open of another tab's slot asks nothing and a newer account copy is still taken (each load lowers it alike) */
   loadLowered: false,
   unsavedSent: false,
+  /** T-7505: the inactive cities the player picked, for the one save the page reloads into; the game running never uses
+   * them. `edit`: the pick's time, a player's change like any other; `was`: `editAt` before it */
+  nextInactive: undefined as { ids: string[]; edit: number; was: number } | undefined,
   /** T-2037: the game's origin (versions.ts), the wall time of its latest player change (T-2030: the
    * clock's own saves leave it), and the slot's latest change as this page last read or wrote it, so a
    * save by hand can tell another tab's change it would write over */
@@ -144,6 +147,13 @@ export function initSlotChannel() {
 }
 /** T-3869: a save or download that found no memory even after the demand workers were replaced */
 export const NO_MEMORY_TO_SAVE: MessageKey = "clockWorker.noMemoryToSave";
+/** What the player is told of a slot write that failed: the browser's own message can be empty (storage full), and an
+ * empty one would read as saved. T-3869: short of memory even after the demand workers were replaced, Download needs
+ * memory too, so the player is told to free some rather than sent to it. */
+function writeFailed(err: unknown): MessageKey {
+  console.error("the game could not be saved:", err); // i18n-ignore
+  return host.outOfRoom(err) ? NO_MEMORY_TO_SAVE : "clockWorker.browserCouldNotSave";
+}
 
 /** T-2037: the game in hand is now `s`'s (a slot opened, a copy taken in) */
 export function heldFrom(s: { origin?: string; edit?: number; at: number }) {
@@ -288,10 +298,11 @@ export async function intoView(name: string, load: () => Promise<unknown>) {
   await publishSlots();
 }
 
-/** T-3257: Save on a viewed game: a slot of its own under the view's name, a game like any other from then on. */
+/** T-3257: Save on a viewed game: a slot of its own under the view's name, a game like any other from then on. Throws
+ * why it could not be saved. */
 async function saveView() {
-  await manageSlot({ kind: "saveSlot", action: "create", name: saves.viewing ?? undefined });
-  if (saves.viewing === null) send({ kind: "savedByHand", at: saves.savedAt });
+  await saveCopy(saves.viewing ?? undefined);
+  send({ kind: "savedByHand", at: saves.savedAt });
 }
 
 // T-988: games on the account (workers/cloud.ts, notes/T-988.md). The main thread posts the account;
@@ -485,7 +496,16 @@ async function leaveNow(msg: Extract<ToClock, { kind: "leave" }>, opening: boole
   try {
     // T-3478: a game still opening has nothing changed to save (its edits wait behind the load), and
     // its model may hold an empty network between steps, so it is let go as it is in storage
-    if (opening) saves.switching = true;
+    if (msg.inactive) {
+      const failed = "clockWorker.couldNotSaveLeaving" satisfies MessageKey;
+      if (opening || panicState.modelDown) throw new Error(failed);
+      while (saves.saveInFlight) await saves.saveInFlight; // that one is of the game as it is
+      saves.nextInactive = { ids: msg.inactive, edit: Date.now(), was: saves.editAt };
+      saves.editAt = saves.nextInactive.edit;
+      saves.dirty = true;
+      if (saves.viewing !== null) await saveCopy(saves.viewing); // T-7740: the pick needs a slot to be saved in
+      else if (!await autosave()) throw new Error(failed);
+    } else if (opening) saves.switching = true;
     else if (!saves.testPage) await flushBeforeSwitch();
     if (msg.pending) {
       try { await writePending(msg.pending); }
@@ -494,7 +514,19 @@ async function leaveNow(msg: Extract<ToClock, { kind: "leave" }>, opening: boole
     saves.activeLease?.release();
     saves.activeLease = null;
     send({ kind: "left" });
-  } catch (err) { send({ kind: "left", error: (err as Error).message }); }
+  } catch (err) {
+    dropNextInactive();
+    send({ kind: "left", error: (err as Error).message });
+  }
+}
+/** The game plays on with the inactive cities it has, and its slot is written so again. */
+function dropNextInactive() {
+  const next = saves.nextInactive;
+  if (!next) return;
+  // written already, and maybe on the account: going back is a change after it. Never written: there was none
+  if (saves.editAt === next.edit) saves.editAt = saves.seenEdit === next.edit ? Date.now() : next.was;
+  saves.nextInactive = undefined;
+  saves.dirty = true;
 }
 
 /** T-4408: the page stopped waiting for a leave and plays on (`stayInSlot`): the slot it let go is held again, unless
@@ -503,6 +535,7 @@ async function leaveNow(msg: Extract<ToClock, { kind: "leave" }>, opening: boole
 export async function stay() {
   await lastLeave;
   saves.switching = false;
+  dropNextInactive();
   if (!saves.activeLease && saves.activeSlot && !saves.leaseTaken && saves.viewing === null && !saves.testPage) {
     const lease = await leaseSlot(saves.activeSlot);
     if (lease) hold(lease);
@@ -554,6 +587,21 @@ function takeClips(): { keys: string[]; putBack: () => void } {
   return { keys, putBack: () => { box.unshift(...keys); } };
 }
 
+/** T-7596: old backups are looked for once a day on a page left open, in one game after each autosave (`dropping`) */
+let nextDrop = 0, dropping: AsyncGenerator<number, void> | null = null;
+async function dropOld(key: string) {
+  if (!dropping) {
+    if (Date.now() < nextDrop) return;
+    nextDrop = Date.now() + 86400_000;
+    dropping = dropOldBackups(Date.now());
+  }
+  const step = await dropping.next().catch(() => null); // a list that could not be read ends it for the day
+  if (!step || step.done) dropping = null;
+  if (!step?.value) return;
+  await publishSlots();
+  slotChanges?.postMessage({ key });
+}
+
 export function autosave(): Promise<boolean> {
   if (saves.saveInFlight) return saves.saveInFlight.then(ok => saves.dirty && ok ? autosave() : ok);
   if (!saves.dirty) return Promise.resolve(true);
@@ -591,7 +639,7 @@ export function autosave(): Promise<boolean> {
         const write = () => { if (saves.activeLease !== lease) throw new SlotTakenError(); return writeSlot(key, record, lastName, saves.seenEdit, { drop: clipsIn }); };
         const fresh = await withRoom(write);
         return { bytes, at, day, summary, edit, name, fresh };
-      }, force);
+      }, force || !!saves.nextInactive);
       // T-1829: a slot this game had written found gone (the browser's storage cleared under it):
       // the game is written again above, and its tie to the account put back
       const first = fresh && saves.unwritten === key;
@@ -607,6 +655,7 @@ export function autosave(): Promise<boolean> {
       send({ kind: "saved", at });
       await publishSlots();
       slotChanges?.postMessage({ key });
+      void dropOld(key).catch(() => {});
       return true;
     } catch (err) {
       saves.dirty = true;
@@ -619,11 +668,8 @@ export function autosave(): Promise<boolean> {
         return false;
       }
       if (isPanic(err)) { panicLater(err, "autosave"); return false; } // not the browser's fault, and rebuilt then saved
-      console.error("the game could not be saved:", err); // i18n-ignore
       saves.savedAt = Date.now(); // retry on the next autosave interval, rather than every tick
-      // T-3869: short of memory even after the demand workers were replaced: Download needs memory too, so the player is
-      // told to free some rather than sent to it
-      saves.saveFailure = host.outOfRoom(err) ? NO_MEMORY_TO_SAVE : "clockWorker.browserCouldNotSave";
+      saves.saveFailure = writeFailed(err);
       await publishSlots(saves.saveFailure);
       return false;
     } finally { saves.saveInFlight = null; }
@@ -652,8 +698,8 @@ async function keepOtherTabs(key: string) {
 /** T-1251: the slot written now, autosave on or off. A tab without the slot's lease takes it from
  * the tab holding it, whose autosave then stops; an empty new game is written too. */
 async function saveByHand() {
-  if (saves.viewing !== null) return void await saveView();
   try {
+    if (saves.viewing !== null) return await saveView();
     if (saves.testPage || !saves.activeSlot) throw new Error("This test page keeps no saved game. Make a copy to keep it.");
     if (!saves.activeLease) {
       const lease = await leaseSlot(saves.activeSlot, true);
@@ -676,6 +722,41 @@ async function saveByHand() {
   }
 }
 
+/** The game in hand written to a new slot named `name`, which it is in from then on. */
+async function saveCopy(name?: string) {
+  const key = "slot-" + crypto.randomUUID();
+  const lease = await leaseSlot(key);
+  if (!lease) throw new Error("This browser cannot protect save slots. Download the game as a file instead.");
+  // T-1447: a write already out holds the pastes it took, and puts them back if it fails: the copy takes them after
+  if (saves.saveInFlight) await saves.saveInFlight.catch(() => false);
+  const clips = takeClips();
+  try {
+    // T-2037: a copy is another version of the same game
+    saves.gameOrigin ??= newGameId();
+    // T-3869: made and written again while it fails for want of memory, as a save by hand is
+    await host.roomFor(async () => {
+      const [bytes, summary] = await Promise.all([saveBytes(), slotSummary()]);
+      // i18n-ignore: a stored name or a developer diagnostic
+      const record: StoredSave = { bytes, at: Date.now(), day: Math.floor(gameNow() / 86400), city, name: name?.trim() || "Saved game", ...summary, origin: saves.gameOrigin, edit: saves.editAt || undefined };
+      await withRoom(() => writeSlot(key, record, undefined, undefined, { drop: clips.keys }));
+    }, true).catch((err) => { throw new Error(writeFailed(err)); });
+    saves.seenEdit = saves.editAt;
+    void cloudAfterWrite(key, false, true); // T-988: a new game on the account
+    // Finish earlier writes before releasing the old slot's guard. The new copy is already safe.
+    if (saves.activeLease) await autosave();
+    saves.activeLease?.release();
+    saves.activeSlot = key;
+    hold(lease);
+    saves.viewing = saves.viewCard = null;
+    saves.saveFailure = undefined;
+    saves.dirty = true;
+    saves.edited = false; // the copy has the player's changes: leaving it loses none
+    saves.savedAt = Date.now();
+  } catch (err) { clips.putBack(); lease.release(); throw err; }
+  await publishSlots();
+  slotChanges?.postMessage({ key: saves.activeSlot });
+}
+
 export async function manageSlot(msg: Extract<ToClock, { kind: "saveSlot" }>) {
   try {
     if (msg.action === "refresh") {
@@ -684,35 +765,8 @@ export async function manageSlot(msg: Extract<ToClock, { kind: "saveSlot" }>) {
       return;
     }
     if (msg.action === "save") { await saveByHand(); return; }
-    if (msg.action === "create") {
-      const key = "slot-" + crypto.randomUUID();
-      const lease = await leaseSlot(key);
-      if (!lease) throw new Error("This browser cannot protect save slots. Download the game as a file instead.");
-      // T-1447: a write already out holds the pastes it took, and puts them back if it fails: the copy takes them after
-      if (saves.saveInFlight) await saves.saveInFlight.catch(() => false);
-      const clips = takeClips();
-      try {
-        // T-2037: a copy is another version of the same game
-        saves.gameOrigin ??= newGameId();
-        // T-3869: made and written again while it fails for want of memory, as a save by hand is
-        await host.roomFor(async () => {
-          const [bytes, summary] = await Promise.all([saveBytes(), slotSummary()]);
-          // i18n-ignore: a stored name or a developer diagnostic
-          await writeSlot(key, { bytes, at: Date.now(), day: Math.floor(gameNow() / 86400), city, name: msg.name?.trim() || "Saved game", ...summary, origin: saves.gameOrigin, edit: saves.editAt || undefined }, undefined, undefined, { drop: clips.keys });
-        }, true).catch((err) => { throw host.outOfRoom(err) ? new Error(NO_MEMORY_TO_SAVE) : err; });
-        saves.seenEdit = saves.editAt;
-        void cloudAfterWrite(key, false, true); // T-988: a new game on the account
-        // Finish earlier writes before releasing the old slot's guard. The new copy is already safe.
-        if (saves.activeLease) await autosave();
-        saves.activeLease?.release();
-        saves.activeSlot = key;
-        hold(lease);
-        saves.viewing = saves.viewCard = null;
-        saves.saveFailure = undefined;
-        saves.dirty = true;
-        saves.savedAt = Date.now();
-      } catch (err) { clips.putBack(); lease.release(); throw err; }
-    } else if (msg.action === "open") {
+    if (msg.action === "create") return await saveCopy(msg.name);
+    if (msg.action === "open") {
       const key = msg.key;
       if (!key || key === saves.activeSlot) { await publishSlots(); return; }
       await flushBeforeSwitch();

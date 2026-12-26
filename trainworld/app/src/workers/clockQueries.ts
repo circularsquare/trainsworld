@@ -40,10 +40,11 @@ const QUERY_HANDLERS: QueryHandlers = {
   linePlatformUsers: (a, q) => new Float64Array(a.line_platform_users(q.line)),
   linePlatformVisits: (a, q) => new Float64Array(a.line_platform_visits(q.line)),
   platformReach: (a, q) => {
-    const d = a.platform_reach_at(q.line, q.station, q.side, q.place, !!q.path);
+    const d = q.path && q.drop ? a.exact_drop_at(q.line, q.side, q.place, ...q.drop) : a.platform_reach_at(q.line, q.station, q.side, q.place, !!q.path);
     return q.path ? tailToWorld(d, 6) : d;
   },
   routeFaults: (a, q) => a.route_faults(new Uint32Array(q.lines), new Uint32Array(q.stations)),
+  lineDetours: (a, q) => a.line_detours(q.line),
   passedStations: (a, q) => a.passed_stations(q.line),
   droppableCrossovers: (a, q) => new Float64Array(a.droppable_crossovers(q.line)),
   junction: (a, q) => a.junction_info(q.node),
@@ -55,7 +56,7 @@ const QUERY_HANDLERS: QueryHandlers = {
   // T-3982: Copy layout (`TrackApi.station_layout`)
   stationLayout: (a, q) => new Float64Array(a.station_layout(q.node)),
   upgradeCost: (a, q) => packStationUpgradeCost(q.node, (n, b) => a.station_upgrade_cost(n, b), (n) => a.station_passing_state(n)),
-  platformCost: (a, q) => new Float64Array([a.platform_cost(new Uint32Array(q.nodes), q.platform)]),
+  platformCost: (a, q) => new Float64Array(a.platform_cost(new Uint32Array(q.nodes), q.platform)),
   addTrack: (_a, q) => addTrackAnswer(q.edges, q.side, q.station),
   oneWays: (a, q) => new Float64Array(a.oneway_effects_many(new Uint32Array(q.edges), new Uint8Array(q.dirs))),
   oneWayReach: (a, q) => new Float64Array(a.oneway_reach(new Uint32Array(q.edges))),
@@ -65,6 +66,7 @@ const QUERY_HANDLERS: QueryHandlers = {
   traceTrack: (a, q) => new Float64Array(a.trace_track(q.edge, q.slot)),
   lineAccount: (a, q) => a.line_account(q.line, q.day),
   linePeriods: (a, q) => a.line_periods(q.line, q.day),
+  lineAlight: (a, q) => a.line_alight(q.line, q.run, q.dep),
   lineCrowdingDetail: (a, q) => a.line_crowding_detail(q.line, q.day),
   linesPeriods: (a, q) => linesPeriods(a, q.lines, q.day),
   today: () => today(),
@@ -93,6 +95,7 @@ const QUERY_HANDLERS: QueryHandlers = {
         ? a.pick_removal_report(new Uint32Array(q.edges), new Uint8Array(q.slots ?? []), new Uint32Array(q.stations))
         : a.removal_report(new Uint32Array(q.edges), new Uint8Array(q.slots ?? []), new Uint32Array(q.parts ?? []), new Uint32Array(q.stations), q.at ?? 0xffffffff),
     ),
+  outerTrack: (a, q) => a.outer_track_report(new Uint32Array(q.edges), q.side),
   pickStations: (a, q) => {
     const e = new Uint32Array(q.edges), s = new Uint8Array(q.slots ?? []);
     const gone = a.pick_stations(e, s), partial = a.pick_partial_stations(e, s);
@@ -100,23 +103,24 @@ const QUERY_HANDLERS: QueryHandlers = {
   },
   // T-4870, T-5123: what the delete tool's click would remove, for its ghost (`TrackApi.removal_spans` / `track_removal_spans`)
   removalSpans: (_a, q) => removalSpansAnswer(q.edges, q.parts ?? [], q.stations, q.one, q.slots),
+  // T-7762: the part of each piece a delete at `at` names, or with `slot` the parts of that one track of the first piece
+  partsAt: (a, q) => Float64Array.from(q.slot === undefined ? q.edges.map((e) => a.part_at(e, ...q.at)) : a.track_parts_at(q.edges[0], q.slot, ...q.at)),
   busQuote: (a, q) => busQuoteLL(a, q.line, q.route),
-  rebuildQuote: (_a, q) => rebuildQuoteAnswer(q.edges, q.stations, q.level, q.kind, q.tracks),
+  rebuildQuote: (_a, q) => rebuildQuoteAnswer(q.edges, q.stations, q.level, q.kind),
   blueprintQuote: (a) => new Float64Array([+quoteGroundIn(), ...a.blueprint_quote()]),
   blueprintPieces: (a) => Float64Array.from(a.blueprint_piece_costs()),
   movePlanGroups: (a) => Float64Array.from(a.move_plan_groups()),
-  constructCost: (a, { target, id }) => {
-    switch (target) {
-      case "line": return Float64Array.of(+quoteGroundIn(a.line_ground(id)), ...a.line_costs(id), ...a.line_plan_info(id));
-      case "piece":
-      case "station": {
-        const edges = target === "piece" ? Uint32Array.of(id) : new Uint32Array();
-        const stations = target === "station" ? Uint32Array.of(id) : new Uint32Array();
+  constructCost: (a, { target }) => {
+    switch (target.kind) {
+      case "line": return Float64Array.of(+quoteGroundIn(a.line_ground(target.id)), ...a.line_costs(target.id), ...a.line_plan_info(target.id));
+      case "pick": {
+        const edges = Uint32Array.from(target.edges);
+        const stations = Uint32Array.from(target.stations);
         const ready = quoteGroundIn(a.selection_ground(edges, stations));
         const cost = a.construct_cost(edges, stations);
         return cost === undefined ? new Float64Array() : Float64Array.of(+ready, cost);
       }
-      case "move": return Float64Array.of(+quoteGroundIn(a.move_group_ground(id)), a.move_plan_group_cost(id));
+      case "move": return Float64Array.of(+quoteGroundIn(a.move_group_ground(target.id)), a.move_plan_group_cost(target.id));
     }
   },
   buildingQuote: (_a, q) => buildingQuoteAnswer(q.id, q.corners),
@@ -127,7 +131,8 @@ const QUERY_HANDLERS: QueryHandlers = {
 
 export async function handleQuery(msg: QueryMsg) {
   const q = msg.q;
-  if (q.what === "loopTiers" && await editWaitsBehind()) {
+  const pointer = q.what === "loopTiers" || q.what === "clickPath" || q.what === "viaPath" || q.what === "platformReach";
+  if (pointer && await editWaitsBehind()) {
     return send({ kind: "answer", seq: msg.seq, skipped: true, data: new Float64Array(0) });
   }
   const a = cs.api!;

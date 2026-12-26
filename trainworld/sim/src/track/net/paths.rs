@@ -239,12 +239,12 @@ impl Network {
         let rules = self.line_rules(l);
         let nodes: Vec<u32> = std::iter::once(self.path_nodes(path[0]).0).chain(path.iter().map(|&p| self.path_nodes(p).1)).collect();
         let fwd_stops = crate::track::runs::run_nodes(self.line_runs(l), stops, 0);
-        let own = self.line_run_stops(l);
+        let (own, stands) = (self.line_run_stops(l), self.line_stands(l));
         let turns = self.stop_reversals(&own[0], path);
-        let Some(at) = self.match_rows(&nodes, &fwd_stops, &own[0], &turns, rules, path) else { return true };
+        let Some(at) = self.match_rows(&nodes, &fwd_stops, &stands, &turns, rules, path) else { return true };
         let back = self.back_run(l).filter(|(_, b)| !b.is_empty()).and_then(|(rs, b)| {
             let rnodes: Vec<u32> = std::iter::once(self.path_nodes(b[0]).0).chain(b.iter().map(|&p| self.path_nodes(p).1)).collect();
-            let at = self.match_rows(&rnodes, &rs, &own[1], &self.stop_reversals(&own[1], &b), rules, &b)?;
+            let at = self.match_rows(&rnodes, &rs, &stands, &self.stop_reversals(&own[1], &b), rules.for_run(1), &b)?;
             Some((rs, b, at))
         });
         let back = back.as_ref().map(|(rs, b, at)| (&rs[..], &b[..], at));
@@ -265,16 +265,16 @@ impl Network {
     fn back_built(&self, l: u32, own: &[u32]) -> bool {
         self.line_runs_once(l)
             || self.line_back.get(l as usize).and_then(|b| b.as_ref()).is_some_and(|b| {
-                self.path_built(&b.path, own) && b.stops.iter().all(|&s| self.node_ok(s) && self.station_built(s))
+                !b.path.is_empty() && self.path_built(&b.path, own) && b.stops.iter().all(|&s| self.node_ok(s) && self.station_built(s))
             })
     }
 
     /// Stop places `(pos, end_of)` along `path` as path indices for line `l` run `r` (`0` forward, `1` return),
     /// using `match_rows` with run `r`'s stop rules.
     pub(crate) fn stop_places(&self, l: u32, r: u8, stops: &[u32], path: &[PathEntry]) -> Option<(Vec<usize>, Vec<usize>)> {
-        let rules = if r == 0 { self.line_rules(l) } else { self.line_rules(l).for_run(1) };
+        let rules = self.line_rules(l).for_run(r);
         let sn = self.stop_nodes_for(path, &self.line_run_stops(l)[r as usize]);
-        let (at, _) = self.match_rows(&sn.nodes, stops, &sn.own, &self.stop_turns(&sn, path), rules, &sn.arr)?;
+        let (at, _) = self.match_rows(&sn.nodes, stops, &self.line_stands(l), &self.stop_turns(&sn, path), rules, &sn.arr)?;
         let pos = at.iter().map(|&k| sn.path_from(k)).collect();
         let end_of = at.iter().map(|&k| sn.path_to(k)).collect();
         Some((pos, end_of))
@@ -296,6 +296,19 @@ impl Network {
         // T-4248: the copy of the point nearest the edge, whose pieces run on from its a end
         let x = frame::near_x(x, self.node_x[self.edge_a[e as usize] as usize]);
         geom::project(self.edge_pieces(e), x, y)
+    }
+
+    /// How far left of piece `e`'s line at its chainage `s` the point (x, y) lies, ground m looking a to b.
+    pub(crate) fn left_at(&self, e: u32, s: f64, x: f64, y: f64) -> f64 {
+        let (px, py, th) = geom::pos_at(self.edge_pieces(e), s);
+        (frame::wrap_dx(x - px) * -th.sin() + (y - py) * th.cos()) / self.k_at(py)
+    }
+
+    /// `left_at` where `s` is only near the chainage beside (x, y): one step along the line finds it, with no search.
+    pub(crate) fn left_near(&self, e: u32, s: f64, x: f64, y: f64) -> f64 {
+        let (px, py, th) = geom::pos_at(self.edge_pieces(e), s);
+        let along = (frame::wrap_dx(x - px) * th.cos() + (y - py) * th.sin()) / self.k_at(py);
+        self.left_at(e, s + along, x, y)
     }
 
     // ---------------------------------------------------------------- routing
@@ -666,7 +679,7 @@ impl Network {
         })
     }
 
-    fn cut_vertices(&self, v: &[Pi], s: f64, planned: Option<f64>, min_radius: f64, e: u32) -> Result<(NodeData, Vec<Pi>, Vec<Pi>, f64), Issue> {
+    pub(super) fn cut_vertices(&self, v: &[Pi], s: f64, planned: Option<f64>, min_radius: f64, e: u32) -> Result<(NodeData, Vec<Pi>, Vec<Pi>, f64), Issue> {
         use crate::track::lateral::q64;
         let f = self.fit(v);
         let mut s = planned.unwrap_or(s);
@@ -819,8 +832,9 @@ impl Network {
         let i = e as usize;
         let (built, off, kind, sep) = (self.edge_built[i], self.edge_off[i], self.edge_kind[i], self.edge_sep[i]);
         let (tracks, limit, ramp) = (&self.edge_recs[i], self.edge_limit[i], self.edge_ramp[i]);
-        let mut a = EdgeData { a: self.edge_a[i], b: u32::MAX, tracks: tracks.cleared_at(1), pis: p1[1..p1.len() - 1].to_vec(), built, off, kind, sep, day: self.edge_day[i], limit, ramp, bundle: self.edge_bundle[i] };
-        let mut b = EdgeData { a: u32::MAX, b: self.edge_b[i], tracks: tracks.cleared_at(0), pis: p2[1..p2.len() - 1].to_vec(), built, off, kind, sep, day: self.edge_day[i], limit, ramp, bundle: self.edge_bundle[i] };
+        let [sa, sb] = self.edge_shift[i];
+        let mut a = EdgeData { a: self.edge_a[i], b: u32::MAX, tracks: tracks.cleared_at(1), pis: p1[1..p1.len() - 1].to_vec(), built, off, kind, sep, day: self.edge_day[i], limit, ramp, bundle: self.edge_bundle[i], shift: [sa, EndShift::NONE] };
+        let mut b = EdgeData { a: u32::MAX, b: self.edge_b[i], tracks: tracks.cleared_at(0), pis: p2[1..p2.len() - 1].to_vec(), built, off, kind, sep, day: self.edge_day[i], limit, ramp, bundle: self.edge_bundle[i], shift: [EndShift::NONE, sb] };
         if let Some(bp) = nodes.iter().find(|x| x.s == q64(s)) {
             a.b = bp.node;
             b.a = bp.node;

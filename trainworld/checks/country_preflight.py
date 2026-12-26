@@ -3,9 +3,13 @@
     python checks/country_preflight.py <ISO> <dry plan.json> [--png <out.png>]
 
 <ISO>: ISO3 or ISO2 of the country; the dry plan is `world_plan.py zones --countries XX --out <dry plan.json>`'s
-(row extents are computed from the plan's units and `unit_sources`). From the maps root, with ..\\venv's Python. Reads only.
+(row extents are computed from the plan's units and `unit_sources`). From the maps root, with ..\\venv's Python. It
+changes no plan or setting; it writes the picture and two caches under data/ (pack outline boxes, the country's units).
 
 FLAG lines need a fix before the build:
+- no reach, farm share, no realm, no student figure: a setting the country lacks, which the build or solve would fill
+  with a default without a word (`missing_settings`). World Bank figures are read from the cache only; a flag says when
+  one isn't there
 - scattered: a row with parts over SCATTER_KM from all its others, so no chain of such steps reaches them from
   its main part, holding SCATTER_PEOPLE (a unit of far towns: "Unincorporated NT"; an archipelago's islands
   chain; emptier far islets are a NOTE)
@@ -33,6 +37,7 @@ import json
 import os
 import sys
 from pathlib import Path
+from unittest import mock
 
 os.environ.setdefault("OMP_NUM_THREADS", "1")
 HERE = Path(__file__).resolve().parent
@@ -47,7 +52,15 @@ from shapely import contains_xy  # noqa: E402
 from shapely.geometry import Point, shape  # noqa: E402
 from shapely.ops import transform  # noqa: E402
 
+import borders  # noqa: E402
+import build_city  # noqa: E402
+import netget  # noqa: E402
 import osm_units  # noqa: E402
+import plan_config  # noqa: E402
+import plan_sources  # noqa: E402
+import realms  # noqa: E402
+import tier0  # noqa: E402
+import work_from_home  # noqa: E402
 import world_plan as wp  # noqa: E402
 from geom import unite  # noqa: E402
 
@@ -76,6 +89,7 @@ ORIGIN_UC_KM = 3.0
 # source names piled up at one length (the file's longest) as a cut makes: at least this many, twice the next
 # shorter length, an eighth of the next longer
 CUT_MIN, CUT_RATIO, CUT_LONGER = 20, 2.0, 8.0
+FARM_MIN = 0.07  # docs/orchestrator-world.md "Farm and family workers": listed from this share of jobs
 REGISTRY = TW / "app/src/game/registry.json"
 PLAN = TW / "pipeline/world_plan.json"
 
@@ -85,29 +99,6 @@ def aeqd(g):
     c = g.centroid
     t = pyproj.Transformer.from_crs(4326, f"+proj=aeqd +lat_0={c.y} +lon_0={c.x} +datum=WGS84", always_xy=True)
     return lambda h: transform(t.transform, h)
-
-
-def units_of(iso, src):
-    """{unit id: (name, lon/lat geometry)} from the plan's unit source (geoBoundaries, NUTS3, ITL3), or {}."""
-    out = {}
-    if src.get("kind") == "geoBoundaries":
-        # every level the plan read (Malaysia's Sabah is ADM2 under an ADM3 plan), split as gb_units splits
-        pop = wp.Pop() if iso in wp.GB_SPLIT_FAR else None
-        for level in sorted(set(src.get("urls", {})) | {src["level"]}):
-            p = TW / f"data/raw/worldplan/geoboundaries/{iso}_{level}.geojson"
-            if not p.exists():
-                continue
-            for f in json.loads(p.read_text(encoding="utf-8"))["features"]:
-                uid, name, g = f["properties"]["shapeID"], f["properties"].get("shapeName"), shape(f["geometry"])
-                pieces = [wp.to_ll(q) for q in wp.far_parts(wp.to_moll(g), pop)] if pop is not None else [g]
-                for k, q in enumerate(pieces):
-                    out[uid if k == 0 else f"{uid}~{k}"] = (name, q)
-    elif src.get("kind") in ("NUTS3", "ITL3") and src.get("file"):
-        for f in json.loads((TW / src["file"]).read_text(encoding="utf-8"))["features"]:
-            pr = f["properties"]
-            k = pr.get("ITL325CD") or pr.get("NUTS_ID") or pr.get("id")
-            out[k] = (pr.get("ITL325NM") or pr.get("NAME_LATN") or pr.get("NUTS_NAME"), shape(f["geometry"]))
-    return out
 
 
 _UC = []
@@ -146,6 +137,51 @@ def replan_skip(live, plan, iso):
     return {r["id"] for r in live["metros"] if iso in (r.get("units") or {})} - {r["id"] for r in plan["metros"]}
 
 
+class NotCached(Exception):
+    pass
+
+
+def cached_figure(read, iso2):
+    """read(iso2), a World Bank reader, from its cache only: NotCached where it would ask the network."""
+    with mock.patch.object(netget, "request", side_effect=NotCached):
+        try:
+            return read(iso2)
+        except IndexError:  # the Bank's answer for a place it doesn't list (Taiwan) has no rows part
+            return None
+
+
+def missing_settings(iso2):
+    """(flags, notes) for the country's settings that a build or solve would replace with a default without a word."""
+    flags, notes = [], []
+    country = build_city.pack_country({"iso2": iso2})
+    fetch = f"isn't cached. Fix: pipeline/netget.py {iso2}, then run this again"
+    data = borders.load()
+    if country not in data["commute_reach_km"]:
+        flags.append(f"FLAG no reach: {country} has no commute_reach_km in pipeline/borders.json, so it would get "
+                     f"{data['commute_reach_default_km']:g} km. Fix: add its reach")
+    if not work_from_home.listed(iso2):
+        try:
+            farm = cached_figure(plan_config.farm_share, iso2)
+            if farm is None:
+                notes.append(f"NOTE farm share: the World Bank has none for {iso2}, which is not in vulnerable_at_home")
+            elif farm >= FARM_MIN:
+                flags.append(f"FLAG farm share: farming is {farm:.1%} of {iso2}'s jobs ({FARM_MIN:.0%} or more is listed) and "
+                             f"it has no vulnerable_at_home in pipeline/borders.json. Fix: add it")
+        except NotCached:
+            flags.append(f"FLAG farm share: {iso2} has no vulnerable_at_home in pipeline/borders.json, and its farm share "
+                         f"of jobs {fetch}")
+    _, whole, split = realms.load_list(realms.LIST.read_bytes())
+    if country not in whole and country not in split:
+        flags.append(f"FLAG no realm: {country} is in no realm of realms.json. Fix: add it to one")
+    try:
+        if cached_figure(tier0.tertiary_share, iso2) in (None, (None, None)):
+            flags.append(f"FLAG no student figure: neither the World Bank nor country_rules.NATIONAL_TERTIARY has one for "
+                         f"{iso2}, so every zone with a campus would park. Fix: a national count in NATIONAL_TERTIARY")
+    except NotCached:
+        flags.append(f"FLAG no student figure: {iso2} has none in country_rules.NATIONAL_TERTIARY, and the World Bank's {fetch}")
+    return flags, notes
+
+
 def main(argv):
     if len(argv) < 2 or argv[0] in ("-h", "--help"):
         print(__doc__)
@@ -159,15 +195,17 @@ def main(argv):
     if not rows:
         print(f"{iso}: no rows hold its units in {planp}")
         return 2
-    iso2 = next((r["iso2"] for r in rows if r.get("iso2")), None)
+    # its own rows first: a neighbour's row can hold its units as guests
+    iso2 = next((r["iso2"] for r in sorted(rows, key=lambda r: iso not in r["countries"][:1]) if r.get("iso2")), None)
     zones = [r for r in rows if r.get("kind") == "zone"]
     live = json.loads(PLAN.read_text(encoding="utf-8"))
     sources = plan.get("unit_sources") or live["unit_sources"]
     geom = osm_units.row_extents(rows, sources, skip=replan_skip(live, plan, iso))
     print(f"country_preflight {iso} {planp}: {len(rows)} rows ({len(zones)} zones), {len(geom)} with extents")
-    flags, notes, red, circles = [], [], set(), []
+    flags, notes = missing_settings(iso2)
+    red, circles = set(), []
     src = sources.get(iso, {})
-    units = units_of(iso, src)
+    units = plan_sources.drawn_units(iso, src)
     pop = wp.Pop()
 
     # scattered rows

@@ -1,6 +1,7 @@
 // Edits: `apply` and its helpers (T-2374).
 
 import { specOf, TRACK_SPECS } from "../game/trackKinds";
+import { TRAIN_TYPES } from "../game/trackSpecs";
 import { TrackApi } from "../wasm/track/sim"; // the track model only (T-051)
 import { isCity } from "../game/cities";
 import { headwaysFor, NEW_LINE } from "../game/newLine";
@@ -21,7 +22,7 @@ import { cityFares, goneLineFares, setLineFare } from "./clockFares";
 import { stateRows } from "./clockMain";
 import { settleOwedNow } from "./clockFollowUp";
 import { gameNow, renumberLineDays } from "./clockMoney";
-import { cs, freezeCheckpoint, loanOp, send, TRAM_MAX_CARS, TRAM_NEW_CARS } from "./clockState";
+import { cs, freezeCheckpoint, loanOp, send } from "./clockState";
 import { EDGE_COL, EDGE_INFO_STRIDE } from "./infoRows";
 import { TRAITS } from "./editTraits";
 
@@ -95,7 +96,7 @@ function withClickTier(a: TrackApi, out: Applied): Applied {
 const refusedAs = (r: number, why: () => string[]): Applied => (r === 0 ? { r } : { r, why: why() });
 const dropWhy = () => ["DropStop"];
 
-/** T-3321, T-5439: a picked blueprint change (level, type, track count) and why the pieces it left out stayed, for
+/** T-5439: a picked blueprint change (level, type) and why the pieces it left out stayed, for
  * the notice (`sayPicked` in game/blueprintPick.ts). */
 function pickChanged(a: TrackApi, r: number): Applied {
   const skipped = a.last_skipped();
@@ -162,8 +163,8 @@ export function savedLineRecords(ids: Map<string, string> | null, fares: SaveHea
 
 /** T-4764: a panic recovery reopens a copy that numbers lines densely, so a game with a deleted line has new ids after it.
  * The records kept by line id are taken to the lines the copy has, under its numbering (`ids`: old id to new), as a load of
- * a save would give them: a record of a line the copy lacks goes, so a new line that takes its id starts clean. Always run,
- * also when no id moves, for that. */
+ * a save would give them: a record of a line the copy lacks goes, since the reopened model numbers new lines from the copy's
+ * last. Always run, also when no id moves, for that. */
 export function renumberLineRecords(ids: Map<string, string>) {
   const { lines, ...rest } = cs.fares;
   // a line deleted since the copy was taken has its multiple in `goneLineFares` (for an undo); the copy has the line again
@@ -179,15 +180,11 @@ export function renumberLineRecords(ids: Map<string, string>) {
   cs.hiddenLines = new Set([...cs.hiddenLines].flatMap((id) => ids.get(id) ?? []));
 }
 
-/** T-3319: a new line takes no shape left by a deleted line whose id it reuses; a copy takes its source's. */
-export function newLineShape(op: EditOp, line: number) {
-  if (op.op !== "addLine" && op.op !== "addBusLine" && op.op !== "addFerryLine" && op.op !== "copyLine") return;
-  const id = String(line), from = op.op === "copyLine" ? cs.lineShapes.get(String(op.line)) : undefined;
-  // T-3420: a new line or a copy is shown, whatever a deleted line of its id was
-  if (cs.hiddenLines.delete(id)) send({ kind: "hiddenLines", lines: [...cs.hiddenLines] });
-  if (from === cs.lineShapes.get(id)) return;
-  if (from) cs.lineShapes.set(id, from);
-  else cs.lineShapes.delete(id);
+/** T-3319: line `copy` takes the shape of the line it was copied from. */
+export function copyLineShape(from: number, copy: number) {
+  const shape = cs.lineShapes.get(String(from));
+  if (!shape) return;
+  cs.lineShapes.set(String(copy), shape);
   send({ kind: "lineShapes", shapes: Object.fromEntries(cs.lineShapes) });
 }
 
@@ -269,8 +266,6 @@ function applyInner(op: EditOp): Applied {
       return pickChanged(a, a.set_edges_level(new Uint32Array(op.edges), op.level));
     case "edgesKind":
       return pickChanged(a, a.set_edges_kind(new Uint32Array(op.edges), op.kind));
-    case "edgesTracks":
-      return pickChanged(a, a.set_edges_tracks(new Uint32Array(op.edges), op.tracks));
     case "rebuild": {
       const r = a.rebuild_pieces(...rebuildArgs(op));
       return { r, skipped: a.last_skipped() };
@@ -310,6 +305,7 @@ function applyInner(op: EditOp): Applied {
     case "oneWays":
       return { r: a.set_edges_oneway(new Uint32Array(op.edges), new Uint8Array(op.dirs)) };
     case "deleteTracks":
+      if ("side" in op) return { r: a.remove_outer_track(new Uint32Array(op.edges), op.side) };
       return {
         r: op.take
           ? a.delete_pick(new Uint32Array(op.edges), new Uint8Array(op.slots), new Uint32Array(0))
@@ -390,7 +386,9 @@ function applyInner(op: EditOp): Applied {
     case "busHand":
       return { r: a.set_bus_hand(op.line) };
     case "busHandStop":
-      return { r: op.exact && op.on ? a.set_bus_stop_exact(op.line, op.x, op.y) : a.set_bus_stop(op.line, op.x, op.y, op.on) };
+      if (op.on && op.exact) return { r: a.set_bus_stop_exact(op.line, op.x, op.y) };
+      if (op.on && op.station !== undefined) return { r: a.set_bus_stop_at(op.line, op.x, op.y, op.station) };
+      return { r: a.set_bus_stop(op.line, op.x, op.y, op.on) };
     case "addFerryLine": {
       const ports = addPorts(a, op.ports);
       if (!ports) return { r: 1 };
@@ -409,11 +407,10 @@ function applyInner(op: EditOp): Applied {
       return { r: a.set_ferry_boat(op.line, op.boat) };
     case "addLine": {
       const id = a.new_line_id();
-      const { trains: [h, m, l], dwellS, turnaroundS } = NEW_LINE.train;
-      // T-2926: a line on tram track starts with the tram's dwell and turnaround and 2 cars
+      const [h, m, l] = NEW_LINE.train.trains;
       const tram = a.stops_tram(new Uint32Array(op.stops)); // T-3889: any tram stop
-      const [tramDwell, tramTurn] = tram ? TrackApi.kind_defaults(3) : [dwellS, turnaroundS];
-      const r = joinAfter(a, a.set_line_with_trains(id, new Uint32Array(op.stops), h, m, l, tramDwell, tramTurn, tram ? TRAM_NEW_CARS : cs.newLineCars, hexInt(op.colour), op.name || a.next_line_name()));
+      const type = tram ? TRAIN_TYPES.tram : TRAIN_TYPES.train;
+      const r = joinAfter(a, a.set_line_with_trains(id, new Uint32Array(op.stops), h, m, l, type.dwellS, type.turnaroundS, type.newCars ?? cs.newLineCars, hexInt(op.colour), op.name || a.next_line_name()));
       if (r !== 0) return { r, line: id };
       // T-1899: a line started on high-speed track (a track's New line) runs high-speed trains
       let charge = a.last_charge(), trainCharge = a.last_train_charge();
@@ -564,6 +561,8 @@ function applyInner(op: EditOp): Applied {
       return { r: a.set_line_daily_mode(op.line, op.on) };
     case "setDailyCount":
       return { r: a.set_line_daily_count(op.line, op.count, !!op.weekend) };
+    case "stepDailyCount":
+      return { r: a.step_line_daily_count(op.line, op.by, !!op.weekend) };
     case "addDailyTrain":
       return { r: a.add_daily_train(op.line, op.run, op.sec, !!op.weekend) };
     case "removeDailyTrain":
@@ -587,7 +586,7 @@ function applyInner(op: EditOp): Applied {
       return { r: a.remove_line(op.line) };
     case "lineCars": {
       const tram = a.line_tram(op.line);
-      const cars = Math.max(0, Math.min(tram ? TRAM_MAX_CARS : 255, Math.round(op.cars)));
+      const cars = Math.max(0, Math.min(tram ? TRAIN_TYPES.tram.maxCars : 255, Math.round(op.cars)));
       const r = a.set_line_cars(op.line, cars);
       if (r === 0 && !tram) cs.newLineCars = cars;
       return { r };
@@ -709,7 +708,7 @@ export function paidFor(op: EditOp): PaidFor | undefined {
     case "joinStation": nodes.push(op.node, op.to); break;
     case "flying": case "stationTracks": case "stationWay": case "platformEdges": case "upgradeLegacyStation": case "stationProps": case "moveNode": nodes.push(op.node); break;
     case "edgePis": edges.push(op.edge); break;
-    case "edgesLevel": case "edgesKind": case "edgesTracks": case "addTrack": edges.push(...op.edges); break;
+    case "edgesLevel": case "edgesKind": case "addTrack": edges.push(...op.edges); break;
     case "rebuild": edges.push(...op.edges); nodes.push(...op.stations); break;
   }
   if (nodes.length) paid.nodes = nodes;
@@ -743,7 +742,6 @@ function stepPastedNames(a: TrackApi, pasted: number[]) {
     const name = names.has(nm) ? cloneName(nm, names) : nm;
     const taken = symbols.has(sym.toLowerCase()), symbol = taken ? cloneSymbol(sym, symbols) : a.line_symbol(id);
     if (taken) cs.madeSymbols.set(String(id), symbol);
-    else cs.madeSymbols.delete(String(id)); // a deleted line's, whose id this one took
     names.add(name);
     symbols.add((symbol || letterOf(name)).toLowerCase());
     if (name === nm && symbol === a.line_symbol(id)) continue;
@@ -775,15 +773,13 @@ export function buildingQuoteAnswer(id: number | null, corners: number[]): Float
   return new Float64Array([...q, ...Array.from(kinds, (c) => c.charCodeAt(0))]);
 }
 
-export function rebuildArgs({ edges, stations, level, kind, tracks }: {
-  edges: number[]; stations: number[]; level: number | null; kind: number; tracks: number;
-}) {
-  return [new Uint32Array(edges), new Uint32Array(stations), level ?? 99, kind, tracks] as const;
+export function rebuildArgs({ edges, stations, level, kind }: { edges: number[]; stations: number[]; level: number | null; kind: number }) {
+  return [new Uint32Array(edges), new Uint32Array(stations), level ?? 99, kind] as const;
 }
 
 /** The quote and its length prefix, refusal codes, then edge looks and their length suffix. */
-export function rebuildQuoteAnswer(edges: number[], stations: number[], level: number | null, kind: number, tracks: number): Float64Array {
-  const q = cs.api!.rebuild_quote(...rebuildArgs({ edges, stations, level, kind, tracks }));
+export function rebuildQuoteAnswer(edges: number[], stations: number[], level: number | null, kind: number): Float64Array {
+  const q = cs.api!.rebuild_quote(...rebuildArgs({ edges, stations, level, kind }));
   const kinds = cs.api!.issue_kinds();
   const looks = cs.api!.rebuild_quote_looks();
   const out = new Float64Array(2 + q.length + kinds.length + looks.length);

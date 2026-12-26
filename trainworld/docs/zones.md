@@ -40,8 +40,8 @@ One unit per zone, so zone lines are lines that every national dataset already u
 under 100,000 people joins the neighbouring non-city zone it travels with most (below). A
 unit belongs to a city zone (and so is not a non-city zone) when that city's pack lists it.
 
-**Guests** (Anita, 2026-12-22, T-7495). A country of under 100,000 people is no zone of its own: it is a guest in
-the zone beside it, city or not. Monaco is in Nice, Liechtenstein in St. Gallen, Gibraltar in Cádiz, San Marino in
+**Guests** (Anita, 2026-12-22, T-7495). A country of under 100,000 people with a land neighbour is no zone of its own: it is a guest in
+the zone beside it, city or not (one with no land neighbour is a zone of its own). Monaco is in Nice, Liechtenstein in St. Gallen, Gibraltar in Cádiz, San Marino in
 Ravenna and Andorra in Lleida. The zone's outline takes in the guest's land, the guest's published people and jobs
 (`pipeline/guests.csv`) lie on exactly that land, and the host's own cells get what they would without it.
 Everything else (rates, commute reach, borders, money, the zone's name) treats the land as the host's. To add one:
@@ -196,7 +196,7 @@ biggest first; Mansoura takes Sinbillawin), else the piece with fewer people goe
 one piece (after the packs are cut out and after the corridor split below, `mend_zones`) sends each smaller piece whole to the zone it touches longest that stays
 within the cap, else makes it a zone of its own. `checks/split_zones.py` lists what is left, in the built rows.
 A replan of the metros keeps zone rows as
-they are. Countryside zones use the zone curve (section 4) and global sources only, unless their
+they are. Countryside zones use their country's commute reach (section 4) and global sources only, unless their
 country's zone rule names its module (the US, below; China's zones take the `china` module, so their
 people are the 2020 census by township, scaled to the newest published totals (`china_totals.csv`, T-4044), as its metros', T-1185). Which countries are covered, and with how many zones:
 docs/data-register.md.
@@ -404,9 +404,8 @@ over every job in reach, in its own zone or another, so moving a zone line moves
 
 - **Within one pack** a pair uses the pack's own decay table and border factor, exactly as the pack
   does at runtime (with thin country's 4 km blocks too, docs/demand-kernel.md 1, T-852). Across
-  packs a block stands at the middle of its four squares. Every pack the solve balances takes the
-  its country's reach as a curve with no flat near end (T-1091's flat end is only for a pack in a
-  country with no reach) and ships it in its gravity block; a fixed neighbour keeps its own.
+  packs a block stands at the middle of its four squares. Every pack the solve balances takes
+  its country's reach as a curve with no flat near end and ships it in its gravity block; a fixed neighbour keeps its own.
 - **Across packs** a pair uses the great-circle distance between the two gravity zones' centres,
   cut at 150 km (beyond it the decay is under a thousandth of a 10 km pair's, and LODES's long
   links are mostly head-office addresses, notes/T-268.md), and a **border factor per region pair**:
@@ -418,9 +417,7 @@ over every job in reach, in its own zone or another, so moving a zone line moves
   commute taper** (`--taper-km L` or `borders.json` `domestic_taper_km`, off at 0 by default until
   fitted; US and `domestic_taper_off` always off) lifts domestic pack-line pairs near the line by
   `base + (1 - base) * exp(-(d_g + d_h) / L)`, where `d_g` and `d_h` are each zone's distance to the
-  other pack's nearest zone. Each solved pack records `taper_km` in `gravity.joint`. T-171 found the
-  factor should stay as fitted per pack rather than become one global value; this keeps every
-  pack's own fit for the pairs it was fitted on. National borders take a factor per country pair
+  other pack's nearest zone. Each solved pack records `taper_km` in `gravity.joint`. National borders take a factor per country pair
   (US-Canada 0.05 for now, judgement from Windsor-Detroit's few thousand cross-border commuters
   against a gravity that would send several times more; fitted when a zone pair across the border
   is built). A sandbox's border multiplier scales a pair's commutes by the ratio it scales the long trips by, held
@@ -496,14 +493,11 @@ over every job in reach, in its own zone or another, so moving a zone line moves
   A solve region in `intercity.SOLVE_ALONE` (Xinjiang, T-998) holds no neighbours: its commutes
   with them come from their solves. `intercity.py` refuses one solve over 400,000 zones (about six Japans).
 
-**Fitting and checking.** The curve and the factors are each pack's fitted values, so nothing new
-is fitted for commutes between zones in the US. LODES OD 2023 is the check, not an input: commuters
+**Checking.** Nothing is fitted per pack: the curve is the country's commute reach (`borders.json`). LODES OD 2023 is the check, not an input: commuters
 between each pair of zones against LODES's jobs between the same counties (the table in
 notes/T-268.md: Baltimore - Washington 414k, Boston - Providence 222k, New Haven - New York 134k,
-Hartford - New Haven 129k ...), aiming for the right order, not a fit. Other countries fit the
-curve and their border factors on their census commuting flows (Canada's census commuting flows by
-census subdivision, England and Wales WU01EW, Japan's census commuting tables) when their first
-zone pair is built.
+Hartford - New Haven 129k ...), aiming for the right order, not a fit. Every country's
+figures are read on the fit board (docs/world-run.md "Commute fit board").
 
 **At runtime** (the regional layer, `intercity.rs`). Commute pairs are built only between zones a
 station serves, as the market's pairs are. Each period carries C(h, w) x the share of trips to work
@@ -579,9 +573,8 @@ from both sides, so the everyday draw does not stop at the line.
 
 Every zone is a place of one world market (T-377; the rule in [regional.md](regional.md) 5.1):
 
-- **Normalisers over the world field** (T-375), never over the zone list: a share of every zone's
-  trips goes to places with no zone, and adding a zone moves only the trips that went to where it
-  now is. Each zone's own pack carries its 6 km zones' two normalisers (ground and tail), so a new
+- **Normalisers over the world field** (T-375), never over the zone list: adding a zone leaves
+  trips between existing zones unchanged. Each zone's own pack carries its 6 km zones' two normalisers (ground and tail), so a new
   zone needs only its own pack and the market rows rebuilt (`pipeline/market_zones.py`, seconds).
 - **The trip rate, the onset and the curve** from NHTS 2017 for the ground; the long-haul tail,
   income and border factors fitted in T-376.
@@ -632,14 +625,15 @@ the game has built there. A game started on the map (no start zone) shows every 
 no station or track [T-1133], so the player sees where a game can start; its first station or track
 ends that, leaving the realms the rule above shows (that "all shown" is not the player showing them).
 What is not shown is one shade over the whole world, land and water
-alike, with the shown realms' zones cut out along their coarse outlines (`packs/outlines/<realm>.json`,
-fetched per shown realm [T-984], with `packs/outlines.json` as fallback or when many realms open at once; the
-sea off each coast included, "Sea off the coast" above; shared borders cancel and gaps the zones enclose stay in the cut), so its edge follows the zone
-outlines and two hidden realms meeting have no edge (`inactive` in `game/shadeTable.ts`: 11% of the
+alike, left out over the clear shapes stored with the coarse outlines (`shapes` in `packs/outlines/<realm>.json`,
+fetched per shown realm [T-984], with `packs/outlines.json` as fallback or when many realms open at once; [T-5907]):
+each realm's zones as one, the sea off each coast included ("Sea off the coast" above), its holes filled and grown
+50 m into the realms next to it but not into the sea, and the dead space that realms enclose between them, clear once all of those are shown. So its edge follows
+the zone outlines, two hidden realms meeting have no edge, and a hidden realm inside shown ones is still shaded (`inactive` in `game/shadeTable.ts`: 11% of the
 outside shade's colour, 22.5% black in the dark theme, drawn over the outside shade: half way from
-the outside shade alone to the double shade it was). The cut is made in a worker (T-1026): when the
+the outside shade alone to the double shade it was). When the
 shown realms change, the circles and cities change at once and the shade keeps its old shape until
-the new one arrives, swapped in one frame. Each hidden
+the new shapes' triangles are ready, swapped in one frame. Each hidden
 realm has a circle at the centre of its zone nearest the mean of its zones' centres, and with the
 select tool its land has a hover naming it with "Click to load" [T-1151] (checked against registry zone boxes
 when the hidden realm's outline has not been fetched yet). Its zones are
@@ -736,7 +730,7 @@ is known without its files (T-302, T-400):
   leaves its buses at the top speed (track-and-service.md 6.7).
 - **Outlines**: one source and line layer hold the outlines of the zones whose boxes meet the view,
   fetched as the view comes near them at zoom 5 to 10.5 (they fade out at 10.5); a zone's footprint
-  and outside shade are built when it is focused or near the view.
+  is read when it is focused or near the view, its clear shape made when it is focused.
 - **Place lists**: a first search or the station tool fetches those of the zones whose boxes lie
   within 30 km of the view's centre (else the nearest zone's); a search of three or more letters with
   fewer than five results fetches the next four nearest zones' lists, until it has enough or all are

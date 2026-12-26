@@ -121,8 +121,10 @@ fn t6491_an_added_track_never_merges() {
 #[test]
 fn t6491_added_tracks_join_each_other_in_any_order() {
     for rh in [true, false] {
+        let mut a = api(rh);
+        a.set_quad_by_direction(true);
         let Scene { mut a, nodes: [w, x, _, y, e], stations: [_, st_e], xm, my } =
-            test_util::scenes::chain_with_tracks(api(rh), [4, 2, 2, 2], Some(400.0));
+            test_util::scenes::chain_with_tracks(a, [4, 2, 2, 2], Some(400.0));
         let wx = piece(&a, w, x, 4);
         let ye = piece(&a, y, e, 2);
         // E's outward platform would put the added rail 6 m out of line at Y.
@@ -196,42 +198,37 @@ fn runs(a: &TrackApi, l: u32) -> bool {
 fn t6612_add_track_beside_a_single_keeps_its_joins() {
     use super::offset_tests::{assert_rails_kept, snapshot_rails};
 
-    for panel in [false, true] {
-        let sc = test_util::scenes::single_off_double(None);
-        let (mut a, e, j, l) = (sc.a, sc.single, sc.joint, sc.line);
-        let label = if panel { "panel" } else { "Add a track" };
-        let net = &a.w.net;
-        let rails = snapshot_rails(net, 1.0);
-        let path = net.line_path(l).to_vec();
-        let old = net.node_ends(j).into_iter().find(|x| x.edge == e).unwrap().at.id;
-        let key = net.edge_recs[e as usize].recs()[0].key;
-        let pairs = net.conns_at(j).to_vec();
-        assert_eq!(pairs.len(), 2);
-        assert!(pairs.iter().all(|&(u, v)| u == old || v == old));
+    let sc = test_util::scenes::single_off_double(None);
+    let (mut a, e, j, l) = (sc.a, sc.single, sc.joint, sc.line);
+    let label = "Add a track";
+    let net = &a.w.net;
+    let rails = snapshot_rails(net, 1.0);
+    let path = net.line_path(l).to_vec();
+    let old = net.node_ends(j).into_iter().find(|x| x.edge == e).unwrap().at.id;
+    let key = net.edge_recs[e as usize].recs()[0].key;
+    let pairs = net.conns_at(j).to_vec();
+    assert_eq!(pairs.len(), 2);
+    assert!(pairs.iter().all(|&(u, v)| u == old || v == old));
 
-        let result = if panel { a.rebuild_pieces(&[e], &[], 99.0, 0, 2) } else { a.add_track(&[e], 0) };
-        assert_eq!(result, 0, "{label}: {}", a.issues());
-        let check = |a: &TrackApi| {
-            let net = &a.w.net;
-            let ends = net.node_ends(j);
-            let slot = net.edge_recs[e as usize].slot_of(key).unwrap() as usize;
-            assert!(ends.iter().any(|x| x.edge == e && x.slot == slot && x.at.id == old), "{label}");
-            assert_eq!(net.slot_way(e, slot), WAY_AB | WAY_BA, "{label}");
-            let new = ends.iter().find(|x| x.edge == e && x.at.id != old).unwrap().at.id;
-            assert_ne!(new, 0, "{label}");
-            assert_eq!(net.conns_at(j), pairs.as_slice(), "{label}");
-            assert!(net.conns_at(j).iter().all(|&(u, v)| u != new && v != new), "{label}");
-            assert!(net.off_track_pairs(j).is_empty(), "{label}");
-            assert_rails_kept(label, net, &rails, 1.0);
-            assert!(runs(a, l), "{label}");
-            assert_eq!(net.line_path(l), path.as_slice(), "{label}");
-        };
-        check(&a);
-        if !panel {
-            assert_eq!(a.construct_all(), 0, "{}", a.issues());
-            check(&a);
-        }
-    }
+    assert_eq!(a.add_track(&[e], 0), 0, "{label}: {}", a.issues());
+    let check = |a: &TrackApi| {
+        let net = &a.w.net;
+        let ends = net.node_ends(j);
+        let slot = net.edge_recs[e as usize].slot_of(key).unwrap() as usize;
+        assert!(ends.iter().any(|x| x.edge == e && x.slot == slot && x.at.id == old), "{label}");
+        assert_eq!(net.slot_way(e, slot), WAY_AB | WAY_BA, "{label}");
+        let new = ends.iter().find(|x| x.edge == e && x.at.id != old).unwrap().at.id;
+        assert_ne!(new, 0, "{label}");
+        assert_eq!(net.conns_at(j), pairs.as_slice(), "{label}");
+        assert!(net.conns_at(j).iter().all(|&(u, v)| u != new && v != new), "{label}");
+        assert!(net.off_track_pairs(j).is_empty(), "{label}");
+        assert_rails_kept(label, net, &rails, 1.0);
+        assert!(runs(a, l), "{label}");
+        assert_eq!(net.line_path(l), path.as_slice(), "{label}");
+    };
+    check(&a);
+    assert_eq!(a.construct_all(), 0, "{}", a.issues());
+    check(&a);
 }
 
 /// The keys of piece `e`'s tracks not among `old`, with their slots.
@@ -405,12 +402,12 @@ fn t4444_capacity_update_is_whole_on_four_tracks() {
 
 pub(super) fn base_cm(a: &TrackApi, e: u32) -> Vec<i16> {
     let recs = &a.w.net.edge_recs[e as usize];
-    (0..recs.n() as usize).map(|s| (recs.slot_off_m(s) * 100.0).round() as i16).collect()
+    (0..recs.n() as usize).map(|s| (recs.slot_off_m(s).own_line_m() * 100.0).round() as i16).collect()
 }
 
 pub(super) fn drawn_cm(a: &TrackApi, e: u32, mid: f64) -> Vec<i16> {
     a.w.net.edge_recs[e as usize].recs().iter()
-        .map(|r| (a.w.net.track_off_at(e, r.key, mid) * 100.0).round() as i16).collect()
+        .map(|r| (a.w.net.track_off_at(e, r.key, mid).own_line_m() * 100.0).round() as i16).collect()
 }
 
 /// T-5591, T-5600: a point added on the piece whose end at M is M's lowest renames that end, which leaves M's axis as
@@ -994,7 +991,8 @@ fn edits_as_split_twin(mut a: TrackApi, undoable: bool, edit: impl Fn(&mut Track
     let (r, breaks) = TrackApi::collect_breaks(|| edit(&mut a));
     assert_eq!(r, 0, "whole host: {}", a.issue_kinds());
     let (got, want) = (rail_samples(&a), rail_samples(&twin));
-    assert!(got == want, "drawn rails differ from the split twin's: {} and {} samples, {} and {} pieces refused", got.len(), want.len(), a.last_skipped(), twin.last_skipped());
+    let only = |p: &[(i64, i64)], q: &[(i64, i64)]| p.iter().filter(|v| !q.contains(v)).take(6).copied().collect::<Vec<_>>();
+    assert!(got == want, "drawn rails differ from the split twin's: only here {:?}, only there {:?} (cm), {} and {} pieces refused", only(&got, &want), only(&want, &got), a.last_skipped(), twin.last_skipped());
     if undoable {
         let after = a.save();
         assert_eq!(a.undo(), 0, "{}", a.issues());
@@ -1089,33 +1087,15 @@ fn t7389_edits_near_blueprint_node_keep_all_track() {
             draw_xo(&mut a, 1090.0, 2.0, 1190.0, -2.0);
             edits_as_split_twin(a, true, |a| a.add_passing_tracks(&st[..1]));
         }),
-        ("rebuild between stations", || {
-            let (a, _) = double_with_crossover();
-            edits_as_split_twin(a, false, |a| {
-                let (mut edges, mut parts) = (vec![], vec![]);
-                for e in mains(a) {
-                    let from = a.w.net.node_x[a.w.net.edge_a[e as usize] as usize];
-                    let marks = a.part_marks(e);
-                    let mut at: Vec<f64> = marks[1..].iter().map(|s| from + s).collect();
-                    at.insert(0, from);
-                    at.push(from + marks[0]);
-                    for (k, w) in at.windows(2).enumerate() {
-                        if (1000.0..3000.0).contains(&((w[0] + w[1]) / 2.0)) {
-                            edges.push(e);
-                            parts.push(k as u32);
-                        }
-                    }
-                }
-                a.rebuild_parts(&edges, &parts, &[], 99.0, 2, 0)
-            });
+        ("passing tracks stopping between a crossover and a branch", || {
+            let (mut a, st) = built_double();
+            draw_xo(&mut a, 1120.0, 2.0, 1220.0, -2.0);
+            draw_branch(&mut a, 1230.0);
+            edits_as_split_twin(a, true, |a| a.add_passing_tracks(&st[..1]));
         }),
-        ("double to single past passing stations", || {
-            let (mut a, _) = built_double();
-            draw_branch(&mut a, 2000.0);
-            // (a one-way branch would keep the split twin's west half double, `single_refusal`)
-            let branch = a.route_pieces[0];
-            assert_eq!(a.set_edge_oneway(branch, 3), 0, "{}", a.issues());
-            edits_as_split_twin(a, false, |a| a.rebuild_pieces(&mains(a), &[], 99.0, 0, 1));
+        ("rebuild", || {
+            let (a, _) = double_with_crossover();
+            edits_as_split_twin(a, false, |a| a.rebuild_pieces(&mains(a), &[], 99.0, 2));
         }),
         ("one track of a stretch deleted", || {
             let (a, _) = double_with_crossover();

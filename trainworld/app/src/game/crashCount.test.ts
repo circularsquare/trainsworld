@@ -124,25 +124,58 @@ eq(loading.loadFailureReport.value, "page died last time, out of memory", "loadF
 eq(sent.length, 2, "load report sent");
 eq(sent[1].line, "page died last time, out of memory", "crashCount sends English report");
 
-// 3. T-7628: the graphics line says where and whether it happened before; a page lost and then refused sends one line.
-eq(crash.graphicsLine("refused", "menu", false), "graphics context refused (menu, first)", "refused, first");
-eq(crash.graphicsLine("refused", "game", true), "graphics context refused (game, again)", "refused, again");
-eq(crash.graphicsLine("lost", "menu", true), "graphics context lost (menu, again)", "lost, again");
-eq(crash.graphicsLine("lost", "game", false), "graphics context lost (game, first)", "lost, first");
+// 3. T-7628: the graphics line says where and on which step; a page lost and then refused sends one line.
+const lighter = await import("./lighter");
+eq(crash.graphicsLine("refused", "menu"), "graphics context refused (menu, step 0)", "refused, no step");
+localStorage.setItem("anitabuilder-lighter", JSON.stringify({ a: { step: 1 } }));
+lighter.openAs("a");
+eq(crash.graphicsLine("lost", "recalculating"), "graphics context lost (recalculating, step 1)", "lost, on a step");
+lighter.openAs();
 const listeners: Record<string, () => void> = {};
 loading.watchGraphics({ addEventListener: (k: string, f: () => void) => { listeners[k] = f; } } as unknown as HTMLCanvasElement);
-Object.assign(globalThis, { window: { setTimeout: () => 1 } });
+const screen = { setTimeout: () => 1, devicePixelRatio: 2 };
+Object.assign(globalThis, { window: screen });
+const record = () => JSON.parse(localStorage.getItem("tw-graphics-refused")!);
+const gl = { RENDERER: 1, isContextLost: () => false, getExtension: () => null, getParameter: () => "a card" } as unknown as WebGL2RenderingContext;
+const graphics = await import("../map/graphicsInfo");
+graphics.noteRenderer(gl);
+graphics.noteRatio();
 loading.choosing.value = true;
 listeners.webglcontextlost();
 loading.choosing.value = false;
 loading.graphicsLost.value = true;
 eq(sent.length, 3, "graphics report sent");
-eq(sent[2].line, "graphics context lost (menu, first)", "the place is the loss's, not the later pick's");
-eq(localStorage.getItem("tw-graphics-refused"), null, "a loss alone is not remembered");
+eq(sent[2].line, "graphics context lost (menu, step 0)", "the place is the loss's, not the later pick's");
+const kept = record();
+eq(`${kept.card}, ${kept.ratio}`, "a card, 2", "the card and the ratio are kept");
+assert(/^\d+ s after the page started, menu; 1 canvases in 0 ms; a card, ratio 2$/.test(kept.line), `the line kept: ${kept.line}`);
 loading.graphicsLost.value = false;
 loading.graphicsGone.value = true;
 eq(sent.length, 3, "lost and then refused is one line");
-eq(localStorage.getItem("tw-graphics-refused"), JSON.stringify({ build: sent[2].v, refused: true }), "a refusal is remembered under this build");
+Object.assign(document, { createElement: () => ({ getContext: () => null }), querySelector: () => null });
+assert(graphics.graphicsReport().startsWith("no context, before: a card, ratio 2;"), `a refused start names the last card and ratio: ${graphics.graphicsReport()}`);
+
+// 4. T-7759: a save on a step is drawn at ratio 1, never sharper than the screen.
+lighter.openAs("a");
+eq(graphics.cappedPixelRatio(), 1, "at ratio 1 on a sharp screen");
+screen.devicePixelRatio = 0.8;
+eq(graphics.cappedPixelRatio(), 0.8, "never sharper than the screen");
+lighter.openAs();
+eq(graphics.cappedPixelRatio(), null, "no step: the screen's own ratio");
+
+loading.graphicsGone.value = false;
+listeners.webglcontextrestored(); // the loss above
+loading.gameLoadSeq.value = 1;
+loading.finalFiguresIn();
+let calculating = true;
+loading.onGraphicsLoss(() => "", () => calculating);
+listeners.webglcontextlost();
+eq(loading.graphicsLossPlace(), "recalculating", "trips calculated again after the first figures");
+listeners.webglcontextrestored();
+calculating = false;
+listeners.webglcontextlost();
+eq(loading.graphicsLossPlace(), "game", "nothing calculating");
+listeners.webglcontextrestored();
 
 globalThis.setInterval = origSetInterval;
 globalThis.performance = origPerf;

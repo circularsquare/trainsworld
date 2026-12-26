@@ -32,7 +32,7 @@ import { BAY_STRIDE } from "./map/terminalBays";
 import { hot, onHot } from "./map/hovered";
 import { cancelLink, linkHolds, linkPicked, linkTarget, linking } from "./game/links";
 import { ACTION_KEYS, DEMAND_KEY, levelBumpOfKeyCode, levelOfKeyCode, pickTool, TAB_KEYS, TOOL_KEYS, MAP_KEYS } from "./ui/toolKeys";
-import { addAllPassedSelected, constructBlueprints, newLineKey, toggleEditStopsSelected } from "./game/lineActions";
+import { addAllPassedSelected, constructBlueprints, constructPick, newLineKey, toggleEditStopsSelected } from "./game/lineActions";
 import { hideUiKey } from "./ui/hideUi";
 import { helpKey } from "./ui/HelpPanel";
 import { followCapsLock, keyIsTheirs, releaseSelectsAfterMousePick } from "./game/keys";
@@ -64,12 +64,13 @@ import { startRealStations } from "./map/realStations";
 import { startCityBoundaries } from "./map/cityBoundaries";
 import { startZoneLoading } from "./map/zoneLoading";
 import { startRealmOverlay } from "./map/realmOverlay";
+import { startShade } from "./map/shadeLayer";
 import { openedZones } from "./game/openedZones";
 import { startZoneFocus } from "./map/zoneFocus";
 import { StationLabels } from "./map/stationLabels";
 import { phaseAt, profileV, stationIndexOf, tripAt } from "./map/networkEval";
 import { cityOverview } from "./map/intercityView";
-import { Overlay } from "./map/overlay";
+import { msaaHere, Overlay } from "./map/overlay";
 import { slotLines } from "./map/trackStrokes";
 import { pointAlong } from "./map/stationSnap";
 import { badgeAt, carryGrids, pick, SLOP_PX, trackAt } from "./map/pick";
@@ -79,6 +80,7 @@ import { carryEdgeGrid } from "./map/snapIndex";
 import { timed } from "./game/stepTimes";
 import { clickPatched } from "./map/clickMap";
 import { NetworkRenderer } from "./map/renderer";
+import { dropOldLoads } from "./map/rendererTrains";
 import { followTrain } from "./map/trainFollow";
 import { rebaseFollow, startFollow } from "./map/cameraFollow";
 import { Tools } from "./map/tools";
@@ -91,8 +93,11 @@ import { BusStopMarkers } from "./map/busStops";
 import { busPlaceOf } from "./game/busLinks";
 import { EdgeEditor } from "./map/edgeEdit";
 import { BlueprintBox } from "./map/blueprintBox";
+import { DragBox } from "./map/dragBox";
+import { startCityPicks } from "./map/cityPicks";
+import { cityBoxMode } from "./game/pickCities";
 import { FareZoneTool } from "./map/fareZoneTool";
-import { bpPicked, clearBpPicked, dropPicked, levelPicked, oneAsked, onlyOneKind, pickedState, pickedTracks, removePicked, selectPicked } from "./game/blueprintPick";
+import { barPick, bpPicked, clearBpPicked, dropPicked, levelPicked, oneAsked, onlyOneKind, pickedTracks, removePicked, selectPicked } from "./game/blueprintPick";
 import { clickTracks, narrowsAt, trackUnder } from "./map/trackPick";
 import { NodeDrag } from "./map/nodeDrag";
 import { EndMarkers } from "./map/endMarkers";
@@ -123,11 +128,9 @@ import { FiguresStopped } from "./ui/FiguresStopped";
 import { figuresPeaks, figuresStopped, figuresWhy, watchFigures } from "./game/figuresStopped";
 import { ModelStopped } from "./ui/ModelStopped";
 import { invariantRows } from "./game/runtimeInvariants";
-import { DeviceNote, deviceNoteApplies } from "./ui/DeviceNote";
-import { RetryNote } from "./ui/RetryNote";
-import { BasemapNote } from "./ui/BasemapNote";
-import { InstallBanner, installBannerApplies } from "./ui/InstallBanner";
-import { lightEnough, retryDiedLoad, retryLoadsInPage } from "./game/oomRetry";
+import { lighter } from "./game/lighter";
+import { openLighter, retryDiedLoad, retryLoadsInPage } from "./game/oomRetry";
+import { solving } from "./game/demand";
 import { MapSky, TopBar } from "./ui/TopBar";
 import { cycleDemandEnd, MapTopLeft } from "./ui/DemandSelector";
 import { diagramShown, startDiagramView } from "./diagram/view";
@@ -142,7 +145,7 @@ import { startTips } from "./ui/tip";
 import { startModded } from "./game/modded";
 import { setupDone, startLoadingGate } from "./ui/LoadingScreen";
 import { afterPaint } from "./game/busy";
-import { choosing, lastLoadDied, loadCannotFinish, loadGraphicsGone, loadNoSimd, loadNoWebgl2, noteLoad, onGraphicsGone, startGameWait, startup, startWithoutTrips, waitKey } from "./game/loading";
+import { choosing, lastLoadDied, loadCannotFinish, loadGraphicsGone, loadNoSimd, loadNoWebgl2, noteLoad, onGraphicsGone, onGraphicsLoss, startGameWait, startup, startWithoutTrips, waitKey } from "./game/loading";
 import { webgl2State } from "./map/webgl2";
 import { hasWasmSimd } from "./map/wasmSimd";
 import { outOfMemoryText } from "./game/loadText";
@@ -152,15 +155,15 @@ import { viewStart } from "./ui/locate";
 import { enterGame, fitAhead, startOpenFit } from "./ui/locate";
 import { realmsAhead } from "./game/realms";
 import { ClockClient, clockWorkerStatus, manageSaveSlot, onNetAhead, onNetworkSnapshot, onSaveRoom, onStationsAhead, onTrackAhead, retryGround, saveSlotsState, saveThen, setFilesGate, stayInSlot } from "./workers/clockClient";
-import { openingFrom, type GameChoice } from "./workers/clockSaves";
+import { openingFrom, switchNow, type GameChoice } from "./workers/clockSaves";
 import { warmWorkerFiles, workerFilesIn } from "./workers/workerWarm";
 import { language, t } from "./i18n";
 import { demandQuietWhat, demandStuckSince, netAhead, retryPackDownloads, saveRoom, startDemand, stationsAhead, submitNetwork } from "./workers/demandClient";
 import { startDemandViews, viewStats } from "./map/demandViews";
 import { startTripView } from "./map/tripView";
 import { modeColours } from "./game/palette";
-import { setClockDiagnosis } from "./game/diagnostics";
-import { PROFILES } from "./map/profiles";
+import { runningLine, setClockDiagnosis } from "./game/diagnostics";
+import { PROFILES, metaAt, phaseCount, phaseFirst } from "./map/profiles";
 
 // The mode colours are the network's, not the theme's (T-084): the top bar's split uses them. They
 // follow the bubble scheme (T-833).
@@ -204,12 +207,11 @@ if (!hasWasmSimd()) {
 // T-677: which game opens. A URL switch may say (ui/StartMenu.tsx); otherwise the start menu goes up
 // once the page is set up, and the workers start with the pick (`startWorkers` below), the map
 // already drawn under it.
-// T-2545: the last load in this tab never ended (iOS reloads a page that ran out of memory): say so and
-// start no game, or a game too big for the device would load and die again; T-3933: unless it can open again once
-// with fewer solving workers
-const lastDied = lastLoadDied();
+// T-2545: the last game in this tab never ended (iOS reloads a page that ran out of memory): T-3933: it opens again one
+// step lighter, or with none left the page says so and starts no game, which would load and die again
+const lastDied = await lastLoadDied();
 const asked = lastDied ? retryDiedLoad() : choiceFromUrl();
-const urlChoice = asked && lightEnough(asked);
+const urlChoice = asked && openLighter(asked);
 if (urlChoice) openingFrom(urlChoice);
 if (lastDied && !urlChoice) loadCannotFinish(outOfMemoryText(), true, "page died last time, out of memory"); // i18n-ignore
 setFilesGate(workerFilesIn); // T-4725
@@ -249,9 +251,10 @@ const map = createMap(document.getElementById("map")!);
 if (!urlChoice) map.jumpTo(worldCover(map.getContainer()));
 // T-2774: the launch video's view (`?video=1`, video.tsx) has no boundaries and nothing darkened
 if (!VIDEO) {
-  startCityBoundaries(map);
-  startZoneLoading(map); // T-343: zones whose demand has not arrived, grey with a loading bar
-  startRealmOverlay(map); // T-975: the realms not shown, dark with a button each
+  const shadeLayer = startShade(map); // first, so it lies under the layers the others add
+  startCityBoundaries(map, shadeLayer);
+  startZoneLoading(map, shadeLayer); // T-343: zones whose demand has not arrived, grey with a loading bar
+  startRealmOverlay(map, shadeLayer); // T-975: the realms not shown, dark with a button each
 } else void import("./video").then((m) => m.startVideo(map));
 const demandSelectorRoot = document.createElement("div");
 map.getContainer().appendChild(demandSelectorRoot);
@@ -260,7 +263,7 @@ render(h(MapTopLeft, null), demandSelectorRoot); // the demand buttons and the s
 let earlyClient: ClockClient | null = null;
 const saveGame = () => earlyClient ? earlyClient.saveBeforeReload() : Promise.resolve();
 // T-4408: through the slot switch's own save, which waits for the write and says if it failed
-retryLoadsInPage(() => new Promise<void>((done, fail) => (earlyClient ? saveThen(done, fail) : done())), stayInSlot); // T-3933: a load the page sees run out of memory opens again with fewer workers
+retryLoadsInPage(() => new Promise<void>((done, fail) => (earlyClient ? saveThen(done, fail) : done())), stayInSlot); // T-3933: a load the page sees run out of memory opens again one step lighter
 // T-3582: the browser refused the page graphics mid-game: the game is saved before the player reloads
 onGraphicsGone(() => { void saveGame(); });
 // T-5512: single top-centre stack so tool bars, selection bar, and error notices (T-2657, T-2962, T-3314, T-4109) never overlap
@@ -277,25 +280,6 @@ render(h(Fragment, null,
     h(ModelStopped, null),
   ),
 ), topCenterRoot);
-// T-2802, T-2839: a phone has no trips between cities, and a device reporting 4 GB or less may not run well; said once per game load
-if (deviceNoteApplies()) {
-  const noMarketRoot = document.createElement("div");
-  map.getContainer().appendChild(noMarketRoot);
-  render(h(DeviceNote, null), noMarketRoot);
-}
-// T-4275: the base map's style or tiles refused (an ad blocker): said once the game is ready, until closed
-const basemapNoteRoot = document.createElement("div");
-map.getContainer().appendChild(basemapNoteRoot);
-render(h(BasemapNote, null), basemapNoteRoot);
-// T-4106: on a phone or tablet after 2 hours of play, how to install the game as an app
-if (installBannerApplies()) {
-  const installRoot = document.createElement("div");
-  map.getContainer().appendChild(installRoot);
-  render(h(InstallBanner, null), installRoot);
-}
-const retryRoot = document.createElement("div");
-map.getContainer().appendChild(retryRoot);
-render(h(RetryNote, null), retryRoot); // T-3933, T-7630: what the game runs without
 const modeAuraRoot = document.createElement("div");
 map.getContainer().appendChild(modeAuraRoot);
 render(h(ModeAura, null), modeAuraRoot); // T-2284: the mode's aura round the whole map
@@ -376,6 +360,7 @@ onHot(() => overlay.invalidate()); // T-730: what the pointer is on lightens
 groupHover.subscribe(() => overlay.invalidate());
 live.map = map;
 live.overlay = overlay;
+onGraphicsLoss(() => `${runningLine(map.getPixelRatio(), msaaHere(map.getPixelRatio()))}; ${renderer.lastChanges()}`, solving); // T-7649
 effect(() => {
   renderer.lineBands = display.value.lineBands; // T-1886
   overlay.invalidate();
@@ -427,6 +412,11 @@ startDiagramView(client, document.getElementById("map")!); // T-2160
 const views = startDemandViews(overlay, map, (msg) => client.post(msg));
 demandClick = views.click;
 demandHover = views.hover;
+let worldWas = world.peek();
+world.subscribe((w) => {
+  if (worldWas && w) dropOldLoads(renderer, worldWas, w);
+  worldWas = w;
+});
 let trackSoon = false;
 client.onState = (s) => {
   const put = () => {
@@ -488,8 +478,19 @@ const tools = new Tools(map, overlay, client);
 // T-1260: on a touch screen a build tool's tap previews, and a control bar by it confirms
 watchInput();
 render(h(TouchBar, null), tools.touchHost);
-// The blueprint tool: a drag box picks blueprint track and stations to switch off or on (T-333).
-const blueprintBox = new BlueprintBox(map, overlay, client);
+const dragBox = new DragBox(map);
+const cityPicks = startCityPicks(map, dragBox);
+const blueprintBox = new BlueprintBox(tools, dragBox);
+// A finger can pan in the blueprint and fare tools until a hold, but the city box takes a drag immediately.
+effect(() => {
+  const t = tool.value;
+  if ((t === "cities" && cityBoxMode.value) || ((t === "blueprint" || t === "fares") && !touchInput.value)) map.dragPan.disable();
+  else map.dragPan.enable();
+});
+effect(() => {
+  void tool.value;
+  dragBox.cancel();
+});
 // T-3740: the Fare zones tool: a click or a loop gives stations a fare zone; the tint while it is on
 const fareZoneTool = new FareZoneTool(map, overlay);
 live.tools = tools;
@@ -673,14 +674,15 @@ effect(() => {
   // a shift-click places a refused track point (T-410), which MapLibre's shift-drag zoom would eat
   if (tool.value === "select") map.boxZoom.enable();
   else map.boxZoom.disable();
-  map.getCanvas().style.cursor = tool.value === "select" ? "" : "crosshair";
+  map.getCanvas().style.cursor = tool.value === "select" || tool.value === "cities" ? "" : "crosshair";
   if (tool.value !== "track") tools.reset();
 });
 
 // ---- picking and tools ----
 map.on("click", (e) => {
   if (consumeHandledTap()) return;
-  if (tool.peek() === "trip") tripTool.click(e); // T-195
+  if (tool.peek() === "cities") cityPicks.click(e.originalEvent);
+  else if (tool.peek() === "trip") tripTool.click(e); // T-195
   else if (pickingBubbles()) pickBubble(e.point.x, e.point.y, e.originalEvent.shiftKey);
   else if (tool.peek() === "blueprint" || tool.peek() === "fares") return; // their pointer handlers pick (map/blueprintBox.ts, map/fareZoneTool.ts)
   else if (tool.peek() !== "select") touchInput.peek() ? tools.tap(e) : tools.click(e);
@@ -691,7 +693,7 @@ map.on("dblclick", (e) => {
   if (tool.peek() !== "select" || linking.peek() !== null) return;
   const { x, y } = e.point, cur = selection.peek();
   const hit = pick(overlay, x, y, display.peek().trains && !onMark(x, y), cur);
-  // T-3957: a double click on track picked there traces it, as in the Select tool (map/blueprintBox.ts)
+  // T-3957: a double click on picked track acts as in the Select tool (map/blueprintBox.ts)
   const ctrl = e.originalEvent.ctrlKey || e.originalEvent.metaKey;
   if ((hit?.kind === "track" || (hit?.kind === "line" && oneAsked(ctrl))) && bpPicked.peek().edges.length) {
     e.preventDefault();
@@ -710,7 +712,7 @@ function selectAt(x: number, y: number, e: MouseEvent) {
   // linking a station into a complex (T-197): the station clicked is the other end
   if (linking.peek() !== null) void linkPicked(pick(overlay, x, y, false, selection.peek()));
   else if (directionClick(overlay, x, y, false, e)) return;
-  else if (!add && !ctrl && routeMarks.dismissAt(x, y)) return;
+  else if (!add && !ctrl && (routeMarks.dismissAt(x, y) || routeMarks.detourAt(x, y))) return;
   // T-3746: Shift with track picked adds to the pick by the Select tool's rule (the track between, a line on it
   // or not); one piece left opens its panel, more only their lines'. A Shift+click that misses keeps the pick, as in the tool.
   else if (add && hasPick()) {
@@ -796,11 +798,12 @@ map.on("mousemove", (e) => {
     }
     if (tool.peek() !== "select") {
       tools.move(e);
-      if (stopEditing.peek() && !e.originalEvent.shiftKey && routeMarks.hoverAt(e.point.x, e.point.y)) map.getCanvas().style.cursor = "pointer";
+      if (stopEditing.peek() && !e.originalEvent.shiftKey && routeMarks.at(e.point.x, e.point.y)) map.getCanvas().style.cursor = "pointer";
       return;
     }
-    if (routeMarks.at(e.point.x, e.point.y)) {
-      map.getCanvas().style.cursor = "pointer";
+    const fault = routeMarks.at(e.point.x, e.point.y);
+    if (fault || routeMarks.detourAt(e.point.x, e.point.y)) {
+      map.getCanvas().style.cursor = fault ? "pointer" : "";
       return;
     }
     // a blueprint point drags even over a demand bubble (T-474), so its grab cursor comes first
@@ -831,8 +834,8 @@ document.addEventListener("keydown", (e) => {
   e.preventDefault();
   e.stopPropagation();
   if (e.repeat) return;
-  const ps = pickedState.peek(), t = tool.peek();
-  if ((t === "blueprint" || t === "select") && !ps.built && ps.edges > 0) {
+  const ps = barPick.peek();
+  if (ps && !ps.built && ps.edges > 0) {
     const to = offeredLevel(fifths((ps.level ?? 0) + delta));
     if (to !== ps.level) void levelPicked(to);
   } else {
@@ -851,7 +854,7 @@ window.addEventListener("keydown", (e) => {
     e.preventDefault();
     return;
   }
-  if (e.key === "Escape" && (nodeDrag.cancel() || edgeEditor.cancel() || cancelLink() || blueprintBox.cancel() || fareZoneTool.cancel())) {
+  if (e.key === "Escape" && (nodeDrag.cancel() || edgeEditor.cancel() || cancelLink() || dragBox.cancel() || blueprintBox.cancel() || fareZoneTool.cancel())) {
     e.preventDefault();
     return;
   }
@@ -874,7 +877,11 @@ window.addEventListener("keydown", (e) => {
     if (act === "newLine") void newLineKey();
     else if (act === "editStops") toggleEditStopsSelected();
     else if (act === "addPassed") void addAllPassedSelected();
-    else void constructBlueprints();
+    else {
+      const pick = barPick.peek()?.construct;
+      if (pick) void constructPick(pick);
+      else void constructBlueprints();
+    }
     return;
   }
   // Shift+1 to Shift+7: the drawing elevation (T-1701), from any tab
@@ -883,8 +890,8 @@ window.addEventListener("keydown", (e) => {
     e.preventDefault();
     if (e.repeat) return;
     // T-2285: while the selection bar shows a blueprint pick with its level buttons, the keys re-level the pick
-    const ps = pickedState.peek(), t = tool.peek();
-    if ((t === "blueprint" || t === "select") && !ps.built && ps.edges > 0) void levelPicked(lvKey);
+    const ps = barPick.peek();
+    if (ps && !ps.built && ps.edges > 0) void levelPicked(lvKey);
     else buildLevel.value = lvKey;
     return;
   }
@@ -1021,7 +1028,9 @@ if (!urlChoice && !lastDied) {
   warmWorkerFiles(); // T-4725: the worker files download while the menu is up
   showStartMenu((picked) => {
     try {
-      const choice = lightEnough(picked);
+      const choice = openLighter(picked);
+      // the menu's map is drawn as usual already, so a save on a step gets a page of its own
+      if (lighter().step) return switchNow({ slot: picked.slot! });
       // T-728: a new game opens on its start city, or the world map; a real network (T-731) has stations, so it does not open bare
       enterGame(); // T-2477: a pan before the pick does not count
       if (choice.game) viewStart(choice.game.start, !choice.game.real);
@@ -1136,7 +1145,7 @@ if (DEBUG) {
         if (error > maxM) {
           maxM = error;
           const profile = src.data[i * 2];
-          const first = n.meta[profile * 4], count = n.meta[profile * 4 + 1];
+          const row = metaAt(n.meta, profile), first = phaseFirst(n.meta, row), count = phaseCount(n.meta, row);
           const phase = phaseAt(n, first, count, tau), k = phase * 4, start = n.phases[k];
           const next = phase + 1 < first + count ? n.phases[k + 4] : null;
           const speed = n.phases[k + 2] + n.phases[k + 3] * Math.max(0, tau - start);

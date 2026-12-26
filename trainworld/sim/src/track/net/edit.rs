@@ -1,10 +1,11 @@
 //! Setters, the ground (water, terrain, roads) and what a setter reprices.
 
 use super::*;
+use crate::track::lateral::LineOff;
 
 impl EdgeData {
     pub(crate) fn built_view(self) -> Option<Self> {
-        let Self { built: _, tracks: _, a: _, b: _, pis: _, kind: _, sep: _, limit: _, ramp: _, bundle: _, off: _, day: _ } = self;
+        let Self { built: _, tracks: _, a: _, b: _, pis: _, kind: _, sep: _, limit: _, ramp: _, bundle: _, off: _, day: _, shift: _ } = self;
         if !self.built {
             return None;
         }
@@ -161,13 +162,11 @@ impl Network {
     pub fn line_tram(&self, l: u32) -> bool {
         self.stops_tram(self.line_stops(l))
     }
-    /// The track kind whose car line `l` runs (`HighSpeed` when `line_fast`, else `FAMILY_CAR[stops_family]`).
-    pub fn line_car(&self, l: u32) -> TrackKind {
-        if self.line_fast[l as usize] {
-            TrackKind::HighSpeed
-        } else {
-            FAMILY_CAR[self.stops_family(self.line_stops(l)) as usize]
-        }
+    /// The type of train line `l` runs. A bus or ferry line has none; ask only for a rail line.
+    pub fn line_type(&self, l: u32) -> TrainType {
+        // a high-speed line's type doesn't depend on its stops, so they are not read
+        let fast = self.line_fast[l as usize];
+        TrainType::of_line(if fast { 0 } else { self.stops_family(self.line_stops(l)) }, fast)
     }
     /// The edge is high-speed track.
     pub fn edge_hsr(&self, e: u32) -> bool {
@@ -210,7 +209,8 @@ impl Network {
         if !r.join.iter().all(|j| j.is_link()) {
             return None;
         }
-        let mut off = [0.0; 2];
+        // Offsets from this piece's own line: 0 at both ends where the line itself runs from track to track.
+        let mut off = [LineOff::ZERO; 2];
         for w in 0..2u32 {
             let &(o, slot) = self.linked_ends(e << 1 | w, 0).first()?;
             let oe = o >> 1;
@@ -219,18 +219,16 @@ impl Network {
             }
             let key = self.edge_recs[oe as usize].recs()[slot].key;
             let t = self.piece_tracks(oe).find(|&t| self.track(t).key == key)?;
-            let s_end = self.port_s(self.end_node(e, w), o);
-            let left = self.track_rail(t).stored_at(s_end);
-            // left of this piece's a to b: the same where the track runs on into it in its own a to b
-            off[w as usize] = if (o & 1 == 1) == (w == 0) { left } else { -left };
+            let n = self.end_node(e, w);
+            off[w as usize] = self.off_across(n, o, self.track_rail(t).stored_at(self.port_s(n, o)), e << 1 | w);
         }
-        let d = (off[1] - off[0]).abs();
+        let d = off[1].gap(off[0]).abs();
         let l = self.edge_len[i];
         (d > 0.5).then(|| geom::s_speed(l, d))
     }
-    /// A line's trains' top speed, m/s (`line_car`'s `v_cap`).
+    /// A line's trains' top speed, m/s.
     pub fn line_top(&self, l: u32) -> f64 {
-        self.line_car(l).v_cap()
+        self.line_type(l).spec().top_kmh / 3.6
     }
     /// A line's trains' top speed under the player's limit for the line (T-2987), m/s.
     pub fn line_run_top(&self, l: u32) -> f64 {
@@ -386,6 +384,7 @@ impl Network {
                 }
                 self.edge_limit[i] = piece_limit(d.limit, d.kind);
                 self.edge_ramp[i] = d.ramp;
+                self.edge_shift[i] = d.shift;
                 self.set_bundle_of(id, d.bundle);
                 self.node_ports[d.a as usize].add(id << 1, ka);
                 self.node_ports[d.b as usize].add(id << 1 | 1, kb);
@@ -408,6 +407,7 @@ impl Network {
                 self.edge_recs[i] = Tracks::new(2);
                 self.edge_limit[i] = 0;
                 self.edge_ramp[i] = 0;
+                self.edge_shift[i] = [EndShift::NONE; 2];
                 self.set_bundle_of(id, Bundle::NONE);
                 self.edge_infer[i] = 0;
                 self.edge_free.push(id);
@@ -449,19 +449,19 @@ impl Network {
     }
 
     /// T-3889: `d`, the new data of line `id`, made fit its kind where a stop edit adds the line's first
-    /// tram stop or takes its last (a tram line or a train line now): high-speed trains go, over 4
-    /// cars become 2 (the app's TRAM_MAX_CARS, TRAM_NEW_CARS), and the dwell and turnaround follow where
-    /// they were the old kind's defaults. Not on undo, which puts the old data back as it was.
+    /// tram stop or takes its last (a tram line or a train line now): high-speed trains go, more cars than
+    /// the new type runs become what a new line of it starts with, and the dwell and turnaround follow where
+    /// they were the old type's defaults. Not on undo, which puts the old data back as it was.
     pub fn fit_kind(&self, id: u32, d: &mut LineData) {
         let Some(o) = self.line_data(id).filter(|o| o.bus.is_none() && o.ferry.is_none() && d.bus.is_none() && d.ferry.is_none()) else { return };
         let (was, now) = (self.stops_family(&o.stops), self.stops_family(&d.stops));
         if was == now {
             return;
         }
-        let (from, to) = (FAMILY_CAR[was as usize].spec(), FAMILY_CAR[now as usize].spec());
+        let (from, to) = (TrainType::of_line(was, false).spec(), TrainType::of_line(now, false).spec());
         d.fast &= now == 0;
-        if now == 1 && d.cars > 4 {
-            d.cars = 2;
+        if let Some(cars) = to.new_cars.filter(|_| d.cars > to.max_cars) {
+            d.cars = cars;
         }
         if (d.dwell_s, d.turnaround_s) == (from.dwell_s, from.turnaround_s) {
             (d.dwell_s, d.turnaround_s) = (to.dwell_s, to.turnaround_s);
@@ -632,7 +632,6 @@ impl Network {
                 self.paths.free(self.line_path[i]);
                 self.line_stops[i] = Span::default();
                 self.line_path[i] = Span::default();
-                self.line_free.push(id);
             }
         }
         let now = self.line_data(id);
@@ -847,8 +846,8 @@ impl Network {
                 }
             }
             let price = self.edge_price(i, self.verts.get(self.edge_vert[i]), self.water.get(self.edge_water[i]), self.terrain_spans.get(self.edge_terrain[i]), self.road_spans.get(self.edge_roads[i]));
-            // a block over edges whose ground is flat changes no line's rows, and a view brings many
-            self.repriced |= (price - self.edge_cost[i]).abs() > 1e-9;
+            // a line's row holds its longest water stretch and no price, so only water has every line read again
+            self.repriced |= matches!(what, Ground::Water) && (price - self.edge_cost[i]).abs() > 1e-9;
             if price.to_bits() != self.edge_cost[i].to_bits() {
                 self.priced.push(e);
             }

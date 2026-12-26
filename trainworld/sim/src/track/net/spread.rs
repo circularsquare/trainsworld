@@ -3,10 +3,11 @@
 
 use super::corridor::{Through, LANE_GAP_M};
 use super::*;
-use crate::track::tracks::{TrackRec, MAX_TRACKS};
+use crate::track::tracks::{LineOff, TrackRec, MAX_TRACKS};
 use crate::track::world::{Op, TrackRemap};
 
 mod lanes;
+pub(crate) use lanes::platform_gap_need;
 mod parting;
 mod readers;
 mod upgrade;
@@ -63,14 +64,20 @@ pub(super) struct SpreadScope<'a> { pub(super) allowed: Option<&'a Covered>, pub
 pub(crate) enum Room<'a> { Others(&'a [u32]), Own, Squeeze }
 
 #[derive(Clone)]
-pub(crate) struct Before { pub(crate) pushes: Vec<Push>, plats: Vec<SpreadPlatform> }
+pub(crate) struct Before { by_owner: Vec<(u32, Vec<Push>)>, plats: Vec<SpreadPlatform> }
 
 impl Before {
+    pub(crate) fn pushes(&self) -> impl Iterator<Item = &Push> { self.by_owner.iter().flat_map(|(_, ps)| ps.iter()) }
+    pub(super) fn has_pushes(&self) -> bool { self.by_owner.iter().any(|(_, ps)| !ps.is_empty()) }
+    pub(super) fn all_pushes(&self) -> Vec<Push> { self.pushes().copied().collect() }
+
     pub(crate) fn combined<'a>(mut groups: impl Iterator<Item = &'a Self>) -> Option<std::borrow::Cow<'a, Self>> {
         let mut all = std::borrow::Cow::Borrowed(groups.next()?);
         for group in groups {
             let m = all.to_mut();
-            for &p in &group.pushes { if !m.pushes.contains(&p) { m.pushes.push(p); } }
+            for (owner, ps) in &group.by_owner {
+                if !m.by_owner.iter().any(|(o, _)| o == owner) { m.by_owner.push((*owner, ps.clone())); }
+            }
             for &p in &group.plats { if !m.plats.contains(&p) { m.plats.push(p); } }
         }
         Some(all)
@@ -78,12 +85,14 @@ impl Before {
 
     pub(crate) fn follow_cut(&mut self, cut: &crate::track::world::TrackRemap) {
         let crate::track::world::TrackRemap::Split { edge, new_edge, len1, .. } = *cut else { return };
-        if self.pushes.iter().any(|p| p.piece == edge) {
-            let mut next = Vec::with_capacity(self.pushes.len() + 2);
-            for p in std::mem::take(&mut self.pushes) {
-                if p.piece == edge { crate::track::lateral::slice_push(p, [edge, new_edge], len1, 0.0, [0.0; 2], &mut next); } else { next.push(p); }
+        for (_, ps) in &mut self.by_owner {
+            if ps.iter().any(|p| p.piece == edge) {
+                let mut next = Vec::with_capacity(ps.len() + 2);
+                for p in std::mem::take(ps) {
+                    if p.piece == edge { crate::track::lateral::slice_push(p, [edge, new_edge], len1, 0.0, [0.0; 2], &mut next); } else { next.push(p); }
+                }
+                *ps = next;
             }
-            self.pushes = next;
         }
         if self.plats.iter().any(|&(e, ..)| e == edge) {
             let mut next = Vec::with_capacity(self.plats.len() + 2);
@@ -139,10 +148,13 @@ fn hits_outside(ls: &LaneShifts) -> bool {
         || ls.outside[1].is_some_and(|o| ls.shift[last] < -1e-6 && (ls.lanes[last].off - o) / ls.k + ls.shift[last] < TRACK_PITCH_M - 1e-6)
 }
 
+/// Distance kept from a loose end or parting when deciding whether tracks close or stay apart, and for legacy pre-LSS1 saves.
+pub(crate) const SPREAD_OPEN_CLEAR_M: f64 = 20.0;
+
 /// The most the headings of two pieces side by side may differ by (sin).
 const LANE_SIN: f64 = 0.1;
 
-fn parallel(a: f64, b: f64) -> bool {
+pub(super) fn parallel(a: f64, b: f64) -> bool {
     (a - b).sin().abs() <= LANE_SIN
 }
 
@@ -150,7 +162,7 @@ fn parallel(a: f64, b: f64) -> bool {
 /// and the pieces part company (a branch) under the platform.
 const LANE_PARALLEL_M: f64 = 1.0;
 /// Two tracks this near (ground m) are one lane.
-const LANE_SAME_M: f64 = 1.0;
+pub(super) const LANE_SAME_M: f64 = 1.0;
 /// T-4940: how often a piece beside is measured against the station's along an S, m.
 const BESIDE_STEP_M: f64 = 10.0;
 /// T-5088: how often a moved track is checked for clearance against neighbouring tracks along its spread, m.
@@ -160,7 +172,7 @@ pub(crate) const CLEAR_OTHER_M: f64 = TRACK_PITCH_M - 0.1;
 /// T-5088: least clearance between two tracks moved the same way by one station (allows small arc-length phase shift on curves), ground m.
 const CLEAR_SAME_M: f64 = TRACK_PITCH_M - 0.5;
 /// The most a track beside may differ in height from the hovered piece's, m.
-const LANE_LEVEL_M: f64 = 2.0;
+pub(super) const LANE_LEVEL_M: f64 = 2.0;
 
 /// A track of the tracks side by side at a station (T-4827).
 #[derive(Clone, Copy, Debug)]
@@ -185,7 +197,7 @@ pub struct Push {
     /// past a plain joint, the span lies beyond its end, in its chainage.
     pub s: [f64; 2],
     /// How far it moves, ground m, to the left of `piece` looking a to b (right negative).
-    pub d: f64,
+    pub d: LineOff,
     /// Each S's length along the track, m: the one before `s[0]` and the one after `s[1]`.
     pub l: [f64; 2],
     /// T-4940: the speed each S is laid for, m/s: the track's over the platforms, lower where the S was shortened to fit.
@@ -208,28 +220,28 @@ fn zero_seam_meets(q: &Push, bp: &Push) -> bool {
 /// T-5088, T-5089: how far `p` pushes its track aside (ground m, left looking a to b) at chainage `s` on a piece
 /// `len` m long. Half-open on a zero-length right S inside the piece (`l[1] == 0 && b < len`)
 /// so two adjacent stations sharing a spread across a gap meet without double-counting at their seam.
-pub fn push_at(p: &Push, s: f64, len: f64) -> f64 {
-    let (a, b, d) = (p.s[0], p.s[1], p.d);
+pub fn push_at(p: &Push, s: f64, len: f64) -> LineOff {
+    let (a, b, d) = (p.s[0], p.s[1], p.d.own_line_m());
     let lo_ok = if p.l[0] <= 0.0 { s >= a - if a > 1e-6 { 1e-9 } else { 1e-6 } } else { s >= a };
     let hi_ok = if p.l[1] <= 0.0 { if b < len - 1e-6 { s < b - 1e-9 } else { s <= b + 1e-6 } } else { s <= b };
     if lo_ok && hi_ok {
-        return d;
+        return p.d;
     }
     let l = if s < a { p.l[0] } else { p.l[1] };
     if l <= 0.0 {
-        return 0.0;
+        return LineOff::ZERO;
     }
     let x = if s < a { s - (a - l) } else { b + l - s };
     if x <= 0.0 {
-        return 0.0;
+        return LineOff::ZERO;
     }
     if x >= l {
-        return d;
+        return p.d;
     }
     let m = d.abs();
     let r = (l * l + m * m) / (4.0 * m);
     let half = |u: f64| r - (r * r - u * u).max(0.0).sqrt();
-    d.signum() * if x <= l / 2.0 { half(x) } else { m - half(l - x) }
+    LineOff::left(d.signum() * if x <= l / 2.0 { half(x) } else { m - half(l - x) })
 }
 
 /// T-5089: what limits a moved track's way out from its platforms (`Network::room_out`).
@@ -437,6 +449,10 @@ impl Network {
         }
         let t = self.take_touch();
         self.derive(&t);
+    }
+
+    pub(crate) fn least_curve(&self, piece: u32, d: f64, full: f64) -> f64 {
+        crate::track::throat::min_radius_s_len(d.abs(), self.edge_kind[piece as usize].spec().min_radius).min(full)
     }
 
     /// T-5170: raw stored spread pushes of station `n` (any of its stop nodes).
@@ -648,8 +664,13 @@ impl Network {
 
     pub(crate) fn spread_before(&self, n: u32, owner: u32) -> Before {
         let (nodes, plats) = self.station_plats(n, false);
-        let (_, plats, _) = self.expand_cluster(&nodes, plats, false, None);
-        Before { pushes: self.stored_spread(owner).to_vec(), plats }
+        let (_, plats, cluster) = self.expand_cluster(&nodes, plats, false, None);
+        let mut by_owner = vec![(owner, self.stored_spread(owner).to_vec())];
+        for &m in &cluster {
+            let o = self.stored_spread_group(m).0;
+            if !by_owner.iter().any(|(x, _)| *x == o) { by_owner.push((o, self.stored_spread(o).to_vec())); }
+        }
+        Before { by_owner, plats }
     }
 
     pub(crate) fn planned_spread(&self, n: u32) -> (Vec<u32>, Result<Vec<Push>, Issue>, Vec<u32>) {
@@ -684,7 +705,7 @@ impl Network {
         let before = self.spread_before(sn, owner);
         let ask = SpreadAsk { node: sn, planned: false, before: Some(&before), relaid: Some((node, &candidate)), ..Default::default() };
         let (_, Ok(pushes), _) = self.compute_station_spread(sn, ask) else { return };
-        if !self.moves_built_tracks(&before.pushes, &pushes) {
+        if !self.moves_built_tracks(&before.all_pushes(), &pushes) {
             *at = candidate;
         }
     }
@@ -712,7 +733,7 @@ impl Network {
         !old_built.iter().zip(&new_built).all(|(a, b)| {
             a.piece == b.piece
                 && a.key == b.key
-                && (a.d - b.d).abs() <= 1e-3
+                && a.d.gap(b.d).abs() <= 1e-3
                 && (a.s[0] - b.s[0]).abs() <= 1e-3
                 && (a.s[1] - b.s[1]).abs() <= 1e-3
                 && (a.l[0] - b.l[0]).abs() <= 1e-3
@@ -761,9 +782,10 @@ impl Network {
         let stored = self.live_stored_spread(owner);
         let allowed = self.covered(&stored, &members, &[], planned);
         let (all_nodes, all_plats) = gather_members(&members, |m| self.station_plats(m, planned));
-        let before = Before { pushes: stored, plats: all_plats };
+        let laid_plats = if planned { gather_members(&members, |m| self.station_plats(m, false)).1 } else { all_plats.clone() };
+        let before = Before { by_owner: vec![(owner, stored)], plats: laid_plats };
         let ask = SpreadAsk { node: owner, planned, before: Some(&before), allowed: Some(&allowed), ..Default::default() };
-        self.solve_cluster(&all_nodes, &before.plats, members, ask)
+        self.solve_cluster(&all_nodes, &all_plats, members, ask)
     }
 
     pub(crate) fn platform_spans(&self, node: u32, held: bool) -> Vec<(u32, u8, f64, f64)> {
@@ -1028,11 +1050,16 @@ impl Network {
         (all_nodes, all_plats)
     }
 
+    pub(super) fn spread_clear_m(&self) -> f64 {
+        if self.spreads_known { SPREAD_CLEAR_M } else { SPREAD_OPEN_CLEAR_M }
+    }
+
     fn for_each_group<E>(
         &self,
         plats: &[SpreadPlatform],
         scope: SpreadScope<'_>,
         partial: Option<&[(u32, u8)]>,
+        strip_m: f64,
         mut visit: impl FnMut(u32, f64, LaneShifts) -> Result<(), E>,
     ) -> Result<(), E> {
         if !plats.iter().any(|p| p.4 != 0) {
@@ -1045,7 +1072,7 @@ impl Network {
             if seen.contains(&e) || !self.edge_ok(e) || self.edge_vert(e).is_empty() || !(0.0..=self.edge_len[e as usize]).contains(&mid) {
                 continue;
             }
-            let Some(ls) = self.lane_shifts(e, mid, group_plen, plats, scope, partial) else {
+            let Some(ls) = self.lane_shifts(e, mid, group_plen, plats, scope, partial, strip_m) else {
                 seen.push(e);
                 continue;
             };
@@ -1066,33 +1093,6 @@ impl Network {
         (all_nodes, res)
     }
 
-    /// Track-shift offsets `(piece, key, d)` for a hover preview already validated by `trial_check`,
-    /// skipping S-curve room searches and `spread_clear` while keeping identical per-track shifts.
-    pub(crate) fn spread_shifts_with_nodes(&self, nodes: &[u32], plats: &[(u32, u8, f64, f64, u8)], before: Option<&Before>) -> (Vec<u32>, Vec<(u32, u8, f64)>) {
-        if !plats.iter().any(|p| p.4 != 0) {
-            return (nodes.to_vec(), vec![]);
-        }
-        let (all_nodes, all_plats) = self.expand_ghost(nodes, plats);
-        let gone = self.gone_crossovers(&all_nodes);
-        let scope = SpreadScope { allowed: None, gone: &gone };
-        let mut out: Vec<(u32, u8, f64)> = vec![];
-        let ok = self.for_each_group(&all_plats, scope, None, |_, _, mut ls| {
-            if let Some(before) = before {
-                self.spread_delta(&mut ls, before, None);
-            }
-            if hits_outside(&ls) {
-                return Err(());
-            }
-            for (piece, key, d) in ls.shifted_tracks() {
-                if !out.iter().any(|x| x.0 == piece && x.1 == key) {
-                    out.push((piece, key, d));
-                }
-            }
-            Ok(())
-        });
-        (all_nodes, if ok.is_ok() { out } else { vec![] })
-    }
-
     /// T-5170: derive pushes for an active subset `subset` of a stored spread cluster (`stored` on `members`),
     /// restricted to the stored cluster's pieces and never failing on later turnouts or clearances (so mixed-cluster
     /// and switched-off-partner pricing never drifts when unrelated track is drawn or constructed beside the cluster).
@@ -1106,17 +1106,26 @@ impl Network {
         self.spread_groups(&nodes, &plats, ask).map_or_else(|_| vec![], |(p, _)| p)
     }
 
-    /// T-3979, T-5170: partition `plats` into parallel groups under `lanes_around`, compute each group's track pushes
-    /// independently, and (under `Room::Others` / `Room::Own`) verify `spread_clear` passes.
+    /// T-3979, T-5170, T-7878: partition `plats` into parallel groups under `lanes_around`, compute each group's track
+    /// pushes independently (trying 6 m first, then 4 m once on `NoRoomToSpread`), and verify `spread_clear` passes.
     fn spread_groups(&self, nodes: &[u32], plats: &[SpreadPlatform], ask: SpreadAsk<'_>) -> Result<(Vec<Push>, Vec<u32>), Issue> {
+        match self.spread_groups_at(nodes, plats, ask, PLATFORM_STRIP_M) {
+            Err(Issue::NoRoomToSpread { .. }) if self.spreads_known => {
+                self.spread_groups_at(nodes, plats, ask, PLATFORM_STRIP_MIN_M)
+            }
+            res => res,
+        }
+    }
+
+    fn spread_groups_at(&self, nodes: &[u32], plats: &[SpreadPlatform], ask: SpreadAsk<'_>, strip_m: f64) -> Result<(Vec<Push>, Vec<u32>), Issue> {
         let mut out: Vec<Push> = vec![];
         let mut seamed: Vec<u32> = vec![];
         let gone = self.gone_crossovers(nodes);
         let mut all_gone = gone.clone();
         let scope = SpreadScope { allowed: ask.allowed, gone: &gone };
-        self.for_each_group(plats, scope, None, |e, mid, mut ls| {
+        self.for_each_group(plats, scope, None, strip_m, |e, mid, mut ls| {
             if let Some(before) = ask.before {
-                self.spread_delta(&mut ls, before, ask.added);
+                self.spread_delta(&mut ls, before, ask.added, strip_m);
             }
             for &xo in &ls.gone {
                 if !all_gone.contains(&xo) {
@@ -1181,7 +1190,8 @@ impl Network {
             }
         }
         // the station's own track and the pieces it runs on into, for a piece beside to stay beside (`room_out`)
-        let reach = rel_hi.max(-rel_lo) + max_full + SPREAD_CLEAR_M;
+        let clear = self.spread_clear_m();
+        let reach = rel_hi.max(-rel_lo) + max_full + SPREAD_OPEN_CLEAR_M;
         let own_way = std::cell::OnceCell::new();
         let mut leaving = parting::Leaving::default();
         struct LaneWalk<R, C> { i: usize, d: f64, vt: f64, full: f64, least: f64, span: [f64; 2], initial: [Approach; 2], reach: f64, room: R, choice: C }
@@ -1231,12 +1241,12 @@ impl Network {
                     v
                 });
                 let (x, y, _) = geom::pos_at(self.edge_pieces(p), c);
-                Some((&way[..], self.project(e, x, y).1, full + SPREAD_CLEAR_M))
+                Some((&way[..], self.project(e, x, y).1, full + SPREAD_OPEN_CLEAR_M))
             };
             let dp = if l.turned { -d } else { d };
-            let station_reach = (full + geom::s_len(d.abs(), self.v_cap(p))).max(full + SPREAD_CLEAR_M);
+            let station_reach = (full + geom::s_len(d.abs(), self.v_cap(p))).max(full + SPREAD_OPEN_CLEAR_M);
             let room = move |side: usize, way: &Way| self.room_out(&way.legs, way.ended, nodes, beside, k, ask, (dp, side == 1));
-            let least = crate::track::throat::min_radius_s_len(d.abs(), self.edge_kind[p as usize].spec().min_radius).min(full);
+            let least = self.least_curve(p, d, full);
             let choice = move |side, way: &Way, stop| self.seam_choice(way, stop, dp, side == 1, ask, full, least);
             let initial = [0, 1].map(|side| {
                 let way = self.way_out(p, l.slot, span[side], side == 1, station_reach, ask.beside);
@@ -1307,7 +1317,7 @@ impl Network {
                 let fit_room = |room: f64| parting::fit_room(room, d, vt, full, least, clamp_room).ok_or_else(|| none.clone());
                 if let Some(first) = even {
                     let dp = if lanes[i].turned { -d } else { d };
-                    let profile = |start: f64, stop: Stop| parting::even_profile(start, stop, d, vt, full, least, clamp_room).ok_or_else(|| none.clone());
+                    let profile = |start: f64, stop: Stop| parting::even_profile(start, stop, d, vt, full, least, clear, clamp_room).ok_or_else(|| none.clone());
                     let end = self.even_stop(&mut way, first, ask.beside.map(|b| &b.tracks).or(allowed), full, nodes, dp, side == 1, profile)?;
                     (hold[side], ls[side], vs[side]) = profile(0.0, end)?;
                     if matches!(end, Stop::Loose(_)) { returns[side] = Return::Open; }
@@ -1315,12 +1325,12 @@ impl Network {
                     continue;
                 }
                 match stop {
-                    Stop::Hard(dist) => (ls[side], vs[side]) = fit_room((dist - SPREAD_CLEAR_M).min(cap).min(full))?,
+                    Stop::Hard(dist) => (ls[side], vs[side]) = fit_room((dist - clear).min(cap).min(full))?,
                     Stop::Loose(end) if !open => {
                         returns[side] = Return::Loose(end);
-                        (ls[side], vs[side]) = fit_room((end - SPREAD_CLEAR_M).min(full))?;
+                        (ls[side], vs[side]) = fit_room((end - SPREAD_OPEN_CLEAR_M).min(full))?;
                     }
-                    Stop::Station { dist, .. } if !open => (ls[side], vs[side]) = fit_room((dist - SPREAD_CLEAR_M).min(full))?,
+                    Stop::Station { dist, .. } if !open => (ls[side], vs[side]) = fit_room((dist - clear).min(full))?,
                     Stop::Loose(_) | Stop::Station { .. } => {
                         returns[side] = Return::Open;
                         ls[side] = 0.0;
@@ -1386,7 +1396,7 @@ impl Network {
             let Some(m) = m.as_ref() else { continue };
             let d = if l.turned { -m.d } else { m.d };
             let s = [m.span[0] - m.hold[0], m.span[1] + m.hold[1]];
-            let push = Push { piece: l.piece, key: l.key, s, d, l: m.ls, v: m.vs };
+            let push = Push { piece: l.piece, key: l.key, s, d: LineOff::left(d), l: m.ls, v: m.vs };
             out.push(push);
             for (side, way) in m.ways.iter().enumerate() {
                 for (arm, skip) in std::iter::once((&way.main, 1)).chain(way.branches.iter().filter(|b| b.admitted).map(|b| (b, 0))) {
@@ -1422,7 +1432,7 @@ impl Network {
         if !self.strips_clear(plats, pushes, &others, scope) { return false; }
         let siblings = self.spread_siblings(pushes);
         let reach = |e: u32| {
-            let shift = pushes.iter().filter(|q| q.piece == e).chain(others(e)).map(|q| q.d.abs()).fold(0.0, f64::max);
+            let shift = pushes.iter().filter(|q| q.piece == e).chain(others(e)).map(|q| q.d.out()).fold(0.0, f64::max);
             self.edge_recs[e as usize].reach_m() + shift
         };
         // R87: flat crossings of pushed pieces as `(other_piece, s_on_other, 1 / sin(angle))` for per-sample bands.
@@ -1457,7 +1467,7 @@ impl Network {
                 k_max = k_max.max(k);
                 samples.push((s, x, y, th, k));
             }
-            let moved = reach(ep) + p.d.abs();
+            let moved = reach(ep) + p.d.out();
             let pad_for = |width: f64| (moved + width + TRACK_PITCH_M + 10.0) * k_max;
             let pad = pad_for(outer_offset_at(MAX_TRACKS, TRACK_PITCH_MAX_M));
             let bbox = [x0 - pad, y0 - pad, x1 + pad, y1 + pad];
@@ -1485,10 +1495,10 @@ impl Network {
             if near.is_empty() { continue; }
             let oth_ep: Vec<&Push> = others(ep).filter(|q| q.key == p.key).collect();
             for &(s, px, py, th0, k) in &samples {
-                let dp = push_at(p, s, len);
+                let dp = push_at(p, s, len).own_line_m();
                 if dp.abs() < 1e-3 { continue; }
-                let base_p = self.track_laid_at(ep, p.key, s);
-                let dp_other: f64 = oth_ep.iter().map(|q| push_at(q, s, len)).sum();
+                let base_p = self.track_laid_at(ep, p.key, s).own_line_m();
+                let dp_other: f64 = oth_ep.iter().map(|q| push_at(q, s, len).own_line_m()).sum();
                 let (nx, ny) = (-th0.sin(), th0.cos());
                 let pb = (px + (base_p + dp_other) * k * nx, py + (base_p + dp_other) * k * ny);
                 let pa = (px + (base_p + dp_other + dp) * k * nx, py + (base_p + dp_other + dp) * k * ny);
@@ -1502,9 +1512,9 @@ impl Network {
                         let p1 = p0 + dp;
                         for rf in recs_p {
                             if rf.key == p.key { continue; }
-                            let base_f = self.track_laid_at(ep, rf.key, s);
-                            let dq_own: f64 = own_f.iter().filter(|q| q.key == rf.key).map(|q| push_at(q, s, len)).sum();
-                            let dq_other: f64 = oth_f.iter().filter(|q| q.key == rf.key).map(|q| push_at(q, s, len)).sum();
+                            let base_f = self.track_laid_at(ep, rf.key, s).own_line_m();
+                            let dq_own: f64 = own_f.iter().filter(|q| q.key == rf.key).map(|q| push_at(q, s, len).own_line_m()).sum();
+                            let dq_other: f64 = oth_f.iter().filter(|q| q.key == rf.key).map(|q| push_at(q, s, len).own_line_m()).sum();
                             let a0 = p0 - (base_f + dq_other);
                             let a1 = p1 - (base_f + dq_other + dq_own);
                             let dist0 = a0.abs();
@@ -1526,9 +1536,9 @@ impl Network {
                     let (fnx, fny) = (-fth.sin(), fth.cos());
                     let recs_f = self.edge_recs[f as usize].recs();
                     for rf in recs_f {
-                        let base_f = self.track_laid_at(f, rf.key, sf);
-                        let dq_own: f64 = own_f.iter().filter(|q| q.key == rf.key).map(|q| push_at(q, sf, lf)).sum();
-                        let dq_other: f64 = oth_f.iter().filter(|q| q.key == rf.key).map(|q| push_at(q, sf, lf)).sum();
+                        let base_f = self.track_laid_at(f, rf.key, sf).own_line_m();
+                        let dq_own: f64 = own_f.iter().filter(|q| q.key == rf.key).map(|q| push_at(q, sf, lf).own_line_m()).sum();
+                        let dq_other: f64 = oth_f.iter().filter(|q| q.key == rf.key).map(|q| push_at(q, sf, lf).own_line_m()).sum();
                         if scope.allowed.is_some_and(|a| !a.has_piece(f)) && own_f.is_empty() && dq_other.abs() < 1e-6 {
                             continue;
                         }
@@ -1604,7 +1614,7 @@ impl Network {
                 let has_push = ask.beside.and_then(|b| b.shifts.get(&(owner, g.piece, key))).is_some_and(|d| (d - dp_g).abs() < parting::EVEN_M)
                     || spreads.as_ref().is_some_and(|all| all.on(g.piece).iter().any(|&i| {
                         let (m, p) = all.pushes[i];
-                        m == owner && p.key == key && (p.d - dp_g).abs() < parting::EVEN_M
+                        m == owner && p.key == key && (p.d.own_line_m() - dp_g).abs() < parting::EVEN_M
                     }));
                 if has_plat || has_push {
                     let d_st = first(po.mid - h, po.mid + h);

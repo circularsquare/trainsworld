@@ -190,16 +190,6 @@ pub(super) fn build_for(b: Built, near_for: Option<&[bool]>, reuse: Option<Rc<Co
         if world && (zin.zone_ng.len() != nz || zin.zone_nt.len() != nz || zin.zone_ng.iter().chain(&zin.zone_nt).any(|v| !v.is_finite() || *v < 0.)) {
             return Err(format!("place {place}: normalisers do not match its zones"));
         }
-        let [kr, kt] = rule.domestic_of(&zin.country);
-        if world && (kr != 1. || kt != 1.) && (zin.zone_dg.is_empty() || zin.zone_dt.is_empty()) {
-            return Err(format!("place {place}: missing domestic shares (run pipeline/market_zones.py)"));
-        }
-        if world
-            && ((!zin.zone_dg.is_empty() && (zin.zone_dg.len() != nz || zin.zone_dg.iter().any(|v| !v.is_finite() || !(0.0..=1.0).contains(v))))
-                || (!zin.zone_dt.is_empty() && (zin.zone_dt.len() != nz || zin.zone_dt.iter().any(|v| !v.is_finite() || !(0.0..=1.0).contains(v)))))
-        {
-            return Err(format!("place {place}: domestic shares do not match its zones"));
-        }
         if !zin.site_park.is_empty() && zin.site_park.len() != zin.sites.len() {
             return Err("invalid site parking".into());
         }
@@ -220,7 +210,7 @@ pub(super) fn build_for(b: Built, near_for: Option<&[bool]>, reuse: Option<Rc<Co
         let f = frames[zi_];
         for k in 0..nz {
             let land = zin.zone_land.get(k).map_or(MAIN_LAND, |&l| if l == MAIN_LAND || l >= 0 { l } else { place_land(place, l) });
-            mz.push(Zone { x: 0., y: 0., u: [0.; 3], pop: 0., w_attr: 0., jobs: 0., g: 0., t: 0., a: 0., ta: 0., place, park: 0., gid: places[place].off + k as u32, dep: 0., tour: 0., land, streets: Streets::default() });
+            mz.push(Zone { x: 0., y: 0., u: [0.; 3], pop: 0., w_attr: 0., jobs: 0., rate_g: 0., rate_t: 0., draw_a: 0., draw_ta: 0., place, park: 0., gid: places[place].off + k as u32, tour: 0., land, streets: Streets::default() });
         }
         let s_inc = zin.inc.min(1.).powf(rule.eps);
         let total_pop: f64 = zin.sites.pop.iter().sum();
@@ -257,16 +247,12 @@ pub(super) fn build_for(b: Built, near_for: Option<&[bool]>, reuse: Option<Rc<Co
             zz.pop += pop;
             zz.w_attr += attr;
             zz.jobs += jobs;
-            zz.a += attr * k_attr;
+            zz.draw_a += attr * k_attr;
             let u = (zin.cell_pop.at(si).unwrap_or(0.).max(1.) / rule.u_ref_people).max(1e-12);
-            zz.ta += attr * k_attr * u.powf(rule.th);
+            zz.draw_ta += attr * k_attr * u.powf(rule.th);
             site_u.push(u);
             let (sg, st) = (s_inc, s_inc * u.powf(rule.tho) / rule.u_mean_us);
             site_mult.push((sg, st));
-            // T-6732: scale each zone's domestic share of ground and far departures by its country's levels
-            let dg = if closed { 1. } else { zin.zone_dg.get(z).copied().unwrap_or(1.) };
-            let dt = if closed { 1. } else { zin.zone_dt.get(z).copied().unwrap_or(1.) };
-            zz.dep += pop * (rule.r * sg * (1. + dg * (kr - 1.)) + rule.rt * st * (1. + dt * (kt - 1.)));
             if let Some(&p) = zin.site_park.get(si) {
                 if !p.is_finite() || p < 0. {
                     return Err("invalid site parking".into());
@@ -288,7 +274,7 @@ pub(super) fn build_for(b: Built, near_for: Option<&[bool]>, reuse: Option<Rc<Co
                 return Err(format!("place {place}: invalid resort attraction"));
             }
             for k in 0..nz {
-                mz[first + k].a += zin.zone_tw[k] * s_inc;
+                mz[first + k].draw_a += zin.zone_tw[k] * s_inc;
             }
             // T-6048: and their visits a year, raw (not times income), for the zones' touristiness
             if zin.tw_beta > 0. {
@@ -328,10 +314,10 @@ pub(super) fn build_for(b: Built, near_for: Option<&[bool]>, reuse: Option<Rc<Co
                 let (ng, nt) = (zin.zone_ng[zk as usize], zin.zone_nt[zk as usize]);
                 let zz = &mut mz[z];
                 if ng > 0. {
-                    zz.g += pop * rule.r * sg / ng;
+                    zz.rate_g += pop * rule.r * sg / ng;
                 }
                 if nt > 0. {
-                    zz.t += pop * rule.rt * st / nt;
+                    zz.rate_t += pop * rule.rt * st / nt;
                 }
             }
         }
@@ -368,6 +354,7 @@ pub(super) fn build_for(b: Built, near_for: Option<&[bool]>, reuse: Option<Rc<Co
             return Err(format!("place {place}: invalid pull excess"));
         }
         pl.px = zin.px;
+        pl.near_open = zin.near_open;
     }
     for (g, c) in group_cities.into_iter().enumerate() {
         let (kz, kplace) = ride_zones(&c);
@@ -386,13 +373,13 @@ pub(super) fn build_for(b: Built, near_for: Option<&[bool]>, reuse: Option<Rc<Co
             for b in a + 1..mz.len() {
                 let f = rule.ground(ground_km(&mz[a], &mz[b]));
                 if f > 0. {
-                    n[a] += mz[b].a * f;
-                    n[b] += mz[a].a * f;
+                    n[a] += mz[b].draw_a * f;
+                    n[b] += mz[a].draw_a * f;
                 }
             }
         }
         for (z, zz) in mz.iter_mut().enumerate() {
-            zz.g = if n[z] > 0. { zz.pop * rule.r / n[z] } else { 0. };
+            zz.rate_g = if n[z] > 0. { zz.pop * rule.r / n[z] } else { 0. };
         }
     }
     // ---- the places' rows: the world's, or added up here
@@ -402,7 +389,7 @@ pub(super) fn build_for(b: Built, near_for: Option<&[bool]>, reuse: Option<Rc<Co
     match rows {
         Some(rows) => {
             for r in rows {
-                if [r.lon, r.lat, r.inc, r.g, r.t, r.a, r.ta, r.pop, r.dep].iter().any(|v| !v.is_finite()) || r.inc <= 0. {
+                if [r.lon, r.lat, r.inc, r.g, r.t, r.a, r.ta, r.pop].iter().any(|v| !v.is_finite()) || r.inc <= 0. {
                     return Err("invalid market row".into());
                 }
                 let pl = &mut places[r.place];
@@ -416,16 +403,13 @@ pub(super) fn build_for(b: Built, near_for: Option<&[bool]>, reuse: Option<Rc<Co
                 pl.country = country_id(&r.country);
                 pl.inc = r.inc.min(1.);
                 pl.road = r.road;
-                pl.g = r.g;
-                pl.t = r.t;
-                pl.a = r.a;
-                pl.ta = r.ta;
+                (pl.rate_g, pl.rate_t, pl.draw_a, pl.draw_ta) = (r.g, r.t, r.a, r.ta);
                 pl.pop = r.pop;
-                pl.dep = r.dep;
                 pl.zone = r.zone.clone();
                 pl.air = r.air.iter().filter(|a| a.0.is_finite() && a.0 >= 0.).map(|a| (a.0, sorted(a.1.clone()))).collect();
                 pl.park = if r.park.is_finite() { r.park.max(0.) } else { 0. };
                 pl.px = if r.px.is_finite() { r.px.max(0.) } else { 0. };
+                pl.near_open = r.near_open;
                 pl.fw = if r.fw.is_finite() && r.fw > 0. { r.fw } else { 0. };
                 pl.cu = if r.cu.is_finite() && r.cu > 0. { r.cu } else { 0. };
                 (pl.gr, pl.ng) = income_groups(&r.fg)?;
@@ -441,12 +425,11 @@ pub(super) fn build_for(b: Built, near_for: Option<&[bool]>, reuse: Option<Rc<Co
             for z in &mz {
                 let pl = &mut places[z.place];
                 pl.has = true;
-                pl.g += z.g;
-                pl.t += z.t;
-                pl.a += z.a;
-                pl.ta += z.ta;
+                pl.rate_g += z.rate_g;
+                pl.rate_t += z.rate_t;
+                pl.draw_a += z.draw_a;
+                pl.draw_ta += z.draw_ta;
                 pl.pop += z.pop;
-                pl.dep += z.dep;
             }
             for (p, pl) in places.iter_mut().enumerate() {
                 if !pl.has {
@@ -520,7 +503,6 @@ pub(super) fn build_for(b: Built, near_for: Option<&[bool]>, reuse: Option<Rc<Co
         drives,
         borders,
         near,
-        near_was: HashMap::new(),
         zones: mz,
         n_gid,
         gid_place,
@@ -535,7 +517,7 @@ pub(super) fn build_for(b: Built, near_for: Option<&[bool]>, reuse: Option<Rc<Co
         e_home: (vec![], vec![]),
         e_act: (vec![], vec![]),
         e_base: [(0., 0.); KIND_COUNT],
-        cw: Rc::new(Corridors { id: 0, table: Default::default(), book: None, prep: Default::default(), commute: vec![], commuters: 0., leaving_by: vec![], daily: 0., leaving: 0., place_pairs: 0, rows: Default::default() }),
+        cw: Rc::new(Corridors { id: 0, table: Default::default(), book: None, prep: Default::default(), commute: vec![], commuters: 0., daily: 0., place_pairs: 0, rows: Default::default() }),
     };
     for (c, z) in m.zones.iter().enumerate() {
         m.comp_of_gid[z.gid as usize] = c as u32;
@@ -900,18 +882,18 @@ pub fn world_rows_for(header: &str, only: Option<&[bool]>) -> Result<Vec<Row>, S
             country: m.countries[pl.country as usize].clone(),
             inc: pl.inc,
             road: pl.road,
-            g: pl.g,
-            t: pl.t,
-            a: pl.a,
-            ta: pl.ta,
+            g: pl.rate_g,
+            t: pl.rate_t,
+            a: pl.draw_a,
+            ta: pl.draw_ta,
             pop: pl.pop,
-            dep: pl.dep,
             zones: pl.zones,
             near,
             commute: commute.into_iter().collect(),
             air: pl.air.clone(),
             park: pl.park,
             px: pl.px,
+            near_open: pl.near_open,
             fw: 0.,
             cu: 0.,
             fg: vec![],

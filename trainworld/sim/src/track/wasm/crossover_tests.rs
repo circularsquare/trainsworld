@@ -316,6 +316,7 @@ fn t6200_a_set_end_keeps_its_platform_at_a_terminal() {
 
     // Exact (picked platform): keeps to its own platform, X still laid
     assert_eq!(a.set_line_exact(l, true), 0, "{}", a.issues());
+    crate::track::wasm::test_util::set_end(&mut a, l);
     a.w.settle_owed();
     assert!(!a.terminal_alt_ends(l).iter().any(|x| x.station == es));
     assert_eq!(picture_line_platforms(&a, es, l), 1);
@@ -769,18 +770,31 @@ fn t6973_scissors_past_a_fan_turn_on_both_platforms() {
 
 /// T-7000 (L1, L2): deleting one scissors leg of a Terminal leaves the turning end on one platform across map, station
 /// picture, waiting trains (`end_places`), bays (`SPREADS_0`), and capacity (`Terminus` occupancy), and undo restores
-/// both platforms.
+/// both platforms. T-7766: the line and the map's dot give the same reason for one platform, no Terminal first.
 #[test]
 fn t7000_a_terminal_missing_a_leg_turns_on_one_platform() {
     use crate::track::capacity::ResKind;
+    use crate::track::net::EndWhy;
     use crate::track::params::TERMINUS_MARGIN_S;
     use crate::track::upgrades;
-    use crate::track::wasm::runrows::{MISSING_CROSSOVER_0, SPREADS_0};
+    use crate::track::wasm::runrows::{SPREADS_0, WHY_0};
+    use crate::track::wasm::service::MARKER_STRIDE;
     let (mut a, _, es, l) = w_e_line(false);
-    let missing = |a: &TrackApi| (a.line_run_rows(l)[0] as u32) & (MISSING_CROSSOVER_0 as u32) != 0;
-    assert_eq!(a.set_station_upgrade(&[es], upgrades::TERMINAL, true), 0, "{}", a.issues());
+    let assert_why = |a: &TrackApi, want: Option<EndWhy>| {
+        assert_eq!(a.w.svc.lines[l as usize].ends[0].why, want);
+        assert_eq!((a.line_run_rows(l)[0] as u32) / (WHY_0 as u32) % 8, EndWhy::code(want) as u32);
+        let dots: Vec<f64> = a.markers(0).chunks(MARKER_STRIDE)
+            .filter(|m| m[4] == 3.0 && (m[0] - a.w.net.node_x[es as usize]).abs() < 1.0)
+            .map(|m| m[7]).collect();
+        assert!(!dots.is_empty() && dots.iter().all(|&d| d == EndWhy::code(want)), "{want:?}: {dots:?}");
+    };
     assert_eq!(a.construct_all(), 0, "{}", a.issues());
+    assert_eq!(a.set_train_counts(l, 30, 30, 30), 0, "{}", a.issues());
     a.w.settle_owed();
+    assert_why(&a, Some(EndWhy::NoTerminal));
+    assert_eq!(a.set_station_upgrade(&[es], upgrades::TERMINAL, true), 0, "{}", a.issues());
+    a.w.settle_owed();
+    assert_eq!(a.w.svc.lines[l as usize].ends[0].why, None);
 
     let turn_s = a.w.net.line_turn[l as usize] as f64;
     let occ_1 = upgrades::pooled_turn_s(turn_s, TERMINUS_MARGIN_S, 1.0);
@@ -819,15 +833,17 @@ fn t7000_a_terminal_missing_a_leg_turns_on_one_platform() {
     assert_eq!(a.w.svc.lines[l as usize].end_places(&a.w.net, l as usize)[0], 1);
     assert_eq!((a.line_run_rows(l)[0] as u32) & (SPREADS_0 as u32), 0);
     assert!((max_term_occ(&a) - occ_1).abs() < 1e-9, "after delete: got {}, want {occ_1}", max_term_occ(&a));
-    assert!(missing(&a));
+    assert_why(&a, Some(EndWhy::MissingCrossover));
 
     assert_eq!(a.set_line_exact(l, true), 0, "{}", a.issues());
+    crate::track::wasm::test_util::set_end(&mut a, l);
     a.w.settle_owed();
-    assert!(!missing(&a));
+    assert_why(&a, Some(EndWhy::Set));
     assert_eq!((a.line_run_rows(l)[0] as u32) & (SPREADS_0 as u32), 0);
     assert_eq!(a.undo(), 0, "{}", a.issues());
+    assert_eq!(a.undo(), 0, "{}", a.issues());
     a.w.settle_owed();
-    assert!(missing(&a));
+    assert_why(&a, Some(EndWhy::MissingCrossover));
 
     assert_eq!(a.undo(), 0, "{}", a.issues());
     a.w.settle_owed();
@@ -836,7 +852,7 @@ fn t7000_a_terminal_missing_a_leg_turns_on_one_platform() {
     assert_eq!(a.w.svc.lines[l as usize].end_places(&a.w.net, l as usize)[0], 2);
     assert_ne!((a.line_run_rows(l)[0] as u32) & (SPREADS_0 as u32), 0);
     assert!((max_term_occ(&a) - occ_2).abs() < 1e-9, "after undo: got {}, want {occ_2}", max_term_occ(&a));
-    assert!(!missing(&a));
+    assert_eq!(a.w.svc.lines[l as usize].ends[0].why, None);
 }
 
 /// A double from (0, 0) to (4000, 0) through `corner` (as `add_route` takes corners), constructed where `built`.
@@ -1032,6 +1048,34 @@ impl Fork {
     }
 }
 
+/// Two lines from B to stops at `far` as a 0.4 save holds them, loaded: neither has a way back, and the track from the
+/// double's west end round to B is a long one. Returns the game, the crossovers at the fork and each line's way back, m.
+pub(in crate::track::wasm) fn load_detour(far: [f64; 2]) -> (TrackApi, usize, [f64; 2]) {
+    use crate::track::wasm::test_util::{at_node, auto_off};
+    let mut a = api();
+    a.set_cash(1e9);
+    auto_off(&mut a);
+    assert_eq!(a.add_route(&[free(0.0, 0.0), free(far[1] + 1000.0, 0.0)].concat(), &[], 2, false), 0, "{}", a.issues());
+    let stops = far.map(|x| stop_on(&mut a, [x, 0.0]));
+    let mut f = Fork::new(a, [2000.0, 0.0], -400.0);
+    let ends = [node_on(&f.a, [0.0, 0.0]).unwrap(), f.b].map(|n| at_node(&f.a, n));
+    let around = [[-3500.0, 0.0], [-3500.0, -1400.0], [-1500.0, -1400.0]].map(|[x, y]| [x, y, 0.0, 0.0]).concat();
+    assert_eq!(f.a.add_route(&ends.concat(), &around, 1, false), 0, "{}", f.a.issues());
+    assert_eq!(f.a.construct_all(), 0, "{}", f.a.issues());
+    for l in 0..2 {
+        crate::track::wasm::mend::mend_tests::old_line(&mut f.a, l, &[f.b, stops[0], stops[1]]);
+        assert!(f.a.line_broken(l), "line {l} has no way back");
+    }
+    let mut a = api();
+    a.set_auto_crossovers(true);
+    a.set_load_level(crate::track::save::OLD_CYCLES);
+    assert!(a.load(&f.a.save()));
+    f.a = a;
+    let back = [0, 1].map(|l| f.a.w.net.back_path(l).unwrap_or_default().iter().map(|&p| f.a.w.net.entry_len(p)).sum());
+    let laid = f.crossovers().len();
+    (f.a, laid, back)
+}
+
 fn stop_on(a: &mut TrackApi, at: [f64; 2]) -> u32 {
     let e = piece_on(a, at);
     assert_eq!(a.add_station(3, e, at[0], at[1], 120, format!("S{}", at[0].round())), 0, "{}", a.issues());
@@ -1117,19 +1161,16 @@ fn t7401_line_through_a_one_way_join_gets_its_crossover() {
 /// need or no edit.
 #[test]
 fn t7401_join_crossover_is_offered_and_only_where_needed() {
-    // B to the first stop runs already.
+    // B to the first stop runs already, drawn with automatic crossovers off: one would save it time.
     let fork = |auto: bool, xs: &[f64]| {
         let mut a = double_road(false, &[]);
-        if auto {
-            a.set_auto_crossovers(true);
-        } else {
-            crate::track::wasm::test_util::auto_off(&mut a);
-        }
+        crate::track::wasm::test_util::auto_off(&mut a);
         let stops: Vec<u32> = xs.iter().map(|&x| stop_on(&mut a, [x, 0.0])).collect();
         let mut f = Fork::new(a, [2000.0, 0.0], -400.0);
         let (l, stops) = (f.a.new_line_id(), [vec![f.b], stops].concat());
         assert_eq!(run_line(&mut f.a, l, &stops[..2]), 0, "{}", f.a.issues());
         assert!(!f.a.line_broken(l) && f.crossovers().is_empty(), "two stops run as before");
+        f.a.set_auto_crossovers(auto);
         (f, l, stops)
     };
     let (mut f, l, stops) = fork(true, &[2500.0, 3500.0]);
@@ -1165,7 +1206,9 @@ fn t7401_join_crossover_is_offered_and_only_where_needed() {
     let (mut f, l, stops) = fork(true, &near_end);
     let alone = load_old(&f.a.save());
     let broken = f.a.new_line_id();
+    f.a.set_auto_crossovers(false);
     assert_eq!(run_line(&mut f.a, broken, &stops[..2]), 0, "{}", f.a.issues());
+    f.a.set_auto_crossovers(true);
     let d = crate::track::wasm::lines::set_stops_data(&f.a.w.net, broken, &stops).unwrap();
     assert_eq!(f.a.commit_unrouted(broken, &d, vec![], crate::track::wasm::crossovers::EditKind::Add), 0);
     let before = singles(&f.a);

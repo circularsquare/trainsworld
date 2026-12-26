@@ -3,6 +3,7 @@
 // pull the network builder or `lineBands.ts` into the UI bundle.
 
 import { CAR_M } from "../game/boarding";
+import type { ProfileMeta } from "./profiles";
 import type { BuildingDraw } from "./buildingNet";
 import type { Anchor, Pts } from "./geo";
 import type { BendRange, StrokeKind, StrokeMode, StrokePiece } from "./strokePost";
@@ -25,6 +26,8 @@ export const TRACK = 0xffffff;
 /** Segment flags. */
 export const F_BLUEPRINT = 1;
 export const F_FADED = 2;
+/** how opaque a line that doesn't run is drawn (a blueprint is solid) */
+export const FADED_ALPHA = 0.55;
 /** a blueprint switched off (T-333): Construct skips it, drawn grey */
 export const F_OFF = 64;
 export const F_BAD = 16;
@@ -270,6 +273,9 @@ export interface NetworkBuffers<P extends Pts = Float32Array> {
   /** Per station, PLATFORM_POINTS x, y pairs (T-254): its track's centre line along the platform
    * from the node, local units (`PlatformShape.pts`). Absent: the arc of `stationShape`. */
   stationLine?: Float32Array;
+  /** Per station: the middle of its own tracks across from its box's middle, right of its axis +, local units
+   * (`PlatformSpan.mid`), for its riders' places. Absent: 0. */
+  stationTracks?: Float32Array;
   /** T-5092, T-4998: faint platform rectangles drawn inside zoomed-in station boxes, 4 floats each:
    * `(stationIdx, mode | (use0 << 3) | (use1 << 5), p0, p1)` — mode 0 island between tracks `p0..p1` (local units
    * across), 1/2 single-sided inner platform beside track `p0`/`p1`, 3 outer side platform on a track-by-track piece
@@ -304,7 +310,7 @@ export interface NetworkBuffers<P extends Pts = Float32Array> {
   marks?: P;
   // keyframes
   phases: Float32Array;
-  meta: Float32Array;
+  meta: ProfileMeta;
   samples: P;
   lineTable: Float32Array;
   /** T-4075: per sample, where the track bends between it and the next (`bendAt`): its first point in `bends` times

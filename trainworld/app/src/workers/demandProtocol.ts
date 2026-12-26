@@ -4,7 +4,6 @@ import type { FareArea } from "../game/fareCurve";
 import type { AttractionPoints } from "../game/attractions";
 import { PERIODS } from "../game/periods";
 import type { PurposeKey } from "../game/purposes";
-import type { AsideAnswer, AsideShown, Snapshot } from "./demandShown";
 
 /** `DemandApi.trip`'s answer layout (sim/src/demand/trip.rs `HEAD`, `PAIR_LEN`, `LEG_LEN`). */
 export const TRIP_LAYOUT = { HEAD: 48, PAIR_LEN: 20, LEG_LEN: 16 } as const;
@@ -161,11 +160,11 @@ export interface ClusterFacts {
   /** every one holds the cluster's `sig` (T-326) and (under `refresh`) no local period (T-2188); every one is kept within noise of it (T-1862) */
   same: boolean; noise: boolean;
   /** T-1733: its zones the edit touched, their populations, the periods every one of its populations keeps once those
-   * are set up (T-3512, `keptIn`), whether the rest may stay frozen, the touched and all
-   * populations' pass ms per period in the last whole solve (-1 where one has none), the periods its frozen
+   * are set up (T-3512, `keptIn`), whether the rest may stay frozen, each touched zone's and all
+   * populations' pass ms per period in their last solve (-1 where one has none), the periods its frozen
    * populations hold a full trail of, (the market's holder) whether the market's window opens, and (a holder with
    * the market or a frozen city) whether this is an intercity edit (T-2188) */
-  edit?: { zones: CityId[]; n: number; kept: number; ok: boolean; ms: number[]; all: number[]; trail: number; window: boolean; intercity?: boolean };
+  edit?: { zones: CityId[]; n: number; kept: number; ok: boolean; ms: number[][]; all: number[]; trail: number; window: boolean; intercity?: boolean };
   /** T-1609: its zones opened again at another level, their populations, the periods kept as `edit`'s, whether one is
    * the market, whether the others hold their periods frozen, and the periods those hold a full trail of */
   refine?: { zones: CityId[]; n: number; kept: number; market: boolean; frozen: boolean; trail: number };
@@ -175,9 +174,10 @@ export interface ClusterFacts {
 export type Zones = { kind: "zones"; version: number; zones: Float64Array };
 /** T-3373 B stage 3/8: a solve's holding plan (`?split=1`). Every zone the solve covers in the registry's order with
  * its cells' box, its primary solving holder (`by`) and optional per-period solver array (`solver`, length 5, when copied),
+ * where an edit left its periods off that (`now`, `evenOut`),
  * the market's primary holder (`market`, null: no market open) and optional `marketSolver`, the workers that
  * hold anything (a part's index is a worker's place among them) and this worker's index */
-export interface SplitPlan { cities: { id: CityId; box: [number, number, number, number] | null; by: number; solver?: number[]; kinds: number }[]; market: number | null; marketSolver?: number[]; active: number[]; me: number }
+export interface SplitPlan { cities: { id: CityId; box: [number, number, number, number] | null; by: number; solver?: number[]; now?: number[]; kinds: number }[]; market: number | null; marketSolver?: number[]; active: number[]; me: number }
 /** T-3373 B stage 2: a part's sums before rounding to f32, whole steps (`exactSum.ts`), so the page adds parts
  * exactly: the result's arrays of the same names */
 export interface ExactParts {
@@ -201,7 +201,8 @@ export interface SelSquares { xy: Float32Array; share: Float32Array; air?: Float
 export const ALL_PERIODS = (1 << PERIODS.length) - 1;
 
 const LOCAL_SELECTION = ["flowRail", "flows", "purposes"] as const;
-const KEPT_SELECTION = [...LOCAL_SELECTION, "icSel", "bareSquares"] as const;
+/** The questions a solving worker answers from the last final it keeps while it solves a newer network (`finalSource`) */
+const KEPT_SELECTION = [...LOCAL_SELECTION, "icSel", "bareSquares", "subSums", "cellModes", "purposeModes", "airLegs", "regLegs"] as const;
 export const isKeptSelection = <T extends { kind: QueryKind }>(m: T): m is Extract<T, { kind: typeof KEPT_SELECTION[number] }> => KEPT_SELECTION.some(k => k === m.kind);
 /** The questions for the demand views, `ToDemand`'s and `FromDemand`'s kinds alike */
 const QUERY_KIND_LIST = ["cells", "subSums", "cellModes", "station", ...LOCAL_SELECTION, "icSel", "icStation", "purposeModes", "transfers", "trip", "icTrip", "bare", "bareFlows", "bareSquares", "tripLengths", "airLegs", "zoneSquares", "regLegs", "icEveryday", "icZone"] as const;
@@ -315,13 +316,9 @@ export type ToDemand =
       /** T-2188: the idle refresh, a whole solve of the network solved last: the clusters holding a period from a
        * local solve (an edit's that ended there, a T-1609 refine) are solved whole in those periods */
       refresh?: boolean;
-      /** T-4220: before its whole solve's first set-up, send what is on screen (`shown`) */
-      snap?: boolean;
-      /** T-4220 stage 4, a focus worker: a side job, the zones `aside` plans fresh for `net` against the figures on screen
-       * (the snapshot of generation `gen`, `shown` when the worker does not hold it; `cities` as `aside`'s) solved here
-       * in the periods it solves, each period's `result` sent as it ends (`cluster.aside`), then the fresh zones' `sums`
-       * and `asideDone`. Of the other fields it takes `version`, `net`, `ids` and `rounds` */
-      aside?: { gen: number; cities: CityId[]; shown?: AsideShown } }
+      /** T-7552: the solves whose figures are on screen: their networks are kept however many newer ones there are, so a
+       * question about them is answered from the last final a worker keeps */
+      onScreen?: number[] }
   /** T-327: every worker has finished `round - 1` of `version`, so this worker may start `round`.
    * A worker ahead waits at the boundary holding its last round, so every worker holds the round
    * after the published one at some moment, and a question about it can be answered (the final
@@ -330,7 +327,7 @@ export type ToDemand =
   | { kind: "go"; version: number; round: number; group?: number }
   /** T-1733: every worker's local result after an edit is shown and a moment has passed: the whole solve of `version` may start */
   | { kind: "whole"; version: number;
-      /** T-4220 stage 8: sent as the plans came in (a worker solves nothing locally, T-1733): no local result of the
+      /** sent as the plans came in (a worker solves nothing locally, T-1733): no local result of the
        * solve is shown */
       early?: true }
   /** T-2188: every solving worker's local stage of `version` opens no market window (`plan.final`): each ends the
@@ -355,10 +352,6 @@ export type ToDemand =
   | { kind: "periods"; periods: number[]; groups?: number[][]; markets?: number[]; share?: boolean }
   /** T-1607: a period's loads from the worker solving the other side of it (`FromDemand` "loads") */
   | Loads
-  /** T-4220 stage 3, a focus worker: plan a side job for `net` (the newest network) against the figures on screen,
-   * answered by `asidePlan`. `cities`: the zones the main pool's solve of `net` covers, in the registry's order; `gen`:
-   * the snapshot's (`shown`, sent when the worker does not hold that generation) */
-  | { kind: "aside"; version: number; net: DemandNetwork; ids: { lines: string[]; stations: string[] }; rounds: number; cities: CityId[]; gen: number; shown?: AsideShown }
   | Zones
   | Facts
   // Queries for the demand views (T-078, notes/T-078.md, `QUERY_KINDS`), answered between periods.
@@ -489,7 +482,7 @@ export type FromDemand =
   | { kind: "closed"; memBytes: number; heap?: Heap }
   | { kind: "failed"; error: string }
   /** T-1174: the WASM panicked (or ran out of memory): every object it holds may be left borrowed,
-   * so the worker does nothing more and the page replaces it. `panic`: `last_panic()`'s text */
+   * so the worker does nothing more and the page replaces it. `panic`: the failed allocation, else `last_panic()`'s text */
   | { kind: "dead"; error: string; panic: string; memBytes: number }
   /** T-7173: a crowding or capacity call was refused and recovered in place; English line for twstats */
   | { kind: "recovered"; line: string }
@@ -521,8 +514,6 @@ export type FromDemand =
       /** the table rows with rail, six numbers each: corridor, rail trips, commute rail legs, its two
        * places, its share flying as a `shareCode` (T-2136) */
       corridorRail?: Float64Array;
-      /** T-378: per place, its longer trips in the period with places that have no zone, each way */
-      elsewhere?: number[];
       /** T-3503: the everyday outings across a zone line with another place in the period, by place and purpose with any:
        * the place, the purpose (`PURPOSE_KEYS` index), then its row as `cityParts`' */
       everydayPlaces?: number[];
@@ -568,10 +559,7 @@ export type FromDemand =
        * solved, against the others' frozen loads, ahead of its whole solve; its lines' figures carry
        * every population's riders, the market's as last solved. T-2624 `step`: one period's final of an edit's
        * whole solve of the cluster, sent as it lands, before the cluster's others */
-      cluster?: { cities: CityId[]; market: boolean; lines: Uint32Array; local?: boolean; step?: boolean;
-        /** T-4220 stage 4: a side job's, with `local`: the fresh zones solved against the figures on screen, every other
-         * population's figures as shown */
-        aside?: true };
+      cluster?: { cities: CityId[]; market: boolean; lines: Uint32Array; local?: boolean; step?: boolean };
       /** T-2045: in a solve of `only` zones, the lines it gives figures (indices into the network's) */
       onlyLines?: Uint32Array;
       /** T-1543: one worker's part k of n of the period's origins (`solve.part`): every figure is the
@@ -593,7 +581,9 @@ export type FromDemand =
       /** T-1733: how many clusters this worker solves locally first, after an edit */
       local?: number;
       /** T-2188: none of those opens a market window (T-1735: a city edit), so its local result may be final */
-      final?: boolean }
+      final?: boolean;
+      /** T-3373 B: the solve's zones whose periods it leaves off `SplitPlan.cities[].solver`, each with the worker of each */
+      now?: Record<CityId, number[]> }
   /** `clusters` (T-326): how many kept their result, and how many were solved; `periods` (T-124):
    * of this worker's periods in the clusters solved, how many were kept and how many solved */
   /** T-2729: an edit's solve's units on this worker, done and planned by stage (0 its local solve, 1
@@ -643,18 +633,9 @@ export type FromDemand =
   /** `localHeld` (T-2188): a cluster here holds a period from a local solve no whole solve has replaced since;
    * `unitMs` (T-3373 B stage 8): measured pass ms per period for each unit this worker solved (-1 for periods not solved or not timed here) */
   | { kind: "done"; version: number; memBytes: number; heap?: Heap; clusters?: [number, number]; periods?: [number, number]; local?: CityId[]; localHeld?: boolean; unitMs?: Record<string, number[]> }
-  /** T-4220 (`solve.snap`): what this worker holds of the figures on screen, before the whole solve sets any of it up */
-  | { kind: "shown"; version: number; snap: Snapshot }
-  /** T-4220 stage 3: a side job's plan (`aside`) */
-  | { kind: "asidePlan"; version: number; gen: number; plan: AsideAnswer }
-  /** T-4220 stage 4: a side job (`solve.aside`) has ended: as planned (`plan.refused` absent; `sums`, the zones whose
-   * bubble sums it sent), refused, or `stale` (a newer job came first); `ms` from its start here */
-  | { kind: "asideDone"; version: number; gen: number; plan: AsideAnswer; ms: number; stale?: true; sums?: CityId[] }
   /** a worker's `sub_sums` for one city once all its periods have `round` (sent unasked, T-119);
    * `local` (T-2532): an edit's local result's, which its whole solve's of the same round replace */
-  | { kind: "sums"; version: number; round: number; city: CityId; mask: number; sums: Float32Array; everyday: Float32Array | null; day?: number; local?: true;
-      /** T-4220 stage 4: a side job's (`solve.aside`) */
-      aside?: true }
+  | { kind: "sums"; version: number; round: number; city: CityId; mask: number; sums: Float32Array; everyday: Float32Array | null; day?: number; local?: true }
   | { kind: "cells"; id: number; city: CityId; xy: Float32Array; h3: BigUint64Array; zone: Uint32Array; zoneXY: Float32Array }
   /** T-2136: null when this worker holds no market with that book */
   | { kind: "rows"; id: number; rows: CorridorRows | null }

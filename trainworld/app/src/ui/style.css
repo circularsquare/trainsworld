@@ -3,10 +3,12 @@
    light and dark colours (--map-land, --map-ink) are set from game/shades.ts. Line, mode and level
    colours never change (game/palette.ts). Nunito, Zen Maru Gothic for kana and kanji; sizes 12, 14, 18 px (16 for the top bar's figures); weights 400, 700 and 500 (the top bar's figures). No transitions. */
 
+/* --light-bg and --light-accent keep their value in dark, for what stays light there (--handle-hot) */
 :root,
-:root[data-theme="pink"]  { --bg: #fbf7f0; --text: #4b403a; --accent: #d9788e; }
-:root[data-theme="blue"]  { --bg: #f6f9fb; --text: #2f4255; --accent: #4f8ac6; }
-:root[data-theme="green"] { --bg: #f6f6ec; --text: #3d4535; --accent: #7f9f4f; }
+:root[data-theme="pink"]  { --light-bg: #fbf7f0; --light-accent: #d9788e; --text: #4b403a; }
+:root[data-theme="blue"]  { --light-bg: #f6f9fb; --light-accent: #4f8ac6; --text: #2f4255; }
+:root[data-theme="green"] { --light-bg: #f6f6ec; --light-accent: #7f9f4f; --text: #3d4535; }
+:root { --bg: var(--light-bg); --accent: var(--light-accent); }
 /* T-039: the dark theme, each colour's background a near-black tinted towards it */
 :root[data-shade="dark"],
 :root[data-shade="dark"][data-theme="pink"]  { --bg: #262120; --text: #ebe3de; --accent: #e08aa0; }
@@ -25,8 +27,8 @@
 :root[data-shade="dark"] { --dl-high: #ec6b6b; --dl-medium: #edc54c; --dl-low: #6aa2ea; }
 /* stop editing's grey markers (map/stopMarkers.ts, T-543): a station the line reaches by track it
    already uses, one it reaches by a new route, one it cannot reach; dark ones fade into the land */
-:root { --mk-route-ring: #7d7872; --mk-reroute-fill: #e6e3df; --mk-reroute-ring: #a8a39d; --mk-cut-fill: #d6d3cf; --mk-cut-ring: #b9b5b0; }
-:root[data-shade="dark"] { --mk-route-ring: #a39e97; --mk-reroute-fill: #34373c; --mk-reroute-ring: #8d8983; --mk-cut-fill: #2a2c30; --mk-cut-ring: #66635f; }
+:root { --mk-blue: #98bffb; --mk-route-ring: #7d7872; --mk-reroute-fill: #e6e3df; --mk-reroute-ring: #a8a39d; --mk-cut-fill: #d6d3cf; --mk-cut-ring: #b9b5b0; }
+:root[data-shade="dark"] { --mk-blue: #9ac4fc; --mk-route-ring: #a39e97; --mk-reroute-fill: #34373c; --mk-reroute-ring: #8d8983; --mk-cut-fill: #2a2c30; --mk-cut-ring: #66635f; }
 /* T-2215: No route, the bubbles' grey (game/palette.ts NONE_GREY) for bars and swatches */
 :root { --none-grey: #b6b6b6; }
 :root[data-shade="dark"] { --none-grey: #d6d6d6; }
@@ -40,6 +42,8 @@
   --rule: color-mix(in srgb, var(--text) 22%, var(--bg));
   --shade: color-mix(in srgb, var(--text) 6%, var(--bg));
   --tint: color-mix(in srgb, var(--accent) 18%, var(--bg));
+  /* a map handle under the pointer: light in dark too, or it is lost on the dark map */
+  --handle-hot: color-mix(in srgb, var(--light-accent) 18%, var(--light-bg));
   --net-ink: #2b2b2b; /* station rims, in both themes */
   --dock-w: clamp(304px, 24vw, 352px);
   --bar-h: 44px; /* T-349: one centre line; the status lies under the bar. T-1853: the sky beside the time */
@@ -111,9 +115,10 @@ body {
 .bt-ears { animation: bt-bob .7s ease-in-out infinite alternate !important; }
 * { scrollbar-width: thin; scrollbar-color: var(--rule) transparent; }
 .muted { color: var(--muted); }
-/* T-2930: "Blueprint" on a blueprint's panel in the blueprint track's blue */
-.blueprint-tag { color: #2f62b3; font-weight: 600; }
-:root[data-shade="dark"] .blueprint-tag { color: #8fb6ec; }
+/* Keep blueprint marks distinct from the blue arrows on built track. */
+:root { --bp-fill: #7c9fb8; --bp-ink: #2f62b3; }
+:root[data-shade="dark"] { --bp-fill: #adc9df; --bp-ink: #8db6ee; }
+.blueprint-tag { color: var(--bp-ink); font-weight: 600; }
 .big { font-size: 18px; font-weight: 700; }
 .small { font-size: 12px; }
 b, .b { font-weight: 700; }
@@ -642,7 +647,7 @@ body.resizing, body.resizing * { user-select: none; }
 .group-diagram .group-cell.edit:hover .dot { opacity: 1; }
 .group-diagram .group-cell.edit:hover .ghost { opacity: 0.7; }
 .group-diagram .group-cell.edit:hover .pill.pass { stroke-opacity: 1; }
-/* T-1818: "Part of [pill] group"; the top margin keeps the pill clear of the sticky title's 6 px of padding */
+/* T-1818: "Part of [pill] group" */
 .line-group { display: flex; align-items: center; gap: 6px; min-height: 28px; margin-top: 6px; color: var(--muted); white-space: nowrap; }
 .line-group > .muted { flex: none; }
 .line-group .group-pill { flex: 0 1 auto; }
@@ -674,6 +679,7 @@ body.resizing, body.resizing * { user-select: none; }
 .rows.cities .city-star { display: inline-flex; flex: none; color: var(--accent, currentColor); }
 .rows.cities .city-star svg { width: 13px; height: 13px; }
 .rows.cities .city-bar { display: block; width: 44px; }
+.rows.cities .city-off { width: auto; }
 /* T-684: room for the points column and the name. T-2680: one grid for the heads and every row, so a column is
    as wide as its widest cell, its head included: a head longer in another language (ja ポイント) widens its
    column on every row instead of running into the next */

@@ -4,7 +4,11 @@
     python pipeline/market_zones.py --air        only every zone file's airports (T-378), then the rows
     python pipeline/market_zones.py --rows       only the rows (after a zone left the registry)
     python pipeline/market_zones.py --parts [id ...]   only the land part fields (T-2213) into the zone files as they are
-    ... --full    (with any of these) every row worked out again, not only those a change reaches
+    python pipeline/market_zones.py --holidays [id ...]   only the holiday fields (T-6846) and `near_open` into the zone
+                                                 files as they are (no rows): `hol` and `hol_sq` wherever they changed, the
+                                                 sums only where made from another rooms file or list, so a stopped run
+                                                 goes on where it was; with --full into every one
+    ... --full    (with any of the others) every row worked out again, not only those a change reaches
     ... --workers N   the zone files over N processes (T-3244; about 1 GB each), the same files as one
 
 Writes `data/packs/<id>.market.json` per zone (seconds each), then runs the sim crate's `market_pack`,
@@ -19,12 +23,14 @@ market rule redoes them all.
 A zone's file holds its endpoint sites (its pack's cells in 600 m squares of its own pack frame),
 each site's parking for an arriving car and the people of its H3 r5 cell (the long-haul tail's
 density, notes/T-376.md), its 6 km zones with their two normalisers against the world field (T-375:
-ground and tail, constants in pipeline/longhaul.json), the commutes from it to other zones (its joint
+ground and tail, constants in pipeline/longhaul.json), its `near_open` (T-7797), its holiday fields (T-6846,
+`holiday_fields`), the commutes from it to other zones (its joint
 gravity group's, from data/built/pairs/<group>.joint_commutes.json, T-463), the everyday outings from it
 across zone lines (T-1175, from data/built/pairs/<unit>.cross_everyday.json), and (T-378) the airports its
 people fly from with the zones each flies to directly. A pack with land parts (T-2213) gives its file
 `site_part`, `zone_parts` (each 6 km zone's [part, share]) and its `parts` table.
 """
+import contextlib
 import csv
 import hashlib
 import json
@@ -33,6 +39,8 @@ import os
 import re
 import subprocess
 import sys
+import time
+from functools import cached_property
 from pathlib import Path
 from types import SimpleNamespace
 
@@ -52,6 +60,7 @@ import shared_lock
 import twpaths  # (on the path through shared_lock) the main checkout: an agent tree lacks flights/
 import simbin
 import borders
+import holiday_places
 
 ROOT = Path(__file__).resolve().parents[1]
 REG = ROOT / "app/src/game/registry.json"
@@ -128,6 +137,24 @@ def handover(d, rule):
     return x * x * (3.0 - 2.0 * x)
 
 
+def ground(d, rule):
+    """The nearby curve at distance `d` km, before it fades where the far part takes over (`handover`)."""
+    on0, on1 = rule["onset_km"]
+    return np.clip((d - on0) / (on1 - on0), 0, 1) * np.maximum(d, rule["d0_km"]) ** -rule["A"]
+
+
+# T-7600, T-6730: a person's faraway trips a weekday at the US's income with everyone else far away, and how steeply they
+# fall with distance: at home and abroad alike. They and `far_rate` make no trip in the game yet
+FAR_W, FAR_FALL = 5.51e-3, 1.4
+# T-6730: the share of nearby trips a border lets through before its own number (Anita, 2026-12-25)
+NEAR_ABROAD = 0.3
+
+
+def far_curve(d, rule):
+    """What a faraway trip's destinations weigh by distance `d` km."""
+    return handover(d, rule) * np.maximum(d, 1.0) ** -FAR_FALL
+
+
 def domestic_rule(rule):
     """Flatten longhaul.json's `domestic` map into registry rule keys `domestic` and `domestic_by_country`."""
     dom = rule.get("domestic")
@@ -160,6 +187,9 @@ def flights():
 
 AIR_RADIUS_KM, AIR_MIN_PAX, DIRECT_MIN_PAX, AIR_MAX = 150.0, 1e6, 5e4, 8
 AIR_SOURCE = "airports: OurAirports (public domain), chosen and flagged direct by FR24 passengers (maps/flights, offline, T-378)"
+
+
+HOTEL_SOURCE = "hotel rooms: OpenStreetMap; pipeline/holiday_places.csv (T-6846)"
 
 
 def airports_by_zone(reg, only=None):
@@ -279,6 +309,23 @@ class Field:
         f._set_rule()
         return f
 
+    def with_holidays(self, H):
+        """T-6846: the same field with every place's nearby extra people (`Holidays`) in the ground attraction, each in
+        the nearest cell of its place's country, in place of the resort towns' (they are among them)."""
+        import copy
+        from scipy.spatial import cKDTree
+        r5, more = self.wf.r5, np.zeros(len(self.wf.r5.pop))
+        for iso, (lon, lat, people) in H.nearby().items():
+            own = np.flatnonzero(r5.country == self.country(iso))
+            np.add.at(more, own[cKDTree(r5.xyz[own]).query(W._unit(lon, lat))[1]], people)
+        f = copy.copy(self)
+        f.a = self.up((r5.pop + more) * self.inc[0] ** RULE["eps"])
+        return f
+
+    def country(self, iso2):
+        """A country's index in the field's `wf.countries`."""
+        return next(k for k, c in enumerate(self.wf.countries) if c["iso2"] == iso2)
+
     def _set_rule(self):
         """The parts of the weights the border floors and the resort factor set."""
         wf, rule, pull = self.wf, self.rule, self.pull
@@ -296,50 +343,106 @@ class Field:
         departures are shared by (notes/T-376.md). With `by_country`, also each sum's terms added up
         by the field cell's country (T-5998), indexed as `wf.countries` plus a last bin for the cells
         with no country (-1, so index -1 is theirs too)."""
+        c, g, t, _ = self._terms(self.cells(lon, lat), country, inc_o, self.border_weights(country, inc_o))
+        ng, nt = float(g.sum()), float(t.sum())
+        return (ng, nt, *self._by_country(c, g, t)) if by_country else (ng, nt)
+
+    def ground_sum(self, lon, lat, country, inc_o):
+        """`normalisers`' first, alone."""
+        return float(self._ground(self.cells(lon, lat), country, self.border_weights(country, inc_o))[-1].sum())
+
+    def trip_terms(self, parts, country, inc_o, weigh):
+        """What a place's trips are shared by were there no border, over `parts` (its `cells`, split): the ground sum
+        with no border weight, then, added up by country as `normalisers`' are, the terms that make trips nearby and far
+        away (`far_rate`'s), those again with each cell's times `weigh` of its km, and today's tail terms. The ground
+        formula's trips fade where the far part takes over (intercity.rs `ground`), though its sum, like the ground
+        normaliser, counts them whole."""
+        c, g, t, tail = self._terms(parts, country, inc_o)
+        d = np.concatenate([km for _, _, km in parts])
+        made, far, w = g * (1.0 - tail), self._at(self.world_draw, parts) * far_curve(d, self.rule), weigh(d)
+        return (float(g.sum()), *self._by_country(c, made, far, made * w, far * w, t))
+
+    @cached_property
+    def country_draw(self):
+        """`tx`: what turns a place's arriving weight (`ta`) into its part of the faraway trips from abroad, by country
+        and a last one for the cells with none: the country's people x income factor over its cells' weights, so density
+        moves trips inside a country and adds none to it."""
+        r5, n = self.wf.r5, len(self.wf.countries)
+        c = np.where(r5.country < 0, n, r5.country)
+        whole, weight = (np.bincount(c, x, n + 1) for x in (r5.pop * self.inc[0] ** self.rule["eps"], self.tb[0]))
+        return np.divide(whole, weight, out=np.zeros(n + 1), where=weight > 0)
+
+    @cached_property
+    def world_draw(self):
+        """Each cell's `ta` x `tx`, by level."""
+        return self.up(self.tb[0] * self.country_draw[self.wf.r5.country])
+
+    @staticmethod
+    def _at(levels, parts):
+        """A figure by level, `levels`, at the cells of `parts`."""
+        return np.concatenate([levels[l][ix] for l, ix, _ in parts])
+
+    @cached_property
+    def mixed(self):
+        """Whether each r4 cell, and each r3 cell, holds more than one country."""
+        lo = hi = self.wf.r5.country
+        out = []
+        for lv in (self.wf.r4, self.wf.r3):
+            lo, hi = np.minimum.reduceat(lo, lv.start), np.maximum.reduceat(hi, lv.start)
+            out.append(lo != hi)
+        return out
+
+    def cells(self, lon, lat, split=False):
+        """The field as a place sees it, every person once, as (level, cells, km): r5 within W.NEAR_KM, r4 to W.MID_KM,
+        r3 beyond. A coarse cell carries its most populous country, so Hong Kong is China's from afar; with `split` a
+        cell of more than one country is read at its finer cells instead."""
         wf = self.wf
         d3 = W.km(lon, lat, wf.r3.lon, wf.r3.lat)
-        far = np.nonzero(d3 > W.MID_KM)[0]
-        i4 = W._children(wf.r3, np.nonzero(d3 <= W.MID_KM)[0])
+        open3 = d3 <= W.MID_KM
+        if split:
+            open3 = open3 | self.mixed[1]
+        i4 = W._children(wf.r3, np.nonzero(open3)[0])
         d4 = W.km(lon, lat, wf.r4.lon[i4], wf.r4.lat[i4])
-        mid, i5 = i4[d4 > W.NEAR_KM], W._children(wf.r4, i4[d4 <= W.NEAR_KM])
+        open4 = d4 <= W.NEAR_KM
+        if split:
+            open4 = open4 | self.mixed[0][i4]
+        i5 = W._children(wf.r4, i4[open4])
         d5 = W.km(lon, lat, wf.r5.lon[i5], wf.r5.lat[i5])
-        parts = [(0, i5, d5), (1, mid, d4[d4 > W.NEAR_KM]), (2, far, d3[far])]
-        return self._sum_parts(parts, country, inc_o, by_country)
-
-    def r5_terms(self, lon, lat, country, inc_o, cells):
-        """Country terms for selected fine cells when no coarse cell represents a destination in the fit."""
-        r5 = self.wf.r5
-        d = W.km(lon, lat, r5.lon[cells], r5.lat[cells])
-        return self._sum_parts([(0, cells, d)], country, inc_o, True)[2:]
+        return [(0, i5, d5), (1, i4[~open4], d4[~open4]), (2, np.nonzero(~open3)[0], d3[~open3])]
 
     def border_weights(self, country, inc_o):
         general = self.rule["border"] * inc_o ** self.rule["border_eps"]
         return np.maximum(self.floor[country], general)
 
-    def _sum_parts(self, parts, country, inc_o, by_country):
-        wf = self.wf
+    def _by_country(self, c, *terms):
+        n = len(self.wf.countries)
+        k = np.where(c < 0, n, c)
+        return [np.bincount(k, x, n + 1) for x in terms]
+
+    def _ground(self, parts, country, border=None):
+        """Per cell of `parts`: its km, its country, whether that is `country`, its border weight and its ground term.
+        `border` weighs the cells of every other country (None: no border)."""
+        wf, rule = self.wf, self.rule
         lv = [wf.r5, wf.r4, wf.r3]
-        cat = lambda arrs: np.concatenate([arrs[l][ix] for l, ix, _ in parts])
         d = np.concatenate([p[2] for p in parts])
         c = np.concatenate([lv[l].country[ix] for l, ix, _ in parts])
-        a, tb, inc = cat(self.a), cat(self.tb), cat(self.inc)
-        rule = self.rule
-        b = np.where(c == country, 1.0, self.border_weights(country, inc_o)[c])
-        if not self.off[country]:
-            # T-6732: the destinations' resort factor on the far part, unfaded
-            home = c == country
-            tb = tb + np.where(home, cat(self.ptb[0]), cat(self.ptb[1]))
+        home = c == country
+        b = 1.0 if border is None else np.where(home, 1.0, border[c])
         on0, on1 = rule["onset_km"]
         on = np.clip((d - on0) / (on1 - on0), 0, 1)
+        return d, c, home, b, b * self._at(self.a, parts) * on * np.maximum(d, rule["d0_km"]) ** -rule["A"]
+
+    def _terms(self, parts, country, inc_o, border=None):
+        """Per cell of `parts`: its country, its ground (`_ground`) and tail terms, and the tail's share at its distance."""
+        cat = lambda arrs: self._at(arrs, parts)
+        d, c, home, b, g_terms = self._ground(parts, country, border)
+        tb, inc, rule = cat(self.tb), cat(self.inc), self.rule
+        if not self.off[country]:
+            # T-6732: the destinations' resort factor on the far part, unfaded
+            tb = tb + np.where(home, cat(self.ptb[0]), cat(self.ptb[1]))
         ont = handover(d, rule)
-        g_terms = b * a * on * np.maximum(d, rule["d0_km"]) ** -rule["A"]
         t_terms = b * tb * np.minimum(inc / inc_o, 1) ** rule["eps_t"] * ont * np.maximum(d, rule["D1_km"]) ** -rule["G"]
-        ng, nt = float(g_terms.sum()), float(t_terms.sum())
-        if not by_country:
-            return ng, nt
-        n = len(wf.countries)
-        k = np.where(c < 0, n, c)
-        return ng, nt, np.bincount(k, g_terms, n + 1), np.bincount(k, t_terms, n + 1)
+        return c, g_terms, t_terms, ont
 
     def cell_pop(self, lon, lat):
         """People in each place's H3 r5 cell (0 where the field has none)."""
@@ -603,13 +706,112 @@ def zones_of(sites):
     return list(keys), zi, cx, cy
 
 
+def main_land(wf, zlon, zlat, people, parts):
+    """The world field's landmass (`road`) most of the people on the pack's main land part live on. The main part
+    is the one with the most people, the first on a tie, as the sim picks it (intercity.rs `part_lands`); a 6 km
+    zone counts, with all its people, for its biggest part. `parts` is `part_fields`' (empty for a pack without
+    parts, where every zone counts). Counted over zones, as any one point can fall in a cell mostly on another
+    landmass (Reggio Calabria's box centre on Sicily, T-3838)."""
+    zones = range(len(people))
+    if parts:
+        pop = parts["parts"]["people"]
+        main = pop.index(max(pop))
+        zones = [z for z in zones if parts["zone_parts"][z][0][0] == main]
+    on = {}
+    for z in zones:
+        land = wf.locate(float(zlon[z]), float(zlat[z]))[1]
+        on[land] = on.get(land, 0.0) + people[z]
+    return max(on, key=on.get)
+
+
+def income(cinfo):
+    """A country's income as the long trips take it: over the US's, at most 1."""
+    return min(cinfo["gdp"] / RULE["y_us"], 1.0)
+
+
+def people_centre(sites, frame):
+    """The centre of a pack's 6 km zones weighted by their people (lon, lat)."""
+    keys, zi, cx, cy = zones_of(sites)
+    people = np.bincount(zi, [s[2] for s in sites], len(keys))
+    _, to_ll = equirect(frame["lon"], frame["lat"])
+    lon, lat = to_ll(np.average(cx, weights=people), np.average(cy, weights=people))
+    return float(lon), float(lat)
+
+
+def near_open(F, lon, lat, country, inc):
+    """T-7797: the ground sum the nearby trips from here are shared by (`zone_nh`'s) over the same sum were there no
+    border: what turns a nearby rate into the one its people would have with the whole world one country."""
+    return g7(F.ground_sum(lon, lat, country, inc) / float(F._ground(F.cells(lon, lat, split=True), country)[-1].sum()))
+
+
+def g7(x):
+    return float(f"{x:.7g}")
+
+
+def holiday_fields(cid, H, z, zi, country):
+    """T-6846, read by nothing before the switch: a zone file's part of its place's extras (`Holidays.extras`), `z` being
+    the file's frame, zones and sites, `zi` each site's zone. `hol` is [zone, faraway, nearby, visits a year] for the
+    zones with any, in people before the income factor; `hol_sq` is [site, rooms] for the 600 m squares with hotels. A
+    hotel is in the zone of its 6 km square (`Groups.index`) and at that zone's nearest site."""
+    to_xy, _ = equirect(z["frame"]["lon"], z["frame"]["lat"])
+    keys, sites = [tuple(k) for k in z["zones"]], np.array([s[:3] for s in z["sites"]], float)
+    at, near = {k: i for i, k in enumerate(keys)}, {}
+
+    def zone_at(x, y):
+        out = np.empty(len(x), np.int64)
+        for i, k in enumerate(zip((x // ZONE_M).astype(int).tolist(), (y // ZONE_M).astype(int).tolist())):
+            if k not in near:
+                near[k] = Groups.index(keys, at, k)
+            out[i] = near[k]
+        return out
+
+    tot = np.zeros((len(keys), 3))
+    for p in H.extras(cid, float(sites[:, 2].sum()), country):
+        np.add.at(tot, zone_at(*to_xy(p.lon, p.lat)), p.share[:, None] * [p.faraway, p.nearby, p.visits])
+    own = H.cells[cid]
+    x, y = to_xy(H.lon[own], H.lat[own])
+    zone, rooms = zone_at(x, y), np.zeros(len(sites))
+    for k in np.unique(zone):
+        s, c = np.flatnonzero(np.asarray(zi) == k), np.flatnonzero(zone == k)
+        d = (x[c, None] - sites[s, 0]) ** 2 + (y[c, None] - sites[s, 1]) ** 2
+        np.add.at(rooms, s[d.argmin(1)], H.rooms[own[c]])
+    return {"hol": [[int(k), *(round(float(v), 3) for v in tot[k])] for k in np.flatnonzero(tot.any(1))],
+            "hol_sq": [[int(k), round(float(rooms[k]), 1)] for k in np.flatnonzero(rooms)]}
+
+
+def near_fields(F, zlon, zlat, centre, country, inc, key):
+    """What the pass over the near sums writes, `F` being the field `with_holidays`: each zone's ground sum with every
+    place's nearby extra in it (`zone_nh`, which takes over from `zone_ng` with the switch), `near_open`, and the key of
+    the rooms and list they were made from."""
+    return {"zone_nh": [g7(F.ground_sum(lo, la, country, inc)) for lo, la in zip(zlon, zlat)],
+            "near_open": near_open(F, *centre, country, inc), "hol_key": key}
+
+
+def far_rate(F, parts, inc, country=None):
+    """A place's leaving rate for faraway trips, a weekday and person, `parts` being its `Field.cells`, split: the trips
+    it makes (FAR_W x its income factor x the share of the people who live far away) over the sum they are shared by, so
+    the trips to a place are people x this x `far_curve` x what the place draws. Inside `country` (`fh`) people and sum
+    are the country's and a place draws `ta` x (1 + its resort boost); with none (`fx`) they are the world's and it
+    draws `ta` x `country_draw`."""
+    wf = F.wf
+    lv = [wf.r5, wf.r4, wf.r3]
+    d = np.concatenate([km for _, _, km in parts])
+    people, draw, total = F._at([x.pop for x in lv], parts), F._at(F.world_draw, parts), wf.r5.pop.sum()
+    if country is not None:
+        home = F._at([x.country for x in lv], parts) == country
+        draw = F._at(F.tb, parts) + (0.0 if F.off[country] else F._at(F.ptb[0], parts))
+        people, draw, total = people * home, draw * home, wf.r5.pop[wf.r5.country == country].sum()
+    shared = float((draw * far_curve(d, F.rule)).sum())
+    if shared <= 0:
+        return 0.0
+    return FAR_W * min(inc, 1.0) ** F.rule["eps"] * float((people * handover(d, F.rule)).sum()) / total / shared
+
+
 def zone_centres(cid, reg, F):
     """A pack's place, country (its index in the field's `wf.countries`), road, income, frame, sites
-    (with their parking and land parts) and 6 km zones with each one's centre: what `build` and
-    country_parts.py work out normalisers from."""
+    (with their parking), land part fields and 6 km zones with each one's centre."""
     city = next(c for c in reg["cities"] if c["id"] == cid)
-    lon0, lat0 = city["center"]
-    country, road = F.wf.locate(lon0, lat0)
+    country = F.wf.locate(*city["center"])[0]
     # the pack's own country over the box centre's: Gorizia's box centre is in Slovenia (T-779)
     own = (shared_lock.read_json(PACKS / f"{cid}.json").get("country") or "").upper()
     country = next((k for k, c in enumerate(F.wf.countries) if own and c["iso2"] == own), country)
@@ -619,15 +821,18 @@ def zone_centres(cid, reg, F):
     keys, zi, cx, cy = zones_of(sites)
     _, to_ll = equirect(frame["lon"], frame["lat"])
     zlon, zlat = to_ll(cx, cy)
-    return SimpleNamespace(place=city["place"], country=country, cinfo=cinfo, road=road, inc=min(cinfo["gdp"] / RULE["y_us"], 1.0),
-                           frame=frame, sites=sites, parks=parks, site_parts=site_parts, head=head,
+    parts = {} if site_parts is None else part_fields(site_parts, zi, len(keys), head)
+    road = main_land(F.wf, zlon, zlat, np.bincount(zi, [s[2] for s in sites], len(keys)), parts)
+    return SimpleNamespace(place=city["place"], country=country, cinfo=cinfo, road=road, inc=income(cinfo),
+                           frame=frame, sites=sites, parks=parks, parts=parts,
                            keys=keys, zi=zi, to_ll=to_ll, zlon=zlon, zlat=zlat)
 
 
-def build(cid, reg, F, air):
+def build(cid, reg, F, air, H, Fh):
+    """`H` is the places' `Holidays`, `Fh` the field `F.with_holidays(H)`."""
     zc = zone_centres(cid, reg, F)
     place, country, cinfo, road, inc, frame = zc.place, zc.country, zc.cinfo, zc.road, zc.inc, zc.frame
-    sites, parks, site_parts, head, keys, zi, to_ll = zc.sites, zc.parks, zc.site_parts, zc.head, zc.keys, zc.zi, zc.to_ll
+    sites, parks, keys, zi, to_ll = zc.sites, zc.parks, zc.keys, zc.zi, zc.to_ll
     ng, nt = np.zeros(len(keys)), np.zeros(len(keys))
     dg, dt = np.zeros(len(keys)), np.zeros(len(keys))
     for z in range(len(keys)):
@@ -639,19 +844,20 @@ def build(cid, reg, F, air):
     cell = F.cell_pop(slon, slat)
     out = {"format": 3, "zone": cid, "place": place, "frame": frame, "zone_m": ZONE_M,
            "country": cinfo["iso2"], "inc": round(inc, 6), "road": road,
-           "zones": [list(k) for k in keys], "zone_ng": [float(f"{v:.7g}") for v in ng], "zone_nt": [float(f"{v:.7g}") for v in nt],
-           "zone_dg": [float(f"{v:.7g}") for v in dg], "zone_dt": [float(f"{v:.7g}") for v in dt],
+           "zones": [list(k) for k in keys], "zone_ng": [g7(v) for v in ng], "zone_nt": [g7(v) for v in nt],
+           "zone_dg": [g7(v) for v in dg], "zone_dt": [g7(v) for v in dt],
+           **near_fields(Fh, zc.zlon, zc.zlat, people_centre(sites, frame), country, inc, H.key),
            "sites": [r + [int(z)] for r, z in zip(sites, zi)], "site_park": parks,
            "cell_pop": [round(float(v)) for v in cell],
            "px": PULL["places"].get(cid, [0.0])[0],
            "sources": ["the zone pack's cells (600 m squares)", "the world field (T-375: Kontur 2023, Natural Earth, World Bank GDP per head)",
-                       "pipeline/longhaul.json (T-376, T-6732)", "pipeline/market_pull.json (T-6732)"]}
+                       "pipeline/longhaul.json (T-376, T-6732)", "pipeline/market_pull.json (T-6732)", HOTEL_SOURCE]}
+    out.update(holiday_fields(cid, H, out, zi, cinfo["iso2"]))
     tw = zone_tourism(cid, slon, slat, s[:, 3], zi, len(keys))
     if tw:
         out.update(tw)
         out["sources"].append("pipeline/market_tourism.json (T-3280)")
-    if site_parts is not None:
-        out.update(part_fields(site_parts, zi, len(keys), head))
+    out.update(zc.parts)
     out.update(air.get(cid, {}))
     out["sources"].append(AIR_SOURCE)
     if cid in groups.rows:
@@ -872,8 +1078,8 @@ def main(ids=None):
 
 
 def parts_only(ids):
-    """T-2213: the land part fields into each zone file as it stands (nothing else changes), each
-    site's from the pack's cells in its 600 m square (the nearest square holding cells where its own
+    """T-2213: the land part fields into each zone file as it stands (nothing else changes, so a zone whose main
+    part moved needs its file built again for its `road`, `main_land`), each site's from the pack's cells in its 600 m square (the nearest square holding cells where its own
     has none). Returns the ids whose sites differ a little from their pack's cells now (a pack merged
     again since its file was built): their next build moves them."""
     moved = []
@@ -904,8 +1110,59 @@ def parts_only(ids):
     return moved
 
 
-def build_one(cid, reg, F, air):
-    out = build(cid, reg, F, air)
+def fill_holidays(cid, H, Fh, again=False):
+    """T-6846: the holiday fields and `near_open` into a zone file as it stands, nothing else changed. The near sums are
+    left alone where they were made from today's rooms and list, unless `again`. Returns what was written."""
+    path = PACKS / f"{cid}.market.json"
+    out = shared_lock.read_json(path)
+    zi = [s[4] for s in out["sites"]]
+    new, what = holiday_fields(cid, H, out, zi, out["country"]), "hol"
+    if again or out.get("hol_key") != H.key:
+        country = Fh.country(out["country"])
+        _, _, cx, cy = zones_of(out["sites"])
+        zlon, zlat = equirect(out["frame"]["lon"], out["frame"]["lat"])[1](cx, cy)
+        new.update(near_fields(Fh, zlon, zlat, people_centre(out["sites"], out["frame"]), country,
+                               income(Fh.wf.countries[country]), H.key))
+        what = "sums"
+    if all(out.get(k) == v for k, v in new.items()):
+        return None
+    out.update(new)
+    if HOTEL_SOURCE not in out.setdefault("sources", []):
+        out["sources"].append(HOTEL_SOURCE)
+    write(path, out)
+    return what
+
+
+def _fill(job):
+    cid, again = job
+    try:
+        return cid, fill_holidays(cid, _W["H"], _W["Fh"], again), None
+    except Exception as e:  # the other files go on; this one is named at the end
+        return cid, None, f"{type(e).__name__}: {e}"
+
+
+def holidays_only(ids, reg, workers=1, again=False):
+    """`fill_holidays` for `ids` over a process pool, then which of all registered zones' files lack today's fields.
+    Returns whether every one of `ids` has them."""
+    H, t0, n, failed = holiday_places.load(reg, market_rows.load(ROOT)), time.time(), {}, []
+    with pool_of(workers, (reg, None, None, H)) as pool:
+        for i, (cid, what, why) in enumerate(pool.map(_fill, [(cid, again) for cid in ids], chunksize=4), 1):
+            n[what] = n.get(what, 0) + 1
+            if why:
+                failed.append(cid)
+                print(f"{cid}: not written: {why}", flush=True)
+            if i % 100 == 0 or i == len(ids):
+                print(f"holidays: {i}/{len(ids)} zone files, sums in {n.get('sums', 0)}, only hol in {n.get('hol', 0)}, "
+                      f"{time.time() - t0:.0f} s", flush=True)
+    mark = f'"hol_key":"{H.key}"'.encode()
+    lack = [c["id"] for c in reg["cities"] if "place" in c and not (
+        (p := PACKS / f"{c['id']}.market.json").exists() and mark in shared_lock.read_bytes(p))]
+    print(f"zone files without today's holiday fields: {len(lack)} {' '.join(lack[:40])}{' ...' if len(lack) > 40 else ''}", flush=True)
+    return not failed and not set(lack) & set(ids)
+
+
+def build_one(cid, reg, F, air, H, Fh):
+    out = build(cid, reg, F, air, H, Fh)
     path = PACKS / f"{cid}.market.json"
     write(path, out)
     return (f"{cid}: place {out['place']}, {out['country']}, income {out['inc']:.3f}, road {out['road']}, "
@@ -913,52 +1170,59 @@ def build_one(cid, reg, F, air):
             f"{path.stat().st_size / 1e6:.2f} MB")
 
 
-_W = {}  # a pool worker's registry, field and airports
+_W = {}  # a pool worker's registry, fields, airports and holidays
 
 
-def _worker(reg, air, named):
+def _worker(reg, air, named, H):
     root = os.environ.get("TW_RUN_ROOT")
     if root:  # a scratch tree: the worker's own copy of the modules points there too (world_run step)
         import world_run
         world_run.Redirect(root).install()
-    _W.update(reg=reg, air=air, named=named, F=Field())
+    F = Field()
+    _W.update(reg=reg, air=air, named=named, H=H, F=F, Fh=F.with_holidays(H))
 
 
 def _chunk(ids):
     global groups
     groups = Groups(_W["reg"], ids, rewritten=_W["named"])
-    return [build_one(cid, _W["reg"], _W["F"], _W["air"]) for cid in ids]
+    return [build_one(cid, _W["reg"], _W["F"], _W["air"], _W["H"], _W["Fh"]) for cid in ids]
 
 
-def pooled(ids, named, air, workers):
-    """The zone files over a process pool (T-3244): ids in chunks in registry order (neighbours share
-    joint files), each worker with its own field, each chunk its own Groups. Zone keys of a pack in the
-    run but not the chunk come from its cells, as a single run's do (the T-2702 trap), so the files are
-    the single run's byte for byte."""
+@contextlib.contextmanager
+def pool_of(workers, args):
+    """A process pool started by `_worker(*args)`, each worker a single thread: the pool is the parallelism. The
+    caller's own count is put back after."""
     from concurrent.futures import ProcessPoolExecutor
-    import time
-    t0 = time.time()
-    # big chunks: each chunk's Groups reads the joint and everyday files of its packs' units again
-    n = max(1, min(200, -(-len(ids) // (workers * 2))))
-    chunks = [ids[i:i + n] for i in range(0, len(ids), n)]
-    reg = shared_lock.read_json(REG)
-    # each worker a single thread: the pool is the parallelism; restore after so the caller keeps its count
     env_keys = ("OMP_NUM_THREADS", "OPENBLAS_NUM_THREADS", "MKL_NUM_THREADS")
     saved = {k: os.environ.get(k) for k in env_keys}
     for k in env_keys:
         os.environ[k] = "1"
-    done = 0
     try:
-        with ProcessPoolExecutor(workers, initializer=_worker, initargs=(reg, air, named)) as pool:
-            for lines in pool.map(_chunk, chunks):
-                done += len(lines)
-                print("\n".join(lines) + f"\n  {done}/{len(ids)} zone files, {time.time() - t0:.0f} s", flush=True)
+        with ProcessPoolExecutor(workers, initializer=_worker, initargs=args) as pool:
+            yield pool
     finally:
         for k, v in saved.items():
             if v is None:
                 os.environ.pop(k, None)
             else:
                 os.environ[k] = v
+
+
+def pooled(ids, named, air, workers, H):
+    """The zone files over a process pool (T-3244): ids in chunks in registry order (neighbours share
+    joint files), each worker with its own field, each chunk its own Groups. Zone keys of a pack in the
+    run but not the chunk come from its cells, as a single run's do (the T-2702 trap), so the files are
+    the single run's byte for byte."""
+    t0 = time.time()
+    # big chunks: each chunk's Groups reads the joint and everyday files of its packs' units again
+    n = max(1, min(200, -(-len(ids) // (workers * 2))))
+    chunks = [ids[i:i + n] for i in range(0, len(ids), n)]
+    reg = shared_lock.read_json(REG)
+    done = 0
+    with pool_of(workers, (reg, air, named, H)) as pool:
+        for lines in pool.map(_chunk, chunks):
+            done += len(lines)
+            print("\n".join(lines) + f"\n  {done}/{len(ids)} zone files, {time.time() - t0:.0f} s", flush=True)
 
 
 def _main(args):
@@ -968,16 +1232,20 @@ def _main(args):
         i = args.index("--workers")
         workers = int(args[i + 1])
         args = args[:i] + args[i + 2:]
+    reg = shared_lock.read_json(REG)
+    named = [a for a in args if not a.startswith("--")] or [c["id"] for c in reg["cities"]]
     if "--parts" in args:
-        reg = shared_lock.read_json(REG)
-        parts_only([a for a in args if not a.startswith("--")] or [c["id"] for c in reg["cities"]])
+        parts_only(named)
+        return
+    if "--holidays" in args:
+        if not holidays_only(named, reg, workers, again="--full" in args):
+            sys.exit(1)
         return
     air_only = "--air" in args
-    reg = shared_lock.read_json(REG)
     if "--rows" in args:
         ids = []  # T-540: only the market rows, after a zone left the registry
     else:
-        ids = [a for a in args if not a.startswith("--")] or [c["id"] for c in reg["cities"]]
+        ids = named
     if not air_only and len(ids) < len(reg["cities"]):
         extra = [i for i in naming_gone(reg) if i not in set(ids)]
         if extra:
@@ -1006,14 +1274,15 @@ def _main(args):
                     out["sources"].append(AIR_SOURCE)
                 write(path, out)
         ids = []
+    H = holiday_places.load(reg, market_rows.load(ROOT)) if ids else None
     # below 2*workers, N parallel Field() loads and per-chunk Groups() loads cost more than one process
     if ids and workers > 1 and len(ids) > 2 * workers:
-        pooled(ids, named, air, workers)
+        pooled(ids, named, air, workers, H)
     elif ids:
         F = Field()
-        groups = Groups(reg, named)
+        Fh, groups = F.with_holidays(H), Groups(reg, named)
         for cid in ids:
-            print(build_one(cid, reg, F, air), flush=True)
+            print(build_one(cid, reg, F, air, H, Fh), flush=True)
     rows = ROOT / "data/work/market_rows.json"
     exe, code = simbin.build(ROOT, "market_pack")
     reg = shared_lock.read_json(REG)

@@ -13,7 +13,7 @@ normalisers' ratio, master's over the scenario's, worked out at the place centre
 `place_eachway`; a near pair is its rows' near total times the ratio of its two directions at the centres. Trips are on
 the average day: a weekday's times the sim's day rate for longer trips, and each pair row's times the touristy tilt of
 its two places (`place_tour`). National rates are residents' one-way legs to market places a resident a day, banded by
-centre distance, without the tilt and without trips to unzoned cells (trip_bands' `elsewhere`).
+centre distance, without the tilt.
 """
 import argparse
 import json
@@ -165,9 +165,8 @@ class Market:
         gam = 0.0 if off[ci] else np.where(same, R.get("pull_gamma", 0.0), R.get("pull_gamma_x", 0.0))
         px = self.px[js]
         pull = np.where(px > 0, np.expm1(gam * px), 0.0)
-        on = np.clip((d - R["onset_km"][0]) / (R["onset_km"][1] - R["onset_km"][0]), 0, 1)
         ton = market_zones.handover(d, R)
-        ground = on * (1.0 if R["Rt"] == 0 else 1.0 - ton) / np.maximum(d, R["d0_km"]) ** R["A"]
+        ground = market_zones.ground(d, R) * (1.0 if R["Rt"] == 0 else 1.0 - ton)
         tail = 0.0 if R["Rt"] == 0 else ton / np.maximum(d, R["D1_km"]) ** R["G"]
         gr = bg * g * ground * self.a[js] if g > 0 else np.zeros_like(d)
         tl = bt * (1.0 + pull) * t * tail * self.ta[js] * rel if t > 0 else np.zeros_like(d)
@@ -309,8 +308,8 @@ class Scenario:
 
     def rates(self, countries=None):
         """{country: {"pop", each of BANDS (domestic), "abroad", "km", "km_300", "parts": the same as [ground, far]}}:
-        residents' one-way legs (and km) to market places a resident on the average day, without the touristy tilt or
-        trips to unzoned cells; of `countries` only, if given."""
+        residents' one-way legs (and km) to market places a resident on the average day, without the touristy tilt;
+        of `countries` only, if given."""
         m = self.m
         every = np.arange(len(m.ids))
         mine = every if countries is None else every[np.isin(np.array(m.codes)[m.c], list(countries))]

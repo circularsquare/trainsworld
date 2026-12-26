@@ -1,7 +1,8 @@
 use crate::track::wasm::test_util::lay_piece;
 use super::*;
-use crate::track::net::path_edge;
+use crate::track::net::{path_edge, CycleInput, View};
 use crate::track::tests::{edge, node, station, world};
+use crate::track::vias::Via;
 
 /// `exact_tests::detour`: A - JA, a direct stretch to JB (10 km) and a long way round through X1 and X2, JB - B, stations
 /// at A, X1, X2 and B; a line A - B on the direct stretch. Returns the api, the line, the stations and the X1 - X2 piece.
@@ -192,7 +193,7 @@ fn single_edge(w: &mut crate::track::world::TrackWorld, a: u32, b: u32, pts: &[(
     let pis = pts.iter().map(|&(x, y)| Pi::new(x, y, 0.0, Lv::of(0))).collect();
     w.apply(lay_piece(&w.net, id, EdgeData {
         a, b, tracks: crate::track::tracks::Tracks::new(1), pis, built: true, off: false,
-        kind: TrackKind::Regular, sep: false, day: 0, limit: 0, ramp: 0, bundle: Default::default(),
+        kind: TrackKind::Regular, sep: false, day: 0, limit: 0, ramp: 0, shift: Default::default(), bundle: Default::default(),
     }))
     .unwrap();
     id
@@ -278,6 +279,72 @@ fn stop_twice_line_binds_waypoint_to_exact_hop_occurrence() {
     assert_eq!(b_api.w.net.line_vias(l), a_api.w.net.line_vias(l));
     assert_eq!(b_api.w.net.line_path(l), a_api.w.net.line_path(l));
     assert_eq!(b_api.save(), bytes);
+}
+
+/// Line `l`'s floor and its cheapest trip's cost with waypoints at shares `at` of piece `e`, in that order, in run 0's hop `hop`.
+fn floor_and_cost(t: &TrackApi, l: u32, e: u32, at: &[f32], hop: u32) -> (f64, Option<f64>) {
+    let net = &t.w.net;
+    let mut d = net.line_data(l).unwrap();
+    let (a, b) = (d.stops[hop as usize], d.stops[hop as usize + 1]);
+    let slot = detour_slot(t, e, 0) as usize;
+    let (key, len) = (net.edge_recs[e as usize].recs()[slot].key, net.edge_len[e as usize] as f32);
+    d.vias = at.iter().map(|&x| Via { piece: e, key, s: x * len, hop: (a, b), hop_idx: hop, run: 0 }).collect();
+    let inp = CycleInput::of(net, l, &d, View::Planned).unwrap();
+    let floor = net.cycle_floor(&inp.runs()).expect("a floor");
+    let cost = net.route_cycle(&inp.runs()).map(|cy| cy.cost_s);
+    assert!(cost.is_none_or(|c| floor <= c), "floor {floor} over {cost:?}, waypoints {at:?} in hop {hop}");
+    (floor, cost)
+}
+
+/// The estimate that aims the search counts waypoints and is never above a trip's cost, also where trains don't run to an
+/// end of the waypoint's piece, or pass two on one piece. The search checks it at every step too (`Bound::Check`).
+#[test]
+fn t7735_the_estimate_counts_waypoints_and_is_never_too_high() {
+    let single = single_bypass_line();
+    for (t, l, far) in [detour_line(), (single.0, single.1, single.2, single.3)].map(|(t, l, _, far)| (t, l, far)) {
+        let plain = floor_and_cost(&t, l, far, &[], 0).0;
+        let (floor, cost) = floor_and_cost(&t, l, far, &[0.5], 0);
+        assert!(floor > plain + 60.0 && cost.is_some(), "{plain} to {floor}, {cost:?}");
+        let (two, cost) = floor_and_cost(&t, l, far, &[0.25, 0.75], 0);
+        assert!((two - floor).abs() < 1e-3 && cost.is_some(), "two on one piece count once: {floor}, {two}");
+        floor_and_cost(&t, l, far, &[0.75, 0.25], 0);
+    }
+
+    // A hop far from the waypoint can't win, and its floor says so.
+    let (mut t, l, [a, x1, x2, b], far) = detour_line();
+    assert_eq!(t.set_stops(l, &[a, x1, x2, b]), 0, "{}", t.issues());
+    let first = detour_leg(&t, x1, far);
+    let (near, cost) = floor_and_cost(&t, l, first, &[0.5], 0);
+    assert!(floor_and_cost(&t, l, first, &[0.5], 2).0 > near.max(cost.unwrap()), "near {near}, {cost:?}");
+
+    // Stop B is the node at one end of the waypoint's piece, a single-track tail its trains turn on.
+    let (mut t, l, [_, _, _, b], _) = detour_line();
+    let end = node(&mut t.w, 15000.0, 0.0, 0);
+    let tail = single_edge(&mut t.w, b, end, &[]);
+    let on_tail = [0.1, 0.5, 0.9].map(|at| floor_and_cost(&t, l, tail, &[at], 0).1.is_some());
+
+    // Every stop is partway along the waypoint's piece.
+    let test_util::scenes::DoubleLine { a: t, line, main, .. } = test_util::scenes::double_line();
+    let between_stops = [0, 1].map(|hop| floor_and_cost(&t, line, main, &[0.25], hop).1.is_some());
+
+    // Trains join and leave the waypoint's piece at blueprint branches, far from both ends.
+    use test_util::{ends, free, node_near};
+    let mut t = test_util::api_rich();
+    assert_eq!(t.add_route(&ends(free(0.0, 0.0), free(20000.0, 0.0)), &[], 1, false), 0, "{}", t.issues());
+    assert_eq!(t.construct_all(), 0, "{}", t.issues());
+    let host = test_util::scenes::piece_near(&t, 10000.0, 0.0);
+    let stops = [(8000.0, 5000.0, -2000.0), (12000.0, 15000.0, 2000.0)].map(|(x, sx, sy)| {
+        assert_eq!(t.add_route(&ends([2.0, host as f64, x, 0.0, 0.0], free(sx, sy)), &[], 1, false), 0, "{}", t.issues());
+        let n = node_near(&t, sx, sy);
+        assert_eq!(t.add_station(1, n, sx, sy, 200, "S".into()), 0, "{}", t.issues());
+        t.last_stations()[0]
+    });
+    assert_eq!(t.w.net.edge_recs[host as usize].blueprint_nodes().len(), 2, "premise: the piece stays whole");
+    let l = t.new_line_id();
+    assert_eq!(t.set_line_with_trains(l, &stops, 2, 2, 2, 30.0, 180.0, 0, 0, "L".into()), 0, "{}", t.issues());
+    let between_branches = floor_and_cost(&t, l, host, &[0.5], 0).1.is_some();
+    assert!(on_tail.contains(&true) && between_stops.contains(&true) && between_branches,
+        "premise: trains pass the waypoint: {on_tail:?}, {between_stops:?}, {between_branches}");
 }
 
 /// T-5175: a 1-way bypass track with no partner routes ONLY the matching direction (forward or return), never flips
@@ -407,18 +474,19 @@ fn t6022_unreachable_waypoint_breaks_line() {
     assert_eq!(a.w.net.line_vias(l).len(), 1, "unreachable waypoint stays in line_vias");
     assert!(a.line_broken(l), "unreachable waypoint leaves line broken");
 
-    // Neither kind of stop edit should discard the unreachable waypoint.
+    // Neither kind of stop edit should discard the unreachable waypoint; unrouted commits re-hop it to the new stops.
     let vias_broken = a.w.net.line_vias(l).to_vec();
     let stops_broken = a.w.net.line_stops(l).to_vec();
+    let expected_mid = [crate::track::vias::Via { hop: (mid, stops_broken[1]), hop_idx: 1, ..vias_broken[0] }];
     assert_eq!(a.add_stop(l, mid), 0, "add_stop commits unrouted while waypoint is unreachable: {}", a.issues());
     assert!(a.line_broken(l), "line stays broken with unreachable waypoint");
-    assert_eq!(a.w.net.line_vias(l), vias_broken.as_slice(), "unrouted add_stop keeps unreachable waypoint");
+    assert_eq!(a.w.net.line_vias(l), expected_mid.as_slice(), "unrouted add_stop keeps unreachable waypoint on new hop");
     assert!(a.w.net.line_stops(l).contains(&mid));
     assert_eq!(a.undo(), 0);
     let order = [stops_broken[0], mid, stops_broken[1]];
     assert_eq!(a.set_stops(l, &order), 0, "{}", a.issues());
     assert!(a.line_broken(l) && a.w.net.line_path(l).is_empty());
-    assert_eq!(a.w.net.line_vias(l), vias_broken.as_slice());
+    assert_eq!(a.w.net.line_vias(l), expected_mid.as_slice());
     assert_eq!(a.w.net.line_stops(l), &order);
     assert_eq!(a.undo(), 0);
 
@@ -461,6 +529,8 @@ fn t6022_unreachable_waypoint_breaks_line() {
     a.w.net.line_vias[l as usize].push(missed);
     assert_eq!(a.w.net.vias_now(l), vec![missed], "vias_now keeps live waypoint missed by path");
     a.w.net.line_vias[l as usize].clear();
+
+    t7785_broken_line_waypoint_survives_stop_edit_and_save();
 }
 
 /// T-6146: lay real crossovers + two-way south approaches on `a - ja` and `jb - b` so westbound trains can reach a
@@ -900,4 +970,247 @@ fn t6488_a_side_switch_keeps_each_waypoint_on_its_run() {
     let v1 = vias.iter().find(|v| v.run == 1).expect("run 1 waypoint kept on run 1");
     assert_eq!(v0.key, fwd_after, "run 0 waypoint rekeyed to run 0's new track");
     assert_eq!(v1.key, back_after, "run 1 waypoint rekeyed to run 1's new track");
+}
+
+/// D1: every edit of a line lays a crossover that saves the round trip more than 20 s, in the middle of the line too:
+/// adding a waypoint, whose hover shows it, taking one out, and turning the line's end. The line goes the long way around
+/// until then.
+#[test]
+fn t7618_a_waypoint_click_builds_what_its_hover_showed() {
+    use super::crossovers::detour::detour_tests::{add_west_feeder_station, trunk_with_detour_loop};
+    use test_util::{at_node, ends, free, node_near, scenes::piece_near};
+    let crossovers = |a: &TrackApi| (0..a.w.net.edge_count() as u32).filter(|&e| a.w.net.edge_ok(e) && a.w.net.is_crossover_single(e)).count();
+    let len = |a: &TrackApi| a.w.net.line_path(1).iter().map(|&p| a.w.net.entry_len(p)).sum::<f64>();
+    let line = || {
+        let (mut a, _, b) = trunk_with_detour_loop(2000.0, 400.0, 3600.0, 2200.0, 0);
+        let w = add_west_feeder_station(&mut a);
+        assert_eq!(a.set_line_with_trains(1, &[w, b], 2, 2, 2, 30.0, 180.0, 4, 0, "L".into()), 0, "{}", a.issues());
+        (a, b)
+    };
+    let add = |a: &mut TrackApi| {
+        let on_way = piece_near(a, 3750.0, -400.0);
+        let hover = a.via_path(1, on_way, 0, 0.1);
+        assert_eq!(a.add_line_via(1, on_way, 0, 0.1), 0, "{}", a.issues());
+        a.settle_owed();
+        assert_eq!(a.line_vias(1).len(), 6, "premise: one waypoint");
+        assert_eq!(lines::tail_rows(&hover, 3), a.line_polylines_of(&[1]));
+    };
+    let (mut a, _) = line();
+    let around = len(&a);
+    a.set_auto_crossovers(true);
+    add(&mut a);
+    assert!(crossovers(&a) > 0 && len(&a) < around - 1000.0, "{} m, {around} m around", len(&a));
+
+    let (mut a, _) = line();
+    add(&mut a);
+    assert_eq!((crossovers(&a), len(&a)), (0, around), "premise: Auto-build off");
+    a.set_auto_crossovers(true);
+    assert_eq!(a.drop_line_via(1, 0), 0, "{}", a.issues());
+    assert!(crossovers(&a) > 0 && len(&a) < around - 1000.0, "waypoint out: {} m, {around} m around", len(&a));
+
+    // A loop of track past the line's east end, with a station K on it.
+    let (mut a, b) = line();
+    let tail = [2.0, piece_near(&a, 4300.0, -400.0) as f64, 4300.0, -400.0, 0.0];
+    assert_eq!(a.add_route(&ends(tail, free(4800.0, -200.0)), &[], 1, false), 0, "{}", a.issues());
+    let node = |a: &TrackApi, x, y| at_node(a, node_near(a, x, y));
+    assert_eq!(a.add_route(&ends(node(&a, 4300.0, -400.0), free(4800.0, -600.0)), &[], 1, false), 0, "{}", a.issues());
+    let legs = ends(node(&a, 4800.0, -200.0), node(&a, 4800.0, -600.0));
+    assert_eq!(a.add_route(&legs, &[5300.0, 0.0, 200.0, 0.0, 5300.0, -800.0, 200.0, 0.0], 1, false), 0, "{}", a.issues());
+    let e = piece_near(&a, 5300.0, -400.0);
+    assert_eq!(a.add_station_as(3, e, 5300.0, -400.0, 120, "K".into(), test_util::scenes::TEMPLATE_SINGLE, 1, 5300.0, -400.0), 0, "{}", a.issues());
+    assert_eq!(a.construct_all(), 0, "{}", a.issues());
+    a.set_auto_crossovers(true);
+    assert_eq!(crossovers(&a), 0, "premise: none before the turn");
+    assert_eq!(a.turn_end(1, b), 0, "{:?} {}", a.stop_tiers(1), a.issues());
+    assert!(crossovers(&a) > 0, "turned: {} m", len(&a));
+}
+
+/// T-7785: a waypoint on a broken line keeps its row and survives save/load when a stop beside it is added or removed
+/// (run 0 and run 1), `split_via_hop` and `add_line_via_at` work on the updated row, and two waypoints on one hop keep
+/// their reversed order after the stops are reversed, saved, and loaded.
+fn t7785_broken_line_waypoint_survives_stop_edit_and_save() {
+    use crate::track::net::path_key;
+    use super::platforms::NO_PLACE;
+    let only = crate::track::net::EXACT_ONLY as u32;
+
+    // 1. Add and remove a stop beside a waypoint on a broken line (run 0 LRW1 and run 1 LRW2), plus `split_via_hop`.
+    for (run, at, open_ways, broken_ways) in [
+        (0u8, 0.75, [1u8, 1, 1], [2u8, 1, 1]),
+        (1u8, 0.25, [2u8, 2, 2], [2u8, 2, 1]),
+    ] {
+        let (mut a, l, [sa, _, _, sb], far, detour_edges) = single_bypass_line();
+        let ja = a.w.net.edge_a[detour_edges[0] as usize];
+        let jb = a.w.net.edge_b[detour_edges[2] as usize];
+        let direct = (0..a.w.net.edge_count() as u32)
+            .find(|&e| a.w.net.edge_ok(e) && [a.w.net.edge_a[e as usize], a.w.net.edge_b[e as usize]] == [ja, jb])
+            .unwrap();
+        assert_eq!(a.add_station(3, direct, 6000.0, 0.0, 200, "M".into()), 0, "{}", a.issues());
+        assert_eq!(a.add_station(3, direct, 9000.0, 0.0, 200, "M2".into()), 0, "{}", a.issues());
+        let anchors = a.w.net.anchors_by_record(direct);
+        let mid = anchors.iter().find(|&&(n, _)| (a.w.net.node_x[n as usize] - 6000.0).abs() < 500.0).unwrap().0;
+        let mid2 = anchors.iter().find(|&&(n, _)| (a.w.net.node_x[n as usize] - 9000.0).abs() < 500.0).unwrap().0;
+
+        assert_eq!(a.set_edges_oneway(&detour_edges, &open_ways), 0, "{}", a.issues());
+        assert_eq!(a.add_line_via(l, far, 0, at), 0, "{}", a.issues());
+        assert_eq!(a.w.net.line_vias(l).len(), 1);
+        assert_eq!(a.w.net.line_vias(l)[0].run, run);
+
+        // Break the line so stop edits commit unrouted.
+        assert_eq!(a.set_edges_oneway(&detour_edges, &broken_ways), 0, "{}", a.issues());
+        assert!(a.line_broken(l), "run {run}: line is broken");
+
+        // Add `mid`: waypoint is nearer the later half of the run, so it moves to hop 1 and survives save/load.
+        assert_eq!(a.set_stops(l, &[sa, mid, sb]), 0, "{}", a.issues());
+        assert!(a.line_broken(l), "run {run}: line stays broken after add");
+        let lv_add = a.line_vias(l);
+        assert_eq!(lv_add.len(), 6, "run {run}: waypoint present after add");
+        assert_eq!(lv_add[4], 1.0, "run {run}: waypoint moved to hop 1 after add");
+        let bytes = a.save();
+        let mut b = TrackApi::new(-73.985, 40.758, true);
+        assert!(b.load(&bytes), "run {run}: load after add");
+        assert_eq!(b.w.net.line_vias(l).len(), 1, "run {run}: waypoint survives save/load after add");
+        assert_eq!((b.w.net.line_vias(l)[0].piece, b.w.net.line_vias(l)[0].run), (far, run));
+        assert_eq!(b.line_vias(l)[4], 1.0, "run {run}: loaded row matches pre-save row");
+
+        // Adding a stop on the row after the waypoint's (`split_via_hop`) succeeds on hop 1.
+        assert_eq!(b.add_exact_stop_after(l, run as u32, 1, mid2, only, NO_PLACE as u32, Some(1)), 0, "run {run}: split_via_hop: {}", b.issues());
+        assert_eq!(b.undo(), 0);
+
+        // Remove `mid` beside the waypoint while broken: moves back to hop 0 and survives save/load.
+        assert_eq!(b.drop_stop(l, 1), 0, "{}", b.issues());
+        assert!(b.line_broken(l), "run {run}: line stays broken after remove");
+        let lv_rem = b.line_vias(l);
+        assert_eq!(lv_rem.len(), 6, "run {run}: waypoint present after remove");
+        assert_eq!(lv_rem[4], 0.0, "run {run}: waypoint keeps its row after remove");
+        let bytes2 = b.save();
+        let mut c = TrackApi::new(-73.985, 40.758, true);
+        assert!(c.load(&bytes2), "run {run}: load after remove");
+        assert_eq!(c.w.net.line_vias(l).len(), 1, "run {run}: waypoint survives save/load after remove");
+        assert_eq!((c.w.net.line_vias(l)[0].piece, c.w.net.line_vias(l)[0].run), (far, run));
+        assert_eq!(c.line_vias(l)[4], 0.0, "run {run}: loaded row matches after remove");
+    }
+
+    // 2. Adding another waypoint (`add_line_via_at`) on the row after an unrouted stop edit moves the first waypoint to hop 1.
+    {
+        let crate::track::wasm::test_util::scenes::DoubleLine { mut a, west, mid, east, line, main, .. } =
+            crate::track::wasm::test_util::scenes::double_line();
+        assert_eq!(a.set_stops(line, &[west, east]), 0, "{}", a.issues());
+        let fwd_key = a.w.net.line_path(line).iter().copied().find(|&p| path_edge(p) == main).map(path_key).unwrap();
+        let fwd_slot = a.w.net.edge_recs[main as usize].slot_of(fwd_key).unwrap() as u32;
+        assert_eq!(a.add_line_via(line, main, fwd_slot, 0.75), 0, "{}", a.issues());
+        assert_eq!(a.w.net.line_vias(line)[0].hop_idx, 0);
+
+        // Commit `[west, mid, east]` unrouted so `unrouted` re-hops the waypoint to hop 1 `(mid, east)`.
+        let mut d = a.w.net.line_data(line).unwrap();
+        d.runs = crate::track::runs::autofill(&a.w.net, &d.runs, &[west, mid, east], d.one_way, crate::track::runs::PathHint::Run0(&[], None));
+        assert_eq!(a.commit_unrouted(line, &d, vec![], super::crossovers::EditKind::Add), 0, "{}", a.issues());
+        assert_eq!(a.w.net.line_vias(line)[0].hop_idx, 1);
+        assert_eq!(a.line_vias(line)[4], 1.0);
+        assert_eq!(a.add_line_via_at(line, main, fwd_slot, 0.85, 0, 1, mid as i32, east as i32, Some(1)), 0, "add_line_via_at on updated row: {}", a.issues());
+        assert_eq!(a.w.net.line_vias(line).len(), 2);
+        assert!(a.w.net.line_vias(line).iter().all(|v| v.hop_idx == 1 && v.hop == (mid, east)));
+    }
+
+    // 3. Two two-way waypoints on one hop keep their reversed order after reversing stops while broken, saving, and loading.
+    {
+        let (mut a, l, [sa, _, _, sb], far, detour_edges) = single_bypass_line();
+        assert_eq!(a.add_line_via_at(l, far, 0, 0.25, 0, 0, sa as i32, sb as i32, None), 0, "{}", a.issues());
+        assert_eq!(a.add_line_via_at(l, far, 0, 0.75, 0, 0, sa as i32, sb as i32, Some(1)), 0, "{}", a.issues());
+        let before = a.w.net.line_vias(l).to_vec();
+        assert_eq!(before.len(), 2);
+        assert!(before[0].s < before[1].s, "premise: w1 before w2");
+
+        // Break both entry legs (`d1` west, `d3` east) while keeping `far` two-way, then reverse the stops.
+        assert_eq!(a.set_edges_oneway(&detour_edges, &[2, 0, 1]), 0, "{}", a.issues());
+        assert!(a.line_broken(l));
+        assert_eq!(a.set_stops(l, &[sb, sa]), 0, "{}", a.issues());
+        assert!(a.line_broken(l));
+        let rev = a.w.net.line_vias(l);
+        assert_eq!(rev.len(), 2);
+        assert!(rev[0].s > rev[1].s, "reversed hop puts w2 before w1");
+        assert!(rev.iter().all(|v| v.hop == (sb, sa) && v.hop_idx == 0));
+
+        let bytes = a.save();
+        let mut b = TrackApi::new(-73.985, 40.758, true);
+        assert!(b.load(&bytes));
+        let loaded = b.w.net.line_vias(l);
+        assert_eq!(loaded.len(), 2);
+        assert!(loaded[0].s > loaded[1].s, "saved and loaded order keeps w2 before w1");
+        assert!(loaded.iter().all(|v| v.hop == (sb, sa) && v.hop_idx == 0));
+    }
+
+    // 4. Exact line whose way back has its own stop (`[west, east]` out, `[east, mid, west]` back), waypoint on run 1
+    // `(mid, west)` (index 1): survives save/load after deleting track elsewhere (`gone_ops`) and after turning exact
+    // stops off while broken (`set_line_exact`).
+    {
+        let crate::track::wasm::test_util::scenes::DoubleLine { mut a, west, mid, east, line, main, .. } =
+            crate::track::wasm::test_util::scenes::double_line();
+        assert_eq!(a.set_line_exact(line, true), 0, "{}", a.issues());
+        assert_eq!(a.remove_exact_stop(line, 0, 1), 0, "{}", a.issues());
+        let back_key = a.w.net.back_path(line).unwrap().iter().copied().find(|&p| path_edge(p) == main).map(path_key).unwrap();
+        let back_slot = a.w.net.edge_recs[main as usize].slot_of(back_key).unwrap() as u32;
+        assert_eq!(a.add_line_via_at(line, main, back_slot, 0.25, 1, 1, mid as i32, west as i32, None), 0, "{}", a.issues());
+        assert_eq!(a.w.net.line_vias(line).len(), 1);
+        assert_eq!((a.w.net.line_vias(line)[0].run, a.w.net.line_vias(line)[0].hop, a.w.net.line_vias(line)[0].hop_idx), (1, (mid, west), 1));
+
+        // 4a. Delete track elsewhere on the line (`gone_ops`): keeps `back.stops`, row, and waypoint across save/load.
+        let other_edge = a.w.net.line_path(line).iter().map(|&p| path_edge(p))
+            .find(|&e| e != main && a.w.net.edge_tracks[e as usize] == 2 && a.w.net.anchors_by_record(e).is_empty())
+            .unwrap();
+        assert_eq!(a.delete_edge(other_edge), 0, "{}", a.issues());
+        assert!(a.line_broken(line));
+        assert_eq!(a.line_vias(line)[4], 1.0, "exact return waypoint keeps row after delete_edge");
+        let expected_back = Some((vec![east, mid, west], vec![]));
+        assert_eq!(a.w.net.back_run(line), expected_back);
+        let bytes = a.save();
+        let mut b = TrackApi::new(-73.985, 40.758, true);
+        assert!(b.load(&bytes));
+        assert_eq!(b.w.net.back_run(line), expected_back);
+        assert_eq!(b.w.net.line_vias(line).len(), 1, "exact return waypoint survives save/load after delete_edge");
+        assert_eq!((b.w.net.line_vias(line)[0].run, b.w.net.line_vias(line)[0].hop, b.w.net.line_vias(line)[0].hop_idx), (1, (mid, west), 1));
+        assert_eq!(b.line_vias(line)[4], 1.0);
+
+        // 4c. Turning exact stops off while broken (`set_line_exact`) keeps row and survives save/load.
+        assert_eq!(b.set_line_exact(line, false), 0, "{}", b.issues());
+        assert!(b.line_vias(line)[4] >= 0.0, "waypoint keeps row after set_line_exact(false)");
+        let bytes3 = b.save();
+        let mut d = TrackApi::new(-73.985, 40.758, true);
+        assert!(d.load(&bytes3));
+        assert_eq!(d.w.net.line_vias(line).len(), 1, "waypoint survives save/load after set_line_exact(false)");
+    }
+
+    // 5. Broken two-way loop with a two-way return waypoint set to one way (`set_line_one_way`): moves to run 0 with
+    // its hop updated to run 0's stops, keeps its row, and survives save/load.
+    {
+        let mut w = world();
+        let a = node(&mut w, 0.0, 0.0, 0);
+        let b = node(&mut w, 4000.0, 0.0, 0);
+        let c = node(&mut w, 8000.0, 0.0, 0);
+        single_edge(&mut w, a, b, &[]);
+        let bc = single_edge(&mut w, b, c, &[]);
+        let ca = single_edge(&mut w, c, a, &[(9600.0, 0.0), (9600.0, 4000.0), (-1600.0, 4000.0), (-1600.0, 0.0)]);
+        for n in [a, b, c] {
+            station(&mut w, n, 200);
+        }
+        let mut t = TrackApi::new(-73.985, 40.758, true);
+        t.set_cash(1e9);
+        t.w = w;
+        let l = t.new_line_id();
+        assert_eq!(t.set_line_with_trains(l, &[a, b, c, a], 6, 4, 2, 30.0, 180.0, 0, 0, "LP".into()), 0, "{}", t.issues());
+        assert_eq!(t.add_line_via_at(l, bc, 0, 0.5, 1, 1, c as i32, b as i32, None), 0, "{}", t.issues());
+        assert_eq!((t.w.net.line_vias(l)[0].run, t.w.net.line_vias(l)[0].hop), (1, (c, b)));
+
+        assert_eq!(t.delete_edge(ca), 0, "{}", t.issues());
+        assert!(t.line_broken(l));
+        assert_eq!(t.set_line_one_way(l, true), 0, "{}", t.issues());
+        assert_eq!((t.w.net.line_vias(l)[0].run, t.w.net.line_vias(l)[0].hop, t.w.net.line_vias(l)[0].hop_idx), (0, (b, c), 1));
+        assert_eq!(t.line_vias(l)[4], 1.0, "loop return waypoint keeps row after set_line_one_way(true)");
+
+        let bytes = t.save();
+        let mut u = TrackApi::new(-73.985, 40.758, true);
+        assert!(u.load(&bytes));
+        assert_eq!(u.w.net.line_vias(l).len(), 1, "loop waypoint survives save/load after set_line_one_way(true)");
+        assert_eq!((u.w.net.line_vias(l)[0].run, u.w.net.line_vias(l)[0].hop, u.w.net.line_vias(l)[0].hop_idx), (0, (b, c), 1));
+        assert_eq!(u.line_vias(l)[4], 1.0);
+    }
 }

@@ -5,6 +5,7 @@
 
 import assert from 'node:assert/strict';
 import { readFileSync } from 'node:fs';
+import { parseSync } from '../app/node_modules/vite/dist/node/index.js';
 import { loadApp } from './lib.mjs';
 
 const {
@@ -39,29 +40,40 @@ const {
 
 const VALID_CLASSES = new Set(['preQueue', 'pass', 'preview', 'edit', 'wait', 'flush']);
 
-// Parse every ToClock["kind"] and query q.what directly from the protocol sources (no hand-kept second list).
-const protoEdits = readFileSync(new URL('../app/src/workers/protocolEdits.ts', import.meta.url), 'utf8');
-const protoWorked = readFileSync(new URL('../app/src/workers/protocolWorked.ts', import.meta.url), 'utf8');
 const workerSrc = readFileSync(new URL('../app/src/workers/clock.worker.ts', import.meta.url), 'utf8');
 
-const toClockIdx = protoEdits.indexOf('export type ToClock =');
-assert.ok(toClockIdx >= 0, 'ToClock union not found in protocolEdits.ts');
-const toClockSrc = protoEdits.slice(toClockIdx);
-
-const protocolKinds = new Set();
-for (const m of toClockSrc.matchAll(/\bkind:\s*"([^"]+)"/g)) {
-  // Ignore the `kind: 0 | 1 | 2 | 3` field inside `rebuildQuote` (not a string literal anyway)
-  protocolKinds.add(m[1]);
+// Payloads such as constructCost.target have their own kind. Only the union's direct property identifies a message.
+const declarations = new Map();
+for (const file of ['protocolEdits.ts', 'protocolWorked.ts']) {
+  const source = readFileSync(new URL(`../app/src/workers/${file}`, import.meta.url), 'utf8');
+  const { program, errors } = parseSync(file, source);
+  assert.deepEqual(errors, []);
+  for (const { declaration } of program.body) {
+    if (declaration?.id) declarations.set(declaration.id.name, declaration);
+  }
 }
-for (const [, name] of toClockSrc.matchAll(/^ *\| ([A-Z]\w*);?\r?$/gm)) {
-  const found = (protoEdits + protoWorked).match(new RegExp(`export interface ${name}\\s*\\{[^}]*?\\bkind:\\s*"([^"]+)"`));
-  assert.ok(found, `${name}'s kind not found in protocolEdits.ts or protocolWorked.ts`);
-  protocolKinds.add(found[1]);
+function members(type) {
+  if (type.type === 'TSTypeReference') return members(declarations.get(type.typeName.name));
+  if (type.type === 'TSInterfaceDeclaration') return type.body.body;
+  if (type.type === 'TSParenthesizedType') return members(type.typeAnnotation);
+  if (type.type === 'TSIntersectionType') return type.types.flatMap(members);
+  return type.members;
 }
-
-const queryStart = toClockSrc.indexOf('kind: "query"');
-assert.ok(queryStart >= 0, 'query variant not found in ToClock');
-const queryWhats = [...new Set([...toClockSrc.slice(queryStart).matchAll(/\bwhat:\s*"([^"]+)"/g)].map((m) => m[1]))];
+function field(type, name) {
+  const property = members(type).find((p) => p.key?.name === name);
+  assert.ok(property, `missing protocol property ${name}`);
+  return property.typeAnnotation.typeAnnotation;
+}
+function variants(union, name) {
+  return new Map(union.types.map((type) => {
+    const value = field(type, name).literal?.value;
+    assert.equal(typeof value, 'string', `expected a string literal for ${name}`);
+    return [value, type];
+  }));
+}
+const messages = variants(declarations.get('ToClock').typeAnnotation, 'kind');
+const protocolKinds = new Set(messages.keys());
+const queryWhats = [...variants(field(messages.get('query'), 'q'), 'what').keys()];
 assert.ok(queryWhats.length > 20, `expected >20 query variants, found ${queryWhats.length}`);
 
 // 1. Exact 1-to-1 coverage of ToClock["kind"] in CLOCK_MSG_CLASS (and T-5494 removed kinds absent).
@@ -112,7 +124,7 @@ for (const kind of protocolKinds) {
     for (const what of queryWhats) {
       const msg = sampleMsg('query', { what });
       checkInvariants(msg, `query:${what}`);
-      const isRemoval = what === 'removal' || what === 'removalSpans';
+      const isRemoval = what === 'removal' || what === 'removalSpans' || what === 'partsAt';
       assert.equal(clockMsgClass(msg), isRemoval ? 'preview' : 'wait', `query:${what} class`);
     }
   } else {
@@ -181,17 +193,16 @@ assert.equal(waitsFollowUp(epochFar, { epoch: baseEpoch }), false);
   assert.equal(csEpoch, baseEpoch + 7200, 'kept E+3600 must not replay and rewind cs.epoch');
 }
 
-// 3b. `holdLimitMs` bounds follow-up hold by half a game hour (>= 250 ms) at high clock rates.
-assert.equal(holdLimitMs(0, 5000), 5000, 'paused uses maxMs');
-assert.equal(holdLimitMs(-1, 5000), 5000, 'negative rate uses maxMs');
-assert.equal(holdLimitMs(Number.NaN, 5000), 5000, 'NaN rate uses maxMs');
-assert.equal(holdLimitMs(60, 5000), 5000, '1x (60 game s/s) capped at maxMs');
-assert.equal(holdLimitMs(240, 5000), 5000, '4x (240 game s/s) capped at maxMs');
-assert.equal(holdLimitMs(960, 5000), 1875, '16x (960 game s/s) bounded to half a game hour');
-assert.equal(holdLimitMs(6000, 5000), 300, '100x slider (6000 game s/s) bounded to 300 ms');
-assert.equal(holdLimitMs(100000, 5000), 250, 'extreme rate floored at 250 ms');
-assert.equal(holdLimitMs(960, 1000), 1000, 'respects smaller maxMs');
-assert.equal(holdLimitMs(100000, 100), 100, 'never exceeds maxMs even below 250 ms');
+// 3b. `holdLimitMs` bounds follow-up hold by half a game hour (>= 250 ms), a clock paused or slower than 1x counted as 1x.
+assert.equal(holdLimitMs(0), 30000, 'paused counts as 1x');
+assert.equal(holdLimitMs(-1), 30000, 'negative rate counts as 1x');
+assert.equal(holdLimitMs(Number.NaN), 30000, 'NaN rate counts as 1x');
+assert.equal(holdLimitMs(1), 30000, 'real time (1 game s/s) counts as 1x');
+assert.equal(holdLimitMs(60), 30000, '1x (60 game s/s) is half a game hour');
+assert.equal(holdLimitMs(240), 7500, '4x (240 game s/s) is half a game hour');
+assert.equal(holdLimitMs(960), 1875, '16x (960 game s/s) is half a game hour');
+assert.equal(holdLimitMs(6000), 300, '100x slider (6000 game s/s) is half a game hour');
+assert.equal(holdLimitMs(100000), 250, 'extreme rate floored at 250 ms');
 
 const leaveMsg = sampleMsg('leave');
 assert.equal(clockMsgClass(leaveMsg), 'flush');
@@ -205,8 +216,8 @@ for (const kind of protocolKinds) {
 }
 assert.equal(clockMsgClass(sampleMsg('edit')), 'edit');
 assert.equal(clockMsgClass(sampleMsg('stationName')), 'edit');
-assert.equal(holdCapped(sampleMsg('edit')), true, 'edit is capped by HOLD_MS');
-assert.equal(holdCapped(sampleMsg('stationName')), false, 'stationName is intentionally uncapped by HOLD_MS');
+assert.equal(holdCapped(sampleMsg('edit')), true, 'edit is capped by the hold limit');
+assert.equal(holdCapped(sampleMsg('stationName')), false, 'stationName is intentionally uncapped by the hold limit');
 
 // 5. `goesAheadRule` across every EditOp in TRAITS, stationName, and every other ToClock kind.
 const baseEnv = { net: true, hasPostedNet: true, game: 7, isService: () => false };
@@ -244,7 +255,7 @@ for (const kind of protocolKinds) {
 }
 
 // 6. Verify clock.worker.ts wires `holdCapped`, `holdLimitMs`, `epoch`, and `dropKeptSuperseded` directly.
-assert.match(workerSrc, /\bconst due\s*=\s*!!followUp\s*&&\s*holdCapped\(msg\)\s*&&\s*performance\.now\(\)\s*-\s*followUp\.ask\.at\s*>=\s*holdLimitMs\(cs\.clk\.rate,\s*HOLD_MS\);/);
+assert.match(workerSrc, /\bconst due\s*=\s*!!followUp\s*&&\s*holdCapped\(msg\)\s*&&\s*performance\.now\(\)\s*-\s*followUp\.ask\.at\s*>=\s*holdLimitMs\(cs\.clk\.rate\);/);
 assert.match(workerSrc, /\bwaitsFollowUp\(msg,\s*\{\s*epoch:\s*cs\.epoch\s*\}\)/);
 assert.match(workerSrc, /\bdropKeptSuperseded\(msg\);/);
 

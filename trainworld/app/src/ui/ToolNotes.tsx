@@ -1,4 +1,5 @@
-// Tool hints/messages at the map's bottom left; confirmations in a centered modal.
+// The one stack at the map's bottom left, above any bar docked there: toasts, the startup notes, then the tool
+// hints/messages; confirmations in a centered modal.
 
 import { useEffect, useLayoutEffect, useRef, useState } from "preact/hooks";
 import { ask, type AskRow, display, stopRowAdd, legacyPromptPending, lineDraft, loadChanges, loopTap, platformButtons, selection, tool, trackGhostRefusal, viaTap, VIDEO } from "../game/ui";
@@ -21,6 +22,9 @@ import { touchInput } from "../map/touch";
 import { useModalDialog, useOutsideClose } from "./Modal";
 import { Chip, Icon } from "./widgets";
 import { AchievementToasts } from "./Achievements";
+import { BasemapNote } from "./BasemapNote";
+import { InstallBanner, installBannerApplies } from "./InstallBanner";
+import { RetryNote } from "./RetryNote";
 import { markLegacyAsked } from "../workers/clockClient";
 import { displayedStopCount } from "../game/exactRows";
 import { t } from "../i18n";
@@ -176,7 +180,7 @@ function Notice() {
     : mode === "point" ? t("toolNotes.addPoint", { touch })
     : mode === "passage" ? (fromBusStop(linkFrom) ? t("toolNotes.connection", { name: (world.value && stationNames(world.value).get(linkFrom.stop)) || t("world.busStop") })
     : joining(linkFrom) ? t("toolNotes.joining", { station: (world.value && stationsById(world.value).get(linkFrom.join)?.name) || t("toolNotes.aStation") })
-    : t("toolNotes.passage", { name: (linkFrom !== null && world.value && stationsById(world.value).get(linkFrom)?.name) || t("toolNotes.aStation") })) : SIMPLE.has(mode) ? t("toolNotes.simple", { mode }) : mode === "fares" ? t("toolNotes.fareZones") : undefined;
+    : t("toolNotes.passage", { name: (linkFrom !== null && world.value && stationsById(world.value).get(linkFrom)?.name) || t("toolNotes.aStation") })) : SIMPLE.has(mode) ? t("toolNotes.simple", { mode }) : mode === "fares" ? t("toolNotes.fareZones") : mode === "cities" ? t("citiesBar.title") : undefined;
   if (!show && !ghostBad && !hint && !bus && !ferry && !building && !simple) return null;
   // stop editing (T-233): which line, how many stops, and the way out
   const editing = tl === "line" && draft.line !== null && world.value ? linesByNum(world.value).get(draft.line) : undefined;
@@ -313,6 +317,9 @@ export function ToolNotes() {
   return (
     <div id="tools">
       <AchievementToasts />
+      <BasemapNote />
+      {installBannerApplies() && <InstallBanner />}
+      <RetryNote />
       {INVARIANTS_ON && <InvariantPill />}
       {ask.value ? <Ask /> : <Notice />}
     </div>
