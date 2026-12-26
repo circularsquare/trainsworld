@@ -27,10 +27,10 @@ export { Icon };
  * the selecting. `gone`: hidden but keeping its space (a station row's bullets past its "+", T-530). */
 /** `rim`: a thin rim in the page's colour around the bullet, so bullets drawn over each other read as many (T-3817). */
 
-export function Chip({ line, size = "", plain, pick, gone, tip, rim }: { line: LineInput; size?: BulletSize; plain?: boolean; pick?: (l: LineInput) => void; gone?: boolean; tip?: string; rim?: boolean }) {
+export function Chip({ line, size = "", plain, pick, gone, tip, rim }: { line: LineInput; size?: BulletSize; plain?: boolean; pick?: (l: LineInput, e: MouseEvent) => void; gone?: boolean; tip?: string; rim?: boolean }) {
   const click = plain ? undefined : (e: MouseEvent) => {
     e.stopPropagation();
-    if (pick) pick(line);
+    if (pick) pick(line, e);
     else selection.value = { kind: "line", line: line.id };
   };
   void bulletEpoch.value;
@@ -230,13 +230,13 @@ export function Check(p: { checked: boolean; onChange: (v: boolean) => void; chi
 /** `hand` (T-1813): the list is in the player's own order, so no column is on; a click sorts again
  * and calls it to drop the order. */
 /** `beside` (T-3798): a header with no column under it, set right after the first one's label. */
-export function SortHead<K extends string>({ sort, cols, hand }: { sort: Signal<ListSort<K>>; cols: { key: K; label: string; tip: string; first: 1 | -1; cls?: string; left?: boolean; beside?: boolean }[]; hand?: () => void }) {
+export function SortHead<K extends string>({ sort, cols, hand }: { sort: Signal<ListSort<K>>; cols: { key: K; label: string; tip: string; muted?: string; first: 1 | -1; cls?: string; left?: boolean; beside?: boolean }[]; hand?: () => void }) {
   const s = sort.value;
   const btn = (c: (typeof cols)[number]) => {
     const on = !hand && s.key === c.key;
     const arrow = <i class={"sort-arrow" + (on ? (s.dir > 0 ? " up" : " down") : "")} />;
     return (
-      <button key={c.key} class={"sort-btn" + (c.beside ? (c.cls ? " " + c.cls : "") : c.cls ? " val " + c.cls : " grow") + (on ? " on" : "")} data-tip={c.tip}
+      <button key={c.key} class={"sort-btn" + (c.beside ? (c.cls ? " " + c.cls : "") : c.cls ? " val " + c.cls : " grow") + (on ? " on" : "")} data-tip={c.tip} data-tip-muted={c.muted}
         onClick={() => { hand?.(); sort.value = on ? { key: c.key, dir: s.dir === 1 ? -1 : 1 } : { key: c.key, dir: c.first }; }}>
         {c.cls && !c.left && !c.beside && arrow}{c.label}{(!c.cls || c.left || c.beside) && arrow}
       </button>

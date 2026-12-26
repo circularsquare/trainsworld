@@ -3948,5 +3948,10 @@
   "schedulePanel.removeTrain": "Button or action in Exact schedule mode to remove the selected train.",
   "schedulePanel.leaveExactAsk": "Confirmation prompt when switching away from Exact schedule mode.",
   "schedulePanel.dropTrainChanges": "Confirm button in the prompt when leaving Exact schedule mode.",
-  "schedulePanel.stay": "Cancel button in the prompt when leaving Exact schedule mode."
+  "schedulePanel.stay": "Cancel button in the prompt when leaving Exact schedule mode.",
+  "linesTab.selectTip": "Muted shortcut hint in the Lines tab Name column header hover; omitted on mobile. Ctrl/Cmd+G is the only way to act on the selection: it groups it.",
+  "linesTab.selectedTitle": "Heading of the inspector while two or more rows are selected in the Lines tab (Ctrl/Cmd-click, Shift-click). A row is a line or a line group. {count} is always 2 or more.",
+  "linesTab.selectedLines": "Muted line under that heading, shown only when the selected rows hold a different number of lines (a group row counts all its lines, each line once).",
+  "linesTab.selectedMore": "Muted line after the first rows of the selection when there are more; {count} is the number of rows not listed.",
+  "linesTab.selectedHint": "Muted keys hint at the bottom of that inspector panel: Ctrl/Cmd+G puts the selected rows into one new group, Esc clears the selection. Keep the key names."
 }

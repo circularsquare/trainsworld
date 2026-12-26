@@ -422,7 +422,7 @@ Network diagram (docs/ui-diagram.md).
 - `Dock.tsx`, `TopBar.tsx`, `SkyBanner.tsx`, `GoalTicks.tsx`: side dock, top bar, sky/demand banner, goals
 - `StatusTag.tsx`, `BusyTag.tsx`, `EditNote.tsx`, `PassingNote.tsx`, `RetryNote.tsx`, `TroubleList.tsx`: status tags, transient notes, trouble list
 - `BuildTab.tsx`, `Blueprint.tsx`, `ToolBar.tsx`, `ToolNotes.tsx`, `TouchBar.tsx`, `TrackPicture.tsx`, `trackPrice.ts`, `toolKeys.ts`: build tools, quotes, bars, hints, hotkeys
-- `LinesTab.tsx`, `LinesGear.tsx`, `GroupPill.tsx`, `StationsTab.tsx`, `stationLines.ts`, `listParts.tsx`, `Cities.tsx`: Lines, Stations and Cities tabs
+- `LinesTab.tsx`, `LinesGear.tsx`, `GroupPill.tsx`, `StationsTab.tsx`, `stationLines.ts`, `listParts.tsx`, `Cities.tsx`: Lines, Stations and Cities tabs; `lineSelection.ts` the Lines list's selection of several lines (Ctrl/Cmd and Shift click) and its Ctrl/Cmd+G edit
 - `MoneyTab.tsx`, `MoneyHistory.tsx`, `MoneyText.tsx`, `FareGraph.tsx`, `AdvancedFares.tsx`, `FareZoneParts.tsx`, `TripSplitGraph.tsx`: finances, history, fares, fare zones
 - `SettingsTab.tsx`, `SettingsSearch.tsx`, `LanguageSelect.tsx`, `SideSwitch.tsx`: settings, search, language, running side
 - `SavesPanel.tsx`, `thumbShade.ts`, `KeepDot.tsx`: saves modal, thumbnails, browser-only dot
@@ -439,7 +439,7 @@ Network diagram (docs/ui-diagram.md).
 
 - `Inspector.tsx`: selection dispatcher
 - `StationInspector.tsx`, `StationUpgrades.tsx`, `PlatformPicture.tsx`, `ComplexMap.tsx`, `StationTimetable.tsx`: station panel, upgrades, platforms, complex map, departures
-- `LineInspector.tsx`, `BusInspector.tsx`, `LineTitle.tsx`, `LineGroup.tsx`, `LineMoney.tsx`, `LineTopSpeed.tsx`, `LineProfile.tsx`, `schedule.tsx`: rail/bus/ferry panels, schedule, profile
+- `LineInspector.tsx`, `BusInspector.tsx`, `LineTitle.tsx`, `LineGroup.tsx`, `LineMoney.tsx`, `LineTopSpeed.tsx`, `LineProfile.tsx`, `schedule.tsx`: rail/bus/ferry panels, schedule, profile; `LinesSelected.tsx` the panel for several rows chosen in the Lines tab
 - `StopChip.tsx`, `ExactStops.tsx` (+ `exactRows.ts`, its DOM-free `line_visits` readers), `stopOnly.tsx`, `stopRowGuess.ts`, `RenameStops.tsx`, `RelatedStops.tsx`: stop chips, exact stops, rename, related diagram
 - `BusStopInspector.tsx`, `BusConnections.tsx`, `GroupInspector.tsx`: bus stop place and line group panels
 - `SchedulePanel.tsx`, `MareyChart.tsx`, `mareyShare.ts`, `TrainTable.tsx`, `ttRows.ts`, `TrainMove.tsx`, `trainPick.ts`, `lineTrips.ts`: timetable, Marey chart, train table, moves

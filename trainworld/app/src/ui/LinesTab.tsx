@@ -14,7 +14,8 @@ import { COUNT_MS, countingRiders, openings } from "../game/openingDay";
 import { createLine } from "../game/lineActions";
 import { boatsText, busesText, count, money } from "../game/format";
 import type { Demand, LineInput, LineStats, StationInput } from "../game/types";
-import { lineSort, selection, uiScale } from "../game/ui";
+import { ask, lineSort, listSelected, selection, uiScale } from "../game/ui";
+import { diagramShown } from "../diagram/view";
 import { busStopsById, edit, renameLine, stationsById } from "../game/world";
 import { closedGroups, directGroup, groupName, groupTree, lineGroups, setAllGroups, toggleGroup } from "../game/lineGroups";
 import "../game/groupsClosed";
@@ -47,7 +48,11 @@ import { lineTypeRank } from "../game/placeLineOrder";
 import { stationCity } from "../game/money";
 import { linesView, type LineCol } from "../game/linesView";
 import { LinesGear, TYPE_ICONS, typeName } from "./LinesGear";
-import { composing } from "../game/keys";
+import { composing, keyIsTheirs } from "../game/keys";
+import { gameLoadSeq } from "../game/loading";
+import { emptyLineSelection, keepLineSelection, selectLine, selectedEdit, selectionGesture, type Modifiers } from "./lineSelection";
+
+const NO_KEYS: Modifiers = { ctrlKey: false, metaKey: false, shiftKey: false };
 
 /** the word for a line that is not running; nothing for a running one */
 const statusText = (s: string) => (s === "planned" ? t("linesTab.planned") : s === "broken" ? t("linesTab.broken") : "");
@@ -117,7 +122,7 @@ function TrainsNow({ d, n, period, at, bus, ferry, tram, v, lev, stops, flip, en
 }
 
 /** T-1791: a group's riders, money and trains, each line's added up; hovers list them by line. */
-function GroupFigures({ ls, w, figure, period, col }: { ls: LineInput[]; w: WorldView; figure: (l: LineInput) => Figures; period: string; col: (c: LineCol) => boolean }) {
+export function GroupFigures({ ls, w, figure, period, col }: { ls: LineInput[]; w: WorldView; figure: (l: LineInput) => Figures; period: string; col: (c: LineCol) => boolean }) {
   const run = ls.filter((l) => w.lineStats[l.id]?.status === "running");
   if (!run.length) {
     const st = ls.some((l) => w.lineStats[l.id]?.status === "planned") ? "planned" : "broken";
@@ -223,7 +228,7 @@ function useCrowding(w: WorldView | null) {
   return answers;
 }
 
-function figuresOf(l: LineInput, st: LineStats, d: LineToday | undefined) {
+export function figuresOf(l: LineInput, st: LineStats, d: LineToday | undefined) {
   const running = st?.status === "running";
   const k = pendingOf(l);
   const known = profitKnown(l);
@@ -376,7 +381,7 @@ function sortLineItems(
 
 interface RowHandlers {
   pointerDown: (e: PointerEvent, id: string) => void;
-  pick: (id: string) => void;
+  pick: (id: string, modifiers?: Modifiers) => void;
   rename: (id: string | null) => void;
 }
 interface LineProps extends Figures {
@@ -408,16 +413,16 @@ const LineRow = memo(function LineRow({ l, st, handlers, cls, depth, markDepth, 
   if (import.meta.env.DEV) listStats.lineRows++;
   return (
     <li class={cls} style={depth || markDepth !== undefined ? { "--depth": depth || undefined, "--mark-depth": markDepth } : undefined}
-      data-drop={"l:" + l.id} onPointerDown={(e) => handlers.current.pointerDown(e, l.id)} onClick={() => handlers.current.pick(l.id)} onDblClick={() => locateLine(l.stops)}>
+      data-drop={"l:" + l.id} onPointerDown={(e) => handlers.current.pointerDown(e, l.id)} onClick={(e) => handlers.current.pick(l.id, e)} onDblClick={(e) => { if (!selectionGesture(e)) locateLine(l.stops); }}>
       {eyes && <VisToggle ids={[l.id]} />}
-      <Chip line={l} />
+      <Chip line={l} pick={(_, e) => handlers.current.pick(l.id, e)} />
       {renaming ? (
         <input class="name-edit grow" value={l.name} aria-label={t("linesTab.lineName")} ref={(el) => { if (el && document.activeElement !== el) { el.focus(); el.select(); } }}
           onClick={(e) => e.stopPropagation()} onDblClick={(e) => e.stopPropagation()} onPointerDown={(e) => e.stopPropagation()}
           onBlur={(e) => { handlers.current.rename(null); renameLine(l.id, e.currentTarget.value); }} onKeyDown={(e) => { if (composing(e)) return; if (e.key === "Enter") e.currentTarget.blur(); if (e.key === "Escape") handlers.current.rename(null); }} />
       ) : (
         // T-2786: a triple click renames (a double click snaps the camera)
-        <span class="grow line-name" onClick={(e) => { if (e.detail === 3) { e.stopPropagation(); handlers.current.rename(l.id); } }}>{l.name}</span>
+        <span class="grow line-name" onClick={(e) => { if (e.detail === 3 && !selectionGesture(e)) { e.stopPropagation(); handlers.current.rename(l.id); } }}>{l.name}</span>
       )}
       {city !== undefined && <span class="val muted w-city" data-tip={city ? t("linesTab.cityTip", { city }) : undefined}>{city}</span>}
       {st.status !== "running" ? (
@@ -442,6 +447,28 @@ export function LinesTab() {
   const [renamingLine, setRenamingLine] = useState<string | null>(null);
   /** a drag just ended: the click that follows it selects nothing */
   const dragged = useRef(false);
+  // Ctrl/Cmd-click and Shift-click pick several lines to group at once. This list selection is the tab's own: the
+  // inspector's `selection` stays the one line (or group) last picked with a plain click.
+  const [multi, setMulti] = useState(emptyLineSelection);
+  const [grouping, setGrouping] = useState(false);
+  const multiRef = useRef(multi);
+  multiRef.current = multi;
+  /** counts the picks made in the list, so a Ctrl/Cmd+G still waiting for its answer can tell a new one from the rows it grouped */
+  const picks = useRef(0);
+  /** the `selection` this tab set last: any other value (a map click, another tab) or a loaded game ends the list selection */
+  const ownedSelection = useRef(selection.peek());
+  const clearMulti = () => { multiRef.current = emptyLineSelection(); setMulti(multiRef.current); };
+  useEffect(() => selection.subscribe((next) => {
+    const was = ownedSelection.current;
+    if (next === was) return;
+    ownedSelection.current = next;
+    // a train followed onto its next trip keeps its line; a train of another line is a new pick
+    if (!(was?.kind === "train" && next?.kind === "train" && was.line === next.line)) clearMulti();
+  }), []);
+  useEffect(() => {
+    let game = gameLoadSeq.peek();
+    return gameLoadSeq.subscribe((next) => { if (next !== game) { game = next; clearMulti(); } });
+  }, []);
   useToday(); // T-446: riders in the past 24 hours, kept fresh while the tab is open
   if (import.meta.env.DEV) listStats.lines++;
   const handlers = useRef<RowHandlers>(null!);
@@ -516,6 +543,59 @@ export function LinesTab() {
   }
   const pending = panelFields.value;
   const groupData = useMemo(() => (listed ? buildGroupData(listed) : null), [listed, pending]);
+  // a line or group the game no longer has leaves the list selection; `parent` is each row's own group, for what a group takes along
+  const rowIndex = useMemo(() => {
+    const keys = new Set<string>(), parent = new Map<string, string>();
+    if (listed && groupData) {
+      for (const l of listed) keys.add("l:" + l.id);
+      for (const [g, n] of groupData.tree) {
+        keys.add("g:" + g);
+        if (n.parent && groupData.tree.has(n.parent)) parent.set("g:" + g, "g:" + n.parent);
+        for (const l of n.lines) parent.set("l:" + l.id, "g:" + g);
+      }
+    }
+    return { keys, parent };
+  }, [listed, groupData]);
+  const chosen = useMemo(() => keepLineSelection(multi, rowIndex.keys), [multi, rowIndex]);
+  useEffect(() => {
+    const kept = keepLineSelection(multiRef.current, rowIndex.keys);
+    if (kept !== multiRef.current) { multiRef.current = kept; setMulti(kept); }
+  }, [rowIndex]);
+  const chosenSet = useMemo(() => new Set(chosen.ids), [chosen]);
+  // two rows or more chosen take the inspector's place (`LinesSelected`); nothing chosen here outlives the tab
+  useEffect(() => { listSelected.value = chosen.ids; }, [chosen]);
+  useEffect(() => () => { listSelected.value = []; }, []);
+  // a row toggled off leaves the anchor behind, so the list stays in its own selection until Escape: the inspector's row is not tinted again
+  const selecting = chosen.ids.length > 0 || chosen.anchor !== null;
+  const groupable = chosen.ids.length > 1; // Ctrl/Cmd+G groups two rows or more
+  const groupSelected = async () => {
+    const op = selectedEdit(keepLineSelection(multiRef.current, rowIndex.keys)), at = picks.current;
+    if (!op || grouping) return;
+    setGrouping(true);
+    try { const result = await edit(op); if (result.ok && picks.current === at) clearMulti(); } // not a pick made while it was answering
+    finally { setGrouping(false); }
+  };
+  // Ctrl/Cmd+G groups the selection without a trip to the button, Escape ends it when no inspector is open to be closed
+  // (with one open, the game's own Escape clears the inspector and with it the list selection). Not while typing, and
+  // not under a question, as the other action keys are not (main.ts).
+  const keysRef = useRef({ groupSelected, groupable, selecting });
+  keysRef.current = { groupSelected, groupable, selecting };
+  useEffect(() => {
+    // main.ts's Escape, with nothing picked, closes the line diagram without a preventDefault: read before it runs, that one is the diagram's
+    let diagramEsc = false, heldG = false; // heldG: the press that began a held Ctrl/Cmd+G was ours
+    const before = (e: KeyboardEvent) => { diagramEsc = e.key === "Escape" && selection.peek() === null && diagramShown.peek(); };
+    const key = (e: KeyboardEvent) => {
+      if (keyIsTheirs(e) || e.altKey || document.querySelector("dialog:modal, .start-menu")) return; // as main.ts's own keys wait for a dialog
+      const now = keysRef.current;
+      if ((e.ctrlKey || e.metaKey) && !e.shiftKey && e.key.toLowerCase() === "g") {
+        if (e.repeat) { if (heldG) e.preventDefault(); } // a held key is not the browser's find-next either, nor once the rows are grouped
+        else if ((heldG = now.groupable && !ask.peek())) { e.preventDefault(); void now.groupSelected(); }
+      } else if (e.key === "Escape" && now.selecting && !e.defaultPrevented && !e.repeat && !diagramEsc) clearMulti(); // one thing at a time: not what main.ts's Escape just did
+    };
+    addEventListener("keydown", before, true);
+    addEventListener("keydown", key);
+    return () => { removeEventListener("keydown", before, true); removeEventListener("keydown", key); };
+  }, []);
   const q = normalise(linesFind.value);
   const filtered = useMemo(
     () => (listed && lineStats && meta && groupData && sc
@@ -657,8 +737,26 @@ export function LinesTab() {
     if (p.join === "new") void edit({ op: "groupMembers", lines: [Number(p.with), ...lines], groups, group: "new", parent: p.parent ?? 0 });
     else if (p.join !== undefined) void edit({ op: "groupMembers", lines, groups, group: p.join, parent: 0 });
   };
+  /** A press with Ctrl, Cmd or Shift picks and never drags. As below, the list may sort again under it, which moves the row
+   * and loses the click, so the release picks what the press began on. */
+  const pickOnRelease = (e: PointerEvent, id: string) => {
+    const up = (u: PointerEvent) => {
+      if (u.pointerId !== e.pointerId) return;
+      removeEventListener("pointerup", up);
+      removeEventListener("pointercancel", up);
+      const at = u.target as Element | null;
+      if (u.type !== "pointerup" || Math.hypot(u.clientX - e.clientX, u.clientY - e.clientY) >= DRAG_PX) return;
+      if (!at?.closest?.("ul.rows") || at.closest("button, input")) return;
+      handlers.current.pick(id, e); // the rows, and the inspector, as they are now
+      dragged.current = true;
+      setTimeout(() => { dragged.current = false; }, 0);
+    };
+    addEventListener("pointerup", up);
+    addEventListener("pointercancel", up);
+  };
   const pointerDown = (e: PointerEvent, id: string) => {
     if (e.button !== 0) return;
+    if (selectionGesture(e)) { if (!(e.target as Element | null)?.closest?.("button, input")) pickOnRelease(e, id); return; }
     const touch = e.pointerType === "touch";
     if ((e.target as Element | null)?.closest?.("button, input")) return;
     const d: Drag = { id, x0: e.clientX, y0: e.clientY, x: e.clientX, y: e.clientY, on: false, over: null, part: "on" };
@@ -706,7 +804,7 @@ export function LinesTab() {
         if (u.type === "pointerup") dropLine(d);
       } else if (u.type === "pointerup" && (u.target as Element | null)?.closest?.("ul.rows") && !(u.target as Element).closest("button, input")) {
         // the list may have sorted again under the press, which moves the row and loses the click: open what the press began on
-        pick(id);
+        pick(id, e);
         dragged.current = true;
         setTimeout(() => { dragged.current = false; }, 0);
       }
@@ -742,9 +840,25 @@ export function LinesTab() {
       markDepth = gr ? gr.depth + 1 : 0;
     }
   }
-  function pick(id: string) {
+  /** `id` is a line's id or a group row's "g:<group>" */
+  function pick(id: string, modifiers: Modifiers = NO_KEYS) {
     if (dragged.current) return;
-    selection.value = id.startsWith("g:") ? { kind: "group", group: Number(id.slice(2)) } : { kind: "line", line: id };
+    const key = id.startsWith("g:") ? id : "l:" + id;
+    // a range runs over the rows as drawn: not those inside a closed group, nor the ones "more" has not shown
+    const drawn = getRowList().slice(0, limit).map((r) => r.key);
+    let held = keepLineSelection(multiRef.current, rowIndex.keys);
+    if (selectionGesture(modifiers) && held.ids.length === 0 && held.anchor === null) {
+      // the row the inspector holds (picked on the map, say) is tinted, so it is the first row selected; one not drawn is not
+      const open = sel?.kind === "group" ? "g:" + sel.group : keepLine ? "l:" + keepLine : null;
+      if (open && drawn.includes(open)) held = { ids: [open], anchor: open };
+    }
+    const next = selectLine(held, key, drawn, modifiers, rowIndex.parent);
+    picks.current++;
+    multiRef.current = next;
+    setMulti(next);
+    if (selectionGesture(modifiers)) return;
+    ownedSelection.current = key.startsWith("g:") ? { kind: "group", group: Number(key.slice(2)) } : { kind: "line", line: id };
+    selection.value = ownedSelection.current;
   }
   // T-3420: the lines hidden on the map, and whether the rows show their eyes
   const hid = hiddenLines.value, eyes = visToggles.value;
@@ -761,7 +875,7 @@ export function LinesTab() {
     const sec = lineSeconds(st), ends = endNames(l);
     const v = crowd.get(l.id)?.values;
     return <LineRow key={drop} l={l} st={st} handlers={handlers} {...figure(l)}
-      cls={(isSel(l.id) ? "on" : "") + (depth ? " in-group" : "") + (hid.has(l.id) ? " hidden-line" : "") + (marks.get(drop) ?? "") + (drag?.on && drag.id === l.id ? " dragged" : "")}
+      cls={((selecting ? chosenSet.has(drop) : isSel(l.id)) ? "on" : "") + (depth ? " in-group" : "") + (hid.has(l.id) ? " hidden-line" : "") + (marks.get(drop) ?? "") + (drag?.on && drag.id === l.id ? " dragged" : "")}
       depth={depth} markDepth={marks.has(drop) ? markDepth : undefined} eyes={eyes} renaming={renamingLine === l.id}
       city={showCity ? cityOf.get(l.id) ?? "" : undefined} riders={col("riders")} money={col("money")} showTrains={col("trains")}
       kind={col("kind")} near={key === "near"} distance={sc.lineDist.get(l.id)} at={periodAt(sec)} lev={demandAt(sec)}
@@ -770,10 +884,10 @@ export function LinesTab() {
   };
   const groupRow = (it: Item, depth: number): JSX.Element => {
     const isOpen = !closed.has(it.g), drop = "g:" + it.g, dp = depthOf(depth, drop);
-    const on = !isOpen && sel?.kind === "group" && sel.group === it.g;
+    const on = selecting ? chosenSet.has(drop) : sel?.kind === "group" && sel.group === it.g;
     return (
       <li key={drop} class={"group-row" + (on ? " on" : "") + dp.cls + (it.ls.every((l) => hid.has(l.id)) ? " hidden-line" : "") + (marks.get(drop) ?? "") + (drag?.on && drag.id === drop ? " dragged" : "")} style={dp.style} data-drop={drop} onPointerDown={(e) => pointerDown(e, drop)}
-        onClick={() => { if (!dragged.current) selection.value = { kind: "group", group: it.g }; }} onDblClick={() => locateLine(it.ls.flatMap((l) => l.stops))}>
+        onClick={(e) => pick(drop, e)} onDblClick={(e) => { if (!selectionGesture(e)) locateLine(it.ls.flatMap((l) => l.stops)); }}>
         {eyes && <VisToggle ids={it.ls.map((l) => l.id)} group />}
         <button class={"btn icon mini chevron" + (isOpen ? " open" : "")} data-tip={isOpen ? t("linesTab.closeGroupTip") : t("linesTab.openGroupTip")} aria-label={isOpen ? t("linesTab.closeGroup") : t("linesTab.openGroup")}
           aria-expanded={isOpen} onClick={(e) => { e.stopPropagation(); if (e.detail < 2) toggleGroup(it.g); }}
@@ -784,7 +898,7 @@ export function LinesTab() {
             onClick={(e) => e.stopPropagation()} onDblClick={(e) => e.stopPropagation()} onPointerDown={(e) => e.stopPropagation()}
             onBlur={(e) => renameGroup(it, e.currentTarget.value)} onKeyDown={(e) => { if (composing(e)) return; if (e.key === "Enter") e.currentTarget.blur(); if (e.key === "Escape") setRenaming(null); }} />
         ) : (
-          <span class="grow line-name" onDblClick={(e) => { e.stopPropagation(); setRenaming(it.g); }}>{it.name}</span>
+          <span class="grow line-name" onDblClick={(e) => { e.stopPropagation(); if (!selectionGesture(e)) setRenaming(it.g); }}>{it.name}</span>
         )}
         {showCity && <span class="val muted w-city">{cityOf.get(it.ls[0].id)}</span>}
         <GroupFigures ls={it.ls} w={w} figure={figure} period={periodOf(it.ls[0])} col={col} />
@@ -822,7 +936,7 @@ export function LinesTab() {
       {items.length === 0 && <p class="muted">{w.save.lines.length === 0 ? t("linesTab.none") : q && sc.lines.some(passes) ? t("linesTab.noMatch") : t("linesTab.noneHere")}</p>}
       <div ref={boxRef} class={"lines-box" + (showCity ? " with-city" : "") + (key === "near" ? " near-on" : "") + (eyes ? " vis-on" : "")}>
       {w.save.lines.length > 0 && <SortHead sort={lineSort} hand={hand.length ? () => setHandOrder("lines", []) : undefined} cols={[
-        { key: "name", label: t("linesTab.colName"), tip: t("linesTab.sortName"), first: 1 },
+        { key: "name", label: t("linesTab.colName"), tip: t("linesTab.sortName"), muted: t("linesTab.selectTip"), first: 1 },
         ...(showCity ? [{ key: "city" as const, label: t("linesTab.colCity"), tip: t("linesTab.sortCity"), first: 1 as const, cls: "w-city", left: true }] : []),
         ...([
           { key: "riders", label: t("linesTab.colRiders"), tip: t("linesTab.sortRiders"), first: -1, cls: "w-riders" },

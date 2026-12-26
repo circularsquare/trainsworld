@@ -25,7 +25,7 @@ import { clock, lineSeconds, startClock } from "./game/clock";
 import { getWorldFrame, HOME_CITY } from "./game/cities";
 import { ZONE_LOAD_ZOOM } from "./game/zones";
 import { packToLngLat, lngLatToPack } from "./game/coords";
-import { ask, buildLevel, display, stopRowAdd, isBuildTool, legacyPromptPending, loadChanges, loopTap, mapShade, offeredLevel, selection, selectMode, shade, snapRealTram, snapRoads, snapStreets, startMarket, stopEditing, tab, tool, trackSettings, viaTap, VIDEO } from "./game/ui";
+import { ask, buildLevel, display, stopRowAdd, isBuildTool, legacyPromptPending, loadChanges, loopTap, mapShade, offeredLevel, listSummary, selection, selectMode, shade, snapRealTram, snapRoads, snapStreets, startMarket, stopEditing, tab, tool, trackSettings, viaTap, VIDEO } from "./game/ui";
 import { groupHover, lineGroups } from "./game/lineGroups";
 import { complexOf, dotGroups, inComplexView, openAlone, singleStation } from "./game/complexView";
 import { BAY_STRIDE } from "./map/terminalBays";
@@ -871,6 +871,8 @@ window.addEventListener("keydown", (e) => {
     e.preventDefault();
     nodeDrag.cancel();
     edgeEditor.cancel();
+    // the summary of rows chosen in the Lines tab hides the panel of the line picked, so S and G leave that line be
+    if ((act === "editStops" || act === "addPassed") && listSummary.peek()) return;
     if (act === "newLine") void newLineKey();
     else if (act === "editStops") toggleEditStopsSelected();
     else if (act === "addPassed") void addAllPassedSelected();
@@ -936,7 +938,8 @@ window.addEventListener("keydown", (e) => {
       void removePicked();
       return;
     }
-    if (s?.kind === "station" && !inComplexView(s.station)) {
+    // (a picked station's panel is hidden under the summary of rows chosen in the Lines tab; a track or pick has its own bar with Remove)
+    if (s?.kind === "station" && !inComplexView(s.station) && !listSummary.peek()) {
       e.preventDefault();
       void removeThing({ kind: "station", node: Number(s.station) });
       return;
