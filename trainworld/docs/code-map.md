@@ -48,6 +48,7 @@ Tests: `cargo test --manifest-path sim/Cargo.toml` (or `agent_cargo.py test`: in
 - `names.rs`: station/line name tidying for real networks
 - `net.rs`: network types (nodes, edges, stations, lines)
 - `net/aims.rs`: the least time left to the end of a round trip, which aims and bounds the cycle search
+- `net/cut_off.rs`: whether trains can run between a station and a line's stops at all, asked before pricing its places
 - `net/opposed.rs`: the joint where tracks of opposite directions meet and stop a line
 - `net/conns.rs`: explicit per-node track-end connections
 - `net/split_pairs.rs`: one-time pairing of a 0.4 save's double that splits into two singles
@@ -502,8 +503,8 @@ Network diagram (docs/ui-diagram.md).
 - `diagram.worker.ts`, `ferryWater.worker.ts`, `placeSearch.worker.ts`: diagram layout, ferry water, sharded place search
 - `outlineTopo.worker.ts`, `shadeMesh.worker.ts`, `countryNear.worker.ts`: outline topology, shade triangulation, nearby countries
 - `demFlat.worker.ts`, `freezeTrace.worker.ts`: flat-ground hillshade mask and blur, and freeze trace
-- `gzip.ts`, `gzip.worker.ts`, `gzipCore.ts`, `packZip.ts`, `rangeFetch.ts`, `patientFetch.ts`: gzip inflate, multi-member Range fetches, retries
-- `wasmInit.ts`, `workerWarm.ts`: shared WASM loader and worker warm-up
+- `gzip.ts`, `gzip.worker.ts`, `gzipCore.ts`, `packZip.ts`, `rangeFetch.ts`, `patientFetch.ts`, `fetchLine.ts`: gzip inflate, multi-member Range fetches, retries, the pack downloads' one line
+- `wasmInit.ts`, `workerWarm.ts`, `wholeFiles.ts`: shared WASM loader, worker warm-up and its rule for trying a download again
 
 ### URL switches
 
@@ -568,7 +569,7 @@ Run Python tools with `venv\Scripts\python.exe` from the maps root.
 
 ### Benches, deploy and tables
 
-- `perf_bench.mjs`, `edit_bench.mjs`, `fps_bench.mjs`, `bench_gate.mjs`, `perf_threads.ps1`: load/memory/edit/fps benchmarks and their shared core claim, NOISY stamp, dist identity/serving/page verification (`readDistIdentity`, `serveBenchDist`, `verifyBenchPage`), and hidden source-map decoder (`createSourceMapper`)
+- `perf_bench.mjs`, `edit_bench.mjs`, `fps_bench.mjs`, `bench_gate.mjs`, `perf_threads.ps1`: load/memory/edit/fps benchmarks and their shared core claim, whether a run's times count (`held`), dist identity/serving/page verification (`readDistIdentity`, `serveBenchDist`, `verifyBenchPage`), and hidden source-map decoder (`createSourceMapper`)
 - `diag_report.mjs`: reads player diagnostics downloads
 - `frontier.py`, `frontier_chart.py`, `frontier_fares.ts`, `frontier_shim.js`: mode frontier runner and chart
 - `deploy.py`, `packzip.py`, `keep_assets.py`, `r2_purge.py`: R2/website publish, pack gzip, asset retention, R2 cleanup
@@ -579,7 +580,7 @@ Run Python tools with `venv\Scripts\python.exe` from the maps root.
 
 ### ops/, aws/ and country/
 
-- `ops/bench_hold.ps1`: physical-core hold for timing runs
+- `ops/bench_hold.ps1`: physical-core hold for timing runs, the only thing that gives a job cores of its own
 - `ops/graphics_losses.py FOLDER` counts running graphics losses and startup refusals by build and device from `crashes.json` and `playtime.json`.
 - `perf_compare.mjs`: what `perf_bench.mjs compare` must find alike in two builds, the normal ranges and the verdict
 - `ops/laptop_bench.mjs`: the openings of `perf_bench.mjs compare --on laptop` on Anita's laptop over ssh (fit check, files, result, clean-up); `ops/own_job.mjs`: a process and all it starts end together, also when its ssh connection drops

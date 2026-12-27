@@ -299,7 +299,11 @@ view's), since an edit's local result and the focus pool solve no market. A work
 solve or not at all, never from some parts or from two solves. A zone's legs are whole or there are none: when the workers can't
 give these trips, a zone on screen keeps its last bubbles, and one first shown its first drawing, until they can. That is so after an
 edit that opens another market pack (T-4640 frees the old parts), while some of a solve's market clusters are final and others not,
-and over a kept result. Only the focus pool's estimates during a load go without them, until the final. Networks on screen are not dropped from
+and over a kept result. Until the view is final, estimated bubble colors count local trips alone, even when the
+market's cluster finishes early. This applies to totals and every purpose so the parts agree with the whole.
+The final asks again with trips to and from other places. The station and trip tools also replace their estimates
+even if the view's version, round and day stay the same.
+Networks on screen are not dropped from
 the workers however many newer ones follow (`onScreen`, `pruneVersions`). After a kept result, a worker restart or a refused
 solve there is no last final, and the train share waits for the next.
 For a bubble selection (T-6924, T-6925), each population keeps its last final's selection figures until its next final.
@@ -312,6 +316,12 @@ the shown version's holders and require coverage of all periods as for a live an
 A station's riders and a zone's trips by length still wait.
 
 ## The first drawing
+
+The station and trip tools use the same first drawing and retry rules as the bubbles, for all purposes
+(`map/cellLegs.ts`, T-7922). The station count sums both ends across the zones its circle touches
+([Placement help](ui-building.md)). Trip snapping uses only the focused zone. The helper copy stays open
+until the last reader has its full answer or stops. Attraction hovers show "Transit share still calculating"
+while waiting for their zone's share, including when a bare answer has no share.
 
 T-7552, `game/cityBubbles.ts`, Anita 2026-12-23. The first drawing of a city's bubbles never waits
 for a solving worker, whatever the workers do and whatever it costs in memory. The full answer (`cellModes`: train share,

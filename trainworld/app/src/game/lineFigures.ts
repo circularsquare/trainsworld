@@ -5,7 +5,7 @@ import { clock } from "./clock";
 import { gameStamp } from "../workers/clockSaves";
 import { editStamp, lineStopped, quietEdits, resetEdits, wideCovered, wideEdits } from "./editCap";
 import { demandBehindFrom, demandHeld, demandUpdating, finalWorld, networkWorld } from "./demand";
-import { demandStopped, loadProgress, tripsOff } from "./loading";
+import { loadFailure, loadProgress, tripsOff } from "./loading";
 import { openedZones } from "./openedZones";
 import { nowInactiveText } from "./lineRunning";
 import { say, world } from "./world";
@@ -15,6 +15,9 @@ import { t } from "../i18n";
 /** T-2392: "build" for a line that has just started running (its blueprint constructed, or new);
  * "change" for one already running whose stops or service changed */
 export type PendingKind = "build" | "change";
+
+/** No riders will come: trips are off, or demand could not load or stopped. Nothing waits for them, a line's figures or the clock. */
+const noneComing = computed(() => tripsOff.value || loadFailure.value !== null);
 
 /** Lines whose riders are being worked out again after an edit, and why. */
 export const linesPending = signal<ReadonlyMap<string, PendingKind>>(new Map());
@@ -69,8 +72,7 @@ const FORGET_EDITS_MS = 30000;
  * view refined, a pack opened on a pan, the zone in view's place in a solve's queue), so the cap is the
  * same wherever the view is. */
 export const demandCapped = computed(() => {
-  // T-1790: demand that stopped will finish nothing, so it holds nothing back
-  if (demandStopped.value || tripsOff.value) return false;
+  if (noneComing.value) return false;
   const pending = linesPending.value, updating = demandUpdating.value;
   // T-2409: a new line with no riders yet costs and earns nothing
   if (updating && [...pending.values()].includes("build")) return true;
@@ -103,8 +105,14 @@ export function startLineFigures() {
 
   /** each line's last signature and status, null before the first world */
   let prev: Map<string, { sig: string; running: boolean; l: LineInput; st: LineStats | undefined }> | null = null;
+  /** the game `prev` is of */
+  let seen = -1;
   world.subscribe((w) => {
     if (!w) { prev = null; return; }
+    // another game, or one numbered again: nothing to compare with and nothing pending (its world versions are its own).
+    // From its first world on, what changes is the player's, a load still running or not.
+    const game = gameStamp.peek();
+    if (game !== seen) { seen = game; prev = null; settleAll(); }
     const next = new Map<string, { sig: string; running: boolean; l: LineInput; st: LineStats | undefined }>();
     const changed: [string, PendingKind][] = [];
     for (const l of w.save.lines) {
@@ -117,18 +125,15 @@ export function startLineFigures() {
       next.set(l.id, { sig, running, l, st });
       if (prev && was?.sig !== sig && running) changed.push([l.id, was?.running ? "change" : "build"]);
     }
-    const loading = clock.held.peek();
-    if (prev && !loading) for (const [id, was] of prev) if (was.running && !next.get(id)?.running) { lineStopped(); break; }
-    if (prev && !loading) for (const { l, st } of next.values()) {
+    if (prev) for (const [id, was] of prev) if (was.running && !next.get(id)?.running) { lineStopped(); break; }
+    if (prev) for (const { l, st } of next.values()) {
       if (st?.status !== "inactive" || prev.get(l.id)?.st?.status === "inactive") continue;
       const text = nowInactiveText(w, l);
       if (text) say(text);
       break;
     }
     prev = next;
-    // a loaded game starts with nothing pending (its world versions are its own)
-    if (loading) settleAll();
-    if (loading || !changed.length) return;
+    if (!changed.length || noneComing.peek()) return;
     const set = new Map(linesPending.peek());
     const owed = new Map(linesOwed.peek());
     // a line still constructing stays so until its riders land
@@ -143,7 +148,7 @@ export function startLineFigures() {
       linesPending.value = set;
     });
     // T-2658: an edit no network came for (nothing demand reads changed) leaves the figures as they are
-    const game = gameStamp.peek(), version = w.version;
+    const version = w.version;
     const check = () => {
       if (gameStamp.peek() !== game || networkWorld.peek() >= version || !since.size) return;
       if (demandUpdating.peek() || demandHeld.peek()) setTimeout(check, NO_SOLVE_MS);
@@ -155,8 +160,7 @@ export function startLineFigures() {
   // T-2658: the whole final for the world as it is settles every line; a final of an older network (another
   // edit's, the moment before the held one is sent) only those changed before it
   finalWorld.subscribe((at) => settleAll(at));
-  // demand that stopped will finish nothing
-  demandStopped.subscribe((s) => { if (s) settleAll(); });
+  noneComing.subscribe((none) => { if (none) settleAll(); });
 
   let wasUpdating = demandUpdating.peek();
   demandUpdating.subscribe((on) => {

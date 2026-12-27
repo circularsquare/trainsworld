@@ -32,6 +32,10 @@ from pathlib import Path
 HERE = os.path.dirname(os.path.abspath(__file__))
 if HERE not in sys.path:
     sys.path.insert(0, HERE)
+RELEASE_DIR = os.path.join(HERE, "release")
+if RELEASE_DIR not in sys.path:
+    sys.path.insert(0, RELEASE_DIR)
+import builds as builds_table  # noqa: E402
 import inbox  # noqa: E402
 import run_history  # noqa: E402
 import tasks  # noqa: E402
@@ -217,15 +221,16 @@ def section_git(main, out):
     return head
 
 
-def section_builds(board, head, out):
+def section_builds(board, head, out, live_ver=None):
     b = (board or {}).get("builds") or {}
     live = b.get("8800")
     if not live:
-        out.append("8800: no build recorded on the board")
+        out.append(f"8800: no build recorded on the board{f'; live {live_ver}' if live_ver else ''}")
         return
     n = git(os.path.dirname(HERE), "rev-list", "--count", f"{live}..master") if live != head else "0"
     state = "= master" if live == head else (f"{n} commits behind master" if n not in (None, "") else "not an ancestor of master?")
-    out.append(f"8800 = {live} ({state}); board says master {b.get('master')}, live {b.get('live')}")
+    live_note = f", live {live_ver}" if live_ver else ""
+    out.append(f"8800 = {live} ({state}); board says master {b.get('master')}{live_note}")
 
 
 def _worktrees_mod():
@@ -241,6 +246,14 @@ def tree_paths(main):
             if "prunable" not in t and "/.tw-trees/" in t["worktree"].replace("\\", "/")]
 
 
+def master_counts(path):
+    """Commits unique to the worker and to master, from the same pair of tips."""
+    counts = (git(path, "rev-list", "--count", "--left-right", "HEAD...master") or "").split()
+    if len(counts) != 2 or not all(n.isdecimal() for n in counts):
+        return "?", "?"
+    return int(counts[0]), int(counts[1])
+
+
 def tree_health(root, path, board, now=None, src=None):
     """T-5502: one tree's cumulative cost, so a task on its third pass shows: runs and agent hours on the tree or its board
     tasks (run_history), trainworld files changed against master, commits behind master."""
@@ -252,7 +265,7 @@ def tree_health(root, path, board, now=None, src=None):
     files = set((git(path, "diff", "--name-only", base, "--", "trainworld") or "").split("\n")) if base else set()
     files |= set((git(path, "ls-files", "--others", "--exclude-standard", "--", "trainworld") or "").split("\n"))
     files.discard("")
-    behind = git(path, "rev-list", "--count", "HEAD..master") or "?"
+    _, behind = master_counts(path)
     loud = " [RETRY LIMIT: launch needs --diagnosis]" if h["runs"] >= tasks.RETRY_RUNS else ""
     return f"{name}: runs {h['runs']}, {h['hours']:.1f} h, {len(files) if base else '?'} files changed, {behind} behind{loud}"
 
@@ -280,8 +293,7 @@ def section_trees(main, board, out, procs, *, now=None):
         path = t["worktree"]
         name = os.path.basename(path.rstrip("/\\"))
         branch = t.get("branch", "(detached)").replace("refs/heads/", "")
-        ahead = git(path, "rev-list", "--count", "master..HEAD") or "?"
-        behind = git(path, "rev-list", "--count", "HEAD..master") or "?"
+        ahead, behind = master_counts(path)
         dirty = (git(path, "status", "--porcelain", "-uno") or "").split("\n")
         dirty = [d for d in dirty if d.strip()]
         newest = float(git(path, "log", "-1", "--format=%ct") or 0)
@@ -673,7 +685,7 @@ def main(argv=None):
     t0 = time.time()
     out = [f"handoff status {datetime.now().strftime('%Y-%m-%d %H:%M')} local (orchestrator on the board: {(board or {}).get('orchestrator', '?')})"]
     head = section_git(main_tree, out)
-    section_builds(board, head, out)
+    section_builds(board, head, out, live_ver=builds_table.live(os.path.join(live_root, "tools", "feedback-inbox", "builds.json")))
     out.append(f"8800 http: {http_8800()}")
     section_watch(live_root, out, now=t0, stale_only=a.wake)
     section_backup(out, now=t0, wake=a.wake)

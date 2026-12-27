@@ -673,14 +673,25 @@ Where a big game's memory lives, by process, worker and holder, and how to measu
   A download the game waits on gives up after 45 s with no headers or no byte of its body (the
   account's calls 120 s, an upload counting toward the wait; `workers/patientFetch.ts`, T-3313), so a
   connection that died without an error fails like any other instead of holding every solve or sync
-  behind it. The worker scripts and WASM files are downloaded the same way by the page (`workers/workerWarm.ts`, T-4725),
-  starting as the start menu comes up, and each worker is made only once they are in the browser's cache; a file that
-  fails three tries fails the load with "The game's files did not finish downloading". An error thrown while the
-  pick starts the game ends the load at once with its message. A pack download that fails is tried again after 0.5, 1.5 and 4 s, and a city pack's header is
+  behind it. The worker scripts and WASM files are downloaded by the page (`workers/workerWarm.ts`, T-4725),
+  starting as the start menu comes up, and each worker is made only once they are in the browser's cache. The four share
+  one silence (`workers/wholeFiles.ts`, T-7937): a try ends when none of them has had a byte for 45 s. A file is given up
+  after three tries in a row that got no further, the best try being the first of them and further meaning 256 KB more; the pick
+  counts afresh. So a dead line gives up after about 140 s, inside the loading card's 3 minutes. The clock's pair given up
+  fails the load at once with "The game's files did not finish downloading"; the trips' pair alone does too, but the game
+  starts behind the screen and "Play without demand" opens it. A file the server no longer has (HTTP 404) says there is
+  a new version instead. Until the game is in, the card says "No progress for 20 s" and on once nothing has moved that long. An error thrown while the
+  pick starts the game ends the load at once with its message. **Pack downloads stand in one line** (`FetchLine`,
+  workers/fetchLine.ts, T-7989): city packs, market packs, slices of `market-zones.bin` and the market's rows, for the load,
+  the focus pool and replacement workers alike, 64 at a time, since Chrome refuses requests once a tab has some 1,700
+  open and a save reaching 300 cities asks for as many. The order is read as each place frees: the zone in view, the selected zone (these two never wait), the zones beside
+  the view, the other cities, then the markets. A place is held for one try at one file, and the 45 s above start there. Askers
+  of a pack already asked for share its download. A pack download that fails is tried again after 0.5, 1.5 and 4 s, and a city pack's header is
   read again after its .bin and both fetched again if it changed (a pack rewritten mid-load). A
   zone whose pack still cannot be downloaded is left out (not needed, waited for or held for),
   its failure shows on the status tag while it is in view, and it is tried again after 10, 30 and
-  then every 60 s; demand everywhere else carries on (T-484). A zone boundary that cannot be
+  then every 60 s until it arrives or nothing needs it (each wait shortened by up to a quarter, so packs that failed together come back
+  apart; at once, but counted on, when the page is shown again or goes online); demand everywhere else carries on (T-484). A zone boundary that cannot be
   fetched counts as failed (a station near the zone counts as reaching it; the view is placed by
   the zone centres) and is fetched again after 10, 30 and then every 60 s, and the coarse outlines
   after 1, 4, 10, 30 and 60 s, so a server answering 404 for a while (a rebuild) never leaves the

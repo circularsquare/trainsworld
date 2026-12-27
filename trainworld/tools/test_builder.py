@@ -195,6 +195,18 @@ class BuilderGuardTests(unittest.TestCase):
             with self.assertRaises(builder.Refused):
                 builder.launch(self.run.name, cmd)
 
+    def test_copy_refusal_gives_the_helper_instead_of_telling_the_builder_to_stop(self):
+        decision, reason = self.call("Bash", command=self.wrap("cp a b"))
+        self.assertEqual(decision, "deny")
+        self.assertTrue(reason.endswith(worker_allowlist.COPY_COMMAND), reason)
+        self.assertNotIn("stop and say", reason)
+        for cmd in ("mv a b", "cp a b && rm -rf x", "cp a b | cat",
+                    'python -c "import shutil; shutil.rmtree(x)"', 'python -c "import shutil; shutil.copy(a, b)"'):
+            decision, reason = self.call("Bash", command=self.wrap(cmd))
+            self.assertEqual(decision, "deny", cmd)
+            self.assertIn("stop and say", reason, cmd)
+            self.assertNotIn(worker_allowlist.COPY_COMMAND, reason, cmd)
+
     def test_refused_bash_as_a_worker_is_refused(self):
         for bad in ("git commit -m x", "git status && git push", "git stash", "rm -rf trainworld", "curl https://x",
                     "venv/Scripts/python.exe trainworld/tools/tasks.py list", "python trainworld/tools/builder.py new x",
@@ -296,7 +308,7 @@ class BuilderGuardTests(unittest.TestCase):
         brief.write_text("Do T-2.\n", encoding="utf-8")
         a = argparse.Namespace(name="b2", brief=str(brief), task=None, tree="t1", new_tree=False, model="sonnet")
         bad = io.StringIO()
-        with redirect_stdout(bad):
+        with mock.patch.object(builder, "session_open", return_value=False), redirect_stdout(bad):
             self.assertEqual(builder.new(a), 1)
         self.assertIn("half-made", bad.getvalue())
         self.assertEqual(list(builder.runs_dir().glob("b2-*")), [])

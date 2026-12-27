@@ -57,8 +57,10 @@ Track, station, turnback and line-routing rules: `docs/track-rules.md` wins wher
   radius the straight is nil, so the shape grows out of the arc without a jump. **The design
   radius** (T-817) follows the Build tab's target max speed: the smallest whole-metre radius for it at
   a_lat (below), 1,796 m at 160 km/h (the default and the auto cap), 2,806 at 200, 4,385 at 250,
-  7,183 at 320; any speed from 20 to 320 km/h (T-3121), so 253 m at 60 and 29 m at 20, never under
-  the track kind's smallest radius (`design_radius`, `TrackApi::set_design_speed`, `DESIGN_MIN_KMH`).
+  7,183 at 320; any speed from 20 km/h up (T-3121, T-8009; `DESIGN_GUARD_KMH` only guards the
+  numbers), so 253 m at 60 and 29 m at 20, never under the track kind's smallest radius
+  (`design_radius`, `TrackApi::set_design_speed`, `DESIGN_MIN_KMH`), and never wider than the track
+  on both sides of a corner leaves room for.
   It also sizes the lead-in curves of a drawn segment (`lead_in_capped`). Above 160, a corner the
   tool makes or the player clicks whose curve comes out wider than 1,796 m gets that radius set (T-3421), since an auto radius is
   always capped at 1,796 m; under 160, every auto corner of the route, clicked ones too, gets the
@@ -518,7 +520,7 @@ Track, station, turnback and line-routing rules: `docs/track-rules.md` wins wher
   defaults. A tram line (its figures are the `TRAM` row of `TRAIN_TYPES`)
   starts with a train's 30 s dwell (T-3921; a saved tram line at the old 15 s and 120 s loads at 30 s, any other
   value stays, `save::bump_tram_dwell`), 120 s turnaround and 2 cars of 20 m (1 to 4), brakes at 0.9 m/s²
-  like a train (`TRAM_BRAKE`, T-3921: 0.8 first, raised for consistency; with the dwell matched a tram stop costs
+  like a train (`TRAM.brake`, T-3921: 0.8 first, raised for consistency; with the dwell matched a tram stop costs
   what a train's does at the same speed; real trams brake harder, about 1.2-1.3 m/s² in service), and uses
   the tram fleet ("Tram cars" in the Money tab, `fleetTram` in the save header), US$2M a car, running costs as
   a train's. Demand counts a tram car as 0.75 of a car (docs/demand-worldwide.md).
@@ -691,7 +693,7 @@ Track, station, turnback and line-routing rules: `docs/track-rules.md` wins wher
   at 120 m / 6.7%) and set the least length:
   each needs the ramp plus 14.5 m level each side of the main and 20 m for the ramp to clear a curve
   (`ramp_room`, 194.5 m at 160 m, 154.5 m at the 120 m floor; 234.5 m at 160 km/h), and the J end also clears `RANK_D + shore`
-  (214.5 m) so `derive_node` ranks the leg on the main's far side. **Flyover target max speed** (the track bar's
+  (214.5 m) so `derive_node` ranks the leg on the main's far side. **Flyover speed** (the track bar's
   Advanced row, 80 km/h by default; T-3169): every curve of the leg, the jog and the S at J3 too, is
   at least the radius for that speed, or for the target max speed where that is lower (the route's
   own curves hold it to that), where the room allows; where it does not, the leg aims 20 km/h
@@ -1730,7 +1732,8 @@ line panel's round-trip split, waiting at busy track among it: [ui-inspectors.md
   dwell, turnaround, riders a car, longest train, running cost, which fleet) is its row of `TRAIN_TYPES` in params.rs:
   these two, tram and monorail (`Network::line_type` gives a line's); a kind of track's row says only what the track
   does. These two differ by top speed and cost (6.4), never by urban vs intercity; a line's choice is saved with it (`LineData::fast`,
-  old saves ordinary). Both accelerate at 1.0 m/s² to 60 km/h, 0.5 m/s² to 200 and 0.3 m/s² above
+  old saves ordinary). Each type's row sets its braking rate and a factor on all three acceleration bands.
+  All four types use a factor of 1.0. Trains accelerate at 1.0 m/s² to 60 km/h, 0.5 m/s² to 200 and 0.3 m/s² above
   (a power-limited EMU, kept as constant rates so motion stays exact; only high-speed trains reach
   the third band: 0 to 320 in 206 s and 11 km) and brake at 0.9 m/s²: a 1 km stop-to-stop run
   takes 67.5 s. The whole train must be under a limit before it may speed up again, so where
@@ -1750,7 +1753,7 @@ line panel's round-trip split, waiting at busy track among it: [ui-inspectors.md
   number of pieces, constructed or blueprint). It lowers the piece's cap
   (`Network::v_cap`; the kind's own is `v_kind_cap`), so every train on it, the run times, headway fleets, routing
   times, the map's speed colours and the stop-time hover ("A speed limit on the track") follow; with a line's limit
-  too, the lower holds. The track panel's "Slowest curve" and the curve labels leave it out. A split keeps it on
+  too, the lower holds. The track panel's curve and ramp speed limits and the curve labels leave it out. A split keeps it on
   both halves; pieces join under a new station only where their limits match (`unjoin_near`, as for one-way track).
   Saved in the `LPS1` block (count, then edge index and km/h), save level 20; old saves load with none.
 - **Lines**: ordered stops, plus the exact path between them stored as edges with a direction, so
@@ -2751,7 +2754,8 @@ money: it pays, and the cash may go below zero (the cash is not shown; docs/ui-p
   (`upkeepShares`, game/regionMoney.ts). The ledgers keep it as `upkeep` beside `running`. Shown
   in the Money tab's Upkeep row, an Upkeep row a day in the station panel (constructed stations)
   and the track inspector , and "$X / day upkeep" under the Build tab's
-  blueprint total (the pieces switched off left out); each hover states the rule. The panels' upkeep
+  blueprint total (the pieces switched off left out); the Money tab's hover states the rule, and the track
+  inspector's and blueprint total's give what applies to their pieces (T-7972). The panels' upkeep
   figures (station, track and the Build tab's) are in the alert red, as a cost [T-1893].
 
 #### Fares and the ledgers

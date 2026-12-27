@@ -117,6 +117,12 @@ export function loadingHeld(): boolean {
   return clock.held.value && !loadFailure.value && !demandIdle.value && !choosing.value; // T-318: nothing to load over dead space
 }
 
+/** True while the loading card is up in the middle of the map (T-180, T-4346). The card stands in only for the load's own
+ * news (its stage, bar and time left); everything else is said with it up too. */
+export function loadingCardShown(): boolean {
+  return loadingHeld() && !cardDismissed.value && !quietLoad.value;
+}
+
 /** T-1051: the game in hand has been loaded and its first demand is in (the moment the clock is let go,
  * or demand failed or was given up on). False from the start menu's pick and from every whole-game load. */
 export const gameReady = signal(false);
@@ -178,6 +184,7 @@ export function startGameWait(key: string, choice?: { slot?: string; newGame?: b
   gameReady.value = false;
   viewFigures.value = false;
   gameLoadSeq.value++;
+  markAlive(); // the quiet counts from the pick
 }
 
 /** A whole game was loaded or started (workers/clockClient.ts): hold the clock until its demand is done. */
@@ -347,7 +354,10 @@ if (typeof document !== "undefined") {
   document.addEventListener("visibilitychange", () => {
     if (document.visibilityState === "hidden") {
       if (graphicsTimer) { clearTimeout(graphicsTimer); graphicsTimer = 0; }
-    } else armGraphicsTimer();
+    } else {
+      armGraphicsTimer();
+      markAlive(); // a hidden page's downloads may have been held
+    }
   });
 }
 
@@ -568,12 +578,14 @@ export const zoneSteps = signal<ReadonlyMap<CityId, ZoneStep>>(new Map());
 export const solveLeft = signal<{ version: number; leftMs: number; at: number; measured: boolean } | null>(null);
 /** The quiet since the last step, ms, once it is STALL_MS or more; else 0. */
 export const stalledMs = (now = performance.now()) => (now - stepAt >= STALL_MS ? now - stepAt : 0);
+/** how long nothing has moved, for a player */
+export const quietText = (ms: number) => (ms < 60_000 ? t("loading.stalledSeconds", { n: Math.floor(ms / 10_000) * 10 }) : t("loading.stalledMinutes", { n: Math.floor(ms / 60_000) }));
 /** T-2524: a load's hover lines after its name: the stage, then the time left counted down from `at`, or once
  * nothing has arrived for STALL_MS, how long it has been */
 export function loadLines(z: { step?: string; leftMs: number | null; at: number } | undefined, now = performance.now()): string[] {
   const out = z?.step ? [z.step] : [];
   const quiet = stalledMs(now);
-  if (quiet) out.push(quiet < 60_000 ? t("loading.stalledSeconds", { n: Math.floor(quiet / 10_000) * 10 }) : t("loading.stalledMinutes", { n: Math.floor(quiet / 60_000) }));
+  if (quiet) out.push(quietText(quiet));
   else if (z && z.leftMs !== null) out.push(leftText(Math.max(0, z.leftMs - (now - z.at))));
   return out;
 }

@@ -23,7 +23,7 @@ The rules behind these tools (geometry, levels, stations, costs, edits) are in
   picked stays: a tool already on when its mode hides stays until left, and the Select bar keeps Tram
   while the pick holds tram track. The gear is hidden for now (`SHOW_MODES_GEAR`, T-5256).
   The tools' options are on the map while the tool is on ([below](#the-track-and-station-bars)), so
-  the tab holds the tools, the "N disabled" count and the blueprint [T-2282]. There is no terrain
+  the tab holds the tools and the blueprint [T-2282]. There is no terrain
   switch here: Settings > Show > Terrain is the one ([ui-map.md](ui-map.md)) [T-1394, T-2282].
   The tool letters work from any tab and open the Build tab; the key of the tool already on does
   nothing. Each button shows its key. Three more letter keys work from any tab [T-670, `ACTION_KEYS` in
@@ -108,8 +108,10 @@ the map's other controls', and the level buttons' numbers 15 px (also in the pho
   multiples are probably just easier to understand"; T-2006 had dollars a km a day) (the three lines
   are `levelTip` in `ui/trackPrice.ts`; the price's chip hover in the track bar ends with the same
   upkeep line). The Money tab's Upkeep hover gives a viaduct's dollars a km a day and the other levels
-  as these multiples, and so do the blueprint's and the track inspector's upkeep hovers (`upkeepLines`,
-  `upkeepRule`); totals stay in dollars. Shift+1 to Shift+7 pick the drawing level (+3 to -3; the outer levels
+  as these multiples (`upkeepLines`); the blueprint's and the track inspector's upkeep hovers list only what
+  applies to their track (`trackUpkeepLines` in `ui/trackPrice.ts`, T-7972): each level's dollars a km a day, then
+  the kind's and the track count's multiple where it isn't 1, and on the blueprint total the station prices.
+  Totals stay in dollars. Shift+1 to Shift+7 pick the drawing level (+3 to -3; the outer levels
   -5, -4, +4 and +5 have no key, T-3691) from
   any tab, by key code, 4 being 0 [T-1701, T-1834], and Shift+= / Shift+- raise or lower it by 1 within Settings' Track levels [T-5279], except that while the selection bar shows a blueprint pick
   with its level buttons they put the pick at that level, as the buttons do, and leave the drawing level alone [T-2285]; every segment's open-ground end takes the level
@@ -156,14 +158,15 @@ the map's other controls', and the level buttons' numbers 15 px (also in the pho
   and **track reach** there. Closing Advanced leaves the settings in effect. The browser remembers whether it is open
   (`build.advanced`), closed at first. **Target max speed** (hover "Attempt to draw
   track straight enough to reach this speed."), a stepper through 20, 40, 60, 80, 100, 120, 140, 160,
-  200, 250 and 320 km/h whose value can be clicked and typed in the shown unit, any speed from 20 to
-  320 km/h (a step from a typed speed goes to the next step past it; a stepped speed shows to the
-  nearest 5, a typed one as typed) [T-3121], 160 by default, its box fitting "320 km/h";
+  200, 250 and 320 km/h, then every 100 (400, 500 ...), whose value can be clicked and typed in the
+  shown unit, any speed from 20 km/h up (T-8009, T-8048; a step from a typed speed goes to the next step
+  past it; a stepped speed shows to the nearest 5, a typed one as typed) [T-3121], 160 by default, its
+  box fitting "1000 km/h";
   higher lays the curves of newly drawn track wider and lower
   tighter, [track-and-service.md](track-and-service.md) 6.1 [T-817, T-1127, T-3121]; picking High speed sets it to 320
   (it can still be stepped down) and picking Regular again puts back the speed from before [T-817].
-  Then **Flyover target max speed** (hover "Attempt to build new flyovers with curves wide enough to
-  reach this speed. Faster flyovers take more room."), the same stepper, 80 km/h by default
+  Then **Flyover speed** (hover "Attempt to build new flyovers with curves wide enough to
+  reach this speed. Faster flyovers take more room."), the same stepper stopping at 320, 80 km/h by default
   (`build.fly`): the speed an automatic flyover's crossing leg is laid out for where it has the room,
   never over the target max speed ([track-and-service.md](track-and-service.md) 6.1 "Flyovers") [T-3169].
   The second row of Advanced starts with the **ramp switch** (track humping over a line seen side on; hover
@@ -363,7 +366,7 @@ Track is drawn through points, double and quad alike [T-418, T-422, T-423]. The 
   drawn, the tag says so and a click is refused, so a run left open in one city never lays track to
   the next one the player pans to (real routes, T-727, are not capped) [T-1020]. While
   placing, the circle the segment's curve lies on is drawn faint grey (red when refused)
-  [`map/curveCircle.ts`]; none for a straight segment. A dotted line as faint as the circle runs on 120
+  [`map/curveCircle.ts`]; none for a straight segment, or for a circle so wide it would look straight [T-8009]. A dotted line as faint as the circle runs on 120
   px from the segment's end the way it arrives there, where a straight drawn on from that end would
   go; a straight segment has one too [T-1895], except one from a start on open ground, whose
   line on would only continue it [T-2008]. A click beyond the 1,796 m circle gets that
@@ -862,15 +865,17 @@ switch on, the track tool follows the real network the layer draws.
 - **Placement help** [T-312, T-412]: with the pointer snapped to track the tag says how far the
   spot is, in a straight line, from the station placed last in this session ("1.2 km from W 46th
   St"; nothing before the first), then roughly how many local trips there are within 1 km
-  (1 mile in US units; within 600 m, 1,970 ft, for a bus station, the bus corridor `CORRIDOR_M`, T-4135): "12k trips within 1km", two significant figures from 50 up, the exact count below that ("1 trip", "0 trips"),
+  (1 mile in US units; within 500 m, 1,640 ft, for a bus station, the bus corridor `CORRIDOR_M`, T-4135): "12k trips within 1km", two significant figures from 50 up, the exact count below that ("1 trip", "0 trips"),
   over a thin bar of its size on a log scale, empty at 1,000 and full at 1M, ticks at 10k and 100k
   (`NEAR_BAR_*` in `map/tools.ts`) [T-2271]. The count is the day shown. It is the Homes and Destinations bubbles' legs (all purposes) over the cells whose centres
-  are inside the circle, from the zone in view only; a trip with both ends inside counts twice.
-  The legs are asked for when the station tool is picked and again whenever the demand shown
-  changes, so the count is there when the pointer reaches track; while a newer solve's legs are
-  on their way the last ones received stay in use, and a failed ask is repeated 2 s later [T-2430].
+  are inside the circle. A trip with both ends inside counts twice. The station tool includes the
+  focused zone and up to three nearby zones at bubble zooms, even with bubbles off [T-7922].
+  While waiting for a zone in the circle, the tag says "Calculating trips" below the count so far,
+  or on its own if that count is zero. The first drawing gives an estimate. The last count stays
+  until its replacement arrives. With trips off, a failed load or only zones outside that set,
+  the tag omits the row if it has no count.
   A refused spot shows only the reason. Two thin rings at 1 km and
-  2 km of ground distance (0.5 and 1 km for a tram stop, T-3001; one at 600 m for a bus station), each labelled at its top, follow the spot under the ghost
+  2 km of ground distance (0.5 and 1 km for a tram stop, T-3001; one at 500 m for a bus station), each labelled at its top, follow the spot under the ghost
   (`stationRings` in `map/tools.ts`, an SVG layer, fixed grey ink at 35%).
 - **On open ground** [T-794, T-907; taken out by T-1820, back with T-3999 at players' asking; `map/stationFree.ts`]:
   with the pointer further than the snap radii from track and nodes, a ring marks the spot and the tag says "Click to
@@ -1033,8 +1038,9 @@ is the pan and Shift+drag is MapLibre's zoom box, so a box needs a mode.
   with 4 tracks picked removes them as the bar's Remove does.
 - **Runs** [T-1680; `runOf`, `pathTo` in `game/blueprintPick.ts`]: by default a double click on track picks
   its run, every piece out each way to the next junction or track end (through stations and
-  joints where only two pieces meet), stopping where built track meets blueprint; with Shift held
-  it adds the run. Shift+click on unpicked track adds it and the shortest way there along track
+  joints where only two pieces meet, and past crossovers, which make no junction and are picked alone),
+  stopping where built track meets blueprint; with Shift held it adds the run. Shift+click on
+  unpicked track adds it and the shortest way there along track
   of the pick's kind (by length, from any picked piece's end); with no such way it adds
   the piece alone, and so does a detour [T-3746; Anita, 2026-11-19: "add only the clicked piece when way around is a
   big detour, no key for "just this piece""]: a way more than 3 times the straight distance from the clicked
@@ -1066,9 +1072,9 @@ is the pan and Shift+drag is MapLibre's zoom box, so a box needs a mode.
   speed, Regular with the speed before it), so the next track placed is laid the same way [T-2474]; a level
   no picked piece could take leaves the tool as it was. Then Add a point, the speedometer icon for **Speed limit**, and **Copy** ([below](#the-select-tool) "Copy", with `Icon.copyToSave`).
   Bottom row: **Construct** with a wrench and one price for the selected blueprint stations and track, disabled ones included (on built pieces only the tracks added, even when one track is picked). The price is red if short of money. The hover reads "Construct for $77M (C)" and the Build tab drops its C while this button shows [T-7431, T-6172]. Then **Rebuild** with a wrench for built track, **Enable** (when any picked blueprint piece is off) or **Disable** (when none is off; one button matching the E key, T-2338, T-7067), and **Remove** (key Delete or Backspace). Clicking empty map or pressing Esc clears the selection. E acts on the pick with the Select tool only, so
-  while plain selecting Disable's and Enable's hovers name no key [T-2397]; Delete and Esc act in both [T-3746]. The Build tab shows only "N disabled" while any blueprint is disabled, whatever the tool,
-  and beside the blueprint total, in small muted type, what the disabled pieces would cost ("$1.54B
-  disabled"; hover: the pieces and the exact sum, left out of the total, then "Double click to enable
+  while plain selecting Disable's and Enable's hovers name no key [T-2397]; Delete and Esc act in both [T-3746]. While any blueprint is disabled, whatever the tool,
+  the Build tab shows beside the blueprint total, in small muted type, what the disabled pieces would cost ("$1.54B
+  disabled", "$0 disabled" when they cost nothing; hover: the pieces and the exact sum, left out of the total, then "Double click to enable
   them all", which switches every disabled piece on in one undoable edit) [T-1296, T-1420].
   The Construct all quote gives the value left unbuilt after trial construction, so laying a
   crossover again doesn't reduce the disabled price [T-7342].
@@ -1147,7 +1153,7 @@ is the pan and Shift+drag is MapLibre's zoom box, so a box needs a mode.
   "Copied selections".
 - Disabled is a state on the piece, saved with the game ([track-and-service.md](track-and-service.md)
   6.4). A selected disabled blueprint track says "Disabled" under "Blueprint" in its inspector
-  (hover: "Will not be constructed unless enabled") [T-821, T-1242]. The Build tab's "N disabled" hovers which pieces will not be constructed. The piece's own Construct button (track and station inspectors) and a line's Construct build
+  (hover: "Will not be constructed unless enabled") [T-821, T-1242]. The piece's own Construct button (track and station inspectors) and a line's Construct build
   it anyway, which clears the state.
 
 ## Reshaping blueprint
@@ -1198,16 +1204,18 @@ is the pan and Shift+drag is MapLibre's zoom box, so a box needs a mode.
   own (Anita, 2026-11-19: "we can have the controls only show in the selection bar at the top. if 1 piece is
   selected, or if many pieces"): a click on track while plain selecting opens it and makes that piece the pick, so
   the selection bar ([below](#the-select-tool)) shows above the map with every control for it. The title names the
-  track: Double track, Single track or High-speed track [T-817], or the tram kinds, and "4 tracks"
-  for 4 tracks picked whole, whose cost, upkeep, slowest curve and lines are all of them [T-3950] (its hover,
+  track: Double train track, Single train track or High-speed track [T-817, T-7972], or the tram kinds, and "4 tracks"
+  for 4 tracks picked whole, whose cost, upkeep, speed limit and lines are all of them [T-3950] (its hover,
   not on touch: "Shift+click to add to selection.", since the gesture has no control); under it the
   length, kind and level, "Blueprint" and "Disabled" while they hold. A **Top speed** row gives the track's cap,
   160 km/h or 320 on high-speed track (the tram kinds' 60 and 80), its hover saying which trains run up to what while
   no limit is set [T-817]; with a limit set, a **Speed limit** row gives it [T-3405; `ui/inspector/PieceLimit.tsx`];
-  then Slowest curve (on high-speed track counted up to 320), Cost to construct and
+  then **Curve speed limit** or **Ramp speed limit**, whichever holds trains under the kind's top speed, and no
+  row where neither does [T-7972; `SlowestRow`] (one track picked has no Top speed row above, so it says Top speed
+  then; a busway's one track shows the busway range instead); a busway's Top speed is a range, in town and in open country. Then Cost to construct and
   Upkeep with its hover. Then the lines here (one track picked or traced has them too: the lines that run on it [T-5690]; a busway lists the bus lines routed along it [T-7169]),
   each opening its line, and with none a **+** for a new line from the
-  stations on it [T-1669]. On a busway **+** opens the bus tool. It stays for what the bar cannot hold: the lines through the piece, its slowest curve, its
+  stations on it [T-1669]. On a busway **+** opens the bus tool. It stays for what the bar cannot hold: the lines through the piece, its speed limit, its
   cost and upkeep. It has no corner list and no curve radius: corners are dragged on the map.
 - **One piece in the selection bar** [T-3746, T-2283; `PickOnePiece`, `PickOneWay`, `PickLimit` in
   `ui/Blueprint.tsx`]: the bar's controls work on a pick of one piece as on many: the levels, track type and count,

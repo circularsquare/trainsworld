@@ -4,7 +4,7 @@ import { render } from "preact";
 import { t as tr } from "../i18n";
 import { Icon } from "./icons";
 import { distance, unitMetres } from "../game/format";
-import { heldLegs } from "./cellLegs";
+import { legsRevision } from "./cellLegs";
 import { clickWaiting } from "./toolWait";
 import { metresBetween } from "../game/frame";
 import { buildLevel, besideOn, singleTrack, stationKind, tool, trackType } from "../game/ui";
@@ -24,7 +24,7 @@ import { edgesNear } from "./snapIndex";
 import { screenRatio } from "./graphicsInfo";
 import { boxVisibility } from "./strokeLod";
 import { localCamera, viewPlanes } from "./gl";
-import { circleOnScreen, drawTangent, endHeading } from "./curveCircle";
+import { arcOnScreen, drawTangent, endHeading } from "./curveCircle";
 import { keepKids, placeAt, shiftPlaced } from "./screenPlace";
 import { curveLabels, legCurveLabels, placeCurveLabels, placementTag, rampLabels, slowestFirst, wayArrow } from "./trackTagRows";
 import { STATION_KINDS } from "../game/modes";
@@ -37,7 +37,7 @@ import { freeGhost, freeHint, freeStarted } from "./stationFree";
 import type { Tools } from "./tools";
 
 export function curveCircle(tk: Tools, pv: PreviewAnswer | null) {
-  const c = circleOnScreen(pv?.arc, (x, y) => tk.screen(x, y), toLngLat, toLocal);
+  const c = pv ? arcOnScreen(pv.arc, pv.verts, (x, y) => tk.screen(x, y)) : null;
   if (!c) {
     if (tk.circle) tk.circle.style.display = "none";
     return;
@@ -51,7 +51,7 @@ export function curveCircle(tk: Tools, pv: PreviewAnswer | null) {
 
 export function curveTangent(tk: Tools, pv: PreviewAnswer | null) {
   const straightFromFree = tk.start?.end.kind === "free" && !(pv?.arc && pv.arc.length >= 3 && pv.arc[2] > 0);
-  const h = pv && !straightFromFree ? endHeading(pv.verts, pv.pts, pv.arc, toLngLat, toLocal, pv.speeds) : null;
+  const h = pv && !straightFromFree ? endHeading(pv.verts, pv.pts, pv.arc, pv.speeds) : null;
   if (!h) {
     if (tk.tangent) tk.tangent.style.display = "none";
     return;
@@ -123,7 +123,7 @@ function stationKey(tk: Tools, real: string | null) {
   const s = tk.overlay.renderer.stationStyle;
   return [
     tk.hover, tk.verdict(), tk.ghostSpent, real, clickWaiting(tk),
-    clickWorld(), tk.pickNet, heldLegs(), tk.lastPlaced, unitMetres(), stationKind.peek(),
+    clickWorld(), tk.pickNet, legsRevision(), tk.lastPlaced, unitMetres(), stationKind.peek(),
     tk.map.getZoom(), tk.map.getBearing(),
     s.ringPx, s.linePx, s.halfPitchPx, s.trackHalfPx, s.doubleOuterPx,
   ];
@@ -407,19 +407,24 @@ export function helpLines(tk: Tools, h: Snap, first: string | null): HTMLDivElem
   const trips = tripsNear(tk, lng, lat), kind = stationKind.peek();
   if (trips && kind) {
     const { colour, icon: kindIcon } = STATION_KINDS[kind];
-    const bar = Object.assign(document.createElement("div"), { className: "size-bar" });
-    bar.style.setProperty("--kind", colour);
-    const fill = document.createElement("i");
-    fill.style.width = `${(100 * logShare(trips.legs, NEAR_BAR_LO, NEAR_BAR_HI)).toFixed(1)}%`;
-    bar.append(fill);
-    const text = row(trips.text);
+    const waiting = trips.coming && !trips.legs;
+    const text = row(waiting ? tr("networkTips.calculating") : trips.text);
     // T-4105, T-4135: the row starts with the icon of the kind a click would place; no row names the kind
     const icon = Object.assign(document.createElement("span"), { className: "kind-icon" });
     icon.style.color = colour;
     render(Icon[kindIcon](), icon);
     text.prepend(icon);
     text.className = "near-row";
-    lines.push(text, bar);
+    lines.push(text);
+    if (!waiting) {
+      const bar = Object.assign(document.createElement("div"), { className: "size-bar" });
+      bar.style.setProperty("--kind", colour);
+      const fill = document.createElement("i");
+      fill.style.width = `${(100 * logShare(trips.legs, NEAR_BAR_LO, NEAR_BAR_HI)).toFixed(1)}%`;
+      bar.append(fill);
+      lines.push(bar);
+      if (trips.coming) lines.push(row(tr("networkTips.calculating")));
+    }
   }
   return lines;
 }

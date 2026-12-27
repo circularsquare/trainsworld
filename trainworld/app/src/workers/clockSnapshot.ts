@@ -7,6 +7,7 @@ import { timed } from "../game/stepTimes";
 import { packToLngLat } from "../game/coords";
 import type { LineInput, LineStats, LineVia, MovePlanView, RowFigs, StationInput, StopPicks, TrackEdge, TrackNode, WorldView } from "../game/types";
 import type { ClockLine, ClockState } from "./protocol";
+import { lineStatus } from "./clockPatchLines";
 import { ROW_FIGS_STRIDE } from "./infoRows";
 import { backPathOf } from "../map/runRows";
 import { parseHeldRails, parseMovePlan } from "../map/movePlan";
@@ -218,7 +219,7 @@ function edgesOf(s: ClockState, keep: boolean, step?: ReadonlySet<number> | null
     const v = j >= 0 ? lastViews[j] : undefined;
     if (v && sameObjects(v.lines, ls)) return v;
     return {
-      id: e.id, a: e.a, b: e.b, tracks: e.tracks, built: e.built, off: e.off, hsr: e.hsr, kind: e.kind || undefined, oneWay: e.oneWay || undefined, join: e.join || undefined, setWay: e.setWay || undefined, autoWay: e.autoWay || undefined, crossover: e.crossover, lengthM: e.lengthM, cost: e.cost * 1e6, vminKmh: e.vminKmh, limit: e.limit || undefined, ramp: e.ramp || undefined,
+      id: e.id, a: e.a, b: e.b, tracks: e.tracks, built: e.built, off: e.off, hsr: e.hsr, kind: e.kind || undefined, oneWay: e.oneWay || undefined, join: e.join || undefined, setWay: e.setWay || undefined, autoWay: e.autoWay || undefined, crossover: e.crossover, lengthM: e.lengthM, cost: e.cost * 1e6, vminKmh: e.vminKmh, slowRamp: e.slowRamp || undefined, limit: e.limit || undefined, ramp: e.ramp || undefined,
       bundle: e.bundle || undefined, slot: e.bundle ? e.slot : undefined, ways: e.ways, plannedSlots: e.plannedSlots, ...(e.spread ? { spread: e.spread } : {}),
       ...(e.loose ? { loose: e.loose } : {}), ...(e.setSlots ? { setSlots: e.setSlots } : {}), ...(e.platNext ? { platNext: e.platNext } : {}), ...(e.offsets?.length ? { offsets: e.offsets } : {}),
       levelMin: e.levelMin as any, levelMax: e.levelMax as any, lines: ls === none ? [] : ls,
@@ -558,7 +559,7 @@ export function toWorld(s: ClockState, keep = true, step?: RowStep | null): Worl
     const lapKm = l.lapM / 1000;
     const whole = l.loopKind ? l.oneWay : l.turnEnds === 0;
     return {
-      status: l.running ? "running" : l.inactive ? "inactive" : l.ok || (!l.broken && l.stops.length < 2) ? "planned" : "broken",
+      status: lineStatus(l),
       issue: l.issue,
       km: whole ? lapKm : lapKm / 2,
       lapKm,

@@ -3,7 +3,7 @@ import { PLACE_GLSL } from "./linePlace";
 // outline, trains and the position probe, with the constants they and the renderer share.
 
 import { CAR_M, CRUSH_PER_CAR, RATED_PER_CAR, SEATS_PER_CAR } from "../game/boarding";
-import { FADED_ALPHA, LANE_ONE, F_PAIR_XO, LOOK_SHIFT, PAIR_LOOK_GLSL, RAIL_GLSL } from "./networkTypes";
+import { FADED_ALPHA, LANE_ONE, BUSWAY_LOOK, F_HSR, F_LOOK, F_MONORAIL, F_TRAM, F_PAIR_XO, LOOK_SHIFT, PAIR_LOOK_GLSL, RAIL_GLSL } from "./networkTypes";
 import { PROFIT_STOPS, rgb, SPEED_STOPS } from "../game/palette";
 import { PSI_PER_UNIT } from "./geo";
 import { ACROSS_GLSL, COUNT_RANGE, BAND_GLSL, trainBandGLSL, FIXED_PITCH, BAND_SHARE, BAND_WIDTH_GLSL, LINE_SHIFT_GLSL, RAIL_OFF_RANGE_M, TRACK_TANGENT_GLSL } from "./bandConstants";
@@ -16,14 +16,14 @@ import { TRAIN_EVAL_GLSL } from "./trainEval";
 import { TRAIN_ROW_GLSL } from "./terminalBays";
 import { ANNEX_GLSL, BOX_HW_GLSL, CENTRE_AT_GLSL, DOT_GLSL, ST_OPEN_NEG, ST_OPEN_POS, ONE_BULGE_K, ONE_BULGE_SHARE, PLATFORM_POINTS, SEL_GLOW_PX, SEL_OUTLINE_PX, SHAPE_GLSL, ST_BUILDING, ST_FLIP, ST_BUFFER, ST_ONE, ST_ONE_NEG, ST_ROOM, ST_TERMINAL, TERMINAL_CAP, TERMINAL_EAR } from "./stationGeometry";
 import { PROFILES_PER_RUN } from "./profiles";
-import { HSR_SOLID_BY, HSR_WHITE_SHARE, LINE_K, LINE_SPREAD_GLSL, LINE_WIDTH_GLSL, TRACK_K, TRAFFIC_WIDTH_GLSL, TRAM_WIDTH, WIRE_OFF, WIRE_SHARE } from "./strokeWidth";
+import { BARE_PILLAR_TINT, BEAM_K, BUSWAY_FADE_PX, PILLAR_FADE_WIDTHS, PILLAR_RIM_TINT, PILLAR_TINT, HSR_SOLID_BY, HSR_WHITE_SHARE, LINE_K, LINE_SPREAD_GLSL, LINE_WIDTH_GLSL, TRACK_K, TRAFFIC_WIDTH_GLSL, TRAM_WIDTH, WIRE_OFF, WIRE_SHARE } from "./strokeWidth";
 import { DIRECTION_GLSL } from "./directionColour";
 import { REACH_PLACE_GLSL, REACH_RAMP } from "./reachColour";
 
 export const TEX_W = 2048;
 export const LINES_W = 1024;
 /** T-5748: how much nearer the rest of a piece picked in part a point may be than its picked track and still be drawn
- * picked (local units): float error, where a centre line lies as near both tracks of a double piece */
+ * picked (local units): float error, where a stroke for one track lies as near another (tracks closed to one place) */
 const PICK_TIE_M = 0.25;
 /** Double track's tracks are each this share of the 4 m between their centres (T-658). */
 export const LANE_SHARE = 0.6;
@@ -142,7 +142,7 @@ export function setTrackPaint(gl: WebGL2RenderingContext, u: Record<string, WebG
 }
 /** a stroke's colour's last touches: blueprint lighter (T-311), hovered lighter (T-730), muted toward the casing (T-2058) */
 const TOUCHED_GLSL = `
-const int LIGHTER = 1, SWITCHED_OFF = 2, HOT = 4, MUTED = 8, SPLIT = 16, STRIPE_ONLY = 32, ROAD = 64, LINE_GAP = 128, MIDDLE = 256, KERBS = 512;
+const int LIGHTER = 1, SWITCHED_OFF = 2, HOT = 4, MUTED = 8, SPLIT = 16, STRIPE_ONLY = 32, ROAD = 64, LINE_GAP = 128, MIDDLE = 256, KERBS = 512, BEAM = 1024;
 bool strokeFlag(int bit) { return (v_stroke_flags & bit) != 0; }
 vec3 touchedRgb(vec3 c) {
   if (strokeFlag(LIGHTER)) c = bpFadeRgb(c, strokeFlag(SWITCHED_OFF));
@@ -225,6 +225,7 @@ uniform int u_ghost_layer;   // T-1054: -1 the other strokes; 0 a ghost's outlin
 uniform vec3 u_ghost_rgb;    // the outline
 uniform vec2 u_ghost_min;    // the ghost's least width across its rails (px), and its outline's both sides together
 uniform vec3 u_hsr;          // width multiple, track stripe and wire thresholds (device px)
+uniform float u_pillar;
 uniform vec3 u_wire;         // T-2927: a tram's wires on built track and lines (T-3006: white)
 uniform float u_band;        // T-1799: how far lines sharing track are drawn side by side (0-1)
 uniform int u_band_traffic;  // 1: the Traffic view's bands, each its riders' width (a_wmul.yz)
@@ -257,12 +258,12 @@ out vec4 v_cap;             // px: along from the segment's start, along to its 
 out vec4 v_stripe;          // LINE_GAP needs interpolated spacing. Other strokes carry the stripe colour in rgb.
 out vec4 v_wire;       // T-2927: a tram's wires, their colour and how far each one's middle is from the centre (px)
 out float v_wire_hw;        // and each one's half width (px), 0 none
-flat out float v_wire_dash; // T-3378: a busway's centre line dashed at this period (px), 0 solid
+flat out float v_wire_dash; // pillar or centre dash period in device px, 0 for solid wires
 flat out float v_dash;      // T-1284: the red band's dash period (px), 0 for every other stroke
 out float v_along;          // T-2184: px along the stroke's run, so dashes keep one length round curves
 out vec4 v_inner;           // T-2184: a band's red edges over its neighbours: its colour's half width, the red's and the rim's px, strength; 0 none
 out float v_aa;             // T-2183: a band's colour's half width (px), its sides smoothed so the gap between bands keeps its width; 0 none
-out float v_unpicked;       // T-5748: on a piece picked in part, above 0 where it is not picked (local units)
+out float v_unpicked;       // T-5748: on a piece picked in part, above 0 where it is not picked, faded out over one unit around 0
 flat out int v_profit;      // T-6169: edge id for per-fragment Profit colour on a piece of several stretches, -1 otherwise
 out float v_profit_at;      // and local units along its piece from its end a
 ${SEL_GLSL}
@@ -297,11 +298,13 @@ ${PAIR_LOOK_GLSL}
 ${RAIL_GLSL}
 ${TRACK_PAINT_GLSL}
 ${TOUCHED_GLSL}
+// Bits 0..10 are stroke flags and 11..15 hold the rail. A separate fade would need a ninth varying vector.
+int packWireFade(float opacity) { return int(opacity * 255.0 + 0.5) << 16; }
 // What a stroke's two ends share: set once in main before any strokeEnd call. Main must not redeclare one, which would hide it from strokeEnd.
 bool hsr, bpLine, bpTrack, bpShape, bareOpen, trafficLine, builtLine, road, ghost, shared, tBand, casing, full, hsrFill, trafficBand;
 int lm;
-float lineK, lfm, G, t, tk, lt, core, wl, bandOn, wmul, muteW, extra, cas, look, lane_off, loneW, growth, bandCap;
-struct StrokeEnd { float w, cw, lineWidth, pairW, pairEdge, innerGap, midCw, faint, shift; };
+float lineK, lfm, G, t, tk, lt, core, wl, bandOn, wmul, muteW, extra, cas, look, ghostMargin, lane_off, loneW, growth, bandCap;
+struct StrokeEnd { float w, cw, lineWidth, pairW, pairEdge, innerGap, midCw, faint, shift, trackW; };
 // Per-end width, gap and shift chain (T-7027); called for both ends and at one track pitch for HSR's plain middle (T-7028).
 StrokeEnd strokeEnd(float lv, vec4 band, float count, float tShift, float railOff) {
   float bandOut = tBand ? 0.0 : bandOn * band.z; // view: ridersRibbon
@@ -312,11 +315,11 @@ StrokeEnd strokeEnd(float lv, vec4 band, float count, float tShift, float railOf
   float pairW = bpLine ? lv * G * (1.0 - bandShare) : loneSpread * (1.0 - bandShare);
   float lineWidth = lineWidthEased(u_width.x * bandWidth(lineK, bandOut), lt, muteW, extra, builtLine ? t * (1.0 - bandShare) : 0.0, u_cap);
   float n = count * ${COUNT_RANGE} + band.w;
-  float w, pairEdge = 0.0, bareSpacing = 0.0;
+  float w, pairEdge = 0.0, bareSpacing = 0.0, trackW = wl;
   if (lm == 0) {
     if (bareOpen) {
-      float bw = core * (hsr && !bpShape ? u_hsr.x : 1.0);
-      w = bw + extra + look;
+      trackW = core * (hsr && !bpShape ? u_hsr.x : 1.0);
+      w = trackW + extra + look;
       bareSpacing = lfm * G;
     } else {
       w = bpLine ? (u_bp.x * tk + pairW) * bandW + extra + cas : lineWidth + pairW + cas;
@@ -343,11 +346,16 @@ StrokeEnd strokeEnd(float lv, vec4 band, float count, float tShift, float railOf
     w = bpLine ? max(0.0, wl - 2.0 * u_bp.y) : wl + (casing && !bpTrack ? extra + cas : look);
   }
   if (road && u_kind == 0 && (lm == 0 || lm == 2)) w = max(w, G + lt + extra + cas);
-  if (u_cap > 0.0 && !(builtLine && lm == 0)) w = min(w, u_cap);
+  if (u_cap > 0.0 && !(builtLine && lm == 0)) {
+    w = min(w, u_cap);
+    trackW = min(trackW, u_cap);
+  }
   w += bareSpacing;
+  trackW += bareSpacing;
   if (ghost) {
+    trackW = max(trackW, u_ghost_min.x);
     w = max(w, u_ghost_min.x);
-    w = u_ghost_layer == 0 ? w + u_ghost_min.y : u_ghost_layer == 2 ? max(0.0, w - 2.0 * u_bp.y) : w;
+    w = max(0.0, w + ghostMargin);
   }
   float strokeW = trafficBand ? lineWidth + pairW + cas : w; // view: paleBand
   float innerGap = builtLine && (lm == 0 || hsrFill) ? strokeW * 0.5 - (lineWidth + cas) : 0.0;
@@ -359,7 +367,7 @@ StrokeEnd strokeEnd(float lv, vec4 band, float count, float tShift, float railOf
   if (lm > 1) shift -= (lm == 2 ? 1.0 : -1.0) * lv * lane_off;
   float shiftGrowth = builtLine && lm == 0 ? growth : 1.0;
   shift += lineShiftPx(bandOn, u_width.x * (tBand ? tShift : slot), band.y * u_band_m, u_width.x, tBand ? 0.0 : pairEdge, tBand ? 1.0 : bandCap, railOff * ${RAIL_OFF_RANGE_M}.0 * u_band_m, shiftGrowth, loneW, n); // view: ridersRibbon
-  return StrokeEnd(w, cw, lineWidth, pairW, pairEdge, innerGap, midCw, faint, shift);
+  return StrokeEnd(w, cw, lineWidth, pairW, pairEdge, innerGap, midCw, faint, shift, trackW);
 }
 // The cap and width must turn with the shifted segment or a steep swap pinches the stroke.
 vec2 strokeCorner(vec2 delta, float along, float side, float q0, float q1, out float u, out float fraction) {
@@ -386,10 +394,11 @@ void main() {
   // T-4262: a slot of a network's set no segment holds (strokeSlots.ts F_HOLE); T-7650: nor one whose write the card lost,
   // which would paint a dot at the network's origin and pass for drawn (strokeCheck.ts)
   if ((flags & ${F_HOLE}) != 0 || a_seg == vec4(0.0)) { gl_Position = vec4(2.0, 2.0, 2.0, 1.0); return; }
-  hsr = (flags & 256) != 0;
-  bool tram = (flags & 4096) != 0;
-  // T-3378: a busway, drawn as tram track (its flag is set too) in a road's grey with a dashed white centre line
-  bool busway = (flags & 16384) != 0;
+  int strokeLook = flags & ${F_LOOK};
+  hsr = strokeLook == ${F_HSR};
+  bool busway = strokeLook == ${BUSWAY_LOOK};
+  bool tram = strokeLook == ${F_TRAM} || busway;
+  bool monorail = strokeLook == ${F_MONORAIL};
   bool striped = hsr;
   v_stripe = vec4(0.0);
   v_wire = vec4(0.0);
@@ -506,6 +515,7 @@ void main() {
   // what each look draws of its rails' width (\`core\`): built track adds its casing; blueprint's casing pass is its rails,
   // its colour pass the middle between them (T-322); the ghost's layers are drawn from it below
   look = bpTrack ? (u_casing > 0.0 ? 0.0 : -2.0 * u_bp.y) : cas;
+  ghostMargin = u_ghost_layer == 0 ? u_ghost_min.y : u_ghost_layer == 2 ? -2.0 * u_bp.y : 0.0;
   wl = mix(core, lt, t);
   // A station thins each stroke without moving its centre away from the approach.
   loneW = lineWidthEased(u_width.x * lineK, lt, muteW, extra, t, 0.0);
@@ -568,15 +578,30 @@ void main() {
   if (late) v_inner = vec4(0.5 * cwe, 0.5 * (u_full_px + ${FULL_WIDTH_SHARE} * cwe), 0.5 * u_full_out, fs);
   else if (shared && !casing && !full && lm == 0) v_aa = 0.5 * cwe;
   float localLen = length(a_seg.zw - a_seg.xy);
-  // T-5748: measured at both ends of the segment as drawn (a parted track's shift taken back from px to local units, whose
-  // y runs south) and carried along it, so the pick ends exactly where it does along the segment
+  // T-5748: a track's shift is taken back from px to local units, whose y runs south
   v_unpicked = -1.0;
   if (partSel) {
+    int shapes = int(selE) - 2;
     float toLocal = trackLen > 1e-6 ? localLen / trackLen : 0.0;
-    float shift = lm > 1 ? -(lm == 2 ? 1.0 : -1.0) * lane_off * toLocal : 0.0;
-    vec2 shift0 = axis0 * vec2(shift, -shift), shift1 = axis1 * vec2(shift, -shift);
-    float u0 = unpickedAt(int(selE) - 2, a_seg.xy + shift0 * lane0), u1 = unpickedAt(int(selE) - 2, a_seg.zw + shift1 * lane1);
-    v_unpicked = mix(u0, u1, fraction);
+    if (lm < 2 && lfm > 0.0) {
+      // one stroke for two tracks keeps the half of each picked one: asked where the tracks are furthest apart, not
+      // carried between the ends, which would put the cut off the middle where the rest of the piece is uneven
+      bool atB = lane1 > lane0;
+      vec2 mid = atB ? a_seg.zw : a_seg.xy;
+      vec2 half_apart = (atB ? axis1 * lane1 : axis0 * lane0) * vec2(1.0, -1.0) * 0.5 * G * toLocal;
+      bool leftOn = unpickedAt(shapes, mid + half_apart) <= ${PICK_TIE_M.toFixed(2)};
+      bool rightOn = unpickedAt(shapes, mid - half_apart) <= ${PICK_TIE_M.toFixed(2)};
+      if (!leftOn && !rightOn) { gl_Position = vec4(2.0, 2.0, 2.0, 1.0); return; }
+      // px from the middle. The casing ends a px inside the picked half, or both passes, half there at the middle, leave a seam
+      if (leftOn != rightOn) v_unpicked = (leftOn ? -v_cap.z : v_cap.z) + (casing ? 1.0 : 0.0);
+    } else {
+      // measured at both ends of the segment as drawn and carried along it, so the pick ends exactly where it does
+      float shift = lm > 1 ? -(lm == 2 ? 1.0 : -1.0) * lane_off * toLocal : 0.0;
+      vec2 shift0 = axis0 * vec2(shift, -shift), shift1 = axis1 * vec2(shift, -shift);
+      float u0 = unpickedAt(shapes, a_seg.xy + shift0 * lane0), u1 = unpickedAt(shapes, a_seg.zw + shift1 * lane1);
+      // (the fade below starts past the tie, so a tie is drawn whole)
+      v_unpicked = mix(u0, u1, fraction) - ${(PICK_TIE_M + 0.5).toFixed(2)};
+    }
   }
   v_along = a_full.y * trackLen / max(localLen, 1e-9) + v_cap.x;
   // Blueprint is solid but lighter (T-311): the colour mixed towards white, opaque, because
@@ -621,7 +646,7 @@ void main() {
       if (u_paint == 5) { // view: trackOverlay
         int rail = railOf(flags);
         if (rail == 0 && lm >= 2 && lfm > 0.0) rail = lm == 3 ? 1 : 2;
-        v_stroke_flags |= rail << 10;
+        v_stroke_flags |= rail << 11;
       }
       v_profit = ei;
       v_profit_at = a_full.x + fraction * localLen;
@@ -658,6 +683,7 @@ void main() {
   // track (dark in the dark theme), the rail colour on blueprint; once its tracks part, the
   // stroke's own colour between them
   vec3 rail = bpTrack ? (swOff ? u_bp_off_rail : u_bp_rail) : ghost ? u_bp_rail : placement ? u_sel : u_casing_rgb;
+  float wireFade = 1.0;
   float hs0 = lm == 0 ? (bpShape || placement ? max(0.3, STRIPE_SHARE * e0.w)
     : STRIPE_SHARE * e0.cw * smoothstep(u_hsr.y, u_hsr.z, e0.cw))
     : max(0.3, bpShape && bareOpen ? mix(STRIPE_SHARE * e0.w, 0.08 * G, t) : 0.08 * G);
@@ -691,6 +717,16 @@ void main() {
         v_stripe.w = solid;
       }
     }
+  } else if (monorail && (u_kind == 0 || ghost)) {
+    // Share the wire slots. All layers need the same inset and pitch so the rim follows each pillar.
+    v_stroke_flags |= BEAM;
+    v_wire_hw = ${(1 - BEAM_K) / 2} * e0.trackW;
+    v_wire_dash = 30.0 * u_band_m;
+    wireFade = smoothstep(${PILLAR_FADE_WIDTHS[0].toFixed(1)}, ${PILLAR_FADE_WIDTHS[1].toFixed(1)}, v_wire_dash / e0.trackW);
+    // Plain built rails have only a pixel or two of colour, so the dot needs its rim for contrast.
+    float tint = !casing && (!ghost || u_ghost_layer == 2) ? ${PILLAR_TINT} : 0.0;
+    if (!blueprint && u_paint == 0) tint = casing ? ${PILLAR_RIM_TINT} : ${BARE_PILLAR_TINT}; // view: trackOverlay
+    v_wire = vec4(vec3(u_pillar), tint);
   // Tram cables (Anita 12-18): one wire per track close in, two meeting as one on single track as a double's tracks part.
   // True width with no floor or cut-off (same rule as high-speed's white): STROKE_FS draws sub-pixel wires fainter.
   } else if (tram && !casing && lm != 1 && !(bpShape && t <= 0.0) && !full && (!ghost || u_ghost_layer == 2)) {
@@ -706,11 +742,13 @@ void main() {
     v_wire = vec4(bpShape || placement ? rail : u_wire, mix(wOff0, wOff1, u));
     v_wire_hw = mix(hw0, hw1, u);
     if (busway) {
-      if (!bpShape && !placement) v_stroke_flags |= ROAD;
+      if (road) v_stroke_flags |= ROAD;
       v_wire.w = 0.0;
-      v_wire_dash = max(6.0, 12.0 * u_band_m);
+      v_wire_dash = 12.0 * u_band_m;
+      wireFade = smoothstep(${BUSWAY_FADE_PX[0].toFixed(1)}, ${BUSWAY_FADE_PX[1].toFixed(1)}, v_wire_dash);
     }
   }
+  v_stroke_flags |= packWireFade(wireFade);
   // Traffic pale band behind the line: one fade path in STROKE_FS via v_stripe.z (plain and HSR alike)
   if (trafficBand) v_stripe.z = fade; // view: paleBand
   // T-1125: a line at capacity a little darker under its red edge, as strong as the edge (T-1152)
@@ -723,7 +761,7 @@ export const STROKE_FS = `#version 300 es
 precision highp float;
 in vec3 v_color;
 in vec3 v_color_l;
-flat in int v_stroke_flags;
+flat in highp int v_stroke_flags;
 in float v_alpha;
 in vec4 v_cap;
 in vec4 v_stripe;
@@ -748,6 +786,7 @@ uniform vec2 u_mute;
 out vec4 o;
 ${BP_FADE_GLSL}
 ${TOUCHED_GLSL}
+float unpackWireFade(highp int flags) { return float(flags >> 16) / 255.0; }
 ${PROFIT_GLSL}
 uniform int u_paint;
 uniform vec4 u_reach;
@@ -758,7 +797,7 @@ vec3 reachRgb() {
   if (k == 0) return u_track;
   int count = int(profitTexel(k)), tracks = int(profitTexel(k+1));
   float x = clamp(v_profit_at / max(profitTexel(k+2), 1e-8), 0.0, 1.0) * profitTexel(k+3);
-  int rail = v_stroke_flags >> 10;
+  int rail = (v_stroke_flags >> 11) & 31;
   if (tracks == 1) rail = 1;
   if (tracks == 2 && rail == 0) rail = v_cap.z >= 0.0 ? 1 : 2;
   float d = 1e30;
@@ -785,8 +824,9 @@ vec3 reachRgb() {
   return mix(c, u_track, rim * pale);
 }
 void main() {
-  // (a centre line as near both tracks of a double piece, one picked, is drawn picked: the two are drawn as one)
-  if (v_unpicked > ${PICK_TIE_M.toFixed(2)}) discard;
+  // smoothed over a px, or a cut down a stroke's middle is jagged on diagonals
+  float picked = clamp(0.5 - v_unpicked, 0.0, 1.0);
+  if (picked <= 0.0) discard;
   float past = -min(v_cap.x, v_cap.y);
   // Only Reach enables depth testing. Reading gl_FragCoord for the ignored depth costs a ninth varying vector.
   gl_FragDepth = 0.0;
@@ -799,6 +839,17 @@ void main() {
   float hw = v_inner.x > 0.0 ? v_inner.x : v_cap.w;
   float a = past > 0.0 ? clamp(0.5 - (length(vec2(past, v_cap.z)) - hw), 0.0, 1.0) * v_alpha : v_alpha;
   if (v_dash > 0.0 && (v_inner.x <= 0.0 || edge) && mod(v_along, v_dash) > 0.6 * v_dash) discard;
+  float pillar = 0.0;
+  if (strokeFlag(BEAM)) {
+    float beam = hw - v_wire_hw + 0.5 - length(vec2(max(0.0, past), v_cap.z));
+    float delta = round(v_along / v_wire_dash) * v_wire_dash - v_along;
+    // A cap covers its own segment's discs but must never invent one on the extension past a bend.
+    if (delta >= -v_cap.x && delta <= v_cap.y)
+      pillar = clamp(hw + 0.5 - length(vec2(delta, v_cap.z)), 0.0, 1.0);
+    pillar *= unpackWireFade(v_stroke_flags);
+    a = v_alpha * max(clamp(beam, 0.0, 1.0), pillar);
+    if (a <= 0.0) discard;
+  }
   // (a split stroke's two halves meet over a pixel, so a thin one far out blends rather than stipples)
   vec3 c = strokeFlag(SPLIT) ? mix(v_color, v_color_l, clamp(v_cap.z + 0.5, 0.0, 1.0)) : v_color;
   bool parted = v_profit >= 0;
@@ -869,11 +920,14 @@ void main() {
       if (mid > 0.0 && past > mh) discard;
       c = mix(c, v_wire.rgb, mid);
     }
+  } else if (strokeFlag(BEAM)) {
+    c = mix(c, v_wire.rgb, pillar * v_wire.w);
   } else {
     float dWire = abs(abs(v_cap.z) - v_wire.w);
     float rWire = max(v_wire_hw, v_wire.w > 0.0 ? 0.5 : 1.0);
     wire = v_wire_hw > 0.0 && (v_wire_dash <= 0.0 || mod(v_along, v_wire_dash) < 0.5 * v_wire_dash)
       ? clamp(rWire + 0.5 - dWire, 0.0, 1.0) * (v_wire_hw / rWire) : 0.0;
+    wire *= unpackWireFade(v_stroke_flags);
     // T-4246: a round cap's wire runs straight on past the segment's end, so at a corner it stuck out as a spur
     // (the wider the stroke, the longer). A cap is only for the run's ends (a joint's cap lies over the next segment, drawn in
     // the same colour), so past a short stretch (about a mitre's length) it draws no wire and leaves what is under it:
@@ -892,7 +946,7 @@ void main() {
     // Zoomed out, fade the kerbs before they cover the bus line.
     a *= strokeFlag(KERBS) ? k * smoothstep(kerb, 2.0 * kerb, v_cap.w) : max(max(0.3, k), wire);
   }
-  o = vec4(c * a, a);
+  o = vec4(c * a, a) * picked;
 }`;
 
 // Stations (T-144, T-189, T-217): a platform is a band along its track at its true length, bent as

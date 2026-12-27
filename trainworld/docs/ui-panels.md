@@ -195,7 +195,10 @@ wide so a longer date moves nothing [T-1868].
 - **Status** [T-349, `ui/StatusTag.tsx`]: a small tag (small type style, background, thin border)
   on the map's top row, to the right of the demand buttons and centred with them (`ui/DemandSelector.tsx`;
   the buttons stay at the top left). It appears and goes in one step and moves nothing; the whole
-  text is its hover. On a map column under 520 px the tag (and the busy tag after it) goes under the
+  text is its hover. The loading card stands in only for the load's own news (its stage, bar and time left), so while
+  it is up the tag leaves those out: "Loading data" for the load, or for figures or bubbles wanted, and every case of
+  trips being calculated or behind. It still says that terrain or the map could not load or is on its way, that edits
+  are held while paused, and what a click waits for. On a map column under 520 px the tag (and the busy tag after it) goes under the
   day and night picture at the top right, right-aligned and as wide as its text (`MapSky`), taking no
   row of its own [T-1704, T-2202]; the demand row stops short of the day and night picture
   at the top right [T-1868]. Top-centre bars and notices can share the find button's row [T-6344].
@@ -256,8 +259,7 @@ wide so a longer date moves nothing [T-1868].
   anchor) and "Updating the network" (a state after an edit). The tag is drawn and a frame painted
   before the work starts, and it goes when the work ends, in one step. Only work expected to take
   over 150 ms on this device shows it: each kind's time per unit (a state's edges and nodes) is
-  learnt from its last runs in this page, so a fast desktop rarely sees it and a phone often. Not
-  while the loading card is up.
+  learnt from its last runs in this page, so a fast desktop rarely sees it and a phone often.
 
 ### Cash and the clock
 
@@ -381,7 +383,8 @@ the window), and the button shows as on. Open or shut is remembered per browser
 the button is gone.
 
 - **Rows, worst first** (12 px type, one row each, the whole row's hover giving the figures):
-  lines whose track is gone (its chip, a red alert mark); places where a line's reversal partway limits it (T-4178, as the map's reversal icons; an
+  lines with a confirmed break in their route (chip and red alert mark, with the reason in the hover and line panel once known) [T-7921],
+  places where a line's reversal partway limits it (T-4178, as the map's reversal icons; an
   amber U-turn disc, the station or "Track end", up to three of the lines' chips); orange and red
   capacity tags, the map's tags at 90% and up (`NEAR_RHO`) in the demand period in force (T-3542; the hover's wait names
   it, "Each train waits 1m20s here in the morning peak") that are over capacity or
@@ -1880,7 +1883,8 @@ server `trainworld_community.go`, its `docs/trainworld-api.md` "Community"; note
   only trips are left to calculate (`STAGE_TEXT.demand`), a drag moves the card anywhere inside
   the window (not remembered between loads) and an x closes it into the top status tag ("Calculating
   trips here…" or "Calculating trips in N cities…" with the same filling bar) so the player can
-  build while the clock stays held until the final lands [T-4346]. The card goes when the clock
+  build while the clock stays held until the final lands [T-4346]. The map around the card is in view and in use the
+  whole time, so what it draws may not wait for the card to go (Anita 12-26, T-7914). The card goes when the clock
   starts; a failure still shows the failure screen whether the card was closed or not.
   **Motion while loading** [T-647, T-677, T-2693, Anita; `ui/Spinner.tsx`]: on top of the card a
   drawn bunny rides a toy train in the theme's accent (104 px wide; wheels turn, the track's ties run
@@ -1984,14 +1988,14 @@ server `trainworld_community.go`, its `docs/trainworld-api.md` "Community"; note
   which waits for the solve that gives it some; a city with figures (from a look at it: zones open bare first) is
   then in the calculation the status shows as calculating trips [T-4359]. The load holds only the cities wanted now: one the view has left drops out of it and closes on its own timer [T-4362]. A zone's own bar says "Loading city data"
   only until its packs are open, then "Calculating trips".
-- **Terrain on its way** [T-2613, notes/T-2613.md]: after a city's "Loading data" and before every
-  case below, the status says "Downloading terrain…" with the spinner once a terrain download has
+- **Terrain on its way** [T-2613, notes/T-2613.md]: after a city's "Loading data" (a failure before it) and
+  before every case below, the status says "Downloading terrain…" with the spinner once a terrain download has
   been on its way 1.5 s (the clock worker's terrain classes, water masks or world water, or the hill
   shading's tiles while Terrain is on), and "Terrain could not load" with no spinner while one of the
   clock worker's failed, hover "Check your internet connection. Click to try again, or wait up to 30 s."
   (it is: 2 s after the failure, doubling to 30 s, while the view or the blueprint still needs it). A click
   on the failed tag tries at once and starts the wait over at 2 s (T-3479). Both
-  show also after demand stopped, and neither while the loading card is up. Construct waits for the
+  show also after demand stopped, and with the loading card up. Construct waits for the
   ground under the blueprint and is refused while it could not load (track-and-service.md 6.4).
 - **Bubbles on their way** [T-1493]: with Homes, Destinations or Total on, a zone in view that has its
   figures but whose own bubbles are not drawn yet (being asked for, waiting behind a solve, built)
@@ -2014,8 +2018,7 @@ server `trainworld_community.go`, its `docs/trainworld-api.md` "Community"; note
   (the zone's load's, else the running whole solve's; none for the zone's own solve; after an edit, the
   edit's, as the capped tag's above), counted down each
   second, or "No progress for 1 min" after 90 s with nothing arriving, as a zone's bar has it
-  ([ui-demand-views.md](ui-demand-views.md)). While the loading card is up it says the same in the
-  middle of the map, and the status shows nothing.
+  ([ui-demand-views.md](ui-demand-views.md)).
 - If demand cannot load, a screen says so and offers Try again (a reload into the game that was loading: a
   shared network, file or backup still opening opens again, never the game left for it; once a game is open, its
   slot, or for a shared network viewed in no slot, that network again [T-6180]), Submit feedback (the feedback form,
@@ -2028,7 +2031,8 @@ server `trainworld_community.go`, its `docs/trainworld-api.md` "Community"; note
   Try again would open the start menu itself, a Back to start button sits beside it (it opens the address
   without its game switches, so the start menu) [T-6180]. The small muted line under the sentence (`.load-why`) is the
   slot for the failure's reason text. The screen gives no reason, only "Ran out of memory." and what to do on this device when
-  the failure was a failed allocation (`isMemoryFailure`, `game/loadText.ts`), else "Failed to load :( Try reloading
+  the failure was a failed allocation (`isMemoryFailure`, `game/loadText.ts`), "There's a new version of the game." when the
+  server no longer has this tab's files [T-7937], else "Failed to load :( Try reloading
   the page." [T-2545]; the cause goes to the console. The same sentences come
   back for a game or a real network the clock worker could not load, and as the hover of the status
   tag's "Demand could not load". A page that finds the flag set in sessionStorage at its start

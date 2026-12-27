@@ -135,6 +135,8 @@ For a lone line in Line view, `WIDTH_CHANGES` in `strokeWidth.ts` lists the exce
   while stops are edited or the pointer is on a column of the group view), all of a selected
   group's lines drawn selected together (`selLines`, at most 16; bus lines take the one line only). A stroke (or a line's white centre or tram wire) thinner than a device pixel is drawn a pixel wide and that much fainter, never hidden by a minimum-width cut-off. Line and
   track ends, and the joints between a stroke's segments, are round, casing included [T-673].
+- Monorail has a beam 60% of regular track's width and a round pillar dot every 30 m. The dots fade as their spacing falls from five track widths to 2.5. On built track in Line and Traffic views the dot also tints the casing, staying inside regular track's outline.
+- The centre dashes of a busway repeat every 12 m and fade as their spacing falls from 6 to 3 device pixels.
 - **Double track as its two tracks, close in** [T-658, `laneState` in `map/renderer.ts`, design
   notes/T-658.md]: drawing only; the track stays one piece. Every track, line, train and pick point sits at the track's
   true place at every zoom (track-rules R38, T-6143): a double's two tracks 2 m either side of its middle, drawn exactly
@@ -521,7 +523,7 @@ packing and S-curves (`lineBands.ts`, `ribbonSlots.ts`, `trafficBands.ts`) runs 
   tool, blueprint or built (T-5735, T-5748: not plain selecting's pick, the selected track, which has no mark: exactly
   the picked track is drawn selected with its lines, `selEdges`, a narrowed pick lighting only its own track
   (the stroke shader keeps a point picked where it is nearer the picked track than the rest of its piece,
-  renderer `setPickShapes`), and everything else muted as for a selected line, blueprint rails and every station not
+  and a stroke drawn for two tracks lights the half on the picked track's side, renderer `setPickShapes`), and everything else muted as for a selected line, blueprint rails and every station not
   selected too, mixed 50% towards the casing): a selected station's look along the
   track, a 2 px map-ink outline 3 px out from the track (or its lines, whichever is wider) with the
   casing's colour between, drawn under the track; it reads apart from a selected line's wider

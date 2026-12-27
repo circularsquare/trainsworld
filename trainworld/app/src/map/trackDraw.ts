@@ -7,7 +7,7 @@ import { distance, money } from "../game/format";
 import { buildMode } from "../game/buildMode";
 import { metresBetween } from "../game/frame";
 import { describeIssues } from "../game/issues";
-import { autoRamp, buildWaysFor, trackSettings, trackType, designSpeed, flyoverSpeed, highSpeed, keepPlacing, previewSlotWays, singleTrack, snapRealTram, snapRoads, snapStreets, snapping, tool, trackGhostRefusal, trackSpacing, tramTrack } from "../game/ui";
+import { autoRamp, buildWaysFor, trackSettings, trackType, designSpeed, flyoverSpeed, keepPlacing, previewSlotWays, singleTrack, snapRealTram, snapRoads, snapStreets, snapping, tool, trackGhostRefusal, trackSpacing } from "../game/ui";
 import { drawingSpec, TRACK_SPECS } from "../game/trackKinds";
 import { edgesNear } from "./snapIndex";
 import { clickWorld } from "./clickMap";
@@ -19,7 +19,7 @@ import { endHeading } from "./curveCircle";
 import { ahead, asRun, editsSentCount, lastSentSeq, type Ahead } from "../game/pending";
 import { facing, ghostTangent, laidStrokes, leaveOf, LOCAL_PX, sameRoute, type Leave, type TangentSpec } from "./ghostLocal";
 import type { Strokes } from "./networkTypes";
-import { ghostChevrons, strokesFromPreview } from "./trackStrokes";
+import { ghostChevrons, strokeLook, strokesFromPreview } from "./trackStrokes";
 import { type RealClick, type RealRoute } from "./realSnap";
 import { type StreetClick, type StreetRoute } from "./streetSnap";
 import { touchInput } from "./touch";
@@ -214,7 +214,7 @@ function goOn(tk: Tools, from: Placed, end: RouteEnd, s: Snap, rc: RealClick, sc
   const st = placedAt(end, ex, ey, rc?.kind === "route" ? rc.route.last : snapping.peek() ? tk.real.ring(e.point.x, e.point.y) : null);
   st.beside = by?.edge ?? null; // a run beside track carries on beside it
   // T-4210: the heading the ghost from the click took, so nothing jumps as the answer lands
-  const eh = !ow?.dir && p ? endHeading(p.verts, p.pts, p.arc, toLngLat, toLocal, p.speeds) : null;
+  const eh = !ow?.dir && p ? endHeading(p.verts, p.pts, p.arc, p.speeds) : null;
   st.dir = ow?.dir ?? (eh ? [eh.ux, eh.uy] : undefined);
   st.z = ow?.z;
   tk.start = st;
@@ -457,7 +457,7 @@ export function drawStandIn(tk: Tools, h: Snap) {
 export function standIn(tk: Tools, sx: number, sy: number, h: Snap, dir: [number, number] | undefined, z: number) {
   const pts = standInPts(sx, sy, h.lx, h.ly, dir, z, heightOf(tk, tk.endOf(h), h.lx, h.ly));
   tk.bent = null;
-  tk.overlay.renderer.setPreview(strokesFromPreview(pts, false, undefined, true, undefined, singleTrack.peek() ? 0 : 255, highSpeed.peek(), tramTrack.peek()));
+  tk.overlay.renderer.setPreview(strokesFromPreview(pts, false, undefined, true, undefined, singleTrack.peek() ? 0 : 255, strokeLook(trackSettings.peek().kind.id)));
   tk.overlay.invalidate();
 }
 
@@ -486,7 +486,7 @@ export function clickAhead(tk: Tools, p: PreviewAnswer | null, s: Snap, chain: b
   tk.bent = null;
   // the heading the next start takes (segmentClick), so the ghost keeps its shape when the answer lands: the laid
   // segment's end (the track model's own), else the answer's or the ghost's as shown
-  const eh = laid ? { ux: laid.end[0], uy: laid.end[1] } : (q ?? shown) ? endHeading((q ?? shown)!.verts, (q ?? shown)!.pts, (q ?? shown)!.arc, toLngLat, toLocal, (q ?? shown)!.speeds) : null;
+  const eh = laid ? { ux: laid.end[0], uy: laid.end[1] } : (q ?? shown) ? endHeading((q ?? shown)!.verts, (q ?? shown)!.pts, (q ?? shown)!.arc, (q ?? shown)!.speeds) : null;
   const { lx, ly } = s, [lng, lat] = toLngLat(lx, ly);
   tk.clicked = { onward: chain ? { lx, ly, lng, lat, dir: eh ? [eh.ux, eh.uy] : undefined, z: heightOf(tk, tk.endOf(s), lx, ly) } : null };
   drawOnward(tk);
@@ -688,7 +688,7 @@ export function drawGhost(tk: Tools) {
 /** T-5171 (Slice 3): every route preview comes from the sim's unified trial-network evaluator (`preview_route_pieces`),
  * carrying exact per-track polylines, end easing/tapering, spreads, and `member` flags, plus one-way chevrons (`ways`). */
 export function ghostStrokes(a: PreviewAnswer) {
-  const s = strokesFromPreview(a.pts, !a.ok, a.speeds, true, a.marks, a.lanes ?? 255, highSpeed.peek(), tramTrack.peek(), !!a.member);
+  const s = strokesFromPreview(a.pts, !a.ok, a.speeds, true, a.marks, a.lanes ?? 255, strokeLook(trackSettings.peek().kind.id), !!a.member);
   s.chevrons = ghostChevrons(s, a.ways);
   return s;
 }

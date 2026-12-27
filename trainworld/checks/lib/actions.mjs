@@ -130,7 +130,10 @@ export function actions(d) {
   /** set a toolbar switch (by its name) to `on`, pressing it only when it differs */
   async function setSwitch(name, on) {
     const tb = await see('toolbar');
-    if (!(name in tb.pressed)) throw new Error(`no switch "${name}" on the ${tb.bar || 'tool'} bar; it has ${Object.keys(tb.pressed).join(', ')}`);
+    if (!(name in tb.pressed)) {
+      if (on === false && Object.values(SNAPS).includes(name)) return;
+      throw new Error(`no switch "${name}" on the ${tb.bar || 'tool'} bar; it has ${Object.keys(tb.pressed).join(', ')}`);
+    }
     if (tb.pressed[name] !== on) await d.control({ name, within: '.tool-bar' });
     const now = await see('toolbar');
     if (now.pressed[name] !== on) throw new Error(`the "${name}" switch would not turn ${on ? 'on' : 'off'}`);
@@ -210,7 +213,7 @@ export function actions(d) {
         if (customCount) await stepTo('tracks', customCount, { within: '.track-bar', count: true });
         if (opts.spacing !== undefined) await d.fill({ name: 'Type track spacing', within: '.track-bar', exact: false }, String(opts.spacing));
         if (opts.targetSpeed !== undefined) await d.fill({ name: 'Type target max speed', within: '.track-bar', exact: false }, String(opts.targetSpeed));
-        if (opts.flyoverSpeed !== undefined) await d.fill({ name: 'Type flyover target max speed', within: '.track-bar', exact: false }, String(opts.flyoverSpeed));
+        if (opts.flyoverSpeed !== undefined) await d.fill({ name: 'Type flyover speed', within: '.track-bar', exact: false }, String(opts.flyoverSpeed));
         for (const [label, on] of switches) await setSwitch(label, on);
         if (advanced !== undefined && (await see('toolbar')).advanced !== !!advanced) await toggleAdvanced();
         for (const [k, on] of Object.entries(opts.snap ?? {})) await setSwitch(SNAPS[k] ?? k, on);
