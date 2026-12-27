@@ -2,7 +2,7 @@
 
 import { Component, type ComponentChildren } from "preact";
 import { notePageError } from "../../game/diagnostics";
-import { selection } from "../../game/ui";
+import { listSelected, listSummary, selection } from "../../game/ui";
 import { t } from "../../i18n";
 import { AchievementsView } from "./AchievementsView";
 import { CountryView } from "./CountryView";
@@ -10,6 +10,7 @@ import { AllCitiesView } from "./AllCitiesView";
 import { CityInspector } from "./CityInspector";
 import { CommutersInspector } from "./CommutersInspector";
 import { LineInspector } from "./LineInspector";
+import { LinesSelected } from "./LinesSelected";
 import { GroupInspector } from "./GroupInspector";
 import { BusStopInspector } from "./BusStopInspector";
 import { TripInspector } from "./TripInspector";
@@ -19,9 +20,10 @@ import { PickedTracksInspector, TrackInspector } from "./TrackInspector";
 import { TrainInspector } from "./TrainInspector";
 
 export function Inspector() {
-  const s = selection.value;
+  const s = selection.value, picked = listSummary.value ? listSelected.value : [];
   let body = null;
-  if (!s) body = <PickedTracksInspector />; // nothing selected: the area stays, empty but for a pick of several pieces
+  if (picked.length) body = <LinesSelected keys={picked} />; // several rows chosen in the Lines tab stand in for the one picked
+  else if (!s) body = <PickedTracksInspector />; // nothing selected: the area stays, empty but for a pick of several pieces
   else if (s.kind === "line") body = <LineInspector key={s.line} id={s.line} />;
   else if (s.kind === "group") body = <GroupInspector key={s.group} group={s.group} />;
   else if (s.kind === "busStop") body = <BusStopInspector stop={s.stop} at={s.at} />;
@@ -36,7 +38,7 @@ export function Inspector() {
   else if (s.kind === "country") body = <CountryView key={s.country} cc={s.country} />;
   else if (s.kind === "achievements") body = <AchievementsView />;
   else body = <TripInspector />;
-  return <section id="inspector"><PanelGuard sel={s}>{body}</PanelGuard></section>;
+  return <section id="inspector"><PanelGuard sel={picked.length ? picked : s}>{body}</PanelGuard></section>;
 }
 
 interface GuardState { failed: boolean; sel: unknown }
