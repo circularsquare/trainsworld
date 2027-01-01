@@ -1,57 +1,43 @@
-"""T-6732: longtrip_fit's stop rule, resort factor, domestic levels, and S-curve handover invariant."""
-import math
+"""Long-trip survey pairs and independence of trips abroad."""
 import sys
 import unittest
 from pathlib import Path
 from types import SimpleNamespace
 from unittest.mock import patch
 
-import h3
 import numpy as np
 
 sys.path.insert(0, str(Path(__file__).parent))
+sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "tools"))
+import border_fit as BF  # noqa: E402
+import gtmdview_plan  # noqa: E402
+from demandview.helper import Explorer  # noqa: E402
 import longtrip_fit as LF  # noqa: E402
 import market_zones as MZ  # noqa: E402
-import world_field as W  # noqa: E402
 
-# three places in one country on the equator: p, n 167 km east (a near pair), q 500 km east, resort (px 1.5)
-PLACES = {"p": (0.0, 0.0, 0.0), "n": (1.5, 0.0, 0.0), "q": (4.5, 0.0, 1.5)}
-
-
-def base_rule(**extra):
-    r = {k: v for k, v in MZ.RULE.items() if k not in ("task", "date", "form", "notes", "domestic")}
-    r.update(MZ.pull_rule())
-    r.update({"pull_gamma": 0.6, "pull_gamma_x": 0.25, "pull_off": [], "domestic": [1.0, 1.0],
-              "domestic_by_country": {}, "near_km": 250.0, "min_trips": 0.01})
-    r.update(extra)
-    return r
+# three places in one country on the equator: p, n 167 km east (a near pair), q 500 km east
+PLACES = {"p": (0.0, 0.0), "n": (1.5, 0.0), "q": (4.5, 0.0)}
 
 
-def tiny_field():
-    """A world field of the r5 cells within four rings of each place, 10,000 people each, the cells near q with
-    q's resort excess."""
-    cells = set()
-    for lon, lat, _ in PLACES.values():
-        cells |= set(h3.grid_disk(h3.latlng_to_cell(lat, lon, 5), 4))
-    cells = sorted(cells)
-    ll = np.array([h3.cell_to_latlng(c) for c in cells])
-    n = len(cells)
-    r5 = W.Level(5, np.array([h3.str_to_int(c) for c in cells], np.uint64), ll[:, 1].copy(), ll[:, 0].copy(),
-                 np.full(n, 1e4), np.full(n, 3e4), np.zeros(n, np.int64), np.zeros(n, np.int64))
-    r4 = W._coarsen(r5, 4)
-    r3 = W._coarsen(r4, 3)
-    wf = SimpleNamespace(r5=r5, r4=r4, r3=r3, countries=[{"iso2": "AA"}])
-    ex = np.where(W.km(PLACES["q"][0], PLACES["q"][1], r5.lon, r5.lat) < 30, PLACES["q"][2], 0.0)
-    return MZ.Field(wf=wf, ex=ex)
-
-
-def tiny_market():
-    rows = {z: {"place": k, "country": "AA", "lon": lon, "lat": lat, "g": 100.0, "t": 0.001, "a": 1e6, "ta": 5e6,
-                "inc": 0.4, "px": px, "pop": 1e6, "near": []} for k, (z, (lon, lat, px)) in enumerate(PLACES.items())}
-    rows["p"]["near"], rows["n"]["near"] = [[1, 500.0]], [[0, 500.0]]
-    m = LF.Market(rows=rows, rule=base_rule(), field=tiny_field(), borders_data={"national": {}, "national_default": 1.0})
-    m._tours = {k: 0.0 for k in range(len(rows))}
+def with_zones(m):
+    m.attractions = np.array([[0., 0., 300000.]])
+    m._field = SimpleNamespace(wf=SimpleNamespace(countries=[]))
+    for i, lon in enumerate(m.lon):
+        pack = dict(frame=dict(lon=lon, lat=0.), inc=0.5, zones=[0, 1], zone_nh=[2., 12.],
+                    sites=[[0., 0., 10000., 5000., 0], [6000., 0., 30000., 0., 1]],
+                    cell_pop=[100000., 400000.], hol=[[1, 20000., 5000., 900000.]] if i else [])
+        with patch.object(LF.shared_lock, "read_json", return_value=pack):
+            m.zones(i)
     return m
+
+
+def tiny_market(near_lon=1.5):
+    rows = {z: {"place": k, "country": "AA", "lon": lon, "lat": lat, "g": 100.0, "fx": 1e-5, "tx": 1., "near_open": 1., "a": 1e6, "ta": 5e6,
+                "inc": 0.4, "fh": 1e-5, "pop": 1e6, "near": []} for k, (z, (lon, lat)) in enumerate(PLACES.items())}
+    rows["n"]["lon"] = near_lon
+    rows["p"]["near"], rows["n"]["near"] = [[1, 500.0]], [[0, 500.0]]
+    m = LF.Market(rows=rows, rule=MZ.registry_rule())
+    return with_zones(m)
 
 
 FAR, NEAR = {"places": [["p"], ["q"]]}, {"places": [["p"], ["n"]]}
@@ -62,148 +48,150 @@ class StopRule(unittest.TestCase):
         m = tiny_market()
         for lon in (1.5, 0.1):
             m.lon[m.at["n"]] = lon
-            sc = m.scenario()
             directed = {}
             for i in range(len(m.ids)):
-                js, _, _, parts, unassigned = sc.legs(i)
+                js, _, _, parts, unassigned = m.legs(i)
                 parts[0] += unassigned
                 for j, part in zip(js, parts.T):
                     directed[i, j] = part
             for i, j in directed:
-                np.testing.assert_allclose(directed[i, j] + directed[j, i], sc.both_ways(i, j)[0], rtol=1e-12)
+                np.testing.assert_allclose(directed[i, j] + directed[j, i], m.both_ways(i, j)[0], rtol=1e-12)
 
-    def test_master_through_the_scenario_path_is_1(self):
+    def test_survey_pairs_have_trips(self):
         m = tiny_market()
-        ks = list(range(len(m.ids)))
-        np.testing.assert_array_equal(m.normalisers(ks), m.normalisers(ks, m.rule))
-        base, same = m.scenario(), m.scenario(**{k: m.rule[k] for k in LF.KNOBS})
         for row in (FAR, NEAR):
-            b, s = base.pair(row)[0], same.pair(row)[0]
-            self.assertGreater(b, 0)
-            self.assertAlmostEqual(s / b, 1.0, delta=1e-12)
-
-    def test_resort_factor_moves_only_far_part(self):
-        m = tiny_market()
-        g0, t0 = m.directed(m.rule, m.at["p"], np.array([m.at["q"]]), np.array([500.0]), m.g[0], m.t[0])
-        r_off = {**m.rule, "pull_off": ["AA"]}
-        g1, t1 = m.directed(r_off, m.at["p"], np.array([m.at["q"]]), np.array([500.0]), m.g[0], m.t[0])
-        self.assertEqual(g0[0], g1[0])
-        self.assertAlmostEqual(t0[0] / t1[0], math.exp(0.6 * 1.5), delta=1e-12)
+            self.assertGreater(m.pair(row)[0], 0)
 
 
 # two countries on the equator: AA's p and q, BB's b and c 500 km apart
-TWO = {"p": (0.0, 0.0, 0.0, 0), "q": (4.5, 0.0, 1.5, 0), "b": (9.0, 0.0, 1.5, 1), "c": (13.5, 0.0, 1.5, 1)}
+TWO = {"p": (0.0, 0.0, 0), "q": (4.5, 0.0, 0), "b": (9.0, 0.0, 1), "c": (13.5, 0.0, 1)}
 
 
-def two_country_market():
-    cells = set()
-    for lon, lat, _, _ in TWO.values():
-        cells |= set(h3.grid_disk(h3.latlng_to_cell(lat, lon, 5), 4))
-    cells = sorted(cells)
-    ll = np.array([h3.cell_to_latlng(c) for c in cells])
-    n = len(cells)
-    d = np.array([W.km(lon, lat, ll[:, 1], ll[:, 0]) for lon, lat, _, _ in TWO.values()])
-    near = np.argmin(d, axis=0)
-    country = np.array([v[3] for v in TWO.values()])[near].astype(np.int64)
-    r5 = W.Level(5, np.array([h3.str_to_int(c) for c in cells], np.uint64), ll[:, 1].copy(), ll[:, 0].copy(),
-                 np.full(n, 1e4), np.full(n, 3e4), country, np.zeros(n, np.int64))
-    r4 = W._coarsen(r5, 4)
-    wf = SimpleNamespace(r5=r5, r4=r4, r3=W._coarsen(r4, 3), countries=[{"iso2": "AA"}, {"iso2": "BB"}])
-    ex = np.where(d.min(axis=0) < 30, np.array([v[2] for v in TWO.values()])[near], 0.0)
-    rows = {z: {"place": k, "country": ("AA", "BB")[cc], "lon": lon, "lat": lat, "g": 100.0, "t": 0.001, "a": 1e6,
-                "ta": 5e6, "inc": 0.4, "px": px, "pop": 1e6, "near": []} for k, (z, (lon, lat, px, cc)) in enumerate(TWO.items())}
-    m = LF.Market(rows=rows, rule=base_rule(), field=MZ.Field(wf=wf, ex=ex), borders_data={"national": {}, "national_default": 1.0})
-    m._tours = {k: 0.0 for k in range(len(rows))}
-    return m
+def two_country_market(b_lon=9.):
+    rows = {z: {"place": k, "country": ("AA", "BB")[cc], "lon": lon, "lat": lat, "g": 100.0, "fx": 1e-5, "tx": 1., "near_open": 1., "a": 1e6,
+                "ta": 5e6, "inc": 0.4, "fh": 1e-5, "pop": 1e6, "near": []} for k, (z, (lon, lat, cc)) in enumerate(TWO.items())}
+    rows["b"]["lon"] = b_lon
+    rule = dict(MZ.registry_rule(), border_table={"BB": "2 0", "AA": "0 5"})
+    m = LF.Market(rows=rows, rule=rule)
+    return with_zones(m)
 
 
-def line_market():
-    """Four places of AA on the equator, 334 km apart (p, r, v, s); master's figures only, so no field."""
-    rows = {z: {"place": k, "country": "AA", "lon": 3.0 * k, "lat": 0.0, "g": 100.0, "t": 0.001, "a": 1e6, "ta": 5e6,
-                "inc": 0.4, "px": 0.0, "pop": 1e6, "near": []} for k, z in enumerate("prvs")}
-    m = LF.Market(rows=rows, rule=base_rule(pull_off=["AA"]), field=None, borders_data={"national": {}, "national_default": 1.0})
-    m._tours = {k: 0.0 for k in range(len(rows))}
-    return m
+class AverageDay(unittest.TestCase):
+    # docs/demand-market.md:88-111, A superholiday's lean and the zone pairs.
+    def test_longer_trips_keep_the_average_with_less_weekend_tilt(self):
+        rate, tilt = LF.day_factors()
+        self.assertAlmostEqual(rate, 1.16714, places=5)
+        self.assertAlmostEqual(tilt, 0.17532, places=5)
 
-
-class Levels(unittest.TestCase):
-    """T-6732: domestic levels (kR, kT) multiply only a country's domestic trips (ground and far), leaving trips
-    abroad and other countries unchanged."""
-
-    def test_one_one_is_master_and_levels_leave_abroad_and_others_unchanged(self):
+    def test_distant_directions_equal_explicit_zone_sum(self):
         m = two_country_market()
-        base = m.scenario()
-        one = m.scenario(levels={"AA": (1.0, 1.0), "BB": (1.0, 1.0)})
-        moved = m.scenario(levels={"AA": (2.0, 3.0)})
-        rb, r1, rm = base.rates(), one.rates(), moved.rates()
+        m.g[1] *= 3
+        m.fh[0] *= 2
+        inc = .5 ** m.rule["eps"]
+        a, b = m.zones(0), m.zones(1)
+        np.testing.assert_allclose(a.g, np.array([5000., 2500.]) * m.rule["R"] * inc)
+        np.testing.assert_allclose(b.a, np.array([16000., 29000.]) * inc)
+        np.testing.assert_allclose(b.ta, np.array([16000., 24000. * 4 ** m.rule["TH"] + 20000.]) * inc)
+        expected = np.zeros(2)
+        for i, j, ti, tj in [(0, 1, [1, 0], [0, 1]), (1, 0, [0, 1], [1, 0])]:
+            x, y = m.zones(i), m.zones(j)
+            legs = m.directed(i, np.array([j]), m.km(i, np.array([j])))
+            for kind, (start, end) in enumerate([(x.g, y.a), (x.pop, y.ta)]):
+                for u, v in np.ndindex(2, 2):
+                    share = start[u] / start.sum() * end[v] / end.sum()
+                    expected[kind] += legs[kind][0] * share * m.day * (1 + m.tilt * (ti[u] + tj[v]))
+        np.testing.assert_allclose(m.average_pair(0, 1)[0], expected)
+
+    def test_shared_attraction_goes_to_nearest_open_site_only(self):
+        m = tiny_market(.001)
+        np.testing.assert_array_equal(m.pair_tours(1, 0), [[0, 1], [1, 0]])
+        np.testing.assert_array_equal(m.pair_tours(1, 2), [[1, 1], [0, 1]])
+
+    def test_near_cutoff_before_tilt_and_packed_total(self):
+        m = tiny_market()
+        a, b = m.zones(0), m.zones(1)
+        d = m.km(0, np.array([1]))[0]
+        trips = np.array([[(a.g[u] * b.a[v] + b.g[v] * a.a[u]) * m.rule["domestic"]
+                           * MZ.ground(d + (v - u) * 6, m.rule) for v in range(2)] for u in range(2)])
+        m.rule["min_trips"] = np.median(trips) / 2
+        selected = np.where(trips >= 2 * m.rule["min_trips"], trips, 0)
+        factor = np.average(1 + m.tilt * np.array([[1, 2], [0, 1]]), weights=selected)
+        np.testing.assert_allclose(m.average_pair(0, 1)[0], [1000 * m.share * m.day * factor, 0])
+
+    def test_border_trial_uses_input_country_order_and_both_numbers(self):
+        trial = np.array([[0., 3.], [7., 0.]])
+        for lon in (9., 6.):
+            m = two_country_market(lon)
+            m.near_open[1] = 0.
+            m.fx[1] = 0.
+            inp = SimpleNamespace(m=m, ci=1 - m.c)
+            unit = BF.pair_legs(inp, np.ones_like(trial), 1, 2)
+            self.assertGreater(unit, 0.)
+            self.assertAlmostEqual(BF.pair_legs(inp, trial, 2, 1), 3 * unit)
+
+    def test_bulk_and_individual_pairs_agree_even_below_centre_onset(self):
+        m = tiny_market()
+        m.lon[1] = .1
+        ex = Explorer.__new__(Explorer)
+        ex.m = m
+        ex.aggregate({0: [1, 2], 1: [0], 2: [0]}, {"AA": []})
+        matrix, _ = gtmdview_plan.place_trips(m)
+        for j in (1, 2):
+            pair, _ = m.average_pair(0, j)
+            np.testing.assert_allclose(ex.kept[tuple(sorted(("p", m.ids[j])))], pair)
+            np.testing.assert_allclose(matrix[0, j], pair.sum(), rtol=1e-6)
+        np.testing.assert_allclose(ex.dest.sum() / m.pop.sum(), sum(m.rates()["AA"][k] for k, *_ in LF.BANDS))
+
+
+class Domestic(unittest.TestCase):
+    def test_each_direction_has_its_own_number(self):
+        m = two_country_market()
+        d = m.km(1, np.array([2]))
+        np.testing.assert_allclose(m.directed(1, np.array([2]), d),
+                                   np.array(m.directed(2, np.array([1]), d)) * 5 / 2)
+
+    def test_domestic_numbers_leave_trips_abroad_unchanged(self):
+        m = two_country_market()
+        base = m.rates()
+        m.rule["domestic"] *= 2
+        m.fh *= 3
+        moved = m.rates()
         for c in ("AA", "BB"):
-            for k in [b[0] for b in LF.BANDS] + ["abroad", "km", "km_300"]:
-                self.assertEqual(r1[c][k], rb[c][k], (c, k))
-        # AA's trips abroad and all of BB's rates are unchanged
-        self.assertEqual(rm["AA"]["abroad"], rb["AA"]["abroad"])
-        for k in [b[0] for b in LF.BANDS] + ["abroad", "km", "km_300"]:
-            self.assertEqual(rm["BB"][k], rb["BB"][k], k)
-        # AA's domestic pair moves by kR on ground and kT on far
-        g0, t0, _ = base.parts({"places": [["p"], ["q"]]})
-        g1, t1, _ = moved.parts({"places": [["p"], ["q"]]})
-        self.assertAlmostEqual(g1 / g0, 2.0, delta=1e-12)
-        self.assertAlmostEqual(t1 / t0, 3.0, delta=1e-12)
-        self.assertGreater(rb["AA"]["km"], 0)
-        self.assertGreater(rb["AA"]["km_300"], 0)
-
-    def fit_made_at(self, m, group, pairs, level):
-        made = m.scenario(levels={group: level})
-        rows = [{"places": [[a], [b]], "id": f"{a}{b}", "value": made.pair({"places": [[a], [b]]})[0], "modes": "all",
-                 "source": ["x"]} for a, b in pairs]
-        with patch.object(LF, "MIN_DAY", 0.0), patch.object(LF.survey_targets, "load", return_value={"sources": {"x": {"year": 1}}, "targets": []}):
-            return LF.fit_level(m, group, rows, m.scenario(), log=lambda s: None), rows
-
-    def test_the_fit_finds_the_level_its_counts_were_made_at(self):
-        m = line_market()
-        pairs = [("p", "r"), ("r", "v"), ("v", "s"), ("p", "v"), ("r", "s"), ("p", "s")]
-        base = m.scenario()
-        sides = [base.parts({"places": [[a], [b]]}) for a, b in pairs]
-        self.assertEqual(sum(g >= t for g, t, _ in sides), 3)
-        f, _ = self.fit_made_at(m, "AA", pairs, (0.8, 1.3))
-        self.assertEqual(f["kind"], "pairs")
-        self.assertAlmostEqual(f["kR"], 0.8, delta=1e-9)
-        self.assertAlmostEqual(f["kT"], 1.3, delta=1e-9)
-
-    def test_one_number_when_the_votes_dont_split(self):
-        m = two_country_market()
-        f, rows = self.fit_made_at(m, "BB", [("b", "c")] * 2, (0.8, 1.3))
-        self.assertEqual(f["kind"], "one number")
-        g, t, _ = m.scenario().parts(rows[0])
-        self.assertAlmostEqual(LF.at((f["kR"], f["kT"]), (2 * g, 2 * t)) / sum(r["value"] for r in rows), 1.0, delta=1e-9)
+            self.assertGreater(base[c]["abroad"], 0)
+            self.assertEqual(moved[c]["abroad"], base[c]["abroad"])
+            g0, t0 = base[c]["parts"]["300+"]
+            g1, t1 = moved[c]["parts"]["300+"]
+            self.assertAlmostEqual(g1 / g0, 2.0, delta=1e-12)
+            self.assertAlmostEqual(t1 / t0, 3.0, delta=1e-12)
+            self.assertGreater(base[c]["km"], 0)
+            self.assertGreater(base[c]["km_300"], 0)
 
 
-class CurveInvariant(unittest.TestCase):
-    """T-6732 done-when 3: the rule alone at every domestic pair in longhaul.json has log-log slope turning by at
-    most 0.25 within 1% of distance past 60 km, and never rises with distance."""
+class DomesticMultiplier(unittest.TestCase):
+    def test_comparisons_take_it_off_domestic_trips_only(self):
+        # AA's p, n (near p) and q; BB's b (near q) and c
+        places = {"p": (0.0, "AA"), "n": (1.5, "AA"), "q": (4.5, "AA"), "b": (6.0, "BB"), "c": (13.5, "BB")}
 
-    def test_rule_alone_is_smooth_and_monotone(self):
-        import market_rows
-        R = MZ.RULE
-        rows = [r for r in market_rows.load(LF.ROOT).values() if r["country"] == "US"]
-        pop = sum(r["pop"] for r in rows)
-        g = sum(r["g"] for r in rows) / pop
-        t = sum(r["t"] for r in rows) / pop
-        a = sum(r["a"] for r in rows) / len(rows)
-        ta = sum(r["ta"] for r in rows) / len(rows)
-        d = np.geomspace(25.0, 3000.0, 2000)
-        on = np.clip((d - R["onset_km"][0]) / (R["onset_km"][1] - R["onset_km"][0]), 0, 1)
-        ton = MZ.handover(d, R)
-        gr = g * a * on * (1.0 - ton) * np.maximum(d, R["d0_km"]) ** -R["A"]
-        tl = t * ta * ton * np.maximum(d, R["D1_km"]) ** -R["G"]
-        ld = np.log(d)
-        for name, (kr, kt) in R["domestic"].items():
-            y = kr * gr + kt * tl
-            ly = np.log(np.maximum(y, 1e-300))
-            s = np.diff(ly) / np.diff(ld)
-            self.assertFalse((s[d[:-1] > 60.0] > 0).any(), f"{name}: curve rose with distance")
-            ds = np.abs(np.diff(s)) / np.diff(ld)[1:] * 0.01
-            turn = float(np.max(np.where(d[1:-1] > 60.0, ds, 0.0)))
-            self.assertLess(turn, 0.25, f"{name}: max turn {turn:.3f} >= 0.25")
+        def figures(held):
+            """What a comparison reads off rows and a rule holding the multiplier `held`, as packed."""
+            rows = {z: {"place": k, "country": cc, "lon": lon, "lat": 0.0, "g": 100.0, "a": 1e6, "ta": 5e6,
+                        "inc": 0.4, "fh": 1e-5 * held, "fx": 1e-5, "tx": 1.0, "near_open": 1.0, "pop": 1e6, "near": []}
+                    for k, (z, (lon, cc)) in enumerate(places.items())}
+            rows["p"]["near"], rows["n"]["near"] = [[1, 500.0 * held]], [[0, 500.0 * held]]
+            rows["q"]["near"], rows["b"]["near"] = [[3, 70.0]], [[2, 70.0]]
+            # both copies of the file: other tests clear borders' cache, so it may no longer be MZ.RULE
+            read = LF.survey_targets.borders.load_longhaul()
+            with patch.dict(MZ.RULE, domestic_multiplier=held), patch.dict(read, domestic_multiplier=held):
+                m =LF.Market(rows=rows, rule=dict(MZ.registry_rule(), border_table={"AA": "0 5", "BB": "2 0"}))
+            pairs = {"domestic far": ("p", "q"), "domestic near": ("p", "n"), "across near": ("q", "b"),
+                     "across far": ("p", "c")}
+            return {k: m.both_ways(m.at[a], m.at[b])[0] for k, (a, b) in pairs.items()}
+
+        base, doubled = figures(1), figures(2)
+        self.assertTrue(all(x > 0 for x in base["domestic far"]))
+        for k, v in base.items():
+            self.assertGreater(v.sum(), 0, k)
+            np.testing.assert_allclose(doubled[k], v, rtol=1e-12, err_msg=k)
 
 
 if __name__ == "__main__":

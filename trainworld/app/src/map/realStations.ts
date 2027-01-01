@@ -8,12 +8,13 @@
 // snapping), which takes the region's lines.json too (only while the marks are on); as rings, tram stops
 // show always, smaller (T-3802).
 //
-// Names: a station placed within NAME_M of a real one is first suggested its name (map/stationNames.ts),
+// Names: the nearest real station supplies a candidate (map/stationNames.ts),
 // written as the game writes place names: Latin letters, the local name where it is in them, else the
-// English one, else Cyrillic transliterated (pipeline/realauto.py `pick_name`); a station with none of those
+// English one, else Cyrillic transliterated (pipeline/reallabels.py `pick_name`); a station with none of those
 // gives no name, and naming goes on as before. For a Japanese, Chinese or Korean player the local name comes
 // first where it is in a script they read (i18n/nativeNames.ts, T-3631).
 
+import { canShareRealName, NAME_M } from "./realStationNames";
 import type { Feature } from "geojson";
 import * as maplibregl from "maplibre-gl";
 import { effect } from "@preact/signals";
@@ -21,7 +22,8 @@ import { SHADES } from "../game/shadeTable";
 import { modeShown } from "../game/modes";
 import { display, mapShade, snapMode, snapping, tool } from "../game/ui";
 import { inRing, ringBox } from "../game/rings";
-import { M_PER_DEG, M_PER_DEG_LAT } from "../game/frame";
+import { boxHolds, boxesMeet, lonGap, M_PER_DEG, M_PER_DEG_LAT, metresBetween } from "../game/frame";
+import { viewBox } from "./geo";
 import { keepUnlessRejected, patientFetch } from "../workers/patientFetch";
 import { realExtraBase, realExtraManifest, regionsJson } from "./regionsJson";
 import { shadeColours } from "../game/shades";
@@ -35,10 +37,7 @@ import { hiddenOnGlobe } from "./live";
 import { language } from "../i18n";
 import { isLatin, nativeLang, readable } from "../i18n/nativeNames";
 
-/** A new station this close to a real one takes its name: half a long platform from the real station's
- * point, and under the gap between neighbouring stations of different names almost everywhere (the
- * nearest such neighbour is under 150 m for 3% of Japan's stations, 4% of Germany's; notes/T-3570.md). */
-export const NAME_M = 150;
+export { NAME_M } from "./realStationNames";
 /** further out, a city's stations are a dust of dots */
 const MIN_ZOOM = 10;
 const HOVER_PX = 6;
@@ -71,7 +70,7 @@ const CYR: Record<string, string> = Object.fromEntries(
   [..."абвгдеёжзийклмнопрстуфхцчшщъыьэюяіїєґ"].map((c, i) =>
     [c, ["a", "b", "v", "g", "d", "e", "yo", "zh", "z", "i", "y", "k", "l", "m", "n", "o", "p", "r", "s", "t", "u", "f", "kh", "ts", "ch", "sh", "shch", "", "y", "", "e", "yu", "ya", "i", "yi", "ye", "g"][i]]),
 );
-/** Cyrillic in Latin letters (BGN/PCGN, simplified, as pipeline/realauto.py), other letters as they are */
+/** Cyrillic in Latin letters (BGN/PCGN, simplified, as pipeline/reallabels.py), other letters as they are */
 function translit(s: string): string {
   let out = "";
   for (const ch of s) {
@@ -113,9 +112,9 @@ const regions = () =>
         return { cc, rings, boxes: rings.map((ring) => ringBox(ring)) };
       }),
     };
-  }).catch(() => null);
+  });
 
-const files = new Map<string, Promise<Stations | null>>();
+const files = new Map<string, Promise<Stations>>();
 const ready = new Map<string, Stations>();
 /** T-4853: abandoned and under-construction stations (`<cc>_extra_stations.json`), fetched only when Real world network is All */
 const extraFiles = new Map<string, Promise<Stations | null>>();
@@ -146,10 +145,10 @@ function extraStationsOf(base: string, cc: string): Promise<Stations | null> {
     });
     extraReady.set(cc, st);
     return st;
-  }).catch(() => null);
+  });
 }
 
-function stationsOf(base: string, cc: string): Promise<Stations | null> {
+function stationsOf(base: string, cc: string): Promise<Stations> {
   return keepUnlessRejected(files, cc, async () => {
     const r = await patientFetch(`${base}data/${cc}/stations.json`); // i18n-ignore: URL or file path
     if (!r.ok) throw new Error(`${r.status} ${r.url}`);
@@ -169,25 +168,25 @@ function stationsOf(base: string, cc: string): Promise<Stations | null> {
     });
     ready.set(cc, st);
     return st;
-  }).catch(() => null);
+  });
 }
 
 const inBox = (b: [number, number, number, number], lng: number, lat: number) => lng >= b[0] && lng <= b[2] && lat >= b[1] && lat <= b[3];
 
 /** The regions whose outline holds (lng, lat). */
-async function regionsAt(lng: number, lat: number): Promise<{ base: string; ccs: string[] } | null> {
+async function regionsAt(lng: number, lat: number) {
   const r = await regions();
-  if (!r) return null;
   return { base: r.base, ccs: r.regions.filter((g) => g.rings.some((ring, i) => inBox(g.boxes[i], lng, lat) && inRing(ring, lng, lat))).map((g) => g.cc) };
 }
 
-/** Fetches the stations of the regions at (lng, lat), once (the station tool asks ahead of a click). */
-export async function loadRealStationsAt(lng: number, lat: number): Promise<void> {
-  const at = await regionsAt(lng, lat).catch(() => null);
-  if (!at) return;
+async function fetchRealStationsAt(lng: number, lat: number) {
+  const at = await regionsAt(lng, lat);
   const all = display.peek().realNetwork === "all";
   await Promise.all(at.ccs.flatMap((cc) => (all ? [stationsOf(at.base, cc), extraStationsOf(at.base, cc)] : [stationsOf(at.base, cc)])));
 }
+
+/** Warming the map can ignore a failed download. A permanent name needs a complete list. */
+export const loadRealStationsAt = (lng: number, lat: number) => fetchRealStationsAt(lng, lat).catch(() => {});
 
 /** The loaded stations within `m` metres of (lng, lat), nearest first. */
 function nearby(lng: number, lat: number, m: number, includeExtra = false): { st: Stations; i: number; d: number }[] {
@@ -218,15 +217,16 @@ function pickRealName(st: Stations, i: number): string | null {
   return lang === "en" ? st.english[i] : st.name[i];
 }
 
-/** The name of the real station nearest (lng, lat) within NAME_M, unless it is taken or has no name the
- * game can show. `wait`: fetch the region's stations first; otherwise only what is loaded counts, so a
- * click never waits on a download. */
-export async function realStationName(lng: number, lat: number, taken: Set<string>, wait: boolean): Promise<string | null> {
-  const load = loadRealStationsAt(lng, lat);
-  if (wait) await load;
-  const near = nearby(lng, lat, NAME_M, display.peek().realNetwork === "all")[0];
-  const name = near ? pickRealName(near.st, near.i) : null;
-  return name && !taken.has(name) ? name : null;
+export async function realStationName(lng: number, lat: number, reach: number, wait: boolean) {
+  if (wait) await fetchRealStationsAt(lng, lat);
+  else void loadRealStationsAt(lng, lat);
+  const all = display.peek().realNetwork === "all";
+  const near = nearby(lng, lat, reach, all)[0];
+  const name = near && pickRealName(near.st, near.i);
+  if (!name) return null;
+  const shares = (other: { lng: number; lat: number }) =>
+    canShareRealName(near, metresBetween(lng, lat, other.lng, other.lat), (m) => nearby(other.lng, other.lat, m, all)[0]);
+  return { name, shares };
 }
 
 /** what the marks show: the passenger lines' stations, with the tram lines' too, or every station */
@@ -350,14 +350,13 @@ export function startRealStations(map: maplibregl.Map, overlay: Overlay) {
     ctx.setTransform(1, 0, 0, 1, 0, 0);
     ctx.clearRect(0, 0, canvas.width, canvas.height);
     ctx.setTransform(k, 0, 0, k, 0, 0);
-    const b = map.getBounds(), r = radius(z), pad = 0.002;
-    const w = b.getWest() - pad, e = b.getEast() + pad, s = b.getSouth() - pad, n = b.getNorth() + pad;
+    const r = radius(z), seen = viewBox(map, 0.002);
     // 0 regular station, 1 tram stop, 2 abandoned station, 3 station under construction
     const paths = [new Path2D(), new Path2D(), new Path2D(), new Path2D()];
     for (const g of drawn.values())
       for (let i = 0; i < g.st.lng.length; i++) {
         const lng = g.st.lng[i], lat = g.st.lat[i];
-        if (lng < w || lng > e || lat < s || lat > n) continue;
+        if (!boxHolds(seen, lng, lat)) continue;
         const m = mark(g, i);
         if (!m) continue;
         const p = map.project([lng, lat]), ri = m === 2 ? r * TRAM_RING : r;
@@ -368,7 +367,7 @@ export function startRealStations(map: maplibregl.Map, overlay: Overlay) {
       for (const st of extraDrawn.values())
         for (let i = 0; i < st.lng.length; i++) {
           const lng = st.lng[i], lat = st.lat[i];
-          if (lng < w || lng > e || lat < s || lat > n) continue;
+          if (!boxHolds(seen, lng, lat)) continue;
           const p = map.project([lng, lat]), idx = st.extraKind![i] === "construction" ? 3 : 2;
           paths[idx].moveTo(p.x + r, p.y);
           paths[idx].arc(p.x, p.y, r, 0, 2 * Math.PI);
@@ -406,7 +405,7 @@ export function startRealStations(map: maplibregl.Map, overlay: Overlay) {
     for (const g of hits) {
       if (extraDrawn.has(g.cc) || extraAsked.has(g.cc)) continue;
       extraAsked.add(g.cc);
-      void extraStationsOf(r.base, g.cc).then((st) => {
+      void extraStationsOf(r.base, g.cc).catch(() => null).then((st) => {
         extraAsked.delete(g.cc);
         if (!st || !st.lng.length) return;
         extraDrawn.set(g.cc, st);
@@ -417,14 +416,14 @@ export function startRealStations(map: maplibregl.Map, overlay: Overlay) {
   };
   const ensure = async () => {
     if (!on || map.getZoom() < MIN_ZOOM) return;
-    const r = await regions();
+    const r = await regions().catch(() => null);
     if (!r || !on) return;
-    const b = map.getBounds();
-    const inView = r.regions.filter((g) => g.boxes.some((p) => p[0] <= b.getEast() && p[2] >= b.getWest() && p[1] <= b.getNorth() && p[3] >= b.getSouth()));
+    const view = viewBox(map);
+    const inView = r.regions.filter((g) => g.boxes.some((p) => boxesMeet(p, view)));
     const hits = inView.filter((g) => !drawn.has(g.cc) && !asked.has(g.cc));
     for (const g of hits) {
       asked.add(g.cc);
-      void Promise.all([stationsOf(r.base, g.cc), kindsOf(r.base, g.cc)]).then(([st, k]) => {
+      void Promise.all([stationsOf(r.base, g.cc).catch(() => null), kindsOf(r.base, g.cc)]).then(([st, k]) => {
         asked.delete(g.cc);
         if (!st) return;
         drawn.set(g.cc, { st, kinds: k });
@@ -463,7 +462,7 @@ export function startRealStations(map: maplibregl.Map, overlay: Overlay) {
     if (!placing && !DOT_TOOLS.has(tool.peek())) return null;
     const at = map.project([lng, lat]);
     const edge = map.unproject([at.x + HOVER_PX, at.y]);
-    const m = Math.abs(edge.lng - lng) * M_PER_DEG * Math.cos((lat * Math.PI) / 180);
+    const m = Math.abs(lonGap(lng, edge.lng)) * M_PER_DEG * Math.cos((lat * Math.PI) / 180);
     for (const n of nearby(lng, lat, Math.max(m, 1), shown === "all")) {
       const isExtra = !!n.st.extraKind;
       if (isExtra) {

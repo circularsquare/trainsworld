@@ -139,11 +139,19 @@ RUNNER_DIRS = (("claude", "agents"), ("gemini", "agents"), ("codex", "agents"))
 ALL_RUN_DIRS = (*RUNNER_DIRS, ("claude", "builders"))
 
 
-def runner_runs(root, where=RUNNER_DIRS):
+def runner_runs(root, where=RUNNER_DIRS, names=None):
+    """Every run's state.json; names: only the run folders called "<name>-...", the rest are never opened."""
     maps = os.path.dirname(os.path.abspath(root))
     out = []
     for parts in where:
-        for p in glob.glob(os.path.join(maps, "artifacts", "trainworld", *parts, "*", "state.json")):
+        folder = os.path.join(maps, "artifacts", "trainworld", *parts)
+        if names is None:
+            paths = glob.glob(os.path.join(folder, "*", "state.json"))
+        else:
+            prefixes = tuple(f"{n}-" for n in names)
+            entries = os.listdir(folder) if os.path.isdir(folder) else []
+            paths = [os.path.join(folder, e, "state.json") for e in entries if e.startswith(prefixes)]
+        for p in paths:
             try:
                 with open(p, encoding="utf-8") as f:
                     out.append({**json.load(f), "run": os.path.basename(os.path.dirname(p)), "dir": os.path.dirname(p)})
@@ -289,32 +297,33 @@ def _tree_key(r):
 COMMAND_TREE = re.compile(r"""(?:--tree(?:\s+|=)["']?(?=[\w.-]+(?:["'\s]|$))|\.tw-trees[/\\]+)([\w.-]+)""")
 
 
-def parking_holds(trees):
+def process_holds(trees, exclude):
     import agent_cargo
     import handoff
     cores = _cores()
-    # cores.load() treats unreadable data as an empty ledger. Parking must stop instead.
+    # cores.load() treats unreadable data as an empty ledger. Removal must stop instead.
     claims = json.loads(cores.ledger_path().read_text(encoding="utf-8"))["claims"]
     held, _ = cores.prune(claims)
     names = {c["name"].lower() for c in held}
     lines = handoff.process_lines()
     if not lines:
-        raise RuntimeError("cannot list processes for parking")
-    processes = {tree for line in lines for tree in COMMAND_TREE.findall(line)}
+        raise RuntimeError("cannot list processes for removal")
+    skip = {str(pid) for pid in exclude}
+    processes = {tree for line in lines if line.partition(" ")[0] not in skip for tree in COMMAND_TREE.findall(line)}
     return {tree: "running process" if tree in processes else "core claim" for tree in trees
             if tree in processes or tree in names or agent_cargo.rust_claim(tree) in names}
 
 
-def busy_trees(root, since=None, *, park=False, exclude_pid=None):
+def busy_trees(root, since=None, *, processes=False, exclude_processes=(), exclude_pid=None, runs=None):
     """{lower-cased tree basename: "<run> (<kind>, pid N | session open | resumed <time>)"} for trees whose worker is
     alive now, or showed life at/after `since` (epoch seconds). Includes live full Rust tests."""
     import agent_cargo
     trees = list((Path(root).parent / ".tw-trees").glob("*"))
-    out = parking_holds(path.name.lower() for path in trees) if park else {}
+    out = process_holds((path.name.lower() for path in trees), exclude_processes) if processes else {}
     for path in trees:
         if run := agent_cargo.full_run(path):
             out[path.name.lower()] = run
-    for r in runner_runs(root, ALL_RUN_DIRS):
+    for r in (runner_runs(root, ALL_RUN_DIRS) if runs is None else runs):
         tree = _tree_key(r)
         if not tree or (exclude_pid is not None and r.get("pid") == exclude_pid):
             continue
@@ -397,6 +406,26 @@ def folded_ids(root):
                     out.setdefault(head, []).extend(re.findall(r"T-\d+", m.group(1)))
     except OSError:
         pass
+    return out
+
+
+def may_reach(root, trees, runs):
+    """The tasks of trees ({task id: its tree}) whose history() could count `runs` runs, judged from the two logs and the
+    run folders' names, so a caller reads every run's state only when one could."""
+    rows = [(set(r.get("tasks") or []), _tree_key(r)) for r in jsonl(os.path.join(root, LAUNCHES))]
+    rows += [({r.get("task")}, _token_name(r).lower()) for r in jsonl(os.path.join(root, "notes", "agent-tokens.jsonl"))]
+    maps = os.path.dirname(os.path.abspath(root))
+    folders = []
+    for parts in RUNNER_DIRS:
+        folder = os.path.join(maps, "artifacts", "trainworld", *parts)
+        folders += [e.lower() for e in os.listdir(folder)] if os.path.isdir(folder) else []
+    folds = folded_ids(root)
+    out = set()
+    for task, tree in trees.items():
+        ids = {task, *folds.get(task, ())}
+        seen = sum(bool(ids & named) or own == tree for named, own in rows)
+        if seen + sum(e.startswith(f"{tree}-") for e in folders) >= runs:
+            out.add(task)
     return out
 
 

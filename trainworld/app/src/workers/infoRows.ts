@@ -47,8 +47,8 @@ export function decodeDetours(d: Float64Array): Detour[] {
   return rows;
 }
 
-/** `TrackApi::lines_info`: 26 numbers per live line. */
-export const LINE_INFO_STRIDE = 26;
+/** `TrackApi::lines_info`: 27 numbers per live line. */
+export const LINE_INFO_STRIDE = 27;
 export const LINE_COL = {
   id: 0,
   colour: 1,
@@ -68,19 +68,20 @@ export const LINE_COL = {
   turnEnds: 23,
   stopDwellS: 24,
   built: 25, // running, or stopped only because it runs through an inactive city
+  saving: 26,
 } as const;
 
-/** `TrackApi::preview_station_pick` rows past `ok`: 5-number header (`joined`, `count`, `island`, and the next
- * track on another piece `left` and `right` in the rows' `off`, NaN for none), then 8 numbers per track. */
-export const STATION_PICK_HEADER = 5;
+/** `TrackApi::preview_station_pick` rows past `ok`: 3-number header (`joined`, `count`, `island`), then 8 numbers per
+ * track, box by box (`TrackApi::preview_boxes`). */
+export const STATION_PICK_HEADER = 3;
 export const STATION_PICK_STRIDE = 8;
 export const PICK_HDR = {
   joined: 0,
   count: 1,
   island: 2,
-  left: 3,
-  right: 4,
 } as const;
+/** `TrackApi::preview_boxes`: before each box's platform line, `[piece, platform, rows, left, right, line length]`. */
+export const STATION_BOX_HEADER = 6;
 export const PICK_COL = {
   x0: 0,
   y0: 1,

@@ -1,6 +1,29 @@
 //! Opening a city, and the network and fare inputs a worker is given before it solves.
 
 use super::*;
+use crate::demand::routes::{Routes, WalkGrid};
+
+impl Service {
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn from_snapshot(p: &Params, st_xy: &[f32], line_n: &[u32], stops: &[u32], times: &[f32], tph: &[f32], cars: &[f32], net_in: &NetIn) -> Result<Self, String> {
+        let ns = st_xy.len() / 2;
+        let nl = line_n.len();
+        let mut line_off = vec![0u32];
+        for &n in line_n {
+            line_off.push(line_off.last().unwrap().checked_add(n).ok_or("too many stops")?);
+        }
+        let nstops = *line_off.last().unwrap() as usize;
+        let per = per_period(&line_off, times, tph);
+        let Some((times, tph)) = per.filter(|_| stops.len() == nstops && cars.len() == nl) else {
+            return Err(format!("network arrays disagree: {nl} lines, {nstops} stops, {} stop entries, {} times, {} tph, {} cars", stops.len(), times.len(), tph.len(), cars.len()));
+        };
+        if stops.iter().any(|&s| s as usize >= ns) {
+            return Err("a stop names a station that is not in the list".into());
+        }
+        let bus_pts: Vec<f32> = net_in.bus_pts.iter().map(|&v| v as f32).collect();
+        Service::build(Default::default(), st_xy, line_off, stops, times, tph, cars, net_in, &bus_pts, (p.station_merge_m, p.bus_merge_m))
+    }
+}
 
 #[wasm_bindgen]
 impl DemandApi {
@@ -38,11 +61,20 @@ impl DemandApi {
         self.od_at.clear();
     }
 
-    /// Parse a city pack (header text and .bin bytes) and rebuild its zone gravity.
-    #[wasm_bindgen(constructor)]
-    pub fn new(header: &str, bin: &[u8]) -> Result<DemandApi, String> {
+    /// Parse a city pack (header text and .bin bytes), give each attraction near it a cell of its own
+    /// (`City::add_attractions`) and rebuild its zone gravity. `level`: its level of detail (T-1222,
+    /// `lod::FINE` or `lod::COARSE`): the commute chunks here, the everyday samples of the layer opened
+    /// beside it (`EverydayApi::beside`). A level is kept for good; another level is a new opening.
+    pub fn at_level(header: &str, bin: &[u8], level: u32, attractions: &[f32]) -> Result<DemandApi, String> {
         let t0 = now_ms();
+        let lod = Lod::of(level)?;
         let mut city = pack::parse(header, bin)?;
+        city.add_attractions(attractions);
+        // T-2214: the pack's land parts (T-2213): one where it has none
+        let mut part: Vec<u16> = pack::cell_weights(header, bin, "part", city.real_cells())?.map_or(vec![0; city.real_cells()], |v| v.iter().map(|&v| v as u16).collect());
+        city.near_too(&mut part);
+        let mut walk = WalkGrid::from_pack(header, bin)?;
+        let islands = walk.as_mut().map_or(vec![], |w| crate::demand::islands::parts(&mut city, w, &mut part));
         let mut base = Params { asc_rail: ASC_RAIL, ..Params::default() };
         // the pack ships its own distance curve; the default serves only a city with no gravity
         // block, so take the pack's rather than re-solve with that
@@ -69,13 +101,13 @@ impl DemandApi {
             base.cordon = cordon_by_zone(&city, &z, (lon, lat)).map(Arc::new);
         }
         // T-275: the pack's routed walks and drives, if it has them for these zones
-        if let Some(r) = crate::demand::routes::Routes::from_pack(header, bin, &z)? {
+        if let Some(r) = Routes::from_pack(header, bin, &city, &z, walk)? {
             base.routes = Some(Arc::new(r));
             gr.set_walk(&z, &base);
         }
         // T-854: residents per km² by zone, for parking at the home end (the pack's `nocar` is
         // not read)
-        let residents = if let Some(pop) = pack::cell_weights(header, bin, "pop", city.len())? {
+        let residents = if let Some(pop) = city.weights(header, bin, "pop")? {
             base.home_dens = Some(Arc::new(z.home_density(&pop)));
             pop.iter().map(|&p| p as f64).sum()
         } else {
@@ -92,10 +124,7 @@ impl DemandApi {
         let country = h["country"].as_str().or_else(|| h["everyday"]["country"].as_str()).unwrap_or("");
         base.set_extra("country_asc_rail", country_asc_rail(country))?;
         base.park_income = crate::demand::kernel::park_income_of(country_gdp_usd(country));
-        // T-2214: the pack's land parts (T-2213), if it has two or more
-        if let Some(part) = pack::cell_weights(header, bin, "part", city.len())? {
-            base.parts = Parts::of(part.iter().map(|&v| v as u16).collect(), &city, &z).map(Arc::new);
-        }
+        base.parts = Parts::of(part, &city, &z).map(|pp| Arc::new(Parts { islands, ..pp }));
         let nr = Arc::new(NoRail::new(&z, &base));
         gr.set_walk_fine(&city, &z, &base, &nr);
         let ns = no_rail_trips(&z, &gr, &base, &nr);
@@ -103,123 +132,12 @@ impl DemandApi {
         let unr_all = ns.unr_home.iter().sum();
         // read only above; z and gr hold what the solves need of it (T-1611)
         city.gravity = None;
-        Ok(DemandApi { city: Arc::new(city), residents, z: Arc::new(z), gr: Arc::new(gr), weights: None, base, nr, walk_all, walk_home_zone: ns.walk_home, walk_work_zone: ns.walk_work, unr_all, unr_home: ns.unr_home, unr_work: ns.unr_work, home_k, work_k, shown: None, svc: None, sz: None, want: vec![], od_st: vec![], od_at: vec![], per: (0..PERIODS).map(|_| None).collect(), fares: FareInputs::default(), open_ms: now_ms() - t0, complex_in: vec![], ups_in: vec![], passages_in: vec![], apart_in: vec![], span_in: vec![], gaps_in: vec![], islands_in: vec![], bus_in: (vec![], vec![]), tram_in: vec![], back_in: vec![], on_in: vec![], pier_in: (vec![], vec![]), ferry: vec![], same: 0, layout_same: false, reusable: false, lod: Lod::of(lod::FINE)?, part: (0, 1), len_base: std::cell::OnceCell::new() })
-    }
-
-    /// `new` at a level of detail (T-1222, `lod::FINE` or `lod::COARSE`): the commute chunks
-    /// here, the everyday samples of the layer opened beside it (`EverydayApi::beside_with`).
-    /// A level is kept for good; another level is a new opening.
-    pub fn at_level(header: &str, bin: &[u8], level: u32) -> Result<DemandApi, String> {
-        let mut a = DemandApi::new(header, bin)?;
-        a.lod = Lod::of(level)?;
-        a.base.commute_chunk = a.lod.chunk;
-        Ok(a)
+        base.commute_chunk = lod.chunk;
+        Ok(DemandApi { city: Arc::new(city), residents, z: Arc::new(z), gr: Arc::new(gr), weights: None, base, nr, walk_all, walk_home_zone: ns.walk_home, walk_work_zone: ns.walk_work, unr_all, unr_home: ns.unr_home, unr_work: ns.unr_work, home_k, work_k, shown: None, svc: None, sz: None, want: vec![], od_st: vec![], od_at: vec![], per: (0..PERIODS).map(|_| None).collect(), fares: FareInputs::default(), open_ms: now_ms() - t0, same: 0, layout_same: false, reusable: false, lod, len_base: std::cell::OnceCell::new() })
     }
 
     pub fn level(&self) -> u32 {
         self.lod.level
-    }
-
-    /// The station complex of each station of the networks `set_network` is given from now on
-    /// (T-161): one number per station, equal numbers one complex (sim/src/track/complexes.rs, with the
-    /// player's links). Riders change between any two stations of a complex on foot, the walk
-    /// costed by distance like any walking transfer. Empty (the default) or a list of another
-    /// length: no complexes, only the walks within `xfer_walk_m`.
-    pub fn set_complexes(&mut self, complex: &[u32]) {
-        self.complex_in = complex.to_vec();
-    }
-
-    /// The station upgrades of the networks `set_network` is given from now on (T-1281): one
-    /// `track::upgrades` bit set per station. Empty (the default) or another length: none.
-    pub fn set_upgrades(&mut self, ups: &[u8]) {
-        self.ups_in = ups.to_vec();
-    }
-
-    /// The passages of the networks `set_network` is given from now on (T-1281): station pairs,
-    /// flat. A change between the two stations of a pair walks the straight line at
-    /// `PASSAGE_MPS`. Empty (the default): none.
-    pub fn set_passages(&mut self, pairs: &[u32]) {
-        self.passages_in = pairs.to_vec();
-    }
-
-    /// The station pairs the player separated, for the networks `set_network` is given from now on
-    /// (T-4048): flat. The two stations of a pair are never one demand station and no walk joins
-    /// them (a complex's do only where a passage or building still joins it). Empty (the default): none.
-    pub fn set_apart(&mut self, pairs: &[u32]) {
-        self.apart_in = pairs.to_vec();
-    }
-
-    /// The service span of the networks `set_network` is given from now on (T-842): per period
-    /// and route node (`q * 2 x stops + r`, each line's stops in order then reversed, as `hopKm`),
-    /// the share of the period's riders there with a train due within their tolerance
-    /// (`track::span`). Empty or another length: 1 everywhere.
-    pub fn set_span(&mut self, span: &[f32]) {
-        self.span_in = span.to_vec();
-    }
-
-    /// T-4514: the shared stretches' factors on their evenly spaced waits of the networks `set_network` is given from
-    /// now on (`Network::gap_f`), per period and route node as `set_span`; empty for 1 everywhere.
-    pub fn set_gaps(&mut self, gaps: &[f32]) {
-        self.gaps_in = gaps.to_vec();
-    }
-
-    /// T-3978: per route node (`2 x stops`, each line's forward then reverse stops), its island platform id
-    /// (`Network::rn_island`, 0 for none); empty for none.
-    pub fn set_islands(&mut self, islands: &[u32]) {
-        self.islands_in = islands.to_vec();
-    }
-
-    /// The bus corridors of the networks `set_network` is given from now on (T-1464): per stop
-    /// (parallel to `stops`) the points of its stretch of route, 0 for a stop with none, and the
-    /// points' x, y in the pack's frame after one another (`demand_catches`). Empty: no buses.
-    pub fn set_bus(&mut self, catch_n: &[u32], catch_xy: &[f32]) {
-        self.bus_in = (catch_n.to_vec(), catch_xy.to_vec());
-    }
-
-    /// The tram lines of the networks `set_network` is given from now on (T-2926): one flag per line,
-    /// 1 for a line on tram track. A tram line has `TRAM_CARS` of a car per tram section (so it
-    /// holds three quarters of the riders), boards with no penalty, and a station only tram lines
-    /// serve is a tram stop (`access::TRAM_SLOTS`). Empty or another length: none.
-    pub fn set_tram_lines(&mut self, flags: &[u8]) {
-        self.tram_in = flags.to_vec();
-    }
-
-    /// What pays the stairs in the networks `set_network` is given from now on (T-3888,
-    /// `Params::train_in_min`): per line, 1 for a ferry, which never does; per stop (parallel to
-    /// `stops`), 1 where its platform is at grade, which doesn't. Either empty or of another length:
-    /// none. A bus never pays.
-    pub fn set_stairs(&mut self, ferry_lines: &[u8], street_stops: &[u8]) {
-        self.pier_in = (ferry_lines.to_vec(), street_stops.to_vec());
-    }
-
-    /// T-3892: which lines are ferries, a byte a line in `set_network`'s order (1 a ferry), after
-    /// it; empty with none. Their fans ride them (`purpose::WORK_ROW`'s `fan_share`), as the outings' do
-    /// (`EverydayApi::set_ferry`).
-    pub fn set_ferry(&mut self, lines: &[u8]) -> Result<(), String> {
-        let nl = self.svc.as_ref().map_or(0, |s| s.line_off.len() - 1);
-        if !lines.is_empty() && lines.len() != nl {
-            return Err(format!("{} ferry flags for {nl} lines", lines.len()));
-        }
-        let ferry: Vec<bool> = if lines.iter().any(|&v| v != 0) { lines.iter().map(|&v| v != 0).collect() } else { vec![] };
-        if ferry != self.ferry {
-            self.ferry = ferry;
-            self.per.iter_mut().for_each(|v| *v = None);
-        }
-        Ok(())
-    }
-
-    /// The reverse runs' stops of the networks `set_network` is given from now on (T-3348): per
-    /// stop (parallel to `stops`), the station the line's reverse run stops at, the stop's own
-    /// where it is the same. Empty or another length: every reverse stop is the listed stop.
-    pub fn set_back_stops(&mut self, back: &[u32]) {
-        self.back_in = back.to_vec();
-    }
-
-    /// T-6632: per line and direction (2 per line), the packed `2 * line + dir` whose first stop
-    /// trains carry on into from this direction's last stop, or `u32::MAX` where they turn back.
-    /// Empty: none.
-    pub fn set_runs_on(&mut self, on: &[u32]) {
-        self.on_in = on.to_vec();
     }
 
     /// Cells, zones, home -> work trips a day, the walk share of all trips with no rail at all,
@@ -237,26 +155,10 @@ impl DemandApi {
     /// stops, cars and complexes are unchanged, and forgets the results of every period whose
     /// level's run times or trains an hour changed (T-124; all of them with a new layout).
     /// Returns the ms it took.
-    pub fn set_network(&mut self, st_xy: &[f32], line_n: &[u32], stops: &[u32], times: &[f32], tph: &[f32], cars: &[f32]) -> Result<f64, String> {
+    #[allow(clippy::too_many_arguments)]
+    pub fn set_network(&mut self, st_xy: &[f32], line_n: &[u32], stops: &[u32], times: &[f32], tph: &[f32], cars: &[f32], net_in: NetIn) -> Result<f64, String> {
         let t0 = now_ms();
-        let ns = st_xy.len() / 2;
-        let nl = line_n.len();
-        let mut line_off = vec![0u32];
-        for &n in line_n {
-            line_off.push(line_off.last().unwrap() + n);
-        }
-        let nstops = *line_off.last().unwrap() as usize;
-        let per = per_period(&line_off, times, tph);
-        let Some((times, tph)) = per.filter(|_| stops.len() == nstops && cars.len() == nl) else {
-            return Err(format!("network arrays disagree: {nl} lines, {nstops} stops, {} stop entries, {} times, {} tph, {} cars", stops.len(), times.len(), tph.len(), cars.len()));
-        };
-        if stops.iter().any(|&s| s as usize >= ns) {
-            return Err("a stop names a station that is not in the list".into());
-        }
-        NetInputs { stations: ns, lines: nl, stops: nstops, complex: &self.complex_in, ups: &self.ups_in, bus_n: &self.bus_in.0, tram: &self.tram_in, pier: &self.pier_in, back: &self.back_in, on: &self.on_in, span: &self.span_in, gaps: &self.gaps_in, islands: &self.islands_in }.check()?;
-        let tram_line: Vec<bool> = if self.tram_in.len() == nl { self.tram_in.iter().map(|&f| f != 0).collect() } else { vec![] };
-        let inp = SvcInputs { complex: &self.complex_in, ups: &self.ups_in, passages: &self.passages_in, apart: &self.apart_in, bus: (&self.bus_in.0, &self.bus_in.1), tram: &tram_line, pier: &self.pier_in, back: &self.back_in, on: &self.on_in, span: &self.span_in, gaps: &self.gaps_in, islands: &self.islands_in };
-        let mut svc = Service::build(st_xy, line_off, stops, times, tph, cars, &inp, (self.base.station_merge_m, self.base.bus_merge_m));
+        let mut svc = Service::from_snapshot(&self.base, st_xy, line_n, stops, times, tph, cars, &net_in)?;
         if let Some(f) = svc.fold.as_mut() {
             let mass: Vec<f32> = self.city.pop.iter().zip(&self.city.jobs).map(|(a, b)| a + b).collect();
             f.weigh(&self.city.x, &self.city.y, &mass);
@@ -274,21 +176,17 @@ impl DemandApi {
         if !self.layout_same {
             self.fares.clear_layout();
             self.clear_layout();
-            if ns > 0 && nl > 0 {
+            if !svc.st_map.is_empty() && !line_n.is_empty() {
                 let net = Self::period_net(&svc, 0);
                 let acc = build_access(&self.city, &net, &self.base);
                 let sz = build_subzones_on(&self.city, self.pop(), self.jobs(), &self.z, &acc, &net, &self.base);
                 self.want = egress_stations(&sz, svc.st_x.len());
-                self.od_at = vec![u32::MAX; svc.st_x.len()];
+                let mut reached = vec![false; svc.st_x.len()];
                 for &a in &sz.acc_st {
-                    self.od_at[a as usize] = 0;
+                    reached[a as usize] = true;
                 }
-                for (a, at) in self.od_at.iter_mut().enumerate() {
-                    if *at == 0 {
-                        *at = self.od_st.len() as u32;
-                        self.od_st.push(a as u32);
-                    }
-                }
+                let pl = Places::of(&reached);
+                (self.od_st, self.od_at) = (pl.st.into_owned(), pl.at.into_owned());
                 self.sz = Some(sz);
             }
         }
@@ -310,70 +208,33 @@ impl DemandApi {
         }
     }
 
-    /// Set the player's price. Base is paid once per trip, including transfers; distance is
-    /// charged on ride edges, so route choice and mode choice both see the actual route's fare.
-    /// `hop_km` follows route nodes: each line's forward stops then reverse stops, 0 at ends.
-    pub fn set_fares(&mut self, base_usd: f32, per_km_usd: f32, hop_km: &[f32]) -> Result<(), String> {
-        self.fares.set_fares(&mut self.base, self.svc.as_ref(), base_usd, per_km_usd, hop_km).map(|c| self.refare(c))
-    }
-
-    /// T-1626: each route node's fare multiplier, in `set_fares`' layout (a high-speed line's
-    /// nodes its multiplier, the rest 1); empty when every one is 1.
-    pub fn set_fare_mul(&mut self, mul: &[f32]) -> Result<(), String> {
-        self.fares.set_mul(self.svc.as_ref(), mul).map(|c| self.refare(c))
-    }
-
-    /// T-3578: each route node's base multiplier, in `set_fares`' layout (its line's own fare
-    /// multiplier, the high-speed, bus and ferry ones left out); empty when every one is 1. A trip
-    /// pays the base times the largest of the lines it rides.
-    pub fn set_base_mul(&mut self, mul: &[f32]) -> Result<(), String> {
-        self.fares.set_base_mul(self.svc.as_ref(), mul).map(|c| self.refare(c))
-    }
-
-    /// Per-station base fare multiplier (in `set_network`'s station order), relative to this
-    /// population's own base; empty when every station's is 1.
-    pub fn set_base_at(&mut self, mul: &[f32]) -> Result<(), String> {
-        self.fares.set_base_at(self.svc.as_ref(), mul).map(|c| self.refare(c))
-    }
-
-    /// T-3740: the player's fare zones, after `set_network`: per station it was given 0 for none,
-    /// else (area index + 1) << 8 | zone number (1-255); per area its prices for 1, 2, ... zones,
-    /// US$ as this population pays them, `usd[off[a]..off[a + 1]]`. All empty: none. T-3758: per
-    /// route node in `set_fares`' layout 1 where its line pays the distance fare (`dist`, empty for
-    /// none), and the codes of the stations its trains pass to the next stop without stopping
-    /// (`pass[pass_off[r]..pass_off[r + 1]]`, both empty for none). Zone rides in one area pay one
-    /// price, for the zones from the lowest to the highest they touch (`kernel::ZoneWork`).
-    #[allow(clippy::too_many_arguments)]
-    pub fn set_fare_zones(&mut self, st: &[u32], off: &[u32], usd: &[f32], dist: &[u8], pass_off: &[u32], pass: &[u32]) -> Result<(), String> {
-        self.fares.set_zones(self.svc.as_ref(), st, off, usd, dist, pass_off, pass).map(|c| self.refare(c))
-    }
-
-    /// T-1277: perceived minutes a fare dollar costs this population's riders (their country's,
-    /// `Params::fare_w`); before `set_fares`, which reads it.
-    pub fn set_fare_weight(&mut self, w: f32) -> Result<(), String> {
-        FareInputs::set_weight(&mut self.base, w).map(|c| self.refare(c))
-    }
-
-    /// The player's fare curve (T-883, T-1143) over `set_fares`' straight line: trip km and US$ in
-    /// pairs, km rising and fares never falling; empty when the curve is that line.
-    pub fn set_fare_curve(&mut self, knots: &[f32]) -> Result<(), String> {
-        self.fares.set_curve(knots).map(|c| self.refare(c))
-    }
-
-    pub fn set_fare_limit(&mut self, usd: f32, usd_per_km: f32) {
-        let changed = self.fares.set_limit(usd, usd_per_km);
+    pub fn set_fare_inputs(&mut self, input: FareIn) -> Result<(), String> {
+        let mut changed = false;
+        let result = self.fares.apply(&mut self.base, self.svc.as_ref(), input, &mut changed);
         self.refare(changed);
-    }
-    /// T-1801: the transfer fare, US$, paid on each boarding after a trip's first; after
-    /// `set_fare_weight`, which it is weighed at.
-    pub fn set_transfer_fare(&mut self, usd: f32) -> Result<(), String> {
-        if !(usd.is_finite() && usd >= 0.0) {
-            return Err("invalid transfer fare".into());
-        }
-        let v = usd * self.base.fare_w;
-        let changed = v.to_bits() != self.base.xfer_fare.to_bits();
-        self.base.xfer_fare = v;
-        self.refare(changed);
-        Ok(())
+        result
     }
 }
+
+impl DemandApi {
+    /// At the fine level, with no attractions (tests and tools).
+    pub fn new(header: &str, bin: &[u8]) -> Result<DemandApi, String> {
+        DemandApi::at_level(header, bin, lod::FINE, &[])
+    }
+}
+
+#[cfg(test)]
+impl DemandApi {
+    pub(super) fn set_fare_mul(&mut self, mul: &[f32]) -> Result<(), String> {
+        self.fares.set_mul(self.svc.as_ref(), mul).map(|c| self.refare(c))
+    }
+    pub(super) fn set_base_mul(&mut self, mul: &[f32]) -> Result<(), String> {
+        self.fares.set_base_mul(self.svc.as_ref(), mul).map(|c| self.refare(c))
+    }
+    pub(super) fn set_transfer_fare(&mut self, usd: f32) -> Result<(), String> {
+        FareInputs::set_transfer(&mut self.base, usd).map(|c| self.refare(c))
+    }
+}
+
+#[cfg(test)]
+crate::demand::api::test_fares!(DemandApi);

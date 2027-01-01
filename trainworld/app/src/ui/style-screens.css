@@ -21,9 +21,15 @@
   /* T-2548: no room for the purpose picker beside the demand row; it is in the settings tab */
   .demand-selector .purpose-filter { display: none; }
   #tools { right: 10px; }
+  #tools:has(.map-scale) { bottom: 46px; }
   #tool-notes { width: auto; max-width: none; }
   .help-panel { left: 0; width: 100%; max-height: calc(100% - 48px); border-left: 0; border-right: 0; }
   .help-q { min-height: calc(32px / var(--ui, 1)); }
+  /* T-8582: the Modes table scrolls sideways, so its window runs nearly edge to edge and the mode names wrap sooner to leave
+     four whole columns. max-width: the browser's own dialog margin is wider than this one */
+  .saves-panel.modes-panel { width: calc(var(--win-w) - 16 * var(--win-px)); max-width: none; }
+  .modes-panel .saves-inner { padding-inline: 10px; }
+  .modes-panel th:first-child { width: 28cqi; max-width: 28cqi; }
 }
 
 /* T-1259, T-1852, T-1885: under the tab row the tab area takes the dock's whole height, the inspector
@@ -36,6 +42,7 @@
 #dock.dock-cols > .pane-resize { grid-column: 2; }
 #dock.dock-cols > #inspector { grid-column: 3; }
 #dock.dock-cols .pane { height: auto; max-height: none; min-height: 0; padding: 10px 10px 12px; overflow-x: auto; container: pane / inline-size; }
+#dock.dock-cols .pane.build-pane { padding: 0; }
 #dock.dock-cols .pane-resize { width: 13px; height: auto; margin: 0 -6px; cursor: col-resize; touch-action: none; }
 #dock.dock-cols #inspector { min-width: 0; padding: 10px 8px 16px; border-top: 0; border-left: 1px solid var(--rule); }
 #dock.dock-cols #inspector table.sched { --col-gap: 4px; }
@@ -52,9 +59,16 @@
   .tool-pick .tool-label { display: none; }
   .lines-box .w-near, .lines-box .sort-btn.near-off { display: none; }
   .pane .group { flex-wrap: wrap; }
+  .blueprint-head { flex-wrap: wrap; }
+  .blueprint-head .bp-total { order: 1; flex: 1 0 100%; }
+  .blueprint-head > .group { flex-wrap: nowrap; }
   .game-mode { flex-wrap: wrap; }
   .game-mode .btn.text { white-space: normal; height: auto; min-height: 28px; }
-  .slider .slider-pct { width: 5ch; }
+  .slider .slider-pct { width: 5ch; text-align: end; }
+  /* the bar on its own line under the label and the number */
+  .slider:has(> input[type=range]) { flex-wrap: wrap; row-gap: 4px; }
+  .slider > span:first-child:has(+ input[type=range]) { flex: 1; min-width: min-content; }
+  .slider > input[type=range] { order: 1; flex: 1 1 100%; }
   .slider .purpose-filter, .slider .purpose-filter select { min-width: 0; max-width: 100%; }
   /* T-3768: a row's buttons go under its label when both do not fit, so the label is not squeezed to nothing */
   .rows > li:has(> .val .group) { flex-wrap: wrap; row-gap: 4px; padding: 2px 0; }
@@ -90,6 +104,8 @@
 .saves-panel { width: min(540px, calc(var(--win-w) - 40px)); max-height: calc(var(--win-h) - 60px); padding: 0; border: 1px solid var(--rule);
   background: var(--bg); color: var(--text); overflow: hidden; }
 .saves-panel[open] { display: flex; flex-direction: column; }
+/* a box gives the focus back to its panel as its typing ends: no ring round the whole panel */
+.saves-panel:focus { outline: none; }
 .saves-panel::backdrop { background: rgb(0 0 0 / 28%); }
 /* T-3132: the panels mounted outside the dock (account, leaderboards, Community, Share, feedback, the start menu's changelog) take the UI scale as the dock's do */
 :is(#account-root, #feedback-root, .start-menu) > .saves-panel { zoom: var(--ui, 1); }
@@ -129,7 +145,7 @@
 .save-pen { display: inline-grid; place-items: center; margin-left: 6px; padding: 0; border: 0; background: none; color: var(--muted); cursor: pointer; vertical-align: -2px; }
 .save-pen:hover { color: var(--text); }
 .save-pen svg { width: 14px; height: 14px; }
-.save-name-field { flex: 1; min-width: 0; padding: 1px 5px; font: inherit; font-weight: bold; border: 1px solid var(--rule); background: var(--bg); color: inherit; }
+.save-name-field { flex: 1; min-width: 0; padding: 1px 5px; font-weight: bold; }
 .save-files { display: flex; flex-wrap: wrap; gap: 8px; }
 .save-when { display: flex; align-items: center; }
 /* T-5799: the release a save was made in; pre keeps the separator's spaces inside the flex line */
@@ -198,9 +214,6 @@
 .line-day .rows > li.purpose-split { padding: 1px 0 4px; }
 .line-day .split-bar { height: 5px; }
 .split-bar .seg.shown { outline: 2px solid var(--text); outline-offset: 0; position: relative; z-index: 1; }
-.split-key { list-style: none; margin: 4px 0 0; padding: 0; display: flex; flex-wrap: wrap; column-gap: 12px; font-size: 12px; }
-.split-key li { display: inline-flex; align-items: center; gap: 5px; white-space: nowrap; }
-.split-key .mode-icon { display: inline-flex; }
 
 /* T-144: platform placement preview, aligned with its track. */
 /* T-189: the placement ghost is the platform's outline, curved with the track (map/tools.ts) */
@@ -223,8 +236,7 @@
 /* T-148, T-1868: the search box under the station ridership row at the map's upper left (in .map-top-left, so
    zoomed with it); its results open over the map below it */
 .map-search { position: relative; width: 250px; max-width: 100%; }
-.map-search input { display: block; width: 100%; height: 28px; padding: 0 8px; border: 1px solid var(--rule);
-  border-radius: 0; background: var(--bg); font-size: 12px; outline: none; }
+.map-search input { display: block; width: 100%; height: 28px; padding: 0 8px; font-size: 12px; outline: none; }
 .map-search input:focus { border-color: var(--accent); }
 /* T-211: collapsed to a magnifying glass at the box's right end */
 .map-search.closed { width: auto; }
@@ -267,7 +279,9 @@
 .choosing :is(.guide, .keep-dot, .trouble, .map-zoom) { visibility: hidden; }
 /* a phone held upright (T-951): the heading and the step in hand, all six after a tap on the heading */
 @media (max-width: 600px) and (min-height: 560px) {
-  .guide { width: 184px; }
+  /* this narrow, the card reaches the place being built at and the bars (z-index 7): both go over it */
+  .guide { width: 184px; z-index: 6; }
+  .build-tag { z-index: 7; }
   .guide-title { cursor: pointer; }
   .guide:not(.open) .guide-steps li:not(.now) { display: none; }
   .guide:not(.open) .guide-steps:not(:has(.now)) [data-step]:last-child { display: grid; }
@@ -299,6 +313,8 @@
   padding: 2px 6px; border: 1px solid var(--rule); background: var(--bg); font-size: 12px; }
 .rows.pick.trouble-list > li { margin: 0 -6px; }
 .trouble-list .val { display: inline-flex; align-items: center; }
+/* this label is a sentence: cut off, it would lose the words that say what is wrong */
+.trouble-list li:has(.trouble-cut) > .grow { white-space: normal; }
 .trouble-fig { display: inline-flex; align-items: center; gap: 3px; color: var(--muted); }
 .trouble-fig svg, .trouble-mark svg { width: 14px; height: 14px; }
 .trouble-mark { display: inline-flex; flex: none; }
@@ -404,8 +420,7 @@
 /* T-247: the UI scale (Settings, --ui from game/ui.ts). Panels are zoomed whole (every size here is
    px); the map's own DOM tags keep their placement and only their text is sized, since their
    positions come from the map. The WebGL map is never scaled. Dock.tsx divides its drags by it. */
-#dock, #topbar, .save-notice, #tools, .map-top-left, .map-sky, .blueprint-bar, .blueprint-levels, .tool-bar, .tool-bar-pop, .tool-chip, .loading-card, .loading-box, #debug { zoom: var(--ui, 1); }
-.loading-card-wrap { top: calc(var(--bar-h) * var(--ui, 1)); }
+#dock, #topbar, .save-notice, #tools, .map-top-left, .map-sky, .blueprint-bar, .blueprint-levels, .tool-bar, .tool-bar-pop, .tool-chip, .loading-box, #debug { zoom: var(--ui, 1); }
 .stn-label, .pi-label, .tool-tag, .intercity-label { font-size: calc(12px * var(--ui, 1)); }
 
 /* T-1491: F2 hides the interface for screenshots (ui/hideUi.ts); the map, network, bubbles, labels and hover tags stay */
@@ -435,8 +450,6 @@ html.ui-hidden .ui-hint.on { display: block; }
 .fb-first { flex: 1; min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
 .fb-date { flex: none; color: var(--muted); font-variant-numeric: tabular-nums; }
 .fb-thread { display: flex; flex-direction: column; gap: 6px; padding: 6px 6px 0; }
-.fb-thread textarea { width: 100%; min-width: 0; padding: 4px 6px; border: 1px solid var(--rule); background: var(--bg);
-  color: var(--text); font: inherit; resize: vertical; }
 .fb-msg { padding: 4px 6px; }
 .fb-msg.anita { background: var(--tint); }
 .fb-who { display: flex; gap: 8px; color: var(--muted); }
@@ -470,6 +483,9 @@ html.ui-hidden .ui-hint.on { display: block; }
 /* T-3963, T-5069, T-5253: the station ghost's preview of the tracks and faint platforms it covers (stationTool.ts) */
 .station-ghost.ok .box-have { fill: #7aa8f059; stroke: #6490d8; }
 .station-ghost.bad .box-have { fill: #e03c3c40; stroke: #b91f1f88; }
+/* the island between two boxes: one colour with them, its rim across its two ends only */
+.station-ghost path.island-fill { stroke: none; }
+.station-ghost path.island-rim { fill: none; }
 .station-ghost .ghost-platforms { opacity: .55; }
 .station-ghost.bad .ghost-platforms { opacity: .45; }
 .station-ghost .ghost-platforms path { fill: #d8dde6; stroke: none; }
@@ -498,9 +514,7 @@ svg { direction: ltr; }
 :root[dir="rtl"] .demand-selector .hint-cell + .btn { margin-left: 0; margin-right: -1px; }
 :root[dir="rtl"] .group.tool-pick > .btn:nth-child(odd) { margin-right: 0; }
 :root[dir="rtl"] .tool-modes > .btn + .btn,
-:root[dir="rtl"] .tool-modes > .btn + .modes-gear { margin-left: 0; margin-right: -1px; }
-:root[dir="rtl"] .tool-modes > .modes-gear:first-child { margin-left: 0; margin-right: auto; }
-:root[dir="rtl"] :is(.lines-gear-pop, .modes-gear-pop) { right: auto; left: 0; }
+:root[dir="rtl"] .lines-gear-pop { right: auto; left: 0; }
 :root[dir="rtl"] #topbar { padding: 0 16px 0 10px; }
 :root[dir="rtl"] .clock { padding-left: 0; padding-right: 14px; border-left: 0; border-right: 1px solid var(--rule); }
 :root[dir="rtl"] .pct { text-align: right; }
@@ -537,7 +551,6 @@ svg { direction: ltr; }
 :root[dir="rtl"] .tool-tag .tip-grid > .num { text-align: left; }
 :root[dir="rtl"] .help-panel { left: auto; right: calc(100% + 1px); }
 :root[dir="rtl"] .help-a { margin: 0 16px 6px 0; }
-:root[dir="rtl"] .help-topic ul,
 :root[dir="rtl"] .changelog-list ul { padding-left: 0; padding-right: 18px; }
 :root[dir="rtl"] .mode-sq,
 :root[dir="rtl"] .h .mk,
@@ -549,8 +562,7 @@ svg { direction: ltr; }
 :root[dir="rtl"] .save-pen,
 :root[dir="rtl"] .purpose-filter { margin-left: 0; margin-right: 6px; }
 :root[dir="rtl"] .slider .purpose-filter,
-:root[dir="rtl"] .lang-row .purpose-filter,
-:root[dir="rtl"] .new-game-real .purpose-filter { margin-right: 0; }
+:root[dir="rtl"] .lang-row .purpose-filter { margin-right: 0; }
 :root[dir="rtl"] .purpose-filter { padding: 0 6px 0 0; }
 :root[dir="rtl"] .purpose-filter select { padding: 0 0 0 4px; }
 :root[dir="rtl"] .lines-box .rows > li.in-group { padding-left: 6px; padding-right: calc(6px + 18px * var(--depth, 1)); }
@@ -558,9 +570,9 @@ svg { direction: ltr; }
 :root[dir="rtl"] .lines-box.vis-on .rows > li.in-group > .vis-check { margin-right: 0; margin-left: calc(18px * var(--depth, 1) - 2px); }
 :root[dir="rtl"] .blueprint-items > li.bp-sub { padding-left: 6px; padding-right: 50px; }
 :root[dir="rtl"] .bp-fold-gap { margin-left: 0; margin-right: -6px; }
-:root[dir="rtl"] .diagram-cities-list { left: auto; right: 0; }
-:root[dir="rtl"] .diagram-cities-list li.realm { padding-left: 8px; padding-right: 2px; }
-:root[dir="rtl"] .diagram-cities-list li.in-realm { padding-left: 8px; padding-right: 46px; }
+:root[dir="rtl"] .diagram-drop-list { left: auto; right: 0; }
+:root[dir="rtl"] .diagram-drop-list li.realm { padding-left: 8px; padding-right: 2px; }
+:root[dir="rtl"] .diagram-drop-list li.in-realm { padding-left: 8px; padding-right: 46px; }
 :root[dir="rtl"] .find-box > input { padding-right: 6px; padding-left: 24px; }
 :root[dir="rtl"] .find-clear { right: auto; left: 2px; }
 :root[dir="rtl"] .find-icon { left: auto; right: 8px; }

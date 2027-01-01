@@ -1,6 +1,6 @@
 """T-1305: a real network's shared track (notes/T-1305.md).
 
-    python pipeline/realcorridors.py <city> [--out DIR]
+    python pipeline/realnet.py corridors <city>
 
 Every hop is routed again over the real-network graph as `realnet.py route` does (same rules and
 acceptance), keeping the chains it runs on, then a second time off track whose trains are mostly
@@ -12,17 +12,20 @@ else per kind), both in tunnel or both not, and joined by track within CONNECT_M
 corridor, laid on the first of them in order of how many lines use it. The geom file needs each line's shapes (its stops on its own track): built from
 station centroids, a line at a big complex snaps to another line's track. A line's run along a
 corridor is one way: where it turns back at a station (the GWR's Gatwick trains at Redhill) it is
-two runs. On a closed chain the line continues around the ring across its closing point.
-Each corridor is cut at stations and wherever its set of lines changes; cuts that change
+two runs, as it is where it goes on from one end of a loop to the other (a ring's closing point).
+Each corridor is cut at stations, each at one place whatever its lines' own stops
+(`station_places`, `join_stops`), and wherever its set of lines changes; cuts that change
 nothing are joined again, so a piece runs between stations or junctions.
 
 A piece's lines are packed into double tracks (pairs) by load (docs 6.2), at most PACK_LOAD each
 (PACK_LOAD_RAIL on main-line rail) and then spread evenly over them, as many as its trains need and OSM's parallel chains within WIDE allow (half of them, rounded up),
-and never fewer than the sets of lines that never run on one chain there. Where some lines pass a
+and never fewer than the sets of lines that never run on one chain there (one operator's main
+lines count as one set: they share whatever tracks are there). Where some lines pass a
 station at its end that others stop at, and OSM shows three or more tracks within NEAR, the
 passing lines (express) and the stopping ones (local) go on pairs of their own; a pair past
-WANT_LOAD is split in two the same way; light rail and trams never share with other kinds. Lines
-of different routes loading one pair past APART_LOAD (more than real service ever puts on one)
+WANT_LOAD is split in two the same way. Trams, monorails and maglevs each need their own track. Lines
+of different routes loading one pair past APART_LOAD (more than real service ever puts on one;
+APART_LOAD_RAIL on main-line rail)
 get pairs of their own whatever OSM's count says: the router laid them on one chain. Most loaded
 pieces first, a piece's split carries on to its neighbours where their trains fit it, so lines keep
 their pair along a run; a one-pair piece between split pieces takes their split where OSM shows
@@ -30,8 +33,8 @@ three tracks. Hops off the graph (no track near a station, a detour, off the GTF
 pieces of their own with the line's shape or a straight line.
 
 Reads `<city>_real_geom.json` (realnet.out_or_work: $REALNET_OUT first, else data/work/realnet) and
-the network JSON; writes `<city>_real_corridors.json` and `<city>_corridors.png` to --out
-(default realnet.OUT). Plane metres from the pack origin, as the other realnet files.
+the network JSON; writes `<city>_real_corridors.json` and `<city>_corridors.png` to
+realnet.OUT. Plane metres from the pack origin, as the other realnet files.
 
     pieces  id, line (polyline), km, pairs, tracks (OSM's parallel chains, median), lines (one list
             per pair), role per pair ("express"/"local"/""), ends (node ids), load (high-demand
@@ -39,7 +42,6 @@ the network JSON; writes `<city>_real_corridors.json` and `<city>_corridors.png`
     nodes   id, xy, kind (station, junction, end, through), stops [[piece, pair, [lines]]...]
     lines   index into the network's lines, name, path [[piece, +1/-1, pair]...], stops [node...]
 """
-import argparse
 import heapq
 import json
 import math
@@ -47,23 +49,24 @@ import os
 import sys
 import time
 from collections import Counter, defaultdict
+from functools import partial
 
 os.environ.setdefault("OMP_NUM_THREADS", "2")
 import numpy as np
 from scipy.spatial import cKDTree
 
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
+import realconfig  # noqa: E402
 import realnet  # noqa: E402
-from realroute import length, far_from  # noqa: E402
-from realshared import track_model  # noqa: E402
-from reallevels import assign as assign_levels  # noqa: E402
+from realroute import CELL, length, far_from  # noqa: E402
+from realshared import PARALLEL, along_dir, track_model  # noqa: E402
+from reallevels import assign as assign_levels, edge_line  # noqa: E402
 
 STEP = 10.0
 NEAR = 15.0
 # tracks a piece's trains may spread over: OSM's parallel chains this far out (a wide station's
 # platforms, a trunk whose pairs lie apart)
 WIDE = 30.0
-PARALLEL = math.radians(25)
 SNAP = 40.0
 MIN_RUN = 30.0
 CONNECT_M = 2000.0
@@ -75,9 +78,10 @@ MAX_LOAD = 0.9
 PACK_LOAD, PACK_LOAD_RAIL = 0.9, 0.6
 
 # no real pair is this loaded in the game's physics with more than one route on it (New York's
-# busiest shared pair is 1.0): past it, the lines were laid on one chain by the router
-APART_LOAD = 1.15
-# a chain's cost, second routing, for a line of another class than the one with most trains on it
+# busiest shared pair is 1.0): past it, the lines were laid on one chain by the router. Main-line
+# trains fall well short of those asked once a pair is past 1.0 (notes/T-8573.md)
+APART_LOAD, APART_LOAD_RAIL = 1.15, 1.0
+# a chain's cost, second routing, for a line that has no claim to it (`route_hops`)
 OTHER_CLASS = 3.0
 # a chain's cost, second build, on a piece the first found over MAX_LOAD with several routes
 AVOID = 3.0
@@ -135,8 +139,8 @@ class Union:
 def line_class(l):
     """Lines of one class may share track where the router finds them on one chain: main-line rail
     all together, else per kind and operator (London's tube lines, the sub-surface lines, the DLR)."""
-    k = l.get("kind")
-    return "rail" if k == "commuter" else f"{k}:{l.get('operator') or l['feed']}"
+    k = line_key(l)
+    return k if k in ("rail", "hsr") else f"{k}:{l.get('operator') or l['feed']}"
 
 
 def route_hops(graph, net, geo, avoid=frozenset()):
@@ -146,7 +150,10 @@ def route_hops(graph, net, geo, avoid=frozenset()):
     class than the one with most trains on it the first time, so a line the router laid on its
     neighbour's track (the Bakerloo on the Northern's tunnel to Waterloo, the Piccadilly on the
     District's at South Kensington) takes its own where OSM has it, and keeps the shared one where
-    there is none (the Piccadilly on the Metropolitan to Uxbridge)."""
+    there is none (the Piccadilly on the Metropolitan to Uxbridge). A chain no line took the first
+    time costs as much more for a line of another agency (`feed`) than the trunk it is part of: the
+    subway's spare tracks lie nearer PATH's stops in Manhattan than PATH's own. Lines of one agency
+    may take each other's spare track, as the one that took none may be the one it is for."""
     lines = net["lines"]
     fam_of, why = [], Counter()
 
@@ -155,7 +162,13 @@ def route_hops(graph, net, geo, avoid=frozenset()):
         r = graph.route(a, b, realnet.ROUTE_R, fam_of[li], extra)
         if r is None or len(r[0]) < 2:
             return None, "no route"
-        if length(r[0]) > realnet.ROUTE_SLACK * np.hypot(*(b - a)) + realnet.ROUTE_SLACK_M:
+        # Only the first, cheapest route may justify a long bend. A penalized reroute can
+        # go the long way round merely to avoid a busy chain or a different class.
+        slack = realnet.ROUTE_SLACK
+        if (extra is None and fam_of[li] == 0 and line_key(lines[li]) == "rail"
+                and all(graph.fam[c] == 0 and not graph.flags[c] & 8 for c, _, _ in r[3])):
+            slack = realnet.RAIL_SLACK
+        if length(r[0]) > slack * np.hypot(*(b - a)) + realnet.ROUTE_SLACK_M:
             return None, "detour"
         if g["hops"][k] and far_from(np.array(g["hops"][k]), r[0]) > realnet.ROUTE_SHAPE_M:
             return None, "off its shape"
@@ -183,9 +196,13 @@ def route_hops(graph, net, geo, avoid=frozenset()):
         for g in {grp.find(c) for r, _ in hs if r is not None for c, _, _ in r[3]}:
             trains[g][cls[li]] += lines[li]["tph"][0]
     owner = {c: trains[grp.find(c)].most_common(1)[0][0] for c in used}
+    feeds = defaultdict(set)
+    for l, o in zip(lines, cls):
+        feeds[o].add(l.get("feed"))
+    spare = spare_owners(graph, owner) if len(set().union(*feeds.values())) > 1 else {}
     out, rerouted = [], Counter()
     for li, (l, g) in enumerate(zip(lines, geo)):
-        other = {c for c, o in owner.items() if o != cls[li]}
+        other = {c for c, o in owner.items() if o != cls[li]} | {c for c, o in spare.items() if l.get("feed") not in feeds[o]}
         extra = {c: OTHER_CLASS for c in other}
         for c in avoid:
             extra[c] = extra.get(c, 1.0) * AVOID
@@ -216,6 +233,8 @@ def route_hops(graph, net, geo, avoid=frozenset()):
 def line_key(l):
     """Chains of lines of one key may be laid on one corridor (where joined by track): main-line
     rail, else per kind, so London's sub-surface lines share where their tracks are one pair."""
+    if l.get("hsr"):
+        return "hsr"
     return "rail" if l.get("kind") == "commuter" else l.get("kind") or l["feed"]
 
 
@@ -261,32 +280,60 @@ def connector(graph):
     return connected
 
 
-def track_groups(graph, chains):
-    """Chains of one trunk whatever lines use them: parallel within NEAR for MIN_RUN, same family,
-    both in tunnel or both not, joined by track within CONNECT_M (a pair's two tracks, mapped as
-    two ways; a four-track trunk). Union over chain ids."""
-    chains = sorted(chains)
-    samp = [chain_samples(graph, c) for c in chains]
+def trunk_pairs(graph, chains, spare=()):
+    """Pairs of chains of one trunk: parallel within NEAR for MIN_RUN, same family, both in tunnel or
+    both not, joined by track within CONNECT_M (a pair's two tracks, mapped as two ways; a four-track
+    trunk). With `spare`, only pairs of one of `chains` and one of `spare`, in that order. Yields
+    (chain, other, the other's samples beside the first)."""
+    ids = sorted(chains) + sorted(spare)
+    if not ids:
+        return
+    samp = [chain_samples(graph, c) for c in ids]
     xy = np.concatenate([p for _, p, _ in samp])
     hd = np.concatenate([h for _, _, h in samp])
     own = np.concatenate([np.full(len(a), i) for i, (a, _, _) in enumerate(samp)])
-    tree = cKDTree(xy)
-    hits = Counter()
-    for i, j in tree.query_pairs(NEAR, output_type="ndarray"):
-        a, b = own[i], own[j]
-        if a != b and parallel(hd[i], hd[j]):
-            hits[(min(a, b), max(a, b))] += 1
+    pairs = np.sort(cKDTree(xy).query_pairs(NEAR, output_type="ndarray"), axis=1)
+    if spare:
+        pairs = pairs[(own[pairs] < len(chains)).sum(1) == 1]
+    hits = defaultdict(list)
+    for i, j in pairs:
+        if own[i] != own[j] and parallel(hd[i], hd[j]):
+            hits[(own[i], own[j])].append(j)
     connected = connector(graph)
-    u = Union()
-    for c in chains:
-        u.find(c)
-    for (a, b), n in hits.items():
-        ca, cb = chains[a], chains[b]
-        if n * STEP < MIN_RUN or graph.fam[ca] != graph.fam[cb] or bool(graph.flags[ca] & 4) != bool(graph.flags[cb] & 4):
+    for (a, b), js in hits.items():
+        ca, cb = ids[a], ids[b]
+        if len(js) * STEP < MIN_RUN or graph.fam[ca] != graph.fam[cb] or bool(graph.flags[ca] & 4) != bool(graph.flags[cb] & 4):
             continue
         if connected(ca, cb):
-            u.join(ca, cb)
+            yield ca, cb, js
+
+
+def track_groups(graph, chains):
+    """Chains of one trunk (trunk_pairs) whatever lines use them. Union over chain ids."""
+    u = Union()
+    for c in sorted(chains):
+        u.find(c)
+    for a, b, _ in trunk_pairs(graph, chains):
+        u.join(a, b)
     return u
+
+
+def spare_owners(graph, owner):
+    """{chain: class} for the chains no line took that are of one trunk with some of `owner`'s
+    ({used chain: class}): the class whose chains run beside it longest."""
+    cells = set()
+    for c in owner:
+        p = chain_samples(graph, c)[1]
+        for dx in (-NEAR, NEAR):
+            for dy in (-NEAR, NEAR):
+                cells.update(map(tuple, ((p + (dx, dy)) // CELL).astype(int).tolist()))
+    spare = {c for cell in cells for c in graph.grid.get(cell, ())} - owner.keys()
+    if not spare:
+        return {}
+    beside = defaultdict(lambda: defaultdict(set))
+    for c, s, js in trunk_pairs(graph, owner, spare):
+        beside[s][owner[c]].update(js)
+    return {s: max(by, key=lambda o: len(by[o])) for s, by in beside.items()}
 
 
 def map_chains(graph, net, hops):
@@ -382,16 +429,19 @@ def turns(a):
     return out
 
 
-def run_bounds(al, ring_length):
-    """Inclusive sample ranges. Turns share a sample, crossings of the ring's closing point do not."""
+def run_bounds(al, place):
+    """Inclusive sample ranges. Turns share a sample, jumps along the master do not. `place(along)`:
+    the point there."""
     start = 0
-    wraps = []
-    if ring_length is not None:
-        # A snap between hops can jump over half a short loop far from its closing point.
-        for i, (a, b) in enumerate(zip(al, al[1:]), 1):
-            if abs(a - b) > ring_length / 2 and min(a, b) + (ring_length - max(a, b)) <= SNAP:
-                wraps.append(i)
-    for end in wraps + [len(al)]:
+    jumps = []
+    for i, (a, b) in enumerate(zip(al, al[1:]), 1):
+        d = abs(a - b)
+        # A jump: two places lying together that the master takes far longer to join (a ring's closing
+        # point; Seoul Line 6's loop, both ends beside one junction at Eungam). Places as far apart as
+        # their alongs are a snap between hops on the same stretch of track.
+        if d > SNAP and (gap := float(np.hypot(*(place(a) - place(b))))) <= SNAP and d - gap > SNAP:
+            jumps.append(i)
+    for end in jumps + [len(al)]:
         prev = start
         for turn in turns(al[start:end]):
             yield prev, start + turn
@@ -400,7 +450,7 @@ def run_bounds(al, ring_length):
         start = end
 
 
-def line_items(hops, cmap, closed):
+def line_items(hops, cmap, graph):
     """A line as items in order: ("run", master, [alongs], {stop k: along}, [chain per along]) and
     ("free", k, poly). A run is one way along its master: a line turning back at a station (the
     GWR's Gatwick trains at Redhill) is two runs."""
@@ -455,10 +505,107 @@ def line_items(hops, cmap, closed):
             res.append(it)
             continue
         _, m, al, st, ch = it
-        for s, e in run_bounds(al, closed.get(m)):
+        for s, e in run_bounds(al, partial(graph.point_at, m)):
             part = {k: [al[j] for j in v if s <= j <= e] for k, v in st.items()}
             res.append(("run", m, al[s:e + 1], {k: v for k, v in part.items() if v}, ch[s:e + 1]))
     return res
+
+
+def station_places(items, stations, closed):
+    """A station has one stop on a track: the mean of its lines' stops there. `stations`: each line's
+    station per stop. Returns {(line, run, stop): along}, {(line, run): (start, end)} and the
+    [(line, run)] whose stops the places put over MIN_RUN out of order. A run that starts or ends at a stop, or
+    whose first or last stop's place lies beyond its own end, starts or ends at that place; one that
+    passes a stop near its end keeps that end, or a short track would fold into the stop."""
+    own, at = {}, defaultdict(list)
+    for li, its in enumerate(items):
+        for r, it in enumerate(its):
+            if it[0] == "run":
+                for k, v in it[3].items():
+                    own[(li, r, k)] = float(np.mean(v))
+                    at[(it[1], stations[li][k])].append(own[(li, r, k)])
+    mean = {}
+    for (m, s), v in at.items():
+        off = np.array(v) - v[0]
+        if m in closed:
+            L = closed[m]
+            off = (off + L / 2) % L - L / 2  # the short way round
+        mean[(m, s)] = v[0] + float(off.mean())
+    places, ends, turned = {}, {}, []
+    for li, its in enumerate(items):
+        for r, it in enumerate(its):
+            if it[0] != "run":
+                continue
+            _, m, al, st, _ = it
+            a, b = al[0], al[-1]
+            ks = sorted(st)
+            ps = []
+            for k in ks:
+                p = mean[(m, stations[li][k])]
+                if m in closed:
+                    # the copy on the run's own side of the ring's closing point, or that point
+                    L = closed[m]
+                    p = min(max(p + L * round((own[(li, r, k)] - p) / L), 0.0), L)
+                places[(li, r, k)] = p
+                ps.append(p)
+            if ks:
+                d = 1 if b >= a else -1
+                if any((q - p) * d < -MIN_RUN for p, q in zip(ps, ps[1:])):
+                    turned.append((li, r))
+                # no track before the stop, or the track before has the stop too
+                first, last = (not 0 <= q < len(its) or its[q][0] != "run" or k in its[q][3] for q, k in ((r - 1, ks[0]), (r + 1, ks[-1])))
+                if first and abs(own[(li, r, ks[0])] - a) <= SNAP or (ps[0] - a) * d < 0:
+                    a = ps[0]
+                if last and abs(own[(li, r, ks[-1])] - b) <= SNAP or (b - ps[-1]) * d < 0:
+                    b = ps[-1]
+            ends[(li, r)] = (a, b)
+    return places, ends, turned
+
+
+def join_stops(pieces, stops, nodes):
+    """Where one corridor runs on as another, a station can still have a stop on each, one piece
+    apart: they are joined in `nodes` (a Union) at the piece's middle, and the pieces either side
+    take half its track each. Only where every track there runs the piece's way: at a corner two
+    tram routes stop on two tracks, and one stop would pull a route off its own. `stops`: per
+    line, {node: station}."""
+    at = defaultdict(set)
+    for sn in stops:
+        for n, s in sn.items():
+            at[n].add(s)
+    for P in pieces:
+        a, b = P["ends"]
+        if a == b or not at[a] & at[b]:
+            continue
+        way = {a: along_dir(P["poly"], False), b: along_dir(P["poly"], True)}
+        meet = [way[a] @ way[b]] + [along_dir(Q["poly"], i == 1) @ way[x] for Q in pieces if Q is not P for i, x in enumerate(Q["ends"]) if x in way]
+        if any(abs(c) < math.cos(PARALLEL) for c in meet):
+            continue
+        nodes.join(a, b)
+        n = nodes.find(a)
+        at[n] = at[a] | at[b]
+        half = {a: cut_line(P["poly"], 0.0, 0.5), b: cut_line(P["poly"], 0.5, 1.0)[::-1]}  # each from its end to the middle
+        for Q in pieces:
+            e = Q["ends"]
+            Q["ends"] = tuple(n if x in half else x for x in e)
+            if Q["ends"][0] == Q["ends"][1]:
+                continue
+            for i, x in enumerate(e):
+                if x not in half:
+                    continue
+                q = Q["poly"][::-1] if i else Q["poly"]  # from x
+                if along_dir(q, False) @ way[x] < 0:
+                    q = np.concatenate([half[x][::-1], q])
+                else:
+                    # it leaves beside this one, so it passes the middle: it starts there
+                    q = cut_line(q, min(length(half[x]) / max(length(q), 1e-9), 0.5), 1.0)
+                Q["poly"] = q[::-1] if i else q
+
+
+def cut_line(p, f0, f1):
+    """The polyline between two fractions of its length."""
+    cum = np.concatenate([[0.0], np.cumsum(np.hypot(*np.diff(p, axis=0).T))])
+    ds = np.concatenate([[f0 * cum[-1]], cum[(cum > f0 * cum[-1]) & (cum < f1 * cum[-1])], [f1 * cum[-1]]])
+    return np.stack([np.interp(ds, cum, p[:, 0]), np.interp(ds, cum, p[:, 1])], 1)
 
 
 def cluster(values):
@@ -477,6 +624,17 @@ def cluster(values):
         for v in members:
             of[v[2]] = g
     return pos, of
+
+
+def farther_stops(city, out_dir, net):
+    path = realconfig.farther_path(out_dir, city)
+    if not os.path.exists(path):
+        return set()
+    with open(path, encoding="utf-8") as f:
+        farther = json.load(f)
+    # Dropping other lines can renumber both lines and stations between passes.
+    return {(i, 0 if farther[key] == 0 else len(l["stops"]) - 1)
+            for i, l in enumerate(net["lines"]) if (key := realconfig.line_key(net, l)) in farther}
 
 
 def build(city, out_dir, avoid=None):
@@ -498,19 +656,19 @@ def build(city, out_dir, avoid=None):
     cmap, users = map_chains(graph, net, hops)
     lines = net["lines"]
     closed = {m: graph.len[m] for m in cmap if graph.ja[m] == graph.jb[m]}
-    items = [line_items(h, cmap, closed) for h in hops]
+    items = [line_items(h, cmap, graph) for h in hops]
 
     # cut points per master: run ends and stops
+    places, run_ends, turned = station_places(items, [l["stops"] for l in lines], closed)
+    for li, r in turned:
+        print(f"stops out of order on one track: {lines[li]['name']} (line {li}) run {r}")
     cuts = defaultdict(list)
-    for li, its in enumerate(items):
-        for r, it in enumerate(its):
-            if it[0] != "run":
-                continue
-            _, m, al, st, _ = it
-            cuts[m].append((al[0], False, (li, r, "a")))
-            cuts[m].append((al[-1], False, (li, r, "b")))
-            for s, v in st.items():
-                cuts[m].append((float(np.mean(v)), True, (li, r, s)))
+    for (li, r), (a, b) in run_ends.items():
+        _, m, _, st, _ = items[li][r]
+        cuts[m].append((a, False, (li, r, "a")))
+        cuts[m].append((b, False, (li, r, "b")))
+        for s in st:
+            cuts[m].append((places[(li, r, s)], True, (li, r, s)))
     cut_pos, cut_of = {}, {}
     for m, vals in cuts.items():
         cut_pos[m], cut_of[m] = cluster(vals)
@@ -540,7 +698,8 @@ def build(city, out_dir, avoid=None):
         for k in range(len(lines[li]["stops"])):
             if k not in stop_node[li]:
                 stop_node[li][k] = ("s", lines[li]["stops"][k])
-    # one station's stops by different lines on one corridor are one node
+    # one station's stops on one corridor (either side of a ring's closing point), or near each other
+    # on two, are one node
     by_station = defaultdict(list)
     for li, sn in enumerate(stop_node):
         for k, n in sn.items():
@@ -549,8 +708,12 @@ def build(city, out_dir, avoid=None):
     for ns in by_station.values():
         for i in range(len(ns)):
             for j in range(i + 1, len(ns)):
-                if np.hypot(*(ns[i][1] - ns[j][1])) <= 1.5 * SNAP:
+                if ns[i][0][1] == ns[j][0][1] or np.hypot(*(ns[i][1] - ns[j][1])) <= 1.5 * SNAP:
                     U.join(ns[i][0], ns[j][0])
+    # a line that ends at the station it started from has one node there, also where one end is off the mapped track
+    for l, sn in zip(lines, stop_node):
+        if l["stops"][0] == l["stops"][-1]:
+            U.join(sn[0], sn[len(l["stops"]) - 1])
     stop_node = [{k: U.find(n) for k, n in sn.items()} for sn in stop_node]
 
     # elementary segments per master
@@ -562,14 +725,19 @@ def build(city, out_dir, avoid=None):
         for i in range(lo, hi):
             seg_lines[(m, i)].add(li)
             a0, a1 = cut_pos[m][i], cut_pos[m][i + 1]
-            seg_chains[(m, i)][li].update(int(c) for c in chs[(al >= a0) & (al <= a1)])
+            on_seg = chs[(al >= a0) & (al <= a1)]
+            if not len(on_seg):
+                # track a run gained on the way to its stop's place has none of its samples: without
+                # a chain `apart` would give the line a pair of its own there
+                on_seg = chs[[np.argmin(np.abs(al - (a0 + a1) / 2))]]
+            seg_chains[(m, i)][li].update(int(c) for c in on_seg)
     segs = {}
     for (m, i), ls in seg_lines.items():
         a0, a1 = cut_pos[m][i], cut_pos[m][i + 1]
         if a1 - a0 < 1.0:
             continue
         segs[(m, i)] = {"ends": (U.find(("c", m, i)), U.find(("c", m, i + 1))), "lines": frozenset(ls),
-                        "poly": graph.line_of([(m, a0, a1)]), "kind": graph.fam[m], "tunnel": bool(graph.flags[m] & 4)}
+                        "poly": graph.line_of([(m, a0, a1)]), "kind": graph.fam[m]}
     free = []
     for li, its in enumerate(items):
         for it in its:
@@ -633,11 +801,14 @@ def build(city, out_dir, avoid=None):
         first, last = chain[0], chain[-1]
         ends = (segs[first[0]]["ends"][0 if first[1] == 1 else 1], segs[last[0]]["ends"][1 if last[1] == 1 else 0])
         pieces.append({"ends": ends, "lines": segs[sid]["lines"], "poly": np.concatenate(polys), "kind": segs[sid]["kind"],
-                       "tunnel": segs[sid]["tunnel"], "off": False, "chains": chains_of})
+                       "off": False, "chains": chains_of})
     free_of = {(f["line"], f["hop"]): fi for fi, f in enumerate(free)}
     for fi, f in enumerate(free):
         piece_of[("f", fi)] = (len(pieces), 1)
         pieces.append({"ends": f["ends"], "lines": f["lines"], "poly": f["poly"], "kind": f["kind"], "off": True})
+    join_stops(pieces, [{n: lines[li]["stops"][k] for k, n in sn.items()} for li, sn in enumerate(stop_node)], U)
+    stop_node = [{k: U.find(n) for k, n in sn.items()} for sn in stop_node]
+    station = set(n for sn in stop_node for n in sn.values())
 
     # each line's path over pieces, and its stops as nodes
     paths = []
@@ -689,8 +860,11 @@ def build(city, out_dir, avoid=None):
             d0, d1 = max(d - 5, 0), min(d + 5, L)
             hd = math.atan2(np.interp(d1, cum, line[:, 1]) - np.interp(d0, cum, line[:, 1]), np.interp(d1, cum, line[:, 0]) - np.interp(d0, cum, line[:, 0]))
             cs, cw = set(), set()
-            for j in alltree.query_ball_point(q, WIDE):
-                if graph.fam[allc[j]] == P["kind"] and bool(graph.flags[allc[j]] & 4) == P["tunnel"] and parallel(allh[j], hd):
+            js = [j for j in alltree.query_ball_point(q, WIDE) if graph.fam[allc[j]] == P["kind"] and parallel(allh[j], hd)]
+            # in tunnel or not is the nearest track's: a piece can run through a portal
+            own = min(js, key=lambda j: math.hypot(*(allp[j] - q)), default=None)
+            for j in js:
+                if graph.flags[allc[j]] & 4 == graph.flags[allc[own]] & 4:
                     cw.add(int(allc[j]))
                     if math.hypot(*(allp[j] - q)) <= NEAR:
                         cs.add(int(allc[j]))
@@ -741,9 +915,13 @@ def build(city, out_dir, avoid=None):
     def load(pid, ls):
         return sum(tph[li] * s_of[(pid, li)] for li in ls) / 3600
 
-    def pack_load(pid):
+    def main_line(pid):
+        """Only main-line trains run here (high-speed lines are of kind commuter too)."""
         ls = pieces[pid]["lines"]
-        return PACK_LOAD_RAIL if ls and all(lines[li].get("kind") == "commuter" for li in ls) else PACK_LOAD
+        return bool(ls) and all(lines[li].get("kind") == "commuter" for li in ls)
+
+    def pack_load(pid):
+        return PACK_LOAD_RAIL if main_line(pid) else PACK_LOAD
 
     def units(pid, ls):
         """A route's patterns that stop alike here (the A's two branches) keep to one pair."""
@@ -753,15 +931,21 @@ def build(city, out_dir, avoid=None):
                 tuple(passes(pid, li, n) for n in pieces[pid]["ends"]))].append(li)
         return sorted(by.values(), key=lambda g: (-load(pid, g), g))
 
-    def track_bucket(li):
-        """Three non-mixing track buckets: tram (2, separate track family in the sim), light rail (1), rail/metro (0)."""
-        k = lines[li].get("kind")
-        return 2 if k == "tram" else (1 if k == "light_rail" else 0)
+    raised_kinds = {"monorail", "maglev"}
 
-    def apart(P, ls):
+    def track_bucket(li):
+        k = lines[li].get("kind")
+        return k if k in raised_kinds or k in ("tram", "light_rail") else "rail"
+
+    def apart(pid):
         """Sets of the piece's lines that never run on one graph chain: OSM shows them on tracks of
-        their own, however close (Victoria and Piccadilly at Finsbury Park). Trams and light rail
-        never share with other kinds, even where the router laid them on one chain (the DLR beside c2c)."""
+        their own, however close (Victoria and Piccadilly at Finsbury Park). Different buckets count
+        separately even where the router laid them on one chain (the DLR beside c2c). One operator's
+        main lines are one set: OSM draws a double track as two chains, and which of them the router
+        took says nothing. Networks made from OSM name no operator, so there all main lines are one."""
+        P, ls = pieces[pid], pieces[pid]["lines"]
+        if main_line(pid) and len({lines[li].get("operator") for li in ls}) == 1:
+            return 1
         u = Union()
         by_chain = {}
         for li in ls:
@@ -808,30 +992,32 @@ def build(city, out_dir, avoid=None):
     # pairs: lines packed into double tracks by load, as many as the trains need and OSM's tracks
     # within WIDE allow; where some lines pass a station others stop at (and OSM shows 3 or more
     # tracks within NEAR), the passing lines (express) and the stopping ones (local) apart
-    def fresh_split(pid, P, ls):
-        """The piece's lines packed into pairs (role, lines) within its cap. Tram lines always get pairs
-        of their own so no edge or station mixes tram and rail track families."""
-        trams = [li for li in ls if track_bucket(li) == 2]
-        rest = [li for li in ls if track_bucket(li) != 2]
-        if trams and rest:
-            cap_t = max(1, min(P["cap"] - 1, round(P["cap"] * len(trams) / len(ls))))
-            cap_r = max(1, P["cap"] - cap_t)
-            return [("", b) for b in pack(pid, trams, cap_t)] + fresh_split(pid, {**P, "cap": cap_r, "split": P["split"] and cap_r >= 2 and 0 < sum(li in P["ex"] for li in rest) < len(rest)}, rest)
-        if P["split"]:
-            exb = pack(pid, [li for li in ls if li in P["ex"]], P["cap"] - 1)
-            lob = pack(pid, [li for li in ls if li not in P["ex"]], P["cap"] - len(exb))
-            return [("express", b) for b in exb] + [("local", b) for b in lob]
+    def fresh_split(pid, P, families):
+        """Reserve a pair for each remaining family. Rail comes last to keep its express and light rail splits."""
+        cap, remaining = P["cap"], len(P["lines"])
+        pairs = []
+        for i, group in enumerate(families[:-1], 1):
+            left = len(families) - i
+            share = max(1, min(cap - left, round(cap * len(group) / remaining)))
+            pairs.extend(("", b) for b in pack(pid, group, share))
+            cap -= share
+            remaining -= len(group)
+        ls = families[-1] if families else P["lines"]
+        if P["split"] and cap >= 2 and 0 < sum(li in P["ex"] for li in ls) < len(ls):
+            exb = pack(pid, [li for li in ls if li in P["ex"]], cap - 1)
+            lob = pack(pid, [li for li in ls if li not in P["ex"]], cap - len(exb))
+            return pairs + [("express", b) for b in exb] + [("local", b) for b in lob]
         else:
-            lt = [li for li in ls if track_bucket(li) == 1]
-            if 0 < len(lt) < len(ls) and P["cap"] >= 2:
-                lb = pack(pid, lt, P["cap"] - 1)
-                bins = lb + pack(pid, [li for li in ls if li not in lt], P["cap"] - len(lb))
+            lt = [li for li in ls if track_bucket(li) == "light_rail"]
+            if 0 < len(lt) < len(ls) and cap >= 2:
+                lb = pack(pid, lt, cap - 1)
+                bins = lb + pack(pid, [li for li in ls if li not in lt], cap - len(lb))
             else:
-                bins = pack(pid, ls, P["cap"])
+                bins = pack(pid, ls, cap)
             if len(bins) == 1 and P["want"] and P["tracks"] >= 3:
                 # past WANT_LOAD on one pair: two, split about evenly
                 bins = pack(pid, ls, 2, P["load1"] / 2)
-            return [("", b) for b in bins]
+            return pairs + [("", b) for b in bins]
 
     for pid, P in enumerate(pieces):
         ls = [li for li in P["lines"] if li in on[pid]]
@@ -845,19 +1031,25 @@ def build(city, out_dir, avoid=None):
         P["skip"] = skip
         P["load1"] = load(pid, ls)
         P["want"] = (skip or P["load1"] > WANT_LOAD) and len(ls) >= 2 and not P["off"]
-        fam_min = len({track_bucket(li) == 2 for li in ls}) if ls else 1
-        P["cap"] = max(fam_min, 1 if P["off"] or len(ls) < 2 else max(1, (max(P["tracks"], P["tracks_wide"]) + 1) // 2, apart(P, ls)))
+        by_family = defaultdict(list)
+        for li in ls:
+            bucket = track_bucket(li)
+            by_family["rail" if bucket == "light_rail" else bucket].append(li)
+        families = [by_family[k] for k in sorted(by_family, key=lambda k: k == "rail")]
+        fam_min = len(families)
+        P["cap"] = max(fam_min, 1 if P["off"] or len(ls) < 2 else max(1, (max(P["tracks"], P["tracks_wide"]) + 1) // 2, apart(pid)))
         P["ex"] = {li for li in ls if any(passes(pid, li, n) for n in P["ends"])}
         P["split"] = skip and P["tracks"] >= 3 and P["cap"] >= 2 and 0 < len(P["ex"]) < len(ls) and not P["off"]
-        P["fresh"] = fresh_split(pid, P, ls)
-        if not P["off"] and any(load(pid, b) > APART_LOAD and len(units(pid, b)) > 1 for _, b in P["fresh"]):
+        P["fresh"] = fresh_split(pid, P, families)
+        full = APART_LOAD_RAIL if main_line(pid) else APART_LOAD
+        if not P["off"] and any(load(pid, b) > full and len(units(pid, b)) > 1 for _, b in P["fresh"]):
             # lines of different routes, or between different stations, loading a pair past anything
             # real service does run on tracks of their own, though the router laid them on one chain
             # or OSM's count missed theirs (Victoria and Piccadilly at Finsbury Park, the Northern's
             # two branches at Euston, Tokyo station's platforms lying wider than WIDE)
             P["cap"] = max(P["cap"], len(units(pid, ls)))
             P["apart"] = True
-            P["fresh"] = fresh_split(pid, P, ls)
+            P["fresh"] = fresh_split(pid, P, families)
 
     def neighbours(pid, li):
         path = paths[li][0]
@@ -1055,18 +1247,21 @@ def build(city, out_dir, avoid=None):
     trunks = trunk_table(city, pieces, lines)
     stats["trunks"] = trunks
     doc = {"city": city, "stats": stats, "pieces": out_pieces, "nodes": out_nodes, "lines": out_lines}
-    doc["model"] = track_model(doc, [P["poly"] for P in pieces], net)
+    doc["model"] = track_model(doc, [P["poly"] for P in pieces], net, farther_stops(city, out_dir, net))
     stats["model"] = doc["model"]["stats"]
     # T-1773: each node and stretch of edge on its real level from OSM's layer, tunnel and bridge tags
     on_tram = set()
-    on_other = set()
+    raised = set()
     for li, ml in enumerate(doc["model"]["lines"]):
         if ml is None:
             continue
-        dst = on_tram if lines[li].get("kind") == "tram" else on_other
-        for v in ml["path"]:
-            dst.add(v >> 1)
-    stats["levels"] = assign_levels(doc["model"], graph, tram_edges=frozenset(on_tram - on_other))
+        bucket = track_bucket(li)
+        if bucket == "tram":
+            on_tram.update(v >> 1 for v in ml["path"])
+        elif bucket in raised_kinds:
+            raised.update(v >> 1 for v in ml["path"])
+    stats["levels"] = assign_levels(doc["model"], graph, tram_edges=on_tram, raised=raised)
+    print_moved_ends(doc["model"])
     os.makedirs(out_dir, exist_ok=True)
     p = os.path.join(out_dir, f"{city}_real_corridors.json")
     with open(p, "w") as f:
@@ -1076,6 +1271,26 @@ def build(city, out_dir, avoid=None):
         print(t)
     print(f"-> {p}")
     picture(city, o, pieces, lines, os.path.join(out_dir, f"{city}_corridors.png"))
+
+
+# a line end moved out by more than this is flagged
+FAR_END_M = 100.0
+
+
+def print_moved_ends(model):
+    """Each line end `track_model` ran on past its stop, to look at: on the surface it may stand in water, which the
+    pipeline doesn't know, and one over FAR_END_M is far from its real stop."""
+    from shapely.geometry import LineString
+    from shapely.strtree import STRtree
+    nodes, edges = model["nodes"], model["edges"]
+    geoms = [LineString(edge_line(model, e)) for e in edges]
+    tree = STRtree(geoms)
+    for end in model["moved_ends"]:
+        crossed = any(not {edges[j]["a"], edges[j]["b"]} & set(end["nodes"]) and geoms[j].intersects(new)
+                      for new in [LineString([end["from"], nodes[end["nodes"][0]]["xy"]])] for j in tree.query(new))
+        n = nodes[end["nodes"][0]]
+        print(f"  {'FAR ' if end['m'] > FAR_END_M else ''}end moved out: {n['station']['name']} {end['m']:.0f} m, "
+              f"{len(end['nodes'])} platform tracks, {'on the surface' if n['level'] == 0 else 'level %d' % n['level']}{', across other track' if crossed else ''}")
 
 
 # Pieces the graph cannot tell apart, split by hand (T-1305 stage 2): stacked lines both in tunnel
@@ -1216,15 +1431,3 @@ def picture(city, o, pieces, lines, path):
     fig.tight_layout()
     fig.savefig(path)
     print(f"-> {path}")
-
-
-def main():
-    ap = argparse.ArgumentParser()
-    ap.add_argument("city")
-    ap.add_argument("--out", default=realnet.OUT)
-    a = ap.parse_args()
-    build(a.city, a.out)
-
-
-if __name__ == "__main__":
-    main()

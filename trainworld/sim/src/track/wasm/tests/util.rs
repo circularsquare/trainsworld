@@ -1,17 +1,51 @@
 //! T-5490: helpers the track tests share: the api a test starts from, the route tool's ends, and lookups by place.
 
 use super::stations::{TEMPLATE_OUTER, TEMPLATE_SIDE, TEMPLATE_SINGLE};
+use super::crossovers::EditKind;
 use super::TrackApi;
 use crate::track::bus::HandAt;
 use crate::track::ends::LaidEnds;
 use crate::track::world::Op;
-use crate::track::net::{EdgeData, Network, SavedStops};
+use crate::track::net::{At, EdgeData, Network, SavedStops};
 use crate::track::params::SLOTS;
 use crate::track::runs::ones_of;
 use crate::track::timing::PROFILE_VARS;
 
 #[path = "scenes.rs"]
 pub(crate) mod scenes;
+
+/// The place (`Circuit::nth`) of stop `(run, index)` of line `l`.
+#[track_caller]
+pub(crate) fn place_of(a: &TrackApi, l: u32, run: u32, index: u32) -> u32 {
+    a.w.net.circuit(l).number(At::Stop(run as usize, index as usize)).unwrap() as u32
+}
+
+/// The place of line `l`'s waypoint `k` in running order.
+#[track_caller]
+pub(crate) fn via_at(a: &TrackApi, l: u32, k: usize) -> u32 {
+    a.w.net.circuit(l).number(At::Via(k)).unwrap() as u32
+}
+
+/// A click that puts a waypoint on line `l` at (x, 0), on the track in `slot`, next to place `by` where given.
+pub(crate) fn click_via(a: &mut TrackApi, l: u32, slot: u32, x: f64, by: Option<u32>) -> u32 {
+    let e = edge_at(a, x);
+    let at = a.w.net.project(e, x, 0.0).0 / a.w.net.edge_len[e as usize];
+    let r = a.put_via(l, e, slot, at, None, by, false);
+    a.settle_owed();
+    r
+}
+
+/// Line `l` runs, and its waypoints are on the track in the slots and within 1 m of the x's of `want`, in any order.
+#[track_caller]
+pub(crate) fn runs_with_vias_at(a: &TrackApi, l: u32, want: &[(u32, f64)], what: &str) {
+    let net = &a.w.net;
+    let seen: Vec<(u32, f64)> = net.line_vias(l).iter().map(|v| {
+        (net.edge_recs[v.piece as usize].slot_of(v.key).expect("its track") as u32, net.via_xy(v).0)
+    }).collect();
+    let stays = |w: &(u32, f64)| seen.iter().any(|s| s.0 == w.0 && (s.1 - w.1).abs() < 1.0);
+    assert!(!a.line_broken(l) && a.runs_join(l), "{what}: stopped, waypoints {seen:?}, {}", a.issues());
+    assert!(seen.len() == want.len() && want.iter().all(stays), "{what}: waypoints at {seen:?}, not {want:?}");
+}
 
 /// Older saves held the original single two-way only until its planned neighbour was built.
 pub(crate) fn legacy_held_single(a: &mut TrackApi, e: u32) {
@@ -20,6 +54,32 @@ pub(crate) fn legacy_held_single(a: &mut TrackApi, e: u32) {
     d.tracks.set_slot_way(old, 0, a.w.net.right_hand);
     d.tracks.recs_mut()[old].held = true;
     a.w.apply(lay_piece(&a.w.net, e, d)).unwrap();
+}
+
+impl TrackApi {
+    /// `set_line_with_trains` for a test about how long a line stands: `times` are the seconds at a stop and where it turns
+    /// back, in place of its type's (`Network::stands`). They stay with the line's id.
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn set_line_timed(&mut self, id: u32, stops: &[u32], high: u32, medium: u32, low: u32, times: (f32, f32), cars: u8, colour: u32, name: String) -> u32 {
+        self.w.net.set_odd_stands(id, times);
+        self.set_line_with_trains(id, stops, high, medium, low, cars, colour, name)
+    }
+}
+
+/// Sets ways, as (piece, slot, way), on those pieces alone. `set_tracks_way` carries each on past the crossovers at a
+/// terminal, which leaves no stretch between two terminals to set by itself.
+#[track_caller]
+pub(crate) fn set_ways_here(a: &mut TrackApi, set: &[(u32, u8, u8)]) {
+    let mut pieces: Vec<(u32, EdgeData)> = vec![];
+    for &(e, slot, way) in set {
+        let k = pieces.iter().position(|x| x.0 == e).unwrap_or_else(|| {
+            pieces.push((e, a.w.net.edge_data(e).unwrap()));
+            pieces.len() - 1
+        });
+        pieces[k].1.tracks.set_slot_way(slot as usize, way, a.w.net.right_hand);
+    }
+    let op = Op::Batch(pieces.into_iter().map(|(id, d)| Op::Edge { id, data: Some(d) }).collect());
+    assert_eq!(a.run_way_plan(Ok(op)), 0, "{}", a.issues());
 }
 
 #[track_caller]
@@ -47,11 +107,11 @@ pub(crate) fn lay_piece(net: &Network, id: u32, data: EdgeData) -> Op {
 pub(crate) fn store_stand_in(a: &mut TrackApi, l: u32, serves: u32, stand_in: u32) {
     let mut d = a.w.net.line_data(l).expect("line data");
     let k = d.stops.iter().position(|&s| s == serves).expect("serves in stops");
-    let r = (0..2).find(|&r| !d.runs[r].iter().any(|s| s.serves == serves)).expect("a run missing serves");
-    let pos = d.runs[r].iter().position(|s| {
+    let r = (0..2).find(|&r| !d.circuit.runs()[r].iter().any(|s| s.serves == serves)).expect("a run missing serves");
+    let pos = d.circuit.runs()[r].iter().position(|s| {
         d.stops.iter().position(|&x| x == s.serves).is_some_and(|i| if r == 0 { i > k } else { i < k })
-    }).unwrap_or(d.runs[r].len());
-    d.runs[r].insert(pos, crate::track::runs::RunStop { serves, ..crate::track::runs::RunStop::auto(stand_in) });
+    }).unwrap_or(d.circuit.runs()[r].len());
+    d.circuit.update_runs(&a.w.net, |runs| runs[r].insert(pos, crate::track::runs::RunStop { serves, ..crate::track::runs::RunStop::auto(stand_in) }));
     assert!(crate::track::net::CycleInput::on_track(&a.w.net, l, &mut d, crate::track::net::View::Planned), "route with stored stand-in");
     a.w.apply(Op::Line { id: l, data: Some(d) }).unwrap();
     a.settle_owed();
@@ -60,6 +120,16 @@ pub(crate) fn store_stand_in(a: &mut TrackApi, l: u32, serves: u32, stand_in: u3
 /// Only for an older save's shape or a break a rule check must catch, never for track the player's tools can lay.
 pub(crate) fn from_old_save(id: u32, data: EdgeData) -> Op {
     Op::Edge { id, data: Some(data) }
+}
+
+/// Lays the one ramp of piece `e` from `s0` to `s1` whatever it crosses, as an older save or imported track can have it: a
+/// drawing's ramp keeps clear.
+#[track_caller]
+pub(crate) fn lay_ramp_at(a: &mut TrackApi, e: u32, s0: f64, s1: f64) {
+    let mut d = a.w.net.edge_data(e).unwrap();
+    assert_eq!(d.ramps.len(), 1, "piece {e}");
+    d.ramps[0] = crate::track::heights::LaidRamp::new(s0, s1, d.ramps[0].to);
+    a.w.apply_and_derive_trial(from_old_save(e, d)).unwrap();
 }
 
 pub(crate) fn mid_of(a: &TrackApi, e: u32) -> (f64, f64) {
@@ -154,6 +224,12 @@ pub(crate) fn ends(a: [f64; 5], b: [f64; 5]) -> Vec<f64> {
     a.iter().chain(b.iter()).copied().collect()
 }
 
+#[track_caller]
+pub(crate) fn place(a: &mut TrackApi, x: f64, y: f64, len: u16, name: &str) -> u32 {
+    assert_eq!(a.add_station_as(3, edge_at(a, x), x, 0.0, len, name.into(), scenes::TEMPLATE_SIDE, 2, x, y), 0, "{name}: {}", a.issues());
+    a.last_stations()[0]
+}
+
 /// The piece of 2+ tracks under (x, 0).
 pub(crate) fn edge_at(a: &TrackApi, x: f64) -> u32 {
     let n = &a.w.net;
@@ -187,10 +263,79 @@ pub(crate) fn tool_station(a: &mut TrackApi, n: u32, platform: u16, name: &str) 
     a.last_stations()[0]
 }
 
-/// Click the platform line `l`'s way out ends at, which sets it there.
+/// Turn every line's trains back on two platforms at its ends at Terminals, as clicking the second one there does, which
+/// lays the crossovers it lacks. Where they don't fit the list stays, as an old save can hold one.
+pub(crate) fn light_all_ends(a: &mut TrackApi) {
+    let Some(op) = crate::track::tests::light_op(&a.w.net) else { return };
+    for op in if let Op::Batch(ops) = op { ops } else { vec![op] } {
+        let Op::Line { id, data: Some(d) } = &op else { unreachable!() };
+        match a.commit_line(*id, d.clone(), vec![], EditKind::Light, false) {
+            Ok(0) => {}
+            Err(super::platforms::PlatReach::NoRoom { .. }) => assert_eq!(a.run(op), 0, "{}", a.issues()),
+            other => panic!("{other:?}: {}", a.issues()),
+        }
+    }
+}
+
+/// `light_all_ends` with no crossover laid for the platforms, as an old save can hold them.
+pub(crate) fn light_all_ends_bare(a: &mut TrackApi) {
+    let op = crate::track::tests::light_op(&a.w.net).expect("an end with one platform");
+    assert_eq!(a.run(op), 0, "{}", a.issues());
+}
+
+/// Buy station `n` in world `w` a Terminal and turn its lines' trains back on two platforms, with the crossovers they need,
+/// or sell it: one undoable edit, already built.
+pub(crate) fn set_terminal(w: &mut crate::track::world::TrackWorld, n: u32, on: bool) {
+    use crate::track::upgrades::TERMINAL;
+    let mut d = w.net.station_data(n).unwrap();
+    d.upgrades = if on { d.upgrades | TERMINAL } else { d.upgrades & !TERMINAL };
+    let mut ops = vec![Op::Station { node: n, data: Some(d) }];
+    let empty = crate::track::world::TrackWorld::new(Network::new(0.0, 0.0, true));
+    let mut a = TrackApi::of_world(std::mem::replace(w, empty));
+    let inv = a.w.sketch(ops[0].clone(), false).unwrap();
+    ops.extend(crate::track::tests::light_op(&a.w.net));
+    a.w.unsketch(inv);
+    ops.extend(a.plan_terminal_turns_ops(&ops, &[n], on).0);
+    *w = a.into_world();
+    w.apply(Op::Batch(ops)).unwrap();
+}
+
+/// Click off the other lit platforms where line `l`'s way out ends, which leaves the one it arrives at.
 pub(crate) fn set_end(a: &mut TrackApi, l: u32) {
     let end = *a.w.net.line_runs(l)[0].last().unwrap();
-    assert_eq!(a.platform_stop(l, end.node, end.side as u32, end.place.unwrap() as u32), 0, "{}", a.issues());
+    for p in (0..16).filter(|&p| end.lights(p) && Some(p) != end.place) {
+        assert_eq!(a.platform_stop(l, end.node, end.side as u32, p as u32), 0, "{}", a.issues());
+    }
+}
+
+/// A running three-row bus in a five-slot game, with its lanes still planned.
+pub(crate) fn planned_brt(a: &mut TrackApi) -> u32 {
+    let pop = [30_000.0f32, 30_000.0, 50.0];
+    let jobs = [20_000.0f32, 20_000.0, 5.0];
+    assert!(a.add_pack_streets(2000.0, -1000.0, -1000.0, 3, 1, &pop, &jobs, &[0, 1, 2], &[0, 1, 2], &[0, 0, 0], &[], &[1, 1, 1], 0.0, 0.0) >= 0);
+    let mut bus = |y| {
+        let l = a.new_line_id();
+        assert_eq!(a.set_bus_line(l, &[0.0, y, 1.0, 6000.0, y, 1.0], 480, 600, 1200, 0, "B".into()), 0, "{}", a.issues());
+        assert_eq!(a.construct_line(l), 0, "{}", a.issues());
+        l
+    };
+    let (three, five) = (bus(500.0), bus(800.0));
+    assert_eq!(a.set_line_periods(five, 5), 0);
+    assert_eq!(a.set_line_periods(three, 3), 0);
+    assert_eq!(a.set_line_weekend_share(three, 50), 0);
+    assert_eq!(a.set_bus_brt(three, true), 0);
+    a.settle_owed();
+    assert!(a.bus_brt_bp(three) && a.line_running(three));
+    // A save can hold different settled rates within one row.
+    let rates = &mut a.w.net.line_tph[three as usize];
+    assert!(rates[0] > 0.0);
+    rates[1] = rates[0] * 0.5;
+    rates[2] = rates[0] * 0.75;
+    let n = &a.w.net;
+    let extra = n.extra_of(n.line_tph[three as usize]);
+    assert_ne!(n.line_x[three as usize].tph, extra);
+    assert_eq!(n.line_data(three).unwrap().x.tph, extra);
+    three
 }
 
 /// T-6267: a line of three rows in a game of three at the default hours, built and run.
@@ -202,7 +347,7 @@ pub(crate) fn three_row_line() -> (TrackApi, u32) {
     let s0 = tool_station(&mut a, n0, 200, "West");
     let s1 = tool_station(&mut a, n1, 200, "East");
     let id = a.new_line_id();
-    assert_eq!(a.set_line_with_trains(id, &[s0, s1], 4, 3, 1, 30.0, 180.0, 0, 0xd7263d, "Line".into()), 0);
+    assert_eq!(a.set_line_with_trains(id, &[s0, s1], 4, 3, 1, 0, 0xd7263d, "Line".into()), 0);
     assert_eq!(a.construct_all(), 0);
     assert_eq!(a.line_period_count(id), 3);
     (a, id)
@@ -225,6 +370,46 @@ pub(crate) fn node_near(a: &TrackApi, x: f64, y: f64) -> u32 {
     let n = &a.w.net;
     let d = |k: u32| (n.node_x[k as usize] - x).hypot(n.node_y[k as usize] - y);
     (0..n.node_count() as u32).filter(|&k| n.node_ok(k)).min_by(|&p, &q| d(p).total_cmp(&d(q))).unwrap()
+}
+
+/// R11 with no exceptions: each place more than `SHARED_NODE_CLEAR` from a node two pieces share where their center lines
+/// and rails cross less than a level apart, one of them not on one level, and `net.crossings` doesn't have it.
+pub(crate) fn unlisted_crossings(net: &Network) -> Vec<String> {
+    use crate::track::{cross, frame, geom, net::CrossKind, params::SHARED_NODE_CLEAR};
+    let mut out = vec![];
+    for e in (0..net.edge_count() as u32).filter(|&e| net.edge_ok(e)) {
+        for f in net.grid.near(net.edge_pieces(e)).into_iter().filter(|&f| f > e && net.edge_ok(f)) {
+            let moved = cross::same_copy(net.edge_pieces(e), net.edge_pieces(f));
+            let mut hits = vec![];
+            cross::intersect_alignments(net.edge_pieces(e), moved.as_deref().unwrap_or(net.edge_pieces(f)), false, &mut hits);
+            let shared: Vec<u32> = net.piece_nodes(e).filter(|&n| net.piece_nodes(f).any(|m| m == n)).collect();
+            let far = |x: f64, y: f64| shared.iter().all(|&n| frame::wrap_dx(net.node_x[n as usize] - x).hypot(net.node_y[n as usize] - y) > SHARED_NODE_CLEAR * net.k_at(y));
+            let kind = |s: f64, t: f64| CrossKind::at(net.edge_vert(e), s, net.edge_vert(f), t);
+            let mut centers = hits.clone();
+            hits.retain(|&(s, t, _)| {
+                let (x, y, _) = geom::pos_at(net.edge_pieces(e), s);
+                far(x, y) && kind(s, t).is_some() && !net.crossings.iter().any(|c| (c.e1, c.e2) == (e, f) && (c.s1 - s).abs() < 1.0)
+            });
+            if hits.is_empty() {
+                continue;
+            }
+            // Each rail crossing belongs to the nearest one of the center lines.
+            centers.sort_by(|a, b| a.0.total_cmp(&b.0));
+            let rails: Vec<_> = net.rail_hits(e, f).into_iter().filter(|r| far(r.3, r.4))
+                .map(|r| (r, centers.iter().map(|c| c.0).min_by(|a, b| (a - r.0).abs().total_cmp(&(b - r.0).abs())).unwrap())).collect();
+            for (s, t, _) in hits {
+                let mine: Vec<_> = rails.iter().filter(|r| r.1 == s).map(|r| (r.0.0, r.0.1)).collect();
+                for (s, t) in mine.iter().copied().chain((!mine.is_empty()).then_some((s, t))) {
+                    if matches!(kind(s, t), Some(CrossKind::Bad)) {
+                        let (x, y, _) = geom::pos_at(net.edge_pieces(e), s);
+                        let apart = (geom::height_at(net.edge_vert(e), s) - geom::height_at(net.edge_vert(f), t)).abs();
+                        out.push(format!("pieces {e} and {f} cross {apart:.2} m apart at ({x:.1}, {y:.1}), nodes {shared:?}"));
+                    }
+                }
+            }
+        }
+    }
+    out
 }
 
 /// Every live piece.
@@ -250,7 +435,7 @@ pub(crate) fn stand_in_of(net: &Network, l: u32) -> Vec<(u32, u32)> {
 /// Line `l`'s platform picks: `(node, side, place)` where it stops at one of 2 or more platforms on that side, the
 /// first for each node and side.
 pub(crate) fn plat_of(net: &Network, l: u32) -> Vec<(u32, u8, u8)> {
-    net.runs_plats(net.line_runs(l), false)
+    net.line_places(l as usize, false)
 }
 
 /// Line `l`'s one-way stops: `(station, side)` for each station a player can make one-way that only one run stops at.
@@ -266,9 +451,20 @@ pub(crate) fn strip_lrs1(bytes: &[u8]) -> Vec<u8> {
     }
 }
 
+/// A save of `a` as an older build wrote it, with `list` for line `l`'s way back.
+pub(crate) fn save_with_back_list(a: &mut TrackApi, l: u32, list: &[u32]) -> Vec<u8> {
+    assert!(a.w.net.load_table.lines.is_empty(), "premise: loaded");
+    let net = &a.w.net;
+    let mut rows: Vec<_> = (0..net.line_count() as u32).map(|k| if net.line_ok(k) { saved_row(net, k) } else { Default::default() }).collect();
+    rows[l as usize].back = Some(list.to_vec());
+    a.w.net.load_table.lines = rows;
+    let bytes = a.save();
+    a.w.net.load_table.lines.clear();
+    bytes
+}
 /// Line `l`'s pre-LRS1 `SavedStops` row, derived from its runs.
 pub(crate) fn saved_row(net: &Network, l: u32) -> SavedStops {
-    SavedStops { ones: ones_at(net, l), picks: stand_in_of(net, l), plats: plat_of(net, l) }
+    SavedStops { ones: ones_at(net, l), picks: stand_in_of(net, l), plats: plat_of(net, l), back: net.line_back[l as usize].as_ref().map(|_| net.back_rows(l)) }
 }
 
 /// Distance from `p` to segment `a`-`b` in the same coordinates.
@@ -295,27 +491,41 @@ fn fnv1a_update(mut h: u64, bytes: &[u8]) -> u64 {
     h
 }
 
-fn save_size_dir() -> std::path::PathBuf {
+fn artifacts_dir() -> std::path::PathBuf {
     let manifest = std::path::Path::new(env!("CARGO_MANIFEST_DIR"));
     for anc in manifest.ancestors() {
         let dir = anc.join("artifacts").join("trainworld");
         if dir.is_dir() {
-            return dir.join("save-size");
+            return dir;
         }
     }
-    manifest.join("..").join("..").join("artifacts").join("trainworld").join("save-size")
+    manifest.join("..").join("..").join("artifacts").join("trainworld")
 }
 
-fn nyc_save_path() -> std::path::PathBuf {
-    std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("..").join("T-007-real-nyc.save")
+/// Remote runs lack the untracked saves. The local follow-up selects every caller by test name.
+pub(crate) fn kept_save(file: &str) -> Option<std::path::PathBuf> {
+    let thread = std::thread::current();
+    let name = thread.name().expect("load the save before starting an unnamed thread");
+    assert!(name == "main" || name.contains("kept_save"), "include kept_save in the test name: {name}");
+    let dir = artifacts_dir().join("saves");
+    if !dir.is_dir() {
+        assert!(std::env::var_os("TW_NEED_SAVES").is_none(), "missing save folder {}", dir.display());
+        eprintln!("skipped: no artifacts/trainworld/saves");
+        return None;
+    }
+    let path = dir.join(file);
+    assert!(path.is_file(), "no save at {}", path.display());
+    Some(path)
 }
 
 fn util_rs_path() -> std::path::PathBuf {
     std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("src").join("track").join("wasm").join("tests").join("util.rs")
 }
 
-fn copied_city_hash() -> String {
-    let nyc = std::fs::read(nyc_save_path()).expect("read T-007-real-nyc.save");
+const NYC_SAVE: &str = "T-007-real-nyc.save";
+
+fn copied_city_hash(nyc: &std::path::Path) -> String {
+    let nyc = std::fs::read(nyc).expect("read T-007-real-nyc.save");
     let util = std::fs::read(util_rs_path()).expect("read util.rs");
     let mut h = 0xcbf29ce484222325u64;
     h = fnv1a_update(h, &nyc);
@@ -325,8 +535,9 @@ fn copied_city_hash() -> String {
 }
 
 /// Cache path for the `copies`-sized NYC fixture under `artifacts/trainworld/save-size/`.
-pub(crate) fn copied_city_path(copies: usize) -> std::path::PathBuf {
-    save_size_dir().join(format!("nyc-x{copies}-{}.save", copied_city_hash()))
+pub(crate) fn copied_city_path(copies: usize) -> Option<std::path::PathBuf> {
+    let nyc = kept_save(NYC_SAVE)?;
+    Some(artifacts_dir().join("save-size").join(format!("nyc-x{copies}-{}.save", copied_city_hash(&nyc))))
 }
 
 fn enrich_nyc(a: &mut TrackApi) {
@@ -414,7 +625,7 @@ fn enrich_nyc(a: &mut TrackApi) {
         assert_eq!(a.add_station_as(2, e3, x0 + 1000.0, y, 200, format!("BrkB {i}"), TEMPLATE_SIDE, 2, x0 + 1000.0, y), 0, "brk stB {i}: {}", a.issues());
         let sb = a.last_stations()[0];
         let lid = a.new_line_id();
-        assert_eq!(a.set_line_with_trains(lid, &[sa, sb], 2, 2, 1, 20.0, 120.0, 4, 0xcc3333, format!("Broken {i}")), 0, "brk line {i}: {}", a.issues());
+        assert_eq!(a.set_line_with_trains(lid, &[sa, sb], 2, 2, 1, 4, 0xcc3333, format!("Broken {i}")), 0, "brk line {i}: {}", a.issues());
         assert_eq!(a.delete_edge(mid), 0, "delete mid {i}: {}", a.issues());
         assert!(a.w.net.line_broken[lid as usize], "line {lid} should be broken");
     }
@@ -471,7 +682,7 @@ fn enrich_nyc(a: &mut TrackApi) {
         let y = by + i as f64 * 250.0;
         let lid = a.new_line_id();
         let pts = [x0, y, K_CORNER as f64, x0 + 1000.0, y, road_pt];
-        assert_eq!(a.set_bus_line(lid, &pts, 600, 900, 1200, 20.0, 120.0, 0x2288cc, format!("Bus {i}")), 0, "bus {i}: {}", a.issues());
+        assert_eq!(a.set_bus_line(lid, &pts, 600, 900, 1200, 0x2288cc, format!("Bus {i}")), 0, "bus {i}: {}", a.issues());
         bus_ids.push(lid);
         assert_eq!(a.name_keep(u32::MAX, x0 + 500.0, y, format!("Keep {i}")), 0, "keep {i}: {}", a.issues());
     }
@@ -490,7 +701,7 @@ fn enrich_nyc(a: &mut TrackApi) {
         a.set_route_kind(TrackKind::Regular as u8);
         let lid = a.new_line_id();
         let pts = [x0, y, K_CORNER as f64, x0 + 1000.0, y, busway_pt];
-        assert_eq!(a.set_bus_line(lid, &pts, 480, 720, 960, 20.0, 120.0, 0x22aa66, format!("Busway {i}")), 0, "busway line {i}: {}", a.issues());
+        assert_eq!(a.set_bus_line(lid, &pts, 480, 720, 960, 0x22aa66, format!("Busway {i}")), 0, "busway line {i}: {}", a.issues());
         busway_lines.push(lid);
     }
     assert_eq!(a.construct_with_buses(&busway_edges, &[], &busway_lines), 0, "construct busways: {}", a.issues());
@@ -507,7 +718,7 @@ fn enrich_nyc(a: &mut TrackApi) {
         let pb = a.last_port();
         let lid = a.new_line_id();
         let pts = [x0, y + 20.0, K_PORT as f64, 15.0, x0 + 1000.0, y + 20.0, K_PORT as f64, 15.0];
-        assert_eq!(a.set_ferry_line(lid, &[pa, pb], &pts, 900, 1200, 1800, 45.0, 180.0, 0x3366dd, format!("Ferry {i}")), 0, "ferry {i}: {}", a.issues());
+        assert_eq!(a.set_ferry_line(lid, &[pa, pb], &pts, 900, 1200, 1800, 0x3366dd, format!("Ferry {i}")), 0, "ferry {i}: {}", a.issues());
         ferry_ports.extend([pa, pb]);
         ferry_lines.push(lid);
     }
@@ -525,11 +736,11 @@ fn enrich_nyc(a: &mut TrackApi) {
 }
 
 /// Loaded NYC enriched with the player tools before copying (water and terrain off).
-pub(crate) fn enriched_nyc() -> TrackApi {
-    let nyc_path = nyc_save_path();
+pub(crate) fn enriched_nyc() -> Option<TrackApi> {
+    let nyc_path = kept_save(NYC_SAVE)?;
     let mut seed = super::mend::mend_tests::load_real(nyc_path.to_str().unwrap()).expect("T-007-real-nyc.save");
     enrich_nyc(&mut seed);
-    seed
+    Some(seed)
 }
 
 struct Copy0 {
@@ -589,8 +800,8 @@ fn copy_width(net: &Network) -> f64 {
 fn append_copy(net: &mut Network, base: &Copy0, k: usize, step: f64) {
     use crate::track::building::Building;
     use crate::track::bus::keep::KeepLink;
-    use crate::track::geom::Pi;
-    use crate::track::net::{path_edge, with_piece, PlatformAt, Push, StationId};
+    use crate::track::geom::Corner;
+    use crate::track::net::{path_edge, with_piece, PlannedShape, PlatformAt, Push, StationId};
     use crate::track::tracks::BlueprintNode;
 
     let ku = k as u32;
@@ -672,23 +883,15 @@ fn append_copy(net: &mut Network, base: &Copy0, k: usize, step: f64) {
         for p in &mut d.path {
             *p = with_piece(*p, path_edge(*p) + e_off);
         }
-        for run in &mut d.runs {
-            for rs in run {
-                rs.node += n_off;
-                rs.serves += n_off;
-            }
-        }
-        for v in &mut d.vias {
-            v.piece += e_off;
-            v.hop = (v.hop.0 + n_off, v.hop.1 + n_off);
-        }
+        d.circuit.each_stop(|rs| {
+            rs.node += n_off;
+            rs.serves += n_off;
+        });
+        d.circuit.each_spot(|v| v.piece += e_off);
         for (n, _) in &mut d.only {
             *n += n_off;
         }
         if let Some(b) = &mut d.back {
-            for n in &mut b.stops {
-                *n += n_off;
-            }
             for p in &mut b.path {
                 *p = with_piece(*p, path_edge(*p) + e_off);
             }
@@ -709,7 +912,7 @@ fn append_copy(net: &mut Network, base: &Copy0, k: usize, step: f64) {
                     *n += n_off;
                 }
             }
-            for (p, _) in &mut br.only {
+            for (p, ..) in &mut br.only {
                 p[0] += dx;
             }
         }
@@ -751,8 +954,9 @@ fn append_copy(net: &mut Network, base: &Copy0, k: usize, step: f64) {
     for (&n, &(x, y, lv)) in &base.move_plan.nodes {
         net.move_plan.nodes.insert(n + n_off, (x + dx, y, lv));
     }
-    for (&e, (ep, kind)) in &base.move_plan.edges {
-        net.move_plan.edges.insert(e + e_off, (ep.iter().map(|&p| Pi { x: p.x + dx, ..p }).collect(), *kind));
+    for (&e, shape) in &base.move_plan.edges {
+        let pis = shape.pis.iter().map(|&p| Corner { x: p.x + dx, ..p }).collect();
+        net.move_plan.edges.insert(e + e_off, PlannedShape { pis, ..shape.clone() });
     }
     for (&n, &mid) in &base.move_plan.anchors {
         net.move_plan.anchors.insert(n + n_off, mid);
@@ -769,15 +973,15 @@ fn append_copy(net: &mut Network, base: &Copy0, k: usize, step: f64) {
 
 /// Enriched NYC copied `copies` times side by side (water and terrain off), cached under
 /// `artifacts/trainworld/save-size/nyc-x{copies}-{hash}.save`.
-pub(crate) fn copied_city(copies: usize) -> TrackApi {
+pub(crate) fn copied_city(copies: usize) -> Option<TrackApi> {
     assert!(copies >= 1);
-    let path = copied_city_path(copies);
+    let path = copied_city_path(copies)?;
     if let Ok(bytes) = std::fs::read(&path) {
         let mut api = TrackApi::new(-73.985, 40.758, true);
         assert!(api.load(&bytes), "cached fixture {} loads", path.display());
-        return api;
+        return Some(api);
     }
-    let mut seed = enriched_nyc();
+    let mut seed = enriched_nyc()?;
     let seed_auto = seed.auto_xos();
     let mut auto_xos = seed_auto.clone();
     if copies > 1 {
@@ -800,7 +1004,7 @@ pub(crate) fn copied_city(copies: usize) -> TrackApi {
     }
     let saved = api.save();
     let _ = std::fs::write(&path, &saved);
-    api
+    Some(api)
 }
 
 /// Station tool preview rows past `ok` (`preview_station_pick[1..]`).
@@ -808,6 +1012,19 @@ pub(crate) fn copied_city(copies: usize) -> TrackApi {
 pub(crate) fn pick_rows(a: &mut TrackApi, edge: u32, x: f64, y: f64, platform: u16, template: u8, count: u8, px: f64, py: f64) -> Vec<f64> {
     let v = a.preview_station_pick(edge, x, y, platform, template, count, px, py);
     if v.len() > 1 { v[1..].to_vec() } else { vec![] }
+}
+
+/// The hover's boxes (`preview_boxes`), each `(piece, [left, right], platform line)`.
+pub(crate) fn preview_boxes_of(a: &TrackApi) -> Vec<(u32, [f64; 2], Vec<f64>)> {
+    let v = a.preview_boxes();
+    let h = super::station_hover::STATION_BOX_HEADER;
+    let (mut out, mut i) = (vec![], 0);
+    while i + h <= v.len() {
+        let len = v[i + 5] as usize;
+        out.push((v[i] as u32, [v[i + 3], v[i + 4]], v[i + h..i + h + len].to_vec()));
+        i += h + len;
+    }
+    out
 }
 
 /// Hover (`preview_station_pick`) then click (`add_station_as`) the same spot, assert the click succeeds and matches
@@ -828,7 +1045,7 @@ pub(crate) fn hover_is_click(
 ) -> Vec<f64> {
     let preview = a.preview_station_pick(edge, x, y, platform, template, count, px, py);
     assert_eq!(preview.first().copied(), Some(1.0), "hover refused: {}", a.issue_kinds());
-    let way = a.preview_platform_way();
+    let boxes = preview_boxes_of(a);
     let rows = preview[1..].to_vec();
     let h = super::stations::STATION_PICK_HEADER;
     let st = super::stations::STATION_PICK_STRIDE;
@@ -878,11 +1095,14 @@ pub(crate) fn hover_is_click(
     let placed = a.last_stations();
     assert!(!placed.is_empty(), "click placed no stations");
 
-    // `preview_platform_way` middle (half arc length of the first track's polyline) must match the placed anchor on the
-    // hovered piece (or `placed[0]` after a hop).
-    let n_rows = way.first().copied().unwrap_or(0.0) as usize;
-    let pt_base = 1 + n_rows * 4;
-    if n_rows >= 1 && way.len() >= pt_base + 3 {
+    // Each box's line middle (half arc length of the first track's polyline) must match the placed anchor on the box's
+    // piece (or `placed[0]` where the click made none there).
+    for (piece, _, way) in &boxes {
+        let n_rows = way.first().copied().unwrap_or(0.0) as usize;
+        let pt_base = 1 + n_rows * 4;
+        if n_rows < 1 || way.len() < pt_base + 3 {
+            continue;
+        }
         let first_pt = way[3] as usize;
         let pt_count = way[4] as usize;
         if pt_count >= 2 && way.len() >= pt_base + (first_pt + pt_count) * 3 {
@@ -914,11 +1134,11 @@ pub(crate) fn hover_is_click(
             let primary = placed
                 .iter()
                 .copied()
-                .find(|&m| a.w.net.anchor_of(m).is_some_and(|(pe, _)| pe == edge))
+                .find(|&m| a.w.net.anchor_of(m).is_some_and(|(pe, _)| pe == *piece))
                 .unwrap_or(placed[0]);
             if let Some((home, mid)) = a.w.net.anchor_of(primary) {
                 let (proj_s, _) = a.w.net.project(home, wx, wy);
-                assert!((proj_s - mid).abs() < 0.2, "preview_platform_way mid {proj_s} != placed mid {mid} on piece {home}");
+                assert!((proj_s - mid).abs() < 0.2, "preview box mid {proj_s} != placed mid {mid} on piece {home}");
             }
         }
     }
@@ -963,4 +1183,9 @@ pub(crate) fn hover_is_click(
         used[idx.unwrap()] = true;
     }
     rows
+}
+
+/// The slot of piece `e`'s track running `way`.
+pub(crate) fn slot(a: &TrackApi, e: u32, way: u8) -> u8 {
+    a.w.net.slot_ways(e).iter().position(|&w| w == way).unwrap() as u8
 }

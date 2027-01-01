@@ -6,6 +6,7 @@ import type { LineShape } from "../game/lineShape";
 import type { Loan } from "../game/loan";
 import type { FareArea } from "../game/fareCurve";
 import type { Vehicle } from "../game/vehicle";
+import type { TrainType } from "../game/trainTypes";
 import type { Achieved, DayLedger, GameMode, GuideSave, HourLedger, NewHeadways, SaveSlot, SlotBackup } from "./saveFile";
 import type { DrawnEdge, NetworkBuffers } from "../map/networkTypes";
 import type { PlatformSpan } from "../map/stationGeometry";
@@ -33,19 +34,17 @@ export interface MoneyState {
   /** T-5494: the worker's count of its own inputs to the money figures (`WorkedFigures.inputs`) */
   inputs?: number;
   /** T-3707: played in a page that is not the published game, or with a mod (`SaveHeader.modded`): never ranks */
-  modded?: boolean;
+  modded?: string[];
   /** T-4617: a sandbox's border multipliers (`SaveHeader.borders`), absent for none */
   borders?: Record<string, number>;
   /** T-3734: the game this money is (the worker's load count, `loaded`'s `game`). A load sends the new game's money
    * before the slot list says it is playing, so the page scores a game only while this is the slot list's `game`
    * (T-3687). */
   game: number;
-  /** cars owned, and the cars the running lines need */
-  fleet: number;
-  carsNeeded: number;
-  /** high-speed cars owned and needed (T-817): spares of one kind never serve the other */
-  fleetFast: number;
-  carsNeededFast: number;
+  /** vehicles owned, and those the running lines need, one pool a kind (spares of one never serve another), by the
+   * sim's fleet number (money.rs `FLEET_ROWS`); game/fleets.ts reads a pool */
+  fleets: number[];
+  fleetsNeeded: number[];
   /** US$M per car, US$ per car-km and per train-km (the real figures) (sim/src/track/params.rs) */
   carPrice: number;
   runCostCarKm: number;
@@ -66,36 +65,31 @@ export interface MoneyState {
   upkeepStationUnder: number;
   /** a one-platform station's share of either station figure */
   upkeepOnePlatform: number;
+  /** a tram stop's and a bus station's */
+  upkeepStop: number;
+  upkeepBusStation: number;
+  /** real US$ each time a rider boards or disembarks at a station or port, a tram stop and a bus station */
+  upkeepRider: number;
+  upkeepRiderStop: number;
+  upkeepRiderBus: number;
   upkeepSingle: number;
   upkeepHsr: number;
-  /** T-867: the network's upkeep a game day, US$M, as the clock charges it (`TrackApi.upkeep`) */
+  /** T-867: the network's flat upkeep a game day, US$M, as the clock charges it (`TrackApi.upkeep`); what riders add is
+   * `Income.use` */
   upkeep: { total: number };
   /** T-3922: upkeep a game day of what is bought on a station (upgrades, passages, buildings) over its price (0.002) */
   upkeepUpgradeShare: number;
-  /** T-1464: buses owned and needed; a bus's price US$M, its running cost a bus-km and a route's
-   * upkeep a road-km a day (real US$), a route's price a road-km US$M */
-  fleetBus: number;
-  busesNeeded: number;
+  /** T-1464: a bus's price US$M, its running cost a bus-km and a route's upkeep a road-km a day (real US$), a
+   * route's price a road-km US$M */
   busPrice: number;
   runCostBusKm: number;
   upkeepBusKm: number;
   busRouteKm: number;
-  /** T-5565: the above are Standard buses'; Articulated buses owned and needed, a bus's price US$M and its running
-   * cost a bus-km (real US$) */
-  fleetBusArt: number;
-  busesNeededArt: number;
+  /** T-5565: the above are Standard buses'; an Articulated bus's price US$M and its running cost a bus-km (real US$) */
   artBusPrice: number;
   runCostArtBusKm: number;
-  /** T-2193: boats owned and needed; a boat's price US$M, its running cost a boat-km (real US$), a
-   * port's upkeep a day (real US$) and its price US$M */
-  fleetFerry: number;
-  boatsNeeded: number;
-  /** T-3892: the above are Medium boats'; Small and Large boats owned and needed, their prices US$M and
-   * running costs a boat-km (real US$) */
-  fleetFerrySmall: number;
-  boatsNeededSmall: number;
-  fleetFerryLarge: number;
-  boatsNeededLarge: number;
+  /** T-3892: Small and Large boats' prices US$M and running costs a boat-km (real US$); Medium's, `boatPrice` and
+   * `runCostBoatKm`, are below */
   smallBoatPrice: number;
   runCostSmallBoatKm: number;
   largeBoatPrice: number;
@@ -105,10 +99,8 @@ export interface MoneyState {
   brtRouteKm: number;
   upkeepBrtKm: number;
   brtKmh: number;
-  /** T-2926: tram cars (20 m sections) owned and needed, and a car's price US$M */
-  fleetTram: number;
-  tramsNeeded: number;
-  tramPrice: number;
+  /** T-2193: a boat's price US$M, its running cost a boat-km (real US$), a port's upkeep a day (real US$) and its
+   * price US$M */
   boatPrice: number;
   runCostBoatKm: number;
   upkeepPort: number;
@@ -128,12 +120,14 @@ export interface MoneyState {
     basis?: "usd";
     income?: number;
     hsr?: number;
+    maglev?: number;
     ferry?: number;
     ferrySmall?: number;
     ferryLarge?: number;
     bus?: number;
     brt?: number;
     transfer?: number;
+    perStop?: number;
     lines?: Record<string, number>;
     zones?: FareArea[];
     zoneNext?: number;
@@ -154,6 +148,7 @@ export interface MoneyState {
   goals: Record<string, Record<string, number>>;
   /** T-2124: the achievement steps earned; absent until an older save's have been worked out */
   achievements?: Record<string, Achieved>;
+  bought?: string[];
   /** T-706: each line's station note and the city it was chosen in (see `SaveHeader.notes`) */
   notes: Record<string, [number, string]>;
   /** T-1822: the Getting started card's progress; absent where the game has no card */
@@ -168,8 +163,10 @@ export interface ClockEdge {
   built: boolean;
   /** a blueprint switched off (T-333) */
   off: boolean;
-  /** high-speed track (T-817) */
+  /** high-speed track (T-817), on any of its tracks */
   hsr: boolean;
+  /** the tracks of a high-speed piece that are ordinary (`TrackApi::ordinary_tracks`), a bit per slot. Absent: none */
+  ordinary?: number;
   /** `TrackApi.edge_kind`: 0 rail, 1 high speed, 2 street tram, 3 tram (T-2926) */
   kind: number;
   /** one-way single track (T-3094): 0 both ways, 1 a to b only, 2 b to a only */
@@ -217,8 +214,11 @@ export interface ClockEdge {
   loose?: number[];
   /** T-4775, T-6082, T-6108: on 2+ tracks, the slots whose way the player set (`TrackApi::set_way_tracks`). Absent: none */
   setSlots?: number[];
+  /** Stored directions alone cannot tell a widened double from an alternating quad. True for right-hand running. */
+  side?: boolean;
   /** Platform walk at [a, b] from TrackApi.platform_continues. Peer id or -1 end/station, -2 junction, -3 family, -4 tracks part. Defaults to [-1, -1]. */
   platNext?: [number, number];
+  plannedJoints?: number[];
   levelMin: number;
   levelMax: number;
 }
@@ -242,6 +242,8 @@ export interface ClockNode {
   /** T-3164: one-way single track no train can use: 1 pointing in with no way on, 2 pointing out
    * with no way in, 3 both */
   unusable?: 1 | 2 | 3;
+  /** T-8401: where that mark stands at a station, on the track itself */
+  unusableAt?: readonly [lng: number, lat: number];
   platform: number;
   stationBuilt: boolean;
   /** a blueprint station switched off (T-333) */
@@ -276,6 +278,7 @@ export interface ClockNode {
   /** T-5066: on a constructed anchor, the slots of platforms added as blueprint (`TrackApi.station_planned_slots`),
    * drawn as blueprint boxes beside the built station until Construct */
   plannedSlots?: number[];
+  plannedFrame?: { at?: Pick<ClockNode, "x" | "y" | "lng" | "lat" | "heading">; slotOffs: number[]; faces: number[]; line?: Float32Array; lineOffs?: Float32Array; beside?: [number | null, number | null] };
   /** T-5092, T-4998: a home-piece station's platforms' laid faces, `(slot, faces)` pairs (`TrackApi.station_faces`), bit
    * 0 left and bit 1 right looking a to b (0 on legacy single track), plus bits 2-3 (left edge) and 4-5 (right edge) for
    * each laid edge's use (0 both, 1 board, 2 alight), for drawing platform strips, one-platform boxes and edge marks */
@@ -349,7 +352,7 @@ export interface ClockLine {
   stops: number[];
   /** `edge << 1 | direction`, first stop to last, of `stops` */
   path: number[];
-  /** T-4811: each run's track as the sim runs it, and where trains carry on forward at a run's end (`TrackApi.line_run_rows`, `map/runRows.ts`); absent for a bus, a ferry or a line not running */
+  /** T-4811: each run's track as the sim runs it, and where trains carry on forward at a run's end (`TrackApi.line_run_rows`, `map/runRows.ts`); absent for a bus, a ferry or a line not running; only the way back while its timetable is owed (`withWayBack`) */
   runRows?: RunRows;
   /** T-3348: the return run's stations, first stop to last, where one is a platform beside the
    * line's own stop on the return run's track */
@@ -358,8 +361,8 @@ export interface ClockLine {
   /** run 0, per demand level: arrival at each stop from the start, s */
   fromStart: number[][];
   stopS: [number[], number[]];
-  /** high-speed trains (T-817) */
-  fast: boolean;
+  /** the type of train it runs (`TrackApi.line_type`), none for a bus or boat */
+  type: TrainType | undefined;
   /** a line on tram track (T-2926) */
   tram: boolean;
   /** its share of the upkeep of the track and stations it uses, US$M a game day (T-867), its shares' with it */
@@ -381,18 +384,16 @@ export interface ClockLine {
   ways: number[];
   /** T-3711: the stops the player made one way with a shift-click (`TrackApi::line_one_stops`) */
   oneStops: number[];
-  /** T-4929, T-4984, T-5175: the rail line's waypoints, six numbers each: piece, slot, share along the piece, index, hop gap, run (`TrackApi::line_vias`); absent for none */
+  /** T-4929, T-4984, T-5175: the rail line's waypoints, six numbers each: piece, slot, share along the piece, place on the line (`LineVia.n`), hop gap, run (`TrackApi::line_vias`); absent for none */
   vias?: number[];
   /** T-4013: `[station, kind]` pairs, kind 1 boarding only, 2 getting off only (`TrackApi::line_stop_only`); absent for none */
   stopOnly?: number[];
   /** T-5892: `[station, runs]` pairs where not both runs stop (bit 0 run 0, bit 1 run 1, `TrackApi::line_stop_runs`); absent when all stops have both */
   stopRuns?: number[];
-  /** T-3962: the stops the track chip shows, flat (`TrackApi::line_stop_picks`); absent for none */
-  stopPicks?: number[];
   /** T-4896: on exact stops (`TrackApi::line_exact`); absent when not */
   exact?: true;
   /** T-5244, T-5416: a rail line's stops per run in running order, seven numbers each (`TrackApi::line_visits`: run,
-   * place, node, stops here, side, platform place, pin 1 Pinned / 0 Auto); absent for none */
+   * place, node, place on the line, side, platform place, pin 1 Pinned / 0 Auto); absent for none */
   visits?: number[];
   /** a loop (`TrackApi::line_loop`, T-798): 0 none, 1 a circle, 2 a balloon */
   loopKind: number;
@@ -400,6 +401,8 @@ export interface ClockLine {
   runsOn?: [number, number];
   /** T-2981: a loop that runs one way (`TrackApi::line_one_way`) */
   oneWay: boolean;
+  /** Whether a two-way loop's two sets share same-direction track (`TrackApi::line_loop_meet`); absent when false */
+  loopMeet?: true;
   /** T-2987: the line's speed limit, km/h; 0 for none (`TrackApi::line_limit`) */
   limit: number;
   /** T-3758: its rides pay the distance fare where the game has fare zones (`TrackApi::line_fare_dist`); absent:
@@ -415,6 +418,7 @@ export interface ClockLine {
   tphP: number[];
   /** its running cost, US$ a game hour at world prices, in each period on weekdays, then on weekends (`TrackApi::line_run_rates`) */
   runRates: number[];
+  saving?: number;
   /** T-3542: the rows it sets its trains in (3, 4 or 5; `line_period_count`) and its own choice (0:
    * the game's; `line_periods_own`) */
   periods: number;
@@ -426,8 +430,9 @@ export interface ClockLine {
   /** on an Exact timetable: its trains a day by run, weekdays then weekends (`TrackApi::line_daily_deps`); absent on Simple */
   daily?: [DailyTrains, DailyTrains];
   /** T-3542: per row in the day's order (3, 4 or 5 rows) its figures (`line_rows`, `ROW_FIGS_STRIDE` each), its headways
-   * (`line_row_headways`, absent on counts) and its weekends (`line_row_weekend`, empty for a line never given trains) */
-  rows: { figs: number[]; auto?: number[]; weekend: number[] };
+   * (`line_row_headways`, absent on counts), its weekends (`line_row_weekend`, empty for a line never given trains) and
+   * the numbers full track took off it (`line_rows_lost`, absent for none) */
+  rows: { figs: number[]; auto?: number[]; weekend: number[]; was?: number[] };
   /** T-1464: a bus line's route and stops; absent for a rail line, whose `path` this replaces
    * (a bus line's `path` is empty, its `stops` its `bus.stops`' ids) */
   bus?: ClockBus;
@@ -450,7 +455,7 @@ export interface ClockBus {
   /** the stops demand sees, in run 0's order: kind 0 an end, 1 a train station (`station` its
    * node), 2 a stop between, 3 where it crosses another bus route; `station` -1 for no station. Every
    * stop is on the route (T-2982); at a station `at` is the station's own longitude and latitude */
-  stops: { id: number; x: number; y: number; lng: number; lat: number; kind: number; station: number; at?: [number, number] }[];
+  stops: { id: number; x: number; y: number; lng: number; lat: number; kind: number; station: number; at?: [number, number]; mark?: number; name?: string; old?: true }[];
   /** the street stops between, drawn only, x, y flat */
   street: number[];
   /** T-2885: how far apart the player set the stops, m; 0: they place themselves */
@@ -502,13 +507,13 @@ export interface FerryRow {
 
 /** T-5473: a piece's rails (`rail_polylines`, world units, x, y, height each, a to b): per track in id order (`offsets`'
  * order) its points and its key (T-5854: a line row names its track by key), per slot from the left its track's index in
- * them (the sim's slot), and its single-lead links' */
-export interface EdgeRails { tracks: Float64Array[]; keys: number[]; order: number[]; leads: Float64Array[]; leadBuilt: boolean[] }
+ * them (the sim's slot), and its single-lead links with built flag, closed track key (-1 none), and piece end (0 a, 1 b). `rounds`: `PlaneRails`'. */
+export interface EdgeRails { tracks: Float64Array[]; keys: number[]; order: number[]; leads: Float64Array[]; leadKind?: number[]; leadBuilt: boolean[]; leadClose: number[]; leadEnd: number[]; rounds?: Float64Array[] }
 
 /** T-5854: one `line_polylines` row as the map draws it (workers/railPolylines.ts `LineEntryRow`), its points in world
  * units, x, y, height each, a to b; `drawnBy` (T-6004) the index in `LineRails.strokes` of the stroke row drawing it, -1
  * where it draws itself */
-export interface DrawnLineRow { run: number; entry: number; piece: number; key: number; dir: number; from: number; to: number; flags: number; appEntry: number; stretch: number; branch: number; drawnBy: number; places?: Int16Array; across: Float32Array; mid?: Float32Array; lane: number | Uint8Array; pts: Float64Array }
+export interface DrawnLineRow { run: number; entry: number; piece: number; key: number; dir: number; from: number; to: number; flags: number; appEntry: number; stretch: number; branch: number; drawnBy: number; places?: Int16Array; across: Float32Array; lane: number | Uint8Array; pts: Float64Array }
 /** T-5854: a rail line's drawn rows: its routed rows (`rows`, each on its own rail) and (T-6004, track-rules E19) its
  * stroke rows, one per stretch of track two or more routed rows run over; `key` the clock worker's kept buffer they were
  * read from, the same array while the line's rows are, at whatever draw anchor. Never changed: new rows or places make a
@@ -627,6 +632,8 @@ export interface ClockState {
   checkRows?: { edges: ClockEdge[]; nodes: ClockNode[]; lines: ClockLine[] };
   /** the clock worker only (T-4291): the number of the rows read its edges, nodes and lines are (workers/rowLog.ts) */
   rowsRead?: number;
+  /** Worker only. A network with the previous trains leaves their changes pending for the next post. */
+  trainsKept?: boolean;
   /** T-4149: what the edits since the last state posted touched, the one list a reader patches by: the ids of the edges,
    * nodes and lines whose rows changed or are gone, the lines whose drawn run samples or bends differ from the last network
    * posted's (`paths`), and those whose phase tables may (`phases`). `all`: everything may have changed, the state or its
@@ -655,6 +662,9 @@ export interface ClockState {
   /** where two tracks cross at one height (T-629), 5 numbers each: x, y (world units), kind (0
    * flat, 1 bad, 2 flat with a line on one of its tracks only: T-2761, 3 inactive flat: T-5245), level, built (1 when both tracks are) */
   crossings?: Float64Array;
+  /** cable towers, 7 numbers each: x, y (world units), heading along the cable (rad), built (1/0), level, half the turn of the bend
+   * it stands in (rad, + to the left, 0 for none), that bend's radius (m) */
+  towers?: Float64Array;
   /** T-1966: the flat crossings and crossing junction moves trains are held at on screen
    * (`TrackApi.guard_conflicts`) */
   conflicts?: Float64Array;
@@ -665,6 +675,8 @@ export interface ClockState {
   platforms?: Float64Array;
   /** T-3297: the running side, false where trains keep left (`TrackApi.right_hand`); absent: right */
   rightHand?: boolean;
+  /** T-8405: the same for buses, the other side where `SaveHeader.busesOpposite` */
+  busRightHand?: boolean;
   /** T-4774: the game has a piece of 3 or more tracks, so the station bar shows its track count; absent: as last posted */
   wide?: boolean;
   /** absent as posted when `moneyPatch` carries it: the client puts it back before anything reads the state */
@@ -700,26 +712,32 @@ export interface ClockState {
   rows?: boolean;
   /** T-4864: pending geometry moves for built track and stations, with the rails they lay (`TrackApi.move_plan_rows`); absent when empty */
   movePlanRows?: Float64Array;
-  /** T-7230: held unbuilt stations' planned rails (`TrackApi.held_rails_rows`); absent when nothing to update */
-  heldRailsRows?: Float64Array;
+  /** Built rails and boxes moved by held stations (`TrackApi.held_rails_rows`); absent when nothing to update */
+  heldPatch?: ReturnType<typeof import("./heldRails").parseHeldRails>;
   /** the draw anchor its local units are relative to (T-307, map/geo.ts) */
-  anchor?: { lng: number; lat: number; version: number };
+  anchor?: { lng: number; lat: number; version: number; round: boolean };
 }
 
 /** T-3844: what a paid edit paid for, so its money lands in that region when the world shows no change
  * (a stop click's new trains: the line; an upgrade on a built station: the station; a rebuilt piece: the edge) */
 export type PaidFor = { line?: number; nodes?: number[]; edges?: number[] };
 
+/** One box of the station tool's hover (`TrackApi::preview_boxes`): the piece it stands on, its platform (m), its rows
+ * of the pick (`rows` of them from row `first`), the next track past them (`left`, `right`, in their offsets, NaN for
+ * none), and its platform's middle `at` (local units) with the centre line as `2 * PLATFORM_POINTS` offsets from it */
+export interface PreviewBox { edge: number; plat: number; first: number; rows: number; left: number; right: number; at: [number, number]; way: Float32Array }
+
 /** T-4145: a station's box drawn ahead of the network: the station tool's ghost (`tk.lastBox`): its node in local units,
  * the track leaving it each way (local polylines from the node), local units a metre, platform metres, which side of
  * a one-platform station the bulge sits on (0 none), tram; built: drawn as built, else as blueprint; span: over which
  * tracks of a piece (T-4857) */
-export interface StationBox { lx: number; ly: number; ways: ArrayLike<number>[]; perM: number; plat: number; side: number; tram: boolean; built?: boolean; span?: PlatformSpan | null; spans?: readonly PlatformSpan[]; /** T-5770: platform centre line from `TrackApi::platform_way`, `2 * PLATFORM_POINTS` local `(dx, dy)` offsets from `(lx, ly)` */ way?: ArrayLike<number> }
+export interface StationBox { lx: number; ly: number; ways: ArrayLike<number>[]; perM: number; plat: number; side: number; look: number; built?: boolean; span?: PlatformSpan | null; spans?: readonly PlatformSpan[]; /** T-5770: platform centre line from `TrackApi::platform_way`, `2 * PLATFORM_POINTS` local `(dx, dy)` offsets from `(lx, ly)` */ way?: ArrayLike<number> }
 /** T-4145: how an edge is drawn ahead: built (blueprint no more), switched off or on, its level at each end, its track count */
 export interface EdgeLook {
   built?: boolean; off?: boolean; level?: [number, number]; tracks?: number;
-  /** T-4148: the track type, as the track model numbers it (0 rail, 1 high speed, 2 street tram, 3 tram, 4 busway) */
-  kind?: 0 | 1 | 2 | 3 | 4;
+  kind?: import("../game/trackKinds").TrackSpec["id"];
+  /** the tracks `kind` is for, a bit per slot (absent: all) */
+  slots?: number;
   /** T-4148: one-way single track's way, as the track model stores it (0 the run's own, 1 a to b, 2 b to a, 3 both) */
   oneWay?: 0 | 1 | 2 | 3;
   /** the edge's end nodes, a and b, with `oneWay` (its chevrons are laid in runs of joined pieces) */
@@ -736,9 +754,10 @@ export const tracksLook = (was: number, now: number): number | undefined => ((wa
 /** T-4214 stage C: the records the edits since the last state read touched, as the model has them right after an edit
  * (workers/clockPatch.ts): rows as the next state's, each live edge's points in local units at draw anchor `anchor`
  * (its version), and the ids gone. The page patches the map its tools click on with it until the next state. */
-/** `movePlanRows`: the pending moves `pts` were read with, undefined for none; absent where the patch has no points. */
+/** `movePlanRows`: the pending moves `pts` were read with, undefined for none; absent where the patch has no points.
+ * `heldPatch`: the waiting station pushes the edits reached, as the next state brings them. */
 /** `lines`: the paths of lines whose path the edits moved (a station on their track splits an edge), as their rows have them */
-export interface MapPatch { edges: ClockEdge[]; nodes: ClockNode[]; goneEdges: number[]; goneNodes: number[]; pts: Float32Array[]; draw?: (DrawnEdge | null)[]; movePlanRows?: Float64Array; anchor: number; lines?: PatchLine[]; goneLines?: number[]; newLines?: ClockLine[] }
+export interface MapPatch { edges: ClockEdge[]; nodes: ClockNode[]; goneEdges: number[]; goneNodes: number[]; pts: Float32Array[]; draw?: (DrawnEdge | null)[]; movePlanRows?: Float64Array; heldPatch?: ClockState["heldPatch"]; anchor: number; lines?: PatchLine[]; goneLines?: number[]; newLines?: ClockLine[] }
 export interface PatchLine { id: number; path: number[]; back?: number[]; broken?: true; ok?: boolean; running?: boolean }
 /** T-4145: what an applied edit changed, as the page draws it (ids are the ones drawn now unless said); every part optional */
 export interface EditWord {
@@ -804,10 +823,13 @@ export type FromClock =
    * edit (`stationName`), ground that re-priced track the page holds patched (T-4506, clockPatch.ts `patchOutside`) */
   | { kind: "outside"; patch?: MapPatch }
   | { kind: "networkAbandoned"; seq: number }
+  | { kind: "snapshotUnchanged"; through: number }
   | {
       kind: "applied";
       seq: number;
       word: EditWord;
+      /** The clock still has to check or send the network for demand. */
+      demand?: boolean;
       /** T-4170: no network follows (a service edit, a rename, a fare or loan edit) */
       noNet?: true;
       /** T-4214: the clickable map's patch, when the edit can be patched */
@@ -815,9 +837,11 @@ export type FromClock =
     }
   | {
       kind: "edited";
+      noop?: boolean;
       seq: number;
       ok: boolean;
       issues: string[];
+      issueNodes?: number[];
       charge: number;
       purchase?: VehiclePurchase;
       line?: number;
@@ -921,7 +945,7 @@ export type FromClock =
   /** T-2159: the network diagram's graph, after a network state while the diagram is shown */
   /** one graph per region of the network (T-3448), each in a frame of its own */
   /** T-3409: `cut`: the graphs are of the chosen cities alone; `whole`: the whole network's, when asked for */
-  | { kind: "diagramGraph"; cities: string; graphs: DiagramGraph[]; ms: number; cut?: boolean; whole?: DiagramGraph[] }
+  | { kind: "diagramGraph"; cities: string; graphs: DiagramGraph[]; ms: number; cut?: boolean; whole?: DiagramGraph[]; ask?: number }
   /** money changed without a network change (an hour settled, fares set) */
   | { kind: "money"; money?: MoneyState; moneySerial?: number; moneyPatch?: MoneyPatch; checkMoney?: MoneyState }
   /** T-284: the cash and today's ledger as fares land and running costs drain, several times a wall
@@ -942,8 +966,9 @@ export type FromClock =
    * slot the game goes into (a file's new slot is made active only after this message, T-2552) */
   // (`reason` "rebuilt", T-2848: the same game, on a model rebuilt after a panic; `skipLegacyPrompt`: the legacy station
   // redraw is not offered, as this save was offered it already (T-5258), is a network viewed from Community (T-5325) or
-  // isn't from v0.4; `changes`: `TrackApi::load_changes` of a v0.4 save, a viewed one's too)
-  | { kind: "loaded"; from: "autosave" | "file" | "new"; clock: number; error?: string; why?: string; converted?: boolean; game: number; slot?: string; reason?: "rebuilt"; sameNumbers?: true; skipLegacyPrompt?: true; changes?: number[] }
+  // isn't from v0.4; `changes`: `TrackApi::load_changes` of any save, a viewed one's too; `bought`: the cars the
+  // game opened short of, already paid for)
+  | { kind: "loaded"; from: "autosave" | "file" | "new"; clock: number; error?: string; why?: string; converted?: boolean; game: number; slot?: string; reason?: "rebuilt"; sameNumbers?: true; skipLegacyPrompt?: true; skipTypesPrompt?: true; v04?: true; changes?: number[]; bought?: VehiclePurchase }
   /** T-3773: the game the page started with did not open (`error` a message key or text, `why` a panic's): the worker
    * holds no slot and the page goes to the start menu. `slot`: the saved game's slot, `from` what was opened, `name` it */
   | { kind: "openFailed"; from: "slot" | "file" | "restore" | "view" | "new"; slot?: string; name: string; error: string; why?: string }
@@ -953,9 +978,9 @@ export type FromClock =
   /** T-1196: "leave" done (the page may reload), or why the game in hand could not be saved */
   | { kind: "left"; error?: string }
   /** T-889: a save being loaded: its built stations' x, y in world metres, before its network is worked out;
-   * `fine` (T-1223), `built` (T-2153): the save's `demandFine` and `demandBuilt`, null where it has none;
+   * `lines` (T-7916): each line's stops as places in that list; `fine` (T-1223), `built` (T-2153): the save's `demandFine` and `demandBuilt`, null where it has none;
    * `home` (T-2395): the save's home, where the camera goes in place of the stations' fit */
-  | { kind: "stationsAhead"; xy: Float64Array; fine: string[] | null; built: string[][] | null; home?: string; costs?: Record<string, number[]> | null }
+  | { kind: "stationsAhead"; xy: Float64Array; lines: number[][]; fine: string[] | null; built: string[][] | null; home?: string; costs?: Record<string, number[]> | null }
   /** T-1539: the save being loaded: the key of its network's inputs (demandCache.ts `saveNetKey`); T-5453: `saved`,
    * the game just written's, sent when it changed */
   | { kind: "netAhead"; key: string; saved?: true }
@@ -989,7 +1014,9 @@ export type FromClock =
   /** T-3420: the game's hidden lines (`SaveHeader.hidden`), sent with "opened" */
   | { kind: "hiddenLines"; lines: string[] }
   /** T-3409: the game's schematic cities, on a load */
+  | { kind: "currency"; code?: string }
   | { kind: "diagramCities"; cities: string[] }
+  | { kind: "drawings"; lines: number[][] }
   /** T-7505: the inactive cities of the game being opened, before anything of its network */
   | { kind: "inactiveCities"; ids: string[] }
   /** T-2395: the home of the game in hand (`SaveHeader.home`), sent with "opened" */
@@ -1005,9 +1032,9 @@ export type FromClock =
   | { kind: "room" }
   /** a station placement's check (T-311): `issues` as an edit's; `cost` what it adds to the
    * blueprint, US$M */
-  | { kind: "stationCheck"; seq: number; ok: boolean; issues: string[]; cost: number; /** T-3963: `TrackApi::preview_station_pick` rows, ends in local units */ pick?: number[]; /** T-5770: platform centre line from `TrackApi::preview_platform_way`, `2 * PLATFORM_POINTS` local `(dx, dy)` offsets from the station middle */ way?: Float32Array; /** local `[lx, ly]` middle of `way`, where the hover box is drawn */ wayAt?: [number, number]; /** T-5858: open-ground station's sim rails (in slot order, local units) and its station's `station_slot_offs` */ drawn?: { rails: Float32Array[]; offs: Float64Array }; /** the draw anchor version `drawn.rails` are relative to */ anchor?: number }
+  | { kind: "stationCheck"; seq: number; ok: boolean; issues: string[]; cost: number; /** T-3963: `TrackApi::preview_station_pick` rows, ends in local units */ pick?: number[]; /** the hover's boxes */ boxes?: PreviewBox[]; /** `TrackApi::preview_island`: the island between two of them */ island?: number[];/** T-5858: open-ground station's sim rails (in slot order, local units) and its station's `station_slot_offs` */ drawn?: { rails: Float32Array[]; offs: Float64Array }; /** the draw anchor version `drawn.rails` are relative to */ anchor?: number }
   /** a query's answer, in the track model's flat layout (pack metres); `ms`, the worker's own time for it (T-3801) */
-  | { kind: "answer"; seq: number; data: Float64Array; ms?: number; skipped?: true }
+  | { kind: "answer"; seq: number; data: Float64Array; ms?: number; skipped?: true; failed?: true }
   /** an autosave was written (Date.now()), its size, and worker ms to encode and to write */
   | { kind: "saved"; at: number }
   /** the answer to a save by hand (T-1251): when it was written, or why not */
@@ -1021,7 +1048,7 @@ export type FromClock =
   | { kind: "saveSlots"; slots: SaveSlot[]; active: string; game: number; writable: boolean; at: number; reason?: string; error?: string; backups: SlotBackup[]; viewing?: SaveSlot }
   | { kind: "error"; message: string }
   /** T-988: the server refused the session's token (the main thread signs out) */
-  | { kind: "accountGone" }
+  | { kind: "accountGone"; token: string }
   /** T-1007: the track model panicked and was rebuilt from the game's last edit (or, `down`, could
    * not be: the player is asked to reload). `detail` is for the console, `notice` for the player. */
   | { kind: "recovered"; detail: string; notice: string; down?: boolean }

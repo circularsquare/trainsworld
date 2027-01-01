@@ -11,9 +11,10 @@ pub use super::ferry::FerryRoute;
 use super::cost::{self, NoWater, Terrain, WaterMask};
 use super::cross::{self, Grid};
 use super::frame::{Frame, FrameKind};
-use super::geom::{self, GeomIssue, Lv, Pi, Piece};
+use super::geom::{self, Corner, GeomIssue, Lv, Pi, Piece};
+use super::heights::{self, LaidRamp, Line};
 use super::compile::Compiled;
-pub use super::tracks::{Join, TrackRec, Tracks};
+pub use super::tracks::{Join, Priced, TrackRec, Tracks};
 use super::params::*;
 use super::roads::{self, Roads};
 use std::cmp::Ordering;
@@ -186,8 +187,10 @@ pub struct EdgeData {
     pub b: u32,
     /// Its tracks (T-4031): one (single) or two (double), each with its key, way, partner and joins.
     pub tracks: Tracks,
-    /// Interior PIs from a to b.
-    pub pis: Vec<Pi>,
+    /// Interior corners from a to b.
+    pub pis: Vec<Corner>,
+    /// Its ramps from a to b (`heights::LaidRamp`), the first from node a's level and the last to node b's.
+    pub ramps: Vec<LaidRamp>,
     /// Constructed (paid for, can carry trains); false = blueprint (SPEC 6.4).
     pub built: bool,
     /// A blueprint the player switched off (T-333): Construct and the blueprint quote skip it. It
@@ -493,7 +496,7 @@ pub fn face_laid(face: u16) -> bool {
 }
 /// T-4829: the sides a constructed station's platform is to have once Construct runs, bits 6 and 7 of `face` as
 /// `FACE_SIDES`, 0 for none. A change of sides there moves built track, so the station panel holds it until Construct
-/// (`Network::station_spread_as`); the sides laid now stay what trains run past and the map draws.
+/// (`Network::planned_spread`); the sides laid now stay what trains run past and the map draws.
 pub fn face_plan(face: u16) -> u16 {
     (face >> 6) & FACE_SIDES
 }
@@ -565,11 +568,10 @@ impl Platform {
     }
 }
 
-/// T-3954: a line's return run routed through the network, kept with the line (`Network::line_back`): run 1's stop
-/// nodes in its own order and its path, `edge << 1 | dir` entries.
+/// T-3954: a line's return run routed through the network, kept with the line (`Network::line_back`): its path, `edge << 1 |
+/// dir` entries, empty while the line has no route. Its stops are run 1's (`Circuit`), its rows `LineData::return_rows`.
 #[derive(Clone, Debug, PartialEq, Default)]
 pub struct RoutedBack {
-    pub stops: Vec<u32>,
     pub path: Vec<PathEntry>,
 }
 
@@ -579,12 +581,28 @@ pub struct SavedStops {
     pub ones: Vec<(u32, u8)>,
     pub picks: Vec<(u32, u32)>,
     pub plats: Vec<(u32, u8, u8)>,
+    /// The stops listed for the way back, None where the save has no way back for the line.
+    pub back: Option<Vec<u32>>,
 }
 
-/// Filled by `decode`, taken by `home_saved` (`stations`) and `migrate_runs` (`lines`), written back by `encode` while present.
+impl SavedStops {
+    /// The rows a save lists for run `run` of a line with stops `stops`.
+    pub fn listed(&self, stops: &[u32], run: usize) -> Vec<u32> {
+        match &self.back {
+            _ if run == 0 => stops.to_vec(),
+            Some(back) => back.clone(),
+            None => stops.iter().rev().copied().collect(),
+        }
+    }
+}
+
+/// Filled by `decode`, taken by `home_saved` (`stations`), `migrate_runs` (`lines`) and `own_vias` (`vias`), written back by
+/// `encode` while present.
 #[derive(Clone, Default, Debug, PartialEq)]
 pub struct LoadTable {
     pub lines: Vec<SavedStops>,
+    /// Each line's waypoints, as `LRW1` and `LRW2` have them.
+    pub vias: std::collections::BTreeMap<u32, Vec<super::save::SavedVia>>,
     /// Saved bundle-0 slot lists per station node, in file order; filled by `decode`, taken by `home_saved`.
     pub stations: std::collections::BTreeMap<u32, Vec<u8>>,
 }
@@ -607,12 +625,11 @@ pub struct LineData {
     /// T-625: headway in seconds for high, medium and low demand (0 = no service). When set the
     /// whole-line counts follow it: the fewest trains that keep it over the round trip.
     pub auto: Option<[u32; 3]>,
-    pub dwell_s: f32,
-    pub turnaround_s: f32,
     /// Cars per train; 0 = as many as the shortest platform allows.
     pub cars: u8,
-    /// High-speed trains (T-817): top speed 320 km/h on high-speed track, dearer cars and running.
-    pub fast: bool,
+    /// The type of train the line runs; Train on a bus or ferry line. Each edit that stores the line settles it by its stops
+    /// and route (`Network::store_type`); the player picks among `TrainType::PICKS`. Saved in `LHS1` and `LTY1`.
+    pub pick: TrainType,
     /// A bus line (T-1464): its route; its stops and path stay empty (`bus::plan` places the stops).
     pub bus: Option<BusRoute>,
     /// A ferry line (T-2193): its route on water; its stops are its ports, its path stays empty.
@@ -657,14 +674,8 @@ pub struct LineData {
     /// T-3980 (stage 11a of notes/T-3444-design/04-stops.md): editor mode for exact stops (`TrackApi::line_visits`).
     /// Saved in `LXS1`.
     pub exact: bool,
-    /// T-5416: single per-run stop list (`0` out, `1` back; `run 1` empty on one-way lines or closed loops) for every
-    /// rail line. `stops` is a derived view written solely by `LineData::sync_stops`.
-    /// Saved in `LRS1`.
-    pub runs: Runs,
-    /// T-4929, T-5175: the points the line passes through without stopping, in running order, each on one single track
-    /// and bound to an exact hop and run (`track/vias.rs`). A rail line's alone, a hidden twin none. Forward-run
-    /// waypoints saved in `LRW1`, return-run waypoints in `LRW2`.
-    pub vias: Vec<super::vias::Via>,
+    /// Every rail line's stops per run and its waypoints.
+    pub circuit: Circuit,
     /// T-5834: a point on each auto-laid crossover the player removed from this line; the placer never lays a
     /// crossover for this line through one of these spots again. A rail line's alone; saved in `LXD1`.
     pub xo_drops: Vec<[f64; 2]>,
@@ -672,7 +683,8 @@ pub struct LineData {
     pub back: Option<RoutedBack>,
 }
 
-pub use crate::track::runs::{EXACT_ONLY, Pin, RunStop, Runs, exact_closed, exact_stops_has_new_dup, reclose_exact_loop, stops_closed};
+pub use crate::track::circuit::{At, Circuit};
+pub use crate::track::runs::{EXACT_ONLY, Pin, RunStop, Runs, exact_closed, exact_stops_has_new_dup, reclose_laps, stops_closed};
 
 /// Sentinel side in `SavedStops::ones` for a newly-toggled one-way stop whose side (0 or 1) is not yet settled
 /// (`settle_ones_locked`). Kept distinct from `EXACT_ONLY` (2).
@@ -684,15 +696,26 @@ impl LineData {
         self.loop_kind == LoopKind::Balloon
     }
 
-    /// Whether `o` runs the same service: everything but the stops and path they run over (and what hangs on
-    /// those). An edit that keeps it sets no rates, so none is owed a settle (`sets_rates`) and `set_line`
-    /// leaves the rates as they are.
-    pub fn same_service(&self, o: &LineData) -> bool {
+    /// A circle's trains turn back nowhere, so its stops have no list of platforms.
+    pub(in crate::track) fn clear_circle_lists(&mut self) {
+        if self.loop_kind == LoopKind::Circle {
+            self.circuit.each_stop(|s| s.lit = 0);
+        }
+    }
+
+    /// Whether `o` is set to the same service: everything but the stops and path they run over (and what hangs on
+    /// those). An edit that keeps it sets no rates, so none is owed a settle (`sets_rates`) and
+    /// `set_line` leaves the rates as they are.
+    pub(in crate::track) fn same_service(&self, o: &LineData) -> bool {
         // (T-3960: a stop's way picks follow its stops, as a station placed on running track moves them)
         let bare = |d: &LineData| {
-            let mut b = LineData { stops: vec![], path: vec![], only: vec![], day: 0, exact: false, runs: [vec![], vec![]], vias: vec![], xo_drops: vec![], back: None, ..d.clone() };
+            let mut b = LineData { stops: vec![], path: vec![], only: vec![], day: 0, exact: false, circuit: Default::default(), xo_drops: vec![], back: None, ..d.clone() };
             if let Some(r) = b.bus.as_mut() {
                 r.only.clear();
+                r.marks = [0; 3];
+                for h in r.hand.iter_mut().flatten().chain(&mut r.hand_kept) {
+                    h.mark = 0;
+                }
                 // (a bus stop losing its station's name, as its deletion leaves it, sets no rates either)
                 for at in r.stations_mut().filter(|at| matches!(at, HandAt::Station(_))) {
                     *at = HandAt::Near;
@@ -704,16 +727,16 @@ impl LineData {
     }
 
     /// Whether `o` runs over the same stops and track in the same time, so an edit from one to the other leaves the
-    /// trains the line's own track can take. (A kept return's change is `Touch::backs`.)
+    /// trains the line's own track can take. (A kept return's change is `Touch::backs`; stops changing kind under the
+    /// line, or another boat, are found by what the line stands, `TrackWorld::services_settle`.)
     pub fn same_route(&self, o: &LineData) -> bool {
-        self.stops == o.stops && self.path == o.path && self.runs == o.runs && self.vias == o.vias
-            && self.one_way == o.one_way && self.fast == o.fast && self.limit == o.limit
-            && self.dwell_s == o.dwell_s && self.turnaround_s == o.turnaround_s
+        self.stops == o.stops && self.path == o.path && self.circuit == o.circuit
+            && self.one_way == o.one_way && self.pick == o.pick && self.limit == o.limit
     }
 
     /// T-4771: its `StopRules`, as line `line`'s, borrowing `rr` from `run_rules`.
     pub fn rules<'a>(&'a self, rr: &'a RunRules, line: u32) -> StopRules<'a> {
-        StopRules { ones: &rr.ones, plats: &rr.plats, vias: &self.vias, line: Some(line), run: 0 }
+        StopRules { ones: &rr.ones, plats: &rr.plats, vias: Some(&self.circuit), line: Some(line), run: 0 }
     }
 }
 
@@ -733,14 +756,15 @@ pub struct StopRules<'a> {
     pub plats: &'a [(u32, u8, u8)],
     /// The line whose rules these are (a hidden twin is its parent). None: a line that does not exist yet.
     pub line: Option<u32>,
-    pub vias: &'a [super::vias::Via],
+    /// The line, for its waypoints.
+    pub vias: Option<&'a Circuit>,
     /// T-5175: which run is being routed (0 = forward along `stops`, 1 = return along `back_run`).
     pub run: u8,
 }
 
 impl<'a> StopRules<'a> {
     /// A line that does not exist yet: none of them.
-    pub const NONE: StopRules<'static> = StopRules { ones: &[], plats: &[], vias: &[], line: None, run: 0 };
+    pub const NONE: StopRules<'static> = StopRules { ones: &[], plats: &[], vias: None, line: None, run: 0 };
     /// These for line `line`.
     pub fn for_line(self, line: u32) -> StopRules<'a> {
         StopRules { line: Some(line), ..self }
@@ -906,6 +930,20 @@ pub enum CrossKind {
     Overlap,
 }
 
+impl CrossKind {
+    /// How two tracks pass at chainages `s1` and `s2`, where their lines cross, by their heights `v1` and `v2`
+    /// (`Fit::vert`): None a full level apart (R11).
+    pub(crate) fn at(v1: &[[f64; 2]], s1: f64, v2: &[[f64; 2]], s2: f64) -> Option<CrossKind> {
+        let z = geom::height_at(v1, s1);
+        let dz = (z - geom::height_at(v2, s2)).abs();
+        if dz >= LEVEL_H - 1e-6 {
+            return None;
+        }
+        let level = dz < 1e-6 && !geom::on_ramp(v1, s1 - 1.0, s1 + 1.0) && !geom::on_ramp(v2, s2 - 1.0, s2 + 1.0);
+        Some(if level { CrossKind::Flat(cost::level_of(z)) } else { CrossKind::Bad })
+    }
+}
+
 /// Where two edges cross without being separated by a level. Derived from geometry, never saved.
 #[derive(Clone, Copy, Debug)]
 pub struct Crossing {
@@ -952,9 +990,8 @@ pub enum Issue {
     BridgeNoRoomBuilt,
     /// A viaduct or cut and cover tunnel over more than `WATER_SPAN_MAX` of unbroken water (T-1930).
     WaterTooLong { edge: u32 },
-    Crossing { e1: u32, e2: u32, x: f64, y: f64, overlap: bool, ramp: u16 },
-    /// T-5439: a rebuild of track (level, type or track count) that would make a flat crossing of `e1` and `e2` not
-    /// there now (`plan_edges`); unlike `Crossing`, both tracks are level where they cross.
+    Crossing { e1: u32, e2: u32, x: f64, y: f64, overlap: bool },
+    /// A crossing of a cable less than a level apart (`TrackSpec::ring`, `crossing_issue`).
     FlatCrossing { e1: u32, e2: u32 },
     NoSuchNode { node: u32 },
     NoSuchEdge { edge: u32 },
@@ -965,6 +1002,7 @@ pub enum Issue {
     NoSuchLine { line: u32 },
     EdgeLoop { edge: u32 },
     Tracks { edge: u32 },
+    Cable { edge: u32, why: &'static str },
     /// An edge end does not leave along the node's heading.
     NodeHeading { node: u32, edge: u32 },
     /// A station's two ends leave on one side (its track does not run through).
@@ -980,6 +1018,8 @@ pub enum Issue {
     /// T-3378: a station on a busway (BRT stations go beside one).
     BuswayStation { node: u32 },
     KeepsKind { edge: u32, kind: TrackKind },
+    /// A blueprint level change under a constructed station on piece `edge` (R78).
+    BuiltStationLevel { edge: u32 },
     /// A station on a node where more than two pieces of track meet.
     StationJunction { node: u32 },
     PlatformLength { node: u32 },
@@ -1035,8 +1075,11 @@ pub enum Issue {
     /// tracks (shared, so the others would lose them).
     OneTrackJoined { node: u32 },
     LineSchedule { line: u32 },
-    /// A split point on a ramp, too near a node, or outside the edge.
-    SplitPoint { edge: u32 },
+    DailyTaken { line: u32, sec: u32 },
+    DailyFull { line: u32 },
+    DailyGone { line: u32 },
+    /// A split point too near a node or outside the edge.
+    CutRoom { edge: u32 },
     PointOnCrossover { edge: u32 },
     /// T-3974: a crossover on piece `edge` that would be shorter than the S of 40 km/h or would lie on a station's platform.
     NoRoomForCrossover { edge: u32 },
@@ -1045,8 +1088,8 @@ pub enum Issue {
     /// T-3975: line `line` needs a crossover between stations `from` and `to`, but no free spot fits between them;
     /// `from == to` only for a turnback at one of the line's end stops; `to == u32::MAX` names no second station.
     NoRoomForCrossovers { line: u32, from: u32, to: u32 },
-    /// A route end that would branch off a ramp: a node has one level, so a ramp is not split.
-    SplitRamp { edge: u32 },
+    /// A cut that would fall on a ramp: a node has one level, so a ramp is not split.
+    SplitRamp { edge: u32, what: Placing },
     /// A node or PI nearer the poles than 85 degrees or past the antimeridian (Mercator frame,
     /// docs/world.md).
     OutsideWorld { x: f64, y: f64 },
@@ -1056,7 +1099,7 @@ pub enum Issue {
     AddTrack { edge: u32, why: &'static str },
     /// Construct with nothing left to construct (T-849).
     NothingToConstruct,
-    /// A station building (T-2217, `building.rs`) with fewer than 3 or more than 24 corners, two
+    /// A station building (T-2217, `building.rs`) with fewer than `building::MIN_CORNERS` or more than `building::MAX_CORNERS` corners, two
     /// corners in one place, or one outside the world.
     BuildingCorners,
     /// Two of a building's edges cross.
@@ -1078,6 +1121,8 @@ pub enum Issue {
     NotAtBrtStation { node: u32 },
     /// T-3963: the station tool's Island placed on single track (it goes between two tracks).
     IslandHere { node: u32 },
+    /// T-7900: the station tool's Island on single track whose nearest other track is too far for one platform.
+    IslandTooFar { node: u32 },
     /// T-3963: a platform placed over station `node` on 3 or more tracks, on tracks that all have one of its platforms.
     PlatformsThere { node: u32 },
     /// T-3976: station `node`'s platforms between tracks have no room to push them apart (`Network::station_spread`).
@@ -1090,6 +1135,92 @@ pub enum Issue {
     MoveKeepsTrack,
     /// T-5164: a manual crossover would overlap a station platform.
     CrossoverOnPlatform { edge: u32 },
+}
+
+pub(crate) enum IssueTarget {
+    Piece(u32),
+    Pair([u32; 2]),
+    Joint { node: u32, edge: Option<u32> },
+    Station(u32),
+    Passage([u32; 2]),
+    Line(u32),
+    Other,
+}
+
+impl IssueTarget {
+    pub(crate) fn pieces(&self) -> &[u32] {
+        match self {
+            Self::Piece(e) | Self::Joint { edge: Some(e), .. } => std::slice::from_ref(e),
+            Self::Pair(pair) => pair,
+            Self::Joint { edge: None, .. } | Self::Station(_) | Self::Passage(_) | Self::Line(_) | Self::Other => &[],
+        }
+    }
+
+    pub(crate) fn nodes(&self) -> &[u32] {
+        match self {
+            Self::Station(n) | Self::Joint { node: n, .. } => std::slice::from_ref(n),
+            Self::Passage(pair) => pair,
+            Self::Piece(_) | Self::Pair(_) | Self::Line(_) | Self::Other => &[],
+        }
+    }
+
+    // Copy and rebuild can leave out the piece with a bad heading without losing the rest of its joint.
+    #[cfg(feature = "track-api")]
+    pub(crate) fn blamed_nodes(&self) -> &[u32] {
+        if self.pieces().is_empty() { self.nodes() } else { &[] }
+    }
+}
+
+/// What a refused cut was placing (`Issue::SplitRamp`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Placing {
+    Station,
+    Junction,
+    Branch,
+    Crossover,
+    Point,
+}
+
+impl Issue {
+    pub(crate) fn named(&self) -> IssueTarget {
+        use Issue::*;
+        use IssueTarget as Target;
+        match *self {
+            Geom { edge, .. } | GroundOverWater { edge, .. } | WaterTooLong { edge } | NoSuchEdge { edge }
+            | StationTrack { edge } | EdgeLoop { edge } | Tracks { edge } | Cable { edge, .. } | KeepsKind { edge, .. }
+            | BuiltStationLevel { edge } | CutRoom { edge } | PointOnCrossover { edge } | NoRoomForCrossover { edge }
+            | CrossoverOnPlatform { edge } | SplitRamp { edge, .. } | AddTrack { edge, .. } => Target::Piece(edge),
+            Crossing { e1, e2, .. } | FlatCrossing { e1, e2, .. } => Target::Pair([e1, e2]),
+            NodeHeading { node, edge } => Target::Joint { node, edge: Some(edge) },
+            JoinsOwnOnly { node, .. } | NoSuchNode { node } | NodeLevel { node } | NodeInUse { node } => Target::Joint { node, edge: None },
+            NodeOneSided { node } | StationPorts { node } | StationFamily { node } | BuswayStation { node }
+            | StationJunction { node } | PlatformLength { node } | PlatformRoom { node, .. } | PlatformNotLevel { node }
+            | PlatformCrossing { node } | TrackPlatformBlock { node } | StationGroundOverWater { node } | OneTrackHere { node }
+            | PassingHere { node } | NotAtPort { node } | PortBerth { node } | NotAtBrtStation { node } | PlatformOffTrack { node }
+            | NoRoomToSpread { node, .. } | PlatformsThere { node } | IslandHere { node } | IslandTooFar { node }
+            | JoinFar { node } | JoinBuilt { node } | JoinKind { node } | OneTrackJoined { node } => Target::Station(node),
+            PassageTooLong { a, b } => Target::Passage([a, b]),
+            NoSuchLine { line } | LineStops { line } | StopTwice { line, .. } | StopNotStation { line, .. } | StopsOffPath { line }
+            | LinePath { line } | TramTrack { line } | NoTrackStop { line, .. } | NoWayBack { line } | NoLapBack { line }
+            | OneWayReach { line } | PlatformTwice { line } | OneTrackStop { line, .. } | TurnsBackHere { line } | LineSchedule { line }
+            | DailyTaken { line, .. } | DailyFull { line } | DailyGone { line }
+            | NeedCrossovers { line } | NoRoomForCrossovers { line, .. } => Target::Line(line),
+            BridgeNoRoom | BridgeNoRoomStation | BridgeNoRoomJunction | BridgeNoRoomBuilt | NoSuchKeep { .. }
+            | OutsideWorld { .. } | NothingToConstruct | BuildingCorners | BuildingEdgesCross | BuildingTooWide
+            | BuildingTooSmall | BuildingOverlap { .. } | BuildingNoStation | NoSuchBuilding { .. }
+            | PendingMove | MoveKeepsTrack => Target::Other,
+        }
+    }
+
+    /// Name what was being placed on a refused cut on a ramp.
+    pub(crate) fn placing(mut self, w: Placing) -> Self {
+        match &mut self {
+            Issue::CutRoom { edge } if w == Placing::Crossover => return Issue::NoRoomForCrossover { edge: *edge },
+            Issue::SplitRamp { what, .. } => *what = w,
+            _ => {}
+        }
+        self
+    }
 }
 
 /// What the raw setters touched since the last `take_touch`.
@@ -1134,6 +1265,8 @@ pub struct Touch {
     pub(crate) cuts: Vec<crate::track::world::TrackRemap>,
     /// The splits in the op itself, made before those: for a note that hasn't counted them by reading the op.
     pub(crate) op_cuts: Vec<crate::track::world::TrackRemap>,
+    /// The joins this edit made (`Op::JoinSpread`).
+    pub(crate) joins: Vec<crate::track::world::TrackRemap>,
 }
 
 /// What `derive` rebuilt.
@@ -1254,10 +1387,15 @@ pub struct Network {
     /// Derived: chainages of the roads the alignment crosses, `[s, weight]` (T-1929).
     pub edge_roads: Vec<Span>,
     pub edge_cost: Vec<f64>,
-    /// Time to run the edge at its speed limits, no acceleration (for routing).
+    /// Time to run the edge at its speed limits, no acceleration (for routing). On a high-speed piece, its high-speed
+    /// tracks'.
     pub edge_time: Vec<f64>,
+    /// Derived with `edge_time`: the time on the ordinary tracks of each high-speed piece that has some.
+    ordinary_time: std::collections::HashMap<u32, f64>,
     edge_free: Vec<u32>,
-    pub pis: Pool<Pi>,
+    pub pis: Pool<Corner>,
+    pub(crate) edge_laid_ramps: Vec<Span>,
+    pub(crate) laid_ramps: Pool<LaidRamp>,
     pub pieces: Pool<Piece>,
     pub verts: Pool<[f64; 2]>,
     pub water: Pool<[f64; 2]>,
@@ -1268,10 +1406,8 @@ pub struct Network {
     pub line_day: Vec<u32>,
     /// T-3980: per line, whether it is on exact stops (`LineData::exact`).
     pub line_exact: Vec<bool>,
-    /// T-5416: per rail line, its stored per-run stop lists (`LineData::runs`).
-    pub line_runs: Vec<Runs>,
-    /// T-4929: per line, its waypoints (`LineData::vias`).
-    pub line_vias: Vec<Vec<super::vias::Via>>,
+    /// Per line, its `LineData::circuit`.
+    pub line_circuit: Vec<Circuit>,
     /// T-5834: per line, a point on each removed auto-laid crossover (`LineData::xo_drops`).
     pub line_xo_drops: Vec<Vec<[f64; 2]>>,
     /// Read cache of the runs' one-way stops (`write_line_views`).
@@ -1295,6 +1431,9 @@ pub struct Network {
     pub line_fare_dist: Vec<bool>,
     /// T-3521: `LineData::weekend`.
     pub line_weekend: Vec<Weekend>,
+    /// By line id, what full track took off the lines it cut. A deleted line keeps its entry, for the undo: no id is given
+    /// out twice. Saved in `LWT1`.
+    pub(crate) line_lost: LostLines,
     /// T-3521: each line's settled rates on weekends, as `line_tph` on weekdays
     /// (`TrackWorld::settle_counts`): every line's, since a line running its weekday trains then
     /// still shares the track with lines that do not. Read only where `rest_solved` says so.
@@ -1325,12 +1464,12 @@ pub struct Network {
     /// The lines and levels the last settle left circling (`TrackWorld::settle_counts`): line, level,
     /// rate and round trip bits, trains. Saved with the rates, so a load keeps them settled.
     pub settle_kept: Vec<(u32, usize, u32, u64, u32)>,
-    pub line_dwell: Vec<f32>,
-    pub line_turn: Vec<f32>,
     pub line_cars: Vec<u8>,
-    pub line_fast: Vec<bool>,
+    pub line_pick: Vec<TrainType>,
     /// Per line: its bus route (T-1464), None for a rail line.
     pub line_bus: Vec<Option<BusRoute>>,
+    /// One-based marks survive undo even when the answer arrives after another edit.
+    pub stop_names: Vec<String>,
     /// Per line: its ferry route (T-2193), None for any other line.
     pub line_ferry: Vec<Option<FerryRoute>>,
     pub line_group: Vec<u32>,
@@ -1415,6 +1554,9 @@ pub struct Network {
     pub mix_moved: Vec<u32>,
     #[cfg(test)]
     slots_pinned: bool,
+    /// The lines a test gave other times than their type's (`stands`).
+    #[cfg(test)]
+    odd_stands: std::collections::HashMap<u32, (f32, f32)>,
     /// Derived: the path uses a deleted edge or no longer fits the stops.
     pub line_broken: Vec<bool>,
     pub stops: Pool<u32>,
@@ -1489,6 +1631,10 @@ pub struct Network {
     busways_planned: std::cell::Cell<bool>,
     /// T-5170: flat index over stored `Station::spread` pushes (`spread_all`), rebuilt lazily in O(pushes).
     spread_index: std::cell::RefCell<Option<std::sync::Arc<spread::Spreads>>>,
+    /// What Construct will store there for the platforms waiting for it. Never saved, and only drawing reads it.
+    held: spread::HeldSpreads,
+    /// What a hover on this network has worked out so far. Dropped wherever `StopMemo` is.
+    pub(in crate::track) hover: super::hover::Hover,
     /// T-5170: whether stored station spreads are populated (true for new networks and saves with `LSS1`; false for
     /// older saves until `init_legacy_spreads` computes them once on load).
     pub spreads_known: bool,
@@ -1502,8 +1648,8 @@ pub struct Network {
     /// T-5656: whether its platform faces are stored against the compass, as a save below `save::FACE_LEVEL` did,
     /// until `faces_onto_pieces` turns them once. Never saved.
     pub faces_old: bool,
-    /// T-5729: whether an older save below `save::BALLOON_LEVEL` still needs `line_balloon` filled once from
-    /// `lap_kind` on its first derive. Never saved.
+    /// T-5729: whether `line_balloon` still needs filling once from `lap_kind` on the next derive: an older save below
+    /// `save::BALLOON_LEVEL`, or lines laid before the first derive (`real_finish::loop_kinds`). Never saved.
     pub balloons_old: bool,
     pub single_balloons_old: bool,
     pub legacy_old: bool,
@@ -1513,6 +1659,11 @@ pub struct Network {
     pub station_ways_old: bool,
     /// A save or clip below `save::STORED_JOINS_LEVEL` still using its original joins. Never saved.
     pub conns_old: bool,
+    /// Opened from a save below `save::LIT_LEVEL`, whose lines' ends have no list of their own yet, until `light_old_ends`.
+    /// Never saved.
+    pub ends_old: bool,
+    /// Until the first settle, older runs still distinguish a one-way call from a pass.
+    pub one_way_marks_old: bool,
     /// Below `save::LINKED_ENDS_LEVEL` until the first resettle or paste.
     pub links_old: bool,
     /// Legacy Left/Right side joins decoded from older saves (`edge << 1 | end`, `left`), used only by the load pair
@@ -1745,19 +1896,23 @@ pub fn match_stops(nodes: &[u32], stops: &[u32], must: &[usize]) -> Option<Vec<u
 use super::{building, bus, ferry, frame, streets, upgrades};
 
 mod service;
-pub(crate) use service::{kept_slice, LineAsk, LineSchedule, LineTables};
+pub(crate) use service::{at_least, kept_slice, row_numbers, LineAsk, LineSchedule, LineTables, LostLines, LostRows};
 mod store;
+mod append;
+pub(in crate::track) use append::Offsets;
 pub(crate) mod rail_end;
 pub use rail_end::{EndShift, NodePlace};
-pub(crate) use rail_end::{parts_across, RailEnd, StraightJoint};
+pub(crate) use rail_end::{junctions_own, parts_across, RailEnd, StraightJoint};
 mod beside;
 mod stations;
+pub(crate) use stations::PlatformOn;
 pub use stations::HomePick;
 pub(crate) use stations::{END_PAD, PlatformChain, PlatformHop, PlatformStop};
 mod edit;
 mod derive;
 pub(crate) use derive::{end_side, LineChecks, RANK_D};
 mod validate;
+pub(crate) use validate::FarEnd;
 mod costs;
 pub(crate) use costs::ConstructionBill;
 mod paths;
@@ -1766,24 +1921,26 @@ mod split_pairs;
 mod corridor;
 pub use corridor::{Run, Through, Win};
 mod xo_room;
+pub(in crate::track) use xo_room::{slide_spot, xo_clicks};
+pub(in crate::track) mod detour;
 mod steps;
 pub(in crate::track) use steps::{ShuntRule, StepCache, StepKind, StepRules};
 mod cycle;
-pub(in crate::track) use cycle::stop_nodes_of;
-pub use cycle::{line_runs_once, made, quicker, run_stop_nodes, Candidate, Candidates, Cycle, CycleInput, CycleRuns, EditFrom, HopBounds, LapMode, LineView, NewStop, OpposedJoint, PastStep, Place, Proposal, Reach, RouteCost, TurnCosts};
+pub(in crate::track) use cycle::{stop_nodes_of, HopEnd};
+pub use cycle::{line_runs_once, made, quicker, run_stop_nodes, Candidate, Candidates, Cycle, CycleInput, CycleRuns, EditFrom, HopBounds, LapMode, LineView, NewStop, OpposedJoint, PastStep, Place, Proposal, Reach, RouteCost, StopTurn, TurnCosts};
 #[cfg(test)]
 pub use cycle::{bound_mode, with_bound, Bound};
 mod spread;
 #[cfg(test)]
 pub(crate) use spread::{CLEAR_OTHER_M, SPREAD_OPEN_CLEAR_M};
-pub(crate) use spread::{split_parts, Before, Covered, Room, SpreadAsk, StationEdit};
+pub(crate) use spread::{add_part, split_parts, Before, Covered, Had, HeldMoved, Room, Shown, SpreadAsk, StationEdit, Turns};
 pub use spread::{push_at, swap_face as spread_face_swap, Lane, Push, Spreads};
 
 mod keeps;
 pub mod move_plan;
 mod turn_end;
-pub use turn_end::{AltWay, EndAlt, EndTurn, EndWhy};
-pub(in crate::track) use turn_end::TurnNeed;
 #[cfg(test)]
-pub(in crate::track) use turn_end::other_platform_slot;
-pub use move_plan::{MoveGroup, MovePlan};
+pub(in crate::track) use turn_end::WAYS_ASKED;
+pub use turn_end::{AltWay, EndAlt, EndTurn, EndWhy};
+pub(in crate::track) use turn_end::{EndStand, TurnNeed, TurnStart, TurnTry};
+pub use move_plan::{MoveGroup, MovePlan, PlannedShape};

@@ -11,7 +11,7 @@ import { useEffect, useLayoutEffect, useRef, useState } from "preact/hooks";
 import { clock } from "../game/clock";
 import { countGraphicsFailure } from "../game/account";
 import { world } from "../game/world";
-import { cardEnding, clockStepNow, continueWithoutDemand, dismissLoadingCard, failureScreenUp, gameFailed, gameLoadSeq, graphicsGone, lastAlive, loadCannotFinish, loadFailure, loadGraphicsGone, loadingCardShown, loadingHeld, loadStepNow, loadStuck, loadProgress, noSimd, noWebgl2, quietText, unitQuietMs } from "../game/loading";
+import { cardEnding, clockStepNow, continueWithoutDemand, dismissLoadingCard, failureScreenUp, gameFailed, gameLoadSeq, graphicsGone, lastAlive, loadCannotFinish, loadFailure, loadGraphicsGone, loadingCardShown, loadingHeld, loadStepNow, loadStuck, loadProgress, noSimd, noWebgl2, ownError, quietText, unitQuietMs } from "../game/loading";
 import { contextsLost, freshContextWorks } from "../map/graphicsInfo";
 import { GL_LOST } from "../map/gl";
 import { leftText, STAGE_TEXT } from "../game/loadBar";
@@ -19,8 +19,8 @@ import { loadFailText } from "../game/loadText";
 import { leaveToMenu, pageWith, reloadIntoGame, reloadTarget } from "../workers/clockClient";
 import { FeedbackOpen, feedbackOpen, startFeedbackUi } from "./FeedbackPanel";
 import { blockKeysOutside } from "../game/keys";
-import { LoadBar } from "../map/LoadBar";
-import { BunnyTrain } from "./Spinner";
+import { LoadBar, loadPercent } from "../map/LoadBar";
+import { bunnyTrain } from "./bunnyTrain";
 import { Icon } from "./widgets";
 import { t } from "../i18n";
 
@@ -69,8 +69,7 @@ function LoadingScreen() {
  * the map. Pointer events pass through it to the map, except on the bar (its hover), and once the
  * map and network are in and only trips remain (T-4346: STAGE_TEXT.demand), a drag moves the card
  * anywhere in the window and its x closes it into the top status bar.
- * T-677: the bunny's train on top (only here; the small statuses have their bar alone, T-2728). T-1194: it names the stage in hand (game/loadBar.ts), "Loading"
- * until the demand pool has a load to describe. */
+ * T-677: the bunny's train on top (only here; the small statuses have their bar alone, T-2728). */
 function LoadingCard() {
   // (T-2574: a load ended at a cached result shows its bar full a moment first)
   const up = loadingCardShown(), ending = cardEnding.value;
@@ -104,7 +103,7 @@ function LoadingCard() {
     return () => window.removeEventListener("resize", onResize);
   }, [!!pos]);
 
-  // T-7937: while the game is not in, a connection gone quiet is said under the bar
+  // T-7937: while the game is not in, a connection gone quiet is said under the bar, in the time left's place
   const [quiet, setQuiet] = useState(0);
   const starting = up && !world.value;
   useEffect(() => {
@@ -144,7 +143,6 @@ function LoadingCard() {
     setDragging(false);
   };
 
-  // T-1479: the share done and, once there is an estimate, the time left
   const posStyle = pos ? { position: "fixed" as const, left: `${pos.x}px`, top: `${pos.y}px` } : undefined;
   return <div class={"loading-card-wrap" + (pos ? " dragged" : "")}>
     <div class="loading-card-pos" style={posStyle}>
@@ -154,10 +152,13 @@ function LoadingCard() {
           onPointerDown={(e) => e.stopPropagation()} onClick={() => dismissLoadingCard()}>
           <Icon.cross />
         </button>}
-        <BunnyTrain />
+        <div class="bunny-train" aria-hidden="true" dangerouslySetInnerHTML={{ __html: bunnyTrain }} />
         <p class="big">{step}</p>
         <LoadBar fraction={fraction} step={step} />
-        <p class="load-left small muted num"><span>{load?.count ? t(load.count.unit === "stations" ? "loadBar.convertStations" : "loadBar.convertLines", load.count) : `${Math.floor(fraction * 100)}%`}</span>{left != null ? <span>{leftText(left)}</span> : starting && quiet > 0 && <span>{quietText(quiet)}</span>}</p>
+        <p class="load-left small muted num">
+          <span>{load?.count ? t(load.count.unit === "stations" ? "loadBar.convertStations" : "loadBar.convertLines", load.count) : `${loadPercent(fraction)}%`}</span>
+          {starting && quiet > 0 ? <span>{quietText(quiet)}</span> : left != null && <span>{leftText(left)}</span>}
+        </p>
       </div>
     </div>
   </div>;
@@ -201,13 +202,13 @@ function startWatchdog() {
     loadCannotFinish(t(started ? "loadingScreen.demandTimeout" : "loadingScreen.simTimeout", { time: mins }) + (step ? ` (${step})` : ""), !started, report); // i18n-ignore: the step is for the report
   }, WATCH_MS);
   window.addEventListener("error", (e) => {
-    if (setupFinished || startupFailed) return;
+    if (setupFinished || startupFailed || !ownError(e)) return;
     startupFailed = true;
     const reason = e.error instanceof Error ? e.error.message : e.message;
     // T-4073: the graphics were lost while the page started (Safari after its GPU process went down: every WebGL
     // answer is null, so a shader "fails"): the graphics' failure, not the page's
     if (reason?.includes(GL_LOST) || contextsLost() || !freshContextWorks()) graphicsLostAtStart(reason);
-    else loadCannotFinish(t("loadingScreen.pageStopped", { reason }), true, `page setup threw: ${reason}`); // i18n-ignore
+    else loadCannotFinish(t("loadingScreen.pageStopped", { reason }), true, `page setup threw (window): ${reason}`); // i18n-ignore
   });
 }
 /** the page's setup already failed (only its first error is the cause) */
@@ -238,21 +239,26 @@ function graphicsLostAtStart(reason: string) {
   }, GRAPHICS_ASK_MS);
 }
 
+export function finishPageStart() {
+  if (document.getElementById("page-start")) return;
+  document.getElementById("page-status")?.remove();
+  document.getElementById("page-line")?.remove();
+  document.getElementById("page-loading")?.classList.remove("opening");
+}
+
 /** Hold the clock until the first game's demand has its first estimate; say so if it fails. */
 export function startLoadingGate() {
   clock.setHeld(true);
   startWatchdog();
-  const root = document.createElement("div");
-  document.body.appendChild(root);
+  const root = document.getElementById("page-errors")!;
   render(h(LoadingScreen, null), root);
-  // the card is centred over the map (in the map column, under the top bar; not in the map's own
-  // container, which MapLibre wants empty when it starts)
-  const card = document.createElement("div");
-  document.getElementById("main")?.appendChild(card);
+  const card = document.getElementById("loading-root")!;
   render(h(LoadingCard, null), card);
   // While the failure screen is up, keys go nowhere but its buttons (the map's, the tools', space
   // for the clock)
   // (T-3630: but the feedback form, a dialog of its own, takes its typing)
   blockKeysOutside(root, () => failureScreenUp.peek() && !feedbackOpen.peek());
   startFeedbackUi();
+  // the watchdog and the failure screen answer for the start from here (page-start.js)
+  document.dispatchEvent(new Event("tw-started"));
 }

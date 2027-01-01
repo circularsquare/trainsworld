@@ -23,23 +23,10 @@ impl IntercityApi {
         vec![self.pairs.len() as f64, self.m.cw.place_pairs as f64]
     }
     /// The network with stations in the pack's plane (an old single pack).
-    pub fn set_network(&mut self, st_xy: &[f32], line_n: &[u32], stops: &[u32], times: &[f32], tph: &[f32], cars: &[f32]) -> Result<f64, String> {
-        self.set_network_in(st_xy, line_n, stops, times, tph, cars, None)
-    }
-    /// T-276: per corridor, the commutes between zones in period `q`: legs and rail legs.
-    pub fn commute_corridors(&self, q: usize) -> Vec<f64> {
-        let legs = 0.5 * (TO_WORK[q] + TO_HOME[q]) as f64;
-        let m = &self.m;
-        self.per(q).filter(|_| m.cw.commuters > 0.).map_or(vec![], |s| {
-            let mut out = vec![0f64; 2 * m.n_corridors()];
-            for &(c, n) in &m.cw.commute {
-                out[2 * c as usize] = n * legs;
-            }
-            for (k, c) in m.open_corridors() {
-                out[2 * c + 1] = s.c_corridors.get(k);
-            }
-            out
-        })
+    #[allow(clippy::too_many_arguments)]
+    pub fn set_network(&mut self, st_xy: &[f32], line_n: &[u32], stops: &[u32], times: &[f32], tph: &[f32], cars: &[f32], net_in: NetIn) -> Result<f64, String> {
+        let bus_pts = net_in.bus_pts.iter().map(|&v| v as f32).collect();
+        self.set_network_in(st_xy, line_n, stops, times, tph, cars, net_in, bus_pts, None)
     }
     /// As `DemandApi::transfers` (T-176): this market's transfers over the periods held.
     pub fn transfers(&self, sel: &[u8]) -> Vec<f32> {
@@ -50,29 +37,6 @@ impl IntercityApi {
             transfer_pairs(&st.g, &st.xi, &st.xfer, &dsel, &mut out);
         }
         svc.out_pairs(out, sel)
-    }
-    /// Where the longer trips of a selection of local cells go and come from (T-118).
-    ///
-    /// The selection is points (`xy`: x, y per 600 m square, metres in that place's pack frame)
-    /// of one `market` (place) with the `share` (0..1) of that square's people, or jobs, that are
-    /// selected. A site's share of its zone's departures is its people over the zone's, of its
-    /// arrivals its attraction over the zone's.
-    ///
-    /// Returns, over the periods solved: the matched share of the points, then 8 numbers per
-    /// place at the far end (trips starting in the selection that end there: all modes, by rail,
-    /// all-mode trips times far x and y; then the same for trips ending in the selection), then
-    /// per global 6 km zone (`zone_count`) all and rail of starts and of ends, every zone's x, y
-    /// and place, then the commutes' tail (4 per place, 4 per zone), then everyday outings by kind (6 per zone). Places with no pack open here are counted by
-    /// place only.
-    pub fn selection_flows(&self, market: u32, xy: &[f32], share: &[f32]) -> Vec<f64> {
-        self.selection_flows_day(market, xy, share, WEEKDAY as u32)
-    }
-    /// A station's longer-trip rail riders over the periods solved (T-118): per place, riders
-    /// starting here bound for it, riders ending here from it, and those counts times the far
-    /// zone's x and y (starts x, starts y, ends x, ends y); then per global 6 km zone the riders
-    /// starting, then ending, then every zone's x, y and place. Empty with no such station.
-    pub fn station_flows(&self, station: u32) -> Vec<f64> {
-        self.station_flows_dense(station, WEEKDAY as u32)
     }
 
     /// T-5849: a place's resident trip legs a day from the regional market, by straight-line
@@ -127,7 +91,7 @@ impl IntercityApi {
                 let za = &m.zones[a];
                 m.zone_row_each(
                     a,
-                    |b, t, res, _kept| {
+                    |b, t, res, _hol, _kept| {
                         let zb = &m.zones[b];
                         let r = m.pr(place, zb.place);
                         let d = if r.near { m.zone_km(za, zb) } else { r.km };
@@ -157,7 +121,7 @@ impl IntercityApi {
                     continue;
                 }
             }
-            let ab = m.directed_by(&r, &pl.pair_rates(r.home), &ql.pair_rates(r.home), r.km);
+            let ab = m.directed_by(&r, &pl.pair_rates(), &ql.pair_rates(), r.km);
             if ab > 0.0 {
                 out.long[scope(q)][survey_band(r.km as f32)] += tw(pl.tour, ql.tour) * ab;
             }
@@ -182,7 +146,7 @@ pub struct PlaceTripBands {
 /// homes and jobs as the local layer's zones have them, and each zone's centre.
 pub(super) fn ride_zones(city: &City) -> (Zones, Vec<(usize, f32, f32)>) {
     let jobs: Vec<f32> = city.pop.iter().zip(&city.jobs).map(|(&p, &a)| ((a - p) / 2.).max(0.)).collect();
-    let sites = City { name: String::new(), h3: vec![], x: city.x.clone(), y: city.y.clone(), pop: city.pop.clone(), jobs, region: vec![], gravity: None };
+    let sites = City { name: String::new(), h3: vec![], x: city.x.clone(), y: city.y.clone(), pop: city.pop.clone(), jobs, region: vec![], gravity: None, attractions: vec![] };
     if sites.is_empty() {
         return (build_zones(&sites, 2000.), vec![]);
     }
@@ -268,7 +232,7 @@ pub struct IntercityApi {
     /// The zones `pairs` was built for (ascending), and each zone's place in it (`u32::MAX` if not).
     pub(super) served: Vec<usize>,
     pub(super) served_at: Vec<u32>,
-    pub(super) base: Params,
+    pub(crate) base: Params,
     pub(super) svc: Option<Service>,
     pub(super) access: Vec<Vec<(usize, f32)>>,
     pub(super) access_work: Vec<Vec<(usize, f32)>>,
@@ -283,32 +247,10 @@ pub struct IntercityApi {
     pub(super) want: Vec<bool>,
     pub(super) per: Vec<Option<Period>>,
     pub(super) shown: Option<selection::Shown>,
-    pub(super) fares: FareInputs,
+    pub(crate) fares: FareInputs,
     /// T-1286: per zone, its country's fare factor less 1 (`set_fare_factors`); empty while every
     /// factor is 1.
-    pub(super) zone_fx: Vec<f32>,
-    pub(super) complex_in: Vec<u32>,
-    /// `DemandApi::set_upgrades` (T-1281).
-    pub(super) ups_in: Vec<u8>,
-    /// The passages of the next `set_network` (`set_passages`, T-1281).
-    pub(super) passages_in: Vec<u32>,
-    pub(super) apart_in: Vec<u32>,
-    /// `DemandApi::set_span` (T-842).
-    pub(super) span_in: Vec<f32>,
-    /// `DemandApi::set_gaps` (T-4514).
-    pub(super) gaps_in: Vec<f32>,
-    /// `DemandApi::set_islands` (T-3978).
-    pub(super) islands_in: Vec<u32>,
-    /// set_bus (T-1464)
-    pub(super) bus_in: (Vec<u32>, Vec<f32>),
-    /// `DemandApi::set_back_stops` (T-3348).
-    pub(super) back_in: Vec<u32>,
-    /// `DemandApi::set_runs_on` (T-6632).
-    pub(super) on_in: Vec<u32>,
-    /// `DemandApi::set_stairs` (T-3888).
-    pub(super) pier_in: (Vec<u8>, Vec<u8>),
-    /// `DemandApi::set_tram_lines` (T-3919).
-    pub(super) tram_in: Vec<u8>,
+    pub(crate) zone_fx: Vec<f32>,
     /// T-409: per served zone, the track components its stations lie in.
     pub(super) served_comp: Vec<Vec<u32>>,
     pub(super) st_pat: StPattern,

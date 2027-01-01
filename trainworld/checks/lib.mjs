@@ -3,8 +3,9 @@
 // Vite of its own, and the demand worker run in Node. Import it from a check next to it:
 //   import { playwright, launchChrome, collectErrors } from './lib.mjs';
 import { spawn } from 'node:child_process';
-import { placeStationEdit } from './lib/actions.mjs';
+import { blueprints, lineDrawn, placeStationEdit } from './lib/actions.mjs';
 import { progress } from './lib/progress.mjs';
+import { saveLevel } from './lib/save-level.mjs';
 import { mkdtemp, mkdir, rm } from 'node:fs/promises';
 import { existsSync, mkdirSync, readdirSync, readFileSync, writeFileSync, rmSync } from 'node:fs';
 import { createServer } from 'node:net';
@@ -24,8 +25,10 @@ export const MAPS = fileURLToPath(new URL('../../', import.meta.url));
 export const ARTIFACTS = fileURLToPath(new URL('../../artifacts/trainworld/', import.meta.url));
 // Agent trees share the artifacts junction, so their screenshots must stay in their own scratch directory.
 export const SHOTS = basename(dirname(MAPS)) === '.tw-trees' ? join(ARTIFACTS, 'scratch', basename(MAPS)) : ARTIFACTS;
-/** the real New York save, read from this tree (an agent worktree has its own) */
-export const REAL_SAVE = fileURLToPath(new URL('../T-007-real-nyc.save', import.meta.url));
+/** the untracked test saves checks and tests open by name; absent on a checkout that is not this computer's */
+export const SAVES = join(ARTIFACTS, 'saves');
+/** the real New York save */
+export const REAL_SAVE = join(SAVES, 'T-007-real-nyc.save');
 /** smoke's figures by url (T-1135), for checks that compare against the current data */
 export const SMOKE_FIGURES = fileURLToPath(new URL('../../artifacts/trainworld/smoke-figures.json', import.meta.url));
 /** Linux is the AWS bench machine (tools/aws/bench.py): Chrome from Google's .deb, WebGL on SwiftShader (no GPU there) */
@@ -134,10 +137,10 @@ export async function dismissLoadDialogs(page, { timeout = 30000 } = {}) {
   const deadline = Date.now() + timeout;
   while (Date.now() < deadline) {
     const state = await page.evaluate(() => {
-      const { startup, legacyPromptPending, loadChanges } = window.tw;
+      const { startup, legacyPromptPending, typesPromptPending, loadChanges } = window.tw;
       if (startup.value === 'failed') throw new Error('startup failed while waiting for load dialogs');
       if (document.querySelector('dialog.confirmation[open]')) return 'open';
-      if (startup.value !== 'ready' || legacyPromptPending.value || loadChanges.value.length > 0) return 'pending';
+      if (startup.value !== 'ready' || legacyPromptPending.value || typesPromptPending?.value || loadChanges.value.length > 0) return 'pending';
       return 'clear';
     });
     if (state === 'clear') return;
@@ -184,12 +187,13 @@ export function finalInPage({ strict = true, after = null, held = false, lines =
 
 /**
  * A line of stations through `pts` ([lng, lat] each), built with the edit API: track between them,
- * a station at each, the track constructed, the line added. `wait` overrides the pauses in ms
+ * a station at each, the line added, then one Construct of it all. `wait` overrides the pauses in ms
  * (`route`, `station`, `settle`); `trains` sets the line's trains an hour by level when given.
- * Returns the addLine result: `.line` its number, `.ok` whether it was made, its track built and its
- * trains taken (a new game's cash covers about 60 km; `.issues` says `Money:<cost>:<cash>` when it falls short).
+ * Answers `.line` its number, `.ok` whether it runs with its trains taken, and `.issues` why not
+ * (a new game's cash covers about 60 km; `construct: Money:<cost>:<cash>` when it falls short).
  */
 export const buildLine = async (page, pts, { name = 'Check', colour = '#0a7d3b', trains = null, wait = {}, editNote = false } = {}) => {
+  const before = await blueprints(page);
   const nodes = await page.evaluate(async ([PTS, wait]) => {
     const tw = window.tw, c = tw.client;
     const xy = PTS.map(([lng, lat]) => { const p = tw.lngLatToPack(lng, lat); return [p.x, p.y]; });
@@ -210,23 +214,9 @@ export const buildLine = async (page, pts, { name = 'Check', colour = '#0a7d3b',
     stops.push(st.station);
     if (wait.station ?? 200) await page.waitForTimeout(wait.station ?? 200);
   }
-  return page.evaluate(async ([stops, name, colour, trains, wait, editNote]) => {
-    // Only world.edit records the player's edits for the map note.
-    const c = editNote ? await import('/src/game/world.ts') : window.tw.client;
-    const pause = (ms) => new Promise((d) => setTimeout(d, ms));
-    const built = await c.edit({ op: 'constructAll' });
-    await pause(wait.settle ?? 500);
-    const r = await c.edit({ op: 'addLine', stops, name, colour });
-    // addLine may leave its crossovers (and turnbacks) as blueprint; on built track finalizeLineCrossovers builds them
-    // itself, so NothingToConstruct there is no refusal
-    const more = built?.ok === false || !r?.ok ? null : await c.edit({ op: 'constructAll' });
-    const left = more?.ok === false && !(more.issues.length === 1 && more.issues[0] === 'NothingToConstruct') ? more : built;
-    // a refused count leaves the line running with no trains
-    const counted = trains && r?.ok ? await c.edit({ op: 'setTrainCount', line: r.line, trains }) : null;
-    // T-1561: a line past the cash stays planned, so nothing is built and demand has nothing to solve
-    const refused = [left, counted].filter((a) => a?.ok === false);
-    return refused.length && r ? { ...r, ok: false, issues: [...(r.issues ?? []), ...refused.flatMap((a) => a.issues)] } : r;
-  }, [stops, name, colour, trains, wait, editNote]);
+  // T-1561: a line past the cash stays planned, so nothing is built and demand has nothing to solve
+  const { line, refused } = await lineDrawn(page, before, { stops, name, colour, trains, editNote });
+  return { ok: !refused.length, line: line ?? undefined, issues: refused };
 };
 
 /** a built line of three stations `km` apart, east to west across [lng, lat], three trains set; its number or null */
@@ -285,11 +275,9 @@ export async function loadApp(spec) {
   const { build } = await import(pathToFileURL(join(HERE, '../app/node_modules/vite/dist/node/index.js')).href);
   const app = fileURLToPath(new URL('../app', import.meta.url)).replace(/\\/g, '/');
   const virtual = /\bexport\b/.test(spec);
-  const lvlDir = join(HERE, '../sim/save-levels');
-  const saveLevel = Number(readFileSync(join(lvlDir, 'BASE'), 'utf8').trim()) + readdirSync(lvlDir).filter((f) => f.endsWith('.level')).length;
   const bundle = await build({
     configFile: false, logLevel: 'silent',
-    define: { __TW_SAVE_LEVEL__: JSON.stringify(saveLevel) },
+    define: { __TW_SAVE_LEVEL__: JSON.stringify(saveLevel(MAPS)) },
     plugins: virtual ? [{ name: 'app-entry', resolveId(id) { if (id.endsWith('app-entry')) return '\0app-entry'; }, load(id) { if (id === '\0app-entry') return spec.replaceAll('@app', app); } }] : [],
     worker: { format: 'es' }, // the app's own setting: its workers import modules with top-level await (i18n)
     build: { write: false, minify: false, lib: { entry: virtual ? 'app-entry' : `${app}/${spec}`, formats: ['es'] } },
@@ -417,8 +405,42 @@ export function network(ids, tph = { bos: [12, 10, 6], phl: [12, 10, 6] }, lines
 let REGISTRY = null;
 /** app/src/game/registry.json */
 export const registry = () => REGISTRY ??= JSON.parse(readFileSync(new URL('../app/src/game/registry.json', import.meta.url)));
-/** a city pack as the page sends it to the worker */
-export const workerPack = (id) => ({ id, header: readFileSync(new URL(`../data/packs/${id}.json`, import.meta.url), 'utf8'), bin: Uint8Array.from(readFileSync(new URL(`../data/packs/${id}.bin`, import.meta.url))).buffer });
+/** null for a zone id of the registry, else why not and the closest ids: the app quietly opens its home city for one it lacks */
+export function unknownCity(id) {
+  const zones = registry().cities;
+  if (zones.some((z) => z.id === id)) return null;
+  const fold = (s) => s.normalize('NFKD').toLowerCase().replace(/[^\p{L}\p{N}]/gu, '');
+  const q = fold(id), far = Math.max(1, Math.floor(q.length / 3));
+  // names too: ids are short codes (New Delhi is `ned`)
+  const near = zones.map((z) => {
+    const name = fold(z.name);
+    return { z, d: Math.min(editDistance(q, z.id), editDistance(q, name), q.length > 2 && name.includes(q) ? 1 : Infinity) };
+  }).filter((x) => x.d <= far).sort((a, b) => a.d - b.d || (b.z.localTrips ?? 0) - (a.z.localTrips ?? 0)).slice(0, 3);
+  return `unknown city id "${id}"${near.length ? `; close: ${near.map(({ z }) => `${z.id} (${z.name})`).join(', ')}` : ''}`;
+}
+function editDistance(a, b) {
+  let row = Array.from({ length: b.length + 1 }, (_, j) => j);
+  for (let i = 1; i <= a.length; i++) {
+    const next = [i];
+    for (let j = 1; j <= b.length; j++) next[j] = Math.min(row[j] + 1, next[j - 1] + 1, row[j - 1] + (a[i - 1] === b[j - 1] ? 0 : 1));
+    row = next;
+  }
+  return row[b.length];
+}
+/** `id => ` the zone's city pack as the page sends it to the worker, for the zones `ids`. Its attractions are picked by
+ * the page's own `zoneAttractions`. */
+export async function workerPacks(ids) {
+  // the app's zone registry reads the page's address as it loads
+  globalThis.location ??= new URL('http://localhost/');
+  const app = await loadApp(`
+    export { zoneAttractions } from '@app/src/workers/demandAttractions.ts';
+    export { loadAttractions } from '@app/src/game/attractions.ts';`);
+  // a list that fails to load comes back empty, which would solve with no attractions and pass
+  if (!(await app.loadAttractions()).n) throw new Error('the attractions did not load');
+  const attractions = new Map(await Promise.all(ids.map(async (id) => [id, await app.zoneAttractions(id)])));
+  const file = (id, ext) => readFileSync(new URL(`../data/packs/${id}.${ext}`, import.meta.url));
+  return (id) => ({ id, header: file(id, 'json').toString('utf8'), bin: Uint8Array.from(file(id, 'bin')).buffer, attractions: attractions.get(id) });
+}
 /** the zones' market packs, as the page sends them */
 export const marketPacks = (ids) => ids.map((id) => ({ id, pack: readFileSync(new URL(`../data/packs/${id}.market.json`, import.meta.url), 'utf8') }));
 /** the world market's rows, which the page sends with the first market pack (T-776) */

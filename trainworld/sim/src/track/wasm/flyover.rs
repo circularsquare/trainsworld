@@ -8,7 +8,7 @@
 
 use super::*;
 use crate::track::compile::{WAY_AB, WAY_BA};
-use crate::track::cost;
+use crate::track::tracks::CutEnds;
 
 /// The crossing leg's distance from the plain leg beside it, and from the main on its far side, m.
 pub(super) const GAP: f64 = 12.0;
@@ -58,23 +58,6 @@ const AIM_STEP: f64 = 20.0;
 /// its corners holds both tangents.
 fn s_turn(r: f64, most: f64, gap: f64) -> f64 {
     most.min(0.98 * (1.0 - gap / (2.0 * r)).max(-1.0).acos())
-}
-
-/// Next unused track end id above `net.next_end` and every end id already written in `ops`.
-fn max_end_id(net: &Network, ops: &[Op]) -> u32 {
-    let mut next = net.next_end;
-    for o in ops {
-        match o {
-            Op::Edge { data: Some(d), .. } => next = next.max(d.tracks.max_end().saturating_add(1)),
-            Op::Conns { conns, .. } => {
-                for &(a, b) in conns {
-                    next = next.max(a.max(b).saturating_add(1));
-                }
-            }
-            _ => {}
-        }
-    }
-    next
 }
 
 /// Track walked from a node: per edge (edge, forward, distance at its start, starting chainage),
@@ -129,79 +112,44 @@ fn at(net: &Network, w: &Walk, s: f64) -> Option<(f64, f64, f64)> {
     Some((x, y, if fwd { th } else { th + PI }))
 }
 
-/// The leg `v` (its corners at `level`, J to J3) a level up over the track it crosses at its own
-/// level, or else down under it, by the bridge's ramps (`shaped` as a route is): None where neither
-/// fits, or past `reach` (T-3691). Where each end leaves the track it meets there (`on`) is no crossing.
-fn ramp_leg(net: &Network, v: &[Pi], level: Lv, reach: i8, on: [&[u32]; 2]) -> Option<Vec<Pi>> {
-    let scaled = net.frame().scaled();
-    let water = bridge::water(net.water_mask.as_ref());
+/// The leg `v` (its corners at `level`, J to J3, crossing the main at chainage `s_x`) a level up over the track it crosses
+/// at its own level, or else down under it, by the bridge's ramps (`shaped` as a route is): None where neither
+/// fits, or past `reach` (T-3691). It keeps level track `shore` m either side of the main. Where each end leaves the track
+/// it meets there (`on`) is no crossing. With `meet`, the level at J3, off `level` it goes only that way, by one ramp, and
+/// stays there (T-8221).
+#[allow(clippy::too_many_arguments)]
+fn ramp_leg(net: &Network, v: &[Pi], [level, meet]: [Lv; 2], s_x: f64, shore: f64, reach: i8, on: [&[u32]; 2]) -> Option<Line> {
+    // level all the way, whatever its last corner's, so that all it crosses at the main's level is found
+    let mut f = net.fit(v);
+    let inside = SHARED_NODE_CLEAR + 5.0;
+    let [mut crossed] = super::draw::flat_spans(net, &f, [level], on, false);
+    crossed.retain(|w| w[0] > inside && w[1] < f.len - inside);
+    let pad = shore - bridge::SHORE;
+    crossed.push([s_x - pad, s_x + pad]);
+    let mut v = v.to_vec();
+    v.last_mut()?.level = meet;
     for up in [level >= Lv::GROUND, level < Lv::GROUND] {
-        let wet = up && level.is_ground();
-        let spans = |f: &geom::Fit, fine: bool| {
-            let mut s = super::draw::flat_spans(net, f, level, 0.0, on);
-            s.retain(|w| w[0] > SHARED_NODE_CLEAR + 5.0 && w[1] < f.len - SHARED_NODE_CLEAR - 5.0);
-            if wet {
-                s.extend(water(f, fine));
-                s.sort_by(|a, b| a[0].total_cmp(&b[0]));
-            }
-            s
-        };
-        if let Ok(Some(out)) = bridge::ramp_over(v, scaled, &spans, level, up, [false; 2], false, reach) {
-            let to = level.up(if up { 1 } else { -1 });
-            if super::draw::flat_spans(net, &geom::fit_in(&out, scaled), to, to.m(), on).is_empty() {
-                return Some(out);
-            }
-        }
-    }
-    None
-}
-
-/// T-3120: the leg `v` (J to J3, at `level`, crossing the main at chainage `s_x`) a level up or down
-/// by raising a run of its own corners: `geom::vertical` lays each ramp between a corner at one level
-/// and the next at the other, spreading over the corners either side (T-1895), so a ramp may hold
-/// curves, never past `reach` up or down (T-3691). The shortest run that keeps SHORE level either side
-/// of the crossing, crosses nothing else flat at either level and keeps every ramp whole; None where
-/// none does.
-fn ramp_levels(net: &Network, v: &[Pi], level: Lv, s_x: f64, reach: i8, shore: f64, on: [&[u32]; 2]) -> Option<Vec<Pi>> {
-    let scaled = net.frame().scaled();
-    let n = v.len();
-    let base = geom::fit_in(v, scaled);
-    let mut wet = vec![];
-    cost::water_spans(base.len, |s| { let (x, y, _) = geom::pos_at(&base.pieces, s); (x, y) }, net.water_mask.as_ref(), &mut wet);
-    let ends = |s: &Vec<[f64; 2]>, len: f64| s.iter().any(|w| w[0] > SHARED_NODE_CLEAR + 5.0 && w[1] < len - SHARED_NODE_CLEAR - 5.0);
-    let mut runs: Vec<(usize, usize)> = (1..n - 1).flat_map(|a| (a..n - 1).map(move |b| (a, b))).collect();
-    runs.sort_by_key(|r| (r.1 - r.0, r.0));
-    for dir in if level >= Lv::GROUND { [1, -1] } else { [-1, 1] } {
-        let to = level.up(dir);
-        if to.out_of_reach(level, reach) {
+        let to = level.up(if up { 1 } else { -1 });
+        if to.out_of_reach(level, reach) || meet != level && to != meet {
             continue;
         }
-        let z = to.m();
-        for &(a, b) in &runs {
-            let mut w = v.to_vec();
-            for p in &mut w[a..=b] {
-                p.level = to;
-            }
-            let f = geom::fit_in(&w, scaled);
-            if !f.issues.is_empty() || geom::low_wet(&f.vert, &wet).is_some() {
-                continue;
-            }
-            let mut s = s_x - shore;
-            let mut level_there = true;
-            while s <= s_x + shore {
-                level_there &= (geom::height_at(&f.vert, s) - z).abs() < 0.01;
-                s += 2.0;
-            }
-            if level_there && !ends(&super::draw::flat_spans(net, &f, to, z, on), f.len) && !ends(&super::draw::flat_spans(net, &f, level, level.m(), on), f.len) {
-                return Some(w);
+        let mut spans = crossed.clone();
+        if up && level.is_ground() {
+            spans.extend(bridge::water(net.water_mask.as_ref(), &f, [false; 2], [level, meet]));
+        }
+        spans.sort_by(|a, b| a[0].total_cmp(&b[0]));
+        if meet != level {
+            spans = vec![[spans[0][0], f.len]];
+        }
+        if let Ok(Some(line)) = bridge::over(&f, &v, &spans, [level, to], [false; 2], geom::ramps().per_level) {
+            f.vert = heights::vert(line.from, &line.ramps, f.len);
+            if super::draw::flat_spans(net, &f, [to], on, false)[0].is_empty() {
+                return Some(line);
             }
         }
     }
     None
 }
-
-/// Level track kept either side of where the leg crosses the main, as a bridge keeps from water, m.
-const SHORE: f64 = WATER_STEP + 2.0;
 
 /// `verts` with each corner's radius set to what `fit_capped` gives it at `cap` (an arc as wide as
 /// its legs hold, up to the cap), so later fits at the usual cap keep it; None where one would be
@@ -223,7 +171,64 @@ fn set_radii(verts: &mut [Pi], scaled: bool, cap: f64, floor: f64) -> Option<geo
     (g.issues.is_empty() && g.clamped.is_empty()).then_some(g)
 }
 
-type FlyoverPlan = (Vec<Op>, Vec<u32>, Vec<u32>, (Vec<Pi>, geom::Ramps));
+type FlyoverPlan = (Vec<Op>, Vec<u32>, Vec<u32>, Line);
+
+/// T-8221: where the route `re` drawn from junction `j` ends a level or more from there: the first level that way, and the
+/// piece with that level's ramp moved toward `j`, at each of `lengths` that has a place, best first
+/// (`heights::clear_places`). It starts where the route is GAP off the main (`fwd` its piece ahead), or where it was drawn if
+/// that is nearer, or past that where it clears other track with the fewest crossings on one level, and reaches its level no
+/// later than drawn; so it has no more of those than drawn. The rest of a ramp of more levels stays where it was drawn.
+pub(super) fn early_ramp(net: &Network, [j, re, fwd]: [u32; 3], rside: u8, lengths: &[geom::Ramps]) -> Option<(Lv, Vec<EdgeData>)> {
+    let d = net.edge_data(re)?;
+    let (line, len, level) = (net.edge_line(re), net.edge_len[re as usize], net.node_level[j as usize]);
+    // as walked from `j`, which a route drawn into the main ends at
+    let back = d.a != j;
+    let turned = |from: Lv, ramps: Vec<LaidRamp>| if back { heights::flip(from, &ramps, len) } else { ramps };
+    let (from, end) = (line.from, line.to());
+    let far = if back { from } else { end };
+    let mut ramps = turned(from, line.ramps);
+    let up = far > level;
+    let meet = level.up(if up { 1 } else { -1 });
+    let first = *ramps.first()?;
+    let past = |l: Lv| if up { l >= meet } else { l <= meet };
+    if !past(far) || !past(first.to) {
+        return None;
+    }
+    let (s0, s1) = first.span();
+    let drawn = (s1 - s0) * LEVEL_H / (first.to.m() - level.m()).abs();
+    let main = walk(net, j, fwd, rside, REACH, |_| true);
+    let k = net.k_at(net.node_y[j as usize]);
+    let mut start = 0.0;
+    while start < s0 {
+        let (x, y, _) = geom::pos_at(net.edge_pieces(re), if back { len - start } else { start });
+        if main.segs.iter().all(|g| net.project(g.0, x, y).1 >= GAP * k) {
+            break;
+        }
+        start += 5.0;
+    }
+    let start = start.min(s0);
+    ramps[0] = LaidRamp::new(start, start + drawn, meet);
+    if first.to != meet {
+        ramps.insert(1, LaidRamp::new(s0 + drawn, s1, first.to));
+    }
+    let line = Line { ramps: turned(level, ramps.clone()), ..net.edge_line(re) };
+    let mut old = heights::with_starts(from, &line.ramps);
+    old.remove(if back { old.len() - 1 } else { 0 });
+    let mut room = super::bridges::room_on(net, re, &line, &old, &BTreeSet::new());
+    // past the main, and never later than drawn
+    let reached = s0 + drawn;
+    room.taken.extend(if back { [[len - start, len], [0.0, len - reached]] } else { [[0.0, start], [reached, len]] });
+    let tries = lengths.iter().map(|&r| {
+        let mut ramps = ramps.clone();
+        ramps[0] = LaidRamp::new(start, start + r.per_level.min(drawn), meet);
+        (r, turned(level, ramps))
+    });
+    let places = heights::clear_places(from, len, tries.collect(), &room).into_iter().map(|(ramps, r)| {
+        let ramp = if r == net.edge_ramps(re) { d.ramp } else { super::draw::stored_ramp(r.per_level.round() as u16, d.kind) };
+        EdgeData { ramps, ramp, ..d.clone() }
+    });
+    Some((meet, places.collect()))
+}
 
 /// Build the ops for one flyover candidate: split the route at J3, narrow its J side to one-way
 /// single track, and lay the crossing leg from J to J3 with stored ramp `stored_ramp`.
@@ -236,24 +241,19 @@ fn build_flyover(
     joined: &(u32, u32, Vec<(u32, u32)>),
     plain_out: bool,
     crossing_out: bool,
-    (j3, e3b, leg): (u32, u32, u32),
+    (j3, e3b, leg, j3_ends): (u32, u32, u32, CutEnds),
     (e3, t3, fwd3, d3, mut first3, mut second3): (u32, f64, bool, f64, EdgeData, EdgeData),
-    (shape, shift): (&[Pi], EndShift),
+    (shape, shift): (&Line, EndShift),
     stored_ramp: u16,
-    ids: &mut u32,
 ) -> Option<Vec<Op>> {
-    let (plain_id, leg_id) = (*ids, *ids + 1);
-    *ids += 2;
-    let (plain_j3_id, leg_j3_id, far_id0, far_id1) = (*ids, *ids + 1, *ids + 2, *ids + 3);
-    *ids += 4;
-    let mut ops = vec![Op::Split { edge: e3, s: t3, node: j3, new_edge: e3b }];
+    let [plain_id, leg_id, leg_j3_id] = [0, 1, 2].map(|i| net.next_end + i);
+    // (the cut's halves, in its order; at a planned junction the cut has no ids of its own, and J3 can't be there)
+    let [near, far] = if fwd3 { [0, 1] } else { [1, 0] };
+    let j3_id = |key: u8, half: usize| j3_ends.iter().find(|x| x.0 == key).map(|x| x.1[half]);
+    let mut plain_j3_id = 0;
+    let mut ops = vec![Op::Split { edge: e3, s: t3, node: j3, new_edge: e3b, ends: j3_ends.clone() }];
     (first3.b, second3.a) = (j3, j3);
-    let (far_edge, far_w, mut far_d) = if fwd3 { (e3b, 0usize, second3.clone()) } else { (e3, 1usize, first3.clone()) };
-    if far_d.tracks.n() >= 2 {
-        far_d.tracks.recs_mut()[0].end[far_w] = far_id0;
-        far_d.tracks.recs_mut()[1].end[far_w] = far_id1;
-        ops.push(Op::Edge { id: far_edge, data: Some(far_d.clone()) });
-    }
+    let far_tracks = if fwd3 { &second3 } else { &first3 }.tracks.clone();
     for &(e, fwd, _, _) in route.segs.iter().filter(|x| x.2 < d3) {
         let (id, mut d) = if e == e3 {
             if fwd3 { (e3, first3.clone()) } else { (e3b, second3.clone()) }
@@ -265,13 +265,15 @@ fn build_flyover(
         let way = if fwd == plain_out { 1 } else { 2 };
         let ways = d.tracks.ways(net.right_hand);
         let s = (0..ways.len()).find(|&s| ways[s] == way).unwrap_or(d.tracks.middle()[0]);
-        d.tracks = d.tracks.keep_one(d.tracks.recs()[s].key, way)?;
+        let key = d.tracks.recs()[s].key;
+        d.tracks = d.tracks.keep_one(key, way)?;
         // T-3137 / T-3969 / T-5172: both legs link track-to-track (`Join::Link` + `Op::Conns`) at J and J3.
         for (k, n) in [(0, d.a), (1, d.b)] {
-            if n == j && plain_id != 0 {
+            if n == j {
                 d.tracks.set_join(k, Join::Link);
                 d.tracks.recs_mut()[0].end[k] = plain_id;
             } else if n == j3 {
+                plain_j3_id = j3_id(key, near)?;
                 d.tracks.set_join(k, Join::Link);
                 d.tracks.recs_mut()[0].end[k] = plain_j3_id;
             }
@@ -279,29 +281,20 @@ fn build_flyover(
         ops.push(Op::Edge { id, data: Some(d) });
     }
     let mut leg_tracks = Tracks::single(if crossing_out { 1 } else { 2 }, [Join::Link, Join::Link]);
-    if leg_id != 0 {
-        leg_tracks.recs_mut()[0].end[0] = leg_id;
-    }
-    leg_tracks.recs_mut()[0].end[1] = leg_j3_id;
-    let pis = shape[1..shape.len() - 1].to_vec();
-    ops.extend(Op::lay(leg, EdgeData { a: j, b: j3, tracks: leg_tracks, pis, built: false, off: false, kind: net.edge_kind[re as usize], sep: false, day: 0, limit: 0, ramp: stored_ramp, bundle: Default::default(), shift: [shift, EndShift::NONE] }));
+    leg_tracks.recs_mut()[0].end = [leg_id, leg_j3_id];
+    let kind = net.edge_kind[re as usize];
+    ops.extend(Op::lay(leg, EdgeData { a: j, b: j3, tracks: leg_tracks, pis: shape.corners(), ramps: shape.ramps.clone(), built: false, off: false, kind, sep: false, day: 0, limit: 0, ramp: stored_ramp, bundle: Default::default(), shift: [shift, EndShift::NONE] }));
     let (pt, lt, base) = joined;
     let mut conns = base.clone();
     conns.push((plain_id.min(*pt), plain_id.max(*pt)));
     conns.push((leg_id.min(*lt), leg_id.max(*lt)));
     ops.push(Op::Conns { node: j, conns });
-    if far_d.tracks.n() >= 2 {
-        let ways = far_d.tracks.ways(net.right_hand);
-        let plain_need = if plain_out {
-            if far_w == 0 { WAY_AB } else { WAY_BA }
-        } else if far_w == 0 {
-            WAY_BA
-        } else {
-            WAY_AB
-        };
+    if far_tracks.n() >= 2 {
+        let ways = far_tracks.ways(net.right_hand);
+        let plain_need = if plain_out == fwd3 { WAY_AB } else { WAY_BA };
         let plain_slot = (0..2).find(|&s| ways[s] & plain_need != 0).unwrap_or(0);
-        let far_ids = [far_id0, far_id1];
-        let (fp, fl) = (far_ids[plain_slot], far_ids[1 - plain_slot]);
+        let far_id = |s: usize| j3_id(far_tracks.recs()[s].key, far);
+        let (fp, fl) = (far_id(plain_slot)?, far_id(1 - plain_slot)?);
         ops.push(Op::Conns { node: j3, conns: vec![(plain_j3_id.min(fp), plain_j3_id.max(fp)), (leg_j3_id.min(fl), leg_j3_id.max(fl))] });
     }
     Some(ops)
@@ -325,17 +318,27 @@ impl TrackApi {
         };
         // the route's own pieces: its new edges less the halves of the track it splits
         let halves: Vec<u32> = ops.iter().filter_map(|o| if let Op::Split { new_edge, .. } = o { Some(*new_edge) } else { None }).collect();
-        let route_edges: Vec<u32> = ne.iter().copied().filter(|e| !halves.contains(e)).collect();
+        let mut route_edges: Vec<u32> = ne.iter().copied().filter(|e| !halves.contains(e)).collect();
+        // T-8221: only the ramps of a route laid as one piece move
+        let one_piece = route_edges.len() == 1 && self.route_line.is_some();
         // a route the checks refuse anyway gets no flyover and no note
-        match self.w.sketch(Op::Batch(ops.clone()), true) {
-            Ok(inv) => self.w.unsketch(inv),
-            Err(_) => return (Op::Batch(ops), verts, nn, ne),
+        if self.refused_for(&Op::Batch(ops.clone())).is_some() {
+            return (Op::Batch(ops), verts, nn, ne);
         }
-        let mut ids = max_end_id(&self.w.net, &ops);
-        let (saved_bridge, saved_short) = (self.bridge_refused, self.bridge_short.clone());
-        for j in js {
-            let Ok(inv) = self.w.sketch(Op::Batch(ops.clone()), false) else { break };
-            let plan = self.plan_flyover(j, &route_edges, &mut ids);
+        for (i, j) in js.into_iter().enumerate() {
+            let Ok(mut inv) = self.w.sketch(Op::Batch(ops.clone()), false) else { break };
+            if i == 0 {
+                // The far junction must see the directions the branch will inherit before either leg is cut.
+                let mut carried = vec![];
+                self.w.carry_run(&route_edges, &mut carried);
+                if !carried.is_empty() {
+                    self.w.unsketch(inv);
+                    ops.extend(carried.into_iter().map(|(id, data)| Op::Edge { id, data: Some(data) }));
+                    let Ok(updated) = self.w.sketch(Op::Batch(ops.clone()), false) else { break };
+                    inv = updated;
+                }
+            }
+            let plan = self.plan_flyover(j, &route_edges, one_piece);
             self.w.unsketch(inv);
             let (more, pn, pe, leg) = match plan {
                 Some(Some(p)) => p,
@@ -346,20 +349,26 @@ impl TrackApi {
                 None => continue,
             };
             ops.extend(more);
+            // the cut's far half, which can hold the route's other junction, in the order drawn
+            let cut = ops.iter().rev().find_map(|o| if let Op::Split { edge, new_edge, .. } = o { Some((*edge, *new_edge)) } else { None });
+            if let Some((i, new)) = cut.and_then(|(e, new)| Some((route_edges.iter().position(|&r| r == e)?, new))) {
+                route_edges.insert(i + 1, new);
+            }
             nn.extend(pn);
             ne.extend(&pe);
             self.route_flyover_edges.extend(pe);
             self.route_legs.push(leg);
             self.route_junctions.retain(|x| x.0 != j);
         }
-        (self.bridge_refused, self.bridge_short) = (saved_bridge, saved_short);
         (Op::Batch(ops), verts, nn, ne)
     }
 
     /// The ops laying a flyover at junction `j` of the route sketched in (`route_edges` its
     /// pieces), the nodes and edges they add, and the crossing leg's alignment. None where `j` is
     /// not a split of 2-track rail by a 2-track route; Some(None) where it is but has no room.
-    fn plan_flyover(&mut self, j: u32, route_edges: &[u32], ids: &mut u32) -> Option<Option<FlyoverPlan>> {
+    /// Where the route ends on another level its ramp comes first (`early_ramp`) and the legs meet on that level, if that
+    /// fits at one of the route's ramp lengths; else they meet on the main's. `one_piece`: the route may move its ramp.
+    fn plan_flyover(&mut self, j: u32, route_edges: &[u32], one_piece: bool) -> Option<Option<FlyoverPlan>> {
         let net = &self.w.net;
         let i = j as usize;
         let p = net.ports_at(j);
@@ -376,7 +385,27 @@ impl TrackApi {
         if !double_rail(re) || !double_rail(fwd) || !double_rail(back) {
             return None;
         }
-        Some(self.lay_flyover(j, re, fwd, back, rside, route_edges, ids))
+        let level = net.node_level[i];
+        if one_piece {
+            let (now, kind) = (net.edge_ramps(re), net.edge_kind[re as usize]);
+            let lengths = super::bridges::ramp_tries(self.route_kmh, kind).into_iter().filter(|&m| m as f64 <= now.per_level);
+            let lengths: Vec<_> = lengths.map(|m| geom::Ramps::of(m, kind)).collect();
+            let (meet, places) = early_ramp(net, [j, re, fwd], rside, &lengths).unwrap_or((level, vec![]));
+            for d in places {
+                let op = Op::Edge { id: re, data: Some(d) };
+                let Ok(inv) = self.w.sketch(op.clone(), true) else { continue };
+                let net = &self.w.net;
+                let ramps = heights::concat(route_edges.iter().map(|&e| (net.edge_len[e as usize], net.laid_ramps(e))));
+                let plan = self.lay_flyover(j, re, fwd, back, rside, route_edges, meet);
+                self.w.unsketch(inv);
+                if let Some((more, nn, ne, leg)) = plan {
+                    // the preview reads the drawing's ramps from its line
+                    self.route_line.iter_mut().for_each(|l| l.ramps = ramps.clone());
+                    return Some(Some((std::iter::once(op).chain(more).collect(), nn, ne, leg)));
+                }
+            }
+        }
+        Some(self.lay_flyover(j, re, fwd, back, rside, route_edges, level))
     }
 
     /// T-3120: the flyover at `j`, as tight as its curves allow (T-3169: each curve at least the
@@ -385,9 +414,9 @@ impl TrackApi {
     /// beside it, turns across the main once a ramp up has room, and comes down between the main and
     /// the route, GAP from it, to J3: along a line beside J3's tangent where that crosses the main
     /// far enough ahead (case A), else straight from just past J3 at the angle that puts the
-    /// crossing there (case B). Its curves are as wide as their legs hold, up to the target speed's.
+    /// crossing there (case B). Its curves are as wide as their legs hold, up to the target speed's. `meet`: J3's level.
     #[allow(clippy::too_many_arguments)]
-    fn lay_flyover(&mut self, j: u32, re: u32, fwd: u32, back: u32, rside: u8, route_edges: &[u32], ids: &mut u32) -> Option<FlyoverPlan> {
+    fn lay_flyover(&mut self, j: u32, re: u32, fwd: u32, back: u32, rside: u8, route_edges: &[u32], meet: Lv) -> Option<FlyoverPlan> {
         let reach = self.level_reach;
         let (level, scaled, jx, jy, shift, k, u, nrm, far_gap, shore, crossing_out, plain_out, joined, route, main, limit, main_room, kind, leg_min) = {
             let net = &self.w.net;
@@ -416,10 +445,10 @@ impl TrackApi {
             let nrm = if left { (-u.1, u.0) } else { (u.1, -u.0) };
             // T-3969: clear the full width of a wide `fwd` piece on the far side (same 12 m for double track)
             let far_gap = GAP.max(net.piece_width(fwd) / 2.0 + 10.0);
-            let shore = SHORE.max(net.piece_width(fwd) / 2.0 + 6.0);
+            let shore = bridge::SHORE.max(net.piece_width(fwd) / 2.0 + 6.0);
             // trains keep to the running side, so the move to the branch crosses the other direction's
             // track when the branch leaves on the other side; it gets the leg over the main
-            let crossing_out = left == net.right_hand;
+            let crossing_out = left == net.side_of(fwd);
             let plain_out = !crossing_out;
             let nt = net.node_compiled(j);
             let left_sign = if rside == 1 { 1.0 } else { -1.0 };
@@ -466,7 +495,6 @@ impl TrackApi {
         let v_aim = (A_LAT * self.flyover_r.min(self.route_cap)).sqrt() * 3.6;
         let mut aims: Vec<(f64, f64)> = (0..).map(|s| v_aim - AIM_STEP * s as f64).take_while(|&v| v >= 2.0 * AIM_STEP).map(|v| (v, design_radius(v))).filter(|&(_, r)| r > leg_min).collect();
         aims.push(((A_LAT * leg_min).sqrt() * 3.6, leg_min));
-        let mut alloc: Option<(u32, u32, u32)> = None;
         // T-6484: try all aimed speeds at `ramp_aim` (160 m) first; only if nothing fits,
         // retry the aimed speeds at `ramp_floor` (120 m) with a fresh `RAMP_TRIES` budget.
         for tight in [false, true] {
@@ -482,9 +510,10 @@ impl TrackApi {
                 };
                 let stored = super::draw::stored_ramp(ramp_m, kind);
             let ramps = geom::Ramps::of(stored, kind);
-            let room_j3 = ramp_room(ramp_m);
+            // (a leg that stays on `meet` has no ramp after the crossing)
+            let room_j3 = ramp_room(if meet == level { ramp_m } else { 0 });
             // Keep the crossing past `derive_node`'s rank sample so J ranks the leg on the main's far side.
-            let room_j = room_j3.max(crate::track::net::RANK_D + shore);
+            let room_j = ramp_room(ramp_m).max(crate::track::net::RANK_D + shore);
             let floor = leg_min.max(r_aim * AIM_SLACK);
             let cap = self.route_cap.max(r_aim);
             // where a curve under the aim wants a crossing further on (case B), how much further, m
@@ -563,7 +592,7 @@ impl TrackApi {
                     }
                     // Skip spots on a ramp or at another level before fitting any shapes at this spot.
                     let vert = net.edge_vert(e);
-                    if (geom::height_at(vert, t) - level.m()).abs() >= 0.01 || geom::on_ramp(vert, t - 1.0, t + 1.0) {
+                    if (geom::height_at(vert, t) - meet.m()).abs() >= 0.01 || geom::on_ramp(vert, t - 1.0, t + 1.0) {
                         continue;
                     }
                     let Some((x, y, th)) = at(net, &route, d3) else { break };
@@ -579,13 +608,13 @@ impl TrackApi {
                 // back along the route from J3, and toward the main square to it
                 let b = (-psi.cos(), -psi.sin());
                 let m = (psi.sin(), -psi.cos());
-                let mut split: Option<(NodeData, EdgeData, EdgeData)> = None;
+                let mut can_cut = false;
                 for &(beside, swing) in &LEGS {
                     enum TryShape {
                         NoFit,
                         SkipSpot,
                         RampFailed,
-                        Ready(Vec<Pi>),
+                        Ready(Line),
                     }
                     let res = geom::with_ramps(ramps, || {
                         let net = &self.w.net;
@@ -648,19 +677,19 @@ impl TrackApi {
                             got
                         };
                         let Some((v, s_x)) = found else { return TryShape::NoFit };
-                        if split.is_none() {
-                            let Ok((nd3, first3, second3)) = net.split_plan(e, t) else {
+                        if !can_cut {
+                            let Ok((nd3, _)) = net.split_joint(e, t) else {
                                 return TryShape::SkipSpot;
                             };
-                            if nd3.level != level || (nd3.x - x).hypot(nd3.y - y) > 0.01 * k {
+                            if nd3.level != meet || (nd3.x - x).hypot(nd3.y - y) > 0.01 * k {
                                 return TryShape::SkipSpot;
                             }
-                            split = Some((nd3, first3, second3));
+                            can_cut = true;
                         }
                         tries += 1;
                         let at_j: Vec<u32> = net.ports_at(j).ends().iter().map(|&c| c >> 1).collect();
                         let on = [&at_j[..], &[e][..]];
-                        match ramp_levels(net, &v, level, s_x, reach, shore, on).or_else(|| ramp_leg(net, &v, level, reach, on)) {
+                        match ramp_leg(net, &v, [level, meet], s_x, shore, reach, on) {
                             Some(shape) => TryShape::Ready(shape),
                             None => TryShape::RampFailed,
                         }
@@ -676,13 +705,15 @@ impl TrackApi {
                         }
                         TryShape::Ready(s) => s,
                     };
-                    let (j3, e3b, leg_e) = *alloc.get_or_insert_with(|| (self.w.net.alloc_node(), self.w.net.alloc_edge(), self.w.net.alloc_edge()));
-                    let saved_ids = *ids;
-                    let (_, first3, second3) = split.as_ref().unwrap();
+                    let Ok((_, first3, second3)) = self.w.net.split_plan(e, t) else { continue 'search };
+                    let (mut nn, mut ne) = (vec![], vec![]);
+                    let (j3, e3b, j3_ends) = self.w.net.plan_cut(e, t, &mut nn, &mut ne);
+                    let leg_e = self.w.net.alloc_edge();
+                    ne.push(leg_e);
                     let built = build_flyover(
                         &self.w.net, j, re, &route, &joined, plain_out, crossing_out,
-                        (j3, e3b, leg_e), (e, t, f, d3, first3.clone(), second3.clone()),
-                        (&shape, shift), stored, ids,
+                        (j3, e3b, leg_e, j3_ends), (e, t, f, d3, first3, second3),
+                        (&shape, shift), stored,
                     );
                     if let Some(more) = built {
                         let laid = match self.w.sketch(Op::Batch(more.clone()), true) {
@@ -695,19 +726,16 @@ impl TrackApi {
                             Err(_) => false,
                         };
                         if laid {
-                            return Some((more, vec![j3], vec![e3b, leg_e], (shape, ramps)));
+                            return Some((more, nn, ne, shape));
                         }
                     }
-                    *ids = saved_ids;
+                    self.release(&nn, &ne);
                     if tries >= RAMP_TRIES {
                         break 'search;
                     }
                 }
             }
             }
-        }
-        if let Some((j3, e3b, leg_e)) = alloc {
-            self.release(&[j3], &[e3b, leg_e]);
         }
         None
     }

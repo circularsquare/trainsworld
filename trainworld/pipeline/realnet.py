@@ -11,7 +11,7 @@
     (sim) cargo run --release --features demand --bin realsave -- --city <city> [--out DIR] [--left]
                                                 # --left for lon, tyo, sdj (their metros keep left, T-3297)
     python pipeline/realnet.py gamesave <city>  # the `realsave` output as a game file, <city>_real.save
-    python pipeline/realnet.py ship [city ...]   # the game files a sandbox starts from -> data/packs/real/<id>.save (T-731); the cities named, else all
+    python pipeline/realnet.py ship ...          # `realauto.py ship`, with the same arguments
     python pipeline/realnet.py resave <from> <to> [city ...] # a folder of shipped game files in this tree's format -> another
                                                 # folder (T-3958); `freeze.py build` runs it for a release
 
@@ -64,6 +64,8 @@ import pandas as pd
 ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))  # a script run as `python -I` has no script folder on sys.path
 import checkout  # noqa: E402
+import realconfig
+from netget import UA  # noqa: E402
 
 MAPS = str(checkout.MAPS)
 RAW = os.path.join(ROOT, "data", "raw")
@@ -307,11 +309,14 @@ def secs(t):
 
 
 def boundary(pack="nyc"):
+    from geom import unite
     from shapely.geometry import shape
+    country = realconfig.entry(pack).get("country")
+    if country:
+        return unite([boundary(z) for z, c in realconfig.registry().items() if c.get("country") == country])
     g = json.load(open(os.path.join(PACKS, pack + ".boundary.geojson")))
     geoms = [shape(f["geometry"]) for f in g["features"]] if "features" in g else [shape(g)]
     geoms = [x if x.is_valid else x.buffer(0) for x in geoms]  # London's has a self-touching ring
-    from geom import unite
     return unite(geoms).buffer(0.01)  # ~1 km in degrees
 
 
@@ -413,22 +418,26 @@ def load_gtfs(src, inside):
     return {k: v for k, v in stations.items() if k in keep}, out, dict(zip(r["route_id"], r[col]))
 
 
+def osm_minutes(v):
+    """A headway tag's minutes ("mm" or "hh:mm"), or None where it is not a time above 0."""
+    v = v.strip()
+    try:
+        if ":" in v:
+            h, m = v.split(":")[:2]
+            n = int(h) * 60 + int(m)
+        else:
+            n = float(v)
+    except ValueError:
+        return None
+    return n if n > 0 else None
+
+
 def osm_interval_tph(tags, kind, default=None):
     """Trains per hour each way, by hour of the day (24 values), from a route relation's
-    `interval` and `interval:conditional` tags (minutes, "mm" or "hh:mm"), else `default`
-    (peak, midday, first hour) or OSM_TPH."""
-    def minutes(v):
-        v = v.strip()
-        try:
-            if ":" in v:
-                h, m = v.split(":")[:2]
-                return int(h) * 60 + int(m)
-            return float(v)
-        except ValueError:
-            return None
+    `interval` and `interval:conditional` tags, else `default` (peak, midday, first hour) or OSM_TPH."""
     d = default or OSM_TPH[kind]
     peak, mid, first = d
-    base = minutes(tags["interval"]) if tags.get("interval") else None
+    base = osm_minutes(tags.get("interval", ""))
     if base:
         # `interval` is the usual (midday) headway; the peak keeps the default's peak-to-midday
         # ratio unless conditional intervals say otherwise
@@ -444,13 +453,23 @@ def osm_interval_tph(tags, kind, default=None):
         if "@" not in part:
             continue
         v, cond = part.split("@", 1)
-        m = minutes(v)
+        m = osm_minutes(v)
         if not m or (re.search(r"\b(Sa|Su|PH)\b", cond) and not re.search(r"\b(Mo|Tu|We|Th|Fr)\b", cond)):
             continue
         for a, b in re.findall(r"(\d{1,2}):\d{2}\s*-\s*(\d{1,2}):\d{2}", cond):
             for h in range(int(a), min(int(b), 24)):
                 tph[h] = 60.0 / m
     return tph
+
+
+def osm_line_name(tags, ends):
+    """A route's name: the `ref`, else the `name`, of the first of `tags` that has one (the route master's, then its
+    member relations' in order; a lone relation's own), else its two `ends` in a fixed order, so that both directions
+    and a rebuild agree. "" when nothing says."""
+    for t in tags:
+        if said := t.get("ref") or t.get("name"):
+            return said
+    return " - ".join(sorted(set(ends) - {""}))
 
 
 def load_osm(src, inside):
@@ -484,7 +503,11 @@ def load_osm(src, inside):
         if "center" in e:
             return e["center"]["lon"], e["center"]["lat"]
         return None
-    skip = set(src.get("skip_service", ["high_speed", "long_distance", "night", "tourism"]))
+    country = "rates" in d
+    if country:
+        src["rates"] = d["rates"]
+    import realcountry
+    skip = set(src.get("skip_service", ()))
     import re
 
     def label(r):
@@ -502,7 +525,7 @@ def load_osm(src, inside):
     for r in rels:
         t = r["tags"]
         kind = OSM_KIND.get(t.get("route"))
-        if not kind or t.get("service") in skip or t.get("highspeed") == "yes":
+        if not kind or realcountry.refused_service(t, country) or t.get("service") in skip:
             continue
         # relations not tagged as high speed or long distance that are (`skip_name`, a regex)
         if src.get("skip_name") and re.search(src["skip_name"], label(r)):
@@ -549,20 +572,58 @@ def load_osm(src, inside):
     stations = {k: (v[0][0], float(np.mean([p[1] for p in v])), float(np.mean([p[2] for p in v]))) for k, v in members.items()}
     keep = {k for k, (_, lon, lat) in stations.items() if inside(lon, lat)}
     xy = {k: to_xy(lon, lat, o) for k, (_, lon, lat) in stations.items()}
-    trips, names = [], {}
-    n_rel = Counter(f"m{masters[r['id']]['id']}" if r["id"] in masters else f"r{r['id']}" for r, _, _ in raw)
+    names = {}
+    made = []  # (route, direction, stop keys, seconds at each, trains an hour by hour)
+    longest = {}  # (route, direction) of a route with stated trains -> the run of `made` with most stops
+    kinds = src.get("kinds", {})
+    unmatched = set(kinds)
+    routed = []  # (route, relation, kind, station keys inside the area)
+    longest_ends = {}  # route -> (both ends named, stops, end station names) of the pattern that names it
     for r, kind, pts in raw:
-        t = r["tags"]
         m = masters.get(r["id"])
         route = f"m{m['id']}" if m else f"r{r['id']}"
-        names[route] = (m or r).get("tags", {}).get("ref") or (m or r).get("tags", {}).get("name") or route
         ks = []
         for mk, *_ in pts:
             k = key_of[mk]
             if k in keep and (not ks or ks[-1] != k):
                 ks.append(k)
+        routed.append((route, r, kind, ks, all(key_of[mk] in keep for mk, *_ in pts)))
+        called = [stations[k][0] for k in ks if stations[k][0]]
+        both = bool(ks) and all(stations[k][0] for k in (ks[0], ks[-1]))
+        longest_ends[route] = max(longest_ends.get(route, (False, 0, [])), (both, len(ks), sorted(called[:1] + called[-1:])))
+    n_rel = Counter(route for route, *_ in routed)
+    every = defaultdict(list)  # route -> the stops of each of its relations
+    for route, _, _, ks, _ in routed:
+        every[route].append(ks)
+    ring_first = {}  # route -> the stops of its first ring
+    for route, r, kind, ks, whole in routed:
+        t = r["tags"]
+        m = masters.get(r["id"])
+        said = [(m or r).get("tags", {})] + [el["relation", x["ref"]].get("tags", {}) for x in (m["members"] if m else ())
+                                             if ("relation", x["ref"]) in el]
+        names[route] = osm_line_name(said, longest_ends[route][-1])
         if len(ks) < 2:
             continue
+        # OSM lists a ring's stops once each, so a ring's own drawing is what says the line runs on to its first stop
+        if len(ks) >= 3 and ks[0] != ks[-1]:
+            laps = [lap for q in d.get("shapes", {}).get(route, [])
+                    if (lap := turned_to(filled(plane(q, o)), xy[ks[0]])) is not None]
+            if laps:
+                why = closes(laps, ks, every[route], xy) if whole else "a stop outside the area"
+                said_ends = f"{names[route]}: {stations[ks[0]][0]} .. {stations[ks[-1]][0]}"
+                if why:
+                    print(f"  left open though its drawing is closed, {why}: {said_ends}")
+                else:
+                    print(f"  closed into a ring: {said_ends}")
+                    ks = ks + ks[:1]
+        # one start for a route's rings, so that `build_lines` joins them as it does a line's two directions
+        way = None  # stop -> its place round the route's first ring
+        if ks[0] == ks[-1] and 3 <= len(set(ks)) == len(ks) - 1:
+            first = ring_first.setdefault(route, ks)
+            if first[0] in ks:
+                i = ks.index(first[0])
+                ks = ks[i:-1] + ks[:i + 1]
+            way = {k: n for n, k in enumerate(first[:-1])}
         ov = override(r)
         if ov.get("operator"):
             src.setdefault("route_operator", {})[route] = ov["operator"]
@@ -571,22 +632,39 @@ def load_osm(src, inside):
         runs = [(ks, np.concatenate([[0.0], np.cumsum(hop)]))]
         if n_rel[route] == 1:  # only one direction mapped: the trains run back the same way
             runs.append((ks[::-1], np.concatenate([[0.0], np.cumsum(hop[::-1])])))
-        # T-3225 (`split_tph`): a default rate is the route's, shared by its patterns each way, so a
-        # route master of six relations (three patterns) does not run three times the trains
-        share = 1.0 / max(1.0, n_rel[route] / 2) if src.get("split_tph") and not t.get("interval") else 1.0
+        # T-3225 (`split_tph`): a rate that isn't tagged is the route's, shared by its patterns each way, so a
+        # route master of six relations (three patterns) does not run three times the trains. A stated one is the
+        # route's timetable: its tags are not read, and it runs whole on the longest pattern each way only, as a
+        # share of it would leave the far end with a fraction
+        stated = src.get("split_tph") and ov.get("tph")
+        tph = osm_interval_tph({} if stated else t, kind, ov.get("tph"))
+        if src.get("split_tph") and not stated and not osm_minutes(t.get("interval", "")):
+            share = 1.0 / max(1.0, n_rel[route] / 2)
+            tph = [n * share for n in tph]
         for ks, at in runs:
-            dr = "0" if ks[0] <= ks[-1] else "1"
-            acc = 0.0
-            for h, n in enumerate(osm_interval_tph(t, kind, ov.get("tph"))):
-                n *= share
-                acc += n
-                k = int(acc)
-                acc -= k
-                for j in range(k):
-                    dep = h * 3600 + (j + 0.5) * 3600 / k
-                    trips.append((route, dr, ks, [int(dep + v) for v in at]))
-        src.setdefault("route_kind", {})[route] = kind
+            # a ring's ends, being one stop, can't tell its two directions apart
+            order = [way[k] for k in ks[1:-1] if k in way] if way else ks
+            dr = "0" if order[:1] <= order[-1:] else "1"
+            run = (route, dr, ks, at, tph)
+            if not stated:
+                made.append(run)
+            elif len(ks) > len(longest.get((route, dr), (0, 0, ()))[2]):
+                longest[route, dr] = run
+        src.setdefault("route_kind", {})[route] = kinds.get(names[route], kind)
+        unmatched.discard(names[route])
         src.setdefault("train_m", {"_": OSM_TRAIN_M["metro"]}).setdefault(route, ov.get("train_m", OSM_TRAIN_M[kind]))
+    if unmatched:
+        raise SystemExit(f"{src['file']}: no route for stated kinds {sorted(unmatched)}")
+    trips = []
+    for route, dr, ks, at, tph in made + list(longest.values()):
+        acc = 0.0
+        for h, n in enumerate(tph):
+            acc += n
+            k = int(acc)
+            acc -= k
+            for j in range(k):
+                dep = h * 3600 + (j + 0.5) * 3600 / k
+                trips.append((route, dr, ks, [int(dep + v) for v in at]))
     print(f"{src['name']}: {len(raw)} route relations, {len(trips)} trips made up, {len(keep)} of {len(stations)} stations inside")
     return {k: v for k, v in stations.items() if k in keep}, trips, names
 
@@ -636,9 +714,39 @@ def is_piece(small, big):
     return any(tuple(big[i:i + n]) == tuple(small) for i in range(len(big) - n + 1))
 
 
+NEAR_M = 250
+SAME_STOPS = 0.8
+
+
+def near_ends(p, q, near):
+    return (near(p[0], q[0]) and near(p[-1], q[-1])) or (near(p[0], q[-1]) and near(p[-1], q[0]))
+
+
+def matches(p, q, near):
+    return sum(any(near(a, b) for b in q) for a in p)
+
+
 def build_lines(src, trips, xy, cxy=(0.0, 0.0)):
     """Lines of one source from its trips; `xy` station positions, `cxy` the count point."""
     name, min_share, min_trips = src["name"], src.get("min_share", 0.05), src.get("min_trips", 4)
+    near_m = src.get("near_m")
+
+    def near(a, b):
+        return a == b or math.dist(xy[a], xy[b]) <= near_m
+
+    def shared(p, q):
+        if not near_m:
+            return len(set(p) & set(q))
+        return min(matches(p, q, near), matches(q, p, near))
+
+    def twins(p, q):
+        if p[0] == q[0] and p[-1] == q[-1] and len(set(p) & set(q)) / len(set(p) | set(q)) >= SAME_STOPS:
+            return True
+        if not near_m or not near_ends(p, q, near):
+            return False
+        common = shared(p, q)
+        return common / (len(p) + len(q) - common) >= SAME_STOPS
+
     lines = []
     by_route = defaultdict(list)
     for t in trips:
@@ -671,9 +779,13 @@ def build_lines(src, trips, xy, cxy=(0.0, 0.0)):
             # the same ends and nearly the same stops as a busier pattern: a variant of it (a stop
             # skipped one way for works, say), not a service of its own; splitting it off would
             # halve the frequency riders see
-            if any(c[0] == k[0] and c[-1] == k[-1] and len(set(c) & set(k)) / len(set(c) | set(k)) >= 0.8 for k in kept):
-                continue
-            kept.append(c)
+            for i, k in enumerate(kept):
+                if twins(c, k):
+                    if near_m and len(c) > len(k):
+                        kept[i] = c
+                    break
+            else:
+                kept.append(c)
         if not kept:
             kept = [cnt.most_common(1)[0][0]]
         # every trip goes to a kept pattern: one it is a contiguous piece of (most stops first),
@@ -684,7 +796,7 @@ def build_lines(src, trips, xy, cxy=(0.0, 0.0)):
             if hosts:
                 assign[c] = max(hosts, key=lambda k: cnt.get(k, 0))
                 continue
-            ov = [(len(set(c) & set(k)) / len(c), cnt.get(k, 0), k) for k in kept]
+            ov = [(shared(c, k) / len(c), cnt.get(k, 0), k) for k in kept]
             best = max(ov)
             assign[c] = best[2] if best[0] >= 0.5 else None
         # hop times by station pair and level, over every trip of the route
@@ -805,7 +917,7 @@ def cmd_net(city=None):
     if isinstance(bb, list):
         bnd = prepared.prep(unite([boundary(p).buffer(cfg.get("boundary_km", 0) / 111.0) for p in bb]))
     else:
-        bnd = prepared.prep(boundary(cfg["pack"])) if bb else None
+        bnd = prepared.prep(boundary(cfg.get("area", cfg["pack"]))) if bb else None
 
     def inside(lon, lat):
         return bnd is None or bnd.contains(Point(lon, lat))
@@ -825,7 +937,13 @@ def cmd_net(city=None):
                 no_merge.add(k)
         xy = {k: (v["x"], v["y"]) for k, v in stations.items()}
         ls = build_lines(src, trips, xy, cxy)
+        patterns = Counter(l["route"] for l in ls)
         for l in ls:
+            rate = src.get("rates", {}).get(l["route"])
+            if rate:
+                l.update(rate)
+                if "tph" in rate:
+                    l["tph"] = [v / patterns[l["route"]] for v in rate["tph"]]
             l["name"] = rn.get(l["route"], l["route"])
             # T-1625: the n02 adapter's own services, in whole trains per level
             p = src.get("plan", {}).get(l["route"])
@@ -1063,7 +1181,7 @@ def cmd_targets():
     # 4. weekday totals by operator
     import io
     import requests
-    resp = requests.get(MTA_DAILY, headers={"User-Agent": "trainworld-pipeline/1.0"}, timeout=60)
+    resp = requests.get(MTA_DAILY, headers=UA, timeout=60)
     resp.raise_for_status()
     md = pd.read_csv(io.StringIO(resp.text))
     md["date"] = pd.to_datetime(md["date"])
@@ -1108,9 +1226,133 @@ def simplify(pts, tol):
     return pts[keep]
 
 
+PASS_M = 30.0  # at 60 m two stops close together on Hong Kong's trams move onto one another
+OFF_WEIGHT = 3.0  # a metre from the stop to the route counts as this many along it
+BACK_WEIGHT = 10.0  # so does a metre back along it: allowed, since a drawing can have its ways out of order
+FARTHER_M = 40.0  # a drawing may pass a stop this much farther off than the nearest drawing: at 30 a better one is out by 0.5 m
+OFF_M = 400.0 # a stop this far from the route is off it
+FILL_M = 20.0
+
+
+def passing(dist):
+    """The points of a route that pass a stop, from their distances to it."""
+    return np.flatnonzero((dist < OFF_M) & (dist <= dist.min() + PASS_M))
+
+
+def plane(line, o):
+    """[lon, lat] points as plane metres from `o`."""
+    q = np.array(line, float)
+    return np.stack(to_xy(q[:, 0], q[:, 1], o), 1)
+
+
+def turned_to(shape, p):
+    """A closed drawing turned to start at its point nearest `p`; None for one that isn't closed."""
+    if np.hypot(*(shape[0] - shape[-1])) >= 1.0:
+        return None
+    i = int(np.argmin(np.hypot(*(shape - p).T)))
+    return np.vstack([shape[i:-1], shape[:i + 1]])
+
+
+def closes(laps, ks, every, xy):
+    """None when a line stopping at `ks` runs on from its last stop to its first, else why not. `laps` are its route's
+    closed drawings, turned to start at ks[0]; one must pass the line's stops once round in order, and between the last
+    and the first no other stop of `every` pattern of the route. Nor may that gap be longer than the route's longest hop."""
+    if math.dist(xy[ks[0]], xy[ks[-1]]) > max(math.dist(xy[a], xy[b]) for q in every for a, b in zip(q, q[1:])):
+        return "the ends are farther apart than any hop"
+    others = {k for q in every for k in q} - {ks[0], ks[-1]}
+    for lap in laps:
+        at = stops_along(lap, [np.array(xy[k]) for k in ks + ks[:1]])[1]
+        if None in at:
+            why = "a stop is off it"
+            continue
+        step = np.diff(at)
+        cum = np.r_[0.0, np.hypot(*np.diff(lap, axis=0).T).cumsum()]
+        if not ((step > 0).all() or (step < 0).all()) or abs(cum[at[-1]] - cum[at[0]]) < cum[-1] - PASS_M:
+            why = "the stops are not once round it in order"
+            continue
+        lo, hi = sorted(at[-2:])
+        gap = (passing(np.hypot(*(lap - xy[k]).T)) for k in others)
+        if any(((near > lo) & (near < hi)).any() for near in gap):
+            why = "the way back passes other stops of the route"
+            continue
+        return None
+    return why
+
+
+def stops_along(shape, pts):
+    """Per stop of a line, in order, its index into the drawn route, or None for a stop off it (OFF_M away, or given as
+    None). A route may pass a stop more than once: of each pass's nearest point, those within PASS_M of the nearest
+    are tried, and the line takes the shortest way through its stops in one direction, as drawn or reversed.
+    Returns (cost, indices): the cost compares the route with the line's other drawings (nearest_drawing)."""
+    cum = np.r_[0.0, np.hypot(*np.diff(shape, axis=0).T).cumsum()]
+    passes = []
+    for p in pts:
+        dist = np.full(len(shape), np.inf) if p is None else np.hypot(*(shape - p).T)
+        near = passing(dist)
+        runs = np.split(near, np.flatnonzero(np.diff(near) > 1) + 1) if len(near) else []
+        at = np.array([r[np.argmin(dist[r])] for r in runs], int)
+        passes.append((at, OFF_WEIGHT * dist[at]))
+    drawn, turned = _one_way(cum, passes), _one_way(-cum, passes)
+    # an out-and-back line costs the same both ways but for rounding: as drawn
+    return turned if turned[0] < drawn[0] - 1.0 else drawn
+
+
+def _one_way(cum, passes):
+    """(cost, the point chosen per stop) of the cheapest way through `passes` with `cum` rising."""
+    best, prev, links = np.zeros(1), [], []
+    for at, off in passes:
+        if len(at) and len(prev):
+            step = cum[at] - cum[prev][:, None]
+            reach = best[:, None] + np.where(step < 0, -BACK_WEIGHT * step, step)
+        else:  # a hop with an end off the route is a straight line, whichever pass the other end takes
+            reach = np.repeat(best[:, None], max(len(at), 1), 1)
+        links.append(reach.argmin(0))
+        best, prev = reach.min(0) + (off if len(at) else 0.0), at
+    k, out = int(best.argmin()), []
+    for (at, _), link in zip(reversed(passes), reversed(links)):
+        out.append(int(at[k]) if len(at) else None)
+        k = int(link[k])
+    return float(best.min()), out[::-1]
+
+
+def last_pass(way):
+    """Where a hop's way last passes the stop it starts at: 0, unless it goes over PASS_M off and comes back."""
+    off = np.hypot(*(way - way[0]).T)
+    near = np.flatnonzero(off <= PASS_M)
+    run = np.split(near, np.flatnonzero(np.diff(near) > 1) + 1)[-1]
+    return int(run[np.argmin(off[run])]) if run[0] else 0
+
+
+def filled(shape):
+    """The route with points at most FILL_M apart, so a stop beside a long straight finds the route's nearest place."""
+    way = np.diff(shape, axis=0)
+    n = np.maximum(1, np.ceil(np.hypot(*way.T) / FILL_M)).astype(int)
+    seg = np.repeat(np.arange(len(way)), n)
+    part = (np.arange(n.sum()) - np.repeat(n.cumsum() - n, n)) / n[seg]
+    return np.vstack([shape[seg] + part[:, None] * way[seg], shape[-1:]])
+
+
+def nearest_drawing(shapes, pts):
+    """(the drawing of a line to use, its stops_along): of those that take no stop more than FARTHER_M farther off than the
+    nearest drawing does, the shortest between the stops; if none does, of those with the fewest metres over in all. A stop
+    off every drawing doesn't count. A closed drawing is also tried turned to start at a ring line's first stop, since no
+    hop is cut across a drawing's ends."""
+    shapes = [filled(s) for s in shapes]
+    if pts[0] is not None and pts[-1] is not None and np.array_equal(pts[0], pts[-1]):
+        shapes += [lap for s in shapes if (lap := turned_to(s, pts[0])) is not None]
+    if not shapes:
+        return None, [None] * len(pts)
+    off = np.array([[0.0 if p is None else np.hypot(*(s - p).T).min() for p in pts] for s in shapes])
+    over = np.maximum(off - off.min(0) - FARTHER_M, 0.0)[:, off.min(0) < OFF_M].sum(1)
+    ways = [stops_along(s, pts) for s in shapes]
+    # a hop to a stop off the drawing costs nothing, so fewest of those comes before the way; a tie keeps the longest
+    k = min(range(len(shapes)), key=lambda k: (round(over[k]), ways[k][1].count(None), round(ways[k][0])))
+    return shapes[k], ways[k][1]
+
+
 def cmd_geom():
-    """Track geometry for the save (T-007): per line, a node per stop on the line's own GTFS shape
-    nearest its station, and the shape between consecutive stops, simplified to 15 m. A hop with no
+    """Track geometry for the save (T-007): per line, a node per stop on the line's own drawn route
+    (stops_along), and the shape between consecutive stops, simplified to 15 m. A hop with no
     shape near both ends is a straight line."""
     city = sys.argv[2] if len(sys.argv) > 2 else "nyc"
     o = origin(CITIES[city]["pack"])
@@ -1123,11 +1365,7 @@ def cmd_geom():
             # T-3225: realauto.py's extract keeps each relation's ways chained, one polyline a relation
             shp = json.load(open(src["file"], encoding="utf-8")).get("shapes", {})
             for r, polys in shp.items():
-                arr = []
-                for q in polys:
-                    q = np.array(q, float)
-                    arr.append(np.stack(to_xy(q[:, 0], q[:, 1], o), 1))
-                shapes_by_route[(src["name"], r)] = sorted(arr, key=len, reverse=True)
+                shapes_by_route[(src["name"], r)] = sorted((plane(q, o) for q in polys), key=len, reverse=True)
                 osm_shaped.add((src["name"], r))
             print(f"{src['name']}: {sum(len(v) for v in shp.values())} relation shapes")
             continue
@@ -1153,33 +1391,22 @@ def cmd_geom():
     for l in net["lines"]:
         shapes = [np.array(l["shape"])] if l.get("shape") else shapes_by_route.get((l["feed"], l["route"]), [])
         xy = [np.array([st[k]["x"], st[k]["y"]]) for k in l["stops"]]
-        # the shape that passes nearest all stops of the line
-        best, best_d = None, np.inf
-        for s in shapes[:40]:
-            d = sum(np.min(np.hypot(*(s - p).T)) for p in xy)
-            if d < best_d:
-                best, best_d = s, d
-        nodes, hops = [], []
-        idx = []
-        for k, p in zip(l["stops"], xy):
-            if best is not None and st[k]["key"] not in l.get("at_station", ()):
-                dd = np.hypot(*(best - p).T)
-                i = int(np.argmin(dd))
-                idx.append(i if dd[i] < 400 else None)
-                nodes.append(best[i].tolist() if dd[i] < 400 else p.tolist())
-            else:
-                idx.append(None)
-                nodes.append(p.tolist())
+        best, idx = nearest_drawing(shapes[:40], [None if st[k]["key"] in l.get("at_station", ()) else p for k, p in zip(l["stops"], xy)])
+        hops = []
+        nodes = [(p if i is None else best[i]).tolist() for i, p in zip(idx, xy)]
         for k in range(len(xy) - 1):
             i, j = idx[k], idx[k + 1]
-            seg = best[min(i, j):max(i, j) + 1] if i is not None and j is not None and abs(j - i) >= 2 else None
+            seg = None
+            if i is not None and j is not None:
+                seg = best[i:j + 1] if i <= j else best[j:i + 1][::-1]
+                seg = seg[last_pass(seg):]
+                seg = seg[:len(seg) - last_pass(seg[::-1])]
+            slack = RAIL_SLACK if l.get("kind") == "commuter" and not l.get("hsr") else 2.0
             # an OSM relation's ways chained out of order make a hop far longer than it is
             if seg is not None and (l["feed"], l["route"]) in osm_shaped and \
-                    np.hypot(*np.diff(seg, axis=0).T).sum() > 2.0 * np.hypot(*(xy[k + 1] - xy[k])) + 1000.0:
+                    np.hypot(*np.diff(seg, axis=0).T).sum() > slack * np.hypot(*(xy[k + 1] - xy[k])) + 1000.0:
                 seg = None
             if seg is not None:
-                if j < i:
-                    seg = seg[::-1]
                 seg = simplify(seg, 15.0)
                 hops.append(seg[1:-1].round(1).tolist())
             else:
@@ -1249,21 +1476,31 @@ def out_or_work(name):
 REGION = {"nyc": "us", "lon": "gb", "par": "fr", "tyo": "jp", "seo": "kr", "tor": "ca", "sdj": "jp"}
 ROUTE_R = 150.0
 ROUTE_SLACK = 1.5
+# Songshan to Yilan follows the coast for 2.44 times the chord.
+RAIL_SLACK = 2.5
 ROUTE_SLACK_M = 400.0
 ROUTE_SHAPE_M = 120.0
 HEAD_M = 60.0
 
 
 def line_graph(city, o, geo):
+    import realgraph
     from realroute import Graph
     xy = np.array([p for g in geo for p in g["nodes"]])
     box = (*(xy.min(0) - 5000), *(xy.max(0) + 5000))
     cc = REGION[city]
     path = os.path.join(REALGRAPH, f"{cc}.rgr")
+    cut_again = f"Run python pipeline/realgraph.py --lines-only {cc}"
     try:
+        cut = os.path.getmtime(path)
+        # a computer without noritetsu's extract has nothing to compare with
+        for name in ("ways.pkl", "rels.pkl", "coords.npz"):
+            source = realgraph.NORI / "data" / "proc" / cc / name
+            if source.exists() and source.stat().st_mtime > cut:
+                raise SystemExit(f"{source} is newer than {path}. {cut_again}")
         return Graph(path, o, box, R_EARTH)
     except FileNotFoundError:
-        raise SystemExit(f"Missing {path}. Run python pipeline/realgraph.py --lines-only {cc}") from None
+        raise SystemExit(f"Missing {path}. {cut_again}") from None
 
 
 def cmd_route():
@@ -1422,6 +1659,17 @@ def cmd_colours():
     print(f"{city}: {sum(1 for c in cols if c)} of {len(cols)} lines have a real colour ({len(set(c for c in cols if c))} different) -> {p}")
 
 
+def world_stamp(root=ROOT):
+    """Legacy city and world id for a save header, from saveFile.ts (`LEGACY_SAVE_CITY`) and registry.json (`world`).
+    `isThisWorld` checks `region` and older builds read `city`."""
+    with open(os.path.join(root, "app", "src", "workers", "saveFile.ts"), encoding="utf-8") as f:
+        src = f.read()
+    city, _ = json.JSONDecoder().raw_decode(src.split("export const LEGACY_SAVE_CITY = ", 1)[1])
+    with open(os.path.join(root, "app", "src", "game", "registry.json"), encoding="utf-8") as f:
+        world = json.load(f)["world"]
+    return {"city": city, "region": world}
+
+
 def _game_bytes(header, track, level):
     import struct
     # The encoder may be a different build from the tree wrapping its output.
@@ -1432,33 +1680,19 @@ def _game_bytes(header, track, level):
 
 def cmd_gamesave():
     """Wrap the track save (`realsave` bin) as a game file the app's "Load a file" reads (T-029's
-    format: gzip of "TWG1", u32 header length, JSON header, the track save): day 1 07:00, $6B, the fleet the
-    lines need, the starting fares."""
+    format: gzip of "TWG1", u32 header length, JSON header, the track save): day 1 07:00, $6B,
+    the starting fares. The game supplies the fleet on opening."""
     import gzip
     city = sys.argv[2] if len(sys.argv) > 2 else "nyc"
     track = open(out_or_work(f"{city}_real.twt2"), "rb").read()
     tj = json.load(open(out_or_work(f"{city}_real_track.json"), encoding="utf-8"))
-    # a save's "city" is the world's first registry city whatever city it shows (saveFile.ts
-    # isNortheastSave refuses anything else)
-    reg = json.load(open(os.path.join(ROOT, "app", "src", "game", "registry.json"), encoding="utf-8"))
-    header = {"game": "anitabuilder", "format": 1, "city": reg["cities"][0]["id"], "clock": 86400 + 7 * 3600, "cash": 6000.0,
-              "fleet": int(tj["fleet"]), "fares": {"base": 1.5, "perKm": 0.1}, "ledger": []}
-    if int(tj.get("fleet_fast", 0)):
-        header["fleetFast"] = int(tj["fleet_fast"])
-    if int(tj.get("fleet_tram", 0)):
-        header["fleetTram"] = int(tj["fleet_tram"])
+    header = {"game": "anitabuilder", "format": 1, "clock": 86400 + 7 * 3600, "cash": 6000.0,
+              "fares": {"base": 1.5, "perKm": 0.1}, "ledger": []}
     cfg = CITIES.get(city, {})
     header.update(cfg.get("save_header", {}))
-    # lines with their whole trains set (T-1625): the cars they need, ordinary, high-speed and tram apart
-    net = json.load(open(cfg["out"], encoding="utf-8")) if cfg.get("out") and os.path.exists(cfg["out"]) else {"lines": []}
-    if any("trains" in l for l in net["lines"]):
-        need = {"rail": 0, "fast": 0, "tram": 0}
-        for l in net["lines"]:
-            k = "tram" if l.get("kind") == "tram" else ("fast" if l.get("fast") else "rail")
-            need[k] += max(l["trains"]) * l["cars"]
-        header["fleet"], header["fleetFast"] = need["rail"], need["fast"]
-        if need["tram"]:
-            header["fleetTram"] = need["tram"]
+    # Stamp after save_header so per-city overrides cannot replace the world key (`isThisWorld` and older builds).
+    header.update(world_stamp())
+    net = json.load(open(cfg["out"], encoding="utf-8")) if cfg.get("out") and os.path.exists(cfg["out"]) else {}
     if net.get("line_ends"):
         header["lineEnds"] = net["line_ends"]  # for `ship`, which takes it out
     raw = _game_bytes(header, track, tj["level"])
@@ -1466,8 +1700,7 @@ def cmd_gamesave():
     p = os.path.join(OUT, f"{city}_real.save")
     with open(p, "wb") as f:
         f.write(gzip.compress(raw, mtime=0))
-    tram_note = f", {header['fleetTram']:,} tram cars" if header.get("fleetTram") else ""
-    print(f"{len(raw):,} bytes raw, {os.path.getsize(p):,} gzipped, fleet {header['fleet']:,} cars{tram_note} -> {p}")
+    print(f"{len(raw):,} bytes raw, {os.path.getsize(p):,} gzipped -> {p}")
 
 
 # T-731: the cities a sandbox can start from their real network (the app's list, game/realNetworks.json,
@@ -1475,28 +1708,27 @@ def cmd_gamesave():
 SHIPPED = ["nyc", "lon", "par", "tyo", "seo", "tor", "sdj"]
 
 
-def auto_city(pack, region):
+def auto_city(city, region):
     """T-3225: a city built with no hand work (pipeline/realauto.py): one `osm` source, the extract
     `realauto.py extract` cut to the pack; every file in OUT."""
-    return {"pack": pack, "region": region, "out": os.path.join(OUT, f"{pack}_real.json"),
-            "what": f"{pack}'s rail network from noritetsu's OSM extract, default frequencies (T-3225, automatic)",
-            "sources": [{"name": "osm", "adapter": "osm", "file": os.path.join(OUT, f"osm_{pack}.json"), "min_share": 0.05, "min_trips": 4,
-                         "split_tph": True}]}
+    return {"pack": realconfig.entry(city).get("start", city), "area": city, "region": region, "out": os.path.join(OUT, f"{city}_real.json"),
+            "what": f"{city}'s rail network from noritetsu's OSM extract, default frequencies (T-3225, automatic)",
+            "sources": [{"name": "osm", "adapter": "osm", "file": os.path.join(OUT, f"osm_{city}.json"), "min_share": 0.05, "min_trips": 4,
+                         "split_tph": True, "near_m": NEAR_M, "kinds": realconfig.configuration()["kinds"].get(city, {})}]}
 
 
 def _register_auto():
-    import realauto
-    reg = realauto.registry()
-    ids = [c["id"] for c in realauto.listed()]
+    reg = realconfig.registry()
+    ids = [c["id"] for c in realconfig.listed()]
     # a city named on the command line but not listed can be built too (`realauto.py build <id>`)
     ids += [a for a in sys.argv[2:3] if a in reg and a not in CITIES and a not in ids]
     for c in ids:
         if c in CITIES:
             continue
-        cc = reg[c]["country"].lower()
+        cc = realconfig.region_of(c, reg)
         CITIES[c] = auto_city(c, cc)
         REGION[c] = cc
-    SHIPPED.extend(c["id"] for c in realauto.listed() if c.get("ship") and c["id"] not in SHIPPED)
+    SHIPPED.extend(c["id"] for c in realconfig.listed() if c.get("ship") and c["id"] not in SHIPPED)
 
 
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
@@ -1504,29 +1736,37 @@ _register_auto()
 
 
 def cmd_ship():
-    """Copy each shipped city's game file to data/packs/real/<id>.save, beside the packs the build
-    copies. Its header's "city" is set to the registry's first id (an older gamesave wrote the whole
-    registry entry there, which the app refuses)."""
+    import realauto
+    realauto.cmd_ship(sys.argv[2:])
+
+
+def copy_shipped(cities):
+    """Copy each city's game file from OUT to data/packs/real/<id>.save, beside the packs the build
+    copies, stamped with `world_stamp()` so this build (`isThisWorld`) and older builds both open it.
+    `realauto.cmd_ship` decides which."""
     import gzip
-    import struct
+    import readsave
     import shared_lock
-    reg = json.load(open(os.path.join(ROOT, "app", "src", "game", "registry.json"), encoding="utf-8"))
+    import real_names
+    import real_regions
+    stamp = world_stamp()
     out = os.path.join(ROOT, "data", "packs", "real")
     os.makedirs(out, exist_ok=True)
-    # T-1773: only the cities named, so one held back keeps its shipped file
-    for city in sys.argv[2:] or SHIPPED:
-        assert city in SHIPPED, f"{city} is not a shipped real network"
-        raw = gzip.decompress(open(out_or_work(f"{city}_real.save"), "rb").read())
-        n = struct.unpack("<I", raw[4:8])[0]
-        header = json.loads(raw[8:8 + n])
+    built = {city: readsave.unwrap(os.path.join(OUT, f"{city}_real.save")) for city in cities}
+    for city, (header, _) in built.items():
         assert header.pop("lineEnds", []) == line_ends(city), f"{city}'s save was built with other rows of {LINE_ENDS} than it has now: build it again"
-        header["city"] = reg["cities"][0]["id"]
-        hj = json.dumps(header).encode()
-        p = os.path.join(out, f"{city}.save")
-        # a new file, not a rewrite: data/frozen/ holds hard links to the old one (T-1751)
+    for city, (header, track) in built.items():
+        header.update(stamp)
+        # new files, not rewrites: data/frozen/ holds hard links to the old ones (T-1751); swapped in together, so a
+        # crash while they are made leaves the old city whole
+        files = p, names, regions = [os.path.join(out, city + end) for end in (".save", ".names.json", ".regions.json")]
         with open(p + ".new", "wb") as f:
-            f.write(gzip.compress(b"TWG1" + struct.pack("<I", len(hj)) + hj + raw[8 + n:], mtime=0))
-        shared_lock.replace_atomic(p + ".new", p)
+            f.write(gzip.compress(_game_bytes(header, track, header["level"]), mtime=0))
+        real_names.write(city, p + ".new", names + ".new")
+        if not real_regions.write(city, p + ".new", regions + ".new"):
+            files.remove(regions)
+        for path in files:
+            shared_lock.replace_atomic(path + ".new", path)
         print(f"{city}: {os.path.getsize(p):,} bytes -> {p}")
 
 
@@ -1536,12 +1776,14 @@ def cmd_resave():
     the original's as opened), only the header's level updated: <from>/<city>.save -> <to>/<city>.save. A rebuild from
     the sources would also take in whatever changed in them since."""
     import gzip
-    import struct
     import subprocess
     import tempfile
     import time
+    import readsave
     import shared_lock
     import simbin
+    import real_names
+    import real_regions
     src, out = (os.path.abspath(p) for p in sys.argv[2:4])
     # an older build still in an open tab, and the freezes, hold the originals
     assert not os.path.exists(out) or not os.path.samefile(src, out), "resave writes to another folder than it reads"
@@ -1552,12 +1794,11 @@ def cmd_resave():
     for k, city in enumerate(cities, 1):
         assert city in SHIPPED, f"{city} is not a shipped real network"
         start = os.path.join(src, f"{city}.save")
-        raw = gzip.decompress(open(start, "rb").read())
-        n = struct.unpack("<I", raw[4:8])[0]
-        header = json.loads(raw[8:8 + n])
+        header, old = readsave.unwrap(start)
         with tempfile.TemporaryDirectory() as tmp:
             a, b = os.path.join(tmp, "old.twt"), os.path.join(tmp, "new.twt")
-            open(a, "wb").write(raw[8 + n:])
+            with open(a, "wb") as f:
+                f.write(old)
             run = subprocess.run([exe, "--resave", a, b, str(header.get("level", 0))], stdout=subprocess.PIPE,
                                  creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0))
             if run.returncode:
@@ -1568,6 +1809,8 @@ def cmd_resave():
         with open(p + ".new", "wb") as f:
             f.write(gzip.compress(_game_bytes(header, track, r["level"]), mtime=0))
         shared_lock.replace_atomic(p + ".new", p)
+        real_names.copy_checked(city, src, p)
+        real_regions.write(city, p, os.path.join(out, f"{city}.regions.json"))
         lines += r["lines"]
         stopped += [f"{city} {line}" for line in r["stopped"]]
         print(f"{k} of {len(cities)} {city}: {r['lines'] - len(r['stopped'])} of {r['lines']} lines run, {r['stops']:,} stops, "
@@ -1582,7 +1825,8 @@ def cmd_fetch_osm():
     with their stops, platforms (as centres), route masters and stop areas -> data/raw/t509/osm_<pack>.json."""
     import overpass
     city = sys.argv[2]
-    pack = CITIES[city]["pack"] if city in CITIES else city
+    cfg = CITIES.get(city, {})
+    pack = cfg.get("area", cfg.get("pack", city))
     w, s, e, n = boundary(pack).bounds
     q = f"""[out:json][timeout:300];
 rel["type"="route"]["route"~"^(train|subway|light_rail|tram|monorail)$"]({s},{w},{n},{e})->.r;

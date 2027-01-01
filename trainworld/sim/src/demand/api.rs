@@ -23,7 +23,7 @@ use super::half::HalfTable;
 use super::kernel::*;
 use super::lengths::{len_kernel, len_zero, scale_to, LenOut, LenSums, MIN_TRIP_KM, N_LEN};
 use super::lod::{self, Lod};
-use super::network::{Network, PERIODS, TRAM_CARS};
+use super::network::{Network, PERIODS};
 use super::pack::{self, City};
 use super::purpose::WORK;
 use crate::shared::{PERIOD_HOURS, PERIOD_ROW};
@@ -42,9 +42,7 @@ pub const PEAK_HOUR_FACTOR: [f32; PERIODS] = crate::shared::PEAK_HOUR_FACTOR;
 pub const SEATS_PER_CAR: f32 = crate::shared::SEATS_PER_CAR as f32;
 pub const RATED_PER_CAR: f32 = crate::shared::RATED_PER_CAR as f32;
 pub const CRUSH_PER_CAR: f32 = crate::shared::CRUSH_PER_CAR as f32;
-/// The rail propensity (docs/demand.md 4.3), one worldwide value fitted on six cities' real
-/// networks (T-509), 0 since T-636 (the rail share comes from time and money alone); the everyday
-/// layer adds `Params::everyday_asc_rail`, 0 as well.
+/// Baseline before country and everyday adjustments (docs/demand-rules.md M56).
 pub const ASC_RAIL: f32 = 0.0;
 /// What a country adds to `ASC_RAIL` (ISO 3166-1 alpha-2, the pack's `country`), for its
 /// commutes, everyday trips and the regional layer's commutes from its zones; any other country
@@ -100,10 +98,6 @@ pub(crate) struct Period {
     /// Transfers platform to platform (T-176): the slots of `g`, averaged like the loads.
     xi: XferIndex,
     xfer: Vec<f32>,
-    /// T-1543: the part of the origins solved (`DemandApi::part`). A part's figures add up with
-    /// the other parts' to the whole's: the trips and the walking with no rail are the first
-    /// part's alone, and each part's walking is less the walkers its own rail trips take.
-    part: (u32, u32),
 }
 
 /// A pass's rail trips by place (`kernel::ModeOut`), both directions of the period's commutes
@@ -254,33 +248,7 @@ pub struct DemandApi {
     pub(crate) per: Vec<Option<Period>>,
     pub(crate) fares: FareInputs,
     open_ms: f64,
-    /// The complex of each station of the next `set_network` (`set_complexes`, T-161).
-    complex_in: Vec<u32>,
-    /// The upgrades of each station of the next `set_network` (`set_upgrades`, T-1281).
-    ups_in: Vec<u8>,
-    /// The passages of the next `set_network` (`set_passages`, T-1281).
-    passages_in: Vec<u32>,
-    /// The separated station pairs of the next `set_network` (`set_apart`, T-4048).
-    apart_in: Vec<u32>,
-    /// The service span of the next `set_network` (`set_span`, T-842).
-    span_in: Vec<f32>,
-    /// The shared stretches' gaps of the next `set_network` (`set_gaps`, T-4514).
-    gaps_in: Vec<f32>,
-    /// The island platform ids of the next `set_network` (`set_islands`, T-3978).
-    islands_in: Vec<u32>,
-    /// set_bus (T-1464)
-    bus_in: (Vec<u32>, Vec<f32>),
-    /// Per line of the network `set_network` is given, 1 if it runs on tram track (`set_tram_lines`).
-    tram_in: Vec<u8>,
-    /// The reverse runs' stops of the next `set_network` (`set_back_stops`, T-3348).
-    back_in: Vec<u32>,
-    /// T-6632: per line and direction, the packed `2 * line + dir` it carries on into, or `u32::MAX` (`set_runs_on`).
-    on_in: Vec<u32>,
-    /// The ferry lines and the stops at grade of the next `set_network` (`set_stairs`, T-3888).
-    pier_in: (Vec<u8>, Vec<u8>),
-    /// T-3892: which lines are ferries (`set_ferry`), by `set_network`'s line; empty with none.
-    pub(crate) ferry: Vec<bool>,
-    /// T-124: the periods (bit q) whose inputs the last `set_network` and `set_fares` left as they
+    /// T-124: the periods (bit q) whose inputs the last `set_network` and `set_fare_inputs` left as they
     /// were, so their results were kept; and whether the layout was, so access was kept.
     pub(crate) same: u32,
     pub(crate) layout_same: bool,
@@ -288,8 +256,6 @@ pub struct DemandApi {
     reusable: bool,
     /// The level the zone was opened at (`at_level`), which its everyday layer samples by.
     pub(crate) lod: Lod,
-    /// T-1543 (`set_part`): the part of the origins `solve` covers, part k of n; (0, 1) all.
-    pub(crate) part: (u32, u32),
     /// T-2365: the day's commutes by length (`len_base`), worked out on first use.
     len_base: std::cell::OnceCell<LenBase>,
 }
@@ -308,7 +274,7 @@ impl DemandApi {
             let b = &self.base;
             r.add(format!("{at}routes (walks, drives)"), b.routes.as_ref().map_or(0, |x| x.heap_bytes()));
             r.add(format!("{at}home density, cordon"), b.home_dens.as_ref().map_or(0, |x| vb(x)) + b.cordon.as_ref().map_or(0, |x| vb(x)));
-            r.add(format!("{at}land parts"), b.parts.as_ref().map_or(0, |p| vb(&p.cell) + vb(&p.z_off) + vb(&p.s_part) + vb(&p.s_pop) + vb(&p.s_jobs) + vb(&p.cell_slot) + vb(&p.mixed)));
+            r.add(format!("{at}land parts"), b.parts.as_ref().map_or(0, |p| vb(&p.cell) + vb(&p.z_off) + vb(&p.s_part) + vb(&p.s_pop) + vb(&p.s_jobs) + vb(&p.cell_slot) + vb(&p.mixed) + vb(&p.islands)));
         }
         r.add(format!("{at}weights"), self.weights.as_ref().map_or(0, |(a, b)| vb(a) + vb(b)));
         r.add(format!("{at}per zone (walk, unr, home_k, work_k)"), vb(&self.walk_home_zone) + vb(&self.walk_work_zone) + vb(&self.unr_home) + vb(&self.unr_work) + vb(&self.home_k) + vb(&self.work_k));
@@ -318,7 +284,7 @@ impl DemandApi {
         if let Some(s) = &self.sz {
             mem::subzones(s, r, at);
         }
-        r.add(format!("{at}stations (want, od_st, od_at), fares, inputs"), vb(&self.want) + vb(&self.od_st) + vb(&self.od_at) + vb(&self.fares.km) + vb(&self.fares.mul) + vb(&self.fares.base_mul) + vb(&self.fares.base_at) + vb(&self.fares.curve) + vb(&self.complex_in) + vb(&self.ups_in) + vb(&self.passages_in) + vb(&self.apart_in) + vb(&self.span_in) + vb(&self.gaps_in) + vb(&self.islands_in) + vb(&self.bus_in.0) + vb(&self.bus_in.1) + vb(&self.tram_in) + vb(&self.back_in) + vb(&self.on_in) + vb(&self.pier_in.0) + vb(&self.pier_in.1));
+        r.add(format!("{at}stations (want, od_st, od_at), fares"), vb(&self.want) + vb(&self.od_st) + vb(&self.od_at) + vb(&self.fares.km) + vb(&self.fares.mul) + vb(&self.fares.base_mul) + vb(&self.fares.base_at) + vb(&self.fares.curve));
         let (mut net, mut g, mut avg, mut od, mut sub, mut rest) = (0, 0, 0, 0, 0, 0);
         for p in self.per.iter().flatten() {
             net += mem::network(&p.net);
@@ -403,8 +369,11 @@ mod readers;
 mod service;
 mod setup;
 mod solve;
+pub(crate) use solve::period_readers;
 mod views;
+pub use fares::FareIn;
 pub(crate) use fares::*;
+pub use service::NetIn;
 pub(crate) use service::*;
 
 #[cfg(test)]

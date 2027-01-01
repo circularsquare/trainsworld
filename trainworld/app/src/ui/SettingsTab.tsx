@@ -6,17 +6,17 @@ import { useEffect, useRef, useState } from "preact/hooks";
 import { signal } from "@preact/signals";
 import { LINE_SCALE_MAX, LINE_SCALE_MIN } from "../map/strokeWidth";
 import { budgetGB, budgetKind, gbText, liveGB } from "../game/memoryEstimate";
-import { CURRENCIES, CURRENCY, isCurrency } from "../game/currency";
+import { CURRENCIES, CURRENCY } from "../game/currency";
 import { exact } from "../game/format";
 import { awayNear, rushRun, whenAway, whenBack, whenOut } from "../game/days";
 import { lighter } from "../game/lighter";
 import { ownSettings } from "../game/oomRetry";
-import { ask, display, marketChanged, setDisplay, shade, SHADE_NAMES, theme, THEMES, UI_SCALES, uiScale, type RealNetworkShown, type Shade, type PlaceLineOrder, type StationNameLang, type Theme, type TrackLevels } from "../game/ui";
+import { ask, display, shownCurrency, marketChanged, setDisplay, shade, SHADE_NAMES, theme, THEMES, UI_SCALES, uiScale, type RealNetworkShown, type Shade, type PlaceLineOrder, STATION_NAME_SOURCES, type StationNameSource, type StationNameLang, type Theme, type TrackLevels } from "../game/ui";
 import { moneyState } from "../game/money";
 import type { BubbleScheme } from "../game/palette";
 import { DETAIL_RANGE } from "../map/demandOverlay";
 import { TILE_CACHE_MAX, TILE_CACHE_MIN, TILE_CACHE_STEP, tileCacheSize } from "../map/tileCache";
-import { canReloadIntoGame, makeSandbox, reloadIntoGame, saveGuide, saveSlotsState } from "../workers/clockClient";
+import { canReloadIntoGame, makeSandbox, reloadIntoGame, setGameCurrency, saveGuide, saveSlotsState } from "../workers/clockClient";
 import { saveAndReturn } from "./saveRun";
 import { BETA_BUILD } from "../game/trackBuild";
 import { coresAuto, coresCapped, coresChanged, coresEstimate, coresMax, coresPicked } from "../workers/demandClient";
@@ -25,6 +25,7 @@ import { Check, Icon, LevelToggles, ModeToggles, Segmented, ShapePicker, Stepper
 import { hiddenLevels, hiddenModes, hideBlueprints, hideBlueprintsView, showAllShown, toggleLevel, toggleMode } from "../game/lineVisibility";
 import { modeShown,SHAPE_MODES } from "../game/modes";
 import { Credits } from "./Credits";
+import { DayChoice, type DayShown } from "./DayChoice";
 import { helpOpen } from "./HelpPanel";
 import { HELP_KEY } from "./toolKeys";
 import { accountState } from "../game/account";
@@ -44,9 +45,7 @@ import { redrawLegacyStations } from "./ToolNotes";
 
 const THEME_NAME: Record<Theme, MessageKey> = { pink: "settingsTab.pink", blue: "settingsTab.blue", green: "settingsTab.green" };
 const SHADE_NAME: Record<Shade, MessageKey> = { light: "settingsTab.light", dark: "settingsTab.dark" };
-type DayShown = "average" | "weekday" | "saturday" | "sunday" | "away" | "out" | "back";
 const SCHEME_OPTIONS: [BubbleScheme, MessageKey][] = [["mode", "settingsTab.scheme3"], ["ramp", "settingsTab.scheme2"], ["purpose", "settingsTab.schemePurpose"], ["colorblind", "settingsTab.schemeColorblind"]];
-const DAY_OPTIONS: [DayShown, MessageKey][] = [["average", "settingsTab.average"], ["weekday", "settingsTab.weekday"], ["saturday", "settingsTab.sat"], ["sunday", "settingsTab.sun"]];
 type Projection = "flat" | "globe";
 type Ground = "map" | "satellite";
 type Units = "metric" | "us";
@@ -89,7 +88,7 @@ export function SettingsTab() {
         {/* the day every demand figure is for, not only the bubbles' (T-2345) */}
         <div class="slider" data-tip={t("settingsTab.dayTip")}>
           <span>{t("settingsTab.day")}</span>
-          <Segmented<DayShown> options={worded(DAY_OPTIONS)} value={days.some(([k]) => k === d.dayShown) ? d.dayShown : DAY_OPTIONS.some(([k]) => k === d.dayShown) ? d.dayShown : "average"} onChange={(v) => setDisplay("dayShown", v)} />
+          <DayChoice />
         </div>
         {days.length > 0 && (
           <div class="slider day-super" data-search-follow>
@@ -114,11 +113,11 @@ export function SettingsTab() {
         {d.bubbleColours === "ramp" && (
           <div class="pickers" data-search-follow>
             <label>
-              <input type="color" value={d.rampFrom} onInput={(e) => setDisplay("rampFrom", (e.target as HTMLInputElement).value)} />
+              <input type="color" value={d.rampFrom} onInput={(e) => setDisplay("rampFrom", e.currentTarget.value)} />
               {t("settingsTab.ramp0")}
             </label>
             <label>
-              <input type="color" value={d.rampTo} onInput={(e) => setDisplay("rampTo", (e.target as HTMLInputElement).value)} />
+              <input type="color" value={d.rampTo} onInput={(e) => setDisplay("rampTo", e.currentTarget.value)} />
               {t("settingsTab.ramp100")}
             </label>
           </div>
@@ -134,6 +133,9 @@ export function SettingsTab() {
       </SettingsSection>
       <SettingsSection title="settingsTab.show">
         <div class="checks">
+          <Check checked={d.drawings} onChange={(v) => setDisplay("drawings", v)}>
+            {t("draw.show")}
+          </Check>
           <Check checked={d.trains} onChange={(v) => setDisplay("trains", v)}>
             {t("settingsTab.trains")}
           </Check>
@@ -231,11 +233,6 @@ export function SettingsTab() {
         <LanguageRow />
         <Segmented<Units> options={worded(UNIT_OPTIONS)} value={d.usUnits ? "us" : "metric"} onChange={(v) => setDisplay("usUnits", v === "us")} />
         <CurrencyRow />
-        {/* T-2586: language for new station names (Auto follows game language; English prefers English/Latin; Local prefers local names) */}
-        <div class="slider" data-tip={t("settingsTab.stationNameLangTip")}>
-          <span>{t("settingsTab.stationNameLang")}</span>
-          <Segmented<StationNameLang> options={worded(STATION_NAME_LANG_OPTIONS)} value={d.stationNameLang} onChange={(v) => setDisplay("stationNameLang", v)} />
-        </div>
       </SettingsSection>
       <SettingsSection title="settingsTab.performance">
         <div class="checks">
@@ -253,13 +250,31 @@ export function SettingsTab() {
         <MemoryRow />
       </SettingsSection>
       <SettingsSection title="settingsTab.lineShapes">
-        <div class="shape-grid">
-          {SHAPE_MODES.filter(({ mode }) => modeShown(mode)).map(({ mode, vehicle: m, name }) => (
-            <div class="slider" key={mode}>
-              <span>{t(name)}</span>
-              <ShapePicker value={d.modeShapes[m]} onChange={(s) => setDisplay("modeShapes", { ...display.peek().modeShapes, [m]: s })} />
-            </div>
-          ))}
+        <div>
+          <strong>{t("settingsTab.stationNameLang")}</strong>
+          <NameSourceRow label={t("settingsTab.nameRail")} setting="railNameSource" />
+          <NameSourceRow label={t("settingsTab.nameTram")} setting="tramNameSource" />
+          <NameSourceRow label={t("settingsTab.nameBus")} setting="busNameSource" />
+          <div class="slider" data-tip={t("settingsTab.stationNameLangTip")}>
+            <span>{t("settingsTab.language")}</span>
+            <Segmented<StationNameLang> options={worded(STATION_NAME_LANG_OPTIONS)} value={d.stationNameLang} onChange={(v) => setDisplay("stationNameLang", v)} />
+          </div>
+          <div class="checks">
+            <Check checked={bindShown()} onChange={bindNew}>
+              {t("settingsTab.bindNew")}
+            </Check>
+          </div>
+        </div>
+        <div>
+          <strong>{t("settingsTab.bulletShapes")}</strong>
+          <div class="shape-grid">
+            {SHAPE_MODES.filter(({ mode }) => modeShown(mode)).map(({ mode, vehicle: m, name }) => (
+              <div class="slider" key={mode}>
+                <span>{t(name)}</span>
+                <ShapePicker value={d.modeShapes[m]} onChange={(s) => setDisplay("modeShapes", { ...display.peek().modeShapes, [m]: s })} />
+              </div>
+            ))}
+          </div>
         </div>
         <LineOrderRow />
       </SettingsSection>
@@ -289,7 +304,7 @@ function TileCacheRow() {
   return (
     <div class="slider">
       <span data-tip={t("settingsTab.tileCacheTip")}>{t("settingsTab.tileCache")}</span>
-      <input type="range" min={TILE_CACHE_MIN} max={TILE_CACHE_MAX} step={TILE_CACHE_STEP} value={n} aria-label={t("settingsTab.tileCache")} onInput={(e) => setDisplay("tileCache", Number((e.target as HTMLInputElement).value))} />
+      <input type="range" min={TILE_CACHE_MIN} max={TILE_CACHE_MAX} step={TILE_CACHE_STEP} value={n} aria-label={t("settingsTab.tileCache")} {...rangeInput((v) => setDisplay("tileCache", v))} />
       <span class="slider-pct">{tNumber(n)}</span>
       <button class={"btn text mini" + (auto ? " on" : "")} aria-pressed={auto} onClick={() => setDisplay("tileCache", auto ? n : null)}>{t("settingsTab.tileCacheAuto")}</button>
     </div>
@@ -308,6 +323,16 @@ function MemoryRow() {
     <span>{t("settingsTab.memory")}</span>
     <span class={"num" + (kind !== "unknown" && used > 0.85 * budget ? " memory-bad" : "")}>{t(kind === "cap" ? "settingsTab.memoryValueCap" : kind === "unknown" ? "settingsTab.memoryValueUnknown" : "settingsTab.memoryValue", vars)}</span>
   </div>;
+}
+
+function NameSourceRow({ label, setting }: { label: string; setting: "railNameSource" | "tramNameSource" | "busNameSource" }) {
+  const names = {
+    real: t("settingsTab.realStation"),
+    street: t("settingsTab.crossStreet"),
+    hood: t("search.placeKind", { kind: "neighborhood" }),
+  };
+  return <SelectRow<StationNameSource> label={label} value={display.value[setting]}
+    options={STATION_NAME_SOURCES.map((k) => [k, names[k]])} set={(v) => setDisplay(setting, v)} />;
 }
 
 /** A labelled dropdown, a select as the purpose's. */
@@ -329,10 +354,10 @@ function SelectRow<T extends string>({ label, tip, value, options, set }: { labe
 
 /** T-2798: the currency money is shown in; the game counts US$ whatever it says. */
 function CurrencyRow() {
-  const cur = isCurrency(display.value.currency) ? display.value.currency : "USD";
+  const cur = shownCurrency.value;
   const spec = CURRENCY[cur];
   return (
-    <SelectRow label={t("settingsTab.currency")} value={cur} options={CURRENCIES.map((c) => [c, CURRENCY[c].label])} set={(v) => setDisplay("currency", v)}
+    <SelectRow label={t("settingsTab.currency")} value={cur} options={CURRENCIES.map((c) => [c, CURRENCY[c].label])} set={setGameCurrency}
       tip={cur === "USD" ? undefined : t("settingsTab.currencyTip", { rate: spec.rate >= 100 ? exact(spec.rate) : String(spec.rate), code: spec.label.split(" ")[0] })} />
   );
 }
@@ -345,12 +370,16 @@ const LineOrderRow = () => (
 /** T-2636: the language picker, first from the browser. */
 const LanguageRow = () => <LanguageSelect class="slider" />;
 
+function rangeInput(set: (v: number) => void) {
+  return { onInput: (e: { currentTarget: HTMLInputElement }) => set(e.currentTarget.valueAsNumber) };
+}
+
 /** A labelled range input. `wide` aligns its label column with longer labels in the same section. */
 function Slider({ label, min, max, step, value, tip, percent: pct, wide, set }: { label: string; min: number; max: number; step: number; value: number; tip?: string; percent?: boolean; wide?: boolean; set: (v: number) => void }) {
   return (
     <label class={"slider" + (wide ? " wide" : "")}>
       <span>{label}</span>
-      <input type="range" min={min} max={max} step={step} value={value} data-tip={tip} onInput={(e) => set(Number((e.target as HTMLInputElement).value))} />
+      <input type="range" min={min} max={max} step={step} value={value} data-tip={tip} {...rangeInput(set)} />
       {/* T-1851: the value in a fixed-width tabular figure, so the bar never changes length while dragging */}
       <span class="slider-pct">{pct ? percent(value) : ""}</span>
     </label>
@@ -395,9 +424,6 @@ function GameMode() {
   // the player's own, in every game and before one is loaded
   const playerChecks = (
     <div class="checks">
-      <Check checked={bindShown()} onChange={bindNew}>
-        {t("settingsTab.bindNew")}
-      </Check>
       <Check checked={display.value.autoCrossovers} onChange={(v) => setDisplay("autoCrossovers", v)}>
         <span data-tip={t("settingsTab.autoCrossoversTip")}>{t("settingsTab.autoCrossovers")}</span>
       </Check>
@@ -499,7 +525,6 @@ export function CoresRow() {
   if (max < 2) return null;
   const picked = coresPicked(display.value.cores), auto = picked === null;
   const n = picked ?? coresAuto();
-  const pick = (v: number | null) => setDisplay("cores", v);
   const est = coresEstimate(n), capped = coresCapped(), changed = coresChanged();
   const gb = est ? est.bytes / 2 ** 30 : null, budget = budgetGB();
   const bad = gb !== null && budgetKind() !== "unknown" && gb > 0.85 * budget;
@@ -507,9 +532,9 @@ export function CoresRow() {
     <div class="cores">
       <div class="slider">
         <span data-tip={t("settingsTab.coresTip")}>{t("settingsTab.cores")}</span>
-        <input type="range" min={1} max={max} step={1} value={n} aria-label={t("settingsTab.cores")} onInput={(e) => pick(Number((e.target as HTMLInputElement).value))} />
+        <input type="range" min={1} max={max} step={1} value={n} aria-label={t("settingsTab.cores")} {...rangeInput((v) => setDisplay("cores", v))} />
         <span class="slider-pct">{tNumber(n)}</span>
-        <button class={"btn text mini" + (auto ? " on" : "")} aria-pressed={auto} onClick={() => pick(auto ? n : null)}>{t("settingsTab.coresAuto")}</button>
+        <button class={"btn text mini" + (auto ? " on" : "")} aria-pressed={auto} onClick={() => setDisplay("cores", auto ? n : null)}>{t("settingsTab.coresAuto")}</button>
       </div>
       {gb !== null && <div class={bad ? "memory-bad" : "muted"} data-tip={bad && auto ? t("settingsTab.coresMemoryTip", { gb: gbText(budget) }) : undefined}>{t(changed ? "settingsTab.coresMemoryWill" : "settingsTab.coresMemory", { gb: gbText(gb) })}</div>}
       {est?.loadMs != null && <div class="muted">{t(changed ? "settingsTab.coresLoadWill" : "settingsTab.coresLoad", { time: waitText(est.loadMs) })}</div>}

@@ -39,6 +39,7 @@ import { distance, length, moneyShort } from "../game/format";
 import { editBusRoute, newBusLine, nextFreeColour } from "../game/lineActions";
 import { ask, display, loopTap, renameLinePrompt, selection, tool } from "../game/ui";
 import { edit, say, world } from "../game/world";
+import { routeRefusal } from "../game/issues";
 import { BUS_KEY, keyIsTheirs } from "../game/keys";
 import { modeShown } from "../game/modes";
 import type { ClockClient } from "../workers/clockClient";
@@ -48,6 +49,7 @@ import type { Overlay } from "./overlay";
 import { K_TRUNK, K_BUSWAY } from "./roadGraph";
 import { BusRoads, SNAP_M, type BusRefusal, type Leg } from "./busRoads";
 import { STOP_SNAP_M } from "./busStopPick";
+import { toMerc01 } from "./geo";
 import { setGrabbing } from "./nodeDrag";
 import { playBuild } from "./buildSound";
 import { safeColour } from "./safeColour";
@@ -88,7 +90,7 @@ interface Pt { lng: number; lat: number }
 interface Snap { pts: Pt[]; legs: Leg[] }
 export const samePt = (a: Pt, b: Pt) => a.lng === b.lng && a.lat === b.lat;
 const samePts = (a: Pt[], b: Pt[]) => a.length === b.length && a.every((p, i) => samePt(p, b[i]));
-interface Stop { x: number; y: number; kind: number; lng: number; lat: number }
+interface Stop { x: number; y: number; kind: number; station: number; lng: number; lat: number }
 /** a stretch of the route at one moving speed (`Pace::speed_runs`): road m from the start, km/h, on a fast road */
 interface Run { a: number; b: number; kmh: number; fast: boolean }
 interface Quote { road: number; cost: number; ok: boolean; stops: Stop[]; street: Pt[]; runs: Run[] }
@@ -103,7 +105,7 @@ export const busDraft = signal<{ line: number | null; points: number } | null>(n
 function parseQuote(d: Float64Array): Quote {
   const stops: Stop[] = [], street: Pt[] = [];
   let k = 4;
-  for (let i = 0; i < d[3]; i++, k += 5) stops.push({ x: d[k], y: d[k + 1], kind: d[k + 2], lng: d[k + 3], lat: d[k + 4] });
+  for (let i = 0; i < d[3]; i++, k += 6) stops.push({ x: d[k], y: d[k + 1], kind: d[k + 2], station: d[k + 3], lng: d[k + 4], lat: d[k + 5] });
   const m = d[k++];
   for (let i = 0; i < m; i++, k += 4) street.push({ lng: d[k + 2], lat: d[k + 3] });
   const runs: Run[] = [];
@@ -153,6 +155,7 @@ export class BusDraw implements DrawTool {
   private builds = new Map<string, Built>();
   /** the pointer (mouse), and the point a tap previews */
   private at: Pt | null = null;
+  private offMap = false;
   private touchAt: Pt | null = null;
   /** the handle under the pointer (an index into `pts`), -1 for none */
   private over = -1;
@@ -193,7 +196,7 @@ export class BusDraw implements DrawTool {
   private busy = false;
   private svg: SVGSVGElement;
 
-  constructor(private map: MlMap, box: HTMLElement, private tag: HTMLElement, private client: ClockClient, private overlay: Overlay, private host: { exit(): void }) {
+  constructor(private map: MlMap, box: HTMLElement, private tag: HTMLElement, private client: ClockClient, private overlay: Overlay, private host: { exit(): void; rings(p: [number, number] | null): void }) {
     this.roads = new BusRoads(map, () => this.loaded(), undefined, () => display.peek().busOneWay);
     this.roads.buswaySource = () => buswaysOf(overlay);
     this.svg = document.createElementNS("http://www.w3.org/2000/svg", "svg");
@@ -887,7 +890,13 @@ export class BusDraw implements DrawTool {
     return here;
   }
 
+  leaveMap() {
+    this.offMap = true;
+    this.place();
+  }
+
   move(e: MapMouseEvent) {
+    this.offMap = false;
     this.at = this.pointAt(e.point.x, e.point.y);
     this.roads.look(this.at);
     this.over = this.drag ? this.drag.i : this.handleAt(e.point.x, e.point.y);
@@ -1196,7 +1205,7 @@ export class BusDraw implements DrawTool {
       if (line === null) {
         const a = await edit({ op: "addBusLine", route, name: "", colour: this.colour }, true);
         if (!a.ok || a.line === undefined) {
-          say(t("busDraw.addFailed"), true);
+          say(routeRefusal(a.issues, t("busDraw.addFailed")), true);
           return;
         }
         say(t("busDraw.added", { distance: distance(q.road), cost: moneyShort(q.cost * 1e6) }));
@@ -1206,7 +1215,7 @@ export class BusDraw implements DrawTool {
       } else {
         const a = await edit({ op: "busRoute", line, route }, true);
         if (!a.ok) {
-          say(t("busDraw.changeFailed"), true);
+          say(routeRefusal(a.issues, t("busDraw.changeFailed")), true);
           return;
         }
         say(t("busDraw.changed", { distance: distance(q.road) }));
@@ -1230,6 +1239,10 @@ export class BusDraw implements DrawTool {
     const b = this.build(true);
     const n = b.kinds.length;
     const q = this.quote && n >= 2 ? this.quote : null;
+    const iEnd = this.head ? 0 : b.ll.length - 2;
+    const ready = this.pts.length ? b.hoverRoad : b.ready;
+    const stop = hover && n && ready && !b.hoverRefused ? { lng: b.ll[iEnd], lat: b.ll[iEnd + 1] } : null;
+    this.host.rings(stop && (!this.offMap || touchInput.peek()) ? toMerc01(stop.lng, stop.lat) : null);
     const xy = (p: Pt) => this.map.project([p.lng, p.lat]);
     const col = safeColour(this.colour);
     const parts: string[] = [];
@@ -1282,7 +1295,7 @@ export class BusDraw implements DrawTool {
           parts.push(`<circle cx="${p.x.toFixed(1)}" cy="${p.y.toFixed(1)}" r="9" style="fill:none;stroke:${col};stroke-width:2.5px"/>`);
         } else parts.push(ring(s, 3.6, 1.8));
       }
-    } else if (hover && n && this.pts.length === 0 && b.ready && !b.hoverRefused) parts.push(square({ lng: b.ll[0], lat: b.ll[1] }));
+    } else if (stop && this.pts.length === 0) parts.push(square(stop));
     // the handles: each clicked point a dot in the line's colour, the active end a ring, the one under
     // the pointer larger
     const end = endIndex(this.pts.length, this.head);
@@ -1356,8 +1369,13 @@ export class BusDraw implements DrawTool {
     if (h >= 0 && at && !touchInput.peek()) {
       const finishes = finishesAt(this.pts, samePt, this.head, h);
       const first = this.pts.length < 2 ? [] : this.opensExtend(h) ? [row(t("busDraw.clickExtend"))] : [row(finishes ? t(this.line === null ? "busDraw.clickMake" : "busDraw.clickSave") : t("busDraw.clickDelete"))];
-      const right = { open: "busDraw.rightOpen", stop: "busDraw.rightStopLooping", delete: "busDraw.rightDelete", close: "busDraw.rightClose", loopBack: "busDraw.rightLoopBack" } as const;
       const a = rightAction(this.pts, samePt, this.head, h);
+      const right = {
+        open: "busDraw.rightOpen", stop: "busDraw.rightStopLooping", delete: "busDraw.rightDelete",
+        close: a === "close" && (this.line === null || world.peek()?.lineStats[String(this.line)]?.oneWay)
+          ? "busDraw.rightCloseOneWay" : "busDraw.rightClose",
+        loopBack: "busDraw.rightLoopBack",
+      } as const;
       return show([...first, row(t("busDraw.dragMove")), ...(a ? [row(t(right[a]))] : [])]);
     }
     // where a click (or a drop) would be refused, the tag says why before it

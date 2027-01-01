@@ -6,7 +6,7 @@
 //! the ferry fans' share in its chances (an ordinary rider's cost of rail is the one shown), and
 //! the routes, an ordinary rider's too, are walked through
 //! the same strategies `kernel::assign` loads. Nothing here changes any state: a query between
-//! solves, like the demand views' (SPEC 4.4, docs/demand.md "The trip explorer").
+//! solves, like the demand views' (docs/demand-views.md "The trip explorer").
 //!
 //! The commute model chooses a mode per (home subzone, work subzone) pair, so a trip is read as a
 //! commute from a home at the first point to work at the second; its return rides the same
@@ -29,9 +29,9 @@ const NONE: u32 = u32::MAX;
 /// A point takes the nearest cell whose centre is within this many metres; farther, it is outside
 /// the city's cells (water, or past the pack's edge).
 pub const NEAR_CELL_M: f32 = 600.0;
-/// An attraction takes the nearest cell within this many metres (T-2666): a mountain's or lake's
-/// point is its summit or middle, a theme park's centre is off the built-up cells.
-pub const ATTRACTION_REACH_M: f32 = 2000.0;
+/// An attraction gets visitors where a cell lies within this many metres (T-2666): a mountain's or
+/// lake's point is its summit or middle, a theme park's centre is off the built-up cells.
+pub const ATTRACTION_REACH_M: f32 = 3000.0;
 /// Numbers in the answer's head, per station pair, and per leg (`DemandApi::trip`).
 pub const HEAD: usize = 48;
 pub const PAIR_LEN: usize = 20;
@@ -93,7 +93,7 @@ pub(crate) struct PairChoice {
 }
 
 /// Homes and jobs per km² of land in zone `i`, as `Zones::density`.
-fn zone_density(z: &Zones, i: usize) -> f32 {
+pub(super) fn zone_density(z: &Zones, i: usize) -> f32 {
     ((z.pop[i] + z.jobs[i]) / (z.ncell[i].max(1) as f64 * CELL_KM2 as f64)) as f32
 }
 
@@ -108,11 +108,10 @@ fn walk_cost(api: &DemandApi, i: usize, j: usize) -> f32 {
 /// infinite with none routed.
 fn quickest_min(c: &ChoiceIn) -> f32 {
     let mut best = f32::INFINITY;
-    for (&a, &x) in c.start.st.iter().zip(c.start.walk) {
-        for (&t, &y) in c.end.st.iter().zip(c.end.walk) {
-            let at = a as usize * c.sk.s + t as usize;
-            let w = c.sk.walk[at];
-            if a != t && w != u16::MAX && c.sk.r[at].is_finite() {
+    for (a, &x) in c.start.st.iter().zip(c.start.walk) {
+        for (t, &y) in c.end.st.iter().zip(c.end.walk) {
+            let w = c.sk.walked_at(a.st as usize, t.slot);
+            if a.st != t.st && w != u16::MAX && c.sk.cost_at(a.st as usize, t.slot).is_finite() {
                 best = best.min(x + w as f32 + y);
             }
         }
@@ -126,11 +125,10 @@ fn quickest_min(c: &ChoiceIn) -> f32 {
 fn cheapest(c: &ChoiceIn, wa: &[f32], wb: &[f32], any: bool) -> Option<(usize, usize, f32)> {
     let ruled = !any && !c.apart && c.p.walk_rule_at(c.walk_on);
     let mut best: Option<(usize, usize, f32)> = None;
-    for (i, &a) in c.start.st.iter().enumerate() {
-        for (j, &t) in c.end.st.iter().enumerate() {
-            let at = a as usize * c.sk.s + t as usize;
-            let cost = wa[i] + c.sk.r[at] + wb[j] + c.p.fare_min;
-            if a == t || !cost.is_finite() || (ruled && !walk_ok(c.start.walk[i], c.sk.walk[at], c.end.walk[j], c.walk_on)) {
+    for (i, a) in c.start.st.iter().enumerate() {
+        for (j, t) in c.end.st.iter().enumerate() {
+            let cost = wa[i] + c.sk.cost_at(a.st as usize, t.slot) + wb[j] + c.p.fare_min;
+            if a.st == t.st || !cost.is_finite() || (ruled && !walk_ok(c.start.walk[i], c.sk.walked_at(a.st as usize, t.slot), c.end.walk[j], c.walk_on)) {
                 continue;
             }
             if best.is_none_or(|b| cost < b.2) {
@@ -212,12 +210,16 @@ fn choice(api: &DemandApi, sz: &Subzones, p: &Params, sk: &Skims, u: usize, v: u
     let (fixed, paid, free) = p.park_parts(z, j);
     // T-854: and parking at the home end
     let park = fixed + (1.0 - free) * paid + sz.home_park[u];
+    let stations = |r: &std::ops::Range<usize>| -> Vec<EndStation> {
+        sz.acc_st[r.clone()].iter().map(|&a| EndStation { st: a, slot: sk.slot[a as usize], at: t.fans.map_or(NONE, |fc| fc.at[a as usize]) }).collect()
+    };
+    let (st_u, st_v) = (stations(&ru), stations(&rv));
     let c = ChoiceIn {
         p,
         sk,
         band,
-        start: ChoiceEnd { st: &sz.acc_st[ru.clone()], w: &w_u, min: m_u, walk: &walk_u, most: f32::INFINITY },
-        end: ChoiceEnd { st: &sz.acc_st[rv.clone()], w: &w_v, min: m_v, walk: &walk_v, most: f32::INFINITY },
+        start: ChoiceEnd { st: &st_u, w: &w_u, min: m_u, walk: &walk_u, most: f32::INFINITY },
+        end: ChoiceEnd { st: &st_v, w: &w_v, min: m_v, walk: &walk_v, most: f32::INFINITY },
         walk_on: t.walk_on,
         walk_cost: t.walk_cost,
         apart,
@@ -301,8 +303,7 @@ pub(crate) struct Leg {
     pub base_mul: f32,
     /// T-3784: a ride whose change onto it is inside a fare zone run, so pays no transfer fare
     pub free: bool,
-    /// T-3888: a train's way in (on the route's first ride) and out (on its last), perceived
-    /// minutes (`Graph::rn_in`, `rn_out`)
+    /// Perceived minutes for the route's first boarding and final disembarking (`Graph::rn_in`, `rn_out`).
     pub ends: f32,
 }
 
@@ -319,7 +320,12 @@ impl Leg {
 /// Every route of the strategy from station `a` to station `t` carrying at least `min_share` of
 /// what leaves `a` (each with its share): at a station riders split over the useful departures by
 /// their shares (T-4041), and a route node follows its best edge, as `kernel::assign` loads them.
+#[cfg(test)]
 pub(crate) fn routes(g: &Graph, sk: &Skims, p: &Params, a: usize, t: usize, min_share: f32) -> Vec<(f32, Vec<Leg>)> {
+    routes_at(g, sk, p, a, t, min_share, None)
+}
+
+pub(crate) fn routes_at(g: &Graph, sk: &Skims, p: &Params, a: usize, t: usize, min_share: f32, fold: Option<(&super::busmerge::Fold, (f32, f32), (f32, f32))>) -> Vec<(f32, Vec<Leg>)> {
     let mut out = vec![];
     let slot = sk.slot[t];
     if slot == NONE || a == t {
@@ -332,7 +338,7 @@ pub(crate) fn routes(g: &Graph, sk: &Skims, p: &Params, a: usize, t: usize, min_
     }
     let mut legs = vec![];
     // T-4179: a skims table keeps no waits; this destination's search again has them
-    let waits = DestSearch::new(g, p).run(t, None).share;
+    let waits = DestSearch::new(g, p).run(t).share;
     let at = At { g, p, next, st: sk.strategy(slot as usize), waits: &waits, rep: &rep, t, min_share };
     // T-3718: a trip that starts with a walk to a station nearby, as a walk leg first; the walk to
     // the platform there joins it, by the train taken
@@ -380,19 +386,6 @@ pub(crate) fn routes(g: &Graph, sk: &Skims, p: &Params, a: usize, t: usize, min_
             }
         }
     }
-    if g.fare_curve.limit.is_some() {
-        for (_, legs) in &mut out {
-            let Some(first) = legs.first() else { continue };
-            let rides = legs.iter().filter(|l| l.kind == 1);
-            let km = rides.clone().map(|l| l.km).sum();
-            let rest = rides.map(|l| l.fare).sum();
-            let factor = g.fare_curve.held(g.fare_curve.base * first.base_mul, rest, km);
-            for l in legs {
-                l.base_mul *= factor;
-                l.fare *= factor;
-            }
-        }
-    }
     // T-3888: a train's way in on the first ride, out on the last
     if !g.rn_in.is_empty() {
         for (_, legs) in &mut out {
@@ -400,6 +393,46 @@ pub(crate) fn routes(g: &Graph, sk: &Skims, p: &Params, a: usize, t: usize, min_
             if let (Some(&a), Some(&b)) = (rides.first(), rides.last()) {
                 legs[a].ends += g.rn_in[legs[a].rn_from as usize];
                 legs[b].ends += g.rn_out[legs[b].rn_to as usize];
+            }
+        }
+    }
+    let curve = &g.fare_curve;
+    let mut held = ZoneWork::default();
+    if curve.floor_needed() {
+        held.run(g, sk.strategy(slot as usize), t, &g.rn_km, &g.rn_kmw, &mut vec![]);
+    }
+    for (_, legs) in &mut out {
+        let mut discount = 0.0;
+        let mut price = |l: &mut Leg, from: u32, start: f32, end: f32| {
+            if curve.per_stop != 0.0 {
+                let mut r = from as usize;
+                for i in 1..=l.stops {
+                    let charge = g.stop_charge_at(r, i < l.stops, if i == 1 { start } else { 0.0 }, if i == l.stops { end } else { 0.0 });
+                    if curve.floor_needed() { discount += held.held_charge(g, r, charge); } else { l.fare += charge; }
+                    r = g.rn_next[r] as usize - g.n_st;
+                }
+            }
+        };
+        if let Some((f, from, to)) = fold {
+            f.map_legs(legs, from, to, price);
+        } else if curve.per_stop != 0.0 {
+            for l in legs.iter_mut().filter(|l| l.kind == 1) {
+                price(l, l.rn_from, 0.0, 0.0);
+            }
+        }
+        if curve.settles() {
+            let Some(first) = legs.first() else { continue };
+            let rides = legs.iter().filter(|l| l.kind == 1);
+            let km = rides.clone().map(|l| l.km).sum();
+            let rest = rides.map(|l| l.fare).sum();
+            let priced = curve.with_stops(rest, discount);
+            let factor = curve.held(curve.base * first.base_mul, priced, km);
+            for l in legs {
+                if l.kind == 1 && rest > 0.0 {
+                    l.fare *= priced / rest;
+                }
+                l.base_mul *= factor;
+                l.fare *= factor;
             }
         }
     }
@@ -531,62 +564,75 @@ impl DemandApi {
 
     /// The cell nearest (x, y) within `reach` metres.
     pub(crate) fn nearest_cell_within(&self, x: f32, y: f32, reach: f32) -> Option<usize> {
-        let mut best = (reach * reach, None);
-        for c in 0..self.city.len() {
-            let d2 = (self.city.x[c] - x).powi(2) + (self.city.y[c] - y).powi(2);
-            if d2 <= best.0 {
-                best = (d2, Some(c));
+        self.city.nearest_within(x, y, reach)
+    }
+
+    pub(crate) fn cell_walks(&self, p: &Params, sz: &Subzones, svc: &super::api::Service, c: usize) -> Vec<(f32, u32, f32)> {
+        let city = &self.city;
+        let cut = p.walk_cutoff_m;
+        let (x, y) = (city.x[c], city.y[c]);
+        let mut w: Vec<(f32, u32, f32)> = vec![];
+        // T-2214: stations on the cell's own land part only
+        let cp = p.parts.as_ref().map(|pp| pp.cell[c]);
+        for s in 0..svc.st_x.len() {
+            if svc.st_bus.get(s).copied().unwrap_or(false) || cp.is_some_and(|q| sz.st_part.get(s).is_some_and(|&sp| sp != q)) {
+                continue;
+            }
+            let (sx, sy) = (svc.st_x[s], svc.st_y[s]);
+            let straight = ((sx - x).powi(2) + (sy - y).powi(2)).sqrt();
+            if straight > cut {
+                continue;
+            }
+            let m = p.routes.as_ref().map_or(straight, |r| r.walk_to_cell(sx, sy, cut, c as u32, x, y));
+            if m <= cut {
+                w.push((p.access_cost(m), s as u32, m));
             }
         }
-        best.1
+        w.sort_by(|a, b| a.2.total_cmp(&b.2));
+        w.truncate(K);
+        // T-1464: and the bus stops whose route passes near
+        for (s, m) in super::kernel::bus_walks(&svc.catches, x, y) {
+            if cp.is_some_and(|q| sz.st_part.get(s as usize).is_some_and(|&sp| sp != q)) {
+                continue;
+            }
+            w.push((p.access_cost(m), s, m));
+        }
+        w
+    }
+
+    /// Parking at the home end of a car trip from cell `c`: none where nobody lives.
+    pub(super) fn cell_home_park(&self, p: &Params, c: usize) -> f32 {
+        if self.pop()[c] > 0.0 { p.home_park_cell(c) } else { 0.0 }
+    }
+
+    /// The share walking between zones `i` (home) and `j` against a drive costing `car`, with
+    /// parking at home `hp`.
+    fn walk_against(&self, p: &Params, i: usize, j: usize, car: f32, hp: f32) -> f32 {
+        let (fixed, paid, free) = p.park_parts(&self.z, j);
+        p.walk_no_rail(car + fixed + hp, paid, free, walk_cost(self, i, j))
+    }
+
+    /// The parking at home in the drives to a station that a trip from cell `o` takes from its home
+    /// subzone `u`: the subzone's, and none where nobody lives.
+    fn ride_home_park(&self, o: usize, u: usize) -> f32 {
+        if self.pop()[o] > 0.0 { self.sz.as_ref().unwrap().home_park[u] } else { 0.0 }
     }
 
     /// T-720: cells `o` (home, in subzone `u`) and `d` (in `v`) as subzones 0 and 1 of their own,
     /// as one subzone per cell (`Params::band_min` -1) builds them: each cell's own walk to its
-    /// `K` nearest stations, and the home's rides those of `u`. Drives go between the cells.
+    /// `K` nearest stations, and the home's rides those of `u` (`ride_home_park`). Drives go between
+    /// the cells.
     fn cell_subzones(&self, p: &Params, o: usize, u: usize, d: usize, v: usize) -> Subzones {
         let (sz, city) = (self.sz.as_ref().unwrap(), &self.city);
         let svc = self.svc.as_ref().unwrap();
-        let cut = p.walk_cutoff_m;
-        let walks = |c: usize| {
-            let (x, y) = (city.x[c], city.y[c]);
-            let mut w: Vec<(f32, u32, f32)> = vec![];
-            // T-2214: stations on the cell's own land part only
-            let cp = p.parts.as_ref().map(|pp| pp.cell[c]);
-            for s in 0..svc.st_x.len() {
-                if svc.st_bus.get(s).copied().unwrap_or(false) || cp.is_some_and(|q| sz.st_part.get(s).is_some_and(|&sp| sp != q)) {
-                    continue;
-                }
-                let (sx, sy) = (svc.st_x[s], svc.st_y[s]);
-                let straight = ((sx - x).powi(2) + (sy - y).powi(2)).sqrt();
-                if straight > cut {
-                    continue;
-                }
-                let m = p.routes.as_ref().map_or(straight, |r| r.walk_to_cell(sx, sy, cut, c as u32, x, y));
-                if m <= cut {
-                    w.push((p.access_cost(m), s as u32, m));
-                }
-            }
-            w.sort_by(|a, b| a.2.total_cmp(&b.2));
-            w.truncate(K);
-            // T-1464: and the bus stops whose route passes near
-            for (s, m) in super::kernel::bus_walks(&svc.catches, x, y) {
-                if cp.is_some_and(|q| sz.st_part.get(s as usize).is_some_and(|&sp| sp != q)) {
-                    continue;
-                }
-                w.push((p.access_cost(m), s, m));
-            }
-            w
-        };
-        let home = self.pop()[o];
         let mut cz = Subzones {
             n: 2,
             zone: vec![sz.zone[u], sz.zone[v]],
-            pop: vec![home, 0.0],
+            pop: vec![self.pop()[o], 0.0],
             jobs: vec![0.0, self.jobs()[d]],
             cx: vec![city.x[o], city.x[d]],
             cy: vec![city.y[o], city.y[d]],
-            home_park: vec![if home > 0.0 { p.home_park_cell(o) } else { 0.0 }, 0.0],
+            home_park: vec![self.cell_home_park(p, o), 0.0],
             acc_off: vec![0],
             acc_mid: vec![],
             acc_st: vec![],
@@ -606,8 +652,10 @@ impl DemandApi {
             part: if sz.part.is_empty() { vec![] } else { vec![sz.part[u], sz.part[v]] },
             st_part: vec![],
         };
+        // the subzone's rides come with its parking at home in their cost
+        let unpaid = sz.home_park[u] - self.ride_home_park(o, u);
         for (c, rides) in [(o, sz.ride(u)), (d, 0..0)] {
-            for (w, st, m) in walks(c) {
+            for (w, st, m) in self.cell_walks(p, sz, svc, c) {
                 cz.acc_st.push(st);
                 cz.acc_w.push(w);
                 cz.acc_d.push(m);
@@ -616,13 +664,24 @@ impl DemandApi {
             cz.acc_mid.push(cz.acc_st.len() as u32);
             for k in rides {
                 cz.acc_st.push(sz.acc_st[k]);
-                cz.acc_w.push(sz.acc_w[k]);
+                cz.acc_w.push(sz.acc_w[k] - unpaid);
                 cz.acc_d.push(sz.acc_d[k]);
                 cz.acc_t.push(sz.acc_t[k]);
             }
             cz.acc_off.push(cz.acc_st.len() as u32);
         }
         cz
+    }
+
+    pub(crate) fn cell_distance(&self, o: usize, x: f32, y: f32) -> f32 {
+        ((self.city.x[o] - x).powi(2) + (self.city.y[o] - y).powi(2)).sqrt()
+    }
+
+    pub(crate) fn cell_walk(&self, p: &Params, o: usize, d: usize) -> (f32, f32, bool) {
+        let distance = self.cell_distance(o, self.city.x[d], self.city.y[d]);
+        let factor = self.gr.walk_factor_cells(&self.z, o, d);
+        let apart = p.parts.as_ref().is_some_and(|pp| pp.cell[o] != pp.cell[d]);
+        (distance, factor, apart)
     }
 
     /// The answer for cells `o` and `d` on period graph `g` with parameters `p` (`trip`'s layout),
@@ -635,9 +694,10 @@ impl DemandApi {
         h[1] = round as f64;
         h[2] = o as f64;
         h[3] = d as f64;
-        h[6] = ((city.x[o] - city.x[d]).powi(2) + (city.y[o] - city.y[d]).powi(2)).sqrt() as f64;
+        let (distance, factor, apart) = self.cell_walk(p, o, d);
+        h[6] = distance as f64;
         // walking the whole way, real minutes (T-628: the explorer's walk row)
-        h[33] = h[6] / 1000.0 * (p.walk_detour * 1000.0 / p.walk_mps / 60.0 * self.gr.walk_factor_cells(&self.z, o, d)) as f64;
+        h[33] = h[6] / 1000.0 * (p.walk_detour * 1000.0 / p.walk_mps / 60.0 * factor) as f64;
         h[36] = p.walk_trip_w as f64;
         if let Model::Everyday(ev) = m {
             h[34] = ev.pair.map_or(0.0, |x| x.1 as f64);
@@ -656,21 +716,19 @@ impl DemandApi {
         h[4] = if u == NONE { -1.0 } else { u as f64 };
         h[5] = if v == NONE { -1.0 } else { v as f64 };
         // T-2214: on two land parts, no car and no walk
-        let apart = p.parts.as_ref().is_some_and(|pp| pp.cell[o] != pp.cell[d]);
         h[47] = apart as u32 as f64;
         if u == NONE || v == NONE {
             // no rail: the drive between the two cells, as the model would price it
             let (i, j) = (self.z.cell_zone[o] as usize, self.z.cell_zone[d] as usize);
             let dm = h[6] as f32;
             let drive = p.drive_min_f(dm, p.drive_factor(i, j), p.place_min_per_km(zone_density(&self.z, i)), p.place_min_per_km(zone_density(&self.z, j)));
-            let hp = p.home_park_cell(o);
+            let hp = self.cell_home_park(p, o);
             let park = p.park_mean(&self.z, j) + hp;
             let rk = dm * 0.001 * p.drive_factor(i, j);
             let car = p.car_drive(drive, rk);
             // walking against that drive, as the zones' totals have it (`NoRail::split`)
-            let (fixed, paid, free) = p.park_parts(&self.z, j);
             let (pw, cm) = match m {
-                Model::Commute => (p.walk_no_rail(car + fixed + hp, paid, free, walk_cost(self, i, j)), 1.0),
+                Model::Commute => (self.walk_against(p, i, j, car, hp), 1.0),
                 Model::Everyday(ev) => (ev.no_rail, ev.car_mul),
             };
             h[7] = dm as f64;
@@ -698,12 +756,12 @@ impl DemandApi {
         // strategies towards the destination's egress stations only (each search is independent,
         // so they are the model's, T-119), and for the ferry fans towards the ports
         let (ferry, searched) = match m {
-            Model::Commute => (&self.ferry[..], &self.want),
-            Model::Everyday(ev) => (ev.ferry, &ev.searched),
+            Model::Commute => (self.ferry_lines(), &self.want),
+            Model::Everyday(ev) => (ev.engine.ferry_lines(), &ev.searched),
         };
         let mut want = vec![false; g.n_st];
         for (&l, &st) in g.rn_line.iter().zip(&g.rn_station) {
-            if ferry.get(l as usize).copied().unwrap_or(false) {
+            if ferry.get(l as usize) == Some(&super::network::LineKind::Ferry) {
                 want[st as usize] = true;
             }
         }
@@ -715,9 +773,11 @@ impl DemandApi {
         }
         let sk = skims_for(g, p, &want);
         let cells_m = h[6] as f32;
+        let ends: Vec<u32> = [u, v].iter().flat_map(|&u| &grouped.acc_st[grouped.acc_off[u] as usize..grouped.acc_off[u + 1] as usize]).chain(&cz.acc_st).copied().collect();
+        let pl = with_ports(g, ferry, &ends);
         let fans = match m {
-            Model::Commute => CommuteFans::new(g, p, &sk, ferry, |x| searched[x]).map(|c| c.fc),
-            Model::Everyday(_) => FanCosts::new(g, p, &sk, ferry, |x| searched[x]),
+            Model::Commute => CommuteFans::new(g, p, &sk, ferry, &pl, |x| searched[x]).map(|c| c.fc),
+            Model::Everyday(_) => FanCosts::new(g, p, &sk, ferry, &pl, |x| searched[x]),
         };
         let choose = |zs: &Subzones, p: &Params, a: usize, b: usize, cells: bool| match m {
             Model::Commute => pair_choice(self, zs, p, &sk, fans.as_ref(), a, b),
@@ -728,10 +788,14 @@ impl DemandApi {
         h[38] = gc.r as f64;
         h[39] = if gc.apart { 0.0 } else { (1.0 - gc.pw - gc.r).max(0.0) as f64 };
         h[40] = grouped.walk(u).min_by(|&a, &b| grouped.acc_w[a].total_cmp(&grouped.acc_w[b])).map_or(-1.0, |k| grouped.acc_t[k] as f64);
-        // the rides the two cells take are the home subzone's, its parking at home included
-        let ride_home_park = grouped.home_park[u];
+        let ride_home_park = self.ride_home_park(o, u);
         let (sz, u, v) = (&cz, 0, 1);
-        let pc = choose(sz, p, u, v, true);
+        let mut pc = choose(sz, p, u, v, true);
+        // `nr.split` counts the zone's parking at home: an empty start walks against the drive shown
+        if matches!(m, Model::Commute) && self.pop()[o] == 0.0 && !pc.apart {
+            let (i, j) = (sz.zone[u] as usize, sz.zone[v] as usize);
+            pc.pw = self.walk_against(p, i, j, pc.road - pc.park, 0.0) * (1.0 - pc.r);
+        }
         let rail = pc.r;
         h[7] = pc.d_m as f64;
         h[8] = pc.pw as f64;
@@ -815,7 +879,7 @@ impl DemandApi {
                 }
                 None => (rep[a], rep[t]),
             };
-            body.extend([a as f64, t as f64, rep_a, rep_t, sz.acc_d[ka] as f64, sz.acc_w[ka] as f64, sz.acc_d[kt] as f64, sz.acc_w[kt] as f64, sk.r[a * s + t] as f64, share as f64, sz.acc_t[ka] as f64, sz.acc_t[kt] as f64, ride as u8 as f64]);
+            body.extend([a as f64, t as f64, rep_a, rep_t, sz.acc_d[ka] as f64, sz.acc_w[ka] as f64, sz.acc_d[kt] as f64, sz.acc_w[kt] as f64, sk.cost(a, t) as f64, share as f64, sz.acc_t[ka] as f64, sz.acc_t[kt] as f64, ride as u8 as f64]);
             body.extend(parts.iter().map(|&x| x as f64));
         }
         // routes over the bigger pairs, by their share of the whole trip's rail riders; one is always
@@ -823,17 +887,11 @@ impl DemandApi {
         let shares: Vec<f32> = pairs.iter().map(|p| p.2).collect();
         let mut all = pick_routes(&shares, |pi, min| {
             let (ka, kt, _) = pairs[pi];
-            routes(g, &sk, p, sz.acc_st[ka] as usize, sz.acc_st[kt] as usize, min)
+            routes_at(g, &sk, p, sz.acc_st[ka] as usize, sz.acc_st[kt] as usize, min,
+                self.svc.as_ref().and_then(|s| s.fold.as_ref()).map(|f| (f, (city.x[o], city.y[o]), (city.x[d], city.y[d]))))
         });
         if !rides {
             all = unridden(all);
-        }
-        // T-4094: each ride boards at its run's stop nearest where the rider is and leaves at the one nearest
-        // where they go next (the next boarding, or the trip's end)
-        if let Some(f) = self.svc.as_ref().and_then(|s| s.fold.as_ref()) {
-            for (_, _, legs) in all.iter_mut() {
-                f.map_legs(legs, (city.x[o], city.y[o]), (city.x[d], city.y[d]));
-            }
         }
         h[24] = pairs.len() as f64;
         h[25] = all.len() as f64;
@@ -902,10 +960,26 @@ impl DemandApi {
     /// onto a ride pays no transfer fare, being inside a fare zone run (T-3784), else 0, and a
     /// train's way in and out on the route's first and last rides (T-3888, perceived minutes).
     pub fn trip(&self, q: usize, ox: f32, oy: f32, dx: f32, dy: f32) -> Vec<f64> {
+        self.trip_between(q, self.nearest_cell(ox, oy), self.nearest_cell(dx, dy))
+    }
+
+    /// `trip` between two cells known already, as two bubbles' are: no position finds an attraction's
+    /// cell. An unknown cell is outside.
+    pub fn trip_cells(&self, q: usize, o: u32, d: u32) -> Vec<f64> {
+        self.trip_between(q, self.known_cell(o), self.known_cell(d))
+    }
+}
+
+impl DemandApi {
+    fn known_cell(&self, c: u32) -> Option<usize> {
+        Some(c as usize).filter(|&c| c < self.city.len())
+    }
+
+    fn trip_between(&self, q: usize, o: Option<usize>, d: Option<usize>) -> Vec<f64> {
         let mut h = vec![0f64; HEAD];
         let Some(st) = self.period(q) else { return h };
         h[1] = st.round as f64;
-        let (Some(o), Some(d)) = (self.nearest_cell(ox, oy), self.nearest_cell(dx, dy)) else {
+        let (Some(o), Some(d)) = (o, d) else {
             h[0] = -1.0;
             return h;
         };
@@ -926,12 +1000,25 @@ impl EverydayApi {
     /// chooses it in solved period `q` (its own period graph and parameters, the subzone pair's
     /// mean distance, the cells' walk share).
     pub fn trip(&self, kind: u32, q: usize, ox: f32, oy: f32, dx: f32, dy: f32) -> Vec<f64> {
+        let api = self.engine();
+        self.trip_between(kind, q, api.nearest_cell(ox, oy), api.nearest_cell(dx, dy))
+    }
+
+    /// `DemandApi::trip_cells` for everyday purpose `kind`.
+    pub fn trip_cells(&self, kind: u32, q: usize, o: u32, d: u32) -> Vec<f64> {
+        let api = self.engine();
+        self.trip_between(kind, q, api.known_cell(o), api.known_cell(d))
+    }
+}
+
+impl EverydayApi {
+    fn trip_between(&self, kind: u32, q: usize, o: Option<usize>, d: Option<usize>) -> Vec<f64> {
         let mut h = vec![0f64; HEAD];
         let api = self.engine();
         if q >= PERIODS || self.solved_mask() >> q & 1 == 0 {
             return h;
         }
-        let (Some(o), Some(d)) = (api.nearest_cell(ox, oy), api.nearest_cell(dx, dy)) else {
+        let (Some(o), Some(d)) = (o, d) else {
             h[0] = -1.0;
             return h;
         };

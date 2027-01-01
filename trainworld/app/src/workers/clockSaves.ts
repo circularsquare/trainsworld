@@ -2,13 +2,14 @@
 
 import { t } from "../i18n";
 import { signal } from "@preact/signals";
+import { drawings } from "../game/drawings";
 import { ask, display } from "../game/ui";
 import { otherChannelHref } from "../game/trackBuild";
 import { afterStopEdits, say, stopsQueued, world } from "../game/world";
 import type { WorldView } from "../game/types";
 import type { FromClock, ToClock } from "./protocol";
 import { loadFailText } from "../game/loadText";
-import { decodeSave, dropPending, isDamagedError, isNewerError, isUncheckedError, newPending, readStored, writePending, type NewGameSpec, type Pending, type SaveSlot } from "./saveFile";
+import { hasGameContent, decodeSave, dropPending, isDamagedError, isNewerError, isUncheckedError, newPending, readStored, writePending, type NewGameSpec, type Pending, type SaveSlot } from "./saveFile";
 import { markDownloaded } from "../game/keepState";
 import { memoryRefusal, saveRefusal, zonesOf } from "../game/memoryCheck";
 import { stepBack } from "../game/lighter";
@@ -119,9 +120,12 @@ export function endOpening(go: () => void) {
   afterDrops(go);
 }
 
-export function manageSaveSlot(action: Extract<ToClock, { kind: "saveSlot" }>["action"], key?: string, name?: string) {
-  // T-1196: a game opened reloads the page into it, T-1197: if it fits
-  if (action === "open" && key && key !== saveSlotsState.peek().active) return void ifItFits({ key }, () => switchGame({ slot: key }));
+export function manageSaveSlot(action: Extract<ToClock, { kind: "saveSlot" }>["action"] | "open", key?: string, name?: string) {
+  // T-1196: a game opened reloads the page into it, T-1197: if it fits; the one being played is open already
+  if (action === "open") {
+    if (key && key !== saveSlotsState.peek().active) void ifItFits({ key }, () => switchGame({ slot: key }));
+    return;
+  }
   // T-1852: deleting the game being played ends it; the page then goes back to the start menu
   if (action === "delete" && key && key === saveSlotsState.peek().active && host?.running) {
     return host.leave({ go: () => endOpening(toStartMenu), instead: { kind: "saveSlot", action, key } });
@@ -158,13 +162,16 @@ let shareExport: ((bytes: Uint8Array | null) => void) | null = null;
 export function resolveShareExport(bytes: Uint8Array | null) {
   shareExport?.(bytes);
 }
+let exported: Promise<unknown> = Promise.resolve();
 export function exportForShare(): Promise<Uint8Array | null> {
-  if (!host || shareExport) return Promise.resolve(null);
-  return new Promise((done) => {
+  // one at a time: a share pressed while a daily update's export is out waits for its own, of the game as it is then
+  const next = exported.then(() => !host ? null : new Promise<Uint8Array | null>((done) => {
     const late = setTimeout(() => shareExport?.(null), 60_000);
     shareExport = (b) => { clearTimeout(late); shareExport = null; done(b); };
     host!.post({ kind: "export", share: true });
-  });
+  }));
+  exported = next;
+  return next;
 }
 // A shared network has no slot until saved. Without a running clock the menu must
 // persist it before navigating. Without trips it needs no demand worker memory check.
@@ -322,8 +329,10 @@ export function canReloadIntoGame(): boolean {
 function slotToReload(st: typeof saveSlotsState.value, w: () => WorldView | null): boolean {
   if (!st.active || st.viewing) return false;
   if (st.at > 0 || st.slots.some((s) => s.key === st.active)) return true;
-  const v = w();
-  return !!v && (v.nodes.size > 0 || v.save.lines.length > 0);
+  return hasGameContent(drawings.value, () => {
+    const v = w();
+    return !!v && (v.nodes.size > 0 || v.save.lines.length > 0);
+  });
 }
 /** T-2867, T-3932, T-7121: save and reload back into the same game through `leave()` (waits for the real write, refuses
  * with the save-failure notice if blocked or failed, and reloads with this game's own `?slot=` rather than `?continue=1`).

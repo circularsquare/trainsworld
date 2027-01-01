@@ -1,4 +1,6 @@
-import { setPlaces, checkPlaceLayout } from "../map/linePlace";
+import { isCurrency } from "../game/currency";
+import { changePurchase } from "../game/shop";
+import { checkPlaceLayout } from "../map/linePlace";
 // The clock worker (SPEC 6.5, 7; T-025): owns the network (the track model's `TrackApi`, T-040),
 // applies edits, runs profiles and the capacity pass, and sends the main thread what it draws:
 // track polylines, keyframes (shared phase tables) and each game hour's trips (the hourly
@@ -8,6 +10,7 @@ import { setPlaces, checkPlaceLayout } from "../map/linePlace";
 // Every edit answers with an "edited" message and, if it applied, a new "state".
 
 import init, { set_heap_step, TrackApi } from "../wasm/track/sim"; // the track model only (T-051)
+import trackWasmUrl from "../wasm/track/sim_bg.wasm?url";
 import { initWasm } from "./wasmInit";
 import { anchor, makeAnchor, setAnchor } from "../map/geo";
 import { isCity, zonesTouching } from "../game/cities";
@@ -18,41 +21,40 @@ import { M_PER_DEG, MERC_FRAME_KIND, mercK } from "../game/frame";
 import { PERIODS } from "../game/periods";
 import { editViolations, invariants } from "../game/invariants";
 import { strengths } from "../game/moneyTiming";
-import { setBandCheck } from "../map/lineBands";
 import { PLATFORM_POINTS, PLATFORM_WAY_STRIDE, platformWayLine } from "../map/stationGeometry";
 import { setDrawParams } from "../map/trackStrokes";
 import { checkStrides, railsByPiece } from "./railPolylines";
 import { sameNumbers } from "../same";
 import { readOutlinesForPlaces } from "../map/coarseOutlines";
-import { isBorderPair, isMercTrack, isNewerError, SAVE_LEVEL, readStored, failReads, StorageReadError, START_CLOCK, writeStored, listSlots, leaseSlot, ORIGINAL_SLOT, SAVE_DAMAGED, NO_CITIES, isDamagedError, unreadableKey, setNetworkCheck, markDamaged, rescueGood, BACKUP_STEPS, newGameName, slotName, backupSlot, readPending, sweepDeleted, readClip, writeClip, deleteClips, refuseSaveBuffers } from "./saveFile";
-import type { EditOp, RouteAsk, StationAt, ToClock } from "./protocol";
+import { isBorderPair, isBorderValue, isMercTrack, isNewerError, SAVE_LEVEL, readStored, StorageReadError, writeStored, listSlots, leaseSlot, ORIGINAL_SLOT, SAVE_DAMAGED, NO_CITIES, isDamagedError, unreadableKey, setNetworkCheck, markDamaged, rescueGood, BACKUP_STEPS, newGameName, slotName, backupSlot, readPending, sweepDeleted, readClip, writeClip, deleteClips } from "./saveFile";
+import type { EditOp, PreviewBox, RouteAsk, StationAt, ToClock } from "./protocol";
 import { stampAll } from "./cloud";
 import { isMemoryFailure, loadFailKey } from "../game/loadText";
 import { autosave, bindSlots, CLOUD_RETRY_MS, initSlotChannel, notePasted, stay, cloudFlush, cloudKick, cloudUp, heldFrom, heldNew, hold, intoNewSlot, intoView, leave, letGoSlot, manageSlot, markEdited, noteUnsaved, pendingGame, pendingName, publishSlots, saves } from "./slots";
-import { setBetaChannel } from "../game/trackBuild";
+import { setChannel } from "../game/trackBuild";
 import { setPublished } from "../game/localExtras";
-import { rowsFirst } from "./clockWordLines";
+import { answerAt } from "./clockFollowUpOrder";
 import { TRAITS } from "./editTraits";
 import { applyColours } from "./protocolState";
 import { keepDemandCosts, keepDemandFine } from "../game/inactiveCities";
-import { bookCharge, buildSnapshot, demandState, editSteps, nameOnly, scheduleSnapshot, sendTrips, stationsMoved, stepBoarding, turnHour } from "./clockDemand";
-import { apply, copyLineShape, designOf, FOLD_SPLIT, holdClip, freeEnds, issues, paidFor, pisArr, reshapeFor, routeArgs, STATION_KIND } from "./clockEdits";
+import { bookCharge, demandState, editSteps, nameOnly, scheduleBoarding, scheduleSnapshot, sendTrips, snapshotUnchanged, stationsMoved, turnHour } from "./clockDemand";
+import { apply, copyLineShape, cornersArr, designOf, FOLD_SPLIT, holdClip, freeEnds, issues, paidFor, reshapeFor, routeArgs, STATION_KIND } from "./clockEdits";
 import { pinFareRef, tidyLineFares, tidyStationFares } from "./clockFares";
 import { dropKeptSuperseded, EARLY_WAIT_MS, followUp, followUpState, goesAhead, guardedFollowUp, holdCapped, holdLimitMs, isPreview, isServiceOp, jumpsAhead, keepUntilState, later, passesFollowUp, rowsOwed, sendStale, settleOwedNow, stale, standAside, startNow, takeForced, waitForState, waitsFollowUp, Waiting, whenNoneWaits, whenStateWent } from "./clockFollowUp";
 import { blocksIn, blueprintPolylines, ensureBlocks, ensureMasks, ensureStreets, fetchWater, groundForBlueprint, groundState, masksComplete, masksForClip, masksIn, nodePoints, pumpBlocks, retryGroundNow, roadFeed, roadsUnder, routePoints, terrainIndexIntoModel, tintSent, VIEW_MARGIN_M, VIEW_SPAN_M, wakeStale, withMasks, worldWaterIntoModel, zonesOfPoints } from "./clockGround";
-import { STATION_PICK_HEADER, STATION_PICK_STRIDE } from "./infoRows";
-import { forget, game, mainState, planeToLocal, previewMarkRows, redrawNetwork, restart, rowsCanGo, sendHome, sendOpened, sendRows, sendState, takePlaces, takeTrafficWidths } from "./clockMain";
+import { STATION_BOX_HEADER, STATION_PICK_HEADER, STATION_PICK_STRIDE } from "./infoRows";
+import { forget, game, mainState, planeToLocal, planStands, previewMarkRows, redrawNetwork, restart, rowsCanGo, sendRows, sendState, takePlaces, takeTrafficWidths } from "./clockMain";
 import { whenPlaced, type PlacePass } from "./linePlaces";
-import { bookTrains, canSettle, gameNow, sendCash, sendMoney, serviceLeadS, settle, todayState } from "./clockMoney";
+import { bookTrains, canSettle, gameNow, moneyState, sendCash, sendMoney, serviceLeadS, settle, todayState } from "./clockMoney";
 import { regionEntries } from "./ledgerStore";
-import { afterLoadPanic, EDIT_UNDONE, failInPlace, kept, keepIfDue, noteApplied, noteUnjournalled, quiet, isPanic, keep, MODEL_DOWN, MODEL_RESTORED, newModel, openFailReason, panicDetail, panicLater, panicNow, panicState, panicWhy, recover, repairPending, SAVE_PANIC, stopModel } from "./clockPanic";
+import { afterLoadPanic, EDIT_UNDONE, failOpen, kept, keepIfDue, noteApplied, noteUnjournalled, quiet, isPanic, keep, MODEL_DOWN, MODEL_RESTORED, newModel, panicDetail, panicLater, panicNow, panicState, panicWhy, recover, repairPending, stopModel } from "./clockPanic";
 import { wordAfter, wordBefore } from "./clockWord";
 import { mapPatch, namePatch, patchMiss, sendOutside } from "./clockPatch";
 import { routeEnded, runEnds } from "./clockRunEnds";
-import { nameArrived, nameOwed, nameOwedStations, placedNameless, withName } from "./clockNames";
+import { nameArrived, nameOwed, nameOwedStations, placedNameless, savedMark, withName } from "./clockNames";
 import { postCfg, postDiagram, posted, postWhole } from "./clockPost";
 import { AUTOSAVE_MS, cs, editWaitsBehind, lapped, lappedAsync, waitedFor, wallNow, freezeCheckpoint, heldCharges, loadHolidays, loanOp, mode, outlinesGot, outlinesIn, packLocal, peakC, placeLineCountries, pricesOf, queueStop, send, setMode, type StopClick, syncHolidays, withModded } from "./clockState";
-import { isRoomMade, loadGame, newGame, outOfRoom, roomFor, roomIsMade, saveBytes, setNewGame, setThumbShade, slotSummary, startClock, whole } from "./clockSaveOpen";
+import { loadGame, newGame, outOfRoom, roomFor, roomIsMade, saveBytes, setThumbShade, slotSummary, whole } from "./clockSaveOpen";
 import { handleQuery } from "./clockQueries";
 import { startInvariants } from "./clockInvariants";
 import { takeFeed } from "./clockWorked";
@@ -63,7 +65,9 @@ function queueError(err: unknown, what: string) {
 }
 
 // T-3734: the save slot (slots.ts) and what it needs of the game in hand
-bindSlots({ api: () => cs.api, game: () => game, send, gameNow, saveBytes, slotSummary, roomFor, outOfRoom, loadGame, inQueue: (f) => (cs.messages = cs.messages.then(() => cs.api ? f() : undefined).catch((err) => queueError(err, "slot"))), isPanic, panicLater, openFailed: failInPlace });
+bindSlots({ api: () => cs.api, drawings: () => cs.drawings, game: () => game, send, gameNow, saveBytes, slotSummary, roomFor, outOfRoom, loadGame, inQueue: (f) => (cs.messages = cs.messages.then(() => cs.api ? f() : undefined).catch((err) => queueError(err, "slot"))), isPanic, panicLater, openFailed: (err, name) => {
+  if (failOpen(err, "slot", name, { slot: saves.activeSlot }) === null) console.error("account copy did not load:", err);
+} });
 
 addEventListener("error", (e) => {
   if (!isPanic(e.error)) return;
@@ -110,7 +114,7 @@ function tripsNow(e: number) {
 /** T-4145: an accepted edit's word with nothing to draw (the money-only, link, building and loan edits), so the page's
  * entry for it is armed and goes with the next state, as every other edit's; `noNet` (T-4214): no network follows (a
  * fare or loan edit), so no map click waits for one */
-const plainWord = (seq: number, noNet: boolean) => send({ kind: "applied", seq, word: {}, ...(noNet ? { noNet: true as const } : {}) });
+const plainWord = (seq: number, noNet: boolean, demand: boolean) => send({ kind: "applied", seq, word: {}, demand, ...(noNet ? { noNet: true as const } : {}) });
 /** T-4145: the newest edit refused since the last one accepted, -1 for none: an undo asked while it was unanswered is
  * refused, so the step under it is not taken back instead */
 let refusedLast = -1;
@@ -218,7 +222,9 @@ function enqueue(msg: ToClock, keptGame?: number, previewAtEdit?: number) {
     } else cs.waitingStop = undefined;
     cs.editsQueued++;
   }
+  cs.queued++;
   cs.messages = cs.messages.then(async () => {
+    cs.queued--;
     if (msg.kind === "edit") cs.editsQueued--;
     if (clicks && clicks === cs.waitingStop) cs.waitingStop = undefined;
     if (clicks && clicks.length > 1) return processStops(clicks);
@@ -232,7 +238,8 @@ async function processStops(clicks: StopClick[]) {
   const first = clicks[0], { line, autoFast } = first.op;
   const fold = { clicks, split: false };
   cs.stopFolds.set(first.seq, fold);
-  const msg: ToClock = { ...first, op: { op: "toggleStops", line, autoFast, stations: clicks.map(c => c.op.station) } };
+  // (the last click's sign: each click called off the one before it)
+  const msg: ToClock = { ...first, sign: clicks[clicks.length - 1].sign, op: { op: "toggleStops", line, autoFast, stations: clicks.map(c => c.op.station) } };
   await lappedAsync(msgLap(msg), () => processMessage(msg));
   if (!fold.split) return;
   cs.stopFolds.delete(first.seq);
@@ -266,11 +273,9 @@ async function dispatch(msg: ToClock) {
   msgBegan = wallNow();
   if (msg.kind === "init") {
     setPublished(!!msg.published);
-    setPlaces(!!msg.places);
-    if (msg.beta !== undefined) setBetaChannel(msg.beta);
+    setChannel(msg.channel);
     initSlotChannel();
     if (msg.patch) postCfg.patchMode = msg.patch;
-    setBandCheck(postCfg.patchMode === "check");
     groundState.packBase = msg.pack;
     groundState.terrainBase = msg.terrain;
     setDataBase(msg.data);
@@ -283,7 +288,7 @@ async function dispatch(msg: ToClock) {
     cs.initIncoming = !!msg.pending;
     ready = (async () => {
       const t0 = performance.now();
-      cs.freezeMemory = (await initWasm(() => init(), "clock worker")).memory; // i18n-ignore
+      cs.freezeMemory = (await initWasm(trackWasmUrl, () => init(),"clock worker")).memory; // i18n-ignore
       if (msg.heapStep) set_heap_step(msg.heapStep);
       // T-4014: a track model built from other sources than this page (a stale WASM build) would write saves the page
       // refuses as newer, or label newer bytes as its own
@@ -308,11 +313,9 @@ async function dispatch(msg: ToClock) {
       // The last game, unless the page asked for a new one (T-029).
       saves.testPage = !!(msg.fresh || msg.testPage);
       cs.guideWanted = msg.guide === true;
+      cs.browserCurrency = msg.browserCurrency;
       if (msg.backupMs && msg.backupMs > 0) saves.backupSteps = BACKUP_STEPS.map((s) => s / BACKUP_STEPS[0] * msg.backupMs!);
-      if (msg.readFails) failReads(msg.readFails);
       if (msg.maskWaitMs !== undefined) groundState.loadMaskWaitMs = msg.maskWaitMs;
-      if (import.meta.env.DEV && msg.loadPanic === true) panicState.panicOnLoad = true;
-      if (import.meta.env.DEV && msg.saveRoom) { const all = msg.saveRoom === "all"; refuseSaveBuffers((n) => !isRoomMade() && (all || n >= 1 << 20)); }
       // T-1196: the game picked in the saves panel before the page reloaded; a file or backup goes
       // into a slot of its own below (one that fails goes to the start menu, T-3773)
       send({ kind: "loadStep", step: "saves in the browser" }); // i18n-ignore (T-4072)
@@ -348,52 +351,19 @@ async function dispatch(msg: ToClock) {
         const name = pendingName(picked), view = picked.kind === "import" && picked.view;
         try {
           const g = await pendingGame(picked), load = () => loadGame(g.bytes, "file");
-          await (view ? intoView(name, load) : intoNewSlot(name, load, true, g.version));
+          await (view ? intoView(name, load) : intoNewSlot(name, load, g.version));
         } catch (err) {
-          // T-3773: to the start menu, the game the player came from left as it is in storage
-          const panicked = isPanic(err) ? afterLoadPanic(err) : null;
-          letGoSlot();
+          // T-3773: the game the player came from is left as it is in storage
           const from = view ? "view" : picked.kind === "restore" ? "restore" : "file";
-          send({ kind: "openFailed", from, slot: picked.kind === "restore" ? backupSlot(picked.key) : undefined, name, ...openFailReason(err, panicked, (err as Error).message) });
+          failOpen(err, from, name, { slot: picked.kind === "restore" ? backupSlot(picked.key) : undefined, otherwise: (err as Error).message });
         }
         return;
       }
       if (!msg.fresh && !msg.newSlot) await stampAll(null).catch(() => {}); // T-2037
       send({ kind: "loadStep", step: "reading the save" }); // i18n-ignore
       const stored = msg.fresh || msg.newSlot ? null : await readStored(saves.activeSlot);
-      if (!stored && saves.activeSlot) saves.unwritten = saves.activeSlot;
-      if (stored) heldFrom(stored); else heldNew();
-      if (msg.fresh || msg.newSlot) {
-        // T-728, T-731: the start menu's choice; a real network is written to its slot at once
-        if (msg.game?.real) {
-          try {
-            await newGame(msg.game);
-            saves.dirty = true;
-            void autosave();
-            return;
-          } catch (err) {
-            if (msg.newSlot) {
-              // T-3788: a start from the menu that fails leaves no empty slot behind: back to the start menu, as an open that failed
-              const panicked = isPanic(err) ? afterLoadPanic(err) : null;
-              letGoSlot();
-              send({ kind: "openFailed", from: "new", name: msg.newSlot, ...openFailReason(err, panicked, loadFailKey(String(err))) });
-              if (panicked === null) console.error("real network did not load:", err);
-              return;
-            }
-            if (isPanic(err)) {
-              const why = afterLoadPanic(err);
-              if (!cs.api) throw err; // out of memory: no empty game goes on in its place
-              send({ kind: "loaded", from: "new", clock: START_CLOCK, error: SAVE_PANIC, why, game });
-            } else send({ kind: "loaded", from: "new", clock: START_CLOCK, error: (console.error("real network did not load:", err), loadFailKey(String(err))), game });
-          }
-        }
-        const empty = msg.game && { ...msg.game, real: undefined };
-        // a start on another clock than New York's starts again at its own morning
-        if (startClock(empty) !== START_CLOCK) { await newGame(empty); return; }
-        setNewGame(empty);
-        cs.api!.set_right_hand(empty?.rightHand ?? true);
-      }
       if (stored) {
+        heldFrom(stored);
         try {
           const converted = await loadGame(stored.bytes, "autosave");
           if (converted && saves.activeLease) { saves.dirty = true; await autosave(); }
@@ -408,39 +378,49 @@ async function dispatch(msg: ToClock) {
           // T-3395: a damaged slot is marked so (never uploaded) and its last good copy found
           const damaged = isDamagedError(err);
           if (damaged && saves.activeLease) { await markDamaged(key, stored.at).catch(() => {}); await rescueGood(key).catch(() => {}); }
-          // T-3773: no game of its own takes over (an empty one read as the save lost): the page goes to the start
-          // menu, holding no slot meanwhile
-          letGoSlot();
-          send({ kind: "openFailed", from: "slot", slot: key, name: slotName(key, stored), ...openFailReason(err, panicked, damaged ? SAVE_DAMAGED : loadFailKey(String(err))) });
+          // T-3773: no game of its own takes over (an empty one read as the save lost)
+          failOpen(err, "slot", slotName(key, stored), { slot: key, otherwise: damaged ? SAVE_DAMAGED : loadFailKey(String(err)), panicked });
           if (panicked === null && !isNewerError(err)) console.error("last game did not load:", err);
           return;
         }
       }
-      keep();
-      sendOpened();
-      sendHome();
-      sendState();
-      send({ kind: "snapshot", snapshot: buildSnapshot(), why: "start" });
+      if (saves.activeSlot) saves.unwritten = saves.activeSlot;
+      heldNew();
+      // T-728, T-731: the start menu's choice; a real network is written to its slot at once
+      if (msg.game?.real) {
+        try {
+          await newGame(msg.game);
+          saves.dirty = true;
+          void autosave();
+          return;
+        } catch (err) {
+          // (a real network comes only from the menu, with a new slot's name; T-3788: no empty slot is left behind)
+          if (failOpen(err, "new", msg.newSlot!) === null) console.error("real network did not load:", err);
+          return;
+        }
+      }
+      await newGame(msg.game);
     })().then(() => send({ kind: "openEnded" }), (err) => {
-      // T-2703: a start that failed writes no slot
       const slot = saves.activeSlot;
-      letGoSlot();
       // T-6420: the saved game being opened is the only record whose failed read gets here: to the start menu, as any
       // game that does not open, where its copies are
-      if (err instanceof StorageReadError) return send({ kind: "openFailed", from: "slot", slot, name: slotName(slot), ...openFailReason(err, null, err.message) });
+      if (err instanceof StorageReadError) return void failOpen(err, "slot", slotName(slot), { slot });
+      // T-2703: a start that failed writes no slot
+      letGoSlot();
       // T-2820: after a panic nothing more is asked of the model, and the error is the first one
       const panic = isPanic(err);
       const error = panic ? panicWhy(err) : String(err);
       send({ kind: "failed", error, detail: panic ? stopModel(isMemoryFailure(error) ? error : "startup",panicDetail(err, "init")) : undefined });
     });
     // T-988: the game in hand claimed on the account, the other slots settled
-    void ready.then(() => { saves.initDone = true; if (import.meta.env.DEV && msg.loadPanic === "late") panicState.panicOnLoad = true; void cloudKick(); });
+    void ready.then(() => { saves.initDone = true; void cloudKick(); });
     addEventListener("online", () => { void cloudKick(); if (saves.cloudRetryAt) void cloudUp(saves.activeSlot); });
     setInterval(() => lapped("tick", tick), 1000);
     setInterval(() => { if (cs.api && cs.clk.rate > 0 && !clockAsked) { clockAsked = true; send({ kind: "clockAsk" }); } }, LIVE_MONEY_MS);
     return;
   }
   await ready;
+  if (msg.kind === "saveSlot" && msg.action === "earned") return manageSlot(msg);
   if (followUp && msg.kind === "edit" && TRAITS[msg.op.op].tidyUp) await waitForState();
   if (!cs.api) await repairPending();
   // T-4214: a name its stations took when applied (or for a station refused, or another game's) has nothing left to do
@@ -460,11 +440,12 @@ async function dispatch(msg: ToClock) {
   }
   if (msg.kind === "leave") {
     finalizeBeforeSave(msg.finalizeLine);
-    return await leave(msg);
+    cs.handling = true;
+    try { return await leave(msg); } finally { cs.handling = false; }
   }
   if (msg.kind === "stay") return await stay();
   if (panicState.modelDown) {
-    if (msg.kind === "import" || msg.kind === "newGame") return send({ kind: "loaded", from: "file", clock: gameNow(), error: MODEL_DOWN, game });
+    if (msg.kind === "import") return send({ kind: "loaded", from: "file", clock: gameNow(), error: MODEL_DOWN, game });
     if (msg.kind === "saveSlot") {
       if (msg.action === "save") send({ kind: "savedByHand", error: MODEL_DOWN });
       if (msg.action === "delete" && msg.key === saves.activeSlot) send({ kind: "left", error: MODEL_DOWN });
@@ -479,7 +460,7 @@ async function dispatch(msg: ToClock) {
   if (!cs.api) return failAnswer(msg, []);
   // T-3734: a message made in a game no longer in hand (a queued stop edit) is dropped here; an edit is
   // answered as refused with nothing to say, so nothing waits on it
-  if ((msg.kind === "edit" || msg.kind === "demandFeed" || msg.kind === "trafficWidths") && msg.game !== undefined && msg.game !== game) {
+  if ((msg.kind === "edit" || msg.kind === "demandFeed" || msg.kind === "riders" || msg.kind === "transfers" || msg.kind === "trafficWidths") && msg.game !== undefined && msg.game !== game) {
     if (msg.kind === "edit") send({ kind: "edited", seq: msg.seq, ok: false, issues: [], charge: 0 });
     return;
   }
@@ -487,15 +468,17 @@ async function dispatch(msg: ToClock) {
   if (panicState.previewsOffAt === cs.trackVersion && jumpsAhead(msg)) return failAnswer(msg, []);
   const changes = !isPreview(msg) && msg.kind !== "query";
   if (changes) todayState.todayGen++;
+  cs.handling = changes;
   try {
     if (msg.kind === "edit") panicState.lastEdit = msg.op.op;
     if (msg.kind === "saveSlot") return await manageSlot(msg);
-    if (msg.kind === "import" || msg.kind === "export" || msg.kind === "newGame") return await whole(msg);
+    if (msg.kind === "import" || msg.kind === "export") return await whole(msg);
     await handle(msg);
     // T-1407: an edit's follow-up after the previews asked so far
     // (one still stepping goes on in its own tasks)
     if (followUp && !followUp.step && !followUp.job && jumpsAhead(msg)) startNow(followUp);
   } finally {
+    cs.handling = false;
     // T-3803: a follow-up an edit went ahead of and no edit's took in (the edit refused, or one with no state) goes
     // on its own
     if (followUp?.carry) {
@@ -503,7 +486,7 @@ async function dispatch(msg: ToClock) {
       startNow(followUp);
     }
     if (changes) todayState.todayGen++;
-    if (msg.kind === "edit" || (msg.kind === "saveSlot" && msg.action !== "save") || msg.kind === "import" || msg.kind === "newGame" || msg.kind === "flipSide") cs.trackVersion++;
+    if (msg.kind === "edit" || msg.kind === "import" || msg.kind === "flipSide") cs.trackVersion++;
   }
 };
 
@@ -518,7 +501,8 @@ function failAnswer(msg: ToClock, issues: string[] = ["Internal"]) { // i18n-ign
   if (msg.kind === "leave") send({ kind: "left", error: "clockWorker.couldNotSaveLeaving" });
   if (msg.kind === "previewStation") send({ kind: "stationCheck", seq: msg.seq, ok: false, issues, cost: 0 }); // i18n-ignore
   if (isPreview(msg)) send({ kind: "preview", seq: msg.seq, ok: false, cost: 0, lengthM: 0, mult: 0, issues, verts: new Float64Array(0), pts: new Float32Array(0) });
-  if (msg.kind === "query" || msg.kind === "flipSide") send({ kind: "answer", seq: msg.seq, data: new Float64Array(0) });
+  if (msg.kind === "query") send({ kind: "answer", seq: msg.seq, data: new Float64Array(0), failed: true });
+  if (msg.kind === "flipSide") send({ kind: "answer", seq: msg.seq, data: new Float64Array(0) });
 }
 
 /** Once a wall second: autosave when due. */
@@ -576,9 +560,9 @@ async function masksFor(op: EditOp, fresh = false) {
   const a = cs.api!;
   if (op.op === "route" && !fresh && maskedRoute === routeKey(op)) return;
   if (op.op === "route") await withMasks(() => a.preview_route(...routeArgs(a, op)), routePoints);
-  else if (op.op === "edgePis") await withMasks(() => (a.set_design_speed(designOf(op)), a.preview_edge(op.edge, pisArr(op.pis))), routePoints);
-  else if (op.op === "moveNode") await withMasks(() => (a.set_design_speed(designOf(op)), a.preview_move_node(op.node, op.x, op.y)), nodePoints);
-  else if (op.op === "moveNodes") await withMasks(() => (a.set_design_speed(designOf(op)), a.preview_move_nodes(new Uint32Array(op.nodes), op.dx, op.dy)), nodePoints);
+  else if (op.op === "edgePis") await withMasks(() => (reshapeFor(a, op), a.preview_edge(op.edge, cornersArr(op.pis))), routePoints);
+  else if (op.op === "moveNode") await withMasks(() => (reshapeFor(a, op), a.preview_move_node(op.node, op.x, op.y)), nodePoints);
+  else if (op.op === "moveNodes") await withMasks(() => (reshapeFor(a, op), a.preview_move_nodes(new Uint32Array(op.nodes), op.dx, op.dy)), nodePoints);
   // T-1577: a bus is timed from the street speeds of the zones it crosses
   else if (op.op === "addBusLine" || op.op === "busRoute") await ensureStreets(zonesOfPoints(op.route, 3));
 }
@@ -601,7 +585,7 @@ function runSetting(op: EditOp): Setting {
   const applied = () => { const r = apply(op).r; if (TRAITS[op.op].journal === "unjournalled") noteUnjournalled(); return r; };
   const plain = (ok: boolean): Setting => ({ ok, issues: [], charge: 0, drawn: false });
   switch (op.op) {
-    case "fares": case "fareScale": case "fareCityScale": case "fareByCity": case "fareHsr": case "fareFerry": case "fareBus": case "fareTransfer": case "fareLine": case "fareZones": {
+    case "fares": case "fareScale": case "fareCityScale": case "fareByCity": case "fareRail": case "fareFerry": case "fareBus": case "fareTransfer": case "fareLine": case "fareZones": {
       // T-3567: a line's own multiple for a line that is gone is refused
       const ok = applied() === 0 || op.op !== "fareLine";
       // T-3740: a removed area's stations come out of it, which the map and panels show
@@ -612,7 +596,7 @@ function runSetting(op: EditOp): Setting {
       // T-4617: a sandbox's border multiplier, a setting outside the undo history (game/fareUndo.ts keeps its steps);
       // demand is asked again by the page, which turns the values into the workers' table
       const { pair, value } = op;
-      const ok = mode === "sandbox" && isBorderPair(pair) && (value === null || (Number.isFinite(value) && value >= 0 && value <= 1));
+      const ok = mode === "sandbox" && isBorderPair(pair) && (value === null || isBorderValue(value));
       if (ok) {
         const next = { ...cs.borders };
         if (value === null) delete next[pair]; else next[pair] = value;
@@ -646,7 +630,7 @@ function settingEdit(seq: number, op: EditOp) {
   const t = TRAITS[op.op], s = runSetting(op);
   cs.changes++;
   if (s.ok) {
-    plainWord(seq, !s.drawn);
+    plainWord(seq, !s.drawn, !!t.snapshot);
     markEdited();
     if (s.charge > 0) bookCharge(seq, s.charge, 0);
     if (s.tidied) forget();
@@ -665,6 +649,7 @@ function settingEdit(seq: number, op: EditOp) {
 /** T-5049: finalize temporary auto-placed blueprint crossovers on `line` before writing a save on leave/reload/close. */
 function finalizeBeforeSave(line: number | undefined) {
   if (line === undefined || !cs.api || panicState.modelDown) return;
+  cs.edited = true;
   const res = cs.api.finalize_line_crossovers(line);
   bookTrains(cs.api.take_trains_bought());
   if (res.length >= 6 && (res[0] > 0 || res[5] > 0)) {
@@ -675,6 +660,7 @@ function finalizeBeforeSave(line: number | undefined) {
 }
 
 async function handleEdit(msg: Extract<ToClock, { kind: "edit" }>) {
+  cs.edited = true;
   if (TRAITS[msg.op.op].ownState) return settingEdit(msg.seq, msg.op);
   // T-4214 stage D: a track run's segment sent on from the one before starts at that one's end node
   if (msg.op.op === "route") {
@@ -730,6 +716,7 @@ async function handleEdit(msg: Extract<ToClock, { kind: "edit" }>) {
   }
   const applyN = noteApplied(), appliedAt = gameNow();
   cs.changes++;
+  if (service || named) planStands();
   // T-4272: trains owed services needed, bought as the edit began (their services worked out first)
   const purchase = bookTrains(a.take_trains_bought(), applied.r === 0 && TRAITS[msg.op.op].constructionNotice);
   const moved = a.take_service_moved();
@@ -740,7 +727,7 @@ async function handleEdit(msg: Extract<ToClock, { kind: "edit" }>) {
     const tB = performance.now();
     cs.timing = {};
     send({ kind: "applied", seq: msg.seq, word: { noUndo: true }, noNet: true });
-    return void send({ kind: "edited", seq: msg.seq, ok: true, issues: [], charge: 0, ms: { apply: tB - tA, ...cs.timing, ...forced, ...waited, total: performance.now() - tA } });
+    return void send({ kind: "edited", seq: msg.seq, ok: true, noop, issues: [], charge: 0, ms: { apply: tB - tA, ...cs.timing, ...forced, ...waited, total: performance.now() - tA } });
   }
   // T-1447: a pasted clip goes once a slot write holding the paste has gone through (slots.ts `autosave`); one that put
   // nothing in or does not read goes now; one a newer build wrote waits
@@ -759,6 +746,7 @@ async function handleEdit(msg: Extract<ToClock, { kind: "edit" }>) {
   const op = msg.op, seq = msg.seq;
   // Capture refusal issues synchronously before `later()` yields so a preview in between cannot clobber them.
   const editIssues = why ?? (r === 0 ? [] : issues());
+  const issueNodes = r !== 0 && TRAITS[op.op].constructionNotice ? Array.from(a.issue_nodes()) : undefined;
   for (const v of editViolations(msg.op.op, msg.seq, r, editIssues)) invariants.event(v);
   // The first read can search for a shorter route. Post the line first, but read before yielding to another edit.
   const readOffer = () => {
@@ -769,14 +757,14 @@ async function handleEdit(msg: Extract<ToClock, { kind: "edit" }>) {
     return { line: info[0], count: info[1], price: info[2], verts: Array.from(a.crossover_offer_verts()), ...(savedS > 0 ? { savedS } : {}) };
   };
   let crossoverOffer: ReturnType<typeof readOffer>;
-  const answer = (early?: boolean) => send({ kind: "edited", seq, ok: r === 0, issues: editIssues, charge, purchase, line, node, stations, paid: paidFor(op), skipped, pasted, crossovers, crossoverOffer, autoSpaceWhy, clickTier, ms: { apply: tB - tA, ...cs.timing, ...forced, ...waited, total: performance.now() - tA }, early }); // i18n-ignore
+  const answer = (early?: boolean) => send({ kind: "edited", seq, ok: r === 0, issues: editIssues, issueNodes, charge, purchase, line, node, stations, paid: paidFor(op), skipped, pasted, crossovers, crossoverOffer, autoSpaceWhy, clickTier, ms: { apply: tB - tA, ...cs.timing, ...forced, ...waited, total: performance.now() - tA }, early }); // i18n-ignore
   if (r !== 0 && !dirty) {
     crossoverOffer = readOffer();
     return answer();
   }
   if (r === 0) successfulEdits++;
   placedNameless(a, msg.op, game);
-  // T-4145: what the page can show of the edit, before its rows and network (a stop click's line path, T-4114)
+  // T-4145: what the page can show of the edit before its rows and network
   // T-4170: and whether a network follows (`later`'s `net` below: none for a service edit or a rename sent as rows)
   const word = wordAfter(a, op, applied, posted, before, charge);
   // A copy still being drawn ahead needs its colour until the shared network arrives.
@@ -791,7 +779,10 @@ async function handleEdit(msg: Extract<ToClock, { kind: "edit" }>) {
   // A new line needs settled services for a full map patch. Its word and panel rows can go ahead.
   const owedRows = TRAITS[op.op].rowsFirst && a.owes();
   const skipPatch = service || named || msg.rows || owedRows;
-  const patch = skipPatch ? undefined : mapPatch(a, [], TRAITS[op.op].lineStops ? undefined : () => { settled = settleOwedNow(); }, cs.timing);
+  // The line's stops and path go ahead of the trains it owes, and the answer with them: a stop click, and an undo or redo of one
+  // whose trains aren't worked out.
+  const stopsFirst = !!TRAITS[op.op].lineStops || (op.op === "undo" || op.op === "redo") && a.owes_trains();
+  const patch = skipPatch ? undefined : mapPatch(a, [], stopsFirst ? undefined : () => { settled = settleOwedNow(); }, cs.timing);
   cs.timing.patch = performance.now() - tP;
   if (!patch) cs.timing.noPatch = 1;
   if (import.meta.env.DEV && !patch && !skipPatch) console.debug(`T-4214: no patch for ${op.op}: ${patchMiss}`);
@@ -801,7 +792,8 @@ async function handleEdit(msg: Extract<ToClock, { kind: "edit" }>) {
   }
   const patchFirst = !!patch && TRAITS[op.op].patchFirst;
   if (patchFirst) word.canRedo = a.can_redo();
-  send({ kind: "applied", seq, word, ...(noNet ? { noNet: true as const } : {}), ...(patch ? { patch } : {}) });
+  const checkDemand = TRAITS[op.op].demand !== "neutral", through = cs.changes;
+  send({ kind: "applied", seq, word, demand: checkDemand, ...(noNet ? { noNet: true as const } : {}), ...(patch ? { patch } : {}) });
   crossoverOffer = readOffer();
   markEdited();
   if (op.op === "copyLine" && line !== undefined) copyLineShape(op.line, line);
@@ -809,7 +801,9 @@ async function handleEdit(msg: Extract<ToClock, { kind: "edit" }>) {
   // state this edit sends, not only at the next network for demand
   if (op.op === "removeLine" || op.op === "undo" || op.op === "redo") tidyLineFares(a, op.op === "removeLine" ? op.line : undefined);
   if (op.op === "undo" || op.op === "redo") tidyStationFares(a);
-  if (charge > 0) bookCharge(seq, charge, trainCharge ?? a.last_train_charge());
+  // T-8352: an undo that takes back a crossover pays its price back, a charge below zero; trains bought with it can cancel it out
+  const forTrains = trainCharge ?? a.last_train_charge();
+  if (r === 0 && (charge !== 0 || forTrains !== 0)) bookCharge(seq, charge, forTrains);
   forget();
   const demand = a.dirty_demand_lines();
   // T-1780: blueprint track changes no train's run, so the trips and boarding account stand
@@ -818,58 +812,45 @@ async function handleEdit(msg: Extract<ToClock, { kind: "edit" }>) {
   // rebuilt, rescheduled or re-timed no line (a station on track no line runs over)
   const trips = settled || a.take_settled_running() || (moved && !((op.op === "route" || bpRemove || named) && !demand.length));
   const effectiveAt = service ? a.edit_time() : undefined;
-  // T-1407: the track tool's free segment is answered now (its next ghost needs only the model),
-  // its state a moment later (a junction it pays for has its money's split read off that state)
-  const early = !!msg.early && !trips;
-  if (early) answer(true);
-  // T-2766: a stop click's rows (the world, its money) and its answer after them, so the next click reads the stops
-  // this one left; T-4114: the rows a task later, after the clicks already queued, which share them (`rowsSoon`); the
-  // answers go with them (`Waiting.worldSent`). Its network follows at once in pieces (T-4463).
-  const stops = !!msg.rows && !early && !service && rowsCanGo();
-  if (stops) rowsSoon();
+  const at = answerAt({
+    op: op.op, early: !!msg.early, rows: !!msg.rows, click: !!msg.click, service, named, trips, charge,
+    patched: patch && patch.edges.length + patch.nodes.length, rowsCanGo: rowsCanGo(),
+  });
+  if (at === "early") answer(true);
+  else if (at === "stopRows") rowsSoon();
   // T-3795: a change of periods redoes every line's boarding before the full state (about a second on New York's
-  // real save), which the schedule window does not need: its rows go first. The answer stays after the full state,
-  // and the follow-up is not held as a stop click's is.
-  if (!stops && !early && op.op === "setPeriods") sendRows();
-  // T-3793: a name edit's rows (the world: labels, panels, lists) now and its answer after them; its state follows
-  // unheld. T-3803: that state leaves the renderer's network as it is, as a train count's does (nothing drawn in it
-  // has a name, and on a big save building it took most of a second, which the next edit waited behind)
-  // T-4147: and a line edit's list and panel entries (`rowsFirst`), its network still to come
-  const panelRows = (named || rowsFirst(op)) && !early && !service && !msg.rows;
-  const shareRows = panelRows && !!TRAITS[op.op].lineStops;
-  const renamed = panelRows && !shareRows && sendRows();
-  if (renamed) answer();
-  // A map click's patched edit (`click`: a station, a delete, a Construct) is answered now: the map the tools pick on
-  // holds it, and paid edits require a non-empty rail patch so `chargeShares` reads an exact patched click-world pair
-  // (empty patches and bus/BRT/building edits wait cleanly for their own full state).
-  const patched = !!patch && (msg.click || patchFirst) && (charge <= 0 || patch.edges.length + patch.nodes.length > 0) && !early && !panelRows && !stops;
-  if (patched) answer();
+  // real save), which the schedule window does not need: its rows go first, its answer after the full state.
+  else if (at === "rows" || op.op === "setPeriods") sendRows();
+  if (at === "rows" || at === "patch") answer();
   // T-1407: the state, the trips and the boarding hour (and the answer, so the world is up to
   // date when it arrives) after the previews asked meanwhile
   // T-3803: answered already, or once a world holding it went (a rows state when an edit comes before its own state);
   // an early answer's money split waits for the next state the page takes
-  let answered = early || renamed || patched, shares = early && charge > 0;
+  let answered = at === "early" || at === "rows" || at === "patch", shares = at === "early" && charge !== 0;
   const rest = () => {
     // T-3758: a line's fare mode changes no train's run, yet demand reads it (`snapshot`); T-3892: nor need a boat size (its riders, fares);
     // T-3915: nor BRT on a route with no road in town (its fares); T-3944: which a Construct turns on (`snapshot: "paid"`)
     const snap = TRAITS[op.op].snapshot;
     if (demand.length || snap === true || (snap === "paid" && charge > 0) || stationsMoved(op.op)) scheduleSnapshot("edit " + op.op);
+    else if (checkDemand) snapshotUnchanged(through);
     if (!answered) { answered = true; answer(); }
-    keep(charge > 0 ? undefined : { op, n: applyN, at: appliedAt });
-    // Paid for something: keep it (T-029, autosave on construct), at the next quiet moment (T-4457)
-    if (charge > 0) saves.due = true;
+    keep(charge !== 0 ? undefined : { op, n: applyN, at: appliedAt });
+    // Paid for something, or paid back: keep it (T-029, autosave on construct), at the next quiet moment (T-4457)
+    if (charge !== 0) saves.due = true;
   };
-  const waiting: Waiting = { shareRows, owes: () => !answered || shares, worldSent: () => { shares = false; if (!answered) { answered = true; answer(); } } };
+  const waiting: Waiting = { shareRows: at === "stateRows", owes: () => !answered || shares, worldSent: () => { shares = false; if (!answered) { answered = true; answer(); } } };
   const fail = () => {
+    if (checkDemand) snapshotUnchanged(through);
     // An early answer can still leave clicks waiting for this edit's network.
     if (answered) send({ kind: "networkAbandoned", seq: msg.seq });
     else { answered = true; failAnswer(msg); }
   };
-  later({ net: !service && !(renamed && named), name: renamed && named, service, effectiveAt, trips, path: !!msg.rows || shareRows, early, at: tA }, rest, fail, waiting, early ? EARLY_WAIT_MS : 0,
+  const name = at === "rows" && named;
+  later({ net: !service && !name, name, service, effectiveAt, trips, path: !!msg.rows || stopsFirst, early: at === "early", at: tA }, rest, fail, waiting, at === "early" ? EARLY_WAIT_MS : 0,
   // the boarding account's lines the edit moved (~1.5 ms a line; a train count on New York's
   // real save moves ~90 of them), a few a task, so a ghost asked meanwhile waits for one step;
   // a service edit's first step only before its state (T-3655)
-  trips && a.has_riders() ? editSteps(service) : undefined);
+  trips && a.has_riders() ? editSteps(service) : undefined, msg.sign);
 }
 
 async function handlePreviewMove(msg: Extract<ToClock, { kind: "previewNode" | "previewNodes" }>) {
@@ -887,7 +868,7 @@ async function handlePreviewTrack(msg: Extract<ToClock, { kind: "preview" | "pre
   if (!m) return sendStale(msg.seq);
   const out = await parkedOn(withMasks(() => m.kind === "preview"
     ? a.preview_route(...routeArgs(a, m))
-    : (reshapeFor(a, m), a.preview_edge(m.edge, pisArr(m.pis))), routePoints, msg.seq));
+    : (reshapeFor(a, m), a.preview_edge(m.edge, cornersArr(m.pis))), routePoints, msg.seq));
   if (!out) return sendStale(msg.seq);
   void roadsUnder(routePoints(out));
   if (m.kind === "preview") maskedRoute = masksComplete ? routeKey(m) : "";
@@ -974,20 +955,15 @@ const MESSAGE_HANDLERS: MessageHandlers = {
     cs.newLineHeadway = msg.seconds;
     markEdited();
   },
-  bindNew: (msg) => {
-    cs.api!.set_bind_new(msg.on);
-  },
-  autoCrossovers: (msg) => {
-    cs.api!.set_auto_crossovers(msg.on);
-  },
-  quadByDirection: (msg) => {
-    cs.api!.set_quad_by_direction(msg.on);
+  buildSettings: (msg) => {
+    const a = cs.api!;
+    a.set_bind_new(msg.bindNew);
+    a.set_level_reach(msg.levelReach);
+    a.set_auto_crossovers(msg.autoCrossovers);
+    a.set_quad_by_direction(msg.quadByDirection);
   },
   clearCrossoverOffer: () => {
     cs.api!.clear_crossover_offer();
-  },
-  levelReach: (msg) => {
-    cs.api!.set_level_reach(msg.all);
   },
   hideLines: (msg) => {
     cs.hiddenLines = new Set(msg.lines);
@@ -1020,6 +996,12 @@ const MESSAGE_HANDLERS: MessageHandlers = {
     const ok = bytes.length > 0 && await writeClip({ origin: msg.origin, from: msg.from, at: Date.now(), level: SAVE_LEVEL, bytes });
     send({ kind: "copied", seq: msg.seq, ok, left, why });
   },
+  busStopNames: (msg) => {
+    if (msg.game !== game) return;
+    cs.api!.name_bus_stops(Uint32Array.from(msg.names, ([mark]) => mark), msg.names.map(([, name]) => name));
+    if (msg.names.some(([mark]) => !savedMark(mark))) markEdited();
+    later({ net: false, name: true, service: false, trips: false, path: false, early: false, at: performance.now() }, keep, () => {}, null, 0);
+  },
   stationName: (msg) => {
     const api = cs.api!;
     if (msg.game !== game || !nameOwedStations(api, msg.ticket, msg.name, game).length) return;
@@ -1030,6 +1012,12 @@ const MESSAGE_HANDLERS: MessageHandlers = {
     later({ net: false, name: true, service: false, trips: false, path: false, early: false, at: performance.now() }, keep, () => {}, null, 0);
   },
   demandFeed: takeFeed,
+  shop: ({ action, item }) => {
+    if (changePurchase(mode, moneyState(), cs.bought, action, item)) {
+      markEdited();
+      sendMoney();
+    }
+  },
   achieve: (msg) => {
     // T-2124: a sandbox earns none
     if (mode !== "sandbox") {
@@ -1041,6 +1029,10 @@ const MESSAGE_HANDLERS: MessageHandlers = {
         sendMoney();
       }
     }
+  },
+  drawings: (msg) => {
+    cs.drawings = msg.lines;
+    markEdited();
   },
   guide: (msg) => {
     // T-1835: Settings can start the guide in a game saved without one
@@ -1056,6 +1048,13 @@ const MESSAGE_HANDLERS: MessageHandlers = {
     if (!cs.legacyAsked) {
       cs.legacyAsked = true;
       saves.dirty = true;
+    }
+  },
+  typesAsked: (msg) => {
+    if (!cs.typesAsked) {
+      cs.typesAsked = true;
+      saves.dirty = true;
+      if (!msg.silent) void autosave(); // persist immediately so closing the tab soon after answering does not re-ask
     }
   },
   lineNotes: (msg) => {
@@ -1083,13 +1082,11 @@ const MESSAGE_HANDLERS: MessageHandlers = {
     }
   },
   riders: (msg) => {
-    // a new demand result: the boarding account follows it (T-164), a few lines at a time, one
-    // kind of day's riders a message (T-260)
-    // an empty one clears the kind (an away day's once none is near, T-264)
     if (peakC[msg.day] && msg.packed.length >= PERIODS.length) peakC[msg.day] = strengths(msg.packed.subarray(0, PERIODS.length));
     cs.api!.set_riders(msg.packed, msg.day);
     if (msg.arrive) cs.api!.set_arrivals(msg.arrive, msg.day);
-    stepBoarding();
+    // Even clearing an away day's riders needs the timer to send the updated trips.
+    scheduleBoarding();
   },
   trafficWidths: takeTrafficWidths,
   transfers: (msg) => {
@@ -1100,7 +1097,7 @@ const MESSAGE_HANDLERS: MessageHandlers = {
     if (demandState.xferSet && sameNumbers(msg.packed, demandState.xferSet)) return;
     demandState.xferSet = msg.packed;
     cs.api!.set_transfers(msg.packed);
-    if (cs.api!.boarding_step(0)) stepBoarding();
+    if (cs.api!.boarding_step(0)) scheduleBoarding();
     else sendTrips(true);
   },
   flush: (msg) => {
@@ -1124,6 +1121,7 @@ const MESSAGE_HANDLERS: MessageHandlers = {
   flipSide: (msg) => {
     // T-3297: every train, tram and bus to the other side, in place (ids kept); what changes is every figure, so
     // the game goes on as after a rebuilt model: the hour's accounts afresh, demand asked again
+    cs.edited = true;
     const data = cs.api!.flip_right_hand();
     restart(gameNow(), "autosave", "sideSwitched");
     saves.dirty = true;
@@ -1146,14 +1144,13 @@ const MESSAGE_HANDLERS: MessageHandlers = {
       const res = a.preview_station_pick(at.edge, at.x, at.y, msg.platform, p.template, p.count, p.x, p.y);
       const ok = res.length > 0 && res[0] === 1;
       const pick = res.length > 1 ? stationPickLocal(res.subarray(1)) : undefined;
-      const wl = platformWayLocal(a.preview_platform_way());
-      send({ kind: "stationCheck", seq: msg.seq, ok, issues: ok ? [] : issues(), cost: 0, ...(pick ? { pick } : {}), ...(wl ? { way: wl.way, wayAt: wl.wayAt } : {}) });
+      send({ kind: "stationCheck", seq: msg.seq, ok, issues: ok ? [] : issues(), cost: 0, ...(pick ? { pick } : {}), ...previewShape(a) });
       return;
     }
     const r = at.kind === "node" ? (p ? a.preview_station_as(1, at.node, 0, 0, msg.platform, p.template, p.count, p.x, p.y) : a.preview_station(1, at.node, 0, 0, msg.platform))
       : at.kind === "edge" ? a.preview_station(STATION_KIND, at.edge, at.x, at.y, msg.platform)
       : a.preview_free_station(freeEnds(a, at), at.tracks, msg.platform);
-    const wl = at.kind === "edge" ? platformWayLocal(a.preview_platform_way()) : undefined;
+    const shape = at.kind === "edge" ? previewShape(a) : {};
     let drawn: { rails: Float32Array[]; offs: Float64Array } | undefined;
     if (at.kind === "free" && r === 0) {
       const rails: Float32Array[] = [];
@@ -1163,7 +1160,7 @@ const MESSAGE_HANDLERS: MessageHandlers = {
       }
       if (rails.length) drawn = { rails, offs: a.preview_slot_offs() };
     }
-    send({ kind: "stationCheck", seq: msg.seq, ok: r === 0, issues: r === 0 ? [] : issues(), cost: r === 0 ? a.station_cost() : 0, ...(wl ? { way: wl.way, wayAt: wl.wayAt } : {}), ...(drawn ? { drawn, anchor: anchor().version } : {}) });
+    send({ kind: "stationCheck", seq: msg.seq, ok: r === 0, issues: r === 0 ? [] : issues(), cost: r === 0 ? a.station_cost() : 0, ...shape, ...(drawn ? { drawn, anchor: anchor().version } : {}) });
   },
   previewNode: handlePreviewMove,
   previewNodes: handlePreviewMove,
@@ -1183,7 +1180,16 @@ const MESSAGE_HANDLERS: MessageHandlers = {
   diagram: (msg) => {
     postCfg.diagramOn = msg.on;
     postCfg.diagramWhole = !!msg.whole;
+    // kept by a later message without one (the schematic opened while a share waits)
+    if (msg.ask) postCfg.diagramAsk = msg.ask;
     if (postCfg.diagramOn && cs.api) postDiagram();
+  },
+  currency: ({ code }) => {
+    if (!isCurrency(code)) return;
+    if (code !== cs.savedCurrency) markEdited();
+    cs.currency = cs.browserCurrency = code;
+    // A load ahead of this pick may have sent the page a different currency.
+    send({ kind: "currency", code: cs.currency });
   },
   diagramCut: (msg) => {
     const cities = msg.cities.filter((c) => c === NO_CITIES || isCity(c));
@@ -1195,7 +1201,7 @@ const MESSAGE_HANDLERS: MessageHandlers = {
     // the view travelled far (T-307): every drawn position again, relative to the new anchor
     if (msg.version > anchor().version) {
       cs.timing = {};
-      setAnchor(makeAnchor(msg.lng, msg.lat, msg.version));
+      setAnchor(makeAnchor(msg.lng, msg.lat, msg.version, msg.round));
       redrawNetwork();
     }
   },
@@ -1247,7 +1253,24 @@ function stationPickLocal(v: Float64Array): number[] | undefined {
   return out;
 }
 
-/** T-5770: convert `TrackApi::preview_platform_way` (world frame) to `2 * PLATFORM_POINTS` local `(dx, dy)` offsets from the station's middle, plus that middle `[mx, my]` in local units. */
+/** `TrackApi::preview_boxes` and `preview_island` of the preview just tried, in local units; no boxes where any of
+ * their lines is missing, as their rows are counted box by box. */
+function previewShape(a: NonNullable<typeof cs.api>): { boxes?: PreviewBox[]; island?: number[] } {
+  const v = a.preview_boxes(), boxes: PreviewBox[] = [];
+  let first = 0;
+  for (let i = 0; i + STATION_BOX_HEADER <= v.length; ) {
+    const [edge, plat, rows, left, right, len] = v.subarray(i, i + STATION_BOX_HEADER);
+    const wl = platformWayLocal(v.subarray(i + STATION_BOX_HEADER, i + STATION_BOX_HEADER + len));
+    if (!wl) return {};
+    boxes.push({ edge, plat, first, rows, left, right, at: wl.wayAt, way: wl.way });
+    first += rows;
+    i += STATION_BOX_HEADER + len;
+  }
+  const island = a.preview_island();
+  return { ...(boxes.length ? { boxes } : {}), ...(island.length ? { island: Array.from(island) } : {}) };
+}
+
+/** T-5770: convert `TrackApi::platform_way` (world frame) to `2 * PLATFORM_POINTS` local `(dx, dy)` offsets from the station's middle, plus that middle `[mx, my]` in local units. */
 function platformWayLocal(raw: Float64Array): { way: Float32Array; wayAt: [number, number] } | undefined {
   const ptBase = 1 + Math.round(raw[0] ?? 0) * PLATFORM_WAY_STRIDE;
   if (raw.length <= ptBase + 1) return undefined;

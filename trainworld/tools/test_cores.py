@@ -91,6 +91,17 @@ class Nesting(unittest.TestCase):
         self.assertEqual(self.rows(), {"timing": 4})
 
 
+class OneProgram(unittest.TestCase):
+    def setUp(self):
+        testroot.make(self)
+
+    def test_a_trees_copy_hands_over_to_the_one_beside_the_ledger(self):
+        main_copy = twpaths.ledgers()["cores"].parent / "cores.py"
+        main_copy.write_text("import sys\nprint('main copy', sys.argv[1:], __name__)\n")
+        r = cores("claim", 2, "job")
+        self.assertEqual((r.returncode, r.stdout.strip()), (0, "main copy ['claim', '2', 'job'] __main__"), r.stderr)
+
+
 class Pools(unittest.TestCase):
     """T-5935: TW_CORE_POOL tags claims and enforces per-pool caps under the ledger lock."""
 
@@ -384,6 +395,30 @@ class Room(unittest.TestCase):
             self.m.cmd_list()
         return out.getvalue().splitlines()
 
+    def test_owner_wait_keeps_its_place_past_half_an_hour(self):
+        self.busy_on(range(2, 15))
+        self.ledger(self.row("a", 12, 600))
+        now = time.time()
+        places = []
+
+        def advance(_seconds):
+            nonlocal now
+            places.append(self.m.load_waiting()[0]["t"])
+            now += 1801
+            if len(places) == 2:
+                self.busy_on([])
+            self.assertLessEqual(len(places), 2)
+
+        with mock.patch.object(time, "time", side_effect=lambda: now), mock.patch.object(time, "sleep", advance), \
+                mock.patch.object(self.m, "ancestors", return_value=[]), redirect_stdout(io.StringIO()), \
+                redirect_stderr(io.StringIO()), mock.patch.object(sys, "argv", [
+                    "cores.py", "claim", "3", "game", "--pid", str(os.getpid()), "--timeout", "owner"]):
+            self.m.main()
+        self.assertEqual(len(places), 2)
+        self.assertEqual(places[0], places[1])
+        self.assertEqual(self.m.load()[1][-1]["name"], "game")
+        self.assertFalse(self.m.load_waiting())
+
     def test_the_measurement_decides_not_the_ledgers_sum(self):
         self.ledger(self.row("a", 12, 600), self.row("b", 8, 600))
         self.assertEqual(self.claim(2), (2, None))
@@ -393,7 +428,7 @@ class Room(unittest.TestCase):
         self.assertEqual(self.claim(3, low=1), (1, None))
 
     def test_a_job_counts_in_full_for_its_first_minute(self):
-        self.ledger(self.row("a", 6, 30))
+        self.ledger(self.row("a", 6, 30), self.row("b", 4, 600))
         self.assertEqual(self.claim(1), (None, "waiting for 1 cores: 14 of 14 busy"))
         self.assertIn("just started: ", self.listed()[0])
         self.ledger(self.row("a", 6, 61))
@@ -413,6 +448,16 @@ class Room(unittest.TestCase):
         self.ram(1)
         self.ledger({"name": "by hand", "cores": 4, "pid": None, "t": int(time.time()) - 600})
         self.assertEqual(self.claim(4, low=2), (2, None))
+
+    def test_unclaimed_work_leaves_jobs_eight_cores(self):
+        """12-27: agents' searches kept every core busy, and nine builds waited over 20 minutes behind two small jobs."""
+        self.busy_on(range(16))
+        self.ledger(self.row("a", 3, 600), self.row("b", 2, 600))
+        self.assertEqual(self.claim(2), (2, None))
+        self.ledger(self.row("a", 3, 600), self.row("b", 4, 600))
+        self.assertEqual(self.claim(2), (None, "waiting for 2 cores: 14 of 14 busy"))
+        self.ram(12)
+        self.assertEqual(self.claim(1), (None, "waiting for memory: 12 GB free, 13 needed"))
 
     def test_a_timing_runs_cores_leave_the_count_and_the_measurement(self):
         self.busy_on(range(8, 16))

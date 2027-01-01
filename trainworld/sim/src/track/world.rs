@@ -18,6 +18,7 @@ use super::{
     roads, service, spacing, timing, upgrades,
 };
 
+mod again;
 mod history;
 mod impact;
 pub(crate) mod join;
@@ -29,21 +30,23 @@ mod remap;
 mod reroute;
 mod settle;
 
-pub(crate) use history::CostReader;
+use again::Again;
+pub(crate) use history::{flat_crossings_built, CostReader, KeptTrial};
+#[cfg(feature = "track-api")]
+pub(crate) use history::Sketch;
 pub use history::HistoryMode;
-pub(crate) use history::KeptTrial;
 pub use impact::{to_triples as impact_triples, Impact, LineImpact};
-pub(crate) use ops::{cluster_spread_ops, edge_set_in, merge_dirty};
+pub(crate) use ops::{edge_set_in, merge_dirty};
 #[cfg(test)]
 pub(crate) use ops::last_line_mut;
 #[cfg(feature = "track-api")]
 pub(crate) use put_back::LineClick;
 pub use remap::JoinPart;
-pub(crate) use remap::{carry_lines, home_saved, TrackRemap};
+pub(crate) use remap::{carry_lines, TrackRemap};
 use ops::{collect_set_rates, merge_results, op_lines, pairs_as_set, plan_spread_edits, put_at, rates_moved, sets_rates, SPLIT_NONE};
-use reroute::{merge_derived, same_issue};
+use reroute::{merge_derived, Fault};
 pub use settle::{auto_trains, fleet_for, SETTLE_UPDATES};
-pub(crate) use settle::{shown_headway, AUTO_SLACK};
+pub(crate) use settle::{fleet_estimate, shown_headway, AUTO_SLACK};
 use settle::FirstCome;
 #[cfg(test)]
 use settle::{SETTLED,hold_circles, repeat_period, Swing, CYCLE_MAX, SETTLE_ROUNDS, SWING_NEAR, SWING_SHARE};
@@ -82,8 +85,10 @@ pub enum Op {
     /// T-4080: set a kept bus stop (`None` removes it).
     Keep { id: u32, data: Option<super::bus::keep::KeptStop> },
     /// Split `edge` at chainage `s` with a new node `node`; the far part becomes `new_edge`.
-    /// Line paths through it are rewritten. Geometry does not change.
-    Split { edge: u32, s: f64, node: u32, new_edge: u32 },
+    /// Line paths through it are rewritten. Geometry does not change. All ids come from `Network::plan_cut`, so a sketch and
+    /// its edit name the same ends; `ends` is empty at a blueprint node, whose host has them (an edit can widen it first), and
+    /// while `conns_old`.
+    Split { edge: u32, s: f64, node: u32, new_edge: u32, ends: super::tracks::CutEnds },
     /// Remove an edge; each line using it is rerouted by the fastest path or left broken.
     DeleteEdge { id: u32 },
     /// T-4048: set whether two stations are linked by a passage (`Network::links`).
@@ -101,6 +106,7 @@ pub enum Op {
     MoveTrain { line: u32, moves: Vec<super::moves::Move> },
     /// T-4558: turn line `id`'s auto-space on or off (`Network::line_autospace`); its inverse sets back the flag it found.
     AutoSpace { id: u32, on: bool },
+    StopTime { id: u32, run: usize, stop: usize, stop_s: Option<u32> },
     /// T-5116: set or clear line `id`'s exact daily schedule (`Network::line_daily`); its inverse restores the previous one.
     DailySchedule { id: u32, daily: Option<std::rc::Rc<super::daily::DailySchedule>> },
     /// T-4864: replace the pending geometry move plan for constructed track and stations (`Network::move_plan`).
@@ -117,10 +123,6 @@ pub enum Op {
     /// batch is applied: a forward edit stores them meeting the rails across their nodes (`TrackWorld::end_ops`).
     /// Applying it changes nothing.
     Laid(super::ends::LaidEnds),
-    /// T-5871: the stations whose passing tracks enter service in the edit: a forward edit moves their `Auto` stops onto
-    /// the outer platforms once its pass has settled them, by `TrackWorld::outer_plat_ops`'s rule. Applying it changes
-    /// nothing.
-    Outer { stations: Vec<u32> },
     Batch(Vec<Op>),
 }
 
@@ -140,18 +142,25 @@ impl Op {
 /// T-3646: what a settle and the departures' placing leave on one line, weekdays and weekends, as
 /// an undo or redo puts it back: re-settling from the edited state lands elsewhere, since a line's
 /// place on full track depends on the way there. A table not reaching the
-/// line reads as its default, as the code that grows it fills it.
+/// line reads as its default, a weekend departure value as the weekday one (`LineSchedule::phases_of`).
 #[derive(Clone, Debug, PartialEq)]
-struct LineRates {
+pub(crate) struct LineRates {
     tph: [f32; SLOTS],
     tph_rest: [f32; SLOTS],
     ask: LineAsk,
-    /// phase, split, and the weekends' (`TrackWorld::phases`)
+    /// phase, split, and the weekends' (`LineSchedule::phases_of`)
     phases: [[f32; SLOTS]; 4],
     /// its `settle_kept` and `settle_kept_rest` entries
     kept: [Vec<(u32, usize, u32, u64, u32)>; 2],
     /// T-7192/T-7202: stored whole-gap end stands (`Network::line_end_k`)
     end_k: [Option<[u32; 2]>; SLOTS],
+}
+
+/// A line cut from the lines `from`, with the trains it gets (`TrackWorld::settle_cut`).
+pub(crate) struct CutLine {
+    pub id: u32,
+    pub from: Vec<u32>,
+    pub trains: [u32; ROWS],
 }
 
 /// T-3646: an edit's effect on the settled state, to undo exactly: per line it moved, its state
@@ -238,8 +247,7 @@ impl RunSnap {
             tph: t.line_tph[i],
             tph_rest: t.line_tph_rest.get(i).copied().unwrap_or(z),
             ask: t.schedule().ask_of(i),
-            phases: [(&t.line_phase, z), (&t.line_split, SPLIT_NONE), (&t.line_phase_rest, z), (&t.line_split_rest, SPLIT_NONE)]
-                .map(|(v, d)| v.get(i).copied().unwrap_or(d)),
+            phases: t.schedule().phases_of(i),
             kept: [net::kept_slice(&t.settle_kept, l).to_vec(), net::kept_slice(&t.settle_kept_rest, l).to_vec()],
             end_k: t.line_end_k.get(i).copied().unwrap_or([None; SLOTS]),
         })
@@ -295,14 +303,15 @@ impl RunSnap {
 /// T-4272: what the edits answered from what they touch (`commit_local`, `step_local`) left for their services: what they
 /// touched and derived, put together, and where the entry that takes what the services moved sits (`from`). `trains`: one
 /// of them can move a running line's trains. T-4442 (her 11-27 yes): those that can are owed together too, so a quick run
-/// of clicks is worked out as one edit; `later` counts the clicks after the first, `run` is on each one's undo entry.
+/// of clicks is worked out as one edit; `clicks` counts them, none once all are undone with the train work begun (T-7966),
+/// `run` is on each one's undo entry.
 struct Owed {
     t: super::net::Touch,
     stored_stops: Vec<std::sync::OnceLock<Option<Box<LineSvc>>>>,
     der: super::net::Derived,
     from: OwedFrom,
     trains: bool,
-    later: u32,
+    clicks: u32,
     run: u64,
     /// T-7316: pre-run `LineSvcs`, moves, and flat rate tables taken before the first click applied.
     snap: RunSnap,
@@ -316,7 +325,7 @@ struct Owed {
 }
 
 /// T-4442: owed train work begun: how many pieces are done (`stage`). `stale`:
-/// a click was owed together since, so it begins again over all of them, from `Owed::snap`; after the
+/// a click was owed together since or taken back, or the settle was called off, so it begins again over all of them, from `Owed::snap`; after the
 /// settle (`RATES_SET`), with the rates and departures put back as they were then (`put_back_run`).
 struct Part {
     stage: u8,
@@ -348,6 +357,7 @@ struct Begun {
     put: Vec<u32>,
     /// T-3542: the lines whose hours fall into the slots otherwise (`mix_moved`), taken at the first piece
     mixed: Vec<u32>,
+    asked: settle::Asked,
 }
 
 impl Begun {
@@ -395,7 +405,7 @@ fn auto_keys(n: LineSchedule, l: usize, auto: Option<[u32; 5]>) -> [Option<u32>;
 #[derive(Clone, Debug)]
 struct Back {
     step: (Op, Rates),
-    again: Option<Op>,
+    again: Option<Again>,
 }
 
 /// Pre-Construct built costs captured for Option A pricing of a `MovePlan` (T-4864).
@@ -446,9 +456,9 @@ pub struct EditResult {
     pub charge: f64,
 }
 
-#[derive(Default)]
+#[derive(Clone, Default)]
 pub(super) struct StopMemo {
-    pub(super) pick: Option<((u32, u32, bool), Result<super::wasm::platforms::StopPick, Option<super::net::LineData>>)>,
+    pub(super) pick: Option<((u32, u32, bool), Result<super::wasm::platforms::StopPick, Vec<super::net::LineData>>)>,
     pub(super) via: Option<(super::wasm::vias::ViaAsk, Option<super::wasm::vias::ViaSlot>)>,
     pub(super) outcome: Option<(super::wasm::platforms::CommitKey, super::wasm::platforms::CommitOutcome)>,
 }
@@ -489,7 +499,7 @@ pub struct TrackWorld {
     /// each with the undo stack's length right after its undo (the entries above that are edits off
     /// the history made since, which a redo takes back first) and the edits off the history its undo
     /// took back, which its redo makes again (`step`)
-    redo: Vec<((Op, Rates), usize, Vec<Op>)>,
+    redo: Vec<((Op, Rates), usize, Vec<Again>)>,
     /// T-3646: the lines' states an undo or redo puts back in this commit (`Rates`), when it found
     /// the state the step left.
     restore_to: Option<(Vec<(u32, LineRates)>, bool)>,
@@ -530,9 +540,14 @@ pub struct TrackWorld {
     /// Tests: whether edits and drop assert the rule checks (`invariants_tests.rs`; off for a test that breaks them on purpose).
     #[cfg(test)]
     pub(crate) invariants: bool,
-    /// Tests: the plans applied and not yet taken back (`apply_plan`); `line_broken` describes the network without them.
-    #[cfg(test)]
+    /// `line_broken` describes the network without these plans.
     plans_on: usize,
+    /// `shown_after` is on: a built piece stays whole at its planned branches, under the id the map knows.
+    whole_hosts: bool,
+    /// The line being drawn, whose type each edit takes from its route (`auto_type_ops`).
+    pub(crate) auto_type: Option<u32>,
+    /// Sketches and kept trials change the network without notifying price readers.
+    sketches: Vec<Op>,
 }
 
 impl TrackWorld {

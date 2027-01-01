@@ -10,6 +10,9 @@ use super::network::PERIODS;
 pub const PURPOSES: usize = 9;
 pub const WORK: usize = 0;
 pub const LONGER: usize = 8;
+/// The part of a longer trip's ordinary draw, its destination's holiday extra left out, that is a holiday all
+/// the same: inside a country, across a border (judgement, notes/T-7842.md "The rule").
+pub const HOLIDAY_B: [f64; 2] = [0.25, 0.40];
 /// The purpose index of an everyday kind (`TABLE`'s row).
 pub const fn everyday(kind: usize) -> usize {
     1 + kind
@@ -98,8 +101,7 @@ pub struct Purpose {
     /// Few samples a cell (T-142, `Sampling::max_few`): a handful of destinations, or nobody looks
     /// at one cell's trips alone. Each sample costs the same at opening and in `set_network`.
     pub few: bool,
-    /// T-2196, the ferry fans (docs/demand-mode.md): this share of its trips count each minute
-    /// aboard a ferry at `FAN_RIDE_W` of a minute.
+    /// Fraction using the fan choice model (docs/demand-rules.md M129).
     pub fan_share: f32,
     /// The car's weight in its mode choice (time, money and parking alike).
     pub car_mul: f32,
@@ -211,6 +213,7 @@ pub const AIRPORT_ROW: Purpose = Purpose {
     rate: 1.0,
     decay_m: 20000.0,
     draw: Draw::Spread,
+    car_mul: 1.5,
     few: true,
     fan_share: 0.075,
     day_rate: [0.92, 1.11],
@@ -230,7 +233,7 @@ pub const MEDICAL_ROW: Purpose = Purpose {
     day_rate: [0.30, 0.18],
     ..OUTING
 };
-/// T-263: each attraction's visits (`beside_with`), at social's timing, any day (notes/T-263.md);
+/// T-263: each attraction's visits (`everyday::attraction_visits`), at social's timing, any day (notes/T-263.md);
 /// the chance halves every 5 km. An away day has visitors in town.
 pub const ATTRACTIONS_ROW: Purpose = Purpose {
     key: "attractions",
@@ -247,12 +250,15 @@ pub const ATTRACTIONS_ROW: Purpose = Purpose {
     cross: Cross::No,
     ..OUTING
 };
+/// A week's longer trips in the weekday units used to fit the market.
+pub const LONGER_WEEK: f32 = 8.17;
+
 /// The regional market's longer trips (`intercity.rs`): one share for both ways.
 pub const LONGER_ROW: Purpose = Purpose {
     key: "longer",
     out: [0.30, 0.35, 0.20, 0.10, 0.05],
     fan_share: 0.0,
-    day_rate: [1.69, 1.48],
+    day_rate: [1.40, 1.30],
     away: 1.0,
     // (T-1374's `TOUR_LEAN` strength, a game choice: only the market's pairs have touristy ends)
     day_tour: [0.5, 0.5],
@@ -325,6 +331,55 @@ mod tests {
         }
     }
 
+    /// docs/demand-rules.md "Calendar" (M20, M40, M45, M46): the numbers on the page are the ones in `TABLE`.
+    #[test]
+    fn the_pages_tables_are_these_rows() {
+        let page = std::fs::read_to_string(concat!(env!("CARGO_MANIFEST_DIR"), "/../docs/demand-rules.md")).unwrap().replace("\r\n", "\n");
+        // a table's rows by their first cell, each other cell's numbers split at " / "
+        let table = |heading: &str| -> std::collections::BTreeMap<String, Vec<Vec<f32>>> {
+            let from = page.split_once(&format!("#### {heading}\n")).expect("the heading").1;
+            let rows = from[..from.find("\n#").unwrap()].lines().filter(|l| l.starts_with("| ")).skip(1);
+            rows.map(|l| {
+                let mut cells = l.trim_matches(['|', ' ']).split(" | ");
+                let name = cells.next().unwrap().to_string();
+                (name, cells.map(|c| c.trim_end_matches('%').split(" / ").map(|x| x.parse().unwrap()).collect()).collect())
+            })
+            .collect()
+        };
+        let same = |name: &str, page: Vec<f32>, code: &[f32]| {
+            assert!(page.len() == code.len() && page.iter().zip(code).all(|(a, b)| (a - b).abs() < 1e-5), "{name}: the page has {page:?}, the code {code:?}");
+        };
+        // the rows' names in the share tables, out and home, and in the day rates
+        let names = [
+            ("To work", "Home from work", "Work"), ("Errands, out", "Errands, home", "Errands"),
+            ("Social outings and attractions, out", "Social outings and attractions, home", "Social outings and attractions"),
+            ("To school", "Home from school", "School"), ("To university", "Home from university", "University"),
+            ("To the airport", "From the airport", "Airport"), ("Medical visits, out", "Medical visits, home", "Medical visits"),
+            ("Social outings and attractions, out", "Social outings and attractions, home", "Social outings and attractions"),
+            ("Longer trips", "", "Longer trips"),
+        ];
+        let (weekday, weekend, rates) = (table("Weekday shares by period"), table("Weekend shares by period"), table("Day rates by purpose"));
+        assert_eq!((weekday.len(), weekend.len(), rates.len()), (15, 7, 8), "every row is one below");
+        for (p, (out, home, rate)) in TABLE.iter().zip(names) {
+            same(rate, rates[rate].concat(), &p.day_rate);
+            for (name, week, days) in [(out, p.out, p.day_out), (home, p.ret, p.day_ret)].into_iter().filter(|x| !x.0.is_empty()) {
+                let part = |cells: &[Vec<f32>], k: usize| cells.iter().map(|c| c[k] / 100.0).collect::<Vec<_>>();
+                same(name, part(&weekday[name], 0), &week);
+                assert_eq!(weekend.contains_key(name), days[0].is_some(), "{name}");
+                for (k, day) in days.iter().enumerate() {
+                    if let Some(day) = day {
+                        same(name, part(&weekend[name], k), day);
+                    }
+                }
+            }
+        }
+        // a draw that falls by e every `decay_m` halves every ln 2 of it
+        let km = |k: usize| (ev(k).decay_m * std::f32::consts::LN_2 / 100.0).round() / 10.0;
+        assert_eq!(km(ERRANDS), km(SOCIAL));
+        let rule = format!("halves every {} km for errands and social outings, {} km for school, {} km for medical visits and {} km for university.", km(ERRANDS), km(SCHOOL), km(MEDICAL), km(UNIVERSITY));
+        assert!(page.contains(&rule), "M20 does not say: {rule}");
+    }
+
     /// Slot and kind numbers are written into .cross_everyday.json and the market packs, so a row
     /// change that moves them must be a decision, with the files rebuilt.
     #[test]
@@ -344,15 +399,20 @@ mod tests {
     const TS_PATH: &str = concat!(env!("CARGO_MANIFEST_DIR"), "/../app/src/game/purposeTable.ts");
 
     fn render_ts() -> String {
+        use super::super::everyday::AIR_REACH_MAX_M;
         use super::super::intercity::E_CROSS;
         let list = |v: &[f32]| v.iter().map(|x| x.to_string()).collect::<Vec<_>>().join(", ");
         let keys = TABLE.iter().map(|p| format!("\"{}\"", p.key)).collect::<Vec<_>>().join(", ");
         let cross = E_CROSS.iter().map(|k| k.to_string()).collect::<Vec<_>>().join(", ");
+        let holiday = format!("{}, {}", HOLIDAY_B[0], HOLIDAY_B[1]);
         let days = TABLE
             .iter()
             .map(|p| {
-                let day_out = p.day_out.iter().map(|d| d.map_or("null".to_string(), |s| format!("[{}]", list(&s)))).collect::<Vec<_>>().join(", ");
-                format!("  {}: {{ out: [{}], dayRate: [{}], dayOut: [{day_out}], away: {} }},\n", p.key, list(&p.out), list(&p.day_rate), p.away)
+                let by_day = |s: DayShares| s.iter().map(|d| d.map_or("null".to_string(), |s| format!("[{}]", list(&s)))).collect::<Vec<_>>().join(", ");
+                format!(
+                    "  {}: {{ out: [{}], ret: [{}], dayRate: [{}], dayOut: [{}], dayRet: [{}], away: {} }},\n",
+                    p.key, list(&p.out), list(&p.ret), list(&p.day_rate), by_day(p.day_out), by_day(p.day_ret), p.away
+                )
             })
             .collect::<String>();
         format!(
@@ -362,8 +422,12 @@ mod tests {
              export const PURPOSE_KEYS = [{keys}] as const;\n\n\
              /** The everyday kinds whose outings cross zone lines, in the order of `IntercityApi.selection`'s blocks (`E_CROSS`). */\n\
              export const CROSS_KINDS = [{cross}] as const;\n\n\
-             /** By purpose: a weekday's outward period shares, a Saturday's and a Sunday's trips per weekday's and their\n \
-             * outward shares (null: the weekday's), an away day's trips per Sunday's. */\n\
+             export const LONGER_WEEK = {LONGER_WEEK};\n\n\
+             /** The part of a longer trip's ordinary draw that is a holiday: inside a country, across a border. */\nexport const HOLIDAY_B = [{holiday}] as const;\n\n\
+             /** The farthest an airport draws its trips from, metres. */\nexport const AIR_REACH_MAX_M = {AIR_REACH_MAX_M};\n\n\
+             /** By purpose: a weekday's outward and return period shares, a Saturday's and a Sunday's trips per weekday's and\n \
+             * their outward and return shares (null: the weekday's), an away day's trips per Sunday's. The longer trips' two\n \
+             * ways share `out`, so their `ret` is all zeros. */\n\
              export const PURPOSE_DAYS = {{\n{days}}} as const;\n"
         )
     }

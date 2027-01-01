@@ -8,20 +8,18 @@
 
 import { backLoadAt, backLoads, figuresFit } from "../game/lineRuns";
 import { lineLoadsFor, type DemandView } from "../game/demand";
-import { loadFailure, tripsOff } from "../game/loading";
+import { noTrips } from "../game/loading";
 import type { PurposeFilter } from "../game/purposes";
 import type { LineInput, LineStats, WorldView } from "../game/types";
 import type { NetworkBuffers } from "./networkTypes";
 import type { NetworkLayers } from "./renderer";
-import { LINE_VIEW_WIDTH } from "./bandConstants";
-import { placesOn } from "./linePlace";
+import { LINE_VIEW_WIDTH } from "./strokeWidth";
 import { widthsOn, type LineWidths } from "./trafficHold";
-import { trafficBands, type TrafficBands, type TrafficBandsCache } from "./trafficBands";
 import { checkPatches, freshly, freshNow, PerRecord, sameBuilt } from "../game/worldDiff";
-import { backBaseOf, strokeSpans } from "./networkEval";
+import { backBaseOf } from "./networkEval";
 import { rowKey } from "./trainSlots";
 import { stepSince, timed } from "../game/stepTimes";
-import { sameBytes, sameNumbers } from "../same";
+import { sameBytes } from "../same";
 
 /**
  * Line width (T-227, Anita: "the scaling should be linear. the most used line should be a fixed
@@ -98,7 +96,16 @@ export interface DrawnWidths { busiest: number; widths: Map<number, Float32Array
 /** Of a line that never had figures, and of a stretch no trains run on yet */
 export const PLAIN_WIDTH = TRAFFIC_WIDTH, FADED_WIDTH = TRAFFIC_WIDTH * W_MIN;
 
-/** The widths of the final trips `days`, as the day `shown`. A line they have nothing for keeps the width it
+/** Avoid a new layout for every round. Only wider coverage can improve an estimate before the final. */
+export function widthDays(held: (DemandView | null)[], days: (DemandView | null)[], armed: boolean, updating: boolean) {
+  if (armed || !days.some(Boolean)) return [];
+  const estimated = (views: typeof days) => views.some((v) => v?.final === false);
+  if (!held.length || (!updating && !estimated(days))) return days;
+  if (estimated(held) && days.some((v, i) => (v?.lines.size ?? 0) > (held[i]?.lines.size ?? 0))) return days;
+  return held;
+}
+
+/** The widths of the trips `days`, as the day `shown`. A line they have nothing for keeps the width it
  * had in `last` (the same day and purpose), but not a stopped bus or ferry: its route is drawn as wide as if it ran. */
 export function ridersWidths(w: WorldView, days: readonly (DemandView | null)[], shown: number, purpose: PurposeFilter, last: RidersWidths | null): RidersWidths {
   let busiest = 0;
@@ -141,13 +148,13 @@ function sameFill(a: LineNums | undefined, b: LineNums | undefined): boolean {
 
 /** T-4314: work counters for the trains' fill pass (last call and totals) */
 export const fillWork = { calls: 0, patched: 0, whole: 0, lastRows: 0, lastSamples: 0, rows: 0, samples: 0 };
-/** T-4153: work counters for the Traffic view's widths and bands */
+/** T-4153: work counters for the Traffic view's widths */
 export const trafficWork = { calls: 0, kept: 0, patched: 0, whole: 0 };
 
-/** the last layers built: their network, line numbers, per-row fill and pending lines, and the period (T-4284, T-4314) */
-let lastLayers: { net: NetworkBuffers; nums: Map<number, LineNums>; fill: Map<number, Float32Array>; period: number; pending: Set<number> } | null = null;
-/** T-4153: the last Traffic view's widths, bands and per-line segment spans */
-let lastTraffic: { net: NetworkBuffers; busiest: number; widths: Map<number, Float32Array>; lineWidth: Float32Array; bands: TrafficBands | null; lineSpans: Map<number, number[]>; bandsCache: TrafficBandsCache | null } | null = null;
+/** The period can change which lines have figures, but only that coverage affects the gauges. */
+let lastLayers: { net: NetworkBuffers; nums: Map<number, LineNums>; fill: Map<number, Float32Array>; pending: Set<number> } | null = null;
+/** T-4153: the last Traffic view's widths and per-line segment spans */
+let lastTraffic: { net: NetworkBuffers; busiest: number; widths: Map<number, Float32Array>; lineWidth: Float32Array; lineSpans: Map<number, number[]> } | null = null;
 let plainArr: Float32Array | null = null;
 const plainWidths = (n: number) => (plainArr?.length === n ? plainArr : (plainArr = new Float32Array(n).fill(1)));
 
@@ -194,16 +201,14 @@ export function buildLayers(net: NetworkBuffers, w: WorldView, dv: DemandView | 
   t = stepSince("layers.nums", t);
   if (import.meta.env.DEV && checkPatches() && timed("dev.check.nums", () => !sameBuilt(nums, freshly(() => lineNumbers(w, dv, period))))) console.error("T-4284 check: the demand layers' line numbers kept per line differ from a whole build");
   const stretchOf = L.stretch;
-  const T = net.lineTable, base = backBaseOf(T, net.meta);
+  const T = net.lineTable, base = backBaseOf(T);
 
-  // widths per stroke segment and Traffic bands (T-227, T-274, T-1799 stage 2; T-4153 incremental on edits)
+  // widths per stroke segment (T-227, T-274; T-4153 incremental on edits)
   let lineWidth: Float32Array;
-  let bands: TrafficBands | null = null;
   if (!riders) {
     lineWidth = plainWidths(nSeg);
     t = stepSince("layers.runs", t);
     t = stepSince("layers.widths", t);
-    t = stepSince("layers.bands", t);
   } else {
     trafficWork.calls++;
     const { busiest, widths } = riders;
@@ -217,10 +222,8 @@ export function buildLayers(net: NetworkBuffers, w: WorldView, dv: DemandView | 
     t = stepSince("layers.runs", t);
     if (wt && wt.net === net && widthMoved!.size === 0) {
       lineWidth = wt.lineWidth;
-      bands = wt.bands;
       trafficWork.kept++;
       t = stepSince("layers.widths", t);
-      t = stepSince("layers.bands", t);
     } else if (wt) {
       const sameNet = wt.net === net;
       lineWidth = new Float32Array(nSeg);
@@ -253,49 +256,20 @@ export function buildLayers(net: NetworkBuffers, w: WorldView, dv: DemandView | 
         for (let k = 0; k < sp.length; k += 2) fillTrafficRange(lineWidth, L, stretchOf, widths, sp[k], sp[k + 1]);
       }
       t = stepSince("layers.widths", t);
-      const outCache = { cache: null as TrafficBandsCache | null };
-      if (!placesOn) bands = trafficBands(L, lineWidth, net, strokeSpans(net), net.corridor, {
-        was: wt.bandsCache,
-        runs: sameNet ? null : net.patch!.lines,
-        lanesMoved: sameNet ? null : new Set(net.patch!.lanes),
-        stretchesMoved: sameNet ? null : new Set(net.patch!.stretches),
-        lineTable: T,
-        backBase: base,
-        strokeBase: net.sampleStrokeBase,
-        lineSpans,
-        out: outCache,
-      });
-      t = stepSince("layers.bands", t);
       trafficWork.patched++;
       if (checkPatches()) timed("dev.check.traffic", () => {
         const wWhole = new Float32Array(nSeg);
         fillTrafficRange(wWhole, L, stretchOf, widths, 0, nSeg);
         if (!sameBytes(lineWidth, wWhole)) console.error("T-4153 check: the Traffic view's patched lineWidth differs from a whole build");
-        const bWhole = placesOn ? null : trafficBands(L, wWhole, net, strokeSpans(net), net.corridor);
-        const bad = (!bands !== !bWhole) || (!!bands && !!bWhole && (!sameBytes(bands.seg, bWhole.seg) || !sameBytes(bands.sample, bWhole.sample) || !sameNumbers(bands.pick, bWhole.pick)));
-        if (bad) console.error("T-4153 check: the Traffic view's patched bands differ from a whole build");
       });
-      if (!fresh) lastTraffic = { net, busiest, widths, lineWidth, bands, lineSpans, bandsCache: outCache.cache };
+      if (!fresh) lastTraffic = { net, busiest, widths, lineWidth, lineSpans };
     } else {
       lineWidth = new Float32Array(nSeg);
       const lineSpans = new Map<number, number[]>();
       fillTrafficRange(lineWidth, L, stretchOf, widths, 0, nSeg, lineSpans);
       t = stepSince("layers.widths", t);
-      const outCache = { cache: null as TrafficBandsCache | null };
-      if (!placesOn) bands = trafficBands(L, lineWidth, net, strokeSpans(net), net.corridor, {
-        was: null,
-        runs: null,
-        lanesMoved: null,
-        stretchesMoved: null,
-        lineTable: T,
-        backBase: base,
-        strokeBase: net.sampleStrokeBase,
-        lineSpans,
-        out: outCache,
-      });
-      t = stepSince("layers.bands", t);
       trafficWork.whole++;
-      if (!fresh) lastTraffic = { net, busiest, widths, lineWidth, bands, lineSpans, bandsCache: outCache.cache };
+      if (!fresh) lastTraffic = { net, busiest, widths, lineWidth, lineSpans };
     }
   }
 
@@ -303,7 +277,7 @@ export function buildLayers(net: NetworkBuffers, w: WorldView, dv: DemandView | 
   // figures for yet (T-324: drawn striped, never like a full train)
   const strokeOf = net.sampleStroke;
   const pending = new Set<number>();
-  if (!loadFailure.peek() && !tripsOff.peek()) for (const l of w.save.lines) if (w.lineStats[l.id]?.status === "running" && l.stops.length >= 2 && !nums.has(l.num)) pending.add(l.num);
+  if (!noTrips.peek()) for (const l of w.save.lines) if (w.lineStats[l.id]?.status === "running" && l.stops.length >= 2 && !nums.has(l.num)) pending.add(l.num);
   // (a sample's stroke is its line's own, its slot's base added: T-4153)
   const strokeBase = net.sampleStrokeBase;
   const fillRow = (r: number, first: number, c: number): Float32Array => {
@@ -331,21 +305,21 @@ export function buildLayers(net: NetworkBuffers, w: WorldView, dv: DemandView | 
   };
   // T-4284, T-4314: each line table row keeps its own `Float32Array` while its stretches (`patch.stretches`), gauges and
   // pending mark stay; unchanged rows are neither allocated nor copied (edits: their lines; trips landing: lines whose gauges moved)
-  const was = !fresh && lastLayers && lastLayers.period === period && (lastLayers.net === net || (!!net.patch && lastLayers.net.serial === net.patch.base)) ? lastLayers : null;
+  const was = !fresh && lastLayers && (lastLayers.net === net || (!!net.patch && lastLayers.net.serial === net.patch.base)) ? lastLayers : null;
   let fill = new Map<number, Float32Array>();
   let fillChanged: NetworkLayers["fillChanged"];
   let rowsTouched = 0, samplesTouched = 0;
   if (was && strokeOf && stretchOf) {
     const keys = new Set<number>();
-    const P = was.net.lineTable, pBase = backBaseOf(P, was.net.meta);
+    const P = was.net.lineTable, pBase = backBaseOf(P);
     const moved = was.net === net ? null : new Set(net.patch!.stretches);
     for (let r = 0; r * 4 + 1 < T.length; r++) {
       const first = T[r * 4], c = T[r * 4 + 1];
       if (!(c > 0)) continue;
       const key = rowKey(r, base), line = key >> 1;
-      const pr = key & 1 ? (pBase > 0 ? pBase + line : -1) : line;
+      const pr = key & 1 ? pBase + line : line;
       const prev = was.fill.get(key);
-      const same = !!prev && pr >= 0 && pr * 4 + 1 < P.length && P[pr * 4 + 1] === c && !moved?.has(line) && sameFill(was.nums.get(line), nums.get(line)) && was.pending.has(line) === pending.has(line);
+      const same = !!prev && line < pBase && P[pr * 4 + 1] === c && !moved?.has(line) && sameFill(was.nums.get(line), nums.get(line)) && was.pending.has(line) === pending.has(line);
       if (same) fill.set(key, prev);
       else { fill.set(key, fillRow(r, first, c)); keys.add(key); rowsTouched++; samplesTouched += c; }
     }
@@ -389,8 +363,8 @@ export function buildLayers(net: NetworkBuffers, w: WorldView, dv: DemandView | 
     }
     if (bad) console.error(`T-4153 check: ${bad} train samples' strokes are another line's segments`);
   });
-  if (!fresh) lastLayers = { net, nums, fill, period, pending };
+  if (!fresh) lastLayers = { net, nums, fill, pending };
   stepSince("layers.fill", t);
 
-  return { lineWidth, fill, traffic: !!riders, bands, plain: !riders, fillChanged };
+  return { lineWidth, fill, traffic: !!riders, plain: !riders, fillChanged };
 }

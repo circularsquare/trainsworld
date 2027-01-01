@@ -1,12 +1,12 @@
 //! One remap carrying every positional reference (path entry, platform, waypoint, run stop) across a split,
-//! a join or an anchor cut (T-5532, R3/R22/R25/R32).
+//! a join or an anchor cut (T-5532, R3/R25/R32).
 
 use super::*;
 use crate::track::lateral::beside_s;
 use crate::track::net::{entry_part, path_dir, path_edge, path_key, path_part, path_span, with_part, with_piece, with_span, LineData, Network, PathEntry, PlatformAt, PlatformsAt, Where};
 use crate::track::runs::RunStop;
 use crate::track::tracks::{Tracks, MAX_TRACKS};
-use crate::track::vias::Via;
+use crate::track::vias::TrackSpot;
 
 /// One piece carried onto a joined piece, with its offset, cut base, track-key map, anchor cut count and stations.
 #[derive(Clone, Debug, PartialEq)]
@@ -21,6 +21,8 @@ pub struct JoinPart {
     pub(crate) stations: Vec<u32>,
     /// How its line runs along the joined one, where its own ended beside that (`lateral::beside_s`).
     pub(crate) along: Vec<[f64; 2]>,
+    /// How far left of the joined line its own runs, m.
+    pub(crate) aside: f64,
 }
 
 impl JoinPart {
@@ -45,7 +47,7 @@ impl JoinPart {
                 *slot = onto.joined_key(recs, r.key, flip);
             }
         }
-        Self { piece, flip, len, off, base, keys, cuts, stations, along: vec![] }
+        Self { piece, flip, len, off, base, keys, cuts, stations, along: vec![], aside: 0.0 }
     }
 
     pub(crate) fn key(&self, k: u8) -> u8 {
@@ -322,7 +324,7 @@ impl TrackRemap {
     }
 
     /// A waypoint carried across the remap; returns whether it changed.
-    pub(crate) fn via(&self, v: &mut Via) -> bool {
+    pub(crate) fn via(&self, v: &mut TrackSpot) -> bool {
         let Some((np, nk, ns, _)) = self.place(v.piece, v.key, v.s as f64) else { return false };
         let ns = ns as f32;
         if np == v.piece && nk == v.key && ns == v.s {
@@ -351,12 +353,16 @@ impl TrackRemap {
 
     /// A run stop carried across a join or hand-over; returns whether it changed.
     pub(crate) fn stop(&self, s: &mut RunStop) -> bool {
-        let Some((ns, np)) = self.stop_place(s.node, s.side, s.place) else { return false };
-        if ns == s.side && np == s.place {
-            return false;
+        let was = *s;
+        // (the list's platforms are renamed even where it has no side yet)
+        let lit = (0..MAX_TRACKS as u8).filter(|&p| s.lights(p)).map(|p| self.stop_place(s.node, 0, Some(p)).map_or(Some(p), |x| x.1));
+        let lit = lit.flatten().fold(0, |keys, p| keys | 1 << p);
+        if let Some((side, place)) = self.stop_place(s.node, s.side, s.place) {
+            s.put(s.node, side, place);
         }
-        (s.side, s.place) = (ns, np);
-        true
+        s.lit = 0;
+        s.light(lit);
+        *s != was
     }
 
     /// Every reference on a line carried across the remap; returns whether anything changed.
@@ -375,13 +381,9 @@ impl TrackRemap {
                     changed = true;
                 }
             }
-            for v in &mut d.vias {
-                changed |= self.via(v);
-            }
+            d.circuit.each_spot(|v| changed |= self.via(v));
         }
-        for s in d.runs.iter_mut().flatten() {
-            changed |= self.stop(s);
-        }
+        d.circuit.each_stop(|s| changed |= self.stop(s));
         changed
     }
 
@@ -396,12 +398,12 @@ impl TrackRemap {
         if net.line_back.get(l as usize).and_then(|b| b.as_ref()).is_some_and(|b| b.path.iter().any(|&p| self.has_piece(path_edge(p)))) {
             return true;
         }
-        if net.line_vias(l).iter().any(|v| self.has_piece(v.piece)) {
+        if net.circuit(l).all_vias().any(|(_, _, v)| self.has_piece(v.piece)) {
             return true;
         }
         match self {
             Self::Join { parts, .. } => {
-                net.line_runs(l).iter().flatten().any(|s| s.side < 2 && parts.iter().any(|p| p.stations.contains(&s.node)))
+                net.line_runs(l).iter().flatten().any(|s| (s.side < 2 || s.lit != 0) && parts.iter().any(|p| p.stations.contains(&s.node)))
             }
             _ => false,
         }
@@ -447,10 +449,10 @@ pub(crate) fn carry_lines(net: &Network, ops: &mut Vec<Op>, prior: &[Op], remaps
     );
 }
 
-/// T-6062: convert every old-save station on load or paste, right after the first derive: takes `load_table.stations`
+/// T-6062: convert every old-save station on load, right after the first derive: takes `load_table.stations`
 /// and `axes_old`, folds any pre-`AXIS_LEVEL` turn into `TrackRemap::home`, sets each homed station in place, renames
 /// every live line's `line_runs` and `load_table.lines` rows in place, and derives once if anything changed.
-pub(crate) fn home_saved(net: &mut Network) {
+pub(super) fn home_saved(net: &mut Network) {
     let mut saved_stations = std::mem::take(&mut net.load_table.stations);
     let axes_old = std::mem::take(&mut net.axes_old);
     let mut found = [0u32; 2];
@@ -514,11 +516,11 @@ pub(crate) fn home_saved(net: &mut Network) {
                 continue;
             }
             let mut line_changed = false;
-            for s in net.line_runs[l].iter_mut().flatten() {
+            net.each_line_stop(l as u32, |s| {
                 if let Some(i) = of(s.node) {
                     line_changed |= homes[i].stop(s);
                 }
-            }
+            });
             if let Some(row) = net.load_table.lines.get_mut(l) {
                 for x in row.ones.iter_mut() {
                     if let Some((ns, _)) = of(x.0).and_then(|i| homes[i].stop_place(x.0, x.1, None)) {

@@ -17,7 +17,7 @@ fn end_station(a: &mut TrackApi, x: f64, y: f64) -> u32 {
 
 fn line(a: &mut TrackApi, stops: &[u32]) -> u32 {
     let l = a.new_line_id();
-    assert_eq!(a.set_line_with_trains(l, stops, 4, 2, 0, 30.0, 180.0, 0, 0, "L".into()), 0, "{}", a.issues());
+    assert_eq!(a.set_line_with_trains(l, stops, 4, 2, 0, 0, 0, "L".into()), 0, "{}", a.issues());
     l
 }
 
@@ -73,7 +73,7 @@ fn t3662_one_kerbside_piece_switched() {
             })
             .collect();
         let piece = edge_near(&a, 2500.0, 30.0);
-        assert_eq!(a.set_edge_oneway(piece, 3), 0, "{what}: {}", a.issues());
+        assert_eq!(a.set_edges_oneway(&[piece], &[3]), 0, "{what}: {}", a.issues());
         assert_eq!(leg_ways(&a, 2500.0, 30.0), vec![0], "{what}: the whole leg both ways");
         for (&l, (old_d, old_back)) in lines.iter().zip(&before) {
             let net = &a.w.net;

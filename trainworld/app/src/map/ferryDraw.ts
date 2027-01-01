@@ -37,12 +37,13 @@ import { lngLatToPack } from "../game/coords";
 import { doubleClick, PICK_KEEP_PX } from "./toolParts";
 import { closed, collapseLoopBack, endIndex, finishesAt, isSeam, joinAt, looped, openLoop, rightAction, type DrawTool } from "./drawTool";
 import { distance, moneyShort } from "../game/format";
-import { describeIssues } from "../game/issues";
+import { describeIssues, routeRefusal } from "../game/issues";
 import { newFerryLine, nextFreeColour } from "../game/lineActions";
 import { moneyState } from "../game/money";
 import { ask, loopTap, renameLinePrompt, selection, stopRowAdd, tool } from "../game/ui";
 import { edit, say, world } from "../game/world";
 import { metresBetween } from "../game/frame";
+import { toLngLat, toLocal, tornAt, WORLD_ANCHOR } from "./geo";
 import { FERRY_KEY, keyIsTheirs } from "../game/keys";
 import { modeShown } from "../game/modes";
 import { FerryWater, KIND_PORT, KIND_WAYPOINT, type LinePoint, type LineRoute, type PortSnap } from "../ferry/ferryWater";
@@ -186,10 +187,6 @@ export class FerryDraw implements DrawTool {
     map.getContainer().addEventListener("mousedown", (e) => this.onDown(e), true);
     addEventListener("mousemove", (e) => !this.wayPress?.touch && this.onDrag(e));
     addEventListener("mouseup", () => !this.wayPress?.touch && this.onUp());
-    // Shift pressed or let go under a still pointer changes what a click would do
-    addEventListener("keydown", (e) => e.key === "Shift" && this.setShift(true));
-    addEventListener("keyup", (e) => e.key === "Shift" && this.setShift(false));
-    addEventListener("blur", () => this.setShift(false));
     map.getContainer().addEventListener("pointerdown", (e) => this.onTouchDown(e), true);
     addEventListener("pointermove", (e) => this.onTouchMove(e));
     addEventListener("pointerup", (e) => this.onTouchEnd(e));
@@ -490,7 +487,7 @@ export class FerryDraw implements DrawTool {
     if (!this.busy && this.portAsked !== key) {
       this.portAsked = key;
       checkStation(at, 0, (ok, issues) => {
-        this.portAns = { key, ver, lng: landing.lng, lat: landing.lat, ok, why: ok ? "" : describeIssues(issues, undefined, undefined, true) || t("tools.cannotPlace") };
+        this.portAns = { key, ver, lng: landing.lng, lat: landing.lat, ok, why: ok ? "" : describeIssues(issues, undefined, true) || t("tools.cannotPlace") };
         if (this.active) this.place();
       });
     }
@@ -518,7 +515,7 @@ export class FerryDraw implements DrawTool {
       this.portWait = cancel;
       this.portAsked = key;
       if (!checkStation(at, 0, (ok, issues) => {
-        const ans = { key, ver, lng: landing.lng, lat: landing.lat, ok, why: ok ? "" : describeIssues(issues, undefined, undefined, true) || t("tools.cannotPlace") };
+        const ans = { key, ver, lng: landing.lng, lat: landing.lat, ok, why: ok ? "" : describeIssues(issues, undefined, true) || t("tools.cannotPlace") };
         this.portAns = ans;
         finish(ans);
       })) finish({ ok: true, why: "" });
@@ -562,14 +559,6 @@ export class FerryDraw implements DrawTool {
   /** whether the pointer is on water as last asked (true, false), null while unknown */
   private wayWater(): boolean | null {
     return this.wayProbe ? this.wayProbe.water : null;
-  }
-
-  private setShift(on: boolean) {
-    if (on === this.shift) return;
-    this.shift = on;
-    if (!this.active) return;
-    this.probeWay();
-    this.place();
   }
 
   /** a click now would put a waypoint: Shift held, not on a port or waypoint of the line */
@@ -789,9 +778,11 @@ export class FerryDraw implements DrawTool {
       const checked = await this.checkPortNow(landing, berth);
       if (!this.active) return;
       if (!checked.ok) return void say(checked.why, true);
-      const taken = () => new Set([...(world.peek()?.save.stations.map((s) => s.name) ?? []), ...this.ports.map((p) => p.name)]);
       const p: DraftPort = { node: null, landing, berth, name: "" };
-      p.naming = newStationName(this.map, landing.lng, landing.lat, null, taken, false).then((n) => (p.name = n), () => (p.name = t("ferryDraw.port")));
+      p.naming = newStationName(this.map, landing.lng, landing.lat, null, "port").then((choose) => {
+        const ports = this.ports.map(({ landing, name }) => ({ ...landing, name }));
+        return p.name = choose([...(world.peek()?.save.stations ?? []), ...ports]);
+      }).catch(() => (p.name = t("ferryDraw.port")));
       void p.naming.then(() => { if (this.ports.includes(p)) this.publish(); });
       this.add(p);
     } finally {
@@ -1110,7 +1101,7 @@ export class FerryDraw implements DrawTool {
       if (line === null) {
         const a = await edit({ op: "addFerryLine", ports, route, name: "", colour: this.colour }, true);
         if (!a.ok || a.line === undefined) {
-          say((a.issues.length && describeIssues(a.issues, undefined, undefined, true)) || t("ferryDraw.addFailed"), true);
+          say(routeRefusal(a.issues, t("ferryDraw.addFailed")), true);
           return;
         }
         say(t("ferryDraw.added", { distance: distance(r.m), cost: moneyShort(cost * 1e6) }));
@@ -1120,7 +1111,7 @@ export class FerryDraw implements DrawTool {
       } else {
         const a = await edit({ op: "ferryRoute", line, ports, route }, true);
         if (!a.ok) {
-          say((a.issues.length && describeIssues(a.issues, undefined, undefined, true)) || t("ferryDraw.changeFailed"), true);
+          say(routeRefusal(a.issues, t("ferryDraw.changeFailed")), true);
           return;
         }
         say(t("ferryDraw.changed", { distance: distance(r.m) }));
@@ -1164,8 +1155,7 @@ export class FerryDraw implements DrawTool {
       return false;
     }
     const a = await edit({ op: "ferryRoute", line, ports: ports.map((p) => ({ node: p.node })), route: routeArray(r) }, true);
-    if (!a.ok) say(t("ferryDraw.changeFailed"), true);
-    else playBuild("pop");
+    if (!a.ok) say(routeRefusal(a.issues, t("ferryDraw.changeFailed")), true);
     return a.ok;
   }
 
@@ -1182,12 +1172,24 @@ export class FerryDraw implements DrawTool {
     const parts: string[] = [];
     const path = (ll: number[], from: number, to: number) => {
       let d = "";
+      const go = (cmd: "M" | "L", lng: number, lat: number) => {
+        const s = this.map.project([lng, lat]);
+        d += `${cmd}${s.x.toFixed(1)} ${s.y.toFixed(1)}`;
+      };
       for (let i = from; i <= to; i++) {
-        const s = this.map.project([ll[2 * i], ll[2 * i + 1]]);
-        d += `${i === from ? "M" : "L"}${s.x.toFixed(1)} ${s.y.toFixed(1)}`;
+        const lng = ll[2 * i], lat = ll[2 * i + 1];
+        if (i > from) {
+          const cut = tornAt(...toLocal(ll[2 * i - 2], ll[2 * i - 1], WORLD_ANCHOR), ...toLocal(lng, lat, WORLD_ANCHOR), WORLD_ANCHOR);
+          if (cut) {
+            go("L", ...toLngLat(cut.out, cut.y, WORLD_ANCHOR));
+            go("M", ...toLngLat(cut.back, cut.y, WORLD_ANCHOR));
+          }
+        }
+        go(i === from ? "M" : "L", lng, lat);
       }
       return d;
     };
+    const straight = (...pts: Pt[]) => path(pts.flatMap((p) => [p.lng, p.lat]), 0, pts.length - 1);
     const stroke = (d: string, colour: string, dash = false) => {
       parts.push(`<path d="${d}" fill="none" stroke-linejoin="round" stroke-linecap="round" style="stroke:var(--map-land);stroke-width:7px;stroke-opacity:.9"/>`);
       parts.push(`<path d="${d}" fill="none" stroke-linejoin="round" stroke-linecap="${dash ? "butt" : "round"}" style="stroke:${colour};stroke-width:3.5px${dash ? ";stroke-dasharray:7 4" : ""}"/>`);
@@ -1219,9 +1221,8 @@ export class FerryDraw implements DrawTool {
     const waying = this.waying();
     const portCheck = !waying && this.at && !touchInput.peek() && u.kind === "shore" ? this.portCheck(u.landing, u.berth) : null;
     const ghost = (from: Pt, at: Pt, to?: Pt | null) => {
-      const a = xy(from), c = xy(at);
-      const b = to ? xy(to) : null;
-      parts.push(`<path d="M${a.x.toFixed(1)} ${a.y.toFixed(1)}L${c.x.toFixed(1)} ${c.y.toFixed(1)}${b ? `L${b.x.toFixed(1)} ${b.y.toFixed(1)}` : ""}" fill="none" style="stroke:var(--ferry-ghost);stroke-width:2px;stroke-opacity:.85;stroke-dasharray:4 4"/>`);
+      const c = xy(at);
+      parts.push(`<path d="${to ? straight(from, at, to) : straight(from, at)}" fill="none" style="stroke:var(--ferry-ghost);stroke-width:2px;stroke-opacity:.85;stroke-dasharray:4 4"/>`);
       if (waying) parts.push(`<circle cx="${c.x.toFixed(1)}" cy="${c.y.toFixed(1)}" r="4.5" style="fill:var(--ferry-ghost);stroke:var(--map-land);stroke-width:2px"/>`);
     };
     const wp = waying && this.at && this.wayWater() !== false ? this.wayPlace(this.at) : null;
@@ -1233,15 +1234,15 @@ export class FerryDraw implements DrawTool {
     }
     // where a click would put a new port (T-2468), its landing and berth as a port's, in the ghost colour
     if (!waying && this.at && !touchInput.peek() && u.kind === "shore" && portCheck?.ok !== false) {
-      const a = xy(u.landing), b = xy(u.berth);
-      parts.push(`<path d="M${a.x.toFixed(1)} ${a.y.toFixed(1)}L${b.x.toFixed(1)} ${b.y.toFixed(1)}" style="stroke:var(--ferry-ghost);stroke-width:2.5px"/>`);
+      const a = xy(u.landing);
+      parts.push(`<path d="${straight(u.landing, u.berth)}" style="stroke:var(--ferry-ghost);stroke-width:2.5px"/>`);
       parts.push(`<circle cx="${a.x.toFixed(1)}" cy="${a.y.toFixed(1)}" r="5.5" style="fill:var(--map-land);stroke:var(--ferry-ghost);stroke-width:2.5px"/>`);
     }
     // each port: a line from its landing to its berth and a station circle; the active end larger
     const ei = endIndex(this.ports.length, this.head);
     this.ports.forEach((p, i) => {
-      const a = xy(p.landing), b = xy(p.berth), big = i === (u.kind === "handle" ? u.i : -1);
-      parts.push(`<path d="M${a.x.toFixed(1)} ${a.y.toFixed(1)}L${b.x.toFixed(1)} ${b.y.toFixed(1)}" style="stroke:${col};stroke-width:2.5px"/>`);
+      const a = xy(p.landing), big = i === (u.kind === "handle" ? u.i : -1);
+      parts.push(`<path d="${straight(p.landing, p.berth)}" style="stroke:${col};stroke-width:2.5px"/>`);
       const at = `cx="${a.x.toFixed(1)}" cy="${a.y.toFixed(1)}"`;
       // T-3142: a port the line serves one way is filled on the half to the right of the way the boats go
       const way = this.dirty || p.node === null ? undefined : this.oneWay.get(p.node);

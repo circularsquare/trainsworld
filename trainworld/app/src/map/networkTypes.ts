@@ -1,22 +1,36 @@
 // Shared network buffer types, segment flag constants, and lightweight helpers shared between the
 // clock worker and the main thread. Kept free of worker-only imports so main-thread modules never
-// pull the network builder or `lineBands.ts` into the UI bundle.
+// pull the network builder into the UI bundle.
 
-import { CAR_M } from "../game/boarding";
+import { LineKind } from "../workers/lineKind";
 import type { ProfileMeta } from "./profiles";
 import type { BuildingDraw } from "./buildingNet";
 import type { Anchor, Pts } from "./geo";
+import type { TrainType } from "../game/trainTypes";
 import type { BendRange, StrokeKind, StrokeMode, StrokePiece } from "./strokePost";
+import { CABLE_WIDTH, TRAM_WIDTH } from "./strokeWidth";
 
 export { levelAtStart, levelCode } from "./levelCode";
 
-/** A bus line's `lineCars` (T-1464): one car of this share of a train car's 20 m, narrower than a train's
- * (rendererShaders.ts); below 1, so it tells a bus from a train. T-5565: per bus size, Standard 12 m, Articulated 18 m
- * (`bus::BusSize::len_m`). */
-export const BUS_CAR = [0.6, 0.9] as const;
-/** T-2194: a ferry line's: below 0, a boat of this many train cars' 20 m, drawn as one pointed hull; T-3892: per
- * boat size, Small 25 m, Medium 35 m, Large 90 m (`ferry::Boat::len_m`). */
-export const BOAT_CAR = [-1.25, -1.75, -4.5] as const;
+// One RGBA texel per line, shared with TRAIN_VS. Capacity is in train cars for the load gauge.
+export const VEHICLE_SIZE = 4;
+const LENGTH = 0, CAPACITY = 1, COUNT = 2, KIND = 3;
+type Vehicles = Pick<NetworkBuffers, "vehicles">;
+export function setVehicle(data: Float32Array, line: number, lengthM: number, capacity: number, count: number, kind: typeof LineKind[keyof typeof LineKind]) {
+  const i = line * VEHICLE_SIZE;
+  data[i + LENGTH] = lengthM;
+  data[i + CAPACITY] = capacity;
+  data[i + COUNT] = count;
+  data[i + KIND] = kind;
+}
+export const vehicleMetres = (n: Vehicles, line: number) => n.vehicles[line * VEHICLE_SIZE + LENGTH];
+export const carCount = (n: Vehicles, line: number) => n.vehicles[line * VEHICLE_SIZE + COUNT];
+export const vehicleKind = (n: Vehicles, line: number) => n.vehicles[line * VEHICLE_SIZE + KIND];
+export function isRailVehicle(n: Vehicles, line: number) {
+  const kind = vehicleKind(n, line);
+  return kind === LineKind.Train || kind === LineKind.Tram;
+}
+export const trainsDrawn = (n: Vehicles, line: number, detailed: boolean) => detailed || vehicleKind(n, line) !== LineKind.Cable;
 
 /** One 4 m pitch in a stroke byte. A double spread around an island needs up to 26 m. */
 export const LANE_ONE = 36;
@@ -33,31 +47,43 @@ export const F_OFF = 64;
 export const F_BAD = 16;
 /** Live placement only: solid body/casing without changing its blueprint status. */
 export const F_PLACEMENT = 32;
-/** A single-lead crossover (T-3161; previously also turnback crossovers): its lane values are signed, drawn close in only. */
-export const F_TURNBACK = 128;
+/** A line's way back beside its way out on one piece, while the line has no places: not drawn until the map's bundles
+ * are half open, so the line keeps one width. */
+export const F_WAY_BACK = 512;
 /** High-speed track (T-817), and lines over it: a thin centre line along the stroke. */
 export const F_HSR = 256;
-/** A line segment inside an ease or where its band's knots differ (T-1799): strokeLod
- * never merges it with segments either side, whose Traffic view shift may differ. */
-export const F_EASE = 512;
-/** A crossover drawn over its pair, shown as the pair's middle opens (T-7087). */
+/** A crossover drawn over its pair, or the half circle a cable's two wires end in, shown as the pair's middle opens (T-7087). */
 export const F_PAIR_XO = 1024;
 /** Tram track (T-2926), both kinds alike, and lines over it: thinner than rail, with two wires along it (T-2927). */
 export const F_TRAM = 4096;
-/** Single track splitting through a station (T-3212), and lines over it: its lanes widen the stroke
- * only as double track grows into two tracks, so zoomed out it stays single track's width. */
-export const F_SPLIT = 8192;
 // The three bits encode one look. A busway uses both the tram and busway bits.
 export const F_BUSWAY = 16384;
 export const F_MONORAIL = F_BUSWAY;
+export const F_RUBBER = F_HSR | F_BUSWAY;
+export const F_MAGLEV = F_HSR | F_TRAM;
 export const F_LOOK = F_HSR | F_TRAM | F_BUSWAY;
 export const BUSWAY_LOOK = F_TRAM | F_BUSWAY;
+export const F_CABLE = F_HSR | F_TRAM | F_BUSWAY;
+/** The share of a train line's width a line with this look is drawn at. */
+export const lookWidth = (flags: number) => {
+  const look = lineLook(flags);
+  return look === F_CABLE ? CABLE_WIDTH : look === F_TRAM ? TRAM_WIDTH : 1;
+};
+/** What a line's strokes take of the look of the track under them. High speed is the line's own setting. */
+export function lineLook(flags: number) {
+  const look = flags & F_LOOK;
+  return look === F_HSR ? 0 : look === BUSWAY_LOOK ? F_TRAM : look;
+}
+/** The look of a line's strokes by its trains, where they run on one kind of track only. High speed trains and trams also
+ * ask the track. */
+export const LINE_LOOKS: Readonly<Partial<Record<TrainType, number>>> = { cabin: F_CABLE, maglev: F_MAGLEV, monorail: F_MONORAIL, rubberTyred: F_RUBBER };
 /** T-6137: Direction-view track looks packed into bits 16-21 of `a_flags` (above `F_HOLE`, float32-exact below 2^24):
  * two 3-bit looks, L (bits 16-18) and R (bits 19-21), each way (1 a to b, 2 b to a, 3 both) plus 4 when player-set; 0 none. */
 export const LOOK_SHIFT = 16;
 export const LOOK_MASK = 63 << LOOK_SHIFT;
 // Five spare bits below the float32 integer limit. Zero means the entire piece.
 export const railFlags = (rail: number) => ((rail & 3) << 2) | ((rail & 4) << 9) | ((rail & 24) << 19);
+export const railOf = (flags: number) => ((flags >> 2) & 3) | ((flags >> 9) & 4) | ((flags >> 19) & 24);
 export const RAIL_MASK = railFlags(31);
 export const RAIL_GLSL = `int railOf(int flags) {
   return ((flags >> 2) & 3) | ((flags >> 9) & 4) | ((flags >> 19) & 24);
@@ -69,23 +95,20 @@ export const PAIR_LOOK_GLSL = `int pairLook(int a, int b) {
   int wa = a & 3, wb = b & 3;
   return (wa == wb ? wa : 3) | (a & b & 4);
 }`;
-/** A tram line's `lineCars` is its sections plus this, so the car shader tells it from a train of as many cars
- * (readers of the count use `carsOf`). */
-export const TRAM_MARK = 0.5;
-/** The cars a `lineCars` entry stands for: a bus (below 1) and a boat (below 0) as given, a tram's without its mark. */
-export const carsOf = (raw: number) => (raw >= 1 ? Math.floor(raw) : raw);
-export const vehicleLengthM = (raw: number) => Math.abs(carsOf(raw)) * CAR_M;
+
 export const LANE_HALF_M = 2;
 
 /** T-2258: the shortest segment of built track and line strokes, plane m. The shader shifts a band
  * or a parted track sideways along its segment's own normal, and points arrive as float32 plane
  * metres (1-2 m apart far from the frame's origin, as all of Japan is), so a shorter segment, or
- * one of no length where a band's knot meets an edge's end, pointed anywhere and drew its round
+ * one of no length at an edge's end, pointed anywhere and drew its round
  * cap off its band, a rounded prong. A chord this long strays under 0.1 m from a 100 m curve. */
 export const MIN_SEG_M = 8;
+/** The same for a cable, which turns within a few metres of its tower: its corners keep their shape, only points on top of each other go. */
+export const CABLE_MIN_SEG_M = 0.1;
 
 /** T-1271: `Strokes.trainSpeed` holds the fastest speed a running line's trains reach at each
- * built track segment's middle, km/h. */
+ * built track segment's middle, km/h, on the segment's own track where its piece is drawn track by track. */
 export const SPEED_LEVEL = 1;
 
 export interface Strokes<P extends Pts = Float32Array> {
@@ -115,16 +138,12 @@ export interface Strokes<P extends Pts = Float32Array> {
   /** 2 per segment (T-658): how far apart its two tracks are drawn at its start and end, 0 (single
    * track, one track on the centre line) to LANE_ONE (4 m), wider at islands; absent: all double */
   lane?: Uint8Array;
-  /** Two end blocks per segment (bandConstants.ts), shared with Direction-view track tangents. */
+  /** `BAND_STRIDE` words per segment (bandConstants.ts): a line's rows in `places` or track's Direction-view tangents and the
+   * across axes */
   band?: Int16Array;
-  /** Contact pitch and slope change per bend, indexed by line ends. */
-  bends?: Float32Array;
-  bendGeneration?: number;
+  /** line strokes only: the stored places (linePlace.ts), only added to until `bendGeneration` changes */
   places?: Int16Array;
-  /** line strokes, per segment, at its start and end (T-6077): its place among the knots of its line's Traffic section
-   * (bandConstants.ts `SlotTable`), counted within its line: 3.25 a quarter of the way from knot 3 to knot 4, as the Line
-   * view's band is there; -1 alone */
-  knot?: Float32Array;
+  bendGeneration?: number;
   count: number;
 }
 
@@ -132,6 +151,16 @@ export interface Strokes<P extends Pts = Float32Array> {
  * edge and its flags at every segment (`EdgeEntry.colour`, `edge`, `flags`), filled in as it is posted; T-4085: `flags`
  * per segment where its tracks' differ (a track still in the blueprint on constructed track) */
 export type TrackStrokes = Omit<Strokes, "seg" | "colour" | "edge" | "flags"> & { seg: Float64Array; flags?: Float32Array };
+
+/** Total distance along a piece's strokes: max `dist + segLen` over all segments (handles multi-track and leads). */
+export function strokeSpan(s: { count: number; dist: Float32Array; seg: ArrayLike<number> }): number {
+  let max = 0;
+  for (let j = 0; j < s.count; j++) {
+    const end = s.dist[j] + Math.hypot(s.seg[j * 4 + 2] - s.seg[j * 4], s.seg[j * 4 + 3] - s.seg[j * 4 + 1]);
+    if (end > max) max = end;
+  }
+  return max;
+}
 /** T-4187: a kept line's strokes (`LineEntry.strokes`): no `colour` (all the line's id, `LineEntry.colour`) */
 export type LineStrokes = Omit<Strokes, "colour" | "seg"> & { seg: Float64Array; colour?: Uint32Array };
 
@@ -148,14 +177,14 @@ export interface WedgeDraw<P extends Pts = Float32Array> {
 }
 
 /** T-5146, T-5837: an edge's sim rails in slot order, slot-to-id `order`, and single-stroke `lane`, kept on
- * `NetworkBuffers.edgeDraw` for every piece with more than one track or with a rail off its centre line (shifted,
- * eased, or single-track split). Plain singles and busways use `edgePts` alone. */
+ * `NetworkBuffers.edgeDraw` for every piece with more than one track or with a rail off its centre line (shifted
+ * or eased). Plain singles and busways use `edgePts` alone. */
 export interface DrawnEdge<P extends Pts = Float32Array> {
-  /** Sim rail polylines (x, y, z triples) in slot order (left to right looking a->b), or `[lpts]` for a shifted/split single. */
+  /** Sim rail polylines (x, y, z triples) in slot order (left to right looking a->b), or `[lpts]` for a shifted single. */
   rails: P[];
   /** Per slot from the left looking a->b (the sim's), its track's index in `ClockEdge.offsets` / `loose` (id order). */
   order: number[];
-  /** Per-vertex or uniform lane width (0 single track, LANE_ONE per pitch) for a single-stroke double or split single; 0 when track-by-track or plain shifted single. */
+  /** Per-vertex or uniform lane width (0 single track, LANE_ONE per pitch) for a single-stroke double; 0 when track-by-track or plain shifted single. */
   lane: number | Uint8Array;
 }
 
@@ -262,10 +291,7 @@ export interface NetworkBuffers<P extends Pts = Float32Array> {
   lineIds: string[];
   /** per line id: r, g, b, 255 */
   lineColours: Uint8Array;
-  /** per station: x, y, flags (1 transfer, 2 blueprint, 4 a line runs through, 8 switched off, 16
-   * on double track or single track that splits there (T-3212): a platform each side close in, T-658; ST_ROOM and ST_FLIP the complex's waiting
-   * room drawn on this box, T-1528; ST_PARK park and ride here; ST_TERMINAL, T-1416; ST_BUFFER a
-   * terminal at a track end, T-1527) */
+  /** Per station: x, y, flags (ST_* in stationGeometry.ts). */
   stations: P;
   /** Per station: half the platform along its track at the platform's middle, local units (T-144). */
   stationAxis?: Float32Array;
@@ -321,10 +347,7 @@ export interface NetworkBuffers<P extends Pts = Float32Array> {
   sampleBend?: Float32Array;
   /** per bend point, deviations from linear interpolation in x, y (local units) and side (ground metres) */
   bends?: Float32Array;
-  /** Actual 20 m cars per train, indexed by line id; absent in old synthetic fixtures. */
-  lineCars?: Float32Array;
-  /** Car-equivalent rider capacity per line, indexed by line id (`vehicleCarCapacity`); absent in old synthetic fixtures. */
-  lineCapacity?: Float32Array;
+  vehicles: Float32Array;
   /** T-7086, T-6477: per-line `WAY_HDR` header (throats, partner ways, past-stop walks) then way/walk offsets from
    * each row's end sample (lineTails.ts); absent: none */
   lineTail?: Float32Array;
@@ -338,17 +361,12 @@ export interface NetworkBuffers<P extends Pts = Float32Array> {
   /** per sample of `samples`: how far apart its track's two tracks are drawn there (T-658), 0
    * single track to 1 double, as `Strokes.lane`; absent: 1 */
   sampleLane?: Float32Array;
-  /** per sample of `samples`, 2 (T-1799): its line's band's shift there, line widths left of run 0's
-   * direction, and metres from its track to its ribbon's middle (T-2132; `lineBands`); absent: 0 */
+  /** per sample of `samples`: metres left of run 0's direction from its track's centre line to its line's stroke; absent: 0 */
   sampleBand?: Float32Array;
   /** Signed local stroke segment plus one and fraction along it. The sign follows the run's travel. */
   sampleCurve?: Float32Array;
   /** Ground metres left of the row to its rail, negated for a mirrored return. */
   sampleSide?: Float32Array;
-  /** T-6077: the Traffic view's ribbons and each line's knots (bandConstants.ts `SlotTable`, map/ribbonSlots.ts) */
-  corridor?: Float32Array;
-  /** single-lead junction crossovers, drawn close in only (T-3161, `leadStrokes`) */
-  turnbacks?: Strokes<P>;
   /** T-2991: one-way loops' chevrons, `CHEVRON_STRIDE` numbers each (map/oneWayMarks.ts) */
   oneWay?: P;
   /** T-3094: chevrons along one-way single track, the same layout */
@@ -378,8 +396,8 @@ export interface NetworkBuffers<P extends Pts = Float32Array> {
   singles?: Float64Array;
   /** T-5801, for the train guard: `ClockState.platforms` */
   platforms?: Float64Array;
-  /** T-3297: the side trains keep to, 1 right of their travel, -1 left (`ClockState.rightHand`); absent: 1 */
-  keep?: number;
+  /** Per station, 1 right of travel, -1 left. */
+  keep?: Int8Array;
   /** The riders' figures Traffic's places here were laid out for (`TrafficWidths.figures`); absent: Line view's places only */
   placeFigures?: number;
   /** T-1029: the clock worker's number for this post, and `patch` when it was posted as changes to

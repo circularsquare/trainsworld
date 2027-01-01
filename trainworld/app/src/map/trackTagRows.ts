@@ -6,18 +6,20 @@ import type { ComponentChild, ComponentChildren } from "preact";
 import { distance, levelLabel, moneyShort, speed } from "../game/format";
 import { bulletChip } from "../game/bullet";
 import { shapeOf } from "../game/lineShapeState";
+import type { Vehicle } from "../game/vehicle";
 import { describeIssues } from "../game/issues";
 import { idleLines } from "../game/lineRunning";
 import { sortLines } from "../game/placeLineOrder";
 import { levelColour, rgb, speedColour, TRACK_TYPE_COLOURS } from "../game/palette";
 import { buildMode, type BuildKind } from "../game/buildMode";
 import { priceSpec, trackMult } from "../ui/trackPrice";
-import { BASE_M_PER_KM } from "../game/trackSpecs";
+import { BASE_M_PER_KM, TRACK_SPECS } from "../game/trackSpecs";
 import type { TrackSpec } from "../game/trackKinds";
 import { TERRAIN_COLOURS, TERRAIN_NAMES, TERRAIN_SURCHARGES, WATER_SURCHARGE } from "../game/terrain";
 import { guideVerbose, trackType, type TrackType } from "../game/ui";
-import { fifths, LEVEL_CAP, LEVEL_M, type Level, type LineInput } from "../game/types";
+import { fifths, LEVEL_CAP, type Level, type LineInput } from "../game/types";
 import type { PreviewAnswer } from "../workers/clockClient";
+import { placedLevels } from "./placedLevels";
 import { onScreen, placeAt } from "./screenPlace";
 
 const WATER_COLOUR = "#7fb3e0";
@@ -125,7 +127,7 @@ export function speedFact(kmh: number): HTMLSpanElement {
 
 /** The Speed view's train speed (T-1271): words, since the chip beside it is a limit; a bus or ferry
  * line's says its own vehicle (T-2452). */
-export function trainSpeedFact(kmh: number, vehicle = "train"): HTMLSpanElement {
+export function trainSpeedFact(kmh: number, vehicle: Vehicle): HTMLSpanElement {
   const s = document.createElement("span");
   s.className = "tag-fact";
   s.append(...kids(tRich("trackTagRows.fastest", { vehicle, speed: chip(speed(kmh), speedColour(kmh)) as unknown as ComponentChild })));
@@ -148,9 +150,9 @@ const addText = (v: number) => v.toFixed(Math.abs(v * 10 - Math.round(v * 10)) >
 
 /** The icon and a chip for the roughest terrain class a route crosses where it is charged (T-1394),
  * with what it adds to the multiplier (T-1890; times `scale`, street tram track's half, T-2928), from
- * the preview's metres per class (`TrackApi.preview_ground`, flat to mountains); null on flat ground only. */
+ * the preview's metres per class (`TrackApi.preview_ground`, flat to mountains); null without a surcharge. */
 export function terrainFact(ground: ArrayLike<number> | undefined, scale = 1): HTMLSpanElement | null {
-  if (!ground) return null;
+  if (!ground || !scale) return null;
   const k = [3, 2, 1].find((c) => (ground[c] ?? 0) >= 1);
   if (k === undefined) return null;
   const s = document.createElement("span");
@@ -160,9 +162,9 @@ export function terrainFact(ground: ArrayLike<number> | undefined, scale = 1): H
 }
 
 /** The icon and what water adds (any level) where a route crosses water (T-1887, the preview's
- * fifth figure); null on land only. */
+ * fifth figure); null without a surcharge. */
 export function waterFact(ground: ArrayLike<number> | undefined, scale = 1): HTMLSpanElement | null {
-  if (!ground || (ground[4] ?? 0) < 1) return null;
+  if (!ground || !scale || (ground[4] ?? 0) < 1) return null;
   const s = document.createElement("span");
   s.className = "tag-fact";
   s.append(icon(WATER_PATH, t("trackTagRows.water")), chip(t("trackTagRows.waterAdds", { mult: addText(WATER_SURCHARGE * scale) }), WATER_COLOUR, 0.6));
@@ -269,8 +271,18 @@ export function headingChevron(colour: string, deg: number): HTMLSpanElement {
   c.className = "heading-chevron";
   c.style.color = colour;
   c.style.transform = `rotate(${deg.toFixed(1)}deg)`;
-  c.innerHTML = `<svg viewBox="0 0 14 14" width="${14 * CHEV_PX_PER_UNIT}" height="${14 * CHEV_PX_PER_UNIT}" style="display:block;overflow:visible"><path d="M4.32 3.5 L10.38 7 L4.32 10.5" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round"/></svg>`;
+  c.innerHTML = `<svg viewBox="0 0 14 14" width="${14 * CHEV_PX_PER_UNIT}" height="${14 * CHEV_PX_PER_UNIT}" style="display:block;overflow:visible"><path d="${CHEVRON}" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round"/></svg>`;
   return c;
+}
+
+const CHEVRON = "M4.32 3.5 L10.38 7 L4.32 10.5";
+/** An arrow against a bar: trains come in this way and turn back. */
+const TURN_SIGN = "M2.7 7 H7.6 M5.3 4.6 L7.7 7 L5.3 9.4 M10.9 3.7 V10.3";
+
+/** Draws the turn back sign in `chevron` (`headingChevron`) in place of its V, or the V again. */
+export function setTurnSign(chevron: HTMLElement, turn: boolean) {
+  const path = chevron.querySelector("path")!, d = turn ? TURN_SIGN : CHEVRON;
+  if (path.getAttribute("d") !== d) path.setAttribute("d", d);
 }
 
 /** One line of the tag holding `facts`. */
@@ -310,30 +322,11 @@ export function placementTag(pv: PreviewAnswer, level: number, share: TrackSpec)
     out.push(div(...kids(tRich("trackTagRows.lengthCost", { length: distance(pv.lengthM), mult: chip(`${pv.mult.toFixed(2)}x`, tint?.[0] ?? null, tint?.[1]) as unknown as ComponentChild, cost: moneyShort(pv.cost * 1e6) }))));
   }
   if (pv.ok && pv.noFlyover) out.push(div(t("trackTagRows.noFlyover")));
-  const [first, ...more] = placedLevels(pv.pts, level);
+  const [first, ...more] = placedLevels(pv.pts, pv.verts, level);
   out.push(factRow(trackCountIcon(), elevationFact(first, ...more), speedFact(top)));
   const ground = [terrainFact(pv.ground, share.terrain), waterFact(pv.ground, share.water), roadFact(pv.ground, (pv.lengthM / 1000) * groundShare(pv.pts))].filter((f) => f !== null);
   if (ground.length) out.push(factRow(...ground));
   return out;
-}
-
-/** The elevations a segment passes, in order and each once: where it starts, the top of a
- * bridge (T-656) or the bottom of a dip, where it ends (T-707: a ramp names both its levels).
- * `pts` x, y, height (m) triples; `level` when there are none. */
-function placedLevels(pts: ArrayLike<number>, level: number): number[] {
-  const n = pts.length / 3;
-  if (n < 1) return [level];
-  const a = pts[2] / LEVEL_M, b = pts[(n - 1) * 3 + 2] / LEVEL_M;
-  let hi = -Infinity, lo = Infinity;
-  for (let i = 2; i < pts.length; i += 3) {
-    hi = Math.max(hi, pts[i] / LEVEL_M);
-    lo = Math.min(lo, pts[i] / LEVEL_M);
-  }
-  const seq = [a];
-  if (hi > Math.max(a, b) + 0.25) seq.push(hi);
-  if (lo < Math.min(a, b) - 0.25) seq.push(lo);
-  seq.push(b);
-  return [...new Set(seq.map(Math.round))];
 }
 
 /** A curve of at least this radius, m, is too gentle to slow a train and gets no label. */
@@ -342,9 +335,9 @@ const GENTLE_M = 5000;
 const MAX_CURVE_LABELS = 300;
 
 /** Whether a curve of `radius` m (0: none) with speed limit `kmh` is labelled. T-1898: a wide curve
- * on high-speed track is labelled while it holds trains under 320. */
-export function curveLabelled(radius: number, kmh: number): boolean {
-  return radius > 0 && (radius < GENTLE_M || (kmh > 160.5 && kmh < 319.5));
+ * is labelled up to the track speed, with the original 320 km/h range on slower track. */
+export function curveLabelled(radius: number, kmh: number, top: number): boolean {
+  return radius > 0 && (radius < GENTLE_M || (kmh > 160.5 && kmh < Math.max(TRACK_SPECS.highSpeed.vCapKmh, top) - 0.5));
 }
 
 /** A curve's label: its middle in local units, and the curve's speed limit in km/h. */
@@ -363,7 +356,7 @@ export interface CurveLabel {
  * several PIs (one turning more than a right angle) has the same radius at consecutive vertices
  * and gets one label, at its middle one.
  */
-export function curveLabels(verts: Float64Array): CurveLabel[] {
+export function curveLabels(verts: Float64Array, top: number): CurveLabel[] {
   const out: CurveLabel[] = [];
   const nv = verts.length / 4;
   for (let i = 1; i < nv - 1; ) {
@@ -371,7 +364,7 @@ export function curveLabels(verts: Float64Array): CurveLabel[] {
     let j = i + 1;
     while (j < nv - 1 && r > 0 && Math.abs(verts[j * 4 + 2] - r) < 0.5) j++;
     const kmh = verts[i * 4 + 3];
-    if (curveLabelled(r, kmh)) {
+    if (curveLabelled(r, kmh, top)) {
       const m = (i + j - 1) >> 1;
       out.push({ x: verts[m * 4], y: verts[m * 4 + 1], kmh });
     }
@@ -382,9 +375,9 @@ export function curveLabels(verts: Float64Array): CurveLabel[] {
 
 /** T-3168: a label for each flyover crossing leg's slowest curve (`PreviewAnswer.legs`), beside the
  * route's own. */
-export function legCurveLabels(legs: Float64Array | undefined): CurveLabel[] {
+export function legCurveLabels(legs: Float64Array | undefined, top: number): CurveLabel[] {
   const out: CurveLabel[] = [];
-  for (let k = 0; legs && k + 3 < legs.length; k += 4) if (curveLabelled(legs[k + 2], legs[k + 3])) out.push({ x: legs[k], y: legs[k + 1], kmh: legs[k + 3] });
+  for (let k = 0; legs && k + 3 < legs.length; k += 4) if (curveLabelled(legs[k + 2], legs[k + 3], top)) out.push({ x: legs[k], y: legs[k + 1], kmh: legs[k + 3] });
   return out;
 }
 

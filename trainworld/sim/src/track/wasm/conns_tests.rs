@@ -1,7 +1,7 @@
 use super::trackpaths_tests::{api, at_node, ends, free, lay_auto, node_near};
 use crate::track::wasm::test_util::scenes::{chain, piece_between as piece, Chain};
 use super::*;
-use crate::track::wasm::lines::HopWay;
+use crate::track::wasm::hop_way::HopWay;
 use crate::track::compile::{WAY_AB, WAY_BA};
 use crate::track::wasm::test_util::{api_rich, api_rich_side, tool_station};
 
@@ -105,7 +105,7 @@ fn t6881_an_eight_track_station_takes_an_inlet_on_every_track() {
     let far = a.w.net.edge_a[eighth as usize];
     let far_st = tool_station(&mut a, far, 120, "Inlet8");
     assert_eq!(a.construct_all(), 0, "{}", a.issues());
-    assert_eq!(a.set_line_with_trains(1, &[far_st, st], 4, 2, 0, 30.0, 180.0, 0, 0, "L".into()), 0, "{}", a.issues());
+    assert_eq!(a.set_line_with_trains(1, &[far_st, st], 4, 2, 0, 0, 0, "L".into()), 0, "{}", a.issues());
     assert!(a.line_running(1), "line from 8th inlet to S should run");
 }
 
@@ -120,15 +120,11 @@ fn mates(a: &TrackApi, p: u32, slot: usize, n: u32) -> Vec<u32> {
     a.w.net.conns_at(n).iter().filter_map(|&(x, y)| if x == id { Some(y) } else if y == id { Some(x) } else { None }).collect()
 }
 
-/// Whether any two moves at node `n` cross each other (same check `capacity::move_conflicts` runs).
+/// Whether any two moves at node `n` cross each other.
 fn has_crossing_move(a: &TrackApi, n: u32) -> bool {
-    let nt = a.w.net.node_compiled(n);
-    let pos_pair = |(i, j): (u16, u16)| {
-        let (x, y) = (&nt.ends[i as usize], &nt.ends[j as usize]);
-        if a.w.net.compiled_port_side(n, x.port) == 0 { (x.pos, y.pos) } else { (y.pos, x.pos) }
-    };
-    let ps: Vec<(f32, f32)> = nt.moves.iter().copied().map(pos_pair).collect();
-    ps.iter().enumerate().any(|(i, x)| ps[i + 1..].iter().any(|y| (x.0 - y.0) * (x.1 - y.1) < 0.0))
+    let net = &a.w.net;
+    let ms: Vec<_> = net.node_compiled(n).moves.iter().map(|&(i, j)| net.move_ends(n, (i as usize, j as usize))).collect();
+    ms.iter().enumerate().any(|(i, &x)| ms[i + 1..].iter().any(|&y| net.moves_cross(n, x, y)))
 }
 
 /// T-4993 (T-4758 stage G, "the other way round"): 3 or 4 tracks drawn on from (or to) a double's end carry the double's
@@ -506,7 +502,6 @@ fn t6188_t6189_branch_joins_picked_pair_and_copies_its_ways() {
             if (side > 0.0 && (s0, s1) == (0, 1)) || (side < 0.0 && (s0, s1) == (2, 3)) {
                 let net = &a.w.net;
                 let nt = net.node_compiled(j);
-                let places = net.node_move_places(j);
                 let end_ps = |ei: u16| -> (u32, usize) {
                     let tr = net.track(nt.ends[ei as usize].track);
                     (tr.piece, net.edge_recs[tr.piece as usize].slot_of(tr.key).unwrap() as usize)
@@ -521,9 +516,9 @@ fn t6188_t6189_branch_joins_picked_pair_and_copies_its_ways() {
                 };
                 let outer_picked = if side > 0.0 { s0 } else { s1 };
                 for (i, m0) in nt.moves.iter().enumerate() {
-                    for (k, m1) in nt.moves[i + 1..].iter().enumerate() {
-                        let (p0, p1) = (places[i], places[i + 1 + k]);
-                        if (p0.0 - p1.0) * (p0.1 - p1.1) < 0.0 {
+                    for m1 in &nt.moves[i + 1..] {
+                        let ends = |m: &(u16, u16)| net.move_ends(j, (m.0 as usize, m.1 as usize));
+                        if net.moves_cross(j, ends(m0), ends(m1)) {
                             assert!(!(is_branch(m0) && is_branch(m1)), "rh {rh}, side {side}, ({s0},{s1}): branch moves cross each other");
                             let ok = (is_branch(m0) && through_slot(m1) == Some(outer_picked))
                                 || (is_branch(m1) && through_slot(m0) == Some(outer_picked));
@@ -571,7 +566,7 @@ fn t6188_t6189_branch_joins_picked_pair_and_copies_its_ways() {
         );
     }
 
-    // Turned middle pair on quad: branch off middle copies the turned ways (right_w, left_w), unset
+    // Turned middle pair on quad: branch off middle copies the turned ways (right_w, left_w), set
     for rh in [true, false] {
         let (left_w, right_w) = if rh { (WAY_BA, WAY_AB) } else { (WAY_AB, WAY_BA) };
         let mut a = api_rich_side(rh);
@@ -584,7 +579,7 @@ fn t6188_t6189_branch_joins_picked_pair_and_copies_its_ways() {
         let j = node_near(&a, 1000.0, 0.0);
         let br = piece(&a, j, node_near(&a, 3500.0, 1500.0));
         assert_eq!(a.w.net.slot_ways(br), vec![right_w, left_w], "rh {rh}: turned middle pair copied");
-        assert!(a.w.net.edge_recs[br as usize].recs().iter().all(|r| !r.set), "rh {rh}: turned middle pair unset");
+        assert!(a.w.net.edge_recs[br as usize].recs().iter().all(|r| r.set), "rh {rh}: turned middle pair set");
     }
 
     // Wider-spaced double (16 m pitch) branching off a 4 m quad still joins the picked window (1, 2) in order
@@ -625,7 +620,7 @@ fn t6551_delete_tracks_keeps_straight_joins() {
     let all_edges1 = vec![e1; 6];
     assert_eq!(a.set_tracks_way(&all_edges1, &all_slots, &all_both), 0, "{}", a.issues());
     // Delete slots 4 and 5 of e1
-    assert_eq!(a.delete_tracks(&[e1, e1], &[4, 5]), 0, "{}", a.issues());
+    assert_eq!(a.delete_station_track(&[e1, e1], &[4, 5], &[], u32::MAX), 0, "{}", a.issues());
     assert!(a.w.net.leads_at(&[e0, e1]).is_empty(), "no diagonal leads: {:?}", a.w.net.leads_at(&[e0, e1]));
     let mv = moves(&a, j);
     for s in 0..4usize {
@@ -653,7 +648,7 @@ fn t6551_delete_tracks_keeps_straight_joins() {
                     let target = if del_first { e0 } else { e1 };
                     let del_cnt = if n >= 4 { 2usize } else { 1 };
                     let slots: Vec<u8> = if left_side { (0..del_cnt as u8).collect() } else { (n - del_cnt as u8..n).collect() };
-                    assert_eq!(a.delete_tracks(&vec![target; del_cnt], &slots), 0, "n={n} built={built}: {}", a.issues());
+                    assert_eq!(a.delete_station_track(&vec![target; del_cnt], &slots, &[], u32::MAX), 0, "n={n} built={built}: {}", a.issues());
                     assert!(a.w.net.leads_at(&[e0, e1]).is_empty(), "n={n} built={built}: no leads");
                     assert!(a.w.net.off_track_pairs(j).is_empty(), "n={n} built={built}: no off-track pairs");
                     assert!(a.w.net.node_ends(j).iter().all(|x| x.at.id != 0), "n={n} built={built}: all end ids stored");
@@ -681,7 +676,7 @@ fn t6551_delete_tracks_keeps_straight_joins() {
             let n: Vec<u32> = (0..6).map(|k| node_near(&a, k as f64 * 1000.0, 0.0)).collect();
             let stops = [tool_station(&mut a, n[0], 200, "W"), tool_station(&mut a, n[5], 200, "E")];
             let l = a.new_line_id();
-            assert_eq!(a.set_line_with_trains(l, &stops, 4, 2, 0, 30.0, 180.0, 0, 0, "L".into()), 0, "{}", a.issues());
+            assert_eq!(a.set_line_with_trains(l, &stops, 4, 2, 0, 0, 0, "L".into()), 0, "{}", a.issues());
             assert_eq!(a.construct_all(), 0, "{}", a.issues());
             // the turnbacks split the end pieces; the three middle ones are whole
             let mid: Vec<u32> = (1..4).map(|k| piece(&a, n[k], n[k + 1])).collect();
@@ -689,7 +684,7 @@ fn t6551_delete_tracks_keeps_straight_joins() {
             let joined = |a: &TrackApi| (1..5).filter(|&k| moves(a, n[k]).iter().any(|&((x, _), (y, _))| x != y)).count();
             let runs = |a: &TrackApi| [(0, 1), (1, 0)].map(|(i, j)| a.hop_way(stops[i], stops[j], false, true) == HopWay::Reaches);
             assert_eq!((joined(&a), runs(&a)), (4, [true, true]), "{case}");
-            let r = if minus { a.remove_outer_track(&mid, side as i32 * 2 - 1) } else { a.delete_tracks(&mid, &[side; 3]) };
+            let r = if minus { a.remove_outer_track(&mid, side as i32 * 2 - 1) } else { a.delete_station_track(&mid, &[side; 3], &[], u32::MAX) };
             assert_eq!(r, 0, "{case}: {}", a.issues());
             assert!(mid.iter().all(|&x| a.w.net.edge_tracks[x as usize] == 1), "{case}");
             // one one-way track is left in the middle, so trains still get through, one way only
@@ -723,7 +718,7 @@ fn t6551_old_save_0502_passing_tracks_stay_joined() {
         let sm = node_near(&a, 640.0, 0.0);
         let se = node_near(&a, 1050.0, 0.0);
         let l = a.new_line_id();
-        assert_eq!(a.set_line_with_trains(l, &[sw, sm, se], 4, 2, 0, 30.0, 180.0, 0, 0, "L".into()), 0, "{}", a.issues());
+        assert_eq!(a.set_line_with_trains(l, &[sw, sm, se], 4, 2, 0, 0, 0, "L".into()), 0, "{}", a.issues());
         assert_eq!(a.add_passing_tracks(&[sm]), 0, "template={template}: {}", a.issues());
         let m_edge = a.w.net.anchor_of(sm).unwrap().0;
         let na = a.w.net.edge_a[m_edge as usize];
@@ -791,7 +786,7 @@ fn t7286_old_side_joins_convert_to_link_on_load() {
     let sa = node_near(&a, 500.0, 0.0);
     let sb = node_near(&a, 5500.0, 0.0);
     let l = a.new_line_id();
-    assert_eq!(a.set_line_with_trains(l, &[sa, sb], 4, 2, 0, 30.0, 180.0, 0, 0, "L".into()), 0, "{}", a.issues());
+    assert_eq!(a.set_line_with_trains(l, &[sa, sb], 4, 2, 0, 0, 0, "L".into()), 0, "{}", a.issues());
     assert!(!a.line_broken(l));
 
     // Reset d1 end a and d3 end b to Auto (no Link bit) and give each a fan pair to BOTH tracks of the 2+ piece
@@ -928,7 +923,7 @@ fn t7286_laying_oneway_single_links_to_carrying_track() {
     let sw = node_near(&a, 400.0, 0.0);
     let se = (0..a.w.net.node_count() as u32).find(|&n| n != sw && a.w.net.station_data(n).is_some()).expect("station on single");
     let l = a.new_line_id();
-    assert_eq!(a.set_line_with_trains(l, &[sw, se], 4, 2, 0, 30.0, 180.0, 0, 0, "L".into()), 0, "{}", a.issues());
+    assert_eq!(a.set_line_with_trains(l, &[sw, se], 4, 2, 0, 0, 0, "L".into()), 0, "{}", a.issues());
     assert_eq!(a.set_line_one_way(l, true), 0, "{}", a.issues());
     assert!(!a.line_broken(l), "one-way line W -> E runs");
 
@@ -936,7 +931,7 @@ fn t7286_laying_oneway_single_links_to_carrying_track() {
     let before_rev = a.w.net.linked_ends(sgl << 1, 0);
     assert_eq!(before_rev.len(), 1);
     assert_eq!(before_rev[0].1, 1);
-    assert_eq!(a.set_edge_oneway(sgl, 2), 0, "{}", a.issues());
+    assert_eq!(a.set_edges_oneway(&[sgl], &[2]), 0, "{}", a.issues());
     assert_eq!(a.w.net.end_join(sgl << 1), Join::Link);
     assert_eq!(a.w.net.linked_ends(sgl << 1, 0), before_rev, "R12: One way keeps link on slot 1");
     assert_eq!(code_of(&a, sgl), 2, "side code stays right (2)");
@@ -1023,12 +1018,12 @@ fn t7526_a_04_stop_on_one_way_track_stays_one_way() {
         assert_eq!(a.link_stations(bot, top), 0, "{}", a.issues());
         let st = [bot, top][own];
         let l = a.new_line_id();
-        assert_eq!(a.set_line_with_trains(l, &[w, st, e], 4, 2, 0, 30.0, 180.0, 0, 0, "L".into()), 0, "{}", a.issues());
+        assert_eq!(a.set_line_with_trains(l, &[w, st, e], 4, 2, 0, 0, 0, "L".into()), 0, "{}", a.issues());
         assert!(!a.line_broken(l), "{}", a.line_issue(l));
 
         // 0.4 stored the way out only.
         a.allow_invariant_breaks();
-        a.w.net.line_runs[l as usize] = Default::default();
+        a.w.net.set_line_runs(l, Default::default());
         a.w.net.line_back[l as usize] = None;
         let bytes = save_split_as_04(&mut a, joints, legs[0], legs[1], false);
         let mut b = api_rich_side(true);
@@ -1120,7 +1115,7 @@ fn t7360_04_split_singles_keep_direction_and_spacing() {
         assert_eq!(a.w.net.anchor_of(st_top).map(|x| x.0), Some(north_leg), "Top anchored on north_leg");
 
         let l = a.new_line_id();
-        assert_eq!(a.set_line_with_trains(l, &[sw, st_bot, se], 4, 2, 0, 30.0, 180.0, 0, 0, "L".into()), 0, "{}", a.issues());
+        assert_eq!(a.set_line_with_trains(l, &[sw, st_bot, se], 4, 2, 0, 0, 0, "L".into()), 0, "{}", a.issues());
         assert!(!a.line_broken(l), "W-Bot-E line runs: {}", a.line_issue(l));
         assert_eq!(a.add_stop(l, st_top), 0, "{}", a.issues());
         assert!(!a.line_broken(l), "W-Bot-Top-E line runs: {}", a.line_issue(l));
@@ -1210,7 +1205,7 @@ fn t7360_04_split_singles_keep_direction_and_spacing() {
     let sw = st_by_name(&d, "W");
     let se = st_by_name(&d, "E");
     let l = d.new_line_id();
-    assert_eq!(d.set_line_with_trains(l, &[sw, se], 4, 2, 0, 30.0, 180.0, 0, 0, "L".into()), 0, "{}", d.issues());
+    assert_eq!(d.set_line_with_trains(l, &[sw, se], 4, 2, 0, 0, 0, "L".into()), 0, "{}", d.issues());
     assert!(!d.line_broken(l), "initial two-way line runs: {}", d.line_issue(l));
 
     // Strip only at ja.
@@ -1273,7 +1268,7 @@ fn t7530_a_line_turning_on_a_split_leg_runs_after_loading() {
     assert_eq!(a.add_station(2, south, x, y, 120, "Leg".into()), 0, "{}", a.issues());
     let stops = [w, a.last_stations()[0]];
     let l = a.new_line_id();
-    assert_eq!(a.set_line_with_trains(l, &stops, 4, 2, 0, 30.0, 180.0, 0, 0, "L".into()), 0, "{}", a.issues());
+    assert_eq!(a.set_line_with_trains(l, &stops, 4, 2, 0, 0, 0, "L".into()), 0, "{}", a.issues());
     let against = |a: &TrackApi| a.stored_paths(l).into_iter().flatten().any(|&p| a.w.net.track_of(p).is_none());
     assert!(!a.line_broken(l) && against(&a), "it runs back against the leg's way: {}", a.line_issue(l));
 
@@ -1472,7 +1467,7 @@ fn t7360_04_split_with_spur_siding_and_bypass() {
     assert_eq!(a.add_station(2, north_leg, tx, ty, 120, "Top".into()), 0, "{}", a.issues());
     let l = a.new_line_id();
     assert_eq!(
-        a.set_line_with_trains(l, &[st_by_name(&a, "W"), st_by_name(&a, "Bot"), st_by_name(&a, "E")], 4, 2, 0, 30.0, 180.0, 0, 0, "L".into()),
+        a.set_line_with_trains(l, &[st_by_name(&a, "W"), st_by_name(&a, "Bot"), st_by_name(&a, "E")], 4, 2, 0, 0, 0, "L".into()),
         0,
         "{}",
         a.issues()
@@ -1681,6 +1676,7 @@ fn t7360_04_split_with_spur_siding_and_bypass() {
     }
     t7381_beta_split_singles_and_auto_crossovers();
     t7381_paste_beta_split_clip_keeps_directions();
+    t7760_paste_marks_an_old_clips_crossover();
 }
 
 /// T-7381: saves written by 0.5 betas (e.g. level 105) still carry legacy side-join codes and get the same
@@ -2043,6 +2039,96 @@ fn t7381_paste_beta_split_clip_keeps_directions() {
     let s_leaves = (dst.w.net.edge_way(sb) == 1) == (dst.w.net.edge_a[sb as usize] == j0_d);
     let n_leaves = (dst.w.net.edge_way(nb) == 1) == (dst.w.net.edge_a[nb as usize] == j0_d);
     assert!(s_leaves && !n_leaves, "pasted legs run opposite ways at j0");
+
+    // T-7758: pasting an old clip below CUT_JOINED_LEVEL joins a cut single joint and pastes the broken line running.
+    {
+        use crate::track::save::CUT_JOINED_LEVEL;
+        use crate::track::wasm::test_util::auto_off;
+        let mut a = api_rich_side(true);
+        auto_off(&mut a);
+        let run = |a: &mut TrackApi, y: f64, xs: &[f64]| -> Vec<u32> {
+            assert_eq!(a.add_route(&ends(free(xs[0], y), free(xs[1], y)), &[], 1, false), 0, "{}", a.issues());
+            for k in 2..xs.len() {
+                let from = node_near(a, xs[k - 1], y);
+                assert_eq!(a.add_route(&ends(at_node(a, from), free(xs[k], y)), &[], 1, false), 0, "{}", a.issues());
+            }
+            xs.iter().map(|&x| node_near(a, x, y)).collect()
+        };
+        let main = run(&mut a, 0.0, &[0.0, 1000.0, 2000.0, 3000.0, 4000.0]);
+        assert_eq!(a.add_route(&ends(at_node(&a, main[1]), free(2000.0, 150.0)), &[], 1, false), 0, "{}", a.issues());
+        let top = node_near(&a, 2000.0, 150.0);
+        assert_eq!(a.add_route(&ends(at_node(&a, top), at_node(&a, main[3])), &[], 1, false), 0, "{}", a.issues());
+        let stops = [tool_station(&mut a, main[0], 200, "W"), tool_station(&mut a, main[4], 200, "E")];
+        let direct = a.new_line_id();
+        assert_eq!(a.set_line_with_trains(direct, &stops, 4, 2, 0, 0, 0, "direct".into()), 0, "{}", a.issues());
+        a.w.net.set_conns(main[2], vec![]);
+        let t = a.w.net.take_touch();
+        a.w.net.derive(&t);
+        assert!(a.w.net.check_line(direct).is_err(), "the cut breaks the direct line");
+        let raw = a.save();
+
+        let mut dst = api_rich_side(true);
+        assert_eq!(dst.paste(&raw, CUT_JOINED_LEVEL - 1), 0, "paste cut-single clip: {}", dst.issues());
+        let joint = node_near(&dst, 2000.0, 0.0);
+        assert!(!dst.w.net.conns_at(joint).is_empty(), "cut single joint joined on paste");
+        let l = (0..dst.w.net.line_count() as u32)
+            .find(|&l| dst.w.net.line_data(l).is_some_and(|d| d.name == "direct"))
+            .expect("direct line pasted");
+        assert!(dst.w.net.check_line(l).is_ok(), "direct line pasted running");
+        let beside_joint: Vec<u32> = dst.w.net.node_ports[joint as usize].ends().iter().map(|&c| c >> 1).collect();
+        let path_edges: Vec<u32> = dst.w.net.line_path(l).iter().map(|&p| crate::track::net::path_edge(p)).collect();
+        assert!(beside_joint.iter().all(|e| path_edges.contains(e)), "direct line uses the joined joint: {path_edges:?} vs {beside_joint:?}");
+    }
+
+    // T-7758: pasting an old clip respects the player's auto_crossovers setting (lays no crossovers when off).
+    {
+        use crate::track::save::OLD_CYCLES;
+        use crate::track::wasm::stubturn_tests::{double, draw_xo, station};
+        use crate::track::wasm::test_util::auto_off;
+        let mut a = double(8000.0, false);
+        let stops = [station(&mut a, 2500.0, "W"), station(&mut a, 5500.0, "E")];
+        draw_xo(&mut a, 500.0, 2.0, 350.0, -2.0);
+        draw_xo(&mut a, 7500.0, -2.0, 7650.0, 2.0);
+        auto_off(&mut a);
+        let l = a.new_line_id();
+        assert_eq!(a.set_line_with_trains(l, &stops, 4, 2, 0, 0, 0, "shuttle".into()), 0, "{}", a.issues());
+        let back = a.w.net.line_back[l as usize].take();
+        let raw = a.save();
+        a.w.net.line_back[l as usize] = back;
+        let singles = |api: &TrackApi| {
+            (0..api.w.net.edge_count() as u32)
+                .filter(|&e| api.w.net.edge_ok(e) && api.w.net.edge_tracks[e as usize] == 1)
+                .count()
+        };
+        assert_eq!(singles(&a), 2, "clip starts with only its two far crossovers");
+
+        let mut off = api();
+        auto_off(&mut off);
+        assert_eq!(off.paste(&raw, OLD_CYCLES), 0, "paste with auto_crossovers off: {}", off.issues());
+        assert_eq!(singles(&off), 2, "auto_crossovers off lays no crossovers on paste");
+
+        let mut on = api();
+        on.set_auto_crossovers(true);
+        assert_eq!(on.paste(&raw, OLD_CYCLES), 0, "paste with auto_crossovers on: {}", on.issues());
+        assert!(singles(&on) > 2, "auto_crossovers on lays crossovers on the same clip");
+    }
+}
+
+/// A clip copied before crossovers were marked (body level 15) pastes its crossover marked.
+fn t7760_paste_marks_an_old_clips_crossover() {
+    use crate::track::save;
+    let mut a = api_rich_side(true);
+    assert_eq!(a.add_route(&ends(free(0.0, 0.0), free(2000.0, 0.0)), &[], 2, false), 0, "{}", a.issues());
+    super::test_util::draw_xo(&mut a, 1000.0, 2.0, 1110.0, -2.0);
+    let bytes = save::encode_at_level(&a.w.net, 15);
+    assert!(save::is_merc(&bytes), "pasted as it is, not converted");
+    let mut dst = api_rich_side(true);
+    assert_eq!(dst.paste(&bytes, save::LEVEL), 0, "{}", dst.issues());
+    let singles: Vec<u32> = (0..dst.w.net.edge_count() as u32)
+        .filter(|&e| dst.w.net.edge_ok(e) && dst.w.net.edge_tracks[e as usize] == 1)
+        .collect();
+    assert_eq!(singles.len(), 1, "the crossover is pasted");
+    assert!(dst.edge_crossover(singles[0]), "and marked");
 }
 
 #[path = "join_tests.rs"]

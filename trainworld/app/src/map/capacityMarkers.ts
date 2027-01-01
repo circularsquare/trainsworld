@@ -17,6 +17,7 @@ import { PERIOD_CODE } from "../game/periods";
 import type { Selection, WorldView } from "../game/types";
 import { selection, tool } from "../game/ui";
 import { hoverAt } from "./demandHover";
+import { hoverOnly } from "./pick";
 import { hoverHeld } from "../game/blurHold";
 import { nearestNode } from "./snapIndex";
 import type { Overlay } from "./overlay";
@@ -65,7 +66,7 @@ export type LoadSpot = { rho: number; tph: number; held?: boolean };
 
 /** The dot's hover: what it is at what utilisation, its trains an hour against the most it takes,
  * each train's wait in the period in force (`period`, an index into `PERIODS`; T-3542), and why trains turn on one platform. */
-export function capacityTip(m: Pick<Spot, "kind" | "rho" | "tph" | "delayS" | "held" | "why">, period: number, vehicle: Vehicle = "train"): string[] {
+export function capacityTip(m: Pick<Spot, "kind" | "rho" | "tph" | "delayS" | "held" | "why">, period: number, vehicle: Vehicle): string[] {
   const k = capacityKind(m.kind, vehicle);
   const tip = [t("capacityMarkers.use", { kind: k.short, load: m.rho > OVER_RHO ? ">100%" : `${tNumber(Math.round(m.rho * 100))}%` })];
   const use = tphRow(m, vehicle);
@@ -79,7 +80,7 @@ export function capacityTip(m: Pick<Spot, "kind" | "rho" | "tph" | "delayS" | "h
 /** A spot's trains an hour against the most it takes ("12/30 trains per hour"), the dot's hover's and the track hovers' (T-4794);
  * none where no train runs. Floors the unrounded ceiling and caps `now` at `max` unless trains are held over capacity so
  * independent rounding never invents an overload. */
-export function tphRow(spot: LoadSpot, vehicle: Vehicle = "train"): string | null {
+export function tphRow(spot: LoadSpot, vehicle: Vehicle): string | null {
   if (!(spot.rho > 0)) return null;
   const max = Math.max(1, Math.floor(spot.tph / spot.rho + 1e-9));
   const rawNow = Math.round(spot.tph);
@@ -163,7 +164,7 @@ export class CapacityMarkers {
       el.className = "cap-mark";
       el.innerHTML = capacityDot(m.rho, !!m.held);
       const node = nearestNode(w, m.x, m.y, "track");
-      const tip = capacityTip(m, level, node && isTram(node) ? "tram" : "train");
+      const vehicle = node && isTram(node) ? "tram" : "train";
       const junction = m.kind === 4 ? junctions[i] : null;
       if (junction !== null) el.classList.add("link");
       const point = (e: MouseEvent) => {
@@ -188,8 +189,8 @@ export class CapacityMarkers {
       };
       const hover = (e: MouseEvent) => {
         const [x, y] = point(e);
-        if (hoverAt(this.map, x, y)) this.tip.style.display = "none";
-        else tipBeside(this.tip, el, this.container, tip, "below");
+        if (hoverOnly(() => hoverAt(this.map, x, y), e)) this.tip.style.display = "none";
+        else tipBeside(this.tip, el, this.container, capacityTip(m, level, vehicle), "below");
       };
       el.onmouseenter = hover;
       el.onmousemove = hover;

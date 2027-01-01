@@ -1,8 +1,45 @@
 <!doctype html>
-<html lang="en" data-theme="pink">
+<html lang="en">
   <head>
     <meta charset="utf-8" />
     <meta name="viewport" content="width=device-width, initial-scale=1" />
+    <style>
+      /* --light-bg and --light-accent keep their value in dark, for what stays light there (--handle-hot) */
+      :root,
+      :root[data-theme="pink"]  { --light-bg: #fbf7f0; --light-accent: #d9788e; --text: #4b403a; }
+      :root[data-theme="blue"]  { --light-bg: #f6f9fb; --light-accent: #4f8ac6; --text: #2f4255; }
+      :root[data-theme="green"] { --light-bg: #f6f6ec; --light-accent: #7f9f4f; --text: #3d4535; }
+      :root { --bg: var(--light-bg); --accent: var(--light-accent); }
+      /* T-039: the dark theme, each colour's background a near-black tinted towards it */
+      :root[data-shade="dark"],
+      :root[data-shade="dark"][data-theme="pink"]  { --bg: #262120; --text: #ebe3de; --accent: #e08aa0; }
+      :root[data-shade="dark"][data-theme="blue"]  { --bg: #1d232a; --text: #dfe7ef; --accent: #6fa3da; }
+      :root[data-shade="dark"][data-theme="green"] { --bg: #22241d; --text: #e3e6d8; --accent: #9dbb68; }
+      :root[data-shade="dark"] { color-scheme: dark; background: var(--bg); }
+    </style>
+    <meta name="theme-color" content="#fbf7f0" />
+    <!-- page-start.js, inline: it must stay ahead of the content policy, which would refuse it -->
+    <!--page-start-->
+    <!-- here, not in the stylesheet: the map sizes its canvases from #map, so #map must never take its size from
+         them. Without this a page whose stylesheet failed grows the map without end. -->
+    <style>#map { contain: size; }</style>
+    <style>
+      .opening {
+        position: fixed; top: 0; bottom: 0; left: 0; right: 0; z-index: 101;
+        overflow: auto; scrollbar-gutter: stable both-edges; text-align: center; background: var(--bg); color: var(--text);
+      }
+      /* Where the logo stands while loading: centred with a default New game sheet's room under it. The menu
+         starts here, and moves up if there are saved games (style-main.css start-rise). */
+      :root { --start-top: max(16px, calc((100dvh - 600px) / 2)); }
+      #page-status { padding: var(--start-top) 16px 16px; }
+      #page-status svg { display: block; margin: auto; max-width: 100%; height: auto; stroke-linecap: butt; }
+      /* The loading card heading's size and weight (.big), here for the first paint; the face is page-start.js's. */
+      #page-line { margin: 0 16px 16px; font: 700 18px/1.45 "Page start",system-ui,sans-serif; }
+      #page-start ~ #page-line, #page-errors:not(:empty) ~ #page-line { display: none; }
+      #page-start { padding: 0 24px 24px; font: 18px/1.5 system-ui,sans-serif; }
+      #page-start p { max-width: 28em; margin: 0 auto 16px; }
+      #page-start button { font: inherit; padding: 8px 20px; border-radius: 8px; background: none; color: inherit; cursor: pointer; border: 2px solid; }
+    </style>
     <meta http-equiv="Content-Security-Policy" content="script-src 'self' 'wasm-unsafe-eval' https://accounts.google.com; worker-src 'self' blob:" />
     <title>trainsworld</title>
     <meta name="description" content="Build trains around the world! A free web train building game." />
@@ -20,14 +57,17 @@
     <link rel="icon" type="image/svg+xml" href="favicon.svg" />
     <link rel="manifest" href="manifest.webmanifest" />
     <link rel="apple-touch-icon" href="icon-192.png" />
-    <meta name="theme-color" content="#fbf7f0" />
     <meta name="mobile-web-app-capable" content="yes" />
     <meta name="apple-mobile-web-app-capable" content="yes" />
     <meta name="apple-mobile-web-app-title" content="trainsworld" />
     <meta name="apple-mobile-web-app-status-bar-style" content="default" />
-    <script src="track.js"></script>
   </head>
   <body>
+    <div id="page-loading" class="opening" data-nosnippet>
+      <div id="page-status"><!--page-logo--></div>
+      <div id="page-errors"></div>
+      <p id="page-line" role="status"></p>
+    </div>
     <div id="game" data-nosnippet>
       <div id="dock-root"></div>
       <div id="main">
@@ -35,6 +75,7 @@
         <div id="map"></div>
         <div id="tools-root"></div>
         <div id="debug-root"></div>
+        <div id="loading-root"></div>
       </div>
     </div>
     <script nomodule src="legacy-browser.js"></script>

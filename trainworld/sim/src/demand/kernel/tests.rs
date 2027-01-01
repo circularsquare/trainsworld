@@ -1,5 +1,16 @@
 use super::*;
-use crate::demand::{network, synth};
+use crate::demand::{network, network::LineKind, synth};
+mod stop_fares;
+
+impl Skims {
+    /// `r` and `walk` for every pair of stations, S x S.
+    pub fn table_r(&self) -> Vec<f32> {
+        (0..self.s * self.s).map(|i| self.cost(i / self.s, i % self.s)).collect()
+    }
+    pub fn table_walk(&self) -> Vec<u16> {
+        (0..self.s * self.s).map(|i| self.walked(i / self.s, i % self.s)).collect()
+    }
+}
 
 /// T-434: the first round always runs; a later one is skipped once the loads move under 3%.
 #[test]
@@ -12,14 +23,15 @@ fn crowding_rounds_stop_once_settled() {
     assert!(!settled(&mut seen, &[100.0, 80.0]));
 }
 
-fn common_test_net(lines: &[&[u32]], tph: &[f32], ride: &[f32]) -> Network {
+pub(crate) fn common_test_net(lines: &[&[u32]], tph: &[f32], ride: &[f32]) -> Network {
     let mut net = Network {
+        plane: Default::default(),
         st_x: vec![0.0, 2000.0, 4000.0, 4000.0], st_y: vec![0.0, 0.0, 0.0, 2000.0],
         line_name: vec![String::new(); lines.len()], line_off: vec![0], line_stops: vec![],
         hop_min: vec![], hop_back: vec![], line_speed_kmh: vec![0.0; lines.len()],
         line_headway_min: tph.iter().map(|t| [if *t > 0.0 { 60.0 / t } else { f32::INFINITY }; network::PERIODS]).collect(),
         line_seats: vec![100.0; lines.len()], line_rated: vec![], line_crush: vec![200.0; lines.len()],
-        st_group: vec![], stop_x: vec![], stop_y: vec![], line_on: vec![], span: vec![], gap_f: vec![], rn_island: vec![], st_ups: vec![], st_passage: vec![], st_apart: vec![], catches: vec![], st_bus: vec![], st_tram: vec![], back_stops: vec![], line_pier: vec![], stop_street: vec![], bus_walks: None,
+        st_group: vec![], stop_x: vec![], stop_y: vec![], line_on: vec![], span: vec![], gap_f: vec![], rn_island: vec![], st_ups: vec![], st_passage: vec![], st_apart: vec![], catches: vec![], st_bus: vec![], st_tram: vec![], back_stops: vec![], line_kind: vec![], stop_street: vec![], bus_walks: None,
     };
     for (l, stops) in lines.iter().enumerate() {
         net.line_stops.extend_from_slice(stops);
@@ -42,7 +54,7 @@ fn platform_apart(mut net: Network, l: usize, i: usize) -> Network {
 
 fn common_test_params() -> Params {
     // (without a train's way in and out, which `a_train_trip_pays_its_way_in_and_out` tests)
-    Params { xfer_walk_m: 0.0, train_in_min: 0.0, train_out_min: 0.0, ..Params::default() }
+    Params { xfer_walk_m: 0.0, train_in_min: 0.0, train_out_min: 0.0, cable_in_min: 0.0, cable_out_min: 0.0, ..Params::default() }
 }
 
 /// T-4041: two departures every `h` minutes, `d` and `d + x` from boarding (x < h): the expected
@@ -158,7 +170,7 @@ fn riders_take_the_line_that_gets_them_there_first() {
     let local = loads.rn_board[4];
     assert!((local - 100.0 * (a * 0.25 + (1.0 - a) * 0.875)).abs() < 0.01 && (loads.rn_board[0] + local - 100.0).abs() < 1e-3, "{:?}", loads.rn_board);
     let (sh, c, _) = share(&[(10.0, 1.5), (35.0, 6.0)], &mut w);
-    assert!((sk.r[1] - c).abs() < 1e-4 && (sh[1] * 100.0 - local).abs() < 0.01, "{} against {c}", sk.r[1]);
+    assert!((sk.table_r()[1] - c).abs() < 1e-4 && (sh[1] * 100.0 - local).abs() < 0.01, "{} against {c}", sk.table_r()[1]);
     // the search and the loading: Newark to Trenton on two lines from 0 to 1, 100 riders
     let net = common_test_net(&[&[0, 1], &[0, 1]], &[60.0 / 22.6, 60.0 / 35.9], &[41.2, 31.2]);
     let g = build_graph(&net, &p);
@@ -170,17 +182,14 @@ fn riders_take_the_line_that_gets_them_there_first() {
     let (local, express) = (loads.rn_board[0], loads.rn_board[4]);
     let (sh, c, _) = share(&newark, &mut w);
     assert!((express - 100.0 * sh[1]).abs() < 0.01 && (local + express - 100.0).abs() < 1e-3, "{local} {express}");
-    assert!((sk.r[1] - c).abs() < 1e-4, "{} against {c}", sk.r[1]);
+    assert!((sk.table_r()[1] - c).abs() < 1e-4, "{} against {c}", sk.table_r()[1]);
     // the trip explorer splits them the same
     let r = super::super::trip::routes(&g, &sk, &p, 0, 1, 0.005);
     assert_eq!(r.len(), 2);
     assert!((r[0].0 - sh[1]).abs() < 1e-5, "{}", r[0].0);
 }
 
-/// T-3888, T-3910: a trip pays `train_in_min` where its first boarding is a train or tram (at any
-/// level, but not at a tram stop on the street, T-4041) and `train_out_min` where its last ride leaves one, never at a
-/// change; a bus and a ferry pay neither; the real minutes of the walking rule are untouched;
-/// the trip explorer's legs carry them and still add up.
+/// M117: unequal costs expose a swap between first boarding and final disembarking.
 #[test]
 fn a_train_trip_pays_its_way_in_and_out() {
     let plain = common_test_params();
@@ -191,27 +200,47 @@ fn a_train_trip_pays_its_way_in_and_out() {
     let base = skims(&build_graph(&net, &plain), &plain);
     let g = build_graph(&net, &p);
     let sk = skims(&g, &p);
-    let at = |sk: &Skims, a: usize, b: usize| sk.r[a * s + b];
+    let at = |sk: &Skims, a: usize, b: usize| sk.table_r()[a * s + b];
     assert!((at(&sk, 0, 1) - at(&base, 0, 1) - 5.0).abs() < 1e-4, "one ride: in and out");
     assert!((at(&sk, 0, 2) - at(&base, 0, 2) - 5.0).abs() < 1e-4, "a change pays neither: {} {}", at(&sk, 0, 2), at(&base, 0, 2));
-    assert_eq!(sk.walk, base.walk, "the walking rule's real minutes");
+    assert_eq!(sk.table_walk(), base.table_walk(), "the walking rule's real minutes");
     let legs = &super::super::trip::routes(&g, &sk, &p, 0, 2, 0.005)[0].1;
     assert_eq!((legs[0].ends, legs[legs.len() - 1].ends), (2.0, 3.0));
     let total: f32 = legs.iter().map(|l| l.perc + l.wait_perc + l.change + l.ends).sum();
     assert!((total - at(&sk, 0, 2)).abs() < 1e-4, "the legs add up to the strategy: {total}");
+    let cable = Params { cable_in_min: 1.0, cable_out_min: 1.0, ..p.clone() };
+    let trains = build_graph(&net, &cable);
+    let bits = |v: &[f32]| v.iter().map(|x| x.to_bits()).collect::<Vec<_>>();
+    assert_eq!(bits(&trains.rn_in), bits(&g.rn_in));
+    assert_eq!(bits(&trains.rn_out), bits(&g.rn_out));
+    assert_eq!(bits(&skims(&trains, &cable).table_r()), bits(&sk.table_r()));
+
+    net.line_kind = vec![LineKind::Cable, LineKind::Train];
+    let cable = Params { cable_out_min: 1.5, ..cable };
+    let free = skims(&build_graph(&net, &plain), &plain);
+    let mixed = build_graph(&net, &cable);
+    let paid = skims(&mixed, &cable);
+    assert_eq!(paid.table_walk(), free.table_walk());
+    for (a, b, extra) in [(0, 1, 2.5), (0, 2, 1.0 + 3.0), (2, 0, 2.0 + 1.5)] {
+        assert!((paid.cost(a, b) - free.cost(a, b) - extra).abs() < 1e-4, "{a} to {b}");
+        let legs = &super::super::trip::routes(&mixed, &paid, &cable, a, b, 0.005)[0].1;
+        let total: f32 = legs.iter().map(|l| l.perc + l.wait_perc + l.change + l.ends).sum();
+        assert!((total - paid.cost(a, b)).abs() < 1e-4, "{a} to {b}");
+    }
     // B a bus: the trip onto it from A pays the way in only, B alone neither
+    net.line_kind = vec![LineKind::Train, LineKind::Bus];
     net.line_crush[1] = crate::demand::network::BUS_CARS * super::super::api::CRUSH_PER_CAR;
     let (b0, b1) = (skims(&build_graph(&net, &plain), &plain), skims(&build_graph(&net, &p), &p));
     assert!((at(&b1, 0, 2) - at(&b0, 0, 2) - 2.0).abs() < 1e-4 && (at(&b1, 1, 2) - at(&b0, 1, 2)).abs() < 1e-4);
     assert!((at(&b1, 2, 0) - at(&b0, 2, 0) - 3.0).abs() < 1e-4, "from the bus onto the train: the way out only");
     // A a ferry, B a train again
     net.line_crush[1] = net.line_crush[0];
-    net.line_pier = vec![true, false];
+    net.line_kind = vec![LineKind::Ferry, LineKind::Train];
     let (t0, t1) = (skims(&build_graph(&net, &plain), &plain), skims(&build_graph(&net, &p), &p));
     assert!((at(&t1, 0, 1) - at(&t0, 0, 1)).abs() < 1e-4 && (at(&t1, 0, 2) - at(&t0, 0, 2) - 3.0).abs() < 1e-4);
     // A a tram again, its stop at station 0 on the street (stops: A 0, 1; B 1, 2): the way in from 0
     // is free, the way out at 1 is paid, and the trip from 2 pays its way in on B (T-4041)
-    net.line_pier = vec![];
+    net.line_kind = vec![LineKind::Tram, LineKind::Train];
     net.stop_street = vec![true, false, false, false];
     let (g0, g1) = (skims(&build_graph(&net, &plain), &plain), skims(&build_graph(&net, &p), &p));
     let d = |a: usize, b: usize| at(&g1, a, b) - at(&g0, a, b);
@@ -229,6 +258,7 @@ fn a_bus_line_boards_as_a_train_does() {
     let p = common_test_params();
     let mut net = common_test_net(&[&[0, 2], &[0, 1]], &[6.0, 6.0], &[2.0, 2.0]);
     net.st_bus = vec![false, true, false, false];
+    net.line_kind = vec![LineKind::Train, LineKind::Bus];
     assert!(net.bus_line(1));
     let g = build_graph(&net, &p);
     let nr = g.rn_line.len();
@@ -238,18 +268,64 @@ fn a_bus_line_boards_as_a_train_does() {
 }
 
 /// T-1577: a bus between two train stations has no bus-only stop, and is a bus all the same: the
-/// snapshot's cars for a bus, whose crush load is a bus's, mark it.
+/// snapshot's line kind marks it.
 #[test]
 fn a_short_bus_between_two_train_stations_is_a_bus() {
     let mut net = common_test_net(&[&[0, 2], &[0, 1]], &[6.0, 6.0], &[2.0, 2.0]);
+    net.line_kind = vec![LineKind::Train, LineKind::Bus];
     net.line_crush[1] = network::BUS_CARS * crate::demand::api::CRUSH_PER_CAR;
     assert!(net.st_bus.is_empty() && net.bus_line(1) && !net.bus_line(0));
     // both its stations have the train line too; a bus alone would give them none
     let slots = LineSlots::new(&net);
     assert_eq!((0..4).map(|s| slots.has_train(s)).collect::<Vec<_>>(), vec![true, false, true, false]);
     net.line_crush[0] = network::BUS_CARS * crate::demand::api::CRUSH_PER_CAR;
+    net.line_kind[0] = LineKind::Bus;
     let slots = LineSlots::new(&net);
     assert_eq!((0..4).map(|s| slots.has_train(s)).collect::<Vec<_>>(), vec![false; 4]);
+}
+
+/// docs/demand-runtime.md "Station search" and docs/demand-rules.md "Capacity and crowding" M134.
+/// A small cabin still waits by its own headway.
+#[test]
+fn a_cabin_every_twelve_seconds() {
+    let plain = common_test_params();
+    let defaults = Params::default();
+    let p = Params { train_in_min: 2.0, train_out_min: 2.0, cable_in_min: defaults.cable_in_min, cable_out_min: defaults.cable_out_min, ..plain.clone() };
+    let mut net = common_test_net(&[&[0, 1]], &[300.0], &[7.0]);
+    net.line_kind = vec![LineKind::Cable];
+    net.line_crush[0] = 10.0;
+    net.line_rated = vec![10.0];
+    net.line_seats[0] = 10.0;
+    assert!(!net.bus_line(0));
+    assert!(LineSlots::new(&net).has_train(0));
+    let g = build_graph(&net, &p);
+    let sk = skims(&g, &p);
+    let free = skims(&build_graph(&net, &plain), &plain).cost(0, 1);
+    assert_eq!(sk.cost(0, 1), free + 2.0);
+    let leg = super::super::trip::routes(&g, &sk, &p, 0, 1, 0.005)[0].1[0];
+    assert!((leg.wait_min - 0.1).abs() < 1e-5);
+    assert_eq!((leg.min, leg.perc), (7.0, 7.0));
+    let mut loads = Loads::zero(g.n_st, g.rn_line.len());
+    for r in [0, 2] {
+        let riders = 920.0 * p.period_hours / p.peak_hour_factor;
+        loads.seg[r] = riders;
+        loads.rn_board[r] = riders;
+        loads.rn_alight[r + 1] = riders;
+    }
+    assert_eq!(crowd_factors(&g, &net, &loads, &p).0, vec![1.0; 4]);
+    assert_eq!(left_behind(&g, &net, &p, &loads.rn_board, &loads.rn_alight).1.left, 0.0);
+    for per_cabin in [9.0, 10.0, 11.0] {
+        let riders = per_cabin * 300.0 * p.period_hours / p.peak_hour_factor;
+        loads.seg[0] = riders;
+        loads.rn_board[0] = riders;
+        loads.rn_alight[1] = riders;
+        assert_eq!(crowd_factors(&g, &net, &loads, &p).0[0], 1.0);
+    }
+    let (wait, stats) = left_behind(&g, &net, &p, &loads.rn_board, &loads.rn_alight);
+    assert!(stats.left > 0.0 && wait[0].is_finite() && wait[0] > 0.0);
+    net.line_kind[0] = LineKind::Train;
+    let train = skims(&build_graph(&net, &p), &p);
+    assert!((train.cost(0, 1) - free - 4.0).abs() < 1e-4);
 }
 
 /// T-5901: a bus every minute has the room of 60 buses an hour, not of the 15 its wait floor
@@ -260,6 +336,7 @@ fn a_frequent_bus_is_held_to_its_own_room() {
     let p = common_test_params();
     let mut net = common_test_net(&[&[0, 1, 2]], &[60.0], &[2.0]);
     net.line_crush[0] = network::BUS_CARS * crate::demand::api::CRUSH_PER_CAR;
+    net.line_kind = vec![LineKind::Bus];
     assert!(net.bus_line(0));
     let g = build_graph(&net, &p);
     let nr = g.rn_line.len();
@@ -297,8 +374,8 @@ fn a_bent_fare_curve_charges_long_trips_and_counts_its_extra() {
         }
         g
     };
-    let line = skims(&graph(&[]), &p).r;
-    let straight = skims(&graph(&[(0.0, base), (20.0, base + 20.0 * rate), (100.0, base + 100.0 * rate)]), &p).r;
+    let line = skims(&graph(&[]), &p).table_r();
+    let straight = skims(&graph(&[(0.0, base), (20.0, base + 20.0 * rate), (100.0, base + 100.0 * rate)]), &p).table_r();
     let knee = base + 30.0 * rate;
     let bent_g = graph(&[(0.0, base), (30.0, knee), (100.0, knee + 70.0 * steep)]);
     let bent_sk = skims(&bent_g, &p);
@@ -307,10 +384,10 @@ fn a_bent_fare_curve_charges_long_trips_and_counts_its_extra() {
     }
     let at = |r: &[f32], i: usize, j: usize| r[i * 4 + j];
     let more = steep - rate;
-    assert!((at(&bent_sk.r, 0, 1) - at(&line, 0, 1)).abs() < 1e-3);
-    assert!((at(&bent_sk.r, 0, 2) - at(&line, 0, 2) - more * 10.0).abs() < 1e-3);
-    assert!((at(&bent_sk.r, 0, 3) - at(&line, 0, 3) - more * 30.0).abs() < 1e-3);
-    assert!((at(&bent_sk.r, 3, 0) - at(&line, 3, 0) - more * 30.0).abs() < 1e-3);
+    assert!((at(&bent_sk.table_r(), 0, 1) - at(&line, 0, 1)).abs() < 1e-3);
+    assert!((at(&bent_sk.table_r(), 0, 2) - at(&line, 0, 2) - more * 10.0).abs() < 1e-3);
+    assert!((at(&bent_sk.table_r(), 0, 3) - at(&line, 0, 3) - more * 30.0).abs() < 1e-3);
+    assert!((at(&bent_sk.table_r(), 3, 0) - at(&line, 3, 0) - more * 30.0).abs() < 1e-3);
 
     let mut od = vec![0.0f32; 16];
     od[2] = 10.0;
@@ -334,7 +411,7 @@ fn a_bent_fare_curve_charges_long_trips_and_counts_its_extra() {
     let mut zg = graph(&[(0.0, base), (30.0, knee), (100.0, knee + 70.0 * steep)]);
     zg.fare_curve.zones = FareZones { st: vec![1 << 8 | 1; 4], off: vec![0, 1], min: vec![base], dist: vec![true; zg.rn_ride.len()], ..Default::default() };
     let zsk = skims(&zg, &p);
-    for (a, b) in zsk.r.iter().zip(&bent_sk.r) {
+    for (a, b) in zsk.table_r().iter().zip(&bent_sk.table_r()) {
         assert!((a - b).abs() < 1e-3, "{a} {b}");
     }
     let zl = assign(&zg, &zsk, &od);
@@ -374,12 +451,12 @@ fn fare_zones_count_every_zone_a_trip_touches_in_the_curves_place() {
     let sk = skims(&g, &p);
     let at = |r: &[f32], i: usize, j: usize| r[i * 4 + j];
     for (i, j, price, k) in [(0, 2, 7.0, 40.0), (2, 0, 7.0, 40.0), (0, 1, 7.0, 20.0), (1, 2, 7.0, 20.0), (1, 0, 7.0, 20.0)] {
-        let d = at(&sk.r, i, j) - at(&plain.r, i, j);
+        let d = at(&sk.table_r(), i, j) - at(&plain.table_r(), i, j);
         let want = price - base - rate * k;
         assert!((d - want).abs() < 1e-4, "{i} -> {j} adds {d}, want {want}");
     }
     for (i, j) in [(2, 3), (3, 2), (0, 3), (3, 0)] {
-        assert_eq!(at(&sk.r, i, j).to_bits(), at(&plain.r, i, j).to_bits(), "{i} -> {j} pays the line");
+        assert_eq!(at(&sk.table_r(), i, j).to_bits(), at(&plain.table_r(), i, j).to_bits(), "{i} -> {j} pays the line");
     }
     // the assignment: 10 trips 0 -> 2 and 4 trips 2 -> 3, the latter adding nothing
     let mut od = vec![0.0f32; 16];
@@ -404,7 +481,7 @@ fn fare_zones_count_every_zone_a_trip_touches_in_the_curves_place() {
     assert_eq!(zones.price_of(3, 1.0, 1.0), None);
     // all zones empty is the plain line to the bit
     let none = skims(&graph(Some(FareZones::default())), &p);
-    assert!(none.r.iter().zip(&plain.r).all(|(a, b)| a.to_bits() == b.to_bits()));
+    assert!(none.table_r().iter().zip(&plain.table_r()).all(|(a, b)| a.to_bits() == b.to_bits()));
 }
 
 /// T-3758: lines that pay the distance fare. Three lines in a row, A 0-1, B 1-2, C 2-3, 20 km each, all
@@ -442,7 +519,7 @@ fn distance_lines_split_a_trip_into_its_zone_runs() {
         g.rn_fare = km.iter().map(|k| k * rate).collect();
         let ones = vec![1.0; g.rn_ride.len()];
         set_crowding(&mut g, &ones);
-        skims(&g, &p).r
+        skims(&g, &p).table_r()
     };
     let at = |r: &[f32], i: usize, j: usize| r[i * 4 + j];
     let b_dist = [4, 5, 6, 7];
@@ -454,7 +531,7 @@ fn distance_lines_split_a_trip_into_its_zone_runs() {
         let g = graph(dist, pass);
         let sk = skims(&g, &p);
         for (i, j, want) in [(0, 3, want03), (3, 0, if pass.is_some() { (7.0 - base - rate * 20.0) + (5.0 - base - rate * 20.0) } else { want03 }), (1, 2, want12)] {
-            let d = at(&sk.r, i, j) - at(&plain, i, j);
+            let d = at(&sk.table_r(), i, j) - at(&plain, i, j);
             assert!((d - want).abs() < 1e-4, "{dist:?} {pass:?}: {i} -> {j} adds {d}, want {want}");
         }
         let mut od = vec![0.0f32; 16];
@@ -516,7 +593,7 @@ fn a_change_inside_a_zone_run_pays_no_transfer_fare() {
     for (d_dist, paid) in [(false, 0.0), (true, 1.0 - pb)] {
         let (g0, gx) = (graph(&net, &p0, zones(d_dist)), graph(&net, &px, zones(d_dist)));
         let (sk0, skx) = (skims(&g0, &p0), skims(&gx, &px));
-        let d = at(&skx.r, 0, 3) - at(&sk0.r, 0, 3);
+        let d = at(&skx.table_r(), 0, 3) - at(&sk0.table_r(), 0, 3);
         assert!((d - xf * paid).abs() < 1e-4, "D on distance {d_dist}: 0 -> 3 adds {d}, want {}", xf * paid);
         let mut od = vec![0.0f32; 16];
         od[3] = 10.0;
@@ -557,7 +634,7 @@ fn a_change_inside_a_zone_run_pays_no_transfer_fare() {
     let two = FareZones { st: vec![code(1, 1), code(1, 1), code(2, 1), code(2, 1)], off: vec![0, 1, 2], min: vec![5.0, 6.0], ..Default::default() };
     let one = FareZones { st: vec![code(1, 1); 4], off: vec![0, 1], min: vec![5.0], ..Default::default() };
     for (z, paid) in [(two, 1.0), (one, 0.0)] {
-        let d = at(&skims(&graph(&net, &px, z.clone()), &px).r, 0, 3) - at(&skims(&graph(&net, &p0, z), &p0).r, 0, 3);
+        let d = at(&skims(&graph(&net, &px, z.clone()), &px).table_r(), 0, 3) - at(&skims(&graph(&net, &p0, z), &p0).table_r(), 0, 3);
         assert!((d - xf * paid).abs() < 1e-4, "walk: 0 -> 3 adds {d}, want {}", xf * paid);
     }
 }
@@ -656,20 +733,20 @@ fn a_lines_own_multiplier_scales_the_base_by_the_largest_on_the_trip() {
         let plain_g = graph(None, bent);
         let plain = skims(&plain_g, &p);
         let ones = skims(&graph(Some([1.0, 1.0]), bent), &p);
-        assert!(plain.r.iter().zip(&ones.r).all(|(a, b)| a.to_bits() == b.to_bits()), "all 1 is no change");
+        assert!(plain.table_r().iter().zip(&ones.table_r()).all(|(a, b)| a.to_bits() == b.to_bits()), "all 1 is no change");
         let g = graph(Some([1.5, 2.0]), bent);
         let sk = skims(&g, &p);
         for (i, j, m) in [(0, 3, 2.0), (0, 1, 1.5), (1, 3, 2.0), (3, 0, 2.0), (1, 0, 1.5)] {
-            let d = at(&sk.r, i, j) - at(&plain.r, i, j);
+            let d = at(&sk.table_r(), i, j) - at(&plain.table_r(), i, j);
             assert!((d - base * (m - 1.0)).abs() < 1e-4, "bent {bent}: {i} -> {j} adds {d}, want {}", base * (m - 1.0));
         }
         // the largest, not the sum: the feeder at 3 and the line at 0.5 pays 3 bases
         let sk3 = skims(&graph(Some([3.0, 0.5]), bent), &p);
-        assert!((at(&sk3.r, 0, 3) - at(&plain.r, 0, 3) - base * 2.0).abs() < 1e-4);
+        assert!((at(&sk3.table_r(), 0, 3) - at(&plain.table_r(), 0, 3) - base * 2.0).abs() < 1e-4);
         // a free feeder alone costs less than nothing past its wait and ride
         let free = skims(&graph(Some([0.0, 1.0]), bent), &p);
-        assert!((at(&free.r, 0, 1) - at(&plain.r, 0, 1) + base).abs() < 1e-4);
-        assert!((at(&free.r, 0, 3) - at(&plain.r, 0, 3)).abs() < 1e-4, "the line at 1 sets the trip's");
+        assert!((at(&free.table_r(), 0, 1) - at(&plain.table_r(), 0, 1) + base).abs() < 1e-4);
+        assert!((at(&free.table_r(), 0, 3) - at(&plain.table_r(), 0, 3)).abs() < 1e-4, "the line at 1 sets the trip's");
 
         let mut od = vec![0.0f32; 16];
         od[3] = 10.0; // 0 -> 3
@@ -700,7 +777,7 @@ fn a_lines_own_multiplier_scales_the_base_by_the_largest_on_the_trip() {
     g.rn_km = vec![1.0; g.rn_line.len()].into();
     let sk = skims(&g, &p);
     let want = base * ((3.0 + 2.0 * 1.5) / 3.0 - 1.0);
-    assert!((at(&sk.r, 0, 2) - at(&plain.r, 0, 2) - want).abs() < 1e-4, "{} against {want}", at(&sk.r, 0, 2) - at(&plain.r, 0, 2));
+    assert!((at(&sk.table_r(), 0, 2) - at(&plain.table_r(), 0, 2) - want).abs() < 1e-4, "{} against {want}", at(&sk.table_r(), 0, 2) - at(&plain.table_r(), 0, 2));
 
     // T-6525: symmetric mean fare rule — each stretch takes the mean of its two stops' multiples and
     // the base takes the mean of the first and last stops' multiples (`base_pair`), so both directions
@@ -734,7 +811,7 @@ fn a_lines_own_multiplier_scales_the_base_by_the_largest_on_the_trip() {
         g_eq.st_base_at = vec![1.0; g0.n_st].into();
         g_eq.base_min = base;
         let sk_eq = skims(&g_eq, &p);
-        assert!(sk0.r.iter().zip(&sk_eq.r).all(|(a, b)| a.to_bits() == b.to_bits()), "bent {bent}: all-1 st_base_at is bit-identical");
+        assert!(sk0.table_r().iter().zip(&sk_eq.table_r()).all(|(a, b)| a.to_bits() == b.to_bits()), "bent {bent}: all-1 st_base_at is bit-identical");
         let mut od_eq = vec![0.0f32; 16];
         od_eq[3] = 1.0;
         od_eq[12] = 1.0;
@@ -763,8 +840,8 @@ fn a_lines_own_multiplier_scales_the_base_by_the_largest_on_the_trip() {
         let extra_45 = if bent { g.fare_curve.extra(45.0) } else { 0.0 };
         let fare_both = base * 1.5 + rate * km_w + extra_45 * (km_w / 45.0);
         let base_fare_plain = base + rate * 45.0 + extra_45;
-        assert!(((at(&sk.r, 0, 3) - at(&sk0.r, 0, 3)) - (fare_both - base_fare_plain)).abs() < 1e-3, "bent {bent}: 0->3 fare mismatch");
-        assert!(((at(&sk.r, 3, 0) - at(&sk0.r, 3, 0)) - (fare_both - base_fare_plain)).abs() < 1e-3, "bent {bent}: 3->0 fare mismatch");
+        assert!(((at(&sk.table_r(), 0, 3) - at(&sk0.table_r(), 0, 3)) - (fare_both - base_fare_plain)).abs() < 1e-3, "bent {bent}: 0->3 fare mismatch");
+        assert!(((at(&sk.table_r(), 3, 0) - at(&sk0.table_r(), 3, 0)) - (fare_both - base_fare_plain)).abs() < 1e-3, "bent {bent}: 3->0 fare mismatch");
         let income = base * (1.5 + 1.5)
             + l.seg.iter().zip(&g.rn_fare).map(|(&s, &f)| s * f).sum::<f32>()
             + l.rn_fare_x.iter().sum::<f32>();
@@ -803,8 +880,8 @@ fn a_lines_own_multiplier_scales_the_base_by_the_largest_on_the_trip() {
         let weighed = (base + rate * 36.95 + extra) * mean_m;
         let plain_f = base + rate * 36.95 + extra;
         // Both directions weigh identically and match the mean fare
-        assert!(((at(&sk.r, 0, 1) - at(&sk0.r, 0, 1)) - (weighed - plain_f)).abs() < 1e-2, "bent {bent}: 0->1 weighed mismatch");
-        assert!((at(&sk.r, 0, 1) - at(&sk.r, 1, 0)).abs() < 1e-4, "bent {bent}: 0->1 ({}) != 1->0 ({})", at(&sk.r, 0, 1), at(&sk.r, 1, 0));
+        assert!(((at(&sk.table_r(), 0, 1) - at(&sk0.table_r(), 0, 1)) - (weighed - plain_f)).abs() < 1e-2, "bent {bent}: 0->1 weighed mismatch");
+        assert!((at(&sk.table_r(), 0, 1) - at(&sk.table_r(), 1, 0)).abs() < 1e-4, "bent {bent}: 0->1 ({}) != 1->0 ({})", at(&sk.table_r(), 0, 1), at(&sk.table_r(), 1, 0));
         let mut od = vec![0.0f32; 16];
         od[1] = 1.0; // 0 -> 1
         od[4] = 1.0; // 1 -> 0
@@ -822,13 +899,13 @@ fn a_lines_own_multiplier_scales_the_base_by_the_largest_on_the_trip() {
     let fones = vec![1.0; fg0.rn_ride.len()];
     set_crowding(&mut fg0, &fones);
     let fsk0 = skims(&fg0, &p);
-    let fc0 = FanCosts::new(&fg0, &p, &fsk0, &[true, false], |_| true).unwrap();
+    let fc0 = FanCosts::new(&fg0, &p, &fsk0, &[LineKind::Ferry, LineKind::Train], &Places::all(4), |_| true).unwrap();
     let mut fg = build_graph(&ferry_net, &p);
     fg.st_base_at = vec![19.9, 1.0, 1.0, 1.0].into();
     fg.base_min = base;
     set_crowding(&mut fg, &fones);
     let fsk = skims(&fg, &p);
-    let fc = FanCosts::new(&fg, &p, &fsk, &[true, false], |_| true).unwrap();
+    let fc = FanCosts::new(&fg, &p, &fsk, &[LineKind::Ferry, LineKind::Train], &Places::all(4), |_| true).unwrap();
     let want_delta = base * (0.5 * (19.9 + 1.0) - 1.0);
     for (a, b) in [(0usize, 1usize), (0, 2), (2, 0)] {
         assert_ne!(fc.via[a * 4 + b], NO_FAN, "ferry fan should use ferry for {a}->{b}");
@@ -849,13 +926,19 @@ fn a_circle_rides_the_short_way_through_its_first_stop() {
         let ride: Vec<f32> = (0..7).map(|k| if k < 6 { 2.0 } else if wrap { 0.5 } else { 0.0 }).collect();
         let back: Vec<f32> = (0..7).map(|k| if k > 0 { 2.0 } else if wrap { 0.5 } else { 0.0 }).collect();
         Network {
+            plane: Default::default(),
             st_x: st.iter().map(|s| s.0).collect(), st_y: st.iter().map(|s| s.1).collect(),
             line_name: vec![String::new()], line_off: vec![0, 7], line_stops: stops.to_vec(),
             hop_min: ride, hop_back: back, line_speed_kmh: vec![0.0],
             line_headway_min: vec![[5.0; network::PERIODS]], line_seats: vec![100.0], line_rated: vec![], line_crush: vec![200.0],
-            st_group: vec![], stop_x: vec![], stop_y: vec![], line_on: if wrap { vec![[0, 1]] } else { vec![] }, span: vec![], gap_f: vec![], rn_island: vec![], st_ups: vec![], st_passage: vec![], st_apart: vec![], catches: vec![], st_bus: vec![], st_tram: vec![], back_stops: vec![], line_pier: vec![], stop_street: vec![], bus_walks: None,
+            st_group: vec![], stop_x: vec![], stop_y: vec![], line_on: if wrap { vec![[0, 1]] } else { vec![] }, span: vec![], gap_f: vec![], rn_island: vec![], st_ups: vec![], st_passage: vec![], st_apart: vec![], catches: vec![], st_bus: vec![], st_tram: vec![], back_stops: vec![], line_kind: vec![], stop_street: vec![], bus_walks: None,
         }
     };
+    let mut discount = service_graph(&ring(true), &p, true, None);
+    let km = [1., 1., 1., 1., 1., 1., 0.].repeat(2);
+    crate::demand::api::FareInputs { per_stop: -100., per_km: p.fare_w, km, ..Default::default() }.put(&mut discount, &p);
+    set_crowding(&mut discount, &[1.; 14]);
+    let discounted = skims(&discount, &p);
     let g = build_graph(&ring(true), &p);
     let s = g.n_st;
     assert_eq!(g.n - s, 14, "two route nodes a stop a direction, as for any line");
@@ -865,8 +948,8 @@ fn a_circle_rides_the_short_way_through_its_first_stop() {
     // round when its train comes first (8)
     let (short, long_share) = first(2.0 + 0.5 + 2.0, 3.5, 5.0);
     let alone = 2.5 + 2.0 + 0.5 + 2.0;
-    assert!((sk.r[5 * s + 1] - short).abs() < 1e-4, "{} against {short}", sk.r[5 * s + 1]);
-    assert!((sk.r[1 * s + 5] - short).abs() < 1e-4, "the other way: {}", sk.r[1 * s + 5]);
+    assert!((sk.table_r()[5 * s + 1] - short).abs() < 1e-4, "{} against {short}", sk.table_r()[5 * s + 1]);
+    assert!((sk.table_r()[1 * s + 5] - short).abs() < 1e-4, "the other way: {}", sk.table_r()[1 * s + 5]);
     let mut od = vec![0.0; s * s];
     od[5 * s + 1] = 100.0;
     od[1 * s + 5] = 40.0;
@@ -874,6 +957,19 @@ fn a_circle_rides_the_short_way_through_its_first_stop() {
     // route nodes: run 0 = 0..7 (stations 0,1,2,3,4,5,0), run 1 = 7..14 (0,5,4,3,2,1,0)
     let near = |a: f32, b: f32| (a - b).abs() < 1e-3;
     let k = 1.0 - long_share;
+    let rides = assign(&discount, &discounted, &od);
+    assert!(near(rides.seg[6], 100. * k) && near(rides.seg[13], 40. * k));
+    assert!(near(discounted.cost(5, 1), short + p.fare_w));
+    for from in [1, 5] {
+        assert!(near(discounted.cost(from, 0), sk.cost(from, 0) + p.fare_w));
+        let routes = crate::demand::trip::routes(&discount, &discounted, &p, from, 0, 0.01);
+        assert_eq!(routes[0].1[0].stops, 1);
+        assert!(near(routes[0].1[0].fare, p.fare_w));
+    }
+    let ports = Places::of(&[true; 6]);
+    let fans = FanCosts::new(&discount, &p, &discounted, &[LineKind::Ferry], &ports, |_| true).expect("ferry loop");
+    assert_eq!(fans.ride[5 * 6], (5, 6));
+    assert_eq!(fans.stop_fare[5 * 6], 0.);
     assert!(near(loads.seg[6], 100.0 * k), "riders stay aboard through 0 on run 0: {}", loads.seg[6]);
     assert!(near(loads.seg[13], 40.0 * k), "and on run 1");
     assert!(near(loads.rn_board.iter().sum::<f32>(), 140.0), "one boarding each");
@@ -885,22 +981,22 @@ fn a_circle_rides_the_short_way_through_its_first_stop() {
     // from boarding) and a change at 0 onto the line out to 1 (2, 2 + 2.5, 2: T-1268)
     let plain = skims(&build_graph(&ring(false), &p), &p);
     let want = first(8.0, 0.5, 5.0).0;
-    assert!((plain.r[5 * s + 1] - want).abs() < 1e-4, "{} against {want}", plain.r[5 * s + 1]);
+    assert!((plain.table_r()[5 * s + 1] - want).abs() < 1e-4, "{} against {want}", plain.table_r()[5 * s + 1]);
     // T-2981: run one way, run 1 has no train due anywhere (`track::span`), so 1 to 5 rides round the
     // long way on run 0, four stops; 5 to 1 is the short way as before
     let mut one = ring(true);
     one.span = (0..network::PERIODS).flat_map(|_| (0..14).map(|r| if r < 7 { 1.0 } else { 0.0 })).collect();
     let g1 = build_graph(&one, &p);
     let sk1 = skims(&g1, &p);
-    assert!((sk1.r[5 * s + 1] - alone).abs() < 1e-4, "{}", sk1.r[5 * s + 1]);
+    assert!((sk1.table_r()[5 * s + 1] - alone).abs() < 1e-4, "{}", sk1.table_r()[5 * s + 1]);
     let long = 2.5 + 4.0 * 2.0;
-    assert!((sk1.r[1 * s + 5] - long).abs() < 1e-4, "{} against {long}", sk1.r[1 * s + 5]);
+    assert!((sk1.table_r()[1 * s + 5] - long).abs() < 1e-4, "{} against {long}", sk1.table_r()[1 * s + 5]);
     let loads = assign(&g1, &sk1, &od);
     assert_eq!(loads.rn_board[7..].iter().sum::<f32>(), 0.0, "nobody boards run 1");
     assert_eq!((loads.rn_board[1], loads.rn_alight[5]), (40.0, 40.0));
 }
 
-/// T-6632 (docs/demand-kernel.md "Access and station-to-station times"): an open line whose trains
+/// docs/demand-runtime.md "Station search". An open line whose trains
 /// carry on at an end (split into two one-way lines as `packService` does for an asymmetric exact
 /// line: A 0-1-2 carrying on into A:back 2-4-0): a trip from 1 to 4 rides through 2 with no change
 /// and one boarding; with the continuation off it changes at 2.
@@ -912,6 +1008,7 @@ fn split_line_rides_through_carry_on_end() {
         let st = [(0.0, 0.0), (2000.0, 0.0), (4000.0, 0.0), (0.0, 4000.0), (2000.0, 2000.0)];
         // line 0 (A): 0-1-2; line 1 (A:back): 2-4-0. Run 1 of each disabled via span = -1.
         let mut net = Network {
+            plane: Default::default(),
             st_x: st.iter().map(|s| s.0).collect(), st_y: st.iter().map(|s| s.1).collect(),
             line_name: vec![String::new(); 2], line_off: vec![0, 3, 6], line_stops: vec![0, 1, 2, 2, 4, 0],
             hop_min: vec![2.0, 2.0, if carry { 0.5 } else { 0.0 }, 2.0, 2.0, if carry { 0.5 } else { 0.0 }],
@@ -921,7 +1018,7 @@ fn split_line_rides_through_carry_on_end() {
             st_group: vec![], stop_x: vec![], stop_y: vec![],
             line_on: if carry { vec![[2, NONE], [0, NONE]] } else { vec![] },
             span: vec![], gap_f: vec![], rn_island: vec![], st_ups: vec![], st_passage: vec![], st_apart: vec![],
-            catches: vec![], st_bus: vec![], st_tram: vec![], back_stops: vec![], line_pier: vec![], stop_street: vec![], bus_walks: None,
+            catches: vec![], st_bus: vec![], st_tram: vec![], back_stops: vec![], line_kind: vec![], stop_street: vec![], bus_walks: None,
         };
         // route nodes: line 0 run 0 = 0..3, run 1 = 3..6; line 1 run 0 = 6..9, run 1 = 9..12
         net.span = (0..network::PERIODS).flat_map(|_| (0..12).map(|r| if r < 3 || (6..9).contains(&r) { 1.0 } else { -1.0 })).collect();
@@ -930,9 +1027,12 @@ fn split_line_rides_through_carry_on_end() {
     let g = build_graph(&make(true), &p);
     let s = g.n_st;
     let sk = skims(&g, &p);
+    let mut priced = service_graph(&make(true), &p, true, None);
+    priced.fare_curve.per_stop = 1.0;
+    assert!((skims(&priced, &p).table_r()[s + 4] - sk.table_r()[s + 4] - 1.0).abs() < 1e-4);
     // 1 to 4: wait 2.5, ride 1->2 (2.0), stand at 2 (0.5), ride 2->4 (2.0) = 7.0
     let through = 2.5 + 2.0 + 0.5 + 2.0;
-    assert!((sk.r[1 * s + 4] - through).abs() < 1e-4, "{} against {through}", sk.r[1 * s + 4]);
+    assert!((sk.table_r()[1 * s + 4] - through).abs() < 1e-4, "{} against {through}", sk.table_r()[1 * s + 4]);
     let mut od = vec![0.0; s * s];
     od[1 * s + 4] = 100.0;
     let loads = assign(&g, &sk, &od);
@@ -944,21 +1044,22 @@ fn split_line_rides_through_carry_on_end() {
     let g0 = build_graph(&make(false), &p);
     let sk0 = skims(&g0, &p);
     let change = 2.5 + 2.0 + 2.0 + 2.5 + 2.0;
-    assert!((sk0.r[1 * s + 4] - change).abs() < 1e-4, "{} against {change}", sk0.r[1 * s + 4]);
+    assert!((sk0.table_r()[1 * s + 4] - change).abs() < 1e-4, "{} against {change}", sk0.table_r()[1 * s + 4]);
 }
 
-/// T-6632 (docs/demand-kernel.md "Access and station-to-station times"): a plain open line 0-1-2
+/// docs/demand-runtime.md "Station search". A plain open line 0-1-2
 /// whose run 0 carries on into its own run 1 (one-ended carry-on): nobody boards at run 0's last
 /// node, and run 1's end at 0 still lets everyone off.
 #[test]
 fn one_ended_carry_on_rides_into_way_back() {
     let p = common_test_params();
     let net = Network {
+        plane: Default::default(),
         st_x: vec![0.0, 2000.0, 4000.0], st_y: vec![0.0; 3],
         line_name: vec![String::new()], line_off: vec![0, 3], line_stops: vec![0, 1, 2],
         hop_min: vec![2.0, 2.0, 0.5], hop_back: vec![0.0, 2.0, 2.0], line_speed_kmh: vec![0.0],
         line_headway_min: vec![[5.0; network::PERIODS]], line_seats: vec![100.0], line_rated: vec![], line_crush: vec![200.0],
-        st_group: vec![], stop_x: vec![], stop_y: vec![], line_on: vec![[1, NONE]], span: vec![], gap_f: vec![], rn_island: vec![], st_ups: vec![], st_passage: vec![], st_apart: vec![], catches: vec![], st_bus: vec![], st_tram: vec![], back_stops: vec![], line_pier: vec![], stop_street: vec![], bus_walks: None,
+        st_group: vec![], stop_x: vec![], stop_y: vec![], line_on: vec![[1, NONE]], span: vec![], gap_f: vec![], rn_island: vec![], st_ups: vec![], st_passage: vec![], st_apart: vec![], catches: vec![], st_bus: vec![], st_tram: vec![], back_stops: vec![], line_kind: vec![], stop_street: vec![], bus_walks: None,
     };
     let g = build_graph(&net, &p);
     let s = g.n_st;
@@ -984,11 +1085,12 @@ fn one_ended_carry_on_rides_into_way_back() {
 fn a_passed_stop_boards_and_alights_nobody() {
     let p = common_test_params();
     let mut net = Network {
+        plane: Default::default(),
         st_x: vec![0.0, 3000.0, 6000.0], st_y: vec![0.0; 3],
         line_name: vec![String::new()], line_off: vec![0, 3], line_stops: vec![0, 1, 2],
         hop_min: vec![2.0, 2.0, 0.0], hop_back: vec![0.0, 1.5, 1.5], line_speed_kmh: vec![0.0],
         line_headway_min: vec![[5.0; network::PERIODS]], line_seats: vec![100.0], line_rated: vec![], line_crush: vec![200.0],
-        st_group: vec![], stop_x: vec![], stop_y: vec![], line_on: vec![], span: vec![], gap_f: vec![], rn_island: vec![], st_ups: vec![], st_passage: vec![], st_apart: vec![], catches: vec![], st_bus: vec![], st_tram: vec![], back_stops: vec![], line_pier: vec![], stop_street: vec![], bus_walks: None,
+        st_group: vec![], stop_x: vec![], stop_y: vec![], line_on: vec![], span: vec![], gap_f: vec![], rn_island: vec![], st_ups: vec![], st_passage: vec![], st_apart: vec![], catches: vec![], st_bus: vec![], st_tram: vec![], back_stops: vec![], line_kind: vec![], stop_street: vec![], bus_walks: None,
     };
     // route nodes: run 0 = 0..3 (stations 0, 1, 2), run 1 = 3..6 (2, 1, 0)
     net.span = (0..network::PERIODS).flat_map(|_| (0..6).map(|r| if r == 4 { -1.0 } else { 1.0 })).collect();
@@ -1001,9 +1103,9 @@ fn a_passed_stop_boards_and_alights_nobody() {
     od[2 * s] = 30.0;
     let loads = assign(&g, &sk, &od);
     assert_eq!((loads.rn_board[4], loads.rn_alight[4]), (0.0, 0.0), "nobody at the passed stop");
-    assert!((sk.r[2 * s] - (2.5 + 3.0)).abs() < 1e-4, "2 to 0 rides through: {}", sk.r[2 * s]);
-    assert!(!(sk.r[2 * s + 1] < 1e3) && !(sk.r[s] < 1e3), "no ride 2 to 1 or 1 to 0: {} {}", sk.r[2 * s + 1], sk.r[s]);
-    assert!((sk.r[1] - (2.5 + 2.0)).abs() < 1e-4, "0 to 1 eastbound: {}", sk.r[1]);
+    assert!((sk.table_r()[2 * s] - (2.5 + 3.0)).abs() < 1e-4, "2 to 0 rides through: {}", sk.table_r()[2 * s]);
+    assert!(!(sk.table_r()[2 * s + 1] < 1e3) && !(sk.table_r()[s] < 1e3), "no ride 2 to 1 or 1 to 0: {} {}", sk.table_r()[2 * s + 1], sk.table_r()[s]);
+    assert!((sk.table_r()[1] - (2.5 + 2.0)).abs() < 1e-4, "0 to 1 eastbound: {}", sk.table_r()[1]);
     assert!((loads.seg[4] - 30.0).abs() < 1e-3, "the westbound riders stay aboard through 1: {:?}", loads.seg);
     assert_eq!(loads.rn_alight[5], 30.0);
 }
@@ -1012,11 +1114,12 @@ fn a_passed_stop_boards_and_alights_nobody() {
 /// getting off only (`SPAN_NO_BOARD`) on both runs, and station 3 200 m from 1 on no line, a walk away.
 fn only_net(at_1: f32) -> Network {
     let mut net = Network {
+        plane: Default::default(),
         st_x: vec![0.0, 3000.0, 6000.0, 3200.0], st_y: vec![0.0; 4],
         line_name: vec![String::new()], line_off: vec![0, 3], line_stops: vec![0, 1, 2],
         hop_min: vec![2.0, 2.0, 0.0], hop_back: vec![0.0, 2.0, 2.0], line_speed_kmh: vec![0.0],
         line_headway_min: vec![[5.0; network::PERIODS]], line_seats: vec![100.0], line_rated: vec![], line_crush: vec![200.0],
-        st_group: vec![], stop_x: vec![], stop_y: vec![], line_on: vec![], span: vec![], gap_f: vec![], rn_island: vec![], st_ups: vec![], st_passage: vec![], st_apart: vec![], catches: vec![], st_bus: vec![], st_tram: vec![], back_stops: vec![], line_pier: vec![], stop_street: vec![], bus_walks: None,
+        st_group: vec![], stop_x: vec![], stop_y: vec![], line_on: vec![], span: vec![], gap_f: vec![], rn_island: vec![], st_ups: vec![], st_passage: vec![], st_apart: vec![], catches: vec![], st_bus: vec![], st_tram: vec![], back_stops: vec![], line_kind: vec![], stop_street: vec![], bus_walks: None,
     };
     // route nodes: run 0 = 0..3 (stations 0, 1, 2), run 1 = 3..6 (2, 1, 0); stop 1 is 1 and 4
     net.span = (0..network::PERIODS).flat_map(|_| (0..6).map(move |r| if r == 1 || r == 4 { at_1 } else { 1.0 })).collect();
@@ -1032,9 +1135,9 @@ fn a_boarding_only_stop_lets_nobody_off() {
     let g = build_graph(&net, &p);
     let s = g.n_st;
     let sk = skims(&g, &p);
-    let none = |a: usize, b: usize| !(sk.r[a * s + b] < 1e3);
-    assert!(none(0, 1) && none(2, 1) && none(0, 3) && none(2, 3), "nothing gets off at 1: {:?}", sk.r);
-    assert!((sk.r[s + 2] - (2.5 + 2.0)).abs() < 1e-4 && (sk.r[s] - (2.5 + 2.0)).abs() < 1e-4, "1 to 2 and 1 to 0 ride");
+    let none = |a: usize, b: usize| !(sk.table_r()[a * s + b] < 1e3);
+    assert!(none(0, 1) && none(2, 1) && none(0, 3) && none(2, 3), "nothing gets off at 1: {:?}", sk.table_r());
+    assert!((sk.table_r()[s + 2] - (2.5 + 2.0)).abs() < 1e-4 && (sk.table_r()[s] - (2.5 + 2.0)).abs() < 1e-4, "1 to 2 and 1 to 0 ride");
     let mut od = vec![0.0; s * s];
     (od[1], od[2 * s + 1], od[3], od[s + 2], od[s]) = (10.0, 15.0, 5.0, 20.0, 30.0);
     let loads = assign(&g, &sk, &od);
@@ -1051,8 +1154,8 @@ fn a_getting_off_only_stop_boards_nobody() {
     let g = build_graph(&net, &p);
     let s = g.n_st;
     let sk = skims(&g, &p);
-    assert!(!(sk.r[s + 2] < 1e3) && !(sk.r[s] < 1e3) && !(sk.r[3 * s + 2] < 1e3), "nothing boards at 1: {:?}", sk.r);
-    assert!((sk.r[1] - (2.5 + 2.0)).abs() < 1e-4 && (sk.r[2 * s + 1] - (2.5 + 2.0)).abs() < 1e-4, "0 to 1 and 2 to 1 ride");
+    assert!(!(sk.table_r()[s + 2] < 1e3) && !(sk.table_r()[s] < 1e3) && !(sk.table_r()[3 * s + 2] < 1e3), "nothing boards at 1: {:?}", sk.table_r());
+    assert!((sk.table_r()[1] - (2.5 + 2.0)).abs() < 1e-4 && (sk.table_r()[2 * s + 1] - (2.5 + 2.0)).abs() < 1e-4, "0 to 1 and 2 to 1 ride");
     let mut od = vec![0.0; s * s];
     (od[1], od[2 * s + 1], od[s + 2], od[s], od[2]) = (10.0, 15.0, 20.0, 30.0, 7.0);
     let loads = assign(&g, &sk, &od);
@@ -1263,7 +1366,7 @@ fn walk_constant_is_in_minutes_and_the_walk_cost_is_flat() {
     assert!((p.asc_walk() - 1.0).abs() < 1e-6);
     // 1 km straight is 1.3 km at 6 km/h: 13 minutes, and 2 km twice that
     let (a, b) = (p.walk_trip_cost(1.0), p.walk_trip_cost(2.0));
-    assert!((a - 13.0 * p.walk_trip_w).abs() < 1e-3 && (b - 2.0 * a).abs() < 1e-3);
+    assert!((a - 13.0 * 1.5).abs() < 1e-3 && (b - 2.0 * a).abs() < 1e-3);
     assert_eq!(p.walk_trip_cost(WALK_REACH_KM + 0.1), NO_WALK);
 }
 
@@ -1276,7 +1379,7 @@ fn common_lines_pool_wait_and_split_by_first_arrival() {
     let net = platform_apart(common_test_net(&[&[0, 1], &[0, 1]], &[6.0, 12.0], &[2.0, 2.0]), 1, 1);
     let g = build_graph(&net, &p);
     let sk = skims(&g, &p);
-    assert!((sk.r[1] - (2.0 + 5.0 - 3.75 + 125.0 / 150.0)).abs() < 1e-4, "{}", sk.r[1]);
+    assert!((sk.table_r()[1] - (2.0 + 5.0 - 3.75 + 125.0 / 150.0)).abs() < 1e-4, "{}", sk.table_r()[1]);
     let mut od = vec![0.0; 16]; od[1] = 90.0; od[4] = 30.0;
     let loads = assign(&g, &sk, &od);
     assert!((loads.seg[0] - 22.5).abs() < 1e-3);
@@ -1291,7 +1394,7 @@ fn common_lines_pool_wait_and_split_by_first_arrival() {
     // of each other (on one platform, a quarter: T-4050); one 12-tph line half its own.
     let one = skims(&build_graph(&common_test_net(&[&[0, 1]], &[12.0], &[2.0]), &p), &p);
     let two = skims(&build_graph(&platform_apart(common_test_net(&[&[0, 1], &[0, 1]], &[6.0, 6.0], &[2.0, 2.0]), 1, 1), &p), &p);
-    assert!((one.r[1] - 4.5).abs() < 1e-5 && (two.r[1] - (2.0 + 10.0 / 3.0)).abs() < 1e-4, "{} {}", one.r[1], two.r[1]);
+    assert!((one.table_r()[1] - 4.5).abs() < 1e-5 && (two.table_r()[1] - (2.0 + 10.0 / 3.0)).abs() < 1e-4, "{} {}", one.table_r()[1], two.table_r()[1]);
 }
 
 /// T-4050: lines leaving one platform for one platform at the next stop are one evenly spaced
@@ -1306,8 +1409,8 @@ fn lines_on_one_track_and_stops_are_evenly_spaced() {
     let g = build_graph(&net, &p);
     assert_eq!(g.rn_even.iter().filter(|&&c| c != NONE).count(), 4, "the trunk hops both ways, nothing else: {:?}", g.rn_even);
     let sk = skims(&g, &p);
-    assert!((sk.r[1] - 4.5).abs() < 1e-5, "trunk: half of a 5 minute combined headway, {}", sk.r[1]);
-    assert!((sk.r[2] - (4.0 + 5.0)).abs() < 1e-4, "branch: its own line's ride and half headway, {}", sk.r[2]);
+    assert!((sk.table_r()[1] - 4.5).abs() < 1e-5, "trunk: half of a 5 minute combined headway, {}", sk.table_r()[1]);
+    assert!((sk.table_r()[2] - (4.0 + 5.0)).abs() < 1e-4, "branch: its own line's ride and half headway, {}", sk.table_r()[2]);
     let mut od = vec![0.0; 16];
     od[1] = 90.0;
     od[2] = 100.0;
@@ -1317,11 +1420,11 @@ fn lines_on_one_track_and_stops_are_evenly_spaced() {
     // a branch every 60 minutes beside one every 4: its riders wait for it at their own station, from
     // the last trunk station too (not riding the other back a stop to catch it there)
     let sk = skims(&build_graph(&common_test_net(&[&[0, 1, 2], &[0, 1, 3]], &[15.0, 1.0], &[2.0, 2.0]), &p), &p);
-    assert!((sk.r[3] - (4.0 + 30.0)).abs() < 1e-4 && (sk.r[7] - (2.0 + 30.0)).abs() < 1e-4, "{} {}", sk.r[3], sk.r[7]);
+    assert!((sk.table_r()[3] - (4.0 + 30.0)).abs() < 1e-4 && (sk.table_r()[7] - (2.0 + 30.0)).abs() < 1e-4, "{} {}", sk.table_r()[3], sk.table_r()[7]);
     // unequal: every 10 and every 5, 18 an hour, riders a third and two thirds
     let g = build_graph(&common_test_net(&[&[0, 1], &[0, 1]], &[6.0, 12.0], &[2.0, 2.0]), &p);
     let sk = skims(&g, &p);
-    assert!((sk.r[1] - (2.0 + 30.0 / 18.0)).abs() < 1e-5, "{}", sk.r[1]);
+    assert!((sk.table_r()[1] - (2.0 + 30.0 / 18.0)).abs() < 1e-5, "{}", sk.table_r()[1]);
     let mut od = vec![0.0; 16];
     od[1] = 90.0;
     let loads = assign(&g, &sk, &od);
@@ -1336,7 +1439,7 @@ fn lines_on_one_track_and_stops_are_evenly_spaced() {
         let ones = vec![1.0; g.rn_ride.len()];
         set_crowding(&mut g, &ones);
         let sk = skims(&g, &p);
-        let r = sk.r[1];
+        let r = sk.table_r()[1];
         assert!((r - want).abs() < 1e-4, "dearer by {extra}: {r} against {want}");
         let mut od = vec![0.0; 16];
         od[1] = 100.0;
@@ -1345,12 +1448,13 @@ fn lines_on_one_track_and_stops_are_evenly_spaced() {
     }
     // the 4 and the 6: an express to 2 as fast as the local through 1, both every 10 minutes
     let six = skims(&build_graph(&common_test_net(&[&[0, 1, 2], &[0, 2]], &[6.0, 6.0], &[2.0, 4.0]), &p), &p);
-    assert!((six.r[2] - (4.0 + 10.0 / 3.0)).abs() < 1e-4, "{}", six.r[2]);
+    assert!((six.table_r()[2] - (4.0 + 10.0 / 3.0)).abs() < 1e-4, "{}", six.table_r()[2]);
     // the same stops at platforms of their own, and a bus on the train's stops
     let mut own = common_test_net(&[&[0, 1], &[0, 1]], &[6.0, 6.0], &[2.0, 2.0]);
     (own.stop_x, own.stop_y) = (vec![0.0, 2000.0, 8.0, 2008.0], vec![0.0; 4]);
     assert!(build_graph(&own, &p).rn_even.is_empty());
     let mut bus = common_test_net(&[&[0, 1], &[0, 1]], &[6.0, 6.0], &[2.0, 2.0]);
+    bus.line_kind = vec![LineKind::Train, LineKind::Bus];
     bus.line_crush[1] = network::BUS_CARS * crate::demand::api::CRUSH_PER_CAR;
     assert!(build_graph(&bus, &p).rn_even.is_empty());
 }
@@ -1371,11 +1475,11 @@ fn a_shared_stretch_waits_by_its_real_gaps() {
     let g1 = build_graph(&with(1.0), &p);
     assert!(g1.rn_gap.is_empty());
     let r1 = skims(&g1, &p);
-    assert!(r1.r.iter().zip(base.r.iter()).all(|(a, b)| a.to_bits() == b.to_bits()));
+    assert!(r1.table_r().iter().zip(base.table_r().iter()).all(|(a, b)| a.to_bits() == b.to_bits()));
     let g = build_graph(&with(1.36), &p);
     let sk = skims(&g, &p);
-    assert!((sk.r[1] - (2.0 + 3.4)).abs() < 1e-4, "trunk: {}", sk.r[1]);
-    assert!((sk.r[2] - (4.0 + 5.0)).abs() < 1e-4, "branch: {}", sk.r[2]);
+    assert!((sk.table_r()[1] - (2.0 + 3.4)).abs() < 1e-4, "trunk: {}", sk.table_r()[1]);
+    assert!((sk.table_r()[2] - (4.0 + 5.0)).abs() < 1e-4, "branch: {}", sk.table_r()[2]);
     let mut od = vec![0.0; 16];
     od[1] = 90.0;
     let loads = assign(&g, &sk, &od);
@@ -1404,7 +1508,7 @@ fn a_dearer_line_on_one_track_fades_out() {
             let mut od = vec![0.0; 16];
             od[1] = 100.0;
             let b = assign(&g, &sk, &od).rn_board;
-            let (r, share) = (sk.r[1], b[4] / 100.0);
+            let (r, share) = (sk.table_r()[1], b[4] / 100.0);
             let cliff = (2.0 + full * extra + both / 2.0).min(2.0 + h0 / 2.0);
             assert!(r <= cliff + 1e-4, "{tph:?} dearer by {extra}: {r} over {cliff}");
             assert!((b[0] + b[4] - 100.0).abs() < 1e-3, "{tph:?} dearer by {extra}: {b:?}");
@@ -1464,7 +1568,7 @@ fn an_evenly_spaced_service_does_not_depend_on_line_order() {
         for (k, &i) in order.iter().enumerate() {
             by_line[i] = b[4 * k];
         }
-        (sk.r[1], by_line)
+        (sk.table_r()[1], by_line)
     };
     let (r0, b0) = run([0, 1, 2]);
     let (r1, b1) = run([2, 0, 1]);
@@ -1484,12 +1588,12 @@ fn a_waiting_room_shortens_perceived_waits_and_a_park_and_ride_rides() {
     let p = common_test_params();
     let mut net = common_test_net(&[&[0, 1, 2], &[1, 3]], &[6.0, 6.0], &[2.0, 2.0]);
     let plain = skims(&build_graph(&net, &p), &p);
-    assert!((plain.r[1] - 7.0).abs() < 1e-5);
+    assert!((plain.table_r()[1] - 7.0).abs() < 1e-5);
     net.st_ups = vec![crate::shared::WAITING_ROOM, crate::shared::WAITING_ROOM, 0, 0];
     let room = skims(&build_graph(&net, &p), &p);
-    assert!((room.r[1] - 6.0).abs() < 1e-5, "{}", room.r[1]);
-    assert!((plain.r[3] - room.r[3] - 2.0).abs() < 1e-4, "both 5-minute waits a minute shorter: {} {}", plain.r[3], room.r[3]);
-    assert_eq!(room.r[2 * 4], plain.r[2 * 4], "a wait elsewhere is as it was");
+    assert!((room.table_r()[1] - 6.0).abs() < 1e-5, "{}", room.table_r()[1]);
+    assert!((plain.table_r()[3] - room.table_r()[3] - 2.0).abs() < 1e-4, "both 5-minute waits a minute shorter: {} {}", plain.table_r()[3], room.table_r()[3]);
+    assert_eq!(room.table_r()[2 * 4], plain.table_r()[2 * 4], "a wait elsewhere is as it was");
     assert_eq!(ride_fixed(&p, &net, 0), p.p_ride);
     net.st_ups[2] = crate::shared::PARK_RIDE;
     assert_eq!(ride_fixed(&p, &net, 2), p.p_ride - 10.0);
@@ -1502,18 +1606,27 @@ fn a_waiting_room_shortens_perceived_waits_and_a_park_and_ride_rides() {
 #[test]
 fn an_inter_city_start_waits_the_planned_wait() {
     let p = common_test_params();
-    let entry = |sk: &Skims| sk.entry_r().into_owned();
+    let entry = |sk: &Skims| {
+        let mut r = sk.table_r();
+        for (slot, starts) in sk.entry.iter().enumerate() {
+            let dst = sk.slot.iter().position(|&x| x == slot as u32).unwrap();
+            for &(src, c) in starts.iter() {
+                r[src as usize * sk.s + dst] = c;
+            }
+        }
+        r
+    };
     // hourly: 30 plus the tolerance penalty at the platform, 15 planned
     let mut net = common_test_net(&[&[0, 1]], &[1.0], &[2.0]);
     net.span = vec![0.5; network::PERIODS * 4];
     let sk = skims(&build_graph(&net, &p), &p);
-    assert!((sk.r[1] - (32.0 + 2f32.ln() / p.beta)).abs() < 1e-4, "{}", sk.r[1]);
+    assert!((sk.table_r()[1] - (32.0 + 2f32.ln() / p.beta)).abs() < 1e-4, "{}", sk.table_r()[1]);
     assert!((entry(&sk)[1] - 17.0).abs() < 1e-4, "{}", entry(&sk)[1]);
     // an hourly fast line and an hourly slow one, 18 minutes slower: whichever comes first at the
     // platform (each wait over 60 minutes), and planned (over 30) the slow one less often
     let sk = skims(&build_graph(&common_test_net(&[&[0, 1], &[0, 1]], &[1.0, 1.0], &[2.0, 20.0]), &p), &p);
     let (platform, planned) = (first_two(2.0, 18.0, 60.0).0, first_two(2.0, 18.0, 30.0).0);
-    assert!((sk.r[1] - platform).abs() < 1e-4, "{} against {platform}", sk.r[1]);
+    assert!((sk.table_r()[1] - platform).abs() < 1e-4, "{} against {platform}", sk.table_r()[1]);
     assert!((entry(&sk)[1] - planned).abs() < 1e-4, "{} against {planned}", entry(&sk)[1]);
     // T-4041: and they are loaded so: 100 commuters and 100 inter-city trips from 0 to 1, the slow
     // line (route node 4) taking (60 - 18)^2 / 2 60^2 of the first and (30 - 18)^2 / 2 30^2 of the second
@@ -1531,14 +1644,14 @@ fn an_inter_city_start_waits_the_planned_wait() {
     // every 10 minutes, then a change onto an hourly line: the change waits 30 as before
     let sk = skims(&build_graph(&common_test_net(&[&[0, 1], &[1, 2]], &[6.0, 1.0], &[2.0, 2.0]), &p), &p);
     let s = sk.s;
-    assert!((sk.r[2] - (5.0 + 2.0 + p.transfer_min + 30.0 + 2.0)).abs() < 1e-4, "{}", sk.r[2]);
-    assert_eq!(entry(&sk)[2], sk.r[2]);
+    assert!((sk.table_r()[2] - (5.0 + 2.0 + p.transfer_min + 30.0 + 2.0)).abs() < 1e-4, "{}", sk.table_r()[2]);
+    assert_eq!(entry(&sk)[2], sk.table_r()[2]);
     assert!(sk.entry.iter().flatten().all(|&(src, _)| src != 0), "only starts on the hourly line are cheaper");
     assert!((entry(&sk)[s + 2] - 17.0).abs() < 1e-4);
 }
 
 /// T-7842: two columns in one walk load as two walks of one column each, to the bit, one of them signed (a lean's),
-/// empty towards a station or starting where the other doesn't. docs/demand-kernel.md "Loading and crowding".
+/// empty towards a station or starting where the other doesn't. docs/demand-runtime.md "Loading and crowding".
 #[test]
 fn two_lanes_in_one_walk_equal_two_walks() {
     let p = Params { xfer_walk_m: 2500.0, ..common_test_params() };
@@ -1616,6 +1729,54 @@ fn separated_stations_take_no_walk() {
     assert_eq!(walks(true, false, true), by_passage, "kept apart, then a passage: its walk");
 }
 
+/// docs/demand-market.md "Distances and the regional API"
+/// M102. A change from the platform costs only the part left to walk.
+#[test]
+fn market_walks_on_the_ground() {
+    use crate::shared::frame::{Frame, EARTH_R};
+    let frame = Frame::equirect(0., 40.758);
+    let p = Params { xfer_walk_m: 300., ..common_test_params() };
+    let walk = |lat: f64, east: f32, north: f32, platform: f32, market: bool| {
+        let mut net = common_test_net(&[&[0, 2]], &[6.], &[2.]);
+        let y = frame.from_lonlat(0., lat).1 as f32;
+        let scale = frame.scale_at(lat).0 as f32;
+        net.plane = network::Plane::new(market.then_some(frame));
+        net.st_x = vec![250., 250. + east * scale, 4000., 0.];
+        net.st_y = vec![y, y + north, y, y + 2000.];
+        net.stop_x = vec![250. + platform * scale, 4000.];
+        net.stop_y = vec![y, y];
+        let g = build_graph(&net, &p);
+        let rn = g.n_st;
+        (g.adj_off[rn] as usize..g.adj_off[rn + 1] as usize).find(|&e| g.adj_to[e] == 1).map(|e| g.adj_cost[e] / p.w_xfer)
+    };
+    assert!((walk(60., 266., 0., 0., true).unwrap() - p.xfer_min(266.)).abs() < 1e-4);
+    assert!((walk(60., 266., 0., 40., true).unwrap() - p.xfer_min(226.)).abs() < 1e-4);
+    assert_eq!(walk(0., 350., 0., 0., true), None);
+    for lat in [0., 60.] {
+        assert_eq!(walk(lat, 0., 266., 0., true), walk(lat, 0., 266., 0., false));
+        assert_eq!(walk(lat, 0., 350., 0., true), None);
+    }
+    let local = 266. * frame.scale_at(0.).0 as f32;
+    let local_min = p.xfer_min((250. + local) - 250.) * p.w_xfer / p.w_xfer;
+    assert_eq!(walk(0., 266., 0., 0., false).unwrap().to_bits(), local_min.to_bits());
+    assert_eq!(walk(60., 266., 0., 0., false), None);
+    assert!(walk(0., 350., 0., 0., false).is_some());
+
+    let crossing = |lon: f64, gap: f64| {
+        let mut net = common_test_net(&[&[0, 2]], &[6.], &[2.]);
+        let f = Frame::equirect(0., 0.);
+        net.plane = network::Plane::new(Some(f));
+        let half = (gap / 2. / EARTH_R).to_degrees();
+        net.st_x[0] = f.from_lonlat(lon - half, 0.).0 as f32;
+        net.st_x[1] = f.from_lonlat(if lon == 180. { -180. + half } else { lon + half }, 0.).0 as f32;
+        let g = build_graph(&net, &p);
+        (0..g.st_walk_off[1] as usize).find(|&e| g.st_walk_to[e] == 1).map(|e| g.st_walk_min[e])
+    };
+    // At 180 degrees the stored f32 positions are two metres apart per representable step.
+    assert!((crossing(180., 200.).unwrap() - crossing(100., 200.).unwrap()).abs() <= p.xfer_min(2.));
+    assert_eq!(crossing(180., 400.), None);
+}
+
 /// T-4079: a bus stop's walks reach `BUS_WALK_M`, not `xfer_walk_m`; a walk with no passage at a bus stop or a
 /// BRT station takes `CONNECTION_MIN` more; a passage there walks as any passage; between stations, as before.
 #[test]
@@ -1666,10 +1827,10 @@ fn common_lines_are_destination_specific_and_ignore_unhelpful_service() {
     let p = common_test_params();
     let net = common_test_net(&[&[0, 1, 2], &[0, 1, 3]], &[6.0, 6.0], &[2.0, 2.0]);
     let g = build_graph(&net, &p); let sk = skims(&g, &p);
-    assert!((sk.r[1] - 4.5).abs() < 1e-4, "shared trunk, the same track and stops: one service every 5 minutes (T-4050)");
+    assert!((sk.table_r()[1] - 4.5).abs() < 1e-4, "shared trunk, the same track and stops: one service every 5 minutes (T-4050)");
     // T-4064: to the branch, its own line only: the other's riders may not change onto it at 1,
     // where it runs right behind them
-    assert!((sk.r[2] - (4.0 + 5.0)).abs() < 1e-4, "branch: {}", sk.r[2]);
+    assert!((sk.table_r()[2] - (4.0 + 5.0)).abs() < 1e-4, "branch: {}", sk.table_r()[2]);
     let mut od = vec![0.0; 16]; od[2] = 100.0;
     let loads = assign(&g, &sk, &od);
     assert!((loads.rn_board[0] - 100.0).abs() < 1e-3 && loads.rn_board[6] == 0.0, "{:?}", loads.rn_board);
@@ -1677,7 +1838,7 @@ fn common_lines_are_destination_specific_and_ignore_unhelpful_service() {
     for (frequency, slow) in [(0.0, 2.0), (6.0, 100.0)] {
         let g = build_graph(&common_test_net(&[&[0, 1], &[0, 1]], &[6.0, frequency], &[2.0, slow]), &p);
         let sk = skims(&g, &p);
-        assert!((sk.r[1] - 7.0).abs() < 1e-5);
+        assert!((sk.table_r()[1] - 7.0).abs() < 1e-5);
         assert_eq!(sk.board_tph(&g, 1)[4], 0.0);
     }
 }
@@ -1699,7 +1860,7 @@ fn riders_wait_for_a_full_line_rather_than_ride_back() {
         let tph = sk.board_tph(&g, sk.slot[3] as usize);
         // the direct train with its wait: 2.5 a headway, 60 for the full trains, 4 riding
         let direct = 2.5 + 60.0 + 4.0;
-        assert!((sk.r[1 * s + 3] - direct).abs() < 1e-3, "{} against {direct}", sk.r[1 * s + 3]);
+        assert!((sk.table_r()[1 * s + 3] - direct).abs() < 1e-3, "{} against {direct}", sk.table_r()[1 * s + 3]);
         assert_eq!((tph[south], tph[north]), (12.0, 0.0));
         let mut od = vec![0.0; s * s];
         od[1 * s + 3] = 100.0;
@@ -1717,7 +1878,7 @@ fn riders_wait_for_a_full_line_rather_than_ride_back() {
         g.rn_left.edit(|v| v[south] = 2.0);
         let sk = skims(&g, &p);
         let tph = sk.board_tph(&g, sk.slot[3] as usize);
-        assert!((sk.r[1 * s + 3] - (2.5 + 2.0 + 4.0)).abs() < 1e-3, "{}", sk.r[1 * s + 3]);
+        assert!((sk.table_r()[1 * s + 3] - (2.5 + 2.0 + 4.0)).abs() < 1e-3, "{}", sk.table_r()[1 * s + 3]);
         assert_eq!((tph[south], tph[north]), (12.0, 0.0));
     }
 }
@@ -1741,7 +1902,7 @@ fn a_change_off_a_line_takes_the_stations_other_lines() {
     // from 1: L back to C (10 from boarding) and L on to M at 2 (0.5 + 11), both every 5 minutes,
     // whichever comes first (T-4041)
     let (want, on) = first_two(10.0, 1.5, 5.0);
-    assert!((sk.r[1 * s + 3] - want).abs() < 1e-4, "{} against {want}", sk.r[1 * s + 3]);
+    assert!((sk.table_r()[1 * s + 3] - want).abs() < 1e-4, "{} against {want}", sk.table_r()[1 * s + 3]);
     assert_eq!(tph[l_up], 12.0);
     let mut od = vec![0.0; s * s];
     od[1 * s + 3] = 100.0;
@@ -1759,7 +1920,7 @@ fn a_change_off_a_line_takes_the_stations_other_lines() {
     assert!((via_m.1[1].wait_min - 7.5).abs() < 1e-4, "M's own headway: {}", via_m.1[1].wait_min);
 }
 
-/// T-7442 (docs/demand-kernel.md "Access and station-to-station times"): a change node whose arrivals
+/// docs/demand-runtime.md "Changes and walking connections". A change node whose arrivals
 /// have all settled another way takes no more lines and is never settled. Line L 0-3-1-2 (12 tph, 3 minutes a stop), P 2-0 (12 tph, 12 minutes), M and N 1-0 (3 tph;
 /// M 14 minutes); trips to 0. A rider out on L at 1 is barred L back, and rides on to P at 2 for 19.5,
 /// below what M costs there. N is offered at 22, after that rider settled, or at 17, before.
@@ -1769,7 +1930,7 @@ fn a_change_whose_riders_all_went_another_way_is_not_priced() {
     for (n_ride, lines) in [(22.0, 1), (17.0, 2)] {
         let g = build_graph(&common_test_net(&[&[0, 3, 1, 2], &[2, 0], &[1, 0], &[1, 0]], &[12.0, 12.0, 3.0, 3.0], &[3.0, 12.0, 14.0, n_ride]), &p);
         let mut d = DestSearch::new(&g, &p);
-        d.run(0, None);
+        d.run(0);
         let (q, s, l_out_at_1) = (&d.q, g.n_st, 2);
         let at_1: Vec<usize> = (0..q.cn.len()).filter(|&k| q.cn[k].st == 1).collect();
         assert_eq!(at_1.len(), 1, "one change node at 1, off L");
@@ -1799,11 +1960,12 @@ fn a_lollipop_line_changes_onto_itself_at_its_junction() {
         let mut st: Vec<(f32, f32)> = vec![(-4000.0, 0.0), (-2000.0, 0.0), (0.0, 0.0)];
         st.extend((0..8).map(|i| { let a = (i as f32 + 0.5) * std::f32::consts::PI / 4.0 - std::f32::consts::PI; (3000.0 + 3000.0 * a.cos(), 3000.0 * a.sin()) }));
         Network {
+            plane: Default::default(),
             st_x: st.iter().map(|s| s.0).collect(), st_y: st.iter().map(|s| s.1).collect(),
             line_name: vec![String::new()], line_off: vec![0, n as u32], line_stops: stops,
             hop_min: (0..n).map(|k| if k + 1 < n { 2.0 } else { 0.0 }).collect(), hop_back: vec![], line_speed_kmh: vec![0.0],
             line_headway_min: vec![[5.0; network::PERIODS]], line_seats: vec![100.0], line_rated: vec![], line_crush: vec![200.0],
-            st_group: vec![], stop_x: vec![], stop_y: vec![], line_on: vec![], span: vec![], gap_f: vec![], rn_island: vec![], st_ups: vec![], st_passage: vec![], st_apart: vec![], catches: vec![], st_bus: vec![], st_tram: vec![], back_stops: vec![], line_pier: vec![], stop_street: vec![], bus_walks: None,
+            st_group: vec![], stop_x: vec![], stop_y: vec![], line_on: vec![], span: vec![], gap_f: vec![], rn_island: vec![], st_ups: vec![], st_passage: vec![], st_apart: vec![], catches: vec![], st_bus: vec![], st_tram: vec![], back_stops: vec![], line_kind: vec![], stop_street: vec![], bus_walks: None,
         }
     };
     let g = build_graph(&lolly(true), &p);
@@ -1811,13 +1973,13 @@ fn a_lollipop_line_changes_onto_itself_at_its_junction() {
     let sk = skims(&g, &p);
     // L1 to L8: 2.5 waiting, 2 to J, the change's 2 and 2.5, 2 to L8; round the loop it is 16.5
     let across = 2.5 + 2.0 + 2.0 + 2.5 + 2.0;
-    assert!((sk.r[3 * s + 10] - across).abs() < 1e-4, "{} against {across}", sk.r[3 * s + 10]);
+    assert!((sk.table_r()[3 * s + 10] - across).abs() < 1e-4, "{} against {across}", sk.table_r()[3 * s + 10]);
     // trips with a direct train do not change: T0 to L1, L8 to T0 through J, T1 to T0 on both
     // (T-4041: a few take the train round the other way to J and change there when it comes
     // first, and the cost is a little over the direct train's)
-    assert!(sk.r[3] >= 2.5 + 6.0 && sk.r[3] < 2.5 + 6.0 + 0.1, "{}", sk.r[3]);
-    assert!(sk.r[10 * s] >= 2.5 + 6.0 && sk.r[10 * s] < 2.5 + 6.0 + 0.1, "{}", sk.r[10 * s]);
-    assert!((sk.r[s] - (2.0 + (5.0 / 2.0) / 2.0)).abs() < 1e-4, "{}", sk.r[s]);
+    assert!(sk.table_r()[3] >= 2.5 + 6.0 && sk.table_r()[3] < 2.5 + 6.0 + 0.1, "{}", sk.table_r()[3]);
+    assert!(sk.table_r()[10 * s] >= 2.5 + 6.0 && sk.table_r()[10 * s] < 2.5 + 6.0 + 0.1, "{}", sk.table_r()[10 * s]);
+    assert!((sk.table_r()[s] - (2.0 + (5.0 / 2.0) / 2.0)).abs() < 1e-4, "{}", sk.table_r()[s]);
     let mut od = vec![0.0; s * s];
     od[3 * s + 10] = 100.0;
     od[10 * s] = 30.0;
@@ -1840,7 +2002,7 @@ fn a_lollipop_line_changes_onto_itself_at_its_junction() {
     let g6 = build_graph(&lolly(false), &p);
     let sk6 = skims(&g6, &p);
     let down = 2.5 + 2.0 + 2.0 + 2.5 + 4.0;
-    assert!((sk6.r[10 * s] - down).abs() < 1e-4, "{} against {down}", sk6.r[10 * s]);
+    assert!((sk6.table_r()[10 * s] - down).abs() < 1e-4, "{} against {down}", sk6.table_r()[10 * s]);
 
     // no riding out to board upstream on the line (T-575): the trains in from T1 leave riders
     // behind for 20 minutes, and riding out to J for a train back in would cost 13
@@ -1852,7 +2014,7 @@ fn a_lollipop_line_changes_onto_itself_at_its_junction() {
     // (T-4041: a train out round the whole loop takes a few riders when it comes first, those who
     // take the first train a few more, so about the two trains in alone)
     let two_in = 22.0 + (5.0 / 2.0) / 2.0;
-    assert!(sk.r[s] > 22.0 && (sk.r[s] - two_in).abs() < 0.05, "{} against {two_in}", sk.r[s]);
+    assert!(sk.table_r()[s] > 22.0 && (sk.table_r()[s] - two_in).abs() < 0.05, "{} against {two_in}", sk.table_r()[s]);
 }
 
 /// T-3295: a line that bends back near itself, P(0)-A(1)-...-B(5)-T(6), A and B `gap` metres apart
@@ -1861,11 +2023,12 @@ fn a_lollipop_line_changes_onto_itself_at_its_junction() {
 fn bent_line(gap: f32) -> Network {
     let st: [(f32, f32); 7] = [(-3000.0, -1500.0), (0.0, 0.0), (3000.0, -1500.0), (5000.0, gap / 2.0), (3000.0, gap + 1500.0), (0.0, gap), (-3000.0, gap + 1500.0)];
     Network {
+        plane: Default::default(),
         st_x: st.iter().map(|s| s.0).collect(), st_y: st.iter().map(|s| s.1).collect(),
         line_name: vec![String::new()], line_off: vec![0, 7], line_stops: (0..7).collect(),
         hop_min: vec![3.0, 6.0, 6.0, 6.0, 6.0, 3.0, 0.0], hop_back: vec![], line_speed_kmh: vec![0.0],
         line_headway_min: vec![[5.0; network::PERIODS]], line_seats: vec![100.0], line_rated: vec![], line_crush: vec![200.0],
-        st_group: vec![], stop_x: vec![], stop_y: vec![], line_on: vec![], span: vec![], gap_f: vec![], rn_island: vec![], st_ups: vec![], st_passage: vec![], st_apart: vec![], catches: vec![], st_bus: vec![], st_tram: vec![], back_stops: vec![], line_pier: vec![], stop_street: vec![], bus_walks: None,
+        st_group: vec![], stop_x: vec![], stop_y: vec![], line_on: vec![], span: vec![], gap_f: vec![], rn_island: vec![], st_ups: vec![], st_passage: vec![], st_apart: vec![], catches: vec![], st_bus: vec![], st_tram: vec![], back_stops: vec![], line_kind: vec![], stop_street: vec![], bus_walks: None,
     }
 }
 
@@ -1883,14 +2046,14 @@ fn a_line_bent_back_near_itself_is_changed_onto_across_the_bend() {
     // P to T: 2.5 waiting, 3 to A, the walk, 2.5 and the change's 2, 3 to T; round the bend 32.5
     let across = 2.5 + 3.0 + walk + 2.5 + p.transfer_min + 3.0;
     assert!(across < 32.5);
-    assert!((sk.r[6] - across).abs() < 1e-3, "P to T {} against {across}", sk.r[6]);
-    assert!((sk.r[6 * s] - across).abs() < 1e-3, "T to P {} against {across}", sk.r[6 * s]);
+    assert!((sk.table_r()[6] - across).abs() < 1e-3, "P to T {} against {across}", sk.table_r()[6]);
+    assert!((sk.table_r()[6 * s] - across).abs() < 1e-3, "T to P {} against {across}", sk.table_r()[6 * s]);
     // P to stop 4: across, then the line back the other way one stop of 6 (round, 23.5)
     let back = across - 3.0 + 6.0;
     assert!(back < 23.5);
-    assert!((sk.r[4] - back).abs() < 1e-3, "P to 4 {} against {back}", sk.r[4]);
+    assert!((sk.table_r()[4] - back).abs() < 1e-3, "P to 4 {} against {back}", sk.table_r()[4]);
     // P to stop 3 rides round (2.5 + 3 + 12); stop 2 too
-    assert!((sk.r[3] - 17.5).abs() < 1e-3, "{}", sk.r[3]);
+    assert!((sk.table_r()[3] - 17.5).abs() < 1e-3, "{}", sk.table_r()[3]);
     let mut od = vec![0.0; s * s];
     od[6] = 100.0;
     od[4] = 10.0;
@@ -1908,12 +2071,12 @@ fn a_line_bent_back_near_itself_is_changed_onto_across_the_bend() {
     // 600 m apart: too far to walk, so round the bend; linked by a passage, across it
     let mut net = bent_line(600.0);
     let sk = skims(&build_graph(&net, &p), &p);
-    assert!((sk.r[6] - 32.5).abs() < 1e-3, "{}", sk.r[6]);
+    assert!((sk.table_r()[6] - 32.5).abs() < 1e-3, "{}", sk.table_r()[6]);
     net.st_group = vec![0, 1, 2, 3, 4, 1, 6];
     net.st_passage = vec![[1, 5]];
     let sk = skims(&build_graph(&net, &p), &p);
     let across = 2.5 + 3.0 + 600.0 / crate::shared::PASSAGE_MPS / 60.0 * p.w_xfer + 2.5 + p.transfer_min + 3.0;
-    assert!((sk.r[6] - across).abs() < 1e-3, "{} against {across}", sk.r[6]);
+    assert!((sk.table_r()[6] - across).abs() < 1e-3, "{} against {across}", sk.table_r()[6]);
 }
 
 /// T-3295: a walk off a line to another of its stops never rides back over the line: X(0)-Y(1)
@@ -1931,7 +2094,7 @@ fn a_walk_off_a_line_never_rides_it_back() {
     g.rn_left.edit(|v| v[z_on] = 20.0);
     let sk = skims(&g, &p);
     let direct = 2.5 + 20.0 + 2.0;
-    assert!((sk.r[2 * s + 3] - direct).abs() < 1e-3, "{} against {direct}", sk.r[2 * s + 3]);
+    assert!((sk.table_r()[2 * s + 3] - direct).abs() < 1e-3, "{} against {direct}", sk.table_r()[2 * s + 3]);
     let mut od = vec![0.0; s * s];
     od[2 * s + 3] = 100.0;
     let loads = assign(&g, &sk, &od);
@@ -1953,7 +2116,7 @@ fn a_trip_starts_with_the_walk_it_may_end_with() {
     let s = g.n_st;
     let sk = skims(&g, &p);
     let walk = p.xfer_min(160.0) * p.w_xfer;
-    let (out, home) = (sk.r[6 * s + 1], sk.r[s + 6]);
+    let (out, home) = (sk.table_r()[6 * s + 1], sk.table_r()[s + 6]);
     let want = 2.5 + 4.0 + walk;
     assert!((out - want).abs() < 1e-3 && (home - want).abs() < 1e-3, "out {out} home {home} against {want}");
     let mut od = vec![0.0; s * s];
@@ -1970,8 +2133,8 @@ fn a_trip_starts_with_the_walk_it_may_end_with() {
     assert_eq!(kinds, vec![(2, 1, 4), (1, 4, 6)], "walk to B, ride");
     assert!((legs[0].perc + legs[1].perc + legs[1].wait_perc - home).abs() < 1e-3);
     // nobody takes the walk on a change, nor to the destination
-    assert!(sk.r[3 * s + 6].is_infinite() || sk.r[3 * s + 6] > 1000.0, "A's 3 to B's 6 changes, at its fare: {}", sk.r[3 * s + 6]);
-    assert!(sk.r[s + 4] > 1000.0, "1 to 4 is no walk-only rail trip: {}", sk.r[s + 4]);
+    assert!(sk.table_r()[3 * s + 6].is_infinite() || sk.table_r()[3 * s + 6] > 1000.0, "A's 3 to B's 6 changes, at its fare: {}", sk.table_r()[3 * s + 6]);
+    assert!(sk.table_r()[s + 4] > 1000.0, "1 to 4 is no walk-only rail trip: {}", sk.table_r()[s + 4]);
 
     // B ending at 4 beside A's 1: home from 1 to 4's line had no way; now the walk
     let mut net = common_test_net(&[&[0, 1, 2], &[4, 3]], &[12.0, 12.0], &[2.0, 2.0]);
@@ -1979,8 +2142,8 @@ fn a_trip_starts_with_the_walk_it_may_end_with() {
     let g = build_graph(&net, &p);
     let s = g.n_st;
     let sk = skims(&g, &p);
-    assert!((sk.r[s + 3] - (2.5 + 2.0 + walk)).abs() < 1e-3, "{}", sk.r[s + 3]);
-    assert!((sk.r[3 * s + 1] - sk.r[s + 3]).abs() < 1e-3);
+    assert!((sk.table_r()[s + 3] - (2.5 + 2.0 + walk)).abs() < 1e-3, "{}", sk.table_r()[s + 3]);
+    assert!((sk.table_r()[3 * s + 1] - sk.table_r()[s + 3]).abs() < 1e-3);
 }
 
 /// T-3718: no walk follows another. P, Q and R in a row 250 m apart (P and R out of reach), each
@@ -2000,8 +2163,8 @@ fn a_start_walk_never_walks_on() {
         let sk = skims(&g, &p);
         let walk = p.xfer_min(250.0) * p.w_xfer;
         let (pi, qi, ri) = (pi as usize, qi as usize, ri as usize);
-        assert!((sk.r[qi * s + 3] - (walk + 12.5)).abs() < 1e-3, "Q walks to R: {}", sk.r[qi * s + 3]);
-        assert!((sk.r[pi * s + 3] - (walk + 22.5)).abs() < 1e-3, "P walks to Q, no further: {}", sk.r[pi * s + 3]);
+        assert!((sk.table_r()[qi * s + 3] - (walk + 12.5)).abs() < 1e-3, "Q walks to R: {}", sk.table_r()[qi * s + 3]);
+        assert!((sk.table_r()[pi * s + 3] - (walk + 22.5)).abs() < 1e-3, "P walks to Q, no further: {}", sk.table_r()[pi * s + 3]);
         let mut od = vec![0.0; s * s];
         od[pi * s + 3] = 100.0;
         let loads = assign(&g, &sk, &od);
@@ -2018,17 +2181,17 @@ fn common_lines_use_expected_ride_cost_and_respect_fare_and_crowding() {
     // 3) + 1.8333 (either, to 8); the first train that can arrive by 8, the second line's three
     // quarters of the time, 0.25 x 2 + 0.75 x 3 plus a wait of 2.0833
     let want = FIRST_ARRIVAL_SHARE * (2.0 + 0.95 + 5.5 / 3.0) + (1.0 - FIRST_ARRIVAL_SHARE) * (2.75 + 25.0 / 12.0);
-    assert!((sk.r[1] - want).abs() < 1e-4, "{} against {want}", sk.r[1]);
+    assert!((sk.table_r()[1] - want).abs() < 1e-4, "{} against {want}", sk.table_r()[1]);
     g.rn_fare.edit(|v| v[4] = 100.0);
     let uncrowded = vec![1.0; g.n - g.n_st];
     set_crowding(&mut g, &uncrowded);
     let expensive = skims(&g, &p);
-    assert!((expensive.r[1] - 7.0).abs() < 1e-5);
+    assert!((expensive.table_r()[1] - 7.0).abs() < 1e-5);
     g.rn_fare.edit(|v| v[4] = 0.0);
     let mut factor = vec![1.0; g.n - g.n_st]; factor[4] = 100.0;
     set_crowding(&mut g, &factor);
     let crowded = skims(&g, &p);
-    assert!((crowded.r[1] - 7.0).abs() < 1e-5);
+    assert!((crowded.table_r()[1] - 7.0).abs() < 1e-5);
 }
 
 /// T-119: strategies searched towards some stations only are the full ones for those stations,
@@ -2044,7 +2207,7 @@ fn partial_skims_equal_full_skims_where_searched() {
     let part = skims_for(&g, &p, &[false, true, false, true]);
     for dst in 0..s {
         for src in 0..s {
-            let (a, b) = (part.r[src * s + dst], full.r[src * s + dst]);
+            let (a, b) = (part.table_r()[src * s + dst], full.table_r()[src * s + dst]);
             if dst == 1 || dst == 3 {
                 assert_eq!(a, b, "r {src} -> {dst}");
             } else {
@@ -2068,7 +2231,7 @@ fn partial_skims_equal_full_skims_where_searched() {
         assert_eq!(sk.slot.iter().filter(|&&v| v != NONE).count(), 3);
         for dst in [1, 2, 3] {
             for src in 0..s {
-                assert_eq!(sk.r[src * s + dst], full.r[src * s + dst]);
+                assert_eq!(sk.table_r()[src * s + dst], full.table_r()[src * s + dst]);
             }
         }
         assert_eq!(assign(&g, sk, &od).seg, lf.seg);
@@ -2079,8 +2242,8 @@ fn partial_skims_equal_full_skims_where_searched() {
     factor[0] = 3.0;
     set_crowding(&mut g2, &factor);
     let full2 = skims(&g2, &p);
-    with_skims(&g2, &p, &[true; 4], |sk| assert_eq!(sk.r, full2.r));
-    with_skims(&g, &p, &[true; 4], |sk| assert_eq!(sk.r, full.r));
+    with_skims(&g2, &p, &[true; 4], |sk| assert_eq!(sk.table_r(), full2.table_r()));
+    with_skims(&g, &p, &[true; 4], |sk| assert_eq!(sk.table_r(), full.table_r()));
     // T-405: a third graph wanting fewer searches than either kept table evicts neither
     let mut g3 = build_graph(&net, &p);
     factor[0] = 2.0;
@@ -2089,17 +2252,17 @@ fn partial_skims_equal_full_skims_where_searched() {
     with_skims(&g3, &p, &[false; 4], |sk| assert_eq!(sk.slot.iter().filter(|&&v| v != NONE).count(), 0));
     with_skims(&g3, &p, &[false, true, false, false], |sk| {
         assert_eq!(sk.slot.iter().filter(|&&v| v != NONE).count(), 1);
-        assert_eq!((0..s).map(|src| sk.r[src * s + 1]).collect::<Vec<_>>(), (0..s).map(|src| full3.r[src * s + 1]).collect::<Vec<_>>());
+        assert_eq!((0..s).map(|src| sk.table_r()[src * s + 1]).collect::<Vec<_>>(), (0..s).map(|src| full3.table_r()[src * s + 1]).collect::<Vec<_>>());
     });
     // T-4123: that table is the spare, carried on by the next caller with the same graph
     with_skims(&g3, &p, &[false, false, false, true], |sk| {
         assert_eq!(sk.slot.iter().filter(|&&v| v != NONE).count(), 2);
         for dst in [1, 3] {
-            assert_eq!((0..s).map(|src| sk.r[src * s + dst]).collect::<Vec<_>>(), (0..s).map(|src| full3.r[src * s + dst]).collect::<Vec<_>>());
+            assert_eq!((0..s).map(|src| sk.table_r()[src * s + dst]).collect::<Vec<_>>(), (0..s).map(|src| full3.table_r()[src * s + dst]).collect::<Vec<_>>());
         }
     });
-    with_skims(&g2, &p, &[false; 4], |sk| assert_eq!(sk.r, full2.r));
-    with_skims(&g, &p, &[false; 4], |sk| assert_eq!(sk.r, full.r));
+    with_skims(&g2, &p, &[false; 4], |sk| assert_eq!(sk.table_r(), full2.table_r()));
+    with_skims(&g, &p, &[false; 4], |sk| assert_eq!(sk.table_r(), full.table_r()));
     // and any other caller drops it
     with_skims(&g3, &p, &[false, false, false, true], |sk| assert_eq!(sk.slot.iter().filter(|&&v| v != NONE).count(), 1));
     clear_skim_cache();
@@ -2119,7 +2282,7 @@ fn cached_skims_leave_out_inter_city_starts() {
     clear_skim_cache();
     with_skims(&g, &p, &want, |sk| {
         assert!(!sk.entries && sk.entry.iter().all(|e| e.is_empty()) && sk.entry_dep.iter().all(|e| *e == EntryDeps::default()));
-        assert_eq!((&sk.r, &sk.walk), (&full.r, &full.walk));
+        assert_eq!((&sk.table_r(), &sk.table_walk()), (&full.table_r(), &full.table_walk()));
         let (a, b) = (assign(&g, sk, &od), assign(&g, &full, &od));
         assert_eq!((a.seg, a.rn_board, a.rn_alight), (b.seg, b.rn_board, b.rn_alight));
     });
@@ -2168,7 +2331,7 @@ fn a_change_costs_fixed_minutes_and_the_walk_between_platforms() {
     // line A 0-1, B 1-2, 12 tph and 2 minutes each; riders 0 -> 2 change at 1
     let mut net = common_test_net(&[&[0, 1], &[1, 2]], &[12.0, 12.0], &[2.0, 2.0]);
     let s = net.n_stations();
-    let one_platform = skims(&build_graph(&net, &p), &p).r[2];
+    let one_platform = skims(&build_graph(&net, &p), &p).table_r()[2];
     assert!((one_platform - (2.5 + 2.0 + 2.0 + 2.5 + 2.0)).abs() < 1e-4, "{one_platform}");
     // station 1 is two platforms 80 m apart, A's at y 0 and B's at y 80, the station between
     net.st_y[1] = 40.0;
@@ -2178,8 +2341,8 @@ fn a_change_costs_fixed_minutes_and_the_walk_between_platforms() {
     assert!(g.st_spread[1] && !g.st_spread[0]);
     let sk = skims(&g, &p);
     let walk = p.xfer_min(80.0) * p.w_xfer;
-    assert!((sk.r[2] - (one_platform + walk)).abs() < 1e-4, "{} against {}", sk.r[2], one_platform + walk);
-    assert!((sk.r[s + 2] - 4.5).abs() < 1e-4, "a trip starting at the station walks no platform: {}", sk.r[s + 2]);
+    assert!((sk.table_r()[2] - (one_platform + walk)).abs() < 1e-4, "{} against {}", sk.table_r()[2], one_platform + walk);
+    assert!((sk.table_r()[s + 2] - 4.5).abs() < 1e-4, "a trip starting at the station walks no platform: {}", sk.table_r()[s + 2]);
     // the trip explorer: ride, the walk between the platforms, ride with the change's 2 minutes
     let r = super::super::trip::routes(&g, &sk, &p, 0, 2, 0.005);
     let legs = &r[0].1;
@@ -2187,10 +2350,10 @@ fn a_change_costs_fixed_minutes_and_the_walk_between_platforms() {
     assert!((legs[1].perc - walk).abs() < 1e-5 && legs[1].st_from == 1 && legs[1].st_to == 1);
     assert_eq!((legs[0].change, legs[2].change), (0.0, 2.0));
     let total: f32 = legs.iter().map(|l| l.perc + l.wait_perc + l.change + l.ends).sum();
-    assert!((total - sk.r[2]).abs() < 1e-4, "the legs add up to the strategy: {total}");
+    assert!((total - sk.table_r()[2]).abs() < 1e-4, "the legs add up to the strategy: {total}");
 }
 
-/// T-2220: a change at a station in a station building counts 0.8 of its fixed minutes (1.6); its
+/// T-2220: a change at a station in a station building counts half of its fixed minutes (1); its
 /// platform walk, the wait, the first boarding, the transfer fare and stations outside are as
 /// before.
 #[test]
@@ -2204,32 +2367,32 @@ fn a_change_in_a_station_building_counts_less() {
     let plain = skims(&build_graph(&net, &p), &p);
     let walk = p.xfer_min(80.0) * p.w_xfer;
     // waits 2.5, rides 2, the change's fixed 2 and its walk
-    assert!((plain.r[2] - (2.5 + 2.0 + 2.0 + walk + 2.5 + 2.0)).abs() < 1e-4, "{}", plain.r[2]);
+    assert!((plain.table_r()[2] - (2.5 + 2.0 + 2.0 + walk + 2.5 + 2.0)).abs() < 1e-4, "{}", plain.table_r()[2]);
     // a building round the first station only: the first boarding pays no change, and the
     // building is that station's waiting room (T-2276)
     net.st_ups = vec![crate::shared::IN_BUILDING, 0, 0, 0];
     let first = skims(&build_graph(&net, &p), &p);
     net.st_ups = vec![crate::shared::WAITING_ROOM, 0, 0, 0];
     let room = skims(&build_graph(&net, &p), &p);
-    assert!(first.r.iter().zip(&room.r).all(|(a, b)| a == b || (a - b).abs() < 1e-4), "a building where nobody changes is a waiting room");
+    assert!(first.table_r().iter().zip(&room.table_r()).all(|(a, b)| a == b || (a - b).abs() < 1e-4), "a building where nobody changes is a waiting room");
     net.st_ups = vec![0, crate::shared::IN_BUILDING, 0, 0];
     let g = build_graph(&net, &p);
     assert_eq!((g.change_f(1), g.change_f(0)), (0.5, 1.0));
     let sk = skims(&g, &p);
     // the change's fixed 2 count 1, the wait there 0.8 of 2.5
-    assert!((sk.r[2] - (2.5 + 2.0 + 1.0 + walk + 2.0 + 2.0)).abs() < 1e-4, "{}", sk.r[2]);
-    assert!((sk.r[s + 2] - (plain.r[s + 2] - 0.5)).abs() < 1e-4, "a trip starting in the building pays no change, and waits in it");
+    assert!((sk.table_r()[2] - (2.5 + 2.0 + 1.0 + walk + 2.0 + 2.0)).abs() < 1e-4, "{}", sk.table_r()[2]);
+    assert!((sk.table_r()[s + 2] - (plain.table_r()[s + 2] - 0.5)).abs() < 1e-4, "a trip starting in the building pays no change, and waits in it");
     // the trip explorer: 1 on the change, the walk whole
     let legs = &super::super::trip::routes(&g, &sk, &p, 0, 2, 0.005)[0].1;
     assert_eq!(legs.iter().map(|l| l.kind).collect::<Vec<_>>(), vec![1, 2, 1]);
     assert!((legs[2].change - 1.0).abs() < 1e-6 && legs[0].change == 0.0);
     assert!((legs[1].perc - walk).abs() < 1e-5);
     let total: f32 = legs.iter().map(|l| l.perc + l.wait_perc + l.change + l.ends).sum();
-    assert!((total - sk.r[2]).abs() < 1e-4, "the legs add up to the strategy: {total}");
+    assert!((total - sk.table_r()[2]).abs() < 1e-4, "the legs add up to the strategy: {total}");
     // a transfer fare is paid whole
     let pf = Params { xfer_fare: 3.0, ..p };
     let fare = skims(&build_graph(&net, &pf), &pf);
-    assert!((fare.r[2] - sk.r[2] - 3.0).abs() < 1e-4, "{} {}", fare.r[2], sk.r[2]);
+    assert!((fare.table_r()[2] - sk.table_r()[2] - 3.0).abs() < 1e-4, "{} {}", fare.table_r()[2], sk.table_r()[2]);
 }
 
 /// T-2220: a walk between two stations in one building is whole; only the boarding's fixed minutes
@@ -2247,7 +2410,7 @@ fn a_walk_between_building_stations_is_whole() {
     assert_eq!(walk_edge(&g, 1, 2), p.xfer_min(2000.0) * p.w_xfer);
     let sk = skims(&g, &p);
     // 1 of the fixed 2, and 0.2 of the 5 minute wait at station 2
-    assert!((plain.r[3] - sk.r[3] - 2.0).abs() < 1e-4, "{} {}", plain.r[3], sk.r[3]);
+    assert!((plain.table_r()[3] - sk.table_r()[3] - 2.0).abs() < 1e-4, "{} {}", plain.table_r()[3], sk.table_r()[3]);
 }
 
 /// T-3978, T-5166: a change between two edges of one island adds 0 fixed minutes instead of 2
@@ -2262,38 +2425,38 @@ fn island_change_counts_zero_minutes() {
     let mut net = common_test_net(&[&[0, 1], &[1, 2]], &[12.0, 12.0], &[2.0, 2.0]);
     let s = net.n_stations();
     let side = skims(&build_graph(&net, &p), &p);
-    assert!((side.r[2] - (2.5 + 2.0 + 2.0 + 2.5 + 2.0)).abs() < 1e-4, "side: {}", side.r[2]);
+    assert!((side.table_r()[2] - (2.5 + 2.0 + 2.0 + 2.5 + 2.0)).abs() < 1e-4, "side: {}", side.table_r()[2]);
     // Same island at station 1 (arrival rn 1 and departure rn 4 share id 1)
     net.rn_island = vec![0, 1, 1, 0, 1, 0, 0, 1];
     let g = build_graph(&net, &p);
     let isl = skims(&g, &p);
-    assert!((side.r[2] - isl.r[2] - 2.0).abs() < 1e-4, "island saves 2 min: side {} vs isl {}", side.r[2], isl.r[2]);
-    assert!((isl.r[s + 2] - side.r[s + 2]).abs() < 1e-4, "starting at the island station pays no change");
+    assert!((side.table_r()[2] - isl.table_r()[2] - 2.0).abs() < 1e-4, "island saves 2 min: side {} vs isl {}", side.table_r()[2], isl.table_r()[2]);
+    assert!((isl.table_r()[s + 2] - side.table_r()[s + 2]).abs() < 1e-4, "starting at the island station pays no change");
     // Trip explorer shows 0.0 change minutes and sums to the strategy cost
     let legs = &super::super::trip::routes(&g, &isl, &p, 0, 2, 0.005)[0].1;
     assert_eq!(legs.len(), 2);
     assert!((legs[0].change - 0.0).abs() < 1e-6 && (legs[1].change - 0.0).abs() < 1e-6);
     let total: f32 = legs.iter().map(|l| l.perc + l.wait_perc + l.change + l.ends).sum();
-    assert!((total - isl.r[2]).abs() < 1e-4, "legs {total} vs strategy {}", isl.r[2]);
+    assert!((total - isl.table_r()[2]).abs() < 1e-4, "legs {total} vs strategy {}", isl.table_r()[2]);
     // Physical walking distance across or along an island platform still counts
     let mut walk_net = platform_apart(net.clone(), 1, 0);
     walk_net.stop_x[2] += 112.0; // total 120 m along the platform from line 0's stop
     let wg = build_graph(&walk_net, &p);
     let wisl = skims(&wg, &p);
     let walk_cost = p.xfer_min(120.0) * p.w_xfer;
-    assert!((wisl.r[2] - (isl.r[2] + walk_cost)).abs() < 1e-4, "island keeps platform walk: {} vs {}", wisl.r[2], isl.r[2] + walk_cost);
+    assert!((wisl.table_r()[2] - (isl.table_r()[2] + walk_cost)).abs() < 1e-4, "island keeps platform walk: {} vs {}", wisl.table_r()[2], isl.table_r()[2] + walk_cost);
     let wlegs = &super::super::trip::routes(&wg, &wisl, &p, 0, 2, 0.005)[0].1;
     assert_eq!(wlegs.len(), 3, "ride + platform walk + ride");
     assert_eq!(wlegs[1].kind, 2);
     assert!((wlegs[1].perc - walk_cost).abs() < 1e-4);
     assert!((wlegs[2].change - 0.0).abs() < 1e-6);
     let wtotal: f32 = wlegs.iter().map(|l| l.perc + l.wait_perc + l.change + l.ends).sum();
-    assert!((wtotal - wisl.r[2]).abs() < 1e-4, "walk legs {wtotal} vs strategy {}", wisl.r[2]);
+    assert!((wtotal - wisl.table_r()[2]).abs() < 1e-4, "walk legs {wtotal} vs strategy {}", wisl.table_r()[2]);
     // Different island ids at station 1: stays 2 minutes
     let mut diff = net.clone();
     diff.rn_island = vec![0, 1, 1, 0, 2, 0, 0, 2];
     let dsk = skims(&build_graph(&diff, &p), &p);
-    assert!((dsk.r[2] - side.r[2]).abs() < 1e-4, "different islands: {}", dsk.r[2]);
+    assert!((dsk.table_r()[2] - side.table_r()[2]).abs() < 1e-4, "different islands: {}", dsk.table_r()[2]);
     // Inside a station building: side pays 1 min, island pays 0 min (saves the remaining 1 min)
     let mut bld_side = common_test_net(&[&[0, 1], &[1, 2]], &[12.0, 12.0], &[2.0, 2.0]);
     bld_side.st_ups = vec![0, crate::shared::IN_BUILDING, 0, 0];
@@ -2302,11 +2465,11 @@ fn island_change_counts_zero_minutes() {
     let bs = skims(&build_graph(&bld_side, &p), &p);
     let bg = build_graph(&bld_isl, &p);
     let bi = skims(&bg, &p);
-    assert!((bs.r[2] - bi.r[2] - 1.0).abs() < 1e-4, "island in building saves 1 min to 0: {} vs {}", bs.r[2], bi.r[2]);
+    assert!((bs.table_r()[2] - bi.table_r()[2] - 1.0).abs() < 1e-4, "island in building saves 1 min to 0: {} vs {}", bs.table_r()[2], bi.table_r()[2]);
     let blegs = &super::super::trip::routes(&bg, &bi, &p, 0, 2, 0.005)[0].1;
     assert!((blegs[1].change - 0.0).abs() < 1e-6);
     let btotal: f32 = blegs.iter().map(|l| l.perc + l.wait_perc + l.change + l.ends).sum();
-    assert!((btotal - bi.r[2]).abs() < 1e-4, "building legs {btotal} vs strategy {}", bi.r[2]);
+    assert!((btotal - bi.table_r()[2]).abs() < 1e-4, "building legs {btotal} vs strategy {}", bi.table_r()[2]);
     // Pooled departures: two 6-tph lines from 1 -> 2, one on the same island as line 0 and one off it -> saves 1.0 min
     let mut pool_side = common_test_net(&[&[0, 1], &[1, 2], &[1, 2]], &[12.0, 6.0, 6.0], &[2.0, 2.0, 2.0]);
     pool_side = platform_apart(pool_side, 2, 0);
@@ -2315,17 +2478,17 @@ fn island_change_counts_zero_minutes() {
     // rn: line 0 = 0..4 (arr at 1 is 1), line 1 = 4..8 (dep at 1 is 4), line 2 = 8..12 (dep at 1 is 8)
     pool_isl.rn_island = vec![0, 1, 0, 0, 1, 0, 0, 0, 0, 0, 0, 0];
     let pi = skims(&build_graph(&pool_isl, &p), &p);
-    assert!((ps.r[2] - pi.r[2] - 1.0).abs() < 1e-4, "half-share island pool saves 1.0: {} vs {}", ps.r[2], pi.r[2]);
+    assert!((ps.table_r()[2] - pi.table_r()[2] - 1.0).abs() < 1e-4, "half-share island pool saves 1.0: {} vs {}", ps.table_r()[2], pi.table_r()[2]);
     // Local-to-express: local 0->1->2 (hop 2 is 4.0 min), express 1->2 (hop 0.5 min, 15 tph -> 2.0 min wait).
     // Side change at 1 costs 0.5 + 2.0 + 2.0 = 4.5 > 4.0 (stay on local); island change costs 2.5 < 4.0 (change!).
     let mut lx = common_test_net(&[&[0, 1, 2], &[1, 2]], &[12.0, 15.0], &[2.0, 0.5]);
     lx.hop_min[1] = 4.0;
     let lx_side = skims(&build_graph(&lx, &p), &p);
-    assert!((lx_side.r[2] - (2.5 + 2.0 + 4.0)).abs() < 1e-4, "stay on local with side platforms: {}", lx_side.r[2]);
+    assert!((lx_side.table_r()[2] - (2.5 + 2.0 + 4.0)).abs() < 1e-4, "stay on local with side platforms: {}", lx_side.table_r()[2]);
     // Line 0: 3 stops (rn 0..6, arrival at 1 is rn 1); Line 1: 2 stops (rn 6..10, departure at 1 is rn 6)
     lx.rn_island = vec![0, 1, 0, 0, 0, 0, 1, 0, 0, 0];
     let lx_isl = skims(&build_graph(&lx, &p), &p);
-    assert!((lx_isl.r[2] - (2.5 + 2.0 + 2.5)).abs() < 1e-4, "change to express across island: {}", lx_isl.r[2]);
+    assert!((lx_isl.table_r()[2] - (2.5 + 2.0 + 2.5)).abs() < 1e-4, "change to express across island: {}", lx_isl.table_r()[2]);
 }
 
 /// T-161: stations of one complex are walking transfers whatever the distance, costed like any
@@ -2338,7 +2501,7 @@ fn complex_members_are_walking_transfers() {
     let walk_edge = |g: &Graph, r: usize, to: u32| (g.adj_off[g.n_st + r] as usize..g.adj_off[g.n_st + r + 1] as usize).find(|&e| g.adj_to[e] == to).map(|e| g.adj_cost[e]);
     let g = build_graph(&net, &p);
     assert_eq!(walk_edge(&g, 1, 2), None);
-    assert!(skims(&g, &p).r[3].is_infinite());
+    assert!(skims(&g, &p).table_r()[3].is_infinite());
     net.st_group = vec![0, 1, 1, 3];
     let g = build_graph(&net, &p);
     // route nodes: line 0 run 0 = 0, 1 (stations 0, 1); line 1 run 0 = 4, 5 (2, 3)
@@ -2346,7 +2509,7 @@ fn complex_members_are_walking_transfers() {
     assert_eq!(walk_edge(&g, 4, 1), Some(p.xfer_min(2000.0) * p.w_xfer));
     assert_eq!(walk_edge(&g, 1, 0), None, "a station outside the complex stays out of reach");
     let sk = skims(&g, &p);
-    assert!(sk.r[3].is_finite());
+    assert!(sk.table_r()[3].is_finite());
     let s = g.n_st;
     let mut od = vec![0.0; s * s];
     od[3] = 100.0;
@@ -2381,9 +2544,9 @@ fn a_boarding_rides_at_least_one_stop() {
         let sk = skims(&g, &p);
         let walk = p.xfer_min(y) * p.w_xfer;
         // wait 2.5, ride 2, change (2 and a wait of 2.5), ride 2
-        assert!((sk.r[1] - 11.0).abs() < 1e-4, "y {y}: 0 to 1 costs {}", sk.r[1]);
+        assert!((sk.table_r()[1] - 11.0).abs() < 1e-4, "y {y}: 0 to 1 costs {}", sk.table_r()[1]);
         // from 2, the riders on board at 0 walk or stay on (2, then the change, then 2)
-        assert!((sk.r[2 * s + 1] - (2.5 + 2.0 + walk.min(8.5))).abs() < 1e-4, "y {y}: 2 to 1 costs {}", sk.r[2 * s + 1]);
+        assert!((sk.table_r()[2 * s + 1] - (2.5 + 2.0 + walk.min(8.5))).abs() < 1e-4, "y {y}: 2 to 1 costs {}", sk.table_r()[2 * s + 1]);
         // route nodes: line 0 run 0 = 0, 1, 2 (stations 2, 0, 3); line 1 run 0 = 6, 7 (3, 1)
         let mut od = vec![0.0; s * s];
         od[1] = 100.0;
@@ -2424,7 +2587,7 @@ fn the_walking_rule_reads_the_real_minutes_between_stations() {
         let g = build_graph(&net, &p);
         let s = g.n_st;
         let sk = skims(&g, &p);
-        let m = |a: usize, t: usize| sk.walk[a * s + t];
+        let m = |a: usize, t: usize| sk.table_walk()[a * s + t];
         // from 0 the trip waits, rides, waits and rides; from 2 it walks over at 0 when that is
         // cheaper (200 m, at the change's pace) and rides on otherwise. No fixed change minutes.
         assert!(near(m(0, 1), eq(2.5 + 2.0 + 2.5 + 2.0)), "y {y}: {}", m(0, 1));
@@ -2442,9 +2605,10 @@ fn the_walking_rule_reads_the_real_minutes_between_stations() {
         let kept = |weights: [f32; 2]| {
             // (weights set so each pair's times its exp is the part named)
             let (th, off) = p.band(0);
-            let e = |a: usize| fast_exp(-th * (sk.r[a * s + 1] - off));
-            let start = ChoiceEnd { st: &[2, 0], w: &[weights[0] / e(2), weights[1] / e(0)], min: 0.0, walk: &[150.0, 100.0], most: f32::INFINITY };
-            let end = ChoiceEnd { st: &[1], w: &[1.0], min: 0.0, walk: &[100.0], most: f32::INFINITY };
+            let e = |a: usize| fast_exp(-th * (sk.table_r()[a * s + 1] - off));
+            let st = |a: usize| EndStation { st: a as u32, slot: sk.slot[a], at: NONE };
+            let start = ChoiceEnd { st: &[st(2), st(0)], w: &[weights[0] / e(2), weights[1] / e(0)], min: 0.0, walk: &[150.0, 100.0], most: f32::INFINITY };
+            let end = ChoiceEnd { st: &[st(1)], w: &[1.0], min: 0.0, walk: &[100.0], most: f32::INFINITY };
             let c = ChoiceIn { p: &p, sk: &sk, band: (th, off), start, end, walk_on: direct, walk_cost: 20.0, apart: false, road: 30.0, paid: 0.0, free: 1.0, fans: None, fan_share: 0.0, fans_as_all: false };
             let out = in_zone_choice(&c, &mut ChoiceBuf::default());
             out.sum / out.all
@@ -2462,7 +2626,7 @@ fn the_walking_rule_reads_the_real_minutes_between_stations() {
     net.stop_y = vec![0.0, 0.0, -25.0, 25.0, 2000.0];
     let g = build_graph(&net, &p);
     let sk = skims(&g, &p);
-    assert!(near(sk.walk[1], eq(9.0 + p.xfer_min(50.0))), "0 to 1 changes across 50 m at station 3: {}", sk.walk[1]);
+    assert!(near(sk.table_walk()[1], eq(9.0 + p.xfer_min(50.0))), "0 to 1 changes across 50 m at station 3: {}", sk.table_walk()[1]);
 }
 
 /// T-1059 on a small city: the rule takes rail only from the trips it touches, and the slow
@@ -2482,9 +2646,8 @@ fn the_walking_rule_keeps_the_loads_whole() {
     let sz = build_subzones(&city, &z, &acc, &net, &on);
     let g = build_graph(&net, &on);
     let sk = skims(&g, &on);
-    let er = station_exp(&sk, &on);
     let nr = NoRail::new(&z, &on);
-    let (a, b) = (mode_choice(&z, &gr, &sz, &er, &sk.walk, &sk.walk_max, g.n_st, &off, &nr), mode_choice(&z, &gr, &sz, &er, &sk.walk, &sk.walk_max, g.n_st, &on, &nr));
+    let (a, b) = (mode_choice_all(&z, &gr, &sz, &sk, &off, &nr), mode_choice_all(&z, &gr, &sz, &sk, &on, &nr));
     assert!(b.rail < a.rail && b.rail > 0.8 * a.rail, "rail {} with the rule, {} without", b.rail, a.rail);
     for mo in [&a, &b] {
         let od: f64 = mo.od.iter().map(|&x| x as f64).sum();
@@ -2513,7 +2676,7 @@ fn transfers_account_for_every_boarding_after_the_first() {
     let sz = build_subzones(&city, &z, &acc, &net, &p);
     let g = build_graph(&net, &p);
     let sk = skims(&g, &p);
-    let mo = mode_choice(&z, &gr, &sz, &station_exp(&sk, &p), &sk.walk, &sk.walk_max, g.n_st, &p, &NoRail::new(&z, &p));
+    let mo = mode_choice_all(&z, &gr, &sz, &sk, &p, &NoRail::new(&z, &p));
     let ix = xfer_index(&g);
     let mut x = vec![0.0; ix.len];
     let l = assign_with_transfers(&g, &sk, &mo.od, &ix, &mut x);
@@ -2540,8 +2703,8 @@ fn transfers_account_for_every_boarding_after_the_first() {
         }
     }
     let total: f64 = leaving.iter().sum();
-    // (the synthetic network has no stations close enough to walk between: the real network
-    // test `transfers_real_network` counts walks)
+    // (the synthetic network has no stations close enough to walk between:
+    // `complex_members_are_walking_transfers` counts walks)
     assert!(total > 0.0, "transfers {total}, walked {walked}");
     for st in 0..s {
         let want = (l.board[st] - l.entry[st]) as f64;
@@ -2578,8 +2741,7 @@ fn kernel_runs_on_a_small_city() {
     let sz = build_subzones(&city, &z, &acc, &net, &p);
     let g = build_graph(&net, &p);
     let sk = skims(&g, &p);
-    let er = station_exp(&sk, &p);
-    let mo = mode_choice(&z, &gr, &sz, &er, &sk.walk, &sk.walk_max, g.n_st, &p, &NoRail::new(&z, &p));
+    let mo = mode_choice_all(&z, &gr, &sz, &sk, &p, &NoRail::new(&z, &p));
     assert!(mo.rail > 0.0 && mo.rail < mo.trips_access && mo.trips_access <= mo.trips_total * 1.0001);
     let l = assign(&g, &sk, &mo.od);
     let od_sum: f64 = mo.od.iter().map(|&v| v as f64).sum();
@@ -2605,8 +2767,8 @@ fn kernel_runs_on_a_small_city() {
     // rail itself close, and deal the same chunks every pass
     let every = Params { commute_chunk: 0.0, ..p.clone() };
     let big = Params { commute_chunk: 50.0, ..p.clone() };
-    let mo0 = mode_choice(&z, &gr, &sz, &er, &sk.walk, &sk.walk_max, g.n_st, &every, &nr);
-    let (mo1, mo2) = (mode_choice(&z, &gr, &sz, &er, &sk.walk, &sk.walk_max, g.n_st, &big, &nr), mode_choice(&z, &gr, &sz, &er, &sk.walk, &sk.walk_max, g.n_st, &big, &nr));
+    let mo0 = mode_choice_all(&z, &gr, &sz, &sk, &every, &nr);
+    let (mo1, mo2) = (mode_choice_all(&z, &gr, &sz, &sk, &big, &nr), mode_choice_all(&z, &gr, &sz, &sk, &big, &nr));
     assert!(mo1.pairs < mo0.pairs * 9 / 10, "pairs {} of {}", mo1.pairs, mo0.pairs);
     assert!((mo1.trips_access / mo0.trips_access - 1.0).abs() < 0.01, "offered {} vs {}", mo1.trips_access, mo0.trips_access);
     assert!((mo1.rail / mo0.rail - 1.0).abs() < 0.02, "rail {} vs {}", mo1.rail, mo0.rail);
@@ -2850,14 +3012,94 @@ fn mixed_zones_ride_like_squares() {
         let sz = build_subzones(&city, z, &acc, &net, &p);
         let g = build_graph(&net, &p);
         let sk = skims(&g, &p);
-        let er = station_exp(&sk, &p);
-        let mo = mode_choice(z, &gr, &sz, &er, &sk.walk, &sk.walk_max, g.n_st, &p, &nr);
+        let mo = mode_choice_all(z, &gr, &sz, &sk, &p, &nr);
         let walk: f64 = gr.no_rail_by_zone(z, &p, &nr)[0].iter().sum();
         (mo.rail, mo.trips_access, walk)
     };
     let (r0, a0, w0) = run(&z0);
     let (r, a, w) = run(&z);
     assert!(r0 > 0.0 && (r / r0 - 1.0).abs() < 0.05 && (a / a0 - 1.0).abs() < 0.05 && (w / w0 - 1.0).abs() < 0.05, "rail {r} vs {r0}, offered {a} vs {a0}, walk {w} vs {w0}");
+}
+
+/// `ring_buckets` gives the buckets of a walk over the ring's whole square, in its order.
+// docs/demand-runtime.md "Routed walking and driving"
+#[test]
+fn ring_buckets_match_the_square_walk() {
+    for (w, h) in (1..=6i32).flat_map(|w| (1..=6i32).map(move |h| (w, h))) {
+        for (bx, by) in (0..w).flat_map(|x| (0..h).map(move |y| (x, y))) {
+            for r in 0..=w.max(h) {
+                let mut square = vec![];
+                for gx in (bx - r).max(0)..=(bx + r).min(w - 1) {
+                    for gy in (by - r).max(0)..=(by + r).min(h - 1) {
+                        if (gx - bx).abs() == r || (gy - by).abs() == r {
+                            square.push((gx * h + gy) as usize);
+                        }
+                    }
+                }
+                assert_eq!(ring_buckets(bx, by, r, w, h).collect::<Vec<_>>(), square, "{w}x{h} at {bx},{by} ring {r}");
+            }
+        }
+    }
+}
+
+/// T-8645: a station search that starts where the last one ended gives the land part a search from ring 0 does.
+// docs/demand-runtime.md "Which packs a worker holds"
+#[test]
+fn st_part_is_the_same_with_other_stations_before_it() {
+    const MAIN: u16 = 0;
+    const B: u16 = 1;
+    const ISLAND: u16 = 2;
+    // one row of 1 km buckets: land B in bucket 30, main land past it and far up (so that the grid begins at 0),
+    // and an attraction's cell in bucket 12
+    let x = vec![30_190.0, 31_500.0, 32_500.0, 0.0, 12_300.0];
+    let y = vec![0.0, 0.0, 0.0, 100_000.0, 0.0];
+    let n = x.len();
+    let attraction = crate::demand::pack::Attraction { i: 0, near: 0, visitors: 0.0 };
+    let city = crate::demand::pack::City { name: "row".into(), h3: (1..=n as u64).collect(), x, y, pop: vec![100.0; n], jobs: vec![100.0; n], region: vec![], gravity: None, attractions: vec![attraction] };
+    // 200 m pixels, all water but one 1.9 km north of the station in bucket 28
+    // (outside the raster is land: a station's walk onto land reaches 10 pixels, none of which may leave it)
+    let (w, h, land) = (30u32, 30u32, (14u32, 24u32));
+    let (mut rows, mut runs) = (vec![0u32], Vec::<u16>::new());
+    for r in 0..h {
+        runs.extend(if r == land.1 { vec![0, land.0 as u16, land.0 as u16 + 1, w as u16] } else { vec![0, w as u16] });
+        rows.push(runs.len() as u32);
+    }
+    let mut bin: Vec<u8> = rows.iter().flat_map(|v| v.to_le_bytes()).collect();
+    let row_len = bin.len();
+    bin.extend(runs.iter().flat_map(|v| v.to_le_bytes()));
+    let header = serde_json::json!({
+        "routes": {"walk": {"size": [w, h], "origin_m": [26_000.0, -3_000.0], "cell_m": 200.0}},
+        "arrays": [
+            {"name": "walk_row", "offset": 0, "count": rows.len()},
+            {"name": "walk_x", "offset": row_len, "count": runs.len()},
+        ],
+    });
+    let mut routes = crate::demand::routes::Routes::bare(&build_zones(&city, Params::default().zone_m));
+    routes.walk = crate::demand::routes::WalkGrid::from_pack(&header.to_string(), &bin).unwrap();
+    assert!(routes.walk.is_some());
+    let parts = Parts { cell: vec![B, MAIN, MAIN, MAIN, MAIN], main: MAIN, z_off: vec![0], s_part: vec![], s_pop: vec![], s_jobs: vec![], cell_slot: vec![], mixed: vec![], islands: vec![(land.1 * w + land.0, ISLAND)] };
+    let p = Params { parts: Some(std::sync::Arc::new(parts)), routes: Some(std::sync::Arc::new(routes)), ..Params::default() };
+    // in this order, each station's search starts where the ones before it leave it
+    let stations: [([f32; 2], u16); 7] = [
+        ([5_500.0, 0.0], B),
+        ([15_500.0, 0.0], B),
+        ([12_500.0, 0.0], B),
+        ([28_990.0, 0.0], ISLAND),
+        ([25_500.0, 0.0], B),
+        // off the grid, one past each corner
+        ([-20_000.0, -20_000.0], B),
+        ([60_000.0, 150_000.0], MAIN),
+    ];
+    let parts_of = |at: &[[f32; 2]]| {
+        let mut net = common_test_net(&[], &[], &[]);
+        (net.st_x, net.st_y) = at.iter().map(|a| (a[0], a[1])).unzip();
+        build_access(&city, &net, &p).st_part
+    };
+    let together = parts_of(&stations.map(|s| s.0));
+    for (k, &(at, part)) in stations.iter().enumerate() {
+        // alone, its search starts at ring 0
+        assert_eq!((together[k], parts_of(&[at])[0]), (part, part), "station {k} at {at:?}");
+    }
 }
 
 /// The ring search finds the same K nearest stations within the bound as a full scan.
@@ -2890,9 +3132,9 @@ fn access_matches_a_full_scan() {
 fn access_and_drive_costs() {
     let p = Params::default();
     let easy_m = p.walk_easy_min * 60.0 * p.walk_mps / p.walk_detour;
-    assert!((p.access_cost(easy_m) - p.walk_easy_min * p.w_walk).abs() < 1e-3);
+    assert!((p.access_cost(easy_m) - p.walk_easy_min * 1.5).abs() < 1e-3);
     let km = |d: f32| p.access_cost(d + 1000.0) - p.access_cost(d);
-    assert!((km(easy_m + 100.0) / km(0.0) - p.w_walk_far / p.w_walk).abs() < 1e-3);
+    assert!((km(0.0) - 13.0 * 1.5).abs() < 1e-3 && (km(easy_m + 100.0) - 13.0 * 1.5).abs() < 1e-3);
     // 13 real minutes a straight km at 6 km/h on 1.3x the line
     assert!((p.walk_min(1000.0) - 13.0).abs() < 1e-3);
     let (dense, open) = (p.place_min_per_km(50_000.0), p.place_min_per_km(100.0));
@@ -2941,11 +3183,12 @@ fn leaf_stations_leave_every_strategy_as_it_was() {
     let ring = |wrap: bool| {
         let st: Vec<(f32, f32)> = (0..6).map(|i| { let a = i as f32 * std::f32::consts::PI / 3.0; (3000.0 * a.cos(), 3000.0 * a.sin()) }).collect();
         Network {
+            plane: Default::default(),
             st_x: st.iter().map(|s| s.0).collect(), st_y: st.iter().map(|s| s.1).collect(),
             line_name: vec![String::new()], line_off: vec![0, 7], line_stops: vec![0, 1, 2, 3, 4, 5, 0],
             hop_min: (0..7).map(|k| if k < 6 { 2.0 } else if wrap { 0.5 } else { 0.0 }).collect(), hop_back: vec![], line_speed_kmh: vec![0.0],
             line_headway_min: vec![[5.0; network::PERIODS]], line_seats: vec![100.0], line_rated: vec![], line_crush: vec![200.0],
-            st_group: vec![], stop_x: vec![], stop_y: vec![], line_on: if wrap { vec![[0, 1]] } else { vec![] }, span: vec![], gap_f: vec![], rn_island: vec![], st_ups: vec![], st_passage: vec![], st_apart: vec![], catches: vec![], st_bus: vec![], st_tram: vec![], back_stops: vec![], line_pier: vec![], stop_street: vec![], bus_walks: None,
+            st_group: vec![], stop_x: vec![], stop_y: vec![], line_on: if wrap { vec![[0, 1]] } else { vec![] }, span: vec![], gap_f: vec![], rn_island: vec![], st_ups: vec![], st_passage: vec![], st_apart: vec![], catches: vec![], st_bus: vec![], st_tram: vec![], back_stops: vec![], line_kind: vec![], stop_street: vec![], bus_walks: None,
         }
     };
     let nets = [network::synth_network(), ring(true), ring(false), common_test_net(&[&[0, 1, 2, 3], &[0, 1, 2]], &[6.0, 12.0], &[2.0, 3.0])];
@@ -2992,7 +3235,7 @@ fn a_reverse_run_boards_at_its_own_platform_beside_the_stop() {
     let g = build_graph(&net, &p);
     assert_eq!(g.rn_station, vec![0, 1, 2, 2, 4, 0]);
     let sk = skims(&g, &p);
-    let at = |i: usize, j: usize| sk.r[i * 5 + j];
+    let at = |i: usize, j: usize| sk.table_r()[i * 5 + j];
     assert!(at(4, 0).is_finite() && at(2, 4).is_finite() && at(0, 1).is_finite());
     // from the listed stop west only by riding to the end and back, past the platform beside
     assert!(at(1, 0) > at(4, 0) + 2.0 * 2.0, "{} {}", at(1, 0), at(4, 0));
@@ -3029,12 +3272,12 @@ fn graphs_of_one_network_hold_their_arrays_once() {
         assert!(a.adj_cost.same_array(&b.adj_cost));
         assert_eq!(held::<f32>(), f1 - 1, "b's own costs went with its last holder");
         let sk = skims(&a, &p);
-        assert_eq!(sk.r, skims(&b, &p).r);
+        assert_eq!(sk.table_r(), skims(&b, &p).table_r());
     }
     assert_eq!((held::<u32>(), held::<f32>()), (u0, f0));
 }
 
-/// T-6545: docs/demand-kernel.md "Access and station-to-station times" (both laps of a two-way
+/// docs/demand-runtime.md "Station search" (both laps of a two-way
 /// end loop share an even-spacing class on the stem and keep their own lap's wait on the loop).
 #[test]
 fn t6545_end_loop_stem_wait_is_half_headway_loop_is_own() {
@@ -3045,11 +3288,12 @@ fn t6545_end_loop_stem_wait_is_half_headway_loop_is_own() {
     let n = stops.len();
     let st = [(-4000.0, 0.0), (-2000.0, 0.0), (0.0, 0.0), (1500.0, 1000.0), (1500.0, -1000.0)];
     let net = Network {
+        plane: Default::default(),
         st_x: st.iter().map(|s| s.0).collect(), st_y: st.iter().map(|s| s.1).collect(),
         line_name: vec![String::new()], line_off: vec![0, n as u32], line_stops: stops,
         hop_min: (0..n).map(|k| if k + 1 < n { 2.0 } else { 0.0 }).collect(), hop_back: vec![], line_speed_kmh: vec![0.0],
         line_headway_min: vec![[10.0; network::PERIODS]], line_seats: vec![100.0], line_rated: vec![], line_crush: vec![200.0],
-        st_group: vec![], stop_x: vec![], stop_y: vec![], line_on: vec![], span: vec![], gap_f: vec![], rn_island: vec![], st_ups: vec![], st_passage: vec![], st_apart: vec![], catches: vec![], st_bus: vec![], st_tram: vec![], back_stops: vec![], line_pier: vec![], stop_street: vec![], bus_walks: None,
+        st_group: vec![], stop_x: vec![], stop_y: vec![], line_on: vec![], span: vec![], gap_f: vec![], rn_island: vec![], st_ups: vec![], st_passage: vec![], st_apart: vec![], catches: vec![], st_bus: vec![], st_tram: vec![], back_stops: vec![], line_kind: vec![], stop_street: vec![], bus_walks: None,
     };
     let g = build_graph(&net, &p);
     // Run 0: 0..8 (T0->T1 at 0, J->L1 at 2); Run 1: 8..16 (T0->T1 at 8, J->L2 at 10).
@@ -3059,10 +3303,10 @@ fn t6545_end_loop_stem_wait_is_half_headway_loop_is_own() {
     let sk = skims(&g, &p);
     let s = g.n_st;
     // Stem T0 -> T1: combined evenly spaced headway is 5 min -> mean wait 2.5 min + 2 min ride = 4.5 min.
-    assert!((sk.r[0 * s + 1] - (2.5 + 2.0)).abs() < 1e-4, "stem wait: {}", sk.r[0 * s + 1]);
+    assert!((sk.table_r()[0 * s + 1] - (2.5 + 2.0)).abs() < 1e-4, "stem wait: {}", sk.table_r()[0 * s + 1]);
     // Loop L1 -> L2: only run 0 serves L1->L2 directly (own lap 5.0 min wait + 2 min ride, plus T-4041 first-arrival detour via J).
     let loop_want = first_two(2.0, 9.0, 10.0).0;
-    assert!((sk.r[3 * s + 4] - loop_want).abs() < 1e-4, "loop wait: {} vs {loop_want}", sk.r[3 * s + 4]);
+    assert!((sk.table_r()[3 * s + 4] - loop_want).abs() < 1e-4, "loop wait: {} vs {loop_want}", sk.table_r()[3 * s + 4]);
 }
 
 // docs/track-and-service.md "Fares and the ledgers"
@@ -3082,7 +3326,7 @@ fn trip_limit_agrees_in_choice_income_and_routes() {
             let zones = if zoned {
                 FareZones { st: vec![257, 258, 257, 258], off: vec![0, 2], min: vec![base + 1., base + 3.], ..Default::default() }
             } else { FareZones::default() };
-            crate::demand::api::FareInputs { per_km: 0.2 * w, km: km.to_vec(), mul: mul.clone(), base_mul: mul, base_at: vec![1., 2., 2., 1.], zones, curve: vec![0., base, 5., base + 1., 45., base + 4.], limit: None }
+            crate::demand::api::FareInputs { per_km: 0.2 * w, km: km.to_vec(), mul: mul.clone(), base_mul: mul, base_at: vec![1., 2., 2., 1.], zones, curve: vec![0., base, 5., base + 1., 45., base + 4.], ..Default::default() }
                 .put(&mut g, &Params { fare_min: base * w, ..p.clone() });
             set_crowding(&mut g, &[1.; 10]);
             let off = skims(&g, &p);
@@ -3097,13 +3341,13 @@ fn trip_limit_agrees_in_choice_income_and_routes() {
                     let l = assign(&g, &sk, &od);
                     if base < 500. {
                         let before = assign(&g, &off, &od);
-                        for (x, y) in [(&sk.r, &off.r), (&l.rn_base_x, &before.rn_base_x), (&l.rn_fare_x, &before.rn_fare_x)] {
+                        for (x, y) in [(&sk.table_r(), &off.table_r()), (&l.rn_base_x, &before.rn_base_x), (&l.rn_fare_x, &before.rn_fare_x)] {
                             assert!(x.iter().zip(y.iter()).all(|(a,b)| a.to_bits() == b.to_bits()));
                         }
                         continue;
                     }
                     let limit = (500. + 5. * (a - b).abs()) * w;
-                    let choice = sk.r[pair] - plain.r[pair] + base * w;
+                    let choice = sk.table_r()[pair] - plain.table_r()[pair] + base * w;
                     assert!((choice - limit).abs() < 0.02, "{i}->{j} {choice} vs {limit}");
                     let mut paid = 2. * base * w * g.base_pair(i, j);
                     for r in 0..km.len() {

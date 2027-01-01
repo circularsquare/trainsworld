@@ -125,7 +125,8 @@ fn t6619_side_station_passing_tracks() {
     let (e, mid) = net.anchor_of(s.mid).unwrap();
     let (lanes, _) = net.lanes_around(e, mid, len as f64);
     assert_eq!(lanes.iter().map(|l| l.piece).collect::<Vec<_>>(), [e, e, e, e, f]);
-    assert!(!a.can_join_island(s.mid, south));
+    let nodes = |n| net.station_nodes(net.station_of(n).unwrap());
+    assert!(a.join_island_pairs(nodes(s.mid), nodes(south)).is_empty());
 }
 
 /// T-5413: a wide double's spacing does not reach an unrelated single 15 m off its outer track: two stations' tracks, not one.
@@ -157,7 +158,7 @@ fn t5413_deleted_inner_tracks_clamp_lane_gap() {
     let mut a = api();
     let e = route(&mut a, 8);
     for _ in 0..6 {
-        assert_eq!(a.delete_tracks(&[e], &[1]), 0, "{}", a.issues());
+        assert_eq!(a.delete_station_track(&[e], &[1], &[], u32::MAX), 0, "{}", a.issues());
     }
     let e = (0..a.w.net.edge_count() as u32).find(|&g| a.w.net.edge_ok(g)).unwrap();
     let net = &a.w.net;
@@ -308,7 +309,7 @@ fn t6316_outer_station_lines_stop_outer_and_pass_inner() {
     let st_m = s.a.last_stations()[0];
     assert_eq!(slots(&s.a, st_m, s.main), vec![0, 3]);
     assert_eq!(s.a.construct_all(), 0, "{}", s.a.issues());
-    assert_eq!(s.a.set_line_with_trains(s.local, &[s.st_a, st_m, s.st_b, s.st_c], 4, 2, 1, 30.0, 180.0, 0, 0x1f77b4, "Local".into()), 0, "{}", s.a.issues());
+    assert_eq!(s.a.set_line_with_trains(s.local, &[s.st_a, st_m, s.st_b, s.st_c], 4, 2, 1, 0, 0x1f77b4, "Local".into()), 0, "{}", s.a.issues());
     // Put Express onto the inner tracks (slot 2 eastbound at C, slot 1 westbound at A) if not already on them.
     let inner_e = s.a.w.net.edge_recs[s.main as usize].recs()[2].key;
     let inner_w = s.a.w.net.edge_recs[s.main as usize].recs()[1].key;
@@ -317,7 +318,7 @@ fn t6316_outer_station_lines_stop_outer_and_pass_inner() {
         let side_c = s.a.w.net.arrive_side(last_fwd).unwrap() as u32;
         assert_eq!(s.a.platform_stop(s.express, s.st_c, side_c, inner_e as u32), 0, "{}", s.a.issues());
     }
-    let last_back = *s.a.w.net.back_run(s.express).unwrap().1.last().unwrap();
+    let last_back = *s.a.w.net.back_path(s.express).unwrap().last().unwrap();
     if path_key(last_back) != inner_w {
         let side_a = s.a.w.net.arrive_side(last_back).unwrap() as u32;
         assert_eq!(s.a.platform_stop(s.express, s.st_a, side_a, inner_w as u32), 0, "{}", s.a.issues());

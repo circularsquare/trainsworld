@@ -1,18 +1,19 @@
 // Main-thread CPU evaluators over `NetworkBuffers` (train positions, speed profiles, station
 // lookups, platform shapes, line sampling, stroke spans) plus client-side `mergeNet`/`netIn`.
-// Kept free of worker-only network builder and `lineBands.ts` imports.
+// Kept free of worker-only network builder imports.
 
-import { FIXED_PITCH, bandAt as strokeBand, lineShiftPx, placeAlong, sameBands } from "./bandConstants";
+import { placeAlong, sameBands } from "./bandConstants";
 import { anchor, kAtY } from "./geo";
-import { carsOf, vehicleLengthM, DrawMap, SPEED_LEVEL, type DrawnEdge, type NetworkBuffers, type Strokes } from "./networkTypes";
-import { metaAt, pathLength, phaseArriveS, phaseCount, phaseFirst, profileLine, profileRun, tripDrawn, tripSeconds, type ProfileMeta } from "./profiles";
+import { LineKind } from "../workers/lineKind";
+import { carCount, vehicleKind, vehicleMetres, DrawMap, SPEED_LEVEL, type DrawnEdge, type NetworkBuffers, type Strokes } from "./networkTypes";
+import { metaAt, pathLength, phaseArriveS, phaseCount, phaseFirst, profileLine, profileRun, shownSeconds, tripDrawn, tripSeconds, type ProfileMeta } from "./profiles";
 import { PLATFORM_POINTS, type PlatformShape } from "./stationGeometry";
 import { planStrokes } from "./strokePost";
 import { otherRow, trainBounds, trainCentre, trainRowAt } from "./terminalBays";
 import { putShownNet } from "./trackStrokes";
-import { backBaseOf, backSlotOf, bendAt, lineAt, phaseAt, profileS, sampleSegment, TRAIN_EVAL_GLSL, trainFrame, trainFrameInto } from "./trainEval";
+import { backBaseOf, backSlotOf, bendAt, goneS, lineAt, phaseAt, profileS, roundAt, type RoundEnd, sampleSegment, TRAIN_EVAL_GLSL, trainFrame, trainFrameInto } from "./trainEval";
 
-export { SPEED_LEVEL, backBaseOf, backSlotOf, bendAt, lineAt, phaseAt, profileS, TRAIN_EVAL_GLSL, trainFrame, trainFrameInto };
+export { SPEED_LEVEL, backBaseOf, backSlotOf, bendAt, goneS, lineAt, phaseAt, profileS, TRAIN_EVAL_GLSL, trainFrame, trainFrameInto };
 
 /** A run profile's speed at `x` m along its path, km/h: the moving phase holding `x` (phases are
  * t, s, v, a, notes/T-040.md "Keyframes"; a stop's standing phase spans no distance). */
@@ -111,9 +112,9 @@ function checkMergedStrokes(n: NetworkBuffers, modes: string) {
   for (const kind of ["track", "lines"] as const) {
     const a = n[kind], b = n.checkStrokes![kind];
     for (const f of Object.keys(b) as (keyof Strokes)[]) {
-      if (f === "bends" || f === "places") continue;
+      if (f === "places") continue;
       if (f === "band" && kind === "lines") {
-        if (!a.band || !b.band || a.band.length !== b.band.length || !sameBands(a.band, 0, b.band, 0, b.count, a.places ?? a.bends, b.places ?? b.bends)) bad.push("lines.band");
+        if (!a.band || !b.band || a.band.length !== b.band.length || !sameBands(a.band, 0, b.band, 0, b.count, a.places, b.places)) bad.push("lines.band");
         continue;
       }
       const x = a[f], y = b[f];
@@ -222,58 +223,56 @@ export function strokeSpans(n: Pick<NetworkBuffers, "lineTable" | "sampleStrokeB
   return out;
 }
 
-/** The stored places as drawn (linePlace.ts): the network's table, the scale they are read at (`placeScale`), how closed bundles are, and the
+/** How trains are drawn off their rails: by their lines' stored places as drawn (linePlace.ts). The network's table, the scale they are read at (`placeScale`), how closed bundles are, and the
  * local units a stored line width is drawn at (`closed` in it). `look`: whose of a point's rows (`placeAt`), Line view's when absent. */
 export interface PlaceLook { table: Int16Array; scale: number; closed: number; width: number; look?: 0 | 1 }
 
-/** How trains are drawn off their rails (`NetworkRenderer.trainLook`): with `place`, by their lines' stored places.
- * Else `bandM`: metres a line width is drawn, where its line's band shifts it (T-1799), by `band` per sample (the
- * Traffic view's own there), and `bandOn` how far its metres to the ribbon's middle are taken (T-2132). */
-export interface TrainLook { bandM: number; band: Float32Array | undefined; bandOn: number; pitch: number; place: PlaceLook | null }
-
-/** A trip's state at game time `t` (`dep` absolute): null if it is not on the track. `dx, dy`:
- * row direction there. No `look`: on its own rail. */
-export function tripAt(n: NetworkBuffers, profile: number, dep: number, t: number, end = -Infinity, look?: TrainLook, bay?: ArrayLike<number>, bayAt = 0) {
-  const tau = t - dep;
-  const at = metaAt(n.meta, profile), tripS = tripSeconds(n.meta, at);
+/** A trip's state at game time `t` (`dep`, its timetabled departure, absolute; `lag`: the seconds the guard draws it late): null if
+ * it is not on the track. `dx, dy`:
+ * row direction there. `s`: where along its run it is drawn; `gone`: how far it has got (`goneS`). No `place`: on its own rail. */
+export function tripAt(n: NetworkBuffers, profile: number, dep: number, t: number, end = -Infinity, place?: PlaceLook | null, bay?: ArrayLike<number>, bayAt = 0, lag = 0) {
+  const tau = t - dep - lag;
+  const at = metaAt(n.meta, profile), tripS = shownSeconds(tripSeconds(n.meta, at), dep, end);
   // `end`: drawn until then, standing at the terminal for its next departure (T-206)
   if (!tripDrawn(tau, tripS, t, end) || !phaseCount(n.meta, at)) return null;
   const line = profileLine(profile), run = profileRun(profile);
   const s = profileS(n, profile, tau);
   const len = pathLength(n.meta, at);
-  const raw = n.lineCars?.[line] ?? 8, count = Math.max(1, carsOf(raw));
+  const count = carCount(n, line);
   // T-3250: a return run on its own way back is drawn along it, as a run 0 of its own (`geo`, `gr`)
   const { geo, gr, d } = trainFrame(n, profile, s);
   const rowLen = n.lineTable[geo * 4 + 2];
-  const trainM = Math.min(vehicleLengthM(raw), rowLen);
+  const trainM = Math.min(vehicleMetres(n, line), rowLen);
   const [pa, pb] = bay ? [bay[bayAt + 1], bay[bayAt + 3]] : [-1, -1];
-  // the nearest its middle may come to either end of run 0 (T-3053), as the train shader clamps it
-  const [lo, hi] = trainBounds(rowLen, gr, pa, pb, trainM);
-  const other = otherRow(n.lineTable, backBaseOf(n.lineTable, n.meta), line, geo, gr, bay, bayAt);
-  const point = (x: number) => pointAt(n, line, run, geo, gr, len, other, bay, bayAt, x, look);
-  return { ...point(d), s, run, line, geo, gr, ex: 0, lo, hi, point, trainM, count };
+  // the nearest its middle may come to either end of run 0 (T-3053; a cabin's gets there), as the train shader clamps it
+  const [lo, hi] = trainBounds(rowLen, gr, pa, pb, vehicleKind(n, line) === LineKind.Cable ? 0 : trainM);
+  const other = otherRow(n.lineTable, backBaseOf(n.lineTable), line, geo, gr, bay, bayAt);
+  const round = roundAt(n, profile, tau);
+  const point = (x: number) => pointAt(n, line, run, geo, gr, len, other, bay, bayAt, x, place, round);
+  return { ...point(d), s, gone: round ? goneS(n, profile, tau) : s, run, line, geo, gr, ex: 0, lo, hi, point, trainM, count };
 }
 
-function pointAt(n: NetworkBuffers, line: number, run: number, rowL: number, gr: number, runLen: number, other: number, bay: ArrayLike<number> | undefined, bayAt: number, d: number, look: TrainLook | undefined) {
+function pointAt(n: NetworkBuffers, line: number, run: number, rowL: number, gr: number, runLen: number, other: number, bay: ArrayLike<number> | undefined, bayAt: number, d: number, place: PlaceLook | null | undefined, round: RoundEnd | null) {
   const evalRow = (r: number, x: number) => lineAt(n, r, x);
-  const atAt = (x: number) => trainRowAt(n.lineTable, n.lineTail, line, run, rowL, gr, runLen, other, bay, bayAt, x, evalRow);
+  let right = false;
+  const atAt = (x: number) => {
+    const p = trainRowAt(n.lineTable, n.lineTail, line, run, rowL, gr, runLen, other, bay, bayAt, x, evalRow);
+    right = p.pos[2] <= 0;
+    if (round) p.pos[2] *= round.side;
+    return p;
+  };
   const at = atAt(d), atB = atAt(d - 5), atF = atAt(d + 5);
   const row = at.pos, [x, y] = row;
   let dx = atF.pos[0] - atB.pos[0], dy = atF.pos[1] - atB.pos[1];
   let ox = 0, oy = 0;
   let len = Math.hypot(dx, dy);
   if (len > 1e-9) {
-    const place = look?.place;
     // how far it moves, local units, and metres left of its row
     const shiftOf = (p: ReturnType<typeof atAt>) => {
       const own = gr === 0 ? p.pos[2] : -p.pos[2];
-      if (!look) return { mx: 0, my: 0, left: own };
-      if (place) {
-        const [mx, my, share] = placeOf(n, place, p.row, p.d), stroke = look.band ? bandAt(n, look.band, p.row, p.d, FIXED_PITCH)[1] : own;
-        return { mx: mx * place.width, my: my * place.width, left: own + (stroke - own) * share * place.closed };
-      }
-      const { bandM, band, bandOn, pitch } = look, [lw, m] = bandM && band ? bandAt(n, band, p.row, p.d, pitch) : [0, 0];
-      return { mx: 0, my: 0, left: own + lineShiftPx(bandOn > 0 ? 1 : 0, lw * bandM, m * bandOn, bandM, 0, 1, 0, 1, bandM, 0) };
+      if (!place) return { mx: 0, my: 0, left: own };
+      const [mx, my, share] = placeOf(n, place, p.row, p.d), stroke = n.sampleBand ? sampleValue(n, n.sampleBand, p.row, p.d) : own;
+      return { mx: mx * place.width, my: my * place.width, left: own + (stroke - own) * share * place.closed };
     };
     const kM = kAtY(y, n.anchor ?? anchor());
     const { mx, my, left: shift } = shiftOf(at), B = shiftOf(atB), F = shiftOf(atF), shB = B.left, shF = F.left;
@@ -291,6 +290,16 @@ function pointAt(n: NetworkBuffers, line: number, run: number, rowL: number, gr:
     ox += dy * k;
     oy -= dx * k;
   }
+  if (round && len > 1e-9) {
+    // on from its run's end, and turned towards the other wire (from the right of its way to the left, local y points south)
+    const k = (gr === 0 ? round.ahead : -round.ahead) * kAtY(y, n.anchor ?? anchor()) / len, a = right ? round.angle : -round.angle;
+    const mx = dx * k, my = dy * k;
+    ox += mx;
+    oy += my;
+    row[0] += mx;
+    row[1] += my;
+    [dx, dy] = [dx * Math.cos(a) + dy * Math.sin(a), dy * Math.cos(a) - dx * Math.sin(a)];
+  }
   return { x: x + ox, y: y + oy, dx, dy, row, way: at.way };
 }
 
@@ -302,17 +311,6 @@ export function sampleValue(n: NetworkBuffers, v: Float32Array, line: number, d:
   return v[si] + (v[si + 1] - v[si]) * f;
 }
 
-/** A line's band at offset `d` along run 0 (`b`, 2 per sample): [shift, line widths left of it; metres to its ribbon's middle]. */
-function bandAt(n: NetworkBuffers, b: Float32Array, line: number, d: number, pitch: number): [number, number] {
-  return betweenSamples(n, line, d, (i) => {
-    const on = strokeOf(n, line, i), slot = b[2 * i] ?? 0, metres = b[2 * i + 1] ?? 0;
-    if (!pitch || !on || !n.lines.bends?.length) return [slot, metres];
-    const fixed = strokeBand(n.lines.band!, on.seg, on.t);
-    const live = strokeBand(n.lines.band!, on.seg, on.t, n.lines.bends, pitch);
-    return [slot + on.sign * (live.slot - fixed.slot), metres + on.sign * (live.metres - fixed.metres)];
-  });
-}
-
 /** A line's stored place at offset `d` along run 0 (`placeAt`'s numbers), as the train shader's `placeSample`. */
 function placeOf(n: NetworkBuffers, place: PlaceLook, line: number, d: number): [number, number, number] {
   return betweenSamples(n, line, d, (i) => {
@@ -321,10 +319,10 @@ function placeOf(n: NetworkBuffers, place: PlaceLook, line: number, d: number): 
   });
 }
 
-/** Where on its line's strokes sample `i` is (`sampleCurve`): the segment, how far along it, and -1 going against it. */
+/** Where on its line's strokes sample `i` is (`sampleCurve`): the segment and how far along it. */
 function strokeOf(n: NetworkBuffers, line: number, i: number) {
   const code = n.sampleCurve?.[2 * i];
-  return code ? { seg: (n.sampleStrokeBase?.[line] ?? 0) + Math.abs(code) - 1, t: n.sampleCurve![2 * i + 1], sign: Math.sign(code) } : null;
+  return code ? { seg: (n.sampleStrokeBase?.[line] ?? 0) + Math.abs(code) - 1, t: n.sampleCurve![2 * i + 1] } : null;
 }
 
 function betweenSamples<T extends number[]>(n: NetworkBuffers, line: number, d: number, sample: (i: number) => T): T {

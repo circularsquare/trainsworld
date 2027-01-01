@@ -7,9 +7,13 @@ import { forget, game, sendRows, sendState, stateSteps } from "./clockMain";
 import { isPanic, MODEL_RESTORED, panicLater, recover } from "./clockPanic";
 import { postCfg, postDiagram, posted } from "./clockPost";
 import { cs, gameNow, lapped, send } from "./clockState";
+import { roadsLanding, unbuiltCost } from "./clockGround";
 import { editSteps, loadsOwed, scheduleSnapshot, STEP_SLICE_MS } from "./clockDemand";
 import { bookTrains } from "./clockMoney";
 import { checkEditInvariants } from "./clockInvariants";
+import { landingState } from "./groundState";
+import { saves } from "./slots";
+import { signsWork, underSign } from "./stopSign";
 
 export { holdCapped, holdLimitMs, isPreview, jumpsAhead, passesFollowUp, waitsFollowUp };
 
@@ -38,7 +42,7 @@ export const EARLY_WAIT_MS = 30;
  * count or a name, T-229, T-3803); `name`, a name edit's (the schematic's graph sent again; a full state after all if
  * the drawn pieces are to move to a new anchor); `service`, a train count's (its lead is timed from `at`, when the edit
  * began); `effectiveAt`, the moment it takes effect (T-1071); `trips` sent with it; `early`, taken after the next
- * paint (`ghostFirst`, T-1407); `path`, a stop click needs its route before trains catch up because no patch draws it;
+ * paint (`ghostFirst`, T-1407); `path`, a stop click, or its undo or redo, sends its route and is answered before trains catch up;
  * `board`, owed services moved lines whose boarding must catch up before trips */
 interface StateAsk { net: boolean; name: boolean; service: boolean; effectiveAt?: number; trips: boolean; path: boolean; early: boolean; at: number; board?: boolean }
 /** T-3803: an edit in a follow-up that still waits for a world holding it (its answer, or the page's split of an early
@@ -47,8 +51,10 @@ export interface Waiting { shareRows: boolean; owes: () => boolean; worldSent: (
 /** `after`: the edits' work after the state (each answers its edit once). `step`: work that can go ahead of the state
  * a few ms a task (the boarding account's lines), true while more is left; previews asked meanwhile are answered
  * between the steps. `job`: the state being built in slices, `rows` the rows it has built. `carry`: an
- * edit came before the state went, so the next edit's follow-up takes this one in (one state for both). */
-interface FollowUp { ask: StateAsk; after: () => void; fail: () => void; waiting: Waiting[]; step?: () => boolean; job?: Generator<void, void, void>; rows?: ClockState; carry?: boolean }
+ * edit came before the state went, so the next edit's follow-up takes this one in (one state for both). `sign`: the newest
+ * edit's, by which the page calls the train work off (workers/stopSign.ts); used up once it did. `landings`: how often
+ * ground landing began its state again (`sendStateOutside`). */
+interface FollowUp { ask: StateAsk; after: () => void; fail: () => void; waiting: Waiting[]; step?: () => boolean; sign?: string; job?: Generator<void, void, void>; rows?: ClockState; carry?: boolean; landings?: number }
 export let followUp: FollowUp | null = null;
 export let followTimer = 0;
 function schedulePiece(f: FollowUp, next: (f: FollowUp) => void, delay = 0) {
@@ -71,13 +77,18 @@ function sliceDone(f: FollowUp, next: (f: FollowUp) => void) {
   }
   schedulePiece(f, next);
 }
-export function later(ask: StateAsk, after: () => void, fail: () => void, waiting: Waiting | null, waitMs: number, step?: () => boolean) {
+export function later(ask: StateAsk, after: () => void, fail: () => void, waiting: Waiting | null, waitMs: number, step?: () => boolean, sign?: string) {
   const prev = followUp;
   // T-3803: an edit was just applied, so nothing built before it may go out: a state begun is begun again
   if (prev) { prev.job = undefined; prev.rows = undefined; }
-  let f: FollowUp = { ask, after, fail, waiting: waiting ? [waiting] : [], step };
+  let f: FollowUp = { ask, after, fail, waiting: waiting ? [waiting] : [], step, sign };
   if (prev?.carry) f = joined(prev, f);
   else runFollowUp("edit");
+  // its state, not begun yet, brings what ground still owed
+  if (f.ask.net && owedState?.game === game) {
+    f.ask.trips ||= owedState.trips;
+    owedState = null;
+  }
   clearTimeout(followTimer);
   followUp = f;
   schedulePiece(f, stepThenRun, Math.max(1, waitMs));
@@ -92,10 +103,22 @@ function joined(a: FollowUp, b: FollowUp): FollowUp {
     fail: () => { a.fail(); b.fail(); },
     waiting: [...a.waiting, ...b.waiting],
     step: b.step ?? a.step,
+    // (the later edit called the earlier's off as it was posted)
+    sign: b.sign,
+    landings: Math.max(a.landings ?? 0, b.landings ?? 0),
   };
 }
 /** T-4442/T-7316: the owed train work's pieces, by name for the worker's laps (`owed_piece`, `settle_owed_step`) */
-const SETTLE_PIECES = ["settle: services", "settle: weekend copy", "settle: rates and departures", "settle: timing"]; // i18n-ignore: diagnostics, not shown to players
+const SETTLE = "settle: rates and departures"; // i18n-ignore: diagnostics, not shown to players
+const SETTLE_PIECES = ["settle: services", "settle: weekend copy", SETTLE, "settle: timing"]; // i18n-ignore: diagnostics, not shown to players
+/** One piece of the owed train work, whether more is left. The page may call off the settle, once a sign, so the work always
+ * comes to its end, also where the edit that called it off is refused. */
+function owedStep(f: FollowUp, model: NonNullable<typeof cs.api>): boolean {
+  if (!f.sign || SETTLE_PIECES[model.owed_piece()] !== SETTLE || !signsWork()) return model.settle_owed_step();
+  const { out, off } = underSign(model, f.sign, () => model.settle_owed_step());
+  if (off) f.sign = undefined;
+  return out;
+}
 /** the follow-up's state, its trips, and its edits' work after it, a piece per `next` */
 function* followSteps(f: FollowUp): Generator<void, void, void> {
   cs.timing = import.meta.env.DEV ? { tasks: 1 } : {};
@@ -103,12 +126,17 @@ function* followSteps(f: FollowUp): Generator<void, void, void> {
   cs.timing.fromApply = performance.now() - f.ask.at;
   const model = cs.api!;
   const a = f.ask, light = !a.net;
-  const state = (trips: boolean) => stateSteps(light, a.effectiveAt, trips, a.early, true, (s, post) => {
-    if (f.waiting.some((w) => w.shareRows)) {
-      post();
-      worldSent(f);
-    } else f.rows = s;
-  }, a.service ? a.at : undefined);
+  const state = function* (trips: boolean) {
+    const check = !light && postCfg.patchMode === "check", landing = landings, price = check ? unbuiltCost(model) : null;
+    yield* stateSteps(light, a.effectiveAt, trips, a.early, true, (s, post) => {
+      if (f.waiting.some((w) => w.shareRows)) {
+        post();
+        worldSent(f);
+      } else if (landing === landings) f.rows = s;
+    }, a.service ? a.at : undefined);
+    // (none is wrong with another still to come: one owed, or a burst of road tiles not over yet)
+    if (check && !owedState && !roadsLanding() && (landing !== landings || price !== unbuiltCost(model))) console.error("T-8381 check: a state went that was begun before ground landed"); // i18n-ignore: diagnostics, not shown to players
+  };
   // The route is ready. Keep the current trips until the new services and boarding agree.
   if (!light && a.path && model.owes_trains()) {
     yield* state(false);
@@ -119,7 +147,7 @@ function* followSteps(f: FollowUp): Generator<void, void, void> {
   cs.piece = "settle";
   if (model.owes()) {
     model.set_now(gameNow());
-    while ((cs.piece = SETTLE_PIECES[model.owed_piece()] ?? "settle", model.settle_owed_step())) yield;
+    while ((cs.piece = SETTLE_PIECES[model.owed_piece()] ?? "settle", owedStep(f, model))) yield;
   }
   if (settleOwed(f)) yield;
   cs.piece = "board";
@@ -188,13 +216,14 @@ function pump(f: FollowUp) {
   // (so nothing in the piece runs it again: the trips at its end run a waiting follow-up first)
   followUp = null;
   let done: boolean;
-  const job = jobForTask(f);
+  const job = jobForTask(f), sign = f.sign;
   try {
     done = lapped(() => cs.piece, () => {
       const start = performance.now();
       do {
         if (job.next().done) return true;
-      } while (!followUp && performance.now() - start < STEP_SLICE_MS);
+        // (called off, the edit that did it goes before the train work begins again)
+      } while (!followUp && f.sign === sign && performance.now() - start < STEP_SLICE_MS);
       return false;
     });
   } catch (err) {
@@ -295,6 +324,8 @@ export function runFollowUp(why: string) {
   const f = followUp;
   followUp = null;
   if (!f) return;
+  // (run whole, its train work can't be called off, or edits made without a pause would hold the trains back for good)
+  f.sign = undefined;
   const t0 = performance.now();
   try {
     const g = jobForTask(f);
@@ -326,12 +357,45 @@ export async function guardedFollowUp(why: string) {
     else send({ kind: "error", message: String(err) });
   }
 }
-/** A full state sent outside the message queue (ground or streets fetched, a quote that moved). T-3803: as for trips,
- * a waiting follow-up goes first, so an edit's own state and answer come before it (the page splits a paid edit's
- * charge between the world before its state and the one with it). A state begun is begun again, so none goes out after
- * this one built from rows older than it. */
-export function sendStateOutside() {
+/** ground landings that repriced the network, for `?patch=check` */
+let landings = 0;
+/** the game whose ground asked for a state after the waiting follow-up's, and whether trips change with it */
+let owedState: { game: number; trips: boolean } | null = null;
+/** A full state for a change from outside the message queue (ground, water or streets landed and repriced the network);
+ * `trips`: it timed lines again. T-8381: it is asked for, never built here, except while a message is handled
+ * (`landingState`). A state begun is begun again, or goes out with the change's own still owed. */
+export function sendStateOutside(trips = false) {
+  // (a game being opened, or built again after a panic, sends its own state once it is in)
+  if (cs.midLoad || saves.rebuilding) return;
+  landings++;
   const f = followUp;
+  const how = landingState({ handling: cs.handling, waiting: f && { net: f.ask.net, landings: f.job ? f.landings ?? 0 : 0 }, trips });
+  if (how === "whole") return wholeStateNow(f);
+  if (!f) return later({ net: true, name: false, service: false, trips: true, path: false, early: false, at: performance.now() }, () => {}, () => {}, null, 0);
+  // (rows from before the change never go ahead of an edit: `rowsOwed` builds new ones)
+  f.rows = undefined;
+  if (how !== "owe") {
+    f.landings = (f.landings ?? 0) + 1;
+    f.job = undefined;
+    startNow(f);
+  }
+  if (how === "join") f.ask.trips ||= trips;
+  else {
+    const owed = owedState?.game === game ? owedState : null;
+    owedState = { game, trips: trips || !!owed?.trips };
+    // (asked again, not built: a follow-up may wait again by then; `later` takes the mark where its state brings it)
+    if (!owed) whenNoneWaits(() => {
+      const o = owedState;
+      if (o?.game !== game) return;
+      owedState = null;
+      sendStateOutside(o.trips);
+    });
+  }
+}
+/** T-3803: a waiting follow-up goes first, so an edit's own state and answer come before this one (the page splits a paid
+ * edit's charge between the world before its state and the one with it). */
+function wholeStateNow(f: FollowUp | null) {
+  owedState = null;
   if (f) {
     f.job = undefined;
     f.rows = undefined;

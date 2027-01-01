@@ -16,7 +16,9 @@ LAID_BODY_LEVEL = 14  # 3+ tracks keep their stored ways without changing the la
 OPEN_BODY_LEVEL = 15  # both opening bits fit in the joins, so no extra fields follow
 XO_BODY_LEVEL = 16  # the crossover mark fits in the piece flags
 BRANCH_BODY_LEVEL = 17  # single-track branch-end marks fit in the joins, so no extra fields follow
-MAX_BODY_LEVEL = BRANCH_BODY_LEVEL
+RAMPS_BODY_LEVEL = 18  # T-7959: a piece's PIs have no level, and its ramps follow them
+KIND_BODY_LEVEL = 19  # The fourth kind bit sits above the join and crossover flags
+MAX_BODY_LEVEL = KIND_BODY_LEVEL
 CONNS_BODY_LEVEL = 8
 CONNS_ID_BIT = 8
 PURPOSE_BODY_LEVEL = 9
@@ -50,15 +52,20 @@ class R:
         return self.u() / 10.0
 
 
-def _pis(r, nodes, a, b, thru):
-    """A piece's points through its PIs (drawn-through points read past), and its straight-line length."""
+def _pis(r, nodes, a, b, thru, ramps=False):
+    """A piece's points through its PIs (drawn-through points and ramps read past), and its straight-line length."""
     pts = [(nodes[a]["x"], nodes[a]["y"])]
     qx, qy = nodes[a]["x"], nodes[a]["y"]
     for _ in range(r.u()):
-        qx += r.mm(); qy += r.mm(); r.u(); r.i(); pts.append((qx, qy))
+        qx += r.mm(); qy += r.mm(); r.u(); pts.append((qx, qy))
+        if not ramps:
+            r.i()
     if thru:
         for _ in range(r.u()):
             r.mm(); r.mm(); r.i()
+    if ramps:
+        for _ in range(r.u()):
+            r.u(); r.u(); r.i()
     pts.append((nodes[b]["x"], nodes[b]["y"]))
     return pts, sum(math.dist(pts[k], pts[k + 1]) for k in range(len(pts) - 1))
 
@@ -148,8 +155,10 @@ def _twt7_body(r):
                 r.i()
                 for _ in range(r.u()):
                     r.u(); r.u(); r.i(); r.u()
-        pts, length = _pis(r, nodes, a, b, flags & 4)
+        pts, length = _pis(r, nodes, a, b, flags & 4 and level < RAMPS_BODY_LEVEL, level >= RAMPS_BODY_LEVEL)
         kind = (flags >> 5) & 7
+        if level >= KIND_BODY_LEVEL:
+            kind |= ((flags >> 11) & 1) << 3
         edges.append({"a": a, "b": b, "tracks": tracks, "built": bool(flags & 1), "crossover": bool(flags & 8), "hsr": kind == 1, "kind": kind, "len": length, "pts": pts})
     if level >= CONNS_BODY_LEVEL:  # each node's pairs of track end ids: its number, then its pairs
         for _ in range(r.u()):
@@ -169,12 +178,17 @@ def _path(r, spans):
     return path, parts
 
 
-def read(path):
-    raw = gzip.decompress(open(path, "rb").read())
+def unwrap(path):
+    """A game file's header and its network bytes."""
+    with open(path, "rb") as f:
+        raw = gzip.decompress(f.read())
     assert raw[:4] == b"TWG1"
     n = struct.unpack("<I", raw[4:8])[0]
-    header = json.loads(raw[8:8 + n])
-    t = raw[8 + n:]
+    return json.loads(raw[8:8 + n]), raw[8 + n:]
+
+
+def read(path):
+    header, t = unwrap(path)
     magic = t[:4].decode()
     v4 = magic in ("TWT4", "TWT5", "TWT6", "TWT7")
     r = R(t, 20)

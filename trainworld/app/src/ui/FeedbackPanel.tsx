@@ -12,7 +12,7 @@ import { effect, signal } from "@preact/signals";
 import { h, render } from "preact";
 import { useEffect, useRef, useState } from "preact/hooks";
 import {
-  ApiError, canListFeedback, deleteFeedback, feedbackImagesMax, feedbackThreadsOn, feedbackUnread, getFeedbackThread, listFeedback, markFeedbackRead,
+  accountId, ApiError, canListFeedback, deleteFeedback, feedbackImagesMax, feedbackThreadsOn, feedbackUnread, getFeedbackThread, listFeedback, markFeedbackRead,
   replyFeedback, sendFeedback, session, startAccount, type FeedbackRow, type FeedbackThread,
 } from "../game/account";
 import { acceptedType, dropImage, imageField, ImageTooBig, MAX_IMAGES, prepareImage, type FeedbackImage } from "../game/feedbackImages";
@@ -22,7 +22,7 @@ import { saveStateReport } from "../game/saveState";
 import { BETA_BUILD } from "../game/trackBuild";
 import { BUILD } from "../game/buildInfo";
 import { saveSlotsState } from "../workers/clockClient";
-import { display } from "../game/ui";
+import { shownCurrency } from "../game/ui";
 import { diagramShown } from "../diagram/view";
 import { graphicsReport, keepLossLine, lossLine } from "../map/graphicsInfo";
 import { live } from "../map/live";
@@ -77,8 +77,7 @@ async function reportContext(): Promise<Record<string, string>> {
   if (failure) ctx.lastFailure = failure.slice(0, 1000);
   // T-3927: which game was loading when the last load in this tab died
   if (diedLoadReport) ctx.diedLoad = diedLoadReport;
-  // T-3313: where the clock worker and the demand pool stood, and the money's currency (another device can
-  // start on another one)
+  // T-3313: where the clock worker and the demand pool stood, and the currency shown in this game
   ctx.state = stateReport();
   ctx.graphics = graphicsReport();
   // T-7665
@@ -87,7 +86,7 @@ async function reportContext(): Promise<Record<string, string>> {
   // T-7649: the last loss, which an earlier page may have had
   const loss = lossLine();
   if (loss) ctx.graphicsLoss = loss;
-  ctx.currency = display.peek().currency;
+  ctx.currency = shownCurrency.peek();
   // T-3774
   ctx.saves = await saveStateReport(saveSlotsState.peek().active);
   return ctx;
@@ -238,7 +237,7 @@ function FeedbackPanel() {
       </div>
       {msg && <p class="acct-msg">{msg}</p>}
     </form>
-    {feedbackOpen.value && <Earlier />}
+    {feedbackOpen.value && <Earlier key={accountId.value} />}
   </Modal>;
 }
 
@@ -262,7 +261,7 @@ function Earlier() {
     let live = true;
     listFeedback().then((r) => { if (live) setRows(r); }).catch((e) => { if (live && !(e instanceof ApiError && e.status === 404)) setFailed(true); });
     return () => { live = false; };
-  }, [signedIn]);
+  }, []);
 
   const recount = (rs: FeedbackRow[]) => { feedbackUnread.value = rs.filter((x) => x.unread > 0).length; };
   const patch = (id: string, f: (r: FeedbackRow) => FeedbackRow) => setRows((rs) => {

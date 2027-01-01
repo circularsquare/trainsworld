@@ -8,6 +8,7 @@
 
 use super::compile::{WAY_AB, WAY_BA};
 use super::net::{path_dir, LoopKind, Network, PathEntry, PlatformId, StopRules};
+use super::runs::{RunStop, Runs};
 use std::collections::{BTreeMap, HashMap, HashSet};
 
 /// The lines at a station's platforms (`Network::plat_uses`). They are kept by id, so the line being routed can be left out.
@@ -129,7 +130,31 @@ impl Network {
         self.track_places(n, side, tracks)
     }
 
-    fn track_places(&self, n: u32, side: u8, tracks: impl IntoIterator<Item = super::compile::TrackId>) -> Vec<u8> {
+    /// Stop `s` at the same platform for trains that come in the other way. None unless it is picked, on a platform whose
+    /// track runs one way.
+    pub(crate) fn turned_round(&self, s: &RunStop) -> Option<RunStop> {
+        let place = s.place.filter(|_| s.picked() && s.side < 2)?;
+        (0..2).any(|side| self.against_places(s.node, side).contains(&place)).then(|| RunStop { side: 1 - s.side, ..*s })
+    }
+
+    /// The platform a stop picked on `place` of station `n` takes after a running-side switch (`switched_key`). Where
+    /// that track has none, the nearest to it whose track runs that way; where no platform's does, `place`.
+    pub(crate) fn switched_place(&self, n: u32, place: u8) -> u8 {
+        let Some((e, _)) = self.home_of(n).filter(|a| self.edge_ok(a.0)) else { return place };
+        let to = self.switched_key(e, place);
+        let places = self.station_places(n);
+        if to == place || places.contains(&to) {
+            return to;
+        }
+        let way = |key| self.piece_tracks(e).find(|&t| self.track(t).key == key).map_or(0, |t| self.track(t).way);
+        // (by `place`'s own track, which runs one way where its key switched; the partner may run both)
+        let old = (WAY_AB | WAY_BA) ^ way(place);
+        places.into_iter().filter(|&p| way(p) & old != 0)
+            .min_by_key(|&p| (self.place_slot(n, p) - self.place_slot(n, to)).abs())
+            .unwrap_or(place)
+    }
+
+    fn track_places(&self, n: u32, side: u8,tracks: impl IntoIterator<Item = super::compile::TrackId>) -> Vec<u8> {
         let mut out: Vec<u8> = vec![];
         if !self.node_ok(n) || !self.by_track(n) {
             return out;
@@ -193,20 +218,26 @@ impl Network {
         }
         let mut out: HashMap<u32, Vec<(u32, u8, Option<u8>)>> = HashMap::new();
         for (l, here) in stations {
-            let path = self.line_path(l);
-            let back = self.line_back[l as usize].as_ref().filter(|_| !self.line_runs_once(l)).map(|b| &b.path[..]);
-            // (a line with no stored return runs back on its way out's partner tracks)
-            let mirrored = if back.is_none() && !self.line_runs_once(l) { path } else { &[] };
-            let arrivals = path.iter().chain(back.unwrap_or_default()).map(|&p| (self.path_nodes(p).1, self.arrive_side(p), p))
-                .chain(mirrored.iter().map(|&p| (self.path_nodes(p).0, self.leave_side(p), self.reverse_entry(p))));
-            for (n, side, p) in arrivals {
-                let Some(side) = side.filter(|_| here.contains(&n)) else { continue };
-                let seen = out.entry(n).or_default();
-                if seen.iter().any(|x| (x.0, x.1) == (l, side)) || self.line_runs(l).iter().flatten().any(|s| s.node == n && s.side == side) {
-                    continue;
-                }
-                seen.push((l, side, self.entry_track(p).and_then(|t| self.arrive_place(n, side, t))));
+            let back = self.line_back[l as usize].as_ref().map(|b| &b.path[..]);
+            for (n, side, place) in self.passes(self.line_path(l), back, self.line_runs(l), self.line_runs_once(l), &here) {
+                out.entry(n).or_default().push((l, side, place));
             }
+        }
+        out
+    }
+
+    /// `through_places` of one line on `path` and `back` with the stops `used`, running `once` round or both ways.
+    pub(crate) fn passes(&self, path: &[PathEntry], back: Option<&[PathEntry]>, used: &Runs, once: bool, here: &HashSet<u32>) -> Vec<(u32, u8, Option<u8>)> {
+        let back = back.filter(|_| !once);
+        // (a line with no stored return runs back on its way out's partner tracks)
+        let mirrored = if back.is_none() && !once { path } else { &[] };
+        let arrivals = path.iter().chain(back.unwrap_or_default()).map(|&p| (self.path_nodes(p).1, self.arrive_side(p), p))
+            .chain(mirrored.iter().map(|&p| (self.path_nodes(p).0, self.leave_side(p), self.reverse_entry(p))));
+        let mut seen: HashSet<_> = used.iter().flatten().map(|s| (s.node, s.side)).collect();
+        let mut out = vec![];
+        for (n, side, p) in arrivals {
+            let Some(side) = side.filter(|&s| here.contains(&n) && seen.insert((n, s))) else { continue };
+            out.push((n, side, self.entry_track(p).and_then(|t| self.arrive_place(n, side, t))));
         }
         out
     }
@@ -220,27 +251,46 @@ impl Network {
     }
 
     /// How lines use the platforms of each of `stations`, for `aimed_platform`; empty where no way in has a choice.
-    /// Only lines whose way out runs on the station's pieces count (`rail_lines_at`), not one there on its return alone.
+    /// A line ending here stops here wherever it turns back, so its return does not count as running through.
     pub(crate) fn plat_uses(&self, stations: &[u32]) -> Vec<(u32, PlatUses)> {
         let mut out: Vec<(u32, PlatUses)> = stations.iter().map(|&n| {
             let ways = [0, 1].map(|side| self.ways_in(n, side));
             let choice = ways.iter().any(|w| w.iter().any(|x| x.0 != w[0].0));
             (n, if choice { PlatUses { ways, ..Default::default() } } else { PlatUses::default() })
         }).collect();
-        let at: Vec<(u32, Vec<u32>)> = out.iter().map(|(n, uses)| {
-            (*n, if uses.ways.iter().all(Vec::is_empty) { vec![] } else { super::passing::rail_lines_at(self, *n) })
-        }).collect();
+        let has_choice = |uses: &PlatUses| uses.ways.iter().any(|w| !w.is_empty());
+        let asked: Vec<u32> = out.iter().filter(|x| has_choice(&x.1)).map(|x| x.0).collect();
+        let at = super::passing::rail_lines_at(self, &asked);
         let mut through = self.through_places(&at);
-        for ((n, uses), (_, lines)) in out.iter_mut().zip(&at) {
+        for ((n, uses), (_, lines)) in out.iter_mut().filter(|x| has_choice(&x.1)).zip(&at) {
             for &l in lines {
                 uses.stops.extend(self.line_plats(l).iter().filter(|x| x.0 == *n).map(|x| (l, x.1, x.2)));
             }
-            uses.through = through.remove(n).unwrap_or_default().into_iter().filter_map(|(l, _, place)| Some((l, place?))).collect();
+            uses.through = through.remove(n).unwrap_or_default().into_iter()
+                .filter_map(|(l, _, place)| (!self.ends_at(l, *n)).then_some((l, place?))).collect();
             // (a line running through both ways on one track is one line there)
             uses.through.sort_unstable();
             uses.through.dedup();
         }
         out
+    }
+
+    /// How many lines but `but` use each platform of station `n`, by key: stop there, turn back there or run past it, on
+    /// either way.
+    pub(crate) fn place_users(&self, n: u32, but: u32) -> [usize; 16] {
+        let mut at = super::passing::rail_lines_at(self, &[n]);
+        at[0].1.retain(|&l| l != but);
+        let mut keys: Vec<(u32, u16)> = at[0].1.iter().map(|&l| {
+            let stops = self.line_plats(l).iter().filter(|x| x.0 == n).fold(0, |keys, x| keys | 1u16 << x.2);
+            let lists = self.line_runs(l).iter().filter_map(|run| run.last()).filter(|s| s.node == n).fold(0, |keys, s| keys | s.lit);
+            (l, stops | lists)
+        }).collect();
+        for (l, _, place) in self.through_places(&at).remove(&n).unwrap_or_default() {
+            if let (Some(place), Some(x)) = (place, keys.iter_mut().find(|x| x.0 == l)) {
+                x.1 |= 1 << place;
+            }
+        }
+        std::array::from_fn(|p| keys.iter().filter(|x| x.1 >> p & 1 != 0).count())
     }
 
     /// Each track a train may arrive at station `n` on from `side`, as its platform and `running_rank`.
@@ -279,7 +329,7 @@ impl Network {
         let (Some(slot), n) = (recs.slot_of(tr.key), recs.recs().len() as i32) else { return 0 };
         // (slots run from the left looking a to b)
         let left = if path_dir(p) == 0 { slot as i32 } else { n - 1 - slot as i32 };
-        if self.right_hand { n - 1 - left } else { left }
+        if self.side_of(tr.piece) { n - 1 - left } else { left }
     }
 
     /// How a train of `line` arriving at station `n` (`uses` its platforms) from `side` on entry `p` stands to the
@@ -314,20 +364,20 @@ impl Network {
 
     /// Where a run over `stops` (its own order) and `path` stops at stations with two or more platforms serving the way
     /// it arrives (`run_places`, at those).
-    pub fn run_plats(&self, stops: &[u32], path: &[PathEntry], rules: StopRules, came_in: Option<PathEntry>) -> Vec<(u32, u8, u8)> {
-        self.run_places(stops, path, rules, came_in).into_iter().filter(|&(s, side, _)| self.side_places(s, side).len() > 1).collect()
+    pub fn run_plats(&self, e: f64, stops: &[u32], path: &[PathEntry], rules: StopRules, came_in: Option<PathEntry>) -> Vec<(u32, u8, u8)> {
+        self.run_places(e, stops, path, rules, came_in).into_iter().filter(|&(s, side, _)| self.side_places(s, side).len() > 1).collect()
     }
 
     /// Where a run over `stops` (its own order) and `path` stops at stations whose platforms name their tracks:
     /// station, port side and platform key, the first for each station and side. A run's first stop is where it stands
     /// first (`start_stand`, `came_in` the hop it came in on there).
-    pub fn run_places(&self, stops: &[u32], path: &[PathEntry], rules: StopRules, came_in: Option<PathEntry>) -> Vec<(u32, u8, u8)> {
+    pub fn run_places(&self, e: f64, stops: &[u32], path: &[PathEntry], rules: StopRules, came_in: Option<PathEntry>) -> Vec<(u32, u8, u8)> {
         let mut out: Vec<(u32, u8, u8)> = vec![];
         if path.is_empty() || !stops.iter().any(|&s| self.node_ok(s) && self.by_track(s)) {
             return out;
         }
         let sn = self.stop_nodes_for(path, stops);
-        let Some((at, _)) = self.match_run(&sn.nodes, stops, &self.stop_turns(&sn, path), rules, &sn.arr) else { return out };
+        let Some((at, _)) = self.match_run(&sn.nodes, stops, &self.stop_turns(e, &sn, path), rules, &sn.arr) else { return out };
         for (j, &s) in stops.iter().enumerate() {
             if !self.node_ok(s) || !self.by_track(s) {
                 continue;
@@ -352,12 +402,12 @@ impl Network {
     /// while one serves the way it arrives (stations whose platforms name their tracks). The return lookup
     /// (`partner_back`) maps a track onto its partner, which on a piece of 3 or more need not be beside a platform where
     /// the track it pairs with is.
-    pub fn platform_misses(&self, stops: &[u32], path: &[PathEntry], rules: StopRules) -> Vec<u32> {
+    pub fn platform_misses(&self, e: f64, stops: &[u32], path: &[PathEntry], rules: StopRules) -> Vec<u32> {
         if path.is_empty() || !stops.iter().any(|&s| self.node_ok(s) && self.by_track(s)) {
             return vec![];
         }
         let sn = self.stop_nodes_for(path, stops);
-        let Some((at, _)) = self.match_run(&sn.nodes, stops, &self.stop_turns(&sn, path), rules, &sn.arr) else { return vec![] };
+        let Some((at, _)) = self.match_run(&sn.nodes, stops, &self.stop_turns(e, &sn, path), rules, &sn.arr) else { return vec![] };
         stops.iter().zip(at).filter(|&(&s, k)| {
             if !self.node_ok(s) || !self.by_track(s) {
                 return false;
@@ -375,9 +425,9 @@ impl Network {
 
     /// Whether a run over `stops` and `path` stops at `rules`' picks wherever it stops at a station with one for that
     /// side (a pick no platform serving that way names counting as none).
-    pub fn run_at_picks(&self, stops: &[u32], path: &[PathEntry], rules: StopRules) -> bool {
+    pub fn run_at_picks(&self, e: f64, stops: &[u32], path: &[PathEntry], rules: StopRules) -> bool {
         rules.plats.is_empty()
-            || self.run_plats(stops, path, rules, None).iter().all(|&(s, side, place)| picks_at(rules, s)[side as usize].map_or(true, |p| p == place || !self.side_places(s, side).contains(&p)))
+            || self.run_plats(e, stops, path, rules, None).iter().all(|&(s, side, place)| picks_at(rules, s)[side as usize].map_or(true, |p| p == place || !self.side_places(s, side).contains(&p)))
     }
 
     /// Whether the station platform `(station, side, place)` itself still exists and is reachable arriving from `side`.

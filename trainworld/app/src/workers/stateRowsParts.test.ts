@@ -31,6 +31,7 @@ interface EdgeFlags {
   join?: number;
   limit?: number;
   ramp?: number;
+  ordinary?: number;
 }
 
 interface NodeFlags {
@@ -70,12 +71,13 @@ function makeFakeApi(edges: Map<number, EdgeFlags>, nodes: Map<number, NodeFlags
     join_edges: () => { wholeCalls++; return pairs(edges, (e) => e.join ?? 0); },
     edge_limits: () => { wholeCalls++; return pairs(edges, (e) => e.limit ?? 0); },
     edge_ramps: () => { wholeCalls++; return pairs(edges, (e) => e.ramp ?? 0); },
+    ordinary_tracks: () => { wholeCalls++; return pairs(edges, (e) => e.ordinary ?? 0); },
     edge_flags_of: (want: Uint32Array) => {
       const out: number[] = [];
       for (const id of want) {
         const e = edges.get(id);
         if (!e) continue;
-        out.push(id, e.off ? 1 : 0, e.hsr ? 1 : 0, e.oneWay ?? 0, e.join ?? 0, e.limit ?? 0, e.ramp ?? 0);
+        out.push(id, e.off ? 1 : 0, e.hsr ? 1 : 0, e.oneWay ?? 0, e.join ?? 0, e.limit ?? 0, e.ramp ?? 0, e.ordinary ?? 0);
       }
       return Float64Array.from(out);
     },
@@ -130,6 +132,7 @@ function assertEdgeSetsEqual(got: EdgeSets, want: EdgeSets, label: string) {
   sameMap(got.joins, want.joins, `${label}.joins`);
   sameMap(got.limits, want.limits, `${label}.limits`);
   sameMap(got.ramps, want.ramps, `${label}.ramps`);
+  sameMap(got.ordinary, want.ordinary, `${label}.ordinary`);
 }
 
 function assertNodeSetsEqual(got: NodeSets, want: NodeSets, label: string) {
@@ -158,6 +161,7 @@ function restrictEdgeSets(whole: EdgeSets, ids: readonly number[]): EdgeSets {
     joins: fMap(whole.joins),
     limits: fMap(whole.limits),
     ramps: fMap(whole.ramps),
+    ordinary: fMap(whole.ordinary),
   };
 }
 
@@ -181,7 +185,7 @@ function restrictNodeSets(whole: NodeSets, ids: readonly number[]): NodeSets {
 
 // 1. Seed initial map state with varied edge and node flags.
 const edges = new Map<number, EdgeFlags>([
-  [10, { off: true, hsr: true, oneWay: 1, join: 3, limit: 120, ramp: 2 }],
+  [10, { off: true, hsr: true, oneWay: 1, join: 3, limit: 120, ramp: 2, ordinary: 12 }],
   [20, { oneWay: 2, limit: 80 }],
   [30, {}],
 ]);
@@ -206,7 +210,7 @@ assertEdgeSetsEqual(subEdgeSets, restrictEdgeSets(eState, subEdges), "edgeSetsOf
 assertNodeSetsEqual(subNodeSets, restrictNodeSets(nState, subNodes), "nodeSetsOf subset");
 
 // 3. `patchEdgeSets` parity: additions, mutations, flag removals, and edge deletion.
-edges.set(30, { hsr: true, oneWay: 2, join: 5, limit: 200, ramp: 1 }); // add flags to previously empty edge
+edges.set(30, { hsr: true, oneWay: 2, join: 5, limit: 200, ramp: 1, ordinary: 1 }); // add flags to previously empty edge
 edges.set(10, { off: false, hsr: false, oneWay: 0, join: 0, limit: 90, ramp: 0 }); // remove most flags, mutate limit
 edges.delete(20); // delete edge completely
 edges.set(40, { off: true, ramp: 4 }); // brand-new edge
@@ -232,7 +236,7 @@ assert(fake.getWhole() === 0, `single nodeSetsOf must not call whole-map getters
 assertNodeSetsEqual(singleNode, restrictNodeSets(nodeSets(fake.api, upgradesOf(fake.api)), [100]), "nodeSetsOf cleared upgrades");
 
 // A slot survives deletion of one of its pieces. Reusing an id must not retain any of its old rows.
-const pieces = new Map<number, { slot: number; tracks: number }>();
+const pieces = new Map<number, { slot: number; tracks: number; side?: number }>();
 function trackApi() {
   const read = (ids?: Uint32Array) => Array.from(ids ?? pieces.keys()).filter(id => pieces.has(id));
   const bundles = (ids?: Uint32Array) => Uint32Array.from(read(ids).flatMap(id => [id, 9, pieces.get(id)!.slot]));
@@ -242,12 +246,16 @@ function trackApi() {
     return Float32Array.of(rows.length / 7, ...rows);
   };
   const plans = (ids?: Uint32Array) => Uint32Array.from(read(ids).filter(id => pieces.get(id)!.tracks > 2).flatMap(id => [id, 2, 1]));
+  const sides = (ids?: Uint32Array) => Uint32Array.from(read(ids).flatMap(id => {
+    const side = pieces.get(id)!.side;
+    return side ? [id, side] : [];
+  }));
   const empty = () => new Uint32Array();
   return {
     edge_bundles: bundles, edge_bundles_of: bundles, track_rows: tracks, track_rows_of: tracks,
     planned_tracks: plans, planned_tracks_of: plans, loose_track_ends: empty, loose_track_ends_of: empty,
-    own_way_pieces: empty, own_way_pieces_of: empty, set_way_tracks: empty, set_way_tracks_of: empty,
-    spreads: empty, spreads_of: empty, platform_continues: empty, platform_continues_of: empty,
+    own_way_pieces: empty, own_way_pieces_of: empty, own_way_sides: sides, own_way_sides_of: sides, set_way_tracks: empty, set_way_tracks_of: empty,
+    spreads: empty, spreads_of: empty, platform_continues: empty, platform_continues_of: empty, planned_joints: empty, planned_joints_of: empty,
   } as unknown as TrackApi;
 }
 const model = trackApi(), kept = trackSets(model);
@@ -263,6 +271,11 @@ pieces.set(99, { slot: 0, tracks: 1 });
 patchTracks(99, false);
 pieces.set(1, { slot: 1, tracks: 2 });
 patchTracks(1, true);
+for (const side of [1, 2]) {
+  pieces.set(1, { slot: 1, tracks: 2, side });
+  patchTracks(1, true);
+  assert(kept.side.get(1) === (side === 1), "a side change alone reaches the edge");
+}
 pieces.set(2, { slot: 1, tracks: 2 });
 patchTracks(2, true);
 pieces.delete(1);

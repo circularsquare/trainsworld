@@ -3,7 +3,7 @@
 // Switching blueprint off or on, its elevation (T-815) and removing the lot (T-829). Main thread only, not saved; the off switch itself lives on the
 // pieces in the track model (`off`, saved with the game) and Construct all and its quote skip what is off.
 
-import { isTram, specOf, TRACK_SPECS } from "./trackKinds";
+import { kindsOn, perTrack, REBUILD_TO, rebuildCode, rebuildKindOf, rebuildType, type RebuildKind, specOf, TRACK_SPECS } from "./trackKinds";
 import { computed, effect, signal } from "@preact/signals";
 import { bigDistance, distance, levelLabel } from "./format";
 import { metresBetween } from "./frame";
@@ -14,15 +14,15 @@ import { confirmRemove, hasBlueprint, isBigDelete, lineEffects, removalEffects, 
 import { editsSentCount, shown } from "./pending";
 import type { Level, TrackEdge, WorldView } from "./types";
 import { checkPatches, edgeOf, sameBuilt, worldDiff } from "./worldDiff";
-import { ask, asksOneTrack, buildLevel, display, selection, selectMode, selectScope, setTrackType, tool } from "./ui";
+import { ask, asksOneTrack, buildLevel, display, offeredLevel, selection, selectMode, selectScope, setTrackType, tool } from "./ui";
 import { edit, refusalText, rightHand, say, stationsByNum, world } from "./world";
 import { clickWorld } from "../map/clickMap";
 import { edgeOff, stationOff } from "../map/visibility";
 import { t, tList } from "../i18n";
 import { carriesOn, pairedIn, pickAt, type OneTrack } from "../map/trackPick";
 import { looseAt } from "../map/trackStrokes";
-import { defaultWay, trackDir } from "./oneTrack";
-import { trackIsSet, trackWay } from "./trackShare";
+import { trackDir } from "./oneTrack";
+import { defaultWayFor, trackIsSet, trackWay } from "./trackShare";
 import { queryClock } from "../workers/clockClient";
 import { WHOLE_PIECE, type EditOp } from "../workers/protocolEdits";
 
@@ -35,8 +35,8 @@ export interface BpPicked {
   /** T-1898: the nodes a drag of the pick moves, where a box picked only those inside it; absent,
    * every end of the picked track and every picked station (`dragNodes`) */
   nodes?: number[];
-  /** T-3956: the pick narrowed to one track of a piece of two or more (the second click; any count, T-4847), or T-3957
-   * to a traced track (a double click), one track of each piece; `edges` is then those pieces */
+  /** T-3956: the pick narrowed to tracks of pieces of two or more (the second click; any count, T-4847), T-3957 a traced
+   * track (a double click), or T-8494 more added by Shift+click; `edges` is then their pieces, each once */
   tracks?: OneTrack[];
 }
 
@@ -47,9 +47,10 @@ export function dragNodes(p: BpPicked): number[] {
   if (p.nodes) return p.nodes;
   const w = world.peek();
   const ids = new Set(p.stations);
-  if (w && p.edges.length) {
-    const picked = new Set(p.edges);
-    for (const e of w.edges) if (picked.has(e.id)) ids.add(e.a), ids.add(e.b);
+  // (in the world's order, ascending ids)
+  for (const id of w ? [...p.edges].sort((a, b) => a - b) : []) {
+    const e = edgeOf(w!, id);
+    if (e) ids.add(e.a), ids.add(e.b);
   }
   return [...ids];
 }
@@ -71,11 +72,16 @@ export const clearBpPicked = () => {
 /** T-4330: the Select tool's Built track only mode is on; plain selecting keeps the usual rule. */
 const builtOnly = () => tool.peek() === "blueprint" && selectMode.peek() === "track";
 
-/** A narrowed pick owns its slots. Derive the surviving piece ids from them so losing a slot can never pick a whole piece. */
-function filterPicked(p: BpPicked, keep: (id: number, slot?: number) => boolean, stations: number[]): BpPicked {
-  const tracks = p.tracks?.filter((o) => keep(o.edge, o.slot));
-  const edges = tracks ? tracks.map((o) => o.edge) : p.edges.filter((id) => keep(id));
-  return trimNodes({ edges, stations, built: p.built, ...(p.nodes ? { nodes: p.nodes } : {}), ...(tracks?.length ? { tracks } : {}) });
+/** The one way a narrowed pick is made valid: what `keep` passes of `p`, each track once, its pieces derived from them
+ * (so losing a slot can never pick a whole piece), and every track of the picked places being the whole of them. */
+export function validPick(p: BpPicked, keep: (id: number, slot?: number) => boolean = () => true, stations = p.stations): BpPicked {
+  const tracks = p.tracks && [...new Map(p.tracks.filter((o) => keep(o.edge, o.slot)).map((o) => [`${o.edge} ${o.slot}`, o])).values()];
+  const edges = tracks ? [...new Set(tracks.map((o) => o.edge))] : p.edges.filter((id) => keep(id));
+  const out = trimNodes({ edges, stations, built: p.built, ...(p.nodes ? { nodes: p.nodes } : {}), ...(tracks?.length ? { tracks } : {}) });
+  const w = clickWorld();
+  if (!out.tracks || !w || partlyPicked(w, out) || [...placesOf(edges)].some((id) => !edges.includes(id))) return out;
+  const { tracks: _, ...whole } = out;
+  return whole;
 }
 
 function matches(e: TrackEdge | undefined, built: boolean, slot?: number) {
@@ -93,7 +99,7 @@ export function onlyOneKind(p: BpPicked): BpPicked {
   const visStations = p.stations.filter((num) => { const s = stByNum.get(num); return !!s && !stationOff(s.id, s.built); });
   const built = builtOnly() || !(p.edges.some((id) => visible(id)?.built === false) || visStations.some((num) => !stByNum.get(num)!.built));
   const stations = visStations.filter((num) => stByNum.get(num)!.built === built);
-  const out = filterPicked(stations.length ? { ...p, tracks: undefined } : p, (id, slot) => matches(visible(id), built, slot), stations);
+  const out = validPick(stations.length ? { ...p, tracks: undefined } : p,(id, slot) => matches(visible(id), built, slot), stations);
   out.built = built && !!(out.edges.length || stations.length);
   return out;
 }
@@ -137,10 +143,49 @@ export function unionPicked(a: BpPicked, b: BpPicked): BpPicked {
   const nodes = a.nodes || b.nodes ? { nodes: [...new Set([...dragNodes(a), ...dragNodes(b)])] } : {};
   const edges = [...new Set([...a.edges, ...b.edges])];
   const narrowed = [a, b].every((p) => p.tracks || !p.edges.length);
-  // (the first of a piece's two wins: a pick holds one track of each piece)
-  const tracks = narrowed ? [...(a.tracks ?? []), ...(b.tracks ?? []).filter((o) => !a.edges.includes(o.edge))] : [];
+  const tracks = narrowed ? [...(a.tracks ?? []), ...(b.tracks ?? [])] : [];
   return onlyOneKind({ edges, stations: [...new Set([...a.stations, ...b.stations])], ...nodes, ...(tracks.length ? { tracks } : {}) });
 }
+
+const hasTrack = (tracks: readonly OneTrack[] | undefined, edge: number, slot?: number) => !!tracks?.some((o) => o.edge === edge && o.slot === slot);
+
+/** The sim's `tracks` for a change of type to pieces `edges` (`TrackApi::set_edges_kind`): each one's picked tracks a
+ * bit per slot, all bits where it is picked whole; undefined for a pick of whole pieces. */
+export function trackMasks(tracks: readonly OneTrack[] | undefined, edges: readonly number[]): number[] | undefined {
+  if (!tracks) return;
+  const by = new Map<number, number>();
+  for (const o of tracks) by.set(o.edge, (by.get(o.edge) ?? 0) | (1 << o.slot));
+  return edges.map((id) => by.get(id) ?? 0xffffffff);
+}
+
+/** Whether the pick takes type `kind`: with only some tracks of a piece picked, just a change between ordinary and
+ * high-speed track (the sim changes the whole piece for any other). */
+export const typeFits = (kind: RebuildKind, s: { partly: boolean; kinds: ReadonlySet<RebuildKind> }) =>
+  !s.partly || (perTrack(kind) && [...s.kinds].every(perTrack));
+
+/** How many tracks a narrowed pick holds: a track running over several pieces counts once, and the two doubles of a
+ * bundle (`pairedIn`) count apart. Separate places count as the one with the most. */
+function trackCount(w: WorldView, p: Pick<BpPicked, "tracks" | "edges">): number {
+  const paired = pairedIn(w, p.edges), on = new Map<number, number>(), places = new Map<number, Map<number, number>>();
+  for (const o of p.tracks ?? []) on.set(o.edge, (on.get(o.edge) ?? 0) + 1);
+  for (const [id, n] of on) {
+    const e = edgeOf(w, id);
+    const at = e && paired.has(id) ? e.bundle! : 0, slot = e && paired.has(id) ? e.slot ?? 0 : 0;
+    const sides = places.get(at) ?? places.set(at, new Map()).get(at)!;
+    sides.set(slot, Math.max(sides.get(slot) ?? 0, n));
+  }
+  return Math.max(0, ...[...places.values()].map((sides) => [...sides.values()].reduce((a, b) => a + b, 0)));
+}
+
+/** Whether some picked piece has a track outside the pick. */
+export function partlyPicked(w: WorldView, p: Pick<BpPicked, "tracks">): boolean {
+  const n = new Map<number, number>();
+  for (const o of p.tracks ?? []) n.set(o.edge, (n.get(o.edge) ?? 0) + 1);
+  return [...n].some(([id, picked]) => picked < (edgeOf(w, id)?.tracks ?? 0));
+}
+
+/** The pieces of the whole places `edges` are at. */
+export const placesOf = (edges: readonly number[]) => new Set(edges.flatMap((id) => pickAt(id, null)));
 
 export function addPath(cur: BpPicked, way: number[]): BpPicked {
   return unionPicked(cur, { edges: way, stations: [] });
@@ -166,10 +211,11 @@ export function leaveAtConfirm(edges: readonly number[], stations: readonly numb
   };
 }
 
-/** `p` less the pieces in `out` (a Shift+click on a picked piece). */
+/** `p` less what `out` holds (a Shift+click on what is picked): its tracks where both are narrowed, else its pieces. */
 export function withoutPicked(p: BpPicked, out: BpPicked): BpPicked {
   const gone = new Set(out.edges);
-  return filterPicked(p, (id) => !gone.has(id), p.stations.filter((v) => !out.stations.includes(v)));
+  const keep = p.tracks && out.tracks ? (id: number, slot?: number) => !hasTrack(out.tracks, id, slot) : (id: number) => !gone.has(id);
+  return validPick(p, keep, p.stations.filter((v) => !out.stations.includes(v)));
 }
 
 type Adj = Map<number, TrackEdge[]>;
@@ -281,24 +327,69 @@ export function pathTo(p: BpPicked, edge: number): number[] {
   return [edge, ...found.way.flatMap((r) => (r.at && !g.picked.has(r.at.id) ? [r.at.id] : []))];
 }
 
+/** A track of a piece, travelled toward its end b (`ahead`) or a. */
+interface On { e: TrackEdge; slot: number; ahead: boolean }
+
+/** Where the rail goes on: a piece of as many tracks that carries straight on, in the same place from the left (the
+ * sim's `trace_track`, here through junctions too), never past a loose end. */
+function railNext(adj: Adj, { e, slot, ahead }: On): On[] {
+  const n = e.tracks, node = ahead ? e.b : e.a;
+  if (looseAt(e, slot, ahead)) return [];
+  const left = ahead ? slot : n - 1 - slot;
+  return (adj.get(node) ?? []).flatMap((q) => {
+    if (q === e || q.tracks !== n || !carriesOn(e.id, ahead, q.id, q.b === node)) return [];
+    const fwd = q.a === node, s = fwd ? left : n - 1 - left;
+    return looseAt(q, s, !fwd) ? [] : [{ e: q, slot: s, ahead: fwd }];
+  });
+}
+
+/** Track `o` as far as its rail runs both ways over the pieces `within`, built as its own piece is. */
+function railOf(o: OneTrack, within: ReadonlySet<number>): OneTrack[] {
+  const w = world.peek(), start = w && edgeOf(w, o.edge);
+  if (!w || !start) return [o];
+  const adj = adjacency(w.edges.filter((e) => within.has(e.id) && e.built === start.built && !e.crossover && !edgeOff(e)));
+  const slots = new Map([[o.edge, o.slot]]);
+  const todo: On[] = [false, true].map((ahead) => ({ e: start, slot: o.slot, ahead }));
+  for (let on = todo.pop(); on; on = todo.pop()) {
+    for (const to of railNext(adj, on)) if (!slots.has(to.e.id)) slots.set(to.e.id, to.slot), todo.push(to);
+  }
+  return [...slots].map(([edge, slot]) => ({ edge, slot }));
+}
+
+/** T-8494: Shift+click on track `o` at the place of the narrowed pick `p`: it goes in, or out when picked, along all the
+ * picked track. `there`: the pieces level with the click. */
+export function toggleTrack(p: BpPicked, o: OneTrack, there: readonly number[]): BpPicked {
+  const tracks = railOf(o, new Set([...there, ...placesOf(p.edges)]));
+  const rail: BpPicked = { edges: tracks.map((x) => x.edge), stations: [], tracks };
+  return hasTrack(p.tracks, o.edge, o.slot) ? withoutPicked(p, rail) : unionPicked(p, rail);
+}
+
+/** Each picked track carried on to the place of pieces `there`, further along; null when none gets there. */
+export function tracksTo(p: BpPicked, there: readonly number[]): OneTrack[] | null {
+  const out: OneTrack[] = [], picked = new Set(p.edges);
+  for (let rest = p.tracks ?? []; rest.length;) {
+    const rail = railOf(rest[0], picked), first = rest[0];
+    const on = (o: OneTrack) => o === first || hasTrack(rail, o.edge, o.slot);
+    const mine = rest.filter(on);
+    rest = rest.filter((o) => !on(o));
+    for (const edge of there) {
+      const way = trackPathTo(p, mine, edge);
+      if (way) {
+        out.push(...way);
+        break;
+      }
+    }
+  }
+  return out.length ? out : null;
+}
+
 /** T-5542: the tracks on the shortest way from the picked `tracks` to piece `edge` (its track at the far end included),
- * staying on the rail: on to a piece of as many tracks that carries straight on, in the same place from the left (the
- * sim's `trace_track`, here through junctions too), never past a loose end. Null when the rail does not get there. */
-export function trackPathTo(p: BpPicked, tracks: readonly OneTrack[], edge: number): OneTrack[] | null {
+ * staying on the rail (`railNext`). Null when the rail does not get there. */
+function trackPathTo(p: BpPicked, tracks: readonly OneTrack[], edge: number): OneTrack[] | null {
   const g = wayGround(p, edge);
   if (!g || g.target.tracks < 2) return null;
-  interface On { e: TrackEdge; slot: number; ahead: boolean }
   const at = (on: On): Reach<On> => ({ key: `${on.e.id} ${on.slot} ${on.ahead}`, node: on.ahead ? on.e.b : on.e.a, at: on });
-  const next = (r: Reach<On>): On[] => {
-    const { e, slot, ahead } = r.at, n = e.tracks;
-    if (looseAt(e, slot, ahead)) return [];
-    const left = ahead ? slot : n - 1 - slot;
-    return (g.adj.get(r.node) ?? []).flatMap((q) => {
-      if (q === e || q.tracks !== n || !carriesOn(e.id, ahead, q.id, q.b === r.node)) return [];
-      const fwd = q.a === r.node, s = fwd ? left : n - 1 - left;
-      return looseAt(q, s, !fwd) ? [] : [{ e: q, slot: s, ahead: fwd }];
-    });
-  };
+  const next = (r: Reach<On>) => railNext(g.adj, r.at);
   const rows = new Map(g.from.map((e) => [e.id, e]));
   const starts = tracks.flatMap((o) => { const e = rows.get(o.edge); return e ? [false, true].map((ahead) => at({ e, slot: o.slot, ahead })) : []; });
   let last: On | undefined;
@@ -308,7 +399,7 @@ export function trackPathTo(p: BpPicked, tracks: readonly OneTrack[], edge: numb
     (r) => !!(last = next(r).find((on) => on.e.id === edge)),
   );
   if (!found || !last || g.detour(found.m)) return null;
-  return [last, ...found.way.map((r) => r.at)].filter((on) => !g.picked.has(on.e.id)).map((on) => ({ edge: on.e.id, slot: on.slot }));
+  return [last, ...found.way.map((r) => r.at)].filter((on) => !hasTrack(p.tracks, on.e.id, on.slot)).map((on) => ({ edge: on.e.id, slot: on.slot }));
 }
 
 /** T-4024: Add a track on every segment of `pieces`, on `side` of the first (1 left, -1 right looking a to b),
@@ -319,6 +410,9 @@ export async function addTrackPicked(pieces: number[], side: -1 | 1, preview: { 
   const a = await edit({ op: "addTrack", edges: pieces, side }, true);
   if (!a.ok) return say(describeIssues(a.issues) || t("blueprintPick.addNone"), true);
   if (preview && preview.done < preview.total) say(t("blueprintPick.addSome", { done: preview.done, total: preview.total, why: preview.why }).trim());
+  // (slot numbers change with the count, so the pick is its pieces again, as after removing a side)
+  const pick = bpPicked.peek();
+  if (pick.tracks) bpPicked.value = { ...pick, tracks: undefined };
   if (tool.peek() === "select") selectPicked();
 }
 
@@ -414,9 +508,11 @@ export function canMakeAuto(target: DirectionTarget): boolean {
   if ("single" in target) return target.single.some((e) => !!e.setWay);
   const w = world.peek();
   if (!w) return false;
+  const game = rightHand.peek();
   return target.multi.some((o) => {
     const e = edgeOf(w, o.edge);
-    return !!e && (trackIsSet(e, o.slot) || (e.tracks >= 2 && trackWay(e, o.slot, rightHand.peek()) !== defaultWay(o.slot, e.tracks, display.value.quadByDirection)));
+    return !!e && (trackIsSet(e, o.slot) || (e.tracks >= 2 &&
+      trackWay(e, o.slot, game) !== defaultWayFor(o.slot, e.tracks, e.side ?? game, display.value.quadByDirection)));
   });
 }
 
@@ -441,7 +537,8 @@ export function tracksOneWay(tracks: readonly OneTrack[]): { all: boolean; some:
 }
 
 export type ConstructSelection = Pick<BpPicked, "edges" | "stations">;
-const NOTHING_PICKED = { edges: 0, stations: 0, off: 0, built: false, hsr: 0, regular: 0, tram: 0, places: 0, placeM: 0, construct: null as ConstructSelection | null };
+/** `lowest`: the lowest level every picked piece of track can go to */
+const NOTHING_PICKED = { edges: 0, stations: 0, off: 0, built: false, partly: false, tracks: 0, kinds: new Set<RebuildKind>(), places: 0, placeM: 0, construct: null as ConstructSelection | null, lowest: TRACK_SPECS.regular.lowestLevel as number };
 export const pickedState = computed(() => {
   const w = world.value, p = bpPicked.value;
   // (T-4150 stage 2: with nothing picked, nothing of the world is read)
@@ -468,7 +565,9 @@ export const pickedState = computed(() => {
   }
   const stations = stationsByNum(w);
   const build: ConstructSelection = { edges: [], stations: [] };
-  let off = 0, hsr = 0, regular = 0, tram = 0;
+  let off = 0;
+  const kinds = new Set<RebuildKind>();
+  let lowest = NOTHING_PICKED.lowest;
   let level: Level | null | undefined;
   for (const id of p.edges) {
     const e = edgeOf(current, id);
@@ -477,8 +576,12 @@ export const pickedState = computed(() => {
     if (e.off) off++;
     const l = e.levelMin === e.levelMax ? e.levelMin : null;
     level = level === undefined || level === l ? l : null;
-    if (canBeHsr(e)) e.hsr ? hsr++ : regular++;
-    else if (isTram(e)) tram++;
+    lowest = Math.max(lowest, specOf(e).lowestLevel);
+    const slots = p.tracks?.reduce((m, o) => (o.edge === id ? m | (1 << o.slot) : m), 0);
+    for (const t of kindsOn(e, slots)) {
+      const kind = rebuildKindOf(t);
+      if (kind) kinds.add(kind);
+    }
   }
   for (const id of p.stations) {
     const s = stations.get(id);
@@ -486,15 +589,11 @@ export const pickedState = computed(() => {
     if (s?.off) off++;
   }
   const construct = build.edges.length || build.stations.length ? build : null;
-  return { edges: p.edges.length, stations: p.stations.length, off, built: !!p.built, level: level ?? null, hsr, regular, tram, places, placeM, construct };
+  return { edges: p.edges.length, stations: p.stations.length, off, built: !!p.built, partly: partlyPicked(current, p), tracks: trackCount(current, p), level: level ?? null, kinds, places, placeM, construct, lowest };
 });
 
 export const barPick = computed(() => tool.value === "blueprint" || tool.value === "select" ? pickedState.value : null);
 export const constructAllKeyed = computed(() => !barPick.value?.construct);
-
-/** T-1898: track that can be high-speed or regular (`TrackApi::set_edges_kind`, and T-3059's rebuild for built track).
- * Tram track (`tram` in `pickedState`) can become either, and rail tram (T-3088, T-3108). */
-const canBeHsr = (e: TrackEdge) => specOf(e).family === TRACK_SPECS.regular.family;
 
 /** Every blueprint piece switched off, for the Build tab. T-4284: the last world's counts moved by the pieces its diff
  * names, not a pass over every piece */
@@ -517,10 +616,18 @@ export const offTotals = computed(() => {
   return out;
 });
 
+/** T-8494: the refusal of a change to whole pieces while one is only partly picked; its button is greyed, so this
+ * answers the keys. */
+export function refusePartly(): boolean {
+  if (!pickedState.peek().partly) return false;
+  say(t("blueprint.wholeOnly"), true);
+  return true;
+}
+
 /** Switch the picked pieces off (Construct and the quote leave them out) or on: one undoable edit. */
 export async function switchPicked(off: boolean) {
   const p = bpPicked.peek();
-  if (p.built || (!p.edges.length && !p.stations.length)) return;
+  if (p.built || (!p.edges.length && !p.stations.length) || refusePartly()) return;
   await edit({ op: "blueprintOff", edges: p.edges, stations: p.stations, off }, true);
 }
 
@@ -538,18 +645,18 @@ export async function enableAll() {
 
 
 /** T-815: the picked blueprint track on one elevation, one undoable edit; pieces that cannot
- * change (a flat crossing would form, a ramp with no room) are left as they
+ * change (a ramp with no room, a crossing between levels) are left as they
  * are and counted. */
 export async function levelPicked(level: Level) {
   const p = bpPicked.peek();
-  if (p.built || !p.edges.length) return;
+  if (p.built || !p.edges.length || refusePartly()) return;
   const row = heightRunLength();
   const op: EditOp = { op: "edgesLevel", edges: p.edges, level };
   const a = await edit(op, true);
   const n = p.edges.length;
   if (a.ok && (a.skipped ?? 0) < n) noteHeight(row, n);
   // T-2474: the track tool lays new track the way the player just set this
-  if (a.ok) buildLevel.value = level;
+  if (a.ok) buildLevel.value = offeredLevel(level);
   sayPicked(a, op, t("blueprintPick.levelTo", { level: levelLabel(level) }));
 }
 
@@ -563,20 +670,16 @@ function sayPicked(a: { ok: boolean; skipped?: number; issues: string[] }, op: E
   else say(t("blueprintPick.setAll", { n, to }));
 }
 
-/** T-1898, T-3108: the picked blueprint double track made regular, high-speed or tram track, one undoable
- * edit and free. By the rebuild's rules (`TrackApi::set_edges_kind`): rail and tram change as whole joined
- * stretches with their stations and lines; the pieces that cannot are left as they are, counted in the notice
- * as `levelPicked` does. */
-export async function kindPicked(kind: "regular" | "hsr" | "tram") {
+export async function kindPicked(kind: RebuildKind) {
   const p = bpPicked.peek();
-  if (p.built || !p.edges.length) return;
-  const op: EditOp = { op: "edgesKind", edges: p.edges, kind: kind === "regular" ? 1 : kind === "hsr" ? 2 : 3 };
+  // (a type, unlike a level, can be some tracks' own)
+  if (p.built || !p.edges.length || (!typeFits(kind, pickedState.peek()) && refusePartly())) return;
+  const tracks = trackMasks(p.tracks, p.edges);
+  const op: EditOp = { op: "edgesKind", edges: p.edges, kind: rebuildCode(kind), ...(tracks ? { tracks } : {}) };
   const a = await edit(op, true);
-  if (a.ok) setTrackType(kind === "regular" ? 2 : kind); // T-2474, as for the level
-  sayPicked(a, op, t(TO[kind]));
+  if (a.ok) setTrackType(rebuildType(kind)); // T-2474, as for the level
+  sayPicked(a, op, t(REBUILD_TO[kind]));
 }
-
-const TO = { regular: "blueprintPick.toRegular", hsr: "blueprintPick.toHsr", tram: "blueprintPick.toTram" } as const;
 
 async function pickStations(edges: number[], slots?: number[]): Promise<{ gone: number[]; partial: number[] }> {
   if (!edges.length) return { gone: [], partial: [] };
@@ -725,14 +828,14 @@ effect(() => {
   if (w && shown?.kind === "track" && !edgeOf(w, shown.edge) && !(cw && edgeOf(cw, shown.edge))) selection.value = null;
   if (!w || (!p.edges.length && !p.stations.length)) return;
   const stations = p.stations.filter((s) => stationsByNum(w).get(s)?.built === !!p.built);
-  const surviving = (built: boolean) => filterPicked({ ...p, built }, (id, slot) => matches(edgeOf(w, id), built, slot), stations);
+  const surviving = (built: boolean) => validPick({ ...p, built },(id, slot) => matches(edgeOf(w, id), built, slot), stations);
   let next = surviving(!!p.built);
   const sel = selection.peek();
   const plain = tool.peek() === "select" && sel?.kind === "track";
   if (!next.edges.length && !stations.length && plain && !p.built && edgeOf(w, sel.edge)?.built) {
     next = surviving(true);
   }
-  if (next.built !== !!p.built || next.edges.length !== p.edges.length || stations.length !== p.stations.length || next.nodes?.length !== p.nodes?.length) {
+  if (next.built !== !!p.built || next.edges.length !== p.edges.length || next.tracks?.length !== p.tracks?.length || stations.length !== p.stations.length || next.nodes?.length !== p.nodes?.length) {
     bpPicked.value = next;
     if (p.tracks && tool.peek() === "select") selectPicked();
   }

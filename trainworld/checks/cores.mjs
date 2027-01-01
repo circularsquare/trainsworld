@@ -12,7 +12,7 @@
 // The pin is on this Node process and everything it starts inherits it, Chrome too. The page gets ?demandWorkers = n - 1
 // (at least 1), added by an init script: n is the grant, never the number of cores in the mask.
 import { spawn, spawnSync } from 'node:child_process';
-import { existsSync } from 'node:fs';
+import { existsSync, readFileSync } from 'node:fs';
 import { constants as osConstants, cpus, getPriority, setPriority } from 'node:os';
 import path, { basename } from 'node:path';
 import { fileURLToPath } from 'node:url';
@@ -67,10 +67,25 @@ export function ownerAlive(pid, since, born) {
   return out === '1' ? true : out === '0' ? false : null;
 }
 
+export function othersWaiting(ownName) {
+  let rows;
+  try { rows = JSON.parse(readFileSync(path.join(maps(), 'cores-waiting.json'), 'utf8')); }
+  catch { return false; }
+  return Array.isArray(rows) && rows.some(w => w?.pid && w.name !== ownName && ownerAlive(w.pid, w.t, w.born));
+}
+
+export function queuePlaces() {
+  const r = spawnSync(pythonExe(), [TREE + 'cores.py', 'list'], { encoding: 'utf8', windowsHide: true, timeout: 10000 });
+  const rows = (r.stdout ?? '').matchAll(/^waiting for \d+: (.+?) \(pid /gm);
+  return new Map(Array.from(rows, (row, i) => [row[1], i + 1]));
+}
+
 /** A claim of `n` cores that is taken and given back without blocking the process. */
-function lease(name, n) {
+function lease(name, n, hosted) {
+  let claimant;
   const ledger = (args) => new Promise((done) => {
     const p = spawn('python', [TREE + 'cores.py', ...args], { stdio: ['ignore', 'pipe', 'inherit'], windowsHide: true });
+    if (args[0] === 'claim') claimant = p;
     let out = '';
     p.stdout.on('data', (d) => { out += d; });
     p.on('error', () => done({ code: -1, out }));
@@ -79,15 +94,33 @@ function lease(name, n) {
   let held = false, pending = null, giving = Promise.resolve();
   return {
     name,
+    get n() { return n; },
+    resize(count) {
+      if (count === n) return;
+      this.drop();
+      n = count;
+      claimant?.kill();
+    },
     get held() { return held; },
     /** resolves once the claim is held; rejects when the ledger gave none (timeout); a call while one is waiting joins it */
     take() {
       if (held) return Promise.resolve();
-      pending ??= giving.then(() => ledger(['claim', String(n), name, '--pid', String(process.pid), '--timeout', String(process.env.TW_CORES_TIMEOUT ?? 1800), 'Playwright check']))
-        .then(({ code, out }) => {
+      pending ??= giving.then(async () => {
+        for (;;) {
+          const requested = n;
+          const { code, out } = await ledger(['claim', String(requested), name, '--pid', String(process.pid), '--timeout', hosted ? 'owner' : String(process.env.TW_CORES_TIMEOUT ?? 1800), 'Playwright check']);
+          const replaced = claimant.killed || requested !== n;
+          claimant = null;
+          if (replaced) {
+            // A grant can race the kill. Clear it before rejoining under the same name.
+            await ledger(['release', name]);
+            continue;
+          }
           if (code !== 0 || !(Number(out.trim().split('\n').at(-1)) >= 1)) throw new Error('no core from the ledger (see above)');
           held = true;
-        }).finally(() => { pending = null; });
+          return;
+        }
+      }).finally(() => { pending = null; });
       return pending;
     },
     /** gives the claim back; a later take() starts after this release ends */
@@ -95,6 +128,7 @@ function lease(name, n) {
       if (!held) return;
       held = false;
       giving = ledger(['release', name]);
+      return giving;
     },
   };
 }
@@ -104,14 +138,14 @@ function lease(name, n) {
  * runs on, null when unknown (no pinning on this system). `lazy`: no claim now, but `lease` to take and drop it (null
  * when TW_CORES gives the process its cores). The first call decides.
  */
-export function corePlan({ lazy = false } = {}) {
+export function corePlan({ lazy = false, hosted = false } = {}) {
   if (PLAN !== null) return PLAN.off ? null : PLAN;
   if (process.env.TW_NOPIN) { PLAN = { off: true }; return null; }
   const total = cpus().length;
   const name = `check-${basename(process.argv[1] ?? 'node').replace(/\.mjs$/, '')}-${process.pid}`;
   const owned = process.env.TW_CORES;
   const want = Math.max(1, Math.min(total, Math.floor(Number(owned || (process.env.TW_CORES_WANT ?? 3)))));
-  const lazyLease = lazy && !owned ? lease(name, want) : null;
+  const lazyLease = lazy && !owned ? lease(name, want, hosted) : null;
   let n = want, claimed = null;
   if (!owned && !lazy) {
     const min = Math.min(want, Number(process.env.TW_CORES_MIN ?? 2));
@@ -122,7 +156,11 @@ export function corePlan({ lazy = false } = {}) {
   }
   const asked = Number(process.env.TW_CORE_MASK) || null;
   const mask = pinSelf({ mask: asked }).mask ?? asked;
-  PLAN = { n, mask, workers: Math.max(1, n - 1), lease: lazyLease };
+  PLAN = {
+    get n() { return lazyLease?.n ?? n; },
+    get workers() { return Math.max(1, this.n - 1); },
+    mask, lease: lazyLease,
+  };
   process.on('exit', () => {
     const mine = claimed ?? (lazyLease?.held ? lazyLease.name : null);
     if (mine) spawnSync('python', [TREE + 'cores.py', 'release', mine], { stdio: 'ignore', windowsHide: true });

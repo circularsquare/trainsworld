@@ -31,13 +31,13 @@ fn drop_stop_end_line_and_stop_passed_keep_the_path() {
     let on_drawn = |a: &TrackApi, k: usize| *stations(a, &format!("S{k}")).iter().min_by(|&&p, &&q| a.w.net.node_y[p as usize].abs().total_cmp(&a.w.net.node_y[q as usize].abs())).unwrap();
     let s: Vec<u32> = (0..xs.len()).map(|k| on_drawn(&a, k)).collect();
     let id = a.new_line_id();
-    assert_eq!(a.set_line_with_trains(id, &s, 6, 4, 2, 30.0, 180.0, 0, 0, "L".into()), 0, "{}", a.issues());
+    assert_eq!(a.set_line_with_trains(id, &s, 6, 4, 2, 0, 0, "L".into()), 0, "{}", a.issues());
     let (stops0, path0) = (a.w.net.line_stops(id).to_vec(), a.w.net.line_path(id).to_vec());
     let len = |a: &TrackApi, p: &[PathEntry]| p.iter().map(|&x| a.w.net.edge_len[path_edge(x) as usize]).sum::<f64>();
     let len0 = len(&a, &path0);
     let now = |a: &TrackApi| (a.w.net.line_stops(id).to_vec(), a.w.net.line_path(id).to_vec());
     // a middle stop out: the path is the same, the station is passed
-    assert_eq!(a.drop_stop(id, 2), 0, "{}", a.issues());
+    assert_eq!(a.take_stop(id, a.w.net.line_stops(id)[2]), 0, "{}", a.issues());
     assert_eq!(now(&a), (vec![s[0], s[1], s[3], s[4]], path0.clone()));
     assert_eq!(a.passed_stations(id), vec![1.0, s[2] as f64]);
     // and back by the passed station
@@ -49,7 +49,7 @@ fn drop_stop_end_line_and_stop_passed_keep_the_path() {
     assert_eq!(a.undo(), 0);
     assert_eq!(now(&a), (stops0.clone(), path0.clone()));
     // the first stop out cuts the path to start at the new first
-    assert_eq!(a.drop_stop(id, 0), 0, "{}", a.issues());
+    assert_eq!(a.take_stop(id, a.w.net.line_stops(id)[0]), 0, "{}", a.issues());
     let (stops, path) = now(&a);
     assert_eq!(stops, s[1..]);
     // ids before s[1] change because the edit re-splits the track for the new end's turnaround, so this compares metres
@@ -73,10 +73,9 @@ fn drop_stop_end_line_and_stop_passed_keep_the_path() {
     assert_ne!(a.end_line_at(id, 4), 0);
     assert_eq!(a.set_stops(id, &[s[0], s[4]]), 0);
     // T-5416 §2.3: removals always succeed; dropping below 2 stops leaves the line not running.
-    assert_eq!(a.drop_stop(id, 0), 0);
+    assert_eq!(a.take_stop(id, a.w.net.line_stops(id)[0]), 0);
     assert!(a.w.net.line_path(id).is_empty());
     assert_eq!(a.undo(), 0);
-    assert_ne!(a.drop_stop(id, 9), 0);
 }
 
 /// T-733: a line's train length. 0 runs the most the shortest platform fits; a set length runs
@@ -92,7 +91,7 @@ fn line_train_length_capped_by_platforms() {
     }
     let (sa, sb) = (stations(&a, "A")[0], stations(&a, "B")[0]);
     let id = a.new_line_id();
-    assert_eq!(a.set_line_with_trains(id, &[sa, sb], 6, 4, 2, 30.0, 180.0, 0, 0, "L".into()), 0, "{}", a.issues());
+    assert_eq!(a.set_line_with_trains(id, &[sa, sb], 6, 4, 2, 0, 0, "L".into()), 0, "{}", a.issues());
     let cars = |a: &TrackApi| a.w.svc.lines[id as usize].cars;
     assert_eq!(cars(&a), 10);
     assert_eq!(a.line_cars_cap(id), vec![10, sa]);

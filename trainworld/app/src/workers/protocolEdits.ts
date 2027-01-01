@@ -1,5 +1,8 @@
 // Messages from the main thread to the clock worker: edits, previews, queries, and settings (T-025).
 
+import type { Currency } from "../game/currency";
+import type { Channel } from "../game/trackBuild";
+import type { TrainType } from "../game/trainTypes";
 import type { EdgeId, Level, NodeId } from "../game/types";
 import type { LineShape } from "../game/lineShape";
 import type { FareArea } from "../game/fareCurve";
@@ -9,18 +12,29 @@ import type { PackedOutlines } from "../map/coarseOutlines";
 import type { LineWidths } from "../map/trafficHold";
 import type { DemandFeed } from "./protocolWorked";
 
+/** A called-off trial can leave changes without a price. A refusal alone still explains the red track. */
+export function hasRebuildQuote(answer: Float64Array | null): answer is Float64Array {
+  if (!answer?.[0]) return false;
+  const [, price, edges, stations, refused] = answer;
+  return price > 0 || (!edges && !stations && refused > 0);
+}
+
 /** A point of intersection (PI), pack metres: a point the player clicked, where the track turns
  * with a circular curve that cuts the corner (SPEC 6.1, T-092). */
-export interface PiInput {
+export interface CornerInput {
   x: number;
   y: number;
-  level: Level;
   /** player-set radius in m; auto when absent (SPEC 6.1) */
   radius?: number;
 }
 
-/** Where a drawn route starts or ends: a new node, an existing node, splitting an edge, or (T-4214 stage D) the node route
- * edit `seq` ended at, for a track run's next segment sent before that edit's answer (workers/clockRunEnds.ts). */
+/** A drawn route's corner: the level it was clicked at too. */
+export interface PiInput extends CornerInput {
+  level: Level;
+}
+
+/** Where a drawn route starts or ends: a new node, an existing node, splitting an edge, or (T-4214 stage D) the node a
+ * track run goes on from after route edit `seq`, for its next segment sent before that edit's answer (workers/clockRunEnds.ts). */
 export type RouteEnd =
   | { kind: "free"; x: number; y: number; level: Level }
   | { kind: "node"; node: NodeId }
@@ -87,6 +101,16 @@ export interface RouteAsk {
  * index of the list once more, a loop's closing port (T-2899) */
 export type FerryPortIn = { node: number } | { x: number; y: number; bx: number; by: number; name: string } | { again: number };
 
+/** One place of a rail line, a stop or a waypoint, by its number in `TrackApi::line_visits` and `line_vias` (`Circuit::nth`).
+ * `out`: the one taken off. */
+export type PlaceOut = { op: "linePlace"; line: number; out: number };
+/** A stop put in next to place `by`, after it unless `before` (`TrackApi::put_stop_by`). */
+export type PlaceStop = { op: "linePlace"; line: number; by: number; before?: boolean; station: NodeId; side: number; place: number };
+/** A waypoint on the track in `slot` of piece `edge`, `at` its share of the way along it: next to place `by`, or the one at
+ * `out` moved there (`TrackApi::put_via`), or where the line passes it at least cost (`TrackApi::add_line_via`). One trains can't reach
+ * leaves the line broken. */
+export type PlaceVia = { op: "linePlace"; line: number; out?: number; by?: number; before?: boolean; edge: number; slot: number; at: number };
+
 /** One edit. Blueprint edits are undoable; construct and removing constructed things are final
  * (SPEC 6.4). Line ids are the track model's numbers. */
 export type EditOp =
@@ -94,23 +118,20 @@ export type EditOp =
   | { op: "removeEdge"; edge: EdgeId }
   /** reshape blueprint track (T-064): its PIs replaced (moved, or a radius set), same ends;
    * `design` (T-1898): as a route's, for the corners it moves or adds */
-  | { op: "edgePis"; edge: EdgeId; pis: PiInput[]; design?: number; hsr?: boolean }
+  | { op: "edgePis"; edge: EdgeId; pis: CornerInput[]; design?: number; track?: number }
   /** move a blueprint node (T-093) to pack metres x, y; the blueprint track there follows */
-  | { op: "moveNode"; node: NodeId; x: number; y: number; design?: number; hsr?: boolean }
+  | { op: "moveNode"; node: NodeId; x: number; y: number; design?: number; track?: number }
   /** The spot in pack metres projects onto the planned alignment when a move is pending. */
   | { op: "addPoint"; edge: EdgeId; x: number; y: number }
   /** move several blueprint nodes together by dx, dy pack metres (T-475) */
-  | { op: "moveNodes"; nodes: NodeId[]; dx: number; dy: number; design?: number; hsr?: boolean }
+  | { op: "moveNodes"; nodes: NodeId[]; dx: number; dy: number; design?: number; track?: number }
   /** several blueprint stretches on one level, shape kept, one undoable edit (T-815); pieces that cannot
    * change are left out, counted in the answer's `skipped` */
   | { op: "edgesLevel"; edges: EdgeId[]; level: Level }
-  /** several blueprint pieces made high-speed or regular track, one undoable edit (T-1898); single
-   * track, crossovers and constructed track are left out, counted in `skipped` */
-  | { op: "edgesKind"; edges: EdgeId[]; kind: 1 | 2 | 3 }
-  /** constructed track and stations changed in place to `level` (null: kept) and a track type (0 kept, 1 regular,
-   * 2 high speed, 3 tram: T-3088), final and paid at the full new price (T-3059); pieces the track model refuses are
-   * left as they are, counted in `skipped` */
-  | { op: "rebuild"; edges: EdgeId[]; stations: NodeId[]; level: Level | null; kind: 0 | 1 | 2 | 3 }
+  /** Both edits encode TrackKind + 1 so a level-only rebuild can keep the type with zero. */
+  /** `tracks`: of each of `edges` the tracks changed, a bit per slot (absent: all) */
+  | { op: "edgesKind"; edges: EdgeId[]; kind: number; tracks?: number[] }
+  | { op: "rebuild"; edges: EdgeId[]; stations: NodeId[]; level: Level | null; kind: number; tracks?: number[] }
   /** remove several pieces at once (T-829): undoable when all blueprint, else final. The Delete tool can name
    * a part between stations for each edge, with WHOLE_PIECE for any it takes in full. */
   | { op: "removePieces"; edges: EdgeId[]; stations: NodeId[]; parts?: number[]; take?: undefined }
@@ -188,8 +209,9 @@ export type EditOp =
   /** T-5565: a bus line's bus size (0 Standard, 1 Articulated) */
   | { op: "busSize"; line: number; size: 0 | 1 }
   /** T-2891: a stop on a by-hand bus line put where the route is nearest (x, y), or (`on` false) the stop there taken out;
-   * `station`: at that station's node, where it stays; `exact`: never a station's */
-  | { op: "busHandStop"; line: number; x: number; y: number; on: boolean; exact?: boolean; station?: number }
+   * `station`: at that station's node, where it stays; `exact`: never a station's; `shift`: with Shift held, put on for one
+   * direction (that of the route under the pointer, plane heading `toward`), or the stop there turned to its next */
+  | { op: "busHandStop"; line: number; x: number; y: number; on: boolean; exact?: boolean; station?: number; shift?: true; toward?: number }
   /** T-2194: a planned ferry line over its ports in route order (a port's node, or a new one added
    * first) and its route (world metres, x, y, kind, m/s per point, flat: notes/T-2177.md "F2 -> F3");
    * answered with its `line` */
@@ -223,37 +245,24 @@ export type EditOp =
    * search fits it best (`TrackApi::add_stop`, T-648), refused with "InsertStop" when no track joins it in. The worker reads the stops it holds, so a click is sent without waiting for the one before it. */
   | { op: "toggleStop"; line: number; station: NodeId; autoFast?: boolean }
   | { op: "toggleStops"; line: number; stations: NodeId[]; autoFast?: boolean }
-  /** T-4013, T-4333: riders at the line's stop `station` per-direction packed `packOnly(run0, run1)` (0 clears both) */
-  | { op: "stopOnly"; line: number; station: NodeId; kind: number }
-  /** T-5274: a rail line's stop `station` in direction `run` made `kind` (0 both, 1 boarding only, 2 disembarking only),
-   * and every other rail line stopping in the station's complex alike in the direction it runs the same way there */
-  | { op: "stationOnly"; line: number; station: NodeId; run: 0 | 1; kind: number }
+  /** T-4013, T-4333, T-8160: riders at the line's stop `station` in direction `run` made `kind` (0 both, 1 boarding only, 2 disembarking only) */
+  | { op: "stopOnly"; line: number; station: NodeId; run: 0 | 1; kind: number }
   /** T-3962, the track chip: the line's stop `station`, for its run heading `heading` (radians, world frame), stops at
    * station `at` (its own platform or one beside serving that way) */
   | { op: "stopPick"; line: number; station: NodeId; heading: number; at: NodeId }
-  /** T-1791, the group view's stop edits, all keeping the line's path: stop `index` out (an end's removal cuts the path back), the line ended at stop `index` (the stops past it toward the nearer end go), a station the line passes made a stop; refused with "LinePath" */
-  | { op: "dropStop"; line: number; index: number }
+  /** T-1791, the group view's stop edits, all keeping the line's path: every visit of `station` out (an end's removal cuts the path back), the line ended at stop `index` (the stops past it toward the nearer end go), a station the line passes made a stop; refused with "LinePath" */
+  | { op: "dropStop"; line: number; station: NodeId }
   | { op: "endLineAt"; line: number; index: number }
   | { op: "stopPassed"; line: number; station: NodeId }
-  /** T-4896: the line on exact stops or back on simple stops (`TrackApi::set_line_exact`): one edit, no run or figure moves */
+  /** T-4896: the line on exact stops or back on simple stops (`TrackApi::set_line_exact`): one edit, no route moves */
   | { op: "lineExact"; line: number; on: boolean }
-  /** T-5263 / T-5244 Stage 3: remove a single exact stop at `(run, index)` (`TrackApi::remove_exact_stop`) */
-  | { op: "dropExactStop"; line: number; run: number; index: number }
-  /** A waypoint row fixes the insertion slot within the hop so the route cannot reorder the new stop. */
-  | { op: "addExactStopAfter"; insert?: number; line: number; run: number; after: number; station: NodeId; side: number; place: number }
+  | PlaceOut | PlaceStop | PlaceVia
   /** T-5049: finalize auto-placed blueprint crossovers on exiting Edit stops (promotes built-host crossovers and cleans up stale blueprints) */
   | { op: "finalizeLineCrossovers"; line: number }
   /** T-5054: accept the pending manual crossover offer and apply its line edit in one undoable edit (`TrackApi::accept_crossover_offer`) */
   | { op: "acceptCrossoverOffer" }
   /** T-6127 / T-5834: drop whichever proposed blueprint auto crossover of `line` passes through plane spot `at` so the game never lays one through that spot for `line` again (`TrackApi::drop_auto_crossover`) */
   | { op: "dropCrossover"; line: number; at: [number, number] }
-  /** T-4929, T-4984, T-5175: a shift click on track in the line tool (or "Add waypoint after" on a row): a waypoint on
-   * the track in `slot` of piece `edge`, `at` its share of the way along it, optionally pinned to exact `(run, after)` hop
-   * (`TrackApi::add_line_via` / `add_line_via_at`); refused with "ViaRoute" where no route passes it. `dropVia`: the
-   * waypoint at `index` among the line's (`line_vias`) taken out; `moveVia`: moved as one edit */
-  | { op: "lineVia"; insert?: number; line: number; edge: number; slot: number; at: number; run?: number; after?: number; from?: number; to?: number }
-  | { op: "dropVia"; line: number; index: number }
-  | { op: "moveVia"; line: number; index: number; edge: number; slot: number; at: number }
   /** T-3021: the line's end turned round the loop past `station`, the stop before the branch, run one way (`TrackApi::turn_end`); `openLoop` makes a loop line open again: a circle less its closing stop, a turned line less its way back (`open_loop`). An offered turn is refused only for one-way track the wrong way. */
   | { op: "turnEnd"; line: number; station: NodeId }
   | { op: "openLoop"; line: number }
@@ -284,22 +293,23 @@ export type EditOp =
    * negative, within half its headway (`TrackApi.nudge_row`). Undoable; buys nothing */
   | { op: "nudgeRow"; line: number; row: number; by: number; weekend?: boolean }
   /** T-4597: line `line`'s train of run `run` leaving at `dep` in its pattern (`lineTrips`' `at`) moved `by` seconds later,
-   * earlier when negative, as far as it and the trains timed with it may go (`TrackApi.move_train`). Undoable; buys
-   * nothing. Refused at a limit with `TrainMove:<why>:<limit>:<node>:<at>` (`TrackApi.move_refusal`) */
+   * earlier when negative, as far as it and the trains timed with it may go (`TrackApi.move_train`). Exact edits the daily list and can buy vehicles.
+   * Simple is refused at a limit with `TrainMove:<why>:<limit>:<node>:<at>` (`TrackApi.move_refusal`) */
   | { op: "moveTrain"; line: number; share?: number; run: number; dep: number; by: number }
   /** T-4612: every train the player moved on line `line` back to its pattern, as one edit (`TrackApi.reset_moves`). Undoable */
   | { op: "resetMoves"; line: number }
   /** T-4558: line `line`'s auto-space on or off (`TrackApi.set_line_autospace`). Undoable */
   | { op: "autoSpace"; line: number; on: boolean }
   /** T-5116: switch line `line` into or out of Exact daily train count mode (`TrackApi.set_line_daily_mode`). Undoable */
+  | { op: "setStopTime"; line: number; run: number; stop: number; seconds: number }
   | { op: "setDailyMode"; line: number; on: boolean }
-  /** T-5116: set line `line` to `count` daily trains each way (`TrackApi.set_line_daily_count`). Undoable */
-  | { op: "setDailyCount"; line: number; count: number; weekend?: boolean }
-  /** T-7587: `by` more daily trains each way on line `line`, fewer when negative (`TrackApi.step_line_daily_count`). Undoable */
-  | { op: "stepDailyCount"; line: number; by: number; weekend?: boolean }
+  /** T-5116: set line `line` to `count` daily trains on `run` (`TrackApi.set_line_daily_count`). Undoable */
+  | { op: "setDailyCount"; line: number; run: number; count: number; weekend?: boolean }
+  /** T-7587: `by` more daily trains on `run` on line `line`, fewer when negative (`TrackApi.step_line_daily_count`). Undoable */
+  | { op: "stepDailyCount"; line: number; run: number; by: number; weekend?: boolean }
   /** T-5116: add one daily departure on `run` at local second `sec` (`TrackApi.add_daily_train`). Undoable */
   | { op: "addDailyTrain"; line: number; run: number; sec: number; weekend?: boolean }
-  /** T-5116: remove one daily departure on `run` near local second `sec` (`TrackApi.remove_daily_train`). Undoable */
+  /** T-5116: remove one daily departure on `run` at local second `sec` (`TrackApi.remove_daily_train`). Undoable */
   | { op: "removeDailyTrain"; line: number; run: number; sec: number; weekend?: boolean }
   /** T-5116: move one daily departure on `run` from `fromSec` to `toSec` (`TrackApi.move_daily_train`). Undoable */
   | { op: "moveDailyTrain"; line: number; run: number; fromSec: number; toSec: number; weekend?: boolean }
@@ -311,7 +321,8 @@ export type EditOp =
   | { op: "removeLine"; line: number }
   /** a line's train length in cars, 0 for the most its shortest platform fits (T-733) */
   | { op: "lineCars"; line: number; cars: number }
-  | { op: "lineFast"; line: number; fast: boolean }
+  | { op: "lineType"; line: number; type: TrainType }
+  | { op: "lineTypes"; lines: number[]; type: TrainType }
   | { op: "lineOneWay"; line: number; oneWay: boolean }
   /** T-2987: a rail line's speed limit in km/h, 0 for none */
   | { op: "lineLimit"; line: number; kmh: number }
@@ -324,7 +335,7 @@ export type EditOp =
   /** T-1813: a group's bullet text ("" for its name's) and colour (null for its lines') */
   | { op: "groupLook"; group: number; symbol: string; colour: string | null }
   /** the fare curve (T-883, game/fareCurve.ts): its nodes, or a base and rate as two nodes; not undoable, a setting */
-  | { op: "fares"; base?: number; perKm?: number; nodes?: [number, number][] }
+  | { op: "fares"; perStop?: number; base?: number; perKm?: number; nodes?: [number, number][] }
   /** T-1277: a country's fare scale (ISO alpha-2), null for its income's again; not undoable, a setting */
   | { op: "fareScale"; country: string; scale: number | null }
   /** T-3766: a city's fare scale (zone id), kept as a country's; null for its default again */
@@ -334,7 +345,7 @@ export type EditOp =
   /** T-2679: the reference country, whose fares the Money tab's multiples are of; changes no fare */
   | { op: "fareRef"; country: string }
   /** T-1626: the fare multiplier on high-speed lines */
-  | { op: "fareHsr"; mul: number }
+  | { op: "fareRail"; railFare: import("../game/fareCurve").RailFare; mul: number }
   /** T-2194: the fare multiplier on ferry lines; T-3892: of one boat size (game/fareCurve.ts `Boat`), Medium if none */
   | { op: "fareFerry"; mul: number; boat?: 0 | 1 | 2 }
   /** T-3028: the fare multiplier on bus lines; T-3915: on BRT lines with `brt` */
@@ -372,7 +383,16 @@ export type EditOp =
   | { op: "undo"; after?: number }
   | { op: "redo"; after?: number };
 
-/** How wide Traffic draws each line, for its places with `placesOn`: in line widths, by line number, with the
+/** The line tool's edits a hover asks for as a dry run ("editPath"). */
+export type HoverEdit = Extract<EditOp, { op: "toggleStop" }> | PlaceOut | PlaceVia;
+
+/** Whether two edits are the same but for `autoFast`, which moves no stop. */
+export function sameOp(a: EditOp, b: EditOp): boolean {
+  const [x, y] = [a, b].map((op) => ({ ...op, autoFast: undefined }) as Record<string, unknown>);
+  return [...Object.keys(x), ...Object.keys(y)].every((k) => x[k] === y[k]);
+}
+
+/** How wide Traffic draws each line, for its places: in line widths, by line number, with the
  * stops they are between. The network posted with those places says `figures` (`NetworkBuffers.placeFigures`). */
 export interface TrafficWidths {
   kind: "trafficWidths";
@@ -385,6 +405,18 @@ export interface TrafficWidths {
   plain: number;
   /** of a stretch no trains run on yet */
   faded: number;
+}
+
+/** T-8359: the player's settings that building in the simulation reads, in every game. */
+export interface BuildSettings {
+  /** new stations start bound to their complex's name (T-3759) */
+  bindNew: boolean;
+  /** how far up or down levels go, the game's own tools too: 3, 5 or 30 (T-3691, T-4711) */
+  levelReach: number;
+  /** leaving Edit stops builds the crossovers a line needs (T-5054) */
+  autoCrossovers: boolean;
+  /** four tracks run two and two by direction */
+  quadByDirection: boolean;
 }
 
 export type ToClock =
@@ -400,26 +432,18 @@ export type ToClock =
   | { kind: "init"; pack: string; terrain: string; data: string;
       /** the worker's end of the page's data files (game/dataFiles.ts): a file both threads read is downloaded once */
       files: MessagePort;
+      browserCurrency: Currency;
       fresh?: boolean; testPage?: boolean; slot?: string; newSlot?: string; backupMs?: number; game?: NewGameSpec;
       /** T-1196, T-6180: the id of the pending load (`?p=`) the page opens */
       pending?: string; patch?: string;
       /** T-1822: a new normal game starts with the Getting started card (this browser has not finished it) */
       guide?: boolean;
-      /** T-2703: reads of the saved game to fail on purpose, for checks (`?debug=1&readFails=N`) */
-      readFails?: number;
       /** T-4072 (`?debug=1&maskWaitMs=N`): the load's wait for its water masks, ms, so a check sees them land late */
       maskWaitMs?: number;
-      /** T-3773: the next game opened panics after its decode, for checks (dev server, `?debug=1&loadPanic=1`); "late": the first load after the game has opened (T-3788) */
-      loadPanic?: boolean | "late";
-      /** T-3869, checks (dev server, `?debug=1&saveRoom=`): the buffers a save asks for refused as a browser short of
-       * memory refuses them, "big" those of 1 MB or more, "all" every one, until the page has made room ("roomMade") */
-      saveRoom?: "big" | "all";
       /** T-2802: the least the WASM memory grows by, bytes (`heapStep` in deviceMemory.ts) */
       heapStep?: number;
-      /** T-5215: true when the page is running the beta channel (BETA_BUILD in trackBuild.ts), which a worker can't read from its own URL */
-      beta?: boolean;
+      channel: Channel;
       published?: boolean;
-      places?: boolean;
       /** T-5477: the track model's runtime invariants checked (`INVARIANTS_ON` in game/runtimeInvariants.ts) */
       invariants?: boolean }
   /** T-3869: the page has replaced its demand workers for a save that found no memory (answering "room"), outside
@@ -429,16 +453,20 @@ export type ToClock =
   | { kind: "outlines"; packed: PackedOutlines | null }
   /** T-1822: the Getting started card's progress, to keep in the save */
   | { kind: "guide"; guide: GuideSave }
+  | { kind: "drawings"; lines: number[][] }
   /** T-2395: the game's home, a zone id or `WORLD_HOME`; null for none */
   | { kind: "home"; home: string | null }
   /** T-5258: the legacy station redraw modal has been offered for this save */
   | { kind: "legacyAsked" }
+  /** T-7985: the v0.6 train-type notice/offer has been handled for this save; `silent` marks it dirty without saving at once */
+  | { kind: "typesAsked"; silent?: true }
   /** T-1029: the client could not take a state as changes to the last: post the next whole */
   | { kind: "wholeState" }
   /** T-2159: the network diagram is shown (its graph follows every network state) or hidden */
-  | { kind: "diagram"; on: boolean; whole?: boolean }
+  | { kind: "diagram"; on: boolean; whole?: boolean; /** echoed on the graphs from then on (T-8524) */ ask?: number }
   /** T-3409: the schematic's chosen cities (zone ids, none for the whole network, kept in the save) and the station nodes
    * and bus and ferry stops in them; `whole` on "diagram": while cities are chosen, the whole network's graphs too (a share) */
+  | { kind: "currency"; code: Currency }
   | { kind: "diagramCut"; cities: string[]; stations: number[]; stops: number[] }
   /** T-1196: the page reloads into another game: save the one in hand, keep `pending` (the game the
    * reloaded page opens, when not a slot) and let go of the slot; answered with "left". T-7505: `inactive`: the save
@@ -462,23 +490,25 @@ export type ToClock =
    * network, trips and boarding once no stop click has come for a moment; a stop click before then joins them */
   /** `game` (T-3734): the game the edit was made in, `loaded`'s `game` when it was made; one of another game is refused
    * unapplied. Only edits queued behind others carry it (stop edits); an edit without one is the game in hand's. `sent`
-   * (T-4281): when the page posted it (wall ms, `performance.timeOrigin` + now), so its answer says what it waited behind. */
-  | { kind: "edit"; seq: number; op: EditOp; early?: boolean; rows?: boolean; click?: boolean; game?: number; sent?: number;
+   * (T-4281): when the page posted it (wall ms, `performance.timeOrigin` + now), so its answer says what it waited behind.
+   * `sign`: where the worker sees whether its train work is called off (`signForEdit` in workers/stopSign.ts) */
+  | { kind: "edit"; seq: number; op: EditOp; early?: boolean; rows?: boolean; click?: boolean; game?: number; sent?: number; sign?: string;
       picture?: { node: number; id: number; stations: number[] } }
   /** what a route would cost and whether it can be built; answered with "preview" */
   | ({ kind: "preview"; seq: number } & RouteAsk)
   /** what giving blueprint track new PIs would do (T-064); answered with "preview" */
-  | { kind: "previewEdge"; seq: number; edge: EdgeId; pis: PiInput[]; design?: number; hsr?: boolean }
+  | { kind: "previewEdge"; seq: number; edge: EdgeId; pis: CornerInput[]; design?: number; track?: number }
   /** what moving a blueprint node would do (T-093); answered with "preview", one part per edge */
-  | { kind: "previewNode"; seq: number; node: NodeId; x: number; y: number; design?: number; hsr?: boolean }
+  | { kind: "previewNode"; seq: number; node: NodeId; x: number; y: number; design?: number; track?: number }
   /** the same for several nodes moved together (T-475) */
-  | { kind: "previewNodes"; seq: number; nodes: NodeId[]; dx: number; dy: number; design?: number; hsr?: boolean }
+  | { kind: "previewNodes"; seq: number; nodes: NodeId[]; dx: number; dy: number; design?: number; track?: number }
   /** previews up to `seq` are no longer wanted (a newer one waits, or the run ended): one not yet
    * started, or waiting for water masks, is answered `stale` at once (T-1039); handled outside
    * the queue */
   | { kind: "previewStale"; seq: number }
   /** T-4214: the name for the stations sent with `ticket` (workers/clockNames.ts), made in game `game` (`gameStamp`) */
   | { kind: "stationName"; ticket: number; name: string; game: number }
+  | { kind: "busStopNames"; names: [number, string][]; game: number }
   /** whether `addStation` with these arguments would succeed, nothing changed (T-311, the
    * placement ghost's colour); answered with "stationCheck" */
   | { kind: "previewStation"; seq: number; at: StationAt | RoadStationAt; platform: number }
@@ -487,7 +517,7 @@ export type ToClock =
   | { kind: "epoch"; epoch: number }
   /** the draw anchor moved (T-307, map/geo.ts): rebuild every drawn position relative to it and send
    * a full state */
-  | { kind: "anchor"; lng: number; lat: number; version: number }
+  | { kind: "anchor"; lng: number; lat: number; version: number; round: boolean }
   /** the game clock (main thread, game/clock.ts) whenever it is set, paused, resumed or changes
    * speed, and when the worker asks ("clockAsk"): game seconds `t` at wall time `at` (performance.timeOrigin + performance.now(), the
    * clock game/clock.ts runs on, never Date.now(): T-488), moving `rate` game s per wall s (0
@@ -496,6 +526,7 @@ export type ToClock =
    * its latest load (T-715). */
   | { kind: "clock"; t: number; rate: number; at: number; game: number }
   | DemandFeed
+  | { kind: "shop"; action: "buy" | "return"; item: string }
   /** T-2124: achievement steps met (game/achievements.ts keys), each kept from the first time at the
    * game second it lands; the first of an older save marks its achievements worked out */
   | { kind: "achieve"; got: Record<string, Omit<Achieved, "at">> }
@@ -504,11 +535,12 @@ export type ToClock =
   /** T-531: how edit `seq`'s charge divides between regions */
   | { kind: "chargeShares"; seq: number; build: [string, number][]; trains: [string, number][] }
   /** demand's riders for the boarding account (T-164): `TrackApi.set_riders`'s packing, built by
-   * game/boarding.ts `packRiders` from the demand result, for one kind of day (T-260) */
-  | { kind: "riders"; packed: Float32Array; day: number; /** T-1255: `TrackApi.set_arrivals`'s packing, `packArrivals` */ arrive?: Float32Array }
+   * game/boarding.ts `packRiders` from the demand result, for one kind of day (T-260). `game`: the `gameStamp` whose line
+   * numbers it is in; another game's is dropped */
+  | { kind: "riders"; game: number; packed: Float32Array; day: number; /** T-1255: `TrackApi.set_arrivals`'s packing, `packArrivals` */ arrive?: Float32Array }
   /** `platformTransfers` for the solve shown (T-554), packed for `TrackApi.set_transfers`
-   * with line, run, stop and station node at each end, then daily riders */
-  | { kind: "transfers"; packed: Float32Array }
+   * with line, run, stop and station node at each end, then daily riders; `game` as for `riders` */
+  | { kind: "transfers"; game: number; packed: Float32Array }
   | TrafficWidths
   /** write the autosave now if anything changed (the page is being hidden or closed) */
   | { kind: "flush"; finalizeLine?: number }
@@ -526,11 +558,9 @@ export type ToClock =
   | { kind: "copyTo"; seq: number; origin: string; from: string; edges: EdgeId[]; stations: NodeId[] }
   /** the game as a file: answered with "exported" */
   | { kind: "export"; /** T-3115: for a Community share, not a download */ share?: true }
-  /** load a save file (T-029); answered with "loaded". It and "newGame" start a slot named `name`
-   * (T-743): no slot is ever written over with another game */
+  /** load a save file (T-029) into the running worker, sent by checks and tools only (a player's file reloads the
+   * page); answered with "loaded". It starts a slot named `name` (T-743): no slot is ever written over with another game */
   | { kind: "import"; bytes: ArrayBuffer; name?: string }
-  /** start again: empty city (or `game.real`'s network), `START_CASH`, day 1 07:00; answered with "loaded" */
-  | { kind: "newGame"; name?: string; game?: NewGameSpec }
   /** T-728: make this normal game a sandbox, for good */
   | { kind: "sandbox" }
   /** T-3707: this page is not the published game, or runs a mod (game/modded.ts): the game in hand and every game
@@ -554,44 +584,40 @@ export type ToClock =
   | { kind: "lineShape"; line: string; shape: LineShape | null }
   /** T-3543: the headways (seconds at high, medium, low) new lines start with, null for the game's counts; outside the undo history */
   | { kind: "newHeadway"; seconds: NewHeadways }
-  /** T-3759: new stations start bound to their complex's name (the player's setting, `DisplaySettings.bindNew`) */
-  | { kind: "bindNew"; on: boolean }
-  /** T-5054: auto-build crossovers setting (`DisplaySettings.autoCrossovers` -> `TrackApi::set_auto_crossovers`) */
-  | { kind: "autoCrossovers"; on: boolean }
-  | { kind: "quadByDirection"; on: boolean }
+  /** T-8359: the player's settings for building, all of them on each change of one and after each load */
+  | ({ kind: "buildSettings" } & BuildSettings)
   /** T-5054: discard any pending manual crossover offer (`TrackApi::clear_crossover_offer`) */
   | { kind: "clearCrossoverOffer" }
-  /** T-3691, T-4711: `all`, how far up or down Settings' Track levels go (`levelReach`: 3, 5 or 30): the game's own
-   * tools may go there too */
-  | { kind: "levelReach"; all: number }
   /** T-3420: the line ids the player hid on the map; outside the undo history */
   | { kind: "hideLines"; lines: string[] }
-  | { kind: "saveSlot"; action: "refresh" | "save" | "create" | "open" | "rename" | "delete"; key?: string; name?: string }
+  | { kind: "saveSlot"; action: "refresh" | "earned" | "save" | "create" | "rename" | "delete"; key?: string; name?: string }
   /** inspector queries (T-031), answered with "answer": a junction's moves
-   * (`TrackApi.junction_info`), where a line waits at a demand level (`line_delays`), a blueprint
+   * (`TrackApi.junction_info`), where a line waits in a demand period (`line_delays_in`), a blueprint
    * stretch's PIs with their curves (`edge_pis`, T-064), a flyover's price (`[US$M]`, T-080), or
    * what adding a track adds to the blueprint (`[US$M]`, or `[-1, ...]` and the refusal's
    * kinds as character codes, joined by newlines; T-708), or what removing pieces does to lines
-   * (`removal_lines`, T-859), the blueprint quote (`blueprint_quote`, US$M left unbuilt then
+   * (`removal_report`, T-859), the blueprint quote (`blueprint_quote`, US$M left unbuilt then
    * seven numbers per row) or a planned line's [build, trains, ...line_plan_info] (US$M), both prefixed by
    * 1 for complete ground or 0 for an estimate, its pieces' prices (`blueprint_piece_costs`, five a row, T-2269),
-   * or the gaps in the requested lines */
+   * or the gaps in the requested lines. `sign`: where the worker sees whether it is called off (workers/stopSign.ts) */
   | {
       kind: "query";
       seq: number;
+      sign?: string;
       q:
-        /** Both dry clicks return `[tier, a, b, ...existingEdgeIds]` so the tag and path share one answer. */
-        | { what: "clickPath"; line: number; station: number }
+        /** what the click that sends `op` would do (`TrackApi::click_path` has the answer's form) */
+        | { what: "editPath"; op: HoverEdit }
         | { what: "trackReach"; edge: number; slot: number; at: number }
-        | { what: "viaPath"; line: number; edge: number; slot: number; at: number }
         | { what: "stopTiers"; line: number }
         | { what: "markerTiers"; line: number }
-        | { what: "loopTiers"; line: number }
+        /** `clicked`: for a right click, not for a tag */
+        | { what: "loopTiers"; line: number; clicked: boolean }
         | { what: "linePlatformsAgainst"; line: number }
         | { what: "linePlatforms"; line: number }
+        | { what: "lineTurnSigns"; line: number }
         | { what: "linePlatformUsers"; line: number }
         | { what: "linePlatformVisits"; line: number }
-        | { what: "platformReach"; line: number; station: number; side: number; place: number; path?: boolean; drop?: readonly [run: number, index: number] }
+        | { what: "platformReach"; line: number; station: number; side: number; place: number; path?: boolean }
         | { what: "routeFaults"; lines: number[]; stations: number[] }
         | { what: "lineDetours"; line: number }
         | { what: "passedStations"; line: number }
@@ -604,12 +630,20 @@ export type ToClock =
         | { what: "lineNudges"; line: number; weekend?: boolean }
         | { what: "lineMoveCount"; line: number }
         | { what: "lineAutospace"; line: number }
+        | { what: "fasterLines"; from: TrainType; to: TrainType }
+        | { what: "lineTypesCars"; lines: number[]; type: TrainType }
+        | { what: "lineStopTimes"; line: number }
         | { what: "lineDaily"; line: number; weekend?: boolean }
+        /** [fleet after the move, fleet now] in the same timetable, empty for an invalid departure move. */
+        | { what: "movedFleet"; line: number; run: number; fromSec: number; toSec: number; weekend: boolean }
         | { what: "trainRoom"; line: number; share?: number; run: number; dep: number }
         | { what: "lineMarks"; line: number }
+        | { what: "lineStopPicks"; line: number }
         | { what: "lineProfile"; line: number }
         | { what: "lineRelated"; line: number }
         | { what: "lineTrips"; line: number; t0: number; t1: number }
+        | { what: "runVisits"; line: number }
+        | { what: "exactSlots"; line: number }
         | { what: "stationDeps"; line: number; node: number; t0: number; t1: number }
         | { what: "stationTimetable"; nodes: number[]; t0: number; t1: number }
         | { what: "stationDepCounts"; nodes: number[]; t0: number; t1: number }
@@ -617,6 +651,7 @@ export type ToClock =
         | { what: "edgePis"; edge: number }
         | { what: "flyover"; node: number }
         | { what: "upgradeCost"; node: number }
+        | { what: "terminalWhys"; nodes: number[]; lines: number[] }
         | { what: "stationPicture"; node: number }
         | { what: "stationLayout"; node: number }
         | { what: "upgradeCosts"; nodes: number[]; bit: number }
@@ -631,18 +666,21 @@ export type ToClock =
         | { what: "lineAccount"; line: number; day: number }
         | { what: "linePeriods"; line: number; day: number }
         | { what: "lineAlight"; line: number; run: number; dep: number }
+        | { what: "patternDep"; line: number; run: number; dep: number }
         | { what: "lineCrowdingDetail"; line: number; day: number }
         | { what: "linesPeriods"; lines: number[]; day: number }
         | { what: "today" }
         | { what: "pastFares" }
+        /** [the game's latest player change, ms, 0 for none] (T-8524) */
+        | { what: "editedAt" }
         | { what: "removal"; edges: number[]; stations: number[]; parts?: number[]; slots?: number[]; at?: number; take?: undefined }
         | { what: "removal"; edges: number[]; stations: number[]; slots?: number[]; take: true }
         | { what: "pickStations"; edges: number[]; slots?: number[] }
         | { what: "outerTrack"; edges: number[]; side: -1 | 1 }
-        | { what: "removalSpans"; edges: number[]; stations: number[]; parts?: number[]; slots?: number[]; one: boolean }
-        | { what: "partsAt"; edges: number[]; at: [number, number]; slot?: number }
+        | { what: "deleteStretches"; edges: number[] }
+        | { what: "busStopTry"; line: number; x: number; y: number; exact?: boolean; station?: number; toward?: number; turn?: true }
         | { what: "busQuote"; line: number; route: number[] }
-        | { what: "rebuildQuote"; edges: number[]; stations: number[]; level: number | null; kind: number }
+        | { what: "rebuildQuote"; edges: number[]; stations: number[]; level: number | null; kind: number; tracks?: number[] }
         | { what: "blueprintQuote" }
         | { what: "blueprintPieces" }
         | { what: "movePlanGroups" }

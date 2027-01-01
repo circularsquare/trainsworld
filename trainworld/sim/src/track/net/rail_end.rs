@@ -90,15 +90,25 @@ impl RailEnd {
         v.push(at(a));
         v.extend_from_slice(corners);
         v.push(at(b));
-        shift_ends(&mut v, shift, scaled);
+        let mut moved = geom::corners(&v);
+        shift_ends(&mut moved, shift, scaled);
+        for (p, c) in v.iter_mut().zip(moved) {
+            (p.x, p.y) = (c.x, c.y);
+        }
         (shift, v)
     }
 }
 
-/// Whether lines `a` and `b`, which share the node at `a`'s end `w`, crossing at chainage `s` of `a` only part there from it:
-/// their ends lie apart, so a branch off the far rail crosses the other line as it leaves, never farther from it on the
-/// way than where it left. That crossing is the junction's own, whose moves count it already. The node can't tell this
-/// alone: a branch that swings away and comes back over the line crosses it for real.
+/// Whether the crossing `kind` of lines `a` and `b`, which share the node at `a`'s end `w`, at chainage `s` of `a` is that
+/// junction's own, whose moves count it already: on one level, and the lines only part there (`parts_across`).
+pub(crate) fn junctions_own(kind: CrossKind, a: &[geom::Piece], w: usize, s: f64, b: &[geom::Piece]) -> bool {
+    matches!(kind, CrossKind::Flat(_)) && parts_across(a, w, s, b)
+}
+
+/// Whether lines `a` and `b`, crossing at chainage `s` of `a`, only part there from the node at `a`'s end `w`, whatever
+/// their heights. Their ends lie apart, so a branch off the far rail crosses the other line as it leaves, never farther
+/// from it on the way than where it left. The node can't tell this alone: a branch that swings away and comes back over
+/// the line crosses it for real.
 pub(crate) fn parts_across(a: &[geom::Piece], w: usize, s: f64, b: &[geom::Piece]) -> bool {
     let from = if w == 0 { 0.0 } else { a.last().map_or(0.0, |p| p.s0 + p.len) };
     let apart = |t: f64| {
@@ -148,16 +158,16 @@ impl StraightJoint {
 
 /// Move the first and last of `v` (at their nodes) aside by `shift`, each to the straight through the corner next to it
 /// that passes the node there. A leg too short for that gets no length, which the fit refuses.
-fn shift_ends(v: &mut [Pi], shift: [EndShift; 2], scaled: bool) {
+fn shift_ends(v: &mut [Corner], shift: [EndShift; 2], scaled: bool) {
     if shift == [EndShift::NONE; 2] {
         return;
     }
     let last = v.len() - 1;
-    let k = |p: &Pi| if scaled { frame::merc_k(p.y) } else { 1.0 };
+    let k = |p: &Corner| if scaled { frame::merc_k(p.y) } else { 1.0 };
     let near = |x: f64, by: f64| if scaled { frame::near_x(x, by) } else { x };
     let d = [shift[0].m() * k(&v[0]), shift[1].m() * k(&v[last])];
     let (a, b) = (v[0], v[last]);
-    let aside = |p: &mut Pi, u: (f64, f64), d: f64| {
+    let aside = |p: &mut Corner, u: (f64, f64), d: f64| {
         p.x -= u.1 * d;
         p.y += u.0 * d;
     };
@@ -324,11 +334,11 @@ impl Network {
     }
 
     /// The points of a piece's line: its a end, its clicked corners, its b end. `moved` puts nodes somewhere else.
-    pub(crate) fn line_points(&self, ends: [u32; 2], shift: [EndShift; 2], corners: &[Pi], moved: impl Fn(u32) -> Option<(f64, f64, Lv)>) -> Vec<Pi> {
-        let node = |n: u32| -> Pi {
+    pub(crate) fn line_points(&self, ends: [u32; 2], shift: [EndShift; 2], corners: &[Corner], moved: impl Fn(u32) -> Option<(f64, f64)>) -> Vec<Corner> {
+        let node = |n: u32| -> Corner {
             let i = n as usize;
-            let (x, y, level) = moved(n).unwrap_or((self.node_x[i], self.node_y[i], self.node_level[i]));
-            Pi::new(x, y, 0.0, level)
+            let (x, y) = moved(n).unwrap_or((self.node_x[i], self.node_y[i]));
+            Corner::new(x, y, 0.0)
         };
         let mut v = Vec::with_capacity(corners.len() + 2);
         v.push(node(ends[0]));

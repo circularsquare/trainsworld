@@ -1,8 +1,8 @@
 import { effect, untracked } from "@preact/signals";
 import { activeCity, getWorldFrame, viewedZone, zonesTouching, type CityId } from "../game/cities";
 import { CityBubbles, type BubbleAsk } from "../game/cityBubbles";
-import { cityCells, demandAskTurn, legsKey } from "../game/demand";
-import { EARTH_R } from "../game/frame";
+import { cityCells, demandAskTurn, demandView, legsKey } from "../game/demand";
+import { EARTH_R, worldStep } from "../game/frame";
 import { isActive } from "../game/inactiveCities";
 import { zoneFailures } from "../game/loading";
 import { zoneShown } from "../game/realms";
@@ -11,7 +11,6 @@ import { nearbyZones, onBoundaries, zonesLoaded } from "../game/zones";
 import { demandComing } from "../ui/Spinner";
 import { distanceTo, footprintOf } from "../workers/cityReach";
 import { numberedAt } from "../workers/clockSaves";
-import { gameDemandView } from "./gameDemand";
 
 type CellLegs = { key: string; xy: Float32Array; legs: Float32Array; first: boolean; final: WeakRef<NonNullable<BubbleAsk["dv"]>> | null };
 const held = new Map<CityId, CellLegs>();
@@ -32,7 +31,7 @@ function changed() {
 // Trip snapping needs the focus city's own cells and, at the final, its regional trips too.
 export function heldLegs() {
   const cells = held.get(activeCity.peek());
-  return cells?.final || !gameDemandView.peek()?.final ? cells : null;
+  return cells?.final || !demandView.peek()?.final ? cells : null;
 }
 
 const key = (src: string, dv: BubbleAsk["dv"]) => `${src}:${dv?.version}:${dv?.round}:${dv?.day}:${dv?.final}`;
@@ -57,7 +56,7 @@ function reader(id: CityId) {
 }
 
 effect(() => {
-  const t = tool.value, dv = gameDemandView.value;
+  const t = tool.value, dv = demandView.value;
   const ids = viewedZone.value ? [activeCity.value] : [];
   if (t === "station") ids.push(...nearbyZones.value);
   const wanted = new Set(ids.filter(eligible));
@@ -98,7 +97,7 @@ export function near(lng: number, lat: number, r: number) {
   const [x, y] = f.fromLonLat(lng, lat);
   const dLat = (r / EARTH_R) * (180 / Math.PI), dLng = dLat / Math.cos((lat * Math.PI) / 180);
   const [ex] = f.fromLonLat(lng + dLng, lat), [, ny] = f.fromLonLat(lng, lat + dLat);
-  const rx = Math.abs(ex - x), ry = Math.abs(ny - y);
+  const rx = Math.abs(worldStep(ex - x)), ry = Math.abs(ny - y);
   let legs = 0, coming = false, touched = false, counted = false;
   for (const { id } of zonesTouching(lng - dLng, lat - dLat, lng + dLng, lat + dLat)) {
     if (!eligible(id)) continue;
@@ -112,7 +111,7 @@ export function near(lng: number, lat: number, r: number) {
     }
     counted = true;
     for (let i = 0; i < cells.legs.length; i++) {
-      const dx = (cells.xy[i * 2] - x) / rx, dy = (cells.xy[i * 2 + 1] - y) / ry;
+      const dx = worldStep(cells.xy[i * 2] - x) / rx, dy = (cells.xy[i * 2 + 1] - y) / ry;
       if (dx * dx + dy * dy <= 1) legs += cells.legs[i];
     }
   }

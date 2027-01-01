@@ -173,13 +173,13 @@ pub(super) fn scene(right_hand: bool) -> (Scene, u32) {
 
 fn line(a: &mut TrackApi, stops: &[u32]) -> u32 {
     let l = a.new_line_id();
-    assert_eq!(a.set_line_with_trains(l, stops, 4, 2, 0, 30.0, 180.0, 0, 0, "L".into()), 0, "{}", a.issues());
+    assert_eq!(a.set_line_with_trains(l, stops, 4, 2, 0, 0, 0, "L".into()), 0, "{}", a.issues());
     l
 }
 
 fn relay(a: &mut TrackApi, l: u32) {
     let stops = a.w.net.line_stops(l).to_vec();
-    assert_eq!(a.set_line_with_trains(l, &stops, 4, 2, 0, 30.0, 180.0, 0, 0, "L".into()), 0, "{}", a.issues());
+    assert_eq!(a.set_line_with_trains(l, &stops, 4, 2, 0, 0, 0, "L".into()), 0, "{}", a.issues());
 }
 
 fn relay_built(a: &mut TrackApi, l: u32) {
@@ -672,15 +672,11 @@ fn t7175_short_hop_past_joint_does_not_spread_whole_piece() {
 fn t7175_ramp_box_end_uses_nudged_cut() {
     use crate::track::addtrack::STATION_TRIM_MARGIN_M;
     let mut a = api(true);
-    // 2000 m double piece with a level transition (underground -> ground) at its right end: a 200 m anchor placed so
+    // 2000 m double piece with a ramp from the ground up to its right end: a 200 m anchor placed so
     // its right box end (mid + 104 m) falls right on the ramp edge where split_plan refuses, while nudging 1-2.5 m
     // toward the platform splits cleanly instead of running to the piece end.
-    assert_eq!(a.add_route(&ends(free(0.0, 0.0), free(2000.0, 0.0)), &[], 2, false), 0, "{}", a.issues());
+    assert_eq!(a.add_route(&ends(free(0.0, 0.0), [0.0, 0.0, 2000.0, 0.0, 1.0]), &[], 2, false), 0, "{}", a.issues());
     let e = (0..a.w.net.edge_count() as u32).find(|&e| a.w.net.edge_ok(e)).unwrap();
-    let nb = a.w.net.edge_b[e as usize];
-    // Raise node B to elevated (level 1), creating a ramp at the right end of `e`.
-    let (bx, by) = (a.w.net.node_x[nb as usize], a.w.net.node_y[nb as usize]);
-    assert_eq!(a.set_node(nb, bx, by, 1.0, false), 0, "{}", a.issues());
     // Find the start of the ramp (first chainage s where split_plan refuses) and place the anchor so mid + 104 lands
     // 1.5 m inside the ramp (refused at exact s, accepted when nudged back 2.0 m).
     let ramp_start = (200..1950).map(|s| s as f64).find(|&s| a.w.net.split_plan(e, s).is_err()).expect("ramp on e");
@@ -1095,11 +1091,11 @@ fn t7389_edits_near_blueprint_node_keep_all_track() {
         }),
         ("rebuild", || {
             let (a, _) = double_with_crossover();
-            edits_as_split_twin(a, false, |a| a.rebuild_pieces(&mains(a), &[], 99.0, 2));
+            edits_as_split_twin(a, false, |a| a.rebuild_pieces(&mains(a), &[], 99.0, 2, &[]));
         }),
         ("one track of a stretch deleted", || {
             let (a, _) = double_with_crossover();
-            edits_as_split_twin(a, false, |a| a.delete_track_parts(&[scenes::piece_near(a, 500.0, 0.0)], &[0], &[0]));
+            edits_as_split_twin(a, false, |a| a.delete_station_track(&[scenes::piece_near(a, 500.0, 0.0)], &[0], &[0], u32::MAX));
         }),
         ("passing loop far from a branch", || edits_as_split_twin(single_with_branch(1500.0), true, place_side_station)),
         ("passing loop reaching past a branch", || edits_as_split_twin(single_with_branch(1083.0), true, place_side_station)),

@@ -52,7 +52,7 @@ pub(super) fn rig() -> (TrackApi, [u32; 2], u32, u32, [u32; 2]) {
 
 pub(super) fn line(a: &mut TrackApi, stops: &[u32]) -> u32 {
     let id = a.new_line_id();
-    assert_eq!(a.set_line_with_trains(id, stops, 6, 4, 2, 30.0, 180.0, 0, 0, "L".into()), 0, "{}", a.issues());
+    assert_eq!(a.set_line_with_trains(id, stops, 6, 4, 2, 0, 0, "L".into()), 0, "{}", a.issues());
     id
 }
 
@@ -105,7 +105,7 @@ fn t4909_tap_on_the_other_nodes_moves_the_forward_run() {
     assert_eq!(n.line_stops(l), &[term[0], west, term[1]], "listed at west");
     assert_eq!(stand_in_of(n, l), &[(west, east)], "run 0 stands at east");
     assert!(on(n.line_path(l)).contains(&pieces[1]) && !on(n.line_path(l)).contains(&pieces[0]), "{:?}", on(n.line_path(l)));
-    let (_, back) = n.back_run(l).unwrap();
+    let back = n.back_path(l).unwrap();
     assert!(on(&back).contains(&pieces[0]), "the return runs the local pair");
     assert_eq!(a.line_fwd_stops(l), vec![term[0], east, term[1]]);
     assert!(a.line_back_stops(l).is_empty(), "run 1 stops at the stop's own node");
@@ -113,9 +113,9 @@ fn t4909_tap_on_the_other_nodes_moves_the_forward_run() {
     assert_eq!((chip[2], chip[3]), (east as f64, west as f64), "each run stops at its own node");
     let cx = crate::track::complexes::ComplexesOnce::new();
     let bp = n.back_path(l).unwrap_or_default();
-    assert!(crate::track::runs::resplit(n, n.line_runs(l), n.line_exact[l as usize], n.line_stops(l), n.line_one_way[l as usize], Some([n.line_path(l), &bp]), crate::track::net::View::Planned, &cx).is_none(), "resplit on own path is None");
+    assert!(crate::track::runs::resplit(n, n.line_runs(l), n.line_exact[l as usize], n.line_stops(l), n.line_one_way[l as usize], Some([n.line_path(l), &bp]), crate::track::net::View::Planned.with_pick(TrainType::Train), &cx).is_none(), "resplit on own path is None");
     let same = super::lines::set_stops_data(n, l, &[term[0], west, term[1]]).expect("set_stops_data");
-    assert_eq!(same.runs, *n.line_runs(l), "set_stops_data with same stops gives same runs");
+    assert_eq!(same.circuit.runs(), n.line_runs(l), "set_stops_data with same stops gives same runs");
     // the stand-in run 0 uses is a stop of the line to the tap: it takes the stop out; one undo restores it
     assert_eq!(tier(&a, l, east), 0.0);
     assert_eq!(a.toggle_stop(l, east), 0, "{}", a.issues());
@@ -149,7 +149,7 @@ fn t6669_sister_platform_moves_one_run_and_keeps_picks() {
     let stops = [term[0], both, term[1]];
     let l = line(&mut a, &stops);
     let k = pack_only(BOARD_ONLY, 0);
-    assert_eq!(a.set_stop_only(l, both, k), 0, "{}", a.issues());
+    assert_eq!(a.set_stop_only(l, both, 0, BOARD_ONLY), 0, "{}", a.issues());
     let mut runs = a.w.net.line_runs(l).clone();
     runs[1][1].pin = crate::track::runs::Pin::Pinned;
     assert_eq!(a.commit_runs(l, runs, vec![], super::crossovers::EditKind::Add, false), Ok(0));

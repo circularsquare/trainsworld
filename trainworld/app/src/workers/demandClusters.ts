@@ -2,12 +2,12 @@
 // packs, the regional market) and the stations and lines they can reach, joined by lines, station
 // complexes and stations close enough to walk between. A cluster's figures depend only on its own
 // lines and populations, so each is solved on its own sub-network, and one whose sub-network has
-// not changed keeps its result (docs/demand.md "Clusters"). Reach is judged generously: joining two
+// not changed keeps its result (docs/demand-runtime.md "Clusters"). Reach is judged generously: joining two
 // clusters that share nothing costs only time, splitting two that share riders would change figures.
 
 import { CITIES, worldToCity, worldToLonLat, zoneBox, zonesNearBox, type CityId } from "../game/cities";
 import { PERIODS, TIMES_PER_STOP } from "../game/periods";
-import { curveKnots, transferFare } from "../game/fareCurve";
+import { curveKnots, perStopFare, transferFare } from "../game/fareCurve";
 import { chargedPrices } from "../game/fareZones";
 import { M_PER_DEG } from "../game/frame";
 import type { DemandNetwork } from "./demandProtocol";
@@ -400,8 +400,7 @@ export const SLICED = {
   fz: "station", // fare zones
   fareS: "station", // T-6525: per-station rate fare multiple (default 1)
   baseS: "station", // T-6525: per-station base fare multiple (default 1)
-  ferry: "line", // T-2196, T-3888
-  tram: "line", // T-2926
+  kind: "line",
   streetStops: "stop",
 } as const satisfies Partial<Record<keyof DemandNetwork, "line" | "stop" | "station">>;
 
@@ -468,13 +467,16 @@ function perPeriodNode(v: Float32Array | undefined, n: DemandNetwork, nodeGlobal
 
 /** everything of a network's fares its riders pay by, as a key */
 function fareKey({ fare, fz }: DemandNetwork): string {
-  return `${fare.base}|${fare.perKm}|${curveKnots(fare).join(",")}|${JSON.stringify(fare.scales ?? {})}${fare.byCity ? `|c${JSON.stringify(fare.cityScales ?? {})}` : ""}${transferFare(fare) ? `|x${transferFare(fare)}` : ""}${fz && fare.zones?.length ? `|z${JSON.stringify(fare.zones.map((a) => [a.id, chargedPrices(fare, a)]))}` : ""}`;
+  const stop = perStopFare(fare);
+  return `${fare.base}|${fare.perKm}|${curveKnots(fare).join(",")}|${JSON.stringify(fare.scales ?? {})}${fare.byCity ? `|c${JSON.stringify(fare.cityScales ?? {})}` : ""}${transferFare(fare) ? `|x${transferFare(fare)}` : ""}${stop ? `|s${stop}` : ""}${fz && fare.zones?.length ? `|z${JSON.stringify(fare.zones.map((a) => [a.id, chargedPrices(fare, a)]))}` : ""}`;
 }
 
 /** the optional parts only where there are any, each after its name: two of one shape (passages and separated
  * pairs, T-4048) never read as each other */
 function optParts(net: DemandNetwork): (ArrayBufferView | string)[] {
-  const opt = { ups: net.ups, passages: net.passages, apart: net.apart, catchN: net.catchN, catchXY: net.catchXY, fareW: net.fareW, baseW: net.baseW, fareS: net.fareS, baseS: net.baseS, ferry: net.ferry, tram: net.tram, streetStops: net.streetStops, back: net.back, on: net.on, fz: net.fz, fzDist: net.fzDist, fzPassOff: net.fzPassOff, fzPass: net.fzPass, islands: net.islands };
+  // the rest go into each signature by their own rules (`periodSigs`, `subNetwork`)
+  const { stXY, complex, lineN, stops, times, tph, cars, hopKm, fare, span, gaps, borders, ...parts } = net;
+  const opt = { ups: parts.ups, passages: parts.passages, apart: parts.apart, catchN: parts.catchN, catchXY: parts.catchXY, fareW: parts.fareW, baseW: parts.baseW, fareS: parts.fareS, baseS: parts.baseS, kind: parts.kind, streetStops: parts.streetStops, back: parts.back, on: parts.on, fz: parts.fz, fzDist: parts.fzDist, fzPassOff: parts.fzPassOff, fzPass: parts.fzPass, islands: parts.islands } satisfies Record<keyof typeof parts, unknown>;
   return Object.entries(opt).flatMap(([k, v]) => (v ? [k, v] : []));
 }
 

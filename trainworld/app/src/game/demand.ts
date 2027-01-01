@@ -6,6 +6,7 @@
 // String()).
 
 import { figuresFit } from "./lineRuns";
+import type { Service } from "../workers/demandClientCores";
 import { t } from "../i18n";
 import { shareOf } from "./corridorShares";
 import { computed, effect, signal, type Signal } from "@preact/signals";
@@ -74,7 +75,7 @@ export interface DemandView {
   version: number;
   /** the day it is for (T-260, T-464): a Saturday, a Sunday and the average are worked out from the weekday's solve */
   day: DemandDay;
-  /** crowding rounds every period has had: 0 = the free-flow first estimate */
+  /** -1 for a city estimated from its morning, 0 for all periods at free flow, then crowding rounds */
   round: number;
   /** the solve's last round: its figures are final. Earlier rounds are shown only as estimates,
    * where nothing final is shown yet (T-232); a re-solve after an edit keeps the last final
@@ -96,6 +97,8 @@ export interface DemandView {
    * purposes add up to `lines` and `stations`. Absent purposes carried no riders. Keyed by the
    * shown purposes (game/purposes.ts `PURPOSES`): "school" counts university too (T-192). */
   purposes?: Map<PurposeKey, PurposeDemand>;
+  /** Early line results can have newer fares than the totals and sensitivity. */
+  solvedFares?: Fares;
   /** T-1300: rail trips a day per curve dollar dearer on every fare (negative), the local layers'
    * and the market's; each one's reach (its sensitivity-weighted mean trip km over its
    * rider-weighted one); and the market's rail trips a day (the rest of `railTripsPerDay` is local) */
@@ -110,6 +113,16 @@ export interface PurposeDemand {
   stations: Map<string, StationDemand>;
 }
 
+/** Each line's longer trips, Holidays and Long trips together (T-7842). */
+export function allLong(dv: DemandView): Map<string, PurposeLine> | undefined {
+  const a = dv.purposes?.get("longer")?.lines, b = dv.purposes?.get("holidays")?.lines;
+  if (!a || !b) return a ?? b;
+  return new Map([...a].map(([id, x]) => {
+    const y = b.get(id);
+    return [id, y ? { ...x, ridersPerDay: x.ridersPerDay + y.ridersPerDay, boardings: x.boardings.map((v, i) => v + y.boardings[i]), loads: x.loads.map((p, q) => p.map((v, k) => v + y.loads[q][k])) } : x];
+  }));
+}
+
 /** T-1279: whether `dv` has riders for the line as its stops are now; until it does, the boarding
  * account runs its trains empty, so their crowding is not known (the map draws them striped). */
 export function lineFiguresIn(dv: DemandView | null, lineId: string, stops: number, back?: number): boolean {
@@ -117,7 +130,7 @@ export function lineFiguresIn(dv: DemandView | null, lineId: string, stops: numb
   return figuresFit(d?.loads, stops, back, d);
 }
 
-export { lineLoadsFor } from "./carryLoads";
+export { lineLoadsFor, purposeOnLine } from "./carryLoads";
 
 /** The regional layer (T-117, T-276): trips a day include the commutes between zones; each
  * corridor's trips and rail are both parts together, `commutes` and `commuteRail` the commute legs;
@@ -300,9 +313,12 @@ export interface DayDemand {
   cities: Map<CityId, DemandView>;
   intercity: IntercityDemand | null;
 }
-const noDay = (): DayDemand => ({ view: null, cities: new Map(), intercity: null });
+export const noDays = (): DayDemand[] => DEMAND_DAYS.map(() => ({ view: null, cities: new Map(), intercity: null }));
 /** The newest finished solve for each day, `DemandDay` order: weekday, Saturday, Sunday, average. */
-export const demandByDay = signal<DayDemand[]>(DEMAND_DAYS.map(noDay));
+export const demandByDay = signal<DayDemand[]>(noDays());
+/** The cities the network reaches whose own pack failed and whose riders are in no figures of `demandByDay`: the clock
+ * neither charges nor pays there (docs/track-and-service.md "Fares and the ledgers"). Written by `DemandClientPacks.noteMissing`. */
+export const missingCities = signal<ReadonlySet<CityId>>(new Set());
 /** T-6641: for achievements, stars and goals, DemandClientPublish.showSettled exposes only the latest
  * whole final's average day for the network demand holds in this game, or null. */
 export const settledDemand = signal<DayDemand | null>(null);
@@ -381,30 +397,31 @@ export const demandUpdating = signal(false);
  * second reaches it. -1 before any. */
 export const networkWorld = signal(-1);
 export const finalWorld = signal(-1);
-/** T-5494: moved when a whole game's network reaches demand and the figures in hand are that game's, with none published
- * for it: they are for the same network (a reload of the same save, a second empty new game), or its kept result, shown
- * before the network came (T-7914) */
-export const figuresKept = signal(0);
+// A fare change can keep the world number. submitNetwork reuses the service for an unchanged key.
+type Network = { game: number; svc: Service };
+export const submittedNetwork = signal<Network | null>(null);
+export const sentNetwork = signal<(Network & { version: number }) | null>(null);
+
+export function networkSent(svc: Service, version: number) {
+  // A retry of an older solve can run while the next game's snapshot is still on its way.
+  const latest = submittedNetwork.peek();
+  const network = latest?.svc === svc ? latest : sentNetwork.peek();
+  if (network?.svc === svc) sentNetwork.value = { ...network, version };
+}
 /** T-2409: the game minute (world time) of the oldest edit no final result covers yet, or null */
 export const demandBehindFrom = signal<number | null>(null);
 /** How far that solve has got: results published so far (the free-flow estimate, then each
  * crowding round) of all it will publish. */
 export const demandStep = signal({ done: 0, of: 4 });
 /** T-2729: an edit's solve, whose results land at each stage's end: every solving worker's last `work`
- * (demandProtocol.ts) and when it came (performance.now()), or null before each has sent one (and for
- * other solves) */
+ * (demandProtocol.ts) and when it came (performance.now()) */
 export type WorkPart = { stage: 0 | 1; busy: boolean; done: [number, number]; of: [number, number]; unitMs: [number, number]; at: number;
   /** T-3599 (demandProtocol.ts `work`) */
-  left: [number, number]; blind: [number, number]; cur: number | null; curSize: number; sizeMs: [number, number]; blindLate?: [number, number]; viewBlindLate?: [number, number]; curLate?: boolean; sizeMsLate?: [number, number]; sizedLate?: [number, number]; ran: [number, number]; ranExp: [number, number]; ranN: [number, number]; viewLeft: [number, number]; viewBlind: [number, number]; curView: boolean; leftQ: number[]; ranQ: number[]; expQ: number[]; nQ: number[]; curQ: number; gapLeft?: [number, number]; viewGapLeft?: [number, number] };
-export const demandWork = signal<WorkPart[] | null>(null);
+  left: [number, number]; blind: [number, number]; cur: number | null; curSize: number; sizeMs: [number, number]; ran: [number, number]; ranExp: [number, number]; ranN: [number, number]; viewLeft: [number, number]; viewBlind: [number, number]; curView: boolean; leftQ: number[]; ranQ: number[]; expQ: number[]; nQ: number[]; curQ: number; gapLeft?: [number, number]; viewGapLeft?: [number, number] };
 /** T-3599: a newer network waits for the running edit's solve to end (T-1734), and that solve was sent at
  * `sentAt` (performance.now()); null otherwise */
 export const editHeld = signal<{ sentAt: number } | null>(null);
-/** T-3925: counts the edits' solves stopped part way by a newer network: the calculating bar starts again */
-export const solveRestarted = signal(0);
-/** T-1904: how many zones the running solve covers (a load's, or an edit's whole solve), or 0 for
- * a solve of the zone in view alone (a rough solve, an edit's local solve): the status tag says
- * which, since a whole solve of a big game takes much longer */
+/** Number of zones in the running solve, for the recorder. */
 export const demandScope = signal(0);
 /** T-392: the zones the running solve has still to finish (each cluster's land as it is solved);
  * null until the workers say, then read as every zone */
@@ -420,6 +437,12 @@ export const editsSettling = signal(false);
 /** T-3427: a network from the player's edits waits for the game to run before it is solved ("Recalculate
  * trips while paused" off), so the figures shown are from before those edits */
 export const demandHeld = signal(false);
+/** Clock change accepted but not yet covered by a demand snapshot (or ruled out by the clock). */
+export const demandEdit = signal<number | null>(null);
+export function demandCovered(upTo: number) {
+  const edit = demandEdit.peek();
+  if (edit !== null && upTo >= edit) demandEdit.value = null;
+}
 /** T-2045: the zones shown from their own solve during a game load (the focus pool), true once it
  * has its last round: settled, which counts as final until the load's whole solve replaces it */
 export const focusZones = signal<ReadonlyMap<CityId, boolean>>(new Map());
@@ -472,8 +495,12 @@ export const stationDemand = (id: string): StationDemand | null => demandView.va
 
 /** The city's cells and zones. Static for a city: ask once. */
 export interface CityCells {
-  /** number of cells */
+  /** number of cells: the pack's own, then one per attraction */
   n: number;
+  /** number of the pack's own cells */
+  real: number;
+  /** the cell of each attraction with visitors from this zone, by its row in the world's list (game/attractions.ts) */
+  attractions: Map<number, number>;
   /** x, y per cell in the loaded game's world frame (game/coords.ts turns them into lng/lat) */
   xy: Float32Array;
   /** H3 index (resolution 9) of each cell */
@@ -591,7 +618,7 @@ export interface PurposeTrips {
   returning: number[][];
 }
 
-/** T-3242: a place's name is its zone's shown name (zone-names.json, T-825), so the long-trip lists
+/** T-3242: a place's name is its zone's shown name (game/zoneNames.ts, T-825), so the long-trip lists
  * name it as the map does; the market's own name is the pipeline's, kept for a place with no zone. */
 const SHOWN = new Map(CITIES.filter(c => c.place >= 0).map(c => [c.place, c.name]));
 /** Registered places in pipeline/intercity.py order: the indices in the arrays below. */
@@ -630,9 +657,10 @@ export interface ZoneTrips {
   /** the zone's own position, pack metres (as `PlaceTrips.x`) */
   x: number;
   y: number;
-  /** all modes, and by rail (a station's: both the riders); T-1229: and walking */
+  /** all modes, and by rail (a station's: both the riders); by plane (a station's: 0); T-1229: and walking */
   all: number;
   rail: number;
+  air: number;
   walk?: number;
 }
 

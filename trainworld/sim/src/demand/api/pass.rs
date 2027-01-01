@@ -1,9 +1,10 @@
 //! A period's parameters and kernel network, and one mode choice and assignment pass on it.
 
 use super::*;
+use crate::demand::network::LineKind;
 
 impl DemandApi {
-    pub(super) fn params(&self, q: usize) -> Params {
+    pub(crate) fn params(&self, q: usize) -> Params {
         let (h0, h1) = PERIOD_HOURS[q];
         Params {
             period: q,
@@ -20,6 +21,7 @@ impl DemandApi {
     pub(crate) fn period_net(svc: &Service, q: usize) -> Network {
         let nl = svc.cars.len();
         let mut net = Network {
+            plane: svc.plane,
             st_x: svc.st_x.clone(),
             st_y: svc.st_y.clone(),
             line_name: vec![String::new(); nl],
@@ -29,9 +31,9 @@ impl DemandApi {
             hop_back: vec![0.0; svc.stops.len()],
             line_speed_kmh: vec![0.0; nl],
             line_headway_min: vec![],
-            line_seats: svc.cars.iter().map(|&c| c * SEATS_PER_CAR).collect(),
-            line_rated: svc.cars.iter().map(|&c| c * RATED_PER_CAR).collect(),
-            line_crush: svc.cars.iter().map(|&c| c * CRUSH_PER_CAR).collect(),
+            line_seats: Vec::with_capacity(nl),
+            line_rated: Vec::with_capacity(nl),
+            line_crush: Vec::with_capacity(nl),
             st_group: svc.group.clone(),
             stop_x: svc.stop_xy.iter().step_by(2).copied().collect(),
             stop_y: svc.stop_xy.iter().skip(1).step_by(2).copied().collect(),
@@ -46,11 +48,21 @@ impl DemandApi {
             st_bus: svc.st_bus.clone(),
             st_tram: svc.st_tram.clone(),
             back_stops: svc.back.clone(),
-            line_pier: svc.pier.clone(),
+            line_kind: svc.kind.clone(),
             stop_street: svc.street.clone(),
             bus_walks: svc.fold.as_ref().and_then(|f| f.walks.clone()),
         };
         for l in 0..nl {
+            let cars = svc.cars[l];
+            let crush = cars * CRUSH_PER_CAR;
+            let (seats, rated) = if net.line_kind.get(l) == Some(&LineKind::Cable) {
+                (crush, crush)
+            } else {
+                (cars * SEATS_PER_CAR, cars * RATED_PER_CAR)
+            };
+            net.line_seats.push(seats);
+            net.line_rated.push(rated);
+            net.line_crush.push(crush);
             let (a, b) = (svc.line_off[l] as usize, svc.line_off[l + 1] as usize);
             let n = b - a;
             let o = TIMES_PER_STOP * a;
@@ -75,12 +87,14 @@ impl DemandApi {
         let sz = self.sz.as_ref().unwrap();
         // the strategies are shared with the other populations on the same service (T-119)
         let (mo, l, od_sub) = with_skims(g, p, &self.want, |sk| {
-            let er = ExpSrc::Skims(sk, p);
+            // the access stations, and the ports while any line is a ferry
+            let ferry = self.ferry_lines();
+            let pl = self.places(g, ferry);
             // T-3892: the ferry fans' costs, only while any line is a ferry
-            let fans = if self.ferry.is_empty() { None } else { CommuteFans::new(g, p, sk, &self.ferry, |x| sk.slot[x] != u32::MAX) };
-            let mut mo = mode_choice_rows(&self.z, &self.gr, sz, er, &sk.walk, &sk.walk_max, g.n_st, p, &self.nr, self.part, fans.as_ref());
+            let fans = if ferry.is_empty() { None } else { CommuteFans::new(g, p, sk, ferry, &pl, |x| sk.slot[x] != u32::MAX) };
+            let mut mo = mode_choice(&self.z, &self.gr, sz, sk, &pl, p, &self.nr, fans.as_ref());
             // the trips home: the same station pairs reversed
-            let s = g.n_st;
+            let s = pl.len();
             let (w, h) = (TO_WORK[q], TO_HOME[q]);
             let fw = w / (w + h);
             let fh = h / (w + h);
@@ -88,15 +102,15 @@ impl DemandApi {
             // the fans on a ferry: their station pairs in the views, their rides to and from the
             // ports in the assignment
             let (od_sub, rides) = match fans.as_ref() {
-                None => (self.compact_od(&od, s), vec![]),
+                None => (self.compact_od(&od, &pl), vec![]),
                 Some(cf) => {
                     let mut both = od.clone();
                     for (o, &f) in both.iter_mut().zip(&mo.od_fan) {
                         *o += f;
                     }
-                    let sub = self.compact_od(&both, s);
+                    let sub = self.compact_od(&both, &pl);
                     drop(both);
-                    let rides = cf.route_all(s, &mo.od_fan, &mut od);
+                    let rides = cf.route_all(&mo.od_fan, &mut od);
                     (sub, rides)
                 }
             };
@@ -108,11 +122,8 @@ impl DemandApi {
                     od[t * s + a] = fw * y + fh * x;
                 }
             }
-            let rides = fans.as_ref().map(|cf| cf.both_ways(s, &rides, fw, fh, &mut od));
-            let mut l = match xfer {
-                Some((ix, x)) => assign_with_transfers(g, sk, &od, ix, x),
-                None => assign(g, sk, &od),
-            };
+            let rides = fans.as_ref().map(|cf| cf.both_ways(&rides, fw, fh, &mut od));
+            let mut l = assign_od(g, sk, &pl, &od, xfer);
             if let (Some(cf), Some(r)) = (fans.as_ref(), rides.as_ref()) {
                 cf.add_rides(g, r, &mut l);
             }
@@ -132,10 +143,24 @@ impl DemandApi {
         (mo.rail, mo.rail_walk, l, mo.pairs, sub, mo.sense, mo.len)
     }
 
-    /// An S x S station-pair table over `od_st` only (`SubOut::od`).
-    pub(crate) fn compact_od(&self, od: &[f32], s: usize) -> HalfTable {
+    pub(crate) fn ferry_lines(&self) -> &[LineKind] {
+        let kind = &self.svc().kind;
+        if kind.contains(&LineKind::Ferry) { kind } else { &[] }
+    }
+
+    pub(crate) fn places(&self, g: &Graph, ferry: &[LineKind]) -> Places<'_> {
+        if ferry.is_empty() {
+            Places { st: self.od_st.as_slice().into(), at: self.od_at.as_slice().into() }
+        } else {
+            with_ports(g, ferry, &self.od_st)
+        }
+    }
+
+    /// A station-pair table on `pl` over `od_st` only (`SubOut::od`).
+    pub(crate) fn compact_od(&self, od: &[f32], pl: &Places) -> HalfTable {
         let k = self.od_st.len();
-        HalfTable::build(k * k, |i| od[self.od_st[i / k] as usize * s + self.od_st[i % k] as usize])
+        let at: Vec<usize> = self.od_st.iter().map(|&a| pl.at[a as usize] as usize).collect();
+        HalfTable::build(k * k, |i| od[at[i / k] * pl.len() + at[i % k]])
     }
 }
 

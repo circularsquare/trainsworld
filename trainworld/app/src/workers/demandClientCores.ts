@@ -8,16 +8,15 @@ import { BACK_DAY, DEMAND_DAYS, OUT_DAY, rushRun, type DemandDay } from "../game
 import { display } from "../game/ui";
 import { lighter } from "../game/lighter";
 import type { WorkPart } from "../game/demand";
+import type { Tally } from "../game/loadLeft";
 import { periodsOfWorker } from "./demandPack";
 import { addressLimited, deviceGB, memBudget, smallDevice } from "./deviceMemory";
 import { PERIODS } from "../game/periods";
 import type { FromDemand, QueryKind, SplitPlan } from "./demandProtocol";
-import { SPLIT } from "./exactSum";
 import { PERIOD_COST } from "./demandPlan";
 import type { NetworkSnapshot } from "./protocol";
 import { bordersJson } from "../game/borderTable";
 import type { FareArea } from "../game/fareCurve";
-import { patientFetch } from "./patientFetch";
 import { PACE_SOLVE_MS } from "./demandLoadModel";
 import type { SolveGot } from "./solveGot";
 
@@ -28,15 +27,11 @@ let cityOrder: Map<CityId, number> | null = null;
 export const cityAt = () => (cityOrder ??= new Map(CITIES.map((c, i) => [c.id, i])));
 
 /**
- * T-1607: the periods whose market each of `n` solving workers solves in a solve with the barrier
- * (a load, a zone opened), the cities staying with `periodsOfWorker`. Periods differ in work and
- * five do not deal evenly, so a market may go to a worker with less to do; the two sides trade
- * loads every round. Chosen to make the busiest worker's round shortest, by each period's time a
- * round on all of Japan with its market 4/5 of it (notes/T-1607.md), then the fewest moved, and
- * only where that round is at least 11% shorter (in effect 3 workers: 2 measured no gain).
+ * Settings estimates the busiest worker with a model that can assign market periods separately.
+ * Its costs and minimum gain were fitted on Japan (notes/T-1607.md).
  */
 const MARKET_SHARE = 0.8, SHARE_GAIN = 0.11;
-export function marketsOfWorkers(n: number): number[][] {
+function marketsOfWorkers(n: number): number[][] {
   const cities = Array.from({ length: n }, (_, i) => periodsOfWorker(i, n));
   const ownerOf = PERIODS.map((_, q) => cities.findIndex((qs) => qs.includes(q)));
   let best = ownerOf.slice(), bestCost = Infinity, bestMoved = 0;
@@ -89,11 +84,11 @@ export function poolSize(picked = coresPicked()): number {
   return Math.min(picked ?? coresByRule(), lighter().cores ?? Infinity);
 }
 /** T-3373: the solving workers a game whose workers each need `perWorker` bytes (WASM and JS) runs here: the
- * pool, less any past `SOLVING_SHARE` of the budget (`capPool`'s rule) */
+ * pool, less any past `SPLIT_SHARE` of the budget (`capPool`'s rule) */
 export function workersFor(perWorker: number, picked = coresPicked()): number {
   const n = poolSize(picked);
   if (!shareCapped(picked)) return n;
-  return poolIn(perWorker, n, solvingShare() * memBudget());
+  return poolIn(perWorker, n, SPLIT_SHARE * memBudget());
 }
 /** the most solving workers, 1 to `max`, whose WASM and JS together (`poolBytes`) fit `room` */
 export function poolIn(perWorker: number, max: number, room: number): number {
@@ -101,12 +96,10 @@ export function poolIn(perWorker: number, max: number, room: number): number {
   while (n < max && poolBytes(perWorker, n + 1) <= room) n++;
   return n;
 }
-/** what `n` solving workers take together when one alone takes `perWorker` (WASM and JS): each holds everything, or
- * under `?split=1` (T-3373 B) each zone and the market have one holder, so a further worker adds only SPLIT_EXTRA */
+/** Each additional solver adds its WASM floor and JS to the cost of one holding the whole save. */
 export function poolBytes(perWorker: number, n: number): number {
-  return SPLIT === "plan" ? perWorker + (n - 1) * SPLIT_EXTRA : n * perWorker;
+  return perWorker + (n - 1) * SPLIT_EXTRA;
 }
-export const solvingShare = () => (SPLIT === "plan" ? SPLIT_SHARE : SOLVING_SHARE);
 
 /** stage A's share of the budget applies (T-3373): not once the player has picked a count (T-3932) */
 export const shareCapped = (picked: number | null) => workersAsked() === null && picked === null;
@@ -161,7 +154,7 @@ export interface CoresEstimate { bytes: number; loadMs: number | null; editMs: n
 
 /** The service demand reads, with the UI's ids. */
 export interface Service {
-  fare: { base: number; perKm: number; nodes?: [number, number][]; scales?: Record<string, number>; byCity?: boolean; cityScales?: Record<string, number>; hsr?: number; ferry?: number; ferrySmall?: number; ferryLarge?: number; bus?: number; brt?: number; transfer?: number; lines?: Record<string, number>; zones?: FareArea[] };
+  fare: { base: number; perKm: number; nodes?: [number, number][]; scales?: Record<string, number>; byCity?: boolean; cityScales?: Record<string, number>; hsr?: number; maglev?: number; ferry?: number; ferrySmall?: number; ferryLarge?: number; bus?: number; brt?: number; transfer?: number; perStop?: number; lines?: Record<string, number>; zones?: FareArea[] };
   /** `complex`: the station's complex (T-161); absent = a complex of its own; `fare`: its fare zone's code (T-3740) */
   /** `level`: T-3888, the station's level where not at grade (0); `street`: T-4041, a tram stop on the street;
    * `zone`: T-6525, the city whose fares the stop charges (its own zone, else nearest city), settled once boundaries load */
@@ -170,7 +163,7 @@ export interface Service {
    * stand there, s (T-6632); `back`: run 1's stations where a stop's way back is at a platform beside it
    * (T-3348, `SnapshotLine.backStops`); `backRun`: T-4897 asymmetric exact line's return run in travel order,
    * packed as a second one-way line */
-  lines: { id: string; stops: string[]; back?: string[]; backRun?: { stops: string[]; hopS: number[][]; dwellS: number[][]; hopKm: number[]; passFares?: number[][]; span?: number[]; gaps?: number[]; islands?: number[] }; tph: number[]; runCost: number[]; hopS: number[][][]; hopKm?: number[][]; fast?: boolean; ferry?: boolean; boat?: 0 | 2; brt?: boolean; tram?: boolean; fareDist?: boolean; passFares?: number[][][]; dwellS: number[][][]; runsOn?: [number, number]; onS?: number; cars: number; span?: number[]; gaps?: number[]; islands?: number[]; catches?: number[][] }[];
+  lines: { id: string; stops: string[]; back?: string[]; backRun?: { stops: string[]; hopS: number[][]; dwellS: number[][]; hopKm: number[]; passFares?: number[][]; span?: number[]; gaps?: number[]; islands?: number[] }; tph: number[]; runCost: number[]; hopS: number[][][]; hopKm?: number[][]; railFare?: import("../game/fareCurve").RailFare; ferry?: boolean; boat?: 0 | 2; brt?: boolean; tram?: boolean; cable?: true; fareDist?: boolean; passFares?: number[][][]; dwellS: number[][][]; runsOn?: [number, number]; onS?: [number, number]; cars: number; span?: number[]; gaps?: number[]; islands?: number[]; catches?: number[][] }[];
   /** station pairs joined by a passage (T-1281) */
   passages?: [string, string][];
   /** T-4048: station pairs the player separated */
@@ -252,9 +245,11 @@ export interface Solve {
   fresh?: boolean;
   refused?: boolean;
   holed?: boolean;
-  /** T-3373 B: the solving worker whose `plan` names what is solved (a rough solve's holder under `?split=1`), else 0 */
+  /** a solving worker it was sent to has stopped, so it may never end: its network is solved again (`solveAgain`) */
+  dead?: boolean;
+  /** T-3373 B: the solving worker whose `plan` names what is solved (a rough solve's holder), else 0 */
   lead?: number;
-  /** T-3373 B: the holding plan it was sent with (`?split=1`), which its questions go by */
+  /** T-3373 B: the holding plan it was sent with, which its questions go by */
   plan?: Omit<SplitPlan, "me">;
   /** T-3373 B stage 8: measured pass ms per period per unit merged across solving workers' `done` messages */
   unitMs?: Map<string, number[]>;
@@ -267,6 +262,8 @@ export interface Solve {
   /** T-1733: per solving worker, how many clusters it solves locally first (`plan.local`), and
    * whether `whole` went */
   localPlans?: number[];
+  /** T-7916: a whole solve in step's pieces as the workers plan and finish them, its time left (`wholeLeft`) */
+  tally?: Tally;
   /** T-2729: per solving worker, an edit's solve's last `work` */
   work?: WorkPart[];
   /** T-3599, ?debug=1: every `work` as it came, by worker */
@@ -297,7 +294,7 @@ export interface Solve {
    * was sent (its own `sentAt` if none); and whether a check at the end of `LOCAL_CHAIN_MS` is set */
   chainFrom?: number;
   chainTimer?: boolean;
-  /** T-3925: when the first of the edits' solves this one follows on from without a final between was sent (its own
+  /** T-3925: when the first of the solves this one follows on from without a final between was sent (its own
    * `sentAt` if none); and, on a solve a newer network stopped (`restarts`), how long it had run, ms */
   restartFrom?: number;
   cutAfter?: number;
@@ -324,8 +321,6 @@ export const BROKEN_RETRY_MS = [10000, 30000, 60000];
 export const MAX_RESPAWNS = 4;
 /** T-4583: the longest the packs wait for the clock worker's first state (a game that never posts one) */
 export const STATE_HOLD_MS = 20_000;
-/** T-2704: the waits before each new try of a worker whose code did not download (as wasmInit.ts's) */
-export const SCRIPT_WAITS_MS = [1_000, 4_000];
 /** T-1205 (measured, notes/T-1205.md): a fresh worker's WASM after a solve, as its heap at rest or that
  * solve's heap peak times these, plus MEM_BASE (T-3604, notes/T-3604.md: all-China within 3%, New York set by
  * its peak) */
@@ -333,7 +328,7 @@ export const MEM_NEED: [number, number] = [1.12, 1.07];
 export const MEM_BASE = 64 * 2 ** 20;
 /** an idle worker restarts when its WASM is this many times its need and this much above it */
 export const MEM_OVER = 1.15;
-export const MEM_FREE = (Number(new URLSearchParams(location.search).get("memFree")) || 192) * 2 ** 20; // ?memFree=MB: checks
+export const MEM_FREE = 192 * 2 ** 20;
 /** and the network has been still this long; a pool busy then is looked at again after MEM_RETRY_MS */
 export const MEM_QUIET_MS = 20_000;
 export const MEM_RETRY_MS = 5_000;
@@ -341,32 +336,20 @@ export const MEM_RETRY_MS = 5_000;
  * worker outside its WASM (its JS heap; about 0.7 GB a worker on the all-China save) */
 export const MEM_OTHER = 0.6 * 2 ** 30;
 export const MEM_WORKER = 0.15 * 2 ** 30; // (T-3472: 110-150 MB a solving worker on all-China)
-/** T-3373: the share of the game's budget (`memBudget`) the solving workers may take together. Each holds
- * every open zone and the market, so a big save runs fewer: on a reported 8 GB, New York 2, all of China 1.
- * Not once the player has picked a count on the Cores slider (`shareCapped`): the player chose speed */
-export const SOLVING_SHARE = 0.175;
 /** T-3932: the share of a wait more solving workers do not shorten, the rest going as the busiest worker's share of
  * the work (`busiestShare`), fitted on measured loads to the final (New York and all-China on 1 to 3 workers,
  * notes/T-3373.md) and on one edit's whole solve (North America, 296 s on 1 worker and 188 on 2, T-3868); notes/T-3932.md */
 export const LOAD_SERIAL = 0.4, EDIT_SERIAL = 0.17;
-const solveRates = new Map<number, number>();
-/** a load's solve stage on `workers` solving workers as a share of its time on one (EDIT_SERIAL, not LOAD_SERIAL:
- * the data stage is timed apart; T-4211) */
-export const solveRate = (workers: number) => {
-  let v = solveRates.get(workers);
-  if (v === undefined) solveRates.set(workers, v = EDIT_SERIAL + (1 - EDIT_SERIAL) * busiestShare(workers, true));
-  return v;
-};
 /** T-3932, T-6184: a wait of `ms` timed on `from` solving workers, on `to`: times r(to) / r(from), r(k) = f + (1 - f) x the
  * busiest of k workers' share of the work (f: LOAD_SERIAL for a load, EDIT_SERIAL for an edit); one under PACE_SOLVE_MS
- * stays as it was, being mostly what workers do not share. The one rule for Settings' "a load takes about" and the load card. */
+ * stays as it was, being mostly what workers do not share. The rule for Settings' "a load takes about". */
 export function waitOn(ms: number, from: number, to: number, f: number, barrier: boolean): number {
   const r = (k: number) => f + (1 - f) * busiestShare(k, barrier);
   return ms < PACE_SOLVE_MS ? ms : (ms * r(to)) / r(from);
 }
 /** T-4103: what a phone's one solving worker saves by being the aux worker too, which a second one ends */
 export const SHARED_AUX_BYTES = 80 * 2 ** 20;
-/** T-3373 B (`?split=1`): the solving workers' share once each zone and the market have one holder (Anita, 11-21: the
+/** T-3373 B: the solving workers' share once each zone and the market have one holder (Anita, 11-21: the
  * limit rises with B; 2 GB on a reported 8 GB), and what a further solving worker then adds: its WASM floor and room
  * grown ahead (all-China: 33 MB more WASM at 2 workers than at 1, notes/T-3373-B-plan.md stage 4), and its JS (`MEM_WORKER`) */
 export const SPLIT_SHARE = 0.25;
@@ -385,22 +368,6 @@ export const mb = (bytes: number) => Math.round(bytes / 2 ** 20);
 export const MARKET_ROWS = new URL("../game/market-rows.json", import.meta.url).href;
 /** T-4199: the market's corridors and corridor book, worked out once (tools/corridor_file.mjs); a build without it works them out */
 export const MARKET_CORRIDORS = new URL("../game/market-corridors.bin", import.meta.url).href;
-/** the corridor file's bytes, null where there is none (any other answer is the worker's to refuse) */
-const CORRIDOR_RETRY_MS = [500, 1500, 4000];
-export const fetchCorridorFile = async (): Promise<Uint8Array | null> => {
-  for (let attempt = 0; ; attempt++) {
-    try {
-      const r = await patientFetch(MARKET_CORRIDORS);
-      if (r.status === 404) return null;
-      if (!r.ok) throw new Error(`corridor file: ${r.status}`);
-      return new Uint8Array(await r.arrayBuffer());
-    } catch {
-      // (a file that never comes is no failure: the corridors are worked out, as without one)
-      if (attempt >= CORRIDOR_RETRY_MS.length) return null;
-      await new Promise((res) => setTimeout(res, CORRIDOR_RETRY_MS[attempt]));
-    }
-  }
-};
 /**
  * T-301: a pack no longer needed (not viewed, beside the view, reached by a station, or part of the
  * load in hand; a market pack: its zone not so, and no station in its reach) closes in every worker
@@ -443,7 +410,7 @@ export function serviceFromSnapshot(s: NetworkSnapshot): Service {
   return {
     fare: s.fare ?? { base: 2, perKm: 0 }, // legacy fixed 6 perceived minutes
     stations,
-    lines: s.lines.map((l) => ({ id: String(l.id), stops: l.stops.map(String), ...(l.backStops?.length === l.stops.length ? { back: l.backStops.map(String) } : {}), ...(l.backRun ? { backRun: { ...l.backRun, stops: l.backRun.stops.map(String) } } : {}), tph: l.tph, runCost: l.runCost, hopS: l.hopS, hopKm: l.hopKm, ...(l.fast ? { fast: true } : {}), ...(l.ferry ? { ferry: true } : {}), ...(l.boat !== undefined ? { boat: l.boat } : {}), ...(l.brt ? { brt: true } : {}), ...(l.tram ? { tram: true } : {}), ...(l.fareDist ? { fareDist: true } : {}), ...(l.passFares ? { passFares: l.passFares } : {}), dwellS: l.dwellS, ...(l.runsOn ? { runsOn: l.runsOn, onS: l.onS } : {}), cars: l.cars, ...(l.span ? { span: l.span } : {}), ...(l.gaps ? { gaps: l.gaps } : {}), ...(l.islands ? { islands: l.islands } : {}), ...(l.catches ? { catches: l.catches } : {}) })),
+    lines: s.lines.map((l) => ({ id: String(l.id), stops: l.stops.map(String), ...(l.backStops?.length === l.stops.length ? { back: l.backStops.map(String) } : {}), ...(l.backRun ? { backRun: { ...l.backRun, stops: l.backRun.stops.map(String) } } : {}), tph: l.tph, runCost: l.runCost, hopS: l.hopS, hopKm: l.hopKm, ...(l.railFare ? { railFare: l.railFare } : {}), ...(l.ferry ? { ferry: true } : {}), ...(l.boat !== undefined ? { boat: l.boat } : {}), ...(l.brt ? { brt: true } : {}), ...(l.tram ? { tram: true } : {}), ...(l.cable ? { cable: l.cable } : {}), ...(l.fareDist ? { fareDist: true } : {}), ...(l.passFares ? { passFares: l.passFares } : {}), dwellS: l.dwellS, ...(l.runsOn ? { runsOn: l.runsOn, onS: l.onS } : {}), cars: l.cars, ...(l.span ? { span: l.span } : {}), ...(l.gaps ? { gaps: l.gaps } : {}), ...(l.islands ? { islands: l.islands } : {}), ...(l.catches ? { catches: l.catches } : {}) })),
     ...(passages.length ? { passages: passages.map(([a, b]) => [String(a), String(b)] as [string, string]) } : {}),
     ...(apart.length ? { apart: apart.map(([a, b]) => [String(a), String(b)] as [string, string]) } : {}),
     ...(alone.length ? { alone } : {}),
@@ -470,7 +437,7 @@ export const LOCAL_CHAIN_MS = 60000;
  * a slow local solve (all of Japan's) gets both after it */
 export const HOLD_QUIET_MS = 10000;
 /** T-3925: a newer network stops an edit's whole solve and starts again while under this share of it has run (by
- * the time left, `unitsLeft`), and the edits solved one after another without a final began less than one such solve
+ * the time left, `unitsLeft` or in step `wholeLeft`), and the edits solved one after another without a final began less than one such solve
  * ago, so building steadily still lands a final within about two solves of the first edit (T-1734). Past about 40%
  * the held edit's local result on top of the running final shows its lines sooner than a restarted whole solve,
  * which has no local stage (on the NA save, notes/T-3925.md) */

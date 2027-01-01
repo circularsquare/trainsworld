@@ -1,4 +1,4 @@
-[Back to the spec](../SPEC.md) · Interface: [panels](ui-panels.md) · [inspectors](ui-inspectors.md) ·
+[Back to the spec](../SPEC.md) · Interface: [panels](ui-panels.md) · [windows](ui-windows.md) · [inspectors](ui-inspectors.md) ·
 [the network on the map](ui-map.md) · **demand views** · [building](ui-building.md)
 
 # 8. Interface: demand on the map
@@ -32,14 +32,15 @@ blue, half and half magenta). A bubble's mix is pulled towards a grey (190, 190,
 mode share rises to a third (`modeMix`; fully grey at a third each, unchanged when a mode has none), so an
 even three-way mix is not white [T-653, T-1450]. Bars and swatches by mode follow the bubble colours chosen
 (the Colours setting, "Local trip bubbles"; `modeColours()` in `game/palette.ts`, the CSS
-variables `--mode-*`): under 3-color (the default, T-1724) they are the colours above with planes muted grey, under 2-color
+variables `--mode-*`): under 3-color (the default, T-1724) they are the colours above, under 2-color
 car is #ff4d4d and train #4d4dff (the default ramp's ends, lighter than the mode colours,
-T-1138), walking the same green #1eaa3c as under 3-color and planes orange #f07a14 [T-833, T-1724]. Planes are the longer-trip tables' plane column icon.
+T-1138), walking the same green #1eaa3c as under 3-color [T-833, T-1724]. Planes are orange #f07a14 under every
+colour setting [T-8564].
 The local layers' modes are train, walk and car; "car" stands for every way of getting about but
-those two (T-854, [demand-mode.md](demand-mode.md) 4.3).
+those two (T-854, [demand-rules.md](demand-rules.md) M55).
 
 **Not traveling** [T-2215, notes/T-2207.md 4]: trips people don't make, since no road joins the two land parts and no line of the player's
-carries them (it may serve them and cost too much, T-5906; [demand-mode.md](demand-mode.md) 4.3 "Between two land parts") are in no mode. Every bubble (local,
+carries them (it may serve them and cost too much, T-5906; [demand-rules.md](demand-rules.md) M71–M73) are in no mode. Every bubble (local,
 nearby zones', a selection's own, the zone bubbles zoomed out) is pulled towards the Not traveling grey by their share
 of its trips, under either colouring (`towardNone` in `game/palette.ts`: 214 in the dark theme, 182 in the light,
 lighter and flatter than the mix grey; a bubble of only such trips is that grey). Bars and swatches give them a
@@ -49,8 +50,146 @@ are any: the hover bars, the top bar's and the Cities tab's transit share bars (
 length graph, a selection's rows and the trip explorer. No legend entry.
 
 **Purpose colours** [T-142, T-143, T-192]: work blue, school and university blue-green,
-social/leisure purple, shopping/errands red, airport olive, medical pink, attractions orange, Long trips dark green [T-7841] (CIEDE2000 22 apart at the
-closest pair), the same in the pie, bars, filter swatch and purpose split.
+social/leisure purple, shopping/errands red, airport olive, medical pink, attractions orange, Holidays yellow, Long trips dark green [T-7841] (CIEDE2000 16 apart at the
+closest pair, airport and Holidays), the same in the pie, bars, filter swatch and purpose split.
+
+## Isochrone map
+
+With trips enabled, the clock beside the network diagram button in the Cities
+tab hides demand bubbles and their picks. It picks the Select tool, and from the
+diagram it goes back to the map. Hover the map to see travel
+times to a point. A dot moves with each new picture. Click or tap to pin
+or move the destination. With a pin, hovering shows the time to it and
+marks that time on the bottom-left scale. Escape, the cross or another
+click on the clock restores the previous view. Nothing is saved.
+
+Over water, outside every city or where no cell is available, the key
+says Nothing modeled here. So does a hover in an unopened country before
+there is a pin. In a deactivated city it names the city and
+explains how to activate it on hover. Keep the last picture when hovering
+there or leaving the map. Clicking a blocked spot clears the pin and picture.
+A click in an unopened country opens it and puts the pin there.
+
+**The world behind a pin** [T-8615, `map/travelWorld.ts`]. Once a pinned picture is complete, every
+other place with people gets the quickest trip to the pin by car or plane,
+in countries not opened too, filling outward from the pin. A place the network or a
+walk reaches keeps that time and its full color, even where driving is
+quicker. The others are at 60% of the color over the land's gray, and their hover says
+"by car or plane". Blank: deactivated cities, land with nobody or no city in
+the game, and land with neither a road nor a flight to the pin. Minutes are
+those of the trip explorer's long trips (`game/marketRule.ts`): the drive with
+its crossings, or the plane with the drives to and from the airport that the market's rows give each city.
+At both ends a city with a flight uses only its own airports, so between two city middles the time is the trip explorer's. A city without one
+(no airports, or under 250 km away) drives to or from the middle of a city that has one, and that city's own airport drive
+counts on top. For a pin in such a city, planes land at the 6 cities quickest to drive from. Within a city, the drive from its
+middle is added.
+
+No drive crosses water without a road. Within the pin's own city the drive is the trip explorer's (`travel_drives` in `travel_time.rs`), with
+any parking at home and without the pin's, and a place on other land is blank. Small cells without homes or jobs take after their merged cell. From another
+city the pin's 6 km square has its own detour and land, as in the long trips (`squareAt`, [Routed drives](demand-market.md#routed-drives)). The detours of
+the other city's squares and its islands are not in the map: those are taken to be on its middle's land and roads. A square is on the
+land of its largest part. From outside its city only planes to the city's own airports reach an island.
+
+The pin's market pack is downloaded ahead of the queue. The world waits for it and for the drives, and asks again at the next
+picture or pan for what didn't come.
+
+The cells are `game/world-cells.bin` (H3 resolution 5, `pipeline/world_cells.py`),
+merged or split to the finest 5 pixels or more across, at most resolution 9. Cities sharing a merged cell
+show its quicker time. The work is done in slices of 4 ms, for the view alone. A pan or zoom keeps the old picture until
+the new one is whole. Edits start none of it.
+
+**The darker line** [T-8615, `drawEdge` in `map/travelContours.ts`] goes round the places the network or a walk reaches quicker than a car or plane does.
+Here the car's time counts parking and the colors' and the hover's don't: within the pin's city it is the trip explorer's drive
+and Parking, elsewhere the long trip's drive with half the parking at the pin, since two share the car (`CAR_SHARED_BY`), or the plane as it is. So a place just inside
+the line can have a quicker drive. Land the network doesn't reach counts as the car's, which closes the line at the network's
+edge; it stops at the sea, by the world's coarse water mask. It follows ln(car or plane / network), held to 0.4 either way and softened by 1.5 cells. Stretches
+and rings shorter than 6 cells are left out, unless the picture's edge cuts them. Black at 54%, 2 pixels wide, drawn when the world is whole, and again after an edit. A pin that
+is quicker to drive to from everywhere has no line.
+
+Finish the helper's part of one picture before asking for the latest hover. Skip moves within
+the same displayed area, except clicks. Wait 250 ms before downloading a
+missing city on hover. A click asks at once. Leaving a city releases the
+wait for its download.
+
+Use the newest network sent to the workers for this game, even while trips are calculating.
+When loading a game, wait for its own snapshot. If the service matches, reuse the sent version.
+An edit waiting to be sent leaves that network available under Updating travel times
+or Trips recalculate when you unpause. A refresh of the same network keeps the picture.
+Changing a fare changes the service even if the map stays the same. Ask for the pin's
+station times again as soon as the new service goes to the workers.
+The helper answers for the destination and applies those station times to the walks
+in the visible cities it has open. Draw those first. Other loaded cities follow as
+their solving workers answer, with one question in flight per city and only the latest
+picture updated. On a phone one worker does both jobs. Panning reuses those answers.
+Show walks alone without lines or in a city outside the sent network.
+A transit city waiting for its new level of detail still has transit, even
+if recalculation is paused. Open a missing destination pack on demand and
+keep it through network edits. Moving or removing the pin releases that
+pack unless something else needs it. Keep the pin while the helper retries a failed
+copy of a loaded pack. Reject the pin if the pack is broken
+or the worker finds no cell there.
+
+Keep the marker on the destination its colors describe. Show Updating travel
+times immediately for edits or pin changes and after 250 ms for hover.
+Explain a paused recalculation, or show Calculating trips if waiting on the
+network before the first picture. A question waits only for work that will
+wake it when it ends, even on failure. Otherwise answer with what is available.
+Keep the pin and draw the other cities' answers. Choose the resolution from
+fresh answers alone, coarsening the whole picture if a late answer puts it over the limit.
+Reuse a busy city's times only for the same destination at that resolution,
+otherwise leave its area blank until it answers. Before the first picture
+the key says Calculating travel times.
+
+Start with individual cells regardless of the bubble detail setting. Group
+them only as needed to keep areas about four screen pixels across or larger
+and fit at most 300,000 per picture. Show the fastest time in each area
+without smoothing its color, at full opacity. Fill the H3 outline of each cell or, when
+grouped, its parent at the chosen resolution. Where outlines overlap,
+including when two zones share one parent, the nearer weighted center wins.
+
+A merged cell can keep just one child's index. At the finest level, fill
+remaining gaps inside each occupied resolution 8 parent with the time of
+its nearest stored cell, measured from weighted centers. This also colors
+empty children of that parent. Leave pixels outside both sets of outlines
+clear and without a time.
+
+Keep every loaded city's outlines for the view and resolution even while its
+times are pending. A new destination only repaints the existing areas. Rebuild
+ownership when the view, resolution, loaded cities or their cell geometry changes.
+A worker makes these pictures and the darker line (`workers/travelDraw.worker.ts`), or the page if the worker can't run.
+The page decides what to draw and shows it only if it is still wanted: a pan, an edit, another pin or closing the map
+drops the one being made, and hovering doesn't. Colors, hover and key change together when it arrives.
+Keep the chosen resolution for the same view and cities, including any coarsening
+needed for a late answer.
+
+The key marks 0 and 30 minutes and 1, 2, 4, 8 and 24 hours. The fraction
+along the scale is ln(1 + hours) / ln(25), capped at one. Light yellow
+turns green, then blue at about an hour, violet at about two, pink at about
+three and red at 4. A second round in deeper tones follows: orange at 5
+hours, yellow at 6.5, green at 8, blue at 12, dark blue at 17 and dark purple
+at 24. Longer trips stay dark purple. The hover still shows the full time in
+hours and minutes. Light lines run at 15 and 30 minutes and 1, 2, 4, 8 and 16
+hours, 1 pixel wide, white at 30% where the network or a walk reaches and
+18% on the world behind a pin. They follow the times softened by about a cell (`map/travelContours.ts`), each part on its own, and stop
+where there is no time. Unreachable land, gaps and pending areas share a darker
+gray, and no shade covers unopened countries or the land outside the focused city. Water is deep teal. Water and gaps have no time. In both themes the
+view dims roads and hides satellite imagery and relief until it closes.
+
+The simulation measures journeys **toward** the pin on the whole connected network
+using midday service (10:00–16:00). For each pair of distinct stations, use the
+passenger route's expected real minutes, including ordinary waits, rides, changes
+and platform walks. The pin city's fares, including its transfer fare, and
+perceived penalties influence which departures to take. They add no minutes
+to the result. Ignore crowding and waits for room. Use the latest sent service
+even when intercity trips are off or a regional refresh is pending.
+
+Use each cell's own station walks at both ends, including bus access. Take the
+shortest total over station pairs and walking the whole way. A direct walk
+can serve a cell without stations. It must stay on connected land and within
+the walking model's 10 km reach, including detours around water within a pack.
+Across packs use straight distance. The places must share a road landmass.
+None of these journeys includes driving. A cell with neither option is unreachable
+without a pin, and with one shows the trip by car or plane.
 
 ## The demand selector and purpose filter
 
@@ -67,7 +206,8 @@ closest pair), the same in the pie, bars, filter swatch and purpose split.
   (`.hint-cell .bubble`), no outline [T-1835]; a click folds the row (Folding, below).
 - **Track display** [T-703, `ui/DemandSelector.tsx`]: right below None / Homes / Destinations, in the
   same style, six buttons (Line, Traffic, Level, Speed, Profit, Direction; [ui-map.md](ui-map.md) "Track display")
-  after the track icon; no key for the level or speed colours (T-1499), the track hover says.
+  after the track icon. Level, Speed and Direction use hovers instead of a colour key. In Direction the
+  hover on a built bus or ferry route includes an arrow in the route's heading colour.
 - **Station ridership** [T-1448, T-1477, `ui/DemandSelector.tsx`]: below the track display, in the same style, None, Origins, Transfers and Total ("Station ridership circles" below; hovers "Show riders starting a trip at each station", "Show transfers at each station",
   "Show riders at each station"), after the interchange icon (two station boxes crossing, one outline) with a big blue station
   circle centred on the boxes' crossing [T-1851, T-1865]. The track display's hovers read "Show line colors", "Show line colors, thickness by traffic",
@@ -83,14 +223,15 @@ closest pair), the same in the pie, bars, filter swatch and purpose split.
   (the bubbles are gray until then). Before that, and over dead space, Homes, Destinations and Total fade (their text
   only), keeping the stored choice; over dead space the hover says "Nothing modelled here" [T-318].
 - **Purpose filter** [T-158, T-192, T-305; `game/purposes.ts`]: a dropdown at the end of the bar (not shown on a phone, which has the settings tab's Purpose choice only [T-2548]):
-  All purposes (default), Work, School, Errands, Leisure, Medical, Airports, Attractions, Long trips
-  [T-7841]. School and university are one shown purpose everywhere, "School", though the model keeps
+  All purposes (default), Work, School, Errands, Leisure, Medical, Airports, Attractions, Holidays, Long trips
+  [T-7841, T-7842]. School and university are one shown purpose everywhere, "School", though the model keeps
   them apart (`membersOf`). With one chosen, a swatch in its colour sits before the name, the
   control takes the accent border, and every demand drawing counts that purpose only: line widths,
   the bubbles and their hovers ("12,400 school trips per day at
   homes here"), a selection's own and far-end bubbles, the track tag. Scales stay as they are, so
-  purposes stay comparable. Work includes commutes between zones. Long trips counts the regional
-  market's long trips there and back, including in the trip explorer. The everyday purposes
+  purposes stay comparable. Work includes commutes between zones. Holidays and Long trips together count the
+  regional market's long trips there and back, including in the trip explorer: Holidays the holidays among them,
+  Long trips the rest ([demand-market.md](demand-market.md) "The holiday share"). The everyday purposes
   include outings across a zone line [T-1229]. Station circles, train fill and crowding always
   count everyone.
   A selection's counts and far-end places follow the filter; its pie and timing charts keep every
@@ -108,9 +249,12 @@ width does not change as the periods pass. At zoom 15 the widest line is about 3
 track sit side by side, each band its own width, so a trunk is their sum (ui-map.md "Lines sharing
 track side by side"). Stations keep their own width [T-239, T-1821], also where a ribbon runs through one.
 
-With `placesOn` (`map/linePlace.ts`) the widths drawn, of rail lines, buses and ferries alike, are always the ones the places on screen were
+The widths drawn, of rail lines, buses and ferries alike, are always the ones the places on screen were
 laid out for (`map/trafficHold.ts`). A rail line has its riders' width while its bundle is closed; as bundles open it thins to Line
-view's width, its riders' width staying as a pale band behind it (ui-map.md "Close in, trains keep to their side"). Widths are worked out only when trips are final, or the purpose or the day shown changes, and kept with the stops they are
+view's width, its riders' width staying as a pale band behind it (ui-map.md "Close in, trains keep to their side").
+Once the game's network is in, Traffic uses the first available figures, including a kept result. An estimate
+changes the widths again only if it covers more lines than the estimate shown. Final widths stay until the next
+calculation finishes. Changing the purpose or day also recalculates widths. They are kept with the stops they are
 of (`heldWidths` in `map/demandViews.ts`; not in the save). An edit leaves them: until new trips are final each line's last
 widths are read onto the stops it has now (`widthsOn` in `map/trafficHold.ts`, by the map and by the layout alike). A stretch
 between two stops the line had takes the widest it covered there, any other its nearest neighbor's. A line the final trips
@@ -230,7 +374,7 @@ hover and clicks. They do not enlarge the station's click target.
   Drawn over the network and capacity tags, under station names.
 - **Hover** [T-323, T-494]: "422 trips per day from here" (Homes; "to here" for
   Destinations, "to and from here" for Total and a Total selection's far end [T-1903], a purpose's name before "trips" under a filter), then a thin **mode bar**
-  (`map/modeBar.ts`): train blue, walking green, driving red, Not traveling grey (T-2215), widths by share, no numbers; the count is the four together.
+  (`map/modeBar.ts`): train blue, walking green, driving red, planes orange (trips between places), Not traveling grey (T-2215), widths by share, no numbers; the count is all of them together.
   While trips are calculated, bubbles keep the last colours and hover figures drawn for that city and purpose filter
   in this game. The day in the hover is the day of those figures.
   With no previous figures available and transit share unknown, they are gray, with "Transit share still calculating" in the bar's place
@@ -273,8 +417,8 @@ hover and clicks. They do not enlarge the station's click target.
   The hover, within 8 px: the name, "About
   17,700 visits per weekday" (the year's visitors on the day shown, the weekend's at social's
   factors), and with a result "34% by train" with the mode bar, from the attractions purpose's legs
-  at the attraction's cell (the nearest within 2 km, as the demand layer places it; attractions
-  sharing a cell share it), read again with each demand result. When the mouse double click is
+  at the attraction's own cell, read again with each demand result. An attraction too far from
+  every home and job (M36) has no visits, so its hover has neither line. When the mouse double click is
   available, the last line reads "Double click to open Wikipedia" [T-7834].
 
 **The bubbles show a new result as soon as it lands** [T-906]: the local bubbles, nearby zones'
@@ -296,9 +440,10 @@ riders counters keep their own smoothing (Live feel).
   a demand view is on and above zoom 8.5. Each has its own bubble worker; their hovers
   read as the focused zone's. A click on one focuses
   its zone, which takes over that zone's worker and bubbles, and selects the bubble. Selections,
-  far ends and the inspector are the focused zone's only. The demand pool opens a
-  nearby zone's pack like a viewed city's, but only after the startup load and outside a clock
-  hold, with no top bar progress (only the bar over the zone, below); a solve never waits for it.
+  far ends and the inspector are the focused zone's only. Nearby bubbles can show while a save loads
+  ([The first drawing](demand-runtime.md#the-first-drawing)). Only after startup and outside a clock hold
+  does the demand pool open a pack solely for proximity, with no top bar progress (only the bar over the zone,
+  below). A solve never waits for it.
   A zone no station reaches (the usual nearby zone) opens bare in the auxiliary worker and starts
   no solve; one a station reaches opens in every worker and joins the next solve [T-325,
   [demand-runtime.md](demand-runtime.md) "Bare zones"].
@@ -323,8 +468,7 @@ riders counters keep their own smoothing (Live feel).
   covering it runs), then the time left as the loading card words it ("About 2 min left", counted
   down each second; the top bar's load's for its zones, the running whole solve's for a zone it holds
   up, none for a zone's own download). When no step of any load has come for 90 s (a pack's bytes or
-  opening, a demand worker's result or report, never a query's answer; `game/loading.ts` `STALL_MS`,
-  `?stallMs=N`), "No progress for 1 min" in whole minutes takes the time left's place. At most 3 bars show at once: the zone in view, then the
+  opening, a demand worker's result or report, never a query's answer; `game/loading.ts` `STALL_MS`), "No progress for 1 min" in whole minutes takes the time left's place. At most 3 bars show at once: the zone in view, then the
   loading zones whose centres are nearest the map's centre, chosen again when the map stops moving [T-939]. A loading zone has no bubble in the zoomed-out overview, and the city inspector says "Calculating
   demand." for it [T-421]. The grey and bar go in one step when the figures arrive. A
   zone re-solving after an edit keeps its figures and is not grey. The bars hide while the startup
@@ -388,10 +532,10 @@ riders counters keep their own smoothing (Live feel).
   split (Train, Walking, Driving, and Not traveling where it has any, its hover "No road joins their two ends", T-2215; the
   far-end bubbles show Not traveling the same way, T-2256); no list of far-end places and no inter-city trips by place (the far end is on the map only) [T-1668]; for a single area the closest stations from its trip-weighted centre
   [T-312, [ui-inspectors.md](ui-inspectors.md)]; purpose counts and shares for Work, School,
-  Errands, Leisure, Airports, Medical, Attractions and Long trips [T-142, T-192, T-263, T-1253,
+  Errands, Leisure, Airports, Medical, Attractions, Holidays and Long trips [T-142, T-192, T-263, T-1253,
   T-3510] that add up to the selection's trip legs under All purposes: each purpose with its
   trips with other places (Work the commutes across a zone line, the everyday purposes their
-  outings across one), Long trips the same legs as the filtered bubbles (`map/purposeRows.ts`).
+  outings across one), Holidays and Long trips the same legs as the filtered bubbles (`map/purposeRows.ts`).
   Not traveling counts with driving. The purpose pie and legend follow All modes / Train only (hover: "Work: 12,400 trip legs per day,
   48%"; a zero-trip scope shows an empty neutral disc); hovers state the scope (matched public
   schools and degree-granting colleges, commercial airports with connecting passengers and staff
@@ -400,7 +544,7 @@ riders counters keep their own smoothing (Live feel).
   hours ("06:00-10:00", ..., "00:00-06:00", T-2271), departures toward the destination drawn up from a baseline and departures home down, as
   departures an hour on one scale; each bar's hover gives count, hourly rate and share of that
   direction's day. Weekdays only. A purpose's trips with other places take the periods of its local
-  trips (the model times both by the same tables); Inter-city trips depart at the longer trips'
+  trips (the model times both by the same tables); Holidays and Long trips depart at the longer trips'
   shares (`longerShare`), all toward the destination.
 
 ## A selected station
@@ -411,11 +555,12 @@ inspector lists no commuters or inter-city riders [T-1812].
 
 ## Inter-city trips
 
-[T-118, T-120, T-135, T-136, T-139, T-222; the market in [regional.md](regional.md)]
+[T-118, T-120, T-135, T-136, T-139, T-222; the market in [Selections](demand-views.md#selections)]
 
 - Neither a station's inspector [T-1812] nor a local bubble's [T-1668] has an "Inter-city trips"
   section.
-- On the map a bubble selection's far end shows only long trips under Long trips. Under a local purpose
+- On the map a bubble selection's far end shows only the holidays under Holidays and only the other long trips
+  under Long trips. Under a local purpose
   filter it shows only that purpose's outings across a zone line [T-1229] (none under Work,
   Airport and Attractions): the far end of its own end (Homes: where the trips go; Destinations:
   where they come from; Total: both summed by place and zone, hover "to and from" [T-1903]). Every kind
@@ -436,8 +581,8 @@ inspector lists no commuters or inter-city riders [T-1812].
   drawn, or when it has none, the busiest far zone takes the size of its hexagon at the level on
   screen. One colour by the bubble colouring (train against the rest), no outline. A count under
   half a trip, which its label would show as 0, has no bubble. They lie under the local discs;
-  hover names the place and the direction, with a mode bar (train blue, the rest red, plane
-  included).
+  hover names the place and the direction, with a mode bar (train blue, walking green, planes
+  orange, the rest red).
 - A selection survives a pan to another zone.
 
 ## Zoomed far out: one bubble per zone
@@ -463,7 +608,7 @@ has no walk split, so its walking counts in the red; of the regional trips only 
 "Philadelphia · 187k trips" (plain text on the map with a halo, no box [T-824]; at most eight labels on screen, the biggest first [T-493], spaced as above [T-1050]). The hover
 has two lines, each with a mode bar [T-494]: "1.6m trips per day within Yamanashi" (bar from
 the zone's modelled split with its Not traveling part [T-2215], none for a zone not loaded) and "120k trips per day between Yamanashi
-and other places" (every kind: long trips, commutes and everyday trips across its edge; T-4720) (train blue, walking green, the rest red). One scale that depends on the zoom
+and other places" (every kind: long trips, commutes and everyday trips across its edge; T-4720) (train blue, walking green, planes orange, the rest red). One scale that depends on the zoom
 alone, never on what is on screen [T-525, T-530]: 60,000 trips a day per px² of bubble area at
 zoom 6.5 (`TRIPS_PER_PX2`, `SCALE_ZOOM`), before the size slider, the radius times
 2^(0.35 x (zoom - 6.5)) (`ZOOM_GROWTH`), so bubbles shrink somewhat as the map zooms out.
@@ -498,5 +643,5 @@ own rows ([ui-inspectors.md](ui-inspectors.md#the-city-view), T-1438), then two 
 under it (the game's mode colours; every segment and number has a hover with its count and share):
 "Trips within Philadelphia" [T-2365] (the zone's local trips and the market's trips between its own far-apart parts, T-3509: train, walking, car and, where there are any, Not traveling, the
 last part's hover adding "No road joins their two ends" [T-2215]; the count alone for a zone not loaded) and "To other places" (the inter-city trips, both directions, with the everyday outings across its
-lines [T-3503], train blue, walking green, car red and planes in the muted grey), then both by trip length as a graph ([ui-inspectors.md](ui-inspectors.md#the-city-view)), then the three places with the most trips, name and trips a day. No table of every place.
+lines [T-3503], train blue, walking green, car red and planes orange), then both by trip length as a graph ([ui-inspectors.md](ui-inspectors.md#the-city-view)), then the three places with the most trips, name and trips a day. No table of every place.
 For a zone with stations the city view goes on with its boardings by purpose and its top lines and stations.

@@ -391,7 +391,8 @@ export class StationLabels {
     const same = (a: number, b: number) => Math.abs(a - b) <= 1e-10 * Math.max(1, Math.abs(a), Math.abs(b));
     // while the camera moves, a full placement at most every MOVING_PLACE_MS (T-1207); a pan between
     // them moves the names as one, past the margin if need be
-    const due = this.throttle.due();
+    // (at a new anchor every name's local units are other ones: placed in full, at once)
+    const due = anchor().version !== this.placedAv || this.throttle.due();
     if ((!this.needsPlacement || !due) && prev && W === this.placedSize[0] && H === this.placedSize[1] && anchor().version === this.placedAv
       && m[3] === 0 && m[7] === 0
       && prev.every((v, i) => i === 12 || i === 13 || i === 14 || same(v, m[i]))) {
@@ -417,7 +418,9 @@ export class StationLabels {
     const [padX, padY] = labelPadding(zoom);
     const placedBoxes = new BoxGrid();
     // T-3759: far out a complex shows one name, its own, even where some of its stations have names of their own
-    const farOut = this.complexWide(zoom);
+    const offs = hidden.levels || hidden.modes || hidden.blueprints;
+    const nameOff = (i: number) => !!offs && !!this.names.list[i]?.members.every((m) => stationOff(m.id, m.s.built));
+    const farOut = this.complexWide(zoom, nameOff);
     // measure every new label first, then move them: reads between writes force a layout each
     let metrics: LabelFont | null | undefined;
     for (const l of this.labels) {
@@ -439,11 +442,9 @@ export class StationLabels {
     // stations' own names go
     const inBuilding = this.placeBuildings(zoom, W, H, margin, placedBoxes, padX, padY);
     const trams = zoom < TRAM_NAME_ZOOM ? this.tramStops() : null;
-    // T-4400: a name whose stations are all hidden (on hidden levels or of hidden kinds) goes with them
-    const offs = !!(hidden.levels || hidden.modes);
     for (let i = 0; i < this.labels.length; i++) {
       const l = this.labels[i];
-      if (offs && this.names.list[i]?.members.every((m) => stationOff(m.id))) {
+      if (farOut ? farOut.hidden.has(i) : nameOff(i)) {
         hideLabel(l);
         continue;
       }
@@ -452,10 +453,6 @@ export class StationLabels {
         continue;
       }
       if (inBuilding.size && this.names.list[i]?.members.every((m) => inBuilding.has(m.id))) {
-        hideLabel(l);
-        continue;
-      }
-      if (farOut?.hidden.has(i)) {
         hideLabel(l);
         continue;
       }
@@ -501,7 +498,7 @@ export class StationLabels {
   /** T-3759: far out (below FLOOR_ZOOM, where station buildings' names start) a complex has one label, with its
    * complex's name: the first of its names in the list (the most lines) shows it and the others hide; close in
    * each label shows its own name. Writes each label's text; the labels hidden far out, null close in. */
-  private complexWide(zoom: number): { hidden: Set<number> } | null {
+  private complexWide(zoom: number, nameOff: (i: number) => boolean): { hidden: Set<number> } | null {
     const far = zoom < FLOOR_ZOOM;
     if (!far && !this.farText) return null;
     this.farText = far;
@@ -512,7 +509,7 @@ export class StationLabels {
       let text = l.name ?? "";
       if (far && first) {
         const k = cx.of.get(first.id) ?? first.id;
-        if (seen.has(k)) hidden.add(i);
+        if (nameOff(i) || seen.has(k)) hidden.add(i);
         else {
           seen.add(k);
           const s = byId?.get(first.id);

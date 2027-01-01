@@ -1,7 +1,7 @@
 // WebGL and canvas helpers the map's layers share: shader programs, uniform lookup, the GPU timer,
 // canvas sizing, and the camera: MapLibre's flat map or globe, to clip space or CSS px (T-033).
 
-import { EARTH_C, localToMercMatrix, mul4, type Anchor } from "./geo";
+import { EARTH_C, localToMercMatrix, middleOver180, mul4, worldsEast, type Anchor } from "./geo";
 
 /** T-4073: the error a program compiled on a lost context throws (every WebGL answer is then null, so a shader would
  * read as failing to compile); the page's setup takes it as its graphics' failure (ui/LoadingScreen.tsx) */
@@ -12,8 +12,8 @@ export const GL_LOST = "the graphics context was lost"; // i18n-ignore: error co
 const compileError = (gl: WebGL2RenderingContext, step: "shader" | "link", log: string | null) =>
   new Error(gl.isContextLost() || !log?.trim() ? GL_LOST : `${step}: ${log}`);
 
-export function compile(gl: WebGL2RenderingContext, vs: string, fs: string, feedback?: string[]): WebGLProgram {
-  if (gl.isContextLost()) throw new Error(GL_LOST);
+/** Compile and link without asking for a result: the first question waits for the browser to finish. */
+function begin(gl: WebGL2RenderingContext, vs: string, fs: string, feedback?: string[]): WebGLProgram {
   const prog = gl.createProgram()!;
   // a phone may compute a fragment shader's whole numbers in 16 bits unless told otherwise (T-7670); put before the
   // second line's own text, so an error's line numbers are the source's
@@ -22,13 +22,37 @@ export function compile(gl: WebGL2RenderingContext, vs: string, fs: string, feed
     const sh = gl.createShader(type)!;
     gl.shaderSource(sh, src);
     gl.compileShader(sh);
-    if (!gl.getShaderParameter(sh, gl.COMPILE_STATUS)) throw compileError(gl, "shader", gl.getShaderInfoLog(sh));
     gl.attachShader(prog, sh);
   }
   if (feedback) gl.transformFeedbackVaryings(prog, feedback, gl.INTERLEAVED_ATTRIBS);
   gl.linkProgram(prog);
-  if (!gl.getProgramParameter(prog, gl.LINK_STATUS)) throw compileError(gl, "link", gl.getProgramInfoLog(prog));
   return prog;
+}
+
+/** Programs `startPrograms` began that `compile` has not taken yet, by their source. */
+const started = new WeakMap<WebGL2RenderingContext, Map<string, WebGLProgram>>();
+
+/** Begin these programs together, so the browser can prepare several at once; `compile` with the same source then takes
+ * each. A restored context is the same object: `isProgram` is false for what was begun before it was lost, which
+ * `deleteProgram` would answer with an error. */
+export function startPrograms(gl: WebGL2RenderingContext, pairs: readonly (readonly [vs: string, fs: string])[]) {
+  for (const p of started.get(gl)?.values() ?? []) if (gl.isProgram(p)) gl.deleteProgram(p);
+  started.delete(gl);
+  if (!gl.isContextLost()) started.set(gl, new Map(pairs.map(([vs, fs]) => [vs + fs, begin(gl, vs, fs)])));
+}
+
+export function compile(gl: WebGL2RenderingContext, vs: string, fs: string, feedback?: string[]): WebGLProgram {
+  if (gl.isContextLost()) {
+    started.delete(gl);
+    throw new Error(GL_LOST);
+  }
+  // (`startPrograms` begins none with feedback)
+  const ready = feedback ? undefined : started.get(gl), prog = ready?.get(vs + fs) ?? begin(gl, vs, fs, feedback);
+  ready?.delete(vs + fs);
+  if (gl.getProgramParameter(prog, gl.LINK_STATUS)) return prog;
+  for (const sh of gl.getAttachedShaders(prog) ?? [])
+    if (!gl.getShaderParameter(sh, gl.COMPILE_STATUS)) throw compileError(gl, "shader", gl.getShaderInfoLog(sh));
+  throw compileError(gl, "link", gl.getProgramInfoLog(prog));
 }
 
 /** How often `takeErrors` took each code since the page opened: reading an error clears it, and a report wants them all. */
@@ -160,6 +184,10 @@ export interface Camera {
   plane: ArrayLike<number>;
   /** 0 the flat map, 1 the globe; between from zoom 11 to 12 (MapLibre's "globe" projection) */
   t: number;
+  /** the view's middle, mercator x */
+  mid?: number;
+  /** that of a flat view over 180 (`middleOver180`) */
+  over?: number | null;
 }
 
 const NO_PLANE = [0, 0, 0, 1];
@@ -167,16 +195,27 @@ const NO_PLANE = [0, 0, 0, 1];
 /** The camera out of a custom layer's render arguments. */
 export function cameraFrom(d: { mainMatrix: ArrayLike<number>; fallbackMatrix?: ArrayLike<number>; clippingPlane?: ArrayLike<number>; projectionTransition?: number }): Camera {
   const t = d.projectionTransition ?? 0;
-  if (t > 0 && d.fallbackMatrix) return { merc: Array.from(d.fallbackMatrix), globe: Array.from(d.mainMatrix), plane: Array.from(d.clippingPlane ?? NO_PLANE), t };
-  return { merc: Array.from(d.mainMatrix), globe: null, plane: NO_PLANE, t: 0 };
+  const cam: Camera = t > 0 && d.fallbackMatrix
+    ? { merc: Array.from(d.fallbackMatrix), globe: Array.from(d.mainMatrix), plane: Array.from(d.clippingPlane ?? NO_PLANE), t }
+    : { merc: Array.from(d.mainMatrix), globe: null, plane: NO_PLANE, t: 0 };
+  const mid = viewCentreMerc(cam);
+  if (mid) cam.mid = mid[0];
+  if (mid && t < FULL_GLOBE) {
+    // the map is never tilted, so clip x and y of 1 are the same ground distance all over the view
+    const m = cam.merc, half = ((Math.abs(m[4]) + Math.abs(m[5])) * Math.abs(m[15])) / Math.abs(m[0] * m[5] - m[4] * m[1]);
+    cam.over = middleOver180(mid[0] - half, mid[0] + half);
+  }
+  return cam;
 }
+/** How many worlds east a camera shows what anchor `a` holds: with a round one, nearest the view's middle. */
+export const heldWorlds = (cam: Camera, a: Anchor): number => (a.round ? worldsEast(cam.mid ?? null, a.merc[0]) : 0);
 
 /** Mercator 0..1 through a camera to CSS px, as `clipToCss` (the same arithmetic on the flat map) and
- * the shaders' `project` (PROJECT_GLSL) on the globe. False, with NaN written, for a point behind
- * the globe's horizon. */
-export function mercToCss(cam: Camera, mx: number, my: number, w: number, h: number, out: { [i: number]: number }, at = 0): boolean {
-  const m = cam.merc, g = cam.globe;
-  let cx = m[0] * mx + m[4] * my + m[12], cy = m[1] * mx + m[5] * my + m[13], cw = m[3] * mx + m[7] * my + m[15];
+ * the shaders' `project` (PROJECT_GLSL) on the globe, `k` worlds east. False, with NaN written, for a point
+ * behind the globe's horizon. */
+export function mercToCss(cam: Camera, mx: number, my: number, w: number, h: number, out: { [i: number]: number }, at = 0, k = worldsEast(cam.over ?? null, mx)): boolean {
+  const m = cam.merc, g = cam.globe, fx = mx + k;
+  let cx = m[0] * fx + m[4] * my + m[12], cy = m[1] * fx + m[5] * my + m[13], cw = m[3] * fx + m[7] * my + m[15];
   if (g) {
     const lon = mx * 2 * Math.PI + Math.PI, e = Math.exp(Math.PI - my * 2 * Math.PI), d = e * e + 1;
     const cl = (2 * e) / d, sx = Math.sin(lon) * cl, sy = (e * e - 1) / d, sz = Math.cos(lon) * cl;
@@ -225,8 +264,10 @@ export interface LocalCamera {
 
 /** `cam` for positions in local units of anchor `a`. */
 export function localCamera(cam: Camera, a: Anchor): LocalCamera {
+  const local = localToMercMatrix(a);
+  local[12] += heldWorlds(cam, a);
   return {
-    m: mul4(cam.merc, localToMercMatrix(a)),
+    m: mul4(cam.merc, local),
     globe: new Float32Array(cam.globe ?? IDENTITY),
     plane: new Float32Array(cam.plane),
     at: new Float32Array([a.merc[0], a.merc[1], 1 / EARTH_C, cam.globe ? cam.t : 0]),

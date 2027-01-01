@@ -1,7 +1,3 @@
-// T-3297: the running side, one per game for trains, trams and buses: set when the game starts, without asking (from the
-// start country, game/runningSide.ts), and switched in Settings once the game has track, after a question, with a list of
-// what the switch fixed and what it left to fix, each row a click from the place.
-
 import type { ComponentChildren } from "preact";
 import { useState } from "preact/hooks";
 import { ask, selection, tool } from "../game/ui";
@@ -45,7 +41,7 @@ export function SideRow() {
   const pick = (to: boolean) => {
     if (to === right) return;
     if (!w || !w.edges.length) { void flip(); return; }
-    ask.value = { text: t("sideSwitch.ask", { side: to ? "right" : "left" }), yes: t("sideSwitch.switch"), no: t("sideSwitch.keep"), run: () => void flip() };
+    ask.value = { text: t("sideSwitch.ask"), yes: t("sideSwitch.switch"), no: t("sideSwitch.keep"), run: () => void flip() };
   };
   return (
     <>

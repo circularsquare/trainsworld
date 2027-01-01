@@ -8,9 +8,11 @@ import { ALL_PERIODS, isKeptSelection, MARKET_POP, MARKET_QUERIES, MARKET_TRIP_L
 import { addIntercity } from "./demandSums";
 import { stepOf } from "./exactSum";
 import { everydayPartners } from "./demandWorkerMarket";
+import { attractionRows } from "./demandWorkerPacks";
 import { setupAuxCity } from "./demandWorkerPlan";
+import { clearTravel, destination, travelArea } from "./demandWorkerTravel";
 import { layoutMatches } from "./demandLayoutSpan";
-import { bare, cities, cityGroup, died, everyday, everydayModes, groupOf, held, isHeld, isPanic, MARKET_OF, maskOf, nodeLocal, ready, roundsHeld, squares, state, sumsByRound, versions, viewOf, withNone, type JobCluster, type Population, type Query, type Squares, type Version } from "./demandWorkerState";
+import { bare, cities, cityGroup, died, everyday, everydayModes, groupOf, held, isHeld, isPanic, MARKET_OF, maskOf, nodeLocal, ready, roundsHeld, setOn, squares, state, sumsByRound, versions, viewOf, withNone, type JobCluster, type Population, type Query, type Squares, type Version } from "./demandWorkerState";
 
 /** T-327: questions marked `wait` about a round (or version) this worker has not reached yet,
  * answered the moment it has, before it starts the next round */
@@ -19,12 +21,13 @@ let waiting: Query[] = [];
 const BY_ROUND = new Set<Query["kind"]>(["station", "flowRail", "purposes", "icSel", "icStation", "transfers", "trip", "icTrip", "tripLengths", "airLegs", "regLegs", "icEveryday", "icZone"]);
 
 const SQUARE_M = 600, KEY_SPAN = 4096, KEY_OFFSET = 2048;
+/** The pack's own cells in 600 m squares: an attraction's cell has no part in a square. */
 function squaresOf(id: CityId, a: DemandApi): Squares {
   let s = squares.get(id);
   if (s) return s;
-  const xy = a.cell_xy(), w = a.cell_commuters(), n = xy.length / 2;
-  const key = new Int32Array(n), total = new Map<number, [number, number]>();
-  for (let c = 0; c < n; c++) {
+  const xy = a.cell_xy(), w = a.cell_commuters(), n = xy.length / 2, real = a.real_cells();
+  const key = new Int32Array(real), total = new Map<number, [number, number]>();
+  for (let c = 0; c < real; c++) {
     const p = cityToMarket(xy[2 * c], xy[2 * c + 1], id);
     const k = (Math.floor(p.x / SQUARE_M) + KEY_OFFSET) * KEY_SPAN + Math.floor(p.y / SQUARE_M) + KEY_OFFSET;
     key[c] = k;
@@ -37,12 +40,13 @@ function squaresOf(id: CityId, a: DemandApi): Squares {
 }
 /** T-3503: every cell's 600 m square (an index into `xy`, the squares' centres in market metres) and
  * its share of the square at each end (`share`: home end, then destination end), as
- * `selectionSquares` with every cell picked; a square with no weight at an end shares it evenly. */
+ * `selectionSquares` with every cell picked; a square with no weight at an end shares it evenly.
+ * An attraction's cell has share 0. */
 function zoneSquares(id: CityId, a: DemandApi) {
-  const s = squaresOf(id, a), n = s.key.length, w = a.cell_commuters();
+  const s = squaresOf(id, a), real = s.key.length, w = a.cell_commuters(), n = w.length / 2;
   const at = new Map<number, number>(), keys: number[] = [], cnt: number[] = [];
   const sq = new Uint32Array(n);
-  for (let c = 0; c < n; c++) {
+  for (let c = 0; c < real; c++) {
     let i = at.get(s.key[c]);
     if (i === undefined) at.set(s.key[c], (i = keys.length)), keys.push(s.key[c]), cnt.push(0);
     sq[c] = i;
@@ -50,7 +54,7 @@ function zoneSquares(id: CityId, a: DemandApi) {
   }
   const share = new Float32Array(2 * n);
   for (let end = 0; end < 2; end++)
-    for (let c = 0; c < n; c++) {
+    for (let c = 0; c < real; c++) {
       const tot = s.total.get(s.key[c])![end];
       share[end * n + c] = tot > 0 ? w[end * n + c] / tot : 1 / cnt[sq[c]];
     }
@@ -87,10 +91,10 @@ function baseLegs(m: IntercityApi, city: CityId, place: number, xy: Float32Array
  * the activity end with the zone's everyday layer `e`, T-3500: every square holding airport
  * terminals (cells with airport legs at that end) with their legs and the selected part. */
 function selectionSquares(id: CityId, a: DemandApi, end: number, cells: Uint32Array, e?: EverydayApi, day = 0, shown = false): SelSquares {
-  const s = squaresOf(id, a), n = s.key.length;
-  const w = a.cell_commuters();
+  const s = squaresOf(id, a), real = s.key.length;
+  const w = a.cell_commuters(), n = w.length / 2;
   const picked = new Map<number, number>();
-  for (const c of cells) if (c < n) picked.set(s.key[c], (picked.get(s.key[c]) ?? 0) + w[end * n + c]);
+  for (const c of cells) if (c < real) picked.set(s.key[c], (picked.get(s.key[c]) ?? 0) + w[end * n + c]);
   const xy = new Float32Array(2 * picked.size), share = new Float32Array(picked.size);
   const centre = (k: number, out: Float32Array, at: number) => {
     out[at] = (Math.floor(k / KEY_SPAN) - KEY_OFFSET + 0.5) * SQUARE_M;
@@ -108,7 +112,7 @@ function selectionSquares(id: CityId, a: DemandApi, end: number, cells: Uint32Ar
   if (m.length !== 8 * n) return { xy, share };
   const chosen = new Set(cells);
   const by = new Map<number, [number, number]>();
-  for (let c = 0; c < n; c++) {
+  for (let c = 0; c < real; c++) {
     const v = m[3 * n + c] + m[4 * n + c] + m[5 * n + c];
     if (!(v > 0)) continue;
     const t = by.get(s.key[c]) ?? by.set(s.key[c], [0, 0]).get(s.key[c])!;
@@ -150,17 +154,34 @@ function finalSource(sig: string, ...pops: Population[]) {
   return pops.every(p => p.shown_sig() === sig) ? "shown" : "none";
 }
 
+// cellModes can install an older network without changing the worker's current version.
+const travelClusters = new WeakMap<DemandApi, { version: number; cluster: JobCluster }>();
+function travelCluster(city: CityId, version: number, api: DemandApi, cluster?: JobCluster) {
+  const view = setOn.get(api);
+  if (cluster?.views.has(api) && (held.get(api) === cluster.sig || view === cluster.views.get(api))) return cluster;
+  const cached = travelClusters.get(api);
+  if (cached?.version === version && view && cached.cluster.views.get(api) === view) return cached.cluster;
+  const built = setupAuxCity(city, version);
+  if (built) travelClusters.set(api, { version, cluster: built });
+  return built;
+}
+
 /** The demand views' queries (T-078). A solve takes them up at each population pass's yield. */
 export function query(msg: Query) {
+  if (msg.kind === "travel" && !msg.request) return clearTravel();
+  if (msg.kind === "travel" && state.aux && (state.busy || state.pending?.version === msg.version)) return void waiting.push(msg);
   // (T-1533: and the bubbles' sums read from the live state: a weekend's, one purpose's)
   // (T-3373 B: and the squares of a selection of a zone this worker solves, `bareSquares` from a solving worker)
   const byRound = BY_ROUND.has(msg.kind) || msg.kind === "purposeModes" || (msg.kind === "subSums" && ((msg as { day?: number }).day ?? 0) !== 0) || (msg.kind === "bareSquares" && !bare.has(msg.city));
-  if ((msg as { wait?: boolean }).wait && msg.kind !== "cells" && byRound && !state.aux) {
+  // A morning look has round -1, also the sentinel for a period with no result yet.
+  const realRound = msg.kind !== "cells" && msg.round >= 0;
+  const holdsRound = realRound && msg.version === state.current && state.mine.length > 0 && state.mine.every(q => roundsHeld[q] === msg.round);
+  if ((msg as { wait?: boolean }).wait && realRound && byRound && !state.aux) {
     const { version, round } = msg;
     // T-402: a zone in a later group of the solve in hand waits for that group's round
     const g = version === state.current ? cityGroup(msg.city) ?? state.stageGroup : state.stageGroup;
     // (a newer version waits only while a job is in hand or that version is pending: one dropped before it was set up never arrives)
-    const behind = (version > state.current && (state.busy || state.pending?.version === version)) || (version === state.current && state.busy && (g > state.stageGroup || (g === state.stageGroup && (state.stageRound < round || (state.stageRound === round && !state.units.every((q) => roundsHeld[q] === round))))));
+    const behind = (version > state.current && (state.busy || state.pending?.version === version)) || (version === state.current && state.busy && (g > state.stageGroup || (g === state.stageGroup && (state.stageRound < round || (state.stageRound === round && !holdsRound)))));
     if (behind) return void waiting.push(msg);
   }
   // A city the network in hand was not set on (opened since, T-149) answers as if not opened.
@@ -181,7 +202,7 @@ export function query(msg: Query) {
   // an empty answer is out of date, not "nothing to give". The aux worker holds no rounds: it answers from what it is
   // sent, so its answers are never out of date
   const sendMessage = (reply: WithoutCity<FromDemand>, transfer: Transferable[] = []) => {
-    const stale = !state.aux && (selection ? !answered(reply) : !(live || netLive || marketLive || sameNet));
+    const stale = !state.aux && (selection ? !answered(reply) : !(live || netLive || marketLive || (!byRound && sameNet)));
     postMessage({ ...reply, city: msg.city, stale, qStart, qMs: performance.timeOrigin + performance.now() - qStart, ...(split ? { pops: popsOf(reply), ...(reply.kind === "transfers" ? { of: [...covers.of], popMasks: Object.fromEntries(covers.masks) } : {}) } : {}) }, { transfer });
   };
   // T-3373 B: about a split solve, the populations the answer covers (demandProtocol `MARKET_POP`): the zone asked
@@ -189,7 +210,7 @@ export function query(msg: Query) {
   // holding a route node asked about (`covers`, `of`, and per-population masks for copied units)
   const split = at?.split;
   const covers = { pops: new Set<string>(), of: new Set<string>(), masks: new Map<string, number>(), mask: ALL_PERIODS };
-  const answered = (r: WithoutCity<FromDemand>) => "mask" in r ? r.mask !== 0 : r.kind === "flows" ? !!r.packed : r.kind === "bareSquares" ? !!r.xy : r.kind === "cellModes" ? !!r.modes : false;
+  const answered = (r: WithoutCity<FromDemand>) => "mask" in r ? r.mask !== 0 : r.kind === "flows" ? !!r.packed : r.kind === "bareSquares" ? !!r.xy : r.kind === "cellModes" ? !!r.modes : r.kind === "travel" && !!r.answer;
   const popsOf = (r: WithoutCity<FromDemand>): string[] => {
     if (r.kind === "transfers") return r.pairs ? [...covers.pops] : [];
     if (!answered(r)) return [];
@@ -197,7 +218,7 @@ export function query(msg: Query) {
     return cities.has(msg.city) ? [msg.city] : [];
   };
   // T-402: the rounds this worker holds are its group's; a cluster of another group has none of them
-  const atRound = (c: JobCluster | undefined) => msg.kind !== "cells" && msg.version === state.current && (!c || (groupOf.get(c) ?? state.stageGroup) === state.stageGroup) && state.units.every(q => roundsHeld[q] === msg.round);
+  const atRound = (c: JobCluster | undefined) => holdsRound && (!c || (groupOf.get(c) ?? state.stageGroup) === state.stageGroup);
   const live = !!a && msg.kind !== "cells" && (atRound(cl) || (kept && msg.round === at!.rounds));
   const selection = isKeptSelection(msg);
   const final = selection && !state.aux && msg.round === at?.rounds;
@@ -210,7 +231,7 @@ export function query(msg: Query) {
   // (T-3373 B: under the split, for a worker that may hold nothing of the zone asked about's cluster, the market's
   // holder or a worker adding its own populations' transfers: the version's last round, or the round in hand; each
   // cluster then answers only if it holds that round, `transfersAt`, `clusterLive`)
-  const netLive = !!at?.split && msg.kind !== "cells" && (msg.round === at.rounds || (msg.version === state.current && state.units.every((q) => roundsHeld[q] === msg.round)));
+  const netLive = !!at?.split && msg.kind !== "cells" && (msg.round === at.rounds || holdsRound);
   // the network's subzones, whatever round (cellModes, flows)
   const sameNet = msg.kind !== "cells" && ((msg.version === state.current && (!cl || !groupOf.has(cl) || ready.has(cl))) || kept || zoneSource === "held");
   // the regional market's state at the round asked about (its clusters may not be the city's):
@@ -242,9 +263,18 @@ export function query(msg: Query) {
   // T-260, T-464: the day asked about (0 weekday, 1 Saturday, 2 Sunday, 3 average); every answer weighs its periods by it
   const day = (msg as { day?: number }).day ?? 0;
   try {
-    if (msg.kind === "cells") {
+    if (msg.kind === "travel") {
+      const api = msg.bare ? bare.get(msg.city)?.a : cities.get(msg.city);
+      const network = msg.version === -1 || !api ? undefined : state.aux
+        ? travelCluster(msg.city, msg.version, api, cl) : sameNet && a ? cl : undefined;
+      const q = msg.request;
+      const answer = !api || !q || (msg.version !== -1 && !network) ? null
+        : "pin" in q ? travelArea(api, network, msg.city, msg.version, q) : destination(api, network, q);
+      sendMessage({ kind: "travel", id: msg.id, answer }, answer && answer !== "noCell" ? [answer instanceof Float64Array ? answer.buffer : answer.times.buffer] : []);
+    } else if (msg.kind === "cells") {
       // not open here (a focus change raced the client's wait): an empty answer, never a pool failure
-      if (!a) return sendMessage({ kind: "cells", id: msg.id, xy: new Float32Array(0), h3: new BigUint64Array(0), zone: new Uint32Array(0), zoneXY: new Float32Array(1) });
+      if (!a) return sendMessage({ kind: "cells", id: msg.id, xy: new Float32Array(0), h3: new BigUint64Array(0), zone: new Uint32Array(0), zoneXY: new Float32Array(1), attractions: new Uint32Array(0) });
+      const rows = attractionRows.get(msg.city)!, attractions = a.attractions().map((i) => rows[i]);
       const xy = a.cell_xy(), h3 = a.cell_h3(), zone = a.cell_zone(), zoneXY = a.zone_xy();
       for (let k = 0; k < xy.length; k += 2) {
         const p = cityToWorld(xy[k], xy[k + 1], msg.city); xy[k] = p.x; xy[k + 1] = p.y;
@@ -252,7 +282,7 @@ export function query(msg: Query) {
       for (let k = 1; k < zoneXY.length; k += 2) {
         const p = cityToWorld(zoneXY[k], zoneXY[k + 1], msg.city); zoneXY[k] = p.x; zoneXY[k + 1] = p.y;
       }
-      sendMessage({ kind: "cells", id: msg.id, xy, h3, zone, zoneXY }, [xy.buffer, h3.buffer, zone.buffer, zoneXY.buffer]);
+      sendMessage({ kind: "cells", id: msg.id, xy, h3, zone, zoneXY, attractions }, [xy.buffer, h3.buffer, zone.buffer, zoneXY.buffer, attractions.buffer]);
     } else if (msg.kind === "subSums") {
       // from the copy taken when the round was whole, not from the state now (see sumsByRound: the weekday's, and the day
       // shown for the zones on screen, T-1904), else from the round held, or the last final (T-7552)
@@ -323,10 +353,10 @@ export function query(msg: Query) {
     } else if (msg.kind === "transfers") {
       if (split) {
         // T-3373 B: every population this worker holds, whether or not it holds the zone asked about
-        const pairs = netLive ? transfersAt(at!, msg.version === state.current && state.units.every(q => roundsHeld[q] === msg.round), msg.nodes, day, covers) : null;
+        const pairs = netLive ? transfersAt(at!, holdsRound, msg.nodes, day, covers) : null;
         sendMessage({ kind: "transfers", id: msg.id, version: msg.version, mask: pairs ? covers.mask : 0, pairs }, pairs ? [pairs.buffer] : []);
       } else {
-        const pairs = live ? transfersAt(at!, msg.version === state.current && state.units.every(q => roundsHeld[q] === msg.round), msg.nodes, day) : null;
+        const pairs = live ? transfersAt(at!, holdsRound, msg.nodes, day) : null;
         sendMessage({ kind: "transfers", id: msg.id, version: msg.version, mask: live ? a!.solved_mask() : 0, pairs }, pairs ? [pairs.buffer] : []);
       }
     } else if (msg.kind === "trip") {
@@ -342,8 +372,12 @@ export function query(msg: Query) {
         const c = b ? undefined : cl;
         const k = msg.purpose ?? -1, layer = b ? b.e : everyday.get(msg.city);
         const qs = b ? PERIODS.map((_, i) => i) : split ? state.mine.filter((q) => (api.solved_mask() & (1 << q)) !== 0) : state.mine;
+        const everydayOf = layer && k < layer.purpose_count() ? layer : null, at = msg.cells;
+        const read = (q: number) => k < 0
+          ? at ? api.trip_cells(q, at[0], at[1]) : api.trip(q, o.x, o.y, d.x, d.y)
+          : !everydayOf ? new Float64Array(35) : at ? everydayOf.trip_cells(k, q, at[0], at[1]) : everydayOf.trip(k, q, o.x, o.y, d.x, d.y);
         for (const q of qs) {
-          const v = k < 0 ? api.trip(q, o.x, o.y, d.x, d.y) : layer && k < layer.purpose_count() ? layer.trip(k, q, o.x, o.y, d.x, d.y) : new Float64Array(35);
+          const v = read(q);
           if (v[0] === 1) {
             const p0 = cityToWorld(v[27], v[28], msg.city), p1 = cityToWorld(v[29], v[30], msg.city);
             v[27] = p0.x; v[28] = p0.y; v[29] = p1.x; v[30] = p1.y;
@@ -374,7 +408,7 @@ export function query(msg: Query) {
             if (v[0] !== 1) continue;
             if (!best || riders(v) > riders(best) || (riders(v) === riders(best) && v[12] > 0 && best[12] === 0)) { tripNodesGlobal(v, viewOf(c, c.part!).nodeGlobal, MARKET_TRIP_NODES); best = v; }
           }
-          if (!best) { best = new Float64Array(MARKET_TRIP_LAYOUT.HEAD); best[0] = 1; best[14] = mcs.length ? 7 : 6; best[13] = 1; best[6] = best[7] = best[24] = best[25] = best[26] = -1; }
+          if (!best) { best = new Float64Array(MARKET_TRIP_LAYOUT.HEAD); best[0] = 1; best[14] = mcs.length ? 7 : 6; best[13] = 1; best[6] = best[7] = best[24] = best[25] = best[26] = best[29] = -1; }
           answers.push(best);
           periods.push(q);
         }
@@ -468,6 +502,7 @@ export function query(msg: Query) {
     if (isPanic(err)) return died(err);
     console.error("demand query:", err);
     if (msg.kind === "subSums" || msg.kind === "station") sendMessage({ kind: msg.kind, id: msg.id, version: msg.version, mask: 0, ...(msg.kind === "subSums" ? { sums: null, everyday: null } : { packed: null }) } as FromDemand);
+    else if (msg.kind === "travel") sendMessage({ kind: "travel", id: msg.id, answer: null });
     else if (msg.kind === "purposes") sendMessage({kind: "purposes", id: msg.id, version: msg.version, mask: 0, work: null, everyday: null, keys: []});
     else if (msg.kind === "cellModes") sendMessage({ kind: "cellModes", id: msg.id, version: msg.version, modes: null });
     else if (msg.kind === "flowRail") sendMessage({ kind: "flowRail", id: msg.id, version: msg.version, mask: 0, sums: null });
@@ -499,11 +534,11 @@ export function answerWaiting() {
 /**
  * Transfers with either end at one of `nodes` (T-176): every population of the job, every period
  * this worker holds, each (arriving, leaving) route node pair once. Asked for one station complex
- * on selection, so the answer is a few thousand numbers, never the whole network's. T-3373 B, with `exactSums`:
+ * on selection, so the answer is a few thousand numbers, never the whole network's. The totals are
  * in whole steps in an f64, by route node pair, so the page's sum over workers is the same however they hold the
  * populations (the clock's platform crowds read it).
  */
-function transfersAt(at: Version, allLive: boolean, nodes: Uint32Array, day: number, covers?: { pops: Set<string>; of: Set<string>; masks: Map<string, number>; mask: number }): Float32Array | Float64Array {
+function transfersAt(at: Version, allLive: boolean, nodes: Uint32Array, day: number, covers?: { pops: Set<string>; of: Set<string>; masks: Map<string, number>; mask: number }): Float64Array {
   const sum = new Map<number, number>(), jobNodes = at.nodes;
   // (T-3373 B `covers`: the populations added here, and every one of the clusters holding an asked node, added here
   // or not; a cluster's market part as `market:k`, the clusters split alike in every worker)
@@ -532,13 +567,13 @@ function transfersAt(at: Version, allLive: boolean, nodes: Uint32Array, day: num
       const v = p.transfers_day(sel, day);
       for (let k = 0; k + 2 < v.length; k += 3) {
         const key = view.nodeGlobal[v[k]] * jobNodes + view.nodeGlobal[v[k + 1]];
-        sum.set(key, (sum.get(key) ?? 0) + (state.exactSums ? stepOf(v[k + 2]) : v[k + 2]));
+        sum.set(key, (sum.get(key) ?? 0) + stepOf(v[k + 2]));
       }
     }
   });
-  const out = state.exactSums ? new Float64Array(3 * sum.size) : new Float32Array(3 * sum.size);
+  const out = new Float64Array(3 * sum.size);
   let o = 0;
-  for (const [key, riders] of state.exactSums ? [...sum].sort((x, y) => x[0] - y[0]) : sum) {
+  for (const [key, riders] of [...sum].sort((x, y) => x[0] - y[0])) {
     out[o++] = Math.floor(key / jobNodes); out[o++] = key % jobNodes; out[o++] = riders;
   }
   return out;

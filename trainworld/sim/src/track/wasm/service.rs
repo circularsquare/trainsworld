@@ -2,6 +2,7 @@
 
 use super::*;
 use crate::track::net::EndWhy;
+use crate::track::service::{hour_window, LATE_MAX_S};
 use crate::track::timing::PROFILE_VARS;
 
 #[cfg(test)]
@@ -132,8 +133,8 @@ impl TrackApi {
         self.kept_now();
         self.kept.meta()
     }
-    /// Trips drawn in `[epoch, epoch + 3600)`: per trip, profile index, departure relative to
-    /// `epoch` (may be negative: still running from before) and when it stops being drawn,
+    /// The trips of the hour at `epoch` (`hour_window`): per trip, profile index, departure relative to
+    /// `epoch` (may be negative: from before) and when it stops being drawn by the timetable,
     /// relative to `epoch` (its train leaves service or takes its next departure, T-206), and the
     /// profile index of the trip its train runs next, which leaves at that end (NaN when it leaves
     /// service there, T-245). Running lines only.
@@ -154,25 +155,70 @@ impl TrackApi {
     }
     /// `trips` worked out whole, with nothing kept, for `?patch=check` and the tests.
     pub fn trips_whole(&self, epoch: f64) -> Vec<f32> {
-        self.w.svc.trips(&self.w.net, epoch, epoch + 3600.0).iter().flat_map(|t| trip_row(t, epoch)).collect()
+        let (t0, t1) = hour_window(epoch);
+        self.w.svc.trips(&self.w.net, t0, t1).iter().flat_map(|t| trip_row(t, epoch)).collect()
     }
-    /// T-2603: line `line`'s trips (all shares, T-3335) drawn in `[t0, t1)`, game seconds, in absolute time, `line_trip_stride` numbers a trip: the
-    /// profile index, departure and end as `trips` gives them, and the time of its train's next departure (NaN for none); T-4597: its departure in the line's
+    /// The latest a train is drawn behind its timetable (`LATE_MAX_S`), which the page's train guard must match.
+    pub fn late_max_s(&self) -> f64 {
+        LATE_MAX_S
+    }
+    /// T-2603: line `line`'s trips (all shares, T-3335) in `[t0, t1)` as its timetable is set now, past hours too (`trips` has what
+    /// ran), game seconds, in absolute time, `line_trip_stride` numbers a trip: the profile index, departure, end, and the time of its train's next departure (NaN for none); T-4597: its departure in the line's
     /// pattern (`Trip::dep`, which `move_train` names a train by), the seconds it is moved off it, and who moved it (`moved_info`);
     /// T-4915: for a 90 s gap move, the other line's id and its departure time at the shared stop (game seconds of day; NaN for none).
     pub fn line_trips(&self, line: u32, t0: f64, t1: f64) -> Vec<f64> {
         let (net, svc) = (&self.w.net, &self.w.svc);
-        svc.line_trips(net, line as usize, t0, t1)
-            .iter()
+        self.schedule_trips(line as usize, t0, t1).iter()
             .flat_map(|t| {
                 let (by, oline, oat) = moved_info(svc, net, t);
                 [profile_index(t.line, (t.run, t.level, t.var)) as f64, t.draw, t.end, t.next.unwrap_or(f64::NAN), t.dep, t.moved as f64, by as f64, oline, oat]
             })
             .collect()
     }
+    /// The departure in its line's pattern (`line_trips`' fifth number) of line `line`'s train of run `run` that ran leaving at
+    /// `dep`, as the map and the station timetable name it; empty where none did.
+    pub fn pattern_dep(&self, line: u32, run: u32, dep: f64) -> Vec<f64> {
+        self.w.svc.ran_trip(&self.w.net, line as usize, run as usize, dep).map(|t| t.dep).into_iter().collect()
+    }
     /// T-4597: the numbers a trip of `line_trips` takes; the app's copy is ui/inspector/lineTrips.ts `TRIP_STRIDE`.
     pub fn line_trip_stride(&self) -> u32 {
         LINE_TRIP_STRIDE
+    }
+    /// T-7791: the stations line `line`'s trains stop at or go through, visit by visit, per run `[count, per visit: m along the
+    /// run (where it stands, if it stops), the station's id, its stop node there, the ids of the tracks it comes in on and
+    /// leaves on (the same one twice at an end)]`. Two trains there have a track each where none is on both their lists.
+    pub fn run_visits(&self, line: u32) -> Vec<f64> {
+        let Some(ls) = self.svc_line(line) else { return vec![] };
+        let net = &self.w.net;
+        let mut out = vec![];
+        for run in ls.runs.iter().take(ls.live_runs()) {
+            let at = out.len();
+            out.push(0.0);
+            // (a run worked out for its stops alone has no lengths)
+            for (k, (&n, &s)) in run.nodes.iter().zip(&run.node_s).enumerate() {
+                let Some(station) = net.station_of(n) else { continue };
+                let stop = run.stop_idx.iter().position(|&i| i as usize == k).filter(|&j| !run.passes(j)).map(|j| run.stop_s[j]);
+                let s = stop.or_else(|| run.revisits.iter().find(|v| v.idx as usize == k).map(|v| v.s)).unwrap_or(s);
+                let track = |i: usize| run.segs.get(i).map(|x| net.d_track(x.edge()).0 as f64);
+                let (came, goes) = (k.checked_sub(1).and_then(track), track(k));
+                let Some(any) = came.or(goes) else { continue };
+                out.extend([s, station.0 as f64, n as f64, came.unwrap_or(any), goes.unwrap_or(any)]);
+                out[at] += 1.0;
+            }
+        }
+        out
+    }
+    /// T-7791: the slots an exact line's departures run in: first whether its trains can have times of their own there
+    /// (`timing::timed_together`: another departure can then change them), then `[local second it starts at, slot]` through
+    /// the day, in no order.
+    pub fn exact_slots(&self, line: u32) -> Vec<f64> {
+        let (net, svc) = (&self.w.net, &self.w.svc);
+        let Some(lat) = svc.lattice(net, line as usize).filter(|lat| lat.daily.is_some()) else { return vec![] };
+        let starts = PERIOD_HOURS.iter().flat_map(|&(from, _)| {
+            let sec = (from * 3600.0 - lat.lead).rem_euclid(86400.0).ceil() as u32 % 86400;
+            [sec as f64, crate::track::daily::DailySchedule::slot_of(sec, lat.lead, &lat.period_slot) as f64]
+        });
+        std::iter::once(crate::track::timing::timed_together(svc, line) as u8 as f64).chain(starts).collect()
     }
     /// T-6480: samples `k0..=k1` (clamped to the run's) with their sideways distances, then the bend points of
     /// intervals touching them (`b0..b1`, `b0 = k0.saturating_sub(1)`, `b1 = (k1 + 1).min(n)`). Layout:
@@ -210,18 +256,18 @@ impl TrackApi {
     /// it leaves (its trip's `draw` plus its profile's `dep` there), sorted by time. A run's last
     /// stop is never a departure; a stop the run passes twice is two.
     pub fn station_departures(&self, line: u32, node: u32, t0: f64, t1: f64) -> Vec<f64> {
-        let (net, svc) = (&self.w.net, &self.w.svc);
         let Some(ls) = self.svc_line(line) else { return vec![] };
+        let trips = self.schedule_trips(line as usize, t0, t1);
         let mut out: Vec<(f64, u8, usize)> = vec![];
         // the one place this reads a trip's timetable: its own (T-3346 stage 2)
         let prof = |t: &crate::track::service::Trip| ls.prof_of(t.run as usize, t.level as usize, t.var);
         if let Some(plan) = ls.bus.as_ref() {
             let n = plan.stops.len();
-            for t in svc.line_trips(net, line as usize, t0, t1) {
+            for t in trips {
                 let p = prof(&t);
                 for k in 0..n.saturating_sub(1) {
                     let idx = if t.run == 0 { k } else { n - 1 - k };
-                    if plan.stops[idx].id != node {
+                    if plan.stops[idx].id != node || ls.runs[t.run as usize].passes(k) {
                         continue;
                     }
                     let at = t.draw + p.dep.get(k).copied().unwrap_or(0.0);
@@ -231,7 +277,7 @@ impl TrackApi {
                 }
             }
         } else {
-            for t in svc.line_trips(net, line as usize, t0, t1) {
+            for t in trips {
                 let p = prof(&t);
                 let n = ls.runs[t.run as usize].stop_idx.len();
                 for k in 0..n.saturating_sub(1) {
@@ -251,31 +297,32 @@ impl TrackApi {
     }
     /// T-3780: station or complex departures board across all running lines (rail, tram, bus, ferry)
     /// stopping at any node in `nodes` in `[t0, t1)`, game seconds.
-    /// Flat: `[axis, (at, parent_line, run, stop_k, dir, node, trip_dep)...]`, sorted by `(at, parent_line, run)`.
+    /// Flat: `[axis, (at, parent_line, run, stop_k, dir, node, trip_dep, pattern_dep)...]`, sorted by `(at, parent_line, run)`.
     pub fn station_timetable(&self, nodes: &[u32], t0: f64, t1: f64) -> Vec<f64> {
-        let mut rows: Vec<(f64, u32, u8, usize, f64, u32, f64)> = vec![];
-        self.for_station_departures(nodes, t0, t1, true, |at, parent, run, k, theta, node, dep, _| {
-            rows.push((at, parent, run, k, theta, node, dep));
+        let mut rows: Vec<(f64, u32, u8, usize, f64, u32, [f64; 2])> = vec![];
+        self.for_station_departures(nodes, t0, t1, true, |at, parent, run, k, theta, node, deps, _| {
+            rows.push((at, parent, run, k, theta, node, deps));
         });
         let axis = departures_axis(&self.w.net, nodes, &rows);
         rows.sort_by(|a, b| a.0.total_cmp(&b.0).then(a.1.cmp(&b.1)).then(a.2.cmp(&b.2)));
-        let mut out = Vec::with_capacity(1 + rows.len() * 7);
+        let mut out = Vec::with_capacity(1 + rows.len() * 8);
         out.push(axis);
-        for (at, parent, run, k, theta, node, dep) in rows {
-            out.extend([at, parent as f64, run as f64, k as f64, dir_against(theta, axis) as f64, node as f64, dep]);
+        for (at, parent, run, k, theta, node, [dep, pattern]) in rows {
+            out.extend([at, parent as f64, run as f64, k as f64, dir_against(theta, axis) as f64, node as f64, dep, pattern]);
         }
         out
     }
-    /// T-3780: scheduled departure counts by mode `[train, hsr, tram, bus, ferry]` at `nodes` in `[t0, t1)`.
+    /// T-3780: scheduled departure counts at `nodes` in `[t0, t1)`: one place per `TrainType` (boats among them), then
+    /// one for buses.
     pub fn station_departure_counts(&self, nodes: &[u32], t0: f64, t1: f64) -> Vec<f64> {
-        let mut counts = [0.0f64; 5];
-        self.for_station_departures(nodes, t0, t1, false, |_, _, _, _, _, _, _, mode| {
-            counts[mode] += 1.0;
+        let mut counts = [0.0f64; TrainType::ALL.len() + 1];
+        self.for_station_departures(nodes, t0, t1, false, |_, _, _, _, _, _, _, slot| {
+            counts[slot] += 1.0;
         });
         counts.to_vec()
     }
     /// The junction inspector (T-031): a junction's edge ends and the moves running lines make
-    /// through it. Flat: `[ports, then per port: edge, end (0 a, 1 b), dx, dy (unit vector from the
+    /// through it, a move per way through and per junction wait its lines own (or own none of). Flat:`[ports, then per port: edge, end (0 a, 1 b), dx, dy (unit vector from the
     /// node to the track 1 km out, or its far end), moves, then per move: in port, out port, trains an hour x3
     /// (high, medium, low), delay per train s x3, utilisation x3, line count, lines..., crossing
     /// count, indices of the moves it crosses...]`. Delay and utilisation are the conflict
@@ -299,8 +346,12 @@ impl TrackApi {
             out.extend([e as f64, end as f64, (x - nx) / d, (y - ny) / d]);
         }
         out[0] = ports.len() as f64;
-        // moves: (in port, out port) -> line directions through it
-        let mut moves: Vec<((usize, usize), Vec<(u32, u8)>)> = vec![];
+        let cap = &svc.cap;
+        let waits: Vec<usize> = (0..cap.res.len())
+            .filter(|&r| cap.res[r].kind == crate::track::capacity::ResKind::Junction && cap.res[r].node == node)
+            .collect();
+        // moves: (in port, out port, wait) -> line directions through it
+        let mut moves: Vec<((usize, usize, Option<usize>), Vec<(u32, u8)>)> = vec![];
         for (l, ls) in svc.lines.iter().enumerate() {
             if !self.svc_live(l as u32, ls) || !ls.running {
                 continue;
@@ -314,22 +365,17 @@ impl TrackApi {
                     let pin = (crate::track::net::path_edge(p), if crate::track::net::path_dir(p) == 0 { 1 } else { 0 });
                     let pout = (crate::track::net::path_edge(q), if crate::track::net::path_dir(q) == 0 { 0 } else { 1 });
                     let (Some(i), Some(o)) = (ports.iter().position(|&x| x == pin), ports.iter().position(|&x| x == pout)) else { continue };
-                    match moves.iter_mut().find(|m| m.0 == (i, o)) {
-                        Some(m) => m.1.push((l as u32, r as u8)),
-                        None => moves.push(((i, o), vec![(l as u32, r as u8)])),
+                    let user = (l as u32, r as u8);
+                    let wait = waits.iter().copied().find(|&w| cap.users_of(w).iter().any(|u| u.owner && (u.line, u.run) == user));
+                    match moves.iter_mut().find(|m| m.0 == (i, o, wait)) {
+                        Some(m) => m.1.push(user),
+                        None => moves.push(((i, o, wait), vec![user])),
                     }
                 }
             }
         }
-        // each move's conflict resource: the junction resource it owns
-        let cap = &svc.cap;
-        let res_of = |m: &Vec<(u32, u8)>| {
-            (0..cap.res.len()).find(|&r| {
-                cap.res[r].kind == crate::track::capacity::ResKind::Junction && cap.res[r].node == node && cap.users_of(r).iter().any(|u| u.owner && m.contains(&(u.line, u.run)))
-            })
-        };
         out.push(moves.len() as f64);
-        for (k, ((i, o), users)) in moves.iter().enumerate() {
+        for (k, &((i, o, r), ref users)) in moves.iter().enumerate() {
             let mut tph = [0.0f64; ROWS];
             let mut lines: Vec<u32> = vec![];
             for &(l, _) in users {
@@ -340,8 +386,7 @@ impl TrackApi {
                     lines.push(l);
                 }
             }
-            let r = res_of(users);
-            out.extend([*i as f64, *o as f64]);
+            out.extend([i as f64, o as f64]);
             out.extend(tph);
             out.extend(r.map_or([0.0; ROWS], |r| slots_to_rows(cap.delay[r])));
             out.extend(r.map_or([0.0; ROWS], |r| slots_to_rows(cap.rho[r])));
@@ -359,18 +404,14 @@ impl TrackApi {
         out
     }
 
-    /// Where a line loses time to capacity at a demand level (T-031): per resource it waits at,
-    /// largest first, `[kind (ResKind as u8), node (or -1), x, y, delay per round trip s]`; delay
-    /// counts each of its directions that waits there. Behind slower trains (kind 11, T-1924) the
-    /// second number is the slower line it follows (or -1), and the delay its one direction's loss
-    /// on that stretch.
-    pub fn line_delays(&self, line: u32, level: usize) -> Vec<f64> {
-        self.line_delays_at(line, self.w.net.row_slot(line as usize, level.min(ROWS - 1)))
-    }
-    /// T-3542: `line_delays` in demand period `period` (0-4), at the slot serving it.
+    /// Where a line loses time to capacity in demand period `period` (0-4, T-3542), at the slot serving it (T-031).
     pub fn line_delays_in(&self, line: u32, period: usize) -> Vec<f64> {
         self.line_delays_at(line, self.w.net.period_slot()[period.min(4)])
     }
+    /// Per resource the line waits at at slot `lev`, largest first,
+    /// `[kind (ResKind as u8), node (or -1), x, y, delay per round trip s]`; delay counts each of its directions that
+    /// waits there. Behind slower trains (kind 11, T-1924) the second number is the slower line it follows (or -1),
+    /// and the delay its one direction's loss on that stretch.
     fn line_delays_at(&self, line: u32, lev: usize) -> Vec<f64> {
         let (net, cap) = (&self.w.net, &self.w.svc.cap);
         let mut v: Vec<(usize, f64)> = vec![];
@@ -504,10 +545,10 @@ impl TrackApi {
         let (net, cap) = (&self.w.net, &self.w.svc.cap);
         let l = line as usize;
         let mut out = vec![0.0; HELD_STRIDE * rows.len()];
-        let most = cap.line_limits(net)[l];
+        let most = self.w.with_max_tph(l, cap.line_limits(net)[l]);
         // the lone case only differs for a line with one train or none
         let lone = self.w.lone_level(l);
-        let paired = if lone { cap.line_limits_lone(net, false)[l] } else { most };
+        let paired = if lone { self.w.with_max_tph(l, cap.line_limits_lone(net, false)[l]) } else { most };
         self.row_limits(l, WEEKDAYS, rows, &most, &paired, &mut out);
         let worst = cap.bottlenecks(net.line_count());
         for (row, (_, slots)) in rows.iter().enumerate() {
@@ -541,16 +582,17 @@ impl TrackApi {
     }
 
     /// Writes the limit (the shortest headway the row's box takes, infinite on full track) and cap in whole trains of
-    /// each row (`Network::row_slots`) into `out`. A row over several slots takes the tightest.
+    /// each row (`Network::row_slots`) into `out`. A row over several slots takes the tightest. Kind -1: no track, but the
+    /// gap the line's type keeps (`LineSvc::max_tph`).
     fn row_limits(&self, l: usize, day: usize, rows: &[(usize, Vec<usize>)], most: &[(f64, u32); SLOTS], paired: &[(f64, u32); SLOTS], out: &mut [f64]) {
         let limit_s = TrackWorld::limit_s;
         let caps = self.w.count_caps(l, day, rows, most, paired);
         for (row, (_, slots)) in rows.iter().enumerate() {
             let base = row * HELD_STRIDE;
-            out[base + HELD_CAP] = caps[row].map_or(0, |(n, _)| n) as f64;
-            if let Some(s) = slots.iter().copied().filter(|&s| most[s].1 != u32::MAX).max_by(|&a, &b| limit_s(most[a].0).total_cmp(&limit_s(most[b].0))) {
+            out[base + HELD_CAP] = caps[row].unwrap_or(0) as f64;
+            if let Some(s) = slots.iter().copied().filter(|&s| most[s].0.is_finite()).max_by(|&a, &b| limit_s(most[a].0).total_cmp(&limit_s(most[b].0))) {
                 let (tph, r) = most[s];
-                let (kind, node, x, y) = self.limit_place(r);
+                let (kind, node, x, y) = if r == u32::MAX { (-1.0, -1.0, 0.0, 0.0) } else { self.limit_place(r) };
                 let box_s = match crate::track::world::shown_headway(limit_s(tph), self.w.net.line_tph_on(l, day, s) > 0.0) { 0 => f64::INFINITY, h => h as f64 };
                 out[base + HELD_LIMIT..base + HELD_CAP].copy_from_slice(&[box_s, kind, node, x, y]);
             }
@@ -726,6 +768,17 @@ impl TrackApi {
 }
 
 impl TrackApi {
+    /// `line_delays_in` at a demand level.
+    #[cfg(test)]
+    pub fn line_delays(&self, line: u32, level: usize) -> Vec<f64> {
+        self.line_delays_at(line, self.w.net.row_slot(line as usize, level.min(ROWS - 1)))
+    }
+
+    // The board and chart must name the same editable departures, even in past hours.
+    fn schedule_trips(&self, l: usize, t0: f64, t1: f64) -> Vec<crate::track::service::Trip> {
+        self.w.svc.line_trips_stored(&self.w.net, l, None, t0, t1)
+    }
+
     /// Rail-aware sampler over `[s_lo, s_hi]` of `(line, run)`, building each entry's lead-moved rail(s) once.
     pub(super) fn run_sampler(&self, line: u32, run: usize, s_lo: f64, s_hi: f64) -> RunSampler<'_> {
         let net = &self.w.net;
@@ -757,13 +810,14 @@ impl TrackApi {
     }
     fn push_phases(&self, line: usize, out: &mut Vec<f32>) {
         let Some(l) = self.svc_geom(line as u32) else { return };
+        let mut push = |r: usize, p| out.extend(l.drawn_phases(r, p).iter().flat_map(|p| [p.t as f32, p.s as f32, p.v as f32, p.a as f32]));
         for r in 0..2 {
             for k in 0..SLOTS {
-                out.extend(l.runs[r].prof[k].phases.iter().flat_map(|p| [p.t as f32, p.s as f32, p.v as f32, p.a as f32]));
+                push(r, &l.runs[r].prof[k]);
                 // T-3346 stage 2: its variants after it, as `profile_meta` counts them
                 if self.w.net.slot_worked(k) {
                     for x in l.runs[r].vars[k].iter() {
-                        out.extend(x.prof.phases.iter().flat_map(|p| [p.t as f32, p.s as f32, p.v as f32, p.a as f32]));
+                        push(r, &x.prof);
                     }
                 }
             }
@@ -894,21 +948,16 @@ const LINE_TRIP_STRIDE: u32 = 9;
 
 /// T-4597/T-4915: who moved trip `t`, as `line_trips` gives it: 0 nobody, 1 the player (`MoveKind::Own`), 2 with a train timed to it
 /// (`With`), 3 the 90 s gap (`Gap`), 4 auto-space (`Auto`), plus for a gap move the other line's parent id and its departure time
-/// at the shared stop (game seconds of day; NaN for none). The move is the one `moves::secs` took for it, from the moves of
-/// the pattern it ran (the era's it left in, else the line's now): of its run, the nearest its key within half its headway.
+/// at the shared stop (game seconds of day; NaN for none). The move is the one `moves::secs` took for it, from the
+/// line's moves now: of its run, the nearest its key within half its headway.
 fn moved_info(svc: &crate::track::service::Service, net: &Network, t: &crate::track::service::Trip) -> (u8, f64, f64) {
     use crate::track::moves::{self, MoveKind};
     if t.moved == 0.0 {
         return (0, f64::NAN, f64::NAN);
     }
     let l = t.line as usize;
-    let (mv, lat) = match svc.eras_of(l).iter().find(|e| t.dep < e.until) {
-        Some(e) => (e.moves.clone(), e.lat.clone()),
-        None => match svc.lattice(net, l) {
-            Some(lat) => (svc.moves_of(l), lat),
-            None => return (0, f64::NAN, f64::NAN),
-        },
-    };
+    let Some(lat) = svc.lattice(net, l) else { return (0, f64::NAN, f64::NAN) };
+    let mv = svc.moves_of(l);
     let k = moves::key_of(t.dep, lat.shift + lat.lead);
     mv.iter()
         .filter(|m| m.run == t.run && m.row as usize == lat.row_at(t.dep) && moves::apart(m.at, k) < 0.5 * t.hw)
@@ -965,9 +1014,10 @@ impl TrackWorld {
         self.net.line_ok(id) && self.net.line_broken[id as usize]
     }
 
-    /// A broken line runs nothing; while an answered edit owes its service, the stored one is from before the break.
+    /// Stored service can predate a removal, a break or a cut to fewer than two stops. Buses store stops separately.
     pub(super) fn svc_any(&self, l: u32) -> Option<&crate::track::service::LineSvc> {
-        (!self.line_broken(l)).then(|| self.svc.lines.get(l as usize)).flatten()
+        (self.net.line_ok(l) && !self.net.line_broken[l as usize] && (self.net.is_bus(l) || self.net.line_stops(l).len() >= 2))
+            .then(|| self.svc.lines.get(l as usize)).flatten()
     }
 
     /// Phase counts and phase data must describe the same service even before an answered edit settles.
@@ -1016,7 +1066,7 @@ impl TrackApi {
         t0: f64,
         t1: f64,
         need_bearing: bool,
-        mut f: impl FnMut(f64, u32, u8, usize, f64, u32, f64, usize),
+        mut f: impl FnMut(f64, u32, u8, usize, f64, u32, [f64; 2], usize),
     ) {
         if nodes.is_empty() {
             return;
@@ -1029,7 +1079,7 @@ impl TrackApi {
             for r in 0..ls.live_runs() {
                 if let Some(plan) = ls.bus.as_ref() {
                     let n = plan.stops.len();
-                    for k in 0..n.saturating_sub(1) {
+                    for k in (0..n.saturating_sub(1)).filter(|&k| !ls.runs[r].passes(k)) {
                         let idx = if r == 0 { k } else { n - 1 - k };
                         let Some(nd) = plan.stops[idx].station.filter(|nd| nodes.contains(nd)) else { continue };
                         let theta = if !need_bearing {
@@ -1089,7 +1139,7 @@ impl TrackApi {
             if stops.is_empty() {
                 continue;
             }
-            let mode = line_mode(net, ls, l);
+            let slot = count_slot(net, ls, l);
             for t in svc.line_trips(net, l as usize, t0, t1) {
                 let p = ls.prof_of(t.run as usize, t.level as usize, t.var);
                 for &(r, k, nd, theta) in &stops {
@@ -1098,7 +1148,7 @@ impl TrackApi {
                     }
                     let at = t.draw + p.dep.get(k).copied().unwrap_or(0.0);
                     if at >= t0 && at < t1 {
-                        f(at, l, t.run, k, theta, nd, t.draw, mode);
+                        f(at, l, t.run, k, theta, nd, [t.draw, t.dep], slot);
                     }
                 }
             }
@@ -1110,7 +1160,7 @@ impl TrackApi {
 /// bearings (handles ferry ports whose `node_heading` is 0 and curved/stub terminal approaches),
 /// falling back to `nodes[0]`'s departure bearing on an exact perpendicular tie and to `station_axis`
 /// when there are no departures.
-fn departures_axis(net: &Network, nodes: &[u32], rows: &[(f64, u32, u8, usize, f64, u32, f64)]) -> f64 {
+fn departures_axis(net: &Network, nodes: &[u32], rows: &[(f64, u32, u8, usize, f64, u32, [f64; 2])]) -> f64 {
     let mut c = 0.0;
     let mut s = 0.0;
     for &(_, _, _, _, theta, _, _) in rows {
@@ -1176,18 +1226,12 @@ fn dir_against(theta: f64, axis: f64) -> u8 {
     }
 }
 
-/// Mode index matching app `modeOf(st)`: 0 train, 1 hsr, 2 tram, 3 bus, 4 ferry.
-fn line_mode(net: &Network, ls: &crate::track::service::LineSvc, parent: u32) -> usize {
-    if ls.ferry {
-        4
-    } else if ls.is_bus() {
-        3
-    } else if net.line_tram(parent) {
-        2
-    } else if net.line_fast.get(parent as usize).copied().unwrap_or(false) {
-        1
+/// A line's place in `station_departure_counts`.
+fn count_slot(net: &Network, ls: &crate::track::service::LineSvc, parent: u32) -> usize {
+    if ls.is_bus() && !ls.ferry {
+        TrainType::ALL.len()
     } else {
-        0
+        net.line_type(parent) as usize
     }
 }
 
@@ -1235,9 +1279,9 @@ mod station_timetable_tests {
         let ns: Vec<u32> = ns.iter().enumerate().map(|(i, &n)| tool_station(&mut a, n, 200, &format!("NS{i}"))).collect();
 
         let l_ew = a.new_line_id();
-        assert_eq!(a.set_line_with_trains(l_ew, &ew, 2, 2, 1, 30.0, 120.0, 0, 0, "EW".into()), 0, "{}", a.issues());
+        assert_eq!(a.set_line_with_trains(l_ew, &ew, 2, 2, 1, 0, 0, "EW".into()), 0, "{}", a.issues());
         let l_ns = a.new_line_id();
-        assert_eq!(a.set_line_with_trains(l_ns, &ns, 2, 2, 1, 30.0, 120.0, 0, 0, "NS".into()), 0, "{}", a.issues());
+        assert_eq!(a.set_line_with_trains(l_ns, &ns, 2, 2, 1, 0, 0, "NS".into()), 0, "{}", a.issues());
         assert_eq!(a.construct_all(), 0, "{}", a.issues());
 
         let t0 = 4.0 * 3600.0;
@@ -1246,30 +1290,30 @@ mod station_timetable_tests {
         // Single middle station EW1: both directions present, totals == board rows
         let tt_mid = a.station_timetable(&[ew[1]], t0, t1);
         let cnt_mid = a.station_departure_counts(&[ew[1]], t0, t1);
-        let n_mid = (tt_mid.len() - 1) / 7;
+        let n_mid = (tt_mid.len() - 1) / 8;
         assert!(n_mid > 0);
-        assert_eq!(cnt_mid[0] as usize, n_mid);
-        assert_eq!(cnt_mid[1] + cnt_mid[2] + cnt_mid[3] + cnt_mid[4], 0.0);
-        let dirs: std::collections::HashSet<u8> = (0..n_mid).map(|i| tt_mid[1 + i * 7 + 4] as u8).collect();
+        assert_eq!(cnt_mid[TrainType::Train as usize] as usize, n_mid);
+        assert_eq!(cnt_mid.iter().sum::<f64>() as usize, n_mid);
+        let dirs: std::collections::HashSet<u8> = (0..n_mid).map(|i| tt_mid[1 + i * 8 + 4] as u8).collect();
         assert_eq!(dirs.len(), 2, "middle station should have both directions");
 
         // Terminus EW0: only 1 direction
         let tt_end = a.station_timetable(&[ew[0]], t0, t1);
-        let n_end = (tt_end.len() - 1) / 7;
+        let n_end = (tt_end.len() - 1) / 8;
         assert!(n_end > 0);
-        let end_dirs: std::collections::HashSet<u8> = (0..n_end).map(|i| tt_end[1 + i * 7 + 4] as u8).collect();
+        let end_dirs: std::collections::HashSet<u8> = (0..n_end).map(|i| tt_end[1 + i * 8 + 4] as u8).collect();
         assert_eq!(end_dirs.len(), 1, "terminus should have only 1 direction");
 
         // Complex [EW1, NS1]: exact perpendicular equal-platform tie falls back to nodes[0] (east-west, axis ~ 0)
         let tt_cx = a.station_timetable(&[ew[1], ns[1]], t0, t1);
         let cnt_cx = a.station_departure_counts(&[ew[1], ns[1]], t0, t1);
-        let n_cx = (tt_cx.len() - 1) / 7;
-        assert_eq!(cnt_cx[0] as usize, n_cx);
+        let n_cx = (tt_cx.len() - 1) / 8;
+        assert_eq!(cnt_cx[TrainType::Train as usize] as usize, n_cx);
         assert!(tt_cx[0].abs() < 0.1 || (tt_cx[0] - std::f64::consts::TAU).abs() < 0.1, "tie-break uses nodes[0] EW axis, got {}", tt_cx[0]);
         // Perpendicular NS line's opposite runs must still land in opposite columns (0 and 1)
         let ns_dirs: std::collections::HashSet<u8> = (0..n_cx)
-            .filter(|&i| tt_cx[1 + i * 7 + 1] as u32 == l_ns)
-            .map(|i| tt_cx[1 + i * 7 + 4] as u8)
+            .filter(|&i| tt_cx[1 + i * 8 + 1] as u32 == l_ns)
+            .map(|i| tt_cx[1 + i * 8 + 4] as u8)
             .collect();
         assert_eq!(ns_dirs.len(), 2, "perpendicular line's opposite runs must land in opposite columns");
     }
@@ -1285,17 +1329,17 @@ mod station_timetable_tests {
         assert_eq!(a.construct_all(), 0, "{}", a.issues());
 
         let bus = a.new_line_id();
-        assert_eq!(a.set_bus_line(bus, &[0.0, 0.0, 1.0, 2000.0, 0.0, 1.0], 480, 600, 1200, 30.0, 120.0, 0, "Bus1".into()), 0, "{}", a.issues());
+        assert_eq!(a.set_bus_line(bus, &[0.0, 0.0, 1.0, 2000.0, 0.0, 1.0], 480, 600, 1200, 0, "Bus1".into()), 0, "{}", a.issues());
         assert_eq!(a.construct_all(), 0, "{}", a.issues());
 
         let t0 = 4.0 * 3600.0;
         let t1 = t0 + 86400.0;
         let tt = a.station_timetable(&[s0], t0, t1);
         let cnt = a.station_departure_counts(&[s0], t0, t1);
-        let n = (tt.len() - 1) / 7;
+        let n = (tt.len() - 1) / 8;
         assert!(n > 0, "bus line at station A should have departures");
-        assert_eq!(cnt[3] as usize, n, "bus count should match timetable rows");
-        assert_eq!(cnt[0] + cnt[1] + cnt[2] + cnt[4], 0.0);
+        assert_eq!(cnt[TrainType::ALL.len()] as usize, n, "bus count should match timetable rows");
+        assert_eq!(cnt.iter().sum::<f64>() as usize, n);
 
         // T-4245: line's own departures board works for bus station stops and street stops
         let deps_s0 = a.station_departures(bus, s0, t0, t1);
@@ -1308,6 +1352,13 @@ mod station_timetable_tests {
         let mid_runs: std::collections::HashSet<u8> = deps_mid.chunks_exact(3).map(|c| c[0] as u8).collect();
         assert_eq!(mid_runs, std::collections::HashSet::from([0, 1]), "intermediate bus street stop should depart both ways");
         assert!(!a.line_trips(bus, t0, t1).is_empty(), "bus line_trips should return trips");
+
+        // The question before the station goes names the line, which stops on the street there after.
+        assert_eq!(a.removal_report(&[], &[], &[], &[s0], 0), [0.0, bus as f64, 1.0, 0.0, 0.0, 1.0, s0 as f64]);
+        assert_eq!(a.delete_pieces(&[], &[s0]), 0, "{}", a.issues());
+        a.settle_owed();
+        assert!(a.line_stops(bus)[0] >= crate::track::bus::STOP_ID_BASE && !a.line_broken(bus));
+        assert_eq!(a.bus_stops(bus)[1..3], [0.0, 0.0]);
     }
 
     #[test]
@@ -1324,14 +1375,14 @@ mod station_timetable_tests {
 
         let ferry = a.new_line_id();
         let route = [0.0, 0.0, K_PORT as f64, 3.0, 0.0, 2000.0, K_PORT as f64, 3.0];
-        assert_eq!(a.set_ferry_line(ferry, &[p0, p1], &route, 1200, 1200, 1200, 10.0, 300.0, 0x1f77b4, "F1".into()), 0, "{}", a.issues());
+        assert_eq!(a.set_ferry_line(ferry, &[p0, p1], &route, 1200, 1200, 1200, 0x1f77b4, "F1".into()), 0, "{}", a.issues());
         assert_eq!(a.construct_all(), 0, "{}", a.issues());
 
         let t0 = 4.0 * 3600.0;
         let t1 = t0 + 86400.0;
         let tt_port = a.station_timetable(&[p0], t0, t1);
         let deps_port = a.station_departures(ferry, p0, t0, t1);
-        assert_eq!(deps_port.len() / 3, (tt_port.len() - 1) / 7, "ferry station_departures should match station_timetable");
+        assert_eq!(deps_port.len() / 3, (tt_port.len() - 1) / 8, "ferry station_departures should match station_timetable");
         assert!(!a.line_trips(ferry, t0, t1).is_empty(), "ferry line_trips should return trips");
         let ax_port = tt_port[0];
         assert!(
@@ -1348,7 +1399,7 @@ mod station_timetable_tests {
         let n_start = tool_station(&mut a, n_start, 100, "TramTerm");
         let n_end = tool_station(&mut a, n_end, 100, "TramSouth");
         let tram = a.new_line_id();
-        assert_eq!(a.set_line_with_trains(tram, &[n_start, n_end], 2, 2, 1, 15.0, 120.0, 1, 0, "T1".into()), 0, "{}", a.issues());
+        assert_eq!(a.set_line_with_trains(tram, &[n_start, n_end], 2, 2, 1, 1, 0, "T1".into()), 0, "{}", a.issues());
         assert_eq!(a.construct_all(), 0, "{}", a.issues());
 
         // Complex [p0, n_start]: ferry goes north (dir 0 = Northbound), tram departs SSW (dir 1 = Southbound).
@@ -1358,14 +1409,14 @@ mod station_timetable_tests {
             ax_cx >= std::f64::consts::FRAC_PI_4 && ax_cx < 3.0 * std::f64::consts::FRAC_PI_4,
             "complex of north ferry + SSW tram should infer north-south axis, got {ax_cx}"
         );
-        let n_cx = (tt_cx.len() - 1) / 7;
+        let n_cx = (tt_cx.len() - 1) / 8;
         let ferry_dirs: std::collections::HashSet<u8> = (0..n_cx)
-            .filter(|&i| tt_cx[1 + i * 7 + 1] as u32 == ferry)
-            .map(|i| tt_cx[1 + i * 7 + 4] as u8)
+            .filter(|&i| tt_cx[1 + i * 8 + 1] as u32 == ferry)
+            .map(|i| tt_cx[1 + i * 8 + 4] as u8)
             .collect();
         let tram_dirs: std::collections::HashSet<u8> = (0..n_cx)
-            .filter(|&i| tt_cx[1 + i * 7 + 1] as u32 == tram)
-            .map(|i| tt_cx[1 + i * 7 + 4] as u8)
+            .filter(|&i| tt_cx[1 + i * 8 + 1] as u32 == tram)
+            .map(|i| tt_cx[1 + i * 8 + 4] as u8)
             .collect();
         assert_eq!(ferry_dirs, [0].into_iter().collect(), "northbound ferry should be in dir 0 (Northbound)");
         assert_eq!(tram_dirs, [1].into_iter().collect(), "SSW-bound tram should be in dir 1 (Southbound)");

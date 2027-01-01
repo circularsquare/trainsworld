@@ -1,5 +1,6 @@
 // Save encoding, memory-pressure retries, slot thumbnails, save opening, new game, and
 // import/export whole-game handlers extracted from workers/clock.worker.ts (T-5109).
+import { knownPurchases } from "../game/shop";
 import { TrackApi } from "../wasm/track/sim";
 import { anchor, anchorGrid, makeAnchor, setAnchor, toLocal } from "../map/geo";
 import { CITIES, cityWithin, isCity, WORLD_ID } from "../game/cities";
@@ -8,35 +9,50 @@ import { activeBuilds, inactiveAt, inactiveCities, isActive } from "../game/inac
 import { hexOf } from "../game/palette";
 import { loanFromSave, loanToSave } from "../game/loan";
 import { shapesFrom } from "../game/lineShape";
+import { busesOppositeOf } from "../game/runningSide";
 import { SHADES } from "../game/shadeTable";
 import { shiftAt } from "../game/localTime";
 import { canvasReadsTrue } from "../map/canvasRead";
 import { saveNetKey } from "./demandCache";
-import { LEGACY_SAVE_CITY as city, FLEET_FIELDS, cleanLineage, currentZones, decodeSave, encodeSave, savedBorders, encodeSaveParts, isThisWorld, isRetiredTrackFormat, isOldTrackModel, newGameId, SAVE_NEWER, isMercTrack, SAVE_FORMAT, START_CASH, NEW_LINE_CARS, START_CLOCK, listSlots, NO_CITIES, newGameName, WHOLE_PANEL, type NewGameSpec, type SlotSummary, type SaveHeader, cleanNewHeadways } from "./saveFile";
+import { LEGACY_SAVE_CITY as city, FLEET_FIELDS, cleanLineage, currentZones, earnedOf, decodeSave, encodeSave, savedBorders, encodeSaveParts, isOldTrackModel, newGameId, isMercTrack, SAVE_FORMAT, START_CASH, NEW_LINE_CARS, START_CLOCK, NO_CITIES, newGameHeader, WHOLE_PANEL, type NewGameSpec, type RealNames, type RealPart, type SlotSummary, type SaveHeader, cleanDrawings, cleanNewHeadways } from "./saveFile";
 import type { ToClock } from "./protocol";
 import { isMemoryFailure } from "../game/loadText";
 import { intoNewSlot, newClipBox, NO_MEMORY_TO_SAVE, saves } from "./slots";
 import { countedSymbols, savedLineRecords } from "./clockEdits";
+import { forgetBoarding, scheduleBoarding } from "./clockDemand";
 import { goneLineFares, loadFares, startFares, tidyStationFares } from "./clockFares";
 import { settleOwedNow } from "./clockFollowUp";
 import { forgetTrackGround, openNetwork } from "./clockGround";
 import { openInactive, putInactive } from "./clockInactive";
 import { drawnEdge, drawnLine, game, mainState, restart } from "./clockMain";
 import { gameNow, lineDays, loadLineDays, rounded, savedLineDays, settle, todayState, unsettleAfter } from "./clockMoney";
-import { clearLedgers, ledgerDays, ledgerHours, loadLedgers, savedRegions } from "./ledgerStore";
-import { afterRebuild, isPanic, kept, loadedLineIds, MODEL_RESTORED, openFailReason, panicNow, panicState, panicWhy, recover, SAVE_PANIC } from "./clockPanic";
+import { ledgerDays, ledgerHours, loadLedgers, savedRegions } from "./ledgerStore";
+import { afterRebuild, isPanic, kept, savedLines, MODEL_RESTORED, openFailReason, panicState, panicWhy, recover, SAVE_PANIC } from "./clockPanic";
+import { ranAtSave } from "./ranAtSave";
+import { checkOpens, openReal, type ReadSave } from "./realJoin";
 import { copyOf, cs, dayPinned, dayShift, heldCharges, ledgerDay, lineage, mode, packLngLat, putLineage, send, setMode, setStartZone, startZone, withModded } from "./clockState";
 import { EDGE_INFO_STRIDE, LINE_COL, LINE_INFO_STRIDE, NODE_COL, NODE_INFO_STRIDE } from "./infoRows";
 import { runningRelease } from "../game/release";
 import { LEGACY_04_LEVEL } from "./cloud";
 
+function savedAwards() {
+  return {
+    stars: Object.fromEntries(cs.stars), goals: Object.fromEntries(cs.goals),
+    ...(cs.achievements ? { achievements: Object.fromEntries(cs.achievements) } : {}),
+  };
+}
+
 /** `m`: the network and counts kept after the last edit, for a model that has stopped (a download still works) */
 function header(m: typeof kept = null): SaveHeader {
   const a = cs.api!;
   const counts = m?.fleets ?? a.fleets();
+  const { lineIds, running } = m ?? savedLines(a);
   const fleets: Partial<SaveHeader> = {}, inactive = savedInactive();
   FLEET_FIELDS.forEach((key, i) => { if (counts[i]) fleets[key] = counts[i]; });
-  return { game: "anitabuilder", format: SAVE_FORMAT, level: TrackApi.save_level(), release: runningRelease(), city, region: WORLD_ID, cities: CITIES.map(c => c.id), clock: cs.clk.t,cash: m?.cash ?? a.cash(), ...loanToSave(cs.loan), ...fleets, ledger: ledgerDays().map(rounded), hours: ledgerHours().map(rounded), regions: savedRegions(rounded), stars: Object.fromEntries(cs.stars), goals: Object.fromEntries(cs.goals), ...savedLineRecords(m ? m.lineIds : loadedLineIds(a), cs.fares, lineDays.size ? savedLineDays(true) : undefined, cs.lineNotes, m ? null : a), ...(cs.diagramCities.length ? { schematic: [...cs.diagramCities] } : {}), mode, start: startZone, ...(dayPinned ? { dayShift } : {}), opened: cs.opened && [...cs.opened], ...(cs.demandFine ? { demandFine: cs.demandFine } : {}), ...(cs.demandBuilt?.length ? { demandBuilt: cs.demandBuilt } : {}), ...(cs.demandCosts && Object.keys(cs.demandCosts).length ? { demandCosts: cs.demandCosts } : {}), newCars: cs.newLineCars, ...(Object.keys(cs.newLineHeadway).length ? { newHeadway: cs.newLineHeadway } : {}), ...(cs.newLineWeekendShare !== null ? { newWeekendShare: cs.newLineWeekendShare } : {}), ...(cs.guide ? { guide: cs.guide } : {}), ...(cs.achievements ? { achievements: Object.fromEntries(cs.achievements) } : {}), ...(cs.home ? { home: cs.home } : {}), ...(copyOf ? { copy: copyOf } : {}), ...(lineage ? { lineage } : {}), ...(cs.modded ? { modded: cs.modded } : {}), ...(mode === "sandbox" && Object.keys(cs.borders).length ? { borders: { ...cs.borders } } : {}), ...(inactive.length ? { inactive } : {}), ...(cs.legacyAsked ? { legacyAsked: true as const } : {}) };
+  return {
+    currency: cs.savedCurrency,
+    ...(cs.drawings.length ? { drawings: cs.drawings } : {}),
+    game: "anitabuilder", format: SAVE_FORMAT, level: TrackApi.save_level(), release: runningRelease(), city, region: WORLD_ID, cities: CITIES.map(c => c.id), clock: cs.clk.t,cash: m?.cash ?? a.cash(), ...loanToSave(cs.loan), ...fleets, ledger: ledgerDays().map(rounded), hours: ledgerHours().map(rounded), regions: savedRegions(rounded), ...savedAwards(), running, ...savedLineRecords(lineIds, cs.fares, lineDays.size ? savedLineDays(true) : undefined, cs.lineNotes, m ? null : a), ...(cs.diagramCities.length ? { schematic: [...cs.diagramCities] } : {}), mode, start: startZone, ...(dayPinned ? { dayShift } : {}), opened: cs.opened && [...cs.opened], ...(cs.demandFine ? { demandFine: cs.demandFine } : {}), ...(cs.demandBuilt?.length ? { demandBuilt: cs.demandBuilt } : {}), ...(cs.demandCosts && Object.keys(cs.demandCosts).length ? { demandCosts: cs.demandCosts } : {}), newCars: cs.newLineCars, ...(Object.keys(cs.newLineHeadway).length ? { newHeadway: cs.newLineHeadway } : {}), ...(cs.newLineWeekendShare !== null ? { newWeekendShare: cs.newLineWeekendShare } : {}), ...(cs.guide ? { guide: cs.guide } : {}), ...(cs.bought.size ? { bought: [...cs.bought] } : {}), ...(cs.home ? { home: cs.home } : {}), ...(copyOf ? { copy: copyOf } : {}), ...(lineage ? { lineage } : {}), ...(cs.modded ? { modded: cs.modded } : {}), ...(mode === "sandbox" && Object.keys(cs.borders).length ? { borders: { ...cs.borders } } : {}), ...(inactive.length ? { inactive } : {}), ...(cs.legacyAsked ? { legacyAsked: true as const } : {}), ...(cs.typesAsked ? { typesAsked: true as const } : {}), ...(cs.busesOpposite !== undefined ? { busesOpposite: cs.busesOpposite } : {}) };
 }
 /** The inactive cities a save made now opens with. */
 const savedInactive = () => saves.nextInactive?.ids ?? inactiveCities();
@@ -82,9 +98,6 @@ export function saveParts(): Uint8Array[] {
 // replacements have reopened what they held.
 /** a failure for want of memory, not a panic (which the model's recovery handles) */
 export function outOfRoom(err: unknown): boolean { return !isPanic(err) && isMemoryFailure(String((err as Error | null)?.message ?? err)); }
-/** the page answered "room": its demand workers were replaced (checks' refused buffers are given while it holds) */
-let roomMade = false;
-export function isRoomMade(): boolean { return roomMade; }
 /** the saves waiting on the replaced workers, and the page's answer they wait for */
 let roomUsers = 0;
 let roomAsked: Promise<void> | null = null;
@@ -125,14 +138,10 @@ export async function roomFor<T>(make: () => Promise<T>, always: boolean): Promi
     }
     throw last;
   } finally {
-    if (--roomUsers === 0) {
-      roomMade = false;
-      roomAsked = roomAnswered = null;
-    }
+    if (--roomUsers === 0) roomAsked = roomAnswered = null;
   }
 }
 export function roomIsMade() {
-  roomMade = true;
   roomAnswered?.();
 }
 
@@ -157,13 +166,14 @@ let lastSummary: { game: number; summary: SlotSummary } | null = null;
  * finds no memory is the game's last one. */
 export async function slotSummary(): Promise<SlotSummary> {
   const g = game, inactive = savedInactive();
+  const earned = earnedOf({ ...savedAwards(), mode, copy: copyOf, lineage, modded: cs.modded });
   try {
     lastSummary = { game: g, summary: await drawSummary() };
   } catch (err) {
     if (!outOfRoom(err) || lastSummary?.game !== g) throw err;
   }
   // (never part of the card kept: it is this save's list, which the next may not have)
-  return { ...lastSummary.summary, ...(inactive.length ? { inactive } : {}) };
+  return { ...lastSummary.summary, earned, ...(inactive.length ? { inactive } : {}) };
 }
 async function drawSummary(): Promise<SlotSummary> {
   // a save never waits long on them: without them a station takes the nearest centre's name
@@ -296,34 +306,52 @@ async function drawSummary(): Promise<SlotSummary> {
  * track is not in the world frame is converted once, through longitude and latitude, and loaded in
  * it (T-308); the return value says so, and the caller then writes the slot again in the new
  * format. Money, fares and the ledger load as saved, but for anything settled after the clock
- * (`unsettleAfter`). With `fresh`, the save is a real network a new game starts from (T-731): only
- * its network and fleet are kept, the rest is a new game's (fares too, T-1906). */
-export async function loadGame(bytes: Uint8Array, from: "autosave" | "file" | "new", fresh?: NewGameSpec): Promise<boolean> {
+ * (`unsettleAfter`). With `fresh`, the save is the real networks a new game starts from (T-731): only
+ * their network and fleet are kept, the rest is a new game's (fares too, T-1906). */
+export async function loadGame(save: Uint8Array | RealPart[], from: "autosave" | "file" | "new", fresh?: NewGameSpec): Promise<boolean> {
   panicState.lastEdit = "";
   newClipBox(); // T-1447: pastes into the game before, never saved, stay waiting for it
   cs.midLoad = true;
+  forgetBoarding();
   const inactive = inactiveCities();
   try {
-    return await openSave(bytes, from, fresh);
+    if (save instanceof Uint8Array) return await openSave(save, from, fresh);
+    const real = await openReal(save);
+    return await openSave(real.save, from, fresh, real.names, real.drop);
   } catch (err) {
     putInactive(inactive);
+    // A refused file leaves the previous game running without a restart.
+    if (!isPanic(err)) scheduleBoarding();
     throw err;
   } finally {
     cs.midLoad = false;
   }
 }
-/** `xy` (x, y pairs, world metres) without the stations in inactive cities, whose riders are no one's to load */
-function activeStations(xy: Float64Array): Float64Array {
-  if (!inactiveCities().length) return xy;
-  const out: number[] = [];
-  for (let k = 0; k + 1 < xy.length; k += 2) if (!inactiveAt(...packLngLat(xy[k], xy[k + 1]))) out.push(xy[k], xy[k + 1]);
-  return Float64Array.from(out);
+/** Whether the station at x, y (world metres) opens with the network, given the ones left out (`RealPart.drop`). */
+function keptStations(drop: number[] = []): (x: number, y: number) => boolean {
+  const gone = new Set<string>();
+  for (let k = 0; k + 1 < drop.length; k += 2) gone.add(`${drop[k]},${drop[k + 1]}`);
+  return (x, y) => !gone.size || !gone.has(`${Math.round(x * 1000)},${Math.round(y * 1000)}`);
 }
-function busiestAnchorCell(st: Float64Array): [number, number] | null {
+/** `xy` (x, y pairs, world metres) without the stations not `kept` and those in inactive cities, whose riders are no one's
+ * to load, and `stops` (`TrackApi.save_line_stops`) as each line's places in it, where two or more are left */
+function activeStations(xy: Float64Array, stops: Uint32Array, kept: (x: number, y: number) => boolean): { xy: Float64Array; lines: number[][] } {
+  const out: number[] = [], place: number[] = [], all = !inactiveCities().length;
+  for (let k = 0; k + 1 < xy.length; k += 2) {
+    const on = kept(xy[k], xy[k + 1]) && (all || !inactiveAt(...packLngLat(xy[k], xy[k + 1])));
+    place.push(on ? out.length / 2 : -1);
+    if (on) out.push(xy[k], xy[k + 1]);
+  }
+  const lines: number[][] = [];
+  for (let k = 0; k < stops.length; k += 1 + stops[k]) lines.push(Array.from(stops.subarray(k + 1, k + 1 + stops[k]), (i) => place[i]).filter((i) => i >= 0));
+  return { xy: Float64Array.from(out), lines: lines.filter((l) => l.length > 1) };
+}
+function busiestAnchorCell(st: Float64Array, kept: (x: number, y: number) => boolean): [number, number] | null {
   const f = cs.frame;
   const counts = new Map<string, { n: number; lng: number; lat: number }>();
   let best: { n: number; lng: number; lat: number } | null = null;
   for (let k = 3; k + 1 < st.length; k += 2) {
+    if (!kept(st[k], st[k + 1])) continue;
     const [lng, lat] = f.toLonLat(st[k], st[k + 1]);
     const cell = anchorGrid(lng, lat);
     if (!cell) continue;
@@ -335,21 +363,17 @@ function busiestAnchorCell(st: Float64Array): [number, number] | null {
   return best ? [best.lng, best.lat] : null;
 }
 
-async function openSave(bytes: Uint8Array, from: "autosave" | "file" | "new", fresh?: NewGameSpec): Promise<boolean> {
+async function openSave(save: Uint8Array | ReadSave, from: "autosave" | "file" | "new", fresh?: NewGameSpec, names?: RealNames, drop?: number[]): Promise<boolean> {
   todayState.todayGen++;
   todayState.todayLast = null;
   cs.rowsSent = ""; // a load's service starts with no line calendars (`TrackApi.set_line_rows`)
   send({ kind: "loadStep", step: "decoding the save" }); // i18n-ignore (T-4072)
-  const decoded = await decodeSave(bytes);
+  const decoded = save instanceof Uint8Array ? await decodeSave(save) : save;
   const { track } = decoded;
   const h: SaveHeader = currentZones(fresh
-    ? { ...decoded.header, clock: startClock(fresh), cash: START_CASH, loan: undefined, loanPay: undefined, loanDays: undefined, ledger: [], hours: [], regions: undefined, lineDays: undefined, stars: undefined, goals: undefined, notes: undefined, newCars: undefined, newHeadway: undefined, newWeekendShare: undefined, guide: undefined, achievements: undefined, home: undefined, copy: undefined, lineage: undefined, borders: undefined, inactive: undefined, legacyAsked: undefined, ...newGameHeader(fresh) }
+    ? { ...decoded.header, clock: startClock(fresh), cash: START_CASH, loan: undefined, loanPay: undefined, loanDays: undefined, ledger: [], hours: [], regions: undefined, lineDays: undefined, stars: undefined, goals: undefined, notes: undefined, newCars: undefined, newWeekendShare: undefined, guide: undefined, achievements: undefined, bought: undefined, home: undefined, copy: undefined, lineage: undefined, borders: undefined, inactive: undefined, legacyAsked: undefined, typesAsked: true as const, busesOpposite: undefined, ...newGameHeader(fresh) }
     : decoded.header);
-  if (!isThisWorld(h)) throw new Error("This save is for another world.");
-  if (isRetiredTrackFormat(track)) throw new Error("This save is from an older version of the game and no longer opens.");
-  // T-4014: a newer build's blocks or flag bits (`decodeSave` has refused its level, header and magic already); before
-  // any conversion or write, which would keep only what this build read
-  if (TrackApi.save_unread(track) > 0) throw new Error(SAVE_NEWER);
+  checkOpens(decoded);
   // T-3953: a network in the model from before the track rework loads converted, so its slot is written again as TWT7
   let net = track, converted = isOldTrackModel(track) && !fresh;
   if (!isMercTrack(track)) {
@@ -365,24 +389,21 @@ async function openSave(bytes: Uint8Array, from: "autosave" | "file" | "new", fr
   cs.demandCosts = h.demandCosts;
   if (st.length > 3) {
     // Start the first network on the busiest station cell so the first deep zoom avoids a full re-anchor.
-    const at = busiestAnchorCell(st);
+    const kept = keptStations(drop);
+    const at = busiestAnchorCell(st, kept);
     const cur = anchor();
     if (at && (at[0] !== cur.lng || at[1] !== cur.lat)) setAnchor(makeAnchor(at[0], at[1], cur.version + 1));
-    const ahead = activeStations(st.slice(3));
-    send({ kind: "stationsAhead", xy: ahead, fine: cs.demandFine?.filter(isActive) ?? null, built: cs.demandBuilt ? activeBuilds(cs.demandBuilt) : null, home: h.home, costs: cs.demandCosts ?? null });
+    send({ kind: "stationsAhead", ...activeStations(st.slice(3), TrackApi.save_line_stops(net), kept), fine: cs.demandFine?.filter(isActive) ?? null, built: cs.demandBuilt ? activeBuilds(cs.demandBuilt) : null, home: h.home, costs: cs.demandCosts ?? null });
   }
   // T-1539: the demand result kept for this save's network can show while the network is worked out
-  // (China's 17-42 s); awaited here, since the load below holds the worker
-  if (st.length > 3) {
+  // (China's 17-42 s); awaited here, since the load below holds the worker. A network with stations left out has none.
+  if (st.length > 3 && !drop?.length) {
     send({ kind: "loadStep", step: "kept trips' key" }); // i18n-ignore
     await sendNetKey(net, h, false);
   }
-  if (import.meta.env.DEV && panicState.panicOnLoad) { panicState.panicOnLoad = false; panicNow(); }
   // The network bytes determine which repairs apply, even when a new game resets the clock and finances.
-  await openNetwork(net, decoded.header.level ?? 0);
-  // T-3297: a real network started on the other side than its save keeps to
+  await openNetwork(net, decoded.header.level ?? 0, names, drop);
   const a = cs.api!;
-  if (fresh?.rightHand !== undefined && fresh.rightHand !== a.right_hand()) a.flip_right_hand();
   a.set_fleets(Uint32Array.from(FLEET_FIELDS, key => h[key] ?? 0));
   cs.fares = fresh ? startFares(fresh) : loadFares(h.fares);
   goneLineFares.clear();
@@ -393,11 +414,14 @@ async function openSave(bytes: Uint8Array, from: "autosave" | "file" | "new", fr
   loadLineDays(h.lineDays, ledgerDay(h.clock));
   cs.stars = new Map(Object.entries(h.stars ?? {}));
   cs.goals = new Map(Object.entries(h.goals ?? {}));
+  cs.bought = knownPurchases(h.bought);
   cs.achievements = h.achievements ? new Map(Object.entries(h.achievements)) : null;
   cs.lineNotes = new Map(Object.entries(h.notes ?? {}));
   cs.lineShapes = shapesFrom(h.shapes);
   cs.madeSymbols = countedSymbols(a, Object.entries(h.madeSymbols ?? {}));
   cs.hiddenLines = new Set(Array.isArray(h.hidden) ? h.hidden.filter((x) => typeof x === "string") : []);
+  cs.currency = !fresh && typeof h.currency === "string" ? h.currency : undefined;
+  cs.drawings = fresh ? [] : cleanDrawings(h.drawings);
   cs.diagramCities = Array.isArray(h.schematic) ? h.schematic.filter((x) => typeof x === "string" && (x === NO_CITIES || isCity(x))) : [];
   cs.diagramInside = { stations: new Set(), stops: new Set() };
   cs.newLineCars = h.newCars ?? NEW_LINE_CARS;
@@ -406,16 +430,23 @@ async function openSave(bytes: Uint8Array, from: "autosave" | "file" | "new", fr
   cs.guide = h.guide;
   cs.home = h.home;
   cs.legacyAsked = h.legacyAsked === true;
-  putLineage(fresh ? { origin: newGameId(), ...(fresh.start ? { real: fresh.start } : {}) } : cleanLineage(h.lineage, h.copy), fresh ? undefined : typeof h.copy === "string" && h.copy ? h.copy : undefined);
+  cs.typesAsked = h.typesAsked === true;
+  putLineage(fresh ? { origin: newGameId(), ...(fresh.start ? { real: fresh.realId ?? fresh.start } : {}) } : cleanLineage(h.lineage, h.copy), fresh ? undefined : typeof h.copy === "string" && h.copy ? h.copy : undefined);
+  cs.busesOpposite = busesOppositeOf({ busesOpposite: h.busesOpposite, lineage, start: startZone }, a.right_hand());
   cs.modded = withModded(h.modded);
   cs.borders = h.mode === "sandbox" ? savedBorders(h.borders) : {};
-  cs.lineShares = new Map(); // the last game's, whose countries would price this one's lines
+  cs.lineShares = new Map(); // the last game's, whose countries would price this one's lines and upkeep
+  cs.upkeepFactor = 1;
   a.set_cash(h.cash + unsettleAfter(h.clock));
   setMode(h.mode === "sandbox" ? "sandbox" : "normal");
-  cs.loan = mode === "sandbox" ? null : loanFromSave(h);
+  // paid only in the player's own game as they left it: a game from a real start, or one only looked at, pays nothing
+  a.buy_missing(mode !== "sandbox" && !fresh && saves.loadingInto !== "");
+  cs.loan = mode ==="sandbox" ? null : loanFromSave(h);
   cs.opened = h.opened;
   mainState.convertedOnLoad = converted;
-  restart(h.clock, from, !fresh && (decoded.header.level ?? 0) <= LEGACY_04_LEVEL ? "v0.4" : undefined);
+  const legacy = !fresh && (decoded.header.level ?? 0) <= LEGACY_04_LEVEL;
+  const ran = fresh ? undefined : h.running ?? ranAtSave(a.lines_info(), lineDays, legacy);
+  restart(h.clock, from, legacy ? "v0.4" : undefined, ran);
   return converted;
 }
 
@@ -427,65 +458,31 @@ export function startClock(spec?: NewGameSpec): number {
   return START_CLOCK + (((-ahead % 86400) + 86400) % 86400);
 }
 
-/** A new game's mode, start and opened zones (T-728). */
-function newGameHeader(spec?: NewGameSpec): Pick<SaveHeader, "mode" | "start" | "opened" | "demandFine" | "demandBuilt" | "demandCosts"> {
-  return { mode: spec?.mode ?? "normal", start: spec?.start, opened: spec?.start ? [spec.start] : [], demandFine: undefined, demandBuilt: undefined, demandCosts: undefined };
-}
-
-export function setNewGame(spec?: NewGameSpec) {
-  const g = newGameHeader(spec);
-  setMode(g.mode!);
-  setStartZone(g.start);
-  cs.opened = g.opened;
-  cs.demandFine = undefined;
-  cs.demandBuilt = undefined;
-  cs.demandCosts = undefined;
-  cs.guide = cs.guideWanted && !saves.testPage ? { done: 0, ...(g.start ? {} : { zoom: true as const }) } : undefined;
-  cs.home = undefined;
-  cs.legacyAsked = false;
-  putLineage({ origin: newGameId(), ...(spec?.real && spec.start ? { real: spec.start } : {}) });
-  cs.modded = withModded(undefined);
-  cs.borders = {};
-  cs.fares = startFares(spec);
-  goneLineFares.clear();
-}
-
-/** A new game: empty, or from `spec.real`'s network (T-731). */
+/** A new game: empty, or from `spec.real`'s networks (T-731). It starts in a worker that has held no game (every later
+ * one comes through `loadGame`), so only what the player's choice decides is set here. */
 export async function newGame(spec?: NewGameSpec) {
   if (spec?.real) {
-    await loadGame(new Uint8Array(spec.real), "new", spec);
+    await loadGame(spec.real, "new", spec);
     return;
   }
-  panicState.lastEdit = "";
-  putInactive([]);
-  setNewGame(spec);
-  cs.loan = null;
+  const g = newGameHeader(spec);
+  setMode(g.mode);
+  setStartZone(g.start);
+  cs.opened = g.opened;
+  cs.guide = cs.guideWanted && !saves.testPage ? { done: 0, ...(g.start ? {} : { zoom: true as const }) } : undefined;
+  putLineage({ origin: newGameId() });
+  cs.modded = withModded(g.modded);
+  cs.newLineHeadway = cleanNewHeadways(g.newHeadway);
+  cs.fares = startFares(spec);
   const a = cs.api!;
   a.load(cs.emptyTrack!);
   forgetTrackGround();
   a.set_right_hand(spec?.rightHand ?? true);
-  a.set_cash(START_CASH);
-  a.set_fleets(new Uint32Array(0));
-  clearLedgers();
-  heldCharges.clear();
-  loadLineDays(undefined, 0);
-  cs.stars = new Map();
-  cs.goals = new Map();
-  cs.achievements = new Map();
-  cs.lineNotes = new Map();
-  cs.lineShapes = new Map();
-  cs.madeSymbols = new Map();
-  cs.hiddenLines = new Set();
-  cs.diagramCities = [];
-  cs.diagramInside = { stations: new Set(), stops: new Set() };
-  cs.newLineCars = NEW_LINE_CARS;
-  cs.newLineHeadway = {};
-  cs.newLineWeekendShare = null;
   restart(startClock(spec), "new");
 }
 
 /** Messages that replace or copy the whole game. */
-export async function whole(msg: Extract<ToClock, { kind: "import" | "export" | "newGame" }>) {
+export async function whole(msg: Extract<ToClock, { kind: "import" | "export" }>) {
   if (msg.kind === "export") {
     const day = Math.floor(gameNow() / 86400), share = msg.share ? { share: true as const } : {};
     try {
@@ -505,16 +502,10 @@ export async function whole(msg: Extract<ToClock, { kind: "import" | "export" | 
     }
   } else {
     try {
-      const name = msg.name?.trim();
-      // i18n-ignore: a stored name or a developer diagnostic
-      if (msg.kind === "import") await intoNewSlot(name || "Loaded game", () => loadGame(new Uint8Array(msg.bytes), "file"), true);
-      else {
-        const spec = msg.game;
-        await intoNewSlot(name || newGameName(await listSlots().catch(() => []), spec ?? { mode: "normal" }), () => newGame(spec), !!spec?.real);
-      }
+      // i18n-ignore: a stored name
+      await intoNewSlot(msg.name?.trim() || "Loaded game", () => loadGame(new Uint8Array(msg.bytes), "file"));
     } catch (err) {
       if (isPanic(err)) {
-        if (msg.kind !== "import") throw err;
         // T-2820: rebuilt on the game the player had (or stopped, out of memory), then the reason this file did not open
         await recover(err, msg.kind, MODEL_RESTORED, true);
         send({ kind: "loaded", from: "file", clock: gameNow(), ...openFailReason(err, panicWhy(err), SAVE_PANIC), game });

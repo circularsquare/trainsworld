@@ -1,4 +1,4 @@
-use crate::track::wasm::test_util::{api_bare as api, at_node, ends, free, node_near, scenes::piece_between as piece};
+use crate::track::wasm::test_util::{api_bare as api, at_node, ends, free, node_near, scenes::piece_between as piece, place_of};
 use crate::track::wasm::crossovers::detour;
 use super::*;
 
@@ -26,7 +26,7 @@ fn station(a: &mut TrackApi, x: f64, y: f64, name: &str) -> u32 {
 
 fn line(a: &mut TrackApi, stops: &[u32]) -> u32 {
     let id = a.new_line_id();
-    assert_eq!(a.set_line_with_trains(id, stops, 6, 4, 2, 30.0, 180.0, 0, 0, "L".into()), 0, "{}", a.issues());
+    assert_eq!(a.set_line_with_trains(id, stops, 6, 4, 2, 0, 0, "L".into()), 0, "{}", a.issues());
     id
 }
 
@@ -277,11 +277,21 @@ fn one_way_marks_against_track() {
 
     let fs = faults(&a, &[id], &[u32::MAX]);
     assert_eq!(fs.len(), 1, "{fs:?}");
-    assert_eq!((fs[0].line, fs[0].reason, fs[0].from, fs[0].to), (id, 2, sa, sb));
+    // Trains get from A to B by turning at both, but pass through B.
+    assert_eq!((fs[0].line, fs[0].reason, fs[0].from, fs[0].to), (id, 2, sb, sc));
     assert_eq!(fs[0].metres, 0.0);
     assert!(near(fs[0].a, fs[0].b, 1e-3), "{:?}", fs[0]);
-    let ea = edge_at(&a, 1000.0);
-    assert!(near(fs[0].a, [0.5 * a.w.net.edge_len[ea as usize], 0.0], 15.0), "{:?}", fs[0]);
+    assert!(near(fs[0].a, [3000.0, 0.0], 15.0), "{:?}", fs[0]);
+
+    // No crossover to turn at, both tracks running into A.
+    let mut a = tracks(&[(4000.0, &[W, W])]);
+    let [sa, sb] = [(1000.0, "A"), (3000.0, "B")].map(|(x, name)| station(&mut a, x, 0.0, name));
+    let id = line(&mut a, &[sa]);
+    assert_ne!(a.add_stop(id, sb), 0, "one-way track refuses the stop");
+    assert_eq!(a.issue_kinds(), "OneWayReach");
+    let fs = faults(&a, &[id], &[sb]);
+    assert_eq!(fs.len(), 1, "{fs:?}");
+    assert_eq!((fs[0].reason, fs[0].from, fs[0].to), (2, sa, sb), "{:?}", fs[0]);
 }
 
 #[test]
@@ -297,10 +307,10 @@ fn t6139_one_way_single_refusal_marks_track() {
             .find(|&e| net.edge_ok(e) && net.project(e, 2000.0, 0.0).1 < 5.0)
             .expect("single under 2000")
     };
-    assert_eq!(a.set_edge_oneway(e, 1), 0, "{}", a.issues());
+    assert_eq!(a.set_edges_oneway(&[e], &[1]), 0, "{}", a.issues());
 
     let id = a.new_line_id();
-    assert_eq!(a.set_line_with_trains(id, &[s1], 6, 4, 2, 30.0, 180.0, 0, 0, "L".into()), 0, "{}", a.issues());
+    assert_eq!(a.set_line_with_trains(id, &[s1], 6, 4, 2, 0, 0, "L".into()), 0, "{}", a.issues());
     let rc = a.add_stop(id, s2);
     assert_ne!(rc, 0, "adding second stop on one-way single must be refused");
     let issues = a.issues();
@@ -328,6 +338,34 @@ fn t6139_one_way_single_refusal_marks_track() {
     assert_eq!(fs.len(), 1, "{fs:?}");
     assert_eq!((fs[0].reason, fs[0].from, fs[0].to), (2, sb, sc));
     assert!(near(fs[0].a, [3000.0, 0.0], 15.0), "{:?}", fs[0]);
+
+    // All three tracks run into N, where trains turn and run back to the singles: T's circle on the track trains don't come in
+    // on applies, and the reason given is that one. M keeps trains from running against the arrows to T to turn there.
+    let mut a = tracks(&[(600.0, &[W, E, E])]);
+    assert_eq!(a.add_route(&ends(free(1100.0, 0.0), free(850.0, 0.0)), &[], 1, false), 0, "{}", a.issues());
+    for (y, x) in [(4.0, 850.0), (0.0, 850.0), (-4.0, 1100.0)] {
+        a.set_route_join(&[600.0, y, f64::NAN, f64::NAN]);
+        let e = ends(at_node(&a, node_near(&a, 600.0, 0.0)), at_node(&a, node_near(&a, x, 0.0)));
+        assert_eq!(a.add_route(&e, &[], 1, false), 0, "{}", a.issues());
+    }
+    lay(&mut a, [1100.0, 0.0], [5115.0, 0.0], &[W, E]);
+    station(&mut a, 4785.0, 0.0, "M");
+    let (sn, st) = (island(&mut a, 300.0, 3, "N"), station(&mut a, 5000.0, 0.0, "T"));
+    let edge_at = crate::track::wasm::test_util::edge_at;
+    let (main, east) = (edge_at(&a, 300.0), edge_at(&a, 5000.0));
+    assert_eq!(a.set_tracks_way(&[main; 3], &[0, 1, 2], &[W; 3]), 0, "{}", a.issues());
+    let north = a.w.net.edge_recs[east as usize].recs()[0].key as f64;
+    let id = line(&mut a, &[]);
+    assert_eq!(a.set_line_exact(id, true), 0, "{}", a.issues());
+    for (node, side, place) in [(sn, None, None), (st, Some(1.0), Some(north))] {
+        let rows = a.line_platforms(id);
+        let row = rows.chunks_exact(7).find(|r| r[0] as u32 == node && side.is_none_or(|s| r[1] == s) && place.is_none_or(|p| r[4] == p)).expect("a circle");
+        assert_eq!(a.platform_stop(id, node, row[1] as u32, row[4] as u32), 0, "{}", a.issues());
+    }
+    assert!(a.line_broken(id) && a.line_stops(id).contains(&st));
+    let fs = faults(&a, &[id], &[u32::MAX]);
+    assert_eq!(fs.len(), 1, "{fs:?}");
+    assert_eq!((fs[0].reason, fs[0].from, fs[0].to), (6, sn, st), "{:?}", fs[0]);
 }
 
 #[test]
@@ -345,17 +383,18 @@ fn open_balloon_marks_turn_place() {
 
 #[test]
 fn sikora_branch_between_platform_and_crossover_marks_turn_place() {
-    use crate::track::wasm::test_util::{draw_xo, edge_at, scenes};
+    use crate::track::wasm::test_util::{auto_off, draw_xo, edge_at, scenes};
 
     let scenes::Straight { mut a, stations } = scenes::straight(2, 4000.0, &[(800.0, "W"), (3200.0, "E")]);
-    a.set_auto_crossovers(false);
-    // Arrival-side crossovers at W (1080..1200) and E (2800..2920): trains reverse along the arrival track (`stub_walk`).
+    auto_off(&mut a);
+    // Arrival-side crossovers at W (1080..1200) and E (2600..2720): trains reverse along the arrival track (`stub_walk`), at E
+    // over more than the 450 m within which they run past a branch.
     draw_xo(&mut a, 1080.0, 2.0, 1200.0, -2.0);
-    draw_xo(&mut a, 2800.0, 2.0, 2920.0, -2.0);
+    draw_xo(&mut a, 2600.0, 2.0, 2720.0, -2.0);
     let [sw, se] = [stations[0], stations[1]];
     let id = line(&mut a, &[sw, se]);
     assert!(!a.line_broken(id));
-    // Draw a single joining the eastbound (south, y = -2) track between E's crossover (2920) and E's platform (3140).
+    // Draw a single joining the eastbound (south, y = -2) track between E's crossover (2720) and E's platform (3140).
     let join_x = 3030.0;
     let host = edge_at(&a, join_x);
     let start = [2.0, host as f64, join_x, -2.0, 0.0];
@@ -404,12 +443,22 @@ fn closed_loop_no_lap_back_gets_no_turn_row() {
     let mut a = api();
     a.w = w;
     let l = crate::track::tests::line(&mut a.w, &[n[0], n[1], n[2], n[0]], [8.0, 4.0, 2.0]);
-    assert_eq!(a.set_edge_oneway(e[0], 1), 0, "{}", a.issues());
+    assert_eq!(a.set_edges_oneway(&[e[0]], &[1]), 0, "{}", a.issues());
     assert!(a.line_broken(l));
     assert_eq!(a.w.net.check_line(l), Err(Issue::NoLapBack { line: l }));
 
     let fs = faults(&a, &[l], &[u32::MAX]);
     assert!(fs.iter().all(|f| f.reason != 3), "NoLapBack loop must not get reason 3: {fs:?}");
+
+    // T-8116: broken for another reason than before, it is handed over with the new one
+    a.w.settle_owed();
+    let was = a.line_issue(l);
+    a.take_changed_lines();
+    assert_eq!(a.delete_edge(e[1]), 0, "{}", a.issues());
+    a.w.settle_owed();
+    assert!(a.line_broken(l));
+    assert_ne!(a.line_issue(l), was);
+    assert!(a.take_changed_lines().contains(&l));
 }
 
 #[test]
@@ -437,7 +486,8 @@ fn one_way_before_gap_reports_one_way() {
 
     let fs = faults(&b, &[lid], &[u32::MAX]);
     assert_eq!(fs.len(), 1, "{fs:?}");
-    assert_eq!((fs[0].line, fs[0].reason, fs[0].from, fs[0].to), (lid, 2, s1, s2));
+    // Trains get from A to B by turning at both, so only the gap stops the line.
+    assert_eq!((fs[0].line, fs[0].reason, fs[0].from, fs[0].to), (lid, 1, s2, s3));
 }
 
 #[test]
@@ -472,7 +522,7 @@ fn seoul_joint_marks_crossover_gap() {
     let k1_e = a.w.net.edge_recs[ye as usize].recs()[1].key;
 
     let id = a.new_line_id();
-    assert_eq!(a.set_line_with_trains(id, &[], 6, 4, 2, 30.0, 180.0, 0, 0, "L".into()), 0, "{}", a.issues());
+    assert_eq!(a.set_line_with_trains(id, &[], 6, 4, 2, 0, 0, "L".into()), 0, "{}", a.issues());
     assert_eq!(a.platform_stop(id, st_w, 1, k1_w as u32), 0, "{}", a.issues());
     assert_eq!(a.platform_stop(id, st_e, 0, k1_e as u32), 0, "{}", a.issues());
     assert!(!a.line_broken(id), "line should run around the unjoined slot via automatic crossovers");
@@ -515,7 +565,7 @@ fn joined_gap_clears_mark_and_keeps_crossover() {
     let k1_w = a.w.net.edge_recs[edge_at(&a, 1200.0) as usize].recs()[1].key;
     let k1_e = a.w.net.edge_recs[edge_at(&a, 2800.0) as usize].recs()[1].key;
     let id = a.new_line_id();
-    assert_eq!(a.set_line_with_trains(id, &[], 6, 4, 2, 30.0, 180.0, 0, 0, "L".into()), 0, "{}", a.issues());
+    assert_eq!(a.set_line_with_trains(id, &[], 6, 4, 2, 0, 0, "L".into()), 0, "{}", a.issues());
     assert_eq!(a.platform_stop(id, sw, 1, k1_w as u32), 0, "{}", a.issues());
     assert_eq!(a.platform_stop(id, se, 0, k1_e as u32), 0, "{}", a.issues());
     assert!(!a.line_broken(id), "line should run via automatic crossovers across the single-track bridge");
@@ -600,6 +650,94 @@ fn reversal_past_branch_marks_ahead_gap_only() {
 }
 
 #[test]
+fn t8418_late_hop_names_its_stations() {
+    use crate::track::tests::{node, single, station};
+
+    let mut a = api();
+    let [west, mid, east] = [0.0, 1000.0, 2000.0].map(|x| node(&mut a.w, x, 0.0, 0));
+    let short = single(&mut a.w, west, mid, &[], 0).unwrap();
+    single(&mut a.w, mid, east, &[], 0).unwrap();
+    let bends = [(6000.0, 0.0), (6000.0, 240000.0), (-4000.0, 240000.0), (-4000.0, 0.0)];
+    single(&mut a.w, east, west, &bends, 0).unwrap();
+    station(&mut a.w, west, 200);
+    station(&mut a.w, east, 200);
+    let id = line(&mut a, &[west, east]);
+    let lines = [id, line(&mut a, &[west, east]), line(&mut a, &[west, east])];
+    let out = a.w.net.line_path(id).to_vec();
+    assert!(!out.is_empty());
+    assert_eq!(a.set_edges_oneway(&[short], &[1]), 0, "{}", a.issues());
+    assert!(a.line_broken(id));
+    let check = |a: &TrackApi| {
+        let rows = faults(a, &[id], &[u32::MAX]);
+        assert_eq!(rows.len(), 1, "{rows:?}");
+        let f = &rows[0];
+        assert_eq!((f.reason, f.from, f.to, f.metres), (7, east, west, 0.0));
+        assert!(near(f.a, [2000.0, 0.0], 0.1) && near(f.b, [0.0, 0.0], 0.1), "{f:?}");
+    };
+    check(&a);
+
+    // Losing the stored path leaves no inferred turn. Even the last line must get its own search.
+    let mut left = 1;
+    let rows = a.route_faults_with_budget(&lines, &[u32::MAX; 3], &mut left);
+    assert_eq!(left, 1);
+    assert_eq!(rows.len(), 9 * lines.len());
+    for (row, line) in rows.chunks_exact(9).zip(lines) {
+        assert_eq!(&row[..4], &[line as f64, 7.0, east as f64, west as f64]);
+    }
+
+    // With just the outward path stored, line_gap points to a turn at East.
+    a.allow_invariant_breaks();
+    let net = &mut a.w.net;
+    net.line_path[id as usize] = net.paths.replace(net.line_path[id as usize], &out);
+    net.line_back[id as usize] = None;
+    check(&a);
+
+    use crate::track::net::Network;
+    use crate::track::wasm::{mend::mend_tests::old_line, test_util::{draw_xo, scenes}};
+
+    let scenes::Straight { mut a, stations } = scenes::straight(2, 4000.0, &[(800.0, "W"), (2000.0, "M"), (3200.0, "E")]);
+    a.set_auto_crossovers(false);
+    draw_xo(&mut a, 2800.0, 2.0, 2920.0, -2.0);
+    old_line(&mut a, 0, &stations);
+    let (west, east) = (stations[0], stations[2]);
+    assert!(!a.w.net.line_path(0).is_empty() && a.w.net.back_path(0).is_none());
+    for ask in [usize::MAX, 1] {
+        let was = Network::set_proof_at(ask);
+        let rows = faults(&a, &[0], &[u32::MAX]);
+        Network::set_proof_at(was);
+        assert_eq!(rows.len(), 1, "{rows:?}");
+        assert_eq!((rows[0].reason, rows[0].from, rows[0].to), (3, west, west), "ask {ask}");
+    }
+
+    // The first search hits the limit. The next has no budget to start. Both keep the stored end.
+    let mut left = 1;
+    let rows = a.route_faults_with_budget(&[0, 0], &[u32::MAX; 2], &mut left);
+    assert_eq!(left, 0);
+    assert_eq!(rows.len(), 18);
+    for row in rows.chunks_exact(9) {
+        assert_eq!(&row[1..4], &[3.0, east as f64, east as f64]);
+    }
+}
+
+#[test]
+#[ignore]
+fn t8418_polska_line_29_labels() {
+    use crate::track::params::CYCLE_SETTLE_MAX;
+    use crate::track::wasm::mend::mend_tests::load_real;
+
+    let path = std::env::var("T6179_SAVE").expect("pass Polska day 15922 with --save");
+    std::thread::Builder::new().stack_size(256 << 20).spawn(move || {
+        let mut a = load_real(&path).unwrap();
+        while a.settle_owed_step() {}
+        a.settle_owed();
+        let mut left = CYCLE_SETTLE_MAX;
+        let row = a.route_faults_with_budget(&[29], &[u32::MAX], &mut left);
+        eprintln!("line 29: {} reach labels, row {row:?}", CYCLE_SETTLE_MAX - left);
+        assert_eq!(row[1], 7.0);
+    }).unwrap().join().unwrap();
+}
+
+#[test]
 fn t7199_deleted_end_crossover_names_turn_back() {
     use crate::track::wasm::test_util::{draw_xo, scenes};
 
@@ -633,7 +771,7 @@ fn t7199_other_track_of_a_double_names_the_hop() {
     a.set_auto_crossovers(false);
     let [sw, se] = [station(&mut a, 800.0, 0.0, "W"), station(&mut a, 3200.0, 0.0, "E")];
     let id = a.new_line_id();
-    assert_eq!(a.set_line_with_trains(id, &[], 6, 4, 2, 30.0, 180.0, 0, 0, "L".into()), 0, "{}", a.issues());
+    assert_eq!(a.set_line_with_trains(id, &[], 6, 4, 2, 0, 0, "L".into()), 0, "{}", a.issues());
     assert_eq!(a.set_line_exact(id, true), 0, "{}", a.issues());
 
     let plats = |a: &TrackApi, st: u32| -> Vec<(u32, u32)> {
@@ -646,7 +784,7 @@ fn t7199_other_track_of_a_double_names_the_hop() {
     let (w_side, w_place) = plats(&a, sw)[0];
     let (e_side, e_place) = plats(&a, se).into_iter().find(|&(s, p)| (s, p) != (w_side, w_place)).expect("other track platform at E");
     assert_eq!(a.platform_stop(id, sw, w_side, w_place), 0, "{}", a.issues());
-    assert_eq!(a.add_exact_stop_after(id, 0, 0, se, e_side, e_place, None), 0, "{}", a.issues());
+    assert_eq!(a.put_stop_by(id, place_of(&a, id, 0, 0), false, se, e_side, e_place), 0, "{}", a.issues());
     assert!(a.line_broken(id), "stops on opposite tracks with no crossover must break the line");
 
     let fs = faults(&a, &[id], &[u32::MAX]);
@@ -659,7 +797,7 @@ fn t7199_other_track_of_a_double_names_the_hop() {
     let scenes::Straight { a, stations } = scenes::straight(2, 6000.0, &[(1000.0, "A"), (5000.0, "B")]);
     let net = &a.w.net;
     for (from, to) in [(stations[0], stations[1]), (stations[1], stations[0])] {
-        let (m, way) = net.least_hop_m(from, to, false, crate::track::net::View::of_built(false).into(), 5000.0).unwrap();
+        let (m, way) = net.least_hop_m(from, to, false, crate::track::net::View::of_built(false).with_pick(TrainType::Train), 5000.0).unwrap();
         assert!((m - 4000.0).abs() < 1.0, "{m}");
         assert!(way.iter().all(|&p| net.track_of(p).is_some()));
         assert_eq!(net.path_nodes(way[0]).0, from);
@@ -672,7 +810,7 @@ fn t7199_other_track_of_a_double_names_the_hop() {
         .find(|&e| net.edge_tracks[e as usize] == 1).unwrap();
     let outward = if net.edge_a[direct as usize] == joint { 1 } else { 2 };
     // Only W to B has a shorter way. The direct branch runs against B to W.
-    assert_eq!(a.set_edge_oneway(direct, outward), 0, "{}", a.issues());
+    assert_eq!(a.set_edges_oneway(&[direct], &[outward]), 0, "{}", a.issues());
     let id = line(&mut a, &[w, b]);
     let row = a.line_detours(id);
     assert_eq!(&row[..2], &[w as f64, b as f64]);
@@ -683,15 +821,15 @@ fn t7199_other_track_of_a_double_names_the_hop() {
     assert!((row[3] - 4416.0).abs() < 1.0, "{}", row[3]);
     assert_eq!((row[4], row[5]), net.frame().to_lonlat(net.node_x[joint as usize], net.node_y[joint as usize]));
     let arc = test_util::scenes::piece_near(&a, 2500.0, 2200.0);
-    assert_eq!(a.add_line_via_at(id, arc, 0, 0.5, 0, 0, w as i32, b as i32, None), 0, "{}", a.issues());
+    assert_eq!(a.put_via(id, arc, 0, 0.5, None, Some(place_of(&a, id, 0, 0)), false), 0, "{}", a.issues());
     assert!(a.line_detours(id).is_empty());
     let net = &a.w.net;
-    assert!(net.least_hop_m(w, w, false, crate::track::net::View::Planned.into(), real).is_none());
-    let mut via = net.line_vias(id)[0];
-    via.hop_idx = 1;
+    assert!(net.least_hop_m(w, w, false, crate::track::net::View::Planned.with_pick(TrainType::Train), real).is_none());
+    let mut line = crate::track::net::Circuit::new([[b, w, b, w].map(crate::track::runs::RunStop::auto).to_vec(), vec![]]);
+    line.insert_via(0, 1, 0, net.line_vias(id)[0].spot);
     let stops = [b, w, b, w];
-    let vias = net.cycle_vias(&stops, &[via], 0);
-    let hops = detour::active_hops(&[false, true, true, true], &vias).collect::<Vec<_>>();
+    let vias = net.cycle_vias(&stops, &line, 0);
+    let hops = crate::track::net::detour::active_hops(&[false, true, true, true], &vias).collect::<Vec<_>>();
     assert_eq!(hops, [(2, 3, None)]);
 }
 
@@ -839,7 +977,7 @@ fn both_branches_turned() -> Shape {
     // Turn all three branch pieces westbound (against A -> B).
     for e in [north, south1, south2] {
         let dir = if a.w.net.node_x[a.w.net.edge_a[e as usize] as usize] < a.w.net.node_x[a.w.net.edge_b[e as usize] as usize] { 2 } else { 1 };
-        assert_eq!(a.set_edge_oneway(e, dir), 0, "{}", a.issues());
+        assert_eq!(a.set_edges_oneway(&[e], &[dir]), 0, "{}", a.issues());
     }
     (a, id, vec![sa, sb])
 }
@@ -856,10 +994,18 @@ fn joint_past_the_stops() -> Shape {
     (a, id, vec![sw, se])
 }
 
-/// A two-way single opening into a double, the last stop on the track trains don't come in on.
 fn stops_on_two_tracks() -> Shape {
-    // The 15 m past the last platform holds no crossover.
+    past_a_junction(true)
+}
+
+/// A two-way single opening into a double, the last stop on the track trains don't come in on. They run against its arrow to
+/// turn there, unless a station comes first (`between`).
+fn past_a_junction(between: bool) -> Shape {
+    // The 15 m past the last platform holds no crossover, nor does the 15 m between it and M's.
     let mut a = tracks(&[(2000.0, &[BOTH]), (5115.0, &[W, E])]);
+    if between {
+        station(&mut a, 4785.0, 0.0, "M");
+    }
     let [sw, se] = [station(&mut a, 1000.0, 0.0, "W"), station(&mut a, 5000.0, 0.0, "E")];
     let id = line(&mut a, &[]);
     assert_eq!(a.set_line_exact(id, true), 0, "{}", a.issues());
@@ -869,9 +1015,9 @@ fn stops_on_two_tracks() -> Shape {
     let east = crate::track::wasm::test_util::edge_at(&a, 5000.0);
     let north = a.w.net.edge_recs[east as usize].recs()[0].key as u32;
     let (w_side, w_place) = plats(&a, sw)[0];
-    let (e_side, e_place) = plats(&a, se).into_iter().find(|p| p.1 == north).expect("a platform on the north track");
+    let (e_side, e_place) = plats(&a, se).into_iter().find(|&p| p == (1, north)).expect("a platform on the north track");
     assert_eq!(a.platform_stop(id, sw, w_side, w_place), 0, "{}", a.issues());
-    assert_eq!(a.add_exact_stop_after(id, 0, 0, se, e_side, e_place, None), 0, "{}", a.issues());
+    assert_eq!(a.put_stop_by(id, place_of(&a, id, 0, 0), false, se, e_side, e_place), 0, "{}", a.issues());
     (a, id, vec![sw, se])
 }
 
@@ -959,11 +1105,14 @@ fn t7736_the_joint_that_stops_a_line_is_marked() {
         }
     }
     assert!(wrong.is_empty(), "{wrong}");
+    let (a, id, stops) = past_a_junction(false);
+    let end = *a.w.net.line_runs(id)[0].last().unwrap();
+    assert!(!a.line_broken(id) && (end.node, end.side) == (stops[1], 0), "the last stop, clicked for trains from the east, is turned round: {end:?}");
 
     let (mut a, w, b, joint) = detour_trunk();
     let id = line(&mut a, &[w, b]);
     let net = &a.w.net;
-    let view = crate::track::net::View::Planned.into();
+    let view = crate::track::net::View::Planned.with_pick(TrainType::Train);
     let (_, out) = net.least_hop_m(w, b, false, view, f64::INFINITY).unwrap();
     let (_, back) = net.least_hop_m(b, w, false, view, f64::INFINITY).unwrap();
     let arrival = Some(*net.back_path(id).unwrap().last().unwrap());
@@ -980,7 +1129,7 @@ fn t7736_the_joint_that_stops_a_line_is_marked() {
     net.edge_recs[e].recs_mut()[1].planned = true;
     assert!(net.edge_built[e] && net.edge_planned(e as u32));
     assert_eq!(detour::detour_place(net, view, arrival, &out, &[]), Some(joint));
-    assert_eq!(detour::detour_place(net, crate::track::net::View::AsBuilt.into(), arrival, &out, &[]), None);
+    assert_eq!(detour::detour_place(net, crate::track::net::View::AsBuilt.with_pick(TrainType::Train), arrival, &out, &[]), None);
 
     let test_util::scenes::DoubleRing { mut a, st_a, st_b, st_c, st_d } = test_util::scenes::double_ring();
     let id = line(&mut a, &[st_a, st_b, st_c, st_d, st_a]);
@@ -995,6 +1144,7 @@ fn t7736_the_joint_that_stops_a_line_is_marked() {
     draw_missing(&mut a, 0);
     assert!(!a.line_broken(id), "{:?}", faults(&a, &[id], &[u32::MAX]));
     assert_eq!(auto_xos(&a), [all + 1, blueprint + 1]);
+    a.settle_owed();
     let after = bytes(&a);
     assert_eq!(a.undo(), 0);
     assert!(bytes(&a) == before, "one undo takes back the track and the crossover");
@@ -1054,7 +1204,7 @@ fn t7736_the_joint_that_stops_a_line_is_marked() {
             assert_eq!(a.set_line_exact(id, true), 0, "{}", a.issues());
             assert_eq!(a.platform_stop(id, stops[0], west.0, west.1), 0, "{}", a.issues());
             for (run, stop, (side, place)) in [(0, stops[2], east), (0, stops[1], east), (1, stops[1], west)] {
-                assert_eq!(a.add_exact_stop_after(id, run, 0, stop, side, place, None), 0, "{}", a.issues());
+                assert_eq!(a.put_stop_by(id, place_of(&a, id, run, 0), false, stop, side, place), 0, "{}", a.issues());
             }
             let nodes = a.w.net.line_runs(id).clone().map(|r| r.iter().map(|s| s.node).collect::<Vec<_>>());
             assert_eq!(nodes, [vec![stops[0], stops[1], stops[2]], vec![stops[2], stops[1], stops[0]]]);

@@ -5,7 +5,7 @@
 
 import { signal } from "@preact/signals";
 import { useEffect, useLayoutEffect, useMemo, useRef, useState } from "preact/hooks";
-import { accountVersion, capacity, platformRoom, platformsAt, type PlatformNow } from "../../game/boarding";
+import { accountVersion, vehicleRoom, platformRoom, platformsAt, type PlatformNow } from "../../game/boarding";
 import { busPlaceOf } from "../../game/busLinks";
 import { clock, lineSeconds } from "../../game/clock";
 import { DAY_KIND_NAME } from "../../game/days";
@@ -21,20 +21,20 @@ import { decodeRelated, type RelatedGroup } from "../../game/relatedLines";
 import type { LineInput, LineStats, StationInput, WorldView } from "../../game/types";
 import { display, selection, uiScale } from "../../game/ui";
 import { sortLines } from "../../game/placeLineOrder";
-import { vehicleCars, vehicleOf } from "../../game/vehicle";
+import { onRails, vehicleOf } from "../../game/vehicle";
 import { linesByNum, namedBusStops, stationNames, stationsById, world } from "../../game/world";
-import { t, tNumber } from "../../i18n";
-import { tipKeys } from "../tip";
+import { busStopName } from "../../game/stops";
+import { language, t, tNumber } from "../../i18n";
 import { live } from "../../map/live";
+import { Modal } from "../Modal";
 import { locateStation } from "../locate";
-import { useModalDialog, useOutsideClose } from "../Modal";
+import { WindowNotice } from "../WindowNotice";
 import { useClockQuery } from "../useClockQuery";
 import { Chip, Icon, Segmented } from "../widgets";
 import { placeLines } from "./BusConnections";
-import { useEndNames } from "./BusInspector";
 import { CrowdingUpgrades } from "./CrowdingUpgrades";
 import { transferLines } from "./LineInspector";
-import { carsText } from "./schedule";
+import { carsText, vehiclesText } from "./schedule";
 import { scheduleShown } from "./SchedulePanel";
 
 export type DayChoice = "current" | "weekday" | "weekend";
@@ -46,7 +46,6 @@ interface CrowdingView {
   interval: IntervalChoice;
 }
 
-/** Without a day or interval, the panel shows the player's last pick (`pickedView`). */
 export interface CrowdingShown extends Partial<CrowdingView> {
   line: string;
   /** Optional run-0 stretch index to scroll into view. */
@@ -55,8 +54,7 @@ export interface CrowdingShown extends Partial<CrowdingView> {
 
 export const crowdingShown = signal<CrowdingShown | null>(null);
 
-/** The view last picked with the panel's own buttons, kept until the page closes. */
-let pickedView: CrowdingView = { day: "current", interval: "current" };
+let pickedDay: DayChoice = "current";
 
 interface CrowdingDetail {
   runs: number;
@@ -278,10 +276,10 @@ function useWaitingTicker(): number {
 }
 
 function CrowdingBody({ w, l, st, initial }: { w: WorldView; l: LineInput; st: LineStats; initial: CrowdingShown }) {
-  const { day, interval } = { ...pickedView, ...initial };
+  const { day = pickedDay, interval = "all" } = initial;
   const pickView = (v: Partial<CrowdingView>) => {
-    pickedView = { day, interval, ...v };
-    crowdingShown.value = { ...initial, ...pickedView };
+    pickedDay = v.day ?? day;
+    crowdingShown.value = { ...initial, day, interval, ...v };
   };
 
   const scrollRef = useRef<HTMLDivElement>(null);
@@ -363,8 +361,6 @@ function CrowdingBody({ w, l, st, initial }: { w: WorldView; l: LineInput; st: L
   // Stop names and metadata (rail, tram, bus, BRT, ferry).
   const bus = st.bus;
   const ferry = !!bus?.ferry;
-  const stationTaken = useMemo(() => new Set(w.save.stations.map((s) => s.name)), [w.save.stations]);
-  const endName = useEndNames(bus && !ferry ? bus : undefined, stationTaken);
 
   const n = l.stops.length;
   const sCount = Math.max(0, n - 1);
@@ -411,7 +407,7 @@ function CrowdingBody({ w, l, st, initial }: { w: WorldView; l: LineInput; st: L
           };
         }
         const bsId = bs ? String(bs.id) : stopId;
-        const name = namedBus.get(bsId) ?? (bs?.kind === 0 ? endName.get(i) : undefined) ?? t("crowdingPanel.stopNum", { n: i + 1 });
+        const name = busStopName(namedBus, bsId, bs?.name) ?? t("crowdingPanel.stopNum", { n: i + 1 });
         const pl = bs ? busPlaceOf(w, bs.id) : null;
         const others = pl ? placeLines(w, pl).filter((o) => o.id !== l.id) : [];
         return {
@@ -450,7 +446,7 @@ function CrowdingBody({ w, l, st, initial }: { w: WorldView; l: LineInput; st: L
         others,
       };
     });
-  }, [stopOrder, w, l, bus, ferry, isLoop, n, endName, display.value.placeLineOrder]);
+  }, [stopOrder, w, l, bus, ferry, isLoop, n, display.value.placeLineOrder, language.value]);
 
   // Horizontal related-lines layout (same algorithm as RelatedStops, transposed to horizontal).
   // Station columns shrink toward their readable minimum to fit the modal before scrolling, and expand for wide multi-line pills.
@@ -520,7 +516,7 @@ function CrowdingBody({ w, l, st, initial }: { w: WorldView; l: LineInput; st: L
     }
   }, [initial.line, initial.stretch]);
 
-  const cap = capacity(vehicleCars(st));
+  const cap = vehicleRoom(st);
 
   const leftEndName = columns[0]?.name ?? "";
   const rightEndName = columns[columns.length - 1]?.name ?? "";
@@ -713,7 +709,7 @@ function CrowdingBody({ w, l, st, initial }: { w: WorldView; l: LineInput; st: L
     "--c": l.colour,
   };
 
-  const capSummary = (!st.bus && st.cars ? `${carsText(st.cars)} · ` : "") + t("crowdingPanel.capSummary", { rated: tNumber(Math.round(cap.rated)), crush: tNumber(Math.round(cap.crush)) });
+  const capSummary = (!st.bus && st.cars ? `${onRails(vehicle) ? carsText(st.cars) : vehiclesText(vehicle, st.cars)} · ` : "") + t("crowdingPanel.capSummary", { rated: tNumber(Math.round(cap.rated)), crush: tNumber(Math.round(cap.crush)) });
 
   return (
     <div class="cp-body">
@@ -898,53 +894,39 @@ export function CrowdingPanel() {
 }
 
 function CrowdingDialog({ w, l, st, shown }: { w: WorldView; l: LineInput; st: LineStats; shown: CrowdingShown }) {
-  const dialog = useRef<HTMLDialogElement>(null);
-  useModalDialog(dialog, true);
   const close = () => { crowdingShown.value = null; };
-  const outsideClose = useOutsideClose(close);
   const canSchedule = st.status === "running" && l.stops.length >= 2;
 
   return (
-    <dialog
-      class="saves-panel sched-panel crowd-panel"
-      ref={dialog}
-      aria-label={t("crowdingPanel.label", { line: l.name })}
-      onCancel={(e) => { e.preventDefault(); close(); }}
-      {...outsideClose}
-      onKeyDown={(e) => { e.stopPropagation(); if (e.key === "Escape") { e.preventDefault(); close(); } else undoKeys(e); }}
-    >
-      <div class="saves-inner">
-        <div class="saves-head sp-title">
-          <h2>
-            <Chip line={l} plain />
-            <span class="sp-name">{l.name}</span>
-            <span class="sp-word">{t("crowdingPanel.word")}</span>
-          </h2>
-          {canSchedule && (
-            <button
-              type="button"
-              class="btn icon cp-switch"
-              aria-label={t("schedulePanel.open")}
-              data-tip={t("schedulePanel.open")}
-              onClick={() => { crowdingShown.value = null; scheduleShown.value = { kind: "line", line: l.id }; }}
-            >
-              <Icon.timetable />
-            </button>
-          )}
+    <Modal
+      open
+      cls="sched-panel crowd-panel"
+      label={t("crowdingPanel.label", { line: l.name })}
+      title={<>
+        <Chip line={l} plain />
+        <span class="sp-name">{l.name}</span>
+        <span class="sp-word">{t("crowdingPanel.word")}</span>
+      </>}
+      headCls="sp-title"
+      head={<>
+        <WindowNotice />
+        {canSchedule && (
           <button
             type="button"
-            class="btn icon sp-close"
-            autofocus
-            aria-label={t("modal.close")}
-            data-tip={tipKeys(t("modal.closeTip"))}
-            onClick={close}
+            class="btn icon cp-switch"
+            aria-label={t("schedulePanel.open")}
+            data-tip={t("schedulePanel.open")}
+            onClick={() => { crowdingShown.value = null; scheduleShown.value = { kind: "line", line: l.id }; }}
           >
-            <Icon.cross />
+            <Icon.timetable />
           </button>
-        </div>
-        <CrowdingBody key={l.id} w={w} l={l} st={st} initial={shown} />
-      </div>
-    </dialog>
+        )}
+      </>}
+      onClose={close}
+      onKey={undoKeys}
+    >
+      <CrowdingBody key={l.id} w={w} l={l} st={st} initial={shown} />
+    </Modal>
   );
 }
 

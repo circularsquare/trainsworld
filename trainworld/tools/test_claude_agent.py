@@ -6,6 +6,7 @@ Run from the maps root:
 import argparse
 import io
 import json
+import os
 import sys
 import tempfile
 import unittest
@@ -21,6 +22,7 @@ if str(TOOLS) not in sys.path:
 import claude_agent  # noqa: E402
 import gemini_agent  # noqa: E402
 import run_history  # noqa: E402
+import tasks  # noqa: E402
 import testroot  # noqa: E402
 import worker_messages as wm  # noqa: E402
 
@@ -147,6 +149,79 @@ class ClaudeAgentLockdownTests(unittest.TestCase):
                                creationflags=subprocess.CREATE_NO_WINDOW).stdout
         self.assertNotIn(str(pid), alive)
 
+    def test_run_until_ends_hung_completed_turn_after_grace_only(self):
+        """T-8139: once done_check is true, run_until waits grace then ends the tree and returns (0, None);
+        before_end_job runs while a detached grandchild is still alive inside the job object."""
+        import subprocess
+        import time
+        run_dir = Path(tempfile.mkdtemp(dir=testroot.make(self)))
+        pid_file = run_dir / "grandchild.pid"
+        sleeper = (
+            "import subprocess, sys, time; "
+            "p = subprocess.Popen([sys.executable, '-c', 'import time; time.sleep(120)'], creationflags=0x08000008); "
+            "open(sys.argv[1], 'w').write(str(p.pid)); "
+            "time.sleep(120)"
+        )
+        events = []
+
+        def before_kill():
+            pid = int(pid_file.read_text())
+            out = subprocess.run(["tasklist", "/FI", f"PID eq {pid}", "/NH"], capture_output=True, text=True,
+                                 creationflags=subprocess.CREATE_NO_WINDOW).stdout
+            events.append(("before_end_job", str(pid) in out))
+
+        rc, why = claude_agent.run_until(
+            [sys.executable, "-c", sleeper, str(pid_file)], "", run_dir, None, run_dir, time.time() + 120,
+            done_check=lambda: pid_file.is_file(),
+            grace=0.3,
+            on_grace_end=lambda waited: events.append(("grace_end", waited >= 0.3)),
+            before_end_job=before_kill,
+        )
+        self.assertEqual((rc, why), (0, None))
+        self.assertEqual(events, [("before_end_job", True), ("grace_end", True)])
+        pid = int(pid_file.read_text())
+        alive = subprocess.run(["tasklist", "/FI", f"PID eq {pid}", "/NH"], capture_output=True, text=True,
+                               creationflags=subprocess.CREATE_NO_WINDOW).stdout
+        self.assertNotIn(str(pid), alive)
+
+    def test_run_until_never_cuts_incomplete_turn_and_keeps_normal_exit_during_grace(self):
+        import time
+        run_dir = Path(tempfile.mkdtemp(dir=testroot.make(self)))
+        grace_ends = []
+        rc, why = claude_agent.run_until(
+            [sys.executable, "-c", "import time; time.sleep(0.3); raise SystemExit(7)"],
+            "", run_dir, None, run_dir, time.time() + 30,
+            done_check=lambda: True,
+            grace=10,
+            on_grace_end=grace_ends.append,
+        )
+        self.assertEqual((rc, why), (7, None))
+        self.assertEqual(grace_ends, [])
+
+        rc2, why2 = claude_agent.run_until(
+            [sys.executable, "-c", "import time; time.sleep(30)"],
+            "", run_dir, None, run_dir, time.time() + 0.3,
+            done_check=lambda: False,
+            grace=0.1,
+            on_grace_end=grace_ends.append,
+        )
+        self.assertEqual((rc2, why2), (None, True))
+        self.assertEqual(grace_ends, [])
+
+    def test_run_until_prefers_completed_turn_over_deadline_during_grace(self):
+        import time
+        run_dir = Path(tempfile.mkdtemp(dir=testroot.make(self)))
+        grace_ends = []
+        rc, why = claude_agent.run_until(
+            [sys.executable, "-c", "import time; time.sleep(30)"],
+            "", run_dir, None, run_dir, time.time() + 0.5,
+            done_check=lambda: True,
+            grace=30,
+            on_grace_end=grace_ends.append,
+        )
+        self.assertEqual((rc, why), (0, None))
+        self.assertEqual(len(grace_ends), 1)
+
     def test_a_held_report_is_a_message_and_only_time_ends_the_session(self):
         """T-5754/T-5755: agent_cargo.py checked exiting 1 holds the report with its text; any other failure of the
         gate is logged and lets the report through."""
@@ -213,6 +288,8 @@ class ClaudeAgentLockdownTests(unittest.TestCase):
 class ResumeTests(unittest.TestCase):
     def setUp(self):
         self.root = testroot.make(self)
+        self.repo = tasks.Root(self.root)
+        self.repo.save_board({"agents": []})
         closing = mock.patch.object(gemini_agent.brief, "closing_lines", return_value=["Run the checks"])
         closing.start()
         self.addCleanup(closing.stop)
@@ -240,8 +317,34 @@ class ResumeTests(unittest.TestCase):
         listed = None if procs is None else list(procs)
         with mock.patch.object(gemini_agent, "spawn_detached") as spawn, \
                 mock.patch.object(claude_agent.handoff, "process_lines", return_value=listed), \
-                mock.patch.object(claude_agent.win_pin, "pin_self"), redirect_stdout(self.out):
+                mock.patch.object(gemini_agent.win_pin, "pin_self"), redirect_stdout(self.out):
             return claude_agent.resume(a), spawn
+
+    def test_released_resume_needs_room_or_approval(self):
+        self.save(self.state)
+        full = [{"name": f"a{i}"} for i in range(tasks.MAX_AGENTS)]
+        self.repo.save_board({"agents": full})
+        rc, spawn = self.resume(her_ok=" ")
+        self.assertEqual(rc, 2)
+        self.assertIn("Not launched:", self.out.getvalue())
+        spawn.assert_not_called()
+        self.assertEqual(self.repo.board()["agents"], full)
+        self.assertEqual(self.resume(her_ok="one more")[0], 0)
+        rows = self.repo.board()["agents"]
+        self.assertEqual(len(rows), len(full) + 1)
+        for key in ("name", "tree", "model", "task"):
+            self.assertEqual(rows[-1][key], self.state[key])
+
+    def test_resume_keeps_listed_worker_at_limit(self):
+        self.save(self.state)
+        self.repo.save_board({"agents": [{"name": f"a{i}"} for i in range(tasks.MAX_AGENTS - 1)]})
+        self.assertEqual(self.resume()[0], 0)
+        full = self.repo.board()
+        self.assertEqual(len(full["agents"]), tasks.MAX_AGENTS)
+        rc, spawn = self.resume()
+        self.assertEqual(rc, 0)
+        spawn.assert_called_once()
+        self.assertEqual(self.repo.board(), full)
 
     def test_resume_records_every_note_and_identifies_unanswered_questions(self):
         plan = self.root / "notes" / "T-1-plan.md"
@@ -322,13 +425,13 @@ class ResumeTests(unittest.TestCase):
         row = {"name": "fix-a", "started": datetime.fromtimestamp(run_history.latest_start(again)).astimezone().isoformat()}
         self.assertEqual(run_history.run_folder(str(self.root), row), self.dir.name)
 
-    def run_worker(self, execute):
+    def run_worker(self, execute, expected_rc=0):
         a = argparse.Namespace(name="fix-a", brief="b.md", task="T-1", tree="fix-a", new_tree=False, model="sonnet",
                                account=2, effort="", game=None, timeout=30, dry_run=False, run_dir=str(self.dir),
                                resume=True, note="Continue", pool="main")
         self.save(self.state)
         with (
-            mock.patch.object(claude_agent.win_pin, "pin_self"),
+            mock.patch.object(gemini_agent.win_pin, "pin_self"),
             mock.patch.object(claude_agent.claude_audit, "find_claude", return_value="claude"),
             mock.patch.object(claude_agent.claude_audit, "clean_env", return_value={}),
             mock.patch.object(gemini_agent, "prepare_run", return_value=("Do T-1.", gemini_agent.GAME_NONE)),
@@ -337,11 +440,32 @@ class ResumeTests(unittest.TestCase):
             mock.patch.object(claude_agent, "run_until", side_effect=execute),
             mock.patch.object(gemini_agent, "report_held", return_value=None),
             mock.patch.object(gemini_agent, "close_game"),
-            mock.patch.object(gemini_agent, "release_cores"),
+            mock.patch.object(gemini_agent, "release_cores") as release,
             mock.patch.object(gemini_agent, "sh", return_value=(0, "")),
         ):
-            self.assertEqual(claude_agent.run(a), 0)
+            self.assertEqual(claude_agent.run(a), expected_rc)
+        release.assert_called_once_with(a.tree, mock.ANY)
         return (self.dir / "report.md").read_text(encoding="utf-8")
+
+    def test_dead_worker_reports_failure_in_same_session(self):
+        def execute(cmd, prompt, tree, env, run, until, tick):
+            (run / "claude.json").touch()
+            (run / "claude-stderr.txt").touch()
+            return -9, False
+
+        report = self.run_worker(execute, expected_rc=1)
+        state = wm.load_json(self.dir / "state.json", {})
+        self.assertEqual(set(state), set(self.state) |
+                         {"pid", "born", "resumed", "idle_s", "continued", "hook", "cost_usd", "num_turns"})
+        self.assertEqual(state["status"], "failed")
+        self.assertEqual(state["pid"], os.getpid())
+        self.assertEqual(state["account"], 1)
+        self.assertEqual(state["effort"], "medium")
+        self.assertEqual(state["session_id"], "sid-1")
+        self.assertIn("Claude exited -9", report)
+        rec, = gemini_agent.reports.Box(str(self.root)).all()
+        self.assertEqual(rec["id"], state["report"])
+        self.assertEqual(rec["agent_id"], "claude-fix-a-sid-1")
 
     def test_answer_and_late_message_reach_the_session_once(self):
         import inbox
@@ -433,7 +557,7 @@ class ResumeTests(unittest.TestCase):
         a = argparse.Namespace(name="fix-a", brief="b.md", task="T-1", tree="fix-a", new_tree=False, model="sonnet",
                                account=2, effort="", game=None, timeout=30, dry_run=False, run_dir=str(run_dir),
                                resume=False, note=None, pool=None)
-        with mock.patch.object(claude_agent.win_pin, "pin_self"), \
+        with mock.patch.object(gemini_agent.win_pin, "pin_self"), \
                 mock.patch.object(claude_agent.claude_audit, "find_claude", return_value="claude"), \
                 mock.patch.object(claude_agent.claude_audit, "clean_env", return_value={}), \
                 mock.patch.object(gemini_agent, "prepare_run", return_value=("Do T-1.", gemini_agent.GAME_NONE)), \
@@ -475,7 +599,7 @@ class ResumeTests(unittest.TestCase):
         a = argparse.Namespace(name="fix-a", brief="b.md", task="T-1", tree="fix-a", new_tree=False, model="sonnet",
                                account=2, effort="", game=None, timeout=30, dry_run=False, run_dir=str(run_dir),
                                resume=False, note=None, pool=None)
-        with mock.patch.object(claude_agent.win_pin, "pin_self"), \
+        with mock.patch.object(gemini_agent.win_pin, "pin_self"), \
                 mock.patch.object(claude_agent.claude_audit, "find_claude", return_value="claude"), \
                 mock.patch.object(claude_agent.claude_audit, "clean_env", return_value={}), \
                 mock.patch.object(gemini_agent, "prepare_run", return_value=("Do T-1.", gemini_agent.GAME_NONE)), \

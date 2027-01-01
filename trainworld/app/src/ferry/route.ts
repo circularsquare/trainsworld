@@ -112,8 +112,6 @@ const BERTH_ROOM_M = 6;
 const OPEN_EDGE_M2 = 20000;
 const OPEN_ROOM_M = 15;
 const OPEN_INSIDE_M2 = 150000;
-/** a boat's acceleration and braking, m/s² (the sim's; here for `runSeconds`) */
-export const ACCEL = 0.15;
 
 export type Refusal = "no-water-path" | "far-from-water" | "on-water" | "tiles";
 
@@ -320,10 +318,13 @@ export function buildRaster(get: TileGet, b: Box): Raster {
   /** bridge segments in cell units, x0, y0, x1, y1 */
   const segs: number[] = [];
   const reachC = BRIDGE_GAP_M / cell;
+  const west = tileSpan(b, b.z ?? WATER_ZOOM).x;
   for (const [tx, ty, tz] of tilesOf(b)) {
     const t = get(tx, ty, tz);
     const ext = t.extent, nt = 2 ** tz;
-    const cx = (px: number) => (f.x(((tx + px / ext) / nt) * 360 - 180) - x0) / cell;
+    // The tile fetch wraps, but its pixels belong in the box's own column.
+    const col = west + ((((tx - west) % nt) + nt) % nt);
+    const cx = (px: number) => (f.x(((col + px / ext) / nt) * 360 - 180) - x0) / cell;
     const cy = (py: number) => {
       const n = Math.PI - (2 * Math.PI * (ty + py / ext)) / nt;
       return (f.y((180 / Math.PI) * Math.atan(Math.sinh(n))) - y0) / cell;
@@ -1577,6 +1578,15 @@ export interface LinePoint {
   kind: typeof KIND_PORT | typeof KIND_WAYPOINT;
 }
 
+/** The water search needs a continuous plane even when a line crosses 180 repeatedly. */
+export function runOn(points: LinePoint[]): LinePoint[] {
+  let lon = 0;
+  return points.map((p) => {
+    lon = p.at[0] + 360 * Math.round((lon - p.at[0]) / 360);
+    return { ...p, at: [lon, p.at[1]] };
+  });
+}
+
 /** A line's route in the F1 -> F2 format (notes/T-2177.md): points, their kinds and speeds, m/s. */
 export interface LineRoute {
   /** every leg has a route */
@@ -1823,34 +1833,4 @@ export function assembleLine(line: LinePoint[], parts: LegPart[]): LineRoute {
     }
   }
   return res;
-}
-
-/** Seconds a boat takes over a route with its speeds, from rest at the first point to rest at the last
- * (stopping at every port between), accelerating and braking at `ACCEL`. For checks and estimates; the
- * sim has its own. */
-export function runSeconds(route: { ll: number[]; kinds: number[]; speeds: number[] }): number {
-  const n = route.kinds.length;
-  if (n < 2) return 0;
-  const seg: number[] = [], cap: number[] = [];
-  for (let i = 1; i < n; i++) {
-    seg.push(metres([route.ll[2 * i - 2], route.ll[2 * i - 1]], [route.ll[2 * i], route.ll[2 * i + 1]]));
-    cap.push(Math.min(route.speeds[i - 1], route.speeds[i]));
-  }
-  // speed at each point: 0 at ports, at most the caps either side, reachable forwards and backwards
-  const v = new Float64Array(n);
-  for (let i = 0; i < n; i++) v[i] = route.kinds[i] === KIND_PORT ? 0 : Math.min(cap[i - 1] ?? Infinity, cap[i] ?? Infinity);
-  for (let i = 1; i < n; i++) v[i] = Math.min(v[i], Math.sqrt(v[i - 1] ** 2 + 2 * ACCEL * seg[i - 1]));
-  for (let i = n - 2; i >= 0; i--) v[i] = Math.min(v[i], Math.sqrt(v[i + 1] ** 2 + 2 * ACCEL * seg[i]));
-  let t = 0;
-  for (let i = 0; i < n - 1; i++) {
-    // accelerate from v[i], cruise at cap, brake to v[i + 1]
-    const c = cap[i], d = seg[i];
-    const da = Math.max(0, (c * c - v[i] ** 2) / (2 * ACCEL)), db = Math.max(0, (c * c - v[i + 1] ** 2) / (2 * ACCEL));
-    if (da + db <= d) t += (c - v[i]) / ACCEL + (c - v[i + 1]) / ACCEL + (d - da - db) / c;
-    else {
-      const peak = Math.sqrt((2 * ACCEL * d + v[i] ** 2 + v[i + 1] ** 2) / 2);
-      t += (peak - v[i]) / ACCEL + (peak - v[i + 1]) / ACCEL;
-    }
-  }
-  return t;
 }

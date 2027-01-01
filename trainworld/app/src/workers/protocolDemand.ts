@@ -14,13 +14,12 @@ import type { FareArea } from "../game/fareCurve";
  * is constructed (a line planned over blueprint track is left out until it runs).
  */
 export interface NetworkSnapshot {
-  /** increases with every snapshot; a newer one replaces an older one */
-  version: number;
-  city: string;
+  /** Accepted clock changes covered even if the page has to wait for station footprints. */
+  upTo?: number;
   stations: SnapshotStation[];
   lines: SnapshotLine[];
   /** The player's fare curve (game/fareCurve.ts): its first stretch as a base and rate, and its nodes. */
-  fare?: { base: number; perKm: number; nodes?: [number, number][]; scales?: Record<string, number>; byCity?: boolean; cityScales?: Record<string, number>; zones?: FareArea[] };
+  fare?: { base: number; perKm: number; perStop?: number; nodes?: [number, number][]; scales?: Record<string, number>; byCity?: boolean; cityScales?: Record<string, number>; zones?: FareArea[] };
   /** station pairs joined by a passage (T-1281), node ids; absent when there are none */
   passages?: [number, number][];
   /** T-4048: station pairs the player separated, node ids; absent when there are none */
@@ -30,13 +29,10 @@ export interface NetworkSnapshot {
 export interface SnapshotStation {
   /** the track model's node id; stable while the station exists */
   id: number;
-  name: string;
   /** world Mercator metres */
   x: number;
   y: number;
   level: Level;
-  /** platform length, m */
-  platform: number;
   /** its station complex among the snapshot's stations (T-161, sim/src/track/complexes.rs with the
    * player's links): stations with the same number are one complex, and demand lets riders change
    * between any two of them on foot. Absent in snapshots made before T-161: no complexes. */
@@ -45,7 +41,7 @@ export interface SnapshotStation {
   upgrades?: number;
   /** T-3740: its fare zone's code (game/fareZones.ts), only where it has one and the fares have areas */
   fare?: number;
-  /** T-1464: a bus stop that is no station (id from `bus::STOP_ID_BASE` up, platform 0), reached
+  /** T-1464: a bus stop that is no station (id from `bus::STOP_ID_BASE` up), reached
    * only through its line's corridor (`SnapshotLine.catches`) */
   bus?: true;
   /** T-4041: a tram stop on street track at ground, where a trip pays no boarding cost */
@@ -55,7 +51,6 @@ export interface SnapshotStation {
 export interface SnapshotLine {
   /** the track model's line id; stable while the line exists */
   id: number;
-  name: string;
   /** station ids in order, first to last (run 0); run 1 is the same stops reversed */
   stops: number[];
   /** T-3348: run 1's stations in `stops` order, where a stop's way back is at a platform beside it
@@ -73,8 +68,7 @@ export interface SnapshotLine {
   hopS: number[][][];
   /** Actual track km per segment, in each run's travel order. Legacy snapshots omit it. */
   hopKm?: number[][];
-  /** T-1626: high-speed trains, whose fares are times the high-speed multiplier */
-  fast?: boolean;
+  railFare?: import("../game/fareCurve").RailFare;
   /** T-3758: its rides pay the distance fare where the game has fare zones; only while the fares have areas */
   fareDist?: boolean;
   /** T-3758: per run and hop (as `hopKm`), the fare zone codes of the stations it passes without stopping; only
@@ -86,18 +80,17 @@ export interface SnapshotLine {
   boat?: 0 | 2;
   /** T-3915: a bus line on BRT, whose fares take the BRT multiplier in place of the bus one */
   brt?: boolean;
-  /** T-2926: a line on tram track (`DemandApi.set_tram_lines`) */
+  /** T-2926: a line on tram track */
   tram?: boolean;
+  cable?: true;
   /** dwell at each stop, s, per run and period, in the run's own stop order (0 at both ends) */
   dwellS: number[][][];
-  /** layover at each end, s */
-  turnaroundS: number;
   /** T-6632: per run (0, 1), the run trains carry on into at its last stop, or -1 where they turn
    * back (`TrackApi.line_runs_on`), and the stand there (`onS`, s); both absent where no run carries on */
   runsOn?: [number, number];
-  onS?: number;
+  onS?: [number, number];
   /** cars per train (20 m each); a bus line's by its size (game/buses.ts `BUSES`); a ferry line's its boat's (1, 2 or 8,
-   * sim `ferry::Boat::cars`) */
+   * game/boats.ts `BOATS`) */
   cars: number;
   /** T-1464, a bus line: per stop, the stretch of route whose homes walk to the route and ride
    * from that stop, x, y flat in world metres (empty at a station) */

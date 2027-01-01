@@ -60,6 +60,7 @@ export const CLOCK_MSG_CLASS: { readonly [K in ToClock["kind"]]: MsgClassifier<K
   // Edit: may stand aside a waiting follow-up (`holdCapped`: which of them the hold limit covers)
   edit: "edit",
   stationName: "edit",
+  busStopNames: "edit",
 
   // Wait: demand results, non-preview questions, and the page's new hour
   riders: "wait",
@@ -67,7 +68,7 @@ export const CLOCK_MSG_CLASS: { readonly [K in ToClock["kind"]]: MsgClassifier<K
   trafficWidths: "wait",
   demandFeed: "wait",
   epoch: (m, env) => (env?.parked ? "preQueue" : m.epoch >= (env?.epoch ?? Infinity) + EPOCH_OVERDUE_S ? "flush" : "wait"),
-  query: (m) => (m.q.what === "removal" || m.q.what === "removalSpans" || m.q.what === "partsAt" ? "preview" : "wait"),
+  query: (m) => (m.q.what === "removal" || m.q.what === "deleteStretches" || m.q.what === "busStopTry" ? "preview" : "wait"),
 
   // Flush: run any waiting follow-up whole first
   init: "flush",
@@ -77,18 +78,21 @@ export const CLOCK_MSG_CLASS: { readonly [K in ToClock["kind"]]: MsgClassifier<K
   saveSlot: "flush",
   import: "flush",
   export: "flush",
-  newGame: "flush",
   copyTo: "flush",
   anchor: "flush",
   flipSide: "flush",
   sandbox: "flush",
   modded: "flush",
+  drawings: "flush",
   guide: "flush",
   home: "flush",
   legacyAsked: "flush",
+  typesAsked: "flush",
   wholeState: "flush",
   diagram: "flush",
+  currency: "flush",
   diagramCut: "flush",
+  shop: "flush",
   achieve: "flush",
   lineNotes: "flush",
   opened: "flush",
@@ -97,11 +101,8 @@ export const CLOCK_MSG_CLASS: { readonly [K in ToClock["kind"]]: MsgClassifier<K
   listOrder: "flush",
   lineShape: "flush",
   newHeadway: "flush",
-  bindNew: "flush",
-  autoCrossovers: "flush",
-  quadByDirection: "flush",
+  buildSettings: "flush",
   clearCrossoverOffer: "flush",
-  levelReach: "flush",
   hideLines: "flush",
   debugPanic: "flush",
   debugCash: "flush",
@@ -149,9 +150,33 @@ export interface GoesAheadEnv {
 /** T-3803: whether edit `m` goes ahead of a follow-up's state, not after it. */
 export function goesAheadRule(m: ToClock, env: GoesAheadEnv): boolean {
   // T-4214: a station's name after its edit joins that edit's state, as a rename's rows would
-  if (m.kind === "stationName") return env.net && env.hasPostedNet && m.game === env.game;
+  if (m.kind === "stationName" || m.kind === "busStopNames") return env.net && env.hasPostedNet && m.game === env.game;
   if (m.kind !== "edit" || !env.net || !env.hasPostedNet) return false;
   if (m.game !== undefined && m.game !== env.game) return false;
   const t = TRAITS[m.op.op];
   return !t.ownState && !t.tidyUp && !env.isService(m.op);
+}
+
+/** When an accepted edit is answered (T-8360; docs/architecture.md "Order of answers"):
+ * - `early`: at once; the track tool's next ghost needs only the model (T-1407).
+ * - `stopRows`: with the rows a task later, which the clicks already queued share; the next reads these stops (T-2766, T-4114).
+ * - `stateRows`: with the rows its own state builds, before the trains settle: a stop edit from a panel.
+ * - `rows`: after its rows, sent at once: a rename (T-3793), a line edit whose panel and list entries they hold (T-4147).
+ * - `patch`: at once, the map the tools pick on holding it; a paid one's with rails in it, which `chargeShares` reads.
+ * - `state`: after its full state. */
+export type AnswerAt = "early" | "stopRows" | "stateRows" | "rows" | "patch" | "state";
+
+/** The first that fits. `named`: `nameOnly`; `trips`: they change; `patched`: the patch's edges and nodes, undefined without one. */
+export function answerAt({ op, early, rows, click, service, named, trips, charge, patched, rowsCanGo }: {
+  op: EditOp["op"]; early: boolean; rows: boolean; click: boolean; service: boolean; named: boolean; trips: boolean;
+  charge: number; patched: number | undefined; rowsCanGo: boolean;
+}): AnswerAt {
+  const t = TRAITS[op];
+  if (early && !trips) return "early";
+  if (service) return "state";
+  if (rows) return rowsCanGo ? "stopRows" : "state";
+  if (t.lineStops) return "stateRows";
+  if (named || t.rowsFirst) return rowsCanGo ? "rows" : "state";
+  if (patched !== undefined && (click || t.patchFirst) && (charge <= 0 || patched > 0)) return "patch";
+  return "state";
 }

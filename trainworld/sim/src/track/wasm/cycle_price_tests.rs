@@ -6,14 +6,14 @@ fn t6348_unpinned_one_way_waits_for_the_return_side() {
     use crate::track::runs::{run_visits, RunStop};
     let (t, l, [_, _, _, d, _]) = super::exact_tests::t5348_corridor(false);
     let net = &t.w.net;
-    let (_, path) = net.back_run(l).unwrap();
+    let path = net.back_path(l).unwrap();
     let mut passes = path.iter().enumerate().filter(|(_, p)| net.path_nodes(**p).1 == d);
     let (_, first) = passes.next().unwrap();
     let (i, second) = passes.next().unwrap();
     let side = net.arrive_side(*second).unwrap();
     assert_ne!(net.arrive_side(*first), Some(side));
     let mut line = net.line_data(l).unwrap();
-    line.runs[1].insert(1, RunStop { one: true, side, ..RunStop::auto(d) });
+    line.circuit.update_runs(net, |runs| runs[1].insert(1, RunStop { one: true, side, ..RunStop::auto(d) }));
     let input = CycleInput::of(net, l, &line, crate::track::net::View::Planned).unwrap();
     let c = input.runs();
     let visits = run_visits(net, &c, 1, &path);
@@ -32,7 +32,7 @@ fn t6348_router_price_is_the_stored_price() {
             }
         });
         let net = &t.w.net;
-        let (_, back) = net.back_run(id).unwrap();
+        let back = net.back_path(id).unwrap();
         let at_d = back.into_iter().find(|&p| net.path_nodes(p).1 == d).unwrap();
         let side = net.arrive_side(at_d).unwrap();
         let place = net.arrive_place(d, side, net.track_of(at_d).unwrap()).unwrap();
@@ -104,7 +104,7 @@ fn t7161_router_prices_a_blueprint_end_start_once() {
     }
     let blueprint = w.net.alloc_edge();
     w.apply(lay_piece(&w.net, blueprint, EdgeData {
-        a: b, b: c, tracks: Tracks::new(2), pis: vec![], built: false, off: false,
+        a: b, b: c, tracks: Tracks::new(2), pis: vec![], ramps: vec![], built: false, off: false,
         kind: TrackKind::Regular, sep: false, day: 0, limit: 0, ramp: 0, shift: Default::default(), bundle: Default::default(),
     })).unwrap();
     let mut api = api_no_auto();
@@ -153,7 +153,7 @@ fn t7161_one_port_end_with_turnless_far_stop() {
     let mut api = api_rich();
     api.w = w;
     for e in [lp0, lp1] {
-        assert_eq!(api.set_edge_oneway(e, 1), 0, "{}", api.issues());
+        assert_eq!(api.set_edges_oneway(&[e], &[1]), 0, "{}", api.issues());
     }
     let net = &api.w.net;
     assert_eq!(net.port_count(a), 1);

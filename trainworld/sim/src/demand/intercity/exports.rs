@@ -11,7 +11,7 @@ fn share_step(s: f32) -> f64 {
 #[wasm_bindgen]
 impl IntercityApi {
     /// A market from a world composition (`{"world": registry rule and rows, "zones": [place
-    /// packs]}`) or an old single pack (`sites`: a closed world).
+    /// packs]}`); in tests also the old single-pack fixture (`sites`: a closed world).
     #[wasm_bindgen(constructor)]
     pub fn new(header: &str) -> Result<IntercityApi, String> {
         Ok(IntercityApi::on(Rc::new(parse(header)?)))
@@ -22,61 +22,6 @@ impl IntercityApi {
         let mut a = IntercityApi::on(self.m.clone());
         a.chunk = self.chunk;
         a
-    }
-    pub fn set_complexes(&mut self, complex: &[u32]) {
-        self.complex_in = complex.to_vec();
-    }
-    /// `DemandApi::set_upgrades` (T-1281).
-    pub fn set_upgrades(&mut self, ups: &[u8]) {
-        self.ups_in = ups.to_vec();
-    }
-    /// `DemandApi::set_passages` (T-1281).
-    pub fn set_passages(&mut self, pairs: &[u32]) {
-        self.passages_in = pairs.to_vec();
-    }
-    /// `DemandApi::set_apart` (T-4048).
-    pub fn set_apart(&mut self, pairs: &[u32]) {
-        self.apart_in = pairs.to_vec();
-    }
-    /// `DemandApi::set_span` (T-842): riders between cities read the same service span.
-    pub fn set_span(&mut self, span: &[f32]) {
-        self.span_in = span.to_vec();
-    }
-    /// `DemandApi::set_gaps` (T-4514).
-    pub fn set_gaps(&mut self, gaps: &[f32]) {
-        self.gaps_in = gaps.to_vec();
-    }
-    /// `DemandApi::set_islands` (T-3978).
-    pub fn set_islands(&mut self, islands: &[u32]) {
-        self.islands_in = islands.to_vec();
-    }
-    /// `DemandApi::set_back_stops` (T-3348).
-    pub fn set_back_stops(&mut self, back: &[u32]) {
-        self.back_in = back.to_vec();
-    }
-    /// `DemandApi::set_runs_on` (T-6632).
-    pub fn set_runs_on(&mut self, on: &[u32]) {
-        self.on_in = on.to_vec();
-    }
-    /// `DemandApi::set_stairs` (T-3888).
-    pub fn set_stairs(&mut self, ferry_lines: &[u8], street_stops: &[u8]) {
-        self.pier_in = (ferry_lines.to_vec(), street_stops.to_vec());
-    }
-    /// `DemandApi::set_tram_lines` (T-2926, T-3919).
-    pub fn set_tram_lines(&mut self, flags: &[u8]) {
-        self.tram_in = flags.to_vec();
-    }
-    /// `DemandApi::set_bus` (T-1464), the points as longitude and latitude, as `set_network_ll`
-    /// takes the stations.
-    pub fn set_bus_ll(&mut self, catch_n: &[u32], catch_ll: &[f64]) {
-        let xy: Vec<f32> = match &self.m.anchor {
-            Some(a) => catch_ll.chunks_exact(2).flat_map(|p| {
-                let (x, y) = a.from_lonlat(p[0], p[1]);
-                [x as f32, y as f32]
-            }).collect(),
-            None => catch_ll.iter().map(|&v| v as f32).collect(),
-        };
-        self.bus_in = (catch_n.to_vec(), xy);
     }
     /// T-1735: from the next `set_network` on, only the pairs with an end in a window of zones:
     /// those with a station marked in `st_mask` (one byte per station that call takes) in an access
@@ -156,11 +101,7 @@ impl IntercityApi {
             peak_hour_factor: PEAK_HOUR_FACTOR[q],
             ..self.base.clone()
         };
-        let net = DemandApi::period_net(svc, q);
-        let mut g = build_graph(&net, &p);
-        self.fares.put(&mut g, &self.base);
-        let no_crowding = vec![1.0; g.rn_ride.len()];
-        set_crowding(&mut g, &no_crowding);
+        let (net, mut g, no_crowding) = self.fares.free_flow(svc, &p, &self.base);
         let (mut fac, mut uniform) = (no_crowding, true);
         if let Some(total) = crowd {
             let Some((f, left)) = round_costs(&g, &net, &p, total) else { return false };
@@ -259,31 +200,38 @@ impl IntercityApi {
     /// T-4753: the open 6 km zone of market place `place` whose position is nearest (x, y), market metres, and within
     /// `max_m`: its global id, then its distance; empty when none.
     pub fn zone_near(&self, place: u32, x: f64, y: f64, max_m: f64) -> Vec<f64> {
-        let best = self.m.zones.iter().filter(|z| z.place == place as usize).map(|z| (z.gid, ((z.x as f64 - x).powi(2) + (z.y as f64 - y).powi(2)).sqrt())).filter(|&(_, d)| d <= max_m).min_by(|a, b| a.1.total_cmp(&b.1));
+        let point = self.m.out_frame.map(|f| {
+            let (lon, lat) = f.to_lonlat(x, y);
+            unit(lon, lat)
+        });
+        let best = self.m.zones.iter().filter(|z| z.place == place as usize).map(|z| {
+            let d = match point {
+                Some(u) => chord_km(&u, &z.u) * 1000.,
+                None => ((z.x as f64 - x).powi(2) + (z.y as f64 - y).powi(2)).sqrt(),
+            };
+            (z.gid, d)
+        }).filter(|&(_, d)| d <= max_m).min_by(|a, b| a.1.total_cmp(&b.1));
         best.map_or(vec![], |(g, d)| vec![g as f64, d])
     }
     /// T-377: the network with stations as longitude and latitude (a world composition): put in
     /// the frame of its first group of sites for the graph, and in each group's own for access.
-    pub fn set_network_ll(&mut self, st_ll: &[f64], line_n: &[u32], stops: &[u32], times: &[f32], tph: &[f32], cars: &[f32]) -> Result<f64, String> {
-        self.set_network_ll_in(st_ll, line_n, stops, times, tph, cars, None)
+    #[allow(clippy::too_many_arguments)]
+    pub fn set_network_ll(&mut self, st_ll: &[f64], line_n: &[u32], stops: &[u32], times: &[f32], tph: &[f32], cars: &[f32], net_in: NetIn) -> Result<f64, String> {
+        self.set_network_ll_in(st_ll, line_n, stops, times, tph, cars, net_in, None)
     }
     /// T-2878: `set_network_ll` for a window `beside` `part`, the market part it was made from: the
     /// window's pairs are taken from `part`'s when `part` serves and joins the same zones.
-    pub fn set_network_ll_beside(&mut self, part: &IntercityApi, st_ll: &[f64], line_n: &[u32], stops: &[u32], times: &[f32], tph: &[f32], cars: &[f32]) -> Result<f64, String> {
-        self.set_network_ll_in(st_ll, line_n, stops, times, tph, cars, Some(part))
+    #[allow(clippy::too_many_arguments)]
+    pub fn set_network_ll_beside(&mut self, part: &IntercityApi, st_ll: &[f64], line_n: &[u32], stops: &[u32], times: &[f32], tph: &[f32], cars: &[f32], net_in: NetIn) -> Result<f64, String> {
+        self.set_network_ll_in(st_ll, line_n, stops, times, tph, cars, net_in, Some(part))
     }
-    fn set_network_ll_in(&mut self, st_ll: &[f64], line_n: &[u32], stops: &[u32], times: &[f32], tph: &[f32], cars: &[f32], part: Option<&IntercityApi>) -> Result<f64, String> {
+    #[allow(clippy::too_many_arguments)]
+    fn set_network_ll_in(&mut self, st_ll: &[f64], line_n: &[u32], stops: &[u32], times: &[f32], tph: &[f32], cars: &[f32], net_in: NetIn, part: Option<&IntercityApi>) -> Result<f64, String> {
         if st_ll.len() % 2 != 0 || st_ll.iter().any(|v| !v.is_finite()) {
             return Err("intercity station positions".into());
         }
-        let xy: Vec<f32> = match &self.m.anchor {
-            Some(a) => st_ll.chunks_exact(2).flat_map(|p| {
-                let (x, y) = a.from_lonlat(p[0], p[1]);
-                [x as f32, y as f32]
-            }).collect(),
-            None => st_ll.iter().map(|&v| v as f32).collect(),
-        };
-        self.set_network_in(&xy, line_n, stops, times, tph, cars, part)
+        let (xy, bus_pts) = (project(self.m.anchor, st_ll), project(self.m.anchor, &net_in.bus_pts));
+        self.set_network_in(&xy, line_n, stops, times, tph, cars, net_in, bus_pts, part)
     }
     /// Drops the periods, solved at other fares, when `changed` (`FareInputs`' setters).
     fn refare(&mut self, changed: bool) {
@@ -291,38 +239,13 @@ impl IntercityApi {
             self.per.iter_mut().for_each(|p| *p = None);
         }
     }
-    pub fn set_fares(&mut self, base: f32, per_km: f32, km: &[f32]) -> Result<(), String> {
-        self.fares.set_fares(&mut self.base, self.svc.as_ref(), base, per_km, km).map(|c| self.refare(c)).map_err(|_| "invalid intercity fare".into())
-    }
-    /// T-1626: `DemandApi::set_fare_mul`.
-    pub fn set_fare_mul(&mut self, mul: &[f32]) -> Result<(), String> {
-        self.fares.set_mul(self.svc.as_ref(), mul).map(|c| self.refare(c))
-    }
-    /// T-3578: `DemandApi::set_base_mul`.
-    pub fn set_base_mul(&mut self, mul: &[f32]) -> Result<(), String> {
-        self.fares.set_base_mul(self.svc.as_ref(), mul).map(|c| self.refare(c))
-    }
-    /// `DemandApi::set_base_at`.
-    pub fn set_base_at(&mut self, mul: &[f32]) -> Result<(), String> {
-        self.fares.set_base_at(self.svc.as_ref(), mul).map(|c| self.refare(c))
-    }
-    /// T-3740: `DemandApi::set_fare_zones`, at the curve's fares as set (as the market's curve).
-    #[allow(clippy::too_many_arguments)]
-    pub fn set_fare_zones(&mut self, st: &[u32], off: &[u32], usd: &[f32], dist: &[u8], pass_off: &[u32], pass: &[u32]) -> Result<(), String> {
-        self.fares.set_zones(self.svc.as_ref(), st, off, usd, dist, pass_off, pass).map(|c| self.refare(c))
-    }
-    /// T-1277: perceived minutes a dollar of the fares the market is given (`DemandApi::
-    /// set_fare_weight`); before `set_fares`. The plane's fare weighs each departing country's
-    /// own (`WorldIn::fare_w`).
-    pub fn set_fare_weight(&mut self, w: f32) -> Result<(), String> {
-        FareInputs::set_weight(&mut self.base, w).map(|c| self.refare(c))
-    }
-    pub fn set_fare_limit(&mut self, usd: f32, usd_per_km: f32) {
-        let changed = self.fares.set_limit(usd, usd_per_km);
+    pub fn set_fare_inputs(&mut self, mut input: FareIn) -> Result<(), String> {
+        // Longer trips change lines free.
+        input.transfer = None;
+        let mut changed = false;
+        let result = self.fares.apply(&mut self.base, self.svc.as_ref(), input, &mut changed);
         self.refare(changed);
-    }
-    pub fn set_fare_curve(&mut self, knots: &[f32]) -> Result<(), String> {
-        self.fares.set_curve(knots).map(|c| self.refare(c))
+        result
     }
     /// T-1286: the factor each country's riders weigh the market's fares at, as JSON
     /// `{"US": 1.25, ...}` (countries left out: 1): their country's minutes a dollar over the
@@ -352,26 +275,22 @@ impl IntercityApi {
     /// `crowd_with_external` takes them), for a window's pairs solved beside a market frozen at its
     /// last round's crowding. False with no network.
     pub fn solve_crowded(&mut self, q: usize, total: &[f32]) -> bool {
-        let t = self.svc.as_ref().and_then(|s| s.fold.as_ref()).map(|f| f.in_total(total));
-        self.solve_at(q, Some(t.as_deref().unwrap_or(total)))
+        self.solve_at(q, Some(&Service::in_total(&self.svc, total)))
     }
-    /// T-1607: drop period `q`'s result, which another worker holds (`DemandApi::forget_period`).
-    pub fn forget_period(&mut self, q: usize) {
-        if let Some(p) = self.per.get_mut(q) {
-            *p = None;
-        }
+    /// `DemandApi::rests` (T-7916).
+    pub fn rests(&self, q: usize, total: &[f32]) -> bool {
+        let Some(st) = self.per(q) else { return false };
+        rests(&st.g, &st.net, &st.p, &st.seen, st.at_base(), &st.fac, &Service::in_total(&self.svc, total))
     }
     pub fn crowd_with_external(&mut self, q: usize, total: &[f32]) -> bool {
-        // T-4094: the page's totals, on the snapshot's route nodes
-        let t = self.svc.as_ref().and_then(|s| s.fold.as_ref()).map(|f| f.in_total(total));
-        let total = t.as_deref().unwrap_or(total);
+        let total = &*Service::in_total(&self.svc, total);
         let Some(st) = self.per(q) else { return false };
         let Some((fac, left)) = round_costs(&st.g, &st.net, &st.p, total) else {
             return false;
         };
         let t = now_ms();
         let mut st = self.per[q].take().unwrap();
-        if settled(&mut st.seen, &total[..st.g.rn_line.len()]) || ((st.uniform || st.round == 0) && fac == st.fac && left == st.g.rn_left) {
+        if settled(&mut st.seen, &total[..st.g.rn_line.len()]) || same_costs(&st.g, st.at_base(), &st.fac, &fac, &left) {
             st.round += 1;
             st.ms = now_ms() - t;
             self.per[q] = Some(st);
@@ -421,8 +340,7 @@ impl IntercityApi {
     /// `DemandApi::cap_with_external` (T-1070). The longer trips' figures by pair, corridor and
     /// station fall by the share of all the market's rail trips that still fit.
     pub fn cap_with_external(&mut self, q: usize, total: &[f32]) -> bool {
-        let t = self.svc.as_ref().and_then(|s| s.fold.as_ref()).map(|f| f.in_total(total));
-        let total = t.as_deref().unwrap_or(total);
+        let total = &*Service::in_total(&self.svc, total);
         let Some(st) = self.per.get_mut(q).and_then(|p| p.as_mut()) else { return false };
         let Some(fit) = capacity_fit(&st.g, &st.net, &st.p, total) else { return false };
         if !fit.any {
@@ -511,10 +429,11 @@ impl IntercityApi {
     /// `q`, each times its pair's lean (`Market::zone_lean`): a going-out day's longer trips are theirs
     /// plus these, a coming-back day's theirs less these, before the day's factor. Then (T-5958) the
     /// same three each times its pair's touristiness (`Market::pair_tour`): a day's longer trips also
-    /// add these times the day's `tour_tilt`. Six blocks; empty without.
+    /// add these times the day's `tour_tilt`. Then the same three each times its pair's holiday share
+    /// (`Pair::hol`): the part of the longer trips that are holidays. Nine blocks; empty without.
     pub fn lean_loads(&self, q: usize) -> Vec<f32> {
-        let Some([Some(l), Some(t)]) = self.per(q).map(|s| &s.r_avg) else { return vec![] };
-        self.svc().out_loads3([&l.seg[..], &l.rn_board[..], &l.rn_alight[..], &t.seg[..], &t.rn_board[..], &t.rn_alight[..]].concat())
+        let Some([Some(l), Some(t), Some(h)]) = self.per(q).map(|s| &s.r_avg) else { return vec![] };
+        self.svc().out_loads3([l, t, h].map(|w| [&w.seg[..], &w.rn_board[..], &w.rn_alight[..]].concat()).concat())
     }
     /// T-1175: the everyday outings across a zone line, as `commute_loads` per everyday purpose
     /// in `everyday` kind order (`KIND_COUNT` blocks of three, zeros for a purpose with none);
@@ -543,50 +462,7 @@ impl IntercityApi {
         }
         out
     }
-    /// T-2122: the corridors with longer trips or commutes (the main thread's corridor table,
-    /// T-1008), their corridor indices ascending; the `corridor_rows_*` columns come in this order.
-    /// The four whole-world arrays they replace (`corridor_pairs` and the like) are a few hundred
-    /// MB once the world has thousands of places, nearly all of it pairs with neither.
-    pub fn corridor_rows(&self) -> Vec<u32> {
-        let mut out = Vec::with_capacity(self.n_rows());
-        out.extend(self.table_rows().map(|(i, ..)| i as u32));
-        out
-    }
-    pub fn corridor_rows_pairs(&self) -> Vec<u32> {
-        let mut out = Vec::with_capacity(2 * self.n_rows());
-        out.extend(self.table_rows().flat_map(|(_, a, b, _)| [a as u32, b as u32]));
-        out
-    }
-    pub fn corridor_rows_trips(&self) -> Vec<f64> {
-        let mut out = Vec::with_capacity(self.n_rows());
-        out.extend(self.table_rows().map(|(.., t)| t));
-        out
-    }
-    /// As `commute_base` on the rows: empty where it is.
-    pub fn corridor_rows_commutes(&self) -> Vec<f64> {
-        let cw = &self.m.cw;
-        if cw.commuters <= 0. {
-            return vec![];
-        }
-        let mut k = 0;
-        let mut out = Vec::with_capacity(self.n_rows());
-        out.extend(self.table_rows().map(|(i, ..)| {
-            while k < cw.commute.len() && (cw.commute[k].0 as usize) < i {
-                k += 1;
-            }
-            if k < cw.commute.len() && cw.commute[k].0 as usize == i { cw.commute[k].1 } else { 0. }
-        }));
-        out
-    }
-    /// As `corridor_modes` on the rows.
-    pub fn corridor_rows_modes(&self) -> Vec<f32> {
-        let m = &self.m;
-        let mut out = Vec::with_capacity(2 * self.n_rows());
-        let directs = Directs::of(&m.places);
-        out.extend(self.table_rows().flat_map(|(_, a, b, _)| m.corridor_mode(&directs, a, b)));
-        out
-    }
-    /// T-2136: the table (`corridor_rows`) summed up for the page, which keeps no table: its row
+    /// T-2136: the corridor table (`each_table_row`) summed up for the page, which keeps no table: its row
     /// count, its key (FNV-1a over each row's corridor and the bits of its trips, commute legs and
     /// shares with no zone on two lands, as u32 words, then each row with zones on two lands' corridor and
     /// shares, then each place's own-row share on two lands that is not 0), then three numbers per place below `limit` over the rows between it
@@ -688,7 +564,7 @@ impl IntercityApi {
         (n, h)
     }
     /// T-2136: the table rows touching any of places `ps`, corridor ascending, seven numbers each:
-    /// the corridor, its two places, and its figures as the `corridor_rows_*` columns give them
+    /// the corridor, its two places, and its figures
     /// (longer trips a day, commute legs a day or 0, the shares flying and driving).
     pub fn place_rows(&self, ps: &[u32]) -> Vec<f64> {
         let np = self.m.places.len();
@@ -742,13 +618,12 @@ impl IntercityApi {
         }
         out
     }
-    /// T-1008: period `q`'s factors of `corridor_trips` and `commute_base`; empty where the period
-    /// is not solved here, as `corridor_summary` is.
+    /// T-1008: period `q`'s factors of daily longer trips and commutes; empty where the period
+    /// is not solved here.
     pub fn corridor_shares(&self, q: usize) -> Vec<f64> {
         self.per(q).map_or(vec![], |_| vec![SHARES[q] as f64, 0.5 * (TO_WORK[q] + TO_HOME[q]) as f64])
     }
-    /// T-1008: period `q`'s corridors with rail, as (corridor, rail trips, commute rail legs): the
-    /// pairs of `corridor_summary` and `commute_corridors` with rail, without the rest.
+    /// T-1008: period `q`'s corridors with rail, as (corridor, rail trips, commute rail legs).
     pub fn corridor_rail(&self, q: usize) -> Vec<f64> {
         let Some(s) = self.per(q) else { return vec![] };
         let commutes = self.m.cw.commuters > 0.;
@@ -763,27 +638,6 @@ impl IntercityApi {
         }
         out
     }
-    pub fn seg(&self, q: usize) -> Vec<f32> {
-        self.per(q).map_or(vec![], |s| self.svc().out_load(s.avg.seg.clone()))
-    }
-    pub fn board(&self, q: usize) -> Vec<f32> {
-        self.per(q).map_or(vec![], |s| self.svc().out_split(s.avg.rn_board.clone()))
-    }
-    pub fn alight(&self, q: usize) -> Vec<f32> {
-        self.per(q).map_or(vec![], |s| self.svc().out_split(s.avg.rn_alight.clone()))
-    }
-    /// As `DemandApi::base_extra`.
-    pub fn base_extra(&self, q: usize) -> Vec<f32> {
-        self.per(q).map_or(vec![], |s| self.svc().out_split(fare_x_usd(&s.avg.rn_base_x, self.base.fare_w)))
-    }
-    /// As `DemandApi::fare_extra`.
-    pub fn fare_extra(&self, q: usize) -> Vec<f32> {
-        self.per(q).map_or(vec![], |s| self.svc().out_split(fare_x_usd(&s.avg.rn_fare_x, self.base.fare_w)))
-    }
-    /// As `DemandApi::transfers_in`.
-    pub fn transfers_in(&self, q: usize) -> Vec<f32> {
-        self.per(q).map_or(vec![], |s| self.svc().out_split(transfers_in(&s.g, &s.xi, &s.xfer)))
-    }
     /// `transfers` on a kind of day (T-260).
     pub fn transfers_day(&self, sel: &[u8], day: u32) -> Vec<f32> {
         let Some(svc) = self.svc.as_ref() else { return vec![] };
@@ -797,30 +651,22 @@ impl IntercityApi {
         }
         svc.out_pairs(out, sel)
     }
-    /// T-3928: longer trips, commutes and outings in period `q` that went to a station with no strategy and so
-    /// were walked nowhere (0 when none; they are still in the entries). 0 if `q` has no solve.
-    pub fn dropped(&self, q: usize) -> f64 {
-        self.per(q).map_or(0.0, |s| s.avg.dropped)
-    }
     pub fn entries(&self, q: usize) -> Vec<f32> {
         self.per(q).map_or(vec![], |s| s.avg.entry.clone())
     }
-    /// Bit q set for each period solved.
-    pub fn solved_mask(&self) -> u32 {
-        (0..PERIODS).filter(|&q| self.per(q).is_some()).fold(0, |m, q| m | 1 << q)
-    }
-    /// T-377: `selection_flows_day`'s all-mode numbers alone (rail zero) over the periods in
+    /// T-377: a selection's all-mode numbers alone (rail zero) over the periods in
     /// `mask`, solved or not: a market composed of every open pack answers them, its parts add
     /// their rail (`selection_rail_day`). T-2747: packed: the matched share, 8 per place, the
-    /// commutes 4 per place, then the far zones the
+    /// commutes 4 per place, the holiday part of the longer trips 4 per place (all, rail of those starting in the
+    /// selection, then of those ending there), then the far zones the
     /// selection reaches: their count, then each (global zone ascending) with its x, y and place and
     /// `SEL_Z` numbers.
-    /// `air`: the selection's airport terminals (T-3500), as `selection` takes them.
+    /// `air`: the selection's airport terminals (T-3500), as `selection_all` takes them.
     pub fn selection_all_day(&self, market: u32, xy: &[f32], share: &[f32], air: &[f32], day: u32, mask: u32) -> Vec<f64> {
         self.selection_all(market, xy, share, air, day, mask).pack(&self.m)
     }
     /// T-1204: which corridors' figures this market reads; compositions of one world with rows
-    /// (and their parts) share them, so `corridor_pairs`, `corridor_trips`, `commute_base` and
+    /// (and their parts) share them, so `table_summary`, `place_rows`, `rows_at`, `corridor_trips` and
     /// `corridor_modes` are the same for every market with the same id.
     pub fn corridors_id(&self) -> u32 {
         self.m.cw.id
@@ -830,3 +676,8 @@ impl IntercityApi {
         Rc::ptr_eq(&self.m, &other.m)
     }
 }
+
+crate::demand::api::period_readers!(IntercityApi, avg);
+
+#[cfg(test)]
+crate::demand::api::test_fares!(IntercityApi);

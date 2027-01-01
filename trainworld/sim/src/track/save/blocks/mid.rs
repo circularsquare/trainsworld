@@ -5,12 +5,13 @@ use super::super::super::bus::{self, HandAt, HandStop};
 use super::super::super::daily::DailySchedule;
 use super::super::super::ferry::Boat;
 use super::super::super::moves::{self, Move, MoveKind};
-use super::super::super::net::{pack_only, Bundle, OuterGroup, PlatformAt, StationData, ALIGHT_ONLY, BOARD_ONLY};
+use super::super::super::net::{pack_only, Bundle, OuterGroup, PlannedShape, PlatformAt, StationData, ALIGHT_ONLY, BOARD_ONLY};
 use super::super::super::params::*;
-use super::super::super::vias::Via;
-use super::super::decode::{lv_in, pis_from};
-use super::super::encode::put_pis;
-use super::super::{face_saveable, keyed_piece, live_rail, put_place, put_slot, resolve_place, OutPlace, R, W};
+use super::super::super::vias::TrackSpot;
+use super::super::decode::{lv_in, pis_from, ramps_in};
+use super::super::encode::{put_pis, put_ramps};
+use super::super::SavedVia;
+use super::super::{face_saveable, keyed_piece, live_rail, put_place, put_slot, resolve_place, saved_stops, OutPlace, R, W};
 use super::{picked, DecodeCtx, EncodeCtx};
 
 // --- LGN1 ---
@@ -274,6 +275,58 @@ pub(crate) fn read_lby1(r: &mut R, c: &mut DecodeCtx) -> Result<(), String> {
             let Some(n) = r.u32()?.checked_sub(1).filter(|&n| c.net.is_station(n)) else { continue };
             if let Some(Some(b)) = c.net.line_bus.get_mut(i) {
                 b.ends[k] = HandAt::Station(n);
+            }
+        }
+    }
+    Ok(())
+}
+
+// --- LBW1 ---
+
+pub(crate) fn write_lbw1(w: &mut W, c: &EncodeCtx, tag: &[u8; 4]) {
+    let ways = |l: u32| -> Vec<(usize, f64)> { hand(c, l).iter().enumerate().filter_map(|(k, h)| Some((k, h.way?))).collect() };
+    w.lists(tag, c.lines, ways, |w, (k, way)| w.all([k as u64, (way as f32).to_bits() as u64]));
+}
+
+pub(crate) fn read_lbw1(r: &mut R, c: &mut DecodeCtx) -> Result<(), String> {
+    for _ in 0..r.u()? {
+        let i = r.ux()?;
+        for _ in 0..r.u()? {
+            let (k, way) = (r.ux()?, f32::from_bits(r.u32()?) as f64);
+            if let Some(h) = c.net.line_bus.get_mut(i).and_then(|b| b.as_mut()).and_then(|b| b.hand.as_mut()).and_then(|h| h.get_mut(k)) {
+                h.way = Some(way).filter(|w| w.is_finite());
+            }
+        }
+    }
+    Ok(())
+}
+
+pub(crate) fn assign_marks(c: &mut DecodeCtx) {
+    for route in c.net.line_bus.iter_mut().flatten() {
+        route.assign_marks(&mut c.net.stop_names);
+    }
+}
+
+pub(crate) fn write_lnb1(w: &mut W, c: &EncodeCtx, tag: &[u8; 4]) {
+    let names = |l: u32| {
+        c.net.line_bus[l as usize].iter().flat_map(|b| b.stop_marks()).enumerate().filter_map(|(slot, mark)| {
+            let name = c.net.stop_names.get(mark.checked_sub(1)? as usize)?;
+            (!name.is_empty()).then_some((slot, name))
+        }).collect::<Vec<_>>()
+    };
+    w.lists(tag, c.lines, names, |w, (slot, name)| {
+        w.u(slot as u64);
+        w.s(name);
+    });
+}
+
+pub(crate) fn read_lnb1(r: &mut R, c: &mut DecodeCtx) -> Result<(), String> {
+    for _ in 0..r.u()? {
+        let route = c.net.line_bus.get(r.ux()?).and_then(Option::as_ref);
+        for _ in 0..r.u()? {
+            let (slot, name) = (r.ux()?, r.s()?);
+            if let Some(mark) = route.and_then(|b| b.stop_marks().nth(slot)).filter(|&m| m != 0) {
+                c.net.stop_names[mark as usize - 1] = name;
             }
         }
     }
@@ -610,35 +663,24 @@ pub(crate) fn read_lxs1(r: &mut R, c: &mut DecodeCtx) -> Result<(), String> {
 
 // --- LRW1 / LRW2 ---
 
-/// The stops line `l`'s run `run` lists its waypoints' hops in.
-fn run_stops(net: &super::super::super::net::Network, l: u32, run: u8) -> Vec<u32> {
-    match &net.line_back[l as usize] {
-        _ if run == 0 => net.line_stops(l).to_vec(),
-        Some(b) => b.stops.clone(),
-        None => net.line_stops(l).iter().rev().copied().collect(),
-    }
-}
-
 pub(crate) fn write_lrw<const RUN: u8>(w: &mut W, c: &EncodeCtx, tag: &[u8; 4]) {
+    let run = usize::from(RUN);
     let vias = |l: u32| -> Vec<[u64; 4]> {
-        if !c.net.line_vias(l).iter().any(|v| v.run == RUN) {
+        let via = |v: TrackSpot, row: u32| {
+            let slot = c.net.edge_recs[v.piece as usize].slot_of(v.key)?;
+            Some([c.edge(v.piece)?, slot as u64, v.hop_via().2 as u64, row as u64])
+        };
+        // (one run's can still wait while the other's are in the line's lists)
+        let saved = c.net.load_table.vias.get(&l).into_iter().flatten();
+        let mut waiting = saved.filter(|v| v.run == RUN).peekable();
+        if waiting.peek().is_some() {
+            return waiting.filter_map(|v| via(v.spot, v.row)).collect();
+        }
+        if c.net.circuit(l).vias(run).next().is_none() {
             return vec![];
         }
-        let stops = run_stops(c.net, l, RUN);
-        let via = |v: &Via| {
-            let e = c.edge(v.piece)?;
-            let slot = c.net.edge_recs[v.piece as usize].slot_of(v.key)?;
-            let idx = v.hop_idx as usize;
-            // A return stop may use a picked stand-in station (`M` vs `S`), so its pair can differ from `stops`' there:
-            // the return run goes by position whenever that is in range.
-            let k = if idx + 1 < stops.len() && (RUN == 1 || (stops[idx], stops[idx + 1]) == v.hop) {
-                idx
-            } else {
-                stops.windows(2).position(|win| (win[0], win[1]) == v.hop)?
-            };
-            Some([e, slot as u64, (v.s.max(0.0) * 10.0).round() as u64, k as u64])
-        };
-        c.net.line_vias(l).iter().filter(|v| v.run == RUN).filter_map(via).collect()
+        let Some(d) = c.net.line_data(l) else { return vec![] };
+        d.circuit.vias(run).filter_map(|(hop, v)| via(v, c.net.via_row(&d, (run, hop, v))?)).collect()
     };
     w.lists(tag, c.lines, vias, |w, via| w.all(via));
 }
@@ -647,14 +689,17 @@ pub(crate) fn read_lrw<const RUN: u8>(r: &mut R, c: &mut DecodeCtx) -> Result<()
     for _ in 0..r.u()? {
         let i = r.ux()?;
         // a rail line that is there and no share, a live piece's track and two stops side by side
-        let stops = if c.whole_rail(i) { run_stops(c.net, i as u32, RUN) } else { vec![] };
+        let listed = if c.whole_rail(i) { saved_stops(c.net, i as u32).listed(c.net.line_stops(i as u32), usize::from(RUN)) } else { vec![] };
         for _ in 0..r.u()? {
-            let (e, slot, dm, k) = (r.ux()?, r.ux()?, r.u()?, r.ux()?);
-            let hop = k.checked_add(2).and_then(|end| stops.get(k..end)).map(|win| (win[0], win[1]));
+            let (e, slot, dm, row) = (r.ux()?, r.ux()?, r.u()?, r.ux()?);
             let e = u32::try_from(e).ok().filter(|&e| c.net.edge_ok(e));
             let key = e.and_then(|e| c.net.edge_recs[e as usize].recs().get(slot).map(|t| t.key));
+            let hop = row.checked_add(2).and_then(|end| listed.get(row..end)).map(|x| (x[0], x[1]));
             match (hop, e.zip(key)) {
-                (Some(hop), Some((piece, key))) => c.net.line_vias[i].push(Via { piece, key, s: dm as f32 / 10.0, hop, hop_idx: k as u32, run: RUN }),
+                (Some(stops), Some((piece, key))) => {
+                    let spot = TrackSpot { piece, key, s: dm as f32 / 10.0 };
+                    c.net.load_table.vias.entry(i as u32).or_default().push(SavedVia { run: RUN, row: row as u32, rows: listed.len() as u32, stops, spot });
+                }
                 _ => c.unknown += 1,
             }
         }
@@ -711,7 +756,7 @@ pub(crate) fn read_lfc1(r: &mut R, c: &mut DecodeCtx) -> Result<(), String> {
 // --- LMP1 ---
 
 /// T-4864: pending geometry moves (`MovePlan`), written when non-empty:
-/// nodes `(id, dx_mm, dy_mm, lv_fifths)`, edges `(id, kind, pi_count, [dx_mm, dy_mm, r_mm, lv_fifths])`,
+/// nodes `(id, dx_mm, dy_mm, lv_fifths)`, edges `(id, kind)` then corners and ramps as the body holds them (`put_pis`, `put_ramps`),
 /// anchors `(id, mid_mm)`, and off-roots `(id << 1 | is_edge)`. Checked by `late::prune_moves`.
 pub(crate) fn write_lmp1(w: &mut W, c: &EncodeCtx, tag: &[u8; 4]) {
     let plan = &c.net.move_plan;
@@ -728,9 +773,10 @@ pub(crate) fn write_lmp1(w: &mut W, c: &EncodeCtx, tag: &[u8; 4]) {
         w.mm(y - c.net.node_y[n]);
         w.i(lv.fifths() as i64);
     });
-    w.count(edges, |w, (id, e, (pis, kind))| {
-        w.all([id, *kind as u64]);
-        put_pis(w, c.net, c.net.edge_a[e], pis, true);
+    w.count(edges, |w, (id, e, to)| {
+        w.all([id, c.net.planned_kind(plan, e as u32) as u64]);
+        put_pis(w, c.net, c.net.edge_a[e], &to.pis, None);
+        put_ramps(w, &to.ramps);
     });
     w.count(anchors, |w, (id, mid)| w.all([id, (mid.max(0.0) / QUANT).round() as u64]));
     let off = plan.off.iter().filter_map(|&root| {
@@ -754,14 +800,20 @@ pub(crate) fn read_lmp1(r: &mut R, c: &mut DecodeCtx) -> Result<(), String> {
     }
     for _ in 0..r.u()? {
         let id = u32::try_from(r.u()?).ok().filter(|&e| c.net.edge_ok(e));
-        let kind = TrackKind::from_u8(u8::try_from(r.u()?).unwrap_or(0)).unwrap_or_default();
+        let kind = r.u()?;
         let at = id.map_or([0.0; 2], |e| {
             let a = c.net.edge_a[e as usize] as usize;
             [c.net.node_x[a], c.net.node_y[a]]
         });
-        let pis = pis_from(r, at, 256, true)?;
+        let (pis, levels) = pis_from(r, at, 256, c.corner_levels.is_some().then_some(true))?;
+        let ramps = if c.corner_levels.is_some() { vec![] } else { ramps_in(r)? };
         if let Some(e) = id {
-            c.net.move_plan.edges.insert(e, (pis, kind));
+            if let Some(old) = &mut c.corner_levels {
+                old.planned.insert(e, levels);
+            }
+            // (another type than these two was picked after the drag, and is the piece's own)
+            let off_street = c.net.edge_kind[e as usize] == TrackKind::StreetTram && kind == TrackKind::Tram as u64;
+            c.net.move_plan.edges.insert(e, PlannedShape { pis, ramps, off_street });
         } else {
             c.unknown += 1;
         }
@@ -811,8 +863,8 @@ pub(crate) fn read_lbo2(r: &mut R, c: &mut DecodeCtx) -> Result<(), String> {
     for _ in 0..r.u()? {
         let i = r.ux()?;
         let m = r.u()?;
-        let bus_stops: Option<Vec<(Option<u32>, [f64; 2])>> = c.net.line_bus.get(i).and_then(|b| b.as_ref()).filter(|_| i < c.n_lines).map(|route| {
-            bus::plan_route(c.net, i as u32, route, route.built).stops.iter().map(|s| (s.station, [quant(s.x), quant(s.y)])).collect()
+        let bus_stops: Option<Vec<(Option<u32>, [f64; 2], Option<f64>)>> = c.net.line_bus.get(i).and_then(|b| b.as_ref()).filter(|_| i < c.n_lines).map(|route| {
+            bus::plan_route(c.net, i as u32, route, route.built).stops.iter().map(|s| (s.station, [quant(s.x), quant(s.y)], s.serves.way)).collect()
         });
         for _ in 0..m {
             let (j, k) = (r.ux()?, r.u()?);
@@ -821,13 +873,13 @@ pub(crate) fn read_lbo2(r: &mut R, c: &mut DecodeCtx) -> Result<(), String> {
             }
             let stop = match &bus_stops {
                 Some(stops) => stops.get(j).copied(),
-                None => c.net.line_stops(i as u32).get(j).map(|&s| (Some(s), [0.0; 2])),
+                None => c.net.line_stops(i as u32).get(j).map(|&s| (Some(s), [0.0; 2], None)),
             };
             match stop {
-                Some((Some(s), _)) => c.add_only(i, s, k as u8),
-                Some((None, pt)) => {
-                    if let Some(b) = c.net.line_bus[i].as_mut().filter(|b| !b.only.iter().any(|x| x.0 == pt)) {
-                        b.only.push((pt, k as u8));
+                Some((Some(s), ..)) => c.add_only(i, s, k as u8),
+                Some((None, pt, way)) => {
+                    if let Some(b) = c.net.line_bus[i].as_mut().filter(|b| !b.only.iter().any(|x| x.0 == pt && x.2 == way)) {
+                        b.only.push((pt, k as u8, way));
                     }
                 }
                 None => {}

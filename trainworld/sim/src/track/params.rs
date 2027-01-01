@@ -66,6 +66,11 @@ pub const PAIR_COVER_M: f64 = 1.75 * TRACK_PITCH_M;
 pub fn outer_offset_at(n: usize, pitch: f64) -> f64 {
     (n.max(1) as f64 - 1.0) / 2.0 * pitch
 }
+/// Smallest centre-line radius for a piece whose innermost track needs `min_r` and whose outermost
+/// track lies `outer_off_m` from the centre line (`validate::inside_tight`'s rule).
+pub fn min_centre_radius(min_r: f64, outer_off_m: f64) -> f64 {
+    min_r + if outer_off_m > TRACK_PITCH_M / 2.0 + 1e-6 { outer_off_m } else { 0.0 }
+}
 /// Across a node, the gap between the outer tracks of two neighbouring piece ends, m (T-3444 05-sim
 /// "Node positions"): two double ends' centres 8 m apart, so their tracks never interleave.
 pub const END_GAP_M: f64 = 4.0;
@@ -131,9 +136,9 @@ pub const RAMP_PER_LEVEL: f64 = LEVEL_H / MAX_GRADE;
 /// for about 65 km/h at 200 m (DECISIONS.md).
 pub const RAMP_KMH_PER_M: f64 = 0.8;
 /// T-3027, T-6484: the shortest ramp per level where there is no room for a longer one, m: 120 m
-/// on rail (6.67%, 96 km/h), 80 m on tram and busway track (10%, 64 km/h), 100 m on monorail (8%, 80 km/h).
+/// on rail (6.67%, 96 km/h), 75 m on tram and busway track (10.7%, 60 km/h), 86 m on monorail (9.3%, 69 km/h).
 pub const RAMP_FLOOR: f64 = 120.0;
-pub const TRAM_RAMP_FLOOR: f64 = 80.0;
+pub const TRAM_RAMP_FLOOR: f64 = 75.0;
 /// T-6484: the least ramp length per level tools and automatic flyovers aim for where there is
 /// room, m: 5% on rail (128 km/h), 8% on tram and busway track (80 km/h), about 6% on monorail (135 m).
 pub const RAMP_AIM_FLOOR: f64 = 160.0;
@@ -153,14 +158,15 @@ pub const PLATFORM_STEP: u16 = 20;
 pub const CAR_LEN: f64 = 20.0;
 pub const DEFAULT_DWELL_S: f32 = 30.0;
 pub const DEFAULT_TURNAROUND_S: f32 = 180.0;
+/// What a bus stands at a train station, and where its line ends, s.
+pub const BUS_DWELL_S: f32 = 30.0;
+pub const BUS_TURN_S: f32 = 120.0;
 
 /// Traction: 1.0 m/s² up to 60 km/h, 0.5 m/s² to 200 km/h, 0.3 m/s² above, which only high-speed
 /// trains reach (T-817). A constant-power EMU falls off with speed; bands keep every phase at
 /// constant acceleration, so keyframes stay exact. Braking 0.9 m/s² (normal service braking;
 /// 1.1-1.3 is the usual maximum service rate). notes/T-040.md.
-pub const ACCEL_LOW: f64 = 1.0;
-pub const ACCEL_HIGH: f64 = 0.5;
-pub const ACCEL_TOP: f64 = 0.3;
+pub const TRAIN_PULL: [f64; 3] = [1.0, 0.5, 0.3];
 pub const ACCEL_SWITCH_V: f64 = 60.0 / 3.6;
 pub const ACCEL_TOP_V: f64 = 200.0 / 3.6;
 pub const BRAKE: f64 = 0.9;
@@ -190,6 +196,11 @@ pub const SINGLE_ROW_OFFSET: u8 = 3;
 pub const BUSWAY_ROW: u8 = 9;
 /// T-4485: and for monorail (single-track is this plus `SINGLE_ROW_OFFSET`)
 pub const MONORAIL_ROW: u8 = 10;
+/// and for rubber-tyred metro, likewise
+pub const RUBBER_ROW: u8 = 11;
+/// and for a cable, likewise
+pub const CABLE_ROW: u8 = 12;
+pub const MAGLEV_ROW: u8 = CABLE_ROW + SINGLE_ROW_OFFSET + 1;
 pub const WATER_COST: f64 = 2.0;
 /// 200 m station with two platform tracks: the part every station has wherever it is (platforms,
 /// halls, systems), plus its structure's part by level, -5 to +5 (`at_level`): 50 + 25 a level down,
@@ -202,6 +213,10 @@ pub const FLYOVER_KM: f64 = 0.6;
 pub const FLAT_CROSSING_KM: f64 = 0.1;
 /// Water mask sampling step along track, m: half the pack mask's 25 m pixel (notes/T-004.md).
 pub const WATER_STEP: f64 = 12.5;
+/// Unbroken water in metres that needs no ramps, so a small lake can be crossed at grade.
+pub const SMALL_WATER_M: f64 = 100.0;
+/// The mask reads water in from both banks, so 90 m counted represents about 100 m drawn.
+pub const SMALL_WATER_COUNTED: f64 = 90.0;
 /// A pack mask reads as water where the 0/1 values of the four cells around a point, weighted by closeness,
 /// add to this or more (T-3553): the cells reach up to ~15 m past the drawn coast, so ground track near a shore
 /// stays on land, and a 50 m channel still leaves a band (about 35 m) the sampling catches.
@@ -215,6 +230,17 @@ pub const WATER_SURCHARGE: f64 = 2.5;
 /// The most unbroken water a viaduct or a cut and cover tunnel may cross, m (T-1930): Hangzhou Bay's
 /// rail bridge is 29 km. Bored tunnels have no limit.
 pub const WATER_SPAN_MAX: f64 = 30_000.0;
+/// The farthest apart a cable's towers are drawn, m: a guess, real ones stand 150 to 300 m apart.
+pub const TOWER_GAP_M: f64 = 300.0;
+/// No tower stands this close to a station's stop, m.
+pub const TOWER_STATION_M: f64 = 15.0;
+/// How far each side of a stop its cabins are drawn creeping, m: half a cable's platform.
+pub const CABIN_CREEP_M: f64 = 10.0;
+/// How far past its last stop a cable's wire runs straight on, and its cabins on it, before the half circle over to the other
+/// wire, m: the circle's far point is 7 m out, inside the 10 m of platform.
+pub const CABIN_ROUND_M: f64 = 5.0;
+/// The whole way round an end, from the stop on one wire to the stop on the other, m: 16.3.
+pub const CABIN_WAY_M: f64 = 2.0 * CABIN_ROUND_M + std::f64::consts::PI * TRACK_PITCH_M / 2.0;
 /// The lowest level the terrain surcharge applies to: bored tunnels (-2 and down) cost the same anywhere.
 pub const TERRAIN_MIN_LEVEL: i8 = -1;
 /// Terrain sampling step along track, m: under a quarter of the class grid's ~115 m cell (T-1854).
@@ -233,6 +259,9 @@ pub const ROAD_CROSSING_COST: f64 = 10.0;
 /// Step along track for finding road crossings, m: chords this long stray under 20 cm from a
 /// 300 m curve.
 pub const ROAD_STEP: f64 = 20.0;
+/// Share of running cost saved where trains reach `SLOW_SAVING_AT` of their type's top speed or less; none at the top speed.
+pub const SLOW_SAVING_MAX: f64 = 0.10;
+pub const SLOW_SAVING_AT: f64 = 0.70;
 /// Price of one 20 m car, US$M (T-028; a New York R211 car is about 2.6). Trains are bought when
 /// the running lines need more cars than the network owns; spare cars are kept, never sold.
 pub const CAR_PRICE: f64 = 2.5;
@@ -242,23 +271,64 @@ pub const TRAM_CAR_PRICE: f64 = 2.0;
 pub const HS_CAR_PRICE: f64 = 3.75;
 /// A monorail car's price, US$M (T-4485).
 pub const MONORAIL_CAR_PRICE: f64 = 3.0;
-/// Upkeep a day, real US$ (US$35k, 50k, 100k, 130k, 50k and 200k a game day at `ECONOMY`), charged
+/// A rubber-tyred metro car's price, US$M.
+pub const RUBBER_CAR_PRICE: f64 = 2.5;
+/// Guess, US$M.
+pub const MAGLEV_CAR_PRICE: f64 = 10.0;
+/// A cable car's price, US$M.
+pub const CABIN_PRICE: f64 = 0.1;
+/// Upkeep a day, real US$ (US$35k, 50k, 100k, 130k, 10k and 40k a game day at `ECONOMY`), charged
 /// whether trains run or not (T-867, notes/T-867.md): per route-km of constructed double track,
-/// times `track_factor`, and per constructed station.
+/// by its kind and tracks and less what its trains pay (`cost::track_upkeep`), and per constructed station.
 /// Track pays by structure (T-1931, Anita 2026-11-02): ground, viaduct (+1 to +5), cut and cover
 /// (-1), bored tunnel (-2 to -5); an edge pays the dearest it touches (`cost::track_upkeep_km`). A
 /// station pays `UPKEEP_STATION` at grade or above and `UPKEEP_STATION_UNDER` below ground, -1 to
 /// -5, where its construction price takes the dearer per-level step (`cost::station_upkeep`).
-/// Anita's figures (T-2619, 2026-11-06; research/upkeep-france.md).
+/// Anita's figures (track: T-2619, 2026-11-06, research/upkeep-france.md; stations: T-7996, 2026-12-24).
 pub const UPKEEP_GROUND_KM: f64 = 350.0;
 pub const UPKEEP_VIADUCT_KM: f64 = 500.0;
 pub const UPKEEP_CUT_KM: f64 = 1000.0;
 pub const UPKEEP_BORED_KM: f64 = 1300.0;
-pub const UPKEEP_STATION: f64 = 500.0;
-pub const UPKEEP_STATION_UNDER: f64 = 2000.0;
+pub const UPKEEP_STATION: f64 = 100.0;
+pub const UPKEEP_STATION_UNDER: f64 = 400.0;
 /// A station with one platform track (a one way station, or a stop on single track with no passing
 /// loop) pays this share of either station figure (Anita, 2026-11-13); `Network::one_platform`.
 pub const UPKEEP_ONE_PLATFORM_SHARE: f64 = 0.6;
+
+/// A station's upkeep, real US$: a flat amount a day by the kind of station, and an amount each time a rider boards or
+/// disembarks there, which the app works out from its riders (`useByStop`, app/src/game/moneyRules.ts).
+pub struct UpkeepRates {
+    pub station: f64,
+    pub station_under: f64,
+    pub port: f64,
+    pub stop: f64,
+    pub bus_station: f64,
+    /// a rider at a train or cable car station, or a port
+    pub rider: f64,
+    pub rider_stop: f64,
+    pub rider_bus: f64,
+}
+static UPKEEP_RATES: UpkeepRates = UpkeepRates {
+    station: UPKEEP_STATION,
+    station_under: UPKEEP_STATION_UNDER,
+    port: UPKEEP_PORT,
+    stop: 20.0,
+    bus_station: UPKEEP_BRT_STATION,
+    rider: 0.10,
+    rider_stop: 0.05,
+    rider_bus: 0.02,
+};
+pub fn upkeep_rates() -> &'static UpkeepRates {
+    &UPKEEP_RATES
+}
+/// Which of `UpkeepRates`' flat amounts a station pays.
+#[derive(Clone, Copy, PartialEq, Debug)]
+pub enum StationRate {
+    Station,
+    Stop,
+    BusStation,
+    Cable,
+}
 /// The economy runs at 100x (T-081; Anita, 2026-10-09): fares and running
 /// costs per game day are this many times the real figures, so a line pays back in about a game
 /// week. Construction and train prices stay real. The one constant: running costs here, fares in
@@ -285,9 +355,9 @@ pub const BRT_COST_PER_KM: f64 = 5.0;
 /// T-3907: a BRT route's upkeep a day per road-km in place of `UPKEEP_BUS_KM`, real US$: street tram track's at
 /// ground (US$21k a game day at `ECONOMY`), as Anita asked, since bus lanes wear the road faster than rails wear.
 pub const UPKEEP_BRT_KM: f64 = UPKEEP_GROUND_KM * STREET_TRAM_UPKEEP;
-/// T-3378: a BRT station's price, US$M, and upkeep a day, real US$ (US$5k a game day): a tram stop's (Anita 11-21).
+/// T-3378: a BRT station's price, US$M (Anita 11-21), and upkeep a day, real US$ (US$1k a game day; Anita 12-24).
 pub const BRT_STATION_COST: f64 = 2.0;
-pub const UPKEEP_BRT_STATION: f64 = 50.0;
+pub const UPKEEP_BRT_STATION: f64 = 10.0;
 /// T-3378: a BRT station's platform, m: room for three buses, a two-section tram stop's.
 pub const BRT_STATION_PLATFORM: u16 = 40;
 /// T-3378: what a BRT line's stop at a BRT station costs, s, in place of `streets::BUS_STOP_S` (level boarding,
@@ -305,21 +375,14 @@ pub const ART_RUN_COST_BUS_KM: f64 = 8.0;
 
 /// Price of a port, US$M, paid on Construct (a NYC Ferry landing barge).
 pub const PORT_COST: f64 = 10.0;
-/// Upkeep a day per constructed port, real US$ (US$10k a game day at `ECONOMY`, a fifth of a station's).
-pub const UPKEEP_PORT: f64 = 100.0;
+/// Upkeep a day per constructed port, real US$ (US$2k a game day at `ECONOMY`, a fifth of a station's).
+pub const UPKEEP_PORT: f64 = 20.0;
 /// Price of one Medium boat, US$M (a NYC Ferry 350-seat boat is US$7-9M); each kind of boat
 /// (`ferry::Boat`, T-3892) is a fleet of its own, spares shared between ferry lines.
 pub const BOAT_PRICE: f64 = 8.0;
 /// A Small boat, US$M (a new 250-seat fast ferry is about US$17.5M) and a Large one (T-3892).
 pub const SMALL_BOAT_PRICE: f64 = 15.0;
 pub const LARGE_BOAT_PRICE: f64 = 50.0;
-/// Running cost per boat-km, real US$: Medium's, Small's and Large's (notes/T-3892.md 2: 40, 40 and
-/// 100, each cut by a quarter, Anita 2026-11-20, "for fun over realism").
-pub const RUN_COST_BOAT_KM: f64 = 30.0;
-pub const SMALL_RUN_COST_BOAT_KM: f64 = 30.0;
-pub const LARGE_RUN_COST_BOAT_KM: f64 = 75.0;
-/// A Medium boat's riders at crush: two train cars (T-2195), 320 at the rated load; `ferry::Boat::cars`.
-pub const BOAT_CRUSH: f64 = 2.0 * crate::shared::CRUSH_PER_CAR;
 
 pub fn level_mult(level: i8) -> f64 {
     at_level(&LEVEL_MULT, level)
@@ -339,9 +402,12 @@ pub enum TrackKind {
     /// T-3378 stage 4: an off-road busway, for buses only.
     Busway = 4,
     Monorail = 5,
+    RubberTyred = 6,
+    Cable = 7,
+    Maglev = 8,
 }
 
-pub const TRACK_KINDS: usize = 6;
+pub const TRACK_KINDS: usize = 9;
 
 /// T-3378: what a busway's price per level is over off-road tram track's (Anita 11-21: US$25M a km at ground, as
 /// BRT lanes in town are two thirds of street tram track's).
@@ -360,7 +426,7 @@ pub const BUSWAY_MATCH_DEG: f64 = 30.0;
 
 pub const MONORAIL_MIN_RADIUS: f64 = 30.0;
 pub const MONORAIL_KMH: f64 = 80.0;
-pub const MONORAIL_RAMP_FLOOR: f64 = 100.0;
+pub const MONORAIL_RAMP_FLOOR: f64 = 86.0;
 pub const MONORAIL_RAMP_AIM_FLOOR: f64 = 135.0;
 const MONORAIL_MULT: [f64; LEVELS] = {
     let mut prices = scaled(LEVEL_MULT, 0.75);
@@ -368,9 +434,9 @@ const MONORAIL_MULT: [f64; LEVELS] = {
     prices
 };
 
-/// T-2997: tram track's smallest curve, centre line, m: one every common modern low-floor tram takes
-/// (Citadis and Skoda 18, Combino 15); old street networks go down to 11-13 (notes/T-2921.md).
-pub const TRAM_MIN_RADIUS: f64 = 18.0;
+/// T-2997: tram track's smallest curve, centre line, m: what a Combino takes (Citadis and Skoda 18); old street
+/// networks go down to 11-13 (notes/T-2921.md).
+pub const TRAM_MIN_RADIUS: f64 = 15.0;
 
 /// Off-street tram track's cap, km/h.
 pub const TRAM_V_CAP_KMH: f64 = 75.0;
@@ -378,15 +444,26 @@ pub const TRAM_V_CAP_KMH: f64 = 75.0;
 /// T-3004: the share of the terrain surcharge tram track pays, street and off-street (Anita, 2026-11-10).
 pub const TRAM_TERRAIN: f64 = 0.25;
 
+pub enum StationPrice {
+    Rail,
+    LevelSteps(f64),
+    RailShare { ground: f64, share: f64 },
+    Flat(f64),
+}
+
 /// Everything that differs between kinds of track. How a train runs is its type's (`TrainSpec`).
 pub struct TrackSpec {
-    /// Vehicles carried (0 rail, 1 tram, 2 bus, 3 monorail). A line runs its stops' highest family's (`TrainType::of_line`).
+    /// Vehicles carried (0 rail, 1 tram, 2 bus, 3 monorail, 4 rubber-tyred metro, 5 cable cars, 6 maglev). A line runs its stops' highest family's (`TrainType::of_line`).
     pub family: u8,
-    /// R109 allows joins and retyping within a group.
+    /// R109 permits joins within a group. Changing groups requires all joined track to change together.
     pub join_group: u8,
     pub lowest_level: Lv,
     pub v_cap_kmh: f64,
     pub min_radius: f64,
+    /// What its corners are laid on whatever the target speed, m; None for as wide as that speed asks.
+    pub corner_radius: Option<f64>,
+    /// Its two tracks are one ring: at a station a train turns back onto the other one (`Network::turn_track`).
+    pub ring: bool,
     /// Price multiplier per level, -5 to +5 (`at_level`), in the units of `LEVEL_MULT`.
     pub level_mult: [f64; LEVELS],
     /// What terrain (hills, mountains) and what water add to a level's multiplier are scaled by.
@@ -396,6 +473,8 @@ pub struct TrackSpec {
     pub price_scale: f64,
     /// Upkeep over ground rail's.
     pub upkeep: f64,
+    /// Taken off that per route-km of double track, real US$ a day: what the trains pay instead (`TrainSpec::wear_train_km`).
+    pub upkeep_cut: f64,
     /// Vehicles drive on sight like road traffic, so they pay no road crossing charges,
     /// give way at flat crossings and turn onto streets when drawing routes.
     pub on_sight: bool,
@@ -406,10 +485,8 @@ pub struct TrackSpec {
     pub platform_margin_s: f64,
     /// Shortest and longest platform, m.
     pub platform: (u16, u16),
-    /// A stop's flat price at ground, US$M, where it is not the rail formula.
-    pub station_flat: Option<f64>,
-    /// A stop's upkeep a day, real US$, where it is not `UPKEEP_STATION`.
-    pub station_upkeep: Option<f64>,
+    pub station_price: StationPrice,
+    pub station_rate: StationRate,
     /// Blueprint quote row codes for `(double, single)` track (`net::costs`).
     pub quote_rows: (u8, u8),
 }
@@ -434,11 +511,14 @@ const REGULAR: TrackSpec = TrackSpec {
     lowest_level: Lv::MIN,
     v_cap_kmh: 160.0,
     min_radius: MIN_RADIUS,
+    corner_radius: None,
+    ring: false,
     level_mult: LEVEL_MULT,
     terrain_mult: 1.0,
     water_mult: 1.0,
     price_scale: 1.0,
     upkeep: 1.0,
+    upkeep_cut: 200.0,
     on_sight: false,
     ramp_floor: RAMP_FLOOR,
     ramp_aim: RAMP_AIM_FLOOR,
@@ -446,123 +526,205 @@ const REGULAR: TrackSpec = TrackSpec {
     conflict_s: CONFLICT_S,
     platform_margin_s: PLATFORM_MARGIN_S,
     platform: (PLATFORM_MIN, PLATFORM_MAX),
-    station_flat: None,
-    station_upkeep: None,
+    station_price: StationPrice::Rail,
+    station_rate: StationRate::Station,
     quote_rows: (2, 1),
 };
 
+const HIGH_SPEED_TRACK: TrackSpec = TrackSpec {
+    family: 0,
+    join_group: 0,
+    lowest_level: Lv::MIN,
+    v_cap_kmh: 320.0,
+    min_radius: HSR_MIN_RADIUS,
+    corner_radius: None,
+    ring: false,
+    level_mult: scaled(LEVEL_MULT, HSR_COST),
+    terrain_mult: HSR_COST,
+    water_mult: HSR_COST,
+    price_scale: HSR_COST,
+    upkeep: HSR_COST,
+    upkeep_cut: 200.0,
+    on_sight: false,
+    ramp_floor: RAMP_FLOOR,
+    ramp_aim: RAMP_AIM_FLOOR,
+    section_s: SECTION_BASE_S,
+    conflict_s: CONFLICT_S,
+    platform_margin_s: PLATFORM_MARGIN_S,
+    platform: (PLATFORM_MIN, PLATFORM_MAX),
+    station_price: StationPrice::Rail,
+    station_rate: StationRate::Station,
+    quote_rows: (HSR_ROW, HSR_ROW + SINGLE_ROW_OFFSET),
+};
+
+const STREET_TRAM_TRACK: TrackSpec = TrackSpec {
+    family: 1,
+    join_group: 0,
+    lowest_level: Lv::MIN,
+    v_cap_kmh: 60.0,
+    min_radius: TRAM_MIN_RADIUS,
+    corner_radius: None,
+    ring: false,
+    level_mult: STREET_TRAM_MULT,
+    // T-2928: half the water street tram track pays (Anita, 2026-11-09)
+    terrain_mult: TRAM_TERRAIN,
+    water_mult: 0.5,
+    price_scale: 1.0,
+    upkeep: STREET_TRAM_UPKEEP,
+    upkeep_cut: 100.0,
+    on_sight: true,
+    ramp_floor: TRAM_RAMP_FLOOR,
+    ramp_aim: TRAM_RAMP_AIM_FLOOR,
+    section_s: 60.0,
+    conflict_s: 45.0,
+    platform_margin_s: 60.0,
+    platform: (20, 80),
+    station_price: StationPrice::RailShare { ground: 4.0, share: 0.2 },
+    station_rate: StationRate::Stop,
+    quote_rows: (STREET_TRAM_ROW, STREET_TRAM_ROW + SINGLE_ROW_OFFSET),
+};
+
+const TRAM_TRACK: TrackSpec = TrackSpec {
+    family: 1,
+    join_group: 0,
+    lowest_level: Lv::MIN,
+    v_cap_kmh: TRAM_V_CAP_KMH,
+    min_radius: TRAM_MIN_RADIUS,
+    corner_radius: None,
+    ring: false,
+    level_mult: TRAM_MULT,
+    terrain_mult: TRAM_TERRAIN,
+    water_mult: 1.0,
+    price_scale: 1.0,
+    upkeep: 1.0,
+    upkeep_cut: 100.0,
+    on_sight: true,
+    ramp_floor: TRAM_RAMP_FLOOR,
+    ramp_aim: TRAM_RAMP_AIM_FLOOR,
+    section_s: 60.0,
+    conflict_s: 45.0,
+    platform_margin_s: 60.0,
+    platform: (20, 80),
+    station_price: StationPrice::RailShare { ground: 4.0, share: 0.2 },
+    station_rate: StationRate::Stop,
+    quote_rows: (TRAM_ROW, TRAM_ROW + SINGLE_ROW_OFFSET),
+};
+
+// Busway stops use BRT stations even though the track geometry comes from tram track.
+const BUSWAY_TRACK: TrackSpec = TrackSpec {
+    family: 2,
+    join_group: 1,
+    lowest_level: Lv::MIN,
+    v_cap_kmh: BUSWAY_KMH,
+    min_radius: BUSWAY_MIN_RADIUS,
+    corner_radius: None,
+    ring: false,
+    level_mult: scaled(TRAM_MULT, BUSWAY_COST),
+    terrain_mult: TRAM_TERRAIN,
+    water_mult: 1.0,
+    price_scale: 1.0,
+    upkeep: 1.0,
+    upkeep_cut: 0.0,
+    on_sight: true,
+    ramp_floor: TRAM_RAMP_FLOOR,
+    ramp_aim: TRAM_RAMP_AIM_FLOOR,
+    section_s: 60.0,
+    conflict_s: 45.0,
+    platform_margin_s: 60.0,
+    platform: (BRT_STATION_PLATFORM, BRT_STATION_PLATFORM),
+    station_price: StationPrice::LevelSteps(2.0),
+    station_rate: StationRate::BusStation,
+    quote_rows: (BUSWAY_ROW, BUSWAY_ROW),
+};
+
+const MONORAIL_TRACK: TrackSpec = TrackSpec {
+    family: 3,
+    join_group: 2,
+    lowest_level: Lv::GROUND,
+    v_cap_kmh: MONORAIL_KMH,
+    min_radius: MONORAIL_MIN_RADIUS,
+    level_mult: MONORAIL_MULT,
+    terrain_mult: 0.5,
+    ramp_floor: MONORAIL_RAMP_FLOOR,
+    ramp_aim: MONORAIL_RAMP_AIM_FLOOR,
+    conflict_s: 150.0,
+    platform: (40, 120),
+    quote_rows: (MONORAIL_ROW, MONORAIL_ROW + SINGLE_ROW_OFFSET),
+    ..REGULAR
+};
+
+/// Prices, terrain, curves and stations are train track's. The ramp floor is Anita's (10% at a 6 m level); the aim (100 m,
+/// 80 km/h, so ramps the tools lay keep top speed) and the platforms are guesses, as are the rubber-tyred train's top
+/// speed, acceleration, stand, riders and longest train.
+const RUBBER_TRACK: TrackSpec = TrackSpec {
+    family: 4,
+    join_group: 3,
+    v_cap_kmh: 80.0,
+    ramp_floor: 60.0,
+    ramp_aim: 100.0,
+    platform: (40, 200),
+    quote_rows: (RUBBER_ROW, RUBBER_ROW + SINGLE_ROW_OFFSET),
+    ..REGULAR
+};
+
+/// A cable's price a km at any height, US$M, towers included.
+pub const CABLE_COST_KM: f64 = 10.0;
+
+/// One price anywhere: only its towers touch the ground. It runs straight and turns at a tower or a station's end, on a corner
+/// that leaves its inner track 1 m; the smallest curve is half a metre under that, as places are kept to the millimetre. The
+/// ramps are a guess (27 m a level keeps full speed).
+const CABLE_TRACK: TrackSpec = TrackSpec {
+    family: 5,
+    join_group: 4,
+    lowest_level: Lv::of(1),
+    v_cap_kmh: 21.6,
+    min_radius: 2.5,
+    corner_radius: Some(3.0),
+    ring: true,
+    station_price: StationPrice::Flat(10.0),
+    station_rate: StationRate::Cable,
+    upkeep: 0.2,
+    level_mult: [CABLE_COST_KM / BASE_COST_PER_KM; LEVELS],
+    terrain_mult: 0.0,
+    water_mult: 0.0,
+    upkeep_cut: 0.0,
+    ramp_floor: 20.0,
+    ramp_aim: 27.0,
+    platform: (20, 20),
+    quote_rows: (CABLE_ROW, CABLE_ROW + SINGLE_ROW_OFFSET),
+    ..REGULAR
+};
+
+// Apart from 600 km/h the figures are guesses. Below ground the price is three times high speed's.
+const MAGLEV_TRACK: TrackSpec = TrackSpec {
+    family: 6,
+    join_group: 5,
+    v_cap_kmh: 600.0,
+    min_radius: 100.0,
+    level_mult: {
+        let mut m = scaled(LEVEL_MULT, 4.5);
+        let mut i = 6;
+        while i < LEVELS {
+            m[i] = 2.667 + (i - 6) as f64 * 0.5;
+            i += 1;
+        }
+        m
+    },
+    terrain_mult: 4.5,
+    water_mult: 4.5,
+    price_scale: 4.5,
+    upkeep: 3.0,
+    platform: (40, 320),
+    quote_rows: (MAGLEV_ROW, MAGLEV_ROW + 1),
+    ..REGULAR
+};
+
 pub static TRACK_SPECS: [TrackSpec; TRACK_KINDS] = [
-    REGULAR,
-    TrackSpec {
-        family: 0,
-        join_group: 0,
-        lowest_level: Lv::MIN,
-        v_cap_kmh: 320.0,
-        min_radius: HSR_MIN_RADIUS,
-        level_mult: scaled(LEVEL_MULT, HSR_COST),
-        terrain_mult: HSR_COST,
-        water_mult: HSR_COST,
-        price_scale: HSR_COST,
-        upkeep: HSR_COST,
-        on_sight: false,
-        ramp_floor: RAMP_FLOOR,
-        ramp_aim: RAMP_AIM_FLOOR,
-        section_s: SECTION_BASE_S,
-        conflict_s: CONFLICT_S,
-        platform_margin_s: PLATFORM_MARGIN_S,
-        platform: (PLATFORM_MIN, PLATFORM_MAX),
-        station_flat: None,
-        station_upkeep: None,
-        quote_rows: (HSR_ROW, HSR_ROW + SINGLE_ROW_OFFSET),
-    },
-    TrackSpec {
-        family: 1,
-        join_group: 0,
-        lowest_level: Lv::MIN,
-        v_cap_kmh: 60.0,
-        min_radius: TRAM_MIN_RADIUS,
-        level_mult: STREET_TRAM_MULT,
-        // T-2928: half the water street tram track pays (Anita, 2026-11-09)
-        terrain_mult: TRAM_TERRAIN,
-        water_mult: 0.5,
-        price_scale: 1.0,
-        upkeep: STREET_TRAM_UPKEEP,
-        on_sight: true,
-        ramp_floor: TRAM_RAMP_FLOOR,
-        ramp_aim: TRAM_RAMP_AIM_FLOOR,
-        section_s: 60.0,
-        conflict_s: 45.0,
-        platform_margin_s: 60.0,
-        platform: (20, 80),
-        station_flat: Some(2.0),
-        station_upkeep: Some(50.0),
-        quote_rows: (STREET_TRAM_ROW, STREET_TRAM_ROW + SINGLE_ROW_OFFSET),
-    },
-    TrackSpec {
-        family: 1,
-        join_group: 0,
-        lowest_level: Lv::MIN,
-        v_cap_kmh: TRAM_V_CAP_KMH,
-        min_radius: TRAM_MIN_RADIUS,
-        level_mult: TRAM_MULT,
-        terrain_mult: TRAM_TERRAIN,
-        water_mult: 1.0,
-        price_scale: 1.0,
-        upkeep: 1.0,
-        on_sight: true,
-        ramp_floor: TRAM_RAMP_FLOOR,
-        ramp_aim: TRAM_RAMP_AIM_FLOOR,
-        section_s: 60.0,
-        conflict_s: 45.0,
-        platform_margin_s: 60.0,
-        platform: (20, 80),
-        station_flat: Some(2.0),
-        station_upkeep: Some(50.0),
-        quote_rows: (TRAM_ROW, TRAM_ROW + SINGLE_ROW_OFFSET),
-    },
-    // T-3378 stage 4: off-road tram track's prices times `BUSWAY_COST`, its terrain and water, its upkeep; no train
-    // or tram runs on it and no station stands on it, so the rest is tram's and never read
-    TrackSpec {
-        family: 2,
-        join_group: 1,
-        lowest_level: Lv::MIN,
-        v_cap_kmh: BUSWAY_KMH,
-        min_radius: BUSWAY_MIN_RADIUS,
-        level_mult: scaled(TRAM_MULT, BUSWAY_COST),
-        terrain_mult: TRAM_TERRAIN,
-        water_mult: 1.0,
-        price_scale: 1.0,
-        upkeep: 1.0,
-        on_sight: true,
-        ramp_floor: TRAM_RAMP_FLOOR,
-        ramp_aim: TRAM_RAMP_AIM_FLOOR,
-        section_s: 60.0,
-        conflict_s: 45.0,
-        platform_margin_s: 60.0,
-        platform: (20, 80),
-        station_flat: Some(2.0),
-        station_upkeep: Some(50.0),
-        quote_rows: (BUSWAY_ROW, BUSWAY_ROW),
-    },
-    TrackSpec {
-        family: 3,
-        join_group: 2,
-        lowest_level: Lv::GROUND,
-        v_cap_kmh: MONORAIL_KMH,
-        min_radius: MONORAIL_MIN_RADIUS,
-        level_mult: MONORAIL_MULT,
-        terrain_mult: 0.5,
-        ramp_floor: MONORAIL_RAMP_FLOOR,
-        ramp_aim: MONORAIL_RAMP_AIM_FLOOR,
-        conflict_s: 150.0,
-        platform: (40, 120),
-        quote_rows: (MONORAIL_ROW, MONORAIL_ROW + SINGLE_ROW_OFFSET),
-        ..REGULAR
-    },
+    REGULAR, HIGH_SPEED_TRACK, STREET_TRAM_TRACK, TRAM_TRACK, BUSWAY_TRACK, MONORAIL_TRACK, RUBBER_TRACK, CABLE_TRACK, MAGLEV_TRACK,
 ];
 
 impl TrackKind {
-    pub const ALL: [TrackKind; TRACK_KINDS] = [TrackKind::Regular, TrackKind::HighSpeed, TrackKind::StreetTram, TrackKind::Tram, TrackKind::Busway, TrackKind::Monorail];
+    pub const ALL: [TrackKind; TRACK_KINDS] = [TrackKind::Regular, TrackKind::HighSpeed, TrackKind::StreetTram, TrackKind::Tram, TrackKind::Busway, TrackKind::Monorail, TrackKind::RubberTyred, TrackKind::Cable, TrackKind::Maglev];
 
     pub fn spec(self) -> &'static TrackSpec {
         &TRACK_SPECS[self as usize]
@@ -577,6 +739,11 @@ impl TrackKind {
         self.spec().v_cap_kmh / 3.6
     }
 
+    /// The kind a crossover between track of this kind and `other` is laid as.
+    pub fn slower(self, other: TrackKind) -> TrackKind {
+        if self.v_cap() <= other.v_cap() { self } else { other }
+    }
+
     /// Top speed of this kind of track along an alignment with height breakpoints `vert`, m/s: street
     /// tram track keeps its 60 km/h only at grade; raised or sunk it is priced as tram track and
     /// takes tram track's cap (T-4438, Anita 2026-11-27).
@@ -586,6 +753,11 @@ impl TrackKind {
 
     pub fn is_hsr(self) -> bool {
         self == TrackKind::HighSpeed
+    }
+
+    /// Whether it and `other` may cross on one level: a ring's cabins wait for nothing, so nothing crosses one (R116).
+    pub fn crosses_flat(self, other: TrackKind) -> bool {
+        !self.spec().ring && !other.spec().ring
     }
 
     /// T-3378: a busway (family 2), for buses only.
@@ -603,15 +775,28 @@ impl TrackKind {
         if hsr { TrackKind::HighSpeed } else { TrackKind::Regular }
     }
 
-    /// Track kind for a real-network line from its high-speed and tram flags.
-    pub fn of_real_line(hsr: bool, tram: bool) -> TrackKind {
-        if tram { TrackKind::Tram } else { TrackKind::from_hsr(hsr) }
+    pub fn of_real_line(kind: &str, hsr: bool) -> Result<(TrackKind, TrainType), String> {
+        Ok(match kind {
+            "commuter" if hsr => (Self::HighSpeed, TrainType::HighSpeed),
+            // Light rail covers both suburban trains and tram-like lines.
+            "commuter" | "light_rail" => (Self::Regular, TrainType::Train),
+            "metro" => (Self::Regular, TrainType::Metro),
+            "tram" => (Self::Tram, TrainType::Tram),
+            "monorail" => (Self::Monorail, TrainType::Monorail),
+            "maglev" => (Self::Maglev, TrainType::Maglev),
+            _ => return Err(format!("unknown kind of line {kind:?}")),
+        })
+    }
+
+    /// The radius corners of this kind are laid on where the target speed's is `aim`, m; the caller keeps it over the smallest.
+    pub fn lay_radius(self, aim: f64) -> f64 {
+        self.spec().corner_radius.unwrap_or(aim)
     }
 
     /// `(min_radius, design_radius)` in metres for tracing real-network track of this kind.
     pub fn trace_radii(self) -> (f64, f64) {
         match self {
-            TrackKind::Tram | TrackKind::StreetTram => (TRAM_MIN_RADIUS, design_radius(TRAM_V_CAP_KMH)),
+            TrackKind::Tram | TrackKind::StreetTram => (self.spec().min_radius, design_radius(TRAM_V_CAP_KMH)),
             TrackKind::HighSpeed => (TRACE_MIN_RADIUS, design_radius(320.0)),
             _ => (TRACE_MIN_RADIUS, R_CAP),
         }
@@ -620,19 +805,29 @@ impl TrackKind {
 
 // ---- train types (T-7691, docs/track-and-service.md "Trains and lines") ----
 
-/// What a line runs. The number is an index into `TRAIN_TYPES` and is never saved.
-#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+/// What a line runs, but for a bus line. The number is an index into `TRAIN_TYPES` and is never saved.
+#[derive(Clone, Copy, Default, PartialEq, Eq, Debug)]
 pub enum TrainType {
+    #[default]
     Train,
     HighSpeed,
     Tram,
     Monorail,
+    Metro,
+    Intercity,
+    SmallBoat,
+    MediumBoat,
+    LargeBoat,
+    RubberTyred,
+    Cabin,
+    Maglev,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct Motion {
     pub accel: f64,
     pub brake: f64,
+    pub pull: [f64; 3],
 }
 
 impl Default for Motion {
@@ -642,116 +837,326 @@ impl Default for Motion {
 }
 
 impl TrainSpec {
+    pub fn max_tph(&self) -> Option<f64> {
+        match self.min_gap_s { 0 => None, gap => Some(3600.0 / gap as f64) }
+    }
+
     pub fn motion(&self) -> Motion {
-        Motion { accel: self.accel, brake: self.brake }
+        Motion { accel: self.accel, brake: self.brake, pull: self.pull }
     }
 }
 
-/// How a type of train runs.
+/// How a type of train or boat runs.
 pub struct TrainSpec {
-    /// Its own top speed; slower track holds it to the track's cap (`TrackSpec::v_cap_kmh`).
+    /// Its own top speed; slower track holds it to the track's cap (`TrackSpec::v_cap_kmh`), a boat's route to its
+    /// own speeds (`ferry::Boat::v`).
     pub top_kmh: f64,
-    /// Multiplier on all three acceleration bands.
+    /// Acceleration from a stand, m/s².
     pub accel: f64,
     /// Service braking, m/s².
     pub brake: f64,
-    /// What a new line starts with.
+    /// The share of `accel` left in each speed band: to `ACCEL_SWITCH_V`, to `ACCEL_TOP_V`, above.
+    pub pull: [f64; 3],
+    /// What it stands at a stop, and where it turns back (`Network::stands`), s.
     pub dwell_s: f32,
     pub turnaround_s: f32,
-    /// The share of an ordinary car's riders one of its cars holds.
+    /// It takes a place on its track, so others wait for it. A boat and a cabin wait for nothing.
+    pub holds_track: bool,
+    /// The shortest gap between two of a line, s; 0 for one the track alone limits.
+    pub min_gap_s: u32,
+    /// Share of an ordinary car's capacity. Applied before a line's cars are sent to the trip model.
     pub riders_scale: f64,
     /// The longest train, cars of `CAR_LEN`.
     pub max_cars: u8,
     /// The cars a new line starts with; None: as many as the player set last.
     pub new_cars: Option<u8>,
     /// Running cost per train-km, US$, and per car-km on top: the crew and the trains. Track and
-    /// stations pay their own upkeep (`UPKEEP_*`, T-867), so a 9-car train costs 22 a train-km and a
-    /// 4-car one 12. Under real figures so fares can cover it at 100x (research/running-costs.md).
+    /// stations pay their own upkeep (`UPKEEP_*`, T-867), so a 9-car train costs 26.5 a train-km and a
+    /// 4-car one 14. Under real figures so fares can cover it at 100x (research/running-costs.md).
     pub run_train_km: f64,
     pub run_car_km: f64,
+    /// The share of that running cost that is the same in every country; the rest follows the country's income.
+    pub run_fixed: f64,
+    /// What it pays towards the track's upkeep per train-km, real US$, worked out by the app from the line's running cost
+    /// (`wearShare`, app/src/game/runningCost.ts).
+    pub wear_train_km: f64,
     /// The fleet its cars are bought into (`FLEET_ROWS`, which has their price).
     pub fleet: usize,
 }
 
 // tools/wiki_build.py reads these rows: one field a line, none from another row
 const TRAIN: TrainSpec = TrainSpec {
-    top_kmh: 160.0,
+    top_kmh: 140.0,
     accel: 1.0,
     brake: BRAKE,
+    pull: TRAIN_PULL,
     dwell_s: DEFAULT_DWELL_S,
     turnaround_s: DEFAULT_TURNAROUND_S,
-    riders_scale: 1.0,
+    holds_track: true,
+    min_gap_s: 0,
+    riders_scale: 0.9375,
     max_cars: 20,
     new_cars: None,
     run_train_km: 4.0,
-    run_car_km: 2.0,
+    run_car_km: 2.5,
+    run_fixed: 0.0,
+    wear_train_km: 0.5,
     fleet: 0,
 };
 const HIGH_SPEED: TrainSpec = TrainSpec {
     top_kmh: 320.0,
-    accel: 1.0,
+    accel: 0.8,
     brake: BRAKE,
-    dwell_s: DEFAULT_DWELL_S,
+    pull: TRAIN_PULL,
+    dwell_s: 60.0,
     turnaround_s: DEFAULT_TURNAROUND_S,
-    riders_scale: 1.0,
+    holds_track: true,
+    min_gap_s: 0,
+    riders_scale: 0.875,
     max_cars: 20,
     new_cars: None,
     run_train_km: 5.0,
-    run_car_km: 3.0,
+    run_car_km: 3.5,
+    run_fixed: 0.0,
+    wear_train_km: 0.5,
     fleet: 1,
 };
 const TRAM: TrainSpec = TrainSpec {
     top_kmh: 75.0,
     accel: 1.0,
     brake: BRAKE,
+    pull: TRAIN_PULL,
     dwell_s: DEFAULT_DWELL_S,
     turnaround_s: 120.0,
+    holds_track: true,
+    min_gap_s: 0,
     riders_scale: 0.75,
     max_cars: 4,
     new_cars: Some(2),
     run_train_km: 4.0,
-    run_car_km: 2.0,
+    run_car_km: 2.5,
+    run_fixed: 0.0,
+    wear_train_km: 0.25,
     fleet: 4,
 };
 const MONORAIL: TrainSpec = TrainSpec {
     top_kmh: 80.0,
     accel: 1.0,
     brake: BRAKE,
+    pull: TRAIN_PULL,
     dwell_s: DEFAULT_DWELL_S,
     turnaround_s: DEFAULT_TURNAROUND_S,
-    riders_scale: 1.0,
+    holds_track: true,
+    min_gap_s: 0,
+    riders_scale: 0.8125,
     max_cars: 6,
     new_cars: None,
-    run_train_km: 4.0,
-    run_car_km: 2.0,
+    run_train_km: 2.0,
+    run_car_km: 2.5,
+    run_fixed: 0.0,
+    wear_train_km: 0.5,
     fleet: 8,
 };
+const METRO: TrainSpec = TrainSpec {
+    top_kmh: 100.0,
+    accel: 1.2,
+    brake: BRAKE,
+    pull: TRAIN_PULL,
+    dwell_s: 25.0,
+    turnaround_s: DEFAULT_TURNAROUND_S,
+    holds_track: true,
+    min_gap_s: 0,
+    riders_scale: 1.0,
+    max_cars: 12,
+    new_cars: None,
+    run_train_km: 4.0,
+    run_car_km: 3.0,
+    run_fixed: 0.0,
+    wear_train_km: 0.5,
+    fleet: 0,
+};
+const INTERCITY: TrainSpec = TrainSpec {
+    top_kmh: 160.0,
+    accel: 0.9,
+    brake: BRAKE,
+    pull: TRAIN_PULL,
+    dwell_s: 60.0,
+    turnaround_s: DEFAULT_TURNAROUND_S,
+    holds_track: true,
+    min_gap_s: 0,
+    riders_scale: 0.875,
+    max_cars: 20,
+    new_cars: None,
+    run_train_km: 4.0,
+    run_car_km: 2.5,
+    run_fixed: 0.0,
+    wear_train_km: 0.5,
+    fleet: 0,
+};
+const RUBBER_TYRED: TrainSpec = TrainSpec {
+    top_kmh: 80.0,
+    accel: 1.4,
+    brake: BRAKE,
+    pull: TRAIN_PULL,
+    dwell_s: 25.0,
+    turnaround_s: DEFAULT_TURNAROUND_S,
+    holds_track: true,
+    min_gap_s: 0,
+    riders_scale: 1.0,
+    max_cars: 10,
+    new_cars: None,
+    run_train_km: 4.0,
+    run_car_km: 4.0,
+    run_fixed: 0.0,
+    wear_train_km: 0.5,
+    fleet: 9,
+};
+// The rope pulls the same at any speed (a guess). 12 s apart is the closest the cabins of a real gondola run.
+const CABIN: TrainSpec = TrainSpec {
+    top_kmh: 21.6,
+    accel: 1.0,
+    brake: 1.0,
+    pull: [1.0, 1.0, 1.0],
+    dwell_s: 30.0,
+    turnaround_s: 60.0,
+    holds_track: false,
+    min_gap_s: 12,
+    riders_scale: 10.0 / 240.0,
+    max_cars: 1,
+    new_cars: None,
+    run_train_km: 0.3,
+    run_car_km: 0.0,
+    run_fixed: 0.0,
+    wear_train_km: 0.0,
+    fleet: 10,
+};
+// Boats (T-3892), each one car. Running costs are notes/T-3892.md 2's 40, 40 and 100 cut by a quarter (Anita 2026-11-20,
+// "for fun over realism").
+const SMALL_BOAT: TrainSpec = TrainSpec {
+    top_kmh: 65.0,
+    accel: 0.25,
+    brake: 0.25,
+    pull: [1.0, 1.0, 1.0],
+    dwell_s: 60.0,
+    turnaround_s: 300.0,
+    holds_track: false,
+    min_gap_s: 0,
+    riders_scale: 1.0,
+    max_cars: 1,
+    new_cars: None,
+    run_train_km: 30.0,
+    run_car_km: 0.0,
+    run_fixed: 0.0,
+    wear_train_km: 0.0,
+    fleet: 5,
+};
+const MEDIUM_BOAT: TrainSpec = TrainSpec {
+    top_kmh: 45.0,
+    accel: 0.2,
+    brake: 0.2,
+    pull: [1.0, 1.0, 1.0],
+    dwell_s: 60.0,
+    turnaround_s: 300.0,
+    holds_track: false,
+    min_gap_s: 0,
+    riders_scale: 2.0,
+    max_cars: 1,
+    new_cars: None,
+    run_train_km: 30.0,
+    run_car_km: 0.0,
+    run_fixed: 0.0,
+    wear_train_km: 0.0,
+    fleet: 3,
+};
+const LARGE_BOAT: TrainSpec = TrainSpec {
+    top_kmh: 45.0,
+    accel: 0.15,
+    brake: 0.15,
+    pull: [1.0, 1.0, 1.0],
+    dwell_s: 300.0,
+    turnaround_s: 1200.0,
+    holds_track: false,
+    min_gap_s: 0,
+    riders_scale: 8.0,
+    max_cars: 1,
+    new_cars: None,
+    run_train_km: 75.0,
+    run_car_km: 0.0,
+    run_fixed: 0.0,
+    wear_train_km: 0.0,
+    fleet: 6,
+};
 
-/// Every type of train, in `TrainType`'s order.
-pub static TRAIN_TYPES: [TrainSpec; 4] = [TRAIN, HIGH_SPEED, TRAM, MONORAIL];
+/// Every type of train and boat, in `TrainType`'s order.
+// Apart from speed and dwell these are guesses.
+const MAGLEV: TrainSpec = TrainSpec {
+    top_kmh: 600.0,
+    accel: 1.4,
+    brake: BRAKE,
+    pull: TRAIN_PULL,
+    dwell_s: 90.0,
+    turnaround_s: DEFAULT_TURNAROUND_S,
+    holds_track: true,
+    min_gap_s: 0,
+    riders_scale: 0.625,
+    max_cars: 16,
+    new_cars: None,
+    run_train_km: 10.0,
+    run_car_km: 5.0,
+    run_fixed: 0.5,
+    wear_train_km: 0.1,
+    fleet: 11,
+};
 
+/// Cars on each train of a new line, where its type has no `new_cars` and the player hasn't picked another number. T-2271:
+/// few, as Anita has players add cars where trains are crowded.
+pub const NEW_LINE_CARS: u8 = 5;
+
+pub static TRAIN_TYPES: [TrainSpec; 12] = [TRAIN, HIGH_SPEED, TRAM, MONORAIL, METRO, INTERCITY, SMALL_BOAT, MEDIUM_BOAT, LARGE_BOAT, RUBBER_TYRED, CABIN, MAGLEV];
 impl TrainType {
-    pub const ALL: [TrainType; 4] = [TrainType::Train, TrainType::HighSpeed, TrainType::Tram, TrainType::Monorail];
+    pub const ALL: [TrainType; 12] = [
+        TrainType::Train, TrainType::HighSpeed, TrainType::Tram, TrainType::Monorail, TrainType::Metro, TrainType::Intercity,
+        TrainType::SmallBoat, TrainType::MediumBoat, TrainType::LargeBoat, TrainType::RubberTyred, TrainType::Cabin, TrainType::Maglev,
+    ];
+    /// The types a player may pick for a line of train stations (`LineData::pick`).
+    pub const PICKS: [TrainType; 4] = [TrainType::Train, TrainType::Metro, TrainType::Intercity, TrainType::HighSpeed];
 
-    /// The type a line runs, from its stops' family (`TrackSpec::family`) and whether it runs high-speed trains. No
-    /// train line stops on a busway (family 2).
-    pub fn of_line(family: u8, fast: bool) -> TrainType {
+    /// The type a new rail line of `pick` runs, from its stops' family (`TrackSpec::family`): the player's pick counts at train stations alone.
+    /// No train line stops on a busway (family 2).
+    pub fn of_line(family: u8, pick: TrainType) -> TrainType {
         match family {
-            _ if fast => TrainType::HighSpeed,
             1 => TrainType::Tram,
             3 => TrainType::Monorail,
-            _ => TrainType::Train,
+            4 => TrainType::RubberTyred,
+            5 => TrainType::Cabin,
+            6 => TrainType::Maglev,
+            _ => pick,
         }
+    }
+
+    /// Whether the player picks it for a line; the others come from the line's stops.
+    pub fn is_picked(self) -> bool {
+        Self::PICKS.contains(&self)
+    }
+
+    /// Whether it stops on track of `family`: trams also stop at train stations.
+    pub fn stops_on(self, family: u8) -> bool {
+        let own = if self.is_picked() { TrainType::Train } else { self };
+        Self::of_line(family, TrainType::Train) == own || self == TrainType::Tram && family == 0
     }
 
     pub fn spec(self) -> &'static TrainSpec {
         &TRAIN_TYPES[self as usize]
     }
 
-    /// `(cars, dwell_s, turnaround_s)` of a line of this type, its cars within the longest train.
-    pub fn line_params(self, raw_cars: u64) -> (u8, f32, f32) {
-        let spec = self.spec();
-        (raw_cars.clamp(1, spec.max_cars as u64) as u8, spec.dwell_s, spec.turnaround_s)
+    /// What it stands at a stop, and where it turns back, s.
+    pub fn stands(self) -> (f32, f32) {
+        (self.spec().dwell_s, self.spec().turnaround_s)
+    }
+
+    /// `raw_cars` within the longest train of this type.
+    pub fn line_cars(self, raw_cars: u64) -> u8 {
+        raw_cars.clamp(1, self.spec().max_cars as u64) as u8
     }
 }
 
@@ -777,8 +1182,8 @@ pub const TURN_MIN_S: f64 = 60.0;
 pub const XO_TIE_S: f64 = 20.0;
 /// `XO_TIE_S` for a crossover in the middle of a run, where trains don't turn.
 pub const MID_XO_S: f64 = XO_TIE_S;
-/// The most labels one route search holds, so that it can't use up the browser's 4 GB: about 1 GB of them, four times the
-/// largest search seen on a save. A search that gets here answers "no way".
+/// The most labels one route search holds, so that it can't use up the browser's 4 GB: about 640 MB of
+/// them. Converting an old save can come to it. A search that gets here answers "no way".
 pub const CYCLE_SETTLE_MAX: usize = 3_600_000;
 /// The most states the search for the joint that stops a line looks at: with the Issues list open, every broken line asks
 /// again after each edit. A search that gets here names no joint.
@@ -1016,9 +1421,11 @@ mod kind_tests {
         for kind in TrackKind::ALL {
             let s = kind.spec();
             let expected = match kind {
-                TrackKind::Regular | TrackKind::HighSpeed => (false, 120.0, 160.0),
-                TrackKind::StreetTram | TrackKind::Tram | TrackKind::Busway => (true, 80.0, 100.0),
-                TrackKind::Monorail => (false, 100.0, 135.0),
+                TrackKind::Regular | TrackKind::HighSpeed | TrackKind::Maglev => (false, 120.0, 160.0),
+                TrackKind::StreetTram | TrackKind::Tram | TrackKind::Busway => (true, 75.0, 100.0),
+                TrackKind::Monorail => (false, 86.0, 135.0),
+                TrackKind::RubberTyred => (false, 60.0, 100.0),
+                TrackKind::Cable => (false, 20.0, 27.0),
             };
             assert_eq!((s.on_sight, s.ramp_floor, s.ramp_aim), expected, "{kind:?}");
         }
@@ -1046,18 +1453,27 @@ mod kind_tests {
         assert!(s.on_sight && t.on_sight);
         assert!(s.family == 1 && t.family == 1);
 
-        assert_eq!(TrackKind::of_real_line(false, true), TrackKind::Tram);
-        assert_eq!(TrackKind::of_real_line(true, true), TrackKind::Tram);
-        assert_eq!(TrackKind::of_real_line(true, false), TrackKind::HighSpeed);
-        assert_eq!(TrackKind::of_real_line(false, false), TrackKind::Regular);
+        for (name, hsr, track, train) in [
+            ("commuter", false, TrackKind::Regular, TrainType::Train),
+            ("commuter", true, TrackKind::HighSpeed, TrainType::HighSpeed),
+            ("metro", false, TrackKind::Regular, TrainType::Metro),
+            ("light_rail", false, TrackKind::Regular, TrainType::Train),
+            ("tram", false, TrackKind::Tram, TrainType::Tram),
+            ("tram", true, TrackKind::Tram, TrainType::Tram),
+            ("monorail", false, TrackKind::Monorail, TrainType::Monorail),
+            ("maglev", false, TrackKind::Maglev, TrainType::Maglev),
+        ] {
+            assert_eq!(TrackKind::of_real_line(name, hsr), Ok((track, train)));
+        }
+        assert!(TrackKind::of_real_line("funicular", false).unwrap_err().contains("funicular"));
 
-        assert_eq!(TrackKind::Tram.trace_radii(), (TRAM_MIN_RADIUS, design_radius(TRAM_V_CAP_KMH)));
+        assert_eq!(TrackKind::Tram.trace_radii(), (15.0, design_radius(TRAM_V_CAP_KMH)));
         assert_eq!(TrackKind::Regular.trace_radii(), (TRACE_MIN_RADIUS, R_CAP));
         assert_eq!(TrackKind::HighSpeed.trace_radii(), (TRACE_MIN_RADIUS, design_radius(320.0)));
 
-        assert_eq!(TrainType::Tram.line_params(2), (2, DEFAULT_DWELL_S, 120.0));
-        assert_eq!(TrainType::Tram.line_params(8), (4, DEFAULT_DWELL_S, 120.0));
-        assert_eq!(TrainType::Train.line_params(8), (8, DEFAULT_DWELL_S, 180.0));
+        assert_eq!(TrainType::Tram.line_cars(2), 2);
+        assert_eq!(TrainType::Tram.line_cars(8), 4);
+        assert_eq!(TrainType::Train.line_cars(8), 8);
     }
 
     #[test]
@@ -1083,6 +1499,24 @@ mod kind_tests {
         let wet = [[0.0, 1000.0]];
         assert!((track_cost(1000.0, &flat, &wet, 2, TrackKind::StreetTram) - 75.0 * (0.1 + 1.25)).abs() < 1e-9);
         assert!((track_cost(1000.0, &flat, &wet, 2, TrackKind::Tram) - 75.0 * (0.5 + 2.5)).abs() < 1e-9);
+
+        // docs/track-and-service.md "Stations": a stop from -2 to +2, US$M, and a bus station
+        use super::super::cost::station_cost_k;
+        use TrackKind::*;
+        let prices = |kind| [-2, -1, 0, 1, 2].map(|l| station_cost_k(kind, Lv::of(l), 40, 2, false));
+        let flat = [-2, -1, 0, 1, 2].map(|l| 2.0 * (STATION_FIXED_200 + at_level(&STATION_LEVEL_200, l)) / (STATION_FIXED_200 + at_level(&STATION_LEVEL_200, 0)));
+        assert_eq!(prices(Busway), flat);
+        for level in [1, 3, 30] {
+            for wet in [false, true] {
+                assert_eq!(station_cost_k(Cable, Lv::of(level), 20, 2, wet), 10.0);
+            }
+        }
+        for kind in [StreetTram, Tram] {
+            assert!(prices(kind).iter().zip([30.0, 25.0, 4.0, 18.0, 21.0]).all(|(got, want)| (got - want).abs() < 1e-9), "{:?}", prices(kind));
+            // part of a level up is part of the way between the two prices; over water it all costs more
+            assert!((station_cost_k(kind, Lv::of_levels(0.4), 40, 2, false) - (4.0 + 0.4 * 14.0)).abs() < 1e-9);
+            assert!((station_cost_k(kind, Lv::GROUND, 40, 2, true) - 4.0 * WATER_COST).abs() < 1e-9);
+        }
     }
 
     #[test]
@@ -1113,28 +1547,50 @@ mod kind_tests {
             }
         }
         assert!(check([Monorail, Monorail]).is_empty());
+        for other in [Regular, HighSpeed, StreetTram, Tram, Busway, Monorail] {
+            for pair in [[other, RubberTyred], [RubberTyred, other]] {
+                assert!(matches!(check(pair).as_slice(), [Issue::JoinsOwnOnly { node: 1, .. }]), "{pair:?}");
+            }
+        }
+        assert!(check([RubberTyred, RubberTyred]).is_empty());
+        for other in [Regular, HighSpeed, StreetTram, Tram, Busway, Monorail, RubberTyred] {
+            for pair in [[other, Cable], [Cable, other]] {
+                let node: Vec<_> = check(pair).into_iter().filter(|i| matches!(i, Issue::JoinsOwnOnly { .. })).collect();
+                assert_eq!(node, [Issue::JoinsOwnOnly { node: 1, kind: Cable }], "{pair:?}");
+            }
+        }
+        assert!(line_net([Cable, Cable], Lv::of(1)).validate(&[0, 1], &[0, 1, 2], &[]).is_empty());
         assert!(matches!(check([Busway, Regular]).as_slice(), [Issue::JoinsOwnOnly { node: 1, kind: Busway }]));
+        for other in TrackKind::ALL.into_iter().filter(|&k| k != Maglev) {
+            for pair in [[other, Maglev], [Maglev, other]] {
+                assert!(check(pair).iter().any(|i| matches!(i, Issue::JoinsOwnOnly { node: 1, .. })), "{pair:?}");
+            }
+        }
+        assert!(check([Maglev, Maglev]).is_empty());
         assert!(check([Regular, Tram]).is_empty());
     }
 
     #[test]
     fn t4483_monorail_starts_at_ground() {
         use super::super::{geom::GeomIssue, net::Issue};
-        use TrackKind::{Monorail, Regular};
+        use TrackKind::{Cable, Monorail, Regular};
         let check = |kind, level| line_net([kind; 2], Lv::of(level)).validate(&[0, 1], &[0, 1, 2], &[]);
         let vertices = |issues: Vec<Issue>| issues.into_iter().filter_map(|i| match i {
             Issue::Geom { edge, issue: GeomIssue::LevelRange(v) } => Some((edge, v)),
             _ => None,
         }).collect::<Vec<_>>();
-        assert_eq!(vertices(check(Monorail, -1)), [(0, 0), (0, 1), (1, 0), (1, 1)]);
+        assert_eq!(vertices(check(Monorail, -1)), [(0, 0), (1, 0)]);
         // set_node rejects heights outside the global range before edge validation.
         let mut net = line_net([Monorail; 2], Lv::MIN);
         let mut d = net.edge_data(0).unwrap();
-        d.pis.push(super::super::geom::Pi::new(250.0, 0.0, 0.0, Lv::of(-31)));
+        d.pis.push(super::super::geom::Corner::new(250.0, 0.0, 0.0));
+        d.ramps.push(super::super::heights::LaidRamp::new(50.0, 250.0, Lv::of(-31)));
         net.set_edge(0, Some(d)).unwrap();
         let mut bad = vertices(net.validate(&[0], &[], &[]));
         bad.sort_unstable();
-        assert_eq!(bad, [(0, 0), (0, 1), (0, 2)]);
+        assert_eq!(bad, [(0, 0), (0, 1)]);
+        assert_eq!(vertices(check(Cable, 0)), [(0, 0), (1, 0)]);
+        assert!(check(Cable, 1).is_empty());
         assert!(check(Monorail, 0).is_empty());
         assert!(check(Monorail, 1).is_empty());
         assert!(check(Regular, -1).is_empty());
@@ -1149,8 +1605,10 @@ mod kind_tests {
         }
         for (k, kind) in kinds.into_iter().enumerate() {
             let e = net.alloc_edge();
-            net.set_edge(e, Some(EdgeData { a: k as u32, b: k as u32 + 1, tracks: crate::track::tracks::Tracks::new(2), pis: vec![], built: false, off: false, kind, sep: false, day: 0, limit: 0, ramp: 0, bundle: Default::default(), shift: Default::default() })).unwrap();
+            net.set_edge(e, Some(EdgeData { a: k as u32, b: k as u32 + 1, tracks: crate::track::tracks::Tracks::new(2), pis: vec![], ramps: vec![], built: false, off: false, kind, sep: false, day: 0, limit: 0, ramp: 0, bundle: Default::default(), shift: Default::default() })).unwrap();
         }
+        let t = net.take_touch();
+        net.derive(&t);
         net
     }
 

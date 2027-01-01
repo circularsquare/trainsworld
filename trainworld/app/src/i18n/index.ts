@@ -1,12 +1,15 @@
 // The player-facing text by language (T-2583; conventions in docs/localization.md). Messages are ICU
 // MessageFormat strings in ./messages/<lang>.json, English bundled and the others fetched when chosen.
-// Read through `t` while rendering, so a panel redraws when the language or its messages arrive.
+// Read through `t` while rendering, so a panel redraws when the language or its messages arrive. Text kept past a
+// render stays in the old language: a memo that words some lists `language.value` in its deps, and a kept answer is
+// worded when read (a getter) or parsed again (ui/useClockQuery.ts).
 
 import { signal } from "@preact/signals";
 import type { ComponentChild, ComponentChildren } from "preact";
 import IntlMessageFormat from "intl-messageformat";
 import en from "./messages/en.json";
 import { setDefaultNameMessage } from "../game/lineLetter";
+import { VEHICLES, kindsFor, selects } from "../game/vehicleKinds";
 import { countryName, formatCompact, formatDate, formatDuration, formatDurationMin, formatList, formatNumber, listFormat, myriadUnits, formatSeries, formatSpaced, isLang, isRtl, langOfBrowser,OFFERED, PICKER, type Lang } from "./intl";
 
 export { LANGS, LANG_NAMES, isLang, type Lang } from "./intl";
@@ -56,7 +59,25 @@ function compile(lang: Lang, key: MessageKey, text: string): IntlMessageFormat |
 }
 
 const warned = new Set<string>();
+
+const vehicleSelects = new Map<MessageKey, string[][]>();
+/** Says so when a text is shown for a vehicle it wasn't worded for, such as a rail text given a bus: its
+ * `other` words that vehicle as another. A value that is no vehicle ("ride") passes. */
+function checkVehicle(key: MessageKey, value: unknown): void {
+  const kind = VEHICLES.find((v) => v === value);
+  if (!kind) return;
+  let named = vehicleSelects.get(key);
+  if (!named) {
+    const c = compile("en", key, en[key]);
+    named = typeof c === "string" ? [] : [...selects(c.getAst())].filter((s) => s.name === "vehicle").map((s) => s.named);
+    vehicleSelects.set(key, named);
+  }
+  const wrong = named.find((n) => !kindsFor(n).includes(kind));
+  if (wrong && !warned.has("vehicle " + key)) console.error(`i18n: ${key}: shown for a ${kind}, worded for ${kindsFor(wrong).join(", ")}`), warned.add("vehicle " + key);
+}
+
 function render(key: MessageKey, values: RichValues | undefined): string | ComponentChild | ComponentChild[] {
+  if (import.meta.env.DEV && values) checkVehicle(key, values.vehicle);
   const lang = language.value;
   const vals = values && Object.fromEntries(Object.entries(values).map(([k, v]) => [k, typeof v === "boolean" ? String(v) : v]));
   for (const l of lang === "en" ? (["en"] as const) : [lang, "en" as const]) {

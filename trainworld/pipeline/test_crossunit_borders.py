@@ -268,9 +268,15 @@ class UnifiedBordersTests(unittest.TestCase):
         self.assertEqual(borders.national("MX", "US", b), 0.08)
         self.assertEqual(borders.national("MY", "SG", b), 0.5)
         self.assertEqual(borders.national("CN", "HK", b), 0.05)
-        self.assertEqual(borders.national("FR", "DE", b), 0.07)
-        self.assertEqual(borders.national("GB", "IE", b), 0.07)
-        self.assertEqual(borders.national("CH", "FR", b), 0.07)
+        self.assertEqual(borders.national("FR", "DE", b), 0.10)
+        self.assertEqual(borders.national("GB", "IE", b), 0.10)
+        self.assertEqual(borders.national("CH", "FR", b), 0.10)
+        for a, c, factor in (("AT", "HU", 0.10), ("AT", "SK", 0.10), ("CZ", "DE", 0.10), ("DE", "PL", 0.10), ("DK", "SE", 0.05)):
+            self.assertEqual(
+                borders.national(a, c, b), factor,
+                f"{a}|{c}: its rows in net_commuting.json are net of {factor} and must be worked out again "
+                "(notes/T-7559-plan.md section 2)")
+        self.assertEqual(borders.national("IN", "NP", b), 0.07)
         self.assertEqual(borders.national("IT", "SI", b), 0.05)
         self.assertEqual(borders.national("JP", "KR", b), 0.05)
         self.assertEqual(borders.national("US", "US", b), 1.0)
@@ -299,27 +305,18 @@ class UnifiedBordersTests(unittest.TestCase):
         for city in ("bal", "bos", "nhv", "nyc", "phl", "pvd", "spf", "wdc", "wor"):
             self.assertEqual(build_city.listed_reach(build_city.CITIES[city]), borders.commute_reach("US"), city)
 
-    def test_longhaul_open_area_and_border_floors(self):
+    def test_longhaul_open_area(self):
         rule = borders.load_longhaul()
-        bdata = borders.load()
         self.assertEqual(len(rule["open_area"]), 32)
         self.assertIn("LI", rule["open_area"])
         self.assertIn("GB", rule["open_area"])
         self.assertEqual(rule["open_area_border"], 0.5)
-        self.assertEqual(rule["border_floors"], {})
-        self.assertEqual(borders.long_factor(rule, "FR", 0.7, "GB", bdata), 0.5)
-        self.assertEqual(borders.long_factor(rule, "DK", 0.8, "SE", bdata), 0.5)
-        self.assertEqual(borders.long_factor(rule, "LI", 0.9, "CH", bdata), 0.5)
-        self.assertEqual(borders.long_factor(rule, "FI", 0.8, "RU", bdata), 0.0)
-        self.assertAlmostEqual(borders.long_factor(rule, "US", 1.0, "CA", bdata), rule["border"], places=12)
-
-        rule_floor = {**rule, "border_floors": {"DE|FR": 0.75}}
-        codes = ["DE", "FR", "GB", "US"]
-        mat = borders.long_floor_matrix(rule_floor, codes)
-        self.assertEqual(mat[0, 1], 0.75)
-        self.assertEqual(mat[1, 0], 0.75)
-        self.assertEqual(mat[1, 2], 0.5)
-        self.assertEqual(mat[2, 3], 0.0)
+        codes = ["FR", "GB", "DK", "SE", "LI", "CH", "US"]
+        mat = borders.long_floor_matrix(rule, codes)
+        for i, j in [(0, 1), (2, 3), (4, 5)]:
+            self.assertEqual(mat[i, j], 0.5)
+            self.assertEqual(mat[j, i], 0.5)
+        self.assertEqual(mat[1, 6], 0.0)
 
     def test_border_table_ne_minus_99_and_overseas_clipping(self):
         from shapely.geometry import MultiPolygon, box

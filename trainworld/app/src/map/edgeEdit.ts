@@ -5,18 +5,19 @@
 // it as one undoable edit, Escape puts the square back. Constructed track cannot be reshaped (SPEC
 // 6.4).
 
-import { kindOf } from "../game/trackKinds";
+import { kindOf, specOf } from "../game/trackKinds";
 import { t } from "../i18n";
 import type { Map as MlMap } from "maplibre-gl";
 import { lngLatToPack, packToLngLat } from "../game/coords";
 import { describeIssues } from "../game/issues";
-import { designSpeed, highSpeed, selection, tool } from "../game/ui";
+import { reshapeSettings, selection, tool } from "../game/ui";
+import { travelOpen } from "./travelState";
 import { edit, world } from "../game/world";
 import { dragAhead } from "../game/pieceAhead";
 import type { ClockClient, PreviewAnswer } from "../workers/clockClient";
 import { queryClock } from "../workers/clockClient";
-import type { PiInput } from "../workers/protocol";
-import type { Level, TrackEdge } from "../game/types";
+import type { CornerInput } from "../workers/protocol";
+import type { TrackEdge } from "../game/types";
 import { toLocal } from "./geo";
 import { live } from "./live";
 import { strokeLook, strokesFromPreview } from "./trackStrokes";
@@ -33,7 +34,6 @@ export interface EdgePi {
   y: number;
   /** set radius m, 0 = auto (SPEC 6.1) */
   radius: number;
-  level: number;
   /** the radius the curve has (0 = no curve) and its speed limit */
   used: number;
   kmh: number;
@@ -48,12 +48,12 @@ export interface EdgePi {
 /** `TrackApi.edge_pis` in objects. */
 export function parseEdgePis(d: Float64Array): EdgePi[] {
   const pis: EdgePi[] = [];
-  for (let i = 0; i + 10 <= d.length; i += 10)
-    pis.push({ x: d[i], y: d[i + 1], radius: d[i + 2], level: d[i + 3], used: d[i + 4], kmh: d[i + 5], mx: d[i + 6], my: d[i + 7], sx: d[i + 8], sy: d[i + 9] });
+  for (let i = 0; i + 9 <= d.length; i += 9)
+    pis.push({ x: d[i], y: d[i + 1], radius: d[i + 2], used: d[i + 3], kmh: d[i + 4], mx: d[i + 5], my: d[i + 6], sx: d[i + 7], sy: d[i + 8] });
   return pis;
 }
 
-const toInput = (p: EdgePi): PiInput => ({ x: p.x, y: p.y, level: p.level as Level, radius: p.radius });
+const toInput = (p: EdgePi): CornerInput => ({ x: p.x, y: p.y, radius: p.radius });
 
 function edgePreviewStrokes(a: PreviewAnswer, bad: boolean, d: TrackEdge | undefined) {
   return strokesFromPreview(a.pts, bad, a.speeds, false, a.marks, a.lanes ?? (d?.tracks === 1 ? 0 : 255), strokeLook(kindOf(d ?? {})), !!a.member);
@@ -88,7 +88,7 @@ export class EdgeEditor {
   /** The edge being edited, or -1: a selected stretch with the select tool (built track enters MovePlan, T-4864). */
   private target(): number {
     const s = selection.peek();
-    if (tool.peek() !== "select" || s?.kind !== "track") return -1;
+    if (travelOpen.peek() || tool.peek() !== "select" || s?.kind !== "track") return -1;
     const e = world.peek()?.edges.find((x) => x.id === s.edge);
     return e ? e.id : -1;
   }
@@ -176,7 +176,7 @@ export class EdgeEditor {
     if (d.moved && edge >= 0) {
       const pv = this.preview, e = world.peek()?.edges.find((x) => x.id === edge);
       const strokes = pv?.ok && pv.pts.length >= 6 ? edgePreviewStrokes(pv, false, e) : null;
-      await dragAhead(strokes, e?.built ? [] : [edge], () => edit({ op: "edgePis", edge, pis: this.pis.map(toInput), design: designSpeed.peek(), hsr: highSpeed.peek() }));
+      await dragAhead(strokes, e?.built ? [] : [edge], () => edit({ op: "edgePis", edge, pis: this.pis.map(toInput), ...reshapeSettings() }));
     }
     this.endPreview();
   }
@@ -221,9 +221,9 @@ export class EdgeEditor {
     const labels: CurveLabel[] = !on
       ? []
       : pv
-        ? slowestFirst(rampLabels(pv.ramps), curveLabels(pv.verts))
+        ? slowestFirst(rampLabels(pv.ramps), curveLabels(pv.verts, specOf(ed).vCapKmh))
         : slowestFirst(this.pis
-            .filter((c) => curveLabelled(c.used, c.kmh))
+            .filter((c) => curveLabelled(c.used, c.kmh, specOf(ed).vCapKmh))
             .map((c) => {
               const [x, y] = this.local({ x: c.mx, y: c.my });
               return { x, y, kmh: c.kmh };

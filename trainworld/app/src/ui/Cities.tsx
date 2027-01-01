@@ -6,7 +6,7 @@
 
 import { cityById, viewedZone, type City, type CityId } from "../game/cities";
 import { cityDemandViews, ridesOf, type DemandView } from "../game/demand";
-import { count, exact, money, moneyNegative } from "../game/format";
+import { count, exact, money, moneyNegative, moneyShows } from "../game/format";
 import { AVERAGE_DAY } from "../game/days";
 import { moneyState } from "../game/money";
 import { POINTS_PER_KM, POINTS_PER_TRIP, pointsPending, pointsShown, pointsText, STAR_SHARE } from "../game/points";
@@ -66,7 +66,7 @@ export function moneyTip(name: string, f: { d: DayLedger; yesterday: boolean }):
     ...profitPercentRow(d.fares, d.running + (d.upkeep ?? 0)),
   ];
   if (d.trains) rows.push(t("cities.newTrains", { money: money(-d.trains * 1e6) }));
-  if (d.build) rows.push(t("cities.construction", { money: money(-d.build * 1e6) }));
+  if (moneyShows(d.build * 1e6)) rows.push(t("cities.construction", { money: money(-d.build * 1e6) }));
   return rows.join("\n");
 }
 
@@ -102,7 +102,6 @@ interface CityRow {
 }
 
 /** The name of the sums over every region with a built station (T-2389: Anita, they are only the player's cities). */
-export const ALL_CITIES = "All cities"; // i18n-ignore: the English fallback; read the name through allCitiesName()
 export const allCitiesName = () => t("cities.all");
 
 /** The phrase after "Trips per day" in a split hover (`splitTip`'s `where`). */
@@ -210,7 +209,7 @@ export function CitiesList({ empty = null }: { empty?: JSX.Element | null }) {
   const sel = selection.value;
   const cols = [
     { key: "name" as const, label: t("cities.colName"), tip: t("cities.sortName"), first: 1 as const },
-    { key: "train" as const, label: t("cities.colTrain"), tip: t("cities.sortTrain"), first: -1 as const, cls: "w-citybar c-cities" },
+    { key: "train" as const, label: t("cities.colTrain"), tip: t("cities.sortTrain"), first: -1 as const, cls: "w-citybar c-cities", wrap: true },
     { key: "rides" as const, label: t("cities.colTrips"), tip: t("cities.sortTrips"), first: -1 as const, cls: "w-riders c-cities" },
     { key: "money" as const, label: t("cities.colProfit"), tip: t("cities.sortProfit"), first: -1 as const, cls: "w-money c-cities c-money" },
     { key: "points" as const, label: t("cities.colPoints"), tip: t("cities.sortPoints"), first: -1 as const, cls: "w-points c-cities" },

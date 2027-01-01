@@ -1,13 +1,14 @@
 // T-6069: Direction view chevron look (headings from toLocal points, two-way, set bit) and peer clearance isolation.
 import { HOME_ANCHOR, toLocal } from "./geo";
 import { assignPeerClearance, CHEVRON_LOOK, CHEVRON_PEER, CHEVRON_SEP, CHEVRON_STRIDE, chevronLook, OneWayChevrons, sampleOneWayTracks, stopGridFlat, trainChevrons, type OneWayTrack } from "./oneWayMarks";
-import { joinStrokes } from "./lineAhead";
+import { aheadChevrons, joinStrokes } from "./lineAhead";
 import { placeAt, placeScale } from "./linePlace";
 import type { LocalCamera } from "./gl";
 import { lineRampPx } from "./strokeWidth";
-import type { LineStrokes } from "./networkTypes";
+import { F_BLUEPRINT, F_OFF, type LineStrokes, type NetworkBuffers } from "./networkTypes";
+import { hidden } from "./visibility";
 import { placeRows, placeShader } from "./testPlaces";
-import { StrokeBuilder } from "./trackStrokes";
+import { ghostChevrons, StrokeBuilder } from "./trackStrokes";
 
 function assert(cond: unknown, msg: string): asserts cond {
   if (!cond) throw new Error(msg);
@@ -20,6 +21,32 @@ function trackBetween(lng0: number, lat0: number, lng1: number, lat1: number, wa
   const [x0, y0] = toLocal(lng0, lat0, HOME_ANCHOR);
   const [x1, y1] = toLocal(lng1, lat1, HOME_ANCHOR);
   return { pts: new Float32Array([x0, y0, 0, x1, y1, 0]), way, set, sepM, bpCode: 0, edgeId: 1, speed: 100 };
+}
+
+{
+  const { lng, lat } = HOME_ANCHOR;
+  const track = trackBetween(lng, lat, lng + 0.02, lat, 2, true);
+  const plain: number[] = [];
+  sampleOneWayTracks([track], emptyStops, plain);
+  for (const against of [[0, 0.5], [0.01, 0.02]]) {
+    const marked: number[] = [];
+    sampleOneWayTracks([{ ...track, against }], emptyStops, marked);
+    let hit = false;
+    for (let i = 0; i < plain.length; i += CHEVRON_STRIDE) {
+      const f = (plain[i] - track.pts[0]) / (track.pts[3] - track.pts[0]);
+      const inside = f >= against[0] && f <= against[1];
+      hit ||= inside;
+      for (let j = 0; j < CHEVRON_STRIDE; j++) {
+        assert(marked[i + j] === plain[i + j] + (inside && j === CHEVRON_LOOK ? 8 : 0), "only the second head changes");
+      }
+    }
+    assert(marked.length === plain.length + (hit ? 0 : CHEVRON_STRIDE), "one extra arrow only when missed");
+    if (!hit) {
+      assert(marked[plain.length + CHEVRON_LOOK] === (5 | 8 | 16), "Direction only, both heads, track colour");
+      const f = (marked[plain.length] - track.pts[0]) / (track.pts[3] - track.pts[0]);
+      assert(Math.abs(f - 0.015) < 1e-8, "extra arrow in the middle");
+    }
+  }
 }
 
 // 1. Sampled chevron directions (local x east, local y south) and chevronLook (1 one-way, 3 two-way, +4 set).
@@ -131,6 +158,41 @@ function trackBetween(lng0: number, lat0: number, lng1: number, lat1: number, wa
     return { gl, got, read, uniforms };
   };
 
+  {
+    const { gl, got, read, uniforms } = standIn(), arrows = new OneWayChevrons();
+    arrows.init(gl);
+    const saved = hidden.blueprints;
+    try {
+      for (const off of [true, false]) {
+        hidden.blueprints = off;
+        for (const length of [1, 500]) {
+          const b = new StrokeBuilder();
+          const pts = Float32Array.of(0, 0, 0, length, 0, 0);
+          b.add(pts, 0, 0, F_BLUEPRINT | F_OFF);
+          const track = b.build(), preview = ghostChevrons(track, [1])!;
+          const net = { track, edgePts: new Map([[0, pts]]), stationCount: 0, junctions: new Float32Array() } as NetworkBuffers;
+          const edited = aheadChevrons(net, new Map([[0, { oneWay: 1, ends: [0, 1] }]]))!;
+          const next = preview.length / CHEVRON_STRIDE;
+          arrows.setNetwork(Float32Array.of(...preview, ...edited));
+          arrows.draw({} as LocalCamera, [800, 600], 16, 1, {
+            wLine: 5, band: 0, places: {}, mPx: 1, sel: -1,
+            track: { bpRgb: [], darken: 0, apartPx: 0, paint: {
+              mode: 0, reachOffsets: [], levelColours: new Float32Array(), headingColours: new Float32Array(),
+              casingRgb: [], profitTex: null, profitN: 0, trackRgb: [], bpOffRail: [], bpOffFade: [], levelHide: 0,
+            } },
+          });
+          assert(uniforms.get("u_no_bp") === Number(off), "track arrows follow blueprint visibility");
+          assert(next > 0 && next < arrows.size, "both preview and edited track have arrows");
+          assert(read("a_band", 0)[3] === -2 && read("a_more", 0)[0] === -1, "preview keeps its negative edge id");
+          assert(read("a_band", next)[3] === -3 && read("a_more", next)[0] === 0, "switched-off blueprint keeps edge zero");
+          assert(got.source.includes("u_no_bp && bp && a_more.x >= 0.0"), "only the preview escapes blueprint culling");
+        }
+      }
+    } finally {
+      hidden.blueprints = saved;
+    }
+  }
+
   const points = 25, turn = (2 * Math.PI) / points;
   for (const size of [1, 2]) for (const reverse of [false, true]) {
     const scale = placeScale(14.6, size), width = lineRampPx(14.6, 1, size);
@@ -138,7 +200,7 @@ function trackBetween(lng0: number, lat0: number, lng1: number, lat1: number, wa
     const rows = placeRows(points, (i) => [2 + 0.5 * Math.sin(i * turn), -1 + 0.3 * Math.cos(i * turn), 0.5 + 0.02 * i]);
     const strokes = (line: number, places: Int16Array) => {
       const b = new StrokeBuilder(true);
-      b.add(track.flatMap(([x, y]) => [x, y, 0]), line, 1, 0, reverse, 0, 0, 0, undefined, undefined, undefined, undefined, undefined, undefined, undefined, places);
+      b.add(track.flatMap(([x, y]) => [x, y, 0]), line, 1, 0, reverse, 0, 0, 0, undefined, undefined, places);
       return b.build();
     };
     const own = strokes(1, rows), lines = joinStrokes([strokes(0, placeRows(points, () => [-4, 4, 1])), own]), base = lines.count - own.count;
@@ -149,7 +211,7 @@ function trackBetween(lng0: number, lat0: number, lng1: number, lat1: number, wa
     chevrons.setNetwork(Float32Array.from(marks), lines);
     assert(chevrons.size > 3, `arrows on the loop: ${chevrons.size}`);
     assert(got.source.includes("off += placeOffset(place.xy, a_mark.zw, dir, nrm, u_band * u_line)"), "the arrow shader moves an arrow by its place");
-    chevrons.draw({} as LocalCamera, [800, 600], 14.6, 1, { wLine: width, band: 1, places: {}, placeScale: scale, closed: 1, mPx: 1, sel: -1 });
+    chevrons.draw({} as LocalCamera, [800, 600], 14.6, 1, { wLine: width, band: 1, places: {}, placeScale: scale, mPx: 1, sel: -1 });
     assert(uniforms.get("u_places") === 1 && uniforms.get("u_place_scale") === scale, "arrows read places at the lines' scale");
     const glsl = placeShader(lines.places!);
     for (let m = 0; m < chevrons.size; m++) {

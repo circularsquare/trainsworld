@@ -6,18 +6,21 @@
 // the stop times, the north-up order and the round trip are the rail panel's (schedule.tsx,
 // LineTitle.tsx, LineInspector.tsx; T-2373, T-2919).
 
+import { worldStep } from "../../game/frame";
 import { RowAddButton, RowAddingLine, RowRemoveButton, useRowAdd } from "./ExactStops";
 import { LineSub } from "./ConstructButton";
 import type { ComponentChildren } from "preact";
 import { useEffect, useRef, useState } from "preact/hooks";
 import { shown } from "../../game/pending";
 import { demandAt, lineSeconds } from "../../game/clock";
-import { periodAt } from "../../game/periods";
-import { count, distance, distUnit, duration, exact, metresFromShown, metresToShown, millions, money, perDistance, shortDistance, speed } from "../../game/format";
+import { count, distance, distUnit, duration, exact, metresFromShown, metresToShown, millions, money, perDistance, shortDistance, speed, upkeepHereLines } from "../../game/format";
 import { sayConstructed } from "../../game/lineActions";
 import { moneyState } from "../../game/money";
-import { BOATS, boatOf, boatStock, type Boat } from "../../game/boats";
-import { BUSES, busSizeOf, busStock, type BusSize } from "../../game/buses";
+import { busKmByRegion } from "../../game/regionRules";
+import { zoneCountry } from "../../game/cities";
+import { BOATS, boatOf, type Boat } from "../../game/boats";
+import { boatFleet, busFleet, fleetStock } from "../../game/fleets";
+import { BUSES, busSizeOf, type BusSize } from "../../game/buses";
 import { capacity } from "../../game/boarding";
 import { t, tRich } from "../../i18n";
 import { Price } from "../MoneyText";
@@ -31,12 +34,11 @@ import { live } from "../../map/live";
 import { editBusRoute, editFerryRoute, toggleEditStops } from "../../game/lineActions";
 import { busDraft } from "../../map/busDraw";
 import { ferryDraft } from "../../map/ferryDraw";
-import { edit, fleetOf, linesById, namedBusStops, say, stationNames, world } from "../../game/world";
-import { Icon, Row, Segmented, Stepper, SwapLabel } from "../widgets";
+import { busRightHand, edit, fleetOf, linesById, namedBusStops, rightHand, say, stationNames, world } from "../../game/world";
+import { busStopName } from "../../game/stops";
+import { BoardingsHeader, Icon, Row, Segmented, Stepper, SwapLabel } from "../widgets";
 import { quoteMoney, useConstructQuote } from "../../game/quotes";
 import { demandView, complexTransfers } from "../../game/demand";
-import { placesNear, hoodsNear, townsNear } from "../../game/placeList";
-import { endsInStation, placeName } from "../../map/stationNames";
 import type { ClockBus } from "../../workers/protocol";
 import { RoundTrip, ScheduleButtons, StopToday, StopTransfers, StretchHalf, stretchLooks } from "./LineInspector";
 import { DotHit, oneWayClass, oneWaySide, oneWayTip, SplitStopDot, stopMarkClass } from "./stopOnly";
@@ -45,6 +47,7 @@ import { PurposeSplit } from "./PurposeSplit";
 import { drawnReversed } from "../../game/northUp";
 import { AverageSpeed, PastDay, Schedule, sizeBought, useLinePeriods } from "./schedule";
 import { LineTitle, useLineTitle } from "./LineTitle";
+import { depDirection } from "./StationTimetable";
 import { afterCopy } from "../../game/lineGroups";
 
 /** What a bus stands at a stop that is no train station, s (`bus::STREET_DWELL_S`). */
@@ -57,9 +60,9 @@ function along(route: number[], x: number, y: number): number {
   let best = Infinity, at = 0, run = 0;
   for (let i = 0; i + 3 < route.length; i += 2) {
     const [ax, ay, bx, by] = [route[i], route[i + 1], route[i + 2], route[i + 3]];
-    const dx = bx - ax, dy = by - ay, len2 = dx * dx + dy * dy, len = Math.sqrt(len2);
-    const t = len2 ? Math.max(0, Math.min(1, ((x - ax) * dx + (y - ay) * dy) / len2)) : 0;
-    const d = Math.hypot(ax + t * dx - x, ay + t * dy - y);
+    const dx = worldStep(bx - ax), dy = by - ay, px = worldStep(x - ax), len2 = dx * dx + dy * dy, len = Math.sqrt(len2);
+    const t = len2 ? Math.max(0, Math.min(1, (px * dx + (y - ay) * dy) / len2)) : 0;
+    const d = Math.hypot(t * dx - px, ay + t * dy - y);
     if (d < best) { best = d; at = run + t * len; }
     run += len;
   }
@@ -109,39 +112,6 @@ function stopRows(bus: ClockBus, named: ReadonlyMap<string, string>): StopRow[] 
 /** Every stop of a route, the street stops included, or a ferry's ports (`bus.stops` has none under two); a loop's first
  * stop once. */
 const stopCount = (bus: ClockBus, loop: boolean) => (bus.ferry?.ports ?? bus.stops).length + (bus.street.length >> 1) - (loop ? 1 : 0);
-
-const endNames = new Map<string, string>();
-const endKey = (lng: number, lat: number) => `${lng.toFixed(4)},${lat.toFixed(4)}`;
-
-/** An end's name as a new station is named from its place (the list's neighbourhood, else the nearest
- * place, else the town), minus the street the basemap would give at street zoom: a name that stays
- * the same at any zoom. "End" where the places list holds nothing near. */
-async function nameEnd(lng: number, lat: number, taken: Set<string>): Promise<string> {
-  const [listed, towns] = await Promise.all([placesNear(lng, lat).catch(() => []), townsNear(lng, lat).catch(() => [])]);
-  const near = listed.filter((n) => !endsInStation(n.place.name, n.place.kind));
-  return placeName(hoodsNear(near), taken) ?? placeName(near, taken) ?? placeName(towns.filter((n) => !endsInStation(n.place.name, n.place.kind)), taken) ?? t("busInspector.end");
-}
-
-/** The names of a route's two ends (and manual stops, T-4333), by stop index; empty until the places list has answered. */
-export function useEndNames(bus: ClockBus | undefined, stationsTaken: Set<string>): Map<number, string> {
-  const [, bump] = useState(0);
-  const ends = (bus?.stops ?? []).map((s, i) => ({ s, i })).filter((a) => a.s.kind === 0 || (bus?.hand && a.s.station < 0));
-  const key = ends.map((a) => endKey(a.s.lng, a.s.lat)).join("|");
-  useEffect(() => {
-    let live = true;
-    void (async () => {
-      const taken = new Set(stationsTaken);
-      for (const { s } of ends) {
-        const k = endKey(s.lng, s.lat);
-        if (!endNames.has(k)) endNames.set(k, await nameEnd(s.lng, s.lat, taken));
-        taken.add(endNames.get(k)!);
-      }
-      if (live) bump((n) => n + 1);
-    })();
-    return () => { live = false; };
-  }, [key]);
-  return new Map(ends.flatMap((a) => (endNames.has(endKey(a.s.lng, a.s.lat)) ? [[a.i, endNames.get(endKey(a.s.lng, a.s.lat))!] as const] : [])));
-}
 
 /** how far a row is dragged before it counts as a drag, not a click (px) */
 const DRAG_PX = 4;
@@ -236,7 +206,7 @@ function FerryPorts({ l, st, bus, colour, draft, flip, time }: { l: LineInput; s
     <ul class={"stops ferry-ports" + (looks ? " traffic" : "") + (canMove ? " movable" : "") + (drag ? " dragging" : "")} style={{ "--c": colour }}>
       {shown.map((i, at) => {
         const p = ports[i];
-        const sid = String(p.node), oneWay = oneWaySide(st, sid, flip);
+        const sid = String(p.node), oneWay = oneWaySide(st, sid, flip, rightHand.value);
         // the stretches above and below the row
         const above = flip ? (i < n - 1 ? i : -1) : i - 1, below = flip ? i - 1 : i < n - 1 ? i : -1;
         return (
@@ -355,10 +325,10 @@ function ChangingToTrains({ l, bus }: { l: LineInput; bus: ClockBus }) {
 function BoatSize({ l, st, bus }: { l: LineInput; st: LineStats; bus: ClockBus }) {
   const m = moneyState.value, now = shown("line:" + l.num, "boat", boatOf(bus));
   const tip = (b: Boat) => {
-    let s = t("busInspector.boatTip", { riders: exact(Math.round(capacity(BOATS[b].cars).crush)), speed: speed(BOATS[b].kmh) });
+    let s = t("busInspector.boatTip", { riders: exact(Math.round(capacity(BOATS[b].ridersScale).crush)), speed: speed(BOATS[b].topKmh) });
     const need = fleetOf(st);
     if (m && b !== now && ownsVehicles(st) && need > 0) {
-      const k = boatStock(m, b);
+      const k = fleetStock(m, boatFleet(b));
       s += "\n" + sizeBought("boat", { price: k.price, spare: Math.max(0, k.owned - k.needed) }, need);
     }
     return s;
@@ -384,7 +354,7 @@ function BusSizeRow({ l, st, bus }: { l: LineInput; st: LineStats; bus: ClockBus
     let s = t("busInspector.busSizeTip", { riders: exact(Math.round(capacity(BUSES[b].cars).crush)) });
     const need = fleetOf(st);
     if (m && b !== now && ownsVehicles(st) && need > 0) {
-      const k = busStock(m, b);
+      const k = fleetStock(m, busFleet(b));
       s += "\n" + sizeBought("bus", { price: k.price, spare: Math.max(0, k.owned - k.needed) }, need);
     }
     return s;
@@ -407,7 +377,7 @@ function BusSizeRow({ l, st, bus }: { l: LineInput; st: LineStats; bus: ClockBus
  * blueprint, filled once built. A click puts it in the blueprint or takes it out, or takes built lanes away (nothing
  * refunded); a constructed line's lanes in the blueprint are built by Construct beside it or the Build tab's. */
 function BrtRow({ l, bus }: { l: LineInput; bus: ClockBus }) {
-  const m = moneyState.value;
+  const m = moneyState.value, w = world.value;
   const asked = shown<boolean | null>("line:" + l.num, "brt", null);
   const on = asked ?? (bus.brt || bus.brtBp);
   const built = on && asked === null && bus.brt && bus.built;
@@ -419,7 +389,7 @@ function BrtRow({ l, bus }: { l: LineInput; bus: ClockBus }) {
   const price = m ? (bus.newM / 1000) * m.brtRouteKm * 1e6 : 0;
   const act = t(on ? (built ? "stationUpgrades.actBuilt" : "stationUpgrades.actPlanned") : "stationUpgrades.actAdd");
   const tip = m ? [t("busInspector.brt"), t("busInspector.brtTip", { speed: speed(m.brtKmh), price: millions(perDistance(m.brtRouteKm)), upkeep: money(perDistance(m.upkeepBrtKm * m.economy)), unit: distUnit(), town: distance(bus.townM) }),
-    ...(shared >= 50 ? [t("busInspector.brtShared", { shared: distance(shared) })] : []), ...(built ? [] : [t("stationUpgrades.costs", { price: money(price) })]), act].join("\n") : undefined;
+    ...(w ? upkeepHereLines([...busKmByRegion(w, l.id).keys()].map(zoneCountry)) : []), ...(shared >= 50 ? [t("busInspector.brtShared", { shared: distance(shared) })] : []), ...(built ? [] : [t("stationUpgrades.costs", { price: money(price) })]), act].join("\n") : undefined;
   const set = (to: boolean) => {
     void edit({ op: "busBrt", line: l.num, on: to }).then((a) => {
       if (!a.ok) return;
@@ -457,7 +427,6 @@ export function BusInspector({ id }: { id: string }) {
   useToday();
   const st = w && l ? w.lineStats[l.id] : undefined;
   const bus = st?.bus;
-  const endName = useEndNames(bus, new Set((w?.save.stations ?? []).map((s) => s.name)));
   if (!w || !l || !st || !bus) return null;
   const names = stationNames(w);
 
@@ -498,15 +467,15 @@ export function BusInspector({ id }: { id: string }) {
 
   const shown = title.shown;
   // T-4378: an end the player named shows that name, else its place's
-  const stopName = (r: StopRow & { kind: "end" | "station" }) => (r.kind === "end" ? named.get(String(bus.stops[r.i].id)) ?? endName.get(r.i) ?? t("busInspector.end") : names.get(r.station) ?? t("busInspector.station"));
+  const stopName = (r: StopRow & { kind: "end" | "station" }) => (r.kind === "end" ? busStopName(named, bus.stops[r.i].id, bus.stops[r.i].name) ?? t("busInspector.end") : names.get(r.station) ?? t("busInspector.station"));
   const labelOf = (i: number) => {
     const s = bus.stops[i];
     if (!s) return "";
     if (s.station >= 0) return names.get(String(s.station)) ?? t("busInspector.station");
-    return named.get(String(s.id)) ?? endName.get(i) ?? (s.kind === 0 ? t("busInspector.end") : t("world.busStop"));
+    return busStopName(named, s.id, s.name) ?? (s.kind === 0 ? t("busInspector.end") : t("world.busStop"));
   };
   const dirLabels: [string, string] = st.loop
-    ? [t("schedulePanel.via", { station: labelOf(1) }), t("schedulePanel.via", { station: labelOf(bus.stops.length - 2) })]
+    ? [depDirection(w, l, st, 0), depDirection(w, l, st, 1)]
     : [t("schedulePanel.to", { station: labelOf(bus.stops.length - 1) }), t("schedulePanel.to", { station: labelOf(0) })];
   // T-2919: the rail panel's order and stop times: the north (or west) end on top, each stop's time
   // from the one on top after its name
@@ -523,8 +492,11 @@ export function BusInspector({ id }: { id: string }) {
   // a bus stands the line's dwell at train stations and a short stand at its other stops; a boat the dwell at each port
   const mid = bus.stops.slice(1, -1);
   const stand = (s: ClockBus["stops"][number]) => s.station >= 0 && !w.nodes.get(s.station)?.brtStation ? st.dwellS : STREET_STAND_S;
-  const lap = mid.reduce((sum, s) => sum + stand(s), (bus.street.length >> 1) * STREET_STAND_S);
-  const standing = ferry ? undefined : st.loop ? lap + (first.station < 0 ? st.dwellS : stand(first)) : 2 * lap;
+  const runs = st.loop ? [1] : [1, 2];
+  const stops = (s: ClockBus["stops"][number], run: number) => ((st.stopRuns?.[String(s.id)] ?? 3) & run) !== 0;
+  const lap = (run: number) => mid.reduce((sum, s) => (stops(s, run) ? sum + stand(s) : sum), (bus.street.length >> 1) * STREET_STAND_S);
+  const laps = runs.reduce((sum, run) => sum + lap(run), 0);
+  const standing = ferry ? undefined : st.loop ? laps + (first.station < 0 ? st.dwellS : stand(first)) : laps;
   const between = (r: StopRow & { kind: "street" }) => {
     const anchored = rows.filter((x) => x.kind === "end" || x.kind === "station");
     const from = anchored[r.from] as StopRow & { kind: "end" | "station" } | undefined;
@@ -536,7 +508,7 @@ export function BusInspector({ id }: { id: string }) {
     <>
       <div class="h divided">
         {t("busInspector.ports")}
-        {!drawing && <span class="right muted small">{t("cityDetails.boardingsToday")}</span>}
+        {!drawing && <BoardingsHeader />}
       </div>
       <FerryPorts l={l} st={st} bus={bus} colour={shown} draft={drawing ? ferryDraft.value?.ports : undefined} flip={flip} time={stopTime} />
     </>
@@ -544,7 +516,7 @@ export function BusInspector({ id }: { id: string }) {
   return (
     <>
       <LineTitle l={l} t={title} />
-      <LineSub construct={idleWhy(l.id)?.kind === "notBuilt" ? { num: l.num, build, kind: ferry ? "boat" : "bus" } : null}>
+      <LineSub construct={idleWhy(l.id)?.kind === "notBuilt" ? { num: l.num, build, vehicle: vehicleOf(st) } : null}>
         {t("busInspector.sub", { count: stopCount(bus, !!st.loop), ferry, distance: distance(bus.roadM) })}
       </LineSub>
       {st.status === "inactive" && <div class="sub muted">{inactiveText(w, l)}</div>}
@@ -557,7 +529,7 @@ export function BusInspector({ id }: { id: string }) {
       </div>
 
       {drawing && portsBlock}
-      <Schedule l={l} st={st} period={periodAt(lineSeconds(st))} crowd={periods} copy={<ScheduleButtons l={l} st={st} />} />
+      <Schedule l={l} st={st} crowd={periods} copy={<ScheduleButtons l={l} st={st} />} />
       <ul class="rows">
         {ferry && <BoatSize l={l} st={st} bus={bus} />}
         {!ferry && <BusSizeRow l={l} st={st} bus={bus} />}
@@ -569,18 +541,19 @@ export function BusInspector({ id }: { id: string }) {
 
       {!ferry && <StopsHead l={l} bus={bus} />}
       {!ferry && <SkippedStations bus={bus} names={names} />}
-      {ferry ? !drawing && portsBlock : bus.hand ? (
+      {ferry ? !drawing && portsBlock : bus.hand ? <>
+        <div class="h"><BoardingsHeader /></div>
         <ul class={"stops bus-hand" + (loopOnce ? " loop" : "")} style={{ "--c": shown }}>
           {loopOnce && <li class="loop-end top" aria-hidden="true" />}
           {handShown.map((i) => {
             const s = bus.stops[i], sid = String(s.id), isStation = s.station >= 0;
             const only = st.stopOnly?.[sid] ?? 0;
             const canRemove = editingStops && bus.stops.length >= 3 && i !== bus.stops.length - 1 && !(st.loop && i === 0);
-            const nm = labelOf(i);
+            const nm = labelOf(i), oneWay = oneWaySide(st, sid, flip, busRightHand.value);
             return (
-              <li key={i} class={(isStation ? "xfer" : "") + stopMarkClass(only, true)}>
-                <SplitStopDot packed={only} flip={flip} runs={st.stopRuns?.[sid] ?? 3} editable dirLabels={dirLabels}
-                  onSet={(kind) => void edit({ op: "stopOnly", line: l.num, station: s.id, kind })} />
+              <li key={i} class={(isStation ? "xfer" : "") + stopMarkClass(only, true) + oneWayClass(oneWay)}>
+                <SplitStopDot packed={only} flip={flip} right={busRightHand.value} runs={st.stopRuns?.[sid] ?? 3} editable dirLabels={dirLabels} oneWay={oneWayTip(st, oneWay)}
+                  onSet={(run, kind) => void edit({ op: "stopOnly", line: l.num, station: s.id, run, kind })} />
                 <span class="grow">
                   <span class="stop-name" onClick={() => (selection.value = isStation ? { kind: "station", station: String(s.station) } : { kind: "busStop", stop: sid, at: [s.lng, s.lat] })}>{nm}</span>
                   {stopTime(i)}
@@ -595,7 +568,7 @@ export function BusInspector({ id }: { id: string }) {
           })}
           {loopOnce && <li class="loop-end bottom" aria-hidden="true" />}
         </ul>
-      ) : <ul class="bus-stops" style={{ "--c": shown }}>
+      </> : <ul class="bus-stops" style={{ "--c": shown }}>
         {(flip ? rows.slice().reverse() : rows).map((r) => {
           if (r.kind === "street") return (
             <li class="street" data-tip={between(r)}>
@@ -604,8 +577,8 @@ export function BusInspector({ id }: { id: string }) {
             </li>
           );
           const s = bus.stops[r.i], sid = String(s.id), only = st.stopOnly?.[sid] ?? 0;
-          const dot = <SplitStopDot packed={only} flip={flip} runs={st.stopRuns?.[sid] ?? 3} editable dirLabels={dirLabels}
-            onSet={(kind) => void edit({ op: "stopOnly", line: l.num, station: s.id, kind })} />;
+          const dot = <SplitStopDot packed={only} flip={flip} right={busRightHand.value} runs={st.stopRuns?.[sid] ?? 3} editable dirLabels={dirLabels}
+            onSet={(run, kind) => void edit({ op: "stopOnly", line: l.num, station: s.id, run, kind })} />;
           return r.kind === "named" ? (
             <li class={"named" + stopMarkClass(only, true)}>
               <i class="bs-mk" />

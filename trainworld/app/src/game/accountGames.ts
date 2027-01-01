@@ -1,18 +1,18 @@
 // T-988: the account's games on the main thread (notes/T-988.md): the list the start menu and the
 // saves panel draw the account's other games from, their pictures, the start menu's settling before
-// the clock worker starts, downloading and deleting an account game, the sign-in question, adding a
-// game kept here only, the account's backups, and removing the account's games here at sign-out.
+// the clock worker starts, downloading and deleting an account game, the sign-in question,
+// adding a game kept here only, and the account's backups.
 
 import { effect, signal } from "@preact/signals";
-import { accountOpen, accountState, cloudContext, deviceId, forgetScoreSlots, session, signOut } from "./account";
-import { answerMerge, changedHere, damagedGames, writeFetched, ELSEWHERE_MS, fetchBackup, fetchGame, fetchGameBytes, fetchPinned, gamePicture, isOtherChannelGame, listGames, onDamagedGame, owe, owedDeletes, removeSlot, sendDeletes, settle, stampAll, tiedTo, untied, type AccountBackup, type AccountGame, type AccountList } from "../workers/cloud";
-import { betaSavesMoved, deleteSlot, leaseSlot, listSlots, readStored, readSync, removeOtherAccountSlots, writeClonedSlot, type BetaLeft, type SaveSlot } from "../workers/saveFile";
+import { accountId, accountOpen, accountState, cloudContext, deviceId, session } from "./account";
+import { answerMerge, damagedGames, writeFetched, ELSEWHERE_MS, fetchBackup, fetchGame, fetchGameBytes, fetchPinned, gamePicture, isOtherChannelGame, listGames, onDamagedGame, owe, owedDeletes, removeSlot, sendDeletes, settle, stampAll, tiedTo, untied, type AccountBackup, type AccountGame, type AccountList } from "../workers/cloud";
+import { betaSavesMoved, leaseSlot, listSlots, writeClonedSlot, type BetaLeft, type SaveSlot } from "../workers/saveFile";
 import type { Version } from "../workers/versions";
 import { t } from "../i18n";
-import { clockRunning, downloadSave, leaveToMenu, postAccount, saveSlotsState } from "../workers/clockClient";
+import { clockRunning, downloadSave, postAccount, saveSlotsState } from "../workers/clockClient";
 import { BETA_BUILD, SAVE_DB } from "./trackBuild";
 
-/** The account's games and tombstones, as last listed; null signed out or unreachable. */
+/** The account's games and tombstones, as last listed; null signed out, unreachable or not yet listed. */
 export const accountList = signal<AccountList | null>(null);
 /** Pictures by game id and picture rev ("id:rev"), as data URLs. */
 export const accountPictures = signal<Record<string, string>>({});
@@ -81,20 +81,21 @@ export const downloadFailure = (id: string, fallback: string) => damagedAccount.
 async function pictures(list: AccountList, slots: SaveSlot[]) {
   const ctx = cloudContext();
   if (!ctx) return;
-  const have = { ...accountPictures.peek() }, tried = { ...picturesTried.peek() };
+  // what this run found, merged at the end: a run for another account may be writing too
+  const found: Record<string, string> = {}, tried: Record<string, true> = {};
   const here = new Set(slots.map((s) => s.cloud?.id).filter(Boolean));
   try {
     for (const g of list.games) {
+      if (accountId.peek() !== ctx.acct) break;
       const k = `${g.id}:${g.pictureRev}`;
-      if (!g.pictureRev || here.has(g.id) || have[k]) continue;
+      if (!g.pictureRev || here.has(g.id) || accountPictures.peek()[k]) continue;
       const p = await gamePicture(ctx, g.id).catch(() => undefined);
-      if (p) have[k] = p;
+      if (p) found[k] = p;
       tried[k] = true;
     }
   } finally {
-    for (const g of list.games) tried[`${g.id}:${g.pictureRev}`] = true;
-    accountPictures.value = have;
-    picturesTried.value = tried;
+    accountPictures.value = { ...accountPictures.peek(), ...found };
+    picturesTried.value = { ...picturesTried.peek(), ...tried };
   }
 }
 
@@ -103,14 +104,13 @@ let listing: Promise<void> | null = null;
 export function refreshAccountGames(): Promise<void> {
   const ctx = cloudContext();
   if (!ctx?.on) { accountList.value = null; return Promise.resolve(); }
-  listing ??= (async () => {
-    try {
-      const list = await listGames(ctx);
-      if (list) accountList.value = list;
-      if (list) await pictures(list, saveSlotsState.peek().slots);
-    } finally { listing = null; }
-  })();
-  return listing;
+  if (listing) return listing;
+  const mine: Promise<void> = listing = listGames(ctx).then(async (list) => {
+    if (!list || accountId.peek() !== ctx.acct) return;
+    accountList.value = list;
+    await pictures(list, saveSlotsState.peek().slots);
+  }).finally(() => { if (listing === mine) listing = null; });
+  return mine;
 }
 
 /** Wait until the page knows whether accounts are on (the config answered, or not). */
@@ -136,19 +136,30 @@ export function settleOnStart(again = false): Promise<void> {
 let settling: Promise<void> | null = null, settlingFor = "";
 async function settleNow(): Promise<void> {
   await accountKnown();
-  if (removing()) return removeOnStart();
   const ctx = cloudContext();
   if (!ctx?.on && !picked) await stampAll(null); // T-2037: signed in, `settle` stamps with the account's list
   if (!ctx?.on || picked) return;
   // once a game is picked no other slot is locked here, so the clock worker can take the picked one
-  const list = await settle(ctx, "", () => picked).catch(() => null);
+  const gone = () => accountId.peek() !== ctx.acct;
+  const list = await settle(ctx, "", () => picked || gone()).catch(() => null);
   // T-2738: a game deleted here (the one played, say, as the page left it) still on the account
-  deleteOwed.value = (await owedDeletes(ctx)).length > 0;
+  const owed = (await owedDeletes(ctx)).length > 0;
+  // this browser's slots may have changed whoever is signed in by now
+  if (list) slotsChanged.value++;
+  if (gone()) return;
+  deleteOwed.value = owed;
   if (!list) return;
   accountList.value = list;
-  slotsChanged.value++;
   await pictures(list, await listSlots().catch(() => []));
 }
+
+// nothing listed for one account, or under way for it, serves the next
+effect(() => {
+  void accountId.value;
+  accountList.value = null;
+  deleteOwed.value = false;
+  listing = settling = null;
+});
 
 export async function fetchAccountGame(g: AccountGame) {
   const ctx = cloudContext();
@@ -263,52 +274,6 @@ export async function exportAccountGame(g: AccountGame) {
   return bytes && (() => downloadSave([bytes], g.name, g.facts?.day ?? 0));
 }
 
-// ---------------------------------------------------------------- signing out
-
-/** sessionStorage: the account whose games leave this browser at the start menu, then signs out */
-const REMOVE_KEY = "trainworld.signout-remove";
-const removing = (): string => { try { return sessionStorage.getItem(REMOVE_KEY) ?? ""; } catch { return ""; } };
-
-/** Sign out, removing this account's games from this browser: from a game the page goes to the start
- * menu first (the game saved), where `removeOnStart` finishes. */
-export function signOutRemoving() {
-  const acct = session.peek()?.account.id;
-  if (!acct) return;
-  const mark = () => { try { sessionStorage.setItem(REMOVE_KEY, acct); } catch { /* removed here, now */ } };
-  if (clockRunning()) { leaveToMenu(mark); return; }
-  mark();
-  void settleOnStart(true);
-}
-
-/** The removal at sign-out: unsent changes go up first, then every slot of the account whose latest
- * version is on it leaves this browser (one with changes the server could not take stays, tied, for the
- * next sign-in), its figures kept on the account; then the page signs out. */
-async function removeOnStart() {
-  const acct = removing(), ctx = cloudContext();
-  if (ctx?.acct === acct) {
-    if (ctx.on) await settle(ctx).catch(() => null);
-    const gone: string[] = [];
-    for (const s of await listSlots().catch(() => [] as SaveSlot[])) {
-      if (s.cloud?.acct !== acct || s.cloud.local) continue;
-      const lease = await leaseSlot(s.key);
-      if (!lease) continue; // open in another tab
-      try {
-        const [stored, rec] = await Promise.all([readStored(s.key), readSync(s.key)]);
-        if (!stored || !rec || rec.acct !== acct || (changedHere(stored, rec) && !rec.gaveWay)) continue;
-        await deleteSlot(s.key);
-        gone.push(s.key);
-      } catch { /* stays */ } finally { lease.release(); }
-    }
-    await removeOtherAccountSlots(acct).catch(() => {});
-    forgetScoreSlots(gone);
-    mergeAsk.value = null;
-    signOut();
-  }
-  try { sessionStorage.removeItem(REMOVE_KEY); } catch { /* blocked */ }
-  accountList.value = null;
-  slotsChanged.value++;
-}
-
 let watching = false;
 /** Ask the sign-in question whenever someone signs in here (and once on a load already signed in). */
 export function watchMerge() {
@@ -318,10 +283,10 @@ export function watchMerge() {
   effect(() => {
     const acct = session.value?.account.id ?? "", on = accountState.value === "on";
     if (!acct) asked = "";
-    if (!acct || !on || acct === asked || removing()) return;
+    if (!acct || !on || acct === asked) return;
     asked = acct;
     void checkMerge();
-    // signed in on the start menu: the account's games come in now
-    if (!clockRunning()) void settleOnStart();
+    // the account's games come in now: settled on the start menu, else listed for a panel already open
+    void (clockRunning() ? refreshAccountGames() : settleOnStart());
   });
 }

@@ -63,7 +63,7 @@ test('the first relevant path depends on the landing and its gates', () => {
     check(borders, area === 'pipeline');
     check(registry, area === 'app/src' || area === 'pipeline');
     check('trainworld/docs/track-rules.md', source);
-    for (const file of ['tools/a.py', 'board/a.js', 'mcp/a.mjs', 'research/a.ts', 'pipeline/a.py']) {
+    for (const file of ['tools/a.py', 'board/a.js', 'research/a.ts', 'pipeline/a.py']) {
       check('trainworld/' + file, !source);
       check('trainworld/' + file, true, true);
     }
@@ -118,7 +118,7 @@ test('external source inputs restart checks except stamped Rust world tables', (
     }
   }
   for (const input of ['sim trainworld/pipeline/readsave.py', 'sim trainworld/pipeline/borders.json',
-    'sim trainworld/app/src/game/countryIncome.json', 'app trainworld/pipeline/longhaul.json', 'app trainworld/app/src/game/registry.json'])
+    'sim trainworld/app/src/game/countryIncome.json', 'app trainworld/app/src/game/registry.json'])
     assert.ok(seen.has(input), input);
 });
 
@@ -264,7 +264,7 @@ test('workers run only own-tree commands with the required arguments', () => {
     assert.ok(workerRefusal(env, sub, 'other', ['trainworld/x']));
   }
   for (const [cmd, name, rest] of [['finish', 'mine', []], ['remove', 'other', []], ['new', 'x', []], ['rebase', 'other', []],
-    ['rebase', 'mine', ['--force']], ['park', undefined, []]]) assert.ok(workerRefusal(env, cmd, name, rest), cmd);
+    ['rebase', 'mine', ['--force']], ['remove', 'mine', ['--temp']]]) assert.ok(workerRefusal(env, cmd, name, rest), cmd);
   assert.ok(workerRefusal({ TW_WORKER_RUN: 'run-a' }, 'rebase', '', []));
   assert.equal(workerRefusal({}, 'finish', 'mine', []), null);
   const script = fileURLToPath(new URL('./agent-tree.mjs', import.meta.url));

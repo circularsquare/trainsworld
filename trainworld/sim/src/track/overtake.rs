@@ -19,6 +19,10 @@ use super::world::AUTO_SLACK;
 /// the faster one clears the far turnout. Behind a slower train stepping aside there, a faster one
 /// keeps only this, not the full spacing.
 pub const PASS_CLEAR_S: f64 = 60.0;
+
+pub(super) fn clearance(stand: f64) -> f64 {
+    (stand + 30.0).max(PASS_CLEAR_S)
+}
 /// Relative phases tried, per faster headway.
 const PHASES: usize = 24;
 /// The longest cycle of departures worked out (s), and the most slower headways one may span.
@@ -32,9 +36,8 @@ const HEADWAY_MAX_S: f64 = 4.0 * 3600.0;
 /// slower run's whole stretch and two headways each side, as all did before: near it a queue clears slowly or never, and
 /// the outcome depends on how many trains come first.
 const CROWDED: f64 = 0.9;
-/// Results kept per plan, by the two lines' rates: room for a settle's last rates on weekdays and on weekends,
-/// the weekend service sharing the weekdays' plans (T-4431).
-const MEMO: usize = 16;
+/// Keeping 64 rate pairs avoids repeat sweeps across edits for about 2.5 MB more than 16 on player-big (T-8210).
+const MEMO: usize = 64;
 
 /// A place along a stretch where either run stops, or its end.
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -566,7 +569,7 @@ impl Plan {
                 // T-4858: clear the passing platform before the next slower train arrives (`stand_s + 30 s`,
                 // at least `PASS_CLEAR_S`), rather than subtracting full mainline spacing (which prevented
                 // any passing at 3-5 min rush-hour headways).
-                let clear = (stand_s + 30.0).max(PASS_CLEAR_S);
+                let clear = clearance(stand_s);
                 let limit = (hs - clear).max(0.0).min(hf + lead);
                 // (each train keeps at least the spacing behind the one ahead, so the faster ones leave in
                 // the order run, and so do the slower ones: the first faster one a slower train could wait

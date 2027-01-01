@@ -46,9 +46,9 @@ class RestartServeTest(unittest.TestCase):
         self.assertIn(r'artifacts\trainworld\ops', text)
         self.assertIn(r'serve-8800.log" 2>&1', text)
         self.assertIn(">>", text)
-        self.assertIn(r'"C:\Python39\python.exe" serve.py', text)
+        self.assertIn(r'"%MAPS%\venv\Scripts\python.exe" serve.py', text)
         # Command line launched by cmd.exe (redirection stripped) must still match serve_pids()'s filter.
-        m = re.search(r'("C:\\Python39\\python\.exe"\s+serve\.py)', text)
+        m = re.search(r'("%MAPS%\\venv\\Scripts\\python\.exe"\s+serve\.py)', text)
         self.assertIsNotNone(m)
         self.assertRegex(m.group(1), re.compile(r'"?[^"\s]*python(?:\.exe)?"?\s+serve\.py', re.I))
 
@@ -61,8 +61,10 @@ class RestartServeTest(unittest.TestCase):
             {"ProcessId": 105, "CommandLine": None},
         ]
         fake_run = subprocess.CompletedProcess([], 0, stdout=json.dumps(rows), stderr="")
-        with mock.patch.object(restart_serve.subprocess, "run", return_value=fake_run):
+        with mock.patch.object(restart_serve.subprocess, "run", return_value=fake_run) as run:
             self.assertEqual(restart_serve.serve_pids(), [101, 102])
+        self.assertIn("New-Object Text.UTF8Encoding $false", run.call_args.args[0][-1])
+        self.assertEqual(run.call_args.kwargs.get("encoding"), "utf-8")
 
     def test_main_uses_start_hidden_never_popen(self):
         calls = []

@@ -1,6 +1,31 @@
 use super::*;
 use crate::track::ends::{LaidEnds, LEAD_M, MEET_M};
-use crate::track::net::{move_plan::after_cuts, LineChecks};
+use crate::track::net::LineChecks;
+
+/// How an op goes onto the network (`TrackWorld::apply_checked`).
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(super) enum Apply {
+    /// a real edit: refused for the problems it adds, the lines it touches routed again, those broken before mended
+    Edit,
+    /// an edit's inverse made as an edit: checked as one, but mending no line, as its undo and the hover before it. Also
+    /// an edit its caller checks (`apply_rerouted`), which mends none either
+    PutBack,
+    /// an undo, a redo or a rollback: neither checked nor routed
+    Restore,
+    /// `Edit`, rolled back by the caller (`dry_apply`), mending only where `mend` (T-5417: hover previews skip routing
+    /// every broken line)
+    Trial { mend: bool },
+}
+
+impl Apply {
+    pub(super) fn trial(self) -> bool {
+        matches!(self, Self::Trial { .. })
+    }
+
+    pub(super) fn mends(self) -> bool {
+        matches!(self, Self::Edit | Self::Trial { mend: true })
+    }
+}
 
 impl TrackWorld {
     pub(crate) fn apply_and_derive(&mut self, op: Op) -> Result<(Op, super::net::Touch, super::net::Derived), Vec<Issue>> {
@@ -11,10 +36,7 @@ impl TrackWorld {
     /// `line_broken` in between. `split_hosts` as the edit itself splits them.
     pub(crate) fn apply_plan(&mut self, op: Op, split_hosts: bool) -> Result<Op, Vec<Issue>> {
         let (inv, _, _) = self.apply_and_derive_inner(op, LineChecks::Kept, false, split_hosts)?;
-        #[cfg(test)]
-        {
-            self.plans_on += 1;
-        }
+        self.plans_on += 1;
         Ok(inv)
     }
 
@@ -24,7 +46,7 @@ impl TrackWorld {
         self.apply_and_derive_inner(op, LineChecks::Over, false, false)
     }
 
-    pub(super) fn apply_and_derive_raw(&mut self, op: Op, note: bool) -> Result<(Op, super::net::Touch, super::net::Derived), Vec<Issue>> {
+    pub(crate) fn apply_and_derive_raw(&mut self, op: Op, note: bool) -> Result<(Op, super::net::Touch, super::net::Derived), Vec<Issue>> {
         self.apply_and_derive_inner(op, LineChecks::Watch, note, false)
     }
 
@@ -49,11 +71,24 @@ impl TrackWorld {
         Ok((inv, t, der))
     }
 
-    /// `apply_and_derive`, and where `rerouted`, re-derives only affected rail lines in one pass (T-5417).
-    /// Load-time callers (`loops.rs`, `passing.rs`) do not auto-mend pre-existing broken lines.
-    pub(crate) fn apply_rerouted(&mut self, op: Op, rerouted: bool) -> Result<(Op, super::net::Touch, super::net::Derived), Vec<Issue>> {
-        let (inv, t, der, _, _) = self.apply_rerouted_inner(op, rerouted, false, &[], false, None)?;
-        Ok((inv, t, der))
+    /// A new edit with all its follow-ups, re-deriving only the affected rail lines in one pass (T-5417); lines broken
+    /// before it stay broken. Its inverse goes back on with `apply_and_derive_raw`: it already holds the follow-ups'.
+    pub(crate) fn apply_rerouted(&mut self, op: Op) -> Result<(Op, super::net::Touch, super::net::Derived), Vec<Issue>> {
+        let info = impact::op_info(&self.net, &op);
+        self.apply_rerouted_inner(op, Apply::PutBack, &[], info).map(|(inv, t, der, _, _)| (inv, t, der))
+    }
+
+    /// What an edit lays after itself, put into the edit's one undo step.
+    pub(super) fn follow_up(
+        &mut self, ops: Vec<Op>, watch: bool, note: bool,
+        inv: &mut Op, t: &mut super::net::Touch, der: &mut super::net::Derived,
+    ) -> Result<(), Vec<Issue>> {
+        if !ops.is_empty() {
+            let (undo, touched, derived) = self.apply_and_derive_with(Op::Batch(ops), watch, note)?;
+            merge_derived(t, der, touched, derived);
+            *inv = Op::Batch(vec![undo, std::mem::replace(inv, Op::Batch(vec![]))]);
+        }
+        Ok(())
     }
 
     /// `apply_rerouted` without a new route search for the lines in `no_route`, left as the edit leaves them. Only where
@@ -61,11 +96,22 @@ impl TrackWorld {
     pub(crate) fn apply_rerouted_except(&mut self, op: Op, no_route: &[u32]) -> Result<Op, Vec<Issue>> {
         let mut info = impact::op_info(&self.net, &op);
         info.no_route = no_route.to_vec();
-        self.apply_rerouted_inner(op, true, false, &[], false, Some(info)).map(|x| x.0)
+        self.apply_rerouted_inner(op, Apply::PutBack, &[], info).map(|x| x.0)
+    }
+
+    /// Raw doubles already run by Auto. Editing here could bend their curves or drop a pair.
+    pub fn store_initial_joins(&mut self) -> Result<(), Vec<Issue>> {
+        let nodes: Vec<_> = (0..self.net.node_count() as u32).collect();
+        let joins = self.store_joins_ops(&nodes, &[]);
+        if !joins.is_empty() {
+            // Fresh doubles copy Auto's pairs exactly, so existing lines keep the same routes and service.
+            self.apply_and_derive_raw(Op::Batch(joins), false)?;
+        }
+        Ok(())
     }
 
     /// T-6551 (R13): ops storing track-end ids and pairs for any un-id'd track ends at `nodes`.
-    pub(crate) fn store_joins_ops(&self, nodes: &[u32], added: &[Vec<(u32, bool, u8)>]) -> Vec<Op> {
+    fn store_joins_ops(&self, nodes: &[u32], added: &[Vec<(u32, bool, u8)>]) -> Vec<Op> {
         let ends = added.iter().flat_map(|run| LaidEnds::added_ends(run)).collect();
         let (edges, conns) = self.net.store_joins(nodes, &ends);
         let mut ops: Vec<Op> = edges
@@ -85,16 +131,7 @@ impl TrackWorld {
         inv: &mut Op, t: &mut super::net::Touch, der: &mut super::net::Derived,
     ) -> Result<(), Vec<Issue>> {
         // The ramp targets depend on the pairs stored by the first batch.
-        let apply = |world: &mut Self, ops: Vec<Op>, inv: &mut Op, t: &mut super::net::Touch, der: &mut super::net::Derived| -> Result<(), Vec<Issue>> {
-            if !ops.is_empty() {
-                let (undo, touched, derived) = world.apply_and_derive_with(Op::Batch(ops), watch, note)?;
-                merge_derived(t, der, touched, derived);
-                *inv = Op::Batch(vec![undo, std::mem::replace(inv, Op::Batch(vec![]))]);
-            }
-            Ok(())
-        };
-        let joins = self.store_joins_ops(nodes, &laid.added);
-        apply(self, joins, inv, t, der)?;
+        self.follow_up(self.store_joins_ops(nodes, &laid.added), watch, note, inv, t, der)?;
         let mut ease = std::borrow::Cow::Borrowed(laid);
         for (_, rails, real) in self.net.unmet_joins(&t.joined, MEET_M) {
             // A split or a new end id touches placed track too. The producer knows which side was laid.
@@ -105,18 +142,31 @@ impl TrackWorld {
             let changed = (0..2).find(|&i| real[i] && t.edges.contains(&(rails[i].0 >> 1)));
             ease.to_mut().tracks.extend((0..2).filter(|&i| real[i] && changed.is_none_or(|j| j == i)).map(|i| rails[i]));
         }
-        let ends = self.end_ops(&ease);
-        apply(self, ends, inv, t, der)?;
+        self.follow_up(self.end_ops(&ease), watch, note, inv, t, der)?;
         // One end cannot follow two partners a track apart.
         let mut kept = std::collections::BTreeMap::new();
         for ([node, a, b], _, _) in self.net.unmet_joins(&t.joined, LEAD_M) {
             let pairs = kept.entry(node).or_insert_with(|| self.net.conns_at(node).to_vec());
             pairs.retain(|&p| p != (a, b));
         }
-        apply(self, kept.into_iter().map(|(node, conns)| Op::Conns { node, conns }).collect(), inv, t, der)?;
-        if self.net.conns_old {
-            return Ok(());
+        self.follow_up(kept.into_iter().map(|(node, conns)| Op::Conns { node, conns }).collect(), watch, note, inv, t, der)?;
+        if !self.net.conns_old {
+            let meet = self.meet_ops(nodes, laid, skip_loose, t, der);
+            self.follow_up(meet, watch, note, inv, t, der)?;
         }
+        // An added outer track can stay loose until the new stroke meets it.
+        let mut by_edge = vec![];
+        for run in &laid.runs {
+            self.carry_run(run, &mut by_edge);
+        }
+        let ways = by_edge.into_iter().map(|(id, data)| Op::Edge { id, data: Some(data) }).collect();
+        self.follow_up(ways, watch, note, inv, t, der)
+    }
+
+    fn meet_ops(
+        &self, nodes: &[u32], laid: &LaidEnds, skip_loose: Option<&LaidEnds>,
+        t: &super::net::Touch, der: &super::net::Derived,
+    ) -> Vec<Op> {
         let check_nodes: Vec<u32> = nodes
             .iter()
             .copied()
@@ -153,13 +203,28 @@ impl TrackWorld {
             add.entry(node).or_insert_with(|| self.net.conns_at(node).to_vec()).push(pr);
         }
         ops.extend(add.into_iter().map(|(node, conns)| Op::Conns { node, conns }));
-        apply(self, ops, inv, t, der)
+        ops
     }
 
-    pub(super) fn apply_rerouted_inner(&mut self, op: Op, rerouted: bool, trial: bool, drawn_xos: &[u32], allow_mend: bool, pre_info: Option<impact::OpInfo>) -> Result<(Op, super::net::Touch, super::net::Derived, Vec<Issue>, Vec<LineImpact>), Vec<Issue>> {
-        let watch = !trial || allow_mend;
-        let spread_plan = rerouted.then(|| plan_spread_edits(&self.net, &op));
-        let mp_snap = if rerouted && !self.net.move_plan.is_empty() {
+    /// `read` on the network as `op` would leave it, refused or not and with no built piece cut, then taken back.
+    #[cfg(feature = "track-api")]
+    pub(crate) fn shown_after<T>(&mut self, op: Op, read: impl FnOnce(&mut Network, &super::net::Derived) -> T) -> Result<T, Vec<Issue>> {
+        let flags = self.net.line_broken.clone();
+        let info = impact::op_info(&self.net, &op);
+        self.whole_hosts = true;
+        let tried = self.apply_rerouted_inner(op, Apply::Trial { mend: false }, &[], info);
+        self.whole_hosts = false;
+        let (inv, _, der, ..) = tried?;
+        let value = read(&mut self.net, &der);
+        self.roll_back([inv], &flags);
+        Ok(value)
+    }
+
+    pub(super) fn apply_rerouted_inner(&mut self, op: Op, how: Apply, drawn_xos: &[u32], mut info: impact::OpInfo) -> Result<(Op, super::net::Touch, super::net::Derived, Vec<Issue>, Vec<LineImpact>), Vec<Issue>> {
+        let (note, mend) = (!how.trial(), how.mends());
+        let watch = note || mend;
+        let spread_plan = plan_spread_edits(&self.net, &op);
+        let mp_snap = if !self.net.move_plan.is_empty() {
             let has_mp = writes_move_plan(&op);
             let off_items = self.net.move_plan.off_items(&self.net);
             let edge_ends: Vec<_> = self.net.move_plan.edges.keys().filter_map(|&e| Some((e, self.net.ends_on(e)?))).collect();
@@ -178,43 +243,30 @@ impl TrackWorld {
         } else {
             None
         };
-        let mut pre = rerouted.then(|| {
-            let info = pre_info.unwrap_or_else(|| impact::op_info(&self.net, &op));
-            (impact::Frozen::capture(&self.net, &info, drawn_xos, |l| self.was_built(l)), info)
-        });
-        let outer = if rerouted { outer_stations(&op) } else { vec![] };
-        let (mut inv, mut t, mut der) = self.apply_and_derive_inner(op, LineChecks::watching(watch), !trial, rerouted)?;
+        let mut frozen = impact::Frozen::capture(&self.net, &info, drawn_xos, |l| self.was_built(l));
+        if mend { frozen.ways = self.net.edge_infer.clone(); }
+        let (mut inv, mut t, mut der) = self.apply_and_derive_with(op, watch, note)?;
         let op_cuts = std::mem::take(&mut t.op_cuts);
-        if let Some((frozen, _)) = pre.as_mut() { frozen.follow_cuts(&self.net, &op_cuts); }
+        frozen.follow_cuts(&self.net, &op_cuts);
         let laid = std::mem::take(&mut t.laid);
-        let laid = rerouted.then_some(laid);
         let mut issues = vec![];
-        if let Some(laid) = laid.as_ref() {
-            // Legacy station cuts use Auto until the batch settles. A new loop needs its ends sooner to turn.
-            let mut nodes = vec![];
-            if !self.net.conns_old || !laid.ends.is_empty() {
-                nodes.extend_from_slice(&der.nodes);
-                nodes.extend(der.edges.iter().filter(|&&e| self.net.edge_ok(e)).flat_map(|&e| [self.net.edge_a[e as usize], self.net.edge_b[e as usize]]));
-            }
-            if let Err(err) = self.lay_joins(&nodes, laid, None, watch, !trial, &mut inv, &mut t, &mut der) {
-                issues.extend(err);
-            }
+        // Legacy station cuts use Auto until the batch settles. A new loop needs its ends sooner to turn.
+        let mut nodes = vec![];
+        if !self.net.conns_old || !laid.ends.is_empty() {
+            nodes.extend_from_slice(&der.nodes);
+            nodes.extend(der.edges.iter().filter(|&&e| self.net.edge_ok(e)).flat_map(|&e| [self.net.edge_a[e as usize], self.net.edge_b[e as usize]]));
         }
-        // T-5861 (R14, R15, R18, R22, R32): a station on track with no home piece (just placed, its track drawn back, or
+        if let Err(err) = self.lay_joins(&nodes, &laid, None, watch, note, &mut inv, &mut t, &mut der) {
+            issues.extend(err);
+        }
+        // T-5861 (R14, R15, R18, R32): a station on track with no home piece (just placed, its track drawn back, or
         // pasted) takes one, once, and its lines' stops there are named on it, in the same edit; from then on no edit
-        // turns it. Undo, redo and rollbacks (`!rerouted`, no `pre`) carry it in their ops.
-        if rerouted {
-            let ops = super::remap::home_ops(&self.net, der.nodes.iter().copied());
-            if !ops.is_empty() {
-                if let Ok((inv2, t2, der2)) = self.apply_and_derive_with(Op::Batch(ops), watch, !trial) {
-                    merge_derived(&mut t, &mut der, t2, der2);
-                    inv = Op::Batch(vec![inv2, inv]);
-                }
-            }
-        }
+        // turns it. Undo, redo and rollbacks carry it in their ops.
+        let ops = super::remap::home_ops(&self.net, der.nodes.iter().copied());
+        let _ = self.follow_up(ops, watch, note, &mut inv, &mut t, &mut der);
         // T-4037: an anchor on a piece the edit laid again (reshaped, joined, levelled) keeps its platforms' middle, by
         // chainage; its node goes to where that is now, in the same edit
-        let ops = if rerouted { self.anchor_follow_ops(&der, false) } else { vec![] };
+        let ops = self.anchor_follow_ops(&der, false);
         let followed_stations: Vec<u32> = ops
             .iter()
             .filter_map(|o| match o {
@@ -223,70 +275,52 @@ impl TrackWorld {
                 _ => None,
             })
             .collect();
-        if !ops.is_empty() {
-            if let Ok((inv2, t2, der2)) = self.apply_and_derive_with(Op::Batch(ops), watch, !trial) {
-                merge_derived(&mut t, &mut der, t2, der2);
-                inv = Op::Batch(vec![inv2, inv]);
-            }
-        }
-        // T-5170: compute and store station spreads ONLY on forward edits (`rerouted`) when platforms were placed or
-        // edited (or track count changed on a piece already carrying a spread). Undo, redo, and rollbacks (`!rerouted`)
-        // restore exact stored spreads via recorded `Op::Spread` ops without recalculating.
-        if let Some(plan) = spread_plan {
-            issues.extend(self.apply_spread_updates(plan, &followed_stations, laid.as_ref(), true, !trial, &mut inv, &mut t, &mut der));
-        }
+        let _ = self.follow_up(ops, watch, note, &mut inv, &mut t, &mut der);
+        // T-5170: station spreads are computed only here, when platforms were placed or edited (or track count changed on
+        // a piece already carrying a spread). Undo, redo and rollbacks restore exact stored spreads via recorded
+        // `Op::Spread` ops without recalculating.
+        issues.extend(self.apply_spread_updates(spread_plan, &followed_stations, Some(&laid), true, note, &mut inv, &mut t, &mut der));
         // T-4033: a line's entries on a piece whose tracks were laid again (single doubled, a double made single, the
         // running side flipped) take the track that now runs their way, in the same edit
         if !t.cuts.is_empty() {
-            if let Some((frozen, info)) = pre.as_mut() {
-                info.follow_cuts(&t.cuts);
-                frozen.follow_cuts(&self.net, &t.cuts);
-            }
+            info.follow_cuts(&t.cuts);
+            frozen.follow_cuts(&self.net, &t.cuts);
         }
-        let ops = pre.as_ref().map_or_else(Vec::new, |(_, info)| self.rekey_ops(&der, &info.widened));
-        if !ops.is_empty() {
-            if let Ok((inv2, t2, der2)) = self.apply_and_derive_with(Op::Batch(ops), watch, !trial) {
-                merge_derived(&mut t, &mut der, t2, der2);
-                inv = Op::Batch(vec![inv2, inv]);
-            }
-        }
+        let ops = self.rekey_ops(&der, &info.widened);
+        let _ = self.follow_up(ops, watch, note, &mut inv, &mut t, &mut der);
         // T-5417: single affected-line pass (identical in trials and real edits), leaving unrelated valid lines frozen.
-        let mut rows = vec![];
-        if let Some((mut frozen, info)) = pre {
-            let cx = crate::track::complexes::ComplexesOnce::new();
-            let (affected, pool) = self.affected_lines(&info, &t, &der, &frozen, drawn_xos, allow_mend, &cx);
-            frozen.hold(&self.net, &pool);
-            let (ops, mut pass_rows) = self.rederive_ops(&affected, &frozen, &cx, &der.checked, &info.no_route);
-            if !ops.is_empty() {
-                if let Ok((inv2, t2, der2)) = self.apply_and_derive_with(Op::Batch(ops), watch, !trial) {
-                    merge_derived(&mut t, &mut der, t2, der2);
-                    inv = Op::Batch(vec![inv2, inv]);
-                }
-            }
-            let mut aff_ids: Vec<u32> = affected.iter().map(|x| x.0).collect();
-            let oops = self.outer_plat_ops(&outer);
-            if !oops.is_empty() {
-                aff_ids.extend(oops.iter().filter_map(|o| match *o { Op::Line { id, .. } => Some(id), _ => None }));
-                if let Ok((inv2, t2, der2)) = self.apply_and_derive_with(Op::Batch(oops), watch, !trial) {
-                    merge_derived(&mut t, &mut der, t2, der2);
-                    inv = Op::Batch(vec![inv2, inv]);
-                }
-            }
-            aff_ids.sort_unstable();
-            aff_ids.dedup();
-            let vops = self.gone_ops(&aff_ids, &pool);
-            if !vops.is_empty() {
-                if let Ok((inv2, t2, der2)) = self.apply_and_derive_with(Op::Batch(vops), watch, !trial) {
-                    merge_derived(&mut t, &mut der, t2, der2);
-                    inv = Op::Batch(vec![inv2, inv]);
-                }
-            }
-            self.diff_impact(&pool, &frozen, &mut pass_rows);
-            rows = pass_rows;
+        let cx = crate::track::complexes::ComplexesOnce::new();
+        let (affected, mut pool) = self.affected_lines(&info, &t, &der, &frozen, drawn_xos, mend, &cx);
+        frozen.hold(&self.net, &pool);
+        let (ops, mut rows) = self.rederive_ops(&affected, &frozen, &cx, &der.checked, &info.no_route);
+        let _ = self.follow_up(ops, watch, note, &mut inv, &mut t, &mut der);
+        // (once every piece is measured, and before the passing tracks, which are sorted by type too)
+        if how == Apply::Edit {
+            let _ = self.follow_up(self.auto_type_ops(), watch, note, &mut inv, &mut t, &mut der);
         }
+        let mut aff_ids: Vec<u32> = affected.iter().map(|x| x.0).collect();
+        let mut was = std::collections::HashMap::new();
+        impact::restored_lines(&inv, &mut was);
+        let ran = |l: u32| frozen.built.get(l as usize) == Some(&true) && !frozen.broken[l as usize];
+        let (outer, before) = self.passing_stations_touched(&t, &inv, &was, &pool, ran, &frozen.lens);
+        let oops = self.outer_plat_ops(&outer, &before);
+        if !oops.is_empty() {
+            let moved = aff_ids.len();
+            aff_ids.extend(oops.iter().filter_map(|o| match *o { Op::Line { id, .. } => Some(id), _ => None }));
+            frozen.hold(&self.net, &aff_ids[moved..]);
+            pool.extend_from_slice(&aff_ids[moved..]);
+            pool.sort_unstable();
+            pool.dedup();
+            let _ = self.follow_up(oops, watch, note, &mut inv, &mut t, &mut der);
+        }
+        aff_ids.sort_unstable();
+        aff_ids.dedup();
+        let vops = self.gone_ops(&aff_ids, &pool);
+        let _ = self.follow_up(vops, watch, note, &mut inv, &mut t, &mut der);
+        self.diff_impact(&pool, &frozen, &inv, &mut rows);
         // T-4048: a pair kept apart that the edit took out of joining range is let go in it, so the two brought
         // near again later join as any two stations do
-        if rerouted && !self.net.apart.is_empty() {
+        if !self.net.apart.is_empty() {
             let moved = |n: u32| t.nodes.contains(&n) || t.stations.contains(&n) || der.nodes.contains(&n);
             let far: Vec<Op> = self.net.apart_live().filter(|&[a, b]| (moved(a) || moved(b)) && !self.net.near_enough(a, b)).map(|pair| Op::Apart { pair, on: false }).collect();
             if !far.is_empty() {
@@ -295,8 +329,7 @@ impl TrackWorld {
                 }
             }
         }
-        // T-4864: drop MovePlan entries referencing deleted, split, or merged items (so reused IDs never
-        // inherit stale moves) and re-key `off` roots, folded into `inv` so Undo restores them.
+        // Reused ids must never inherit stale moves. Keep the plan change in the same undo entry.
         if let Some((has_mp, off_items, edge_ends, anchor_pieces, moving)) = mp_snap {
             let cuts: Vec<(u32, u32, f64)> = op_cuts.iter().chain(&t.cuts).filter_map(|c| match *c {
                 super::TrackRemap::Split { edge, new_edge, len1, .. } => Some((edge, new_edge, len1)),
@@ -306,29 +339,35 @@ impl TrackWorld {
                 let mut pruned = self.net.move_plan.clone();
                 // An edit that writes the plan itself writes it for the track as it leaves it.
                 if !has_mp {
-                    // What is planned on track that itself stays follows a cut of that track to the part it is on.
                     let net = &self.net;
-                    let follows = |p: u32| cuts.iter().any(|c| c.0 == p) && !net.move_plan.edges.contains_key(&p);
-                    for (m, p, a, b, len) in anchor_pieces {
-                        let cut = follows(p);
-                        let (q, s, left) = if cut { after_cuts(&cuts, p, net.move_plan.anchors[&m], len) } else { (p, net.move_plan.anchors[&m], len) };
+                    let carried = match net.carry_moves(&moving, &cuts, &mut pruned) {
+                        Ok(carried) => carried,
+                        Err(issue) => {
+                            issues.push(net.crossover_room_issue(&moving.crossovers).unwrap_or(issue));
+                            Default::default()
+                        }
+                    };
+                    for (m, p, a, b, len) in anchor_pieces.into_iter().filter(|x| !carried.from.contains(&x.1)) {
                         let same_piece = net.node_ok(m)
-                            && net.place_on_piece(m).map(|x| x.0) == Some(q)
-                            && net.edge_ok(q)
-                            && (cut || (net.edge_a[q as usize], net.edge_b[q as usize]) == (a, b))
-                            && (net.edge_len[q as usize] - left).abs() <= if cut { 0.05 } else { 1e-3 };
-                        if same_piece { pruned.anchors.insert(m, s); } else { pruned.anchors.remove(&m); }
+                            && net.place_on_piece(m).map(|x| x.0) == Some(p)
+                            && net.edge_ok(p)
+                            && (net.edge_a[p as usize], net.edge_b[p as usize]) == (a, b)
+                            && (net.edge_len[p as usize] - len).abs() <= 1e-3;
+                        if !same_piece { pruned.anchors.remove(&m); }
                     }
-                    for (e, ends) in edge_ends {
+                    for (e, ends) in edge_ends.into_iter().filter(|x| !carried.from.contains(&x.0)) {
                         let kept = net.ends_on(e).is_some_and(|now| ends.iter().zip(now).all(|(&(n, p), (m, q))| {
-                            let on = p == q || p.zip(q).is_some_and(|(p, q)| follows(p) && cuts.iter().any(|c| c.1 == q));
-                            n == m && on && (pruned.anchors.contains_key(&n) || !net.move_plan.anchors.contains_key(&n))
+                            // (a joint on track that was cut or joined is on what that is now, or is a real junction of it)
+                            n == m && if p.is_some_and(|p| carried.from.contains(&p)) {
+                                q.map_or_else(|| carried.ends.contains(&n), |q| carried.parts.contains(&q))
+                            } else {
+                                p == q && (pruned.nodes.contains_key(&n) || pruned.anchors.contains_key(&n) || !net.move_plan.anchors.contains_key(&n))
+                            }
                         }));
                         if !kept {
                             pruned.edges.remove(&e);
                         }
                     }
-                    self.net.cut_moving(&moving, &cuts, &mut pruned);
                 }
                 pruned.prune(&self.net);
                 if !has_mp {
@@ -344,7 +383,25 @@ impl TrackWorld {
                 issues.push(Issue::MoveKeepsTrack);
             }
         }
+        t.op_cuts = op_cuts;
         Ok((inv, t, der, issues, rows))
+    }
+
+    /// The line being drawn given the type its route asks for: high-speed trains where more than half its km is
+    /// high-speed track, else ordinary ones. None while it has no route; any other type is the player's pick or its stops'.
+    fn auto_type_ops(&self) -> Vec<Op> {
+        let net = &self.net;
+        let drawn = self.auto_type.filter(|&l| {
+            net.line_ok(l) && !net.is_bus(l) && !net.is_ferry(l) && !net.line_broken[l as usize] && !net.line_path(l).is_empty()
+                && matches!(net.line_type(l), TrainType::Train | TrainType::HighSpeed)
+        });
+        let Some(id) = drawn else { return vec![] };
+        let fast = net.line_fast_share(id) > 0.5;
+        if fast == (net.line_type(id) == TrainType::HighSpeed) {
+            return vec![];
+        }
+        let pick = if fast { TrainType::HighSpeed } else { TrainType::Train };
+        net.line_data(id).map(|d| Op::Line { id, data: Some(LineData { pick, ..d }) }).into_iter().collect()
     }
 
     /// T-4037: ops moving each anchor on a piece `der` derived again to its platforms' middle on the piece as it is now
@@ -421,8 +478,8 @@ impl TrackWorld {
         ops
     }
 
-    /// T-4929, T-7190: one pass over stored line data naming gone track: updates waypoints for `aff_ids`
-    /// (`Network::vias_now`, before any clear) and clears `path` and `back` for any line in `pool` whose stored
+    /// T-4929, T-7190: one pass over stored line data naming gone track: takes the waypoints whose track is gone off
+    /// `aff_ids` (E5) and clears `path` and `back` for any line in `pool` whose stored
     /// path or kept return has a `gone_entry` (keeping stops, runs and waypoints).
     fn gone_ops(&self, aff_ids: &[u32], pool: &[u32]) -> Vec<Op> {
         let net = &self.net;
@@ -436,24 +493,19 @@ impl TrackWorld {
             if !net.line_ok(l) || net.is_bus(l) || net.is_ferry(l) {
                 continue;
             }
-            let new_vias = if aff_ids.binary_search(&l).is_ok() && !net.line_vias(l).is_empty() {
-                let now = net.vias_now(l);
-                (now != net.line_vias(l)).then_some(now)
-            } else {
-                None
-            };
+            let vias_gone = aff_ids.binary_search(&l).is_ok() && net.circuit(l).all_vias().any(|(_, _, v)| !net.via_live(&v));
             let clear = if pool.binary_search(&l).is_ok() && net.line_broken.get(l as usize).copied().unwrap_or(false) {
                 let stored_back: &[PathEntry] = net.line_back.get(l as usize).and_then(Option::as_ref).map_or(&[], |b| &b.path);
                 net.gone_entry([net.line_path(l), stored_back]).is_some()
             } else {
                 false
             };
-            if new_vias.is_none() && !clear {
+            if !vias_gone && !clear {
                 continue;
             }
             let Some(mut d) = net.line_data(l) else { continue };
-            if let Some(v) = new_vias {
-                d.vias = v;
+            if vias_gone {
+                d.circuit.retain_vias(|_, v| net.via_live(v));
             }
             if clear {
                 d.path.clear();
@@ -497,6 +549,8 @@ impl TrackWorld {
                 }
             }
         }
+        let edited = lines.iter().filter(|&&l| self.net.line_ok(l)).filter_map(|&l| self.net.line_path(l).first().map(|&p| super::net::path_edge(p)));
+        issues.extend(alive.iter().copied().chain(edited).find(|&e| self.net.ring_shared(e)).map(|edge| Issue::Cable { edge, why: "Shared" }));
         // T-3889: no edit puts a train line on tram track, also a line it only carries (T-5417 leaves those unchecked above)
         let mut on: Vec<u32> = alive.iter().flat_map(|&e| self.net.lines_on_edge(e).iter().copied()).filter(|l| !lines.contains(l)).collect();
         on.sort_unstable();
@@ -516,51 +570,53 @@ impl TrackWorld {
 }
 
 impl TrackWorld {
-    /// T-5474, T-6080: `Op::Edge`s storing the ends (`Network::end_eases`) and lay-time copied ways
-    /// (`Network::carried_ways`) of `laid`, each piece otherwise as it is.
-    pub(super) fn end_ops(&self, laid: &LaidEnds) -> Vec<Op> {
-        let net = &self.net;
-        let mut by_edge: Vec<(u32, EdgeData)> = vec![];
-        let get = |by_edge: &mut Vec<(u32, EdgeData)>, e: u32| -> Option<usize> {
-            if let Some(k) = by_edge.iter().position(|x| x.0 == e) {
-                return Some(k);
-            }
-            let d = net.edge_data(e)?;
-            by_edge.push((e, d));
-            Some(by_edge.len() - 1)
-        };
-        for (e, recs) in net.end_eases(laid) {
-            if let Some(k) = get(&mut by_edge, e) {
-                by_edge[k].1.tracks.set_eases(recs);
-            }
+    fn laid_edge(&self, by_edge: &mut Vec<(u32, EdgeData)>, e: u32) -> Option<usize> {
+        if let Some(k) = by_edge.iter().position(|x| x.0 == e) {
+            return Some(k);
         }
-        for run in &laid.runs {
-            let max_n = run.iter().filter(|&&e| net.edge_ok(e)).map(|&e| net.edge_recs[e as usize].n()).max().unwrap_or(0);
-            let wide: Vec<u32> = run.iter().copied().filter(|&e| net.edge_ok(e) && net.edge_recs[e as usize].n() == max_n).collect();
-            let carried = net.carried_ways(&wide);
-            if !carried.iter().any(|&w| w != 0) {
+        by_edge.push((e, self.net.edge_data(e)?));
+        Some(by_edge.len() - 1)
+    }
+
+    pub(crate) fn carry_run(&self, run: &[u32], by_edge: &mut Vec<(u32, EdgeData)>) {
+        let net = &self.net;
+        let max_n = run.iter().filter(|&&e| net.edge_ok(e)).map(|&e| net.edge_recs[e as usize].n()).max().unwrap_or(0);
+        let wide: Vec<u32> = run.iter().copied().filter(|&e| net.edge_ok(e) && net.edge_recs[e as usize].n() == max_n).collect();
+        let Some((source, carried)) = net.carried_ways(&wide) else { return };
+        let near = net.side_before(source, run);
+        for &e in &wide {
+            if !net.edge_ok(e) {
                 continue;
             }
-            for &e in &wide {
-                if !net.edge_ok(e) {
-                    continue;
-                }
-                let cur = net.edge_recs[e as usize].ways(net.right_hand);
-                let recs = net.edge_recs[e as usize].recs();
-                let changes = carried.iter().enumerate().any(|(s, &w)| w != 0 && s < recs.len() && !recs[s].set && cur[s] != w);
-                if !changes {
-                    continue;
-                }
-                if let Some(k) = get(&mut by_edge, e) {
-                    let rs = by_edge[k].1.tracks.recs_mut();
-                    for (s, r) in rs.iter_mut().enumerate() {
+            let tracks = &net.edge_recs[e as usize];
+            let changes = carried.iter().enumerate().any(|(s, &(w, _))| !tracks.recs()[s].set && tracks.way(s, net.right_hand) != w);
+            // A copied pair can match the game's default but run opposite to its source.
+            if !changes && !tracks.turned(net.right_hand, near) {
+                continue;
+            }
+            if let Some(k) = self.laid_edge(by_edge, e) {
+                let tracks = &mut by_edge[k].1.tracks;
+                if changes {
+                    for (r, &(way, set)) in tracks.recs_mut().iter_mut().zip(&carried) {
                         // Clear partners so `Tracks::repair` re-pairs bracket-style for the copied ways (T-6108).
                         r.partner = None;
-                        if !r.set && carried.get(s).copied().unwrap_or(0) != 0 {
-                            r.way = carried[s];
+                        if !r.set {
+                            r.way = way;
+                            r.set = set;
                         }
                     }
                 }
+                tracks.mark_turned(net.right_hand, near);
+            }
+        }
+    }
+
+    pub(super) fn end_ops(&self, laid: &LaidEnds) -> Vec<Op> {
+        let net = &self.net;
+        let mut by_edge: Vec<(u32, EdgeData)> = vec![];
+        for (e, recs) in net.end_eases(laid) {
+            if let Some(k) = self.laid_edge(&mut by_edge, e) {
+                by_edge[k].1.tracks.set_eases(recs);
             }
         }
         let single_ends: Vec<(u32, usize)> = laid.runs.iter().flat_map(|run| {
@@ -588,22 +644,39 @@ impl TrackWorld {
                 prior.len() != 2 || prior.iter().all(|&oc| !net.edge_recs[(oc >> 1) as usize].is_branch_end((oc & 1) as usize))
             };
             if mark && !net.edge_recs[e as usize].is_branch_end(w) {
-                if let Some(k) = get(&mut by_edge, e) {
+                if let Some(k) = self.laid_edge(&mut by_edge, e) {
                     by_edge[k].1.tracks.mark_branch(w, true);
                 }
             }
         }
+        // Asked only as it is laid: a single that gets a crossover's shape from a later edit stays an ordinary one.
+        for &e in laid.runs.iter().flatten() {
+            if net.edge_ok(e) && !net.edge_recs[e as usize].is_crossover() && net.crossover(e).is_some() {
+                if let Some(k) = self.laid_edge(&mut by_edge, e) {
+                    by_edge[k].1.tracks.mark_crossover();
+                }
+            }
+        }
+        let mut rewritten = vec![];
         for (run, way) in laid.added.iter().zip(self.added_ways(laid)) {
             if way == 0 { continue; }
             for &(e, rev, key) in run {
                 let slot = net.edge_recs[e as usize].slot_of(key).unwrap() as usize;
                 let w = Network::oriented_way(way, rev);
                 if net.edge_recs[e as usize].recs()[slot].way != w {
-                    if let Some(k) = get(&mut by_edge, e) {
+                    if let Some(k) = self.laid_edge(&mut by_edge, e) {
                         by_edge[k].1.tracks.recs_mut()[slot].way = w;
+                        rewritten.push(k);
                     }
                 }
             }
+        }
+        // Two added tracks on one piece can receive their directions in different runs.
+        rewritten.sort_unstable();
+        rewritten.dedup();
+        for k in rewritten {
+            let (e, data) = &mut by_edge[k];
+            data.tracks.mark_turned(net.right_hand, net.side_near(*e));
         }
         by_edge.into_iter().map(|(id, data)| Op::Edge { id, data: Some(data) }).collect()
     }
@@ -661,23 +734,6 @@ fn only_lost_gone_tracks(net: &Network, node: u32, next: &StationData) -> bool {
     kept_ok && lost_gone
 }
 
-/// T-5871: the stations `op` marks (`Op::Outer`), sorted.
-pub(super) fn outer_stations(op: &Op) -> Vec<u32> {
-    fn walk(op: &Op, outer: &mut Vec<u32>) {
-        match op {
-            Op::Outer { stations } => outer.extend(stations),
-            Op::Batch(v) => v.iter().for_each(|o| walk(o, outer)),
-            _ => {}
-        }
-    }
-    let mut outer = vec![];
-    walk(op, &mut outer);
-    outer.sort_unstable();
-    outer.dedup();
-    outer
-}
-
-
 /// Two problems are the same one, ignoring where exactly a moved crossing now is.
 /// What a second batch inside one edit touched and derived, put with the first's.
 pub(super) fn merge_derived(t: &mut super::net::Touch, der: &mut super::net::Derived, t2: super::net::Touch, der2: super::net::Derived) {
@@ -709,6 +765,7 @@ pub(super) fn merge_derived(t: &mut super::net::Touch, der: &mut super::net::Der
     t.station_places.extend(t2.station_places);
     t.bus_routes.extend(t2.bus_routes);
     t.cuts.extend(t2.cuts);
+    t.joins.extend(t2.joins);
     der.crossings.extend(der2.crossings);
 }
 
@@ -720,11 +777,125 @@ pub(super) fn writes_move_plan(op: &Op) -> bool {
     }
 }
 
-pub(super) fn same_issue(a: &Issue, b: &Issue) -> bool {
-    match (a, b) {
-        (Issue::Crossing { e1, e2, overlap, .. }, Issue::Crossing { e1: f1, e2: f2, overlap: o2, .. }) => (e1, e2, overlap) == (f1, f2, o2),
-        (Issue::GroundOverWater { edge, .. }, Issue::GroundOverWater { edge: f, .. }) => edge == f,
-        (Issue::PlatformCrossing { node: a } | Issue::TrackPlatformBlock { node: a }, Issue::PlatformCrossing { node: b } | Issue::TrackPlatformBlock { node: b }) => a == b,
-        _ => a == b,
+/// A fault an edit leaves, to compare with what was there before it.
+pub(super) struct Fault {
+    pub(super) issue: Issue,
+    pub(super) on: Vec<Faulty>,
+    built: usize,
+    /// Where a `Geom` one is on the ground.
+    at: Option<[f64; 2]>,
+}
+
+/// A piece with a fault after an edit.
+pub(super) struct Faulty {
+    /// The piece, and those before the edit it was cut from or joined of.
+    pub(super) was: Vec<u32>,
+    /// Its constructed tracks now.
+    built: u8,
+}
+
+/// Whether it is a crossing less than a level apart (R11).
+fn is_too_close(issue: &Issue) -> bool {
+    matches!(issue, Issue::Crossing { overlap: false, .. } | Issue::FlatCrossing { .. })
+}
+
+impl super::net::IssueTarget {
+    // Pieces can be cut or joined, so their construction is compared through their predecessors.
+    fn built(&self, net: &Network) -> usize {
+        match *self {
+            Self::Joint { node, edge: None } => net.built_ports(node),
+            Self::Station(node) => usize::from(net.station_built(node)),
+            Self::Passage(nodes) => nodes.iter().filter(|&&n| net.station_built(n)).count(),
+            Self::Joint { edge: Some(_), .. } | Self::Piece(_) | Self::Pair(_) | Self::Line(_) | Self::Other => 0,
+        }
+    }
+}
+
+/// How far a `Geom` fault may lie from where it was and still be the same one, ground m: a cut past it leaves it in
+/// place, one inside its curve moves it.
+const SAME_FAULT_M: f64 = 1.0;
+
+impl TrackWorld {
+    /// `issues` of the edit now in place, `t` what it touched. Half a cut piece brings along the faults of the piece it was
+    /// cut from, and a joined piece the crossings of those joined; track that is new (a crossover's own) brings none.
+    pub(super) fn faults(&self, issues: Vec<Issue>, t: &super::net::Touch) -> Vec<Fault> {
+        let made_of = |e: u32, joins: &[super::TrackRemap]| {
+            let mut was = vec![e];
+            let mut i = 0;
+            while let Some(&p) = was.get(i) {
+                let cut = t.op_cuts.iter().chain(&t.cuts).filter_map(|c| match *c {
+                    super::TrackRemap::Split { edge, new_edge, .. } if new_edge == p => Some(edge),
+                    _ => None,
+                });
+                let joined = joins.iter().filter_map(|j| match j {
+                    super::TrackRemap::Join { onto, parts } if *onto == p => Some(parts),
+                    _ => None,
+                }).flatten().map(|part| part.piece);
+                for q in cut.chain(joined) {
+                    if !was.contains(&q) {
+                        was.push(q);
+                    }
+                }
+                i += 1;
+            }
+            was
+        };
+        issues.into_iter().map(|issue| {
+            let joins = if is_too_close(&issue) { &t.joins[..] } else { &[] };
+            let named = issue.named();
+            let on = named.pieces().iter().map(|&e| Faulty { was: made_of(e, joins), built: self.net.built_tracks(e) }).collect();
+            let at = if let Issue::Geom { edge, issue } = issue { Some(self.net.fault_place(edge, issue)) } else { None };
+            Fault { issue, on, at, built: named.built(&self.net) }
+        }).collect()
+    }
+
+    /// Those of an edit's `faults` that weren't there `before` it, asked with the edit taken back.
+    pub(super) fn new_faults(&self, faults: Vec<Fault>, before: &[Issue]) -> Vec<Issue> {
+        faults.into_iter().filter(|f| !before.iter().any(|b| self.same_fault(f, b))).map(|f| f.issue).collect()
+    }
+
+    fn same_fault(&self, f: &Fault, b: &Issue) -> bool {
+        let net = &self.net;
+        let same = match (&f.issue, b) {
+            (&Issue::Geom { edge, issue }, &Issue::Geom { edge: on, issue: old }) => {
+                let there = || {
+                    let (at, p) = (f.at.expect("a Geom fault"), net.fault_place(on, old));
+                    (p[0] - at[0]).hypot(p[1] - at[1]) <= SAME_FAULT_M * net.k_at(p[1])
+                };
+                edge == on && issue == old || issue.same_kind(old) && there()
+            }
+            (Issue::Crossing { overlap, .. }, Issue::Crossing { overlap: old, .. }) => overlap == old,
+            (Issue::Cable { why, .. }, Issue::Cable { why: old, .. }) => why == old,
+            (Issue::GroundOverWater { .. }, Issue::GroundOverWater { .. })
+            | (Issue::WaterTooLong { .. }, Issue::WaterTooLong { .. })
+            | (Issue::Tracks { .. }, Issue::Tracks { .. })
+            | (Issue::FlatCrossing { .. }, Issue::FlatCrossing { .. }) => true,
+            (Issue::PlatformCrossing { node: a } | Issue::TrackPlatformBlock { node: a }, Issue::PlatformCrossing { node: b } | Issue::TrackPlatformBlock { node: b }) => a == b,
+            // Taking track away where a platform is stopped changes what stops it, not its room.
+            (Issue::PlatformRoom { node: a, meets, at, room }, Issue::PlatformRoom { node: b, meets: old, at: there, room: was }) if *was >= 0.0 => {
+                use super::net::Meets::*;
+                let no_worse = meets == old || matches!((old, meets), (Junction, Joint | End) | (Joint, End));
+                a == b && at == there && room >= was && no_worse
+            }
+            (a, b) => a == b,
+        };
+        let named = b.named();
+        if !same || f.built > named.built(net) {
+            return false;
+        }
+        // R108: adding tracks to a constructed piece can change its curves.
+        let kept = |now: &Faulty, p: u32| {
+            let was = net.built_tracks(p);
+            now.was.contains(&p) && match b {
+                Issue::Geom { .. } => now.built <= was,
+                _ => now.built == 0 || was > 0,
+            }
+        };
+        match (&f.on[..], named.pieces()) {
+            ([], []) => true,
+            ([a], &[p]) => kept(a, p),
+            ([a, c], &[p, q]) => kept(a, p) && kept(c, q) || kept(a, q) && kept(c, p),
+            _ => false,
+        }
     }
 }

@@ -138,6 +138,8 @@ export interface TrackEdge {
   off?: boolean;
   /** high-speed track (T-817): always double */
   hsr?: boolean;
+  /** on a high-speed piece, its tracks that are ordinary, a bit per slot (`trackAt`); absent none */
+  ordinary?: number;
   /** `TrackApi.edge_kind`: 2 street tram, 3 tram (T-2926); absent for rail */
   kind?: number;
   /** one-way single track (T-3094): 1 trains run a to b only, 2 b to a only; absent both ways */
@@ -168,8 +170,11 @@ export interface TrackEdge {
   loose?: number[];
   /** T-4775, T-6082: on 2+ tracks, the slots whose way the player set (`ClockEdge.setSlots`); absent none */
   setSlots?: number[];
+  /** Stored directions alone cannot tell a widened double from an alternating quad. True for right-hand running. */
+  side?: boolean;
   /** Platform walk at both ends, as in ClockEdge.platNext. */
   platNext?: readonly [number, number];
+  plannedJoints?: readonly number[];
   /** its tracks' offsets as drawn (`ClockEdge.offsets`), absent where drawn as by default; by slot: the sim's rails (`pieceDrawn`) */
   offsets?: number[];
   /** T-4828: its tracks pushed apart at stations (`ClockEdge.spread`); absent none */
@@ -284,18 +289,10 @@ export type LineStatus =
 /** T-4013, T-4333: what riders may do at a stop in one direction, beside both: board only, or disembark only (sim `BOARD_ONLY`, `ALIGHT_ONLY`) */
 export const BOARD_ONLY = 1, ALIGHT_ONLY = 2;
 export type StopOnly = typeof BOARD_ONLY | typeof ALIGHT_ONLY;
-/** T-4333: pack run 0 (`k0`) and run 1 (`k1`) stop-only kinds into one byte, matching sim `pack_only`. */
-export const packOnly = (k0: 0 | StopOnly, k1: 0 | StopOnly): number => (k0 & 3) | ((k1 & 3) << 2);
 /** T-4333: read run `r`'s stop-only kind (0 both, 1 boarding only, 2 disembarking only) from a packed byte. */
 export const onlyFor = (packed: number | undefined, r: 0 | 1): 0 | StopOnly => (((packed ?? 0) >> (r ? 2 : 0)) & 3) as 0 | StopOnly;
-/** T-4333: replace run `r`'s stop-only kind in a packed byte. */
-export const withOnlyFor = (packed: number | undefined, r: 0 | 1, kind: 0 | StopOnly): number =>
-  r ? packOnly(onlyFor(packed, 0), kind) : packOnly(kind, onlyFor(packed, 1));
-/** T-3962: a stop the track chip shows: run 0's heading through it (radians, world frame; run 1 the other way), and per
- * run the station it stops at (null: it passes) and the stations it could stop at (`TrackApi::line_stop_picks`) */
-export type StopPicks = { heading: number; at: [string | null, string | null]; choices: [string[], string[]] };
-/** T-4929, T-4984, T-5175: a waypoint of a rail line, as `TrackApi::line_vias` lists it; `gap` is its exact hop index in `run` (0 forward, 1 return; -1 if none) */
-export interface LineVia { edge: number; slot: number; at: number; index: number; gap: number; run: number }
+/** T-4929, T-4984, T-5175: a waypoint of a rail line, as `TrackApi::line_vias` lists it; `n` is its place on the line (`PlaceRef`), `gap` its exact hop index in `run` (0 forward, 1 return; -1 if none) */
+export interface LineVia { edge: number; slot: number; at: number; n: number; gap: number; run: number }
 
 /** an Exact line's trains a day on run 0 and run 1 */
 export type DailyTrains = readonly [number, number];
@@ -324,8 +321,8 @@ export interface LineStats {
   /** cars per train it runs, and the length the player set (T-733: 0 for the most its shortest platform fits) */
   cars: number;
   carsSet: number;
-  /** high-speed trains (T-817) */
-  fast: boolean;
+  /** the type of train it runs (`TrackApi.line_type`), none for a bus or boat */
+  type: import("./trainTypes").TrainType | undefined;
   /** a line on tram track (T-2926) */
   tram: boolean;
   /** its share of the upkeep of the track and stations it uses, US$ a game day (T-867), its shares' with it */
@@ -343,7 +340,7 @@ export interface LineStats {
   back?: number[];
   /** a rail line's runs track by track, as the map draws them */
   runRows?: import("../map/runRows").RunRows;
-  /** dwell at each intermediate stop, and the layover at each end, s */
+  /** normal dwell at an intermediate stop, and the layover at each end, s */
   dwellS: number;
   turnaroundS: number;
   /** seconds the line's local time runs ahead of the game clock (T-309, game/localTime.ts) */
@@ -364,16 +361,14 @@ export interface LineStats {
   /** T-3711: the stops the player made one way with a shift-click; absent for none */
   oneStops?: string[];
   /** T-4929: the waypoints a rail line passes without stopping, in running order; absent for none. `edge` the piece,
-   * `slot` its track (0 for single track), `at` the share along the piece from its first end, `index` for `dropVia` */
+   * `slot` its track (0 for single track), `at` the share along the piece from its first end */
   vias?: LineVia[];
   /** T-4013, T-4333: the stops where riders only board or only disembark, by stop id (`TrackApi::line_stop_only`),
-   * packed per direction (`packOnly(run0, run1)`, read with `onlyFor`); absent for none */
+   * packed per direction (sim `pack_only(run0, run1)`, read with `onlyFor`); absent for none */
   stopOnly?: Record<string, number>;
   /** T-5892: bitmask of runs whose trains stop at each stop where not both do (bit 0 run 0, bit 1 run 1,
    * `TrackApi::line_stop_runs`); absent means both */
   stopRuns?: Record<string, number>;
-  /** T-3962: the stops the track chip shows, by stop index (`TrackApi::line_stop_picks`); absent for none */
-  stopPicks?: Record<number, StopPicks>;
   /** T-4896: on exact stops (`ClockLine.exact`); absent when not */
   exact?: true;
   /** T-5416: its stops per run, Pinned or Auto (`ClockLine.visits`, read with `exactRows`); absent for none */
@@ -385,8 +380,12 @@ export interface LineStats {
   runsOn?: [number, number];
   /** T-2981: a loop that runs one way, round in the direction it was drawn, with all its trains */
   oneWay: boolean;
+  /** Whether a two-way loop's two sets share same-direction track (`ClockLine.loopMeet`); absent when false */
+  loopMeet?: true;
   /** T-2987: the player's speed limit for the line's trains, km/h; 0 for none */
   limit: number;
+  /** Fraction of running cost saved where its trains don't reach their top speed. */
+  saving?: number;
   /** T-3758: its rides pay the distance fare where the game has fare zones; absent: zone fares */
   fareDist?: true;
   /** T-3521: the line's weekends (`ClockLine.weekend`): its percent, 1 where its counts are set by
@@ -427,6 +426,9 @@ export interface RowFigs {
   auto: number[] | null;
   /** weekends as `LineStats.weekend`: percent, 1 set by hand, counts per row, headways per row */
   weekend: number[];
+  /** T-8484: the number each row had before full track lowered it (sim `line_rows_lost`): weekday rows, then weekend rows,
+   * trains positive, headways negative (s), 0 none; last the percent the weekends followed. Absent on a line that lost none */
+  was?: number[];
 }
 
 export interface ModeSplit {
@@ -500,28 +502,29 @@ export interface MovePlanNode {
   slotOffs: number[];
 }
 
-export interface MovePlanAnchor {
-  id: NodeId;
-  root: number;
-  off: boolean;
+export interface MovePlanAnchor extends MovePlanNode {
   piece: EdgeId;
   mid: number;
-  /** pack metres */
-  x: number;
-  y: number;
-  level: Level;
-  heading: number;
-  platformLen: number;
-  slotOffs: number[];
   /** its platform way as the plan lays it (`TrackApi.platform_way`'s layout), pack metres; empty when none */
   way: Float64Array;
+}
+
+export type HeldBox = (MovePlanNode | MovePlanAnchor) & { faces: number[]; beside?: [number | null, number | null] };
+export interface HeldOverlay {
+  rails: Map<EdgeId, PlaneRails>;
+  boxes: HeldBox[];
 }
 
 export interface MovePlanView {
   groupCount: number;
   edges: Map<EdgeId, MovePlanEdge>;
-  nodes: Map<NodeId, MovePlanNode>;
-  anchors: Map<NodeId, MovePlanAnchor>;
+  nodes: Map<NodeId, HeldBox>;
+  anchors: Map<NodeId, HeldBox & MovePlanAnchor>;
+  /** Affected boxes outside the move groups. */
+  stations: Map<NodeId, HeldBox>;
+  lines: Map<number, Float64Array>;
+  /** The rail lines that run only after Construct. */
+  waiting: ReadonlySet<number>;
   /** the rails of every piece the plan changes, its stations' pushes included, by piece (pack metres) */
   rails: Map<EdgeId, PlaneRails>;
 }
@@ -553,8 +556,8 @@ export interface WorldView {
   canRedo: boolean;
   /** T-4864: pending geometry moves for built track and stations; absent when empty */
   movePlan?: MovePlanView;
-  /** T-7230: held unbuilt stations' planned rails, keyed by station spread node then piece id (pack metres); absent when empty */
-  heldRails?: ReadonlyMap<NodeId, ReadonlyMap<EdgeId, PlaneRails>>;
+  /** Built rails and boxes as Construct will lay them, by held station. */
+  heldRails?: ReadonlyMap<NodeId, HeldOverlay>;
 }
 
 // ---------- selection ----------

@@ -1,21 +1,12 @@
-// T-4896: a rail line on exact stops (`TrackApi::set_line_exact`, notes/T-3980.md): the Stops heading's switch, and the
-// line's stops as a plain numbered list in running order, the way out and then the way back (`TrackApi::line_visits`).
-
 import type { ComponentChildren } from "preact";
 import { useEffect } from "preact/hooks";
 import { t as tr, tNumber } from "../../i18n";
-import { complexOf } from "../../game/complexView";
-import { openEndText } from "../../game/endWhy";
-import { stationNodes } from "../../game/links";
 import { shown as pendingShown } from "../../game/pending";
-import { linesById, world } from "../../game/world";
 import type { LineVia } from "../../game/types";
 import { stopRowAdd, selection, loopTap, viaTap, type RailAddPosition } from "../../game/ui";
-import { setListHot } from "../../map/hovered";
 import type { EditOp } from "../../workers/protocol";
 import { Icon } from "../widgets";
-import { exactRows } from "../../game/exactRows";
-import { StopToday } from "./LineInspector";
+import type { Call, PlaceRef, GapPlace } from "../../game/exactRows";
 
 /** The switch, sent through the panel's stop edit queue (`send`) so it lands after the stop clicks before it */
 export function ExactToggle({ line, on, send }: { line: number; on: boolean; send: (op: EditOp) => void }) {
@@ -65,7 +56,7 @@ export function RowAddingLine({ text }: { text: string }) {
 }
 
 function WaypointRow({ via, inArc, drop, children }: {
-  via: LineVia; inArc: boolean; drop?: (index: number) => void; children: ComponentChildren;
+  via: LineVia; inArc: boolean; drop?: () => void; children: ComponentChildren;
 }) {
   return (
     <li class="via">
@@ -74,7 +65,7 @@ function WaypointRow({ via, inArc, drop, children }: {
         <span class="stop-name" onClick={() => { selection.value = { kind: "track", edge: via.edge }; }}>{tr("lineInspector.waypoint")}</span>
       </span>
       {children}
-      {drop && <RowRemoveButton onClick={() => drop(via.index)} />}
+      {drop && <RowRemoveButton onClick={drop} />}
     </li>
   );
 }
@@ -95,64 +86,32 @@ export function useRailRows(line: number, stops: number, vias: LineVia[] | undef
       hint: editing && kind && <RowAddingLine text={tr(kind === "waypoint" ? "exactStops.addWaypointHint" : "exactStops.addStopHint")} />,
     };
   };
-  const waypointRows = (run: number, gap: number, reverse: boolean, inArc: boolean, drop?: (index: number) => void) => {
-    if (!vias?.length) return [];
-    const held = vias.filter((v) => v.run === run && v.gap === gap);
-    if (reverse) held.reverse();
-    return held.map((v, i) => {
-      // Station rows use nonnegative indices. The slot always counts from the start of this run's hop.
-      const add = controls(-1 - v.index, { via: v, insert: reverse ? held.length - i - 1 : i + 1 });
-      return (
-        <>
-          <WaypointRow via={v} inArc={inArc} drop={editing ? drop : undefined}>{add.buttons}</WaypointRow>
-          {add.hint}
-        </>
-      );
-    });
+  const waypointRows = ({ via, before }: Exclude<GapPlace, Call>, inArc: boolean, drop: (ref: PlaceRef) => void) => {
+    const by = { n: via.n, seen: { vias } };
+    const add = controls(-1 - via.n, { by, before });
+    return (
+      <>
+        <WaypointRow via={via} inArc={inArc} drop={editing ? () => drop(by) : undefined}>{add.buttons}</WaypointRow>
+        {add.hint}
+      </>
+    );
   };
   return { controls, waypointRows };
 }
 
-export function ExactStops({ line, lineNum, visits, flip = false, colour, name, editing, vias, onDropVia, onDropStop }: {
-  line: string; lineNum: number; visits: number[]; flip?: boolean; colour: string; name: ReadonlyMap<string, string>; editing: boolean; vias?: LineVia[]; onDropVia?: (index: number) => void; onDropStop?: (run: number, index: number) => void;
+export function CallNumbers({ calls, marked, choose }: {
+  calls: Call[]; marked: Call; choose?: (call: Call) => void;
 }) {
-  const rows = exactRows(visits, flip);
-  const w = world.value, input = w && linesById(w).get(line);
-  const anyTip = (station: string) => (input && openEndText(input, w.lineStats[line], stationNodes(station))) || tr("exactStops.anyTip");
-  const { controls, waypointRows } = useRailRows(lineNum, rows.length, vias, editing);
-  // a stop's boardings count both ways: they go on its first row (hidden while editing exact stops, T-5143)
-  const counted = new Set<number>();
-  return (
-    <ul class="stops exact" style={{ "--c": colour }}>
-      {rows.map((r, k) => {
-        const s = String(r.node);
-        const label = name.get(s) ?? "";
-        const first = !editing && r.place >= 0 && !counted.has(r.place);
-        if (first) counted.add(r.place);
-        const { afterRun, afterHop, afterFrom, afterTo } = r;
-        const add = controls(k, { afterRun, afterHop, afterFrom, afterTo }, label);
-        return (
-          <>
-            <li data-station={s} onMouseEnter={() => setListHot({ stations: complexOf(s) })} onMouseLeave={() => setListHot(null)}>
-              <span class="grow">
-                <span class={"visit-n num" + (r.pin === 1 ? "" : " auto")} data-tip={r.pin === 2 ? anyTip(s) : tr(r.pin === 0 ? "exactStops.autoTip" : "exactStops.pinnedTip")}>{tNumber(k + 1)}</span>
-                <span class="stop-name" onClick={() => { selection.value = { kind: "station", station: s }; }}>{label}</span>
-              </span>
-              {!editing && (first ? <StopToday line={line} i={r.place} /> : <span class="n" />)}
-              {editing && (
-                <>
-                  {add.buttons}
-                  {onDropStop && (
-                    <RowRemoveButton name={label} tip={tr("lineInspector.removeStop", { name: label })} onClick={() => onDropStop(r.run, r.runIdx)} />
-                  )}
-                </>
-              )}
-            </li>
-            {add.hint}
-            {waypointRows(afterRun, afterHop, false, false, onDropVia)}
-          </>
-        );
-      })}
-    </ul>
-  );
+  return <span class="visit-numbers">{calls.map((call, k) => {
+    const n = tNumber(call.number);
+    const cls = "visit-n num" + (call.visit.pin === 1 ? "" : " auto");
+    const platform = tr(call.visit.pin === 0 ? "exactStops.autoTip" : "exactStops.pinnedTip");
+    const label = choose && calls.length > 1 ? tr("exactStops.change", { n }) : null;
+    return <>{k > 0 && " · "}{label && choose
+      ? <button class={cls} aria-pressed={call === marked} aria-label={label} data-tip={label + "\n" + platform} onClick={() => {
+          stopRowAdd.value = null;
+          choose(call);
+        }}>{n}</button>
+      : <span class={cls} data-tip={platform}>{n}</span>}</>;
+  })}</span>;
 }

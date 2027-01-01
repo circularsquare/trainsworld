@@ -19,9 +19,11 @@ import { tracePhase } from "../game/freezeTrace";
 import { watchGraphics } from "../game/loading";
 import { lighter } from "../game/lighter";
 import type { DrawOptions, NetworkRenderer } from "./renderer";
-import { anchor, EARTH_C, toLocal } from "./geo";
-import { cameraFrom, clipToCss, errorsTaken, mercToCss, sizeCanvasLike, takeErrors, type Camera } from "./gl";
+import { anchor, EARTH_C, toLocal, worldsEast } from "./geo";
+import { cameraFrom, errorsTaken, heldWorlds, mercToCss, sizeCanvasLike, takeErrors, type Camera } from "./gl";
 import { hidden } from "./visibility";
+import { warmLines } from "./pick";
+import { checkStrokes } from "./rendererStrokes";
 import { cameraMoving } from "../game/ui";
 
 /** Frame interval while the window is visible but does not have focus. */
@@ -96,15 +98,13 @@ export class Overlay {
   /** Runs after each draw, set while the camera follows a train (map/cameraFollow.ts); every frame is then
    * drawn, as while the camera moves. */
   afterDraw: (() => void) | null = null;
-  /** MapLibre frames drawn while the camera moves: their gaps, ms (unused since the lighter map's Auto went, T-2840). */
-  onMovingFrame: ((gapMs: number) => void) | null = null;
-  private lastMapFrame = 0;
   private lastOpt: DrawOptions | null = null;
+  lastDrawnTime?: number;
 
   constructor(
     private map: MlMap,
     readonly renderer: NetworkRenderer,
-    private options: () => DrawOptions,
+    private options: (time: number) => DrawOptions,
   ) {
     this.canvas = document.createElement("canvas");
     this.canvas.className = "overlay";
@@ -140,9 +140,6 @@ export class Overlay {
           this.cam = cameraFrom(args.defaultProjectionData);
           this.camMatrix = this.cam.merc;
           this.mapFrames++;
-          const t = performance.now();
-          if (this.moving && this.lastMapFrame) this.onMovingFrame?.(t - this.lastMapFrame);
-          this.lastMapFrame = this.moving ? t : 0;
           this.draw();
           for (let i = 0; i < this.afterMapFrame.length; i++) tracePhase(`map-frame-hook-${i}`, this.afterMapFrame[i]);
           // the view may have changed what moves: zoomed in to the trains, say
@@ -207,11 +204,14 @@ export class Overlay {
     if (!this.cam || !this.renderer.net) return;
     const a = performance.now();
     const gl = this.gl;
-    clock.tick();
-    const opt = this.lastOpt = this.options();
+    const time = clock.frameTime();
+    clock.tick(time);
+    const opt = this.options(time);
+    if (this.lastOpt?.paint && !opt.paint) warmLines(this.renderer.net, this.map.getZoom());
+    this.lastOpt = opt;
     // the snapshot first, so the main draw leaves the renderer's picking state as the map's
-    if (this.snap && !gl.isContextLost()) this.drawSnapshot(this.snap, opt);
-    this.drawMain(this.cam, opt);
+    if (this.snap && !gl.isContextLost()) this.drawSnapshot(this.snap, opt, time);
+    this.drawMain(this.cam, opt, time);
     this.lastDrawnMatrix = this.camMatrix;
     const now = performance.now();
     this.drawMs.push(now - a);
@@ -221,18 +221,21 @@ export class Overlay {
     this.afterDraw?.();
   }
 
-  private drawMain(cam: Camera, opt: DrawOptions) {
+  private drawMain(cam: Camera, opt: DrawOptions, time = clock.pictureTime(this)) {
     const gl = this.gl;
     gl.viewport(0, 0, this.canvas.width, this.canvas.height);
     gl.clearColor(0, 0, 0, 0);
     gl.clear(gl.COLOR_BUFFER_BIT);
-    if (!gl.isContextLost()) this.renderer.draw(cam, clock.now(), this.map.getZoom(), this.map.getPixelRatio(), opt);
+    if (!gl.isContextLost()) {
+      this.renderer.draw(cam, time, this.map.getZoom(), this.map.getPixelRatio(), opt);
+      this.lastDrawnTime = time;
+    }
   }
 
   /** The snapshot drawn by the network renderer with a flat camera of its own into the bottom left of
    * this canvas, copied to its target while the frame is still unpresented, then cleared by the
    * frame's own draw: the same shaders, antialiasing and stencil as the map, no second context. */
-  private drawSnapshot(s: Snapshot, opt: DrawOptions) {
+  private drawSnapshot(s: Snapshot, opt: DrawOptions, time: number) {
     const gl = this.gl, cv = this.canvas;
     const dpr = Math.min(this.map.getPixelRatio(), cv.width / s.w, cv.height / s.h);
     const w = Math.floor(s.w * dpr), h = Math.floor(s.h * dpr);
@@ -246,7 +249,7 @@ export class Overlay {
     gl.clearColor(0, 0, 0, 0);
     gl.clear(gl.COLOR_BUFFER_BIT);
     try {
-      this.renderer.draw({ merc, globe: null, plane: [0, 0, 0, 1], t: 0 }, clock.now(), s.zoom, dpr, opt, [w, h]);
+      this.renderer.draw({ merc, globe: null, plane: [0, 0, 0, 1], t: 0 }, time, s.zoom, dpr, opt, [w, h]);
     } finally {
       // left on, it would clip the whole map to this corner
       gl.disable(gl.SCISSOR_TEST);
@@ -272,11 +275,15 @@ export class Overlay {
     const picked = o.selEdges.length ? "track" : o.selLines?.length ? "a line group" : o.selTrain ? "a train" : o.selLine >= 0 ? "one line" : o.selStation >= 0 ? "a station" : "nothing"; // i18n-ignore
     try {
       takeErrors(gl);
+      const { track, lines } = r.mapStrokesFrom;
+      // (a lost context reads back zeros)
+      const bad = track === "whole" && !gl.isContextLost() ? checkStrokes(r, "track", r.track, r.net.track) : null;
+      const buffers = !bad ? "" : bad.length ? `, buffers differ in ${bad.join(", ")}` : ", buffers right"; // i18n-ignore
       return [
         `view ${o.paint ?? (r.trafficWidths ? "traffic" : "line")}, zoom ${this.map.getZoom().toFixed(1)}, ${picked} selected${(o.dimOthers ?? 1) < 1 ? ", the rest faded" : ""}`, // i18n-ignore // view: ridersWidth
         `hidden: ${hidden.lines.size} lines, ${bits(hidden.levels)} levels, ${bits(hidden.modes)} kinds${hidden.blueprints ? ", blueprints" : ""}`, // i18n-ignore
         `ahead hides ${a.lines.size + a.hideLines.size} lines, ${a.edges.size + a.hideEdges.size} track`, // i18n-ignore
-        `strokes ${r.mapStrokes} from ${r.mapStrokesFrom.track ?? "none"} (track), ${r.mapStrokesFrom.lines ?? "none"} (lines)${r.strokeCheck.wholeOnly ? ", second set failed" : ""}`, // i18n-ignore
+        `strokes ${r.mapStrokes} from ${track ?? "none"} (track)${buffers}, ${lines ?? "none"} (lines)${r.strokeCheck.wholeOnly ? ", second set failed" : ""}`, // i18n-ignore
         // (a lost context reads back as an empty picture)
         gl.isContextLost() ? "graphics lost" : this.pictureReport(o), // i18n-ignore
         `WebGL errors ${errorsTaken()}`, // i18n-ignore
@@ -402,26 +409,56 @@ export class Overlay {
   toScreenInto(x: number, y: number, out: { [i: number]: number }, at = 0) {
     const c = this.cam;
     if (!c) { out[at] = out[at + 1] = NaN; return; }
-    const o = anchor().merc;
-    if (c.globe) mercToCss(c, o[0] + x / EARTH_C, o[1] + y / EARTH_C, this.cssW, this.cssH, out, at);
-    else clipToCss(c.merc, o[0] + x / EARTH_C, o[1] + y / EARTH_C, this.cssW, this.cssH, out, at);
+    const a = anchor(), o = a.merc;
+    mercToCss(c, o[0] + x / EARTH_C, o[1] + y / EARTH_C, this.cssW, this.cssH, out, at, heldWorlds(c, a));
   }
 
   /** Mercator 0..1 -> CSS px in the map container, as `toScreenInto`. */
-  mercToScreen(mx: number, my: number, out: { [i: number]: number }, at = 0) {
+  mercToScreen(mx: number, my: number, out: { [i: number]: number }, at = 0, east?: number) {
     const c = this.cam;
     if (!c) { out[at] = out[at + 1] = NaN; return; }
-    if (c.globe) mercToCss(c, mx, my, this.cssW, this.cssH, out, at);
-    else clipToCss(c.merc, mx, my, this.cssW, this.cssH, out, at);
+    mercToCss(c, mx, my, this.cssW, this.cssH, out, at, east);
+  }
+
+  // The first point can be opposite the view even when the other end is visible.
+  mercRunToScreen(points: ArrayLike<number>, out: { [i: number]: number }) {
+    const mid = this.cam?.over ?? null;
+    let start = 0, best = Infinity;
+    if (mid !== null) for (let i = 0; i < points.length; i += 2) {
+      const d = Math.abs(points[i] + worldsEast(mid, points[i]) - mid);
+      if (d < best) best = d, start = i;
+    }
+    const project = (i: number, near: number | null) => {
+      const x = points[i], east = worldsEast(near, x);
+      this.mercToScreen(x, points[i + 1], out, i, east);
+      return near === null ? null : x + east;
+    };
+    let near: number | null = points[start] + worldsEast(mid, points[start]);
+    for (let i = start - 2; i >= 0; i -= 2) near = project(i, near);
+    near = mid;
+    for (let i = start; i < points.length; i += 2) near = project(i, near);
   }
 
   /** CSS px in the map container -> local units of the current anchor on the globe's surface, or
    * null off it (MapLibre's own unproject, checked by projecting back). */
   screenToLocal(px: number, py: number): [number, number] | null {
     const ll = this.map.unproject([px, py]);
-    const [x, y] = toLocal(ll.lng, ll.lat), back: [number, number] = [NaN, NaN];
-    this.toScreenInto(x, y, back);
-    return Math.hypot(back[0] - px, back[1] - py) < 2 ? [x, y] : null;
+    let [x, y] = toLocal(ll.lng, ll.lat);
+    const back = [0, 0];
+    // MapLibre's move event can be a frame ahead. Invert the last drawn camera at the pointer.
+    for (let step = 0; ; step++) {
+      this.toScreenInto(x, y, back);
+      const dx = px - back[0], dy = py - back[1], miss = Math.hypot(dx, dy);
+      if (miss < 0.1) return [x, y];
+      if (step === 4 || !Number.isFinite(miss)) return miss < 2 ? [x, y] : null;
+      this.toScreenInto(x + 1, y, back, 2);
+      this.toScreenInto(x, y + 1, back, 4);
+      const a = back[2] - back[0], b = back[4] - back[0], c = back[3] - back[1], d = back[5] - back[1];
+      const det = a * d - b * c;
+      if (!det) return null;
+      x += (d * dx - b * dy) / det;
+      y += (a * dy - c * dx) / det;
+    }
   }
 
   /** The globe is drawn (MapLibre's globe, short of zoom 12 where it is flat). */

@@ -2,6 +2,8 @@
 //! mend off the undo history. After repairs, the edit's writer
 //! retries running lines whose returns failed the fill or whose routes changed, except those already mended.
 
+use std::collections::BTreeSet;
+
 use super::*;
 use super::crossovers::{detour::cycle_len_m, Laid, MidRun};
 use crate::track::net::{CycleInput, RouteCost, View};
@@ -14,9 +16,11 @@ pub(crate) struct MendOut {
     pub was: Vec<crate::track::world::LineNote>,
     /// The lines mended, in id order.
     pub mended: Vec<u32>,
-    pub laid: Vec<u32>,
-    /// The loops set One way, in id order (`one_way_old_loops`).
-    pub one_way: Vec<u32>,
+    pub laid: BTreeSet<u32>,
+    /// The lines a repair or a one-time move gave another round trip or other tracks, so perhaps other end platforms.
+    pub relaid: BTreeSet<u32>,
+    /// The loops set One way (`one_way_old_loops`).
+    pub one_way: BTreeSet<u32>,
     pub no_passing: Vec<u32>,
 }
 
@@ -25,7 +29,7 @@ pub(super) type LineWas = (LineData, bool);
 
 /// The stops of `d` the player pinned, as pinned.
 fn pins(d: &LineData) -> Vec<RunStop> {
-    d.runs.iter().flatten().filter(|s| s.is_pinned()).cloned().collect()
+    d.circuit.runs().iter().flatten().filter(|s| s.picked()).cloned().collect()
 }
 
 impl TrackApi {
@@ -66,8 +70,6 @@ impl TrackApi {
         self.mend.mended.retain(|l| m.binary_search(l).is_err());
         self.mend.mended.extend(&mended);
         self.mend.mended.sort_unstable();
-        self.mend.laid.sort_unstable();
-        self.mend.laid.dedup();
         // A lenient load settles its lines under the strict check only here, in the first call; any other load did so when
         // it opened. After that, a running line keeps its route past the crossovers laid for others.
         let only = (!self.w.net.conns_old).then_some(&m[..]);
@@ -90,17 +92,16 @@ impl TrackApi {
             let view = View::of_built(self.w.was_built(l));
             let mut d = saved.clone();
             // The load leaves a loop it can't route without stops on its second lap.
-            if d.runs[1].is_empty() {
-                d.runs[1] = crate::track::runs::return_lap(net, &d.runs[0], &[], &d.path);
+            if d.circuit.runs()[1].is_empty() {
+                let lap = crate::track::runs::return_lap(net, &d.circuit.runs()[0], &[], &d.path);
+                d.circuit.update_runs(net, |runs| runs[1] = lap);
             }
-            if d.runs[1].is_empty() || !CycleInput::on_track(net, l, &mut d, view) {
+            if d.circuit.runs()[1].is_empty() || !CycleInput::on_track(net, l, &mut d, view) {
                 d = saved;
-                if !super::lines::single_lap(net, &mut d) {
-                    continue;
-                }
+                super::lines::single_lap(net, &mut d);
                 let saved_lap_runs = {
                     let rr = d.run_rules(net);
-                    net.check_route_with(l, &d.stops, &d.path, true, None, d.rules(&rr, l), &d.runs).is_ok()
+                    net.check_route_with(l, &d.stops, &d.path, true, None, d.rules(&rr, l), d.circuit.runs()).is_ok()
                 };
                 if !saved_lap_runs && !CycleInput::on_track(net, l, &mut d, view) {
                     continue;
@@ -121,7 +122,7 @@ impl TrackApi {
                 self.w.net.line_tph[l as usize] = rates;
                 lines.push(l);
                 if one_way {
-                    self.mend.one_way.push(l);
+                    self.mend.one_way.insert(l);
                 }
             }
         }
@@ -147,10 +148,10 @@ impl TrackApi {
                 continue;
             }
             let ops = self.construct_ops(&edges, &[], &[]);
-            let Ok((inv, _, _)) = self.w.apply_rerouted(Op::Batch(ops), true) else { continue };
+            let Ok((inv, _, _)) = self.w.apply_rerouted(Op::Batch(ops)) else { continue };
             let net = &self.w.net;
             if !net.line_constructed(l) || ran.iter().any(|&x| net.check_line(x).is_err()) {
-                let _ = self.w.apply_rerouted(inv, false);
+                let _ = self.w.apply_and_derive_raw(inv, true);
             }
         }
     }
@@ -177,7 +178,7 @@ impl TrackApi {
                 crate::progress::step_of("mending old lines", crate::progress::Unit::Lines, k, lines.len());
                 let added = self.mend_one(l, &ok, mids[k], None);
                 if added.is_some_and(|n| n > 0) {
-                    self.mend.laid.push(l);
+                    self.mend.laid.insert(l);
                 }
                 ok[l as usize] = added.is_some();
                 added.is_some()
@@ -190,7 +191,7 @@ impl TrackApi {
         let net = &self.w.net;
         self.rail_lines().filter(|&l| {
             !net.line_broken[l as usize] && CycleInput::line(net, l, View::of_built(net.line_constructed(l)))
-                .is_some_and(|inp| !net.far_end_turns(&inp.runs(), self.stored_paths(l)).is_empty())
+                .is_some_and(|inp| net.far_end_turns(&inp.runs(), self.stored_paths(l), false).iter().any(|end| end.is_far()))
         }).collect()
     }
 
@@ -199,23 +200,49 @@ impl TrackApi {
     /// A save from 0.5 (`saved_since_04`) doesn't say which detours an earlier load's mend stored, so its other lines with
     /// one are routed again too, on existing track.
     pub(super) fn relay_detours(&mut self, saved_since_04: bool) {
-        let lines = self.mend.mended.iter().copied().filter(|&l| self.has_detour(l)).collect();
+        let lines = self.mend.mended.iter().copied().filter(|&l| self.w.net.has_detour(l)).collect();
         let laid = self.relay_load_lines(lines, Some(MidRun::LastTry));
         self.mend.laid.extend(laid);
-        self.mend.laid.sort_unstable();
-        self.mend.laid.dedup();
         if saved_since_04 {
             let lines = self.rail_lines()
-                .filter(|&l| self.mend.mended.binary_search(&l).is_err() && self.routed_by_game(l) && self.has_detour(l))
+                .filter(|&l| self.mend.mended.binary_search(&l).is_err() && self.routed_by_game(l) && self.w.net.has_detour(l))
                 .collect();
             self.relay_load_lines(lines, None);
+        }
+    }
+
+    /// Lay the lines repaired so far once more, as an edit does, where a Terminal end lacks the way to the platform paired with
+    /// its own; an end the player set needs none. A line the load mended gets its crossovers whatever the setting for automatic
+    /// ones, as in its first mend. Call it once every join is stored, since until then the ways to a platform can't be read and
+    /// `lit_turns` lays none, and before the steps that only move lines that run.
+    pub(super) fn relay_old_ends(&mut self) {
+        let (ok, auto) = (self.lines_running(), self.turnbacks_enabled());
+        let mut kept = vec![];
+        for l in self.mend.relaid.clone() {
+            let net = &self.w.net;
+            let short = |(end, run): (&crate::track::net::EndTurn, &Vec<RunStop>)| end.why.is_some()
+                && end.station.is_some_and(|n| net.station_upgrades(n) & crate::track::upgrades::TERMINAL != 0)
+                && !run.last().is_some_and(|s| s.stand().fixed());
+            if !ok[l as usize] || !auto && self.mend.mended.binary_search(&l).is_err()
+                || !crate::track::service::build_line(net, l).ends.iter().zip(net.line_runs(l)).any(short) {
+                continue;
+            }
+            let Some(added) = self.mend_one(l, &ok, MidRun::Never, None) else { continue };
+            kept.push(l);
+            if added > 0 {
+                self.mend.laid.insert(l);
+            }
+        }
+        if !kept.is_empty() {
+            // (every other line keeps its route past the crossovers laid for these)
+            self.settle_mended(&kept, Some(&kept));
         }
     }
 
     /// Whether line `l` runs on built track by a route the player chose no part of but its stops.
     fn routed_by_game(&self, l: u32) -> bool {
         !self.line_broken(l) && self.w.was_built(l) && self.w.net.line_data(l).is_some_and(|d| {
-            !d.exact && d.vias.is_empty() && d.xo_drops.is_empty() && !d.runs.iter().flatten().any(|s| s.is_pinned() || s.one)
+            !d.exact && !d.circuit.has_vias() && d.xo_drops.is_empty() && !d.circuit.runs().iter().flatten().any(|s| s.is_pinned() || s.one)
         })
     }
 
@@ -236,10 +263,7 @@ impl TrackApi {
         lines.sort_unstable();
         lines.dedup();
         if !lines.is_empty() {
-            let net = &self.w.net;
-            let ok: Vec<_> = (0..net.line_count() as u32)
-                .map(|l| net.line_ok(l) && !net.line_broken[l as usize] && net.check_line(l).is_ok())
-                .collect();
+            let ok = self.lines_running();
             lines.retain(|&l| ok[l as usize]);
             let lay = mid.filter(|_| self.turnbacks_enabled());
             let only_better = mid.is_none_or(|mid| mid == MidRun::LastTry);
@@ -266,7 +290,19 @@ impl TrackApi {
     }
 
     fn mend_on_track(&mut self, l: u32, ok: &[bool], was: Option<(RouteCost, f64)>) -> bool {
-        self.try_turns(l, None, &mut Laid::default(), |api, plan| api.keeps_mend(l, plan, ok, was))
+        let mut laid = Laid::default();
+        let kept = self.try_turns(l, None, &mut laid, |api, plan| api.keeps_mend(l, plan, ok, was));
+        self.w.keep(laid.sketched);
+        if kept {
+            self.mend.relaid.insert(l);
+        }
+        kept
+    }
+
+    /// For each line, whether it runs and passes its check.
+    fn lines_running(&self) -> Vec<bool> {
+        let net = &self.w.net;
+        (0..net.line_count() as u32).map(|l| net.line_ok(l) && !net.line_broken[l as usize] && net.check_line(l).is_ok()).collect()
     }
 
     /// Each rail line that fails its check takes a way on the track that is there, laying none. One with no way stays
@@ -314,12 +350,13 @@ impl TrackApi {
             // Storing the joins can drop one of a laid piece's, never one between two other pieces: those are stored
             // already, and only a pair added here can be dropped.
             if !joined || !self.keeps_mend(l, &laid, ok, was) {
-                self.w.unsketch(inv);
+                let _ = self.w.apply_and_derive_trial(inv);
                 keep = false;
             }
         }
         if keep {
-            laid.sketched.clear();
+            self.mend.relaid.insert(l);
+            self.w.keep(laid.sketched);
             for &x in &laid.singles {
                 if self.w.net.edge_ok(x) {
                     self.w.net.auto_turnbacks.push(x);
@@ -358,32 +395,71 @@ impl TrackApi {
     }
 }
 
-/// Test fixtures, the synthetic network (`bench::synth`), and `realsave`: line `id` as `d`, with the crossovers its
-/// cycle needs laid as the game's line-add lays them (built like their hosts) and its runs written as that cycle: one
-/// op, so one undo.
 #[cfg(any(test, not(target_arch = "wasm32")))]
-pub fn cycle_line(w: &mut TrackWorld, id: u32, mut d: LineData) -> Op {
-    if !d.exact && !d.stops.is_empty() && (d.runs[0].is_empty() || d.runs[0].len() != d.stops.len() || d.runs[0].iter().zip(&d.stops).any(|(r, &s)| r.serves != s)) {
-        use crate::track::runs::PathHint;
-        let hint = if d.path.is_empty() { PathHint::Search(crate::track::net::View::Planned.into()) } else { PathHint::Run0(&d.path, None) };
-        d.runs = crate::track::runs::autofill(&w.net, &d.runs, &d.stops, d.one_way, hint);
-        d.back = None;
+impl TrackApi {
+    pub fn reroute_on_track(&mut self) {
+        self.relay_load_lines(self.rail_lines().collect(), None);
     }
-    if !d.one_way && d.back.as_ref().is_none_or(|b| b.path.is_empty()) {
-        let _ = crate::track::net::CycleInput::on_track(&w.net, id, &mut d, crate::track::net::View::Planned);
+}
+
+impl TrackApi {
+    /// Line `id` as `d`, with the crossovers its cycle needs laid as the game's line-add lays them (built like their hosts)
+    /// and its runs written as that cycle: one op, so one undo. A crossover that makes a fault gives way to the next place
+    /// for it; also given, why the line was left without a way back. `from`: the line as it was.
+    pub(super) fn cycle_line(&mut self, id: u32, mut d: LineData, from: crate::track::net::EditFrom) -> (Op, Option<Issue>) {
+        let net = &self.w.net;
+        if !d.exact && !d.stops.is_empty() && (d.circuit.runs()[0].is_empty() || d.circuit.runs()[0].len() != d.stops.len() || d.circuit.runs()[0].iter().zip(&d.stops).any(|(r, &s)| r.serves != s)) {
+            use crate::track::runs::PathHint;
+            let hint = if d.path.is_empty() { PathHint::Search(View::Planned.with_pick(d.pick)) } else { PathHint::Run0(&d.path, None) };
+            d.circuit.set_runs(net, crate::track::runs::autofill(net, d.circuit.runs(), &d.stops, d.one_way, hint));
+            d.back = None;
+        }
+        if !d.one_way && d.back.as_ref().is_none_or(|b| b.path.is_empty()) {
+            let _ = CycleInput::on_track(net, id, &mut d, View::Planned);
+        }
+        let line = Op::Line { id, data: Some(d) };
+        let (mut ops, mut why) = (vec![line.clone()], None);
+        if let Ok(inv) = self.w.sketch(line, false) {
+            let mut laid = Laid { checked: true, from, ..Laid::default() };
+            self.pick_before_laying(id, Some(true), &mut laid);
+            let res = self.lay_line(id, true, MidRun::Never, true, false, View::Planned, &mut laid, None);
+            if !self.runs_join(id) {
+                why = laid.fault.take().or(Some(match res {
+                    Err(e) => {
+                        let (from, to) = e.stops();
+                        Issue::NoRoomForCrossovers { line: id, from, to }
+                    }
+                    Ok(()) => Issue::NoWayBack { line: id },
+                }));
+            }
+            self.unsketch_laid(&mut laid);
+            self.w.unsketch(inv);
+            ops.extend(laid.ops);
+        }
+        (if ops.len() == 1 { ops.pop().unwrap() } else { Op::Batch(ops) }, why)
     }
+}
+
+/// `TrackApi::cycle_line` for test fixtures and the synthetic network (`bench::synth`).
+#[cfg(any(test, not(target_arch = "wasm32")))]
+pub fn cycle_line(w: &mut TrackWorld, id: u32, d: LineData) -> (Op, Option<Issue>) {
+    let from = w.net.edit_from(id);
+    cycle_line_from(w, id, d, from)
+}
+
+/// `cycle_line` for a line of `realsave`, which stores them all before it lays the first: each is laid as new, also where
+/// crossovers laid for another gave it a way round.
+#[cfg(any(test, not(target_arch = "wasm32")))]
+pub fn cycle_new_line(w: &mut TrackWorld, id: u32, d: LineData) -> (Op, Option<Issue>) {
+    cycle_line_from(w, id, d, crate::track::net::EditFrom::new_line())
+}
+
+#[cfg(any(test, not(target_arch = "wasm32")))]
+fn cycle_line_from(w: &mut TrackWorld, id: u32, d: LineData, from: crate::track::net::EditFrom) -> (Op, Option<Issue>) {
     let mut api = TrackApi::of_world(std::mem::replace(w, TrackWorld::new(Network::new(0.0, 0.0, true))));
-    let line = Op::Line { id, data: Some(d) };
-    let mut ops = vec![line.clone()];
-    if let Ok(inv) = api.w.sketch(line, false) {
-        let mut laid = Laid::default();
-        let _ = api.lay_line(id, true, MidRun::Never, false, false, crate::track::net::View::Planned, &mut laid, None);
-        api.unsketch_laid(&mut laid);
-        api.w.unsketch(inv);
-        ops.extend(laid.ops);
-    }
+    let out = api.cycle_line(id, d, from);
     *w = api.into_world();
-    if ops.len() == 1 { ops.pop().unwrap() } else { Op::Batch(ops) }
+    out
 }
 
 #[cfg(test)]

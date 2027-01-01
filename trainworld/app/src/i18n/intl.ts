@@ -18,7 +18,8 @@ export const PICKER: readonly Lang[] = ["en", "ja", "zh-Hans", "zh-TW", "es", "p
 /** Each language's name in itself, as the Language row lists it; never translated. */
 export const LANG_NAMES: Record<Lang, string> = { en: "English", ja: "日本語", "zh-Hans": "简体中文", "zh-TW": "繁體中文 (台灣)", es: "Español", pt: "Português", de: "Deutsch", fr: "Français", tr: "Türkçe", ru: "Русский", ko: "한국어", ca: "Català", id: "Bahasa Indonesia", it: "Italiano", pl: "Polski", ar: "العربية" };
 
-/** The game's language for a BCP 47 tag from the browser ("zh-HK" -> zh-TW, "zh-CN" -> zh-Hans), or null. */
+/** The game's language for a BCP 47 tag from the browser ("zh-HK" -> zh-TW, "zh-CN" -> zh-Hans), or null. page-start.js
+ * copies the rule: it runs before any module. */
 export function langOfTag(tag: string): Lang | null {
   const [base, ...rest] = tag.toLowerCase().split(/[-_]/);
   if (base === "zh") return rest.some((s) => s === "hant" || s === "tw" || s === "hk" || s === "mo") ? "zh-TW" : "zh-Hans";
@@ -101,7 +102,7 @@ export const myriadUnits = (lang: Lang) => MYRIAD_UNITS[lang];
  * space the language puts after the number, then the minute word standing alone where it differs
  * ("2分钟", against "4分8秒"). The words are the translators' own (`inspector.min` and the old
  * `playtime.*` messages); only the shape is shared. */
-const DURATION_UNITS: Record<Lang, [h: string, min: string, s: string, minAlone?: string]> = {
+export const DURATION_UNITS: Record<Lang, [h: string, min: string, s: string, minAlone?: string]> = {
   en: ["h", "min", "s"],
   ja: ["時間", "分", "秒"],
   "zh-Hans": ["小时", "分", "秒", "分钟"],

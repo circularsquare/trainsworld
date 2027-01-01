@@ -1,9 +1,11 @@
 //! T-5477: the runtime invariants pass on valid networks and catch each break put in by hand.
 
 use crate::track::wasm::test_util::from_old_save;
+use super::geom::Lv;
+use super::heights::LaidRamp;
 use super::invariants::{self, EditProbe, NONE};
-use super::net::{Issue, PathEntry};
-use super::wasm::test_util::{api_rich as api, scenes};
+use super::net::{Issue, NodeData, PathEntry};
+use super::wasm::test_util::{api_rich as api, lay_piece, scenes};
 use super::wasm::TrackApi;
 use super::world::{Dirty, Op, TrackWorld};
 
@@ -181,7 +183,7 @@ fn i2_catches_a_stop_where_no_train_stands() {
     let (mut t, l, st) = scene_line(2, true);
     t.allow_invariant_breaks();
     let mut d = t.w.net.line_data(l).unwrap();
-    d.runs[0].swap(1, 2);
+    d.circuit.update_runs(&t.w.net, |runs| runs[0].swap(1, 2));
     t.w.net.set_line(l, Some(d)).unwrap();
     let b = t.w.net.line_breaks(l);
     let i2: Vec<_> = b.iter().filter(|b| b.inv == "I2").collect();
@@ -193,10 +195,11 @@ fn i2_catches_a_stop_where_no_train_stands() {
     let (mut t, l, _) = scene_line(2, true);
     t.allow_invariant_breaks();
     let mut d = t.w.net.line_data(l).unwrap();
-    let s = &mut d.runs[0][1];
-    assert!(s.side < 2, "{s:?}");
-    s.side = 1 - s.side;
-    s.pin = super::runs::Pin::Pinned;
+    d.circuit.change_stop(0, 1, |s| {
+        assert!(s.side < 2, "{s:?}");
+        s.side = 1 - s.side;
+        s.pin = super::runs::Pin::Pinned;
+    });
     t.w.net.set_line(l, Some(d)).unwrap();
     assert!(t.w.net.line_breaks(l).iter().any(|b| b.inv == "I2"), "{:?}", t.w.net.line_breaks(l));
 }
@@ -255,6 +258,66 @@ fn i3_catches_moved_rails() {
     p.after(&three.w.net, &Ok::<(), Vec<Issue>>(()), &[e]);
     let (b, _) = invariants::take_noted();
     assert!(b.len() == 1 && b[0].inv == "I3" && b[0].detail.contains(&format!("piece {e}")), "{b:?}");
+
+    // Heights: the same piece with its b end at `level`, and a ramp up to it over `ramp`, m (none: flat at `level`
+    // from end to end).
+    let high = |ramp: Option<[f64; 2]>, level: i8| {
+        let mut t = laid(2);
+        let (mut d, to) = (t.w.net.edge_data(e).unwrap(), Lv::of(level));
+        d.ramps = ramp.map(|[s0, s1]| LaidRamp::new(s0, s1, to)).into_iter().collect();
+        let ends = if ramp.is_some() { vec![d.b] } else { vec![d.a, d.b] };
+        t.unchecked(|t| {
+            for n in ends {
+                let node = NodeData { level: to, ..t.w.net.node_data(n).unwrap() };
+                t.w.apply(Op::Node { id: n, data: Some(node) }).unwrap();
+            }
+            let op = lay_piece(&t.w.net, e, d);
+            t.w.apply(op).unwrap();
+        });
+        t
+    };
+    // What `op`, probed on `was`, is noted as when it left `now`.
+    let noted = |was: &TrackApi, now: &TrackApi, op: &Op| {
+        let p = EditProbe::before(&was.w.net, op, false, (0, 0), 0).unwrap();
+        p.after(&now.w.net, &Ok::<(), Vec<Issue>>(()), &[e]);
+        invariants::take_noted().0.into_iter().map(|b| b.detail).collect::<Vec<_>>()
+    };
+    // The op that hands `now` over whole: its nodes and its piece.
+    let handed = |now: &TrackApi| {
+        let d = now.w.net.edge_data(e).unwrap();
+        let mut ops: Vec<Op> = [d.a, d.b].map(|n| Op::Node { id: n, data: now.w.net.node_data(n) }).into();
+        ops.push(lay_piece(&now.w.net, e, d));
+        Op::Batch(ops)
+    };
+    let (flat, ramp, on) = (high(None, 0), high(Some([500.0, 800.0]), 1), high(Some([505.0, 805.0]), 1));
+    let other = Op::Edge { id: e, data: None };
+    assert_eq!(noted(&ramp, &high(Some([500.0, 800.0]), 1), &other), Vec::<String>::new(), "the same ramp");
+    let slid = noted(&ramp, &on, &other);
+    let ramp_moved = |n: &[String]| n.len() == 1 && n[0].starts_with(&format!("piece {e} ramp moved: ")) && n[0].contains(" cm of height at (");
+    assert!(ramp_moved(&slid), "{slid:?}");
+    // laid shorter about its own middle: the same height at its old ends and middle
+    let shorter = noted(&high(Some([300.0, 700.0]), 1), &high(Some([440.0, 560.0]), 1), &other);
+    assert!(ramp_moved(&shorter), "{shorter:?}");
+    assert_eq!(noted(&ramp, &high(Some([500.0, 800.0]), 2), &other), [format!("piece {e} changed level")]);
+    assert_eq!(noted(&ramp, &on, &handed(&on)), Vec::<String>::new(), "the op hands over those ramps");
+    // a flat piece raised whole sends its nodes alone; a dead end lifted to a bridge its node and its ramps
+    let up = high(None, 1);
+    let d = up.w.net.edge_data(e).unwrap();
+    let raise = Op::Batch([d.a, d.b].map(|n| Op::Node { id: n, data: up.w.net.node_data(n) }).into());
+    assert_eq!(noted(&flat, &up, &raise), Vec::<String>::new(), "raised whole");
+    assert_eq!(noted(&flat, &ramp, &handed(&ramp)), Vec::<String>::new(), "a dead end lifted");
+    // cut twice, the far cut first: the parts' ramps put end to end are the piece's
+    let mut cut = high(Some([500.0, 800.0]), 1);
+    let splits: Vec<Op> = [900.0, 400.0]
+        .map(|s| cut.w.net.split_op(e, s).2)
+        .into();
+    let p = EditProbe::before(&cut.w.net, &Op::Batch(splits.clone()), false, (0, 0), 0).unwrap();
+    cut.unchecked(|t| splits.into_iter().for_each(|op| {
+        t.w.apply(op).unwrap();
+    }));
+    let live: Vec<u32> = (0..cut.w.net.edge_count() as u32).filter(|&e| cut.w.net.edge_ok(e)).collect();
+    p.after(&cut.w.net, &Ok::<(), Vec<Issue>>(()), &live);
+    assert_eq!(invariants::take_noted().0, vec![], "cut twice");
 }
 
 /// I4: an edit refused where its preview went ahead (or the other way, or for other kinds) on the same world.
@@ -297,7 +360,7 @@ fn i1_quiet_on_crossover_turnbacks() {
     super::wasm::test_util::draw_xo(&mut t, 420.0, -2.0, 350.0, 2.0);
     super::wasm::test_util::draw_xo(&mut t, 2580.0, 2.0, 2650.0, -2.0);
     let l = t.new_line_id();
-    assert_eq!(t.set_line_with_trains(l, &st, 4, 2, 1, 30.0, 180.0, 0, 0, "X".into()), 0, "{}", t.issue_text());
+    assert_eq!(t.set_line_with_trains(l, &st, 4, 2, 1, 0, 0, "X".into()), 0, "{}", t.issue_text());
     assert_ne!(t.w.net.leave_side(t.w.net.back_path(l).unwrap()[0]), t.w.net.arrive_side(*t.w.net.line_path(l).last().unwrap()), "turns on the crossover past S2, not in place");
     let back = t.w.net.back_path(l).expect("a way back");
     assert!(t.w.net.runs_gap(false, [t.w.net.line_path(l), &back]).is_none());
@@ -382,9 +445,7 @@ fn i3_on_split_then_delete_or_downgrade() {
         let mut t = api();
         assert_eq!(t.add_route(&[0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 3000.0, 0.0, 0.0], &[], 2, false), 0, "{}", t.issue_text());
         let e = (0..t.w.net.edge_count() as u32).find(|&e| t.w.net.edge_ok(e)).unwrap();
-        let (node, new_edge) = (t.w.net.alloc_node(), t.w.net.alloc_edge());
-        let split = Op::Split { edge: e, s: t.w.net.edge_len[e as usize] / 2.0, node, new_edge };
-        let (cut_node, half) = (t.w.net.alloc_node(), t.w.net.alloc_edge());
+        let (_, new_edge, split) = t.w.net.split_op(e, t.w.net.edge_len[e as usize] / 2.0);
         // (the part's data as one track, from the piece it is cut from before the split, from itself after)
         let then = |net: &super::net::Network, from: u32, part: u32| match (arm, net.edge_data(from)) {
             ("keep one", Some(mut d)) => {
@@ -400,11 +461,13 @@ fn i3_on_split_then_delete_or_downgrade() {
         let mut p = EditProbe::before(&t.w.net, &Op::Batch(vec![split.clone(), then(&t.w.net, e, new_edge)]), false, (0, 0), 0).unwrap();
         t.unchecked(|t| {
             t.w.apply(split).unwrap();
-            let part = if on_half { half } else { new_edge };
+            let mut part = new_edge;
             if on_half {
                 let len1 = t.w.net.edge_len[new_edge as usize] / 2.0;
-                t.w.apply(Op::Split { edge: new_edge, s: len1, node: cut_node, new_edge: half }).unwrap();
+                let (_, half, cut) = t.w.net.split_op(new_edge, len1);
+                t.w.apply(cut).unwrap();
                 p.follow_cuts(&[super::world::TrackRemap::Split { edge: new_edge, new_edge: half, len1, c: 0, before: 0, shift: 0 }]);
+                part = half;
             }
             let op = then(&t.w.net, part, part);
             t.w.apply(op).unwrap();
@@ -426,7 +489,8 @@ fn i3_on_split_then_delete_or_downgrade() {
         let mut p = EditProbe::before(&t.w.net, &op, false, (0, 0), 0).unwrap();
         t.unchecked(|t| {
             t.w.apply(op).unwrap();
-            t.w.apply(Op::Split { edge: e, s: len1, node, new_edge }).unwrap();
+            let ends = t.w.net.cut_ends(e);
+            t.w.apply(Op::Split { edge: e, s: len1, node, new_edge, ends }).unwrap();
         });
         p.follow_cuts(&[super::world::TrackRemap::Split { edge: e, new_edge, len1, c: 0, before: 0, shift: 0 }]);
         p.after(&t.w.net, &Ok::<(), Vec<Issue>>(()), &[e, new_edge]);
@@ -443,10 +507,8 @@ fn i3_quiet_on_middle_window_split() {
     assert_eq!(t.add_route(&[0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 3000.0, 0.0, 0.0], &[], 2, false), 0, "{}", t.issue_text());
     let e = (0..t.w.net.edge_count() as u32).find(|&e| t.w.net.edge_ok(e)).unwrap();
     let len = t.w.net.edge_len[e as usize];
-    let (n1, e1) = (t.w.net.alloc_node(), t.w.net.alloc_edge());
-    let (n2, e2) = (t.w.net.alloc_node(), t.w.net.alloc_edge());
-    let s1 = Op::Split { edge: e, s: len / 2.0, node: n1, new_edge: e1 };
-    let s2 = Op::Split { edge: e, s: len / 4.0, node: n2, new_edge: e2 };
+    let (_, _, s1) = t.w.net.split_op(e, len / 2.0);
+    let (_, e2, s2) = t.w.net.split_op(e, len / 4.0);
     let batch = Op::Batch(vec![s1.clone(), s2.clone(), Op::DeleteEdge { id: e2 }]);
     let p = EditProbe::before(&t.w.net, &batch, false, (0, 0), 0).unwrap();
     t.unchecked(|t| {
@@ -465,7 +527,94 @@ fn i3_quiet_on_middle_window_split() {
 /// every one breaks I1 at its wrap (as un-mended pre-v0.5 saves do): this test times them and does not judge them.
 #[test]
 fn synthetic_network_lines_hold_and_time() {
-    let w = super::world::TrackWorld::new(super::bench::synth(300.0, 120, 24, 7));
+    use super::net::{EdgeData, Network};
+    use super::params::TrackKind;
+    use super::tracks::Tracks;
+
+    let pairs = |net: &Network, n| {
+        let ports = net.ports_at(n);
+        let ends = net.node_ends(n);
+        let at: Vec<_> = ends.iter().map(|x| x.at).collect();
+        let connected = net.connector(n, &ports, &at, true);
+        let mut pairs = vec![];
+        for (i, a) in ends.iter().enumerate() {
+            for (j, b) in ends.iter().enumerate() {
+                if a.edge < b.edge && connected(i, j) {
+                    pairs.push((a.edge, a.slot, b.edge, b.slot));
+                }
+            }
+        }
+        pairs.sort_unstable();
+        pairs
+    };
+    for beside in [false, true] {
+        let mut net = Network::new(0.0, 0.0, true);
+        let node = |net: &mut Network, x, y| {
+            let n = net.alloc_node();
+            net.set_node(n, Some(NodeData { x, y, level: Lv::of(0), flying: false })).unwrap();
+            n
+        };
+        let joint = node(&mut net, 0.0, 0.0);
+        let mut links = vec![];
+        let mut stops = vec![];
+        for x in [-1000.0, 1000.0] {
+            let mut double = |y| {
+                let other = node(&mut net, x, y);
+                if y == 0.0 {
+                    let mut station = super::tests::station_data(other, 160);
+                    station.upgrades |= super::upgrades::TERMINAL;
+                    net.set_station(other, Some(station)).unwrap();
+                    stops.push(other);
+                }
+                let (a, b) = if x < 0.0 { (other, joint) } else { (joint, other) };
+                let e = net.alloc_edge();
+                net.set_edge(e, Some(EdgeData {
+                    a, b, tracks: Tracks::new(2), pis: vec![], ramps: vec![], built: true, off: false,
+                    kind: TrackKind::Regular, sep: true, day: 0, limit: 0, ramp: 0,
+                    bundle: Default::default(), shift: Default::default(),
+                })).unwrap();
+                e
+            };
+            let first = double(0.0);
+            if beside {
+                links.push((first, double(6.0), 1));
+            }
+        }
+        let mut world = TrackWorld::new(net);
+        super::legacy::lay_bundles(&mut world.net, &links);
+        let line = world.net.alloc_line();
+        let data = super::tests::line_data(&world, &stops, line, Some([2, 1, 0]));
+        let (op, why) = super::wasm::cycle_line(&mut world, line, data);
+        assert!(why.is_none(), "{why:?}");
+        // The ordinary edit would also store joins on the pieces that carry the turnbacks.
+        world.apply_and_derive(op).unwrap();
+        world.reload();
+        let service = |w: &TrackWorld| {
+            let s = &w.svc.lines[line as usize];
+            assert!(s.running);
+            (s.round_trip, s.runs[0].free.duration)
+        };
+        let before = service(&world);
+        assert_eq!(world.net.unstored_joint(), Some(joint));
+        let auto = pairs(&world.net, joint);
+        assert!(!auto.is_empty());
+        world.store_initial_joins().unwrap();
+        assert_eq!(world.net.unstored_joint(), None);
+        assert_eq!(pairs(&world.net, joint), auto);
+        assert_eq!(service(&world), before);
+        world.rebuild_service();
+        assert_eq!(service(&world), before);
+        let stored = super::save::encode(&world.net);
+        world.store_initial_joins().unwrap();
+        assert_eq!(super::save::encode(&world.net), stored);
+    }
+
+    let mut w = TrackWorld::new(super::bench::synth(300.0, 120, 24, 7));
+    assert!((0..w.net.node_count() as u32).any(|n| w.net.is_live_joint(n)));
+    assert_eq!(w.net.unstored_joint(), None);
+    let stored = super::save::encode(&w.net);
+    w.store_initial_joins().unwrap();
+    assert_eq!(super::save::encode(&w.net), stored);
     let lines: Vec<u32> = (0..w.net.line_count() as u32).filter(|&l| w.net.invariant_line(l)).collect();
     assert!(!lines.is_empty());
     let t0 = super::bench::now_ms();
@@ -513,7 +662,7 @@ fn t5540_no_i0_dead_derived_across_edits_and_previews() {
     assert_eq!(d.add_station_as(3, tail, 5000.0, 0.0, 120, "S3".into(), 0, 4, 5000.0, 0.0), 0, "{}", d.issue_text());
     let s3 = (0..d.w.net.node_count() as u32).find(|&n| d.w.net.is_station(n) && d.w.net.station_name(n) == "S3").unwrap();
     let l2 = d.new_line_id();
-    assert_eq!(d.set_line_with_trains(l2, &[st[0], s3], 4, 2, 1, 30.0, 180.0, 0, 0, "L2".into()), 0, "{}", d.issue_text());
+    assert_eq!(d.set_line_with_trains(l2, &[st[0], s3], 4, 2, 1, 0, 0, "L2".into()), 0, "{}", d.issue_text());
     d.w.gap_on = true;
     assert_eq!(d.delete_edge(tail), 0, "{}", d.issue_text());
     assert!(d.w.owes() && !d.w.owes_trains());
@@ -561,15 +710,15 @@ fn t5540_run1_only_piece_edit_rebuilds_line() {
     assert_eq!(t.set_station_upgrade(&[sa], super::upgrades::TERMINAL, true), 0, "{}", t.issue_text());
     assert_eq!(t.set_station_upgrade(&[sb], super::upgrades::TERMINAL, true), 0, "{}", t.issue_text());
     let l = t.new_line_id();
-    assert_eq!(t.set_line_with_trains(l, &[sa, sn, sb], 4, 2, 1, 30.0, 180.0, 0, 0, "Asym".into()), 0, "{}", t.issue_text());
+    assert_eq!(t.set_line_with_trains(l, &[sa, sn, sb], 4, 2, 1, 0, 0, "Asym".into()), 0, "{}", t.issue_text());
     assert_eq!(t.set_line_exact(l, true), 0, "{}", t.issue_text());
     // Run 1 pinned back via S; with its kept return dropped below, `back_run` routes it by those stops
     let mut d = t.w.net.line_data(l).unwrap();
-    d.runs[1] = [sb, ss, sa].into_iter().map(super::runs::RunStop::auto).collect();
+    d.circuit.update_runs(&t.w.net, |runs| runs[1] = [sb, ss, sa].into_iter().map(super::runs::RunStop::auto).collect());
     assert!(super::net::CycleInput::on_track(&t.w.net, l, &mut d, super::net::View::Planned), "precondition: asymmetric cycle routes");
-    for rs in &mut d.runs[1] {
+    d.circuit.update_runs(&t.w.net, |runs| for rs in &mut runs[1] {
         rs.pin = super::runs::Pin::Pinned;
-    }
+    });
     assert_eq!(t.run(Op::Line { id: l, data: Some(d) }), 0, "{}", t.issue_text());
     // (the line's own turnbacks are laid as blueprints: built, it runs A to B rather than its built stretch)
     assert_eq!(t.construct_all(), 0, "{}", t.issue_text());

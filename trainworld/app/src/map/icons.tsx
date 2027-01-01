@@ -1,8 +1,6 @@
 // The panels' icons (inline SVG). Here rather than in ui/widgets.tsx so the map's own DOM (bus names, join
 // buttons, tool marks) draws them without importing the panels.
 
-import { PLANE_PATH } from "./glyphs";
-
 /** the snap switches' magnet, its two pole tips apart from its body (T-3069) */
 const SNAP_MAGNET = "M1.75 1.5v1.2M6.75 1.5v1.2M1.75 4.2v1.3a2.5 2.5 0 005 0V4.2";
 
@@ -10,6 +8,7 @@ const SNAP_MAGNET = "M1.75 1.5v1.2M6.75 1.5v1.2M1.75 4.2v1.3a2.5 2.5 0 005 0V4.2
 const AUTO_A = "M3.58 13.5Q3.22 13.5 3 13.33Q2.77 13.16 2.73 12.88Q2.68 12.6 2.84 12.25L6.86 3.32Q7.06 2.88 7.34 2.69Q7.63 2.5 7.99 2.5Q8.34 2.5 8.63 2.69Q8.91 2.88 9.11 3.32L13.15 12.25Q13.32 12.6 13.27 12.89Q13.23 13.18 13.01 13.34Q12.8 13.5 12.45 13.5Q12.02 13.5 11.78 13.29Q11.55 13.09 11.36 12.66L10.37 10.36L11.2 10.89H4.76L5.58 10.36L4.61 12.66Q4.41 13.1 4.19 13.3Q3.98 13.5 3.58 13.5ZM7.96 4.74 5.83 9.82 5.43 9.33H10.53L10.14 9.82L7.99 4.74Z";
 
 export const Icon = {
+  travel: () => <svg viewBox="0 0 16 16"><circle cx="8" cy="8" r="6.5" /><path d="M8 4v4l3 1.5" /></svg>,
   eyedropper: () => <svg viewBox="0 0 16 16"><path d="M6.5 4.5l5 5M8 6l4-4a1.5 1.5 0 0 1 2 2l-4 4M7.5 5.5l-5 6-1 3 3-1 6-5" /></svg>,
   auto: () => <svg viewBox="0 0 16 16"><path class="solid" stroke="none" d={AUTO_A} /></svg>,
   minus: () => <svg viewBox="0 0 16 16"><path d="M4 8h8" /></svg>,
@@ -110,12 +109,63 @@ export const Icon = {
   addPoint: () => <svg viewBox="0 0 16 16"><path d="M1.5 13.5l4.5-3M10 10.5l4.5 3M12 1.5v5M9.5 4h5" /><rect x="6" y="8.5" width="4" height="4" /></svg>,
   // T-5143: a waypoint dot on a track with a plus
   waypoint: () => <svg viewBox="0 0 16 16"><path d="M1.5 11.5h4M10.5 11.5h4M8 2v5M5.5 4.5h5" /><circle class="solid" cx="8" cy="11.5" r="2.2" /></svg>,
-  bus: () => <svg viewBox="0 0 16 16"><rect x="3" y="2.5" width="10" height="9" rx="2" /><path d="M3 7h10M5.5 11.5v2M10.5 11.5v2" /><circle class="solid" cx="5.5" cy="9.3" r=".7" /><circle class="solid" cx="10.5" cy="9.3" r=".7" /></svg>,
-  // T-2194: a boat on waves
-  /** T-3944, T-4010: a road's two edges with its lane line dashed (BRT) */
-  brt: () => <svg viewBox="0 0 16 16"><path d="M2.5 1.5v13M13.5 1.5v13M8 2v2M8 7v2M8 12v2" /></svg>,
-  tram: () => <svg viewBox="0 0 16 16"><rect x="3.5" y="4" width="9" height="7.5" rx="1.8" /><path d="M3.5 8h9M5.5 4V1.5h5V4M5 13.8l1.2-2.3M11 13.8l-1.2-2.3" /><circle class="solid" cx="5.8" cy="9.8" r=".7" /><circle class="solid" cx="10.2" cy="9.8" r=".7" /></svg>,
-  ferry: () => <svg viewBox="0 0 16 16"><path d="M2.5 8.5h11l-1.8 3H4.3zM5 8.5V6h5.5l1 2.5M7 6V4" /><path d="M1.5 13.8c1.1-.7 2.1-.7 3.2 0s2.1.7 3.3 0 2.1-.7 3.2 0 2.1.7 3.3 0" /></svg>,
+  tram: () => <svg class="mode" viewBox="0 0 20 20">
+    <rect x="4.75" y="5.25" width="10.5" height="10" rx="2.5" />
+    <path d="M4.75 9.75h10.5M7.25 5.25v-3h5.5v3M7.5 15.5L6.25 17.25M12.5 15.5L13.75 17.25" />
+    <circle class="solid" stroke="none" cx="7.5" cy="12.5" r="1.6" />
+    <circle class="solid" stroke="none" cx="12.5" cy="12.5" r="1.6" />
+  </svg>,
+  train: () => <svg class="mode" viewBox="0 0 20 20">
+    <rect x="3.75" y="2.75" width="12.5" height="11" rx="3" />
+    <path d="M3.75 8.25h12.5M7.25 14L5 17.25M12.75 14L15 17.25" />
+    <circle class="solid" stroke="none" cx="7" cy="11" r="1.4" />
+    <circle class="solid" stroke="none" cx="13" cy="11" r="1.4" />
+  </svg>,
+  metro: () => <svg class="mode" viewBox="0 0 20 20">
+    <path d="M2.25 17.25V10a7.75 7.75 0 0 1 15.5 0v7.25" />
+    <rect x="6.25" y="6.75" width="7.5" height="7" rx="1.75" />
+    <path d="M6.25 10.25h7.5M8 14l-1 3.25M12 14l1 3.25" />
+  </svg>,
+  intercity: () => <svg class="mode" viewBox="0 0 20 20">
+    <rect x="1.75" y="4.75" width="16.5" height="7" rx="1.75" />
+    <path d="M1.75 14.75h16.5" />
+    <path class="solid" stroke="none" d="M4 6.5h3V9H4zM8 6.5h4V9H8zM13 6.5h3V9h-3zM3 12.25h2v.8a1 1 0 0 1-2 0zM6 12.25h2v.8a1 1 0 0 1-2 0zM12 12.25h2v.8a1 1 0 0 1-2 0zM15 12.25h2v.8a1 1 0 0 1-2 0z" />
+  </svg>,
+  rubberTyred: () => <svg class="mode" viewBox="0 0 20 20">
+    <circle cx="10" cy="10" r="6.75" stroke-width="2.5" />
+    <circle class="solid" stroke="none" cx="10" cy="10" r="2.1" />
+    <path d="M10 10V4M10 10l5.7-1.85M10 10l3.5 4.85M10 10l-3.5 4.85M10 10L4.3 8.15" />
+  </svg>,
+  monorail: () => <svg class="mode" viewBox="0 0 20 20">
+    <rect x="4.75" y="2.25" width="10.5" height="9.5" rx="2.75" />
+    <path d="M4.75 5.75h10.5M8.25 12v6M11.75 12v6M6 18.25h8" />
+    <circle class="solid" stroke="none" cx="7.5" cy="8.5" r="1.65" />
+    <circle class="solid" stroke="none" cx="12.5" cy="8.5" r="1.65" />
+  </svg>,
+  highSpeed: () => <svg class="mode" viewBox="0 0 20 20">
+    <path d="M1.75 13.75h10.9c3.1 0 5.1-.8 5.1-2 0-1.65-3.8-4.6-8.35-5H1.75zM1.75 16.75h16.5" />
+    <path class="solid" d="M11.25 7.15l1.9 3.1h3.35c-1.3-1.3-3-2.4-5.25-3.1z" />
+  </svg>,
+  maglev: () => <svg class="mode" viewBox="0 0 20 20">
+    <path d="M1.75 10.75h10.9c3.1 0 5.1-.8 5.1-2 0-1.65-3.8-4.6-8.35-5H1.75zM2.75 13.25h2.5M8.75 13.25h2.5M14.75 13.25h2.5M1.75 15.75h16.5" />
+    <path class="solid" d="M11.25 4.15l1.9 3.1h3.35c-1.3-1.3-3-2.4-5.25-3.1z" />
+  </svg>,
+  bus: () => <svg class="mode" viewBox="0 0 20 20">
+    <rect x="3.75" y="2.75" width="12.5" height="11.5" rx="2.5" />
+    <path d="M3.75 8.25h12.5M6.75 14.5v1.75M13.25 14.5v1.75" />
+    <circle class="solid" stroke="none" cx="7" cy="11.5" r="1.5" />
+    <circle class="solid" stroke="none" cx="13" cy="11.5" r="1.5" />
+  </svg>,
+  brt: () => <svg class="mode" viewBox="0 0 20 20">
+    <path d="M3.75 2.75v14.5M16.25 2.75v14.5M10 2.75v2.5M10 8.75v2.5M10 14.75v2.5" />
+  </svg>,
+  cable: () => <svg class="mode" viewBox="0 0 20 20">
+    <path d="M1.75 6.4l16.5-4.7M10 4.1v4.65M5.9 8.75h8.2l1.65 4v1.75a2 2 0 0 1-2 2h-7.5a2 2 0 0 1-2-2v-1.75zM4.25 12.75h11.5M10 8.75v4" />
+  </svg>,
+  ferry: () => <svg class="mode" viewBox="0 0 20 20">
+    <path d="M3.25 10.25h13.5l-2.25 3.5h-9zM6.25 10.25v-3h6.5l1.25 3M8.75 7.25v-2.5" />
+    <path d="M2 16.75c1.3-.9 2.6-.9 4 0s2.6.9 4 0 2.6-.9 4 0 2.6.9 4 0" />
+  </svg>,
   // T-2565: three rows of waves, the diagram's water switch
   waves: () => <svg viewBox="0 0 16 16"><path d="M1.5 4.8c1.1-.7 2.1-.7 3.2 0s2.1.7 3.3 0 2.1-.7 3.2 0 2.1.7 3.3 0M1.5 8.5c1.1-.7 2.1-.7 3.2 0s2.1.7 3.3 0 2.1-.7 3.2 0 2.1.7 3.3 0M1.5 12.2c1.1-.7 2.1-.7 3.2 0s2.1.7 3.3 0 2.1-.7 3.2 0 2.1.7 3.3 0" /></svg>,
   bin: () => <svg viewBox="0 0 16 16"><path d="M2.5 4.5h11M6.5 4.5V2.5h3v2M4 4.5l.8 9h6.4l.8-9M6.8 7v4M9.2 7v4" /></svg>,
@@ -127,6 +177,7 @@ export const Icon = {
   // Build's wrench (T-2415: a claw hammer is not a train-building tool)
   wrench: () => <svg viewBox="0 0 16 16"><path d="M13.2 4.6a3.3 3.3 0 01-4.4 3.6L3.9 13.1a1.3 1.3 0 01-1.9-1.9l4.9-4.9a3.3 3.3 0 013.6-4.4L8.6 4l.5 2.4 2.4.5z" /></svg>,
   route: () => <svg viewBox="0 0 16 16"><path d="M2.5 12.5l4-6 4 3 3-6.5" /><circle class="solid" cx="2.5" cy="12.5" r="1.5" /><circle class="solid" cx="6.5" cy="6.5" r="1.5" /><circle class="solid" cx="10.5" cy="9.5" r="1.5" /><circle class="solid" cx="13.5" cy="3" r="1.5" /></svg>,
+  shop: () => <svg viewBox="0 0 16 16"><path d="M3.5 2.5h9l1 4h-11zM2.5 6.5a1.83 1.83 0 003.67 0 1.83 1.83 0 003.66 0 1.83 1.83 0 003.67 0M3.5 9v4.5h9V9M6.5 13.5v-3h3v3" /></svg>,
   // a platform under its canopy, the track beside it
   building: () => <svg viewBox="0 0 16 16"><path d="M1.5 5.5h13l-2-3h-9zM4 5.5v5M12 5.5v5M1.5 10.5h13M1.5 13.5h13" /></svg>,
   money: () => <svg viewBox="0 0 16 16"><rect x="1.5" y="3.5" width="10" height="6.5" /><circle cx="6.5" cy="6.75" r="1.4" /><circle class="bg" cx="11.5" cy="11.5" r="3" /><circle cx="11.5" cy="11.5" r="1.2" /></svg>,
@@ -161,11 +212,6 @@ export const Icon = {
   // how commuters reach a station: on foot, or by a ride (car, bus, bike or lift)
   walk: () => <svg viewBox="0 0 16 16"><circle cx="9.5" cy="2.8" r="1.3" /><path d="M9.5 5.2l-1.8 3 2.3 2.3v3.7M7.7 8.2L5.3 9.4M9.6 6.4l2.4 1.8M7.7 8.2L6.2 14" /></svg>,
   ride: () => <svg viewBox="0 0 16 16"><path d="M1.8 11.2V8.4l1.6-3.4h9.2l1.6 3.4v2.8zM1.8 8.4h12.4" /><circle cx="4.8" cy="11.4" r="1.3" class="bg" /><circle cx="11.2" cy="11.4" r="1.3" class="bg" /></svg>,
-  // an inter-region trip's modes (with `ride` for the car)
-  train: () => <svg viewBox="0 0 16 16"><rect x="3" y="2.5" width="10" height="8.5" rx="2" /><path d="M3 6.8h10M5.8 11l-1.9 2.9M10.2 11l1.9 2.9" /><circle class="solid" cx="5.6" cy="9" r=".7" /><circle class="solid" cx="10.4" cy="9" r=".7" /></svg>,
-  // T-3798: a high-speed train's long nose, side on, over the rail
-  highSpeed: () => <svg viewBox="0 0 16 16"><path d="M1.5 11.5h9.6c2 0 3.4-.7 3.4-1.7 0-1.4-3-3.9-6.8-4.3H1.5zM9 5.8l1.6 2.6h2.8M1.5 13.8h13" /></svg>,
-  plane: () => <svg viewBox="0 0 16 16"><path d={PLANE_PATH} /></svg>,
   // an alert's mark, a circled exclamation point, coloured by its severity
   alert: () => <svg viewBox="0 0 16 16"><circle cx="8" cy="8" r="6.2" /><path d="M8 4.6v3.2" /><circle class="solid" stroke="none" cx="8" cy="11.1" r="1.4" /></svg>,
   // the Cities tab, a skyline
@@ -203,6 +249,7 @@ export const Icon = {
   busLayout: () => <svg viewBox="0 0 16 16"><rect x="1.5" y="4.5" width="7.5" height="7.5" rx="1.6" /><path d="M1.5 8h7.5M3.3 12v1.6M7.2 12v1.6" /><circle class="solid" cx="3.3" cy="10" r=".6" /><circle class="solid" cx="7.2" cy="10" r=".6" /><path d="M11 3.2a4.6 4.6 0 0 1 2.4 8.2M12 11.4h2v-2" /></svg>,
   bug: () => <svg viewBox="0 0 16 16"><path d="M6.2 4.8a1.8 1.8 0 013.6 0" /><rect x="4.8" y="4.8" width="6.4" height="9.2" rx="3.2" /><path d="M8 7.6V14M4.8 8.6H2.4M4.8 11.6l-2.2 1.5M11.2 8.6h2.4M11.2 11.6l2.2 1.5M5.3 6.3L3.4 4.6M10.7 6.3l1.9-1.7" /></svg>,
   computer: () => <svg viewBox="0 0 16 16"><rect class="screen" x="1.5" y="2.5" width="13" height="8.5" rx="1" /><path d="M8 11v2.5M5 13.8h6" /></svg>,
+  puzzle: () => <svg viewBox="0 0 16 16"><path d="M2.5 4H5a2 2 0 1 1 3.5 0H11q1 0 1 1v2.5a2 2 0 1 1 0 3.5v2.5q0 1-1 1H8.5a2 2 0 1 0-3.5 0H2.5q-1 0-1-1V11a2 2 0 1 0 0-3.5V5q0-1 1-1Z" /></svg>,
   gear: () => (
     <svg viewBox="0 0 16 16">
       <path d="M6.83 3.14L7.09 1.26L8.91 1.26L9.17 3.14L10.61 3.74L12.13 2.59L13.41 3.87L12.26 5.39L12.86 6.83L14.74 7.09L14.74 8.91L12.86 9.17L12.26 10.61L13.41 12.13L12.13 13.41L10.61 12.26L9.17 12.86L8.91 14.74L7.09 14.74L6.83 12.86L5.39 12.26L3.87 13.41L2.59 12.13L3.74 10.61L3.14 9.17L1.26 8.91L1.26 7.09L3.14 6.83L3.74 5.39L2.59 3.87L3.87 2.59L5.39 3.74z" />

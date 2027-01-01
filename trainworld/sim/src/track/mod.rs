@@ -54,6 +54,7 @@ pub mod building;
 pub mod bus;
 pub mod bundle_ways;
 pub mod capacity;
+pub mod circuit;
 pub mod compile;
 pub mod complexes;
 pub mod cost;
@@ -66,6 +67,8 @@ pub mod ferry;
 pub use crate::shared::frame;
 pub mod gap_pass;
 pub mod geom;
+pub mod heights;
+mod hover;
 pub mod inactive;
 pub mod invariants;
 #[cfg(test)]
@@ -220,7 +223,7 @@ mod moves_tests;
 #[cfg(test)]
 mod gap_pass_tests;
 #[cfg(test)]
-mod tests;
+pub(crate) mod tests;
 #[cfg(test)]
 mod transition_tests;
 #[cfg(test)]

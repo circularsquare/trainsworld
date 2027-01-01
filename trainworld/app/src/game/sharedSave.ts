@@ -4,8 +4,8 @@
 //
 // What a save holds that others then see: the network (stations and their names, lines and their names, groups), the
 // money and its history (each region's only its last DAYS_KEPT days: `forShare` leaves the older ones behind, T-3642), the zones opened, the achievements, the line sound notes. What it never held: the game's
-// name (the slot's, outside the bytes), account or device ids, playtime, settings (localStorage). The Getting
-// started card's progress goes; nothing else in it is private.
+// name (the slot's, outside the bytes), account or device ids, playtime, other settings (localStorage). The Getting
+// started card's progress, currency and map drawings stay private.
 //
 // Against a hostile file: sizes are capped before and while unpacking (a gzip bomb stops at the cap); the header is
 // parsed by JSON.parse alone, walked with depth, size and key limits (no `__proto__`, `constructor` or `prototype`
@@ -19,10 +19,11 @@ import { KIND_FARE_KEYS } from "./fareCurve";
 import { isLineShape } from "./lineShape";
 import { decompressGzip } from "../workers/gzip";
 import { GZIP_DAMAGED } from "../workers/gzipCore";
+import { saveHeaderLength } from "../workers/saveCodec";
 import { DAYS_KEPT } from "../workers/ledgerFold";
-import { appendLineageHop, cleanLineage, encodeSave, fleetFields, isLineageShare, isNewerTrackFormat, isRetiredTrackFormat, isSaveLineage, isThisWorld, NEW_HEADWAY_KINDS, SAVE_FORMAT, SAVE_HEADER_FIELDS, SAVE_LEVEL, SAVE_MAGIC, savedBorders, stripLineageSnapshots, type LineageHop, type SaveHeader } from "../workers/saveFile";
+import { appendLineageHop, cleanLineage, encodeSave, fleetFields, isLineageShare, isNewerTrackFormat, isRetiredTrackFormat, isSaveLineage, isThisWorld, NEW_HEADWAY_KINDS, SAVE_FORMAT, SAVE_HEADER_FIELDS, SAVE_LEVEL, savedBorders, stripLineageSnapshots, type LineageHop, type SaveHeader } from "../workers/saveFile";
 
-/** shonei-server's MaxTwCommunitySave and MaxTwCommunitySaveUnpacked, the same as one account save's (T-3642) */
+/** Match shonei-server's MaxTwCommunitySave and MaxTwCommunitySaveUnpacked so viewers can open every shared copy. */
 export const MAX_SHARED_SAVE = 4 << 20;
 const MAX_RAW = 128 << 20;
 /** A stranger's header is parsed only up to this; a shared copy's region ledgers are cut to DAYS_KEPT days, so a real
@@ -53,24 +54,28 @@ const opt = (f: (v: unknown) => boolean) => (v: unknown) => v === undefined || f
 
 /** Each header field's shape; every field of `SaveHeader` must be here (the type says so). */
 const FIELDS: Record<keyof SaveHeader, (v: unknown) => boolean> = {
+  currency: opt(str),
+  drawings: opt(arr(arr(num))),
+  rules: opt((v) => v === "next"),
   game: (v) => v === "anitabuilder", format: (v) => num(v) && Number.isInteger(v), city: str, region: opt(str), cities: opt(arr(str)),
   clock: (v) => num(v) && (v as number) >= 0, cash: num, loan: opt(num), loanPay: opt(num), loanDays: opt(num),
   ...fleetFields(opt(num)),
   fares: (v) => plain(v) && num(v.base) && num(v.perKm) && opt(arr((p) => Array.isArray(p) && p.length === 2 && p.every(num)))(v.nodes)
     && opt(rec(num))(v.scales) && opt(rec(num))(v.cityScales) && opt((b) => typeof b === "boolean")(v.byCity) && opt(rec(num))(v.lines) && opt(str)(v.baseline) && opt(str)(v.ref) && opt((b) => b === "usd")(v.basis)
-    && ["income", ...KIND_FARE_KEYS, "transfer"].every((k) => opt(num)(v[k])),
+    && ["income", ...KIND_FARE_KEYS, "transfer", "perStop"].every((k) => opt(num)(v[k])),
   ledger: entries, hours: opt(entries),
   regions: opt(rec((r) => plain(r) && opt(entries)(r.ledger) && opt(entries)(r.hours))),
   lineDays: opt(rec(arr(num))),
+  running: opt(arr(num)),
   stars: opt(rec(num)), goals: opt(rec(rec(num))),
   notes: opt(rec((n) => Array.isArray(n) && n.length === 2 && num(n[0]) && str(n[1]))),
   shapes: opt(rec(isLineShape)), madeSymbols: opt(rec(str)), hidden: opt(arr(str)), schematic: opt(arr(str)),
   mode: opt((m) => m === "normal" || m === "sandbox"), start: opt(str), dayShift: opt((v) => typeof v === "number" && Number.isFinite(v)), opened: opt(arr(str)),
   demandFine: opt(arr(str)), demandBuilt: opt(arr(arr(str))), demandCosts: opt(rec((v) => Array.isArray(v) && v.length >= 5 && v.length <= 7 && v.every((x) => num(x) && (x as number) >= 0))), newCars: opt(num), newWeekendShare: opt(num), newHeadway: opt((v) => plain(v) && Object.keys(v).every((k) => (NEW_HEADWAY_KINDS as readonly string[]).includes(k)) && Object.values(v).every((h) => Array.isArray(h) && (h.length === 3 || h.length === 5) && h.every(num))), level: opt(num), release: opt(str),
-  guide: opt(plain), achievements: opt(rec((a) => plain(a) && num(a.at) && opt(str)(a.of) && opt(num)(a.v) && opt(arr(str))(a.in))),
+  bought: opt(arr(str)), guide: opt(plain), achievements: opt(rec((a) => plain(a) && num(a.at) && opt(str)(a.of) && opt(num)(a.v) && opt(arr(str))(a.in))),
   home: opt(str), copy: opt(str), lineage: opt(isSaveLineage), modded: opt(arr(str)),
   borders: opt((v) => plain(v) && Object.keys(savedBorders(v)).length === Object.keys(v).length),
-  inactive: opt(arr(str)), legacyAsked: opt((v) => v === true),
+  inactive: opt(arr(str)), legacyAsked: opt((v) => v === true), typesAsked: opt((v) => v === true), busesOpposite: opt((v) => typeof v === "boolean"),
 };
 
 /** Whether a parsed value stays inside the limits: depth, node (up to `maxNodes`) and key counts, string lengths,
@@ -97,9 +102,8 @@ async function readChecked(gz: Uint8Array, own = false): Promise<{ header: SaveH
   if (!own && gz.length > MAX_SHARED_SAVE) throw new CopyRefused("big");
   if (gz[0] !== 0x1f || gz[1] !== 0x8b) throw new CopyRefused("bad");
   const raw = await gunzipCapped(gz, MAX_RAW);
-  if (raw.length < 8 || new TextDecoder().decode(raw.subarray(0, 4)) !== SAVE_MAGIC) throw new CopyRefused("bad");
-  const n = new DataView(raw.buffer, raw.byteOffset).getUint32(4, true);
-  if (8 + n + 4 > raw.length) throw new CopyRefused("bad");
+  const n = saveHeaderLength(raw);
+  if (n === null || 8 + n + 4 > raw.length) throw new CopyRefused("bad");
   if (!own && n > MAX_HEADER) throw new CopyRefused("big");
   let parsed: unknown;
   try { parsed = JSON.parse(new TextDecoder("utf-8", { fatal: true }).decode(raw.subarray(8, 8 + n))); } catch { throw new CopyRefused("bad"); }
@@ -119,7 +123,8 @@ async function readChecked(gz: Uint8Array, own = false): Promise<{ header: SaveH
   if (!/^TWT[4-7]$/.test(magic)) throw new CopyRefused("bad");
   const h = header as unknown as SaveHeader;
   if (!isThisWorld(h)) throw new CopyRefused("version");
-  return { header: h, track };
+  const { currency: _c, drawings: _d, guide: _g, ...shared } = h;
+  return { header: shared, track };
 }
 
 /** The playing game's save as it goes up with a share, its private parts and its regions' old days out; "big" when it
@@ -127,7 +132,7 @@ async function readChecked(gz: Uint8Array, own = false): Promise<{ header: SaveH
 export async function forShare(bytes: Uint8Array): Promise<Uint8Array | "big" | null> {
   try {
     const { header, track } = await readChecked(bytes, true);
-    const { guide: _g, copy: legacyCopy, lineage, ...rest } = header;
+    const { copy: legacyCopy, lineage, ...rest } = header;
     const kept = lineage ? stripLineageSnapshots(cleanLineage(lineage, legacyCopy)) : legacyCopy ? cleanLineage(undefined, legacyCopy) : undefined;
     const out = await encodeSave(recentRegions({ ...rest, ...(kept ? { lineage: kept } : {}) }), track);
     await readChecked(out); // every check `copyFromShare` makes, so what goes up opens
@@ -153,7 +158,7 @@ function recentRegions(h: SaveHeader): SaveHeader {
 export async function copyFromShare(gz: Uint8Array, hop: LineageHop): Promise<Uint8Array> {
   if (!isLineageShare(hop?.share)) throw new CopyRefused("bad");
   const { header, track } = await readChecked(gz);
-  const { guide: _g, legacyAsked: _l, copy: legacyCopy, lineage, ...rest } = header;
+  const { legacyAsked: _l, copy: legacyCopy, lineage, ...rest } = header;
   const base = lineage ? stripLineageSnapshots(cleanLineage(lineage, legacyCopy)) : legacyCopy ? cleanLineage(undefined, legacyCopy) : undefined;
   const next = appendLineageHop(base, hop);
   const parent = next.hops?.at(-1)?.share;

@@ -48,7 +48,7 @@ fn t2214_sado_ferry() {
     let times = vec![3900.0, 0.0, 3900.0, 0.0, 3900.0, 0.0, 3900.0, 0.0, 3900.0, 0.0, 3900.0, 0.0];
     let (tph, cars) = (vec![1.0f32, 1.0, 1.0], vec![2.0f32]);
     let hop_km = route_nodes(&st_xy, &line_n, &stops).2;
-    a.set_network(&st_xy, &line_n, &stops, &times, &tph, &cars).unwrap();
+    a.set_network(&st_xy, &line_n, &stops, &times, &tph, &cars, NetIn::default()).unwrap();
     a.set_fares(1.5, 0.1, &hop_km).unwrap();
     let pp = a.base.parts.clone().expect("nig has land parts");
     let sz = a.sz.as_ref().unwrap();
@@ -83,7 +83,7 @@ fn t2214_sado_ferry() {
 
     // everyday trips: off the island all ferry or no way
     let mut e = EverydayApi::beside(&a, &h, &b).unwrap();
-    e.set_network(&st_xy, &line_n, &stops, &times, &tph, &cars).unwrap();
+    e.set_network(&st_xy, &line_n, &stops, &times, &tph, &cars, NetIn::default()).unwrap();
     e.set_fares(1.5, 0.1, &hop_km).unwrap();
     for q in 0..PERIODS {
         assert!(e.solve(q));
@@ -98,8 +98,8 @@ fn t2214_sado_ferry() {
 
     // T-2256: far-end selection from Sado's homes: no walk or car off the island, no no-way on it
     let sado_cells: Vec<u32> = (0..n as u32).filter(|&c| on(c as usize)).collect();
-    let fr = a.flow_rail(0, &sado_cells);
-    let fl = a.flows(0, &sado_cells, &fr);
+    let fr = a.flow_rail_day(0, &sado_cells, WEEKDAY as u32);
+    let fl = a.flows_day(0, &sado_cells, &fr, WEEKDAY as u32);
     let k = fl[6] as usize;
     assert_eq!(fl.len(), 13 + 5 * k);
     let (mut off_r, mut off_w, mut off_d, mut off_u, mut on_u) = (0f64, 0f64, 0f64, 0f64, 0f64);
@@ -148,7 +148,7 @@ fn t2214_sado_ferry() {
     assert!((eoff_u - eunr).abs() <= 1e-3 * eunr.max(1.0));
 }
 
-/// T-2256: synthetic two-part city (mainland part 0, island part 1) verifying far-end `flows` and
+/// T-2256: synthetic two-part city (mainland part 0, island part 1) verifying far-end `flows_day` and
 /// everyday `selection_sparse_day` / `selection_day` show no car or walk across the water, and no
 /// no-way trips within one land part, both without and with a ferry.
 #[test]
@@ -162,7 +162,7 @@ fn t2256_far_end_parts() {
         pop: vec![1000.0, 800.0, 500.0, 400.0],
         jobs: vec![1200.0, 600.0, 300.0, 200.0],
         region: vec![],
-        gravity: None,
+        gravity: None, attractions: vec![],
     };
     let (header, mut bin) = pack::write(&city);
     let mut h: serde_json::Value = serde_json::from_str(&header).unwrap();
@@ -185,8 +185,8 @@ fn t2256_far_end_parts() {
             let (line_n, stops) = (vec![2u32], vec![0u32, 1]);
             let times = vec![600.0, 0.0, 600.0, 0.0, 600.0, 0.0, 600.0, 0.0, 600.0, 0.0, 600.0, 0.0];
             let (tph, cars) = (vec![4.0f32, 4.0, 4.0], vec![2.0f32]);
-            a.set_network(&st_xy, &line_n, &stops, &times, &tph, &cars).unwrap();
-            e.set_network(&st_xy, &line_n, &stops, &times, &tph, &cars).unwrap();
+            a.set_network(&st_xy, &line_n, &stops, &times, &tph, &cars, NetIn::default()).unwrap();
+            e.set_network(&st_xy, &line_n, &stops, &times, &tph, &cars, NetIn::default()).unwrap();
             for q in 0..PERIODS {
                 assert!(a.solve(q));
                 assert!(e.solve(q));
@@ -200,8 +200,8 @@ fn t2256_far_end_parts() {
         let cm = a.modes_cells(a.sz.as_ref(), &sums, WEEKDAY as u32);
         let island = [2u32, 3];
         for end in 0..2u32 {
-            let fr = if with_ferry { a.flow_rail(end, &island) } else { vec![] };
-            let fl = a.flows(end, &island, &fr);
+            let fr = if with_ferry { a.flow_rail_day(end, &island, WEEKDAY as u32) } else { vec![] };
+            let fl = a.flows_day(end, &island, &fr, WEEKDAY as u32);
             let k = fl[6] as usize;
             assert_eq!(fl.len(), 13 + 5 * k);
             let (mut off_w, mut off_d, mut off_u, mut on_u) = (0f64, 0f64, 0f64, 0f64);
@@ -224,7 +224,7 @@ fn t2256_far_end_parts() {
             assert_eq!(off_d, 0.0, "with_ferry={with_ferry} end={end}: off-island drive");
             assert_eq!(on_u, 0.0, "with_ferry={with_ferry} end={end}: on-island no-way");
             assert!(off_u > 0.0 || with_ferry, "with_ferry={with_ferry} end={end}: off-island no-way");
-            // totals match cell_modes + cell_unreach_day, and far + cut == total
+            // totals match cell_modes_day + cell_unreach_day, and far + cut == total
             let base = if end == 0 { 0 } else { 3 };
             let unr_b = if end == 0 { 6 } else { 7 };
             let want = [
@@ -242,8 +242,8 @@ fn t2256_far_end_parts() {
             }
             // mixed selection (one mainland cell + one island cell) also conserves all 4 totals
             let mixed = [0u32, 2];
-            let mfr = if with_ferry { a.flow_rail(end, &mixed) } else { vec![] };
-            let mfl = a.flows(end, &mixed, &mfr);
+            let mfr = if with_ferry { a.flow_rail_day(end, &mixed, WEEKDAY as u32) } else { vec![] };
+            let mfl = a.flows_day(end, &mixed, &mfr, WEEKDAY as u32);
             let mk = mfl[6] as usize;
             let mwant = [
                 (cm[base * 4] + cm[base * 4 + 2]) as f64,
@@ -258,8 +258,8 @@ fn t2256_far_end_parts() {
             }
             // with every cell selected, all walking, driving and no-way legs are inside it
             let all = [0u32, 1, 2, 3];
-            let afr = if with_ferry { a.flow_rail(end, &all) } else { vec![] };
-            let afl = a.flows(end, &all, &afr);
+            let afr = if with_ferry { a.flow_rail_day(end, &all, WEEKDAY as u32) } else { vec![] };
+            let afl = a.flows_day(end, &all, &afr, WEEKDAY as u32);
             let ak = afl[6] as usize;
             let inside = &afl[9 + 5 * ak..];
             for (m, want) in [(1, afl[1]), (2, afl[2]), (3, afl[7 + 4 * ak])] {
@@ -308,12 +308,94 @@ fn t2256_far_end_parts() {
         assert!((eoff_u - want_eu).abs() <= 1e-3 * want_eu.max(1.0), "everyday no-way {eoff_u} vs {want_eu}");
     }
 
+    // docs/demand-runtime.md "Which packs a worker holds": islands with no homes or jobs, on walking rasters of 50 m pixels from (-1000, -1000),
+    // 240 by 40. `wet`: whether pixel (column, row) is water
+    let z = DemandApi::new(&header, &bin).unwrap().z.clone();
+    let raster = |wet: &dyn Fn(i32, i32) -> bool| {
+        let (mut rows, mut runs) = (vec![0u32], vec![]);
+        for r in 0..40 {
+            runs.extend((0..=240).filter(|&c| (c > 0 && wet(c - 1, r)) != (c < 240 && wet(c, r))).map(|c| c as u16));
+            rows.push(runs.len() as u32);
+        }
+        let (mut h, mut bin) = (serde_json::from_str::<serde_json::Value>(&header).unwrap(), bin.clone());
+        for (name, dtype, count, bytes) in [
+            ("walk_row", "u32", rows.len(), rows.iter().flat_map(|v| v.to_le_bytes()).collect::<Vec<u8>>()),
+            ("walk_x", "u16", runs.len(), runs.iter().flat_map(|v| v.to_le_bytes()).collect()),
+        ] {
+            h["arrays"].as_array_mut().unwrap().push(serde_json::json!({"name": name, "dtype": dtype, "per": "row", "count": count, "offset": bin.len()}));
+            bin.extend(bytes);
+        }
+        h["routes"] = serde_json::json!({"zones": z.n, "zones_check": crate::demand::routes::zones_check(&z), "walk": {"size": [240, 40], "origin_m": [-1000.0, -1000.0], "cell_m": 50.0}});
+        (h.to_string(), bin)
+    };
+    // the last attraction's visits by (rail, walk, drive, no way), the stations' parts, the commutes by mode at the pack's cells
+    let open = |(h, bin): &(String, Vec<u8>), list: &[f32], st_xy: &[f32]| {
+        let mut a = DemandApi::at_level(h, bin, lod::FINE, list).unwrap();
+        let mut e = EverydayApi::beside(&a, h, bin).unwrap();
+        let times = [600.0f32, 0.0].repeat(6);
+        a.set_network(st_xy, &[2], &[0, 1], &times, &[4.0; 3], &[2.0], NetIn::default()).unwrap();
+        e.set_network(st_xy, &[2], &[0, 1], &times, &[4.0; 3], &[2.0], NetIn::default()).unwrap();
+        for q in 0..PERIODS {
+            assert!(a.solve(q) && e.solve(q));
+        }
+        let n = a.city.len();
+        let m = if list.is_empty() { vec![0.0; 8 * n] } else { e.modes_all(Some(crate::demand::purpose::ATTRACTION), WEEKDAY, None) };
+        let commutes = a.modes_cells(a.sz.as_ref(), &a.sub_sums(), WEEKDAY as u32);
+        let own: Vec<f32> = (0..8).flat_map(|k| commutes[k * n..k * n + 4].to_vec()).collect();
+        ([3, 4, 5, 7].map(|k| m[k * n + n - 1] as f64), a.sz.as_ref().map_or(vec![], |sz| sz.st_part.clone()), own)
+    };
+    let (year, town) = (365_000.0, [0.0f32, 0.0, 1500.0, 0.0]);
+    // Nobody walks or drives to an island of its own, a ferry brings riders, its visits are as many either way, and no other
+    // station or trip changes: one on the raster, one (Alcatraz) with only water there, and one 1.5 km beyond the
+    // inhabited island, which has a part of its own
+    for (what, x, drawn) in [("between", 3500.0f32, true), ("no land drawn", 3500.0, false), ("past the other island", 9000.0, true)] {
+        let col = ((x + 1000.0) / 50.0) as i32;
+        let pack = raster(&|c, r| !((c - col).abs() < 4 && (16..24).contains(&r) && drawn) && ((70..130).contains(&c) || c >= 180));
+        let list = [x, 0.0, year];
+        let (none, _, _) = open(&pack, &list, &town);
+        let (ferry, parts, _) = open(&pack, &list, &[1500.0, 0.0, x + 100.0, 100.0]);
+        assert_eq!(parts, vec![0, 2], "{what}: the mainland's port and the island's");
+        assert_eq!((none[0], none[1], none[2]), (0.0, 0.0, 0.0), "{what}: rail, walk, drive with a line on the mainland alone");
+        assert_eq!((ferry[1], ferry[2]), (0.0, 0.0), "{what}: walk, drive with a ferry");
+        assert!(ferry[0] > 10.0, "{what}: {} riders", ferry[0]);
+        let visits = |v: [f64; 4]| v.iter().sum::<f64>();
+        assert!((visits(ferry) / visits(none) - 1.0).abs() < 1e-4, "{what}: {} visits with a ferry, {} without", visits(ferry), visits(none));
+        let line = [0.0f32, 0.0, 6000.0, 0.0];
+        let ((_, with, commutes), (_, without, plain)) = (open(&pack, &list, &line), open(&pack, &[], &line));
+        assert_eq!((with, commutes), (without, plain), "{what}: the stations and commutes elsewhere");
+    }
+    // The Statue of Liberty: in the water 560 m from an inhabited island's cell, which the raster has in the water too, and
+    // nearer an empty island. The inhabited one's port brings it visitors
+    let liberty = raster(&|c, r| !((186..188).contains(&c) && (28..30).contains(&r)) && ((70..130).contains(&c) || c >= 150));
+    let (visits, parts, _) = open(&liberty, &[8060.0, 50.0, year], &[1500.0, 0.0, 7500.0, 0.0]);
+    assert_eq!(parts, vec![0, 1]);
+    assert!(visits[0] > 10.0, "{} riders to the statue", visits[0]);
+    let at = |pack: &(String, Vec<u8>), list: &[f32]| DemandApi::at_level(&pack.0, &pack.1, lod::FINE, list).unwrap().base.parts.as_ref().unwrap().cell[4..].to_vec();
+    // A pier 200 m from a cell the raster has in the water keeps that cell's walkers, an empty island within 500 m or not
+    let pier = raster(&|c, r| !((63..66).contains(&c) && (18..22).contains(&r)) && (40..130).contains(&c));
+    let list = [2200.0, 0.0, year];
+    assert_eq!(at(&pier, &list), vec![2]);
+    assert_eq!(open(&pier, &list, &[1700.0, 0.0, 6000.0, 0.0]).1, vec![0, 1], "the pier beside the island");
+    assert_eq!(open(&pier, &list, &[2050.0, 0.0, 6000.0, 0.0]).1, vec![2, 1], "a stop nearer the island");
+    // Moinat ghat: on an islet of the raster's, but 100 m from a cell on the main land, so it is that cell's place
+    let ghat = raster(&|c, r| (51..54).contains(&c) && (19..22).contains(&r) && (c, r) != (52, 20));
+    assert_eq!(at(&ghat, &[1600.0, 0.0, year]), vec![0]);
+    // An attraction 500 m off the shore is the shore's and one 650 m off is an island, whichever comes first
+    let shore = raster(&|c, _| (70..130).contains(&c));
+    let (near, far) = ([2975.0, 0.0, year], [3125.0, 0.0, year]);
+    assert_eq!(at(&shore, &[near, far].concat()), vec![0, 2]);
+    assert_eq!(at(&shore, &[far, near].concat()), vec![2, 0]);
+    // Nobody visits one off the raster, or on land that leaves it with no home or job met
+    let edge = raster(&|c, r| (70..130).contains(&c) && !((86..94).contains(&c) && r >= 36));
+    let a = DemandApi::at_level(&edge.0, &edge.1, lod::FINE, &[1500.0, 2500.0, year, 3500.0, 950.0, year, 2000.0, 0.0, year]).unwrap();
+    assert_eq!((a.attractions(), a.real_cells(), a.city.len()), (vec![2], 4, 5));
+
     // T-5906: a crossing too slow for anyone to take: the explorer still gives its one best route, at share 0
     {
         use crate::demand::trip::{HEAD, PAIR_LEN, RAIL_OFFERED};
         let mut a = DemandApi::new(&header, &bin).unwrap();
         let times = [[28800.0f32, 0.0].repeat(3), [0.0, 28800.0].repeat(3)].concat();
-        a.set_network(&[0.0, 0.0, 6000.0, 0.0], &[2], &[0, 1], &times, &[4.0; 3], &[2.0]).unwrap();
+        a.set_network(&[0.0, 0.0, 6000.0, 0.0], &[2], &[0, 1], &times, &[4.0; 3], &[2.0], NetIn::default()).unwrap();
         assert!(a.solve(0));
         let t = a.trip(0, 6000.0, 0.0, 0.0, 0.0);
         assert_eq!((t[47], t[26]), (1.0, RAIL_OFFERED as f64), "apart, why");
@@ -326,7 +408,7 @@ fn t2256_far_end_parts() {
     // T-5993: with a line on the mainland alone, the purposes' rows add up to the summary, and each times its own
     // purpose's factor to a Saturday's trips by length, no way included
     let mut e = EverydayApi::new(&header, &bin).unwrap();
-    e.set_network(&[0.0, 0.0, 1500.0, 0.0], &[2], &[0, 1], &[120.0, 0.0].repeat(6), &[8.0; 3], &[2.0]).unwrap();
+    e.set_network(&[0.0, 0.0, 1500.0, 0.0], &[2], &[0, 1], &[120.0, 0.0].repeat(6), &[8.0; 3], &[2.0], NetIn::default()).unwrap();
     let day = crate::demand::days::SATURDAY;
     let mut want = [0f64; 4];
     for q in 0..PERIODS {

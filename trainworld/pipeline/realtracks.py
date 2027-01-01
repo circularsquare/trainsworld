@@ -14,9 +14,9 @@ longest path between stations over the line's track, then the longest over what 
 nearest station of its trunk), cut to the stations inside the pack, with the inside share and spacing rules realauto
 applies to routes.
 
-A path becomes a line when under COVERED of its length runs between neighbouring stations that one passenger route
-relation both stops at (by station name; every route relation of the extract counts, the ones realauto drops too, so
-track that only intercity or high-speed trains run on does not come back as a commuter line). Each N02 station is the
+City coverage measures the share of sampled track that passenger relations run over, even if they
+skip the stations or realauto drops them. Country entries instead fill gaps in local service on
+noritetsu's register lines (realcountry.register_locals). Each N02 station is the
 OSM stop of its name nearest it within NAME_M (the Uji Line's Chushojima and the main line's are then one station),
 else a stop of its own named from N02 (and noritetsu's romanised name). The line's name and kind come from the OSM
 track under it (`name:en`, `railway`), else noritetsu's English name for the N02 line; its colour from noritetsu's
@@ -33,9 +33,9 @@ from collections import Counter, defaultdict
 
 import numpy as np
 
-from realauto import shared_path
+from realconfig import NORI_PROC, shared_path
+from reallabels import line_name, pick_name
 
-NORI_PROC = shared_path("noritetsu", "data", "proc")
 NORI_DIST = shared_path("noritetsu", "dist", "data")
 N02_DIR = shared_path("riders", "tokyoriders", "data", "N02-24", "UTF-8")
 
@@ -575,7 +575,7 @@ def _make(reg, st, at, shape, vi, lab, src, mine, track, refused, bypass=frozens
             sid = INFRA_ID + src[1] * 100 + src[2]
         out.append({**rec, "id": sid, "name": name, "route": route, "colour": colour, "source": src[0],
                     "stop_nodes": [(st[i][0], st[i][2], st[i][3]) for i in run], "shape": piece,
-                    "names": [name_of(st[i][3], reg.cc) for i in run]})
+                    "names": [pick_name(st[i][3], reg.cc) for i in run]})
     return out
 
 
@@ -627,14 +627,8 @@ def _stretches(reg, st, at, shape, vi, runs, mine, bypass=frozenset()):
     return out
 
 
-def name_of(tags, cc):
-    import realauto
-    return realauto.pick_name(tags, cc)
-
-
 def _name_kind(reg, src, under):
     """(Latin name, route kind, colour) of a line from the OSM track under it and its source."""
-    import realauto
     en = Counter(t.get("name:en") for t in under if t.get("name:en") and _latin(t.get("name:en")))
     kinds = Counter(ROUTE_OF_TRACK[t["railway"]] for t in under if t.get("railway") in ROUTE_OF_TRACK)
     colour = None
@@ -653,7 +647,7 @@ def _name_kind(reg, src, under):
             route = "tram"
     else:
         _, rid, pi, t, route0 = src
-        name = realauto.line_name(t, reg.cc) or (en.most_common(1)[0][0] if en else f"r{rid}")
+        name = line_name(t, reg.cc) or (en.most_common(1)[0][0] if en else f"r{rid}")
         if not _latin(name) and en:
             name = en.most_common(1)[0][0]
         route = route0
@@ -667,13 +661,14 @@ def elements(found, cc):
     for L in found:
         tags = {"type": "route", "route": L["route"], "name": L["name"], "ref": "", "realtracks": L["source"]}
         # a train line with stations far apart is a rural or outer one: every half hour, not the commuter default
-        if L["route"] == "train" and L["km"] * 1000 / max(1, L["stops"] - 1) > RURAL_SPACING_M:
+        if L["source"] != "register" and L["route"] == "train" and L["km"] * 1000 / max(1, L["stops"] - 1) > RURAL_SPACING_M:
             tags["interval"] = RURAL_INTERVAL
         if L.get("colour"):
             tags["colour"] = L["colour"]
         el.append({"type": "relation", "id": L["id"], "tags": tags,
                    "members": [{"type": "node", "ref": r, "role": "stop"} for r, _, _ in L["stop_nodes"]]})
-        shapes[f"r{L['id']}"] = [[[round(a, 6), round(b, 6)] for a, b in L["shape"]]]
+        if L.get("shape"):
+            shapes[f"r{L['id']}"] = [[[round(a, 6), round(b, 6)] for a, b in L["shape"]]]
         for r, ll, tg in L["stop_nodes"]:
-            nodes.setdefault(r, (ll, name_of(tg, cc)))
+            nodes.setdefault(r, (ll, pick_name(tg, cc)))
     return el, shapes, nodes

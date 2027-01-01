@@ -60,8 +60,8 @@ pub(super) fn split_world(right_hand: bool, rail: u8) -> (TrackApi, u32, u32, u3
         let ow = net.edge_way(o);
         let want_east = !east(net, o, ow);
         let w = if east(net, legs[k], 1) == want_east { 1 } else { 2 };
-        assert_eq!(a.set_edge_oneway(legs[k], w), 0, "{}", a.issues());
-        assert_eq!(a.set_edge_oneway(o, ow), 0, "{}", a.issues());
+        assert_eq!(a.set_edges_oneway(&[legs[k]], &[w]), 0, "{}", a.issues());
+        assert_eq!(a.set_edges_oneway(&[o], &[ow]), 0, "{}", a.issues());
         let net = &a.w.net;
         let ways: Vec<u8> = legs.iter().map(|&e| net.edge_way(e)).collect();
         assert!(ways.iter().all(|&w| w != 0) && east(net, legs[0], ways[0]) != east(net, legs[1], ways[1]), "right hand {right_hand}: legs run one way each, {ways:?}");
@@ -81,7 +81,7 @@ fn t3348_split_legs_stop_each_way_on_its_own_leg() {
         assert!(a.w.net.way_limited(n) && a.w.net.way_limited(s), "right hand {right_hand}: {:?} {:?}", wy(n), wy(s));
         for click in [n, s] {
             let l = a.new_line_id();
-            assert_eq!(a.set_line_with_trains(l, &[p, q], 4, 2, 0, 30.0, 180.0, 0, 0, "L".into()), 0, "{}", a.issues());
+            assert_eq!(a.set_line_with_trains(l, &[p, q], 4, 2, 0, 0, 0, "L".into()), 0, "{}", a.issues());
             assert_eq!(a.add_stop(l, click), 0, "right hand {right_hand}: {}", a.issues());
             a.settle_owed();
             let net = &a.w.net;
@@ -95,7 +95,7 @@ fn t3348_split_legs_stop_each_way_on_its_own_leg() {
             assert!(stand_in_of(net, l).is_empty(), "right hand {right_hand}: no auto stand-in");
             assert!(net.line_path(l).iter().all(|&e| net.dir_ok(e)));
             assert!(net.path_reversals(net.line_path(l)).is_empty(), "no turn back on the way out");
-            let (_back_stops, back) = net.back_run(l).unwrap();
+            let back = net.back_path(l).unwrap();
             assert!(net.path_reversals(&back).is_empty(), "no turn back on the way back");
             let ls = &a.w.svc.lines[l as usize];
             assert!(ls.ok, "the service builds");
@@ -127,13 +127,55 @@ fn t3348_split_legs_stop_each_way_on_its_own_leg() {
             assert!(!net.line_broken[l as usize] && net.line_stops(l).len() == 4);
             assert!(stand_in_of(net, l).is_empty());
             assert!(net.path_reversals(net.line_path(l)).is_empty(), "no turn back on the way out");
-            assert!(net.path_reversals(&net.back_run(l).unwrap().1).is_empty(), "no turn back on the way back");
+            assert!(net.path_reversals(&net.back_path(l).unwrap()).is_empty(), "no turn back on the way back");
             let r_nodes = |r: usize| net.line_runs(l)[r].iter().map(|s| s.node).collect::<Vec<_>>();
             assert!(r_nodes(0).contains(&click) ^ r_nodes(1).contains(&click), "click in one run");
             assert!(r_nodes(0).contains(&other) ^ r_nodes(1).contains(&other), "other in the other run");
             assert_ne!(r_nodes(0).contains(&click), r_nodes(0).contains(&other), "each run stops at its own leg");
             assert_eq!(a.remove_line(l), 0, "{}", a.issues());
         }
+        // T-8187 (docs/track-and-service.md "Per-direction stops and smart allocation", R44):
+        // on a constructed line, an unbuilt outward stand-in is passed (SPAN_PASS, empty line_fwd_stops,
+        // shorter trip out) until Construct on the line builds it.
+        let (mut a, p, q, n, s) = split_world(right_hand, 2);
+        assert_eq!(a.link_stations(n, s), 0, "{}", a.issues());
+        let l = a.new_line_id();
+        assert_eq!(a.set_line_with_trains(l, &[p, q], 4, 2, 0, 0, 0, "L".into()), 0, "{}", a.issues());
+        assert_eq!(a.add_stop(l, n), 0, "{}", a.issues());
+        a.settle_owed();
+        let (th, at, _) = chip_row(&a, l);
+        let (click, other, th) = if at[0].is_none() {
+            (n, s, th)
+        } else {
+            assert_eq!(a.set_stops(l, &[p, s, q]), 0, "{}", a.issues());
+            a.settle_owed();
+            let (th, at, _) = chip_row(&a, l);
+            assert!(at[0].is_none(), "right hand {right_hand}: other leg must be outward pass");
+            (s, n, th)
+        };
+        // Construct everything the line currently uses (p, click, q, and both legs), leaving `other` planned.
+        assert_eq!(a.construct_line(l), 0, "{}", a.issues());
+        a.settle_owed();
+        assert!(a.w.svc.lines[l as usize].running, "right hand {right_hand}: line runs before stand-in pick");
+        assert!(!a.w.net.station_built(other), "right hand {right_hand}: stand-in starts planned");
+        assert_eq!(a.set_stop_pick(l, click, th, other), 0, "{}", a.issues());
+        a.settle_owed();
+        assert!(a.w.svc.lines[l as usize].running, "right hand {right_hand}: line still runs with planned stand-in");
+        assert!(!a.w.net.station_built(other), "right hand {right_hand}: stand-in still planned");
+        assert!(a.line_fwd_stops(l).is_empty(), "right hand {right_hand}: planned stand-in omitted from fwd stops");
+        let span = a.line_span(l);
+        let ls = &a.w.svc.lines[l as usize];
+        assert!(ls.runs[0].passes(1), "right hand {right_hand}: outward run passes planned stand-in");
+        assert_eq!(span[ls.span_slot(0, 0, 1)], crate::shared::SPAN_PASS, "right hand {right_hand}: span marks pass");
+        let trip_pass = ls.runs[0].free.duration;
+        assert_eq!(a.construct_line(l), 0, "{}", a.issues());
+        a.settle_owed();
+        assert!(a.w.net.station_built(other), "right hand {right_hand}: construct_line builds outward stand-in");
+        let ls = &a.w.svc.lines[l as usize];
+        assert!(!ls.runs[0].passes(1), "right hand {right_hand}: outward run stops once built");
+        assert_eq!(a.line_fwd_stops(l), vec![p, other, q], "right hand {right_hand}: built stand-in in fwd stops");
+        let trip_stop = ls.runs[0].free.duration;
+        assert!(trip_pass < trip_stop, "right hand {right_hand}: pass ({trip_pass}) shorter than stop ({trip_stop})");
     }
 }
 
@@ -146,13 +188,13 @@ fn t5686_shift_click_fresh_matches_add_then_one_way() {
             let (mut a, p, q, n, s) = split_world(right_hand, 1);
             let click = if pick_s { s } else { n };
             let l = a.new_line_id();
-            assert_eq!(a.set_line_with_trains(l, &[p, q], 4, 2, 0, 30.0, 180.0, 0, 0, "L".into()), 0, "{}", a.issues());
+            assert_eq!(a.set_line_with_trains(l, &[p, q], 4, 2, 0, 0, 0, "L".into()), 0, "{}", a.issues());
             assert_eq!(a.one_way_stop(l, click), 0, "{}", a.issues());
 
             let (mut b, p2, q2, n2, s2) = split_world(right_hand, 1);
             let click2 = if pick_s { s2 } else { n2 };
             let l2 = b.new_line_id();
-            assert_eq!(b.set_line_with_trains(l2, &[p2, q2], 4, 2, 0, 30.0, 180.0, 0, 0, "L".into()), 0, "{}", b.issues());
+            assert_eq!(b.set_line_with_trains(l2, &[p2, q2], 4, 2, 0, 0, 0, "L".into()), 0, "{}", b.issues());
             assert_eq!(b.add_stop(l2, click2), 0, "{}", b.issues());
             assert_eq!(b.one_way_stop(l2, click2), 0, "{}", b.issues());
 
@@ -189,7 +231,7 @@ fn t3348_one_track_pair_on_double_stops_both_ways() {
         a.set_station_one(&[1500.0, -5.0]);
         let e = station_near(&mut a, 1500.0, 0.0);
         let l = a.new_line_id();
-        assert_eq!(a.set_line_with_trains(l, &[p, e, q], 4, 2, 0, 30.0, 180.0, 0, 0, "L".into()), 0, "{}", a.issues());
+        assert_eq!(a.set_line_with_trains(l, &[p, e, q], 4, 2, 0, 0, 0, "L".into()), 0, "{}", a.issues());
         let pass: Vec<bool> = a.w.svc.lines[l as usize].runs.iter().map(|r| r.passes(1)).collect();
         assert_eq!(pass.iter().filter(|&&x| x).count(), 1, "right hand {right_hand}: alone, it is passed one way, {pass:?}");
         a.set_station_one(&[1650.0, 5.0]);
@@ -233,7 +275,7 @@ fn runs_straight(a: &TrackApi, l: u32) -> bool {
     let net = &a.w.net;
     !net.line_broken[l as usize]
         && net.path_reversals(net.line_path(l)).is_empty()
-        && net.path_reversals(&net.back_run(l).unwrap().1).is_empty()
+        && net.path_reversals(&net.back_path(l).unwrap()).is_empty()
 }
 
 /// Shift-clicks `st`, which may change no other stop but the one that becomes the end in its place; whether it was taken.
@@ -251,14 +293,14 @@ fn shift_only(a: &mut TrackApi, l: u32, st: u32) -> bool {
 }
 
 /// T-7496, Anita 2026-12-22: shift-clicks on two double branches that rejoin send one direction down each, the line's
-/// last stop included.
+/// last stop included, but not a last stop trains can't run straight through.
 #[test]
 fn t7496_shift_clicks_split_two_double_branches() {
     use test_util::scenes::{split_doubles, teardrop_tail};
     const ORDERS: [[usize; 3]; 6] = [[0, 1, 2], [0, 2, 1], [1, 0, 2], [1, 2, 0], [2, 0, 1], [2, 1, 0]];
     let new_line = |a: &mut TrackApi, stops: &[u32]| {
         let l = a.new_line_id();
-        assert_eq!(a.set_line_with_trains(l, stops, 4, 2, 0, 30.0, 180.0, 0, 0, "L".into()), 0, "{}", a.issues());
+        assert_eq!(a.set_line_with_trains(l, stops, 4, 2, 0, 0, 0, "L".into()), 0, "{}", a.issues());
         l
     };
     let crossovers = |a: &TrackApi| {
@@ -340,9 +382,11 @@ fn t7496_shift_clicks_split_two_double_branches() {
         // A click on the station an end stands in at is no click on the end's own.
         let l = new_line(&mut a, &[w1, w2, e]);
         let stand = |a: &mut TrackApi, node: u32| {
-            let [out, back] = &mut a.w.net.line_runs[l as usize];
-            (out.last_mut().unwrap().node, back[0].node) = (node, node);
-            [out.clone(), back.clone()]
+            a.w.net.update_line_runs(l, |runs| {
+                let [out, back] = &mut *runs;
+                (out.last_mut().unwrap().node, back[0].node) = (node, node);
+                runs.clone()
+            })
         };
         let before = stand(&mut a, s2);
         assert_eq!((a.one_way_stop(l, s2), a.w.net.line_runs(l)), (0, &before), "{}", a.issues());
@@ -372,6 +416,29 @@ fn t7496_shift_clicks_split_two_double_branches() {
         }
     }
     assert!(left.is_empty(), "{left:?}");
+
+    // A shift-click on an end trains can't run straight through changes nothing and says why.
+    use test_util::scenes::{straight, y_junction};
+    let refused = |a: &mut TrackApi, l: u32, st: u32| {
+        let before = a.w.net.line_data(l);
+        assert_ne!(a.one_way_stop(l, st), 0);
+        assert_eq!(a.issue_kinds(), "TurnsBackHere");
+        assert_eq!(a.w.net.line_data(l), before, "nothing changes");
+    };
+    let mut s = straight(2, 4000.0, &[(500.0, "A"), (1500.0, "B"), (2500.0, "C")]);
+    let end = end_station(&mut s.a, 4000.0, 0.0);
+    let [st_a, st_b, st_c] = [s.stations[0], s.stations[1], s.stations[2]];
+    for stops in [vec![st_a, st_b, st_c, end], vec![st_a, st_b, st_c], vec![st_a, st_b]] {
+        let l = s.a.new_line_id();
+        assert_eq!(s.a.set_line_with_trains(l, &stops, 4, 2, 0, 0, 0, "L".into()), 0, "{}", s.a.issues());
+        s.a.settle_owed();
+        refused(&mut s.a, l, *stops.last().unwrap());
+    }
+    let mut y = y_junction();
+    assert_eq!(y.a.add_stop(y.main_line, y.branch), 0, "{}", y.a.issues());
+    y.a.settle_owed();
+    let last = *y.a.w.net.line_stops(y.main_line).last().unwrap();
+    refused(&mut y.a, y.main_line, last);
 }
 
 /// T-7460: a line that turns at a bare track end partway, over a crossover that is there, takes the shift-click on its
@@ -387,7 +454,7 @@ fn shift_click_keeps_a_turn_at_a_track_end(right_hand: bool) {
     let drawn = test_util::draw_xo(&mut a, -420.0, 2.0, -300.0, -2.0);
     assert_eq!(a.construct_all(), 0, "{}", a.issues());
     let l = a.new_line_id();
-    assert_eq!(a.set_line_with_trains(l, &[arm, w1, w2], 4, 2, 0, 30.0, 180.0, 0, 0, "L".into()), 0, "{}", a.issues());
+    assert_eq!(a.set_line_with_trains(l, &[arm, w1, w2], 4, 2, 0, 0, 0, "L".into()), 0, "{}", a.issues());
     for st in [s1, s2, e, n] { assert_eq!(a.add_stop(l, st), 0, "{}", a.issues()); }
     a.settle_owed();
     for st in [s1, s2] { assert!(shift_only(&mut a, l, st), "{}", a.issues()); }
@@ -401,7 +468,7 @@ fn shift_click_keeps_a_turn_at_a_track_end(right_hand: bool) {
     let turns_there = |a: &TrackApi| {
         let net = &a.w.net;
         let on = |path: &[crate::track::net::PathEntry]| path.iter().any(|&p| crate::track::net::path_edge(p) == drawn);
-        net.edge_ok(drawn) && !net.line_broken[l as usize] && (on(net.line_path(l)) || on(&net.back_run(l).unwrap().1))
+        net.edge_ok(drawn) && !net.line_broken[l as usize] && (on(net.line_path(l)) || on(&net.back_path(l).unwrap()))
     };
     assert!(turns_there(&a) && past_e(&a).is_none(), "premise, right hand {right_hand}");
     assert!(shift_only(&mut a, l, n), "right hand {right_hand}: {}", a.issues());
@@ -424,7 +491,7 @@ fn way_back_loads(planned_stop: bool) {
     assert_eq!(a.link_stations(n, s), 0, "{}", a.issues());
     assert_eq!(a.add_route(&ends(free(1000.0, 2000.0), free(3000.0, 2000.0)), &[], 1, false), 0, "{}", a.issues());
     let l = a.new_line_id();
-    assert_eq!(a.set_line_with_trains(l, &[p, q], 4, 2, 0, 30.0, 180.0, 0, 0, "L".into()), 0, "{}", a.issues());
+    assert_eq!(a.set_line_with_trains(l, &[p, q], 4, 2, 0, 0, 0, "L".into()), 0, "{}", a.issues());
     a.settle_owed();
 
     let net = &a.w.net;
@@ -448,7 +515,7 @@ fn way_back_loads(planned_stop: bool) {
     a.allow_invariant_breaks();
     if !planned_stop {
         // (kept otherwise: the load would make the stop one way)
-        a.w.net.line_runs[l as usize] = Default::default();
+        a.w.net.set_line_runs(l, Default::default());
     }
     a.w.net.line_back[l as usize] = None;
     let bytes = a.save();
@@ -463,30 +530,4 @@ fn way_back_loads(planned_stop: bool) {
         assert_eq!(b.w.svc.lines[l as usize].running, given, "{ctx}");
         assert_eq!(planned(&b), [!given, true], "{ctx}: no track but the way back is built, and that only where the line then runs");
     }
-}
-
-/// T-7496: a shift-click on an end trains can't run straight through changes nothing and says why.
-#[test]
-fn t7496_shift_click_refuses_an_end_trains_cannot_pass() {
-    use test_util::scenes::{straight, y_junction};
-    let refused = |a: &mut TrackApi, l: u32, st: u32| {
-        let before = a.w.net.line_data(l);
-        assert_ne!(a.one_way_stop(l, st), 0);
-        assert_eq!(a.issue_kinds(), "TurnsBackHere");
-        assert_eq!(a.w.net.line_data(l), before, "nothing changes");
-    };
-    let mut s = straight(2, 4000.0, &[(500.0, "A"), (1500.0, "B"), (2500.0, "C")]);
-    let end = end_station(&mut s.a, 4000.0, 0.0);
-    let [st_a, st_b, st_c] = [s.stations[0], s.stations[1], s.stations[2]];
-    for stops in [vec![st_a, st_b, st_c, end], vec![st_a, st_b, st_c], vec![st_a, st_b]] {
-        let l = s.a.new_line_id();
-        assert_eq!(s.a.set_line_with_trains(l, &stops, 4, 2, 0, 30.0, 180.0, 0, 0, "L".into()), 0, "{}", s.a.issues());
-        s.a.settle_owed();
-        refused(&mut s.a, l, *stops.last().unwrap());
-    }
-    let mut y = y_junction();
-    assert_eq!(y.a.add_stop(y.main_line, y.branch), 0, "{}", y.a.issues());
-    y.a.settle_owed();
-    let last = *y.a.w.net.line_stops(y.main_line).last().unwrap();
-    refused(&mut y.a, y.main_line, last);
 }

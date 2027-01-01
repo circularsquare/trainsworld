@@ -130,6 +130,24 @@ fn t5415_circles_carry_on() {
         let run: f64 = cy.runs.iter().flatten().map(|&p| net.entry_time(p)).sum();
         assert!((cy.cost_s - run).abs() < 1e-6, "one_way {one_way}: {} against running {run}", cy.cost_s);
     }
+    // Between two stops a lap may also turn, for less running: the loop runs round where that costs at most the one dwell more
+    // that a circle stands, also where it runs both ways.
+    let two = [a, b, a];
+    let mut near = 0;
+    for terminus_s in (100..200).step_by(5).map(f64::from) {
+        let turn_s = TurnCosts { terminus_s, dwell_s: 30.0 };
+        let lap = |lap: LapMode, one_way: bool| {
+            let c = CycleRuns { runs: [&two, if one_way { &[] } else { &two }], vias: [&[], &[]], one_way, tram: false, motion: Default::default(), line: None, turn_s, exact: [&[], &[]], lap, no_partway: false, is_exact: false, view: View::Planned, own: [&[], &[]] };
+            net.route_cycle(&c).map(|c| (c.cost_s, c.runs[0].clone()))
+        };
+        let [circle, turning] = [LapMode::Circle, LapMode::Balloon].map(|mode| lap(mode, true).unwrap());
+        let more = turning.0 - circle.0;
+        near += u32::from(turn_s.dwell_s < more && more < 2.0 * turn_s.dwell_s);
+        // (turning at B both ways round is one and the same lap, so such a loop has no second one)
+        let both_ways = lap(LapMode::Either, false).map(|x| x.1);
+        assert_eq!((lap(LapMode::Either, true).unwrap().1, both_ways), if more < turn_s.dwell_s { (turning.1, None) } else { (circle.1.clone(), Some(circle.1)) }, "turning costs {more} s more");
+    }
+    assert!(near > 0, "premise: a lap that turns for one to two dwells more");
 }
 
 /// T-6021 (E10): exact loop lines (both balloon and circle) keep no partway reversals when their handed lap had none,
@@ -159,17 +177,16 @@ fn t6021_exact_loops_keep_no_partway() {
     let around_lap = &around.runs[0];
     assert_eq!(net.partway(&[around_lap], 1), 0);
     let mut runs_data = crate::track::runs::autofill(net, &[vec![], vec![]], &stops, true, crate::track::runs::PathHint::Stops(around_lap));
-    crate::track::runs::settle_auto(net, &mut runs_data, &[around_lap.clone(), vec![]], true, false, &[]);
+    crate::track::runs::settle_auto(net, &mut runs_data, &[around_lap.clone(), vec![]], true, false, &Default::default());
     for rs in &mut runs_data[0] {
         rs.pin = crate::track::runs::Pin::Pinned;
     }
     let id = net.line_count() as u32;
     let d_exact = crate::track::net::LineData {
         rows: 0, x: Default::default(), symbol: String::new(), trains: None, auto: None, name: "EB".into(), colour: 0,
-        stops: stops.clone(), path: around_lap.clone(), tph: [6.0, 3.0, 1.0], dwell_s: 30.0, turnaround_s: 180.0,
-        cars: 0, fast: false, bus: None, ferry: None, group: 0, group_name: String::new(), group_look: Default::default(),
+        stops: stops.clone(), path: around_lap.clone(), tph: [6.0, 3.0, 1.0],        cars: 0, pick: Default::default(), bus: None, ferry: None, group: 0, group_name: String::new(), group_look: Default::default(),
         outer: vec![], day: 0, one_way: true, loop_kind: LoopKind::Balloon, limit: 0, weekend: Default::default(),
-        only: vec![], fare_dist: false, exact: true, runs: runs_data, vias: vec![], xo_drops: vec![], back: None,
+        only: vec![], fare_dist: false, exact: true, circuit: crate::track::net::Circuit::new(runs_data), xo_drops: vec![], back: None,
     };
     let exact_routed = CycleInput::route(net, id, &d_exact, View::Planned).expect("exact balloon routes");
     assert_eq!(
@@ -214,17 +231,16 @@ fn t6021_exact_loops_keep_no_partway() {
     let ring_lap = &ring.runs[0];
     assert_eq!(net.partway(&[ring_lap], 0), 0);
     let mut cruns = crate::track::runs::autofill(net, &[vec![], vec![]], &cstops, true, crate::track::runs::PathHint::Stops(ring_lap));
-    crate::track::runs::settle_auto(net, &mut cruns, &[ring_lap.clone(), vec![]], false, false, &[]);
+    crate::track::runs::settle_auto(net, &mut cruns, &[ring_lap.clone(), vec![]], false, false, &Default::default());
     for rs in &mut cruns[0] {
         rs.pin = crate::track::runs::Pin::Pinned;
     }
     let cid = net.line_count() as u32;
     let mut dc = crate::track::net::LineData {
         rows: 0, x: Default::default(), symbol: String::new(), trains: None, auto: None, name: "EC".into(), colour: 0,
-        stops: cstops.clone(), path: ring_lap.clone(), tph: [6.0, 3.0, 1.0], dwell_s: 30.0, turnaround_s: 180.0,
-        cars: 0, fast: false, bus: None, ferry: None, group: 0, group_name: String::new(), group_look: Default::default(),
+        stops: cstops.clone(), path: ring_lap.clone(), tph: [6.0, 3.0, 1.0],        cars: 0, pick: Default::default(), bus: None, ferry: None, group: 0, group_name: String::new(), group_look: Default::default(),
         outer: vec![], day: 0, one_way: true, loop_kind: LoopKind::Circle, limit: 0, weekend: Default::default(),
-        only: vec![], fare_dist: false, exact: true, runs: cruns, vias: vec![], xo_drops: vec![], back: None,
+        only: vec![], fare_dist: false, exact: true, circuit: crate::track::net::Circuit::new(cruns), xo_drops: vec![], back: None,
     };
     let exact_circle = CycleInput::route(net, cid, &dc, View::Planned).expect("exact circle routes");
     assert_eq!(
@@ -233,11 +249,11 @@ fn t6021_exact_loops_keep_no_partway() {
         "exact circle keeps going around the ring"
     );
     dc.exact = false;
-    for rs in &mut dc.runs[0] {
+    dc.circuit.update_runs(net, |runs| for rs in &mut runs[0] {
         rs.pin = crate::track::runs::Pin::Auto;
         rs.place = None;
         rs.side = crate::track::runs::EXACT_ONLY;
-    }
+    });
     let normal_circle = CycleInput::route(net, cid, &dc, View::Planned).expect("normal circle routes");
     assert!(
         net.partway(&[&normal_circle[0]], 0) > 0,
@@ -306,7 +322,6 @@ fn t7199_last_stop_stays_in_bounds_on_loops_and_open_lines() {
         assert_eq!(pass.last_stop(pass.k0 + 1), (1, 0, 0, true));
         assert_eq!(pass.last_stop(pass.layers.len()), (1, open_r1.len() - 1, open_r1.len() - 1, true));
     });
-    capped_search_repeats_only_over_blueprint();
 }
 
 /// Where no round trip closes, the search is told so early; where a train only gets to its stop's platform by an odd way,
@@ -340,7 +355,9 @@ fn t7618_no_way_is_proved() {
         // Trains cross in behind the platform of an end stop that has none on the track they come by.
         let mut b = double(4000.0, false);
         let ends = [station(&mut b, 800.0, "W"), one_platform(&mut b, 3000.0, y, "E")];
-        for (what, a, stops) in [("a pass and return", &a, &[w, m, e][..]), ("a platform on one track", &b, &ends[..])] {
+        // Trains turn at both ends and leave them against the track's way.
+        let (c, w2, e2) = fixture(false, Turnback::Arrival, Turnback::Arrival);
+        for (what, a, stops) in [("a pass and return", &a, &[w, m, e][..]), ("a platform on one track", &b, &ends[..]), ("a turn against the way", &c, &[w2, e2])] {
             let trip = || propose(a, stops).map(|p| p.cycle.cost_s);
             let (early, late) = (asked(1, &trip).0, asked(usize::MAX, &trip).0);
             assert!(late.is_some() && early == late, "{what}, platform at {y}: {early:?} asked early, {late:?} never asked");
@@ -368,38 +385,61 @@ fn t7618_no_way_is_proved() {
     assert_eq!(early, late, "a shift-click's turn on the first stretch");
 }
 
-/// A built-first search stopped at the limit is made once where all is built, and again where it came to blueprint: the
-/// line then waits for the way it finds there.
-fn capped_search_repeats_only_over_blueprint() {
-    use crate::track::tests::{edge_with, node, single, station, world};
-    // Built the long way around from A to B, with a short way in blueprint where `drawn`.
-    let ring = |drawn: bool| {
+#[test]
+fn t8418_hour_detour_between_stops() {
+    use crate::track::compile::WAY_AB;
+    use crate::track::tests::{edge_with, node, piece_data, single, station, world};
+    use crate::track::tracks::Join;
+    use crate::track::wasm::test_util::lay_piece;
+    let ring = |shortcut: Option<(Tracks, TrackKind, bool)>| {
         let mut w = world();
+        let mut long = 0;
         let around = [0.0, -500.0, -1000.0, -1500.0, 3500.0, 3000.0, 2500.0, 2000.0].map(|x| node(&mut w, x, 0.0, 0));
         for (i, p) in around.windows(2).enumerate() {
-            let bends: &[(f64, f64)] = if i == 3 { &[(-4000.0, 0.0), (-4000.0, 4000.0), (6000.0, 4000.0), (6000.0, 0.0)] } else { &[] };
-            single(&mut w, p[0], p[1], bends, 0).unwrap();
+            let bends: &[(f64, f64)] = if i == 3 { &[(-4000.0, 0.0), (-4000.0, 120000.0), (6000.0, 120000.0), (6000.0, 0.0)] } else { &[] };
+            let piece = single(&mut w, p[0], p[1], bends, 0).unwrap();
+            if i == 3 { long = piece; }
         }
         let (a, b) = (around[0], around[7]);
         station(&mut w, a, 200);
         station(&mut w, b, 200);
-        if drawn {
-            edge_with(&mut w, a, b, &[], 0, Tracks::new(1), false).unwrap();
+        if let Some((tracks, kind, built)) = shortcut {
+            // Rail and tram track can meet only away from station platforms.
+            let (a, b) = if kind == TrackKind::Tram {
+                let left = node(&mut w, 500.0, 0.0, 0);
+                let right = node(&mut w, 1500.0, 0.0, 0);
+                single(&mut w, a, left, &[], 0).unwrap();
+                single(&mut w, right, b, &[], 0).unwrap();
+                (left, right)
+            } else {
+                (a, b)
+            };
+            let id = w.net.alloc_edge();
+            let mut data = piece_data(a, b, &[], tracks, built);
+            data.kind = kind;
+            w.apply(lay_piece(&w.net, id, data)).unwrap();
         }
-        (w, a, b)
+        (w, a, b, long)
     };
-    let route = |(w, a, b): &(crate::track::world::TrackWorld, u32, u32), view: View, cap: usize| {
+    let search = |(w, a, b, long): &(crate::track::world::TrackWorld, u32, u32, u32), view: View, cap: usize, via: bool| {
         let (net, out, back) = (&w.net, [*a, *b], [*b, *a]);
+        let waypoint = [(0, (*long, 0, 500_000))];
         Network::take_search_counts();
         let c = CycleRuns {
-            runs: [&out, &back], vias: [&[], &[]], one_way: false, tram: false, motion: Default::default(), line: None, turn_s: TurnCosts { terminus_s: 180.0, dwell_s: 30.0 },
+            runs: [&out, &back], vias: [&[], if via { &waypoint } else { &[] }], one_way: false, tram: false, motion: Default::default(), line: None, turn_s: TurnCosts { terminus_s: 180.0, dwell_s: 30.0 },
             exact: [&[], &[]], lap: LapMode::Either, no_partway: false, is_exact: false, view, own: [&[], &[]],
         };
-        let found = net.route_cycle_in(&c, None, cap, f64::INFINITY).map(|p| p.cycle.past);
+        let found = net.route_cycle_in(&c, None, cap, f64::INFINITY).map(|p| p.cycle);
         let (_, stopped, _, labels) = Network::take_search_counts();
-        (found, stopped, labels)
+        let mut left = cap;
+        (found, stopped, labels, net.route_reach(&c, &mut left))
     };
-    let (all_built, drawn) = (ring(false), ring(true));
+    let route = |r, view, cap| {
+        let (found, stopped, labels, _) = search(r, view, cap, false);
+        (found.map(|c| c.past), stopped, labels)
+    };
+    let all_built = ring(None);
+    let drawn = ring(Some((Tracks::new(1), TrackKind::Regular, false)));
     let quickest = View { built_only: false, ..View::AsBuilt };
     let (found, _, labels) = route(&drawn, quickest, CYCLE_SETTLE_MAX);
     assert_eq!(found, Some(false), "the drawn way is a cycle");
@@ -409,4 +449,86 @@ fn capped_search_repeats_only_over_blueprint() {
     assert_eq!((found, stopped), (None, 1), "all built: no way within the limit");
     let (found, stopped, _) = route(&drawn, View::AsBuilt, cap);
     assert_eq!((found, stopped), (Some(true), 1), "blueprint met: a second search, and the line waits");
+
+    let built = |r: &_, via| search(r, View::AsBuilt, CYCLE_SETTLE_MAX, via).0;
+    let tram = ring(Some((Tracks::new(1), TrackKind::Tram, true)));
+    for r in [&drawn, &tram] {
+        let cycle = built(r, false).unwrap();
+        assert!(!cycle.past);
+        assert!(cycle.runs.iter().all(|run| run.iter().any(|&p| path_edge(p) == r.3)));
+    }
+    let both = ring(Some((Tracks::new(1), TrackKind::Regular, true)));
+    assert!(built(&both, false).unwrap().runs.iter().all(|run| run.len() == 1));
+    let one = ring(Some((Tracks::single(WAY_AB, [Join::Auto; 2]), TrackKind::Regular, true)));
+    assert!(built(&one, false).is_none());
+    assert!(built(&one, true).unwrap().runs[1].iter().any(|&p| path_edge(p) == one.3));
+
+    // With the long side in one piece, the departure label already holds the whole detour.
+    let speed = TrackKind::Regular.v_cap();
+    let width = 80.0 * 60.0 * speed;
+    let oval = |height: f64| {
+        let mut w = world();
+        let [a, b, c] = [0.0, width / 2.0, width].map(|x| node(&mut w, x, 0.0, 0));
+        for (from, to) in [(a, b), (b, c)] {
+            edge_with(&mut w, from, to, &[], 0, Tracks::single(WAY_AB, [Join::Auto; 2]), true).unwrap();
+        }
+        let bends = [(width + 4000.0, 0.0), (width + 4000.0, height), (-4000.0, height), (-4000.0, 0.0)];
+        let long = single(&mut w, c, a, &bends, 0).unwrap();
+        for n in [a, b, c] {
+            station(&mut w, n, 200);
+        }
+        ((w, a, c, long), b)
+    };
+    // Changing the two vertical straights leaves the four curves and their speeds alone.
+    let height = 120_000.0;
+    let ((w, _, _, long), _) = oval(height);
+    let height_for = |seconds: f64| height + (seconds - w.net.edge_time[long as usize]) * speed / 2.0;
+    for extra in [-60.0, 60.0] {
+        let (mut r, _) = oval(height_for(width / speed + HOP_LATE_S + extra));
+        let detour = r.0.net.edge_time[r.3 as usize] - width / speed;
+        assert!((detour - HOP_LATE_S - extra).abs() < 20.0, "detour {detour}s, offset {extra}s");
+        for run in [1, 0] {
+            for ask in [1, usize::MAX] {
+                let was = ASK_AT.replace(ask);
+                let (found, _, _, reach) = search(&r, View::AsBuilt, CYCLE_SETTLE_MAX, false);
+                ASK_AT.set(was);
+                assert_eq!(found.is_some(), extra < 0.0, "from {}, extra {extra}, ask {ask}", r.1);
+                if extra > 0.0 {
+                    assert_eq!(reach, Some(Reach::Fails { run, stop: 0, next: 1, turn: false, late: true }));
+                }
+            }
+            std::mem::swap(&mut r.1, &mut r.2);
+        }
+    }
+    let ((w, a, c, long), b) = oval(height_for(3.0 * 3600.0));
+    let lap = CycleRuns {
+        runs: [&[a, b, c, a], &[]], vias: [&[], &[]], one_way: true, tram: false, motion: Default::default(), line: None,
+        turn_s: TurnCosts { terminus_s: 180.0, dwell_s: 30.0 }, exact: [&[], &[]], lap: LapMode::Circle,
+        no_partway: false, is_exact: false, view: View::AsBuilt, own: [&[], &[]],
+    };
+    assert!(w.net.route_cycle(&lap).unwrap().runs[0].iter().any(|&p| path_edge(p) == long));
+
+    // East's north platform runs west only. A train from West can arrive on the south track alone.
+    let (api, west, east) = fixture(false, Turnback::Arrival, Turnback::None);
+    let net = &api.w.net;
+    let edge = crate::track::wasm::test_util::edge_at(&api, 3000.0);
+    let north = net.edge_recs[edge as usize].recs()[0].key;
+    let pinned = [RunStop::auto(west), RunStop::pinned(east, 0, Some(north))];
+    let trip = CycleRuns {
+        runs: [&[west, east], &[east, west]], exact: [&pinned, &[]], one_way: false, is_exact: true, lap: LapMode::Either,
+        ..lap
+    };
+    HopBounds::with(net, |bounds| {
+        let pass = Pass::new(net, &trip, CYCLE_SETTLE_MAX, 0.0, true, false, false, &[], &[], bounds).unwrap();
+        let arrivals = pass.into_node(east);
+        assert!(arrivals.iter().any(|&p| stand_at(net, &RunStop::auto(east).stand(), p).is_some()));
+        assert!(arrivals.iter().all(|&p| pass.stops(p, pass.layers[pass.k0]).is_none()));
+    });
+    for ask in [1, usize::MAX] {
+        let was = ASK_AT.replace(ask);
+        let mut left = CYCLE_SETTLE_MAX;
+        let reach = net.route_reach(&trip, &mut left);
+        ASK_AT.set(was);
+        assert_eq!(reach, Some(Reach::Fails { run: 0, stop: 0, next: 1, turn: false, late: false }), "ask {ask}");
+    }
 }

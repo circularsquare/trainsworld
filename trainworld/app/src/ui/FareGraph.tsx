@@ -14,7 +14,6 @@ import { fareAt, MAX_KM, MAX_NODES, NODE_GAP_KM, scaleNodes, type FareNode } fro
 import { currencySpec, fromShown, price, priceTyped, toShown, typedPrice, unitMetres, unitShort } from "../game/format";
 import { roundTo } from "../game/currency";
 import { canUndoFares, changeFares, undo } from "../game/fareUndo";
-import { playBuild } from "../map/buildSound";
 import { t, tNumber, tRich } from "../i18n";
 import { tipKeys } from "./tip";
 import { Icon, Stepper, TypedValue } from "./widgets";
@@ -86,16 +85,19 @@ const spanOf = (nodes: FareNode[], kpu: number) => fareSpan.value ?? fitSpan(nod
 export function FareButtons({ nodes }: { nodes: FareNode[] }) {
   const kpu = unitMetres() / 1000;
   const span = spanOf(nodes, kpu);
+  const zoom = (to: number) => {
+    fareSpan.value = clampSpan(to, kpu);
+  };
   return (
     <span class="fg-buttons">
       <button class="btn icon" aria-label={t("fareGraph.undoLabel")} data-tip={tipKeys(t("fareGraph.undoTip"))} disabled={!canUndoFares.value} onClick={() => void undo()}>
         <Icon.undo />
       </button>
       <span class="group">
-        <button class="btn" aria-label={t("fareGraph.zoomOut")} data-tip={t("fareGraph.zoomOut")} disabled={span >= maxSpan(kpu)} onClick={() => { fareSpan.value = clampSpan(niceUp(span * 1.01), kpu); }}>
+        <button class="btn" aria-label={t("fareGraph.zoomOut")} data-tip={t("fareGraph.zoomOut")} disabled={span >= maxSpan(kpu)} onClick={() => zoom(niceUp(span * 1.01))}>
           <Icon.minus />
         </button>
-        <button class="btn" aria-label={t("fareGraph.zoomIn")} data-tip={t("fareGraph.zoomIn")} disabled={span <= MIN_SPAN} onClick={() => { fareSpan.value = clampSpan(niceDown(span), kpu); }}>
+        <button class="btn" aria-label={t("fareGraph.zoomIn")} data-tip={t("fareGraph.zoomIn")} disabled={span <= MIN_SPAN} onClick={() => zoom(niceDown(span))}>
           <Icon.plus />
         </button>
       </span>
@@ -198,7 +200,7 @@ export function FareNodeRows({ nodes, scale, last, remove = false, custom }: { n
   const sp = currencySpec();
   const bin = (i: number) => (
     <button class="btn icon mini" aria-label={t("fareGraph.removePoint")} data-tip={t("fareGraph.removePoint")}
-      onClick={() => { playBuild("pop"); void setFares(nodes.filter((_, k) => k !== i)); }}><Icon.cross /></button>
+      onClick={() => { void setFares(nodes.filter((_, k) => k !== i)); }}><Icon.cross /></button>
   );
   return (
     <ul class="rows fare-rows">
@@ -357,7 +359,6 @@ export function FareGraph({ nodes, scale, big = false, preview = farePreview }: 
     if (!g) return;
     setGhost(null);
     fareAdding.value = false;
-    playBuild("pop");
     void setFares(g.nodes);
   };
   const onNode = (i: number) => (e: PointerEvent) => {
@@ -396,12 +397,11 @@ export function FareGraph({ nodes, scale, big = false, preview = farePreview }: 
     const d = drag.current, f = farePreview.value;
     drag.current = null;
     if (!d || !f || JSON.stringify(f) === JSON.stringify(nodes)) { farePreview.value = null; return; }
-    // T-1490: the quiet pop on release, at the pointer like the other build sounds
-    playBuild("pop");
     // the figures keep the dragged values until the game has taken them
     void setFares(f).then(() => { if (!drag.current) farePreview.value = null; });
   };
-  const dragProps = { onPointerMove: move, onPointerUp: end, onPointerCancel: end };
+  const cancel = () => { drag.current = null; farePreview.value = null; };
+  const dragProps = { onPointerMove: move, onPointerUp: end, onPointerCancel: cancel };
 
   // zoom about the origin: the wheel, or two fingers apart and together
   const onWheel = (e: WheelEvent) => {
@@ -487,7 +487,7 @@ export function FareGraph({ nodes, scale, big = false, preview = farePreview }: 
       <path class={"fg-curve" + (ghost ? " fg-under" : "")} d={curve} clip-path={`url(#${clipId})`} />
       <rect class="fg-hover" x={L} y={T} width={R - L} height={B - T} data-tip={hoverTip}
         onPointerDown={plotDown} onPointerMove={(e) => { if (drag.current) move(e); else plotMove(e); }}
-        onPointerUp={(e) => { if (drag.current) end(); plotUp(e); }} onPointerCancel={(e) => { if (drag.current) end(); plotUp(e); }}
+        onPointerUp={(e) => { if (drag.current) end(); plotUp(e); }} onPointerCancel={(e) => { if (drag.current) cancel(); plotUp(e); }}
         onPointerLeave={() => { setHoverX(null); setGhost(null); }} onClick={add} />
       {ghostAt && <circle class="fg-knob fg-ghost-knob" cx={x(ghostAt[0] / kpu)} cy={y(ghostAt[1])} r={4.5} />}
       {!adding && hoverU !== null && (

@@ -100,7 +100,7 @@ export const SEE = {
       const label = (b.getAttribute('aria-label') || txt(b)).split('\n')[0].trim();
       const isPressed = b.hasAttribute('aria-pressed') ? b.getAttribute('aria-pressed') === 'true' : b.classList.contains('on');
       if (label) pressed[label] = isPressed;
-      return { label, text: txt(b), pressed: isPressed, disabled: b.disabled, tip: b.getAttribute('data-tip') ?? null };
+      return { label, text: txt(b), pressed: isPressed, disabled: b.matches(':disabled'), tip: (b.closest('fieldset:disabled[data-tip]') ?? b.closest('[data-tip]'))?.getAttribute('data-tip') ?? null };
     });
     const tracks = [...bar.querySelectorAll('.track-picture g.tp-track')].map((g, index) => ({
       index,
@@ -109,8 +109,8 @@ export const SEE = {
     }));
     const addSide = [...bar.querySelectorAll('.track-picture button.tp-add')].map((b, i) => ({
       side: i === 0 ? 'top' : 'bottom',
-      disabled: b.disabled,
-      tip: b.getAttribute('data-tip') ?? null,
+      disabled: b.matches(':disabled'),
+      tip: (b.closest('fieldset:disabled[data-tip]') ?? b.closest('[data-tip]'))?.getAttribute('data-tip') ?? null,
     }));
     const lim = bar.querySelector('.bp-limit');
     const limit = lim ? {
@@ -192,6 +192,7 @@ export const SEE = {
       hasToggle: !!toggle,
       exact: toggle?.getAttribute('aria-pressed') === 'true',
       editing: !!el.querySelector('#tool-notes') || !!el.querySelector('ul.stops button[aria-label^="Add a waypoint"]'),
+      calls: ul?.querySelectorAll(".visit-n").length ?? 0,
       stops,
       vias,
       adding,
@@ -256,16 +257,30 @@ export function formatInvariant(b) {
   return [b.inv, b.cause].filter(Boolean).join(' ') + (b.opening ? OPENING_TAG : ', found later');
 }
 
+export function newBanners(texts, onOpening) {
+  return texts.filter((text) => {
+    if (!text.endsWith(OPENING_TAG)) return true;
+    onOpening?.(text);
+    return false;
+  });
+}
+
 export function uncoveredBanners(texts, task) {
-  return task ? texts.filter((t) => !t.endsWith(OPENING_TAG)) : [...texts];
+  return task ? newBanners(texts) : [...texts];
 }
 
 export const STATE = {
+  /** the page and the game open in it, read before a file is opened (`fileReady`) */
+  opened: () => ({ page: performance.timeOrigin, game: window.tw.moneyState.value?.game ?? null }),
+  // T-8342: "file" is said one message before the saved game's first state, so the world is that game's only once the load
+  // count (`moneyState.game`) is not that of `before` the import, or the page is another: opened from the panel, a save loads
+  // the page again, whose count starts over and whose world is null until the state.
   // A panel refusal can precede navigation or return to the menu. A posted refusal also sets lastLoad to file.
-  fileReady: ({ started, post }) => {
+  fileReady: ({ started, post, before }) => {
     const tw = window.tw;
     const file = tw?.client?.lastLoad?.from === 'file';
-    if (file && tw.world.value?.save.lines.length > 0 && tw.tools) return true;
+    const now = tw?.moneyState?.value?.game ?? null;
+    if (file && tw.world.value && tw.tools && now !== null && (now !== before.game || performance.timeOrigin !== before.page)) return true;
     const refused = (!post && document.querySelector('.start-menu .start-refused, .save-refused')?.textContent)
       || ((!post || file) && tw?.noticeLog?.findLast(n => n.bad && n.at >= started)?.text);
     if (refused) throw new Error(`Save refused: ${refused}`);
@@ -283,7 +298,8 @@ export const STATE = {
       const p = m.project([lng, lat]), x = r.left + p.x, y = r.top + p.y;
       const inView = p.x >= 0 && p.y >= 0 && p.x <= r.width && p.y <= r.height;
       const top = inView ? document.elementFromPoint(x, y) : null;
-      const onMap = !!top && (top === m.getCanvas() || box.contains(top) || top.closest('.maplibregl-canvas-container, .tool-marks, .maplibregl-marker') !== null);
+      // Capacity dots handle map picks too. A track aim still avoids them because a junction can win.
+      const onMap = !!top && (top === m.getCanvas() || box.contains(top) || top.closest('.maplibregl-canvas-container, .tool-marks, .maplibregl-marker, .cap-mark') !== null);
       const cover = onMap ? null : !inView ? 'outside the view' : top ? (top.id ? '#' + top.id : top.tagName.toLowerCase() + '.' + [...top.classList].join('.')) + ' ' + (top.closest('[aria-label], [id]')?.getAttribute('aria-label') ?? top.closest('[id]')?.id ?? '') : 'nothing';
       return { x, y, onMap, cover };
     });
@@ -345,34 +361,48 @@ export const STATE = {
     const w = window.tw.world.value;
     return { lines: w.save.lines.length, stations: w.save.stations.length, edges: w.edges.length, nodes: w.nodes.size, trackKm: Math.round(w.edges.reduce((a, e) => a + e.lengthM, 0) / 100) / 10 };
   },
-  /** the edges from index `from` on: id, ends, tracks, kind, built or blueprint, plus 0.5 track-rework fields */
-  edgesFrom: ({ from = 0 }) => window.tw.world.value.edges.slice(from).map((e) => ({
-    id: e.id, a: e.a, b: e.b, tracks: e.tracks, kind: e.kind, built: e.built ?? null,
-    join: e.join ?? 0, way: e.autoWay ?? e.oneWay ?? 0,
-    hsr: !!e.hsr, level: e.level ?? null, spacing: e.spacing ?? null,
-    lengthM: e.lengthM != null ? Math.round(e.lengthM * 10) / 10 : null,
-    oneWay: e.oneWay ?? 0, setWay: e.setWay ?? 0,
-    offsets: e.offsets ? [...e.offsets] : null,
-    plannedSlots: e.plannedSlots ?? null,
-  })),
+  edgeIds: () => window.tw.world.value.edges.map((e) => e.id),
+  /** A new edge can reuse an ID in a gap, so only an explicit index request can use a slice. */
+  edgesFrom: ({ from = 0, before }) => {
+    const edges = window.tw.world.value.edges;
+    const old = before && new Set(before);
+    const rows = old ? edges.filter((e) => !old.has(e.id)) : edges.slice(from);
+    return rows.map((e) => ({
+      id: e.id, a: e.a, b: e.b, tracks: e.tracks, kind: e.kind, built: e.built ?? null,
+      join: e.join ?? 0, way: e.autoWay ?? e.oneWay ?? 0,
+      hsr: !!e.hsr, level: e.level ?? null, spacing: e.spacing ?? null,
+      lengthM: e.lengthM != null ? Math.round(e.lengthM * 10) / 10 : null,
+      oneWay: e.oneWay ?? 0, setWay: e.setWay ?? 0,
+      offsets: e.offsets ? [...e.offsets] : null,
+      plannedSlots: e.plannedSlots ?? null,
+    }));
+  },
   /** stations: id (num), name, lon/lat; `near` [lng, lat] sorts them by distance from it, `limit` caps the list */
   stations: ({ near = null, limit = 1e9 } = {}) => {
     const all = window.tw.world.value.save.stations.map((s) => ({ id: s.num, name: s.name, lng: s.lng, lat: s.lat, built: !!s.built, length: s.length ?? null, upgrades: s.upgrades ?? 0 }));
     if (near) { const k = Math.cos((near[1] * Math.PI) / 180); for (const s of all) s.m = Math.hypot((s.lng - near[0]) * k, s.lat - near[1]) * 111320; all.sort((a, b) => a.m - b.m); }
     return all.slice(0, limit);
   },
-  /** lines: number, id, name, stop ids, status, trains needed by level, exact-stop flag and waypoints */
-  lines: () => {
-    const w = window.tw.world.value;
+  /** lines: number, id, name, stop ids, status, trains needed by level, exact-stop flag and waypoints; `detail` adds kind, cars, issue, km */
+  lines: (arg) => {
+    const w = window.tw.world.value, detail = !!arg?.detail;
     return w.save.lines.map((l) => {
       const st = w.lineStats[l.id];
-      return {
+      const row = {
         num: l.num, id: l.id, name: l.name,
         stops: l.stops.map(Number),
         status: st?.status ?? null,
         trains: st?.trainsNeeded ?? null,
         exact: !!st?.exact,
-        vias: (st?.vias ?? []).map((v) => ({ index: v.index, edge: v.edge, slot: v.slot, at: v.at, gap: v.gap })),
+        vias: (st?.vias ?? []).map((v) => ({ n: v.n, edge: v.edge, slot: v.slot, at: v.at, gap: v.gap })),
+      };
+      if (!detail) return row;
+      return {
+        ...row,
+        kind: st?.bus?.ferry ? 'ferry' : st?.bus ? 'bus' : st?.tram ? 'tram' : st?.type ?? null,
+        cars: st?.cars ?? null,
+        issue: st?.issue ?? null,
+        km: st?.km ?? null,
       };
     });
   },
@@ -417,14 +447,15 @@ export const STATE = {
    * counts only when a press there reaches the map, the game's own hit-tests find no station, and what the tool in hand
    * takes there is this piece (and track): its snap for a build tool (which knows its reach and levels: track drawn over
    * an underground piece), the map's pick with Select. The passing point nearest `frac`, within 0.3 of it, is returned
-   * with the `frac` it is at. When none passes: the point at `frac` with `onMap` false and `cover` naming what is there
+   * with its actual fraction and, if moved, the requested fraction, cover and distance along the piece.
+   * When none passes or an exact aim is covered: the point at `frac` with `onMap` false and `cover` naming what is there
    * (lib/actions pans to it). */
   trackPoint: (arg) => {
-    const { edge, slot = null, frac = 0.5 } = arg ?? {};
+    const { edge, slot = null, frac = 0.5, exact = false } = arg ?? {};
     const { slotLines, pointAlong, trackAt, SLOP_PX, trackUnder, tool } = window.tw;
     const tw = window.tw, ov = tw.overlay, m = tw.map, w = tw.world.value, tk = tw.tools, n = tk?.pickNet ?? tw.renderer?.net;
     // (snap sets the tool's alternatives as a pointer move would; a read leaves them as they were)
-    const taken = tool.peek() === 'select' ? (px, py) => trackAt(ov, px, py) : (px, py, [lng, lat]) => {
+    const taken = tool.peek() === 'select' || tool.peek() === 'blueprint' ? (px, py) => trackAt(ov, px, py) : (px, py, [lng, lat]) => {
       const alts = tk.alts;
       try {
         const s = tk.snap(px, py, { lng, lat });
@@ -450,15 +481,18 @@ export const STATE = {
         : null;
       return { edge, slot, frac: f, tracks: e.tracks, lngLat, screen: { x, y, onMap: cover === null, cover } };
     };
-    const f0 = Math.max(0, Math.min(1, frac));
-    for (let k = 0; k <= 15; k++) {
-      for (const f of k ? [f0 - k * 0.02, f0 + k * 0.02] : [f0]) {
+    if (!Number.isFinite(frac) || frac < 0 || frac > 1) throw new Error(`trackPoint: fraction ${frac} outside 0..1`);
+    const requested = aim(frac);
+    if (exact || requested.screen.onMap) return requested;
+    for (let k = 1; k <= 15; k++) {
+      const delta = k * 0.02;
+      for (const f of [frac - delta, frac + delta]) {
         if (f < 0 || f > 1) continue;
         const p = aim(f);
-        if (p.screen.onMap) return p;
+        if (p.screen.onMap) return { ...p, moved: { from: frac, cover: requested.screen.cover }, metres: Math.round(delta * e.lengthM) };
       }
     }
-    return aim(f0);
+    return requested;
   },
   /** T-5151: read-only snap-target lngLat aim hints for nodes and edges (including per-slot coordinates for multi-track
    * bundles, 2-click crossovers, rail waypoints, and splits), on track as drawn (as trackPoint, without its hit-tests). */
@@ -577,29 +611,6 @@ export const STATE = {
       const lines = Array.from(v.lines ?? [], ([id, l]) => [String(id), names.get(String(id)) ?? String(id), r(l.ridersPerDay)]);
       if (byLine) out.byLine = Object.fromEntries(lines.map(([, name, riders]) => [name, riders]));
       if (byId) out.byId = Object.fromEntries(lines.map(([id, name, riders]) => [id, [name, riders]]));
-    }
-    return out;
-  },
-  /** T-5901: per line by name, the panel's riders over the past 24 hours (game/today.ts `today`), demand's riders a day,
-   * and the riders demand's hold turned away at its stops over the day (`arrive` less `board`, every period).
-   * T-5910: demand is read for the kind of day the panel counted (`kinds`: yesterday's and today's at the line, as
-   * `dayNote` works it out), not the day shown in the top bar; null when the 24 hours span two kinds of day */
-  ridersVsDemand: () => {
-    const d = window.twDemand, w = window.tw.world.value;
-    if (!d?.days || !w) return null;
-    const { today, kindIn, lineCountry, lineSeconds } = window.tw;
-    const shown = today.value, days = d.days();
-    const out = {};
-    for (const l of w.save.lines) {
-      const c = lineCountry(l.stops), day = Math.floor(lineSeconds(w.lineStats[l.id]) / 86400);
-      const kinds = [kindIn(c, day - 1), kindIn(c, day)];
-      const dl = kinds[0] === kinds[1] ? days[kinds[1]]?.view?.lines?.get(l.id) : null;
-      let turned = 0;
-      for (let q = 0; q < (dl?.board?.length ?? 0); q++) {
-        const b = dl.board[q], a = dl.arrive?.[q];
-        if (a) for (let k = 0; k < b.length; k++) turned += Math.max(0, a[k] - b[k]);
-      }
-      out[l.name ?? String(l.id)] = { panel: Math.round(shown.get(String(l.id))?.riders ?? 0), demand: dl ? Math.round(dl.ridersPerDay) : null, turned: dl ? Math.round(turned) : null, kinds };
     }
     return out;
   },

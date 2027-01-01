@@ -21,11 +21,11 @@ More of the weekend's long trips go to touristy places, ones with many attractio
 
 **Long holidays.** Spring Festival, Golden Week, Christmas and other long runs of days off empty the cities.
 
-- **Going out.** Just before it starts, trips between cities are {{sim/src/demand/days.rs:RUSH_LONGER|0}} times as many as on a weekday. Most go from the bigger place to the smaller one, up to {{sim/src/demand/intercity/costs.rs:(1+LEAN)/2*100|0}}% of a pair's trips. Touristy places pull harder still, up to {{sim/src/demand/intercity/costs.rs:(1+LEAN_MAX)/2*100|0}}%.
+- **Going out.** Just before it starts, trips between cities are almost twice as many as on a weekday. Most go from the bigger place to the smaller one, up to {{sim/src/demand/intercity/costs.rs:(1+LEAN)/2*100|0}}% of a pair's trips. Touristy places pull harder still, up to {{sim/src/demand/intercity/costs.rs:(1+LEAN_MAX)/2*100|0}}%.
 - **Away.** Local outings are {{sim/src/demand/purpose.rs:OUTING.away*100|0}}% of a Sunday's, since many people have gone. Attractions get {{sim/src/demand/purpose.rs:ATTRACTIONS_ROW.away}} times a Sunday's visits.
 - **Coming back.** At the end of it, the same rush runs the other way.
 
 So a line from a big city out to the country fills one way first, and the other way a few days later.
 
-Exact rule: `docs/demand-timing.md` "Time of day" for the rates, `docs/demand-market.md` "A superholiday's lean and the zone pairs" for the holiday rush, `docs/world.md` "Calendar" for which days. The table has a row for commutes, each everyday trip and trips between cities.
+Exact rule: `docs/demand-rules.md` "Calendar" for the rates, `docs/demand-market.md` "A superholiday's lean and the zone pairs" for the holiday rush, `docs/world.md` "Calendar" for which days. The table has a row for commutes, each everyday trip and trips between cities.
 In the code: **main** `sim/src/demand/days.rs` `day_rate`, `tour_tilt`, `RUSH_LONGER` `sim/src/demand/purpose.rs` `TABLE` `sim/src/demand/intercity/costs.rs` `LEAN`, `LEAN_MAX` `app/src/game/holidays.ts`

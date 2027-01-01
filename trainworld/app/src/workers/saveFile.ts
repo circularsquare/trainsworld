@@ -12,20 +12,24 @@
 //                          T-1146; a line saved with no trains is given them on load)
 //
 // Nothing in it depends on wall time, so saving the same game twice gives the same bytes.
-// Autosaves live in IndexedDB (database "anitabuilder", the track build's "anitabuilder-track" (T-4126), store "saves", one key per slot; the original game keeps key "autosave";
+// Autosaves live in IndexedDB (database per channel, store "saves", one key per slot; the original game keeps key "autosave";
 // beside each slot its demand cache and backups under keys the saves list does not show).
 
+import { HEADWAY_KEYS, type HeadwayKind } from "../game/trainTypes";
 import { MERC_FRAME_KIND } from "../game/frame";
+import { NEW_LINE_CARS } from "../game/trackSpecs";
+import { bestGoals } from "../game/goalRules";
 import { registry } from "../game/registryData";
 import successors from "../game/zone-successors.json";
 import { zoneName } from "../game/zoneNames";
-import { compressGzip, decompressGzip } from "./gzip";
+import { compressGzip, decompressGzip, decompressSaveFront } from "./gzip";
+import { SAVE_MAGIC, saveHeaderLength } from "./saveCodec";
 import { compressGzipParts, decompressGzip as decompressSync, GZIP_DAMAGED } from "./gzipCore";
-import { editOf, slotOrigins } from "./versions";
+import { editOf, isSlotKey, ORIGINAL_SLOT, slotOrigins } from "./versions";
 import type { LineShape } from "../game/lineShape";
-import { isBetaChannel, MAIN_SAVE_DB, MERGED_BETA_DB, otherSaveDbs, saveDb, TRACK_BUILD } from "../game/trackBuild";
+import { isBetaChannel, MAIN_SAVE_DB, MERGED_BETA_DB, otherSaveDbs, saveDb } from "../game/trackBuild";
 
-export const SAVE_MAGIC = "TWG1";
+export { ORIGINAL_SLOT, SAVE_MAGIC };
 export const SAVE_FORMAT = 1;
 /** Older builds require this city in the header even when the world is named. */
 export const LEGACY_SAVE_CITY = "nyc";
@@ -38,9 +42,8 @@ export const SAVE_LEVEL = __TW_SAVE_LEVEL__;
 export const START_CLOCK = 86400 + 7 * 3600;
 /** SPEC 6.4: US$10B to start (T-2271), in US$M; a sandbox's money since the start is the cash minus this (T-728). */
 export const START_CASH = 10000;
-/** T-2271: a new game's lines start at 5 cars a train (Anita: players raise it where crowded); a save
- * keeps its own `newCars`. */
-export const NEW_LINE_CARS = 5;
+/** What a new game's lines start at; a save keeps its own `newCars`. */
+export { NEW_LINE_CARS };
 
 /** One game day's money, US$M (T-028). */
 export interface DayLedger {
@@ -82,9 +85,9 @@ export function addEntry(to: Omit<DayLedger, "day">, e: Omit<DayLedger, "day">, 
 /** T-3543, T-3588: the headways new lines start with, by kind of line: seconds at high, medium and low demand, or
  * (T-3767, set from a line of four or five rows) one per period, morning to night (game/newLine.ts `headwaysIn`) */
 export type Headways = number[];
-export type NewHeadways = { rail?: Headways; tram?: Headways; fast?: Headways; bus?: Headways; ferry?: Headways };
+export type NewHeadways = Partial<Record<HeadwayKind, Headways>>;
 /** The kinds of line a default headway is kept for (T-3703: bus and ferry too) */
-export const NEW_HEADWAY_KINDS = ["rail", "tram", "fast", "bus", "ferry"] as const;
+export const NEW_HEADWAY_KINDS = Object.values(HEADWAY_KEYS);
 export const isHeadways = (v: unknown): v is Headways => Array.isArray(v) && (v.length === 3 || v.length === 5) && v.every((s) => typeof s === "number" && Number.isFinite(s) && s >= 0);
 /** A header's `newHeadway` read back: the kinds it holds well-formed, none from anything else. */
 export function cleanNewHeadways(v: unknown): NewHeadways {
@@ -96,9 +99,32 @@ export function cleanNewHeadways(v: unknown): NewHeadways {
   return out;
 }
 
+export const MAX_DRAWING_POINTS = 50_000;
+export const drawingPoints = (line: number[]) => (line.length - 1) / 2;
+
+export function cleanDrawings(raw: unknown): number[][] {
+  const lines: number[][] = [];
+  if (!Array.isArray(raw)) return lines;
+  let left = MAX_DRAWING_POINTS;
+  for (const line of raw) {
+    if (left < 2) break;
+    if (!Array.isArray(line) || line.length < 5 || line.length % 2 !== 1 || drawingPoints(line) > left ||
+        !line.every(Number.isSafeInteger) || line[0] < 0 || line[0] > 0xffffff) continue;
+    lines.push(line);
+    left -= drawingPoints(line);
+  }
+  return lines;
+}
+
+// A new slot must be reloadable as soon as autosave would keep it.
+export function hasGameContent(drawings: number[][], hasNetwork: () => boolean) {
+  return drawings.length > 0 || hasNetwork();
+}
+
 /** Owned counts in money.rs FLEET_ROWS order. Absent fields mean zero. */
 export const FLEET_FIELDS = [
   "fleet", "fleetFast", "fleetBus", "fleetFerry", "fleetTram", "fleetFerrySmall", "fleetFerryLarge", "fleetBusArt", "fleetMonorail",
+  "fleetRubber", "fleetCable", "fleetMaglev",
 ] as const;
 type FleetField = typeof FLEET_FIELDS[number];
 
@@ -109,6 +135,8 @@ export function fleetFields<T>(value: T): Record<FleetField, T> {
 export interface SaveHeader extends Partial<Record<FleetField, number>> {
   game: "anitabuilder";
   format: number;
+  /** In saves made on the 0.6 preview page and in no other. Known, so that they open; nothing reads it. */
+  rules?: "next";
   city: string;
   /** The shared world (registry.json `world`); absent in legacy NYC saves. */
   region?: string;
@@ -123,7 +151,7 @@ export interface SaveHeader extends Partial<Record<FleetField, number>> {
   loanPay?: number;
   loanDays?: number;
   /** fare curve (game/fareCurve.ts): its first stretch as a base and rate, and its nodes (none in a save from before T-883) */
-  fares: { base: number; perKm: number; nodes?: [number, number][]; scales?: Record<string, number>; byCity?: boolean; cityScales?: Record<string, number>; baseline?: string; basis?: "usd"; income?: number; hsr?: number; ferry?: number; ferrySmall?: number; ferryLarge?: number; bus?: number; brt?: number; transfer?: number; ref?: string; lines?: Record<string, number>; zones?: { id: number; name: string; prices: number[]; off?: boolean }[]; zoneNext?: number };
+  fares: { base: number; perKm: number; nodes?: [number, number][]; scales?: Record<string, number>; byCity?: boolean; cityScales?: Record<string, number>; baseline?: string; basis?: "usd"; income?: number; hsr?: number; maglev?: number; ferry?: number; ferrySmall?: number; ferryLarge?: number; bus?: number; brt?: number; transfer?: number; perStop?: number; ref?: string; lines?: Record<string, number>; zones?: { id: number; name: string; prices: number[]; off?: boolean }[]; zoneNext?: number };
   /** recent days, oldest first (today last) */
   ledger: DayLedger[];
   /** recent hours, oldest first (T-447; absent in older saves) */
@@ -133,6 +161,8 @@ export interface SaveHeader extends Partial<Record<FleetField, number>> {
   /** T-2787: each line's recent days of money, by line id: [day, fares, running cost] flattened, US$M,
    * oldest first (the last month); absent in older saves, which start with no history */
   lineDays?: Record<string, number[]>;
+  /** Dense line ids for load_changes. An empty list means no lines ran. */
+  running?: number[];
   /** T-685: each region's star, the game second it was earned; absent in older saves */
   stars?: Record<string, number>;
   /** T-1437: each region's higher goals by share (%), the game second each was reached; absent in older saves */
@@ -150,6 +180,9 @@ export interface SaveHeader extends Partial<Record<FleetField, number>> {
   hidden?: string[];
   /** T-3409: the zones the schematic is of; absent for the whole network (older saves too); `[NO_CITIES]` for none (T-3886) */
   schematic?: string[];
+  /** Display only. Keep codes from newer builds even when this one cannot show them. */
+  currency?: string;
+  drawings?: number[][];
   /** T-728: absent in older saves, read as "normal" */
   mode?: GameMode;
   /** T-728: the zone the game started in; absent for a start on the world map and in older saves */
@@ -182,6 +215,7 @@ export interface SaveHeader extends Partial<Record<FleetField, number>> {
   /** T-2124: the achievement steps earned, by key (game/achievements.ts); absent in older saves,
    * which work theirs out quietly on load */
   achievements?: Record<string, Achieved>;
+  bought?: string[];
   /** T-2395: where the game opens, a zone id or `WORLD_HOME`; absent: as `startOpenFit` picks */
   home?: string;
   /** T-3115: the Community share this game is a copy of (game/sharedSave.ts); legacy, migrated to `lineage` on load */
@@ -192,13 +226,18 @@ export interface SaveHeader extends Partial<Record<FleetField, number>> {
    * seen, never removed; a modded game's figures never reach the leaderboards. Absent for the published game's */
   modded?: string[];
   /** T-4617: a sandbox's border multipliers the player set, by country pair ("DE|FR", alphabetical ISO 3166 codes), each
-   * the long-trip factor chosen, 0 to 1 (`savedBorders`); absent for none, and never read outside a sandbox */
+   * the long-trip factor chosen, 0 to `BORDER_TOP` (`savedBorders`); absent for none, and never read outside a sandbox */
   borders?: Record<string, number>;
   /** T-7505: the zones the player made inactive (game/inactiveCities.ts); absent for none, so a build that would run them
    * refuses only a save that has some */
   inactive?: string[];
   /** T-5258: whether the legacy station redraw modal has already been offered for this save */
   legacyAsked?: true;
+  /** T-8405: buses keep to the other side than trains (game/runningSide.ts `busesOppositeOf`), set once in a game begun
+   * from a real network and true after a switch of side too; absent in every other game: the same side */
+  busesOpposite?: boolean;
+  /** T-7985: whether the v0.6 train-type notice/offer has already been handled for this save */
+  typesAsked?: true;
 }
 
 /** T-3413: one Community share a save was copied from (notes/T-3413.md). */
@@ -344,11 +383,12 @@ export function appendLineageHop(base: SaveLineage | undefined, hop: LineageHop)
 
 /** T-4617: a border pair as `SaveHeader.borders` keys it: two different codes, in order */
 export const isBorderPair = (k: string): boolean => /^[A-Z]{2}\|[A-Z]{2}$/.test(k) && k.slice(0, 2) < k.slice(3);
-/** T-4617: the well-formed pairs of a header's `borders` (a pair and a finite value 0 to 1) */
+export const BORDER_TOP = 100;
+export const isBorderValue = (x: unknown): x is number => typeof x === "number" && Number.isFinite(x) && x >= 0 && x <= BORDER_TOP;
 export function savedBorders(v: unknown): Record<string, number> {
   const out: Record<string, number> = {};
   if (typeof v !== "object" || v === null || Array.isArray(v)) return out;
-  for (const [k, x] of Object.entries(v)) if (isBorderPair(k) && typeof x === "number" && x >= 0 && x <= 1) out[k] = x;
+  for (const [k, x] of Object.entries(v)) if (isBorderPair(k) && isBorderValue(x)) out[k] = x;
   return out;
 }
 
@@ -367,8 +407,9 @@ export interface GuideSave { done: number; hidden?: true; closed?: true; card?: 
 
 /** T-1826: every header field this build reads, so a field added to `SaveHeader` must be listed. */
 const HEADER_FIELDS: Record<keyof SaveHeader, true> = {
-  game: true, format: true, city: true, region: true, cities: true, clock: true, cash: true, loan: true, loanPay: true, loanDays: true, ...fleetFields(true as const), fares: true, ledger: true, hours: true, regions: true, lineDays: true, stars: true, goals: true, notes: true, shapes: true, madeSymbols: true, hidden: true, schematic: true, mode: true, start: true,
-  dayShift: true, opened: true, demandFine: true, demandBuilt: true, demandCosts: true, newCars: true, newHeadway: true, newWeekendShare: true, level: true, release: true, guide: true, achievements: true, home: true, copy: true, lineage: true, modded: true, borders: true, inactive: true, legacyAsked: true,
+  drawings: true,
+  game: true, format: true, rules: true, city: true, region: true, cities: true, clock: true, cash: true, loan: true, loanPay: true, loanDays: true, ...fleetFields(true as const), fares: true, ledger: true, hours: true, regions: true, lineDays: true, running: true, stars: true, goals: true, notes: true, shapes: true, madeSymbols: true, hidden: true, schematic: true, currency: true, mode: true, start: true,
+  dayShift: true, opened: true, demandFine: true, demandBuilt: true, demandCosts: true, newCars: true, newHeadway: true, newWeekendShare: true, level: true, release: true, guide: true, achievements: true, bought: true, home: true, copy: true, lineage: true, modded: true, borders: true, inactive: true, legacyAsked: true, typesAsked: true, busesOpposite: true,
 };
 /** T-3115: the header fields, for checking a stranger's save (game/sharedSave.ts) */
 export const SAVE_HEADER_FIELDS: ReadonlySet<string> = new Set(Object.keys(HEADER_FIELDS));
@@ -386,9 +427,26 @@ export function headerUnread(h: SaveHeader, level = SAVE_LEVEL): boolean {
 export type GameMode = "normal" | "sandbox";
 
 /** How a new game starts (T-728): its mode, its start zone (none for the world map), and for a
- * sandbox the start zone's real network as save bytes (T-731). */
-/** `rightHand` (T-3297): the running side picked, false for trains, trams and buses keeping left; absent: right */
-export interface NewGameSpec { mode: GameMode; start?: string; real?: ArrayBuffer; rightHand?: boolean }
+ * sandbox the real networks it opens with (T-731), the start zone's first. */
+/** `rightHand` defaults to true for empty starts. Real networks carry their side in the save. */
+export interface NewGameSpec { mode: GameMode; start?: string; real?: RealPart[]; realId?: string; realName?: string; rightHand?: boolean; mod?: import("../game/modSettings").ModSettings }
+
+/** One real network: its save's bytes, its names in the player's language where it has any, and the stations left out
+ * (Mercator x and y in turn, whole millimetres, as `packs/real/<id>.regions.json` lists them). */
+export interface RealPart { id: string; save: ArrayBuffer; names?: RealNames; drop?: number[] }
+
+export function newGameHeader(spec?: NewGameSpec) {
+  return {
+    mode: spec?.mode ?? "normal", start: spec?.start, opened: spec?.start ? [spec.start] : [],
+    demandFine: undefined, demandBuilt: undefined, demandCosts: undefined,
+    newHeadway: spec?.mod?.newHeadway, modded: spec?.mod ? [spec.mod.name] : undefined,
+  } satisfies Partial<SaveHeader>;
+}
+
+export interface RealNames {
+  stations: [old: string, xMm: number, yMm: number, name: string][];
+  lines: [id: number, old: string, name: string, bullet: string][];
+}
 
 /**
  * Whether this build can open the save: it names the registry's world (or none, as legacy NYC
@@ -525,21 +583,12 @@ export async function encodeSave(h: SaveHeader, track: Uint8Array): Promise<Uint
   return compressGzip(raw);
 }
 
-/** T-3869: a buffer the save asks for, refused as a browser short of memory refuses one; checks only
- * (`refuseSaveBuffers`), null otherwise */
-let refuse: ((bytes: number) => boolean) | null = null;
-export function refuseSaveBuffers(f: ((bytes: number) => boolean) | null) { refuse = f; }
-/** V8's own words for a buffer it could not get */
-export const NO_BUFFER = "Array buffer allocation failed"; // i18n-ignore: an engine's error text
-function room(n: number) { if (refuse?.(n)) throw new RangeError(NO_BUFFER); }
-
 /** T-3869: the compressed file in parts of at most GZ_PART bytes, the same bytes `encodeSave` gives joined, without
  * the file or the bytes it packs ever held whole: the header is written out a piece at a time (`savePieces`). Worker
  * only (it compresses on the thread that calls it). */
 export function encodeSaveParts(h: SaveHeader, track: Uint8Array): Uint8Array<ArrayBuffer>[] {
-  room(track.length);
   const json = JSON.stringify(h);
-  return compressGzipParts(() => savePieces(json, track), room);
+  return compressGzipParts(() => savePieces(json, track));
 }
 
 /** The file's bytes before compression, in pieces: the magic and the header's length, the header (UTF-8, at most
@@ -582,7 +631,6 @@ function utf8Length(s: string): number {
 export function joinParts(parts: Uint8Array[]): Uint8Array<ArrayBuffer> {
   let n = 0;
   for (const p of parts) n += p.length;
-  room(n);
   const out = new Uint8Array(n);
   n = 0;
   for (const p of parts) { out.set(p, n); n += p.length; }
@@ -621,9 +669,13 @@ export async function decodeSave(file: Uint8Array): Promise<{ header: SaveHeader
   return decodeRaw(raw);
 }
 
+export async function decodeSaveHeader(file: Uint8Array): Promise<SaveHeader> {
+  return decodeRaw(await decompressSaveFront(file)).header;
+}
+
 function decodeRaw(raw: Uint8Array) {
-  if (raw.length < 8 || new TextDecoder().decode(raw.subarray(0, 4)) !== SAVE_MAGIC) throw new Error(NOT_SAVE);
-  const n = new DataView(raw.buffer, raw.byteOffset).getUint32(4, true);
+  const n = saveHeaderLength(raw);
+  if (n === null) throw new Error(NOT_SAVE);
   if (8 + n > raw.length) throw new Error(SAVE_DAMAGED);
   let header: SaveHeader;
   try {
@@ -679,6 +731,7 @@ const STORE = "saves";
 /** What the saves list shows of a slot without opening it (T-241), made by the clock worker each
  * time it writes the slot. Absent in slots written before T-241 until they are next saved. */
 export interface SlotSummary {
+  earned?: { steps: string[]; goals: Record<string, number> };
   /** a small picture of the network's track and lines in their colours: a PNG data URL, 480 x 320
    * px (drawn at half that size; 384 x 256 before T-894); absent for an empty network */
   thumb?: string;
@@ -768,7 +821,6 @@ export interface SyncRecord {
    * `settleSlot`), so it stays on its game's card; a record that reads has its own */
   origin?: string;
 }
-export const ORIGINAL_SLOT = "autosave";
 export const ORIGINAL_NAME = "Original game"; // i18n-ignore: a slot's saved name
 export function slotName(key: string, save?: StoredSave | null): string { return save?.name || (key === ORIGINAL_SLOT ? ORIGINAL_NAME : "Saved game"); } // i18n-ignore: a slot's saved name
 
@@ -848,11 +900,6 @@ export class StorageReadError extends Error {
 }
 /** waits before each try after the first (T-2703) */
 const READ_BACKOFF_MS = [100, 400, 1600];
-/** reads to fail on purpose, for checks: slot reads (T-2703, `?debug=1&readFails=N`) and slot lists
- * (T-2705, `?debug=1&listFails=N`) */
-const forced = { read: 0, list: 0 };
-export function failReads(n: number) { forced.read = Math.max(0, Math.floor(n)); }
-export function failLists(n: number) { forced.list = Math.max(0, Math.floor(n)); }
 
 /** Storage this page may not use at all (cookies blocked, no IndexedDB): nothing was ever saved here,
  * and every write fails the same way. */
@@ -862,10 +909,9 @@ export function storageBlocked(err: unknown): boolean {
 
 /** T-2703: `read` tried again on a connection opened afresh after each error, the error thrown as a
  * StorageReadError when it persists; a blocked storage's error is thrown at once, as it is. */
-async function retried<T>(what: string, kind: keyof typeof forced, read: () => Promise<T>): Promise<T> {
+async function retried<T>(what: string, read: () => Promise<T>): Promise<T> {
   for (let tries = 0; ; tries++) {
     try {
-      if (forced[kind] > 0) { forced[kind]--; throw new DOMException("forced by ?debug=1", "UnknownError"); } // i18n-ignore
       return await read();
     } catch (err) {
       if (storageBlocked(err)) throw err;
@@ -883,7 +929,7 @@ async function retried<T>(what: string, kind: keyof typeof forced, read: () => P
  * A read that keeps failing throws a StorageReadError (T-2703). */
 export async function readStored(key: string): Promise<StoredSave | null> {
   try {
-    return await retried(`slot ${key}`, "read", async () => ((await req((await store("readonly")).get(key))) as StoredSave | undefined) ?? null);
+    return await retried(`slot ${key}`, async () => ((await req((await store("readonly")).get(key))) as StoredSave | undefined) ?? null);
   } catch (err) {
     if (storageBlocked(err)) return null;
     throw err;
@@ -916,7 +962,6 @@ async function together<T>(s: IDBObjectStore, f: (s: IDBObjectStore) => Promise<
 }
 
 const stringKeys = async (s: IDBObjectStore) => (await req(s.getAllKeys())).filter((k): k is string => typeof k === "string");
-const isSlotKey = (k: string) => k === ORIGINAL_SLOT || k.startsWith("slot-");
 const isTripResult = (k: string) => k.startsWith(DEMAND_PREFIX) || k.startsWith(AHEAD_PREFIX);
 /** The records among `keys` kept beside slot `slot`: they come and go with it. */
 const besideSlot = (slot: string, keys: string[]) => keys.filter((k) => [SYNC_PREFIX, AHEAD_PREFIX, OLD_FRAME_PREFIX].some((p) => k === p + slot)
@@ -951,48 +996,6 @@ async function readApart<T>(key: string, from?: IDBDatabase): Promise<T | undefi
       if (tries) return UNREADABLE;
     }
   }
-}
-
-/** T-4126: the track build's first list copies in, once, the games the main build's database holds in the track model
- * (network bytes "TWT7"): those saved on 8800 while it ran the track branch, which the main build does not open. Each
- * gets a new key here; the main database is only read, so its copy stays as it is. The number copied. */
-let trackCopy: Promise<number | void> | null = null;
-const TRACK_COPIED = "track-copied";
-export async function copyTrackGames(): Promise<number> {
-  const copy = async (): Promise<number> => {
-    if (await req((await store("readonly")).get(TRACK_COPIED))) return 0;
-    const main = await new Promise<IDBDatabase | null>((res) => {
-      const r = indexedDB.open(MAIN_SAVE_DB);
-      r.onupgradeneeded = () => r.transaction?.abort(); // no main database: none is made
-      r.onsuccess = () => res(r.result);
-      r.onerror = () => res(null);
-    });
-    const found: StoredSave[] = [];
-    if (main) {
-      try {
-        if (main.objectStoreNames.contains(STORE)) {
-          const s = main.transaction(STORE, "readonly").objectStore(STORE);
-          const keys = (await stringKeys(s)).filter(isSlotKey);
-          const saves = await Promise.all(keys.map((k) => req<StoredSave | undefined>(s.get(k))));
-          for (const v of saves) {
-            if (!v?.bytes) continue;
-            try {
-              const { track } = await decodeSave(v.bytes);
-              if (new TextDecoder().decode(track.subarray(0, 4)) === "TWT7") found.push(v);
-            } catch { /* not one this build reads either */ }
-          }
-        }
-      } finally { main.close(); }
-    }
-    const s = await store("readwrite");
-    const done = committed(s.transaction);
-    for (const v of found) s.put(v, "slot-" + crypto.randomUUID());
-    s.put(Date.now(), TRACK_COPIED);
-    await done;
-    return found.length;
-  };
-  // one copier at a time across this build's tabs and threads, so a game is never copied twice
-  return navigator.locks ? navigator.locks.request(`${saveDb()}-copy`, copy) : copy();
 }
 
 /** Open an IndexedDB only if it already exists (never create an empty DB as a side effect). */
@@ -1061,26 +1064,6 @@ export async function writeClonedSlot(name: string, stored: StoredSave, acct?: s
   const sync = acct ? { id: newGameId(), acct, rev: 0, syncedAt: 0 } : undefined;
   await withRoom(() => writeSlot(key, copy, undefined, undefined, { sync }));
   return key;
-}
-
-/** T-5215: on explicit sign-out-and-remove, remove this account's synced slots from the other channels' DBs too (leaving
- * local-only, unsynced, or open-in-another-tab slots untouched). */
-export async function removeOtherAccountSlots(acct: string): Promise<void> {
-  for (const db of otherSaveDbs()) await inOtherDb(db, undefined, async (other) => {
-    for (const key of (await stringKeys(storeOf(other, "readonly"))).filter(isSlotKey)) {
-      const mine = async () => { const rec = await readApartFrom<SyncRecord>(other, SYNC_PREFIX + key); return rec?.acct === acct && !rec.local ? rec : null; };
-      if (!await mine()) continue;
-      const run = async () => {
-        const stored = await readApartFrom<StoredSave>(other, key), rec = await mine();
-        if (!stored || !rec || (stored.at !== rec.syncedAt && !rec.gaveWay)) return;
-        await together(storeOf(other, "readwrite"), (s) => dropSlot(s, key));
-      };
-      await (navigator.locks
-        ? navigator.locks.request(`${db}-save-${key}`, { ifAvailable: true }, (lock) => (lock ? run() : undefined))
-        : run()).catch(() => {});
-    }
-  }).catch(() => { /* best-effort */ });
-  otherSlots = null;
 }
 
 // ---------------------------------------------------------------- T-7482: the released beta's saves
@@ -1224,8 +1207,7 @@ const untried = ({ error: _, refused: __, ...rec }: SyncRecord): SyncRecord => r
  * StorageReadError when the reads keep failing (T-2705). */
 export async function listSlots(): Promise<SaveSlot[]> {
   await betaSavesMoved();
-  if (TRACK_BUILD) await (trackCopy ??= copyTrackGames().catch((err) => { console.error("T-4126: the track games were not copied:", err); })); // i18n-ignore: console text
-  const [keys, saves, syncs] = await retried("the slot list", "list", async () => { // i18n-ignore: console text
+  const [keys, saves, syncs] = await retried("the slot list", async () => { // i18n-ignore: console text
     const keys = (await stringKeys(await store("readonly"))).filter(isSlotKey);
     const saves = await Promise.all(keys.map((k) => readApart<StoredSave>(k)));
     const syncs = await Promise.all(keys.map(async (k) => { const v = await readApart<SyncRecord>(SYNC_PREFIX + k); return v === UNREADABLE ? undefined : v; }));
@@ -1242,9 +1224,45 @@ export async function listSlots(): Promise<SaveSlot[]> {
   }).sort((a, b) => b.at - a.at);
 }
 
+export function earnedOf(h: Pick<SaveHeader, "mode" | "copy" | "lineage" | "modded" | "achievements" | "stars" | "goals">): NonNullable<SlotSummary["earned"]> {
+  if (h.mode === "sandbox" || h.copy || h.lineage?.hops?.length || h.modded?.length) return { steps: [], goals: {} };
+  return { steps: Object.keys(h.achievements ?? {}), goals: bestGoals(h.stars, h.goals) };
+}
+
+export function needsEarned(slot: SaveSlot) {
+  return !slot.earned && !slot.damaged && !slot.unreadable;
+}
+
+const failedEarned = new Set<string>();
+export async function fillEarned(): Promise<boolean> {
+  let changed = false;
+  for (const slot of await listSlots()) {
+    if (!needsEarned(slot)) continue;
+    const { key, at } = slot;
+    const version = `${key}@${at}`;
+    if (failedEarned.has(version)) continue;
+    try {
+      const stored = await readStored(key);
+      if (!stored || stored.at !== at || stored.earned || stored.damaged) continue;
+      const summary = earnedOf(currentZones(await decodeSaveHeader(stored.bytes)));
+      // A rename, deletion or save in another tab can land while the bytes are unpacked.
+      const wrote = await together(await store("readwrite"), async s => {
+        const old = await req<StoredSave | undefined>(s.get(key));
+        if (!old || old.at !== at || old.earned || old.damaged) return false;
+        await req(s.put({ ...old, earned: summary }, key));
+        return true;
+      });
+      if (wrote) changed = true;
+    } catch {
+      failedEarned.add(version);
+    }
+  }
+  return changed;
+}
+
 /** A stored record's card, without its bytes. */
 function slotOf(key: string, s: StoredSave, cloud: SyncRecord | undefined): SaveSlot {
-  return { key, name: slotName(key, s), at: s.at, day: s.day, thumb: s.thumb, panels: s.panels, shade: s.shade, cities: s.cities, lines: s.lines, stations: s.stations, cash: s.cash, mode: s.mode, ...(s.copy ? { copy: true } : {}), ...(s.copyBy ? { copyBy: s.copyBy } : {}), ...(s.copyTitle ? { copyTitle: s.copyTitle } : {}), ...(s.origBy ? { origBy: s.origBy } : {}), ...(s.damaged ? { damaged: true } : {}), cloud, origin: s.origin, edit: s.edit, release: s.release };
+  return { key, name: slotName(key, s), at: s.at, day: s.day, earned: s.earned, thumb: s.thumb, panels: s.panels, shade: s.shade, cities: s.cities, lines: s.lines, stations: s.stations, cash: s.cash, mode: s.mode, ...(s.copy ? { copy: true } : {}), ...(s.copyBy ? { copyBy: s.copyBy } : {}), ...(s.copyTitle ? { copyTitle: s.copyTitle } : {}), ...(s.origBy ? { origBy: s.origBy } : {}), ...(s.damaged ? { damaged: true } : {}), cloud, origin: s.origin, edit: s.edit, release: s.release };
 }
 
 /** T-3611: a write refused because another tab saved the slot since this one last read it. */
@@ -1465,11 +1483,11 @@ export function nextGameName(slots: { name: string }[]): string {
   return `Game ${n}`; // i18n-ignore: a slot's saved name
 }
 
-/** A new game's slot name (T-728): its start city, or "World" for a map start, then " sandbox" for
+/** A new game's slot name (T-728): its real network or start city, or "World" for a map start, then " sandbox" for
  * a sandbox, then " 2", " 3" and on if a slot already has the name. */
 export function newGameName(slots: { name: string }[], spec: NewGameSpec): string {
   const start = registry.cities.find((c) => c.id === spec.start);
-  const base = (start ? zoneName(start.id, start.name) : "World") + (spec.mode === "sandbox" ? " sandbox" : ""); // i18n-ignore: a slot's saved name
+  const base = (spec.realName ?? (start ? zoneName(start.id, start.name) : "World")) + (spec.mode === "sandbox" ? " sandbox" : ""); // i18n-ignore: a slot's saved name
   const names = new Set(slots.map((s) => s.name));
   let name = base;
   for (let n = 2; names.has(name); n++) name = `${base} ${n}`;

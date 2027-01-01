@@ -3,14 +3,15 @@
 // T-4400). A view setting only: hidden lines still run, hidden track still carries them. What is hidden is not
 // drawn and is skipped by picks, snaps and the select tool (T-3560); a ramp fades out toward a hidden level.
 
-import { isTram } from "../game/trackKinds";
-import { LEVEL_MAX, type Level } from "../game/types";
+import { kindsOn, trackAt, trackMode } from "../game/trackKinds";
+import { trackBuilt } from "../game/trackShare";
+import { LEVEL_MAX, type Level, type TrackEdge } from "../game/types";
 import { levelOfCode } from "./levelCode";
 import type { TransitMode } from "../game/transitModes";
-import { BUSWAY_LOOK, F_HSR, F_LOOK, F_TRAM } from "./networkTypes";
+import { BUSWAY_LOOK, F_HSR, F_LOOK, F_MONORAIL, F_RUBBER, F_MAGLEV, F_CABLE, F_TRAM } from "./networkTypes";
 
 /** T-4400: a kind of line and track's bit in `hidden.modes`. */
-export const MODE_BIT: Readonly<Record<TransitMode, number>> = { train: 1, hsr: 2, tram: 4, bus: 8, ferry: 16 };
+export const MODE_BIT: Readonly<Record<TransitMode, number>> = { train: 1, hsr: 2, tram: 4, bus: 8, ferry: 16, monorail: 32, rubberTyred: 64, maglev: 128, cable: 256 };
 
 /** Line numbers not drawn, the levels not drawn as bits (`1 << (level + LEVEL_MAX)`), the kinds
  * of line and track not drawn (`MODE_BIT`), and by id a station's and a node's level and kinds (`MODE_BIT`: a
@@ -85,13 +86,17 @@ export const lineModesOff = (modes = hidden.modes, levels = hidden.levels) => mo
 
 /** T-4400: whether every kind in `bits`(`MODE_BIT`) is hidden; false for none known. */
 export const modesHidden = (bits: number) => bits !== 0 && (bits & ~hidden.modes) === 0;
-/** A track stroke's kind (its network.ts flags) as its `MODE_BIT`: a busway is the buses' */
-export const strokeMode = (flags: number) => {
-  const look = flags & F_LOOK;
-  return look === BUSWAY_LOOK ? MODE_BIT.bus : look === F_TRAM ? MODE_BIT.tram : look === F_HSR ? MODE_BIT.hsr : MODE_BIT.train;
-};
-/** A track edge's kind as its `MODE_BIT` (`TrackEdge.kind` 4 a busway, 2 and 3 tram track) */
-export const edgeMode = (e: { hsr?: boolean; kind?: number }) => (e.kind === 4 ? MODE_BIT.bus : isTram(e) ? MODE_BIT.tram : e.hsr ? MODE_BIT.hsr : MODE_BIT.train);
+/** The kind each stroke look (`F_LOOK` bits of its network.ts flags) is drawn for, a busway being the buses'; any
+ * other is a train's */
+const LOOK_MODES: Readonly<Record<number, TransitMode>> = { [F_HSR]: "hsr", [F_TRAM]: "tram", [BUSWAY_LOOK]: "bus", [F_MONORAIL]: "monorail", [F_RUBBER]: "rubberTyred", [F_MAGLEV]: "maglev", [F_CABLE]: "cable" };
+/** A track stroke's kind as its `MODE_BIT` */
+export const strokeMode = (flags: number) => MODE_BIT[LOOK_MODES[flags & F_LOOK] ?? "train"];
+/** `strokeMode` in the shaders, of the int named `look` (`flags & F_LOOK`) */
+export const strokeModeGlsl = (look: string) =>
+  `(${Object.entries(LOOK_MODES).map(([bits, m]) => `${look} == ${bits} ? ${MODE_BIT[m]} : `).join("")}${MODE_BIT.train})`;
+type ModeEdge = { hsr?: boolean; kind?: number; ordinary?: number; tracks: number };
+/** A track edge's kinds as `MODE_BIT` bits: both of a piece with ordinary and high-speed track */
+export const edgeMode = (e: ModeEdge) => kindsOn(e).reduce((m, t) => m | MODE_BIT[trackMode(t)], 0);
 
 /** Whether station `id` is hidden: blueprint hidden, on a hidden level, or every kind of line and track at it hidden. */
 export function stationOff(id: string, built?: boolean): boolean {
@@ -106,8 +111,9 @@ export function nodeOff(id: number, builtPorts?: number): boolean {
   return !!hidden.modes && modesHidden(hidden.nodeModes(id));
 }
 /** Whether track edge `e` is hidden: blueprint hidden, wholly on hidden levels, or of a hidden kind. */
-export const edgeOff = (e: { hsr?: boolean; kind?: number; levelMin: number; levelMax: number; built?: boolean }) =>
-  (hidden.blueprints && e.built === false) || (!!hidden.levels && levelHidden(e.levelMin) && levelHidden(e.levelMax)) || (hidden.modes & edgeMode(e)) !== 0;
+export const edgeOff = (e: ModeEdge & { levelMin: number; levelMax: number; built?: boolean }) =>
+  (hidden.blueprints && e.built === false) || (!!hidden.levels && levelHidden(e.levelMin) && levelHidden(e.levelMax)) || modesHidden(edgeMode(e));
+export const slotHidden = (e: TrackEdge, slot: number) => (hidden.blueprints && !trackBuilt(e, slot)) || modesHidden(MODE_BIT[trackMode(trackAt(e, slot))]);
 /** Whether a Park and Ride lot (named for station `stationId`) is hidden. */
 export const lotOff = (stationId: string, built?: boolean): boolean => stationOff(stationId, built);
 

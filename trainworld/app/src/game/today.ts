@@ -12,11 +12,12 @@ import { useEffect } from "preact/hooks";
 import { clock, lineSeconds } from "./clock";
 import { stationsById, world } from "./world";
 import { queryClock } from "../workers/clockClient";
-import { accountVersion, type CrowdedStretch } from "./boarding";
+import { accountVersion, CABIN_FULL_SHARE, type CrowdedStretch } from "./boarding";
 import { demandView, type DemandView } from "./demand";
 import { linesCalculating, linesPending, type PendingKind } from "./lineFigures";
 import { sameNumbers } from "../same";
-import { lineRunningADay } from "./profitEstimate";
+import { lineRunningADay, lineWearADay } from "./profitEstimate";
+import { lineUpkeepFactor } from "./regionMoney";
 import { clockTime } from "./format";
 import { hourSpan, hourText, PERIODS } from "./periods";
 import { CROWD_STOPS, crowdColour, crowdRgb } from "./palette";
@@ -38,6 +39,8 @@ export interface LineToday {
   fares: number;
   /** T-2475: fares a whole day of the line's local day now takes, US$: the expected profit's */
   dayFares: number;
+  /** what its riders add to the upkeep over that day, US$ (`LineMoney.use`) */
+  dayUse: number;
   /** trains that left full, out of `trains` that ran (T-481), riders left behind */
   fullTrains: number;
   trains: number;
@@ -141,11 +144,11 @@ export function periodLoad(v: ArrayLike<number>, p: number, stops: number): numb
  * peak, a bar of the stretches between their stations, and each period's load where the level has
  * several. T-2661: `flip` (`lineReversed`) draws the bar last stretch first, so it reads west to east.
  * Null when the level runs no trains. */
-export function crowdLevel(v: ArrayLike<number>, d: Demand, stops: number, flip = false, ends?: readonly [string, string], vehicle: Vehicle = "train"): { fill: string; peak: number; tip: string } | null {
-  return crowdIn(v, PERIODS.flatMap((p, i) => (p.demand === d ? [i] : [])), stops, flip, ends, vehicle);
+export function crowdLevel(v: ArrayLike<number>, d: Demand, stops: number, vehicle: Vehicle, flip = false, ends?: readonly [string, string]): { fill: string; peak: number; tip: string } | null {
+  return crowdIn(v, PERIODS.flatMap((p, i) => (p.demand === d ? [i] : [])), stops, vehicle, flip, ends);
 }
 /** T-3542: `crowdLevel` over periods `periods` (a row's, indices into `PERIODS`). */
-export function crowdIn(v: ArrayLike<number>, periods: readonly number[], stops: number, flip = false, ends?: readonly [string, string], vehicle: Vehicle = "train"): { fill: string; peak: number; tip: string } | null {
+export function crowdIn(v: ArrayLike<number>, periods: readonly number[], stops: number, vehicle: Vehicle, flip = false, ends?: readonly [string, string]): { fill: string; peak: number; tip: string } | null {
   const at = peaksAt(v, stops), s = stops - 1;
   if (at < 0) return null;
   let trains = 0, peak = 0;
@@ -164,7 +167,8 @@ export function crowdIn(v: ArrayLike<number>, periods: readonly number[], stops:
     lines.push(t("today.periodLoad", { span: hourSpan(p.from, p.to), load: loadText(most) }));
   }
   if (!(trains > 0)) return null;
-  const over = per.filter((x) => x >= CROWD_GRADES[0]).length;
+  const crowdedFrom = vehicle === "cabin" ? CABIN_FULL_SHARE : CROWD_GRADES[0];
+  const over = per.filter((x) => x >= crowdedFrom).length;
   // T-2263: the tutorial warns where only a short stretch is full
   const short = guideVerbose.value && over > 0 && over * 2 <= s;
   const tip = `${t("today.peak", { load: loadText(peak) })}\n${tipStrip((flip ? per.slice().reverse() : per).map(crowdColour), true)}`
@@ -179,9 +183,9 @@ ${flip ? tipEnds(ends[1], ends[0]) : tipEnds(ends[0], ends[1])}` : "")
 /** T-5406: a schedule row's dot. A row that runs vehicles (`runs`) always has one: its crowding (`crowdIn`) once the
  * line's figures `v` count departures in its periods, else "waiting" (grey in the same place) while figures are still
  * to come (`coming`); a row that runs none has none. `v`: null while the line has no figures. */
-export function rowDot(runs: boolean, coming: boolean, v: ArrayLike<number> | null, periods: readonly number[], stops: number, flip = false, ends?: readonly [string, string], vehicle: Vehicle = "train"): { fill: string; peak: number; tip: string } | "waiting" | null {
+export function rowDot(runs: boolean, coming: boolean, v: ArrayLike<number> | null, periods: readonly number[], stops: number, vehicle: Vehicle, flip = false, ends?: readonly [string, string]): { fill: string; peak: number; tip: string } | "waiting" | null {
   if (!runs) return null;
-  return (v && crowdIn(v, periods, stops, flip, ends, vehicle)) || (coming ? "waiting" : null);
+  return (v && crowdIn(v, periods, stops, vehicle, flip, ends)) || (coming ? "waiting" : null);
 }
 
 /** T-2337: the hover's plot of the line's load by hour of the day (the last `HOURS` of `v`), the hours of `periods`
@@ -222,31 +226,30 @@ export function dayNote(l: LineInput, st: LineStats): string | null {
  * so a train count change moves both when its demand lands (T-1492). */
 export const runningToday = (l: LineInput, _st: LineStats): number => lineRunningADay(l, todayService.value.get(l.id));
 
-/** A line's share of upkeep a day, US$: a line run on parallel tracks has its shares' in (the sim adds it). */
-export const upkeepToday = (_l: LineInput, st: LineStats): number => st.upkeep;
+/** A line's upkeep a day, US$: its share of the flat part (a line run on parallel tracks has its shares' in, the sim adds
+ * it), what its trains pay towards the track, and `use`, what its riders add on the day the caller's fares are of. */
+export const upkeepToday = (l: LineInput, st: LineStats, use: number): number => st.upkeep * lineUpkeepFactor(l.num) + lineWearADay(l, st) + use;
 
 /** T-2536: whether a line's profit has been worked out: it runs trains (or buses, boats) and a demand
  * result with an entry for it has landed. Before that its figures are only the upkeep. */
 export function hasTrains(l: LineInput): boolean {
   return (todayService.value.get(l.id) ?? l.runCost).some((x) => x > 0);
 }
-/** A line with no riders gets no demand entry, so once its edit is no longer pending it counts as calculated too. */
+/** A solved line has an entry in `demandView` (0 riders included); before its solve lands, a non-pending line still counts as calculated once figures are shown. */
 export const profitKnown = (l: LineInput) => {
   const dv = demandView.value;
   return hasTrains(l) && !!dv && (dv.lines.has(l.id) || !linesPending.value.has(l.id));
 };
 
-/** T-2658: why a line's riders show as being worked out: its change not yet solved (`linesCalculating`), or
- * solved with riders the boarding account has not counted yet (seconds on a big game: the figure would
- * read 0 meanwhile), "build" when it has no counts at all. Undefined once its figures show. */
+/** A solve can precede the boarding account by seconds. Once the account arrives, zero is a
+ * valid count before the first departure, even if demand predicts riders. */
 export function pendingOf(l: LineInput): PendingKind | undefined {
   const k = linesCalculating.value.get(l.id);
   if (k) return k;
-  const d = today.value.get(l.id);
-  if (d && d.riders >= 1) return undefined;
+  if (today.value.has(l.id)) return undefined;
   // (the line's trains as set, not as the account last counted them: those may be none yet)
   const runs = l.tphP.some((x) => x > 0);
-  return (demandView.value?.lines.get(l.id)?.ridersPerDay ?? 0) >= 1 && runs ? (d ? "change" : "build") : undefined;
+  return (demandView.value?.lines.get(l.id)?.ridersPerDay ?? 0) >= 1 && runs ? "build" : undefined;
 }
 
 /** T-2678: each line's last riders count of 1 or more (`today`), while the line exists */
@@ -266,7 +269,7 @@ export function pendingRiders(l: LineInput): number | null {
   return r >= 1 ? r : null;
 }
 
-/** Per line id; empty until the first answer (and for a line with no riders yet). */
+/** Per line id, including accounts with zero riders. */
 export const today = signal<Map<string, LineToday>>(new Map());
 /** T-1492: per line id, the running cost (`LineDemand.runCost`) of the service the demand result in force when `today`
  * was asked had solved: the fares in the answer come from that result's riders */
@@ -288,11 +291,11 @@ export function readToday(d: Float64Array): Map<string, LineToday> {
     const e = i + 7 + 2 * nSpans + n;
     const l = byId.get(id);
     const at = l ? countedStops(l.stops, w?.lineStats[id]?.backRun) : [];
-    const t: LineToday = { riders: d[i + 2], fullTrains: d[i + 3], leftBehind: d[i + 4], came: d[e + 6], stops, at, fares: 0, dayFares: 0, trainsNow: d[e], fullNow: d[e + 1], trains: d[e + 2], crowdLoad: d[e + 7] };
+    const t: LineToday = { riders: d[i + 2], fullTrains: d[i + 3], leftBehind: d[i + 4], came: d[e + 6], stops, at, fares: 0, dayFares: 0, dayUse: 0, trainsNow: d[e], fullNow: d[e + 1], trains: d[e + 2], crowdLoad: d[e + 7] };
     rows.push({ id, t });
     i = e + 8;
   }
-  rows.forEach((a, k) => { a.t.fares = (d[i + k] ?? 0) * 1e6; a.t.dayFares = (d[i + count + k] ?? 0) * 1e6; out.set(a.id, a.t); });
+  rows.forEach((a, k) => { a.t.fares = (d[i + k] ?? 0) * 1e6; a.t.dayFares = (d[i + count + k] ?? 0) * 1e6; a.t.dayUse = (d[i + 2 * count + k] ?? 0) * 1e6; out.set(a.id, a.t); });
   return out;
 }
 
@@ -318,7 +321,7 @@ export const stationsToday = computed(() => {
 
 function sameToday(a: LineToday, b: LineToday): boolean {
   if (a === b) return true;
-  return a.riders === b.riders && a.fares === b.fares && a.dayFares === b.dayFares && a.came === b.came &&
+  return a.riders === b.riders && a.fares === b.fares && a.dayFares === b.dayFares && a.dayUse === b.dayUse && a.came === b.came &&
     a.fullTrains === b.fullTrains && a.trains === b.trains && a.leftBehind === b.leftBehind &&
     a.trainsNow === b.trainsNow && a.fullNow === b.fullNow && a.crowdLoad === b.crowdLoad &&
     a.stops.length === b.stops.length && a.stops.every((v, i) => v === b.stops[i]) &&
@@ -368,7 +371,7 @@ function ask(force = false, soon = force) {
       const s = settled.get(id);
       if (pend.get(id) === "change" && s) {
         const keep = s.stops.length === x.stops.length && s.at.length === x.at.length && s.at.every((st, k) => st === x.at[k]);
-        next.set(id, { ...x, riders: s.riders, fullTrains: s.fullTrains, leftBehind: s.leftBehind, fares: s.fares, dayFares: s.dayFares, stops: keep ? s.stops : x.stops, at: keep ? s.at : x.at });
+        next.set(id, { ...x, riders: s.riders, fullTrains: s.fullTrains, leftBehind: s.leftBehind, fares: s.fares, dayFares: s.dayFares, dayUse: s.dayUse, stops: keep ? s.stops : x.stops, at: keep ? s.at : x.at });
       } else settled.set(id, x);
     }
     for (const id of settled.keys()) if (!next.has(id) && !pend.has(id)) settled.delete(id);

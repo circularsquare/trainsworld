@@ -2,6 +2,56 @@
 
 use super::*;
 
+pub(super) struct LoadNames {
+    xy_mm: Vec<f64>,
+    stations: Vec<String>,
+    ids: Vec<u32>,
+    lines: Vec<String>,
+}
+
+impl LoadNames {
+    fn apply(self, net: &mut Network) {
+        // A resave can renumber nodes. A city can have two stations with the same name.
+        let stations: HashMap<_, _> = self.xy_mm.chunks_exact(2).zip(self.stations.chunks_exact(2))
+            .map(|(xy, names)| ((names[0].as_str(), xy[0] as i64, xy[1] as i64), &names[1]))
+            .collect();
+        for station in net.stations.iter_mut().flatten() {
+            let n = station.nodes[0] as usize;
+            let key = (station.name.as_str(), mm(net.node_x[n]), mm(net.node_y[n]));
+            if let Some(name) = stations.get(&key) {
+                station.name.clone_from(name);
+            }
+        }
+        for (id, row) in self.ids.into_iter().zip(self.lines.chunks_exact(3)) {
+            let i = id as usize;
+            if net.line_ok(id) && net.line_name[i] == row[0] {
+                net.line_name[i].clone_from(&row[1]);
+                if net.line_symbol[i].is_empty() {
+                    net.line_symbol[i].clone_from(&row[2]);
+                }
+            }
+        }
+    }
+}
+
+fn mm(v: f64) -> i64 {
+    (v / QUANT).round() as i64
+}
+
+/// Every stop node of the stations at `xy_mm`, x and y in turn. None where a place has no station.
+pub fn stations_at(net: &Network, xy_mm: &[f64]) -> Option<Vec<u32>> {
+    let places: HashMap<_, _> = net.stations.iter().flatten().flat_map(|station| {
+        station.nodes.iter().map(move |&n| ((mm(net.node_x[n as usize]), mm(net.node_y[n as usize])), &station.nodes))
+    }).collect();
+    let mut nodes = vec![];
+    for xy in xy_mm.chunks_exact(2) {
+        nodes.extend_from_slice(places.get(&(xy[0] as i64, xy[1] as i64))?);
+    }
+    nodes.sort_unstable();
+    nodes.dedup();
+    Some(nodes)
+}
+
 /// T-2871: the stored build days as the game days `edge_built_days` documents.
 fn built_days(days: &[u32]) -> Vec<i32> {
     days.iter().map(|&d| match d {
@@ -21,6 +71,11 @@ const ERAS_TAG_1: &[u8; 4] = b"ERA1";
 const ERAS_TAG_3: &[u8; 4] = b"ERA3";
 /// T-3542: `ERA4` eras are `ERA3`'s with the pieces of moved hours (`Service::eras_hours`).
 const ERAS_TAG_4: &[u8; 4] = b"ERA4";
+
+/// The stations `save_stations` lists, in its order, which `save_line_stops` counts places in.
+fn built_stations(net: &Network) -> impl Iterator<Item = u32> + '_ {
+    (0..net.node_count() as u32).filter(|&k| net.node_ok(k) && net.platform_len(k) > 0 && net.station_built(k))
+}
 
 /// A save's network bytes and its eras, if it has any, whether they carry phases and whether
 /// every slot (`ERA3`).
@@ -48,13 +103,14 @@ fn reroute_against_ways(w: &mut TrackWorld, changed: &mut Vec<u32>) {
         if !net.line_ok(l) || net.line_bus[l as usize].is_some() || net.line_ferry[l as usize].is_some() {
             continue;
         }
+        let own = net.line_run_stops(l);
+        let e = net.shunt_m(&own);
         let unbuilt_turn = |run_stops: &[u32], path: &[crate::track::net::PathEntry]| {
-            net.stop_reversals(run_stops, path).into_iter().any(|k| {
+            net.stop_reversals(e, run_stops, path).into_iter().any(|k| {
                 let p = path[k - 1];
                 !run_stops.contains(&net.path_nodes(p).1) && net.platform_turn(p) && !net.turn_point(p)
             })
         };
-        let own = net.line_run_stops(l);
         let path_ok = net.line_path(l).iter().all(|&p| net.dir_ok(p)) && !unbuilt_turn(&own[0], net.line_path(l));
         let back_ok = net.line_back.get(l as usize).and_then(|b| b.as_ref()).is_none_or(|b| {
             b.path.iter().all(|&p| net.dir_ok(p)) && !unbuilt_turn(&own[1], &b.path)
@@ -69,17 +125,6 @@ fn reroute_against_ways(w: &mut TrackWorld, changed: &mut Vec<u32>) {
             }
         }
     }
-}
-
-fn piece_dir_seq(path: &[crate::track::net::PathEntry]) -> Vec<(u32, u32)> {
-    let mut out = Vec::new();
-    for &p in path {
-        let pd = (crate::track::net::path_edge(p), crate::track::net::path_dir(p));
-        if out.last() != Some(&pd) {
-            out.push(pd);
-        }
-    }
-    out
 }
 
 fn enters_passing_side(net: &Network, l: u32, path: &[crate::track::net::PathEntry]) -> bool {
@@ -107,24 +152,13 @@ fn enters_passing_side(net: &Network, l: u32, path: &[crate::track::net::PathEnt
     false
 }
 
-/// Whether `new` runs on other tracks than `old` but over the same pieces, in the same order and directions.
-fn only_tracks_differ(old: &LineData, new: &LineData) -> bool {
-    fn paths(d: &LineData) -> [&[crate::track::net::PathEntry]; 2] {
-        [&d.path, d.back.as_ref().map_or(&[], |b| &b.path)]
-    }
-    let (old, new) = (paths(old), paths(new));
-    old != new && old.map(piece_dir_seq) == new.map(piece_dir_seq)
-}
-
-/// T-7403: the stops `outer_plat_ops` moves at every station with built passing tracks, for saves whose passing tracks
-/// were built after their lines. Returns the lines moved.
 fn move_off_through_tracks(w: &mut TrackWorld) -> Vec<u32> {
     w.derive_pending();
-    let stations: Vec<u32> = (0..w.net.node_count() as u32).filter(|&n| w.net.station_passing_state(n) == 2).collect();
+    let stations: Vec<u32> = (0..w.net.node_count() as u32).filter(|&n| w.net.station_built(n) && w.net.station_passing_state(n) == 2).collect();
     let mut moved = vec![];
-    for op in w.outer_plat_ops(&stations) {
+    for op in w.outer_plat_ops(&stations, &Default::default()) {
         let Op::Line { id, data: Some(d) } = op else { continue };
-        if w.net.line_data(id).is_some_and(|old| only_tracks_differ(&old, &d)) && w.net.set_line(id, Some(d)).is_ok() {
+        if w.net.set_line(id, Some(d)).is_ok() {
             moved.push(id);
         }
     }
@@ -132,8 +166,7 @@ fn move_off_through_tracks(w: &mut TrackWorld) -> Vec<u32> {
 }
 
 /// T-7194: route rail lines in older saves again once on load when a stored path takes a passing
-/// stretch's side track without stopping on that piece, keeping the new route only where it visits
-/// the same pieces in the same order and directions. Returns the lines moved.
+/// stretch's side track without stopping on that piece, keeping the new route only on the same way.
 fn reroute_off_passing_sides(w: &mut TrackWorld) -> Vec<u32> {
     let mut changed = vec![];
     for l in 0..w.net.line_count() as u32 {
@@ -151,7 +184,7 @@ fn reroute_off_passing_sides(w: &mut TrackWorld) -> Vec<u32> {
         if !crate::track::net::CycleInput::on_track(net, l, &mut d, crate::track::net::View::of_built(w.was_built(l))) {
             continue;
         }
-        if only_tracks_differ(&old, &d) && w.net.set_line(l, Some(d)).is_ok() {
+        if crate::track::passing::same_way(net, l, &old, &d) && w.net.set_line(l, Some(d)).is_ok() {
             changed.push(l);
         }
     }
@@ -221,25 +254,39 @@ impl TrackApi {
         }
         // Derive only (not `settle_net`), so neither moved nor unmoved lines re-route past the step's guard.
         self.w.derive_pending();
-        if !self.undo_worse(&was, &moved).is_empty() {
+        let restored = self.undo_worse(&was, &moved);
+        if !restored.is_empty() {
             self.w.derive_pending();
         }
-    }
-}
-
-#[wasm_bindgen]
-impl TrackApi {
-    /// T-3647: the save level (the game header's `level`) of the player's game the next `load` opens, so a game
-    /// saved before 0.4 keeps the way its single track ran then (`Network::pin_station_runs`). Taken by that load.
-    pub fn set_load_level(&mut self, level: u32) {
-        self.load_level = level;
+        self.mend.relaid.extend(moved.into_iter().filter(|l| !restored.contains(l)));
     }
 
-    /// Replace the network with a saved one. False if the bytes are not a save.
-    pub fn load(&mut self, bytes: &[u8]) -> bool {
-        let _posting = crate::progress::during_load();
+    /// Drop what the edits before now left to be read, on a network other than the one they made.
+    pub(super) fn forget_edits(&mut self) {
+        self.last = None;
+        self.impact.clear();
+        self.removal_done.clear();
+        self.crossover_offer = None;
+        self.trains_bought.clear();
+        self.bought_fleets = 0;
+        self.owed_pending = None;
+        self.owed_from = None;
+        self.settled_demand.clear();
+        self.settled_running = false;
+        self.last_trains = 0.0;
+        self.touched.everything();
+        self.kept.everything();
+        let mut placed = std::mem::take(&mut self.placed_turnbacks);
+        placed.retain(|&(xo, end)| self.w.net.edge_ok(xo) && self.w.net.edge_recs[xo as usize].recs()[0].end[0] == end);
+        self.placed_turnbacks = placed;
+    }
+
+    /// Replace the network with a saved one, without posting loading progress. False if the bytes are not a save.
+    pub(super) fn open_save(&mut self, bytes: &[u8]) -> bool {
         crate::progress::step("decoding the network");
         let level = std::mem::replace(&mut self.load_level, save::LEVEL);
+        let names = self.load_names.take();
+        let drop = std::mem::take(&mut self.load_drop);
         let (bytes, eras) = split_eras(bytes);
         // One conversion path (`save::convert_frame`): legacy equirect/conic saves convert to Mercator before decoding.
         let converted;
@@ -252,11 +299,14 @@ impl TrackApi {
         };
         match save::decode_at(bytes, level) {
             Ok(mut net) => {
+                let Some(dropped) = stations_at(&net, &drop) else { return false };
                 // saves made from a real network before T-1442 carry its untidy names
                 super::super::names::tidy_network(&mut net);
+                if let Some(names) = names {
+                    names.apply(&mut net);
+                }
                 // T-3234: set the masks before the one derive (set after it, they would derive and settle again)
-                let water = !self.rasters.is_empty() || self.world_water.is_some();
-                if water {
+                if !self.rasters.is_empty() || self.world_water.is_some() {
                     net.set_water_mask(Box::new(self.mask_set()));
                 } else {
                     std::mem::swap(&mut net.water_mask, &mut self.w.net.water_mask);
@@ -277,9 +327,7 @@ impl TrackApi {
                 self.mend = Default::default();
                 // T-3961: a save from before stations were anchors has its station nodes joined into anchors
                 self.w = TrackWorld::opened(net, level <= save::OLD_NODE_STATIONS);
-                self.impact.clear();
-                self.touched.everything();
-                self.kept.everything();
+                self.forget_edits();
                 self.old_names = level <= save::OLD_BOUND_NAMES;
                 // (a station pinned two-way may now want its passing loop, T-3971: laid by the reload)
                 if level <= save::OLD_STATION_WAYS && self.w.net.pin_station_runs() {
@@ -325,6 +373,7 @@ impl TrackApi {
                         let view = crate::track::net::View::of_built(self.w.was_built(l));
                         self.write_cycle_runs(l, false, view, &mut plan, &mut None);
                     }
+                    self.w.keep(plan.sketched);
                     if !plan.ops.is_empty() {
                         self.w.settle_net();
                     }
@@ -358,22 +407,28 @@ impl TrackApi {
                 if level < save::MET_PAIRS_LEVEL {
                     self.w.net.pair_met_ends();
                 }
-                if level < save::CUT_JOINED_LEVEL && self.w.net.join_cut_singles() {
+                if level < save::CUT_JOINED_LEVEL && self.w.net.join_cut_singles() || level < save::ONE_CROSSOVER_LEVEL {
                     self.route_broken_lines();
                 }
                 if level <= save::LEGACY_04_LEVEL {
                     self.one_way_old_loops();
                 }
+                if level < save::LIT_LEVEL {
+                    self.relay_old_ends();
+                }
                 if level < save::THROUGH_TRACK_LEVEL {
                     self.move_lines_once(reroute_off_passing_sides);
-                }
-                // (after the step above, so the lines passing through are on the through track already)
-                if level < save::LOCALS_OUT_LEVEL {
-                    self.move_lines_once(move_off_through_tracks);
                 }
                 self.relay_detours(level > save::LEGACY_04_LEVEL && level < save::DETOURS_LEVEL);
                 if level <= save::LEGACY_04_LEVEL {
                     self.build_old_returns();
+                }
+                if level < save::LIT_LEVEL {
+                    self.w.net.light_old_ends(&self.mend.relaid);
+                }
+                // Terminal platform pairs must be known before automatic stops can move.
+                if level < save::LOCALS_OUT_LEVEL {
+                    self.move_lines_once(move_off_through_tracks);
                 }
                 if level < save::END_STATIONS_LEVEL {
                     crate::track::bus::store_end_stations(&mut self.w.net);
@@ -396,10 +451,9 @@ impl TrackApi {
                     }
                 }
                 self.joints_onto_track();
-                self.crossover_offer = None;
                 // lines saved at a frequency, not trains, are given trains (T-1146), and derived
                 // again with them
-                if self.w.allocate_unallocated() && water {
+                if self.w.allocate_unallocated() {
                     self.w.resettle();
                 }
                 // T-4080: the kept bus stops no bus stop took are forgotten; none holds a stop, so nothing moves
@@ -419,10 +473,38 @@ impl TrackApi {
                     }
                 }
                 self.mend.was = self.w.load_lines.take().unwrap_or_default();
-                true
+                let moved = self.w.net.refresh_all_held();
+                self.note_held(&moved);
+                dropped.is_empty() || self.cut_regions(&dropped).is_ok()
             }
             Err(_) => false,
         }
+    }
+}
+
+#[wasm_bindgen]
+impl TrackApi {
+    /// T-3647: the save level (the game header's `level`) of the player's game the next `load` opens, so a game
+    /// saved before 0.4 keeps the way its single track ran then (`Network::pin_station_runs`). Taken by that load.
+    pub fn set_load_level(&mut self, level: u32) {
+        self.load_level = level;
+    }
+
+    /// Only the next load gets these names. Each xy pair has old and new names, each line id also its old bullet.
+    pub fn set_load_names(&mut self, xy_mm: Vec<f64>, stations: Vec<String>, ids: Vec<u32>, lines: Vec<String>) {
+        self.load_names = Some(LoadNames { xy_mm, stations, ids, lines });
+    }
+
+    /// Only the next load leaves out the stations at these places, x and y in whole millimetres, with the lines cut there
+    /// (`cut_regions`). It fails where a place has no station.
+    pub fn set_load_drop(&mut self, xy_mm: Vec<f64>) {
+        self.load_drop = xy_mm;
+    }
+
+    /// Replace the network with a saved one. False if the bytes are not a save.
+    pub fn load(&mut self, bytes: &[u8]) -> bool {
+        let _posting = crate::progress::during_load();
+        self.open_save(bytes)
     }
 
     /// [kind, id, 0] triples in display order: 0 stopped, 1 lost over half its trains, 2 a longer route, 3 a loop
@@ -518,11 +600,26 @@ impl TrackApi {
     pub fn save_stations(bytes: &[u8]) -> Vec<f64> {
         let Ok(net) = save::decode(bytes) else { return vec![] };
         let mut out = vec![net.frame_kind as u8 as f64, net.origin_lon, net.origin_lat];
-        for k in 0..net.node_count() as u32 {
-            let i = k as usize;
-            if net.node_ok(k) && net.platform_len(i as u32) > 0 && net.station_built(i as u32) {
-                out.extend([net.node_x[i], net.node_y[i]]);
-            }
+        for i in built_stations(&net) {
+            out.extend([net.node_x[i as usize], net.node_y[i as usize]]);
+        }
+        out
+    }
+    /// T-7916: a save's lines beside `save_stations`: per line, how many of those stations it stops at, then each
+    /// one's place in that list, in the line's order. Sizes the loading card's time left before the network is worked
+    /// out. A bus line's stops are only known then, so it has none here.
+    pub fn save_line_stops(bytes: &[u8]) -> Vec<u32> {
+        let Ok(net) = save::decode(bytes) else { return vec![] };
+        let mut place = vec![u32::MAX; net.node_count()];
+        for (k, i) in built_stations(&net).enumerate() {
+            place[i as usize] = k as u32;
+        }
+        let mut out = vec![];
+        for l in (0..net.line_count() as u32).filter(|&l| net.line_ok(l)) {
+            let at = out.len();
+            out.push(0);
+            out.extend(net.line_stops(l).iter().map(|&s| place[s as usize]).filter(|&p| p != u32::MAX));
+            out[at] = (out.len() - at - 1) as u32;
         }
         out
     }

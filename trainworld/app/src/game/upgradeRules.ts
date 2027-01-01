@@ -1,6 +1,7 @@
 // Pure station upgrade constants, passing-track cost/state packing, and eligibility rules.
 // Kept free of browser-runtime imports so tests and workers can import it directly.
 
+import { TRACK_SPECS } from "./trackSpecs";
 import type { StationInput } from "./types";
 
 export const UPGRADE = { terminal: 1, parkRide: 2, waitingRoom: 4, passing: 8 } as const;
@@ -15,7 +16,7 @@ export interface PassingInfo {
   passingState: number;
   /** True when passing tracks cannot be laid here (neither already present nor quotable). */
   passingBarred: boolean;
-  /** Barred only because a branch leaves them no room to join the line (`TrackApi.passing_cost` gives `Infinity`). */
+  /** Barred only because a branch leaves them no room to join the line (`TrackApi.station_upgrade_cost` gives `Infinity`). */
   noRoom: boolean;
   /** Price in US$M, or 0 when already present, barred, or not yet loaded. */
   price: number;
@@ -111,7 +112,7 @@ export function upgradeCellState(s: StationInput, bit: number, ctx: UpgradeEligi
     if (on) return "on";
     return ctx.housed ? "housedDisabled" : "available";
   }
-  // Rail or tram station.
+  if (s.kind === TRACK_SPECS.cable.id && (bit === UPGRADE.passing || bit === UPGRADE.terminal)) return "ineligible";
   if (bit === UPGRADE.terminal) {
     if (on) return "on";
     return ctx.oneTrack ? "ineligible" : "available";
@@ -128,6 +129,14 @@ export function upgradeCellState(s: StationInput, bit: number, ctx: UpgradeEligi
     return ctx.passingBarred ? "ineligible" : "available";
   }
   return "ineligible";
+}
+
+export function complexUpgradeStations(stations: StationInput[], bit: number): StationInput[] {
+  // Housing disables the waiting room for the complex as a whole.
+  return stations.filter((s) => {
+    const state = upgradeCellState(s, bit, { oneTrack: false, housed: false, passingBarred: false });
+    return state !== "ineligible" && state !== "brtBuiltIn";
+  });
 }
 
 /** Split stations into bulk `toBuild` and `toRemove` lists for one upgrade row.

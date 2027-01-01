@@ -1,4 +1,5 @@
 use super::*;
+use super::market::PairEnd;
 use crate::demand::api::per_period;
 
 pub(super) fn cpair_of(pairs: &[CPair], c: usize) -> u32 {
@@ -29,32 +30,9 @@ pub(super) fn same_joins(a: &[Vec<u32>], b: &[Vec<u32>]) -> bool {
 }
 
 impl IntercityApi {
-    /// T-1286: each station pair's expected fare less the base (`FareX::dist`) on the strategies towards the
-    /// stations `want`ed that `strategy` has; empty while no one needs them (`need_km`).
-    pub(super) fn pair_km<'s>(&self, g: &Graph, want: &[bool], strategy: impl Fn(usize) -> Option<Strategy<'s>>) -> Vec<f32> {
-        if !self.need_km() {
-            return vec![];
-        }
-        let s = g.n_st;
-        let mut km = vec![0f32; s * s];
-        let (mut col, mut kw, mut dep) = (vec![], vec![], vec![]);
-        for dst in (0..s).filter(|&d| want[d]) {
-            if let Some(st) = strategy(dst) {
-                self.fare_col(g, st, dst, &mut col, &mut kw, &mut dep);
-                for src in 0..s {
-                    km[src * s + dst] = col[src];
-                }
-            }
-        }
-        km
-    }
-    /// The fares' weighing (`FareX`) on `km` (`pair_km` on `g`), none while it is empty.
-    pub(super) fn fare_x<'x>(&self, p: &Params, km: &'x [f32]) -> Option<FareX<'x>> {
-        (!km.is_empty()).then(|| FareX { dist: km, base: p.fare_min })
-    }
-    /// What `rail_logsum_x` takes for trips from `zone` by riders weighing money at `f` times its
+    /// What `rail_logsum_cols` takes for trips from `zone` by riders weighing money at `f` times its
     /// country's (T-1431, an income group's): none where the factor comes to 1.
-    pub(super) fn fx_of<'x>(&self, fx: &'x Option<FareX<'x>>, zone: usize, f: f32) -> Option<(&'x FareX<'x>, f32)> {
+    pub(super) fn fx_of<'x>(&self, fx: &'x Option<FareX>, zone: usize, f: f32) -> Option<(&'x FareX, f32)> {
         let d = self.fare_d(zone, f);
         fx.as_ref().filter(|_| d != 0.).map(|x| (x, d))
     }
@@ -62,12 +40,12 @@ impl IntercityApi {
     pub(super) fn fare_d(&self, zone: usize, f: f32) -> f32 {
         (1. + self.zone_fx.get(zone).copied().unwrap_or(0.)) * f - 1.
     }
-    /// Whether the stations' expected fare km are needed (`pair_km`): a fare factor set somewhere,
+    /// Whether the stations' expected fare km are needed (`fare_col`): a fare factor set somewhere,
     /// or a place's riders in income groups (T-1431).
     pub(super) fn need_km(&self) -> bool {
         !self.zone_fx.is_empty() || self.m.grouped
     }
-    /// `pair_km`'s column towards `dst`, into `col` by the station a trip starts from: each one's expected fare there less the
+    /// T-1286: the trips' expected fare to `dst`, into `col` by the station a trip starts from: each one's there less the
     /// base, perceived minutes: its fare km at the rate plus the curve's extra, times the trip's
     /// km-weighted multiplier (T-1626). `kw`: scratch.
     pub(super) fn fare_col(&self, g: &Graph, st: Strategy, dst: usize, col: &mut Vec<f32>, kw: &mut Vec<f32>, dep: &mut Vec<(u32, f32)>) {
@@ -94,6 +72,12 @@ impl IntercityApi {
                     *v = self.fares.per_km * k * if weighed { fare_mul_of(k, kw[i]) } else { 1. } + zw.extra(i);
                 }
             });
+        }
+        if g.fare_curve.per_stop != 0.0 {
+            ZONE_WORK.with(|zw| trip_stops(g, st, dst, &mut zw.borrow_mut(), kw, dep));
+            for (v, &stops) in col.iter_mut().zip(kw.iter()) {
+                *v = g.fare_curve.with_stops(*v, stops);
+            }
         }
         // T-3578: and the base times the boarding station's and trip's base multipliers less the base `FareX` adds
         let based = !g.rn_base_mul.is_empty();
@@ -149,6 +133,7 @@ impl IntercityApi {
         best.map(|b| b.1)
     }
     /// The index in `pairs` of the pair from zone a to zone b, `u32::MAX` if none.
+    #[cfg(test)]
     pub(super) fn pair_at(&self, a: usize, b: usize) -> u32 {
         let key = (a.min(b) as u32, a.max(b) as u32);
         let at = |m: usize| (self.pairs[2 * m].a, self.pairs[2 * m].b);
@@ -196,8 +181,9 @@ impl IntercityApi {
                 let (a, b) = (a as u32, b as u32);
                 let band = self.base.band_of_d2(d * d * 1e6) as u8;
                 let zr = m.zone_ratios(&r, za, zb);
-                pairs.push(Pair { a, b, trips, corridor, car: r.zone_car(d, zb.park, zr), band });
-                pairs.push(Pair { a: b, b: a, trips, corridor, car: back.zone_car(d, za.park, zr), band });
+                let hol = (m.holiday_parts(PairEnd::Zone(za), PairEnd::Zone(zb)).1 * u16::MAX as f64).round() as u16;
+                pairs.push(Pair { a, b, trips, corridor, car: r.zone_car(d, zb.park, zr), band, hol });
+                pairs.push(Pair { a: b, b: a, trips, corridor, car: back.zone_car(d, za.park, zr), band, hol });
             }
         }
         self.pairs = pairs;
@@ -233,7 +219,8 @@ impl IntercityApi {
                 continue;
             }
             let (zh, za) = (&m.zones[h], &m.zones[a]);
-            // the pack's share was made against the purpose's weighted car (`cross.rs` `no_rail`)
+            // Recover walking cost against today's car weight. The pack keeps cross.rs's no-rail
+            // share from when it was built, even if the purpose's weight has changed since.
             let car_mul = crate::demand::purpose::ev(ep.kind as usize).car_mul;
             let trip = LineTrip::new(&pc, &m, zh, za, za.streets.visit, |_, car| pc.walk_for_no_rail(ep.walk, car * car_mul));
             self.epairs.push(EPairOn { e: e as u32, trip });
@@ -422,21 +409,12 @@ impl IntercityApi {
         for g in &m.groups {
             // the stations in this group's frame
             let mut net = net0.clone();
-            if let (Some(a), Some(f)) = (&m.anchor, &g.frame) {
-                if a != f {
-                    for s in 0..net.st_x.len() {
-                        let (lon, lat) = a.to_lonlat(net.st_x[s] as f64, net.st_y[s] as f64);
-                        let (x, y) = f.from_lonlat(lon, lat);
-                        net.st_x[s] = x as f32;
-                        net.st_y[s] = y as f32;
-                    }
-                    for c in &mut net.catches {
-                        for p in &mut c.pts {
-                            let (lon, lat) = a.to_lonlat(p[0] as f64, p[1] as f64);
-                            let (x, y) = f.from_lonlat(lon, lat);
-                            *p = [x as f32, y as f32];
-                        }
-                    }
+            if let Some(local) = m.group_projection(g) {
+                for (x, y) in net.st_x.iter_mut().zip(&mut net.st_y) {
+                    (*x, *y) = local.station((*x, *y));
+                }
+                for c in &mut net.catches {
+                    local.stretch(&mut c.pts);
                 }
             }
             let acc = build_access(&g.city, &net, &self.base);
@@ -448,6 +426,7 @@ impl IntercityApi {
                 let zz = &m.zones[z];
                 let w = g.city.pop[c] / zz.pop.max(1e-12) as f32;
                 let jw = g.city.jobs[c] / zz.w_attr.max(1e-12) as f32;
+                let aw = m.arriving(g.lo + c, jw as f64, 1.) as f32;
                 let cjw = ((g.city.jobs[c] - g.city.pop[c]) / 2.).max(0.) / zz.jobs.max(1e-12) as f32;
                 let kz = g.kz.cell_zone[c] as usize;
                 let mut home = &h_rides[h_off[kz] as usize..h_off[kz + 1] as usize];
@@ -471,7 +450,7 @@ impl IntercityApi {
                     }
                 }
                 add_access(&mut weights[z], &walks, home, theta, w);
-                add_access(&mut work[z], &walks, far, theta, jw);
+                add_access(&mut work[z], &walks, far, theta, aw);
                 if commuting {
                     add_access(&mut cw_home[z], &walks, home, theta, w);
                     add_access(&mut cw_walk[z], &walks, &[], theta, w);
@@ -601,7 +580,8 @@ impl IntercityApi {
         };
         self.st_pat = StPattern::new(off, col, nz);
     }
-    pub(super) fn set_network_in(&mut self, st_xy: &[f32], line_n: &[u32], stops: &[u32], times: &[f32], tph: &[f32], cars: &[f32], part: Option<&IntercityApi>) -> Result<f64, String> {
+    #[allow(clippy::too_many_arguments)]
+    pub(super) fn set_network_in(&mut self, st_xy: &[f32], line_n: &[u32], stops: &[u32], times: &[f32], tph: &[f32], cars: &[f32], net_in: NetIn, bus_pts: Vec<f32>, part: Option<&IntercityApi>) -> Result<f64, String> {
         let t = now_ms();
         let mut off = vec![0];
         for &n in line_n {
@@ -611,11 +591,9 @@ impl IntercityApi {
         let Some((times, tph)) = per.filter(|_| st_xy.len() % 2 == 0 && stops.len() == *off.last().unwrap() as usize && cars.len() == line_n.len() && stops.iter().all(|&s| (s as usize) < st_xy.len() / 2)) else {
             return Err("intercity network arrays disagree".into());
         };
-        crate::demand::api::NetInputs { stations: st_xy.len() / 2, lines: line_n.len(), stops: stops.len(), complex: &self.complex_in, ups: &self.ups_in, bus_n: &self.bus_in.0, tram: &self.tram_in, pier: &self.pier_in, back: &self.back_in, on: &self.on_in, span: &self.span_in, gaps: &self.gaps_in, islands: &self.islands_in }.check()?;
-        let tram_line: Vec<bool> = if self.tram_in.len() == line_n.len() { self.tram_in.iter().map(|&f| f != 0).collect() } else { vec![] };
-        let inp = crate::demand::api::SvcInputs { complex: &self.complex_in, ups: &self.ups_in, passages: &self.passages_in, apart: &self.apart_in, bus: (&self.bus_in.0, &self.bus_in.1), tram: &tram_line, pier: &self.pier_in, back: &self.back_in, on: &self.on_in, span: &self.span_in, gaps: &self.gaps_in, islands: &self.islands_in };
         // T-4094: the market has no cells, so a run's stops share its figures equally
-        let svc = Service::build(st_xy, off, stops, times, tph, cars, &inp, (self.base.station_merge_m, self.base.bus_merge_m));
+        let plane = crate::demand::network::Plane::new(self.m.anchor.filter(|_| self.m.world));
+        let svc = Service::build(plane, st_xy, off, stops, times, tph, cars, &net_in, &bus_pts, (self.base.station_merge_m, self.base.bus_merge_m))?;
         // T-124: as `DemandApi::set_network`, access is kept with the layout and a period with
         // its level's inputs
         let old = self.svc.as_ref();

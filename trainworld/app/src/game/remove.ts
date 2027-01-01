@@ -13,89 +13,13 @@ import { deleteRun, noteDelete } from "./deleteHint";
 import { ask, selection } from "./ui";
 import { edit, linesByNum, say, stationsByNum } from "./world";
 import { clickWorld } from "../map/clickMap";
-import type { WorldView } from "./types";
 import { edgeOf } from "./worldDiff";
-import { adjacency, leaveAtConfirm } from "./blueprintPick";
+import { leaveAtConfirm } from "./blueprintPick";
+import { trackBuilt } from "./trackShare";
+export { trackBuilt };
 
 /** `bus`: a bus line by its number, route and line together; `building` a station building by its id (T-2218). */
 export type Removable = { kind: "track"; edge: number } | { kind: "station"; node: number } | { kind: "flyover"; node: number } | { kind: "bus"; line: number } | { kind: "building"; id: number };
-
-/** Same platform margin as the removal planner in track/addtrack.rs. */
-export const STATION_TRIM_MARGIN_M = 4;
-
-/** Follow the remaining platform and stub length across short pieces. At a fork the worker decides
- * which slots continue, so the hover must ask it on any branch within reach. */
-function anchorEnds(w: WorldView, on: Map<number, number[]>): Map<number, number> {
-  const left = new Map<number, number>(), pending: number[] = [];
-  const reach = (node: number, m: number) => {
-    if (m > (left.get(node) ?? 0)) {
-      left.set(node, m);
-      pending.push(node);
-    }
-  };
-  for (const [id, stations] of on) {
-    const e = edgeOf(w, id);
-    if (!e) continue;
-    for (const station of stations) {
-      const n = w.nodes.get(station)!;
-      const radius = n.platform / 2 + STATION_TRIM_MARGIN_M;
-      reach(e.a, radius - (n.anchorM ?? 0));
-      reach(e.b, radius - (n.anchorM === undefined ? 0 : e.lengthM - n.anchorM));
-    }
-  }
-  if (!pending.length) return left;
-  const at = adjacency(w.edges);
-  while (pending.length) {
-    const node = pending.pop()!, m = left.get(node)!;
-    for (const e of at.get(node) ?? []) reach(e.a === node ? e.b : e.a, m - e.lengthM);
-  }
-  return left;
-}
-
-/** Only the owning piece splits into selectable parts, even when its platform crosses joints. */
-let anchored: { nodes?: WorldView["nodes"]; edges?: WorldView["edges"]; on: Map<number, number[]>; ends?: Map<number, number> } = { on: new Map() };
-export function anchorsOn(w: WorldView): Map<number, number[]> {
-  if (anchored.nodes !== w.nodes || anchored.edges !== w.edges) {
-    const on = new Map<number, number[]>();
-    for (const n of w.nodes.values()) if (n.anchor !== undefined && n.platform > 0 && !n.bus && !n.port) on.set(n.anchor, [...(on.get(n.anchor) ?? []), n.id]);
-    anchored = { nodes: w.nodes, edges: w.edges, on };
-  }
-  return anchored.on;
-}
-
-export function nearStation(w: WorldView, edges: number[]): boolean {
-  const on = anchorsOn(w);
-  const st = (id: number) => (w.nodes.get(id)?.platform ?? 0) > 0 || (anchored.ends ??= anchorEnds(w, on)).has(id);
-  return edges.some((id) => {
-    const e = edgeOf(w, id);
-    return !!e && (on.has(id) || st(e.a) || st(e.b));
-  });
-}
-
-/** T-5446: the track removing piece `edge` takes, m, as the track model plans it (`removal_spans`, the delete tool's
- * hover too): one rule for a station at a joint, at a dead end or inside the piece; undefined where it refuses. */
-async function plannedGoneM(edge: number): Promise<number | undefined> {
-  const d = await queryClock({ what: "removalSpans", edges: [edge], parts: [], stations: [], one: true });
-  if (!d || !(d[0] >= 0)) return undefined;
-  let m = 0;
-  for (let k = 0; k + 2 < d.length; k += 3) m += d[k + 2] - d[k + 1];
-  return m;
-}
-
-/** T-2797: the station whose short end piece this is, or null: a piece from a station to a bare end
- * that a removal would only lay back. The track model's `holds_station` (links.rs) is the same rule. */
-export function stationStub(edge: number): number | null {
-  const w = clickWorld();
-  const e = w && edgeOf(w, edge);
-  if (!w || !e || e.a === e.b) return null;
-  const bare = (id: number) => {
-    const n = w.nodes.get(id);
-    return n?.ports === 1 && !(n.platform > 0);
-  };
-  const id = bare(e.b) ? e.a : bare(e.a) ? e.b : -1, st = w.nodes.get(id);
-  if (!st || !(st.platform > 0) || st.bus || st.port) return null;
-  return e.lengthM <= (st.ports <= 1 ? st.platform : st.platform / 2) + 11 ? id : null;
-}
 
 /** T-1649: a delete of more than this much track, or more than a tenth of the network's, whichever
  * is less, asks first, blueprint or built. The floor keeps a young network's small deletes quiet. */
@@ -106,12 +30,6 @@ export function isBigDelete(lengthM: number): boolean {
   if (!w || lengthM <= 0) return false;
   const total = w.edges.reduce((s, e) => s + e.lengthM, 0);
   return lengthM > Math.max(BIG_DELETE_FLOOR_M, Math.min(BIG_DELETE_M, total * BIG_DELETE_SHARE));
-}
-
-/** T-4085, T-5430: whether track `slot` of piece `e` (any slot: the piece) is constructed: a track added to constructed
- * track stays blueprint until Construct (`plannedSlots`). */
-export function trackBuilt(e: { built: boolean; plannedSlots?: number[] }, slot?: number): boolean {
-  return e.built && !(slot !== undefined && e.plannedSlots?.includes(slot));
 }
 
 /** Whether piece `e` has track for Construct to build: a blueprint piece, or constructed track with tracks added to it. */
@@ -191,8 +109,11 @@ export function removalEffects(d: Float64Array | null, stations: number[]): Line
     if (loses || breaks) {
       // Fall back when Rust emitted no stop IDs so the row is never dropped.
       const names = lost.length ? lost : [stations.length === 1 ? byNum.get(stations[0])?.name ?? t("remove.someStation") : t("remove.someStation")];
-      const effect = loses && breaks ? "both" : loses ? "lose" : "stop";
-      out.push({ line: l.num, text: t("remove.lineEffect", { effect, line: l.name, count: names.length, stations: tList(names) }) });
+      const effect = loses && breaks ? "both" : loses ? "lose" : "stop", bus = w.lineStats[l.id]?.bus;
+      const text = bus && !bus.ferry && effect === "lose"
+        ? t("remove.busStopEffect", { line: l.name, stations: tList(names) })
+        : t("remove.lineEffect", { effect, line: l.name, count: names.length, stations: tList(names) });
+      out.push({ line: l.num, text });
     } else if (lostVias) {
       out.push({ line: l.num, text: t("remove.lineViaEffect", { line: l.name, count: lostVias }) });
     } else {
@@ -226,14 +147,12 @@ export function setTrackHider(h: typeof hider) {
 
 /** Remove it: at once if blueprint and no line changes, else after a modal confirmation (`now`, a
  * Shift+click, skips the question: T-4068). `goneM`: the track's length that goes as the delete tool's hover showed it
- * (T-4870), for the question and the notice. Track and stations go from the screen at the click (or the confirmation)
- * and from the model when the worker answers (T-2763, T-4146: 0.7-1.5 s on a big save); a refusal brings them back. */
-export async function removeThing(r: Removable, now = false, goneM?: number) {
+ * (T-4870), for the question and the notice; `touches`: whether a station keeps some of the piece (T-7763). Track and
+ * stations go from the screen at the click (or the confirmation) and from the model when the worker answers
+ * (T-2763, T-4146: 0.7-1.5 s on a big save); a refusal brings them back. */
+export async function removeThing(r: Removable, now = false, goneM?: number, touches = false) {
   const cw = clickWorld();
   const e = r.kind === "track" ? cw?.edges.find((x) => x.id === r.edge) : undefined;
-  // (a station at an end of the piece or inside it keeps some of it, as the delete tool's hover shows)
-  const touches = !!e && !!cw && nearStation(cw, [e.id]);
-  if (e && touches && goneM === undefined) goneM = await plannedGoneM(e.id);
   const d = describeRemovable(r, goneM);
   if (!d) return;
   const go = async () => {

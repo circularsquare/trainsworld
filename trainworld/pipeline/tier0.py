@@ -39,11 +39,7 @@ census or registers then upgrade single inputs by replacing one function. What e
   Bank, SE.TER.ENRL / SP.POP.TOTL; T-288), so the counts and areas only spread it, no site past
   its cap (university_sizes, campus_fill: T-3216 parents' counts, T-3226 caps and sites left out).
   A site with an outline spreads its students over the cells under it (campus_spread, T-3214).
-- Airports: OurAirports scheduled-service airports in the boundary, boardings = a national count
-  (enrich_airports.PUBLISHED) or Wikidata patronage (P3872) / 2 (best_boardings), O&D share 1 except the config's judgement values for hubs, pack share
-  from the GHSL population around the airport (exp(-d/20 km), as enrich_airports; people in another
-  country at the border factor, T-3501); the rest goes in the header's airport.sites for cross_everyday
-  (T-2896). The jobs proxy puts each airport's staff on its land (enrich_airports.airport_staff, T-4657).
+- Airports: see docs/country-data.md "Airports" for counts, connecting passengers, reach and staff.
 - Medical and parks: the shared scripts, OSM from the Geofabrik extract's cached features
   (osm_features, through osm_elements). Job places and schools read the same cache.
 - Water: the config's `water_source` (lon/lat polygons, as water.build_mask takes); for any country
@@ -54,8 +50,7 @@ census or registers then upgrade single inputs by replacing one function. What e
 
 Config keys (a CITIES entry with "tier0": True): origin, water, boundary_file (GeoJSON, any
 polygons, dissolved; or a callable returning its path, as england.itl3_boundary), water_source, extract (Geofabrik path), iso2 (World Bank country),
-boundary_drawn (callable -> (shapely geometry, source text), optional: the pack's drawn outline as
-given, where the footprint boundary_file is clipped to the shore), cell_points (callable boundary ->
+cell_points (callable boundary ->
 (lat, lon) arrays, optional: points that each get a cell, a census's small areas), regions
 (callable (lat, lon) of the pack's cells -> (u8 region per cell, the header's regions block),
 optional), admin_totals (callable boundary -> [(name, shapely geometry, population)] for the units
@@ -100,6 +95,7 @@ import build_city as b
 from country_rules import NATIONAL, NATIONAL_TERTIARY, WB_STANDIN
 import netget
 from boundary_spikes import without_spikes
+from job_density import DENSITY_RULE, job_xy, nearby_jobs, needs_jobs, proxy_source, signal_targets
 import packio, row_caches
 import shared_lock
 import work_from_home
@@ -206,6 +202,7 @@ def _tile_path(kind, epoch, r, c):
         return path
     if os.path.exists(path + ".none"):
         return None
+    netget.require_download(url, path, f"tier0._tile_path({kind!r}, {epoch}, {r}, {c})")
     os.makedirs(os.path.dirname(path), exist_ok=True)
     print(f"  downloading {url}", flush=True)
     resp = netget.request(url, timeout=600, ok=(404,))
@@ -518,8 +515,8 @@ _OUTLINES = {}  # city: (cfg, outline); a build asks four times (T-1083)
 def build_boundary(city, cfg):
     if city in _OUTLINES and _OUTLINES[city][0] is cfg:
         return _OUTLINES[city][1]
-    if callable(cfg["boundary_file"]):  # T-288: a country module writes it from admin units
-        cfg["boundary_file"] = cfg["boundary_file"]()
+    import zone_borders
+    cfg["boundary_file"] = zone_borders.outline(city, cfg)
     with open(cfg["boundary_file"]) as f:
         fc = json.load(f)
     feats = fc["features"] if "features" in fc else [fc]
@@ -530,12 +527,8 @@ def build_boundary(city, cfg):
             return [round(c[0], 6), round(c[1], 6)]
         return [rnd(x) for x in c]
 
-    if cfg.get("boundary_drawn"):  # a country's own drawn outline, kept as given (T-1016: TIGER counties)
-        drawn, source = cfg["boundary_drawn"]()
-        geom = mapping(drawn)
-    else:
-        geom = mapping(without_spikes(merged.simplify(0.0003, preserve_topology=True)))  # T-4722
-        source = f"tier 0: {os.path.basename(cfg['boundary_file'])}"
+    geom = mapping(without_spikes(merged.simplify(0.0003, preserve_topology=True)))  # T-4722
+    source = zone_borders.source(city)
     out = {"type": "FeatureCollection", "features": [{
         "type": "Feature", "properties": {"city": city, "source": source},
         "geometry": {"type": geom["type"], "coordinates": rnd(geom["coordinates"])}}]}
@@ -564,10 +557,13 @@ def build_water(cfg, boundary):
 
 # ---------------------------------------------------------------- the cells
 
-def inside(cells, geom):
+def inside(cells, geom, own=None):
     ll = np.array([h3.cell_to_latlng(h3.int_to_str(int(c))) for c in cells])
     shapely.prepare(geom)
-    return shapely.contains_xy(geom, ll[:, 1], ll[:, 0]), ll
+    ok = shapely.contains_xy(geom, ll[:, 1], ll[:, 0])
+    if own is not None:  # The shipped outline is simplified after the pack's cells are chosen.
+        ok |= np.isin(cells, own)
+    return ok, ll
 
 
 # T-2099: an outside cell whose centre is on the sea gives its values to the nearest cell centred on land
@@ -609,14 +605,14 @@ def sea_test(bbox_ll):
     return wet
 
 
-def gather_cells(cells, boundary, grids, wet):
-    """The pack's cells (centre inside the boundary) and each grid summed onto them: (cells, lat/lon,
+def gather_cells(cells, boundary, grids, wet, *, own=None):
+    """The pack's cells (centre inside the boundary or already in the pack) and their grid sums: (cells, lat/lon,
     [arrays]). A cell outside whose centre is on the sea (`wet`, sea_test) gives its values to the
     nearest res-9 cell centred on land (inside the boundary or not on the sea) within GATHER_KM, when
     that one is inside (T-2099); the rule reads no other pack, so two packs across a strait never both
     take a cell. grids: {h3 int: value} dicts."""
     cells = np.asarray(cells, np.uint64)
-    ok, ll = inside(cells, boundary)
+    ok, ll = inside(cells, boundary, own)
     take = np.full(len(cells), -1, np.int64)
     out_i = np.flatnonzero(~ok)
     wet_i = out_i[wet(ll[out_i, 1], ll[out_i, 0])] if len(out_i) else out_i
@@ -625,7 +621,7 @@ def gather_cells(cells, boundary, grids, wet):
         rings = math.ceil(GATHER_KM / 0.2)  # neighbouring res-9 centres are about 0.3 km apart, never under 0.2
         disks = [[h3.str_to_int(c) for c in h3.grid_disk(h3.int_to_str(int(cells[i])), rings)] for i in wet_i]
         near = np.unique(np.fromiter((c for d in disks for c in d), np.uint64))
-        nin, nll = inside(near, boundary)
+        nin, nll = inside(near, boundary, own)
         land = nin | ~wet(nll[:, 1], nll[:, 0])
         at = {int(c): j for j, c in enumerate(near)}
         k = 111.32 * np.cos(np.radians(ll[wet_i, 0]))
@@ -663,48 +659,69 @@ def signals(city, cfg, boundary, mask):
         return {k: z[k] for k in z.files}
     t0 = time.time()
     epoch = cfg.get("epoch", 2020)
-    land = land_function(mask)
+    out = signal_cells(city, cfg, boundary, mask)
+    out["pop_ghsl"] = out["pop"].copy()
+    if cfg.get("admin_totals"):
+        scale_to_units(out, boundary, cfg["admin_totals"](boundary), epoch)
+    os.makedirs(b.WORK, exist_ok=True)
+    np.savez_compressed(cache, **out)
+    print(f"signals: {len(out['h3']):,} cells, {time.time() - t0:.0f} s", flush=True)
+    return out
+
+
+def signal_cells(city, cfg, boundary, mask, *, own=None):
+    """A jobs rewrite needs only the building tiles and the local job-place list."""
+    jobs_only = own is not None
+    t0 = time.time()
+    epoch = cfg.get("epoch", 2020)
     near = near_outline(boundary)
     grids = {}
     nres_v, X0, Y0 = ghsl_window("nres_v", near.bounds, epoch)  # one window over the ring too
     grids["nres_v"] = grid_to_cells(nres_v, X0, Y0, cfg["origin"], None, near=near)
-    resv = ghsl_window("tot_v", near.bounds, epoch, dtype=np.float32)[0]
-    resv -= nres_v
-    np.maximum(resv, 0.0, out=resv)
+    if not jobs_only:
+        land = land_function(mask)
+        resv = ghsl_window("tot_v", near.bounds, epoch, dtype=np.float32)[0]
+        resv -= nres_v
+        np.maximum(resv, 0.0, out=resv)
     del nres_v
-    pop = ghsl_window("pop", near.bounds, epoch, dtype=np.float32)[0]
-    bounded = bounded_population(pop, resv)
-    grids["pop"], pop_ghs, res_v = grid_to_cells([bounded, pop, resv], X0, Y0, cfg["origin"], land, near=near)
-    del bounded, pop, resv
+    if not jobs_only:
+        pop = ghsl_window("pop", near.bounds, epoch, dtype=np.float32)[0]
+        bounded = bounded_population(pop, resv)
+        grids["pop"], pop_ghs, res_v = grid_to_cells([bounded, pop, resv], X0, Y0, cfg["origin"], land, near=near)
+        del bounded, pop, resv
     arr, X0, Y0 = ghsl_window("nres_s", near.bounds, epoch)
     grids["nres_s"] = grid_to_cells(arr, X0, Y0, cfg["origin"], None, near=near)
-    print(f"  GHSL: {arr.shape[1]} x {arr.shape[0]} pixels; cells with people {len(grids['pop']):,}, "
-          f"non-residential volume {len(grids['nres_v']):,}, surface {len(grids['nres_s']):,}; {time.time() - t0:.0f} s", flush=True)
+    print(f"  GHSL: {arr.shape[1]} x {arr.shape[0]} pixels; non-residential volume {len(grids['nres_v']):,}, "
+          f"surface {len(grids['nres_s']):,}; {time.time() - t0:.0f} s", flush=True)
     del arr
-    import canada
-    lc = cfg.get("land_cap_km2", LAND_CAP_KM2)
-    places = canada.osm_places(city, boundary, cfg["extract"], cache=raw(row_caches.OSM_JOBS.format(city)),
-                               land_cap_m2=lc * 1e6 if lc else None, land_spread_deg=cfg.get("land_spread_deg", LAND_SPREAD_DEG))
+    path = raw(row_caches.OSM_JOBS.format(city))
+    if jobs_only:
+        places = pd.read_csv(path, keep_default_na=False)
+    else:
+        import canada
+        lc = cfg.get("land_cap_km2", LAND_CAP_KM2)
+        places = canada.osm_places(city, boundary, cfg["extract"], cache=path,
+                                   land_cap_m2=lc * 1e6 if lc else None, land_spread_deg=cfg.get("land_spread_deg", LAND_SPREAD_DEG))
     pids = np.fromiter((h3.str_to_int(h3.latlng_to_cell(la, lo, 9)) for la, lo in zip(places.lat, places.lon)), np.uint64, len(places))
     place_w = place_weights(places)
     extra = []
-    if cfg.get("cell_points"):  # a country's small areas, so each has a cell where GHSL has none (T-1016)
+    if not jobs_only and cfg.get("cell_points"):  # a country's small areas, so each has a cell where GHSL has none (T-1016)
         la, lo = cfg["cell_points"](boundary)
         extra = [np.fromiter((h3.str_to_int(h3.latlng_to_cell(a, o, 9)) for a, o in zip(la, lo)), np.uint64, len(la))]
     cells = np.unique(np.concatenate([np.fromiter(g.keys(), np.uint64) for g in grids.values()] + [pids] + extra))
-    # pop_ghs: GHS-POP as published, per cell; the bounded people keep its total over the pack's cells.
-    # res_v: residential m3 (China's townships)
-    kinds = list(grids) + ["pop_ghs", "res_v"]
-    cells, ll, arrays = gather_cells(cells, boundary, list(grids.values()) + [pop_ghs, res_v], sea_test(near.bounds))
+    if not jobs_only:
+        grids.update(pop_ghs=pop_ghs, res_v=res_v)
+    cells, ll, arrays = gather_cells(cells, boundary, list(grids.values()), sea_test(near.bounds), own=own)
     index = {int(c): i for i, c in enumerate(cells)}
-    out = {"h3": cells, "lat": ll[:, 0], "lon": ll[:, 1], **dict(zip(kinds, arrays))}
+    out = {"h3": cells, "lat": ll[:, 0], "lon": ll[:, 1], **dict(zip(grids, arrays))}
     # both of a pack's sums below are its host's alone, so guests (guests.py) move nothing on the host's cells
     host = cfg["guests"].unit_at(out["lat"], out["lon"]) < 0 if cfg.get("guests") else np.ones(len(cells), bool)
-    have = out["pop"][host].sum()
-    if have > 0:
-        out["pop"] *= out["pop_ghs"][host].sum() / have
-    print(f"  GHSL people {out['pop_ghs'].sum():,.0f}; bounded within {POP_BOUND:g}x of the {POP_BOUND_SIGMA_M / 1000:g} km neighbourhood, "
-          f"{0.5 * np.abs(out['pop'] - out['pop_ghs']).sum() / max(out['pop_ghs'].sum(), 1.0):.1%} of them change cell", flush=True)
+    if not jobs_only:
+        have = out["pop"][host].sum()
+        if have > 0:
+            out["pop"] *= out["pop_ghs"][host].sum() / have
+        print(f"  GHSL people {out['pop_ghs'].sum():,.0f}; bounded within {POP_BOUND:g}x of the {POP_BOUND_SIGMA_M / 1000:g} km neighbourhood, "
+              f"{0.5 * np.abs(out['pop'] - out['pop_ghs']).sum() / max(out['pop_ghs'].sum(), 1.0):.1%} of them change cell", flush=True)
     pk = places.kind.to_numpy()
     blend_osm = blend_of(cfg)["osm"]
     if not cfg.get("jobs") and blend_osm > 0:  # jobs from the proxy alone: T-583's place cap
@@ -718,12 +735,6 @@ def signals(city, cfg, boundary, mask):
         np.add.at(out["osm_" + kind], rows[rows >= 0], w[rows >= 0])
     if "use" in places:
         out["nres_k"] = industrial_nres_k(cells, pids, index, places)
-    out["pop_ghsl"] = out["pop"].copy()
-    if cfg.get("admin_totals"):
-        scale_to_units(out, boundary, cfg["admin_totals"](boundary), epoch)
-    os.makedirs(b.WORK, exist_ok=True)
-    np.savez_compressed(cache, **out)
-    print(f"signals: {len(cells):,} cells, {time.time() - t0:.0f} s", flush=True)
     return out
 
 
@@ -834,7 +845,7 @@ def blend_of(cfg):
     return cfg.get("job_blend", JOB_BLEND)
 
 
-def job_shares(sig, blend, height_pow=HEIGHT_POW, capped=False, total=1.0):
+def job_shares(sig, blend, height_pow=HEIGHT_POW, capped=False, total=1.0, *, target=None):
     """Each part of the proxy per cell, as shares of all jobs (the three sum to 1). Capped (T-583):
     the OSM part is read against the weight the pack's places had before `signals` capped each place,
     a cell takes at most cell_job_cap(total) jobs through the two building parts, and what the caps
@@ -844,13 +855,29 @@ def job_shares(sig, blend, height_pow=HEIGHT_POW, capped=False, total=1.0):
     w0 = float(sig["osm_w0"]) if capped and "osm_w0" in sig else osm.sum()
     s_nres = blend["nres"] * nres / max(nres.sum(), 1e-9)
     s_osm = blend["osm"] * osm / max(w0, 1e-9)
-    s_pop = blend["pop"] * sig["pop"] / max(sig["pop"].sum(), 1e-9)
+    pop = sig["pop"] if target is None else target["pop"]
+    s_pop = blend["pop"] * pop / max(pop.sum(), 1e-9)
     if capped:
+        if target is None:
+            sites = points = job_xy(sig["lat"], sig["lon"], (sig["lon"].mean(), sig["lat"].mean()))
+
+            def place(values):
+                return values
+        else:
+            sites, points, place = target["sites"], target["points"], target["place"]
+
+        if s_osm.sum() > 0:
+            first = place(s_nres + s_osm)
+            first += (1 - first.sum()) * pop / max(pop.sum(), 1e-9)
+            active = s_osm > 0
+            weighted = s_osm[active] * (1 + nearby_jobs(points / 1000, first * total, sites[active] / 1000) / 10000)
+            s_osm[active] = weighted * (s_osm.sum() / weighted.sum())
+        # Cap individual res-9 cells before combining siblings in a merged pack.
         build = s_nres + s_osm
         cap = cell_job_cap(total) / total
         k = np.where(build > cap, cap / np.maximum(build, 1e-12), 1.0)
-        s_nres, s_osm = s_nres * k, s_osm * k
-        s_pop = s_pop + (1.0 - s_nres.sum() - s_osm.sum() - s_pop.sum()) * sig["pop"] / max(sig["pop"].sum(), 1e-9)
+        s_nres, s_osm = place(s_nres * k), place(s_osm * k)
+        s_pop = s_pop + (1.0 - s_nres.sum() - s_osm.sum() - s_pop.sum()) * pop / max(pop.sum(), 1e-9)
     return s_nres, s_osm, s_pop
 
 
@@ -859,11 +886,9 @@ def jobs_from(sig, total, blend=None, height_pow=HEIGHT_POW, capped=False):
     is for a pack whose jobs are this proxy alone (see job_shares); a proxy that only spreads a
     table's jobs inside its units is not."""
     blend = blend or JOB_BLEND
-    if capped:
-        return total * sum(job_shares(sig, blend, height_pow, True, total))
-    osm = sig["osm_errand"] + sig["osm_leisure"] + sig["osm_job"] + sig["osm_land"]
-    parts = {"nres": nres_signal(sig, height_pow), "osm": osm, "pop": sig["pop"]}
-    return total * sum(blend[k] * parts[k] / max(parts[k].sum(), 1e-9) for k in blend)
+    shares = job_shares(sig, blend, height_pow, capped, total)
+    parts = dict(zip(("nres", "osm", "pop"), shares))
+    return total * sum(parts[k] for k in blend)
 
 
 def cap_places(places, w, in_pack, blend_osm):
@@ -994,9 +1019,9 @@ def osm_on_cells(city, cells):
     return out
 
 
-def everyday_pack(city, stem=None, dry=False):
+def everyday_pack(city, stem=None, dry=False, osm=None):
     """T-453: the pack's errand_jobs and leisure_jobs from jobs, rewritten in place (the pack at
-    `stem`, default data/packs/<city>, a res-9 pack with its 2 km zones). Per purpose: the config's
+    `stem`, default data/packs/<city>, res-9 or merged with OSM weights supplied). Per purpose: the config's
     `everyday` sector source where it passes sector_check, else everyday_fallback; scaled to
     EVERYDAY_SHARE of the pack's jobs (scale only, the kernel normalises). dry: print and return, write nothing."""
     import canada
@@ -1006,7 +1031,7 @@ def everyday_pack(city, stem=None, dry=False):
         header = json.load(f)
     with open(stem + ".bin", "rb") as f:
         buf = bytearray(f.read())
-    assert "merged" not in header, f"{city}: everyday attraction is set on the res-9 pack"
+    assert osm is not None or "merged" not in header, f"{city}: everyday attraction is set on the res-9 pack"
     from read_pack import DTYPES
     arr = {a["name"]: a for a in header["arrays"]}
 
@@ -1016,9 +1041,12 @@ def everyday_pack(city, stem=None, dry=False):
     cells = get("h3").astype(np.uint64)
     pop, jobs = get("pop").astype(np.float64), get("jobs").astype(np.float64)
     zone = get("zone").astype(np.int64)
-    ll = np.array([h3.cell_to_latlng(h3.int_to_str(int(c))) for c in cells])
-    osm = osm_on_cells(city, cells)
-    sectors = cfg["everyday"](city, ll[:, 0], ll[:, 1], jobs) if cfg.get("everyday") else {}
+    if osm is None:
+        osm = osm_on_cells(city, cells)
+    sectors = {}
+    if cfg.get("everyday"):
+        ll = np.array([h3.cell_to_latlng(h3.int_to_str(int(c))) for c in cells])
+        sectors = cfg["everyday"](city, ll[:, 0], ll[:, 1], jobs)
     J = float(jobs.sum())
     texts, tot = [], {}
     for kind, name in (("errand", "errand_jobs"), ("leisure", "leisure_jobs")):
@@ -1090,26 +1118,81 @@ def host_people_and_jobs(city, cfg, boundary, sig):
     pop_name = ghsl_pop_name(sig, cfg.get("epoch", 2020)) + (f", scaled to {getattr(at, 'source', 'admin totals')}" if at else "")
     if cfg.get("population"):
         sig["pop"], pop_name = cfg["population"](city, boundary, sig)
+    jobs, jobs_name = host_jobs(city, cfg, boundary, sig)
+    print(osm_signal_line(city, sig, jobs, blend_of(cfg)), flush=True)
+    return sig["pop"], jobs, pop_name, jobs_name
+
+
+def host_jobs(city, cfg, boundary, sig, target=None, total=None, source=None):
     job_blend = blend_of(cfg)
     blend =", ".join(f"{k} {v:.0%}" for k, v in job_blend.items())
     proxy = f"spread by {blend} (GHSL GHS-BUILT-V NRES x (height up to {HEIGHT_CAP_M:.0f} m / 10 m)^{HEIGHT_POW}, OSM job places, population)"
-    if cfg.get("jobs"):
+    if target is None and cfg.get("jobs"):
         jobs, jobs_name = cfg["jobs"](city, boundary, sig, jobs_from(sig, 1.0, job_blend))
         jobs_name += f", {proxy} inside each unit"
     else:
-        jpr, _, wb_year = worldbank(cfg["iso2"])
-        J = float(sig["pop"].sum()) * jpr
-        jobs = jobs_from(sig, J, job_blend, capped=True)
-        jobs_name = f"tier 0 proxy: population x {jpr:.3f} jobs a resident (World Bank SL.EMP.TOTL.SP.ZS x 15+ share, {wb_year}), {proxy}"
-        s_nres, s_osm, _ = job_shares(sig, job_blend, capped=True, total=J)
+        if target is None:
+            jpr, _, wb_year = worldbank(cfg["iso2"])
+            total = float(sig["pop"].sum()) * jpr
+            source = f"tier 0 proxy: population x {jpr:.3f} jobs a resident (World Bank SL.EMP.TOTL.SP.ZS x 15+ share, {wb_year})"
+        jobs_name = f"{source}, {proxy}; {DENSITY_RULE}"
+        shares = job_shares(sig, job_blend, capped=True, total=total, target=target)
+        jobs = total * sum(shares)
+        s_nres, s_osm, _ = shares
         moved = job_blend["nres"] + job_blend["osm"] - s_nres.sum() - s_osm.sum()
         if moved >= 0.0005:
             jobs_name += f"; {moved:.1%} of the jobs moved to population from places and cells over the caps"
         import enrich_airports
-        jobs, staff_line = enrich_airports.airport_staff(city, cfg, boundary, sig, jobs)
+        jobs, staff_line = enrich_airports.airport_staff(city, cfg, boundary, target or sig, jobs)
         jobs_name += staff_line
-    print(osm_signal_line(city, sig, jobs, job_blend), flush=True)
-    return sig["pop"], jobs, pop_name, jobs_name
+    return jobs, jobs_name
+
+
+def update_jobs(city):
+    """Rebuild the proxy before the joint solve, retaining each guest's published jobs."""
+    with netget.cached_only(city):
+        from read_pack import load_pack
+        header, a = load_pack(city, b.PACKS)
+        source = proxy_source(header)
+        if source is None:
+            raise ValueError(f"{city}: jobs are not from the tier 0 proxy")
+        if not needs_jobs(header):
+            return
+        cfg = b.CITIES[city]
+        boundary = pack_outline(city)
+        origin = header["origin"]
+        lon, lat = (origin["lon"], origin["lat"]) if isinstance(origin, dict) else origin
+        cache = os.path.join(b.WORK, row_caches.SIGNALS.format(city))
+        if os.path.exists(cache):
+            with np.load(cache) as z:
+                sig = dict(z)
+        else:
+            sig = signal_cells(city, dict(cfg, origin=(lon, lat)), boundary, None, own=a["h3"])
+        points = np.column_stack((a["x_m"], a["y_m"])).astype(float)
+        plat = lat + np.degrees(points[:, 1] / b.R_EARTH)
+        plon = lon + np.degrees(points[:, 0] / (b.R_EARTH * np.cos(np.radians(lat))))
+        sites = job_xy(sig["lat"], sig["lon"], (lon, lat))
+        to = signal_targets(header, a, sig, sites, points)
+        valid = to >= 0
+        osm = {k: np.bincount(to[valid], sig["osm_" + k][valid], len(points)) for k in ("errand", "leisure")}
+        host = np.ones(len(points), bool)
+        if guest := cfg.get("guests"):
+            host = guest.unit_at(plat, plon) < 0
+            keep = guest.unit_at(sig["lat"], sig["lon"]) < 0
+            sig = cells_of(sig, keep)
+            sites, to = sites[keep], to[keep]
+        valid = (to >= 0) & host[to]
+        dest = host.cumsum()[to[valid]] - 1
+        jobs = a["jobs"].astype(float)
+        target = dict(lat=plat[host], lon=plon[host], pop=a["pop"][host].astype(float), points=points[host],
+                      sites=sites, place=lambda v: np.bincount(dest, v[valid], int(host.sum())))
+        jobs[host], source["name"] = host_jobs(city, cfg, boundary, sig, target, jobs[host].sum(),
+                                              source["name"].split(", spread by")[0])
+        work = (jobs * (1 - header["commute"]["region_share"])).astype("<f4")
+        header["totals"]["commute_work"] = round(float(work.sum(dtype=float)))
+        stem = os.path.join(b.PACKS, city)
+        packio.put_arrays(stem, header, {"jobs": (jobs, "f32", "cell"), "commute_work": (work, "f32", "cell")})
+        everyday_pack(city, osm=osm)
 
 
 def main(city):
@@ -1195,8 +1278,8 @@ SPLIT_CAMPUSES = os.path.join(os.path.dirname(os.path.abspath(__file__)), "split
 
 
 def pack_outline(city):
-    import market_pull
-    geoms, _, _ = market_pull.outlines([city])
+    from outlines import outlines
+    geoms, _, _ = outlines([city])
     if not geoms:
         raise FileNotFoundError(f"{city}: missing pack outline")
     return unite(geoms)
@@ -1273,6 +1356,7 @@ def wikidata_students(qids):
              "?item p:P2196 ?s. ?s ps:P2196 ?v. OPTIONAL { ?s pq:P585 ?t } }")
         # 429 when several builds query at once (T-420 stage 3), and for minutes at a time (T-788)
         r = netget.request(WIKIDATA, method="post", data={"query": q, "format": "json"}, timeout=120,
+                           cache_path=path, prepare=f"tier0.wikidata_students({part!r})",
                            waits=(10, 30, 60, 120, 300, 600))
         best = {}
         for row in r.json()["results"]["bindings"]:
@@ -1315,6 +1399,7 @@ def wikidata_parents(qids):
         q = ("SELECT ?item ?p ?v WHERE { VALUES ?item { " + " ".join(f"wd:{x}" for x in part) + " } "
              "?item wdt:P361|wdt:P749|wdt:P466|wdt:P137 ?p. ?p wdt:P2196 ?v. }")
         r = netget.request(WIKIDATA, method="post", data={"query": q, "format": "json"}, timeout=120,
+                           cache_path=path, prepare=f"tier0.wikidata_parents({part!r})",
                            waits=(10, 30, 60, 120, 300, 600))
         got = {}
         for row in r.json()["results"]["bindings"]:
@@ -1341,6 +1426,7 @@ def wikidata_labels(qids):
         part = need[i:i + 200]
         q = "SELECT ?item ?l WHERE { VALUES ?item { " + " ".join(f"wd:{x}" for x in part) + " } ?item rdfs:label ?l. }"
         r = netget.request(WIKIDATA, method="post", data={"query": q, "format": "json"}, timeout=120,
+                           cache_path=path, prepare=f"tier0.wikidata_labels({part!r})",
                            waits=(10, 30, 60, 120, 300, 600))
         got = {}
         for row in r.json()["results"]["bindings"]:
@@ -1405,6 +1491,9 @@ def campus_spread(wkt, m2, index, nres_of):
             i = index.get(h3.str_to_int(h3.cell_to_parent(p, 8)))
         if i is None:
             continue  # outside the pack
+        if isinstance(i, list):
+            import enrich_airports as air
+            i, _ = air._pick_cell(i, *h3.cell_to_latlng(p), holding=True)
         frac = k / 7 ** (res - 9)
         cell.append(i)
         area.append(float(k))
@@ -1439,6 +1528,11 @@ def institution_of(q, counts, parents, pools=None):
     return "", np.nan, "area"
 
 
+def campus_tree(wkt):
+    # Rounding the cached outline can make its rings touch or cross.
+    return shapely.STRtree(shapely.make_valid(shapely.from_wkt(wkt)))
+
+
 def site_inside(uni):
     """Each site's smallest bigger site (index into `uni`) whose outline (column wkt) holds its
     point, or -1."""
@@ -1448,7 +1542,7 @@ def site_inside(uni):
     k_poly = [k for k, w in enumerate(uni.wkt) if w]
     if not k_poly:
         return out
-    tree = shapely.STRtree(shapely.make_valid(shapely.from_wkt([uni.wkt.iloc[k] for k in k_poly])))
+    tree = campus_tree(uni.wkt.iloc[k_poly].to_numpy())
     pt, g = tree.query(shapely.points(uni.lon.to_numpy(float), uni.lat.to_numpy(float)), predicate="within")
     m2 = uni.m2.to_numpy(float)
     best = np.full(len(uni), np.inf)
@@ -1567,56 +1661,7 @@ def campus_fill(total, weight, cap):
     return out, max(left, 0.0)
 
 
-def education_osm(city, boundary, kids, extract=None):
-    import canada
-    cfg = b.CITIES[city]
-    ed = osm_education(city, boundary, extract)
-    if ed is None:
-        raise SystemExit(f"{city}: missing education cache, rebuild the pack first")
-    stem, header, buf, cells = canada.pack_cells(city)
-    arr = {a["name"]: a for a in header["arrays"]}
-    pop = np.frombuffer(buf, "<f4", arr["pop"]["count"], arr["pop"]["offset"]).astype(np.float64)
-    index = {int(c): i for i, c in enumerate(cells)}
-
-    def cell_of(rows):
-        import enrich_airports as air
-        return np.array([-1 if c is None else c for c in (air.cell_of(index, r.lat, r.lon, 500.0)[0] for r in rows.itertuples())], np.int64)
-
-    def place(rows, values, at=None):
-        at = cell_of(rows) if at is None else at
-        out = np.zeros(len(cells), "<f4")
-        ok = at >= 0
-        np.add.at(out, at[ok], np.asarray(values, float)[ok].astype("<f4"))
-        return out, int(ok.sum())
-
-    # schools: pupils from the national child share, spread over sites by sqrt(area)
-    shapely.prepare(boundary)
-    inb = shapely.contains_xy(boundary, ed.lon.to_numpy(float), ed.lat.to_numpy(float))
-    sch = ed[(ed.kind == "school").to_numpy() & inb]
-    sizes = np.sqrt(sch.m2.to_numpy(float))
-    med = np.median(sizes[sizes > 0]) if (sizes > 0).any() else 1.0
-    sizes = np.where(sizes > 0, sizes, med)
-    children = pop * kids
-    pupils = children.sum() * SCHOOL_ENROL
-    near_home = 0.0
-    coverage = ("tier 0: OSM amenity=school sites in the boundary (public and private), pupils = population x national share aged 0-14 "
-                f"x {SCHOOL_ENROL}, spread by the square root of site area, at most {SCHOOL_SITE_MAX:,.0f} a site and "
-                f"{SCHOOL_CELL_MAX:,.0f} a cell")
-    school_src = ["https://www.openstreetmap.org/copyright", WORLDBANK.format(iso2=cfg["iso2"])]
-    if cfg.get("schools"):
-        sch, coverage, url = cfg["schools"](boundary)
-        school_src = [url]
-        pupils = float(sch.pupils.sum())
-        enr, n_s = place(sch, sch.pupils.to_numpy(float))
-    else:
-        at = cell_of(sch)
-        site, near_home = school_site_pupils(pupils, sizes, at)
-        enr, n_s = place(sch, site, at)
-        if near_home > 0:
-            enr = (enr + children * (near_home / max(children.sum(), 1e-9))).astype("<f4")
-            coverage += f"; the {near_home / pupils:.1%} of pupils the sites cannot hold by children, at school where they live"
-    # universities and colleges: Wikidata students by institution (or its parent's), other sites by area
-    uni = ed[ed.kind.isin(CAMPUS_KINDS).to_numpy() & inb].copy()
+def estimated_universities(cfg, boundary, uni, pop, adults, index, nres_of, cell_of):
     ids = uni.wikidata[uni.wikidata != ""].tolist()
     wd = wikidata_students(ids)
     parents = wikidata_parents([q for q in set(ids) if not wd.get(q, (None,))[0]])
@@ -1643,13 +1688,8 @@ def education_osm(city, boundary, kids, extract=None):
         site_students = np.minimum(weight, ucap)
     rows["students"] = site_students
     n_capped = int((site_students >= ucap * (1 - 1e-9)).sum())
-    sig_path = os.path.join(b.WORK, row_caches.SIGNALS.format(city))
-    nres_of = {}
-    if os.path.exists(sig_path):
-        with np.load(sig_path) as z:
-            nres_of = dict(zip(z["h3"].astype(np.int64).tolist(), z["nres_v"].tolist()))
     at = cell_of(rows)
-    acc = np.zeros(len(cells), np.float64)
+    acc = np.zeros(len(pop), np.float64)
     n_u = n_spread = 0
     site_cells = []
     for k, r in enumerate(rows.itertuples()):
@@ -1665,18 +1705,10 @@ def education_osm(city, boundary, kids, extract=None):
             site_cells.append(0)
             continue
         n_u += 1
-    adults = pop * (1 - kids)
     if uni_home > 0:
         acc += adults * (uni_home / max(adults.sum(), 1e-9))
     uenr = acc.astype("<f4")
-    buf = packio.replace_cell_arrays(header, buf, {"school_children": children.astype("<f4"), "school_enrollment": enr,
-                                                      "university_adults": adults.astype("<f4"), "university_enrollment": uenr})
-    header["school"] = {
-        "coverage": coverage,
-        "enrolled": float(enr.sum(dtype=np.float64)), "matched_buildings": int(n_s), "location_match_share": float(enr.sum() / max(pupils, 1)),
-        "child_weight": float(children.sum()), "child_origin": f"population x {kids:.3f} (World Bank, ages 0-14)",
-        "attendance_factor": 0.9, "sources": school_src}
-    header["university"] = dict(
+    metadata = dict(
         coverage="tier 0: OSM amenity=university|college less open and distance universities and research centres by name, a site inside "
                  "a bigger one's outline its building (of its institution, else left out), one drawn around a counted site that "
                  "site's; Wikidata P2196 "
@@ -1692,22 +1724,143 @@ def education_osm(city, boundary, kids, extract=None):
         sized=dict(count=n_count, parent=n_parent, named=n_named, inside=n_inside,
                    area=int(len(rows) - n_count - n_parent - n_named - n_inside), cut=n_cut,
                    world_share=n_world, left_out=int(len(left_out)), at_cap=n_capped), near_home=float(uni_home),
-        location_match_share=1.0, adult_weight=float(adults.sum()), adult_origin=f"population x {1 - kids:.3f} (ages 15+, World Bank)",
+        location_match_share=1.0,
         attendance_factor=0.6, decay_m=6000, limitations="Wikidata counts are of mixed years and definitions; sites without a count sized by area",
         sources=["https://www.openstreetmap.org/copyright", WIKIDATA, tertiary_source(cfg["iso2"])[1]])
+    audit = [dict(name=r.name, wikidata=r.wikidata, m2=r.m2, students=s, weight=r.weight, cap=r.cap,
+                  sized_by=r.sized_by, institution=r.inst, cells=n)
+             for r, s, n in zip(rows.itertuples(), site_students, site_cells)]
+    audit.extend(dict(name=r.name, wikidata=r.wikidata, m2=r.m2, students=0.0, sized_by=r.why)
+                 for r in left_out.itertuples())
+    report = (f"{n_count} sites by their Wikidata count, {n_parent} by a parent's, {n_named} by a counted site's in their name, "
+              f"{n_inside} inside or around a counted site, {metadata['sized']['area']} by area ({n_world} on a part of "
+              f"a world count, {n_cut} counts cut, {len(left_out)} sites left out), {raw_total:,.0f} students before "
+              f"scaling, {uenr.sum():,.0f} after")
+    report += (f" ({ter:.4f} a resident, {ter_year}; {n_capped} sites at their cap, {uni_home:,.0f} near home)"
+               if ter else " (no national figure, unscaled)")
+    report += f"; {n_spread} campuses spread over their outlines"
+    return uenr, metadata, audit, report
+
+
+def campus_locator(ed, index, nres_of):
+    outlines = ed[ed.kind.isin(CAMPUS_KINDS) & (ed.wkt != "")]
+    tree = campus_tree(outlines.wkt.to_numpy())
+    areas = outlines.m2.to_numpy(float)
+
+    def spread_at(lat, lon):
+        hits = tree.query(shapely.Point(lon, lat), predicate="within")
+        if not len(hits):
+            return None
+        # A relation can contain both the directory point and a member building.
+        i = hits[areas[hits].argmax()]
+        return campus_spread(outlines.wkt.iloc[i], areas[i], index, nres_of)
+
+    return spread_at
+
+
+def school_inputs(cfg, boundary, ed, inb, kids, pop, cell_of):
+    def place(rows, values, at=None):
+        at = cell_of(rows) if at is None else at
+        out = np.zeros(len(pop), "<f4")
+        ok = at >= 0
+        np.add.at(out, at[ok], np.asarray(values, float)[ok].astype("<f4"))
+        return out, int(ok.sum())
+
+    sch = ed[(ed.kind == "school").to_numpy() & inb]
+    sizes = np.sqrt(sch.m2.to_numpy(float))
+    med = np.median(sizes[sizes > 0]) if (sizes > 0).any() else 1.0
+    sizes = np.where(sizes > 0, sizes, med)
+    children = pop * kids
+    pupils = children.sum() * SCHOOL_ENROL
+    near_home = 0.0
+    coverage = ("tier 0: OSM amenity=school sites in the boundary (public and private), pupils = population x national share aged 0-14 "
+                f"x {SCHOOL_ENROL}, spread by the square root of site area, at most {SCHOOL_SITE_MAX:,.0f} a site and "
+                f"{SCHOOL_CELL_MAX:,.0f} a cell")
+    school_src = ["https://www.openstreetmap.org/copyright", WORLDBANK.format(iso2=cfg["iso2"])]
+    if cfg.get("schools"):
+        sch, coverage, url = cfg["schools"](boundary)
+        school_src = [url]
+        pupils = float(sch.pupils.sum())
+        enr, n_s = place(sch, sch.pupils.to_numpy(float))
+    else:
+        at = cell_of(sch)
+        site, near_home = school_site_pupils(pupils, sizes, at)
+        enr, n_s = place(sch, site, at)
+        if near_home > 0:
+            enr = (enr + children * (near_home / max(children.sum(), 1e-9))).astype("<f4")
+            coverage += f"; the {near_home / pupils:.1%} of pupils the sites cannot hold by children, at school where they live"
+    school = {
+        "coverage": coverage,
+        "enrolled": float(enr.sum(dtype=np.float64)), "matched_buildings": int(n_s), "location_match_share": float(enr.sum() / max(pupils, 1)),
+        "child_weight": float(children.sum()), "child_origin": f"population x {kids:.3f} (World Bank, ages 0-14)",
+        "attendance_factor": 0.9, "sources": school_src}
+    print(f"schools: {len(sch):,} sites, {enr.sum():,.0f} pupils of {pupils:,.0f} ({near_home:,.0f} near home)", flush=True)
+    return school, children.astype("<f4"), enr
+
+
+def university_destinations(city, cfg, boundary, ed, inb, pop, adults, index, cell_of):
+    sig_path = os.path.join(b.WORK, row_caches.SIGNALS.format(city))
+    nres_of = {}
+    if os.path.exists(sig_path):
+        with np.load(sig_path) as z:
+            nres_of = dict(zip(z["h3"].astype(np.int64).tolist(), z["nres_v"].tolist()))
+    if cfg.get("universities"):
+        uenr, metadata, audit, report = cfg["universities"](
+            boundary, index, len(pop), campus_locator(ed, index, nres_of), campuses=ed, nres_of=nres_of)
+        metadata["coverage"] += (f"; largest OSM campus containing the address, {CAMPUS_BUILT_SHARE:.0%} by GHSL "
+                                 "non-residential volume and the rest by area, otherwise at the address")
+        metadata["sources"].extend(["https://www.openstreetmap.org/copyright", WORLDBANK.format(iso2=cfg["iso2"])])
+        limit = packio.UNIVERSITY_RATE_MAX * pop.sum() / 0.8
+        if not cfg.get("relax_university_rate") and metadata["enrolled"] > limit:
+            before = metadata["enrolled"]
+            # Round toward zero so float32 storage cannot push the rate over the gate.
+            uenr *= np.nextafter(np.float32(limit / before), np.float32(0))
+            metadata["enrolled"] = float(uenr.sum(dtype=np.float64))
+            report += f"; limited from {before:,.0f} to {metadata['enrolled']:,.0f} students"
+        return uenr, metadata, audit, report
+    uni = ed[ed.kind.isin(CAMPUS_KINDS).to_numpy() & inb].copy()
+    return estimated_universities(cfg, boundary, uni, pop, adults, index, nres_of, cell_of)
+
+
+def education_osm(city, boundary, kids=None, extract=None):
+    import enrich_airports as air
+    import canada
+    cfg = b.CITIES[city]
+    ed = osm_education(city, boundary, extract)
+    if ed is None:
+        raise SystemExit(f"{city}: missing education cache {raw(row_caches.OSM_EDUCATION.format(city))} "
+                         f"from OSM extracts {cfg.get('extract')} (size unknown offline). Wait for approval "
+                         f"before rebuilding with python pipeline/build_city.py {city}")
+    stem, header, buf, cells = canada.pack_cells(city)
+    arr = {a["name"]: a for a in header["arrays"]}
+    pop = np.frombuffer(buf, "<f4", arr["pop"]["count"], arr["pop"]["offset"]).astype(np.float64)
+    index = air.cell_index(header, buf, cells)
+
+    def cell_of(rows):
+        return np.array([-1 if c is None else c for c in (air.cell_of(index, r.lat, r.lon, 500.0)[0] for r in rows.itertuples())], np.int64)
+
+    shapely.prepare(boundary)
+    inb = shapely.contains_xy(boundary, ed.lon.to_numpy(float), ed.lat.to_numpy(float))
+    arrays = {}
+    if kids is None:
+        a = arr["university_adults"]
+        adults = np.frombuffer(buf, "<f4", a["count"], a["offset"]).astype(np.float64)
+        origin = {k: header["university"][k] for k in ("adult_weight", "adult_origin")}
+    else:
+        header["school"], arrays["school_children"], arrays["school_enrollment"] = school_inputs(
+            cfg, boundary, ed, inb, kids, pop, cell_of)
+        adults = pop * (1 - kids)
+        arrays["university_adults"] = adults.astype("<f4")
+        origin = dict(adult_weight=float(adults.sum()), adult_origin=f"population x {1 - kids:.3f} (ages 15+, World Bank)")
+    arrays["university_enrollment"], metadata, audit, report = university_destinations(
+        city, cfg, boundary, ed, inb, pop, adults, index, cell_of)
+    buf = packio.replace_cell_arrays(header, buf, arrays, merged_ok=kids is None and packio.in_place_merged(stem, header))
+    metadata.update(origin)
+    header["university"] = metadata
     canada.rewrite(stem, header, buf)
     with open(os.path.join(b.WORK, city + ".universities.audit.json"), "w") as f:
-        json.dump([dict(name=r.name, wikidata=r.wikidata, m2=r.m2, students=s, weight=r.weight, cap=r.cap, sized_by=r.sized_by,
-                        institution=r.inst, cells=n) for r, s, n in zip(rows.itertuples(), site_students, site_cells)]
-                  + [dict(name=r.name, wikidata=r.wikidata, m2=r.m2, students=0.0, sized_by=r.why) for r in left_out.itertuples()],
-                  f, indent=1)
-    print(f"schools: {len(sch):,} sites, {enr.sum():,.0f} pupils of {pupils:,.0f} ({near_home:,.0f} near home); universities: "
-          f"{n_count} sites by their Wikidata count, {n_parent} by a parent's, {n_named} by a counted site's in their name, "
-          f"{n_inside} inside or around a counted site, {len(rows) - n_count - n_parent - n_named - n_inside} by area ({n_world} on a part of "
-          f"a world count, {n_cut} counts cut, {len(left_out)} sites left out), {raw_total:,.0f} students before "
-          f"scaling, {uenr.sum():,.0f} after" + (f" ({ter:.4f} a resident, {ter_year}; {n_capped} sites at their cap, "
-                                                 f"{uni_home:,.0f} near home)" if ter else " (no national figure, unscaled)")
-          + f"; {n_spread} campuses spread over their outlines", flush=True)
+        json.dump(audit, f, indent=1)
+    print(f"universities: {report}", flush=True)
 
 
 # ---------------------------------------------------------------- airports, medical, parks
@@ -1739,7 +1892,7 @@ def airports(city, boundary):
     bf = border_factors(lon, lat, ins, home)
     stem, header, buf, cells = canada.pack_cells(city)
     header.setdefault("country", home)  # packs built before headers carried one (lon, par, sao): cross_everyday's border
-    index = {int(c): i for i, c in enumerate(cells)}
+    index = air.cell_index(header, buf, cells)
     trips = np.zeros(len(cells), "<f4")
     audit, sites_out = [], []
     for ap in aps:
@@ -1772,7 +1925,8 @@ def airports(city, boundary):
                                placed=len(placed), max_snap_m=max((p[2] for p in placed), default=None)))
         print(f"  {ap['ident']} {ap['name']}: {boardings:,.0f} boardings ({source} {when}), O&D {od:.2f} ({od_from}), pack {share:.2f}, "
               f"{daily:,.0f} outings a day", flush=True)
-    buf = packio.replace_cell_arrays(header, buf, {"airport_trips": trips})
+    merged_ok = packio.in_place_merged(stem, header)
+    buf = packio.replace_cell_arrays(header, buf, {"airport_trips": trips}, merged_ok=merged_ok)
     header["airport"] = dict(
         coverage="tier 0: OurAirports scheduled-service airports in the boundary", year=None,
         airports=sum(1 for r in audit if r.get("placed")), outings=float(trips.sum(dtype=np.float64)), decay_m=air.DECAY_M,
@@ -1781,8 +1935,8 @@ def airports(city, boundary):
                 "the lower within one) x O&D share (1, or judgement for hubs) x pack share (GHSL population x exp(-d/20 km); "
                 "over 10M O&D passengers a year the decay and the 80 km reach grow with them, T-3502) / 366",
         limitations="no connecting-share source", sources=[air.OURAIRPORTS, WIKIDATA, "pipeline/airport_passengers.csv"],
-        # per airport, the outings of the people outside the boundary (the pack share's rest) and their GHSL weight
-        # (people x exp(-d/20 km)): cross_everyday draws them over the neighbouring packs (T-2896)
+        # cross_everyday needs the outside population weight to distribute the remaining
+        # outings across neighbouring packs (docs/country-data.md "Airports").
         sites=sites_out)
     canada.rewrite(stem, header, buf)
     with open(os.path.join(b.WORK, city + ".airports.audit.json"), "w") as f:
@@ -1816,18 +1970,29 @@ def border_factors(lon, lat, ins, home):
     return out
 
 
+def update_pack(city, *, education, air, universities=False):
+    with netget.cached_only(city):
+        boundary = pack_outline(city)
+        if education:
+            education_osm(city, boundary, worldbank(b.CITIES[city]["iso2"])[1])
+        elif universities:
+            education_osm(city, boundary)
+        if air:
+            airports(city, boundary)
+
+
 if __name__ == "__main__":
     import sys
     args = [x for x in sys.argv[1:] if not x.startswith("--")]
     _edu, _air, _ev = "--education" in sys.argv, "--airports" in sys.argv, "--everyday" in sys.argv
+    if "--jobs" in sys.argv:
+        for city in args:
+            print(f"{city}: jobs", flush=True)
+            update_jobs(city)
+        sys.exit(0)
     if _ev:  # T-2558: the everyday destinations alone, on a res-9 pack
         print("everyday:", everyday_pack(args[0]), flush=True)
-    if _edu or _air:  # steps alone on a res-9 pack (merge_cells --through, T-3214, T-3244), both in one process
-        _cfg = b.CITIES[args[0]]
-        _bd = build_boundary(args[0], _cfg)
-        if _edu:
-            education_osm(args[0], _bd, worldbank(_cfg["iso2"])[1])
-        if _air:
-            airports(args[0], _bd)
+    if _edu or _air or "--universities" in sys.argv:
+        update_pack(args[0], education=_edu, air=_air, universities="--universities" in sys.argv)
     elif not _ev:
         (finish if "--finish" in sys.argv else main)(args[0])

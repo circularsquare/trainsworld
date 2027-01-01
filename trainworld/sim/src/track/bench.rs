@@ -9,10 +9,10 @@
 
 use crate::track::net::PathEntry;
 use crate::track::tracks::Tracks;
-use super::geom::{Lv, Pi};
+use super::geom::{Corner, Lv};
 use super::net::{EdgeData, LineData, Network, NodeData, StationData};
 use super::params::*;
-use super::world::{Op, TrackWorld};
+use super::world::TrackWorld;
 
 pub fn now_ms() -> f64 {
     use std::sync::OnceLock;
@@ -150,11 +150,11 @@ pub fn synth(km: f64, stations: usize, lines: usize, seed: u64) -> Network {
         let mut pis = vec![];
         for &(x, y, v) in &cor.pts {
             match v {
-                V::Pi => pis.push(Pi::new(x, y, 0.0, Lv::of(cor.level))),
+                V::Pi => pis.push(Corner::new(x, y, 0.0)),
                 V::Node(n) => {
                     if let Some(a) = from {
                         let id = net.alloc_edge();
-                        net.set_edge(id, Some(EdgeData { a, b: n, tracks: Tracks::new(2), pis: std::mem::take(&mut pis), built: true, off: false, kind: TrackKind::Regular, sep: false, day: 0, limit: 0, ramp: 0, bundle: Default::default(), shift: Default::default() })).unwrap();
+                        net.set_edge(id, Some(EdgeData { a, b: n, tracks: Tracks::new(2), pis: std::mem::take(&mut pis), ramps: vec![], built: true, off: false, kind: TrackKind::Regular, sep: false, day: 0, limit: 0, ramp: 0, bundle: Default::default(), shift: Default::default() })).unwrap();
                     }
                     from = Some(n);
                     pis.clear();
@@ -163,11 +163,7 @@ pub fn synth(km: f64, stations: usize, lines: usize, seed: u64) -> Network {
         }
     }
     let mut w = TrackWorld::new(net);
-    let nodes: Vec<_> = (0..w.net.node_count() as u32).collect();
-    let joins = w.store_joins_ops(&nodes, &[]);
-    if !joins.is_empty() {
-        w.apply(Op::Batch(joins)).unwrap();
-    }
+    w.store_initial_joins().unwrap();
     let station_nodes = |net: &Network, path: &[PathEntry]| {
         let mut v = vec![net.path_nodes(path[0]).0];
         v.extend(path.iter().map(|&p| net.path_nodes(p).1));
@@ -199,7 +195,7 @@ pub fn synth(km: f64, stations: usize, lines: usize, seed: u64) -> Network {
         let express = k >= ends.len();
         k += 1;
         let (a, b) = ends[c];
-        let Some(cy) = w.net.plain_cycle([&[a, b], &[b, a]], None, &[], crate::track::net::View::Planned) else { continue };
+        let Some(cy) = w.net.plain_cycle([&[a, b], &[b, a]], None, None, crate::track::net::View::Planned.with_pick(crate::track::params::TrainType::Train)) else { continue };
         let [path, _] = cy.runs;
         let mut stops = station_nodes(&w.net, &path);
         if express {
@@ -214,9 +210,9 @@ pub fn synth(km: f64, stations: usize, lines: usize, seed: u64) -> Network {
         }
         let id = w.net.alloc_line();
         let tph = if express { [6.0, 3.0, 0.0] } else { [12.0, 6.0, 3.0] };
-        let d = LineData { rows: 0, x: Default::default(), symbol: String::new(), trains: None, auto: None, name: format!("L{id}"), colour: 0, stops, path, tph, dwell_s: 30.0, turnaround_s: 180.0, cars: 0, fast: false, bus: None, ferry: None, group: 0, group_name: String::new(), group_look: Default::default(), outer: vec![], day: 0, one_way: false, loop_kind: super::net::LoopKind::None, limit: 0, weekend: Default::default(), only: vec![], fare_dist: false, exact: false, runs: [vec![], vec![]], vias: vec![], xo_drops: vec![], back: None };
+        let d = LineData { rows: 0, x: Default::default(), symbol: String::new(), trains: None, auto: None, name: format!("L{id}"), colour: 0, stops, path, tph, cars: 0, pick: Default::default(), bus: None, ferry: None, group: 0, group_name: String::new(), group_look: Default::default(), outer: vec![], day: 0, one_way: false, loop_kind: super::net::LoopKind::None, limit: 0, weekend: Default::default(), only: vec![], fare_dist: false, exact: false, circuit: crate::track::net::Circuit::new([vec![], vec![]]), xo_drops: vec![], back: None };
         // (each line a full cycle, its turnbacks laid with it)
-        let ok = { let op = super::wasm::mend::cycle_line(&mut w, id, d); w.apply(op).is_ok() };
+        let ok = { let (op, _) = super::wasm::mend::cycle_line(&mut w, id, d); w.apply(op).is_ok() };
         made += ok as usize;
     }
     // (tests give TrackWorld a Drop, so its net is taken, not moved out)

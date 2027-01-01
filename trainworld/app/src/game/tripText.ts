@@ -6,6 +6,7 @@ import { purposeWords, type PurposeFilter, type PurposeKey } from "./purposes";
 import type { TripLeg } from "./trip";
 import { wholePeople } from "./ridden";
 import { lineVehicle } from "./world";
+import type { Vehicle } from "./vehicle";
 
 /** `v` to a fixed number of decimals in the language's digits, with no thousands separator (these are
  * minutes and weights, never counts). */
@@ -69,7 +70,6 @@ export const modeName = (m: ModeId): string => t(MODE_KEYS[m]);
 const TERM_KEYS: Record<string, MessageKey> = {
   "starting the drive": "tripText.termStartingTheDrive",
   drive: "tripText.termDrive",
-  "driven by a parent": "tripText.termDrivenByParent",
   "drop-off": "tripText.termDropOff",
   "parking at the station": "tripText.termParkingAtStation",
   "parking at home": "tripText.termParkingAtHome",
@@ -97,7 +97,7 @@ const TERM_KEYS: Record<string, MessageKey> = {
   flight: "tripText.termFlight",
   stairs: "trip.stairs",
 };
-export const termLabel = (id: string, vehicle: string = "train"): string => (TERM_KEYS[id] ? t(TERM_KEYS[id], { vehicle }) : id);
+export const termLabel = (id: string, vehicle: Vehicle | "ride" = "ride"): string => (TERM_KEYS[id] ? t(TERM_KEYS[id], { vehicle }) : id);
 
 /** One term of an effective time equation: "walk 8 × 1.5", "wait 3", "fare $2.90 × 3". `label` is
  * already worded (`termLabel`). */
@@ -151,7 +151,7 @@ export const tripsAmount = (amount: string, n: number, f: PurposeFilter): string
  * is the wait for a train with room (T-842), `late` the extra felt wait of trips starting when no train is due for
  * hours; both 0 where the panel gives neither. */
 export function rideTip(l: TripLeg, full = 0, late = 0): string {
-  const vehicle = lineVehicle(l.line), bus = vehicle === "bus" || vehicle;
-  const v = { bus, wait: minFix1(l.waitMin - full), full: full >= 0.05, fullMin: minFix1(full), ride: minFix1(l.min), stops: l.stops };
-  return t(l.plannedFrom ? "tripText.rideTipPlanned" : "tripText.rideTip", v) + (late >= 0.05 ? t("tripText.rideTipLate", { bus, min: minFix1(late) }) : "");
+  const vehicle = lineVehicle(l.line);
+  const v = { vehicle, wait: minFix1(l.waitMin - full), full: full >= 0.05, fullMin: minFix1(full), ride: minFix1(l.min), stops: l.stops };
+  return t(l.plannedFrom ? "tripText.rideTipPlanned" : "tripText.rideTip", v) + (late >= 0.05 ? t("tripText.rideTipLate", { vehicle, min: minFix1(late) }) : "");
 }

@@ -1,5 +1,5 @@
 """OSM places for the attractions list where Wikidata has none (T-2667, notes/T-2667.md,
-docs/demand-sources.md 4.1). Used by attractions_json.py.
+docs/data-register.md "Destinations"). Used by attractions_json.py.
 
 The public Overpass servers answer a 1 degree tile in 40 s or not at all (2026-11-29), 9,500 tiles for
 the built world, so the places come from the Geofabrik extracts the packs were built from: each is
@@ -10,9 +10,7 @@ The same read keeps hotels and guest houses in data/work/osm_hotels for hotel_ro
     venv/Scripts/python.exe -I trainworld/pipeline/attractions_osm.py list           extracts, done and to go
     venv/Scripts/python.exe -I trainworld/pipeline/attractions_osm.py run [--jobs 2] [--only a,b] [--first a,b]
 
-The pack cells (position and people of every registered pack's cells) are read once into
-data/work/t2667/cells.npz. pyosmium is not in the venv's requirements yet: OSMIUM_PATH names a folder
-of it (pip install --target) until it is.
+pyosmium is not in the venv's requirements yet: OSMIUM_PATH names a folder of it (pip install --target) until it is.
 """
 import os
 os.environ.setdefault("OMP_NUM_THREADS", "2")
@@ -25,12 +23,15 @@ import sys
 import threading
 import time
 from concurrent.futures import ThreadPoolExecutor
+from functools import lru_cache
 
 import numpy as np
 import requests
 
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 import shared_lock  # noqa: E402
+from netget import UA  # noqa: E402
+import world_field  # noqa: E402
 
 import built_dirs  # noqa: E402
 
@@ -39,11 +40,9 @@ WORK = ROOT / "data" / "work" / "t2667"
 PLACES = ROOT / built_dirs.ATTRACTIONS / "osm"
 HOTELS = ROOT / "data" / "work" / "osm_hotels"
 DL = WORK / "dl"
-CELLS = WORK / "cells.npz"
 REGISTRY = ROOT / "app" / "src" / "game" / "registry.json"
 PLAN = ROOT / "pipeline" / "world_plan.json"
 PACKS = ROOT / "data" / "packs"
-UA = {"User-Agent": "trainworld-pipeline/0.1 (rail game data build; python-requests)"}
 
 # tourism=* kinds that are places people go to see (a gallery or viewpoint is mostly a shopfront or a bench),
 # and the historic=* kinds that are sights. A monument is mostly a war memorial or a wayside cross.
@@ -59,12 +58,11 @@ KEEP = ("tourism", "historic", "name", "name:en", "wikidata", "wikipedia", "plac
 EARTH_R = 6371008.8
 
 
+@lru_cache(maxsize=None)
 def pack_cells():
-    """Every registered pack's cells: lon, lat, people, the pack's index, and the packs' ids and countries.
-    Packs without an everyday layer are left out (they take no attractions)."""
-    if CELLS.exists():
-        z = np.load(CELLS, allow_pickle=False)
-        return {k: z[k] for k in z.files}
+    """Every registered pack's cells: lon, lat, people, jobs, the pack's index, and the packs' ids and countries.
+    Packs without an everyday layer are left out (they take no attractions). Read once a run (10 s) and never saved: the
+    packs are shared by every worktree and the registry is not, so a saved copy could be another tree's."""
     reg = json.loads(REGISTRY.read_text(encoding="utf-8"))["cities"]
 
     def one(i):
@@ -76,25 +74,20 @@ def pack_cells():
         n = h["cells"]
         buf = shared_lock.read_bytes(PACKS / f"{c['id']}.bin")
         out = [np.frombuffer(buf, dtype="<f4", count=n, offset=arr[name]["offset"]).astype(np.float64)
-               for name in ("x_m", "y_m", "pop")]
+               for name in ("x_m", "y_m", "pop", "jobs")]
         lon0, lat0 = c["origin"]["lon"], c["origin"]["lat"]
         k = EARTH_R * math.pi / 180
-        return i, (lon0 + out[0] / (k * math.cos(math.radians(lat0))), lat0 + out[1] / k, out[2])
+        return i, (lon0 + out[0] / (k * math.cos(math.radians(lat0))), lat0 + out[1] / k, out[2], out[3])
 
     with ThreadPoolExecutor(8) as ex:
         got = [r for r in ex.map(one, range(len(reg))) if r[1] is not None]
     ids = [reg[i]["id"] for i, _ in got]
-    out = {
+    return {
         "lon": np.concatenate([g[1][0] for g in got]), "lat": np.concatenate([g[1][1] for g in got]),
-        "pop": np.concatenate([g[1][2] for g in got]),
+        "pop": np.concatenate([g[1][2] for g in got]), "jobs": np.concatenate([g[1][3] for g in got]),
         "pack": np.concatenate([np.full(len(g[1][0]), j, np.int32) for j, g in enumerate(got)]),
         "ids": np.array(ids), "country": np.array([reg[i].get("country") or "" for i, _ in got]),
     }
-    WORK.mkdir(parents=True, exist_ok=True)
-    np.savez(str(CELLS) + ".part.npz", **out)
-    os.replace(str(CELLS) + ".part.npz", CELLS)
-    return out
-
 
 
 def shipped():
@@ -265,9 +258,10 @@ NOT_TAG = {
 PARK_TAG = {("leisure", "park"), ("leisure", "garden"), ("leisure", "nature_reserve"), ("leisure", "common"),
             ("boundary", "national_park"), ("boundary", "protected_area")}
 # A ruined or reconstructed castle is a sight; a "ruins=yes" hotel is not (kept: nothing to do).
-CELL_BUCKET = 0.01  # degrees; a place is near a pack when a bucket within BUCKET_REACH of its own holds a cell
-BUCKET_REACH = 2  # 2 buckets, 2.2 km: the demand layer's own reach (trip.rs ATTRACTION_REACH_M) is 2 km
-REACH_M = 2000.0  # as sim/src/demand/trip.rs ATTRACTION_REACH_M
+CELL_BUCKET = 0.01  # degrees
+# As sim/src/demand/trip.rs ATTRACTION_REACH_M: a place farther than this from every pack's homes and jobs is not listed.
+REACH_M = 3000.0
+AROUND_M = 2000.0  # the people and jobs around a place; the hotel towns were fitted with it
 SAME_WIKIDATA_M = 300.0  # an OSM place this close to a Wikidata one (kept or not) is that place or part of it
 SAME_OSM_M = 100.0
 
@@ -344,30 +338,25 @@ class Grid:
 BUCKET_M = CELL_BUCKET * M_LAT
 BUCKETS = columns(BUCKET_M)
 bucket = lambda lon, lat: cell_of(lon, lat, BUCKET_M)
+# Rows of buckets either side of a point's own that hold every cell within REACH_M; the columns are reach()'s, since
+# a bucket narrows away from the equator.
+BUCKET_REACH = math.ceil(REACH_M / BUCKET_M)
 
 
 def near_cells(cells, points):
-    """For each (lon, lat) in points, the index of the pack whose cell is nearest within about 2 km, else -1."""
+    """For each (lon, lat) in points, whether a cell may lie within REACH_M; nearest() says how far."""
     bx, by = bucket(cells["lon"], cells["lat"])
-    key = (bx + 20000) * 100000 + (by + 10000)
-    order = np.argsort(key, kind="stable")
-    skey, spack = key[order], cells["pack"][order]
+    keys = np.unique((bx + 20000) * 100000 + (by + 10000))
     px, py = bucket(points[:, 0], points[:, 1])
-    best = np.full(len(points), -1, np.int64)
-    bestd = np.full(len(points), 1e9)
-    for dx in range(-BUCKET_REACH, BUCKET_REACH + 1):
+    columns_out = reach(points[:, 1], BUCKET_M, REACH_M)
+    out = np.zeros(len(points), bool)
+    widest = int(columns_out.max(initial=0))
+    for dx in range(-widest, widest + 1):
+        at = np.flatnonzero((abs(dx) <= columns_out) & ~out)
         for dy in range(-BUCKET_REACH, BUCKET_REACH + 1):
-            if dx * dx + dy * dy > BUCKET_REACH * BUCKET_REACH + 1:
-                continue
-            k = ((px + dx) % BUCKETS + 20000) * 100000 + (py + dy + 10000)
-            at = np.searchsorted(skey, k)
-            ok = (at < len(skey)) & (skey[np.minimum(at, len(skey) - 1)] == k)
-            d = dx * dx + dy * dy
-            take = ok & (d < bestd)
-            best[take] = spack[at[take]]
-            bestd[take] = d
-    return best
-
+            k = ((px[at] + dx) % BUCKETS + 20000) * 100000 + (py[at] + dy + 10000)
+            out[at] |= keys[np.minimum(np.searchsorted(keys, k), len(keys) - 1)] == k
+    return out
 
 
 _index = {}
@@ -383,22 +372,45 @@ def _cell_index(cells):
 
 
 def nearest(cells, lon, lat):
-    """(pack index, metres) of the cell nearest a point within about 2.2 km (the buckets round it), else (-1, inf)."""
+    """(pack index, metres) of the nearest cell in the buckets round a point, which hold every cell within REACH_M,
+    else (-1, inf)."""
     ix = _cell_index(cells)
     bx, by = (int(v) for v in bucket(lon, lat))
     kx = M_LON * math.cos(math.radians(lat))
     best, bestd = -1, math.inf
-    for dx in range(-BUCKET_REACH, BUCKET_REACH + 1):
-        for dy in range(-BUCKET_REACH, BUCKET_REACH + 1):
-            k = ((bx + dx) % BUCKETS + 20000) * 100000 + by + dy + 10000
-            lo, hi = np.searchsorted(ix["k"], k, "left"), np.searchsorted(ix["k"], k, "right")
-            if hi > lo:
-                d = np.hypot(((ix["lon"][lo:hi] - lon + 180) % 360 - 180) * kx, (ix["lat"][lo:hi] - lat) * M_LAT)
-                j = int(np.argmin(d))
-                if d[j] < bestd:
-                    best, bestd = int(ix["pack"][lo + j]), float(d[j])
+    columns_out = int(reach(lat, BUCKET_M, REACH_M))
+    for dx in range(-columns_out, columns_out + 1):
+        k = ((bx + dx) % BUCKETS + 20000) * 100000 + by + 10000  # a column's rows are one run of keys
+        lo, hi = np.searchsorted(ix["k"], (k - BUCKET_REACH, k + BUCKET_REACH + 1))
+        if hi > lo:
+            d = np.hypot(((ix["lon"][lo:hi] - lon + 180) % 360 - 180) * kx, (ix["lat"][lo:hi] - lat) * M_LAT)
+            j = int(np.argmin(d))
+            if d[j] < bestd:
+                best, bestd = int(ix["pack"][lo + j]), float(d[j])
     return best, bestd
 
+
+def metres_xyz(lon, lat):
+    """Points in metres from the earth's centre: a distance is the straight line, and holds across 180 degrees."""
+    return world_field._unit(np.asarray(lon, float), np.asarray(lat, float)) * EARTH_R
+
+
+def tree_of(xyz):
+    from scipy.spatial import cKDTree
+
+    # unbalanced: there are 26 million cells to file
+    return cKDTree(xyz, balanced_tree=False, compact_nodes=False)
+
+
+def people_near(cells, lon, lat):
+    """People and jobs within AROUND_M of each point."""
+    tree = tree_of(metres_xyz(cells["lon"], cells["lat"]))
+    weight = cells["pop"] + cells["jobs"]
+    xyz = metres_xyz(lon, lat)
+    out = np.zeros(len(xyz))
+    for at in range(0, len(xyz), 10_000):  # a city's points hold long neighbour lists
+        out[at:at + 10_000] = [weight[near].sum() for near in tree.query_ball_point(xyz[at:at + 10_000], AROUND_M)]
+    return out
 
 
 def coverage(points):
@@ -418,34 +430,35 @@ def coverage(points):
 
 def osm_places(wikidata_ids, wikidata_points):
     """The OSM places that count, are near a pack and are not a Wikidata one: [{key, name, lon, lat, cc, pack, kind,
-    langs, wd}]. wikidata_ids are the Q-ids of every Wikidata candidate (kept or not); wikidata_points their (lon, lat)."""
+    langs, wd}], how many were dropped and why, and the Q-ids of the places tagged as a government office. wikidata_ids
+    are the Q-ids of every Wikidata candidate (kept or not); wikidata_points their (lon, lat)."""
     missing = [e for e in extracts() if not places_path(e).exists()]
     if missing:
         raise SystemExit(f"{len(missing)} extracts have no places file (first: {missing[0]}): run "
                          "`venv/Scripts/python.exe -I trainworld/pipeline/attractions_osm.py run`; nothing was written")
     cells = pack_cells()
-    seen, rows, dropped = set(), [], {"tags": 0, "wikidata": 0, "far": 0, "wd_near": 0, "twin": 0}
+    seen, rows, offices, dropped = set(), [], set(), {"tags": 0, "wikidata": 0, "far": 0, "wd_near": 0, "twin": 0}
     for e in sorted(extracts()):
         for p in read_places(e):
             k = (p["t"], p["id"])
             if k in seen:
                 continue
             seen.add(k)
+            wd = p["tags"].get("wikidata")
+            if wd and p["tags"].get("office") == "government":
+                offices.add(wd)
             if not counts(p):
                 dropped["tags"] += 1
                 continue
-            wd = p["tags"].get("wikidata")
             if wd in wikidata_ids:
                 dropped["wikidata"] += 1
                 continue
             rows.append(p)
     pts = np.array([[p["lon"], p["lat"]] for p in rows]) if rows else np.zeros((0, 2))
-    pack = near_cells(cells, pts) if len(rows) else np.zeros(0, np.int64)
     kept = []
-    for p, pk in zip(rows, pack):
-        if pk >= 0:
-            pk, d = nearest(cells, p["lon"], p["lat"])
-        if pk < 0 or d > REACH_M:
+    for p, close in zip(rows, near_cells(cells, pts)):
+        pk, d = nearest(cells, p["lon"], p["lat"]) if close else (-1, math.inf)
+        if d > REACH_M:
             dropped["far"] += 1
             continue
         p["pack"] = int(pk)
@@ -464,7 +477,7 @@ def osm_places(wikidata_ids, wikidata_points):
         p["kind"] = t.get("tourism") or t.get("historic")
         p["cc"] = str(cells["country"][p["pack"]])
         out.append(p)
-    return out, dropped
+    return out, dropped, offices
 
 
 def main():

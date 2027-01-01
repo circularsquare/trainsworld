@@ -70,6 +70,51 @@ class DoneGuard(unittest.TestCase):
             self.assertEqual(tasks.finish(self.r, argparse.Namespace(id="T-7"), "close"), 1)
         self.assertFalse(self.archived())
 
+    def file_task(self, priority, section=None, line="workflow"):
+        (self.tw / "LINES.md").write_text(
+            "## Tools {area:tools}\n- workflow | Workflow\n- checks | Checks\n"
+            "## Track {area:track}\n- rail | Rail\n", encoding="utf-8")
+        path = self.tw / "TASKS.md"
+        path.write_text(TASKS_MD + "\n## Other\n- T-4 [P3] {L:checks} Another task\n\n## Last\n\n"
+                        "## Someday\n### Interface\n- T-5 [P4] {L:checks} Later\n", encoding="utf-8")
+        a = argparse.Namespace(id="T-9", line=line, title="Fix gaps", context="Gap.", priority=priority,
+                               need=None, goal=None, after=None, other=None, section=section, dry_run=False)
+        with redirect_stdout(io.StringIO()) as out:
+            code = tasks.cmd_add(self.r, a)
+        return code, out.getvalue(), path.read_text(encoding="utf-8")
+
+    def test_add_empty_line_follows_largest_area_group(self):
+        code, message, text = self.file_task("P3")
+        self.assertEqual(code, 0, message)
+        self.assertIn("  - Context: y.\n- T-9 [P3] {L:workflow} Fix gaps\n  - Context: Gap.\n\n## Other", text)
+
+    def test_add_empty_area_uses_last_section(self):
+        code, message, text = self.file_task("P3", line="rail")
+        self.assertEqual(code, 0, message)
+        self.assertTrue(text.endswith("Later\n- T-9 [P3] {L:rail} Fix gaps\n  - Context: Gap.\n"))
+
+    def test_add_last_neighbour_precedes_area_choice(self):
+        code, message, text = self.file_task("P3", line="checks")
+        self.assertEqual(code, 0, message)
+        self.assertIn("{L:checks} Later\n- T-9 [P3]", text)
+
+    def test_add_p4_goes_where_any_priority_goes(self):
+        code, message, text = self.file_task("P4")
+        self.assertEqual(code, 0, message)
+        self.assertIn("  - Context: y.\n- T-9 [P4] {L:workflow} Fix gaps\n  - Context: Gap.\n\n## Other", text)
+
+    def test_add_explicit_p4_uses_first_repeated_heading(self):
+        code, message, text = self.file_task("P4", "Interface")
+        self.assertEqual(code, 0, message)
+        self.assertIn("first 'Interface' heading at line 3", message)
+        self.assertIn("  - Context: y.\n- T-9 [P4]", text)
+
+    def test_add_refusal_returns_error_and_ends_with_reason(self):
+        code, message, text = self.file_task("P3", "Nowhere")
+        self.assertEqual(code, 1)
+        self.assertIn("matches 0 headings", message.splitlines()[-1])
+        self.assertNotIn("T-9", text)
+
     def test_add_checks_goal_ids_before_filing(self):
         (self.tw / "GOALS.md").write_text("## Track\n5. Stay.\n## Lines\n2. No gaps.\n", encoding="utf-8")
         a = argparse.Namespace(id="T-9", line="workflow", title="Fix gaps", context="Gap.", priority="P2",
@@ -79,6 +124,17 @@ class DoneGuard(unittest.TestCase):
             a.serves = "T5,L2"
             self.assertEqual(tasks.cmd_add(self.r, a), 0)
         self.assertIn("{goal:T5,L2} Fix", tasks.task_block(self.r, a.id))
+
+    def test_add_next_skips_an_id_that_only_a_note_has(self):
+        first = tasks.next_id(self.r, [(self.tw / "TASKS.md").read_text(encoding="utf-8")])
+        (self.tw / "notes").mkdir(exist_ok=True)
+        (self.tw / "notes" / f"{first}-plan.md").write_text("taken\n", encoding="utf-8")
+        a = argparse.Namespace(id="next", line="workflow", title="Fix gaps", context="Gap.", priority="P2",
+                               need=None, goal=None, after=None, other=None, section="Interface", dry_run=False, serves=None)
+        with redirect_stdout(io.StringIO()) as out:
+            self.assertEqual(tasks.cmd_add(self.r, a), 0)
+        self.assertEqual(a.id, f"T-{int(first[2:]) + 1}")
+        self.assertIn(f"{a.id}: filed", out.getvalue())
 
     def test_goal_survives_left_and_done_without_approval(self):
         path = self.tw / "TASKS.md"

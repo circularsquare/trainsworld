@@ -222,9 +222,8 @@ fn check_direct(tag: &str, m: &mut Map, north: bool, e: u32, slot: usize, tracks
         if clicks.is_empty() && target < 2 && aside != 0.0 {
             let s = (dist * dist + aside * aside) / (4.0 * aside.abs());
             let r = tightest(&got.mid, m.k);
-            // (`lead_in_capped` gives 0.76 of the speed setting's widest curve where a wider S would fit)
             let cap = m.a.route_cap;
-            let least = if s < cap { 0.8 * s } else { 0.75 * cap };
+            let least = if s < cap { 0.8 * s } else { 0.99 * cap };
             if r <= least {
                 faults.push(format!("{r:.0} m radius where {s:.0} m fits, {cap:.0} m the widest allowed"));
             }
@@ -268,43 +267,41 @@ fn t7617_strokes_are_the_direct_curve() {
     assert!(faults.is_empty(), "{} faults\n{}", faults.len(), faults.join("\n"));
 }
 
+/// Between two curves of different size, off one rail of a bundle: the direct stroke, and trains are held to its labels.
 #[test]
-fn t7617_her_helsinki_strokes() {
-    let file = "artifacts/trainworld/scratch/orchestrator/orch15/curve7617/trainsworld-helsinki-day-308.save";
-    let roots = ["/../../../../", "/../../"].map(|up| format!("{}{up}{file}", env!("CARGO_MANIFEST_DIR")));
-    let Some(path) = roots.iter().find(|p| std::path::Path::new(p).is_file()) else {
-        eprintln!("skipped: no {file}");
-        return;
-    };
-    let (level, raw) = crate::track::wasm::mend::mend_tests::load_fixture_save(path).unwrap();
-    let mut a = TrackApi::new(24.94, 60.17, true);
-    a.set_load_level(level);
-    assert!(a.load(&raw));
-    a.set_cash(1e9);
-    a.set_route_hsr(true);
-    a.set_design_speed(320.0);
-    let k = a.w.net.k_at(a.w.net.node_y[1378]);
-    let mut m = Map { a, x: 0.0, y: 0.0, k };
-    let w = usize::from(m.a.w.net.edge_b[1193] == 1378);
-    let from = m.rail(1193, 5, w);
-    let draw = |m: &mut Map, to: u32, radii: [f64; 2], labels: [f64; 2]| {
-        let (a, b) = (at_node(&m.a, 1378), at_node(&m.a, to));
-        let got = stroke(m, a, b, [from, (b[2], b[3], 0.0)], &[], 1);
-        assert_eq!(got.refused, "", "to {to}: {}", m.a.issues());
-        assert!(got.labels.len() == 2 && got.labels.iter().zip(labels).all(|(v, w)| (v - w).abs() < 1.0), "to {to}: labels {:?}, not {labels:?}", got.labels);
+fn t7617_strokes_at_an_angle_hold_trains_to_their_labels() {
+    // Each target's end, metres east and north of the rail the stroke starts on, its heading and length: places from
+    // Anita's Helsinki game.
+    for (to, len, radii, labels) in [
+        ((66.0076, 2.8008, -0.018072), 123.0, [319.0f64, 288.0], [67.0f64, 64.0]),
+        ((65.4733, 16.1724, 0.047726), 59.0, [72.0, 82.0], [32.0, 34.0]),
+    ] {
+        let mut m = map(true);
+        m.a.set_route_hsr(true);
+        m.a.set_design_speed(320.0);
+        let lay = |m: &mut Map, from: Pose, len: f64, tracks: u8| {
+            let far = free(from.0 + len * m.k * from.2.cos(), from.1 + len * m.k * from.2.sin());
+            assert_eq!(m.a.add_route(&ends(free(from.0, from.1), far), &[], tracks, false), 0, "{}", m.a.issues());
+            m.a.route_pieces[0]
+        };
+        let at = (m.x, m.y, -0.006895);
+        let e = lay(&mut m, at, 383.0, 7);
+        let from = m.rail(e, 5, 1);
+        let at = (from.0 + to.0 * m.k, from.1 + to.1 * m.k, to.2);
+        let t = lay(&mut m, at, len, 1);
+        let (a, b) = (m.node(e, 1), m.node(t, 0));
+        let got = stroke(&mut m, a, b, [from, (b[2], b[3], 0.0)], &[], 1);
+        assert_eq!(got.refused, "", "to {to:?}: {}", m.a.issues());
+        assert!(got.labels.len() == 2 && got.labels.iter().zip(labels).all(|(v, w)| (v - w).abs() < 1.0), "to {to:?}: labels {:?}, not {labels:?}", got.labels);
         let r = tightest(&got.mid, m.k);
         let want = radii[0].min(radii[1]);
-        assert!((r - want).abs() < 0.03 * want, "to {to}: {r:.0} m radius, not {want}");
-        assert!((got.mid[0].0 - from.0).hypot(got.mid[0].1 - from.1) / m.k < 1e-3, "to {to}: starts on the clicked rail");
+        assert!((r - want).abs() < 0.03 * want, "to {to:?}: {r:.0} m radius, not {want}");
+        assert!((got.mid[0].0 - from.0).hypot(got.mid[0].1 - from.1) / m.k < 1e-3, "to {to:?}: starts on the clicked rail");
         // what trains are held to is what the labels say
         let net = &m.a.w.net;
         let slowest = got.pieces.iter().flat_map(|&e| net.edge_limits(e, net.v_cap(e))).map(|l| l.v * 3.6).fold(f64::INFINITY, f64::min);
-        assert!((slowest - labels[0].min(labels[1])).abs() < 1.5, "to {to}: trains are held to {slowest:.0} km/h");
-    };
-    draw(&mut m, 1379, [319.0, 288.0], [67.0, 64.0]);
-    assert_eq!(m.a.undo(), 0);
-    assert_eq!(m.a.delete_edge(1196), 0, "{}", m.a.issues());
-    draw(&mut m, 1382, [72.0, 82.0], [32.0, 34.0]);
+        assert!((slowest - labels[0].min(labels[1])).abs() < 1.5, "to {to:?}: trains are held to {slowest:.0} km/h");
+    }
 }
 
 /// New track moves off its line only to change its spacing, so at no end do all its tracks lie to one side of where their
@@ -367,7 +364,7 @@ fn t7617_crossovers_and_tail_merges_are_one_curve() {
         let xo = draw_xo(&mut m.a, 1000.0, y, 1000.0 + x, -y);
         one_s("crossover", &m.a, &[xo], y);
     }
-    for slot in [0usize, 1] {
+    for (slot, back) in [(0usize, false), (0, true), (1, false), (1, true)] {
         let mut m = map(false);
         let e = m.lay([0.0, 1000.0], 0.0, 2);
         let j = m.node(e, 1);
@@ -379,8 +376,9 @@ fn t7617_crossovers_and_tail_merges_are_one_curve() {
         let tail = m.a.route_pieces[0];
         let from = m.rail(e, slot, 1);
         let to = (1200.0, on.1, 0.0);
-        let got = stroke(&mut m, j, [2.0, tail as f64, to.0, to.1, 0.0], [from, to], &[], 1);
-        assert_eq!(got.refused, "", "{}", m.a.issues());
+        let onto = [2.0, tail as f64, to.0, to.1, 0.0];
+        let got = if back { stroke(&mut m, onto, j, [to, from], &[], 1) } else { stroke(&mut m, j, onto, [from, to], &[], 1) };
+        assert_eq!(got.refused, "", "back {back}: {}", m.a.issues());
         one_s("tail merge", &m.a, &got.pieces, from.1);
     }
 }
@@ -404,7 +402,7 @@ fn t7617_joints_whose_lines_do_not_meet() {
         let tag = format!("island {island}, drawn back to it {back}");
         let mut m = map(false);
         let old = m.lay([-2000.0, 0.0], 0.0, if island { 5 } else { 3 });
-        assert_eq!(m.a.delete_tracks(&[old], &[0]), 0, "{tag}: {}", m.a.issues());
+        assert_eq!(m.a.delete_station_track(&[old], &[0], &[], u32::MAX), 0, "{tag}: {}", m.a.issues());
         if island {
             let (x, y) = m.at(-135.0, -2.0);
             assert_eq!(m.a.add_station_as(3, old, x, y, 200, "S".into(), scenes::TEMPLATE_ISLAND, 2, x, y), 0, "{tag}: {}", m.a.issues());
@@ -457,7 +455,7 @@ fn t7617_joints_whose_lines_do_not_meet() {
                 let (p, q) = (m.rail(e, 0, 0), m.rail(e, 0, 1));
                 assert!((p.1 - q.1).abs() < 0.01, "{tag}, beside from {x0}: {p:?} to {q:?} is not along the track");
                 let gap = p.1 * side - near(&m, x0, a).max(near(&m, x1, b));
-                // (more on the side a track was deleted from: the gap is taken from the outermost track on either side)
+                // (up to a track more where a wider part of the stretch lies on that side)
                 assert!(gap > 3.99 && gap < 8.01, "{tag}, beside from {x0}: {gap:.3} m from the track");
                 assert_eq!(m.a.undo(), 0, "{tag}");
             }
@@ -477,7 +475,7 @@ fn t7617_joints_whose_lines_do_not_meet() {
             let mut m = map(false);
             let old = m.lay([-2000.0, 0.0], 0.0, n);
             for _ in &gone {
-                assert_eq!(m.a.delete_tracks(&[old], &[gone[0]]), 0, "{tag}: {}", m.a.issues());
+                assert_eq!(m.a.delete_station_track(&[old], &[gone[0]], &[], u32::MAX), 0, "{tag}: {}", m.a.issues());
             }
             let k = n - gone.len() as u8;
             if k == 1 {
@@ -560,7 +558,7 @@ fn moved_line(by: i64) -> (TrackApi, u32, u32) {
 }
 
 /// The next number under `n` of a fixed sequence.
-fn next(seed: &mut u64, n: u64) -> u64 {
+pub(super) fn next(seed: &mut u64, n: u64) -> u64 {
     *seed = seed.wrapping_mul(6_364_136_223_846_793_005).wrapping_add(1_442_695_040_888_963_407);
     (*seed >> 33) % n
 }

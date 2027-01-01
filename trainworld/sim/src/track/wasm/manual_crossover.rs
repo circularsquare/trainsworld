@@ -1,5 +1,5 @@
-//! How every crossover, drawn or laid by the game, cuts and joins the track it links, and its planning along a 1+ piece
-//! bundle chain (`TrackApi::plan_manual_crossover`).
+//! How every crossover, drawn or laid by the game, and every drawn tail merge cuts and joins the track it links, and
+//! the planning of a crossover along a 1+ piece bundle chain (`TrackApi::plan_manual_crossover`).
 
 use super::*;
 use crate::track::throat::min_radius_s_len;
@@ -26,7 +26,8 @@ pub(in crate::track::wasm) enum XoEnd {
         outer_edge: u32,
         outer_w: u32,
         outer_slot: usize,
-        /// For each slot `0..n` of `outer_edge`, the continuing slot on the adjacent host piece at `node`.
+        /// For each slot `0..n` of `outer_edge`, the continuing slot on the adjacent host piece at `node`; none for a
+        /// merge, which leaves the pairs already there.
         slot_map: Vec<usize>,
     },
 }
@@ -39,6 +40,47 @@ pub(in crate::track::wasm) struct ManualCrossoverReq {
     pub way: u8,
     /// How near its own tracks' platforms it may lie.
     pub fit: Fit,
+}
+
+impl ManualCrossoverReq {
+    /// How far left of the first piece's line, looking along the crossover, the track linked at each end lies. `at`:
+    /// where a mid-piece end's cut snaps to, if known.
+    pub fn offs(&self, net: &Network, at: [Option<f64>; 2]) -> [f64; 2] {
+        let last = self.segs.len() - 1;
+        let [a, b] = [0, 1].map(|k| {
+            let seg = self.segs[k * last];
+            match self.ends[k] {
+                XoEnd::Split { edge, s, slot } => {
+                    let key = net.edge_recs[edge as usize].recs()[slot].key;
+                    net.track_off_at(edge, key, at[k].unwrap_or(s)).on_copy(seg.fwd).own_line_m()
+                }
+                XoEnd::Node { node, outer_edge, outer_w, outer_slot, .. } => {
+                    let (key, outer) = (net.edge_recs[outer_edge as usize].recs()[outer_slot].key, outer_edge << 1 | outer_w);
+                    let o = net.track_off_at(outer_edge, key, net.port_s(node, outer));
+                    // From the line of the stretch the single is laid along, looking along the single.
+                    let w = u32::from((k == 0) != seg.fwd);
+                    net.off_across(node, outer, o, seg.edge << 1 | w).on_copy(seg.fwd).own_line_m()
+                }
+            }
+        });
+        [a, b + net.line_asides(self.segs.iter().map(|s| (s.edge, s.fwd)))[last]]
+    }
+}
+
+/// The kind a single along `segs` is laid as and must fit: the slowest of the tracks it runs between.
+fn laid_kind(net: &Network, segs: &[ChainSeg]) -> TrackKind {
+    let kind = |edge: u32, slot: usize| net.track_kind(edge, net.edge_recs[edge as usize].recs()[slot].key);
+    segs.iter().flat_map(|s| s.slots.map(|slot| kind(s.edge, slot))).reduce(TrackKind::slower).expect("a crossover lies along a piece")
+}
+
+/// Refuses a single along `len` m of `segs` that has no room to cross between tracks `offs` apart at the tightest curve
+/// of the kind it is laid as, or no gap to cross.
+pub(in crate::track::wasm) fn xo_room(net: &Network, segs: &[ChainSeg], offs: [f64; 2], len: f64) -> Result<(), Issue> {
+    let d = (offs[1] - offs[0]).abs();
+    if d <= 0.5 || len < min_radius_s_len(d, laid_kind(net, segs).spec().min_radius) - 1e-6 {
+        return Err(Issue::NoRoomForCrossover { edge: segs[0].edge });
+    }
+    Ok(())
 }
 
 /// What a crossover on a bundle needs to end at an existing node: the piece past the node that the bundle carries on
@@ -94,11 +136,14 @@ pub(super) struct XoMeet {
 
 /// How a crossover cuts the track it links.
 #[derive(Clone, Copy)]
-pub(super) enum XoCut {
+pub(in crate::track::wasm) enum XoCut {
     /// Always split.
     Real,
     /// A planned junction on built track, split only where `cut_at` can't add one.
     Planned,
+    /// Cut as `Planned`, for a merge onto single track. It leaves the joins it finds: a single linked by hand takes its
+    /// way only from doubles it is linked to (`link_vote`).
+    Merge,
 }
 
 /// The cuts one crossover makes, and what they allocated.
@@ -112,19 +157,18 @@ pub(super) struct XoCuts {
     hosts: std::collections::BTreeMap<u32, EdgeData>,
     /// The last real split, as `PriorCut::Split`.
     split: Option<(u32, f64, u32)>,
-    next_id: u32,
 }
 
 impl XoCuts {
-    pub fn new(net: &Network, how: XoCut) -> Self {
-        Self { how, nodes: vec![], edges: vec![], ops: vec![], plans: vec![], hosts: Default::default(), split: None, next_id: net.next_end }
+    pub fn new(how: XoCut) -> Self {
+        Self { how, nodes: vec![], edges: vec![], ops: vec![], plans: vec![], hosts: Default::default(), split: None }
     }
 }
 
 /// The single a planned crossover lays.
 pub(super) struct XoSingle {
     pub verts: Vec<Pi>,
-    pub pis: Vec<Pi>,
+    pub line: Line,
     pub offs: [f64; 2],
     pub way: u8,
     pub built: bool,
@@ -136,11 +180,12 @@ pub(super) struct XoSingle {
 
 /// Wire one endpoint of a crossover: at a planned junction, read the host track's end id from
 /// `bp_hosts` / `end_id_at` and write nothing on the host; at a real node, ensure every slot of `m.outer`
-/// and `m.host` there has `Join::Link` and a nonzero end id (preserving any existing ids and pairs
-/// on scissors/existing nodes), pair each slot of `m.outer` with its continuing slot on `m.host`,
+/// and `m.host` there has `Join::Link` (for a merge, only that none is `Join::Loose`) and a nonzero end id (preserving
+/// any existing ids and pairs on scissors/existing nodes), pair each slot of `m.outer` with its continuing slot on `m.host`,
 /// and pair the linked track with `single_end_id`.
 fn wire_crossover_end(
     net: &Network,
+    how: XoCut,
     bp_hosts: &std::collections::BTreeMap<u32, EdgeData>,
     edges: &mut std::collections::BTreeMap<u32, (EdgeData, bool)>,
     conns: &mut Vec<(u32, u32)>,
@@ -167,8 +212,13 @@ fn wire_crossover_end(
     let mut ensure = |(e, w): (u32, usize), slot: usize| -> u32 {
         let (d, dirty) = edges.get_mut(&e).expect("crossover endpoint edge loaded");
         let rec = &mut d.tracks.recs_mut()[slot];
-        if rec.join[w] != Join::Link {
-            rec.join[w] = Join::Link;
+        let join = match (how, rec.join[w]) {
+            (XoCut::Merge, Join::Loose) => Join::Auto,
+            (XoCut::Merge, found) => found,
+            _ => Join::Link,
+        };
+        if rec.join[w] != join {
+            rec.join[w] = join;
             *dirty = true;
         }
         if rec.end[w] == 0 {
@@ -188,16 +238,16 @@ fn wire_crossover_end(
 
 impl TrackApi {
     /// T-5121 Stage 3: plan a manually drawn crossover (adjacent, non-adjacent, multi-piece, existing-node, or scissors)
-    /// along `req.segs`. Tightness is bounded only by the track kind's minimum curve radius (`min_radius`), reusing
+    /// along `req.segs`. Tightness is bounded only by the minimum curve radius of the kind it is laid as (`laid_kind`), reusing
     /// `NoRoomForCrossover`, and the single is centred at its two linked tracks' midpoint (`TrackRec::off`).
     pub(in crate::track::wasm) fn plan_manual_crossover(&mut self, req: &ManualCrossoverReq, built: bool) -> Result<PlannedCrossover, Issue> {
         let net = &self.w.net;
         if req.segs.is_empty() {
-            return Err(Issue::SplitPoint { edge: u32::MAX });
+            return Err(Issue::NoSuchEdge { edge: u32::MAX });
         }
         let e_first = req.segs[0].edge;
         if !req.segs.iter().all(|s| net.edge_ok(s.edge)) {
-            return Err(Issue::SplitPoint { edge: e_first });
+            return Err(Issue::NoSuchEdge { edge: e_first });
         }
         let n = net.edge_recs[e_first as usize].n() as usize;
         let family = net.edge_kind[e_first as usize].spec().family;
@@ -224,12 +274,12 @@ impl TrackApi {
                 if at_a.contains(&target_a) && at_b.contains(&target_b) {
                     let mid_s = net.edge_len[e_first as usize] * 0.5;
                     let (mx, my, _) = geom::pos_at(net.edge_pieces(e_first), mid_s);
-                    return Err(Issue::Crossing { e1: s, e2: e_first, x: mx, y: my, overlap: true, ramp: 0 });
+                    return Err(Issue::Crossing { e1: s, e2: e_first, x: mx, y: my, overlap: true });
                 }
             }
         }
 
-        // 1. Pre-snap platform overlap (`CrossoverOnPlatform` takes precedence over `SplitPoint`, T-5156 / T-5173).
+        // 1. Pre-snap platform overlap (`CrossoverOnPlatform` takes precedence over `NoRoomForCrossover`, T-5156 / T-5173).
         let busy_per: Vec<Vec<(f64, f64)>> = req.segs.iter().map(|s| net.busy_spans(s.edge, Some(s.slots), req.fit, false)).collect();
         for (seg, busy) in req.segs.iter().zip(&busy_per) {
             if busy.iter().any(|&(a, b)| a < seg.s1 && seg.s0 < b) {
@@ -248,12 +298,9 @@ impl TrackApi {
         // 2. Validate split room + post-snap chainages for any `XoEnd::Split` endpoints.
         let snap_split = |edge: u32, s: f64| -> Result<(f64, NodeData), Issue> {
             let len = net.edge_len[edge as usize];
-            if s < SPLIT_ROOM || s > len - SPLIT_ROOM {
-                return Err(Issue::SplitPoint { edge });
-            }
-            let (nd, _, _, at) = net.split_plan_at(edge, s)?;
+            let (nd, at) = net.split_joint(edge, s).map_err(|i| i.placing(Placing::Crossover))?;
             if at < SPLIT_ROOM - 1e-6 || at > len - SPLIT_ROOM + 1e-6 {
-                return Err(Issue::SplitPoint { edge });
+                return Err(Issue::NoRoomForCrossover { edge });
             }
             Ok((at, nd))
         };
@@ -283,7 +330,7 @@ impl TrackApi {
             }
         }
         if end_lv[0] != end_lv[1] {
-            return Err(Issue::SplitPoint { edge: e_first });
+            return Err(Issue::SplitRamp { edge: e_first, what: Placing::Crossover });
         }
         // Check intermediate node levels, post-snap busy_spans, ramps, and accumulate total post-snap length.
         let m = req.segs.len();
@@ -305,12 +352,12 @@ impl TrackApi {
             }
             let (span_lo, span_hi) = (seg.s0.min(s0_at), seg.s1.max(s1_at));
             if net.ramp_spans(seg.edge).into_iter().any(|(a, b)| a - 2.0 < span_hi && span_lo < b + 2.0) {
-                return Err(Issue::SplitPoint { edge: seg.edge });
+                return Err(Issue::SplitRamp { edge: seg.edge, what: Placing::Crossover });
             }
             if i + 1 < m {
                 let mid_n = net.end_node(seg.edge, seg.fwd as u32);
                 if net.node_level[mid_n as usize] != end_lv[0] {
-                    return Err(Issue::SplitPoint { edge: seg.edge });
+                    return Err(Issue::SplitRamp { edge: seg.edge, what: Placing::Crossover });
                 }
             }
             seg_spans.push((s0_at, s1_at));
@@ -318,44 +365,17 @@ impl TrackApi {
         }
 
         // 3. Curvature-based length check (reusing `NoRoomForCrossover`, no artificial length floor).
-        let end_off_in_s = |k: usize| -> f64 {
-            match &req.ends[k] {
-                XoEnd::Split { edge, slot, .. } => {
-                    let seg = if k == 0 { req.segs[0] } else { *req.segs.last().unwrap() };
-                    let key = net.edge_recs[*edge as usize].recs()[*slot].key;
-                    let o = net.track_off_at(*edge, key, end_at[k]);
-                    o.on_copy(seg.fwd).own_line_m()
-                }
-                XoEnd::Node { node, outer_edge, outer_w, outer_slot, .. } => {
-                    let key = net.edge_recs[*outer_edge as usize].recs()[*outer_slot].key;
-                    let s_end = net.port_s(*node, *outer_edge << 1 | *outer_w);
-                    let o = net.track_off_at(*outer_edge, key, s_end);
-                    // From the line of the stretch the single is laid along, looking along the single.
-                    let seg = if k == 0 { req.segs[0] } else { *req.segs.last().unwrap() };
-                    let w = u32::from((k == 0) != seg.fwd);
-                    net.off_across(*node, *outer_edge << 1 | *outer_w, o, seg.edge << 1 | w).on_copy(seg.fwd).own_line_m()
-                }
-            }
-        };
-        let (off_a, off_b) = (end_off_in_s(0), end_off_in_s(1) + net.line_asides(req.segs.iter().map(|s| (s.edge, s.fwd)))[m - 1]);
-        let d = (off_b - off_a).abs();
-        if d <= 0.5 {
-            return Err(Issue::NoRoomForCrossover { edge: e_first });
-        }
-        let r_min = req.segs.iter().map(|s| net.edge_kind[s.edge as usize].spec().min_radius).fold(0.0f64, f64::max);
-        let least = min_radius_s_len(d, r_min);
-        if total_len < least - 1e-6 {
-            return Err(Issue::NoRoomForCrossover { edge: e_first });
-        }
+        let offs = req.offs(net, end_at.map(Some));
+        xo_room(net, &req.segs, offs, total_len)?;
 
         let snapped = [0, 1].map(|k| end_nd[k].take().map(|nd| (end_at[k], nd)));
-        self.lay_along(req, snapped, &seg_spans, [off_a, off_b], built, XoCut::Planned)
+        self.lay_along(req, snapped, &seg_spans, offs, built, XoCut::Planned)
     }
 
     /// Cut the track at both ends of `req` and lay its single between them, along the stretch `spans` gives of each of
     /// its pieces. `snapped`: where each mid-piece end's cut goes, as `split_plan_at` gives it. `offs`: how far left of
     /// the chain (m, looking along the crossover) the track linked at each end lies.
-    pub(super) fn lay_along(
+    pub(in crate::track::wasm) fn lay_along(
         &mut self,
         req: &ManualCrossoverReq,
         snapped: [Option<(f64, NodeData)>; 2],
@@ -364,35 +384,23 @@ impl TrackApi {
         built: bool,
         how: XoCut,
     ) -> Result<PlannedCrossover, Issue> {
+        let what = if matches!(how, XoCut::Merge) { Placing::Branch } else { Placing::Crossover };
         let net = &self.w.net;
         let e_first = req.segs[0].edge;
-        let mut parts: Vec<(Vec<Pi>, Vec<f64>)> = Vec::with_capacity(spans.len());
+        let mut parts: Vec<Beside> = Vec::with_capacity(spans.len());
         let asides = net.line_asides(req.segs.iter().map(|s| (s.edge, s.fwd)));
         for ((seg, &(lo, hi)), &aside) in req.segs.iter().zip(spans).zip(&asides) {
-            let mut v = net.stretch_plan(seg.edge, lo, hi)?;
-            let mut r = net.fit(&v).radius;
-            if !seg.fwd {
-                v.reverse();
-                r.reverse();
-            }
-            parts.push(line_beside(net, v, r, -aside));
+            parts.push(Beside::new(net, net.stretch_plan(seg.edge, lo, hi).map_err(|i| i.placing(what))?, !seg.fwd, -aside));
         }
-        let line = concat_part_pis(net, parts);
-        let fit = net.fit(&line);
-        let last = line.len() - 1;
+        let line = Beside::joined(net, &parts.iter().collect::<Vec<_>>());
+        let fit = net.fit_shape(&line.v);
         let s = XoSingle {
-            verts: self.crossover_s_along(&fit.pieces, fit.len, [line[0].level, line[last].level], offs),
-            pis: line[1..last].to_vec(),
+            verts: self.crossover_s_along(&fit.pieces, fit.len, [line.from, line.to()], offs),
+            line,
             offs,
             way: req.way,
             built,
-            // the slowest host kind (one family, step 1), so a crossover off mixed HSR/regular track stays regular
-            kind: req
-                .segs
-                .iter()
-                .map(|s| net.edge_kind[s.edge as usize])
-                .min_by(|x, y| x.spec().v_cap_kmh.total_cmp(&y.spec().v_cap_kmh))
-                .unwrap_or(net.edge_kind[e_first as usize]),
+            kind: laid_kind(net, &req.segs),
             ramp: net.edge_ramp[e_first as usize],
             shift: [0, 1].map(|k| {
                 let seg = if k == 0 { req.segs[0] } else { *req.segs.last().unwrap() };
@@ -403,15 +411,15 @@ impl TrackApi {
                 own.moved(if k == 0 { 0.0 } else { -asides[asides.len() - 1] })
             }),
         };
-        let mut cuts = XoCuts::new(net, how);
+        let mut cuts = XoCuts::new(how);
         let meets = self.cut_ends(&mut cuts, req, snapped).and_then(|m| {
             if m[0].node == m[1].node { Err(Issue::EdgeLoop { edge: e_first }) } else { Ok(m) }
         });
         match meets {
-            Ok(meets) => self.join_crossover(cuts, meets, s, e_first),
+            Ok(meets) => self.join_crossover(cuts, meets, s, e_first).map_err(|i| i.placing(what)),
             Err(err) => {
                 self.release(&cuts.nodes, &cuts.edges);
-                Err(err)
+                Err(err.placing(what))
             }
         }
     }
@@ -466,7 +474,7 @@ impl TrackApi {
         let whole = |node, at| XoMeet { node, bp: true, outer: (e, outer_w, slot), host: (e, host_w), slot_map, at };
         let cut = match cuts.how {
             XoCut::Real => self.split_at(e, s, prior, &mut cuts.nodes, &mut cuts.edges)?,
-            XoCut::Planned => self.cut_at(e, s, nd, at, prior, &mut cuts.next_id, &mut cuts.nodes, &mut cuts.edges)?,
+            XoCut::Planned | XoCut::Merge => self.cut_at(e, s, nd, at, prior, &mut cuts.nodes, &mut cuts.edges)?,
         };
         Ok(match cut {
             Cut::Reuse(node) => whole(node, [self.w.net.node_x[node as usize], self.w.net.node_y[node as usize]]),
@@ -493,9 +501,9 @@ impl TrackApi {
         // Only a real split moves track ends the links read, so only then is anything sketched.
         let inv = match cuts.split.map(|_| self.w.sketch(Op::Batch(cuts.ops.clone()), false)).transpose() {
             Ok(inv) => inv,
-            Err(_) => {
+            Err(v) => {
                 self.release(&cuts.nodes, &cuts.edges);
-                return Err(Issue::SplitPoint { edge: e });
+                return Err(v.into_iter().next().unwrap_or(Issue::NoRoomForCrossover { edge: e }));
             }
         };
         let net = &self.w.net;
@@ -510,17 +518,17 @@ impl TrackApi {
         }
         let Some(mut pieces) = pieces else {
             self.release(&cuts.nodes, &cuts.edges);
-            return Err(Issue::SplitPoint { edge: e });
+            return Err(Issue::NoSuchEdge { edge: e });
         };
 
         let net = &self.w.net;
-        let end0 = cuts.next_id;
-        cuts.next_id += 2;
+        let end0 = net.next_end;
+        let mut next_id = end0 + 2;
         for ((m, conns), end) in meets.iter().zip(&mut conns).zip([end0, end0 + 1]) {
-            wire_crossover_end(net, &cuts.hosts, &mut pieces, conns, &mut cuts.next_id, m, end);
+            wire_crossover_end(net, cuts.how, &cuts.hosts, &mut pieces, conns, &mut next_id, m, end);
         }
         let nodes = meets.each_ref().map(|m| m.node);
-        let data = crossover_single_data(nodes[0], nodes[1], s.pis, end0, s.offs[0], s.offs[1], s.way, s.built, s.kind, s.ramp, s.shift);
+        let data = crossover_single_data(nodes[0], nodes[1], s.line, end0, s.offs[0], s.offs[1], s.way, s.built, s.kind, s.ramp, s.shift);
         let mut ops = super::draw::order_cut_ops(net, cuts.ops, &cuts.plans);
         ops.extend(pieces.into_iter().filter(|(_, (_, dirty))| *dirty).map(|(id, (d, _))| Op::Edge { id, data: Some(d) }));
         ops.extend(Op::lay(single, data));

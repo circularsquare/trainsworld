@@ -6,11 +6,11 @@ fn kinked(y: f64) -> (TrackApi, [u32; 2]) {
     a.set_cash(1e9);
     let n = [a.new_node_id(), a.new_node_id(), a.new_node_id()];
     for (k, x) in [0.0, 1000.0, 2000.0].into_iter().enumerate() {
-        assert_eq!(a.set_node(n[k], x, if k == 2 { y } else { 0.0 }, 0.0, false), 0);
+        assert_eq!(a.run(Op::Node { id: n[k], data: Some(NodeData { x: x, y: if k == 2 { y } else { 0.0 }, level: Lv::GROUND, flying: false }) }), 0);
     }
     let e = [a.new_edge_id(), a.new_edge_id()];
     for k in 0..2 {
-        let op = lay_piece(&a.w.net, e[k], EdgeData { a: n[k], b: n[k + 1], tracks: Tracks::new(2), pis: vec![], built: false, off: false, kind: TrackKind::Regular, sep: false, day: 0, limit: 0, ramp: 0, bundle: Default::default(), shift: Default::default() });
+        let op = lay_piece(&a.w.net, e[k], EdgeData { a: n[k], b: n[k + 1], tracks: Tracks::new(2), pis: vec![], ramps: vec![], built: false, off: false, kind: TrackKind::Regular, sep: false, day: 0, limit: 0, ramp: 0, bundle: Default::default(), shift: Default::default() });
         let r = a.w.apply(op);
         assert!(r.is_ok(), "y {y}: {:?}", r.err());
     }
@@ -89,7 +89,7 @@ fn t5787_station_stays_where_clicked_near_a_joint() {
         assert_eq!(a.add_station_as(3, e[1], 1001.0, 2.0, 200, "M".into(), TEMPLATE_SINGLE, 1, 1001.0, 2.0), 0, "{}", a.issues());
         let mid_st = a.last_stations()[0];
         assert!(a.w.net.anchor_of(mid_st).is_some());
-        assert_eq!(a.set_line_with_trains(0, &[st_west, mid_st, st_east], 2, 1, 1, 30.0, 120.0, 4, 0x1188ff, "L".into()), 0, "{}", a.issues());
+        assert_eq!(a.set_line_with_trains(0, &[st_west, mid_st, st_east], 2, 1, 1, 4, 0x1188ff, "L".into()), 0, "{}", a.issues());
         // Add a crossover next to the station on e[1] (clear of the 200 m platform reaching 1101 m)
         a.set_route_join(&[1250.0, 2.0, 1310.0, -2.0]);
         assert_eq!(a.add_route(&[2.0, e[1] as f64, 1250.0, 2.0, 0.0, 2.0, e[1] as f64, 1310.0, -2.0, 0.0], &[], 1, false), 0, "{}", a.issues());
@@ -102,8 +102,8 @@ fn t5787_station_stays_where_clicked_near_a_joint() {
             .unwrap();
         // T-6551: removing the non-platform track (slot 1) on one side keeps the platform track (slot 0) joined 1-to-1
         // in line across the joint, so it cleanly succeeds; removing slot 1 on the west side too leaves no zero-length edge.
-        assert_eq!(a.delete_tracks(&[anchor_edge], &[1]), 0, "{}", a.issues());
-        assert_eq!(a.delete_tracks(&[west_edge], &[1]), 0, "{}", a.issues());
+        assert_eq!(a.delete_station_track(&[anchor_edge], &[1], &[], u32::MAX), 0, "{}", a.issues());
+        assert_eq!(a.delete_station_track(&[west_edge], &[1], &[], u32::MAX), 0, "{}", a.issues());
         assert!(a.w.net.edge_len.iter().enumerate().all(|(i, &l)| !a.w.net.edge_ok(i as u32) || l > 0.01), "no zero-length edge");
         let l = (0..a.w.net.line_count() as u32).find(|&i| a.w.net.line_ok(i)).unwrap();
         let ld = a.w.net.line_data(l).unwrap();

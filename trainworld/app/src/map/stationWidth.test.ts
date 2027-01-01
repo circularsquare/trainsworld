@@ -1,6 +1,6 @@
 // The reference is the drawn double. Run the shader's own side calculation alongside the CPU's.
 import "./testLocation";
-import { ANNEX_GLSL, BOX_HW_GLSL, BOX_WIDTH_ZOOM, CENTRE_AT_GLSL, DOT_GLSL, ONE_BULGE_SHARE, PLATFORM_HALF_M, PLATFORM_POINTS, SPAN_MIN_EXTRA_PX, SPAN_RIM_M, ST_FLIP, ST_OPEN_NEG, ST_OPEN_POS, ST_ROOM, ST_TRAM, TRAM_BOX, boxHalfPxAtBoxZoom, boxKind, boxSidePx, centreAt, dotRing, fullReachM, offAlong, platformSpans, platformWayLine, shapePoints, spanBox, spanFlags, stationAnnexes, stationRadii, stationRing, stationShape, type PlatformSpan, type StationStyle } from "./stationGeometry";
+import { ANNEX_GLSL, BOX_HW_GLSL, BOX_WIDTH_ZOOM, CENTRE_AT_GLSL, DOT_GLSL, ONE_BULGE_SHARE, PLATFORM_HALF_M, PLATFORM_POINTS, SPAN_MIN_EXTRA_PX, SPAN_RIM_M, ST_CABLE, ST_FLIP, ST_OPEN_NEG, ST_OPEN_POS, ST_ROOM, ST_TRAM, TRAM_BOX, boxHalfPxAtBoxZoom, boxKind, boxSidePx, centreAt, dotFades, dotRank, dotRing, fullReachM, offAlong, platformPoints, platformSpans, platformWayLine, shapeFromPoints, shapePoints, spanBox, spanFlags, stationAnnexes, stationRadii, stationRing, stationShape, type PlatformSpan, type StationStyle } from "./stationGeometry";
 import { STATION_VS } from "./rendererShaders";
 import { anchorSpans, oneBox, stationSpans } from "./trackStrokes";
 import { interp } from "./gl";
@@ -38,7 +38,7 @@ function assert(cond: unknown, msg: string): asserts cond {
 
 const boxLinePx = interp(BOX_WIDTH_ZOOM, LINE_PX), boxRingPx = stationRing(BOX_WIDTH_ZOOM);
 const fixed = boxHalfPxAtBoxZoom({ boxLinePx, boxRingPx });
-const style = (zoom: number, halfPitchPx = 0): StationStyle => ({ boxes: true, halfPitchPx, radius: [4, 6], linePx: 6, ringPx: stationRing(zoom), boxLinePx, boxRingPx });
+const style = (zoom: number, halfPitchPx = 0): StationStyle => ({ boxes: true, halfPitchPx, radius: [4, 6], fades: dotFades(zoom, [4, 6], dotRing(zoom)), linePx: 6, ringPx: stationRing(zoom), boxLinePx, boxRingPx });
 
 // BOX_HW_GLSL's body read as JS, with the uniforms rendererDraw.ts sets (dpr 1, no shrink)
 const body = BOX_HW_GLSL.slice(BOX_HW_GLSL.indexOf("{", BOX_HW_GLSL.indexOf("float boxSidePx")) + 1, BOX_HW_GLSL.lastIndexOf("}"))
@@ -52,7 +52,7 @@ function checkSides(span: PlatformSpan, left: number, right: number, tram: boole
     const perM = 1 / Math.cos(lat * Math.PI / 180), perLoc = 1 / unitPerPxAt(zoom), mPx = perM * perLoc;
     const st = style(zoom, 2 * mPx), truePx = span.half * mPx;
     const normal = boxSidePx(PLATFORM_HALF_M * mPx, perLoc, mPx, st, tram ? ST_TRAM : 0, ST_OPEN_NEG);
-    const { sh, half } = spanBox({ mx: 0, my: 0, ax: 100, ay: 0, phi: 0 }, perM, span);
+    const { sh, half } = spanBox({ mx: 0, my: 0, ax: 100, ay: 0, phi: 0 }, perM, span, 0);
     const shape = stationShape(0, 0, sh, half, (x, y) => [x * perLoc, y * perLoc], st, false, 0, boxKind(flags, perM));
     for (const side of [ST_OPEN_NEG, ST_OPEN_POS]) {
       const neg = side === ST_OPEN_NEG, where = `${at} z${zoom} lat${lat} ${neg ? "left" : "right"}`;
@@ -175,7 +175,7 @@ for (const p of pieces()) {
 // the bulge: the same share of the box's true width, per local unit, at every zoom
 {
   const b = oneBox({ slotOffs: [2, -2], slots: [1], faces: [1, 2] }, () => 0, false)!;
-  const { sh, half } = spanBox({ mx: 0, my: 0, ax: 100, ay: 0, phi: 0 }, 1, b.span);
+  const { sh, half } = spanBox({ mx: 0, my: 0, ax: 100, ay: 0, phi: 0 }, 1, b.span, 0);
   for (const zoom of [14, 16, 18]) {
     const perLoc = 1 / unitPerPxAt(zoom);
     const s = stationShape(0, 0, sh, half, (x, y) => [x * perLoc, y * perLoc], style(zoom), false, b.side, boxKind(spanFlags(b.span), 1));
@@ -188,6 +188,13 @@ console.log(`one-platform boxes: ${ones} piece/track/side cases hold`);
 // the normal box itself: never under the fixed width on screen, a tram stop's TRAM_BOX of it
 assert(Math.abs(boxSidePx(0, 1 / unitPerPxAt(14), 0, style(14), 0, ST_OPEN_NEG) - fixed) < 1e-9, "normal box under its fixed width at zoom 14");
 assert(Math.abs(boxSidePx(0, 1 / unitPerPxAt(14), 0, style(14), ST_TRAM, ST_OPEN_NEG) - TRAM_BOX * fixed) < 1e-9, "tram box not TRAM_BOX of the normal box");
+// a cable station's box is straight where its cable turns in it: from end to end, through the platform's middle
+{
+  const pts = Array.from({ length: PLATFORM_POINTS }, (_, i) => (i - 6) * 20).flatMap((s) => (s < 0 ? [s, 0] : [0, s])), bent = shapeFromPoints(pts, 100);
+  const { sh } = spanBox(bent, 1, null, ST_CABLE), q = platformPoints(sh), d = Math.SQRT1_2 * 100;
+  assert(sh.phi === 0 && [-d, -d, 0, 0, d, d].every((v, i) => Math.abs(q[[0, 1, 12, 13, 24, 25][i]] - v) < 1e-9), `cable box laid along ${Array.from(q)}`);
+  assert(spanBox(bent, 1, null, 0).sh === bent, "another station's box no longer follows its track");
+}
 console.log(`station width: ${checked} box/zoom/latitude cases hold`);
 
 // stationTwins: DOT_GLSL, CENTRE_AT_GLSL and ANNEX_GLSL run as JS match stationGeometry.ts
@@ -213,6 +220,24 @@ console.log(`station width: ${checked} box/zoom/latitude cases hold`);
   const mix = (a: number[], b: number[], f: number) => [a[0] + (b[0] - a[0]) * f, a[1] + (b[1] - a[1]) * f];
   const distance = (a: number[], b: number[]) => Math.hypot(a[0] - b[0], a[1] - b[1]);
 
+  const glslRank = new Function("flags", glslBody(DOT_GLSL, "int dotRank"));
+  const fades = (z: number, scale: number) => dotFades(z, stationRadii(z, scale), dotRing(z));
+  for (const [scale, ...cutoffs] of [
+    [0.5, 13, 13, 10.1, 10.1],
+    [0.7, 11.5, 11.5, 9.2, 9.2],
+    [0.85, 10.4, 10.4, 9, 9],
+    [1, 9.9, 9.9, 9, 9],
+    [1.1, 9.7, 9.7, 9, 9],
+    [2, 9, 9, 9, 9],
+  ]) {
+    cutoffs.forEach((z, rank) => {
+      const below = z === 13 ? 12.8 : z - 0.1;
+      assert(fades(below, scale)[rank] === 0 && fades(z + 0.1, scale)[rank] > 0, `dot cutoff rank ${rank} scale ${scale}`);
+    });
+  }
+  assert(fades(13, 0.5).every((a) => a === 1), "all dots at zoom 13");
+  assert(fades(8, 0.5)[4] === 1, "kept stops at any zoom");
+
   const glslDot = new Function("flags", "radius", "line", "ring", "pixel", glslBody(DOT_GLSL, "float dotRadius")) as (
     flags: number, radius: { x: number; y: number }, line: number, ring: number, pixel: number,
   ) => number;
@@ -233,6 +258,7 @@ console.log(`station width: ${checked} box/zoom/latitude cases hold`);
     for (const [transfer, tram] of [[false, false], [true, false], [false, true], [true, true]] as const) {
       const flags = (transfer ? 1 : 0) | (tram ? ST_TRAM : 0);
       const shape = stationShape(0, 0, straight, 6, (x, y) => [x, y], st, transfer, 0, boxKind(flags, 1));
+      assert(glslRank(flags) === dotRank(flags) && dotRank(flags) === (tram ? 0 : 2) + Number(transfer), "dot ranks agree");
       const gl = glslDot(flags, { x: st.radius[0], y: st.radius[1] }, st.linePx, st.ringPx, 1);
       assert(Math.abs(shape.dot - gl) < 1e-6, `dot z${zoom} transfer=${transfer} tram=${tram}: CPU ${shape.dot} != shader ${gl}`);
       twins++;

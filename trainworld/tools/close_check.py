@@ -22,7 +22,6 @@ import re
 import subprocess
 import sys
 import tempfile
-from concurrent.futures import ThreadPoolExecutor
 from datetime import date, datetime, timezone
 from pathlib import Path
 
@@ -110,6 +109,20 @@ def verdict(path):
             findings.append(line)
     result = lines[-1].removeprefix("VERDICT: ") if lines and lines[-1].startswith("VERDICT: ") else ""
     return result, changes, findings
+
+
+def latest_review_verdict(art, name, tid, since):
+    """(verdict, has_plan_change, mtime) of the newest code-written/final review for (name, tid) at/after since."""
+    files = [out for stage in ("code-written", "final")
+             for out in (art / "review").glob(f"{name}-{tid}-{stage}-*.md")]
+    for out in sorted(files, key=lambda p: p.stat().st_mtime, reverse=True):
+        mtime = out.stat().st_mtime
+        if mtime < since:
+            break
+        res, changes, _ = verdict(out)
+        if res:
+            return res, bool(changes), mtime
+    return "", False, 0.0
 
 
 def reviewed_patch(art, name, tid, since, *, any_stage=False):
@@ -406,17 +419,7 @@ def check(r, tid, tree, notes=None, rest=None, skip=None, reviewers=None, maps=N
                f"(the reason goes in the archive line).")
 
 
-def helium_read(art, stem, context, kind):
-    path = art / "review" / f"{stem}-helium-{kind}.md"
-    why = run_tool("gemini_audit.py", ["--model", "helium", "--effort", "xhigh",
-                   "--brief", art / "gemini" / f"helium-code-{kind}.md", "--out", path,
-                   "--timeout", REVIEW_TIMEOUT, context])
-    if why or not path.is_file():
-        return None, f"Helium {kind} failed: {why or 'no answer'}"
-    return path, None
-
-
-def act_on_review(r, tid, tree, rec, out, hold, reads):
+def act_on_review(r, tid, tree, rec, out, hold):
     result, changes, findings = verdict(out)
     if changes:
         return 1, "\n".join([*changes, "Settle the plan before resuming. Nothing sent."])
@@ -430,9 +433,7 @@ def act_on_review(r, tid, tree, rec, out, hold, reads):
         details.append("Passed, ready for finish.")
     else:
         note = f"Review findings in {out}." if fix else f"Review passed ({out})."
-        if reads:
-            note += " Independent Helium reads: " + ", ".join(map(str, reads)) + "."
-        if fix or reads:
+        if fix:
             note += " Check each finding against the code, fix the real ones and name the others."
         if not fix:
             note += " Finish the tests, notes and changelog."
@@ -473,9 +474,8 @@ def review(r, tid, tree, *, ask=None, hold=False, reviewer=None, notes=None):
     spec = patch_spec(tree)
     new = new_files(tree, spec)
     changed = git(tree, "diff", "--name-only", "--no-renames", "-z", base, *spec).split("\0") + new
-    sim = any(p.startswith("trainworld/sim/") for p in changed)
     if ask is None:
-        if not sim and not any(p.startswith(("trainworld/app/", "trainworld/pipeline/")) for p in changed):
+        if not any(p.startswith(("trainworld/sim/", "trainworld/app/", "trainworld/pipeline/")) for p in changed):
             return 0, f"{tid}: no review due outside sim, app and pipeline."
         if not cw and not review_pending(r.root, tid, name):
             return 0, f"{tid}: already reviewed at Code written."
@@ -505,32 +505,25 @@ def review(r, tid, tree, *, ask=None, hold=False, reviewer=None, notes=None):
             "it on the VERDICT line.",
             "For each fix in the change, ask whether it treats the place a fault showed (one more case, guard, "
             "flag or branch) instead of its cause; if so, start that finding with PATCH:, name the cause, and "
-            "the one rule or stored fact that would remove it."]
-    messages, reads = [], []
-    with progress.Progress(f"{tid} review") as status, ThreadPoolExecutor(2) as pool:
-        quick = [pool.submit(helium_read, art, stem, context, kind) for kind in ("leftovers", "readers")] if cw and sim else []
-        if ask:
-            text.append(ask)
-        text.append("Number findings (1. ...). End with exactly VERDICT: PASS or VERDICT: FIX <numbers> "
-                    "(comma-separated), before any end marker.")
-        brief.write_text("\n\n".join(text), encoding="utf-8")
+            "the one rule or stored fact that would remove it.",
+            "Does the change skip a check or a refusal (a continue, return, exempt or early yes)? Name every case "
+            "it now lets through that it didn't before. It may let through only the case it was made for, with a "
+            "test that a neighboring case is still refused; anything wider is a finding."]
+    if ask:
+        text.append(ask)
+    text.append("Number findings (1. ...). End with exactly VERDICT: PASS or VERDICT: FIX <numbers> "
+                "(comma-separated), before any end marker.")
+    brief.write_text("\n\n".join(text), encoding="utf-8")
+    pending = out.with_suffix(".pending")
+    with progress.Progress(f"{tid} review") as status:
         status.label = who
-        pending = out.with_suffix(".pending")
         why = {"neon": neon, "opus": opus, "astra": astra}[who](brief, patch, pending, REVIEW_TIMEOUT)
-        status.label = "Helium reads"
-        for future in quick:
-            path, error = future.result()
-            if error:
-                messages.append(error)
-            else:
-                reads.append(path)
-                messages.append(f"Helium: {path}")
-        if why or not pending.is_file():
-            return 2, "\n".join([*messages, f"{who} failed: {why or 'no answer'}. Nothing sent."])
-        shared_lock.replace_atomic(pending, out)
-    code, message = act_on_review(r, tid, tree, rec, out, hold, reads)
+    if why or not pending.is_file():
+        return 2, f"{who} failed: {why or 'no answer'}. Nothing sent."
+    shared_lock.replace_atomic(pending, out)
+    code, message = act_on_review(r, tid, tree, rec, out, hold)
     builder = worker_models.display_name(model)
-    return code, "\n".join([*messages, f"{tid} ({builder}, {stage}): {who.title()} says {message}", f"Review: {out}"])
+    return code, "\n".join([f"{tid} ({builder}, {stage}): {who.title()} says {message}", f"Review: {out}"])
 
 
 def main(argv=None):

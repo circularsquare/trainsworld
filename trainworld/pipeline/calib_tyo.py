@@ -46,6 +46,7 @@ import pandas as pd
 HERE = os.path.dirname(os.path.abspath(__file__))
 sys.path.insert(0, HERE)
 import realnet as rn  # noqa: E402
+from netget import UA  # noqa: E402
 
 TR = os.path.join(rn.MAPS, "riders", "tokyoriders", "data", "processed")
 S12 = os.path.join(rn.MAPS, "riders", "japanriders", "data", "S12-22", "UTF-8", "S12-22_NumberOfPassengers.geojson")
@@ -119,23 +120,19 @@ def hours_tph(peak):
     return tph
 
 
-def paths(edges, riders):
+def paths(edges):
     """A line's segments (undirected station pairs) as service paths: repeatedly the longest
-    simple path of the edges left, until none. A loop (the Yamanote) is cut at its least used
-    segment, since the game's lines do not close (a repeated end stop breaks its fares)."""
+    simple path of the edges left, until none. A loop (the Yamanote) ends back at its first station."""
     left = {frozenset(e) for e in edges if e[0] != e[1]}
-    use = defaultdict(float)
-    for e, r in zip(edges, riders):
-        use[frozenset(e)] += r
     out = []
     while left:
-        adj = defaultdict(set)
-        for e in left:
-            a, b = tuple(e)
-            adj[a].add(b)
-            adj[b].add(a)
+        adj = defaultdict(list)
+        # sorted, since a set's order would decide which way round a line comes out
+        for a, b in sorted(sorted(e) for e in left):
+            adj[a].append(b)
+            adj[b].append(a)
         best = []
-        starts = [n for n in adj if len(adj[n]) == 1] or list(adj)
+        starts = [n for n in sorted(adj) if len(adj[n]) == 1] or sorted(adj)
         for s in starts:
             stack = [(s, [s])]
             n_seen = 0
@@ -147,12 +144,8 @@ def paths(edges, riders):
                 for m in adj[n]:
                     if m not in p:
                         stack.append((m, p + [m]))
-        closing = frozenset((best[0], best[-1]))
-        if len(best) > 2 and closing in left:
-            ring = best + [best[0]]
-            cut = min(range(len(best)), key=lambda i: use[frozenset((ring[i], ring[i + 1]))])
-            left.discard(frozenset((ring[cut], ring[cut + 1])))
-            best = ring[cut + 1:] + ring[1:cut + 1]
+        if len(best) > 2 and frozenset((best[0], best[-1])) in left:
+            best = best + best[:1]
         for i in range(len(best) - 1):
             left.discard(frozenset((best[i], best[i + 1])))
         out.append(best)
@@ -235,7 +228,7 @@ def cmd_trips():
         peak = REAL_PEAK.get((OPERATORS.get(info["op_name"], "other"), info["line_name"]), peak)
         tph = hours_tph(peak)
         edges = [(key_of[s["from_code"]], key_of[s["to_code"]]) for s in ss]
-        for j, path in enumerate(paths(edges, [s["riders"] for s in ss])):
+        for j, path in enumerate(paths(edges)):
             if len(path) < 2:
                 continue
             route = f"{lc}" if j == 0 else f"{lc}-{j}"
@@ -297,7 +290,7 @@ def e17():
     if not os.path.exists(E17):
         import requests
         os.makedirs(RAW, exist_ok=True)
-        r = requests.get(E17_URL, headers={"User-Agent": "trainworld-pipeline/1.0"}, timeout=300)
+        r = requests.get(E17_URL, headers=UA, timeout=300)
         r.raise_for_status()
         open(E17, "wb").write(r.content)
     x = pd.read_excel(E17, header=None, dtype=str)

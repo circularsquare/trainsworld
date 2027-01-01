@@ -3,6 +3,7 @@
 // out, before the tracks part, the double is picked as one stroke. Built and blueprint, in either drawing order.
 // Run with: npx vite-node src/map/crossoverPick.test.ts
 import "./testLocation";
+import { LineKind } from "../workers/lineKind";
 import { LANE_ONE, F_BLUEPRINT, type NetworkBuffers } from "./networkTypes";
 import type { Overlay } from "./overlay";
 import { CELL_SIDES } from "./cellIndex";
@@ -19,7 +20,9 @@ function assert(cond: unknown, msg: string): asserts cond {
 // (what `pick` imports touches the page when loaded, as picking-stacking.mjs stands it in)
 const g = globalThis as Record<string, unknown>;
 g.document ??= { visibilityState: "visible", documentElement: { dataset: {}, style: { setProperty() {}, removeProperty() {} } }, addEventListener() {}, fonts: { ready: Promise.resolve() } };
-const { pick, trackAt, linesAt, topSeg, SLOP_PX } = await import("./pick");
+const { startClock } = await import("../game/clock");
+startClock(500);
+const { hoverOnly, cacheableHover, carryGrids, pick, trackAt, linesAt, topSeg, SLOP_PX } = await import("./pick");
 
 const HOST = 1, CROSS = 2;
 // local units are metres here: the double's centre line y = 0, the crossover from its y = -2 track to its y = +2 one
@@ -52,6 +55,8 @@ function overlay(pieces: (typeof host)[], flags: number, pxPerM: number): Overla
     lineWidths: null,
     buses: { any: false },
     stationAt: () => -1,
+    lotAt: () => -1,
+    floors: { zoom: 0 },
   };
   return {
     camMatrix: new Float64Array(16),
@@ -119,13 +124,13 @@ for (const [LINE_PX, scale, flags] of [[8, placeScale(14.6, 1), 0], [16, placeSc
   const rows = [3, -3].map((side) => placeRows(points, (i) => [0.4 * Math.sin(i / 3), side - 0.05 * i, 0.3 + 0.05 * i]));
   const lines = joinStrokes(rows.map((places, line) => {
     const b = new StrokeBuilder(true);
-    b.add(Array.from({ length: points }, (_, i) => [i * STEP, 0, 0]).flat(), line, HOST, flags, reverse, 0, 0, lane, undefined, undefined, undefined, undefined, undefined, undefined, undefined, places);
+    b.add(Array.from({ length: points }, (_, i) => [i * STEP, 0, 0]).flat(), line, HOST, flags, reverse, 0, 0, lane, undefined, undefined, places);
     return b.build();
   }));
   const ov = overlay([host], 0, 1), r = ov.renderer;
   r.net!.lines = lines as NetworkBuffers["lines"];
   const moved = closed * LINE_PX, place = { table: lines.places!, scale, closed, width: moved };
-  Object.assign(r, { slotPx: LINE_PX, bandPx: moved, pickBandPx: moved, pickBand: lines, bandOn: closed, placesClosed: closed, bandPitch: 0, place, placeReach: placeReach(place.table, scale), stationStyle: { halfPitchPx: HALF_PX } });
+  Object.assign(r, { slotPx: LINE_PX, bandPx: moved, pickBandPx: moved, pickBand: lines, bandOn: closed, placesClosed: closed, place, placeReach: placeReach(place.table, scale), stationStyle: { halfPitchPx: HALF_PX } });
   for (const line of [0, 1]) for (let i = 0; i < points - 1; i++) for (const t of [0.25, 0.5, 0.75]) {
     const [p, q] = [i, i + 1].map((k) => placeAt(rows[line], k, scale)), mix = (k: number) => p[k] + (q[k] - p[k]) * t;
     const x = (i + t) * STEP + mix(0) * moved, y = mix(1) * moved, half = lane ? HALF_PX * (1 - closed * mix(2)) : 0;
@@ -147,13 +152,13 @@ for (const closed of [1, 0.6]) {
     const places = new Int16Array(2 * points * PLACE_STRIDE);
     for (let i = 0; i < points; i++) looks.forEach((rows, look) => places.set(rows.subarray(i * PLACE_STRIDE, (i + 1) * PLACE_STRIDE), (2 * i + look) * PLACE_STRIDE));
     const b = new StrokeBuilder(true);
-    b.add(Array.from({ length: points }, (_, i) => [i * STEP, 0, 0]).flat(), line, HOST, 0, false, 0, 0, 0, undefined, undefined, undefined, undefined, undefined, undefined, undefined, places);
+    b.add(Array.from({ length: points }, (_, i) => [i * STEP, 0, 0]).flat(), line, HOST, 0, false, 0, 0, 0, undefined, undefined, places);
     return b.build();
   }));
   const ov = overlay([host], 0, 1), r = ov.renderer, wide = Float32Array.from(lines.colour, (line) => widths[line]);
   r.net!.lines = lines as NetworkBuffers["lines"];
   const moved = closed * LINE_PX, place = { table: lines.places!, scale, closed, width: moved, look: 1 as const };
-  Object.assign(r, { slotPx: LINE_PX, bandPx: moved, pickBandPx: moved, pickBand: lines, bandOn: closed, placesClosed: closed, bandPitch: 0, place, placeReach: placeReach(place.table, scale), stationStyle: { halfPitchPx: 0 }, lineWidths: wide, trafficWidths: true });
+  Object.assign(r, { slotPx: LINE_PX, bandPx: moved, pickBandPx: moved, pickBand: lines, bandOn: closed, placesClosed: closed, place, placeReach: placeReach(place.table, scale), stationStyle: { halfPitchPx: 0 }, lineWidths: wide, trafficWidths: true });
   for (const line of [0, 1]) for (const across of [-0.95, 0, 0.95]) {
     const drawn = Math.max(widths[line], trafficWidth(LINE_K, widths[line], closed));
     const y = moved * placeAt(looksOf(sides[line]), 0, scale)[1] + LINE_PX * across * drawn / 2;
@@ -169,13 +174,13 @@ let searches = 0;
   const LINE_PX = 8, FAR = 16, scale = placeScale(14.6, 1), rowsApart = 60;
   const lines = joinStrokes(Array.from({ length: 30 }, (_, line) => {
     const b = new StrokeBuilder(true);
-    b.add(Array.from({ length: points }, (_, i) => [20 + i * STEP, 20 + line * rowsApart, 0]).flat(), line, HOST, 0, false, 0, 0, 0, undefined, undefined, undefined, undefined, undefined, undefined, undefined, looksOf(line === 15 ? FAR : 0));
+    b.add(Array.from({ length: points }, (_, i) => [20 + i * STEP, 20 + line * rowsApart, 0]).flat(), line, HOST, 0, false, 0, 0, 0, undefined, undefined, looksOf(line === 15 ? FAR : 0));
     return b.build();
   }));
   const ov = overlay([host], 0, 1), r = ov.renderer, { seg, count } = lines;
   r.net!.lines = lines as NetworkBuffers["lines"];
   const place = { table: lines.places!, scale, closed: 1, width: LINE_PX };
-  Object.assign(r, { slotPx: LINE_PX, bandPx: LINE_PX, pickBandPx: LINE_PX, pickBand: lines, bandOn: 1, bandMPx: 0, placesClosed: 1, bandPitch: 0, place, placeReach: placeReach(place.table, scale), stationStyle: { halfPitchPx: 0 } });
+  Object.assign(r, { slotPx: LINE_PX, bandPx: LINE_PX, pickBandPx: LINE_PX, pickBand: lines, bandOn: 1, placesClosed: 1, place, placeReach: placeReach(place.table, scale), stationStyle: { halfPitchPx: 0 } });
   const search = (x: number, y: number, accept?: (i: number) => boolean, only?: Int32Array) => topSeg(ov, seg, count, x, y, SLOP_PX ** 2, lines, LINE_PX, accept, null, LINE_PX, only);
   const lookedAt = (x: number, y: number) => {
     const seen: number[] = [];
@@ -201,3 +206,105 @@ let searches = 0;
   assert(far >= 0 && lines.colour[far] === 15 && under, "the far line is found where it is drawn");
 }
 console.log(`crossoverPick: ${checks} crossover checks, 7 island checks, ${placedChecks} placed line checks and ${searches} searches passed`);
+
+// docs/ui-map.md "Picking"
+{
+  const ov = overlay([host], 0, 1), other = overlay([host], 0, 1);
+  let calls = 0;
+  for (const o of [ov, other]) {
+    o.renderer.net!.stationIds[0] = "before";
+    o.renderer.stationAt = () => { calls++; return 0; };
+  }
+  const first = new Event("mousemove"), next = new Event("mousemove");
+  const read = (move?: Event, x = 0, y = 0, trains = true, o = ov) =>
+    hoverOnly(() => pick(o, x, y, trains), move);
+  const count = (n: number) => assert(calls === n, `expected ${n} picks, got ${calls}`);
+  read(first);
+  read(first);
+  count(1);
+  read(next);
+  read(next, 1);
+  read(next, 1, 2);
+  read(next, 1, 2, false);
+  read(next, 1, 2, false, other);
+  count(6);
+  read(next);
+  pick(ov, 0, 0, true);
+  count(8);
+  // hoverWith reprojects the saved mouse after an edit without sharing its original pick.
+  ov.renderer.net!.stationIds[0] = "after";
+  const replay = read();
+  assert(replay?.kind === "station" && replay.station === "after", "saved mouse sees the edited station");
+  read();
+  count(10);
+}
+
+// docs/ui-map.md "Picking"
+{
+  const ov = overlay([host, cross], 0, 5);
+  let net = ov.renderer.net!;
+  carryGrids(null, net);
+  const move = new Event("mousemove");
+  let calls = 0;
+  ov.renderer.stationAt = () => { calls++; return -1; };
+  for (let i = 0; i < 2; i++) hoverOnly(() => pick(ov, 0, 0, false), move);
+  assert(calls === 2, "a pending pick must be retried on the same move");
+  function edit() {
+    const old = net;
+    const runs = Int32Array.of(0, 2, 0);
+    net = { ...old, track: { ...old.track, seg: old.track.seg.slice() },
+      patch: { base: old.serial, track: runs, lines: new Int32Array() } } as NetworkBuffers;
+    ov.renderer.net = net;
+    carryGrids(old, net);
+  }
+  function query(slop = SLOP_PX, only?: Int32Array) {
+    let visits = 0;
+    const [i] = topSeg(ov, net.track.seg, 2, 0, 0, slop ** 2, null, 0, () => { visits++; return true; }, null, 0, only);
+    return { i, visits };
+  }
+  for (let k = 0; k < 2; k++) {
+    if (k) edit();
+    hoverOnly(() => {
+      assert(cacheableHover() && query().visits === 0 && !cacheableHover(), "pending hover never scans or caches");
+      assert(query(SLOP_PX, Int32Array.of(0)).i === 0, "explicit candidates remain exact");
+      assert(query(CELL_SIDES[3] * 5).i === 1, "unsupported reach scans");
+    });
+    assert(!cacheableHover() && query().i === 1 && at(ov, 5, 0, 0, "pending") === CROSS, "early clicks keep priority");
+  }
+  await new Promise((resolve) => setTimeout(resolve, 10));
+  for (let k = 0; k < 2; k++) {
+    if (k) edit();
+    const hit = hoverOnly(() => query());
+    assert(hit.i === 1 && hit.visits > 0, "built and carried grids agree with clicks");
+  }
+}
+
+// docs/ui-map.md "Picking"
+{
+  const ov = overlay([host], 0, 1);
+  const seg = Float32Array.of(-10, 0, 10, 0);
+  Object.assign(ov.renderer.buses, { pickSegments: seg });
+  const query = () => topSeg(ov, seg, 1, 0, 0, SLOP_PX ** 2)[0];
+  assert(hoverOnly(query) === -1 && query() === 0, "the first bus hover queues a grid and a click still hits");
+  await new Promise((resolve) => setTimeout(resolve, 10));
+  assert(hoverOnly(query) === 0, "the bus hover hits once the grid is ready");
+}
+
+// docs/ui-map.md "Trains"
+{
+  const { packMeta, profileOf } = await import("./profiles");
+  const { tripAt } = await import("./networkEval");
+  const ov = overlay([host], 0, 1), profile = profileOf(0, 0, 0), time = 50, lag = 10;
+  Object.assign(ov, { lastDrawnTime: time, camMatrix: Float64Array.of(0, 0, 0, 1) });
+  const n = ov.renderer.net!;
+  Object.assign(n, {
+    phases: Float32Array.of(0, 0, 10, 0, 90, 900, 10, -0.5),
+    vehicles: Float32Array.of(160, 8, 8, LineKind.Train),
+    meta: packMeta(1, [[profile, 0, 2, 110, 1000]]),
+    lineTable: Float32Array.of(0, 5, 1000, 250, 0, 0, 0, 0), samples: Float32Array.of(0, 0, 250, 0, 500, 0, 750, 0, 1000, 0),
+  });
+  Object.assign(ov.renderer, { trainsHidden: false, trips: [profile, 0], tripCount: 1, tripsEpoch: 0,
+    tripLag: () => lag, tripOnOffLevel: () => false });
+  const train = tripAt(n, profile, 0, time - lag)!;
+  assert(pick(ov, train.x, train.y, true)?.kind === "train", "a held train is picked at its pictured position");
+}

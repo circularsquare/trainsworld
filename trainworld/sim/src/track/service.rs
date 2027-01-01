@@ -4,6 +4,7 @@
 //!
 //! Split into `service/{build,eras,lattice}.rs` (T-5111) plus `bends` and `tripkey`.
 
+use std::borrow::Cow;
 use std::collections::VecDeque;
 use std::sync::Arc;
 
@@ -11,9 +12,9 @@ use super::capacity::Capacity;
 use super::derived::DEntry;
 use super::geom;
 use super::moves::{self, Move, MoveKind, Moves, Pair, Train};
-use super::net::{path_dir, path_edge, LoopKind, Network, PlatformId};
+use super::net::{LoopKind, Network, PlatformId};
 use super::params::*;
-use super::profile::{self, Hold, Profile};
+use super::profile::{self, Hold, Phase, Profile};
 use super::timing::GroupKey;
 
 pub mod bends;
@@ -21,7 +22,7 @@ pub mod tripkey;
 
 mod build;
 #[cfg(test)]
-mod edge_use_tests;
+pub(crate) mod edge_use_tests;
 mod eras;
 #[cfg(test)]
 mod handover_tests;
@@ -44,9 +45,26 @@ pub(crate) use lattice::level_stretches;
 use eras::{era_var, ERA_LOOKBACK_S};
 use lattice::{DAY_S, MIN_GAP_SHARE};
 
+/// The latest a train is drawn behind its timetable (s): the page's train guard holds none later.
+pub(crate) const LATE_MAX_S: f64 = 1200.0;
+
+/// The `trips` window of the hour's list at `epoch`: every train that can still be on the map in the hour, one
+/// running late included.
+pub(crate) fn hour_window(epoch: f64) -> (f64, f64) {
+    (epoch - LATE_MAX_S, epoch + 3600.0)
+}
+
+/// Grouping timetable rows must preserve the circuit index of each arrival.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub(crate) struct Call {
+    pub stop: u32,
+    pub seconds: u32,
+}
+
 /// A physical stop on the path. Several visits can share a timetable row.
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub(crate) struct Visit {
+    pub call: Call,
     pub row: usize,
     pub idx: u32,
     pub s: f64,
@@ -68,6 +86,7 @@ pub struct Run {
     pub len: f64,
     /// Per stop: index into `nodes` and where the train's middle stands.
     pub stop_idx: Vec<u32>,
+    pub(crate) calls: Vec<Call>,
     pub(crate) revisits: Vec<Visit>,
     pub stop_s: Vec<f64>,
     /// Per stop: trains reverse there (T-797), standing the line's turnaround; and how far on the
@@ -97,6 +116,7 @@ pub struct Run {
     pub limits: Vec<[f64; 2]>,
     /// The hops between stops and ends with no holds (`run_profile`).
     pub hops: profile::Hops,
+    pub saving: f64,
     pub motion: Motion,
     /// No capacity delay.
     pub free: Profile,
@@ -119,20 +139,39 @@ pub struct Run {
 pub struct Variant {
     pub stop_holds: Vec<f64>,
     pub holds: Vec<Hold>,
-    pub prof: Profile,
+    /// Shared with `Service::timing_memo`.
+    pub prof: Arc<Profile>,
 }
 
 impl Run {
     pub(crate) fn visits(&self) -> impl Iterator<Item = Visit> + '_ {
         let mut later = self.revisits.as_slice();
         self.stop_idx.iter().enumerate().flat_map(move |(row, &idx)| {
-            let first = Visit { row, idx, s: self.stop_s[row], jump: self.jump[row], turn: self.turn[row] };
+            let first = Visit { call: self.calls[row], row, idx, s: self.stop_s[row], jump: self.jump[row], turn: self.turn[row] };
             let mut n = 0;
             while later.get(n).is_some_and(|v| v.row == row) { n += 1; }
             let (more, rest) = later.split_at(n);
             later = rest;
             std::iter::once(first).chain(more.iter().copied())
         })
+    }
+
+    /// Places along the run where trains stand for a stop, as `(stop_row, node_idx)`:
+    /// `stop_idx` and `revisits` without passed stops, plus `end_back` as a stand of stop 0
+    /// (even when stop 0's own track is passed). Reads no timing arrays (`stop_s`/`jump`),
+    /// so it works on `RailDetail::Stops` runs too.
+    pub(crate) fn stands(&self) -> impl Iterator<Item = (usize, usize)> + '_ {
+        let own = self.stop_idx.iter().enumerate()
+            .filter(|&(row, _)| !self.passes(row))
+            .map(|(row, &idx)| (row, idx as usize));
+        let more = self.revisits.iter()
+            .filter(|v| !self.passes(v.row))
+            .map(|v| (v.row, v.idx as usize));
+        own.chain(more).chain(self.end_back.map(|(k, _)| (0, k as usize)))
+    }
+
+    pub(crate) fn stand_words(&self) -> impl Iterator<Item = u64> + '_ {
+        self.calls.iter().chain(self.revisits.iter().map(|v| &v.call)).map(|c| c.seconds as u64)
     }
 
     pub(crate) fn stop_at(&self, k: usize) -> Option<(usize, f64)> {
@@ -145,61 +184,9 @@ impl Run {
         let p = &self.pattern[lev];
         p.binary_search_by_key(&place, |x| x.0).map_or(0, |i| p[i].1)
     }
-
-    /// T-7180: the platform a train stands at on `self.nodes[k]`, or `None` where this run's track has no platform there.
-    pub fn stop_platform(&self, net: &Network, k: usize, running: bool) -> Option<PlatformId> {
-        if self.segs.is_empty() || k >= self.nodes.len() {
-            return None;
-        }
-        let n = self.nodes[k];
-        let sp = if k > 0 {
-            let p = self.segs[k - 1];
-            if !net.d_live(p.edge()) || (net.d_inner_to(p) && net.anchor_of(n).is_none()) {
-                return None;
-            }
-            let side_in = net.d_arrive_side(p).unwrap_or(0);
-            net.stop_point_as(n, side_in, net.d_track(p.edge()), running)?
-        } else {
-            let q = self.segs[0];
-            if !net.d_live(q.edge()) {
-                return None;
-            }
-            let pe = net.d_pentry(q);
-            let side_in = net.port_side(path_edge(pe), path_dir(pe)).map_or(0, |s| 1 - s);
-            net.stop_point_as(n, side_in, net.d_track(q.edge()), running)?
-        };
-        Some(sp.platform)
-    }
-
-    /// T-5801: where the platform at `self.nodes[k]` lies along this run (`(from, to)`, m from the run's start),
-    /// or `None` where this run's track has no platform there.
-    pub fn platform_span(&self, net: &Network, k: usize, running: bool) -> Option<(f64, f64)> {
-        self.stop_platform(net, k, running)?;
-        let n = self.nodes[k];
-        let plen = net.platform_len(n) as f64;
-        if plen <= 0.0 {
-            return None;
-        }
-        let s = self.node_s[k];
-        let ports = if running { net.built_ports(n) } else { net.port_count(n) as usize };
-        let (from, to) = if ports == 1 {
-            if k == 0 { (s, s + plen) } else { (s - plen, s) }
-        } else {
-            let half = plen / 2.0;
-            (s - half, s + half)
-        };
-        Some((from.max(0.0), to.min(self.len)))
-    }
-
-    /// T-5801: every platform span along this run, sorted ascending by its near end.
-    pub fn platform_spans(&self, net: &Network, running: bool) -> Vec<(f64, f64)> {
-        let mut spans: Vec<(f64, f64)> = (0..self.nodes.len()).filter_map(|k| self.platform_span(net, k, running)).collect();
-        spans.sort_by(|a, b| a.0.total_cmp(&b.0));
-        spans
-    }
 }
 
-#[derive(Clone, Debug, Default)]
+#[derive(Clone, Debug)]
 pub struct LineSvc {
     /// Alive, not broken, profiles built.
     pub ok: bool,
@@ -220,14 +207,18 @@ pub struct LineSvc {
     /// T-7000: which platforms each run's turning end uses, decided once when service is built (`Network::end_turn`).
     pub ends: [super::net::EndTurn; 2],
     /// Cached at build time so packed snapshots need no scan of either run's stops.
-    pub dwell_stops: usize,
+    pub dwell_seconds: f64,
     /// T-2981: a loop run one way: run 1 carries no trains (`Lattice::off` infinite).
     pub one_way: bool,
     /// T-4897: a rail line whose two runs share no common stop order (`Network::exact_asymmetric`),
     /// packed for demand as two one-way lines so trips are counted on both runs.
     pub asymmetric: bool,
     pub runs: [Run; 2],
+    /// What its trains stand at a stop and where they turn back, as of this build (`Network::stands`).
+    pub stand: super::net::TurnCosts,
     pub cars: u32,
+    /// Riders one of its cars, its bus or its boat takes at crush.
+    pub car_crush: f64,
     pub train_len: f64,
     /// Per slot: both runs with dwell, holds and their closing stands (`LineSvc::lap`);
     /// for a loop, twice the longer lap.
@@ -247,11 +238,9 @@ pub struct LineSvc {
     pub bus: Option<super::bus::Plan>,
     /// A ferry line (T-2193): run like a bus line (`bus` holds its ports as stops), every stop a port.
     pub ferry: bool,
-    /// T-3892: a ferry line's boat (Medium for any other line).
-    pub boat: super::ferry::Boat,
-    /// T-5565: a bus line's bus size (Standard for any other line).
-    pub bus_size: super::bus::BusSize,
     pub brt: bool,
+    /// What it runs; None for a bus line.
+    pub train: Option<TrainType>,
     /// T-3346 stage 2: the pattern the runs' variants were worked out for (`timing::retime`, as
     /// `Lattice::timing_key`); a trip takes one only while the line still runs it.
     pub timed: Option<TimingKey>,
@@ -259,6 +248,19 @@ pub struct LineSvc {
     /// (0 both, `BOARD_ONLY` (1), `ALIGHT_ONLY` (2), or 3 neither), folded from `LineData::only` and the
     /// stopped platform's edges (`face_only`); empty per run when unrestricted. Demand reads it through `span::line_span`.
     pub only: [Vec<u8>; 2],
+}
+
+impl Default for LineSvc {
+    fn default() -> Self {
+        Self {
+            ok: false, built: false, running: false, stops: vec![], kind: Default::default(),
+            carries_on: [false; 2], ends: Default::default(), dwell_seconds: 0.0, one_way: false,
+            asymmetric: false, runs: Default::default(), stand: Default::default(), cars: 0, car_crush: super::boarding::CRUSH_PER_CAR,
+            train_len: 0.0, round_trip: [0.0; SLOTS], loop_meet: None, trains: [0; SLOTS],
+            delay: [0.0; SLOTS], shift: 0.0, bus: None, ferry: false,
+            brt: false, train: None, timed: None, only: Default::default(),
+        }
+    }
 }
 
 impl Run {
@@ -342,6 +344,14 @@ impl LineSvc {
     /// A line with no track: a bus or a ferry line.
     pub fn is_bus(&self) -> bool {
         self.bus.is_some()
+    }
+    /// Whether its trains take a place on its track, so they wait for others and others for them.
+    pub fn holds_track(&self) -> bool {
+        self.train.is_some_and(|t| t.spec().holds_track)
+    }
+    /// The most trains an hour it runs whatever its track takes (`TrainSpec::min_gap_s`).
+    pub fn max_tph(&self) -> f64 {
+        self.train.and_then(|t| t.spec().max_tph()).unwrap_or(f64::INFINITY)
     }
     /// T-4897: number of stops on run `r` (equals `stops.len()` for every symmetric line, bus and ferry;
     /// may differ on run 1 of an asymmetric exact line).
@@ -449,12 +459,15 @@ impl LineSvc {
     }
     /// Riders a train, bus or boat takes at crush.
     pub fn crush(&self) -> f64 {
-        if self.ferry { super::boarding::CRUSH_PER_CAR * self.boat.cars() as f64 } else if self.is_bus() { self.bus_size.crush() } else { super::boarding::CRUSH_PER_CAR * self.cars.max(1) as f64 }
+        self.car_crush * self.cars.max(1) as f64
     }
-    /// Riders a train, bus or boat takes at its rated load (100%, T-2186): two thirds of its crush
-    /// for all three (T-2919).
+    /// A cabin has a seat for every rider, so its rated load is also its limit.
     pub fn rated(&self) -> f64 {
-        self.crush() * super::boarding::RATED_PER_CAR / super::boarding::CRUSH_PER_CAR
+        if self.train == Some(TrainType::Cabin) {
+            self.crush()
+        } else {
+            self.crush() * super::boarding::RATED_PER_CAR / super::boarding::CRUSH_PER_CAR
+        }
     }
     /// The station node of stop `k` of run `run`, where its riders wait: a rail line's or a ferry line's
     /// (a port); None for a bus line, whose stops have no platform.
@@ -505,8 +518,8 @@ impl LineSvc {
             && !cap.shares_merge(net, l as u32)
     }
     /// Seconds a trip of this direction is drawn: run, then the closing stand.
-    pub fn trip_len(&self, net: &Network, line: u32, run: usize, level: usize) -> f64 {
-        self.runs[run].prof[level].duration + self.close_stand(net, line, run)
+    pub fn trip_len(&self, run: usize, level: usize) -> f64 {
+        self.runs[run].prof[level].duration + self.close_stand(run)
     }
     /// `Lattice::lead` of this line `l`, s: half its one-way run at Medium (a loop's middle is half a lap from its first
     /// stop, T-798: the same figure), at most `LEAD_MAX_S` and, off an exact daily timetable, half its shortest row.
@@ -526,6 +539,44 @@ impl LineSvc {
             v => r.vars[level].get(v as usize - 1).map_or(&r.prof[level], |x| &x.prof),
         }
     }
+    /// The phases of `p`, a profile of run `run`, as the page draws them. Cabins are closer together than their stands
+    /// are long, so they creep through each stop, from `h` before it to `h` past it, and round an open line's last stop
+    /// to `h` past the run's end, which is the next trip's start on the other cable. Times are the profile's own.
+    pub fn drawn_phases<'a>(&self, run: usize, p: &'a Profile) -> Cow<'a, [Phase]> {
+        if self.train != Some(TrainType::Cabin) || p.phases.is_empty() {
+            return Cow::Borrowed(&p.phases);
+        }
+        let r = &self.runs[run];
+        let (last, open) = (r.stop_s.len() - 1, !self.is_loop());
+        let leave = |j: usize| r.stop_s[j] + r.jump[j];
+        let hop = |j: usize| r.stop_s[j + 1] - leave(j);
+        let h = (0..last).map(|j| hop(j) / 4.0).fold(CABIN_CREEP_M, f64::min);
+        // where a cabin is as it arrives at a stop and as it leaves
+        let places = |j: usize| match (j == 0, j == last) {
+            (true, _) if open => (h, h),
+            (_, true) if open => (r.len - h, r.len + CABIN_WAY_M + h),
+            (false, false) => (r.stop_s[j] - h, leave(j) + h),
+            _ => (r.stop_s[j], leave(j)),
+        };
+        let creep = |j: usize, secs: f64| {
+            let (from, to) = places(j);
+            (secs > 0.0).then(|| Phase { t: p.arr[j], s: from, v: (to - from) / secs, a: 0.0 })
+        };
+        let mut out = vec![];
+        for j in 0..last {
+            out.extend(creep(j, p.dep[j] - p.arr[j]));
+            let from = places(j).1;
+            let k = (places(j + 1).0 - from) / hop(j);
+            let on_hop = p.phases.iter().filter(|x| x.t >= p.dep[j] && x.t < p.arr[j + 1]);
+            out.extend(on_hop.map(|x| Phase { t: x.t, s: from + (x.s - leave(j)) * k, v: x.v * k, a: x.a * k }));
+        }
+        if open {
+            let turn = self.close_stand(run);
+            out.extend(creep(last, turn));
+            out.push(Phase { t: p.arr[last] + turn, s: places(last).1, v: 0.0, a: 0.0 });
+        }
+        Cow::Owned(out)
+    }
     /// T-7202: stored whole-gap overtake wait at run `r`'s end in slot `lev` (s), at the slot's
     /// weekday rate (`Network::weekday_tph`); exactly 0.0 when none is stored or the rate is 0.
     pub fn gaps_s(&self, net: &Network, l: usize, lev: usize, r: usize) -> f64 {
@@ -539,7 +590,7 @@ impl LineSvc {
     }
     /// T-7202: turnaround at run `r`'s end plus its stored overtake wait (s).
     pub fn end_stand(&self, net: &Network, l: usize, lev: usize, r: usize) -> f64 {
-        self.close_stand(net, l as u32, r) + self.gaps_s(net, l, lev, r)
+        self.close_stand(r) + self.gaps_s(net, l, lev, r)
     }
     /// T-7202: round trip `trip` (s) of line `l` in slot `lev` (`round_trip_at`) as its running part (s) and the whole
     /// headways its trains wait at the ends: it lasts the first plus the second times the headway.
@@ -576,11 +627,11 @@ impl LineSvc {
     /// its next departure as the slot's would, standing less at the end where it waited longer on
     /// the way, down to `params::TURN_MIN_S` (T-3346 stage 2); with the end's stored overtake wait on.
     pub fn trip_len_var(&self, net: &Network, line: u32, run: usize, level: usize, var: u8) -> f64 {
-        let mean = self.trip_len(net, line, run, level) + self.gaps_s(net, line as usize, level, run);
+        let mean = self.trip_len(run, level) + self.gaps_s(net, line as usize, level, run);
         if var == 0 {
             return mean;
         }
-        let stand = self.close_stand(net, line, run).min(super::params::TURN_MIN_S);
+        let stand = self.min_stand(run);
         mean.max(self.prof_of(run, level, var).duration + stand)
     }
     /// Seconds a trip still stands at its far end before the departure it really takes next, on its own timetable
@@ -611,15 +662,66 @@ impl LineSvc {
     }
     /// Re-solve `round_trip` for every worked slot from current profiles.
     pub fn resolve(&mut self, net: &Network, l: usize) {
-        let stand = self.close_stands(net, l as u32);
+        let stand = self.close_stands();
         for lev in net.slots() {
             let (a, b) = (self.runs[0].prof[lev].duration, self.runs[1].prof[lev].duration);
             self.round_trip[lev] = self.round_trip_at(net, l, lev, a, b, stand);
         }
     }
     pub fn after(&self, r: usize) -> usize {
-        if self.is_loop() { r } else { 1 - r }
+        crate::track::runs::run_after(self.is_loop(), r)
     }
+    /// T-7180: the platform a train of run `r` stands at on its node `k`, or `None` where its track has no platform there.
+    /// At the run's first stop, where the run before it (`after`) brought the train in (`Network::start_point`).
+    pub fn stop_platform(&self, net: &Network, r: usize, k: usize, running: bool) -> Option<PlatformId> {
+        let run = &self.runs[r];
+        let &n = run.nodes.get(k)?;
+        if k == 0 && self.kind != LoopKind::Circle {
+            let (&first, last) = (run.segs.first()?, self.runs[self.after(r)].segs.last());
+            // an edit can take away the track of one run and not the other's (`d_live`)
+            if !net.d_live(first.edge()) || last.is_some_and(|x| !net.d_live(x.edge())) {
+                return None;
+            }
+            let came_in = last.map(|&x| net.d_path_entry(x));
+            return net.start_point(came_in, net.d_path_entry(first), running).map(|(_, sp)| sp.platform);
+        }
+        // a circle never turns at its first stop: it is its lap's last arrival
+        let &p = if k == 0 { run.segs.last()? } else { run.segs.get(k - 1)? };
+        if !net.d_live(p.edge()) || (net.d_inner_to(p) && net.anchor_of(n).is_none()) {
+            return None;
+        }
+        let side_in = net.d_arrive_side(p).unwrap_or(0);
+        net.stop_point_as(n, side_in, net.d_track(p.edge()), running).map(|sp| sp.platform)
+    }
+
+    /// T-5801: where the platform at node `k` of run `r` lies along that run (`(from, to)`, m from the run's start),
+    /// or `None` where its track has no platform there.
+    pub fn platform_span(&self, net: &Network, r: usize, k: usize, running: bool) -> Option<(f64, f64)> {
+        self.stop_platform(net, r, k, running)?;
+        let run = &self.runs[r];
+        let n = run.nodes[k];
+        let plen = net.platform_len(n) as f64;
+        if plen <= 0.0 {
+            return None;
+        }
+        let s = run.node_s[k];
+        let ports = if running { net.built_ports(n) } else { net.port_count(n) as usize };
+        let (from, to) = if ports == 1 {
+            if k == 0 { (s, s + plen) } else { (s - plen, s) }
+        } else {
+            let half = plen / 2.0;
+            (s - half, s + half)
+        };
+        Some((from.max(0.0), to.min(run.len)))
+    }
+
+    /// T-5801: every platform span along run `r`, sorted ascending by its near end.
+    pub fn platform_spans(&self, net: &Network, r: usize, running: bool) -> Vec<(f64, f64)> {
+        let mut spans: Vec<(f64, f64)> = (0..self.runs[r].nodes.len()).filter_map(|k| self.platform_span(net, r, k, running)).collect();
+        spans.sort_by(|a, b| a.0.total_cmp(&b.0));
+        spans
+    }
+
     pub fn runs_on(&self, net: &Network, r: usize) -> bool {
         let (from, to) = (&self.runs[r], &self.runs[self.after(r)]);
         match (from.segs.last(), to.segs.first()) {
@@ -630,20 +732,41 @@ impl LineSvc {
     pub fn lap_m(&self) -> f64 {
         self.runs[..self.live_runs()].iter().map(|run| run.len).sum()
     }
-    pub fn close_stands(&self, net: &Network, line: u32) -> [f64; 2] {
-        [0, 1].map(|r| self.close_stand(net, line, r))
+    pub fn saving(&self) -> f64 {
+        let den = self.lap_m();
+        if den <= 0.0 { return 0.0; }
+        self.runs[..self.live_runs()].iter().map(|run| run.len * run.saving).sum::<f64>() / den
     }
-    pub fn close_stand(&self, net: &Network, line: u32, r: usize) -> f64 {
-        if self.carries_on[r] { net.line_dwell[line as usize] as f64 } else { net.line_turn[line as usize] as f64 }
+    pub(crate) fn stop_times(&self, r: usize) -> impl Iterator<Item = Visit> + '_ {
+        let run = &self.runs[r];
+        run.visits().filter(move |v| v.call.stop > 0 && !v.turn && !run.passes(v.row)
+            && (v.idx as usize + 1 != run.nodes.len() || self.carries_on[r]))
+    }
+
+    pub fn close_stands(&self) -> [f64; 2] {
+        [0, 1].map(|r| self.close_stand(r))
+    }
+    pub fn close_stand(&self, r: usize) -> f64 {
+        if !self.carries_on[r] { return self.stand.terminus_s; }
+        let run = &self.runs[r];
+        let last = run.revisits.last().filter(|v| v.row + 1 == run.calls.len()).map(|v| &v.call).or_else(|| run.calls.last());
+        last.map_or(self.stand.dwell_s, |c| c.seconds as f64)
+    }
+    pub(crate) fn min_stand(&self, r: usize) -> f64 {
+        let close = self.close_stand(r);
+        if self.carries_on[r] && close > self.stand.dwell_s { close } else { close.min(super::params::TURN_MIN_S) }
     }
     /// T-7586: how long (s) before the end of its turn at the end of each run a train of an exact daily timetable may leave
     /// again: its departures are whole seconds, and its trips can lengthen a little after they are placed.
-    fn exact_early_s(&self, net: &Network, line: u32) -> [f64; 2] {
-        self.close_stands(net, line).map(|s| lattice::EXACT_EARLY_S.min(0.25 * s))
+    fn exact_early_s(&self) -> [f64; 2] {
+        [0, 1].map(|r| {
+            let close = self.close_stand(r);
+            if self.carries_on[r] && close > self.stand.dwell_s { 0.0 } else { lattice::EXACT_EARLY_S.min(0.25 * close) }
+        })
     }
     /// How long before it is ready a train may take its next departure at the end of each run (`Service::hand_over`).
-    fn early_s(&self, net: &Network, line: u32) -> [f64; 2] {
-        if net.daily_of(line as usize).is_some() { self.exact_early_s(net, line) } else { [HANDOVER_TOL_S; 2] }
+    pub(super) fn early_s(&self, net: &Network, line: u32) -> [f64; 2] {
+        if net.daily_of(line as usize).is_some() { self.exact_early_s() } else { [HANDOVER_TOL_S; 2] }
     }
     pub fn is_loop(&self) -> bool {
         self.kind != LoopKind::None
@@ -838,6 +961,9 @@ pub struct Service {
     /// Per line, trains running when an edit changed their profile: (run, departure, seconds
     /// their drawing is moved by), so each carries on from where it was (T-206). Pruned with eras.
     pub shifts: Vec<Vec<(u8, f64, f64)>>,
+    /// T-8373: per line that had trains and stopped only to wait for its own unbuilt crossovers (`note_line_era`): when
+    /// its trains last opened (an era before with none set, or none out), `NEG_INFINITY` where its eras hold no opening. Never saved.
+    pub waited: Vec<Option<f64>>,
     /// T-4544: per line, its moved departures as they run now: the player's (`Network::line_moves`), each clamped to the room
     /// its train has now (T-4547, `TrackWorld::clamp_moves`), so a train that has lost its room runs less, and runs the
     /// stored seconds again when the room comes back. Empty for most.
@@ -896,6 +1022,14 @@ pub struct Span {
     pub drift: f64,
 }
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum TripView {
+    Ran,
+    Plain,
+    Floor,
+    Stored,
+}
+
 impl Service {
     /// What `before_edit` reads the old trains from here, beside `Network::line_tables`: the services and the moves. Every
     /// field is named: a new one is kept (`RunSnap`) if an edit moves what the old trains read of it, else `_`.
@@ -904,7 +1038,7 @@ impl Service {
         let Service {
             lines, moves,
             // an edit's train work leaves these to `note_changes` and the clock worker, so the reading sees them as they stand
-            eras: _, shifts: _, cal: _,
+            eras: _, shifts: _, waited: _, cal: _,
             cap: _, pairs: _, changed: _, changed_all: _, edited: _, kept_changed: _, kept_all: _, timing_memo: _, timing_keys: _,
             spaced: _, timing_held: _, moved: _, spans: _, taken_spans: _, recut_only: _,
         } = self;
@@ -1038,11 +1172,12 @@ impl Service {
     /// Each line's own calendar (`Cal`), by line id, from the clock worker (`TrackApi::set_line_rows`).
     /// A line whose rows changed on any day is noted as changed (`note_changed`); a window that only
     /// moved on is not. `noted`: false while no line runs other trains on weekends, so a calendar
-    /// moves nothing (T-3521).
+    /// moves only the lines with moves (T-3521).
     pub fn set_cal(&mut self, cal: Vec<Cal>, noted: bool) {
         let n = self.cal.len().max(cal.len());
         let at = |c: &[Cal], l: usize| c.get(l).copied().unwrap_or(Cal::NONE);
         let changed: Vec<u32> = (0..n)
+            .filter(|&l| noted || self.moves.get(l).is_some_and(|m| !m.is_empty()))
             .filter(|&l| {
                 let (a, b) = (at(&self.cal, l), at(&cal, l));
                 let lo = a.day0.min(b.day0);
@@ -1051,7 +1186,7 @@ impl Service {
             .map(|l| l as u32)
             .collect();
         self.cal = cal;
-        if noted && !changed.is_empty() {
+        if !changed.is_empty() {
             self.note_changed(&changed);
         }
     }
@@ -1233,21 +1368,22 @@ impl Service {
     /// kind of day's trains on one reference day (`Boarding::kind_row`).
     #[allow(clippy::too_many_arguments)]
     pub fn run_deps_as(&self, net: &Network, l: usize, r: usize, a: f64, b: f64, row: Option<usize>, out: &mut Vec<Trip>) {
-        self.run_deps_with(net, l, r, a, b, row, false, false, self.eras_of(l), out)
+        self.run_deps_with(net, l, r, a, b, row, TripView::Ran, self.eras_of(l), out)
     }
 
     /// `run_deps_as` over `eras`: the line's own, or none for its service as it stands.
     #[allow(clippy::too_many_arguments)]
     pub(crate) fn run_deps_over(&self, net: &Network, l: usize, r: usize, a: f64, b: f64, row: Option<usize>, eras: &[Era], out: &mut Vec<Trip>) {
-        self.run_deps_with(net, l, r, a, b, row, false, false, eras, out)
+        self.run_deps_with(net, l, r, a, b, row, TripView::Ran, eras, out)
     }
 
-    /// When `plain`, uses only the player's moves, the slot's own timetable (variant 0), no shifts, and the plain week
+    /// When `Plain`, uses only the player's moves, the slot's own timetable (variant 0), no shifts, and the plain week
     /// (`Cal::NONE`), so the gap pass never reads timetables that depend on its own moves, the calendar or old edits.
-    /// When `for_floor`, ignores live shifts and computes `ready` on variant 0 so `hand_over` pairs on the slot's
+    /// When `Floor`, ignores live shifts and computes `ready` on variant 0 so `hand_over` pairs on the slot's
     /// departure and an over-long variant can't jump a headway to hide from `timing::floor`.
     #[allow(clippy::too_many_arguments)]
-    fn run_deps_with(&self, net: &Network, l: usize, r: usize, a: f64, b: f64, row: Option<usize>, plain: bool, for_floor: bool, eras: &[Era], out: &mut Vec<Trip>) {
+    fn run_deps_with(&self, net: &Network, l: usize, r: usize, a: f64, b: f64, row: Option<usize>, view: TripView, eras: &[Era], out: &mut Vec<Trip>) {
+        let plain = view == TripView::Plain;
         let Some(mut cur) = self.lattice(net, l) else { return };
         let ls0 = &self.lines[l];
         let as_row = |lat: &Lattice| -> Lattice {
@@ -1261,7 +1397,7 @@ impl Service {
         };
         cur = as_row(&cur);
         let ls = &self.lines[l];
-        let shifts = if plain || for_floor { &[][..] } else { self.shifts.get(l).map_or(&[][..], |v| &v[..]) };
+        let shifts = if view != TripView::Ran { &[][..] } else { self.shifts.get(l).map_or(&[][..], |v| &v[..]) };
         let mut seg_start = f64::NEG_INFINITY;
         let mut last: Option<f64> = None;
         let mut buf: Vec<Dep> = vec![];
@@ -1298,15 +1434,15 @@ impl Service {
                     } else {
                         0
                     };
-                    let len = ls.trip_len_var(net, l as u32, r, lev as usize, var);
-                    let ready_len = if for_floor { ls.trip_len_var(net, l as u32, r, lev as usize, 0) } else { len };
+                    let len = if plain && !net.autospace(l) { ls.trip_len(r, lev as usize) } else { ls.trip_len_var(net, l as u32, r, lev as usize, var) };
+                    let ready_len = if view == TripView::Floor { ls.trip_len_var(net, l as u32, r, lev as usize, 0) } else { len };
                     let (end, ready) = if moved == 0.0 {
                         (draw + len, draw + ready_len)
                     } else {
                         // a train moved later stands less at the far end, down to `TURN_MIN_S`; moved earlier it stands longer and is
                         // ready when it was
                         let ready = draw - moved + ready_len;
-                        let stand = ls.close_stand(net, l as u32, r).min(super::params::TURN_MIN_S);
+                        let stand = ls.min_stand(r);
                         (ready.max(draw + ls.prof_of(r, lev as usize, var).duration + stand), ready)
                     };
                     out.push(Trip { row: lattice::row_of_place(place), day, line: l as u32, run: r as u8, level: lev, dep: d, draw, end, hw, next: None, next_prof: (0, 0, 0), var, moved: moved as f32, ready });
@@ -1472,54 +1608,65 @@ impl Service {
     /// One running line's trips drawn in `[t0, t1)`, as `trips` gives them (T-2603, the line's
     /// timetable chart, whose window can be hours long).
     pub fn line_trips(&self, net: &Network, l: usize, t0: f64, t1: f64) -> Vec<Trip> {
+        self.trips_in_view(net, l, None, t0, t1, TripView::Ran)
+    }
+
+    /// Line `l`'s timetable as it is set now, in past hours too: what the schedule window shows and a move of one train
+    /// reads. Every day is of kind `row` when given, whatever the line's calendar says (`run_deps_as`).
+    pub(super) fn line_trips_stored(&self, net: &Network, l: usize, row: Option<usize>, t0: f64, t1: f64) -> Vec<Trip> {
+        self.trips_in_view(net, l, row, t0, t1, TripView::Stored)
+    }
+
+    fn trips_in_view(&self, net: &Network, l: usize, row: Option<usize>, t0: f64, t1: f64, view: TripView) -> Vec<Trip> {
         let mut out: Vec<Trip> = vec![];
         if l < self.lines.len() {
-            self.line_window_as(net, l, t0, t1, false, &mut vec![], &mut out);
+            self.line_window_as(net, l, t0, t1, row, view, &mut vec![], &mut out);
         }
         out.sort_by(|a, b| a.draw.total_cmp(&b.draw).then(a.run.cmp(&b.run)));
         out
     }
 
-    /// `Trip::day` of line `l`'s trip of run `r` drawn leaving at `dep` (within 0.5 s); the local day of `dep` where none does.
-    pub fn trip_day(&self, net: &Network, l: usize, r: usize, dep: f64) -> i64 {
+    /// Line `l`'s trip of run `r` drawn leaving at `dep` (within 0.5 s).
+    pub fn ran_trip(&self, net: &Network, l: usize, r: usize, dep: f64) -> Option<Trip> {
         let off = |t: &Trip| (t.draw - dep).abs();
         let trips = self.line_trips(net, l, dep - 0.5, dep + 0.5);
-        let near = trips.iter().filter(|t| t.run as usize == r && off(t) <= 0.5).min_by(|a, b| off(a).total_cmp(&off(b)));
-        near.map_or_else(|| ((dep + self.lines[l].shift) / DAY_S).floor() as i64, |t| t.day)
+        trips.into_iter().filter(|t| t.run as usize == r && off(t) <= 0.5).min_by(|a, b| off(a).total_cmp(&off(b)))
     }
 
-    /// The 90 s gap pass pairs the same trains before applying its own moves.
+    /// `Trip::day` of `ran_trip`; the local day of `dep` where there is none.
+    pub fn trip_day(&self, net: &Network, l: usize, r: usize, dep: f64) -> i64 {
+        self.ran_trip(net, l, r, dep).map_or_else(|| ((dep + self.lines[l].shift) / DAY_S).floor() as i64, |t| t.day)
+    }
+
+    /// The 90 s gap pass pairs trains before applying its own moves. The stored end wait (`LineSvc::gaps_s`) is left out: it
+    /// is sized on the trains as the pass moves them, so a pass reading it would no longer fit it. Only a line with auto-space
+    /// on may use that wait as room.
     pub fn line_trips_plain(&self, net: &Network, l: usize, t0: f64, t1: f64) -> Vec<Trip> {
-        let mut out: Vec<Trip> = vec![];
-        if l < self.lines.len() {
-            self.line_window_as(net, l, t0, t1, true, &mut vec![], &mut out);
-        }
-        out.sort_by(|a, b| a.draw.total_cmp(&b.draw).then(a.run.cmp(&b.run)));
-        out
+        self.trips_in_view(net, l, None, t0, t1, TripView::Plain)
     }
 
     /// Line `l`'s trips drawn in `[t0, t1)` onto `out`; `buf` is scratch.
     pub(crate) fn line_window(&self, net: &Network, l: usize, t0: f64, t1: f64, buf: &mut Vec<Trip>, out: &mut Vec<Trip>) {
-        self.line_window_as(net, l, t0, t1, false, buf, out)
+        self.line_window_as(net, l, t0, t1, None, TripView::Ran, buf, out)
     }
 
     #[allow(clippy::too_many_arguments)]
-    fn line_window_as(&self, net: &Network, l: usize, t0: f64, t1: f64, plain: bool, buf: &mut Vec<Trip>, out: &mut Vec<Trip>) {
+    fn line_window_as(&self, net: &Network, l: usize, t0: f64, t1: f64, row: Option<usize>, view: TripView, buf: &mut Vec<Trip>, out: &mut Vec<Trip>) {
         let ls = &self.lines[l];
         if !ls.running {
             return;
         }
-        let eras: &[Era] = if plain { &[] } else { self.eras_of(l) };
+        let eras: &[Era] = if view == TripView::Ran { self.eras_of(l) } else { &[] };
         // far enough back that every train drawn in the window is handed over as it would be
         // from any other window
         let (dur, hcap) = self.reach_over(net, l, eras);
-        let (earlier, later) = self.move_reach(l, eras, plain);
+        let (earlier, later) = self.move_reach(l, eras, view == TripView::Plain);
         let (caps, early) = (self.fleet_caps(net, l), ls.early_s(net, l as u32));
         let extra = caps.as_ref().map_or(0.0, |_| self.fleet_lookback(net, l));
         let (a, b) = (t0 - dur - 2.0 * hcap - 60.0 - extra - later, t1 + dur + hcap + early[0].max(early[1]) + 1.0 + earlier);
         buf.clear();
         for r in 0..2 {
-            self.run_deps_with(net, l, r, a, b, None, plain, false, eras, buf);
+            self.run_deps_with(net, l, r, a, b, row, view, eras, buf);
         }
         Self::hand_over(buf, eras, ls.is_loop(), ls.end_places(net, l), early, caps, hcap);
         // a train that had left service before a change stays gone, whatever the new profile
@@ -1542,7 +1689,7 @@ impl Service {
         let (a, b) = (t0 - dur - 2.0 * hcap - 60.0 - extra - later, t1 + dur + hcap + early[0].max(early[1]) + 1.0 + earlier);
         let mut buf = vec![];
         for r in 0..2 {
-            self.run_deps_with(net, l, r, a, b, Some(WEEKDAYS), false, true, &[], &mut buf);
+            self.run_deps_with(net, l, r, a, b, Some(WEEKDAYS), TripView::Floor, &[], &mut buf);
         }
         Self::hand_over(&mut buf, &[], ls.is_loop(), ls.end_places(net, l), early, caps, hcap);
         buf

@@ -47,11 +47,11 @@ fn a_piece_limit_slows_trains_there_only_is_free_and_clears_exactly() {
     assert_eq!(a.set_edges_limit(&[e[1]], 60), 0, "{}", a.issues());
     assert_eq!(a.edge_limits(), vec![e[1], 60]);
     assert_eq!(a.cash(), cash, "free");
-    assert!((top_kmh(&a, l, 0.0, 38000.0) - 160.0).abs() < 1e-6);
+    assert!((top_kmh(&a, l, 0.0, 38000.0) - 140.0).abs() < 1e-6);
     assert!((top_kmh(&a, l, 41000.0, 79000.0) - 60.0).abs() < 1e-6);
-    // the run's limits are 160 then 60 from the joint (less half a train, which must be under the
+    // the run's limits are 140 then 60 from the joint (less half a train, which must be under the
     // limit as it enters), and the time added is what the train profile gives for exactly that:
-    // about 40000 (1/16.7 - 1/44.4) = 1500 s, a little less for braking from 60 at C, not 160
+    // about 40000 (1/16.7 - 1/38.9) = 1371 s, a little less for braking from 60 at C, not 140
     let run = &a.w.svc.lines[l as usize].runs[0];
     let (s0, s1) = (free.runs[0].clone(), run.clone());
     let lim60 = s1.limits.iter().find(|x| (x[1] * 3.6 - 60.0).abs() < 1e-6).expect("60 km/h limit on e[1]");
@@ -62,10 +62,10 @@ fn a_piece_limit_slows_trains_there_only_is_free_and_clears_exactly() {
     };
     let want = prof(&s1.limits, &s1) - prof(&s0.limits, &s0);
     let more = s1.free.duration - s0.free.duration;
-    assert!((more - want).abs() < 1e-6 && (more - 1500.0).abs() < 30.0, "{more} s more, the profile says {want}");
+    assert!((more - want).abs() < 1e-6 && (more - 1371.0).abs() < 30.0, "{more} s more, the profile says {want}");
     // the stop-time hover names the piece's limit
     let sp = a.line_stretch_speeds(l);
-    assert_eq!((sp[1].round(), sp[2]), (160.0, 0.0), "the fastest stretch is the unlimited piece");
+    assert_eq!((sp[1].round(), sp[2]), (140.0, 0.0), "the fastest stretch is the unlimited piece");
     // a second set to the same value changes nothing; clearing restores the run exactly
     assert_eq!(a.set_edges_limit(&[e[1]], 60), 1);
     assert_eq!(a.set_edges_limit(&[e[1]], 0), 0, "{}", a.issues());
@@ -81,6 +81,10 @@ fn a_piece_limit_slows_trains_there_only_is_free_and_clears_exactly() {
 #[test]
 fn a_piece_limit_is_kept_within_its_kind() {
     let (mut a, l, e) = two_pieces();
+    // Fixed headways all day keep the train-km identical across speeds.
+    crate::track::tests::set_headway(&mut a.w, l, [2.0; 3]);
+    let rates = a.line_run_rates(l);
+    assert!(rates.iter().any(|&rate| rate > 0.0));
     assert_eq!(a.set_edges_limit(&[e[0], e[1]], 10), 0);
     let mut want_40 = vec![(e[0], 40u32), (e[1], 40)];
     want_40.sort_by_key(|x| x.0);
@@ -90,24 +94,47 @@ fn a_piece_limit_is_kept_within_its_kind() {
     assert_eq!(a.set_edges_limit(&[e[0]], 500), 0);
     assert_eq!(a.edge_limits(), vec![e[1], 40], "over the top is none");
     let sp = a.line_stretch_speeds(l);
-    assert_eq!((sp[1].round(), sp[2]), (160.0, 0.0));
+    assert_eq!((sp[1].round(), sp[2]), (140.0, 0.0));
     let all_edges: Vec<u32> = (0..a.w.net.edge_count() as u32).filter(|&id| a.w.net.edge_ok(id) && id != e[1]).collect();
     assert_eq!(a.set_edges_limit(&all_edges, 100), 0);
     let sp = a.line_stretch_speeds(l);
     assert_eq!((sp[1].round(), sp[2]), (100.0, 4.0));
+    let saves = |a: &TrackApi, want: f64| {
+        let saving = a.lines_info()[26];
+        assert!((saving - want).abs() < 1e-9, "{saving}, not {want}");
+        for (full, now) in rates.iter().zip(a.line_run_rates(l)) {
+            assert!((full * (1.0 - saving) - now).abs() < 1e-6);
+        }
+    };
+    // the fastest it gets is the 100 of the faster piece, of its trains' 140
+    saves(&a, (1.0 - 100.0 / 140.0) / 3.0);
+    assert_eq!(a.set_line_limit(l, 120), 0);
+    saves(&a, (1.0 - 100.0 / 140.0) / 3.0);
     // a line limit below the piece's wins, and above it the piece's does
     assert_eq!(a.set_line_limit(l, 80), 0);
     assert!((top_kmh(&a, l, 1000.0, 38000.0) - 80.0).abs() < 1e-6);
     assert!((top_kmh(&a, l, 41000.0, 79000.0) - 40.0).abs() < 1e-6);
+    saves(&a, 0.10);
+
+    let mut cable = TrackApi::new(-73.985, 40.758, true);
+    cable.set_route_kind(TrackKind::Cable as u8);
+    let end = |x| [0.0, 0.0, x, 0.0, 1.0];
+    assert_eq!(cable.add_route(&[end(0.0), end(1800.0)].concat(), &[], 2, false), 0);
+    let edge = cable.route_pieces[0] as usize;
+    let stops = [cable.w.net.edge_a[edge], cable.w.net.edge_b[edge]]
+        .map(|n| test_util::tool_station(&mut cable, n, 20, "Cable"));
+    let id = cable.new_line_id();
+    assert_eq!(cable.set_line_with_trains(id, &stops, 2, 2, 2, 0, 0xd7263d, "Cable".into()), 0);
+    assert_eq!(cable.set_line_limit(id, 40), 0);
+    assert_eq!(cable.lines_info()[26], 0.0);
 }
 
 #[test]
 fn a_split_keeps_the_limit_on_both_halves_and_unlike_pieces_never_join() {
     let (mut a, _l, e) = two_pieces();
     assert_eq!(a.set_edges_limit(&[e[1]], 60), 0);
-    let node = a.w.net.alloc_node();
-    let new_edge = a.w.net.alloc_edge();
-    a.w.apply(Op::Split { edge: e[1], s: 20000.0, node, new_edge }).unwrap();
+    let (_, new_edge, cut) = a.w.net.split_op(e[1], 20000.0);
+    a.w.apply(cut).unwrap();
     assert_eq!((a.w.net.edge_limit[e[1] as usize], a.w.net.edge_limit[new_edge as usize]), (60, 60));
     // the joint between the two halves joins (same limit); the joint between e0 and e1 does not
     let (ops, _) = a.w.unjoin_near(e[1], 1000.0, 30000.0).expect("the halves join");

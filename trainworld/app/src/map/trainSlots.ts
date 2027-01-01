@@ -30,10 +30,6 @@ export interface SlotLayout {
   packed: boolean;
 }
 
-/** `?slotRoom=tiny` (checks): the tables keep 8 texels of room past a fresh layout, so a small game's edits lay out afresh */
-export const trainRoom = { tiny: false };
-if (typeof location !== "undefined" && new URLSearchParams(location.search).get("slotRoom") === "tiny") trainRoom.tiny = true;
-
 /** The room a line's phase tables keep in their slot: a stop more or less changes their length on most edits. */
 export const PHASE_ROOM = 1 / 8;
 
@@ -118,7 +114,7 @@ function afresh(rows: readonly number[], width: number, room: number): SlotLayou
     most = Math.max(most, s);
   }
   // (an eighth, and room for the largest line to move past the last: on her Asia save one holds a fifth of the phases)
-  const cap = end + (trainRoom.tiny ? 8 : Math.max(4 * width, end >> 3, most + (most >> 3)));
+  const cap = end + Math.max(4 * width, end >> 3, most + (most >> 3));
   return { at, size, first, count, free: [], end, cap, base: ++bases, packed };
 }
 
@@ -205,17 +201,12 @@ export interface SlotNames {
   fromRowMap?: ReadonlyMap<number, Float32Array>;
 }
 
-/** `?trainNames=drop` (checks): each list drops its first key, which `?patch=check` must find drawn wrong */
-export const trainNamesTest = { drop: typeof location !== "undefined" && new URLSearchParams(location.search).get("trainNames") === "drop" };
-
 /** A train table's values: its sources, in packed sample (or point, or phase) order, `per` numbers a texel each. */
 export interface SlotSrc {
   srcs: readonly (Float32Array | Int32Array | Int16Array | undefined)[];
   per: readonly number[];
   /** T-4314: values keyed per row (`rowKey`), avoiding a flat packed copy across every row on edits */
   rowMap?: ReadonlyMap<number, Float32Array>;
-  /** An arena extended in place, with the first appended float counted from the row's start. */
-  append?: { key: number; start: number };
   /** fill value for a key absent from `rowMap` (default 0) */
   fillVal?: number;
   /** a key's `count` texels from packed texel `first` into `out` from 0; absent: the one source as it is */
@@ -235,14 +226,14 @@ let scratch = new Float32Array(0);
 
 /** Key `key`'s texels in layout `L` from `src`: a view of its source where it is the values as they are, else made in
  * a scratch array (used until the next call). */
-function stage(src: SlotSrc, L: SlotLayout, key: number, comps: number, shift: number, skip = 0): Float32Array {
-  const f = L.first.get(key)!, c = L.count.get(key)! - skip, s0 = src.srcs[0];
+function stage(src: SlotSrc, L: SlotLayout, key: number, comps: number, shift: number): Float32Array {
+  const f = L.first.get(key)!, c = L.count.get(key)!, s0 = src.srcs[0];
   if (src.rowMap) {
-    const row = src.rowMap.get(key), start = skip * comps, end = start + c * comps;
-    if (row && row.length >= end) return row.subarray(start, end);
+    const row = src.rowMap.get(key);
+    if (row && row.length >= c * comps) return row.subarray(0, c * comps);
     if (scratch.length < c * comps) scratch = new Float32Array(Math.max(c * comps, scratch.length * 2));
     const out = scratch.subarray(0, c * comps).fill(src.fillVal ?? 0);
-    if (row) out.set(row.subarray(start));
+    if (row) out.set(row);
     return out;
   }
   if (!src.pack && !src.shift && s0 instanceof Float32Array && src.per[0] === comps && (f + c) * comps <= s0.length) return s0.subarray(f * comps, (f + c) * comps);
@@ -366,18 +357,9 @@ export function putSlots(rnd: NetworkRenderer, k: SlotTex | null, kind: TexKind,
     for (const [key, a] of L.at) {
       const s = src.shift ? src.shift(key) : 0;
       shifts?.set(key, s);
-      let skip = 0;
-      if (t.layout.at.get(key) === a && !t.dirty?.has(key)) {
-        const append = src.append?.key === key ? src.append : null;
-        const prev = append && t.rowMap?.get(key), row = append && src.rowMap?.get(key);
-        if (append && prev && row && prev.length === append.start &&
-            prev.buffer === row.buffer && prev.byteOffset === row.byteOffset && row.length >= prev.length) {
-          if (row.length === prev.length) continue;
-          // The last texel may have held only one of its two bend pairs.
-          skip = Math.floor(prev.length / comps);
-        } else if (t.layout.count.get(key) === L.count.get(key) && (listed ? !listed.has(key) : !differs(t, src, L, key, s, xs, ys, comps))) continue;
-      }
-      upload(gl, kind, width, a + skip, L.count.get(key)! - skip, stage(src, L, key, comps, s, skip), 0);
+      if (t.layout.at.get(key) === a && !t.dirty?.has(key) && t.layout.count.get(key) === L.count.get(key) &&
+          (listed ? !listed.has(key) : !differs(t, src, L, key, s, xs, ys, comps))) continue;
+      upload(gl, kind, width, a, L.count.get(key)!, stage(src, L, key, comps, s), 0);
       wrote.add(key);
     }
     t.wrote = wrote;

@@ -4,14 +4,13 @@
 import { isTram } from "../game/trackKinds";
 import { ascendingBy, checkPatches, freshNow, noteStep, sameBuilt } from "../game/worldDiff";
 import { timed } from "../game/stepTimes";
-import { packToLngLat } from "../game/coords";
-import type { LineInput, LineStats, LineVia, MovePlanView, RowFigs, StationInput, StopPicks, TrackEdge, TrackNode, WorldView } from "../game/types";
+import type { LineInput, LineStats, LineVia, RowFigs, StationInput, TrackEdge, TrackNode, WorldView } from "../game/types";
 import type { ClockLine, ClockState } from "./protocol";
 import { lineStatus } from "./clockPatchLines";
 import { ROW_FIGS_STRIDE } from "./infoRows";
 import { backPathOf } from "../map/runRows";
-import { parseHeldRails, parseMovePlan } from "../map/movePlan";
-import type { PlaneRails } from "./railPolylines";
+import { parseMovePlan } from "../map/movePlan";
+import type { HeldOverlay } from "../game/types";
 import { letterOf } from "../game/lineLetter";
 import { PERIODS } from "../game/periods";
 
@@ -21,28 +20,14 @@ function rowFigsOf(r: ClockLine["rows"]): RowFigs {
   const n = Math.floor(r.figs.length / ROW_FIGS_STRIDE), f = (k: number) => Array.from({ length: n }, (_, i) => r.figs[i * ROW_FIGS_STRIDE + k]);
   const trains = f(1), firstStop = f(6);
   const weekend = r.weekend.length ? r.weekend : [100, 0, ...trains, ...trains.map(() => 0)];
-  return { roundTrip: f(0), trains, delay: f(2), tph: f(3), restTph: f(4), endWaits: f(5).map((last, i) => [last, firstStop[i]]), auto: r.auto ?? null, weekend };
+  return { roundTrip: f(0), trains, delay: f(2), tph: f(3), restTph: f(4), endWaits: f(5).map((last, i) => [last, firstStop[i]]), auto: r.auto ?? null, weekend, was: r.was };
 }
 
 /** T-4929, T-4984, T-5175: `TrackApi.line_vias`, six numbers a waypoint */
 function viasOf(v: number[]): LineVia[] {
   return Array.from({ length: Math.floor(v.length / 6) }, (_, k) => ({
-    edge: v[6 * k], slot: v[6 * k + 1], at: v[6 * k + 2], index: v[6 * k + 3], gap: v[6 * k + 4], run: v[6 * k + 5],
+    edge: v[6 * k], slot: v[6 * k + 1], at: v[6 * k + 2], n: v[6 * k + 3], gap: v[6 * k + 4], run: v[6 * k + 5],
   }));
-}
-
-/** T-3962: `TrackApi.line_stop_picks` by stop index */
-function stopPicksOf(v: number[]): Record<number, StopPicks> {
-  const out: Record<number, StopPicks> = {};
-  const st = (x: number) => (x < 0 ? null : String(x));
-  for (let k = 0; k + 3 < v.length; ) {
-    const index = v[k], heading = v[k + 1], at: [string | null, string | null] = [st(v[k + 2]), st(v[k + 3])];
-    k += 4;
-    const choices: [string[], string[]] = [[], []];
-    for (const r of [0, 1]) { const n = v[k++]; choices[r] = v.slice(k, k + n).map(String); k += n; }
-    out[index] = { heading, at, choices };
-  }
-  return out;
 }
 
 /** Flat node pairs (the clock worker's `links`) as station id pairs (T-197). */
@@ -66,7 +51,7 @@ let lastLines: LineInput[] = [];
 let lastNodeRows: readonly object[] = [];
 let lastNodeMap = new Map<number, TrackNode>();
 /** T-7230: held unbuilt stations' planned rails, keyed by station spread node, updated per change set and rebuilt at load. */
-let lastHeldRails = new Map<number, Map<number, PlaneRails>>();
+let lastHeldRails = new Map<number, HeldOverlay>();
 export function sameObjects<T>(a: readonly T[], b: readonly T[]): boolean {
   if (a === b) return true;
   if (a.length !== b.length) return false;
@@ -220,8 +205,8 @@ function edgesOf(s: ClockState, keep: boolean, step?: ReadonlySet<number> | null
     if (v && sameObjects(v.lines, ls)) return v;
     return {
       id: e.id, a: e.a, b: e.b, tracks: e.tracks, built: e.built, off: e.off, hsr: e.hsr, kind: e.kind || undefined, oneWay: e.oneWay || undefined, join: e.join || undefined, setWay: e.setWay || undefined, autoWay: e.autoWay || undefined, crossover: e.crossover, lengthM: e.lengthM, cost: e.cost * 1e6, vminKmh: e.vminKmh, slowRamp: e.slowRamp || undefined, limit: e.limit || undefined, ramp: e.ramp || undefined,
-      bundle: e.bundle || undefined, slot: e.bundle ? e.slot : undefined, ways: e.ways, plannedSlots: e.plannedSlots, ...(e.spread ? { spread: e.spread } : {}),
-      ...(e.loose ? { loose: e.loose } : {}), ...(e.setSlots ? { setSlots: e.setSlots } : {}), ...(e.platNext ? { platNext: e.platNext } : {}), ...(e.offsets?.length ? { offsets: e.offsets } : {}),
+      bundle: e.bundle || undefined, slot: e.bundle ? e.slot : undefined, ways: e.ways, plannedSlots: e.plannedSlots, ...(e.spread ? { spread: e.spread } : {}), ...(e.ordinary ? { ordinary: e.ordinary } : {}),
+      ...(e.loose ? { loose: e.loose } : {}), ...(e.side !== undefined ? { side: e.side } : {}), ...(e.setSlots ? { setSlots: e.setSlots } : {}), ...(e.platNext ? { platNext: e.platNext } : {}), ...(e.plannedJoints ? { plannedJoints: e.plannedJoints } : {}), ...(e.offsets?.length ? { offsets: e.offsets } : {}),
       levelMin: e.levelMin as any, levelMax: e.levelMax as any, lines: ls === none ? [] : ls,
     };
   };
@@ -497,25 +482,6 @@ function laidNodes(rows: readonly NodeRow[], ids: NodeStep): Map<number, TrackNo
   return m;
 }
 
-const placedNodes = new WeakMap<TrackNode, TrackNode>();
-/** `nodes` with those a pending move puts elsewhere and nothing is built at in their planned place, the only one they have
- * on the map (their track is drawn there, clockMain.ts `planned`). */
-function nodesAsPlanned(nodes: Map<number, TrackNode>, plan: MovePlanView): Map<number, TrackNode> {
-  let out = nodes;
-  for (const p of plan.nodes.values()) {
-    const n = nodes.get(p.id);
-    if (!n || n.builtPorts > 0 || n.platform > 0) continue;
-    let at = placedNodes.get(n);
-    if (!at || at.x !== p.x || at.y !== p.y) {
-      const [lng, lat] = packToLngLat(p.x, p.y);
-      placedNodes.set(n, at = { ...n, x: p.x, y: p.y, lng, lat });
-    }
-    if (out === nodes) out = new Map(nodes);
-    out.set(p.id, at);
-  }
-  return out;
-}
-
 /** `keep` false (T-4214, the tools' patched world): the views made are not kept for the next state's to reuse. `step`
  * (T-4284): the edge and node ids its rows may differ by from the last kept world's, whose edges, stations and nodes it is
  * then laid on */
@@ -574,7 +540,7 @@ export function toWorld(s: ClockState, keep = true, step?: RowStep | null): Worl
       delayS: l.delay,
       cars: l.cars,
       carsSet: l.carsSet,
-      fast: l.fast,
+      type: l.type,
       tram: l.tram,
       upkeep: l.upkeep * 1e6,
       stretches: Array.from({ length: l.stretchSpeeds.length / 3 }, (_, k) => ({ reached: l.stretchSpeeds[3 * k], limit: l.stretchSpeeds[3 * k + 1], why: l.stretchSpeeds[3 * k + 2] })),
@@ -596,13 +562,14 @@ export function toWorld(s: ClockState, keep = true, step?: RowStep | null): Worl
       ...(l.oneStops?.length ? { oneStops: l.oneStops.map(String) } : {}),
       ...(l.vias?.length ? { vias: viasOf(l.vias) } : {}),
       ...(l.stopOnly?.length ? { stopOnly: byStation(l.stopOnly) } : {}),
-      ...(l.stopPicks?.length ? { stopPicks: stopPicksOf(l.stopPicks) } : {}),
       ...(l.exact ? { exact: true as const } : {}),
       ...(l.visits ? { visits: l.visits } : {}),
       loop: l.loopKind === 1 ? "circle" : l.loopKind === 2 ? "balloon" : null, // i18n-ignore
       ...(l.runsOn ? { runsOn: l.runsOn } : {}),
       oneWay: l.oneWay,
+      ...(l.loopMeet ? { loopMeet: true as const } : {}),
       limit: l.limit,
+      ...(l.saving ? { saving: l.saving } : {}),
       ...(l.fareDist ? { fareDist: true as const } : {}),
       ...(l.weekend ? { weekend: l.weekend } : {}),
       ...(l.restTph ? { restTph: l.restTph } : {}),
@@ -630,18 +597,15 @@ export function toWorld(s: ClockState, keep = true, step?: RowStep | null): Worl
       lastNodeMap = nodes;
     }
   }
-  const parsedHeld = s.heldRailsRows?.length ? parseHeldRails(s.heldRailsRows) : null;
-  let heldRails = s.touched?.all || parsedHeld?.full ? new Map<number, Map<number, PlaneRails>>() : lastHeldRails;
+  const parsedHeld = s.heldPatch;
+  let heldRails = s.touched?.all || parsedHeld?.full ? new Map<number, HeldOverlay>() : lastHeldRails;
   if (parsedHeld?.entries.size) {
     let copied = heldRails !== lastHeldRails;
-    for (const [id, byPiece] of parsedHeld.entries) {
-      if (byPiece && byPiece.size > 0) {
-        if (!copied) { heldRails = new Map(heldRails); copied = true; }
-        heldRails.set(id, byPiece);
-      } else if (heldRails.has(id)) {
-        if (!copied) { heldRails = new Map(heldRails); copied = true; }
-        heldRails.delete(id);
-      }
+    for (const [id, overlay] of parsedHeld.entries) {
+      if (!overlay && !heldRails.has(id)) continue;
+      if (!copied) { heldRails = new Map(heldRails); copied = true; }
+      if (overlay) heldRails.set(id, overlay);
+      else heldRails.delete(id);
     }
   }
   if (keep) lastHeldRails = heldRails;
@@ -657,7 +621,7 @@ export function toWorld(s: ClockState, keep = true, step?: RowStep | null): Worl
     save: { cash: s.cash * 1e6, stations, lines, links: pairsKept(s.links ?? [], "links", keep), ...(s.apart?.length ? { apart: pairsKept(s.apart, "apart", keep) } : {}), ...(s.joins?.length ? { joins: pairsKept(s.joins, "joins", keep) } : {}), ...(s.buildings?.length ? { buildings: buildingsKept(s.buildings, keep) } : {}), ...(s.keeps?.length ? { keeps: keepsKept(s.keeps, keep) } : {}) },
     lineStats,
     edges,
-    nodes: movePlan ? nodesAsPlanned(nodes, movePlan) : nodes,
+    nodes,
     money: {
       builtValue: s.builtCost * 1e6, blueprintCost: s.blueprintCost * 1e6,
     },
@@ -668,18 +632,12 @@ export function toWorld(s: ClockState, keep = true, step?: RowStep | null): Worl
   };
 }
 
-/** A step's node ids also get the nodes either world's plan puts elsewhere (`nodesAsPlanned`): their rows don't show it. */
-export function notePlanned(ids: Set<number>, ...worlds: (WorldView | null)[]) {
-  for (const w of worlds) for (const id of w?.movePlan?.nodes.keys() ?? []) ids.add(id);
-}
-
 /** The world kept from state `s`, built on this thread's last kept world `before` with `ids` the edges and nodes the states
  * since may differ by (null: any), its step noted for the readers' diffs (`noteStep`). */
 export function nextWorld(before: WorldView | null, s: ClockState, ids: { edges: Set<number>; nodes: Set<number> } | null): WorldView {
   const next = timed("take.toWorld", () => toWorld(s, true, ids));
   const movedLines = lastEdgeLinesMoved();
   if (ids && movedLines) for (const p of movedLines) ids.edges.add(p);
-  if (ids) notePlanned(ids.nodes, before, next);
   noteStep(before, next, ids && { edges: movedLines ? ids.edges : null, nodes: ids.nodes });
   return next;
 }

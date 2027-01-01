@@ -8,16 +8,55 @@ import { modelStopped } from "./modelStopped";
 let recorder: Worker | undefined;
 let recording = false;
 export const tracing = () => recording;
+let stopFrames: (() => void) | undefined;
+export function onRecordingStop(stop: () => void) { stopFrames = stop; }
 /** T-4206: the demand pool's state at download time, set by workers/demandTrace.ts */
 let demandSnapshot: (() => unknown) | undefined;
 export const setDemandSnapshot = (fn: () => unknown) => { demandSnapshot = fn; };
 let phaseId = 0;
+type Part = { name: string; at: number; ms: number };
+let parts: Part[] | undefined;
+export function collectParts(visible: boolean) {
+  parts = visible ? [] : undefined;
+}
+
+export function takeParts(before: number) {
+  const sums: Record<string, [number, number]> = Object.create(null);
+  let partMs = 0, cursor = before;
+  // Synchronous calls finish inside out. Walking backwards counts nested time only once for the total.
+  if (parts) {
+    for (let i = parts.length - 1; i >= 0; i--) {
+      const { name, at, ms } = parts[i];
+      if (at >= before) continue;
+      const sum = sums[name] ??= [0, 0];
+      sum[0] += ms;
+      sum[1]++;
+      partMs += Math.max(0, Math.min(cursor, at + ms) - at);
+      cursor = Math.min(cursor, at);
+    }
+    parts = parts.filter(p => p.at >= before);
+  }
+  return { parts: sums, partMs };
+}
+
+export function framePart<T>(name: string, run: () => T, id?: number): T {
+  if (!parts && id === undefined) return run();
+  const at = performance.now();
+  if (id !== undefined) trace("phase-start", { id, name });
+  try { return run(); }
+  finally {
+    const ms = performance.now() - at;
+    if (parts) {
+      if (parts.length === 200) parts.shift();
+      parts.push({ name, at, ms });
+    }
+    if (id !== undefined) trace("phase-end", { id, name, ms });
+  }
+}
+
 export function tracePhase<T>(name: string, run: () => T): T {
   if (!recording) return run();
-  const id = ++phaseId, at = performance.now();
-  trace("phase-start", { id, name });
-  try { return run(); }
-  finally { trace("phase-end", { id, name, ms: performance.now() - at }); }
+  return framePart(name, run, ++phaseId);
 }
 export function trace(event: string, detail: unknown = null) {
   if (!recording) return;
@@ -184,6 +223,8 @@ function start() {
   stop.textContent = "Stop recording"; // i18n-ignore: opt-in developer diagnostic
   stop.onclick = () => {
     try { localStorage.setItem("tw-freeze-trace", "0"); } catch { /* unavailable storage */ }
+    stopFrames?.();
+    stopFrames = undefined;
     trace("stopped");
     recorder?.postMessage({ stop: true });
     recording = false;

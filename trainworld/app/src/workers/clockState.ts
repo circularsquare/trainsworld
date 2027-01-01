@@ -36,7 +36,7 @@ export const city = HOME_CITY;
  * other country charges them by its income over that country's until the player sets a scale. */
 export function startFares(spec?: NewGameSpec): Fares {
   const country = (spec?.start ? CITIES.find((x) => x.id === spec.start)?.country : undefined) ?? cityById(HOME_CITY).country;
-  return { ...faresOf({ nodes: startNodes(country) }, START_FARE), scales: { [START]: incomeScale(country) }, baseline: FARE_BASELINE, basis: "usd", income: FARE_E };
+  return { ...faresOf({ nodes: startNodes(country) }, START_FARE), ...spec?.mod?.fares, scales: { [START]: incomeScale(country) }, baseline: FARE_BASELINE, basis: "usd", income: FARE_E };
 }
 /** T-736: the boarding account's in-period shape strengths per kind of day and period, and the lag
  * (s) money lands after riders set out (game/moneyTiming.ts) */
@@ -244,6 +244,7 @@ export function pricesOf(p: ArrayLike<number>) {
     upkeepUpgradeShare: p[31],
     // T-5565: an Articulated bus's price and running cost a bus-km
     artBusPrice: p[32], runCostArtBusKm: p[33],
+    upkeepStop: p[34], upkeepBusStation: p[35], upkeepRider: p[36], upkeepRiderStop: p[37], upkeepRiderBus: p[38],
   };
 }
 
@@ -305,7 +306,7 @@ export function packLocal(x: number, y: number): [number, number] {
 }
 export function anchorSpec() {
   const a = anchor();
-  return { lng: a.lng, lat: a.lat, version: a.version };
+  return { lng: a.lng, lat: a.lat, version: a.version, round: a.round };
 }
 
 /** Owned mutable clock-worker core state. */
@@ -317,6 +318,8 @@ export const cs = {
   epoch: NaN,
   /** T-3686: true during `loadGame`..`restart` so no half-loaded state or snapshot goes out */
   midLoad: false,
+  /** an edit, a load or a save from the queue is being handled, also while it waits for a download (T-8381) */
+  handling: false,
   timing: {} as Record<string, number>,
   fares: startFares() as Fares,
   firstBuiltAt: null as [number, number] | null,
@@ -324,21 +327,31 @@ export const cs = {
   lineFirstStops: new Map<number, [number, number] | null>(),
   lineIncome: new Map<number, number[][]>(),
   lineRides: new Map<number, number[][]>(),
+  /** each line's `LineMoney.use`, held and paid as its `lineIncome` is */
+  lineUse: new Map<number, number[][]>(),
   outlinesRead: Promise.resolve() as Promise<void>,
   holidaysSent: "",
   rowsSent: "",
   lineShares: new Map<number, { fare: [string, number][]; ride: [string, number][]; run: [string, number][] }>(),
-  /** `upkeepSharesFor` */
+  /** `upkeepSharesFor`: written by clockWorked.ts `setUpkeep` */
   upkeep: [] as [string, number][],
+  upkeepFactor: 1,
   linePoints: new Map<number, [string, number[][]][]>(),
+  /** the last feed's `missingCities` */
+  missing: new Set() as ReadonlySet<string>,
   stars: new Map<string, number>(),
   goals: new Map<string, Record<string, number>>(),
+  bought: new Set<string>(),
   achievements: new Map<string, Achieved>() as Map<string, Achieved> | null,
   lineNotes: new Map<string, [number, string]>(),
   lineShapes: new Map<string, LineShape>(),
   /** `SaveHeader.madeSymbols`; one counts only while its line's symbol still equals it */
   madeSymbols: new Map<string, string>(),
   hiddenLines: new Set<string>(),
+  drawings: [] as number[][],
+  browserCurrency: undefined as string | undefined,
+  currency: undefined as string | undefined,
+  get savedCurrency() { return this.currency ?? this.browserCurrency; },
   diagramCities: [] as string[],
   diagramInside: { stations: new Set<number>(), stops: new Set<number>() },
   newLineCars: NEW_LINE_CARS,
@@ -348,6 +361,8 @@ export const cs = {
   guideWanted: false,
   home: undefined as string | undefined,
   legacyAsked: false,
+  typesAsked: true,
+  busesOpposite: undefined as boolean | undefined,
   pageModded: [] as string[],
   modded: undefined as string[] | undefined,
   borders: {} as Record<string, number>,
@@ -372,20 +387,25 @@ export const cs = {
   freezeTimer: undefined as ReturnType<typeof setInterval> | undefined,
   messages: Promise.resolve(),
   editsQueued: 0,
+  /** the messages in the queue whose work has not begun, edits among them */
+  queued: 0,
   waitingStop: undefined as StopClick[] | undefined,
   stopFolds: new Map<number, Fold>(),
   trackVersion: 0,
+  edited: false, // Unlike saves.edited, survives autosaves so late invariant checks know whose fault they found.
 };
 
 const editYield = new MessageChannel();
 
 /** The promise queue can drain before onmessage receives a click already posted by the page.
  * Yield by message because a timer would queue behind the next follow-up piece's zero-delay timer. */
-export async function editWaitsBehind() {
-  if (!cs.editsQueued) await new Promise<void>((resolve) => {
+async function waitsBehind(count: "editsQueued" | "queued") {
+  if (!cs[count]) await new Promise<void>((resolve) => {
     // Only the head of cs.messages can be waiting here.
     editYield.port1.onmessage = () => resolve();
     editYield.port2.postMessage(0);
   });
-  return cs.editsQueued > 0;
+  return cs[count] > 0;
 }
+export const editWaitsBehind = () => waitsBehind("editsQueued");
+export const messageWaitsBehind = () => waitsBehind("queued");

@@ -1,11 +1,11 @@
 //! Trailing blocks `LTW2` through `LWT1`, each writer paired with its reader, plus `fold_ltw`.
 
 use super::super::super::params::*;
-use super::super::{ease_valid, live_rail, plat_slot, push_valid, saved_stops, ONES_LEVEL, R, W};
+use super::super::{ease_valid, live_rail, plat_slot, push_valid, saved_stops, LIT_LEVEL, ONES_LEVEL, R, W};
 use super::{picked, DecodeCtx, EncodeCtx};
 use crate::track::bus::BusSize;
 use crate::track::lateral::{LineOff, Shape};
-use crate::track::net::{stops_closed, EndShift, LoopKind, Pin, Push, RunStop, Runs, EXACT_ONLY};
+use crate::track::net::{stops_closed, EndShift, LoopKind, LostRows, Pin, Push, RunStop, Runs, EXACT_ONLY};
 use crate::track::tracks::{BlueprintNode, TrackEase, MAX_BLUEPRINT_NODES};
 
 // --- LTW2 (read-only) ---
@@ -35,9 +35,9 @@ pub(crate) fn read_ltw2(r: &mut R, c: &mut DecodeCtx) -> Result<(), String> {
             && !c.ltw_parent.iter().any(|s| *s == Some((p as u32, k as u8)));
         if ok {
             c.ltw_parent[i] = Some((p as u32, k as u8));
-            if c.net.line_exact[i] || !c.net.line_vias[i].is_empty() {
+            let vias = c.net.load_table.vias.remove(&(i as u32));
+            if c.net.line_exact[i] || vias.is_some() {
                 c.net.line_exact[i] = false;
-                c.net.line_vias[i].clear();
                 c.unknown += 1;
             }
             if c.net.daily_of(i).is_some() {
@@ -112,8 +112,8 @@ pub(crate) fn write_lpf2(w: &mut W, c: &EncodeCtx, tag: &[u8; 4]) {
             return vec![];
         }
         let ss = saved_stops(c.net, l);
-        let back = c.net.line_back[l as usize].as_ref().filter(|_| c.net.line_exact[l as usize]);
-        let on_line = |s: u32| c.net.line_stops(l).contains(&s) || ss.picks.iter().any(|x| x.1 == s) || back.is_some_and(|b| b.stops.contains(&s));
+        let back = ss.back.as_ref().filter(|_| c.net.line_exact[l as usize]);
+        let on_line = |s: u32| c.net.line_stops(l).contains(&s) || ss.picks.iter().any(|x| x.1 == s) || back.is_some_and(|b| b.contains(&s));
         let plat = |&(s, side, place): &(u32, u8, u8)| {
             let node = c.node(s).filter(|_| on_line(s) && c.net.is_station(s))?;
             Some([node, side as u64, plat_slot(c.net, s, place)? as u64])
@@ -134,7 +134,7 @@ pub(crate) fn read_lpf2(r: &mut R, c: &mut DecodeCtx) -> Result<(), String> {
                 // T-5005: LTW1 saves wrote LPF2 picks for hidden twin rows; drop without counting unread.
                 continue;
             }
-            // T-4910: a rail line's stop, stand-in (`load_table` picks), or exact return stop (`line_back`),
+            // T-4910: a rail line's stop, stand-in (`load_table` picks), or exact return stop (its list there),
             // on side 0 or 1, its place on a track there, the first for that station and side.
             let s = rail
                 .then(|| u32::try_from(node).ok().filter(|&n| (n as usize) < c.n_nodes && c.net.is_station(n)))
@@ -142,7 +142,7 @@ pub(crate) fn read_lpf2(r: &mut R, c: &mut DecodeCtx) -> Result<(), String> {
                 .filter(|&n| {
                     c.net.line_stops(i as u32).contains(&n)
                         || c.net.load_table.lines.get(i).is_some_and(|row| row.picks.iter().any(|x| x.1 == n))
-                        || (c.net.line_exact[i] && c.net.line_back[i].as_ref().is_some_and(|b| b.stops.contains(&n)))
+                        || (c.net.line_exact[i] && saved_stops(c.net, i as u32).back.as_ref().is_some_and(|b| b.contains(&n)))
                 });
             c.add_plat(i, s, side, slot);
         }
@@ -169,7 +169,7 @@ pub(crate) fn read_lxs2(r: &mut R, c: &mut DecodeCtx) -> Result<(), String> {
         }
         if rail && (!runs[0].is_empty() || !runs[1].is_empty()) {
             c.net.line_exact[i] = true;
-            c.net.line_runs[i] = runs;
+            c.net.set_line_runs(i as u32, runs);
         }
     }
     Ok(())
@@ -238,26 +238,33 @@ pub(crate) fn read_lte<const WINDOWED: bool>(r: &mut R, c: &mut DecodeCtx) -> Re
 // --- LRS1 ---
 
 /// T-5416: per-run stored `RunStop` lists for every rail line: count, then per line its dense index
-/// and two runs, each a count followed by `(nid, flags[0..2=side, 2=pinned, 3=has_serves, 4=one, 5=list], slot_or_255, [serves_nid], [count, (nid, slot)...])`.
+/// and two runs, each a count followed by `(nid, flags[0..2=side, 2=pinned, 3=has_serves, 4=one, 5=list, 6=seconds], slot_or_255, [serves_nid], [count, (nid, slot)...], [seconds])`,
+/// the list the stop's platforms (`RunStop::lit`) in slot order.
 pub(crate) fn write_lrs1(w: &mut W, c: &EncodeCtx, tag: &[u8; 4]) {
     let node = |n: u32| c.node_id.get(n as usize).copied().unwrap_or(u32::MAX);
     let runs = |l: u32| Some(c.net.line_runs(l)).filter(|runs| live_rail(c.net, l) && runs.iter().any(|run| !run.is_empty()));
     w.list(tag, picked(c.lines, runs), |w, (i, runs)| {
         w.u(i);
         for run in runs {
-            w.count(run, |w, rs| {
-                let list = rs.pin == Pin::Any;
+            w.count(run.iter().enumerate(), |w, (i, rs)| {
+                let seconds = rs.stop_s.filter(|_| i > 0);
+                let mut list: Vec<u8> = (0..16).filter(|&p| rs.lights(p)).filter_map(|p| plat_slot(c.net, rs.node, p)).collect();
+                list.sort_unstable();
                 let has_serves = rs.serves != rs.node;
                 let flags = rs.side.min(EXACT_ONLY)
                     | (rs.is_pinned() as u8) << 2
                     | (has_serves as u8) << 3
                     | (rs.one as u8) << 4
-                    | (list as u8) << 5;
+                    | (!list.is_empty() as u8) << 5
+                    | (seconds.is_some() as u8) << 6;
                 let nid = node(rs.node);
                 let place = rs.place.filter(|_| nid != u32::MAX && c.net.is_station(rs.node));
                 w.all([nid, flags as u32, place.and_then(|p| plat_slot(c.net, rs.node, p)).unwrap_or(255) as u32]);
                 w.all(has_serves.then(|| node(rs.serves)));
-                w.all(list.then_some(0u32));
+                if !list.is_empty() {
+                    w.count(list, |w, slot| w.all([nid, slot as u32]));
+                }
+                w.all(seconds);
             });
         }
     });
@@ -267,30 +274,50 @@ pub(crate) fn read_lrs1(r: &mut R, c: &mut DecodeCtx) -> Result<(), String> {
     for _ in 0..r.u()? {
         let i = r.ux()?;
         let rail = c.whole_rail(i);
+        let times = rail && c.net.stop_times_allowed(i as u32);
         let mut runs: Runs = [vec![], vec![]];
         for run in &mut runs {
             for _ in 0..r.u()? {
-                let (node, flags, slot) = (r.u()?, r.u()?, r.u()?);
+                let (node, flags, mut slot) = (r.u()?, r.u()?, r.u()?);
                 let serves_raw = if flags & 8 != 0 { Some(r.u()?) } else { None };
-                let side = (flags & 3) as u8;
-                let bad_flags = (flags >> 6) != 0 || side > EXACT_ONLY;
-                let pin = if flags & 32 != 0 {
-                    let count = r.u()?;
-                    if count != 0 {
-                        c.unknown += 1;
-                    }
-                    for _ in 0..count {
-                        (r.u()?, r.u()?);
-                    }
-                    Pin::Any
-                } else if flags & 4 != 0 { Pin::Pinned } else { Pin::Auto };
+                let mut side = (flags & 3) as u8;
+                if flags >> 7 != 0 { return Err("LRS1 flags".into()); }
+                let bad_flags = side > EXACT_ONLY;
+                let pin = if flags & 4 != 0 { Pin::Pinned } else { Pin::Auto };
                 let n = if rail && !bad_flags { c.saved_node(node) } else { None };
+                let mut lit = 0;
+                if flags & 32 != 0 {
+                    for _ in 0..r.u()? {
+                        let (at, slot) = (r.u()?, r.u()?);
+                        match c.saved_place(n, slot).flatten().filter(|_| at == node) {
+                            Some(p) => lit |= 1 << p,
+                            None => c.unknown += 1,
+                        }
+                    }
+                    if c.level < LIT_LEVEL {
+                        // An end open to any platform, which held it to neither its side nor its platform.
+                        (side, slot, lit) = (EXACT_ONLY, 255, u16::MAX);
+                    }
+                }
+                let stop_s = if flags & 64 != 0 {
+                    let seconds = r.u()?.min(u64::from(crate::track::daily::MAX_STOP_S)) as u32;
+                    if seconds == 0 || run.is_empty() || !times {
+                        return Err("LRS1 stop time".into());
+                    }
+                    Some(seconds)
+                } else { None };
                 let serves = match serves_raw {
                     Some(s) if n.is_some() => c.saved_node(s),
                     _ => n,
                 };
                 match (n, serves, c.saved_place(n, slot)) {
-                    (Some(node), Some(serves), Some(place)) => run.push(RunStop { node, side, place, pin, one: flags & 16 != 0, serves }),
+                    (Some(node), Some(serves), Some(place)) => {
+                        let mut stop = RunStop { stop_s, node, side, place, pin, lit: 0, one: flags & 16 != 0, serves };
+                        if lit != 0 {
+                            stop.light(lit);
+                        }
+                        run.push(stop);
+                    }
                     _ => c.unknown += 1,
                 }
             }
@@ -299,7 +326,7 @@ pub(crate) fn read_lrs1(r: &mut R, c: &mut DecodeCtx) -> Result<(), String> {
             if c.level < ONES_LEVEL {
                 crate::track::runs::ones_from_old_pins(c.net, &mut runs, c.net.line_exact[i]);
             }
-            c.net.line_runs[i] = runs;
+            c.runs.push((i as u32, runs));
         }
     }
     Ok(())
@@ -385,13 +412,11 @@ pub(crate) fn read_lxd1(r: &mut R, c: &mut DecodeCtx) -> Result<(), String> {
 
 // --- LLT1 (read-only) ---
 
-/// Every rail line's runs share their end stops, once `LRS1` has given them.
-pub(crate) fn share_run_ends(c: &mut DecodeCtx) {
-    for i in 0..c.n_lines {
-        if c.live_rail(i) {
-            let kind = c.net.line_kind[i];
-            crate::track::runs::share_ends(&mut c.net.line_runs[i], kind);
-        }
+/// `LRS1`'s runs, once each loop's kind is known: a save holds a loop's stop at both ends of a lap.
+pub(crate) fn place_runs(c: &mut DecodeCtx) {
+    for (l, mut runs) in std::mem::take(&mut c.runs) {
+        crate::track::runs::share_ends(&mut runs, c.net.line_kind[l as usize]);
+        c.net.set_line_runs(l, runs);
     }
 }
 
@@ -531,12 +556,47 @@ pub(crate) fn read_les1(r: &mut R, c: &mut DecodeCtx) -> Result<(), String> {
     Ok(())
 }
 
-// --- LWT1 (read-only) ---
+// --- LOT1 ---
 
-/// Per line its index, a flag and 15 counts and headways it was to go back to (T-7739). No line does now, so they are dropped.
-pub(crate) fn read_lwt1(r: &mut R, _c: &mut DecodeCtx) -> Result<(), String> {
+/// The ordinary tracks of high-speed pieces: a piece, a bit per slot.
+pub(crate) fn write_lot1(w: &mut W, c: &EncodeCtx, tag: &[u8; 4]) {
+    w.numbers(tag, c.edges, |e| Some(c.net.edge_recs[e as usize].ordinary_slots() as u64).filter(|&m| m != 0));
+}
+
+pub(crate) fn read_lot1(r: &mut R, c: &mut DecodeCtx) -> Result<(), String> {
+    let bad = || "LOT1: bad piece".to_string();
     for _ in 0..r.ux()? {
-        r.array::<_, 17>(R::u)?;
+        let (e, slots) = (r.u32()?, r.u32()?);
+        let mut data = c.net.edge_data(e).filter(|d| d.kind.is_hsr() && slots >> d.tracks.n() == 0).ok_or_else(bad)?;
+        for (s, t) in data.tracks.recs_mut().iter_mut().enumerate() {
+            t.ordinary = slots >> s & 1 != 0;
+        }
+        c.net.set_edge(e, Some(data)).map_err(|_| bad())?;
+    }
+    Ok(())
+}
+
+// --- LWT1 ---
+
+/// Per line full track cut, its index and its `LostRows`: percent, weekdays, weekend trains, weekend headways. Builds of
+/// 2026-12-25 wrote a flag for the percent, 0 or 1; no weekend percent is 1, so a 1 is read as none.
+pub(crate) fn write_lwt1(w: &mut W, c: &EncodeCtx, tag: &[u8; 4]) {
+    w.list(tag, picked(c.lines, |l| c.net.line_lost.get(&l).copied()), |w, (i, lost)| {
+        w.all([i, lost.share as u64]);
+        for row in [lost.week, lost.rest, lost.head] {
+            w.all(row);
+        }
+    });
+}
+
+pub(crate) fn read_lwt1(r: &mut R, c: &mut DecodeCtx) -> Result<(), String> {
+    for _ in 0..r.ux()? {
+        let i = r.ux()?;
+        let share = r.u16_capped()?;
+        let [week, rest, head] = r.array(|r| r.array(R::u32))?;
+        if i < c.n_lines {
+            c.net.put_lost(i as u32, LostRows { week, rest, head, share: if share == 1 { 0 } else { share } });
+        }
     }
     Ok(())
 }

@@ -25,33 +25,21 @@ NO_WINDOW = getattr(subprocess, "CREATE_NO_WINDOW", 0)
 SAVE = "trainworld/sim/src/track/save.rs"
 
 
-class Overlap(unittest.TestCase):
-    def setUp(self):
+class OverlapRepo(unittest.TestCase):
+    def make_repo(self, files):
         self.root = testroot.make(self)
         self.maps = self.root.parent
         self.git("init", "-q", "-b", "master")
         self.git("config", "user.email", "t@example.com")
         self.git("config", "user.name", "t")
-        for rel in (SAVE, "trainworld/tools/a.py", "trainworld/docs/x.md", "trainworld/TASKS.md"):
-            self.write(self.maps, rel, "one\n")
+        for rel, text in files.items():
+            self.write(self.maps, rel, text)
+        self.write(self.maps, "trainworld/TASKS.md", "one\n")
         self.git("add", "-A")
         self.git("commit", "-q", "-m", "base")
         for name in ("a", "b"):
             self.git("worktree", "add", "-q", "-b", f"tw/{name}", str(self.tree(name)), "master")
             self.record(name).write_text("{}", encoding="utf-8")     # as agent-tree.mjs new leaves a made tree
-        self.board([{"name": "a", "tree": "a"}, {"name": "b", "tree": "b", "files": ["docs/x.md", "tools/c.py"]}])
-        # tree a: save.rs, a non-doc file, and a note the main tree also has untracked; tree b: save.rs committed and docs/x.md
-        self.write(self.tree("a"), SAVE, "a\n")
-        self.write(self.tree("a"), "trainworld/tools/b.py", "tree\n")
-        self.write(self.maps, "trainworld/tools/b.py", "main\n")
-        self.write(self.tree("a"), "trainworld/notes/T-1.md", "tree\n")
-        self.write(self.maps, "trainworld/notes/T-1.md", "main\n")
-        self.write(self.tree("a"), "trainworld/docs/x.md", "a\n")
-        self.write(self.tree("b"), "trainworld/docs/x.md", "b\n")
-        self.write(self.tree("a"), "trainworld/wiki/page.txt", "a\n")
-        self.write(self.tree("b"), "trainworld/wiki/page.txt", "b\n")
-        self.write(self.tree("b"), SAVE, "b\n")
-        self.git("-C", str(self.tree("b")), "commit", "-q", "-am", "b's work")
 
     def git(self, *args):
         subprocess.run(["git", "-C", str(self.maps), *args] if args[0] != "-C" else ["git", *args], check=True,
@@ -90,6 +78,24 @@ class Overlap(unittest.TestCase):
                 names=[tree], task=None, no_task="test", tree=tree, files=files, model=None, diagnosis=None))
         return code, buf.getvalue()
 
+
+class Overlap(OverlapRepo):
+    def setUp(self):
+        self.make_repo({rel: "one\n" for rel in (SAVE, "trainworld/tools/a.py", "trainworld/docs/x.md")})
+        self.board([{"name": "a", "tree": "a"}, {"name": "b", "tree": "b", "files": ["docs/x.md", "tools/c.py"]}])
+        # tree a: save.rs, a non-doc file, and a note the main tree also has untracked; tree b: save.rs committed and docs/x.md
+        self.write(self.tree("a"), SAVE, "a\n")
+        self.write(self.tree("a"), "trainworld/tools/b.py", "tree\n")
+        self.write(self.maps, "trainworld/tools/b.py", "main\n")
+        self.write(self.tree("a"), "trainworld/notes/T-1.md", "tree\n")
+        self.write(self.maps, "trainworld/notes/T-1.md", "main\n")
+        self.write(self.tree("a"), "trainworld/docs/x.md", "a\n")
+        self.write(self.tree("b"), "trainworld/docs/x.md", "b\n")
+        self.write(self.tree("a"), "trainworld/wiki/page.txt", "a\n")
+        self.write(self.tree("b"), "trainworld/wiki/page.txt", "b\n")
+        self.write(self.tree("b"), SAVE, "b\n")
+        self.git("-C", str(self.tree("b")), "commit", "-q", "-am", "b's work")
+
     def test_clashes_between_trees_and_with_the_main_tree(self):
         p = self.node("--json")
         self.assertEqual(p.returncode, 0, p.stderr)
@@ -110,10 +116,14 @@ class Overlap(unittest.TestCase):
         self.assertEqual(result["added"], ["trainworld/tools/new.py"])
         self.assertFalse(result["left"])
 
-    def test_launch_refuses_meeting_files_and_undeclared_while_a_hotspot_is_held(self):
-        code, out = self.launch("c")
-        self.assertEqual(code, 2)
-        self.assertIn("a holds the shared file(s) sim/src/track/save.rs", out)
+    def test_a_plan_of_notes_alone_still_declares_its_files(self):
+        declared = json.loads(self.script(OVERLAP, "console.log(JSON.stringify(m.declarable(process.argv.slice(1))))",
+                                          "trainworld/notes/T-1.md"))["files"]
+        self.assertEqual(declared, ["trainworld/notes/T-1.md"])
+        code, out = self.launch("c", ",".join(declared))   # a holds a shared file
+        self.assertEqual(code, 0, out)
+
+    def test_launch_refuses_meeting_files(self):
         code, out = self.launch("c", "sim/src/track/")
         self.assertEqual(code, 2)
         self.assertIn("sim/src/track/ is a folder", out)
@@ -141,6 +151,19 @@ class Overlap(unittest.TestCase):
         self.assertEqual(code, 0, out)
         (row,) = [a for a in tasks.Root(str(self.root)).board()["agents"] if a["name"] == "c"]
         self.assertEqual(row["files"], ["tools/a.py"])
+        code, out = self.launch("c")    # no files, while a holds save.rs
+        self.assertEqual(code, 0, out)
+
+    def test_a_tree_whose_code_is_written_holds_only_what_it_changed(self):
+        row = {"name": "b", "tree": "b", "files": ["tools/c.py"], "started": "2026-01-01T00:00:00Z"}
+        self.board([row])
+        self.assertIn("b already holds tools/c.py", self.launch("c", "tools/c.py")[1])
+        report = {"name": "b", "at": "2026-01-01T01:00:00+00:00", "text": "**Code written**\nx.py changed"}
+        self.write(self.maps, "trainworld/notes/agent-reports/r-1.json", json.dumps(report))
+        code, out = self.launch("c", "tools/c.py")
+        self.assertEqual(code, 0, out)
+        code, out = self.launch("d", "sim/src/track/save.rs#*")    # b changed it
+        self.assertIn("b already holds sim/src/track/save.rs", out)
 
     def test_docs_never_count_as_overlap(self):
         out = self.script(OVERLAP, "console.log(JSON.stringify(["
@@ -167,10 +190,84 @@ class Overlap(unittest.TestCase):
         self.script(AGENT_TREE, "m.restoreGameJson(process.argv[1]);", str(self.tree("a")))
         self.assertTrue(self.record("a").is_file())
 
+    def test_a_copy_of_masters_file_is_nobodys_change(self):
+        for rel in ("trainworld/tools/a.py", "trainworld/tools/new.py"):
+            self.write(self.maps, rel, "two\n")
+        self.git("add", "trainworld/tools/a.py", "trainworld/tools/new.py")
+        self.git("commit", "-q", "-m", "master moves on")
+        before = self.node("--json").stdout
+        for name in ("a", "b"):
+            (self.tree(name) / "trainworld/tools/a.py").write_bytes(b"two\r\n")
+            (self.tree(name) / "trainworld/tools/new.py").write_bytes(b"two\n")
+        self.assertEqual(self.node("--json").stdout, before)
+        code, out = self.launch("c", "tools/a.py,tools/new.py")
+        self.assertEqual(code, 0, out)
+        self.write(self.tree("b"), "trainworld/tools/empty.py", "")    # not in master, so b's own
+        code, out = self.launch("d", "tools/empty.py")
+        self.assertIn("b already holds tools/empty.py", out)
+
+    def test_a_deletion_master_also_made_is_nobodys_change(self):
+        for rel in ("trainworld/tools/gone.py", "trainworld/tools/kept.py"):
+            self.write(self.maps, rel, "one\n")
+        self.git("add", "trainworld/tools/gone.py", "trainworld/tools/kept.py")
+        self.git("commit", "-q", "-m", "two files")
+        self.git("-C", str(self.tree("a")), "merge", "-q", "--ff-only", "master")
+        self.git("rm", "-q", "trainworld/tools/gone.py")
+        self.git("commit", "-q", "-m", "master deletes one")
+        for name in ("gone.py", "kept.py"):
+            (self.tree("a") / "trainworld/tools" / name).unlink()
+        out = self.script(OVERLAP, "console.log(JSON.stringify(m.treeFiles(process.argv[1])));", str(self.tree("a")))
+        self.assertNotIn("trainworld/tools/gone.py", json.loads(out))
+        self.assertIn("trainworld/tools/kept.py", json.loads(out))
+
     def test_main_tree_copies_block_the_landing(self):
         out = self.script(OVERLAP, "console.log(JSON.stringify(m.mainBlockers(['trainworld/notes/T-1.md', '" + SAVE
                           + "'], process.argv[1])));", str(self.maps))
         self.assertEqual(json.loads(out), ["trainworld/notes/T-1.md"])
+
+
+EN = "trainworld/app/src/i18n/messages/en.json"
+CHANGELOG = "trainworld/changelog/next.json"
+
+
+class KeyOverlap(OverlapRepo):
+    """Message files clash by key, the changelog never, and a rebase merges two trees' new keys."""
+
+    def setUp(self):
+        self.make_repo({EN: self.messages(), CHANGELOG: "{}\n"})
+        self.board([{"name": "a", "tree": "a", "files": ["app/src/i18n/messages/en.json", "changelog/next.json"]},
+                    {"name": "b", "tree": "b"}])
+
+    @staticmethod
+    def messages(**more):
+        return json.dumps({"x.old": "old", **{k.replace("_", "."): v for k, v in more.items()}}, indent=2) + "\n"
+
+    def test_keys_not_files_clash(self):
+        code, out = self.launch("c1", EN + "#x.new,changelog/next.json")   # a only named the files and changed nothing
+        self.assertEqual(code, 0, out)
+        self.write(self.tree("a"), EN, self.messages(a_new="A"))
+        code, out = self.launch("c2", EN)
+        self.assertEqual(code, 0, out)
+        code, out = self.launch("c3", EN + "#b.new")
+        self.assertEqual(code, 0, out)
+        code, out = self.launch("c4", EN + "#a.new")
+        self.assertEqual(code, 2)
+        self.assertIn("a already holds app/src/i18n/messages/en.json (a.new)", out)
+        code, out = self.launch("c5", EN + "#*")
+        self.assertEqual(code, 2)
+        self.write(self.tree("b"), EN, self.messages(b_new="B"))
+        self.assertEqual(json.loads(self.node("--json").stdout), [])
+        self.write(self.tree("b"), EN, self.messages(a_new="B"))
+        self.assertEqual(json.loads(self.node("--json").stdout), [{"file": EN, "owners": ["a", "b"], "fns": ["a.new"]}])
+
+    def test_rebase_merges_two_trees_new_keys(self):
+        for name in ("a", "b"):
+            self.write(self.tree(name), EN, self.messages(**{f"{name}_new": name}))
+            self.git("-C", str(self.tree(name)), "commit", "-q", "-am", name)
+        self.git("merge", "-q", "--ff-only", "tw/a")
+        self.script(AGENT_TREE, "m.rebaseOnto(process.argv[1]);", str(self.tree("b")))
+        self.assertEqual(json.loads((self.tree("b") / EN).read_text(encoding="utf-8")),
+                         {"x.old": "old", "a.new": "a", "b.new": "b"})
 
 
 RS_FILE = "trainworld/sim/x.rs"
@@ -218,59 +315,45 @@ export class Box {
 """
 
 
-class FunctionOverlap(unittest.TestCase):
+class FunctionOverlap(OverlapRepo):
     def setUp(self):
-        self.root = testroot.make(self)
-        self.maps = self.root.parent
-        self.git("init", "-q", "-b", "master")
-        self.git("config", "user.email", "t@example.com")
-        self.git("config", "user.name", "t")
-        self.write(self.maps, RS_FILE, RS_BASE)
-        self.write(self.maps, TS_FILE, TS_BASE)
-        self.write(self.maps, "trainworld/TASKS.md", "one\n")
-        self.git("add", "-A")
-        self.git("commit", "-q", "-m", "base")
-        for name in ("a", "b"):
-            self.git("worktree", "add", "-q", "-b", f"tw/{name}", str(self.tree(name)), "master")
-            self.record(name).write_text("{}", encoding="utf-8")
+        self.make_repo({RS_FILE: RS_BASE, TS_FILE: TS_BASE})
         self.board([{"name": "a", "tree": "a"}, {"name": "b", "tree": "b"}])
 
-    def git(self, *args):
-        subprocess.run(["git", "-C", str(self.maps), *args] if args[0] != "-C" else ["git", *args], check=True,
-                       capture_output=True, creationflags=NO_WINDOW)
+    def test_shared_tip_excludes_inherited_files_and_hunks(self):
+        self.git("worktree", "add", "-q", "-b", "tw/parent", str(self.tree("parent")), "master")
+        shared = RS_BASE.replace("walk(x)", "walk(x + 1)")
+        self.write(self.tree("parent"), RS_FILE, shared)
+        self.write(self.tree("parent"), TS_FILE, TS_BASE.replace("return 1;", "return 10;"))
+        self.git("-C", str(self.tree("parent")), "commit", "-q", "-am", "shared tip")
+        for name in ("a", "b"):
+            self.git("-C", str(self.tree(name)), "merge", "-q", "--ff-only", "tw/parent")
+        self.write(self.tree("a"), RS_FILE, shared.replace("        1\n", "        10\n"))
+        self.write(self.tree("b"), RS_FILE, shared.replace("        2\n", "        20\n"))
+        self.assertEqual(json.loads(self.node("--json").stdout), [])
+        self.assertEqual(self.node("launch", "a", "--files", RS_FILE + "#outer," + TS_FILE + "#*").returncode, 0)
+        self.assertEqual(self.node("launch", "a", "--files", RS_FILE + "#c_fn").returncode, 1)
+        self.write(self.tree("b"), RS_FILE, shared.replace("        1\n", "        11\n"))
+        self.assertEqual(json.loads(self.node("--json").stdout), [{"file": RS_FILE, "owners": ["a", "b"], "fns": ["b_fn"]}])
 
-    def tree(self, name):
-        return self.maps / ".tw-trees" / name
+    def test_a_const_is_a_part_and_so_is_what_stands_above_the_first(self):
+        table = RS_BASE + "\npub const TABLE: [u8; 1] = [1];\nstatic mut COUNT: u8 = 0;\n"
+        self.write(self.maps, RS_FILE, table)
+        self.git("commit", "-q", "-am", "tables")
+        for name in ("a", "b"):
+            self.git("-C", str(self.tree(name)), "merge", "-q", "--ff-only", "master")
 
-    def record(self, name):
-        return self.maps / ".git" / "worktrees" / name / "tw-copied-game-json.json"
+        def parts(text):
+            self.write(self.tree("a"), RS_FILE, text)
+            out = self.script(OVERLAP, "console.log(JSON.stringify([...m.partsOf(process.argv[1], process.argv[2])].sort()));",
+                              str(self.tree("a")), RS_FILE)
+            return json.loads(out)
 
-    @staticmethod
-    def write(base, rel, text):
-        p = Path(base) / rel
-        p.parent.mkdir(parents=True, exist_ok=True)
-        p.write_text(text, encoding="utf-8")
-
-    def board(self, agents):
-        (self.root / "notes" / "board-live.json").write_text(json.dumps({"agents": agents, "upnext": []}), encoding="utf-8")
-
-    def node(self, *args):
-        return subprocess.run(["node", str(OVERLAP), *args, "--maps", str(self.maps)], capture_output=True, text=True,
-                              encoding="utf-8", creationflags=NO_WINDOW)
-
-    def script(self, module, body, *args):
-        code = f"import * as m from {json.dumps(module.as_uri())};{body}"
-        p = subprocess.run(["node", "--input-type=module", "-e", code, *args], capture_output=True, text=True,
-                           encoding="utf-8", creationflags=NO_WINDOW)
-        self.assertEqual(p.returncode, 0, p.stderr)
-        return p.stdout
-
-    def launch(self, tree, files=None):
-        buf = io.StringIO()
-        with redirect_stdout(buf):
-            code = tasks.cmd_launch(tasks.Root(str(self.root)), SimpleNamespace(
-                names=[tree], task=None, no_task="test", tree=tree, files=files, model=None, diagnosis=None))
-        return code, buf.getvalue()
+        self.assertEqual(parts(table.replace("[1];", "[2];")), ["TABLE"])
+        self.assertEqual(parts(table.replace("u8 = 0;", "u8 = 1;")), ["COUNT"])
+        self.assertEqual(parts("#![allow(unused)]\nextern crate alloc;\n" + table), ["top"])
+        code, out = self.launch("c1", "sim/x.rs#TABLE")
+        self.assertEqual(code, 0, out)
 
     def test_impl_methods_allow_disjoint_and_refuse_same_bare_or_unknown(self):
         self.write(self.tree("a"), RS_FILE, RS_BASE.replace("        1\n", "        10\n"))

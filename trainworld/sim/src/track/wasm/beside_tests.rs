@@ -51,6 +51,77 @@ fn beside_start_stays_put() {
     let pv = s.preview_route(&[0.0, 0.0, 800.0, 10.0, 0.0, 0.0, 0.0, 3000.0, 10.0, 0.0], &[], 1, false);
     assert_eq!(pv[0], 1.0, "single beside single: {}", s.issues());
     assert!((first(&pv).1 - 4.0).abs() < 0.01, "single beside single at {:?}", first(&pv));
+
+    // T-6906: with a passing track on one side of a station, each side is measured from its own outermost track, and
+    // only along the stretch beside; whichever way the track was drawn
+    for (x0, x1) in [(0.0, 6000.0), (6000.0, 0.0)] {
+        let mut a = TrackApi::new(-73.985, 40.758, true);
+        a.set_route_tangent(true);
+        a.set_track_spacing(4.0);
+        assert_eq!(a.add_route(&[0.0, 0.0, x0, 0.0, 0.0, 0.0, 0.0, x1, 0.0, 0.0], &[], 2, false), 0, "{}", a.issues());
+        let e = live(&a)[0];
+        assert_eq!(a.add_station(2, e, 1000.0, 0.0, 200, "Mid".into()), 0, "{}", a.issues());
+        let m = a.last_stations()[0];
+        assert_eq!(a.add_passing_tracks(&[m]), 0, "{}", a.issues());
+        // passing tracks lie both sides: take off the one on the -y side
+        let at = |a: &TrackApi, x: f64| super::test_util::scenes::piece_near(a, x, 0.0);
+        let st = at(&a, 1000.0);
+        let low = (0..4).find(|&s| a.w.net.track_pos_at(st, a.w.net.edge_recs[st as usize].recs()[s].key, a.w.net.project(st, 1000.0, 0.0).0).1 < -5.0);
+        assert_eq!(a.delete_station_track(&[st], &[low.expect("a track 6 m out") as u8], &[], m), 0, "{}", a.issues());
+        let (st, far) = (at(&a, 1000.0), at(&a, 4000.0));
+        assert!(st != far && a.w.net.edge_recs[st as usize].n() == 3 && a.w.net.edge_recs[far as usize].n() == 2, "{:?}", live(&a).iter().map(|&p| (p, a.w.net.node_x[a.w.net.edge_a[p as usize] as usize], a.w.net.node_x[a.w.net.edge_b[p as usize] as usize], a.w.net.edge_recs[p as usize].n())).collect::<Vec<_>>());
+        for (piece, x, plus, minus) in [(st, 1000.0, 10.0, 6.0), (far, 4000.0, 6.0, 6.0)] {
+            for y in [1.0, -1.0] {
+                let side = a.start_side_on(piece, &[0.0, 0.0, x, 20.0 * y, 0.0]);
+                let want = if y > 0.0 { plus } else { minus };
+                let gap = a.beside_gap(piece, piece, side, 1);
+                assert!((gap - want).abs() < 1e-6, "drawn from {x0}, at {x}, y side {y}: {gap} m, not {want}");
+            }
+        }
+        // from a node short of the station, the passing track between it and the end's piece counts
+        let near = at(&a, 400.0);
+        let node = [a.w.net.edge_a[near as usize], a.w.net.edge_b[near as usize]].into_iter().find(|&n| a.w.net.node_x[n as usize] > 1.0 && a.w.net.node_x[n as usize] < 5999.0).unwrap();
+        a.set_route_beside(u32::MAX, far);
+        let pv = a.preview_route(&[1.0, node as f64, 0.0, 0.0, 0.0, 0.0, 0.0, 4000.0, 20.0, 0.0], &[], 1, false);
+        assert_eq!(pv[0], 1.0, "{}", a.issues());
+        let end = pv[5 + (pv[3] as usize - 1) * 4 + 1];
+        // a start on the middle line takes the side the end is dragged to
+        a.set_route_beside(st, st);
+        let pv = a.preview_route(&[0.0, 0.0, 1000.0, 0.0, 0.0, 0.0, 0.0, 1060.0, -20.0, 0.0], &[], 1, false);
+        assert_eq!(pv[0], 1.0, "{}", a.issues());
+        let start = first(&pv).1;
+        assert!((end - 10.0).abs() < 0.01 && (start + 6.0).abs() < 0.01, "drawn from {x0}: from a node the end is {end} m out (10), from the middle line the start {start} (-6)");
+        // from track that doesn't connect, the whole run's widest
+        assert_eq!(a.add_route(&[0.0, 0.0, 0.0, 2000.0, 0.0, 0.0, 0.0, 6000.0, 2000.0, 0.0], &[], 1, false), 0, "{}", a.issues());
+        let apart = super::test_util::scenes::piece_near(&a, 3000.0, 2000.0);
+        assert!((a.beside_gap(apart, at(&a, 4000.0), 1.0, 1) - 10.0).abs() < 1e-6);
+        // from the joint of a wide and a narrow piece, only the side toward the end's piece counts
+        let far = at(&a, 4000.0);
+        let joint = [a.w.net.edge_a[far as usize], a.w.net.edge_b[far as usize]].into_iter().find(|&n| a.w.net.node_x[n as usize] > 1.0 && a.w.net.node_x[n as usize] < 5999.0).unwrap();
+        a.set_route_beside(u32::MAX, far);
+        let pv = a.preview_route(&[1.0, joint as f64, 0.0, 0.0, 0.0, 0.0, 0.0, 4000.0, 20.0, 0.0], &[], 1, false);
+        assert_eq!(pv[0], 1.0, "{}", a.issues());
+        let end = pv[5 + (pv[3] as usize - 1) * 4 + 1];
+        // a placed start stays by its own piece while the end is over track that doesn't connect
+        a.set_route_beside(far, apart);
+        let pv = a.preview_route(&[0.0, 0.0, 4000.0, 20.0, 0.0, 0.0, 0.0, 3000.0, 2010.0, 0.0], &[], 1, false);
+        assert_eq!(pv[0], 1.0, "{}", a.issues());
+        let start = first(&pv).1;
+        assert!((end - 6.0).abs() < 0.01 && (start - 6.0).abs() < 0.01, "drawn from {x0}: from the joint the end is {end} m out (6), with the end over other track the start {start} (6)");
+    }
+}
+
+/// The one piece there is, a curve that ramps up and down on it, split by the player's split edit 50 m before the ramp up
+/// and at the top, so it is stored as three arcs.
+fn split_beside_ramp(a: &mut TrackApi) {
+    let [e] = live(a)[..] else { panic!("one piece: {:?}", live(a)) };
+    let ramps: Vec<_> = geom::ramp_spans(a.w.net.edge_vert(e)).collect();
+    let [(foot, top, _), (down, ..), ..] = ramps[..] else { panic!("up and down: {ramps:?}") };
+    // the far one first: `e` stays the near part
+    for s in [(top + down) / 2.0, foot - 50.0] {
+        let (x, y, _) = geom::pos_at(a.w.net.edge_pieces(e), s);
+        assert_eq!(a.add_point(e, x, y), 0, "{}", a.issues());
+    }
 }
 
 /// T-1895: the pointer level with the middle of a curve: the route ends there on the line, concentric
@@ -102,7 +173,7 @@ fn beside_ends_inside_a_curve() {
     ] {
         let straight = [Pi::new(req[2], req[3], 0.0, Lv::GROUND), Pi::new(req[7], req[8], 0.0, Lv::GROUND)];
         assert!(!beside::route_crosses(&straight, f.w.net.edge_pieces(hairpin), false, 0.0), "{label}: plain route should clear track");
-        assert!(matches!(f.beside_ends(&req, hairpin, hg, 4), beside::BesideEnds::Folds), "{label}: expected BesideEnds::Folds");
+        assert!(matches!(f.beside_ends(&req, f.beside_lie(&req, None, hairpin, 4).unwrap(), 4), beside::BesideEnds::Folds), "{label}: expected BesideEnds::Folds");
         f.set_route_beside(u32::MAX, hairpin);
         let pv = f.preview_route(&req, &[], 4, false);
         assert_eq!(pv[0], 0.0, "{label}: preview should be refused");
@@ -172,18 +243,19 @@ fn beside_ends_inside_a_curve() {
     let obs = live(&c)[0];
     let (obs_a, obs_b) = (c.w.net.edge_a[obs as usize], c.w.net.edge_b[obs as usize]);
     assert_eq!(
-        c.add_route(&[0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 2000.0, 2000.0, 1.0], &[2000.0, 0.0, 1800.0, 0.0], 2, true),
+        c.add_route(&[0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 2000.0, 2000.0, 0.0], &[2000.0, 0.0, 1800.0, 0.0], 2, true),
         0,
         "ramped curve: {}",
         c.issues()
     );
     c.delete_pieces(&[obs], &[obs_a, obs_b]);
+    split_beside_ramp(&mut c);
     let mut pcs = live(&c);
     pcs.sort_by(|&u, &v| c.w.net.node_x[c.w.net.edge_a[u as usize] as usize].total_cmp(&c.w.net.node_x[c.w.net.edge_a[v as usize] as usize]));
     let (e_first, e_last) = (pcs[0], *pcs.last().unwrap());
     let scaled_c = c.w.net.frame().scaled();
     let (v_run, run_pcs) = c.beside_run(e_first, e_last, 0.0, scaled_c).unwrap();
-    let f_run = geom::fit_in(&v_run, scaled_c);
+    let f_run = geom::fit_shape(&v_run, scaled_c, R_CAP);
     let stored_arcs = f_run.pieces.iter().filter(|p| p.k != 0.0).count();
     let ramped_arcs = run_pcs
         .iter()
@@ -199,7 +271,7 @@ fn beside_ends_inside_a_curve() {
         ("outside", -1.0, -gap_c, 2000.0 + gap_c, 1950.0),
     ] {
         let req = [0.0, 0.0, 50.0, sy, 0.0, 0.0, 0.0, ex, ey, 0.0];
-        let beside::BesideEnds::Line(_, pis, _, _, _) = c.beside_ends(&req, e_last, gap_c, 2) else {
+        let beside::BesideEnds::Line(_, pis, _, _, _) = c.beside_ends(&req, c.beside_lie(&req, None, e_last, 2).unwrap(), 2) else {
             panic!("{label}: expected BesideEnds::Line");
         };
         assert_eq!(pis.len() / 4, 1, "{label}: expected 1 corner, got {}", pis.len() / 4);
@@ -223,29 +295,29 @@ fn beside_ends_inside_a_curve() {
         } else {
             None
         };
-        let end_lv = if split { 1.0 } else { 0.0 };
         assert_eq!(
-            d.add_route(&[0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 1250.0, 2165.0635, end_lv], &[2500.0, 0.0, 1000.0, 0.0], 2, split),
+            d.add_route(&[0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 1250.0, 2165.0635, 0.0], &[2500.0, 0.0, 1000.0, 0.0], 2, split),
             0,
             "{label} curve: {}",
             d.issues()
         );
         if let Some((o, na, nb)) = obs {
             d.delete_pieces(&[o], &[na, nb]);
+            split_beside_ramp(&mut d);
         }
         let mut pcs = live(&d);
         pcs.sort_by(|&u, &v| d.w.net.node_y[d.w.net.edge_a[u as usize] as usize].total_cmp(&d.w.net.node_y[d.w.net.edge_a[v as usize] as usize]));
         let (e0, e1) = (pcs[0], *pcs.last().unwrap());
         let gap_d = d.beside_gap(e0, e1, 0.0, 2);
         let req = [0.0, 0.0, 100.0, -gap_d, 0.0, 0.0, 0.0, 1250.0 + gap_d * 0.8660254, 2165.0635 + gap_d * 0.5, 0.0];
-        let beside::BesideEnds::Line(b_ends, pis, _, _, _) = d.beside_ends(&req, e1, gap_d, 2) else {
+        let beside::BesideEnds::Line(b_ends, pis, _, _, _) = d.beside_ends(&req, d.beside_lie(&req, None, e1, 2).unwrap(), 2) else {
             panic!("{label}: expected BesideEnds::Line");
         };
         assert_eq!(pis.len() / 4, want_corners, "{label}: expected {want_corners} corner(s), got {}", pis.len() / 4);
         if split {
             let scaled_d = d.w.net.frame().scaled();
             let (v_ref, _) = d.beside_run(e0, e1, 0.0, scaled_d).unwrap();
-            let f_ref = geom::fit_in(&v_ref, scaled_d);
+            let f_ref = geom::fit_shape(&v_ref, scaled_d, R_CAP);
             let ref_arc = f_ref.pieces.iter().find(|p| p.k != 0.0 && p.len > 100.0).unwrap();
             let (rcx, rcy) = ref_arc.center();
             let mut route = vec![Pi::new(b_ends[2], b_ends[3], 0.0, Lv::GROUND)];
@@ -298,7 +370,7 @@ fn beside_ends_inside_a_curve() {
     let (e0, e1) = (pcs[0], *pcs.last().unwrap());
     let gap_s = s.beside_gap(e0, e1, 0.0, 2);
     let req = [0.0, 0.0, 100.0 * ux - uy * gap_s, 100.0 * uy + ux * gap_s, 0.0, 0.0, 0.0, 1400.0 * ux - uy * gap_s, 1400.0 * uy + ux * gap_s, 0.0];
-    let beside::BesideEnds::Line(_, pis, _, _, _) = s.beside_ends(&req, e1, gap_s, 2) else {
+    let beside::BesideEnds::Line(_, pis, _, _, _) = s.beside_ends(&req, s.beside_lie(&req, None, e1, 2).unwrap(), 2) else {
         panic!("diag straight: expected BesideEnds::Line");
     };
     assert!(pis.is_empty(), "diagonal straight with joints 400 m apart should give 0 corners, got {}", pis.len() / 4);
@@ -355,9 +427,9 @@ fn t6904_beside_past_a_branch_keeps_the_start_side() {
 
     let scaled = a.w.net.frame().scaled();
     let (v_west, west_run) = a.beside_run(from, from, 0.0, scaled).unwrap();
-    let f_west = geom::fit_in(&v_west, scaled);
+    let f_west = geom::fit_shape(&v_west, scaled, R_CAP);
     let (v_east, east_run) = a.beside_run(east, east, 0.0, scaled).unwrap();
-    let f_east = geom::fit_in(&v_east, scaled);
+    let f_east = geom::fit_shape(&v_east, scaled, R_CAP);
     let nv = pv[3] as usize;
     let p0 = 5 + nv * 4;
     let pts: Vec<Pi> = pv[p0..].chunks(3).map(|q| Pi::new(q[0], q[1], 0.0, Lv::of_levels(0.0))).collect();

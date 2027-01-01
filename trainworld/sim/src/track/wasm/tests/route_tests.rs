@@ -25,7 +25,7 @@ fn t6283_click_order_does_not_change_the_round_trip() {
             let net = &a.w.net;
             let d = net.line_data(id).unwrap();
             let seconds = route_search::line_cycle_cost(net, id, &d).unwrap();
-            eprintln!("through={through} {clicks:?}: {:?} {seconds}s {:?} {:?} {:?}", d.stops, d.runs, d.path, d.back);
+            eprintln!("through={through} {clicks:?}: {:?} {seconds}s {:?} {:?} {:?}", d.stops, d.circuit.runs(), d.path, d.back);
             assert_eq!(d.stops.len(), stations.len());
             assert!(stations.iter().all(|s| d.stops.contains(s)));
             assert!(city_lap(net, &d, junction));
@@ -42,7 +42,7 @@ fn t6283_hover_leaves_out_the_reorder() {
     let id = a.new_line_id();
     // An old save can contain a manually ordered detour.
     order_table::with_order(false, || {
-        assert_eq!(a.set_line_with_trains(id, &[x1, sa, x2], 6, 4, 2, 30.0, 180.0, 0, 0, "L".into()), 0, "{}", a.issues());
+        assert_eq!(a.set_line_with_trains(id, &[x1, sa, x2], 6, 4, 2, 0, 0, "L".into()), 0, "{}", a.issues());
     });
     let hover = a.click_path(id, sb);
     assert_eq!(order_table::with_order(false, || a.toggle_stop(id, sb)), 0, "{}", a.issues());
@@ -125,7 +125,7 @@ fn stop_tiers_follow_the_line_tool() {
     let facing_back = station(&mut a, 3700.0, -1300.0, "Z");
     let other = station(&mut a, 6000.0, 5000.0, "E");
     let id = a.new_line_id();
-    assert_eq!(a.set_line_with_trains(id, &[first, last], 6, 4, 2, 30.0, 180.0, 0, 0, "L".into()), 0, "{}", a.issues());
+    assert_eq!(a.set_line_with_trains(id, &[first, last], 6, 4, 2, 0, 0, "L".into()), 0, "{}", a.issues());
     let raw = a.stop_tiers(id);
     let tiers: std::collections::HashMap<u32, f64> = raw.chunks(3).map(|c| (c[0] as u32, c[1])).collect();
     assert_eq!(tiers.len(), 9);
@@ -155,14 +155,11 @@ fn stop_tiers_follow_the_line_tool() {
         let hover_t = if n == facing_back { 4.0 } else { t };
         assert_eq!(click[0], hover_t, "click_path tier for {}", a.w.net.station_name(n));
         assert_eq!(click[1], if n == facing_back { last as f64 } else { -1.0 }, "click_path reversal for {}", a.w.net.station_name(n));
-        assert_eq!(click[2], -1.0, "click_path second station unused for {}", a.w.net.station_name(n));
-        let guess: std::collections::BTreeSet<u32> = lines::tail_edges(&click, 3).iter().map(|&e| e as u32).collect();
-        let live_before: std::collections::BTreeSet<u32> = (0..a.w.net.edge_count() as u32).filter(|&e| a.w.net.edge_ok(e)).collect();
+        assert_eq!(click[2], if n == other { 1.0 } else { -1.0 }, "click_path says no track joins {} to the line (1) or not (-1)", a.w.net.station_name(n));
         assert_eq!(a.add_stop(id, n), 0, "{}", a.issues());
         a.settle_owed();
         let grown = a.line_path(id);
-        // T-4147: the path read at the hover is the one the click's edit takes (excluding any new turnback pieces laid by the edit)
-        assert_eq!(guess, grown.iter().chain(&a.line_back_path(id)).map(|&p| p >> 1).filter(|e| live_before.contains(e)).collect(), "station {}", a.w.net.station_name(n));
+        assert_eq!(lines::tail_rows(&click, 3), a.line_polylines_of(&[id]).as_slice(), "station {}", a.w.net.station_name(n));
         if hover_t == 4.0 {
             assert_eq!(a.line_reversals(id), vec![1.0], "trains reverse at B, stop 1 of A, B, Z");
         } else {
@@ -175,11 +172,11 @@ fn stop_tiers_follow_the_line_tool() {
         assert_eq!(a.set_stops(id, &[first, via, last]), 0, "{}", a.issues());
         let click = a.click_path(id, via);
         assert_eq!((click[0], click[1], click[2]), (-1.0, -1.0, -1.0), "removal keeps bulk tier");
-        let guess: std::collections::BTreeSet<u32> = lines::tail_edges(&click, 3).iter().map(|&e| e as u32).collect();
         let was = a.line_path(id);
         assert_eq!(a.take_stop(id, via), 0, "{}", a.issues());
         assert_eq!(a.line_stops(id), vec![first, last]);
-        assert_eq!(guess, a.line_path(id).iter().chain(&a.line_back_path(id)).map(|&p| p >> 1).collect(), "station {}", a.w.net.station_name(via));
+        a.settle_owed();
+        assert_eq!(lines::tail_rows(&click, 3), a.line_polylines_of(&[id]).as_slice(), "station {}", a.w.net.station_name(via));
         assert_eq!(was == a.line_path(id), via == between, "only the bypass moves the path");
         let after = a.click_path(id, via);
         assert_eq!(after[0], if via == between { 1.0 } else { 2.0 }, "an insert now");
@@ -188,7 +185,7 @@ fn stop_tiers_follow_the_line_tool() {
     }
     // with no route yet, every station counts as on-route (tier 1.0), including disconnected stations (T-7162)
     let lone = a.new_line_id();
-    assert_eq!(a.set_line_with_trains(lone, &[first], 0, 0, 0, 30.0, 180.0, 0, 0, "One".into()), 0, "{}", a.issues());
+    assert_eq!(a.set_line_with_trains(lone, &[first], 0, 0, 0, 0, 0, "One".into()), 0, "{}", a.issues());
     let tiers: std::collections::HashMap<u32, f64> = a.stop_tiers(lone).chunks(3).map(|c| (c[0] as u32, c[1])).collect();
     assert_eq!((tiers[&past_end], tiers[&bypass], tiers[&other]), (1.0, 1.0, 1.0));
 }
@@ -203,7 +200,7 @@ fn removing_a_loops_first_station_keeps_the_loop() {
     let id = a.new_line_id();
     let mut stops = ns[..4].to_vec();
     stops.push(ns[0]);
-    assert_eq!(a.set_line_with_trains(id, &stops, 6, 4, 2, 30.0, 180.0, 0, 0, "L".into()), 0, "{}", a.issues());
+    assert_eq!(a.set_line_with_trains(id, &stops, 6, 4, 2, 0, 0, "L".into()), 0, "{}", a.issues());
     assert_eq!(a.w.net.line_loop(id), crate::track::net::LoopKind::Circle);
     assert_eq!(a.remove_station(ns[0]), 0, "{}", a.issues());
     a.settle_owed();
@@ -246,7 +243,7 @@ fn uneven_double_ring() -> (TrackApi, [u32; 4]) {
 fn t6073_ring_clicked_in_order_keeps_its_order() {
     let (mut a, [sa, sb, sc, sd]) = uneven_double_ring();
     let id = a.new_line_id();
-    assert_eq!(a.set_line_with_trains(id, &[sa], 6, 4, 2, 30.0, 180.0, 0, 0, "L".into()), 0, "{}", a.issues());
+    assert_eq!(a.set_line_with_trains(id, &[sa], 6, 4, 2, 0, 0, "L".into()), 0, "{}", a.issues());
     assert_eq!(a.add_stop(id, sb), 0, "{}", a.issues());
     assert_eq!(a.add_stop(id, sc), 0, "{}", a.issues());
     assert_eq!(a.w.net.line_stops(id), &[sa, sb, sc], "after clicking A, B, C");

@@ -55,10 +55,8 @@ PIPELINE_READS = {
     "realauto.py": ("report",),
     "border_fit.py": ("--dry",),   # her 12-17 yes
     "hotel_rooms.py": ("--dry",),
-    "market_pull.py": ("--dry",),
-    "market_tourism.py": ("--dry",),
     "zone_successors.py": ("--dry",),
-    "longtrip_fit.py": ("--check", "--fit"),   # her 12-12 yes; --write stays the orchestrator's (T-5960)
+    "longtrip_fit.py": ("--check",),
 }
 # A worker runs any script directly in tools/ and under board/ and checks/ (but the refused names); not tools/ subfolders,
 # whose country scripts download into data/raw with curl, outside the write guard, except NEW_ZONES_MAP.
@@ -85,7 +83,7 @@ BENCH_DENY = r'(.*[ "])?node .*(%s).*( --(baseline|published|shots)\b|\.\.).*' %
 # the benchmarks and the save converter write the shared ledgers, baselines and saves.
 REFUSED_SCRIPTS = ("tasks.py", "handoff.py", "reports.py", "asks.py", "tell.py", "agent_tokens.py",
                    "run_history.py", "gemini_agent.py", "gemini_audit.py", "claude_agent.py", "claude_audit.py",
-                   "codex_agent.py", "codex_audit.py", "claude_play.py", "chain.py", "rebuildq.py", "inbox.py", "watch.py", "scratch_sweep.py", "deploy.py", "r2_purge.py",
+                   "codex_agent.py", "codex_audit.py", "chain.py", "rebuildq.py", "inbox.py", "watch.py", "scratch_sweep.py", "deploy.py", "r2_purge.py",
                    "restart_serve.py", "serve.py", "brief.py", "verdict.py", "packzip.py", "keep_assets.py",
                    "snap_wasm.py", "setbuilt.py", "restore.py", "export.py", "builder.py", "close_check.py",
                    *BENCHES, "convert_legacy_saves.mjs")
@@ -589,7 +587,7 @@ def prompt_lines(tree=None):
     out = [
         f"{py} trainworld/tools/agent_cargo.py test | wasm | check | figures"
         + "   (filtered run: test <name> [--ignored] [--nocapture] [--save <path>] [--secs N], never a bare --)"
-        + "   (never raw cargo; test checks its suites first, then runs the tests of the modules you changed (the landing runs them all); "
+        + "   (never raw cargo; test runs the tests of the modules you changed (the landing runs them all); "
         + "wasm only when app/ or game checks need it)",
         f"{py} trainworld/tools/agent_cargo.py cargo " + " | ".join(agent_cargo.WORKER_VERBS)
         + " ...   (compile only: test needs --no-run before --; no --release, other --profile or --target-dir)",

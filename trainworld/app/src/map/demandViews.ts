@@ -13,9 +13,8 @@
 import { computed, effect } from "@preact/signals";
 import type { Map as MlMap } from "maplibre-gl";
 import { clock } from "../game/clock";
-import { demandUpdating, type DemandView } from "../game/demand";
-import { gameDays, gameDemandView } from "./gameDemand";
-import { gameReady } from "../game/loading";
+import { demandByDay, demandUpdating, demandView, type DemandView } from "../game/demand";
+import { gameLoadArmed, gameReady } from "../game/loading";
 import { periodAt } from "../game/periods";
 import type { Selection } from "../game/types";
 import { display, purposeFilter, selection, shownDay, stopEditing } from "../game/ui";
@@ -23,13 +22,14 @@ import { world, worldIsRows } from "../game/world";
 import { startAirportMarks } from "./airportMarks";
 import { startAttractionMarks } from "./attractionMarks";
 import { commuterStats, startCommuterView } from "./commuterView";
-import { buildLayers, FADED_WIDTH, PLAIN_WIDTH, ridersWidths, widthsNow, type RidersWidths } from "./demandLayers";
+import { buildLayers, FADED_WIDTH, PLAIN_WIDTH, ridersWidths, widthDays, widthsNow, type RidersWidths } from "./demandLayers";
 import { timed } from "../game/stepTimes";
 import { hoverAbove, hoverAt, startHover } from "./demandHover";
 import { DemandOverlay } from "./demandOverlay";
 import { startIntercityView } from "./intercityView";
+import { travelOpen } from "./travelState";
+import { startTravelTime } from "./travelTime";
 import type { Overlay } from "./overlay";
-import { placesOn } from "./linePlace";
 import { StationCircles, stationCircles } from "./stationCircles";
 import { TrafficHold } from "./trafficHold";
 import { gameStamp, numberedAt } from "../workers/clockSaves";
@@ -72,27 +72,24 @@ export function startDemandViews(overlay: Overlay, map: MlMap, post: (msg: Traff
   let netSeen: unknown = null;
   let inputs: unknown[] = [];
   const hold = new TrafficHold(({ game, figures, riders }) => post({ kind: "trafficWidths", game, figures, widths: riders.widths, plain: PLAIN_WIDTH, faded: FADED_WIDTH }));
-  /** Every line's last calculated widths in this game, and what they were made from. They change only with final trips, or the
-   * purpose or day shown: an edit leaves them, and they are read onto the stops the lines have now (`widthsOn`). */
+  /** An edit leaves the widths in hand, read onto the stops the lines have now (`widthsOn`). */
   let figures: RidersWidths | null = null, madeFrom: unknown[] = [];
-  let finalDays: (DemandView | null)[] = [];
+  let heldDays: (DemandView | null)[] = [];
   let numbered = numberedAt.peek();
   const heldWidths = (w: NonNullable<typeof world.value>, traffic: boolean): RidersWidths | null => {
-    const days = gameDays.peek();
-    if (numbered !== numberedAt.peek()) {
+    const renumbered = numbered !== numberedAt.peek();
+    heldDays = widthDays(renumbered ? [] : heldDays, demandByDay.peek().map((x) => x.view), gameLoadArmed(), demandUpdating.peek());
+    if (renumbered || !heldDays.length) {
       numbered = numberedAt.peek();
       figures = null;
-      finalDays = madeFrom = [];
+      madeFrom = [];
       hold.forget();
     }
-    // (trips that stopped part way leave an estimate)
-    if (days && gameReady.peek() && !demandUpdating.peek() && days.every((x) => x.view?.final !== false)) finalDays = days.map((x) => x.view);
-    const day = shownDay.peek(), purpose = purposeFilter.peek(), from = [day, purpose, ...finalDays];
-    if (finalDays.length && (from.length !== madeFrom.length || from.some((v, i) => v !== madeFrom[i]))) {
-      figures = timed("layers.riders", () => ridersWidths(w, finalDays, day, purpose, day === madeFrom[0] && purpose === madeFrom[1] ? figures : null));
+    const day = shownDay.peek(), purpose = purposeFilter.peek(), from = [day, purpose, ...heldDays];
+    if (heldDays.length && (from.length !== madeFrom.length || from.some((v, i) => v !== madeFrom[i]))) {
+      figures = timed("layers.riders", () => ridersWidths(w, heldDays, day, purpose, day === madeFrom[0] && purpose === madeFrom[1] ? figures : null));
       madeFrom = from;
     }
-    if (!placesOn) return traffic ? figures : null;
     hold.network(renderer.net?.placeFigures);
     if (!traffic) return null;
     if (figures) hold.want(gameStamp.peek(), figures);
@@ -104,10 +101,10 @@ export function startDemandViews(overlay: Overlay, map: MlMap, post: (msg: Traff
     const d = display.peek();
     // stop editing (T-233) draws plain widths: the demand is out of the way
     const traffic = d.trackColour === "traffic" && !stopEditing.peek();
-    const dv = gameDemandView.peek();
+    const dv = demandView.peek();
     // an edit changes the network and then the world: one build for both when nothing else moved
     // a stop click's rows-only world has the network it came after: the layers wait for the full state (T-3159)
-    const rest = [dv, period.peek(), traffic, purposeFilter.peek(), shownDay.peek(), gameDays.peek(), demandUpdating.peek(), gameReady.peek(), gameStamp.peek()];
+    const rest = [dv, period.peek(), traffic, purposeFilter.peek(), shownDay.peek(), demandByDay.peek(), demandUpdating.peek(), gameReady.peek(), gameStamp.peek()];
     const same = n === inputs[0] && worldIsRows.value ? inputs[1] : w;
     if ([n, same, ...rest].every((v, i) => v === inputs[i])) return;
     inputs = [n, w, ...rest];
@@ -134,8 +131,8 @@ export function startDemandViews(overlay: Overlay, map: MlMap, post: (msg: Traff
   };
   effect(() => {
     world.value;
-    gameDemandView.value;
-    gameDays.value;
+    demandView.value;
+    demandByDay.value;
     period.value;
     const d = display.value;
     void d.trackColour;
@@ -151,6 +148,8 @@ export function startDemandViews(overlay: Overlay, map: MlMap, post: (msg: Traff
   startAttractionMarks(map, overlay);
   // ---- longer trips of a selection (T-118) ----
   const intercity = startIntercityView(view, map);
+  startTravelTime(map);
+  effect(() => { view.canvas.hidden = travelOpen.value; });
 
   return {
     networkChanged() {
@@ -158,6 +157,7 @@ export function startDemandViews(overlay: Overlay, map: MlMap, post: (msg: Traff
       circles.invalidate();
     },
     click(px, py, add, under = false) {
+      if (travelOpen.peek()) return undefined;
       if (!under && above(px, py)) return undefined; // the network picks the selected station
       const picked = commuters.click(px, py, add) ?? intercity.click(px, py);
       if (picked !== undefined) return picked;

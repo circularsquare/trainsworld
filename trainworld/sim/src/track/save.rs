@@ -14,13 +14,14 @@ mod encode;
 mod frame;
 mod migrate_runs;
 #[cfg(test)]
-mod tests;
+pub(crate) mod tests;
 
 pub use decode::{decode, decode_at, decode_read};
 pub use encode::{encode, encode_with_auto};
 #[cfg(test)]
 pub(crate) use encode::{encode_at_level, encode_old};
 pub use frame::convert_frame;
+pub use migrate_runs::SavedVia;
 
 #[cfg(test)]
 use decode::decode_read_at;
@@ -35,7 +36,9 @@ use decode::decode_read_at;
 /// them loads with none. An edge's flags `| 32` marked a crossover's diagonal (T-338; never written now, and read as a plain piece limited to
 /// `OLD_CROSSOVER_KMH`, T-3974), `| 64`
 /// high-speed track (T-817); older saves have none; bits 11-12 give one-way single track (T-3094: 0 not set, 1 a to b, 2 b to a, 3 both ways, T-3137), bits 13-14 and 15-16 the joins of its ends a and b (T-3137, `TrackRec::join`, `Join::code`). A trailing `LHS1` block (T-817) lists the
-/// lines running high-speed trains; without it all are ordinary. A trailing `LBS2` block (T-1465;
+/// lines running high-speed trains; a trailing `LTY1` block (T-7929, last) the lines the player picked Metro or Intercity
+/// for (count, then index and code: 1 Metro, 2 Intercity; any other code is a newer build's). Without either a line's pick
+/// is Train. A trailing `LBS2` block (T-1465;
 /// `LBS1`, T-1464, is the same without a kind per point) gives the bus lines their routes; without
 /// it there are none. A trailing `LRT1` block (T-1787) carries the settled rates of the lines with
 /// trains to the bit, and the lines the settle left circling; without it a load settles in full.
@@ -135,8 +138,10 @@ use decode::decode_read_at;
 /// A trailing `LBA1` block (T-6490, after `LBE1`) gives the by-hand bus stops placed at a station (`HandAt::Station`):
 /// count, then per line its index, its count and per stop its place in the line's `LBH1` list and the station's node
 /// index. A trailing `LBY1` block (T-7544, after `LBA1`) gives the bus routes with an end at a station (`BusRoute::ends`):
-/// count, then per line its index and per end the station's node index plus one, 0 for none. Both come before every
-/// block whose reading plans a bus line's stops (`LAF1`, `LBO2`).
+/// count, then per line its index and per end the station's node index plus one, 0 for none. A trailing `LBW1` block
+/// (T-8198, after `LBY1`) gives the by-hand bus stops that serve one direction (`HandStop::way`): count, then per line its
+/// index, its count and per stop its place in the line's `LBH1` list and the heading as f32 bits. All three come before
+/// every block whose reading plans a bus line's stops (`LAF1`, `LBO2`).
 /// A trailing `LBK1` block (T-4080, level 40, after `LBY1`) gives the kept bus stops (`bus::keep`): count, then per
 /// kept stop with a name or a connection that holds its place (mm, from the last one's), its name and those connections
 /// (count, then per connection 0 and a node index for a station, 1 and a kept stop's index here for a kept stop);
@@ -261,7 +266,10 @@ const MAGIC_TWT7: &[u8; 4] = b"TWT7";
 /// promotes to the track's player-set way.
 /// Level 16 (T-6611): bit 10 of a piece's flags records that it was laid as a crossover.
 /// Level 17 (T-7128): single-track ends laid as a branch set bits `BRANCH_BIT` and `BRANCH_BIT + 1` of their track's joins.
-pub const BODY_LEVEL: u32 = BRANCH_BODY_LEVEL as u32;
+/// Level 18 (T-7959): a piece's corners have no levels, and after them come its ramps (`EdgeData::ramps`): a count, then per
+/// ramp where it starts and its length in 0.1 mm and the level it reaches; the planned pieces of `LMP1` the same. Below it a
+/// load places the ramps from the corners' levels, once (`decide_ramps`).
+pub const BODY_LEVEL: u32 = KIND_BODY_LEVEL;
 /// T-4754: the first body level whose levels are in fifths. Its own number, so a landing at a body level another change
 /// took renumbers this one line (`BODY_LEVEL` follows).
 const FIFTHS_BODY: u32 = 10;
@@ -301,6 +309,10 @@ const _: () = assert!(BODY_LEVEL as u64 >= XO_BODY_LEVEL);
 const BRANCH_BODY_LEVEL: u64 = 17;
 const BRANCH_BIT: u32 = OPEN_BIT + 2;
 const _: () = assert!(BODY_LEVEL as u64 >= BRANCH_BODY_LEVEL);
+/// The body level from which a piece's ramps are stored where they lie (T-7959).
+const RAMPS_BODY_LEVEL: u32 = 18;
+const KIND_BODY_LEVEL: u32 = 19;
+const _: () = assert!(BODY_LEVEL >= RAMPS_BODY_LEVEL);
 
 /// T-3953: the network bytes are in the model from before the track rework (TWT4, TWT5, TWT6), which a load converts.
 pub fn is_old_model(bytes: &[u8]) -> bool {
@@ -343,7 +355,7 @@ const fn after(before: fn(&mut blocks::DecodeCtx), block: Block) -> Block {
 
 /// T-1826: the trailing blocks this build reads, in the order they are written. A block it does not
 /// know stops the decoder, which then reports the bytes left over (`decode_read`).
-pub const BLOCKS: [Block; 77] = [
+pub const BLOCKS: [Block; 81] = [
     rw(b"LUI1", blocks::early::write_lui1, blocks::early::read_lui1),
     rw(b"LNK1", blocks::early::write_lnk1, blocks::early::read_lnk1),
     rw(b"LAU1", blocks::early::write_lau1, blocks::early::read_lau1),
@@ -388,6 +400,7 @@ pub const BLOCKS: [Block; 77] = [
     rw(b"LBE1", blocks::mid::write_lbe1, blocks::mid::read_lbe1),
     rw(b"LBA1", blocks::mid::write_lba1, blocks::mid::read_lba1),
     rw(b"LBY1", blocks::mid::write_lby1, blocks::mid::read_lby1),
+    rw(b"LBW1", blocks::mid::write_lbw1, blocks::mid::read_lbw1),
     rw(b"LBK1", blocks::mid::write_lbk1, blocks::mid::read_lbk1),
     rw(b"LAP1", blocks::mid::write_lap1, blocks::mid::read_lap1),
     rw(b"LAF1", blocks::mid::write_laf1, blocks::mid::read_laf1),
@@ -415,12 +428,15 @@ pub const BLOCKS: [Block; 77] = [
     after(blocks::late::default_circles, rw(b"LBL1", blocks::late::write_lbl1, blocks::late::read_lbl1)),
     rw(b"LKU1", blocks::late::write_lku1, blocks::late::read_lku1),
     rw(b"LXD1", blocks::late::write_lxd1, blocks::late::read_lxd1),
-    after(blocks::late::share_run_ends, ro(b"LLT1", blocks::late::read_llt1)),
+    after(blocks::late::place_runs, ro(b"LLT1", blocks::late::read_llt1)),
     rw(b"LLG1", blocks::late::write_llg1, blocks::late::read_llg1),
     rw(b"LPN1", blocks::late::write_lpn1, blocks::late::read_lpn1),
     rw(b"LEK1", blocks::late::write_lek1, blocks::late::read_lek1),
     rw(b"LES1", blocks::late::write_les1, blocks::late::read_les1),
-    ro(b"LWT1", blocks::late::read_lwt1),
+    rw(b"LOT1", blocks::late::write_lot1, blocks::late::read_lot1),
+    rw(b"LWT1", blocks::late::write_lwt1, blocks::late::read_lwt1),
+    rw(b"LTY1", blocks::early::write_lty1, blocks::early::read_lty1),
+    after(blocks::mid::assign_marks, rw(b"LNB1", blocks::mid::write_lnb1, blocks::mid::read_lnb1)),
 ];
 /// T-1826: the save level this build writes into the game header (`level`) and reads up to. Raised
 /// with every new block, every new field inside a header field (a new top-level header field is seen
@@ -490,9 +506,10 @@ const _: () = assert!(LEVEL >= MET_PAIRS_LEVEL);
 /// lines that take a passing stretch's side track without stopping there again once on load (no new bytes).
 pub const THROUGH_TRACK_LEVEL: u32 = 104;
 const _: () = assert!(LEVEL >= THROUGH_TRACK_LEVEL);
-/// T-7202: first level whose `LEK1` rows include headway lines as well as count lines; saves below it
-/// search every line's whole-gap end stands once on load (`Network::end_k_old`, no new bytes).
-pub const END_GAPS_LEVEL: u32 = 108;
+/// First level whose `LEK1` rows hold headway lines as well as count lines, each counted without the stored wait itself
+/// and on every train's own timetable, count lines at most `timing::TRAINS_PER_END_GAP`'s share; saves below it search
+/// every line's whole-gap end stands once on load (`Network::end_k_old`, no new bytes).
+pub const END_GAPS_LEVEL: u32 = 139;
 const _: () = assert!(LEVEL >= END_GAPS_LEVEL);
 /// Older Manual plain bus stops predate BRT station snapping.
 pub const BUS_STATIONS_LEVEL: u32 = 109;
@@ -505,9 +522,8 @@ const _: () = assert!(LEVEL >= HAND_STATIONS_LEVEL);
 /// (`bus::store_end_stations`).
 pub const END_STATIONS_LEVEL: u32 = 114;
 const _: () = assert!(LEVEL >= END_STATIONS_LEVEL);
-/// First level where unpicked stops moved onto passing tracks built after their lines; saves below it move them once on
-/// load (`move_off_through_tracks`, no new bytes).
-pub const LOCALS_OUT_LEVEL: u32 = 110;
+/// Older saves sort unpicked stops at built passing stations once on load.
+pub const LOCALS_OUT_LEVEL: u32 = 135;
 const _: () = assert!(LEVEL >= LOCALS_OUT_LEVEL);
 /// First level whose lines hold no detour an older load's repairs stored; a save below it, but from after 0.4, has its
 /// lines with one routed again once on load (`relay_detours`, no new bytes).
@@ -517,6 +533,21 @@ const _: () = assert!(LEVEL >= DETOURS_LEVEL);
 /// load (`Network::join_cut_singles`, no new bytes).
 pub const CUT_JOINED_LEVEL: u32 = 117;
 const _: () = assert!(LEVEL >= CUT_JOINED_LEVEL);
+/// Older lines may have a stop on just one run without its LRS1 one-way mark.
+pub const ONE_WAY_MARKS_LEVEL: u32 = 129;
+const _: () = assert!(LEVEL >= ONE_WAY_MARKS_LEVEL);
+/// First level whose `LRS1` lists hold the platforms trains turn back on at a line's end; in saves below it one is an end
+/// open to any platform, and their ends are given the platforms their trains used once on load (`light_old_ends`).
+pub const LIT_LEVEL: u32 = 131;
+const _: () = assert!(LEVEL >= LIT_LEVEL);
+/// First level whose lines all keep the rule for running against a track's way (`Network::ways_along`); in saves below it a
+/// line whose stored way breaks it takes another once on load (`route_broken_lines`).
+pub const ONE_CROSSOVER_LEVEL: u32 = 133;
+const _: () = assert!(LEVEL >= ONE_CROSSOVER_LEVEL);
+/// First level whose `LTY1` names every type of train a line runs; saves below it name the types a player picks, and the
+/// others are found on load (`give_types`).
+pub const LINE_MODES_LEVEL: u32 = 138;
+const _: () = assert!(LEVEL >= LINE_MODES_LEVEL);
 /// First save level that distinguishes new unfaced stations from legacy stations.
 pub const LEGACY_LEVEL: u32 = 93;
 /// Historical boundary for saves written with station pushes separate from ramps. Loading keeps both as saved.
@@ -570,7 +601,7 @@ enum OutPlace {
 
 /// Line `l`'s stop blocks from an older save not yet loaded (`load_table`, for `convert_frame`); empty once loaded.
 fn saved_stops(net: &Network, l: u32) -> &SavedStops {
-    static NONE: SavedStops = SavedStops { ones: Vec::new(), picks: Vec::new(), plats: Vec::new() };
+    static NONE: SavedStops = SavedStops { ones: Vec::new(), picks: Vec::new(), plats: Vec::new(), back: None };
     net.load_table.lines.get(l as usize).unwrap_or(&NONE)
 }
 
@@ -801,7 +832,7 @@ fn tracks_in(read: &[(u8, Option<u8>)], right_hand: bool, unknown: &mut usize) -
             if way == 0 || partner.is_some_and(|p| p as usize >= n) {
                 *unknown += 1;
             }
-            TrackRec { key: s as u8, way, partner: partner.filter(|&p| (p as usize) < n), join: [Join::Auto; 2], end: [0; 2], planned: false, held: false, set: false, off: None }
+            TrackRec { key: s as u8, way, partner: partner.filter(|&p| (p as usize) < n), join: [Join::Auto; 2], end: [0; 2], planned: false, held: false, set: false, ordinary: false, off: None }
         })
         .collect();
     let mut t = Tracks::from_recs(recs.clone());

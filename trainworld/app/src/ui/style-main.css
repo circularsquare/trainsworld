@@ -1,6 +1,8 @@
 /* trainworld UI, part 3 of 4: top bar, map, tools. */
 /* ---------- main: top bar, map, tools ---------- */
 
+html { touch-action: pan-x pan-y; }
+
 #main { position: relative; flex: 1; min-width: 0; display: flex; flex-direction: column;
         container-type: inline-size; container-name: map-column; }
 #topbar {
@@ -17,10 +19,10 @@
    and the speed buttons. The clock and speed buttons have fixed widths and the bar takes the rest. The
    name takes what it needs up to a cap, on two lines at most with an ellipsis (its whole name on
    hover). The split is one row (bar, then the train share), centred in the bar (T-349). */
-.city { flex: none; width: max-content; max-width: 140px; white-space: normal; overflow: hidden; overflow-wrap: anywhere;
+.city { min-width: 0; max-width: 140px; white-space: normal; overflow: hidden; overflow-wrap: anywhere;
   display: -webkit-box; -webkit-box-orient: vertical; -webkit-line-clamp: 2; line-clamp: 2; }
-.split { flex: 1; min-width: 0; display: flex; align-items: center; font-variant-numeric: tabular-nums; }
-.split-row { flex: 1; min-width: 0; display: flex; align-items: center; gap: 10px; height: 24px; }
+.split { flex: 1; min-width: min-content; display: flex; align-items: center; font-variant-numeric: tabular-nums; }
+.split-row { flex: 1; display: flex; align-items: center; gap: 10px; height: 24px; }
 .split-row.updating .bar, .split-row.updating .pct { opacity: 0.6; }
 .bar-box { flex: 1; min-width: 60px; position: relative; display: block; height: 10px; }
 .pct { display: inline-block; width: 5ch; text-align: left; }
@@ -53,16 +55,19 @@
   font-size: 12px; font-weight: 400; line-height: 14px; color: var(--muted); }
 .map-top-row { display: flex; flex-wrap: wrap; align-items: center; gap: 6px 8px; }
 .slider.diagram-width { margin: 0; width: 84px; }
-/* T-3409: the diagram's cities, a list under their button */
-.diagram-cities { position: relative; display: flex; }
-.diagram-cities-list { position: absolute; left: 0; top: 100%; z-index: 5; min-width: 180px; max-height: calc(.6 * var(--win-h)); overflow-y: auto; list-style: none; margin: 4px 0 0; padding: 4px 0; border: 1px solid var(--rule); background: var(--bg); font-size: 12px; }
-.diagram-cities-list li { display: flex; align-items: center; min-height: 24px; padding: 0 8px; white-space: nowrap; }
+/* T-3409: the diagram's lists under their buttons: its cities, the picture's formats */
+.diagram-drop { position: relative; display: flex; }
+.diagram-drop-list { position: absolute; left: 0; top: 100%; z-index: 5; min-width: 180px; max-height: calc(.6 * var(--win-h)); overflow-y: auto; list-style: none; margin: 4px 0 0; padding: 4px 0; border: 1px solid var(--rule); background: var(--bg); font-size: 12px; }
+.diagram-drop-list li { display: flex; align-items: center; min-height: 24px; padding: 0 8px; white-space: nowrap; }
+.diagram-drop-list.diagram-formats { min-width: 0; }
+.diagram-drop-list.diagram-formats li { padding: 0; }
+.diagram-formats .btn { flex: 1; border: 0; }
 /* T-3826: a region's row (chevron, box, name) and its cities indented under its box */
-.diagram-cities-list li.realm { gap: 2px; padding-left: 2px; }
-.diagram-cities-list .chevron { flex: none; }
-.diagram-cities-list .chevron svg { width: 12px; height: 12px; }
-.diagram-cities-list .chevron.open svg { transform: rotate(90deg); }
-.diagram-cities-list li.in-realm { padding-left: 46px; }
+.diagram-drop-list li.realm { gap: 2px; padding-left: 2px; }
+.diagram-drop-list .chevron { flex: none; }
+.diagram-drop-list .chevron svg { width: 12px; height: 12px; }
+.diagram-drop-list .chevron.open svg { transform: rotate(90deg); }
+.diagram-drop-list li.in-realm { padding-left: 46px; }
 /* T-3825: the thin divider between the mode buttons and the cities button, shorter than the buttons */
 .diagram-rule { flex: none; width: 1px; height: 16px; margin: 0 2px; background: var(--rule); }
 .demand-busy { display: block; min-width: 0; overflow: hidden; text-overflow: ellipsis; }
@@ -127,6 +132,7 @@ button.status-tag:hover { background: var(--shade); color: var(--text); }
   background: var(--tint); display: flex; flex-wrap: wrap; align-items: center; gap: 4px 8px; font-size: 12px; }
 .save-notice span { flex: 1 1 200px; min-width: 0; }
 .save-notice button { flex: none; }
+.save-notice .icon { margin-inline-start: auto; }
 
 #map { position: relative; flex: 1; min-height: 0; background: var(--map-land); }
 /* T-231: the demand buttons and, under them, the demand stopped alert */
@@ -135,6 +141,14 @@ button.status-tag:hover { background: var(--shade); color: var(--text); }
 .map-top-left > * { pointer-events: auto; }
 /* T-1868: the top row leaves the day and night picture's corner free */
 .map-top-row { max-width: calc(100cqw / var(--ui, 1) - var(--sky-w) - 30px); }
+.map-find:has(.map-search:not(.closed)) ~ .map-pencil { display: none; }
+.draw-swatch { display: inline-block; width: 13px; height: 13px; margin-inline-end: 5px; border: 1px solid var(--rule); }
+.tool-bar.draw-bar { flex-direction: column; align-items: center; }
+.draw-bar .cpick { width: 240px; max-height: 45vh; overflow-y: auto; }
+@media (max-width: 600px) and (min-height: 560px) {
+  .tool-bar.draw-bar { flex-direction: column-reverse; }
+  .tool-bar.draw-bar .tb-row { display: flex; justify-content: center; gap: 4px; }
+}
 .map-find { display: flex; align-items: center; gap: 6px; max-width: 100%; }
 .demand-selector { display: flex; flex-wrap: wrap; max-width: 100%; }
 /* T-5512: single top-centre stack for tool bars, selection bar, and error notices so they never overlap */
@@ -185,16 +199,18 @@ body:has(.guide.open) .install-banner { display: none; }
 .demand-selector button.hint-cell:hover { background: var(--shade); }
 /* T-158: one trip purpose on the map; a swatch in its purpose colour while one is chosen */
 .purpose-filter { display: flex; align-items: center; gap: 5px; height: 28px; margin-left: 6px;
-  padding: 0 0 0 6px; border: 1px solid var(--rule); background: var(--bg); font-size: 12px; }
+  padding: 0 0 0 6px; font-size: 12px; }
 .slider .purpose-filter { margin-left: 0; }
 .purpose-filter.on { border-color: var(--accent); background: var(--tint); }
-.purpose-filter select { height: 100%; padding: 0 4px 0 0; border: 0; background: transparent; cursor: pointer; outline: none; }
+.purpose-filter select { height: 100%; padding: 0 4px 0 0; border: 0; background: transparent; outline: none; }
 /* T-169: the browser's keyboard ring, round the whole control (swatch included); none after a click */
 .purpose-filter:not(.mouse):has(select:focus-visible) { outline: auto 1px; outline: -webkit-focus-ring-color auto 1px; }
 /* T-149, T-172: shown only when the game cannot go on; it covers everything, the start menu too (T-7628), until a choice. */
 .loading-screen { position: fixed; inset: 0; z-index: 101; display: grid; place-items: center; padding: 16px;
   background: color-mix(in srgb, var(--bg) 72%, transparent); }
 .loading-box { background: var(--bg); border: 1px solid var(--rule); padding: 14px 18px; max-width: 420px; cursor: default; }
+.opening .loading-screen { position: static; display: block; background: var(--bg); }
+.opening .loading-box { margin: auto; border: none; color: var(--text); }
 .loading-box p + p { margin-top: 2px; }
 .loading-box.failed { width: 400px; max-width: 100%; padding: 18px 22px 16px; text-align: center; }
 .loading-box.failed .big { text-wrap: balance; line-height: 1.35; }
@@ -202,36 +218,28 @@ body:has(.guide.open) .install-banner { display: none; }
 .loading-box.failed .loading-actions { justify-content: center; flex-wrap: wrap; margin-top: 16px; }
 .loading-box .load-why { margin-top: 6px; overflow-wrap: anywhere; user-select: text; }
 .loading-actions { display: flex; gap: 8px; margin-top: 12px; }
-/* T-180: while a loaded game's clock waits for demand, a card in the middle of the map. The map
-   under it keeps every pointer event. */
-.loading-card-wrap { position: absolute; left: 0; right: 0; top: var(--bar-h); bottom: 0; z-index: 6;
-  display: grid; place-items: center; padding: 16px; pointer-events: none; }
 .loading-card-wrap.dragged { z-index: 40; }
-/* T-4346: the box a drag places, in window px (it is not zoomed). It holds the card's width and the card fills it: a
-   percentage on the card would be of this box's own shrink-to-fit width (T-4440). */
-.loading-card-pos { pointer-events: none; min-width: min(calc(260px * var(--ui, 1)), 100%); max-width: 100%; }
-.loading-card { position: relative; background: var(--bg); border: 1px solid var(--rule); padding: 14px 20px; text-align: center; }
 .loading-card.movable { pointer-events: auto; cursor: grab; user-select: none; touch-action: none; }
 .loading-card.dragging { cursor: grabbing; }
 .btn.icon.loading-card-close { position: absolute; top: 6px; right: 6px; width: 22px; min-width: 22px; height: 22px;
   border-color: transparent; background: none; }
 .btn.icon.loading-card-close:hover { background: var(--shade); }
 .loading-card-close svg { width: 12px; height: 12px; }
-/* T-1479: the share done at the bar's left end, the time left at its right */
-.loading-card .load-left { display: flex; justify-content: space-between; gap: 12px; margin-top: 0; }
-/* T-677: the start menu, over the bare map until the player picks a game; the game's own chrome
-   waits under it */
-.start-menu { position: fixed; inset: 0; z-index: 100; display: grid; place-items: center; padding: 16px;
-  padding-bottom: calc(16px + var(--foot-h, 0px)); box-sizing: border-box;
+/* Keep the logo and wrapped footer at their natural heights. Once the sheet has only a few
+   rows left, scroll the menu too so the footer stays below the sheet. */
+.start-menu { position: fixed; inset: 0; z-index: 100; display: grid; grid-template-columns: minmax(0, 1fr);
+  grid-template-rows: auto minmax(12em, 1fr) auto; place-items: start center; row-gap: 12px;
+  padding: var(--start-top) 16px 0; overflow-y: auto; scrollbar-gutter: stable both-edges;
   background: color-mix(in srgb, var(--bg) 45%, transparent); }
+/* with saved games the logo moves up from where it stood while the page loaded (index.html --start-top), giving
+   their list room */
+.start-menu.has-saves { padding-top: 16px; animation: start-rise .3s ease-out !important; }
+@keyframes start-rise { from { padding-top: var(--start-top); } }
 .start-box { background: var(--bg); border: 1px solid var(--rule); padding: 18px 20px 20px; min-width: min(240px, 100%);
-  max-height: calc(var(--win-h) - (32px + var(--foot-h, 0px)) / var(--ui, 1)); overflow-y: auto; display: flex; flex-direction: column; gap: 10px; zoom: var(--ui, 1); }
-/* T-1567: the logo over the box, sized by StartLogo.tsx (`?logo=0`: none) */
-.start-menu.with-logo { display: flex; flex-direction: column; align-items: center; justify-content: center; gap: 12px; box-sizing: border-box; }
-.with-logo .start-box { min-height: 0; flex: 0 1 auto; box-sizing: border-box; max-width: 100%; }
-.start-logo { display: block; flex: none; pointer-events: none; max-width: 100%; }
+  max-height: 100%; overflow-y: auto; max-width: 100%; display: flex; flex-direction: column; gap: 10px; zoom: var(--ui, 1); }
+.start-logo { display: block; pointer-events: none; max-width: 100%; }
 /* Put the banners first from the right so the footer wraps below them when space runs out. */
-.start-bottom { position: fixed; left: 0; right: 0; bottom: 0; display: flex; flex-flow: row-reverse wrap; align-items: flex-end; gap: 6px;
+.start-bottom { justify-self: stretch; margin-inline: -16px; display: flex; flex-flow: row-reverse wrap; align-items: flex-end; gap: 6px;
   padding: 0 max(12px, env(safe-area-inset-right)) max(4px, env(safe-area-inset-bottom)) max(12px, env(safe-area-inset-left));
   pointer-events: none; }
 .start-updates { display: flex; flex-direction: column; align-items: flex-end; gap: inherit; max-width: 100%; }
@@ -244,7 +252,7 @@ body:has(.guide.open) .install-banner { display: none; }
 .start-link { font: inherit; color: inherit; background: none; border: 0; padding: 0; text-decoration: underline; cursor: pointer; }
 .start-link:hover, .start-link:focus-visible { color: var(--text); }
 .start-foot .purpose-filter select { font-size: 12px; }
-.start-foot .start-gear { margin-left: -10px; justify-content: center; }
+.start-foot-icons { margin-inline-start: -10px; gap: 6px; }
 .start-gear.on { border-color: var(--accent); color: var(--accent); }
 /* the gear's settings, a small panel over the line */
 .start-settings { position: absolute; left: 0; bottom: 100%; margin-bottom: 4px; width: max-content; max-width: calc(var(--win-w) - 24px); box-sizing: border-box;
@@ -322,43 +330,54 @@ section + section > .changelog-head { margin-top: 16px; }
 .changelog-list li.fix { color: color-mix(in srgb, var(--text) 72%, var(--bg)); }
 .changelog-list .nerf { color: var(--bad); }
 .start-saves { list-style: none; padding: 0; margin: 0; display: flex; flex-direction: column; gap: 6px; }
-.start-save { display: flex; gap: 12px; width: 100%; padding: 8px; text-align: left; font: inherit; color: inherit;
+.start-save { display: flex; flex-wrap: wrap; gap: 12px; width: 100%; padding: 8px; text-align: left; font: inherit; color: inherit;
   background: var(--bg); border: 1px solid var(--rule); cursor: pointer; }
 .start-save:enabled:hover, .start-save:focus-visible { border-color: var(--accent); background: var(--tint); }
 .start-save:disabled { cursor: default; }
-/* T-1612: the bin sits on the card's bottom right, where the saves panel's buttons are */
 .start-slot { position: relative; }
-.start-delete { position: absolute; right: 8px; bottom: 8px; }
-/* T-4126: Download beside the bin */
-.start-download { position: absolute; right: 42px; bottom: 8px; }
-/* T-3395: the damaged line is the card's last, beside the buttons */
-.start-save .save-damaged { padding-right: 70px; }
+.start-delete { position: absolute; inset-inline-end: 8px; bottom: 8px; }
+.start-download { position: absolute; inset-inline-end: 42px; bottom: 8px; }
+/* Leave a row below the facts only on cards with actions. */
+.start-save:has(+ .start-download) .save-info { padding-bottom: 34px; }
 .start-saves .pane-foot { justify-content: flex-start; margin-top: 6px; }
-.start-save .save-info { display: flex; flex-direction: column; gap: 2px; flex: 1; min-width: 0; overflow-wrap: anywhere; }
+.start-save .save-info { flex-basis: 10em; overflow-wrap: anywhere; }
 /* T-728: the new game sheet, in the start menu's box or the saves panel */
 .new-game-box { width: min(440px, 100%); }
-/* T-2748: the new game sheet's box keeps its top (NewGame.tsx usePinnedTop sets the padding) */
-.start-menu.pinned { align-items: start; overflow-y: auto; }
-.start-menu.with-logo.pinned { align-items: center; justify-content: flex-start; }
-.new-game { display: flex; flex-direction: column; gap: 12px; }
+.new-game, .new-game-choices { display: flex; flex-direction: column; gap: 12px; }
+.new-game-choices[inert] { opacity: 0.5; }
 .new-game-mode { align-self: flex-start; }
 .new-game-where { display: flex; flex-direction: column; gap: 6px; }
 .new-game-cities { display: flex; flex-wrap: wrap; gap: 6px; }
 .new-game-map { align-self: flex-start; }
-/* T-3225: the sandbox's list of real networks, its label before it */
-.new-game-real { display: flex; align-items: center; gap: 8px; }
-.new-game-real .purpose-filter { margin-left: 0; min-width: 9em; font-size: inherit; }
-.new-game-real select { width: 100%; }
+.btn.text.new-game-real { align-self: flex-start; max-width: 100%; white-space: normal; height: auto; min-height: 28px; }
+.real-networks { --real-available: #65acb4; }
+:root[data-shade="dark"] .real-networks { --real-available: #488d98; }
+.real-picks { display: flex; align-items: flex-start; gap: 5px 14px; margin-bottom: 8px; }
+.real-actions, .real-list { display: flex; flex-wrap: wrap; gap: 5px; }
+.real-actions { flex: none; max-width: 100%; }
+.real-list { flex: 1; overflow-y: auto; min-height: 28px; max-height: 94px; }
+.real-picks .btn { height: 28px; }
+@container (max-width: 680px) {
+  .real-picks { flex-direction: column; }
+  .real-list { flex: none; max-height: 61px; }
+}
+.real-map { position: relative; flex: 1; min-height: 100px; }
+.real-map canvas { position: absolute; inset: 0; height: 100%; }
+.real-map .city-picks { overflow: clip; }
+.real-map .city-pick { pointer-events: none; border: 0; background: transparent; padding: 0; font-family: inherit; }
+.real-map .city-pick[aria-pressed="true"] { z-index: 1; }
+.real-map .city-pick:focus-visible { z-index: 2; }
+.real-map .city-pick:focus-visible span { visibility: visible; background: var(--bg); color: var(--text); }
 /* T-3297: the list after a side switch, each row a click from its place */
 .side-sites { list-style: none; margin: 2px 0 6px; padding: 0; }
 .side-sites .btn.text { width: 100%; justify-content: flex-start; text-align: left; gap: 6px; }
-.new-game-find { width: 100%; min-width: 0; padding: 4px 6px; border: 1px solid var(--rule); background: var(--bg); color: var(--text); font: inherit; }
 .new-game-hits { list-style: none; margin: 0; padding: 0; border: 1px solid var(--rule); }
 .new-game-hits li { display: flex; justify-content: space-between; align-items: baseline; gap: 12px; padding: 3px 8px; cursor: pointer; }
 .new-game-hits li.on, .new-game-hits li:hover { background: var(--tint); }
 /* T-1215: Start bigger and centred, Back to its left */
 .new-game-foot { margin-top: 4px; display: grid; grid-template-columns: 1fr auto 1fr; }
-.new-game-foot > :not(.new-game-start) { grid-column: 1; grid-row: 1; justify-self: start; }
+.new-game-foot > .new-game-back { grid-column: 1; grid-row: 1; justify-self: start; }
+.new-game-foot > .icon { grid-column: 3; grid-row: 1; justify-self: end; }
 .new-game-start { grid-column: 2; grid-row: 1; height: 36px; padding: 0 28px; font-weight: 700; background: var(--tint); }
 .save-sandbox { margin-left: 6px; padding: 0 5px; border: 1px solid var(--rule); font-weight: 400; color: var(--muted); }
 /* T-988: a game only on the account (cloud) or only in this browser (crossed cloud), after its name */
@@ -366,14 +385,11 @@ section + section > .changelog-head { margin-top: 16px; }
 .save-cloud svg { width: 15px; height: 15px; }
 button.save-add { background: none; border: 0; padding: 0; font: inherit; cursor: pointer; }
 button.save-add:hover { color: var(--text); }
-.cash.sandbox { color: var(--muted); }
+#topbar .cash.sandbox { width: max-content; min-width: 0; color: var(--muted); }
 .game-mode { display: flex; align-items: center; justify-content: space-between; gap: 8px; }
 /* T-927: the dock and top bar take no room either, so the world map fills the page behind the menu */
 .choosing #dock-root, .choosing #topbar-root, .choosing #tools-root { display: none; }
 .choosing .map-top-left, .choosing .map-sky, .choosing .blueprint-bar, .choosing .tool-bar, .choosing .tool-chip, .choosing .mode-aura, .choosing .maplibregl-ctrl-bottom-right { visibility: hidden; }
-/* T-243: the load's progress as a filling bar (its percentage on hover); the fill jumps, no transition */
-.load-bar { display: block; height: 8px; margin: 8px 0 6px; border: 1px solid var(--rule); background: var(--bg); pointer-events: auto; }
-.load-fill { display: block; height: 100%; background: var(--accent); }
 .load-bar.thin { flex: 0 0 64px; height: 6px; margin: 0; }
 /* T-343: a bar over each zone still loading (map/zoneLoading.ts), centred on its point */
 .zone-loads { position: absolute; inset: 0; z-index: 3; pointer-events: none; overflow: hidden; }
@@ -416,10 +432,10 @@ button.save-add:hover { color: var(--text); }
 /* T-2282: with the track options on the map, the blueprint follows the tools and takes the rest of the pane */
 .build-options { flex: none; padding: 10px 14px 12px; }
 .blueprint-controls { flex: none; padding: 8px 14px; border-top: 1px solid var(--rule); }
-.blueprint-panel { margin-top: 14px; }
-.blueprint-head { display: flex; justify-content: space-between; align-items: center; gap: 8px; margin-bottom: 6px; }
+.blueprint-head { display: flex; justify-content: space-between; align-items: center; gap: 4px 8px; margin-bottom: 6px; }
 .construct-total.bad { color: var(--bad); }
-.blueprint-head .bp-total { display: inline-flex; align-items: baseline; gap: 6px; }
+.blueprint-head .bp-total { display: inline-flex; flex-wrap: wrap; align-items: baseline; gap: 0 6px; min-width: 0; }
+.blueprint-head .bp-total:empty { display: none; }
 .bp-total .off-cost { user-select: none; }
 .blueprint-breakdown summary { cursor: pointer; font-size: 12px; color: var(--muted); margin-top: 8px; }
 .blueprint-category { margin-top: 8px; }
@@ -456,7 +472,6 @@ button.save-add:hover { color: var(--text); }
 .blueprint-bar { align-items: center; --bar-gap-x: 8px; }
 .blueprint-bar .bp-row { display: flex; flex-wrap: wrap; align-items: center; justify-content: center; gap: var(--bar-gap-y) var(--bar-gap-x); }
 .blueprint-bar .bp-row.bp-actions { flex-wrap: nowrap; }
-.blueprint-bar .bp-type .btn.icon svg { width: 19px; height: 19px; }
 .blueprint-bar .count { min-width: 58px; }
 /* T-3956: the track picture, one stroke per track, a click on one picks it */
 .blueprint-bar .track-picture { display: inline-flex; align-items: center; }
@@ -491,6 +506,8 @@ button.save-add:hover { color: var(--text); }
 .track-picture:has(.tp-controls:last-child .tp-remove:hover) .tp-track:last-child { opacity: 0.25; }
 .blueprint-bar .btn.lv { min-width: 27px; }
 .blueprint-bar .bp-limit { display: inline-flex; align-items: center; gap: 6px; }
+.blueprint-bar .bp-whole { display: flex; flex-wrap: wrap; align-items: center; justify-content: center; gap: var(--bar-gap-y) var(--bar-gap-x); margin: 0; padding: 0; border: 0; min-width: 0; opacity: 0.35; }
+.blueprint-bar .bp-whole * { pointer-events: none; }
 /* the bar's buttons are 28 px: the stepper as tall, so their edges line up */
 .blueprint-bar .bp-limit .stepper .btn { height: 28px; width: 28px; min-width: 28px; }
 .blueprint-bar .bp-limit .stepper .v { height: 28px; }
@@ -524,7 +541,7 @@ button.save-add:hover { color: var(--text); }
 .tool-bar .group .btn:not(.lv):not(.icon) { padding-top: 2px; }
 /* T-5033: a control that does not apply to what the station tool is over stays in place, greyed */
 .tool-bar .dim, .tool-bar .stepper.dim .v { color: var(--rule); }
-.tool-bar .btn.icon svg { width: 19px; height: 19px; }
+.tool-bar :where(.btn.icon) svg { width: 19px; height: 19px; }
 .tool-bar .tb-narrow, .tool-bar-pop { display: none; }
 .tool-chip { position: relative; z-index: 7; padding: 2px 8px; background: var(--bg); border: 1px solid var(--rule); color: var(--muted); white-space: nowrap; }
 /* T-4330: the Select tool's modes, her icons: track in the blueprint blue (game/shadeTable.ts markBlueprint), track in grey, the purple bubble */
@@ -550,33 +567,30 @@ button.save-add:hover { color: var(--text); }
 .btn.lv:hover, .mode-toggles .btn:hover { background: color-mix(in srgb, var(--lc) 48%, var(--bg)); }
 :is(.btn.lv, .mode-toggles .btn).on { background: var(--lc); color: var(--lk); border-color: var(--net-ink); box-shadow: inset 0 0 0 1px var(--net-ink); }
 :root[data-shade="dark"] :is(.btn.lv, .mode-toggles .btn).on { border-color: var(--text); box-shadow: inset 0 0 0 1px var(--text); }
-/* the four tools, two by two (T-1128), and the mode row with the mode gear at its end (T-4480) */
+/* the four tools, two by two (T-1128), and the mode row */
 .tool-pick { display: grid; grid-template-columns: 1fr 1fr; }
 .group.tool-pick > .btn:nth-child(n+3) { margin-top: -1px; }
 .group.tool-pick > .btn:nth-child(odd) { margin-left: 0; }
 .tool-modes { grid-column: 1 / -1; display: flex; align-items: center; position: relative; margin-top: -1px; }
 .tool-modes > .btn { flex: 1 1 0; min-width: 0; }
-.tool-modes > .btn + .btn, .tool-modes > .btn + .modes-gear { margin-left: -1px; }
-.modes-gear { display: inline-flex; flex: none; }
-.tool-modes > .modes-gear:first-child { margin-left: auto; }
+.tool-modes > .btn + .btn { margin-left: -1px; }
 .tool-modes > .btn svg { color: var(--icon); }
 #tool-notes .bus-acts { display: flex; gap: 4px; }
 .pane .price { margin-top: 4px; }
 #tool-notes { max-width: 640px; padding: 6px 10px; background: var(--bg); width: max-content; border: 1px solid var(--rule); }
+#tool-notes p { white-space: pre-line; }
 #tool-notes p + p { margin-top: 4px; }
-.reach-scale { position: relative; min-width: 180px; margin-top: 6px; padding-bottom: 13px; font-size: 10px; line-height: 12px; }
-.reach-scale i { display: block; height: 8px; border: 1px solid var(--rule); }
+.map-scale { position: relative; min-width: 280px; margin-top: 6px; padding-bottom: 13px; font-size: 10px; line-height: 12px; }
+.map-scale i { display: block; height: 8px; border: 1px solid var(--rule); }
 /* the marker is an SVG shape because its edges blend at a fractional place; a box's round to whole pixels, so its width flips */
-.reach-scale svg { position: absolute; top: -1px; left: 0; width: 100%; height: 10px; overflow: visible; pointer-events: none; }
-.reach-scale rect { transform: translateX(-1px); fill: #000; stroke: none; }
-:root[data-shade="dark"] .reach-scale rect { fill: #fff; }
-.reach-scale span { position: absolute; bottom: 0; translate: -50%; white-space: nowrap; }
-.reach-scale span:first-of-type { translate: none; }
-.reach-scale span:last-of-type { translate: -100%; }
+.map-scale svg { position: absolute; top: -1px; left: 0; width: 100%; height: 10px; overflow: visible; pointer-events: none; }
+.map-scale rect { transform: translateX(-1px); fill: #000; stroke: #fff; stroke-width: 2px; paint-order: stroke; }
+.map-scale span { position: absolute; bottom: 0; translate: -50%; white-space: nowrap; }
+.map-scale span.start { translate: none; }
+.map-scale span.end { translate: -100%; }
 .tool-pick > .btn, .tool-modes > .btn { padding: 0 6px; gap: 4px; }
 /* T-1802: the construct icons a tad bigger than the 14 px text-button glyph and the 16 px icon-button one */
 .tool-pick > .btn svg, .tool-modes > .btn svg { width: 17px; height: 17px; }
-.btn.icon.new-bus svg, .btn.icon.new-ferry svg { width: 19px; height: 19px; }
 .tool-pick .key { margin-left: 2px; }
 #tool-notes .bad, .tool-tag.bad, .tool-tag .bad { color: var(--bad); }
 
@@ -594,7 +608,9 @@ button.save-add:hover { color: var(--text); }
 .pi-label, .tool-tag { font-size: 12px; color: var(--map-ink); background: color-mix(in srgb, var(--map-land) 88%, transparent);
                        padding: 0 4px; border: 1px solid var(--rule); }
 .pi-label.centred { translate: -50% -50%; }
-.tool-tag { max-width: 340px; white-space: normal !important; padding: 3px 6px; }
+.tool-tag { max-width: 340px; white-space: normal !important; overflow-wrap: anywhere; padding: 3px 6px; }
+.ach-points { white-space: nowrap; }
+.ach-points svg { display: inline-block; width: 13px; height: 13px; vertical-align: -2px; color: var(--accent); }
 /* T-1817: a line's bullet in a hover's text */
 .tool-tag .tip-chip { vertical-align: -3px; margin: 0 1px; }
 /* T-1926: a strip of cells in a hover; width 0 with a full minimum keeps it from widening the tag */
@@ -642,6 +658,8 @@ button.save-add:hover { color: var(--text); }
 .ui-tag { position: fixed; left: 0; top: 0; right: auto; bottom: auto; margin: 0; height: auto; overflow: visible; z-index: 1000; pointer-events: none; width: max-content; }
 /* T-3897: the square under the pointer, the point a press drags: larger, with a ring of the land's colour round it */
 .pi-mark.hot { width: 12px; height: 12px; margin: -6px 0 0 -6px; box-shadow: 0 0 0 2px var(--map-land); }
+.pi-mark.travel-point { z-index: 3; pointer-events: none; margin: 0; }
+.pi-mark.travel-point:not(.hot) { border-radius: 50%; }
 .pi-mark.hot, .pi-mark.drag:hover::before { background: var(--handle-hot); }
 /* T-2977: a curve's corner is a diamond, so it never reads as a node's square; the element is the hit area,
    the pseudo-element the diamond (the element's own transform places it) */
@@ -700,8 +718,6 @@ button.save-add:hover { color: var(--text); }
 .stn-label.plan { opacity: 0.6; }
 .stn-label.bus { font-size: calc(10.5px * var(--ui, 1)); opacity: 0.85; }
 html.no-blueprints .stn-label.plan { display: none; }
-.track-modes .group { display: grid; grid-template-columns: 1fr 1fr; }
-.track-modes .btn { white-space: normal; height: auto; min-height: 40px; line-height: 1.35; padding: 4px 6px; }
 .cap-marks { position: absolute; inset: 0; z-index: 1; pointer-events: none; overflow: hidden; }
 .cap-plane, .mark-plane { position: absolute; inset: 0; }
 /* T-1772: a clock dot (map/capacityMarkers.ts draws it, 16 px); station names (z 2) draw over it */
@@ -767,8 +783,7 @@ html.no-blueprints .stn-label.plan { display: none; }
 .cpick-hue .cpick-dot { top: 50%; }
 .cpick-row { display: flex; align-items: center; gap: 8px; }
 .cpick-now { width: 28px; height: 28px; border: 1px solid var(--rule); flex: none; }
-.cpick-hex { width: 88px; min-width: 0; padding: 3px 5px; font-family: ui-monospace, Menlo, Consolas, monospace; font-size: 13px;
-             color: var(--text); background: var(--bg); border: 1px solid var(--rule); border-radius: 0; }
+.cpick-hex { width: 88px; min-width: 0; padding: 3px 5px; font-family: ui-monospace, Menlo, Consolas, monospace; font-size: 13px; }
 .cpick-hex:focus { border-color: var(--accent); outline: 0; }
 .cpick-presets { display: grid; grid-template-columns: repeat(auto-fill, 24px); gap: 4px; }
 .cpick-presets .swatch { width: 24px; height: 24px; }
@@ -800,13 +815,8 @@ html.no-blueprints .stn-label.plan { display: none; }
 .stop-name, .stop-name .name { unicode-bidi: plaintext; }
 .stop-name { cursor: pointer; }
 .stop-name:hover { text-decoration: underline; }
-.blueprint-corners { margin-top: 8px; }
-.blueprint-corners .add-corner { width: 100%; font-size: 12px; }
 .corner { min-width: 0; margin: 6px 0; padding: 6px; border: 1px solid var(--rule); }
 .corner legend { font-size: 12px; padding: 0 4px; }
-.corner-row { display: flex; gap: 6px; align-items: center; }
-.corner-row + .corner-row { margin-top: 6px; }
-.corner-row .grow { flex: 1; min-width: 0; }
 
 /* Station and commuter inspectors' marks. */
 .mk { width: 10px; height: 10px; border-radius: 50%; flex: none; display: inline-block; }
@@ -858,26 +868,20 @@ html.no-blueprints .stn-label.plan { display: none; }
   background: var(--mk-neutral);
   border: var(--ring) solid var(--mk-route-ring); z-index: 2; display: flex; align-items: center; justify-content: center; }
 .plat-btn.reroute { border-color: var(--mk-reroute-ring); opacity: 0.8; }
-.plat-btn.reverse { border: var(--ring) dashed var(--mk-reroute-ring); opacity: 0.85; }
 .plat-btn.discouraged { --mk-base: var(--mk-cut-fill); border-color: var(--mk-cut-ring); opacity: 0.62; }
 .plat-btn.discouraged > .heading-chevron { color: var(--mk-reroute-ring); }
-.plat-btn.via { opacity: 0.7; }
-.plat-btn.discouraged.hot, .plat-btn.via.hot { opacity: 0.92; }
+.plat-btn.discouraged.hot { opacity: 0.92; }
 .plat-btn.cut { --mk-base: var(--mk-cut-fill); border-color: var(--mk-cut-ring); opacity: 0.5; }
 .plat-btn.cut > .heading-chevron { color: var(--mk-cut-ring); }
 .plat-btn.cut.hot { box-shadow: 0 0 0 3px var(--map-casing, #fff), 0 0 0 5px var(--mk-cut-ring); opacity: 0.85; }
 .plat-btn.on, .stop-mark.on.tinted { --mk-base: color-mix(in srgb, var(--lv, #fff) 30%, #fff); background: var(--c); border-color: var(--mk-neutral); }
 .plat-btn.on { box-shadow: 0 0 0 1px var(--net-ink); z-index: 3; }
-.plat-btn.on.auto { border-style: dashed; } /* T-5416: an Auto stop's platform, chosen by the game, not the player */
 .plat-btn.hot { box-shadow: 0 0 0 3px var(--map-casing, #fff), 0 0 0 5px var(--c); z-index: 999; }
 .plat-btn > .heading-chevron { position: absolute; left: 50%; top: 50%; margin: -8px 0 0 -8px; pointer-events: none;
   color: var(--mk-route-ring); }
 /* --chev-unit: screen px per unit of the chevron's drawing (stopMarkers.ts) */
 .plat-btn:not(.numbered) > .heading-chevron path { stroke-width: calc(var(--ring) / var(--chev-unit, 1)); }
 .plat-btn.on > .heading-chevron { color: var(--ct, #fff); }
-.plat-btn.any > .heading-chevron { display: none; }
-.plat-btn.any > .visit-num { text-box: trim-both cap alphabetic; letter-spacing: normal; }
-.plat-btn.any:not(.on) > .visit-num { color: var(--mk-route-ring); }
 .plat-btn.on.numbered > .heading-chevron { color: var(--c); filter: drop-shadow(0 0 1.5px var(--map-casing, #fff)); }
 /* T-5140: small gray line symbols + direction arrow on occupied exact-stop platforms */
 .plat-hint { position: absolute; left: 50%; top: calc(100% + 2px); transform: translateX(-50%); display: inline-flex;
@@ -935,7 +939,7 @@ html.no-blueprints .stn-label.plan { display: none; }
 .city-pick[data-name="left"] span { left: auto; right: 25px; }
 .city-pick[data-name="below"] span, .city-pick[data-name="above"] span { left: 50%; top: 25px; transform: translateX(-50%); }
 .city-pick[data-name="above"] span { top: auto; bottom: 25px; }
-.city-pick[data-name="hover"]:not(:hover) span { visibility: hidden; }
+.city-pick[data-name="hover"]:not(:hover, :focus-visible) span { visibility: hidden; }
 @media (pointer: coarse) {
   .city-pick { left: -20px; top: -20px; width: 40px; height: 40px; }
   .city-pick::before { inset: 12px; }
@@ -980,7 +984,7 @@ html.no-blueprints .stn-label.plan { display: none; }
   #topbar { height: auto; padding: 8px 10px 4px 12px;
     display: grid; grid-template-columns: minmax(min-content, max-content) 1fr auto auto auto;
     grid-template-areas: "city . cash rule clock" "split split split rule speed"; gap: 1px 10px; }
-  #topbar .city { grid-area: city; width: auto; max-width: 150px; min-width: 0; overflow-wrap: break-word; margin-bottom: -1px; }
+  #topbar .city { grid-area: city; max-width: 150px; overflow-wrap: break-word; margin-bottom: -1px; }
   #topbar .cash { grid-area: cash; margin-bottom: -1px; }
   #topbar .bar-rule { display: block; grid-area: rule; align-self: stretch; width: 1px; background: var(--rule); }
   #topbar .clock { grid-area: clock; justify-self: end; max-width: 100%; height: auto; padding-left: 0; border-left: 0; margin-bottom: -1px; }
@@ -997,4 +1001,3 @@ html.no-blueprints .stn-label.plan { display: none; }
   #topbar .clock { justify-self: start; }
   #topbar .clock-text { justify-content: flex-start; }
 }
-

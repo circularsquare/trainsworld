@@ -3,6 +3,55 @@
 /* each achievement's colour (its ring and its medals' ribbon), and the firsts' */
 :root { --ach-cities: #3a78c9; --ach-trips: #c8423b; --ach-station: #c97a12; --ach-line: #2f8f5b; --ach-first: #8558c2; }
 :root[data-shade="dark"] { --ach-cities: #6aa2ea; --ach-trips: #ec7b7b; --ach-station: #e9a24a; --ach-line: #5fbf87; --ach-first: #b28ae6; }
+.ach-title .btn { margin-inline-start: auto; }
+.saves-panel:is(.region-goals, .real-networks) {
+  width: min(1320px, calc(var(--win-w) - 40px)); height: calc(var(--win-h) - 60px);
+  --region-land: #e3e3e0; --region-water: #d1dde2;
+}
+/* a picker over the new game sheet, so 60% of that size each way; a phone, either way up, keeps the whole screen */
+@media (min-width: 601px) and (min-height: 560px) {
+  .saves-panel.real-networks {
+    width: min(max(560px, .6 * min(1320px, var(--win-w) - 40px)), var(--win-w) - 40px);
+    height: min(max(420px, .6 * (var(--win-h) - 60px)), var(--win-h) - 60px);
+  }
+}
+:root[data-shade="dark"] :is(.region-goals, .real-networks) {
+  --region-land: #3b3d42; --region-water: #455463;
+}
+.region-goals {
+  --goal-0: var(--region-land); --goal-1: #a9dcae; --goal-2: #4fb9b0; --goal-3: #2b8fbe; --goal-4: #2559a5; --goal-5: #6533a8;
+}
+:root[data-shade="dark"] .region-goals {
+  --goal-1: #34569c; --goal-2: #2b8fbe; --goal-3: #4fc0b4; --goal-4: #a6e0a0; --goal-5: #fff3a3;
+}
+:is(.region-goals, .real-networks) .saves-inner { display: flex; flex-direction: column; flex: 1; container-type: inline-size; }
+.region-key, .region-colors, .region-colors span { display: flex; align-items: center; gap: 5px; }
+.region-key, .region-colors { flex-wrap: wrap; gap: 6px 14px; }
+.region-key { margin-bottom: 12px; font-size: 13px; }
+.region-key i { width: 14px; height: 14px; border-radius: 3px; }
+.region-key .check { margin-inline-start: auto; }
+@container (max-width: 680px) {
+  .region-colors { order: 1; flex-basis: 100%; column-gap: 6px; justify-content: space-between; font-size: 12px; }
+  .region-colors span { gap: 3px; }
+  .region-key i { width: 12px; height: 12px; }
+}
+:is(.region-goals, .real-networks) canvas { width: 100%; min-height: 100px; flex: 1 0 0; touch-action: none; cursor: grab; }
+:is(.region-goals, .real-networks) canvas:active { cursor: grabbing; }
+.shop-totals, .shop-totals > span, .shop-actions, .shop-preview, .shop-item { display: flex; align-items: center; gap: 6px; }
+.shop-totals { flex-wrap: wrap; }
+.shop-actions { margin-inline-start: auto; }
+:is(.ach-title, .shop-actions) .btn.icon:hover { background: var(--tint); }
+.shop-totals > span > svg, :is(.ach-title, .shop-actions) button svg { width: 16px; height: 16px; color: var(--accent); }
+.ach-shop { margin-top: 8px; border-bottom: 1px solid var(--rule); padding-bottom: 8px; margin-bottom: 10px; }
+.shop-preview { justify-content: center; background: var(--tint); border-radius: 10px; margin: 6px 0; padding: 6px; }
+.shop-preview canvas { width: 26%; max-width: 72px; }
+.shop-balance { text-align: end; margin: 6px 0; }
+.shop-item { font-size: 12px; }
+.shop-item .shop-pic { flex: 1; justify-content: start; text-align: start; white-space: normal; height: auto; padding: 2px; }
+.shop-pic[aria-pressed="true"] { color: var(--accent); background: var(--tint); }
+.shop-pic canvas { width: 38px; }
+.shop-item .mini { min-width: 54px; }
+
 .r-cities { --rib: var(--ach-cities); }
 .r-trips { --rib: var(--ach-trips); }
 .r-station { --rib: var(--ach-station); }
@@ -10,14 +59,13 @@
 .r-first { --rib: var(--ach-first); }
 
 /* the medal and count at the top right of the Cities tab, the leaderboards' trophy before it */
-.ach-head { display: flex; justify-content: flex-end; align-items: center; gap: 4px; margin-bottom: 6px; }
-.ach-open { height: 24px; padding: 0 6px; font-size: 12px; }
-.ach-open svg { color: var(--accent); }
-.ach-head .btn.lb-open { width: 24px; height: 24px; border: 1px solid var(--rule); color: var(--accent); }
-.ach-head .btn.lb-open:hover { color: var(--accent); background: var(--tint); }
+.ach-head { display: flex; flex-wrap: wrap; justify-content: flex-end; align-items: center; gap: 4px; margin-bottom: 6px; }
+.ach-open { padding: 0 6px; font-size: 12px; }
+.ach-head .btn.ach-open svg { width: 16px; height: 16px; color: var(--accent); }
+.ach-head .lb-open { color: var(--accent); }
+.ach-head .lb-open svg { width: 14px; height: 14px; }
 /* T-2161: the network diagram's button at the row's left */
 .ach-head .ach-btns { margin-right: auto; display: flex; gap: 4px; }
-.ach-head .ach-btns .btn { width: 24px; height: 24px; }
 .ach-mark { display: inline-flex; color: var(--accent); flex: none; }
 .title .ach-mark svg { width: 20px; height: 20px; }
 
@@ -34,6 +82,7 @@ svg.ach-medal { width: 16px; height: 22px; flex: none; stroke: none; overflow: v
 .m-emerald { --face: #3fc68c; --rim: #177a54; }
 /* a medal's place, or a faint outline where one not yet earned would go */
 .ach-slot { flex: none; display: inline-flex; width: 16px; height: 22px; }
+.ach-slot.pale .ach-medal { opacity: .2; }
 .ach-slot.empty { box-sizing: border-box; border: 1px solid color-mix(in srgb, var(--rule) 70%, var(--bg)); }
 
 /* a tier not yet reached leaves its place blank (the hover stays) */

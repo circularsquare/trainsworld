@@ -23,18 +23,18 @@ import { NET_INK } from "../game/palette";
 import { shadeColours } from "../game/shades";
 import { lineSetUp } from "../game/startDifficulty";
 import { periodAt } from "../game/periods";
-import type { PurposeFilter, PurposeKey } from "../game/purposes";
-import { askMarketTrip, askTrip, averageTrips, workedOut, busiestPeriod, mergeMarketPeriods, marketKinds, type MarketEnd, kindsOf, openRoute, routeLabel, stationName, stationPoint, tripKey, tripMix, tripOpenedFrom, tripPeriod, tripView, type MarketPeriod, type Trip, type TripLeg, type TripPeriod, type TripPlaces, type TripRoute, type TripShown } from "../game/trip";
+import { isLong, type LongKey, type PurposeFilter, type PurposeKey } from "../game/purposes";
+import { askMarketTrip, askTrip, averageTrips, endsApartM, ownRoad, workedOut, busiestPeriod, mergeMarketPeriods, marketKinds, type CellPair, type MarketEnd, type TripCells, kindsOf, openRoute, routeLabel, stationName, stationPoint, tripKey, tripMix, tripOpenedFrom, tripPeriod, tripView, type MarketPeriod, type Trip, type TripLeg, type TripPeriod, type TripPlaces, type TripRoute, type TripShown } from "../game/trip";
 import { marketRidden, tripRidden, withRiders } from "../game/ridden";
 import { nobodyRides } from "../game/tripText";
 import { purposeFilter, selection, shownDay } from "../game/ui";
-import { metresBetween } from "../game/frame";
 import { lineVehicle, stationNames, stopsById, world } from "../game/world";
 import { placeAt, zoneAt } from "../game/zones";
 import { demandPending } from "../ui/Spinner";
 import { heldLegs } from "./cellLegs";
 import { addFinder } from "./demandHover";
-import { toLngLat, toLocal, unitPerPxAt } from "./geo";
+import { anchor, eastStep, localToMerc, toLngLat, toLocal, unitPerPxAt } from "./geo";
+import { worldStep } from "../game/frame";
 import { fitSparse } from "./gl";
 import type { NetworkBuffers } from "./networkTypes";
 import type { Overlay } from "./overlay";
@@ -76,7 +76,7 @@ function snapToDemandCell(pt: [number, number], lng: number, lat: number, scale:
   let near = -1, nearD2 = (CELL_HIT_M * scale) ** 2;
   let best = -1, bestD2 = (SNAP_RADIUS_M * scale) ** 2;
   for (let c = 0; c < L.legs.length; c++) {
-    const d2 = (L.xy[2 * c] - px) ** 2 + (L.xy[2 * c + 1] - py) ** 2;
+    const d2 = worldStep(L.xy[2 * c] - px) ** 2 + (L.xy[2 * c + 1] - py) ** 2;
     if (d2 < nearD2) (nearD2 = d2), (near = c);
     if (L.legs[c] > 0 && d2 < bestD2) (bestD2 = d2), (best = c);
   }
@@ -123,6 +123,12 @@ export function startTripView(map: MlMap, overlay: Overlay): TripTool {
     const s = map.project(toLngLat(p[0], p[1]));
     return [s.x, s.y] as [number, number];
   };
+  const screenPath = (points: [number, number][]) => {
+    if (overlay.cam?.over == null) return points.map(screenLocal);
+    const run = points.flatMap(([x, y]) => localToMerc(x, y));
+    overlay.mercRunToScreen(run, run);
+    return points.map((_, i): [number, number] => [run[2 * i], run[2 * i + 1]]);
+  };
 
   const font = `600 12px ${getComputedStyle(map.getContainer()).fontFamily || "sans-serif"}`;
   /** T-1902: the main route's named stations, right of their dots on a halo of the land; a name
@@ -166,7 +172,7 @@ export function startTripView(map: MlMap, overlay: Overlay): TripTool {
     ctx.lineJoin = "round";
     const shades = shadeColours();
     for (const p of drawn?.parts ?? []) {
-      const pts = p.pts.map(screenLocal);
+      const pts = screenPath(p.pts);
       if (pts.length < 2) continue;
       ctx.globalAlpha = p.alpha;
       const path = () => {
@@ -198,7 +204,7 @@ export function startTripView(map: MlMap, overlay: Overlay): TripTool {
     }
     ctx.globalAlpha = 1;
     if (straight && marks.to) {
-      const [ax, ay] = screen(marks.from), [bx, by] = screen(marks.to);
+      const [[ax, ay], [bx, by]] = screenPath([packLocal(marks.from), packLocal(marks.to)]);
       ctx.setLineDash([0.1, 7]);
       for (const [colour, width] of [[shades.casing, 6], [shades.mapInk, 3.5]] as const) {
         ctx.beginPath();
@@ -267,7 +273,7 @@ export function startTripView(map: MlMap, overlay: Overlay): TripTool {
       return;
     }
     const key = tripKey(sel.from, sel.to);
-    const beforeLine = filter === "longer" && !lineSetUp.value;
+    const beforeLine = isLong(filter) && !lineSetUp.value;
     const ask = `${key}|${dv?.version}|${dv?.round}|${shownDay.value}|${filter}|${beforeLine}`;
     if (ask === asked && market === askedMarket) return;
     asked = ask;
@@ -317,13 +323,10 @@ export function startTripView(map: MlMap, overlay: Overlay): TripTool {
     const answered = !!v && (!!v.trip || !!v.market || !!v.failed);
     if (answered && marks?.to && !drawn?.parts.length) {
       const anyRoute = (v.trip ?? v.market)?.periods.some((p) => p?.routes.length);
-      const d = metresBetween(...packToLngLat(marks.from[0], marks.from[1]), ...packToLngLat(marks.to[0], marks.to[1]));
-      // T-4752: with the car's road km (the shown period's, else another's; none where no car goes) beside it.
-      // T-4753: a market answer averaged over whole places (or a place and an area) knows no road between these two
-      // points, so it gives none: Ise - Hamamatsu read 127 km as the places' mean, 178 km as its two 6 km areas'
+      const d = endsApartM(marks.from, marks.to);
+      // T-4752: with the car's road km (the shown period's, else another's; none where no car goes) beside it
       const mk = v.market;
-      const areas = !!mk && !mk.fromRows && !mk.fars && mk.far.gid >= 0 && (!mk.near || mk.near.gid >= 0);
-      const km = (v.trip ? [t, ...v.trip.periods].map((p) => (p && !p.apart ? p.driveRoadKm : NaN)) : areas ? [mt, ...(mk?.periods ?? [])].map((p) => p?.roadKm ?? NaN) : []).find((x) => x > 0);
+      const km = (v.trip ? [t, ...v.trip.periods].map((p) => (p && !p.apart ? p.driveRoadKm : NaN)) : mk ? [mt, ...mk.periods].map((p) => (p && ownRoad(mk, p) ? p.roadKm : NaN)) : []).find((x) => x > 0);
       straight = [tr(anyRoute ? "tripView.noRoutePeriod" : "tripView.noRoute"), km ? tr("tripView.straightRoad", { distance: distance(d), road: roughDistance(1000 * km) }) : tr("tripView.straight", { distance: distance(d) })];
     } else straight = null;
     redraw();
@@ -345,10 +348,9 @@ export function startTripView(map: MlMap, overlay: Overlay): TripTool {
     const [lx, ly] = toLocal(p.lng, p.lat);
     const z = map.getZoom();
     const tol = HIT_PX * unitPerPxAt(z);
-    const loc = (p: [number, number]) => { const [lng, lat] = packToLngLat(p[0], p[1]); return toLocal(lng, lat); };
     for (const [p, tip, at, st] of [[marks.to, "tripView.endsWhere", "tripView.endsAt", marks.toStation], [marks.from, "tripView.startsWhere", "tripView.startsAt", marks.fromStation]] as const) {
       if (!p) continue;
-      const [x, y] = loc(p);
+      const [x, y] = packLocal(p);
       const name = stationName(st);
       if (Math.hypot(x - lx, y - ly) <= tol * 1.5) return [name ? tr(at, { name: escapeHtml(name) }) : tr(tip)];
     }
@@ -362,7 +364,7 @@ export function startTripView(map: MlMap, overlay: Overlay): TripTool {
       const pts = parts[i].pts;
       for (let k = 1; k < pts.length; k++) if (segDist(lx, ly, pts[k - 1], pts[k]) <= tol) return parts[i].tip;
     }
-    if (straight && marks.to && segDist(lx, ly, loc(marks.from), loc(marks.to)) <= tol) return straight;
+    if (straight && marks.to && segDist(lx, ly, packLocal(marks.from), packLocal(marks.to)) <= tol) return straight;
     return null;
   });
 
@@ -400,21 +402,27 @@ const noLongTrips = { trip: null, mix: null, purpose: "longer", busiest: null } 
  * workers move on.
  */
 async function explore(from: [number, number], to: [number, number], filter: PurposeFilter, places: TripPlaces | null, far?: MarketEnd, near?: MarketEnd): Promise<Omit<TripShown, "key" | "asking"> | null> {
+  // another zone with the focus would read the trip's cell ids as its own: it is asked by the points
+  const zone = activeCity.peek();
+  if (places?.zone && places.zone !== zone) places = null;
+  const known = (cells?: CellPair): TripCells | undefined => (cells && places?.zone ? { zone: places.zone, cells } : undefined);
   // T-866: a far end in another zone, picked as one of a bubble selection's far bubbles (T-885:
   // or several, or with a place as the near end too)
-  const longOnly = filter === "longer";
-  if (far && (places || near)) return exploreMarket(places?.end ?? "home", places?.near ?? new Uint32Array(0), places?.fars ?? [far], near, longOnly);
+  const long = isLong(filter) ? filter : null;
+  if (far && (places || near)) return exploreMarket(places?.end ?? "home", places?.near ?? new Uint32Array(0), places?.fars ?? [far], near, long);
   // the commute first: cheap, and it names the two cells
-  const commute = longOnly ? null : await askTrip(from, to);
-  if (!commute && !longOnly) return null;
+  const commute = long ? null : await askTrip(from, to, -1, known(places?.cells));
+  if (!commute && !long) return null;
   if (!commute || commute.outside) {
     // T-866: the trip tool's end in another zone: the start's cell to the far 6 km zone (or place)
     // nearest the end
-    const between = await farEnd(from, to, longOnly);
+    const between = await farEnd(from, to, long);
     if (between === undefined) return null;
-    if (between) return exploreMarket(between.end, between.cells, [between.far], between.near, longOnly);
-    return longOnly ? noLongTrips : { trip: commute, mix: null, purpose: "work", busiest: null };
+    if (between) return exploreMarket(between.end, between.cells, [between.far], between.near, long);
+    return long ? noLongTrips : { trip: commute, mix: null, purpose: "work", busiest: null };
   }
+  // the focus moved meanwhile: asked again, for the zone it is on now
+  if (activeCity.peek() !== zone) return null;
   const p0 = commute.periods.find((p) => p);
   const at = places ?? (p0 ? { end: "home" as const, near: Uint32Array.of(p0.cells[0]), far: Uint32Array.of(p0.cells[1]) } : null);
   const asked = at ? await flows(at.end, at.near) : null;
@@ -427,27 +435,28 @@ async function explore(from: [number, number], to: [number, number], filter: Pur
   const purpose: PurposeKey = filter !== "all" ? filter : top && top.rail + top.walk + top.drive > 0 ? top.key : "work";
   let trip = commute;
   if (purpose !== "work") {
-    const best = await bestKind(from, to, purpose);
+    const best = await bestKind(from, to, purpose, known(places?.cells));
     if (best === null) return null;
     if (best) trip = best;
   }
   // T-865: an end of several bubbles: the same purpose over the sampled cell pairs, averaged
   const samples = places?.group?.samples ?? [];
   if (samples.length > 1) {
-    const asked = await Promise.all(samples.map((s) => askTrip(s.from, s.to, trip.purpose)));
+    const asked = await Promise.all(samples.map((s) => askTrip(s.from, s.to, trip.purpose, known(s.cells))));
     if (asked.some((t) => !t)) return null;
     const ok = (asked as Trip[]).map((t, i) => ({ trip: t, w: samples[i].w })).filter((x) => !x.trip.outside && x.trip.periods.some((p) => p));
     const names = new Map((world.peek()?.save.stations ?? []).map((s) => [s.id, s.name]));
     if (ok.length) trip = averageTrips(ok, routeLabel(names));
   }
+  if (activeCity.peek() !== zone) return null;
   trip = { ...trip, periods: withRiders(trip.periods, mix) };
   return { trip, mix, purpose: trip.purpose < 0 ? "work" : purpose, busiest: f ? busiestPeriod(f, trip.purpose < 0 ? "work" : purpose) : null };
 }
 
 /** An everyday purpose's trip between two points; school counts university too, so the kind with
  * more trips between the two areas. Null while the workers move on, undefined where no kind has one. */
-async function bestKind(from: [number, number], to: [number, number], purpose: PurposeKey): Promise<Trip | null | undefined> {
-  const asked = await Promise.all(kindsOf(purpose).map((k) => askTrip(from, to, k)));
+async function bestKind(from: [number, number], to: [number, number], purpose: PurposeKey, known?: TripCells): Promise<Trip | null | undefined> {
+  const asked = await Promise.all(kindsOf(purpose).map((k) => askTrip(from, to, k, known)));
   if (asked.some((t) => !t)) return null;
   const trips = (t: Trip) => Math.max(0, ...t.periods.map((p) => p?.pairTrips ?? 0));
   return (asked as Trip[]).filter((t) => t.periods.some((p) => p)).sort((a, b) => trips(b) - trips(a))[0];
@@ -484,7 +493,7 @@ export async function riderTrip(from: [number, number], to: [number, number], ke
     return { market: true, train: fin(m.railPerceived), car: fin(m.carPerceived), pTrain: m.trips > 0 ? m.rail / m.trips : null, pDrive: m.trips > 0 ? m.car / m.trips : null, pWalk: null };
   }
   let trip = commute;
-  if (key !== "work" && key !== "longer") {
+  if (key !== "work" && !isLong(key)) {
     const best = await bestKind(from, to, key);
     if (best === null) return undefined;
     if (best) trip = best;
@@ -494,9 +503,18 @@ export async function riderTrip(from: [number, number], to: [number, number], ke
   return { market: false, train: t.railOffered ? fin(t.railPerceived) : null, car: t.apart ? null : fin(t.roadPerceived), pTrain: t.pTrain, pDrive: t.pDrive, pWalk: t.pWalk, apart: t.apart };
 }
 
+/** A period with one kind of its longer trips alone (T-7842): the holidays, or the rest. */
+function longPart(p: MarketPeriod, long: LongKey): MarketPeriod {
+  const share = p.trips > 0 ? p.holidays / p.trips : 0, f = long === "holidays" ? share : 1 - share;
+  return {
+    ...p, trips: p.trips * f, rail: p.rail * f, air: p.air * f, car: p.car * f, holidays: long === "holidays" ? p.holidays : 0,
+    commute: { legs: 0, rail: 0, none: 0 }, everyday: { legs: 0, rail: 0, walk: 0, none: 0 },
+  };
+}
+
 /** T-866: the longer trips between a selection's cells and a far place or 6 km zone, every period,
  * as the regional market chooses them; the period shown first is the one with most of them. */
-async function exploreMarket(end: "home" | "work", cells: Uint32Array, fars: MarketEnd[], near?: MarketEnd, longOnly = false): Promise<Omit<TripShown, "key" | "asking"> | null> {
+async function exploreMarket(end: "home" | "work", cells: Uint32Array, fars: MarketEnd[], near?: MarketEnd, long: LongKey | null = null): Promise<Omit<TripShown, "key" | "asking"> | null> {
   // T-1148: whole places where no train is in play (no stop near one end of every pair)
   const w = world.peek();
   // every stop the player can build counts, bus stops too (they are not in the save's stations)
@@ -520,39 +538,38 @@ async function exploreMarket(end: "home" | "work", cells: Uint32Array, fars: Mar
   }
   if (asked.some((a) => !a)) return null;
   // Filter before merging so a group's route weights and busiest period follow the same trips.
-  const all = asked.map((answer) => longOnly ? answer!.map((p) => p && ({
-    ...p, commute: { legs: 0, rail: 0, none: 0 }, everyday: { legs: 0, rail: 0, walk: 0, none: 0 },
-  })) : answer!);
+  const all = asked.map((answer) => long ? answer!.map((p) => p && longPart(p, long)) : answer!);
   // T-885: a group of far ends as one
   const names = new Map((world.peek()?.save.stations ?? []).map((s) => [s.id, s.name]));
   const periods = all.length === 1 ? all[0] : all[0].map((_, q) => mergeMarketPeriods(all.map((a) => a[q]), routeLabel(names))); // i18n-ignore
   let busiest: number | null = null;
   const n = (p: MarketPeriod) => marketKinds([p]).total;
   periods.forEach((p, q) => { if (p && n(p) > 0 && (busiest === null || n(p) > n(periods[busiest]!))) busiest = q; });
-  if (longOnly && busiest === null) return noLongTrips;
-  return { trip: null, mix: null, purpose: "longer", busiest, market: { far: fars[0], periods, end, ...(fars.length > 1 ? { fars } : {}), ...(near ? { near } : {}), ...(noRail ? { unbuilt: bare } : {}), ...(fromRows ? { fromRows } : {}) } };
+  if (long && busiest === null) return noLongTrips;
+  return { trip: null, mix: null, purpose: "longer", busiest, market: { far: fars[0], periods, end, ...(fars.length > 1 ? { fars } : {}), ...(near ? { near } : {}), ...(noRail ? { unbuilt: bare } : {}), ...(fromRows ? { fromRows } : {}), ...(long ? { long } : {}) } };
 }
 
 /** How far a trip tool's end may be from a far 6 km zone's centre and still be read as in it, m. */
 const FAR_ZONE_M = 6000;
-/** The same for a far place's mean trip end, m. */
+/** How far a trip tool's end outside every zone may be from a city's centre and still be read as in it, m. */
 const FAR_PLACE_M = 60000;
 
 /**
- * T-866, T-885: a trip tool trip with an end outside the focused zone's cells. One end in them: its
- * own cell (as homes for the start, destinations for the end) and the far 6 km zone with longer
- * trips with it nearest the other end, else the nearest such place, else (T-1902) the two places
- * whole. Neither: the places of the zones the ends are in (else whose centres are nearest), as the
- * ends' own 6 km areas where both have one within FAR_ZONE_M and the pair has a road answer (T-4753). Null
- * when nothing fits; undefined while the workers move on.
+ * T-866, T-885: a trip tool trip with an end outside the focused zone's cells. Each end belongs to the
+ * place clicked (that of the zone it is in, else the one whose centre is nearest); the trips worked out
+ * so far only decide how closely it is answered. One end in the cells: its own cell (as homes for the
+ * start, destinations for the end) and the other place's 6 km zone with longer trips with it nearest
+ * that end, else that place whole, else (T-1902) the two places whole. Neither: the two places, as the
+ * ends' own 6 km areas where both have one within FAR_ZONE_M and the pair has a road answer (T-4753).
+ * Null when nothing fits; undefined while the workers move on.
  */
-async function farEnd(from: [number, number], to: [number, number], longOnly = false): Promise<{ end: "home" | "work"; cells: Uint32Array; far: MarketEnd; near?: MarketEnd } | null | undefined> {
+async function farEnd(from: [number, number], to: [number, number], long: LongKey | null = null): Promise<{ end: "home" | "work"; cells: Uint32Array; far: MarketEnd; near?: MarketEnd } | null | undefined> {
   const cells = await cityCells();
   if (!cells) return undefined;
   const cellAt = (pt: [number, number]) => {
     let best = -1, bestD = 600 * 600;
-    for (let c = 0; c < cells.n; c++) {
-      const d = (cells.xy[2 * c] - pt[0]) ** 2 + (cells.xy[2 * c + 1] - pt[1]) ** 2;
+    for (let c = 0; c < cells.real; c++) {
+      const d = worldStep(cells.xy[2 * c] - pt[0]) ** 2 + (cells.xy[2 * c + 1] - pt[1]) ** 2;
       if (d <= bestD) (bestD = d), (best = c);
     }
     return best;
@@ -564,21 +581,20 @@ async function farEnd(from: [number, number], to: [number, number], longOnly = f
     if (id) return cityById(id).place;
     let best = -1, bestD = FAR_PLACE_M;
     for (const c of CITIES) {
-      const p = lngLatToPack(c.center[0], c.center[1]), d = Math.hypot(p.x - pt[0], p.y - pt[1]);
+      const p = lngLatToPack(c.center[0], c.center[1]), d = Math.hypot(worldStep(p.x - pt[0]), p.y - pt[1]);
       if (d <= bestD) (bestD = d), (best = c.place);
     }
     return best;
   };
   // A nearby flow may belong to a different city from the one clicked.
-  const pair = longOnly ? [placeOf(from), placeOf(to)] : null;
-  if (pair && pair[0] === pair[1]) return null;
+  const pair = [placeOf(from), placeOf(to)];
+  if (pair[0] < 0 || pair[1] < 0 || pair[0] === pair[1]) return null;
   // T-1902: the two places whole, when the points' own cells and areas give no far end (a city
   // centre where few people live has no longer trips of its own to a far area). T-4753: but first the two points' own
   // 6 km areas, so the answer (its trips, its road km) is the one between these points whichever zone is focused;
   // whole places where an end has no area within FAR_ZONE_M or the pair has no road answer
   const places = async () => {
-    const [pa, pb] = pair ?? [placeOf(from), placeOf(to)];
-    if (!(pa >= 0 && pb >= 0 && pa !== pb)) return null;
+    const [pa, pb] = pair;
     const [ga, gb] = await Promise.all([askZoneNear(pa, from[0], from[1], FAR_ZONE_M), askZoneNear(pb, to[0], to[1], FAR_ZONE_M)]);
     if (ga === null || gb === null) return undefined;
     const cells = new Uint32Array(0);
@@ -593,19 +609,19 @@ async function farEnd(from: [number, number], to: [number, number], longOnly = f
   const end = a >= 0 ? "home" : "work", near = Uint32Array.of(a >= 0 ? a : b), other = a >= 0 ? to : from;
   const ic = await intercitySelection(end, near);
   if (!ic) return undefined;
-  const selected = longOnly ? ic.byPurpose?.get("longer") : ic;
+  const selected = long ? ic.byPurpose?.get(long) : ic;
   if (!selected) return places();
   const flowsOf = end === "home" ? selected.starts : selected.ends;
-  const dist = (p: { x: number; y: number }) => Math.hypot(p.x - other[0], p.y - other[1]);
-  const matches = (z: { all: number; place: number }) => z.all > 0 && (!pair || z.place === pair[a >= 0 ? 1 : 0]);
+  const dist = (p: { x: number; y: number }) => Math.hypot(worldStep(p.x - other[0]), p.y - other[1]);
+  const theirs = pair[a >= 0 ? 1 : 0];
+  const matches = (z: { all: number; place: number }) => z.all > 0 && z.place === theirs;
   const zone = flowsOf.zones.filter(matches).sort((p, q) => dist(p) - dist(q))[0];
-  if (zone && dist(zone) <= FAR_ZONE_M) return { end, cells: near, far: { place: zone.place, gid: zone.gid } };
-  const place = flowsOf.places.filter((p) => matches(p) && Number.isFinite(p.x)).sort((p, q) => dist(p) - dist(q))[0];
-  return place && dist(place) <= FAR_PLACE_M ? { end, cells: near, far: { place: place.place, gid: -1 } } : places();
+  if (zone && dist(zone) <= FAR_ZONE_M) return { end, cells: near, far: { place: theirs, gid: zone.gid } };
+  return flowsOf.places.some(matches) ? { end, cells: near, far: { place: theirs, gid: -1 } } : places();
 }
 
 function segDist(x: number, y: number, a: [number, number], b: [number, number]): number {
-  const dx = b[0] - a[0], dy = b[1] - a[1];
+  const step = b[0] - a[0], dx = anchor().round ? eastStep(step) : step, dy = b[1] - a[1];
   const l2 = dx * dx + dy * dy;
   const t = l2 > 0 ? Math.max(0, Math.min(1, ((x - a[0]) * dx + (y - a[1]) * dy) / l2)) : 0;
   return Math.hypot(x - a[0] - t * dx, y - a[1] - t * dy);

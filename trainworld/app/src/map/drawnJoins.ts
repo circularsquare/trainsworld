@@ -1,40 +1,34 @@
-import { F_BLUEPRINT, F_TRAM, LANE_ONE } from "./networkTypes";
+import { F_BLUEPRINT, LANE_ONE, lookWidth } from "./networkTypes";
 import type { DrawnLineRow, LineRails } from "../workers/protocol";
 import { consecutiveRows, I5_JOIN_M, isPairCrossover, LINE_PAIR, type I5Break } from "../workers/railPolylines";
-import { acrossAt, BAND_SHARE, bandAt, bandGapPx, bandPitch, bandWidth, lineShiftPx, pairExtra, pitchAt, placeRow, readRailOff } from "./bandConstants";
+import { acrossAt, BAND_SHARE, bandWidth, placeRow } from "./bandConstants";
 import { PLACE_KEYS, placeAt, placeScale } from "./linePlace";
 import { kAtY, pxPerUnitAt, toLngLat, WORLD_ANCHOR } from "./geo";
-import { bandFold, bandStrength, LANE_M, placesClosed } from "./rendererParts";
-import { LINE_K, LINE_SCALE_MAX, LINE_SCALE_MIN, lineGrowth, lineRampPx, lineSpreadPx, TRAM_WIDTH } from "./strokeWidth";
+import { bandFold, LANE_M, placesClosed } from "./rendererParts";
+import { LINE_K, LINE_SCALE_MAX, LINE_SCALE_MIN, lineRampPx, lineSpreadPx } from "./strokeWidth";
 import type { LineEntry } from "./networkLines";
 
 export interface BandView {
   zoom: number;
   placeScale: number;
   px: number;
-  pitch: number;
   line: number;
-  on: number;
   closed: number;
-  perM: number;
   G: number;
-  gapPx: number;
 }
 
 export interface DrawnEnd {
   x: number;
   y: number;
   axis: { x: number; y: number };
-  /** Which of the stroke's two rails the line runs on here, along `axis`; unset where it runs on neither (a crossover). */
-  railSide?: -1 | 1;
-  at: (view: BandView) => { shift: number; dx?: number; dy?: number; spread: number; width: number };
+  railSide: -1 | 1;
+  at: (view: BandView) => { dx?: number; dy?: number; spread: number; width: number };
 }
 
 export function bandView(k: number, zoom: number, scale = 1): BandView {
   const px = pxPerUnitAt(zoom), line = lineRampPx(zoom, 1, scale);
   const G = LANE_M * k * px;
-  const on = bandStrength(line, G);
-  return { zoom, placeScale: placeScale(zoom, scale), px, pitch: pitchAt(zoom, scale, k), line, on, closed: placesClosed(line, G), perM: px * k, G, gapPx: bandGapPx(bandPitch(line)) };
+  return { zoom, placeScale: placeScale(zoom, scale), px, line, closed: placesClosed(line, G), G };
 }
 
 function bandViews(k: number, extra?: Set<number>): BandView[] {
@@ -60,7 +54,7 @@ function bandViews(k: number, extra?: Set<number>): BandView[] {
   return samples.map(([zoom, scale]) => bandView(k, zoom, scale));
 }
 
-export function drawnEnd({ strokes: s, rowSegs }: LineEntry, row: DrawnLineRow, i: number, end: boolean, ownRail = false) {
+export function drawnEnd({ strokes: s, rowSegs, rails }: LineEntry, row: DrawnLineRow, i: number, end: boolean) {
   const first = rowSegs[2 * i], last = rowSegs[2 * i + 1] - 1;
   if (first < 0 || last < first || !row.pts.length) return null;
   const pt = end === (row.dir === 0) ? row.pts.length - 3 : 0;
@@ -72,51 +66,38 @@ export function drawnEnd({ strokes: s, rowSegs }: LineEntry, row: DrawnLineRow, 
   const axis = acrossAt(s.band, seg, side, s.seg);
   const flags = s.flags[seg];
   const laneVal = (s.lane?.[2 * seg + side] ?? LANE_ONE) / LANE_ONE;
-  // Crossovers folded into a pair are drawn on their own points (`F_PAIR_XO`), not on the host pair's outer rail.
-  let miss = 0, railSide: DrawnEnd["railSide"];
-  if (!ownRail) {
-    const k = kAtY(y, WORLD_ANCHOR);
-    railSide = (rx - x) * axis.x + (ry - y) * axis.y < 0 ? -1 : 1;
-    const offset = railSide * laneVal * LANE_M * k / 2;
-    miss = Math.hypot(x + axis.x * offset - rx, y + axis.y * offset - ry) / k;
-  }
+  // The pair carries the join even when the shader hides the separate crossover stroke.
+  const railSide: DrawnEnd["railSide"] = (rx - x) * axis.x + (ry - y) * axis.y < 0 ? -1 : 1;
+  const k = kAtY(y, WORLD_ANCHOR);
+  const offset = railSide * laneVal * LANE_M * k / 2;
+  // A cut through a folded crossing can lie between the host rails.
+  const miss = rails && isPairCrossover(rails, row) ? 0
+    : Math.hypot(x + axis.x * offset - rx, y + axis.y * offset - ry) / k;
   const blueprint = (flags & F_BLUEPRINT) !== 0;
-  const lineK = LINE_K * ((flags & F_TRAM) !== 0 ? TRAM_WIDTH : 1);
+  const lineK = LINE_K * lookWidth(flags);
   const place = s.places && s.band ? placeRow(s.band, seg, side) : -1;
-  const at = ({ placeScale, pitch, line, on, closed, perM, G, gapPx }: BandView) => {
+  const at = ({ placeScale, line, closed, G }: BandView) => {
     const loneW = line * lineK;
-    const growth = s.places ? 1 - closed : blueprint ? 1 : lineGrowth(G, loneW);
-    const spread = lineSpreadPx(laneVal * G, growth, loneW, 0);
+    const growth = !s.places && blueprint ? 1 : 1 - closed;
+    const spread = lineSpreadPx(laneVal * G, growth, loneW);
     if (s.places) {
       const [mx, my, share] = placeAt(s.places, place, placeScale).map((v) => v * closed);
-      return { shift: 0, dx: mx * line, dy: my * line, spread: spread * (1 - share), width: line * bandWidth(lineK, share * (1 - BAND_SHARE)) };
+      return { dx: mx * line, dy: my * line, spread: spread * (1 - share), width: line * bandWidth(lineK, share * (1 - BAND_SHARE)) };
     }
-    if (!s.band) return { shift: 0, spread, width: loneW };
-    const band = bandAt(s.band, seg, side, s.bends, pitch);
-    let pairEdge = 0;
-    if (on > 0 && band.widthLoss > 0 && !blueprint) {
-      const lone = loneW + spread;
-      pairEdge = pairExtra(lone, line, gapPx, band.n) * Math.max(-1, Math.min(1, band.slot / (BAND_SHARE / 2)));
-    }
-    const railOff = readRailOff(s.band, seg, side);
-    const shift = lineShiftPx(on, line * band.slot, band.metres * perM, line, pairEdge, 1, railOff * perM, growth, loneW, band.n);
-    return { shift, spread, width: loneW };
+    return { spread, width: loneW };
   };
   return { x, y, axis, railSide, at, miss };
 }
 
-/** Gap between the rails that meet at two consecutive stroke ends at `view`, and the visible gap threshold. Where an end's
- * rail isn't known it is the gap between the strokes' middles, minus half the drawn spread difference. */
+/** Gap between the rails that meet at two consecutive stroke ends at `view`, and the visible gap threshold. */
 export function joinGapPx(a: DrawnEnd, b: DrawnEnd, view: BandView) {
   const ea = a.at(view), eb = b.at(view);
-  const onRails = a.railSide !== undefined && b.railSide !== undefined;
   const drawn = (end: DrawnEnd, e: typeof ea) => {
-    const out = onRails ? 0.5 * end.railSide! * e.spread : 0;
-    return [(e.dx ?? end.axis.x * e.shift) + end.axis.x * out, (e.dy ?? end.axis.y * e.shift) + end.axis.y * out];
+    const out = 0.5 * end.railSide * e.spread;
+    return [(e.dx ?? 0) + end.axis.x * out, (e.dy ?? 0) + end.axis.y * out];
   };
   const [ax, ay] = drawn(a, ea), [bx, by] = drawn(b, eb);
-  const dist = Math.hypot((a.x - b.x) * view.px + ax - bx, (a.y - b.y) * view.px + ay - by);
-  const gap = onRails ? dist : Math.max(0, dist - 0.5 * Math.abs(ea.spread - eb.spread));
+  const gap = Math.hypot((a.x - b.x) * view.px + ax - bx, (a.y - b.y) * view.px + ay - by);
   const threshold = Math.max(1, 0.25 * Math.min(ea.width, eb.width));
   return { gap, threshold };
 }
@@ -130,8 +111,8 @@ export function drawnJoinBreaks(rails: ReadonlyMap<number, LineRails>, entries: 
     for (let i = 1; i < lr.rows.length; i++) {
       const p = lr.rows[i - 1], q = lr.rows[i];
       if (!consecutiveRows(p, q)) continue;
-      const a = drawnEnd(entry, p, i - 1, true, isPairCrossover(lr, p));
-      const b = drawnEnd(entry, q, i, false, isPairCrossover(lr, q));
+      const a = drawnEnd(entry, p, i - 1, true);
+      const b = drawnEnd(entry, q, i, false);
       const report = (cause: string, why = cause, size?: I5Break["size"], spot = a ?? b) => {
         out.push({ inv: "I5", line, node: null, cause, size, at: spot ? toLngLat(spot.x, spot.y, WORLD_ANCHOR) : undefined,
           detail: `drawn ${why}, pieces ${p.piece} -> ${q.piece}, run ${q.run}${pair(p) || pair(q) ? " (pair)" : ""}` }); // i18n-ignore: dev only

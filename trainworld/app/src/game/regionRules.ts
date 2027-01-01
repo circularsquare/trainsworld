@@ -3,21 +3,22 @@
 // board (the base fare) and ride (the per-km part, each stretch between two stops half to each stop's region); its
 // running cost by its route km the same way.
 
+import { lonHome, lonNear } from "./frame";
 import { figuresFit, runsFit } from "./lineRuns";
 import type { DemandView, LineDemand } from "./demand";
-import { baseTrips, busUpkeepDay, lineGeo, scalesOf, SNAP_CHECK, type LineGeo, type MoneyTerms } from "./moneyRules";
-import { blendLevels, specOf, TRAM_STOP_UPKEEP } from "./trackKinds";
+import { baseTrips, busUpkeepDay, fareMulOf, lineGeo, scalesOf, SNAP_CHECK, type LineGeo, type MoneyTerms } from "./moneyRules";
+import { blendLevels, specOf, TRACK_SPECS, type TrackSpec } from "./trackKinds";
 import { builtShare } from "./trackShare";
 import type { MoneyState } from "../workers/protocol";
-import type { CityId } from "./cities";
-import { inactiveAt, inactiveCities, isInactive } from "./inactiveCities";
+import { zoneCountry, type CityId } from "./cities";
+import { runFactorOf, upkeepScale } from "./income";
+import { inactiveAt, isInactive } from "./inactiveCities";
 import { placeAt, stationZone, zonesIn } from "./zonePlace";
 import { groundDist } from "./coords";
-import { lineFareMul } from "./fareCurve";
-import { boatOf } from "./boats";
 import { lineFares } from "./fareInEffect";
 import { busStopsById, stopsById } from "./stops";
 import type { LineInput, LineStats, StationInput, WorldView } from "./types";
+import { upgradeUpkeep } from "./upgrades";
 import { checkPatches, freshly, perLineOf, sameBuilt, type PerLine } from "./worldDiff";
 
 /** [region, share] pairs adding up to 1 ("" outside every zone). */
@@ -119,7 +120,7 @@ function shareParts(l: LineInput, st: LineStats, g: LineGeo, dm: LineDemand | un
     // a bent curve's extra goes with the per-km part, as it is counted on the km ridden (T-1516)
     const fx = dm.fareX?.reduce((a, b) => a + b, 0) ?? 0;
     // T-1626, T-2195: a high-speed or ferry line's rate times its multiplier, T-3567 its own (its extra came so from demand)
-    const mul = lineFareMul({ id: l.id, fast: st.fast, ferry: !!st.bus?.ferry, boat: boatOf(st.bus), bus: !!st.bus && !st.bus.ferry, brt: !!st.bus?.brt }, lf);
+    const mul = fareMulOf(l.id, st, lf);
     return { run, ride, byPaid, pkm: norm(pkm), perKm: Math.max(0, mul * lf.perKm * pkmAll + fx), lfBase: lf.base };
   }
   return { run, ride, byPaid: null, pkm: [], perKm: 0, lfBase: 0 };
@@ -140,7 +141,7 @@ export function busKmByRegion(w: WorldView, line: string): Map<string, number> {
       for (let k = 0; k + 3 < r.length; k += 2) {
         acc += groundDist(r[k], r[k + 1], r[k + 2], r[k + 3]);
         if (acc < piece && k + 4 < r.length) continue;
-        add(out, placeAt((ll[from] + ll[k + 2]) / 2, (ll[from + 1] + ll[k + 3]) / 2) ?? "", acc * scale);
+        add(out, placeAt(lonHome((ll[from] + lonNear(ll[k + 2], ll[from])) / 2), (ll[from + 1] + ll[k + 3]) / 2) ?? "", acc * scale);
         from = k + 2;
         acc = 0;
       }
@@ -170,26 +171,42 @@ export function upkeepRateAt(e: { levelMin: number; levelMax: number }, m: Upkee
   return { rate: Math.max(low, high, m.upkeepTrackKm), level: low > high ? e.levelMin : e.levelMax };
 }
 /** T-867: a constructed edge's upkeep a game day, US$ (0 for blueprint; T-4085: its tracks still in the blueprint,
- * `plannedSlots`, left out). */
-export function edgeUpkeepAt(e: { built: boolean; tracks: number; plannedSlots?: number[]; hsr?: boolean; kind?: number; lengthM: number; levelMin: number; levelMax: number }, m: UpkeepTerms): number {
+ * `plannedSlots`, left out): `flatRate` times its tracks' share, its cut taken last as the track model does
+ * (`cost::track_upkeep`), so a cut of 0 leaves every bit. What its trains pay is their lines' (`lineWearADay`). */
+export function edgeUpkeepAt(e: { built: boolean; tracks: number; plannedSlots?: number[]; hsr?: boolean; kind?: number; ordinary?: number; lengthM: number; levelMin: number; levelMax: number }, m: UpkeepTerms): number {
   if (!e.built) return 0;
-  return (e.lengthM / 1000) * upkeepRateAt(e, m).rate * builtShare(e.tracks, e.plannedSlots?.length ?? 0, m.upkeepSingle) * specOf(e).upkeep * m.economy;
+  const planned = e.plannedSlots?.length ?? 0, km = e.lengthM / 1000, share = builtShare(e.tracks, planned, m.upkeepSingle), rate = upkeepRateAt(e, m).rate;
+  const of = (spec: TrackSpec, s: number) => km * rate * s * spec.upkeep - km * spec.upkeepCut * s;
+  if (!e.ordinary) return of(specOf(e), share) * m.economy;
+  // each constructed track's equal part of the share, at its own type's rate (the sim's `Tracks::shares`)
+  let marked = 0;
+  for (let s = 0; s < e.tracks; s++) if ((e.ordinary >> s) & 1 && !e.plannedSlots?.includes(s)) marked++;
+  const ordinary = share * marked / (e.tracks - planned || 1);
+  return (of(specOf(e), share - ordinary) + of(TRACK_SPECS.regular, ordinary)) * m.economy;
 }
-/** T-867: a station's upkeep a day: a tram stop's is its own figure (T-2926), and a BRT station's the same (T-3378, sim
- * `UPKEEP_BRT_STATION`), without what is bought on it; T-2619: dearer below ground, as the track model counts it
- * (`cost::station_upkeep`) */
-export const stationUpkeepOf = (m: Pick<MoneyState, "upkeepStation" | "upkeepStationUnder" | "upkeepOnePlatform" | "economy">, s: { level: number; tram?: boolean; brt?: boolean; onePlatform?: boolean }) =>
-  s.tram || s.brt ? TRAM_STOP_UPKEEP * m.economy : stationUpkeep(m, s.level) * (s.onePlatform ? m.upkeepOnePlatform : 1);
-/** T-3922: a station's or port's whole upkeep a day, US$, what is bought on it included (as the track model's
- * `upkeep_shares` counts it) */
-export const nodeUpkeepOf = (m: Pick<MoneyState, "upkeepStation" | "upkeepStationUnder" | "upkeepOnePlatform" | "upkeepPort" | "economy">, s: { level: number; tram?: boolean; brt?: boolean; onePlatform?: boolean; port?: unknown; upgradeUpkeep?: number }) =>
-  (s.port ? (m.upkeepPort ?? 0) * m.economy : stationUpkeepOf(m, s)) + (s.upgradeUpkeep ?? 0);
+type StationTerms = Pick<MoneyState, "upkeepPort" | "upkeepStation" | "upkeepStationUnder" | "upkeepOnePlatform" | "upkeepStop" | "upkeepBusStation" | "economy">;
+/** T-867: a station's flat upkeep a day (sim `UpkeepRates`; what its riders cost: `useByStop`), without what is bought on
+ * it; T-2619: dearer below ground, as the track model counts it (`cost::station_upkeep`) */
+export const stationUpkeepOf = (m: StationTerms, s: Pick<StationInput, "level" | "kind" | "tram" | "brt" | "onePlatform"> & { port?: unknown }) =>
+  s.port || s.kind === TRACK_SPECS.cable.id ? (m.upkeepPort ?? 0) * m.economy :
+  s.tram ? m.upkeepStop * m.economy : s.brt ? m.upkeepBusStation * m.economy : stationUpkeep(m, s.level) * (s.onePlatform ? m.upkeepOnePlatform : 1);
+/** T-3922: a station's or port's flat upkeep a day, US$, what is bought on it included (as the track model's
+ * `line_upkeep_periods` counts it) */
+export const nodeUpkeepOf = (m: StationTerms, s: Parameters<typeof stationUpkeepOf>[1] & { upgradeUpkeep?: number }) =>
+  stationUpkeepOf(m, s) + (s.upgradeUpkeep ?? 0);
 export const stationUpkeep = (m: Pick<MoneyState, "upkeepStation" | "upkeepStationUnder" | "economy">, level: number) =>
   blendLevels(level, (w) => (w < 0 ? m.upkeepStationUnder : m.upkeepStation)) * m.economy;
 
+/** A region's upkeep over the world price list. */
+export const upkeepScaleAt = (zone: string | null): number => upkeepScale(zoneCountry(zone));
+/** The same of an upkeep spread over regions that already leaves inactive cities out, by its amount in each region. */
+export const upkeepFactorOver = (parts: Iterable<[string, number]>): number =>
+  runFactorOf([...parts].filter(([z]) => !isInactive(z)), zoneCountry, upkeepScale);
+
 /** T-867: how the upkeep charged divides between regions: each constructed edge by its midpoint, each constructed station
- * by its own region, each bus route's by its road km; an inactive city's is free (T-7505), as the track model has it. */
-export function upkeepSharesFor(w: WorldView, m: MoneyTerms): Shares {
+ * by its own region, each bus route's by its road km; an inactive city's is free (T-7505), as the track model has it.
+ * `factor`: all of it over the track model's total, which is at world prices. */
+export function upkeepSharesFor(w: WorldView, m: MoneyTerms): { shares: Shares; factor: number } {
   const out = new Map<string, number>();
   for (const e of w.edges) {
     const u = edgeUpkeepAt(e, m);
@@ -202,16 +219,34 @@ export function upkeepSharesFor(w: WorldView, m: MoneyTerms): Shares {
     const b = w.lineStats[l.id]!.bus!, perKm = b.roadM > 0 ? busUpkeepDay(m, b) / (b.roadM / 1000) : 0;
     for (const [z, km] of busKmByRegion(w, l.id)) add(out, z, km * perKm * m.economy);
   }
-  for (const z of out.keys()) if (isInactive(z)) out.delete(z);
-  return norm(out);
+  let world = 0, here = 0;
+  for (const [z, u] of out) {
+    if (isInactive(z)) { out.delete(z); continue; }
+    const paid = u * upkeepScaleAt(z);
+    world += u;
+    here += paid;
+    out.set(z, paid);
+  }
+  return { shares: norm(out), factor: world > 0 ? here / world : 1 };
 }
 
-/** What a piece of track costs a day where it is: nothing in an inactive city (T-7505). */
-export const edgeUpkeepHere = (w: WorldView, e: Parameters<typeof edgeUpkeepAt>[0] & Parameters<typeof edgeZone>[1], m: UpkeepTerms): number =>
-  inactiveCities().length && isInactive(edgeZone(w, e)) ? 0 : edgeUpkeepAt(e, m);
+/** What a piece of track costs a day where it is: at its country's prices, and nothing in an inactive city (T-7505). */
+export function edgeUpkeepHere(w: WorldView, e: Parameters<typeof edgeUpkeepAt>[0] & Parameters<typeof edgeZone>[1], m: UpkeepTerms): number {
+  const zone = edgeZone(w, e);
+  return isInactive(zone) ? 0 : edgeUpkeepAt(e, m) * upkeepScaleAt(zone);
+}
 /** The same of a station or port. */
 export const nodeUpkeepHere = (m: Parameters<typeof nodeUpkeepOf>[0], s: Parameters<typeof nodeUpkeepOf>[1] & { lng: number; lat: number }): number =>
-  inactiveAt(s.lng, s.lat) ? 0 : nodeUpkeepOf(m, s);
+  inactiveAt(s.lng, s.lat) ? 0 : nodeUpkeepOf(m, s) * upkeepScaleAt(placeAt(s.lng, s.lat));
+/** What an upgrade bought at each of `list` adds to upkeep a day, US$, `priceOf` its price, US$M: each at its own station's
+ * country's prices, in an inactive city too, where it is what it will cost once the city is active. 0 before the money has come. */
+export const boughtUpkeep = (list: readonly StationInput[], priceOf: (s: StationInput) => number, m: Parameters<typeof upgradeUpkeep>[1]): number =>
+  list.reduce((sum, s) => sum + upgradeUpkeep(priceOf(s), m, upkeepScaleAt(stationZone(s))), 0);
+/** What bus line `line`'s route costs a day where it is; `plan`: with its bus lanes in the blueprint built. */
+export function busUpkeepHere(w: WorldView, line: string, m: Parameters<typeof busUpkeepDay>[0] & Pick<MoneyState, "economy">, plan = false): number {
+  const bus = w.lineStats[line]?.bus;
+  return bus ? busUpkeepDay(m, bus, plan) * m.economy * (bus.paidShare ?? 1) * upkeepFactorOver(busKmByRegion(w, line)) : 0;
+}
 
 /** The cities something is in, built or blueprint: a station, a junction, a bus stop, a piece of track, a bus route's road
  * or a station building (`corners`: each one's first corner, lng, lat). The track model asks about each of these places, so

@@ -14,51 +14,50 @@ import { computed, effect, signal } from "@preact/signals";
 import { inactiveText } from "../game/lineRunning";
 import type { ClockClient } from "../workers/clockClient";
 import { saveSlotsState } from "../workers/clockClient";
-import { drawsBus, drawsRail, type DiagramGraph } from "./graph";
+import { drawsBus, drawsRail, type DiagramGraph, type DiagramLine } from "./graph";
 import type { DiagramNames, FromDiagram, ToDiagram, ZoneFrame, ZoneOutlines } from "../workers/diagram.worker";
 import type { MultiPolygon } from "geojson";
 import { coarseOutlinesNow, ensureRealmOutlines, onOutlinesUpdate } from "../map/coarseOutlines";
 import { zoneRealm } from "../game/realms";
 import { zonesTouching } from "../game/cities";
 import { sheetZoneBox } from "./sheet";
-import { cameraOrder, KM_PER_DEG, mergeParts, nodeLngLat, placeParts, REGION_JOIN_KM, regionSig, type Part, type Placed } from "./regions";
+import { cameraOrder, graphAnchor, KM_PER_DEG, mergeParts, nodeLngLat, placeParts, REGION_JOIN_KM, regionSig, type Part, type Placed } from "./regions";
 import { cityById, isCity } from "../game/cities";
 import { placesOfZone } from "../game/placeList";
-import { EARTH_C, makeAnchor, toLngLat, toMerc01 } from "../map/geo";
+import { EARTH_C, toLngLat, toMerc01 } from "../map/geo";
+import { lonGap, lonNear } from "../game/frame";
 import { placeNameInk } from "../map/basemap";
 import { encodePngRows } from "../map/canvasRead";
 import { SHADES } from "../game/shadeTable";
 import { DATA_BASE } from "../game/dataBase";
 import { tPlace } from "../i18n/places";
 import { t } from "../i18n";
-import { perfOff } from "../perfFlags";
 import { FADE_ALPHA, paint, pickAt, WATER_SHARE, WIDTH_MAX, WIDTH_MIN, widened, type DiagramFocus, type Drawing } from "./draw";
 import { clock } from "../game/clock";
 import { mixOklab } from "../game/palette";
 import { nameAt, paintNames, pickName, placedBox, splitName, type NamePlan } from "./names";
 import { paintCityNames } from "./cityNames";
 import { paintTerminalBullets, type TerminalBulletHit, type TerminalLineInfo } from "./terminalBullets";
+import { SvgContext, type PaintContext } from "./svgContext";
 import { bulletEpoch } from "../game/bullet";
 import { lineShapes, shapeOf } from "../game/lineShapeState";
 import { keyIsTheirs } from "../game/keys";
 import { live } from "../map/live";
+import { canvasGesture, canvasPoint, type CanvasPoint } from "../map/canvasGesture";
 import { screenRatio } from "../map/graphicsInfo";
 import { toLocal } from "../map/geo";
 import { afterPaint, hideBusy, showBusy } from "../game/busy";
-import { say, world } from "../game/world";
+import { linesByNum, say, world } from "../game/world";
 import { complexes } from "../game/complexView";
 import { complexTitle } from "../game/complexLead";
-import { display, purposeFilter, selection, shade, shownDayPhrase, theme as colourTheme, tool } from "../game/ui";
-import type { LineInput, Save, Selection } from "../game/types";
+import { display, selection, shade, theme as colourTheme, tool } from "../game/ui";
+import type { LineInput, Save, Selection, WorldView } from "../game/types";
 import { lineGroups } from "../game/lineGroups";
-import { demandView } from "../game/demand";
-import { purposeBeforeTrips } from "../game/tripText";
-import { forecast } from "../game/format";
 import { activeCity } from "../game/cities";
 import { zoneAt } from "../game/zones";
 import { complexTip, withPending, type TipLine } from "../map/networkTips";
 import { linesCalculating } from "../game/lineFigures";
-import { dailyRiders } from "../map/trackHover";
+import { riderRows } from "../map/trackHover";
 import { lineNameRow } from "../map/trackTagRows";
 import { sortLines } from "../game/placeLineOrder";
 import { TAG_OFFSET_PX, tagLines } from "../map/labelLayout";
@@ -67,7 +66,7 @@ import { ACTION_KEYS, TOOL_KEYS, MAP_KEYS } from "../ui/toolKeys";
 import { hiddenLevels, hiddenLines, hiddenModes } from "../game/lineVisibility";
 import { hidden } from "../map/visibility";
 import type { ThinIn } from "./thin";
-import { mergeBuses, THIN_BOX_PAD, type BusLineIn } from "./busGraph";
+import { lineBeside, mergeBuses, stopNear, type BusLineIn } from "./busGraph";
 import { busPlaces } from "../game/busLinks";
 import { busRuns } from "./cut";
 import { stationsById, stopsById } from "../game/world";
@@ -129,7 +128,7 @@ const START_PITCH_PX = 7;
 const PICK_SLOP_PX = 3;
 /** a press that moves less than this many CSS px is a click */
 const CLICK_PX = 4;
-/** the saved picture: a pitch of at most this many px, smaller where the picture would pass these */
+/** the saved picture: a pitch of at most this many px, smaller where a PNG would pass these */
 const PICTURE_PITCH_PX = 10, PICTURE_MAX_SIDE = 16000, PICTURE_MAX_AREA = 120e6, PICTURE_MARGIN_PX = 24;
 /** it is drawn and encoded this many px at a time (4 bytes each) */
 const PICTURE_STRIP_AREA = 4e6;
@@ -137,10 +136,11 @@ const PICTURE_STRIP_AREA = 4e6;
 /** keys that build, so go back to the map first (TOOL_KEYS, ACTION_KEYS, the route-mode keys and the trip key) */
 const BUILD_KEYS = new Set([...Object.keys(TOOL_KEYS), ...Object.keys(ACTION_KEYS), ...ROUTE_MODE_KEYS, ...Object.keys(MAP_KEYS)]);
 
-let saver: (() => void) | null = null;
-/** the whole diagram as a PNG, "<game name> diagram.png" */
-export function saveDiagramPicture(): void {
-  saver?.();
+export type PictureKind = "png" | "svg";
+let saver: ((kind: PictureKind) => void) | null = null;
+/** the whole diagram as a file, "<game name> diagram.png" or ".svg" */
+export function saveDiagramPicture(kind: PictureKind): void {
+  saver?.(kind);
 }
 
 /** T-2887: while a share waits for its layout, how far the first one has got (0 to 1, else null) */
@@ -158,13 +158,13 @@ export function diagramTheme() {
   // the panels' white pills with the ink outline, in both themes, as the line diagrams draw them; on a
   // dark background a thin edge of the map's ink round the outline, so the ring shows (T-2272)
   const bg = v("--bg", "#fbf5ef"), text = v("--map-ink", "#2b2b2b");
-  return { bg, ink: v("--net-ink", "#2b2b2b"), pill: "#ffffff", selected: v("--accent", "#d9788e"), text, place: placeNameInk(shade.peek()), font: s.fontFamily, edge: lightness(bg) < 0.5 ? text : undefined, border: BORDER_COLOUR, wire: SHADES[shade.peek()].tramWire, water: !diagramWater.peek() ? undefined : /^#[0-9a-f]{6}$/i.test(bg) ? mixOklab(bg, SHADES[shade.peek()].water, WATER_SHARE) : SHADES[shade.peek()].water };
+  return { bg, ink: v("--net-ink", "#2b2b2b"), pill: "#ffffff", selected: v("--accent", "#d9788e"), text, place: placeNameInk(shade.peek()), font: s.fontFamily, edge: lightness(bg) < 0.5 ? text : undefined, border: BORDER_COLOUR, wire: SHADES[shade.peek()].tramWire, maglevMid: SHADES[shade.peek()].maglevMid, water: !diagramWater.peek() ? undefined : /^#[0-9a-f]{6}$/i.test(bg) ? mixOklab(bg, SHADES[shade.peek()].water, WATER_SHARE) : SHADES[shade.peek()].water };
 }
 
 /** the node nearest a place on the ground, of `among` if given: each region's nodes measured in its own frame (T-3448) */
 function nearestNode(s: Shown, lng: number, lat: number, among?: Iterable<number>): number {
   const at = s.parts.map(({ graph: g }) => {
-    const [lx, ly] = toLocal(lng, lat, makeAnchor(g.origin[0], g.origin[1], 0));
+    const [lx, ly] = toLocal(lng, lat, graphAnchor(g));
     return [(lx - g.mid[0]) / g.k, -(ly - g.mid[1]) / g.k];
   });
   let best = -1, bd = Infinity;
@@ -252,16 +252,17 @@ function namesOf(g: DiagramGraph): DiagramNames {
 const BORDER_COLOUR = "#73798b";
 
 /** T-2168: the frame from mercator to graph metres, by the stations' own places (so it never depends on the
- * anchor the graph was built at), and the box of their lng, lat; null without stations */
+ * anchor the graph was built at), and the box of their lng, lat, both on the region's side of the world; null without stations */
 function zoneFrame(g: DiagramGraph): { frame: ZoneFrame; box: [number, number, number, number] } | null {
   // T-3360, T-3947: a bus stop is a node of a bus-only network or a bus-included layout (negative key)
   const wv = world.peek(), byId = wv ? stopsById(wv) : new Map<string, { lng: number; lat: number }>();
-  const at = makeAnchor(g.origin[0], g.origin[1], 0), k = g.k / EARTH_C;
+  const at = graphAnchor(g), k = g.k / EARTH_C;
   let fx = 0, fy = 0, c = 0, w = Infinity, s = Infinity, e = -Infinity, n = -Infinity;
   g.key.forEach((key, i) => {
     const st = key >= 0 ? byId.get(String(key)) : undefined;
-    const [lng, lat] = st ? [st.lng, st.lat] : key < 0 ? toLngLat(g.mid[0] + g.x[i] * g.k, g.mid[1] - g.y[i] * g.k, at) : [NaN, NaN];
-    if (!Number.isFinite(lng)) return;
+    const [lng0, lat] = st ? [st.lng, st.lat] : key < 0 ? toLngLat(g.mid[0] + g.x[i] * g.k, g.mid[1] - g.y[i] * g.k, at) : [NaN, NaN];
+    if (!Number.isFinite(lng0)) return;
+    const lng = lonNear(lng0, g.origin[0]);
     const [mx, my] = toMerc01(lng, lat);
     (fx += mx - g.x[i] * k), (fy += my + g.y[i] * k), c++;
     (w = Math.min(w, lng)), (e = Math.max(e, lng)), (s = Math.min(s, lat)), (n = Math.max(n, lat));
@@ -344,7 +345,7 @@ function selectedOn(s: Shown, sel: Selection): { lines: number[]; node: number; 
  * whose every line is left out, its thin lines); null when nothing is */
 function offOf(s: Shown, modes: Record<DiagramMode, boolean>, hid: ReadonlySet<number>): Pick<Drawing, "off" | "offNode" | "offThin"> | null {
   const g = s.graph, d = s.d;
-  const kindOff = (l: { bus?: boolean; ferry?: boolean; tram?: boolean }) => !modes[l.ferry ? "ferry" : l.bus ? "bus" : l.tram ? "tram" : "train"];
+  const kindOff = (l: DiagramLine) => !modes[l.ferry ? "ferry" : l.bus ? "bus" : l.look === "tram" ? "tram" : "train"];
   let any = false;
   const off = new Uint8Array(d.lineOf.length);
   d.lineOf.forEach((li, i) => { const l = g.lines[li]; if (kindOff(l) || hid.has(l.id)) (off[i] = 1), (any = true); });
@@ -385,32 +386,30 @@ function thinInputs(parts: readonly LaidOut[], inside: Inside | null): ThinIn[][
     const runs = inside ? busRuns(b0, (s) => (s.station >= 0 ? inside.stations.has(s.station) : inside.stops.has(s.id))) : "all";
     for (const r of runs === "all" ? [{ stops: b0.stops, routeLL: b0.routeLL }] : runs) {
       const b = { ...b0, stops: r.stops, routeLL: r.routeLL }, stub = { ...("cutA" in r && r.cutA ? { stubA: r.cutA } : {}), ...("cutB" in r && r.cutB ? { stubB: r.cutB } : {}) };
+      const isAt = (pi: number, s: { station: number }) => s.station >= 0 && nodeOf[pi].has(String(s.station));
       let best = -1, score = 0;
       parts.forEach((p, pi) => {
         let at = 0, inBox = 0;
-        const [x0, y0, x1, y1] = p.box;
         for (const s of b.stops) {
-          if (s.station >= 0 && nodeOf[pi].has(String(s.station))) at++;
-          if (s.lng >= x0 - THIN_BOX_PAD && s.lng <= x1 + THIN_BOX_PAD && s.lat >= y0 - THIN_BOX_PAD && s.lat <= y1 + THIN_BOX_PAD) inBox++;
+          if (isAt(pi, s)) at++;
+          if (stopNear(s, p.box)) inBox++;
         }
         const sc = at * 1e4 + inBox;
         if (sc > score) (score = sc), (best = pi);
       });
       if (best < 0) continue;
-      const [fx, fy, k] = parts[best].frame;
-      const xy = (lng: number, lat: number): [number, number] => { const [mx, my] = toMerc01(lng, lat); return [(mx - fx) * k, -(my - fy) * k]; };
-      const route = new Float64Array(b.routeLL.length);
-      for (let i = 0; i + 1 < b.routeLL.length; i += 2) [route[i], route[i + 1]] = xy(b.routeLL[i], b.routeLL[i + 1]);
-      const stops = new Float64Array(b.stops.length * 2), node = new Int32Array(b.stops.length);
+      const { frame: [fx, fy, k], box, graph } = parts[best];
+      const inIt = b.stops.findIndex((s) => isAt(best, s)), home = inIt < 0 ? b.stops.findIndex((s) => stopNear(s, box)) : inIt;
+      const { route, stops } = lineBeside(b.routeLL, b.stops, home, graph.origin[0]);
+      for (const p of [route, stops]) for (let i = 0; i < p.length; i += 2) (p[i] = (p[i] - fx) * k), (p[i + 1] = -(p[i + 1] - fy) * k);
+      const node = new Int32Array(b.stops.length);
       b.stops.forEach((s, i) => {
-        [stops[2 * i], stops[2 * i + 1]] = xy(s.lng, s.lat);
         node[i] = s.station >= 0 ? nodeOf[best].get(String(s.station)) ?? -1 : -1;
         // a port beside a station drawn here meets its pill (the Staten Island Ferry at South Ferry and St. George)
         if (node[i] < 0 && b.ferry) {
-          const g = parts[best].graph;
           let bd = PORT_STATION_M ** 2;
-          for (let q = 0; q < g.key.length; q++) {
-            const dd = (g.x[q] - stops[2 * i]) ** 2 + (g.y[q] - stops[2 * i + 1]) ** 2;
+          for (let q = 0; q < graph.key.length; q++) {
+            const dd = (graph.x[q] - stops[2 * i]) ** 2 + (graph.y[q] - stops[2 * i + 1]) ** 2;
             if (dd < bd) (bd = dd), (node[i] = q);
           }
         }
@@ -447,7 +446,10 @@ function mergeBusesIntoGraphs(graphs: DiagramGraph[], inside: Inside | null): Di
     if (!isRail[gi]) return [Infinity, Infinity, -Infinity, -Infinity];
     const { lng, lat } = nodeLngLat(g);
     let x0 = Infinity, y0 = Infinity, x1 = -Infinity, y1 = -Infinity;
-    for (let i = 0; i < lng.length; i++) (x0 = Math.min(x0, lng[i])), (x1 = Math.max(x1, lng[i])), (y0 = Math.min(y0, lat[i])), (y1 = Math.max(y1, lat[i]));
+    for (let i = 0; i < lng.length; i++) {
+      const x = lonNear(lng[i], g.origin[0]);
+      (x0 = Math.min(x0, x)), (x1 = Math.max(x1, x)), (y0 = Math.min(y0, lat[i])), (y1 = Math.max(y1, lat[i]));
+    }
     return [x0, y0, x1, y1];
   });
   const assigned: BusLineIn[][] = graphs.map(() => []);
@@ -461,10 +463,9 @@ function mergeBusesIntoGraphs(graphs: DiagramGraph[], inside: Inside | null): Di
       graphs.forEach((_, gi) => {
         if (!isRail[gi]) return;
         let at = 0, inBox = 0;
-        const [x0, y0, x1, y1] = boxes[gi];
         for (const s of r.stops) {
           if (s.station >= 0 && nodeOf[gi].has(String(s.station))) at++;
-          if (s.lng >= x0 - THIN_BOX_PAD && s.lng <= x1 + THIN_BOX_PAD && s.lat >= y0 - THIN_BOX_PAD && s.lat <= y1 + THIN_BOX_PAD) inBox++;
+          if (stopNear(s, boxes[gi])) inBox++;
         }
         const sc = at * 1e4 + inBox;
         if (sc > score) (score = sc), (best = gi);
@@ -561,7 +562,7 @@ function ghostsOf(s: Shown, chosen: readonly string[]): Ghost[] {
     for (const p of pts) {
       const cos = Math.cos((p.lat * Math.PI) / 180);
       for (const n of nodes) {
-        const d = ((n.lng - p.lng) * cos) ** 2 + (n.lat - p.lat) ** 2;
+        const d = (lonGap(p.lng, n.lng) * cos) ** 2 + (n.lat - p.lat) ** 2;
         if (d < bd) (bd = d), (best = n.k);
       }
     }
@@ -570,8 +571,8 @@ function ghostsOf(s: Shown, chosen: readonly string[]): Ghost[] {
     let fit = fits.get(part);
     if (!fit) fits.set(part, (fit = similarity(s, part)));
     // the city's middle in the region's ground units, as nearestNode measures
-    const lng = pts.reduce((a, p) => a + p.lng, 0) / pts.length, lat = pts.reduce((a, p) => a + p.lat, 0) / pts.length;
-    const [lx, ly] = toLocal(lng, lat, makeAnchor(g.origin[0], g.origin[1], 0));
+    const lng = pts.reduce((a, p) => a + lonNear(p.lng, pts[0].lng), 0) / pts.length, lat = pts.reduce((a, p) => a + p.lat, 0) / pts.length;
+    const [lx, ly] = toLocal(lng, lat, graphAnchor(g));
     const i = best - s.base[part], ux = (lx - g.mid[0]) / g.k - g.x[i], uy = -(ly - g.mid[1]) / g.k - g.y[i];
     const vy0 = fit.flip ? -uy : uy, dx = fit.c * ux - fit.s * vy0, dy = fit.s * ux + fit.c * vy0, len = Math.hypot(dx, dy);
     if (!(len > 0)) continue;
@@ -633,28 +634,19 @@ function selectedNodes(s: Shown, on: { lines: number[]; node: number }): number[
 
 /** A line's tag on the diagram: the map's for a line (map/trackHover.ts `lineTip`), on the stretch
  * between the stops either side of the pointer. */
-function lineTag(l: LineInput, s: Shown, drawn: number, at: number): TipLine[] {
+function lineTag(w: WorldView, l: LineInput, s: Shown, drawn: number, at: number): TipLine[] {
   const name = lineNameRow(l);
-  const status = world.peek()?.lineStats[l.id]?.status;
+  const status = w.lineStats[l.id]?.status;
   if (status === "planned") return [name, t("trackHover.notRunningYet")];
-  if (status === "inactive") return [name, inactiveText(world.peek()!, l)];
+  if (status === "inactive") return [name, inactiveText(w, l)];
   if (status === "broken") return [name, t("trackHover.notRunning")];
-  const dv = demandView.peek();
-  const out = [name, ...withPending([], [l])];
-  if (!dv) return out;
   // the stretch: the stops the line has made up to the last node passed, less one
   const gl = s.graph.lines[s.d.lineOf[drawn]], c = s.d.chainAt[drawn][at] ?? 0;
   // T-3409: a run of a line cut to the chosen cities counts from its first stop's place in the line
   let k = -1 + (gl.from ?? 0);
   for (let j = 0; j <= c && j < gl.stop.length; j++) k += gl.stop[j];
   k = Math.max(0, Math.min(l.stops.length - 2, k));
-  const purpose = purposeFilter.peek();
-  const day = dailyRiders(dv, l.id, l.stops, k, purpose);
-  if (day === null) return out;
-  const count = t("trackHover.riders", { n: day < 0.5 ? "0" : forecast(day), when: shownDayPhrase.peek() });
-  out.push(count);
-  if (purpose !== "all") out.push(t("trackHover.tripsOnly", { purpose: purposeBeforeTrips(purpose) }));
-  return out;
+  return [name, ...withPending(riderRows(w, [l], k).rows, [l])];
 }
 
 export function startDiagramView(client: ClockClient, mapEl: HTMLElement): void {
@@ -734,7 +726,7 @@ export function startDiagramView(client: ClockClient, mapEl: HTMLElement): void 
   };
   /** a share's answer once what it waits for is laid out: what is shown, or with cities chosen the whole network */
   const shareReady = () => {
-    if (!forShare.length) return;
+    if (!forShare.length || shareGot !== shareAsked) return;
     if (!cutNow) return giveShare(shown);
     if (!wholePlan || wholePlan.some((p) => !parts.has(p.sig))) return;
     const list = wholePlan.map((p) => parts.get(p.sig)!);
@@ -811,7 +803,7 @@ export function startDiagramView(client: ClockClient, mapEl: HTMLElement): void 
     if (!next) return void shareReady();
     busy = true;
     // the rubber sheet (T-2568, T-2580), from the water masks of the zones its box meets (T-2591)
-    const sheet = { packs: DATA_BASE, zones: zonesTouching(...sheetZoneBox(next.box)).map((c) => c.id), ...(perfOff("carryWasm") ? { carryJs: true } : {}) };
+    const sheet = { packs: DATA_BASE, zones: zonesTouching(...sheetZoneBox(next.box)).map((c) => c.id) };
     // T-3642: a share with the diagram down wants only the lines and names (the shared drawing has no water or borders)
     const lite = !diagramShown.peek() && forShare.length > 0, water = !lite && diagramWater.peek();
     sigOfSeq.set(++seq, { sig: next.sig, water, lite, frame: next.frame, box: next.box });
@@ -947,6 +939,9 @@ export function startDiagramView(client: ClockClient, mapEl: HTMLElement): void 
   // T-2887: shares waiting for a layout of the network as it is now; with the diagram down the clock worker posts the
   // graph just for them
   let forShare: ((s: Shown | null) => void)[] = [], shareTimer = 0;
+  // T-8524: the latest graphs asked for a share, and the ask the graphs in hand answer: a share waits for the latest, so
+  // one pressed while a daily update's drawing is under way gets the network as it is then
+  let shareAsked = 0, shareGot = 0;
   const giveShare = (s: Shown | null) => {
     if (!forShare.length) return;
     const waiters = forShare;
@@ -960,13 +955,13 @@ export function startDiagramView(client: ClockClient, mapEl: HTMLElement): void 
   };
   sharer = () => new Promise((done) => {
     const reply = (s: Shown | null) => done(s && { d: s.d, names: s.names });
-    if (diagramShown.peek() && shown && !busy && !queue.length && !cutNow) return reply(shown);
+    if (diagramShown.peek() && shown && !busy && !queue.length && !cutNow && shareGot === shareAsked) return reply(shown);
     forShare.push(reply);
-    if (forShare.length > 1) return;
+    clearTimeout(shareTimer);
     shareTimer = window.setTimeout(() => giveShare(null), SHARE_WAIT_MS);
     // T-3409: a share is of the whole network, whatever cities the diagram shows
     syncCut();
-    client.post({ kind: "diagram", on: true, whole: true });
+    client.post({ kind: "diagram", on: true, whole: true, ask: ++shareAsked });
   });
   // T-3409: the clock worker is told which stations and stops the chosen cities have, again as they change
   let cutPosted = "", loadsSeen = -1;
@@ -1002,17 +997,34 @@ export function startDiagramView(client: ClockClient, mapEl: HTMLElement): void 
     if (loads !== loadsSeen) (loadsSeen = loads), (cutPosted = ""), (diagramBusLayout.value = false);
     if (diagramShown.peek()) syncCut();
   });
-  client.onDiagram = ({ graphs, cities, cut = false, whole }) => {
+  client.onDiagram = ({ graphs, cities, cut = false, whole, ask = 0 }) => {
     if (!diagramShown.peek() && !forShare.length) return;
     if (cities !== diagramCities.peek().join()) return;
+    shareGot = ask;
+    // with the schematic closed, a share's graphs are all it needs: left on, every edit during its layout would build the
+    // whole network's graphs again
+    if (!diagramShown.peek() && ask === shareAsked && (whole || !cut)) client.post({ kind: "diagram", on: false });
     if (choice === "asked") choice = "laying";
     if (!worker) {
       worker = new Worker(new URL("../workers/diagram.worker.ts", import.meta.url), { type: "module" });
       worker.addEventListener("error", (e) => { if (!e.message) noteStaleBuild(); giveShare(null); }); // no message: its script did not load
       worker.onmessage = (e: MessageEvent<FromDiagram>) => {
+        if (e.data.kind === "failed") {
+          busy = false;
+          layoutShare = 0;
+          queue = [];
+          sigOfSeq.delete(e.data.seq);
+          diagramProgress.value = null;
+          choice = null;
+          redrawRequested = false;
+          if (e.data.load) noteStaleBuild();
+          giveShare(null);
+          return;
+        }
         if (e.data.kind === "progress") {
           if (diagramShown.peek()) {
-            if (!shown) diagramProgress.value = e.data.share;
+            // no city ticked: the share's layout runs while the schematic stays empty, with no progress of its own
+            if (!shown) diagramProgress.value = plan.length ? e.data.share : null;
             else (layoutShare = e.data.share), drawingShare();
           }
           if (forShare.length) diagramShareProgress.value = e.data.share;
@@ -1132,7 +1144,7 @@ export function startDiagramView(client: ClockClient, mapEl: HTMLElement): void 
     let lng: number, lat: number;
     if (key < 0) {
       const p = s.parts[s.partOf[k]], g = p.graph, i = k - s.base[s.partOf[k]];
-      [lng, lat] = toLngLat(g.mid[0] + g.x[i] * g.k, g.mid[1] - g.y[i] * g.k, makeAnchor(g.origin[0], g.origin[1], 0));
+      [lng, lat] = toLngLat(g.mid[0] + g.x[i] * g.k, g.mid[1] - g.y[i] * g.k, graphAnchor(g));
     } else {
       const st = w && stopsById(w).get(String(key));
       if (!st) return;
@@ -1330,11 +1342,11 @@ export function startDiagramView(client: ClockClient, mapEl: HTMLElement): void 
       const ids = (c === undefined ? undefined : complexes.peek().members.get(c)) ?? [id];
       lines = ov ? complexTip(ov, w, ids, s.names.text[hit.station]) : [s.names.text[hit.station]];
     } else if (s && w && hit && "line" in hit) {
-      const num = s.graph.lines[s.d.lineOf[hit.line]].id, l = w.save.lines.find((x) => x.num === num);
-      if (l) lines = lineTag(l, s, hit.line, hit.at);
+      const num = s.graph.lines[s.d.lineOf[hit.line]].id, l = linesByNum(w).get(num);
+      if (l) lines = lineTag(w, l, s, hit.line, hit.at);
     } else if (s && w && hit && "thin" in hit) {
       // a bus or ferry line: the map's bullet and name
-      const num = s.d.thin![hit.thin].id, l = w.save.lines.find((x) => x.num === num);
+      const num = s.d.thin![hit.thin].id, l = linesByNum(w).get(num);
       if (l) lines = [lineNameRow(l)];
     }
     if (!lines) {
@@ -1358,59 +1370,46 @@ export function startDiagramView(client: ClockClient, mapEl: HTMLElement): void 
       : "thin" in hit ? { kind: "line", line: String(s.d.thin![hit.thin].id) }
       : { kind: "line", line: String(s.graph.lines[s.d.lineOf[hit.line]].id) };
   };
-  let drag: { x: number; y: number; x0: number; y0: number; far: boolean; ghost: Ghost | null } | null = null;
-  const local = (e: MouseEvent): [number, number] => {
-    const r = canvas.getBoundingClientRect();
-    return [e.clientX - r.left, e.clientY - r.top];
-  };
-  canvas.addEventListener("pointerdown", (e) => {
-    if (e.button !== 0) return;
-    // T-3826: a city is added only by a click on a ghost already showing (a tap shows none first, so adds nothing unseen)
-    drag = { x: e.clientX, y: e.clientY, x0: e.clientX, y0: e.clientY, far: false, ghost: ghostHot };
-    canvas.setPointerCapture(e.pointerId);
-    hideTag();
-  });
-  canvas.addEventListener("pointermove", (e) => {
-    if (!drag) {
-      hover(...local(e));
-      return;
-    }
+  function move(from: CanvasPoint, to: CanvasPoint, factor: number) {
     if (!scale) return;
-    if (!drag.far && Math.hypot(e.clientX - drag.x0, e.clientY - drag.y0) < CLICK_PX) return;
-    if (!drag.far) (drag.far = true), (canvas.style.cursor = "grabbing");
-    cx -= (e.clientX - drag.x) / scale;
-    cy += (e.clientY - drag.y) / scale;
-    drag = { ...drag, x: e.clientX, y: e.clientY };
+    // A drawing that shrank may already be past the cap. Zooming out must never push it back in.
+    const next = Math.max(scale * factor, Math.min(scale, minScale()));
+    const x = canvas.clientWidth / 2, y = canvas.clientHeight / 2;
+    cx += (from.x - x) / scale - (to.x - x) / next;
+    cy -= (from.y - y) / scale - (to.y - y) / next;
+    scale = next;
     (moved = true), (fitChoice = false);
     draw();
+  }
+  let pressedGhost: Ghost | null = null;
+  canvasGesture(canvas, {
+    clickPx: CLICK_PX,
+    down() {
+      // A tap without a preceding hover must not add an unseen city.
+      pressedGhost = ghostHot;
+      hideTag();
+    },
+    move(from, to, factor) {
+      canvas.style.cursor = "grabbing";
+      move(from, to, factor);
+    },
+    tap({ x, y }) {
+      if (pressedGhost && ghostAt(x, y)?.zone === pressedGhost.zone) {
+        const now = diagramCities.peek();
+        if (!now.includes(pressedGhost.zone)) diagramCities.value = [...now.filter((c) => c !== NO_CITIES), pressedGhost.zone].sort();
+      } else click(x, y);
+    },
+    hover: p => hover(p.x, p.y),
+    leave() {
+      canvas.style.cursor = "grab";
+      hideTag();
+    },
   });
-  canvas.addEventListener("pointerup", (e) => {
-    const g = drag && !drag.far ? drag.ghost : null;
-    if (g && ghostAt(...local(e))?.zone === g.zone) {
-      const now = diagramCities.peek();
-      if (!now.includes(g.zone)) diagramCities.value = [...now.filter((c) => c !== NO_CITIES), g.zone].sort();
-    } else if (drag && !drag.far) click(...local(e));
-    drag = null;
-    hover(...local(e));
-  });
-  canvas.addEventListener("pointercancel", () => {
-    drag = null;
-    canvas.style.cursor = "grab";
-  });
-  canvas.addEventListener("pointerleave", () => drag || hideTag());
   canvas.addEventListener("wheel", (e) => {
     e.preventDefault();
-    if (!scale) return;
     hideTag();
-    const r = canvas.getBoundingClientRect(), px = e.clientX - r.left - r.width / 2, py = e.clientY - r.top - r.height / 2;
-    // never below the cap, but a view already past it (the drawing shrank) is not pushed back by a zoom out
-    const to = Math.max(scale * Math.exp(-e.deltaY * (e.deltaMode === 1 ? 0.05 : 0.0015)), Math.min(scale, minScale()));
-    // the point under the pointer stays there
-    cx += px / scale - px / to;
-    cy -= py / scale - py / to;
-    scale = to;
-    (moved = true), (fitChoice = false);
-    draw();
+    const p = canvasPoint(canvas, e);
+    move(p, p, Math.exp(-e.deltaY * (e.deltaMode === 1 ? 0.05 : 0.0015)));
   }, { passive: false });
   window.addEventListener("keydown", (e) => {
     if (keyIsTheirs(e) || e.ctrlKey || e.metaKey || e.altKey || e.repeat) return;
@@ -1428,7 +1427,7 @@ export function startDiagramView(client: ClockClient, mapEl: HTMLElement): void 
   });
 
   let saving = false;
-  saver = async () => {
+  saver = async (kind) => {
     const s = shown;
     if (!s || saving) return;
     saving = true;
@@ -1437,13 +1436,11 @@ export function startDiagramView(client: ClockClient, mapEl: HTMLElement): void 
     const { slots, active } = saveSlotsState.peek();
     const name = (slots.find((x) => x.key === active)?.name ?? "").replace(/[\\/:*?"<>|]/g, "").trim();
     try {
-      const out = await picture(s, theme(), masked);
-      if (!out) return;
-      // for checks: the picture's size and pitch
-      (window as unknown as { twDiagramPicture: unknown }).twDiagramPicture = { w: out.w, h: out.h, pitchPx: out.pitchPx, levels: s.names.levels };
+      const blob = await (kind === "svg" ? svgOf : pngOf)(s, theme(), masked);
+      if (!blob) return;
       const a = document.createElement("a");
-      a.href = URL.createObjectURL(out.blob);
-      a.download = t("diagramView.pictureFile", { name: name || t("diagramView.unnamed") }) + ".png";
+      a.href = URL.createObjectURL(blob);
+      a.download = t("diagramView.pictureFile", { name: name || t("diagramView.unnamed") }) + "." + kind;
       a.click();
       setTimeout(() => URL.revokeObjectURL(a.href), 10_000);
     } catch (err) {
@@ -1456,10 +1453,10 @@ export function startDiagramView(client: ClockClient, mapEl: HTMLElement): void 
   };
 }
 
-/** The whole diagram as a PNG, unselected, at the largest names' level of at most
- * PICTURE_PITCH_PX a pitch that keeps it within PICTURE_MAX_SIDE and PICTURE_MAX_AREA. What it draws is read
- * before it first waits, so a change or another game loaded meanwhile is not in it. */
-async function picture(s: Shown, t: { bg: string; ink: string; pill: string; selected: string; text: string; place: string; font: string; edge?: string; border?: string }, mask: (d: Drawing) => Drawing): Promise<{ blob: Blob; w: number; h: number; pitchPx: number } | null> {
+/** The whole diagram framed for a file, unselected: its size in px and its painter, at the largest names' level of at
+ * most PICTURE_PITCH_PX a pitch whose size `fits`. What it draws is read here, before a file's first wait, so a change or
+ * another game loaded meanwhile is not in it. */
+function framed(s: Shown, t: ReturnType<typeof diagramTheme>, mask: (d: Drawing) => Drawing, fits: (w: number, h: number) => boolean): { W: number; H: number; draw: (ctx: PaintContext) => void } | null {
   // copies: water, thin lines or city names that arrive between two strips would show in the later ones only
   const d = { ...mask(widened(s.d, diagramWidth.peek())) }, names = { ...s.names }, levels = names.levels;
   let x0 = Infinity, y0 = Infinity, x1 = -Infinity, y1 = -Infinity;
@@ -1472,7 +1469,6 @@ async function picture(s: Shown, t: { bg: string; ink: string; pill: string; sel
   // a pill reaches a pitch past a line's end
   const pad = 2 * d.pitch;
   (x0 -= pad), (y0 -= pad), (x1 += pad), (y1 += pad);
-  const fits = (w: number, h: number) => w <= PICTURE_MAX_SIDE && h <= PICTURE_MAX_SIDE && w * h <= PICTURE_MAX_AREA;
   const size = (sc: number, box: number[]) => [Math.ceil((box[2] - box[0]) * sc + 2 * PICTURE_MARGIN_PX), Math.ceil((box[3] - box[1]) * sc + 2 * PICTURE_MARGIN_PX)];
   let sc = 0, box = [x0, y0, x1, y1];
   for (let li = levels.length - 1; li >= 0 && !sc; li--) {
@@ -1493,7 +1489,20 @@ async function picture(s: Shown, t: { bg: string; ink: string; pill: string; sel
     sc = Math.min((PICTURE_MAX_SIDE - 2 * PICTURE_MARGIN_PX) / span, Math.sqrt(PICTURE_MAX_AREA / area) * 0.95);
   }
   const [W, H] = size(sc, box);
-  const strip = document.createElement("canvas");
+  const mx = (box[0] + box[2]) / 2, my = (box[1] + box[3]) / 2;
+  const cn = names.cities, bullets = diagramBullets.peek() ? terminalLineInfo() : null;
+  return { W, H, draw(ctx) {
+    paint(ctx, d, W, H, mx, my, sc, t, undefined, cn && ((c) => paintCityNames(c, cn, d.pitch, W, H, mx, my, sc, 1, { ink: t.place, font: t.font }, { d, plan: names })));
+    paintNames(ctx, names, d, W, H, mx, my, sc, 1, { ink: t.text, halo: t.bg, font: t.font });
+    if (bullets) paintTerminalBullets(ctx, s.graph, d, names, W, H, mx, my, sc, 1, { bg: t.bg, font: t.font }, bullets);
+  } };
+}
+
+/** the diagram as a PNG, within PICTURE_MAX_SIDE and PICTURE_MAX_AREA */
+async function pngOf(s: Shown, t: ReturnType<typeof diagramTheme>, mask: (d: Drawing) => Drawing): Promise<Blob | null> {
+  const f = framed(s, t, mask, (w, h) => w <= PICTURE_MAX_SIDE && h <= PICTURE_MAX_SIDE && w * h <= PICTURE_MAX_AREA);
+  if (!f) return null;
+  const { W, H } = f, strip = document.createElement("canvas");
   strip.width = W;
   strip.height = Math.min(H, Math.ceil(PICTURE_STRIP_AREA / W));
   // read back whole, and kept out of the graphics memory the map needs
@@ -1503,26 +1512,42 @@ async function picture(s: Shown, t: { bg: string; ink: string; pill: string; sel
   let top = 0;
   const transform = ctx.setTransform as (a: number, b: number, c: number, d: number, e: number, f: number) => void;
   ctx.setTransform = ((a: number, b: number, c: number, d: number, e: number, f: number) => transform.call(ctx, a, b, c, d, e, f - top)) as typeof ctx.setTransform;
-  const mx = (box[0] + box[2]) / 2, my = (box[1] + box[3]) / 2;
-  const cn = names.cities, bullets = diagramBullets.peek() ? terminalLineInfo() : null;
-  const blob = await encodePngRows(W, H, async (y) => {
+  return encodePngRows(W, H, async (y) => {
     // a frame before each strip: the page goes on, and the browser can free the last strip's pixels
     await new Promise<void>(afterPaint);
     top = y;
-    paint(ctx, d, W, H, mx, my, sc, t, undefined, cn && ((c) => paintCityNames(c, cn, d.pitch, W, H, mx, my, sc, 1, { ink: t.place, font: t.font }, { d, plan: names })));
-    paintNames(ctx, names, d, W, H, mx, my, sc, 1, { ink: t.text, halo: t.bg, font: t.font });
-    if (bullets) paintTerminalBullets(ctx, s.graph, d, names, W, H, mx, my, sc, 1, { bg: t.bg, font: t.font }, bullets);
+    f.draw(ctx);
     return ctx.getImageData(0, 0, W, Math.min(strip.height, H - y)).data;
   });
-  return { blob, w: W, h: H, pitchPx: sc * d.pitch };
+}
+
+/** the diagram as an SVG, of any size */
+async function svgOf(s: Shown, t: ReturnType<typeof diagramTheme>, mask: (d: Drawing) => Drawing): Promise<Blob | null> {
+  const f = framed(s, t, mask, () => true);
+  if (!f) return null;
+  await new Promise<void>(afterPaint);
+  const svg = new SvgContext(f.W, f.H, baselineUnderMiddle(t.font));
+  f.draw(svg);
+  return new Blob(svg.file(), { type: "image/svg+xml" });
+}
+
+/** how far below a font's middle its baseline is, in ems */
+function baselineUnderMiddle(family: string): number {
+  measure ??= document.createElement("canvas").getContext("2d");
+  const px = 100, m = measure!;
+  m.font = `${px}px ${family}`;
+  const up = (b: CanvasTextBaseline) => ((m.textBaseline = b), m.measureText("H").actualBoundingBoxAscent);
+  const em = (up("alphabetic") - up("middle")) / px;
+  m.textBaseline = "alphabetic";
+  return em;
 }
 
 /** T-5139: lookup of a rail/tram line's bullet fields (letter, colour, shape, order) by its numeric id */
 function terminalLineInfo(): (lineNum: number) => TerminalLineInfo | undefined {
   const byNum = new Map<number, TerminalLineInfo>();
-  const lines = world.peek()?.save.lines ?? [];
-  sortLines(lines).forEach((l, order) => {
-    byNum.set(l.num, { letter: l.letter, colour: l.colour, shape: shapeOf(l.id), order });
+  const w = world.peek();
+  sortLines(w?.save.lines ?? []).forEach((l, order) => {
+    byNum.set(l.num, { letter: l.letter, colour: l.colour, shape: shapeOf(l.id), order, ring: w?.lineStats[l.id]?.loop === "circle" });
   });
   return (num) => byNum.get(num);
 }

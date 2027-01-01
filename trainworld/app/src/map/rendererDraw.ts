@@ -3,30 +3,31 @@ import { placeScale } from "./linePlace";
 
 import { rgbf } from "../game/palette";
 import { trace, tracing } from "../game/freezeTrace";
-import { ANNEX_ROOM, ST_ROOM, BOX_WIDTH_ZOOM, boxHalfPxAtBoxZoom, BRIDGE_HALF_PX, connectorHalfPx, dotRing, spanningPairs, PLATFORM_HALF_M, PLATFORM_POINTS, SEL_GLOW_PX, SEL_OUTLINE_PX, shapePoints, STATION_BOX_ZOOM, STATIONS_ZOOM, TRAINS_ZOOM, stationMarginPx, stationRadii, stationRing, stationShape, type Project, type StationShape } from "./stationGeometry";
+import { ANNEX_ROOM, ST_ROOM, ST_BLUEPRINT, ST_OFF, BOX_WIDTH_ZOOM, boxHalfPxAtBoxZoom, BRIDGE_HALF_PX, connectorHalfPx, dotFades, dotRank, dotRing, spanningPairs, PLATFORM_HALF_M, PLATFORM_POINTS, SEL_GLOW_PX, SEL_OUTLINE_PX, shapePoints, STATION_BOX_ZOOM, STATIONS_ZOOM, TRAINS_ZOOM, stationMarginPx, stationRadii, stationRing, stationShape, type Project, type StationShape } from "./stationGeometry";
 import { SHADES, shadeColours } from "../game/shades";
 import { world } from "../game/world";
 import { MOVING_PLACE_MS } from "./moving";
-import { anchor, anchorPsi, EARTH_C, kAtY, localToMercMatrix, mul4, pxPerUnitAt, unitPerPxAt, type Anchor } from "./geo";
-import { clipToCss, interp, localCamera, mercToCss, setCamera, viewCentreMerc, type Camera, type LocalCamera } from "./gl";
+import { anchor, anchorPsi, EARTH_C, kAtY, pxPerUnitAt, unitPerPxAt, type Anchor } from "./geo";
+import { clipToCss, heldWorlds, interp, localCamera, mercToCss, setCamera, viewCentreMerc, type Camera, type LocalCamera } from "./gl";
 import { StrokeCache } from "./strokeCache";
 import type { Around, StrokeSet } from "./strokeCheck";
 import { STENCIL_BIT } from "./buildingFloors";
 import { backBaseOf } from "./networkEval";
-import type { NetworkBuffers } from "./networkTypes";
+import { carCount, trainsDrawn, type NetworkBuffers } from "./networkTypes";
 import { bandGapPx, BAND_SHARE } from "./bandConstants";
 import { profileLine } from "./profiles";
-import { drawnCars, TrainGather, type TrainCpu } from "./trainCull";
+import { TrainGather, type TrainCpu } from "./trainCull";
 import { BridgeGather, PlatGather, StationGather } from "./stationCull";
 import { HOT_STATIONS, SEL_MAX, SEL_STRIDE, STROKE_STATION_UNITS as units, setTrackPaint, type TrackPaint } from "./rendererShaders";
 import { headingTable } from "./directionColour";
-import { bpRailsPx, bpTrackPx, casingPx, railHalfPx, LINE_PX, lineCapPx, lineRampPx, lineWidthPx, pieceOuterPx, ribbonFade, trackPx, trackRampPx, TRAM_WIDTH } from "./strokeWidth";
-import { flatMode } from "./gradeMarks";
+import { bpRailsPx, bpTrackPx, casingPx, dotSpacing, railHalfPx, LINE_PX, lineCapPx, linePx, lineRampPx, lineWidthPx, pieceOuterPx, trackPx, trackRampPx, TRAM_WIDTH } from "./strokeWidth";
+import { flatMode, TOWER_FADE_M } from "./gradeMarks";
+import { sizeAt } from "./stopMarkers";
 import { hidden as vis } from "./visibility";
 import { TRACK_RGB, BAD_RGB, BP_MID_RGB, BP_RAIL_RGB, BP_RAIL_SHARE, TRAIN_PX, HSR_WIDTH, HSR_STRIPE_PX, setSelLines, GHOST_MIN_PX, MUTE, smoothstep, laneState, laneOffPx, laneModes, viewStrokeSetup, CONFLICT_ZOOM, CROWD_RGB, TRACK_IN_BOX, StationGroups, DrawOptions, StrokeVao, GHOST_OUTLINE_PX, type PickedStrokes } from "./rendererParts";
 import { seqFloats, type NetworkRenderer } from "./renderer";
 import { buffer, attrib, pickStrokes, bindAt } from "./rendererStrokes";
-import { drawnSelected, flushCrowdBuf, flushStationSelBuf, hotPairs, selectedDrawn, syncExtraSel } from "./rendererSelect";
+import { drawnSelected, flushCrowdBuf, flushStationSelBuf, hotPairs, onlySelected, selectedDrawn, syncExtraSel } from "./rendererSelect";
 import { applyHidden, sampleLevels } from "./rendererHidden";
 import { flushLagBuf, freshFill, putLevels, releaseStaged } from "./rendererTrains";
 
@@ -78,12 +79,13 @@ function frameSetup(rnd: NetworkRenderer, cam: Camera, time: number, zoom: numbe
   const boxLinePx = interp(BOX_WIDTH_ZOOM, LINE_PX), boxRingPx = stationRing(BOX_WIDTH_ZOOM);
   const wl = wLine / dpr;
   const lanes = laneState(zoom);
-  rnd.stationStyle = { boxes, halfPitchPx: 0.5 * lanes.gap, radius: stationRadii(zoom, opt.dotScale ?? 1), linePx: wl, ringPx: ring, boxLinePx, boxRingPx, hidden };
+  const radius = stationRadii(zoom, opt.dotScale ?? 1);
+  rnd.stationStyle = { boxes, halfPitchPx: 0.5 * lanes.gap, radius, fades: dotFades(zoom, radius, ring), linePx: wl, ringPx: ring, boxLinePx, boxRingPx, hidden };
   const project = projector(rnd, cam, a, vp[0] / dpr, vp[1] / dpr);
   // T-3481: on-screen sizes are measured at the view's middle (local units), never at a station,
   // which can be in another city behind the globe (NaN) or where the globe's blend squeezes it
   const mid = viewCentreMerc(cam);
-  const midX = mid ? (mid[0] - a.merc[0]) * EARTH_C : n.stations[0] ?? 0, midY = mid ? (mid[1] - a.merc[1]) * EARTH_C : n.stations[1] ?? 0;
+  const midX = mid ? (mid[0] - heldWorlds(cam, a) - a.merc[0]) * EARTH_C : n.stations[0] ?? 0, midY = mid ? (mid[1] - a.merc[1]) * EARTH_C : n.stations[1] ?? 0;
   // The track through the boxes (T-236, Anita: "maybe the track on top of the station"): the
   // track and line strokes drawn again, no wider than TRACK_IN_BOX of the box's white and
   // without casing (a Line view line at its stored place as outside, `lineCapPx`), where the stencil marks a station's white (1 the unselected, 2 the selected).
@@ -104,7 +106,7 @@ function frameSetup(rnd: NetworkRenderer, cam: Camera, time: number, zoom: numbe
   rnd.stationsOff = stationsOff;
   const flat = flatMode(opt.flatMarks, opt.allFlatMarks);
   const paintCode: TrackPaint["mode"] = opt.paint === "level" ? 1 : opt.paint === "speed" ? 2 : opt.paint === "profit" ? 3 : opt.paint === "direction" ? 4 : opt.paint === "reach" ? 5 : 0; // view: trackOverlay
-  const moved = !cache || cache.stale([zoom, dpr, ...lc.m, ...lc.globe, ...lc.plane, ...lc.at, k, paintCode, rnd.reachVersion, ...rnd.reachOffsets, opt.selLine, (opt.selLines ?? []).reduce((h, v) => (h * 31 + v + 1) | 0, 7), opt.selEdges.reduce((h, v) => (h * 31 + v + 1) | 0, 7), rnd.pickShapesV, opt.hotLine ?? -1, opt.hotEdge ?? -1, (opt.hotBuses ?? []).reduce((h, v) => (h * 31 + v + 1) | 0, 7), (opt.hotStops ?? []).reduce((h, v) => (h * 31 + v + 1) | 0, 7), opt.dimOthers ?? 1, flat, opt.showOneWayTrack ? 1 : 0, opt.rampMarks !== false ? 1 : 0, buses ? rnd.buses.version : -1, through ? 1 : 0, rnd.uploads, rnd.lineBands ? 1 : 0, stationsOff ? 1 : 0, vis.v], shadeColours()); // view: trackOverlay
+  const moved = !cache || cache.stale([zoom, dpr, ...lc.m, ...lc.globe, ...lc.plane, ...lc.at, k, opt.dotScale ?? 1, paintCode, rnd.reachVersion, ...rnd.reachOffsets, opt.selLine, (opt.selLines ?? []).reduce((h, v) => (h * 31 + v + 1) | 0, 7), opt.selEdges.reduce((h, v) => (h * 31 + v + 1) | 0, 7), rnd.pickShapesV, opt.hotLine ?? -1, opt.hotEdge ?? -1, (opt.hotBuses ?? []).reduce((h, v) => (h * 31 + v + 1) | 0, 7), (opt.hotStops ?? []).reduce((h, v) => (h * 31 + v + 1) | 0, 7), opt.dimOthers ?? 1, flat, opt.showOneWayTrack ? 1 : 0, opt.rampMarks !== false ? 1 : 0, buses ? rnd.buses.version : -1, through ? 1 : 0, rnd.uploads, rnd.lineBands ? 1 : 0, stationsOff ? 1 : 0, vis.v], shadeColours()); // view: trackOverlay
   // T-7650: the map's own picture, not the complex map's or one drawn only to be counted
   const main = !view && !opt.recount;
   const at = `${zoom}/${mid}`;
@@ -178,23 +180,19 @@ function strokeUniforms(rnd: NetworkRenderer, c: Ctx1) {
   // Lines sharing track are drawn over each other, the last on top (T-190); picking knows the
   // line width, and that no line strokes are drawn when the track is coloured by height, speed, profit or direction.
   rnd.slotPx = opt.paint ? 0 : wLine / dpr; // view: trackOverlay
-  // T-1799: lines sharing track side by side in the Line view, folding into one stroke as lines
-  // thin out zoomed out and as double track opens into its two tracks close in
-  // and in the Traffic view (stage 2) each band its riders' width, the shifts `a_wmul.yz`
+  // T-1799: lines sharing track side by side, onto their own tracks as double track opens into its two close in;
+  // in the Traffic view each its riders' width
   const view = rnd.trafficWidths ? "traffic" : "line"; // view: ridersWidth
   const setup = viewStrokeSetup(view, zoom, lanes, k, {
     lineBands: !!rnd.lineBands,
     paint: !!opt.paint, // view: trackOverlay
-    hasTrafficBands: !!rnd.trafficBands, // view: ridersRibbon
     hasTrafficPlaces: rnd.placeLook === 1,
-    lineScale: opt.lineScale,
   });
   const bandOn = setup.bandOn;
   rnd.bandPx = bandOn * wLine / dpr;
   rnd.bandShiftM = rnd.bandPx / (pxPerUnitAt(zoom) * kAtY(0));
   rnd.bandOn = bandOn;
   rnd.placesClosed = setup.closed;
-  rnd.bandMPx = bandOn * pxPerUnitAt(zoom) * kAtY(0);
   rnd.pickEase = {
     lt: lanes.share * lanes.gap,
     extra: c.wSel / dpr,
@@ -204,9 +202,6 @@ function strokeUniforms(rnd: NetworkRenderer, c: Ctx1) {
     selLines: opt.selLines?.length ? opt.selLines : null,
   };
   gl.uniform1f(u.u_band, bandOn);
-  rnd.bandPitch = setup.pitch;
-  gl.uniform1f(u.u_band_pitch, rnd.bandPitch);
-  gl.uniform1i(u.u_stroke_bends, units.bends);
   // The train pass reuses this unit for float data. Pick highlights can draw before any ordinary stroke.
   gl.activeTexture(gl.TEXTURE0 + units.places);
   gl.bindTexture(gl.TEXTURE_2D, rnd.lines!.placeTex!.tex);
@@ -215,7 +210,9 @@ function strokeUniforms(rnd: NetworkRenderer, c: Ctx1) {
   rnd.placeScale = placeScale(zoom, k);
   gl.uniform1f(u.u_place_scale, rnd.placeScale);
   gl.uniform1f(u.u_place_closed, rnd.placesClosed);
-  gl.uniform1f(u.u_band_m, pxPerUnitAt(zoom) * kAtY(0) * dpr);
+  const mPx = pxPerUnitAt(zoom) * kAtY(0) * dpr, dots = dotSpacing(lineWidthPx(zoom, dpr, k, lanes), mPx);
+  gl.uniform1f(u.u_band_m, mPx);
+  gl.uniform2f(u.u_dots, dots.m * kAtY(0), dots.odd);
   gl.uniform1i(u.u_band_traffic, setup.trafficUniform); // view: ridersWidth
   gl.uniform1f(u.u_band_gap, bandGapPx(BAND_SHARE * wLine / dpr) * dpr);
   gl.uniform3fv(u.u_bad, BAD_RGB);
@@ -226,6 +223,7 @@ function strokeUniforms(rnd: NetworkRenderer, c: Ctx1) {
   const fullPass = rnd.anyFull;
   const fullScale = interp(zoom, [[9, 0.3], [12, 0.6], [15, 1]]) * dpr * k;
   gl.uniform1i(u.u_full_pass, 0);
+  gl.uniform1i(u.u_roads, 0);
   gl.uniform1f(u.u_full_px, 1.75 * fullScale);
   gl.uniform1f(u.u_full_out, 1 * fullScale);
   gl.uniform1f(u.u_full_dash, 16 * dpr);
@@ -236,6 +234,7 @@ function strokeUniforms(rnd: NetworkRenderer, c: Ctx1) {
   gl.uniform2f(u.u_ghost_min, GHOST_MIN_PX * dpr, 2 * GHOST_OUTLINE_PX * dpr);
   gl.uniform3f(u.u_hsr, interp(zoom, HSR_WIDTH), HSR_STRIPE_PX[0] * dpr, HSR_STRIPE_PX[1] * dpr);
   gl.uniform3fv(u.u_wire, rgbf(shades.tramWire));
+  gl.uniform3fv(u.u_maglev_mid, rgbf(shades.maglevMid));
   gl.uniform1f(u.u_pillar, shades === SHADES.light ? 0 : 1);
   // blueprint track (T-322): a light blue middle between two thin dark blue rails
   const { mid: bpMid, rail: bpRail } = bpRailsPx(wLine, dpr);
@@ -265,7 +264,7 @@ function strokeUniforms(rnd: NetworkRenderer, c: Ctx1) {
 
 function strokeDraws(rnd: NetworkRenderer, c: Ctx2) {
   const { zoom, dpr, opt, gl, n, vp, wLine, wTrack, wSel, casing, lc, redraw, u, setup, lanes, fullPass, G, bareApart, main, at, again, cache } = c;
-  const ribbon = rnd.trafficWidths && ribbonFade(lanes.t, setup.closed) > 0; // view: paleBand
+  const ribbon = rnd.trafficWidths && setup.closed < 1; // view: paleBand
   const linesApart = lanes.t > 0 || ribbon || G >= c.narrowest;
   const picked = new Map<StrokeVao, PickedStrokes>();
   let around: Around = (_, draw) => draw();
@@ -285,14 +284,15 @@ function strokeDraws(rnd: NetworkRenderer, c: Ctx2) {
   // `cap` > 0: the track drawn through station boxes (T-236), no wider than that and no casing
   const stroke = (s0: StrokeVao | null, kind: number, width: number, sel: boolean, cap = 0, phase: "all" | "under" | "over" = "all", blueprint = false) => {
     if (!s0 || !s0.count) return;
+    const { vao, ranges } = picked.get(s0) ?? { vao: s0, ranges: null };
+    // (sent whole, every built stroke in view costs its vertices only for the shader to leave it out)
+    const s = blueprint && vao.planned !== undefined ? vao.planned : vao;
+    if (!s?.count) return;
     const placed = setup.placed && !!s0.placeTex;
     gl.uniform1i(u.u_places, placed ? 1 : 0);
     gl.activeTexture(gl.TEXTURE0 + units.places);
     gl.bindTexture(gl.TEXTURE_2D, (s0.placeTex ?? rnd.lines!.placeTex!).tex);
-    gl.activeTexture(gl.TEXTURE0 + units.bends);
-    gl.bindTexture(gl.TEXTURE_2D, s0.bendTex?.tex ?? null);
     gl.activeTexture(gl.TEXTURE0);
-    const { vao: s, ranges } = picked.get(s0) ?? { vao: s0, ranges: null };
     gl.uniform1i(u.u_kind, kind);
     // each track's width once apart: a line's share of the gap, bare track as much thinner
     gl.uniform3f(u.u_width, width, wSel, lanes.share * G * width / wLine);
@@ -326,22 +326,41 @@ function strokeDraws(rnd: NetworkRenderer, c: Ctx2) {
       gl.uniform1f(u.u_casing, cas);
       gl.uniform1i(u.u_only_sel, only);
       gl.uniform1i(u.u_full_pass, full);
-      // At city scale parallel rail strokes can overlap almost completely. Keep the nearer centre.
-      const nearest = opt.paint === "reach" && s0 === rnd.track && cas === 0; // view: trackOverlay
-      if (nearest) {
+      // At city scale parallel rail strokes can overlap almost completely. Reach keeps the nearer centre, Speed the higher
+      // level, then the faster trains, equals in drawing order (STROKE_FS).
+      const byDepth = (opt.paint === "reach" || opt.paint === "speed") && s0 === rnd.track && cas === 0; // view: trackOverlay
+      const drawModes = () => {
+        for (const mode of strokeModes) {
+          if (cap > 0 && mode === 1) continue;
+          if (look === "band" && mode > 1 && (cas > 0 || full)) continue;
+          if (look === "line" && (cas > 0 || full) && mode === 1) continue;
+          if (phase === "under" && cas === 0 && mode !== 1) continue;
+          if (phase === "over" && mode === 1) continue;
+          gl.uniform1i(u.u_lane_mode, mode);
+          drawAll();
+        }
+      };
+      // a built busway's see-through road goes first, once a pixel (STROKE_FS), and other track over it
+      const roads = rnd.hasRoads && kind === 0 && cas === 0 && phase !== "under" && !blueprint;
+      if (roads) {
+        gl.uniform1i(u.u_roads, 1);
         gl.enable(gl.DEPTH_TEST);
         gl.clear(gl.DEPTH_BUFFER_BIT);
+        drawModes();
+        gl.uniform1i(u.u_roads, 2);
+        gl.disable(gl.DEPTH_TEST);
       }
-      for (const mode of strokeModes) {
-        if (cap > 0 && mode === 1) continue;
-        if (look === "band" && mode > 1 && (cas > 0 || full)) continue;
-        if (look === "line" && (cas > 0 || full) && mode === 1) continue;
-        if (phase === "under" && cas === 0 && mode !== 1) continue;
-        if (phase === "over" && mode === 1) continue;
-        gl.uniform1i(u.u_lane_mode, mode);
-        drawAll();
+      if (byDepth) {
+        gl.enable(gl.DEPTH_TEST);
+        if (opt.paint === "speed") gl.depthFunc(gl.LEQUAL); // view: trackOverlay
+        gl.clear(gl.DEPTH_BUFFER_BIT);
       }
-      if (nearest) gl.disable(gl.DEPTH_TEST);
+      drawModes();
+      if (byDepth) {
+        gl.depthFunc(gl.LESS);
+        gl.disable(gl.DEPTH_TEST);
+      }
+      if (roads) gl.uniform1i(u.u_roads, 0);
     }
     if (ranges) bindAt(rnd, s, 0);
     gl.uniform1i(u.u_full_pass, 0);
@@ -357,12 +376,12 @@ function strokeDraws(rnd: NetworkRenderer, c: Ctx2) {
     const selLine = opt.selLine >= 0 || !!opt.selLines?.length || selTrack;
     // (what goes under is not asked about: the strokes themselves come over it)
     const asked = (set: StrokeSet, phase: "all" | "under" | "over", draw: () => void) => (cap > 0 || phase === "under" ? draw() : around(set, draw));
-    const drawTrack = (c: number, phase: "all" | "under" | "over") => {
-      asked("track", phase, () => stroke(rnd.track, 0, trackW, selTrack, c, phase));
+    const drawTrack = (c: number, phase: "all" | "under" | "over", blueprint = false) => {
+      asked("track", phase, () => stroke(rnd.track, 0, trackW, selTrack, c, phase, blueprint));
       // T-4145: track drawn ahead of the network
       if (rnd.aheadTrackVao) {
         gl.uniform1i(u.u_ahead, 1);
-        stroke(rnd.aheadTrackVao, 0, trackW, selTrack, c, phase);
+        stroke(rnd.aheadTrackVao, 0, trackW, selTrack, c, phase, blueprint);
         gl.uniform1i(u.u_ahead, 0);
       }
     };
@@ -375,45 +394,58 @@ function strokeDraws(rnd: NetworkRenderer, c: Ctx2) {
         gl.uniform1i(u.u_ahead, 0);
       }
     };
-    for (const part of rnd.hasBlueprint ? (vis.blueprints ? [1] : [1, 2]) : [0]) {
-      gl.uniform1i(u.u_bp_part, part);
-      // through a station's box blueprint track is drawn whole (rails and middle) over a blueprint box
-      const c = part === 2 ? 0 : cap, lineCap = lineCapPx(c, setup.boxLimit);
-      // T-5198: built track strokes draw above inter-track corridor fill (mode 1) and below line tracks (modes 2, 3)
-      if (!byOverlay && linesApart && lineCap === 0 && part !== 2) { // view: trackOverlay
-        drawTrack(c, "under");
-        drawLines(lineCap, "under");
-        drawTrack(c, "over");
-        drawLines(lineCap, "over");
-      } else {
-        drawTrack(c, "all");
-        if (!byOverlay) drawLines(lineCap, "all", part === 2); // view: trackOverlay
-      }
-      // T-4864: pending built-track moves (`MovePlan`) drawn in blueprint blue over laid track and lines
-      if (rnd.movePlan && !vis.blueprints && (part === 2 || part === 0)) {
-        gl.uniform1i(u.u_ahead, 1);
-        stroke(rnd.movePlan, 0, trackW, selTrack, 0);
-        gl.uniform1i(u.u_ahead, 0);
+    // T-8494: the pick's band goes under every track, except that of single tracks, which goes over all the casings and
+    // under all the fills, so no neighbour covers it
+    const banded = cap === 0 && !!(rnd.highlight || rnd.refused), split = banded && rnd.highlightTracks;
+    if (banded && !split) pickBand(rnd, c);
+    for (const pass of split ? ["under", "over"] as const : ["all"] as const) {
+      if (pass === "over") pickBand(rnd, c);
+      for (const part of rnd.hasBlueprint ? (vis.blueprints ? [1] : [1, 2]) : [0]) {
+        gl.uniform1i(u.u_bp_part, part);
+        // through a station's box blueprint track is drawn whole (rails and middle) over a blueprint box
+        const c = part === 2 ? 0 : cap, lineCap = lineCapPx(c, setup.boxLimit);
+        // T-5198: built track strokes draw above inter-track corridor fill (mode 1) and below line tracks (modes 2, 3)
+        if (!byOverlay && linesApart && lineCap === 0 && part !== 2) { // view: trackOverlay
+          if (pass !== "over") {
+            drawTrack(c, "under");
+            drawLines(lineCap, "under");
+          }
+          if (pass !== "under") {
+            drawTrack(c, "over");
+            drawLines(lineCap, "over");
+          }
+        } else {
+          drawTrack(c, pass, part === 2);
+          if (pass === "under") continue;
+          if (part === 2 && rnd.movePlan) {
+            gl.uniform1i(u.u_ahead, 1);
+            stroke(rnd.movePlan, 0, trackW, selTrack, 0);
+            gl.uniform1i(u.u_ahead, 0);
+          }
+          if (!byOverlay) drawLines(lineCap, "all", part === 2); // view: trackOverlay
+        }
       }
     }
     gl.uniform1i(u.u_bp_part, 0);
-    // single-lead junction crossovers (T-3161)
-    if (cap > 0 && bareApart) stroke(rnd.turnback, 0, wTrack, false, cap);
   };
   return { stroke, trackStrokes };
+}
+
+/** One built and one blueprint track's width in the Level view, device px: every look one width, narrowing to its lane as the
+ * tracks part. */
+function levelTrackPx({ wLine, lanes, G, dpr, zoom, k }: Ctx3): [number, number] {
+  const track = (w: number) => w + (lanes.share * G - w) * lanes.t;
+  return [track(trackPx(zoom, dpr, k, true)), track(bpTrackPx(wLine, dpr, lanes.grow))];
 }
 
 /** T-3899: the track level view's ramp ends: the drawn width (device px) of built and blueprint, single and
  * double bare track as the stroke shader works it out (its width, grown to the pair's outer edges once double
  * track opens), and the line's thickness, 1/8 of the built double width, at least a pixel. */
 function rampEndSizes(c: Ctx3) {
-  const { wLine, lanes, G, dpr, zoom, k } = c;
-  // (every look one track width, narrowing to its lane as the tracks part; a double covers its two at their true spacing)
-  const lt = lanes.share * G, track = (w: number, apart: number) => w + (apart - w) * lanes.t;
-  const single = (built: number, bp: number, ltBuilt: number) => [track(built, ltBuilt), track(bp, lt)];
+  const { G, dpr, zoom } = c;
   const pair = ([b, p]: number[]) => [b, p, pieceOuterPx(b, G, 2), pieceOuterPx(p, G, 2)];
   // slots: variant (rail, tram, high speed) * 4 + built single, blueprint single, built double, blueprint double
-  const rail = single(trackPx(zoom, dpr, k, true), bpTrackPx(wLine, dpr, lanes.grow), lt);
+  const rail = levelTrackPx(c);
   // tram track takes rail's widths (T-7001)
   const tram = rail;
   // high-speed built track is wider by u_hsr.x as one stroke; blueprint is drawn as rail
@@ -422,12 +454,20 @@ function rampEndSizes(c: Ctx3) {
   return { w: [...pair(rail), ...pair(tram), ...pair([rail[0] * h, rail[1]])], thick: Math.max(dpr, dBuilt / 8) };
 }
 
+/** What a cable tower is drawn from (`u_tower`), device px: its two tracks' spacing, one built and one blueprint track's width,
+ * and `TOWER_FADE_M`. The Level view's widths in every view: in Line view a line covers its bare track. */
+const towerSizes = (c: Ctx3): [number, number, number, number] =>
+  [c.G, ...levelTrackPx(c), TOWER_FADE_M * pxPerUnitAt(c.zoom) * kAtY(0) * c.dpr];
+
 /** T-1679: picked track gets a selected station's look under the network, an ink outline (2 px) apart from the track by
  * a casing-coloured band (3 px), so it reads apart from a selected line's wider stroke; over it the pieces a rebuild
- * would refuse in red (T-3059). Kind 2 placement strokes in a casing pass take u_sel. */
-function pickBand(rnd: NetworkRenderer, c: Ctx3) {
+ * would refuse in red (T-3059). Kind 2 placement strokes in a casing pass take u_sel. A band on single tracks of a
+ * bundle is never wider than their spacing (T-8494). */
+function pickBand(rnd: NetworkRenderer, c: Ctx2) {
   const { gl, u, dpr, lanes, G, bpMid, bpRail, wLine, shades } = c;
   if (!rnd.highlight && !rnd.refused) return;
+  gl.uniform1i(u.u_bp_part, 0);
+  gl.uniform1i(u.u_places, 0);
   gl.uniform1i(u.u_kind, 2);
   gl.uniform1f(u.u_cap, 0);
   gl.uniform1i(u.u_only_sel, 0);
@@ -439,9 +479,11 @@ function pickBand(rnd: NetworkRenderer, c: Ctx3) {
   for (const [s, rgb] of [[rnd.highlight, ink], [rnd.refused, rgbf(shades.fullTrack)]] as const) {
     if (!s) continue;
     gl.bindVertexArray(s.vao);
+    const most = s === rnd.highlight && rnd.highlightTracks ? G : Infinity;
     for (const [px, col] of [[10, rgb], [6, casing]] as const) {
       gl.uniform3fv(u.u_sel, col);
-      gl.uniform3f(u.u_width, base + px * dpr, 0, pair + px * dpr);
+      // (the casing stays 2 px inside the ink each side)
+      gl.uniform3f(u.u_width, Math.min(base + px * dpr, most - (10 - px) * dpr), 0, pair + px * dpr);
       gl.drawArraysInstanced(gl.TRIANGLE_STRIP, 0, 4, s.count);
     }
   }
@@ -450,16 +492,14 @@ function pickBand(rnd: NetworkRenderer, c: Ctx3) {
 }
 
 function strokesPass(rnd: NetworkRenderer, c: Ctx3) {
-  const { zoom, dpr, opt, gl, lc, vp, wLine, wTrack, through, trackCap, cache, redraw, u, mute, lanes, bandOn, G, bareApart, stroke, trackStrokes } = c;
+  const { zoom, dpr, opt, gl, lc, vp, wLine, through, trackCap, cache, redraw, u, mute, lanes, bandOn, G, trackStrokes } = c;
   if (redraw) {
-  pickBand(rnd, c);
   trackStrokes();
-  // single-lead junction crossovers, over their tracks once those are drawn apart (T-3161)
-  if (bareApart) stroke(rnd.turnback, 0, wTrack, false);
-  rnd.marks.draw(lc, vp, zoom, dpr, rnd.levelColours, c.flat, opt.rampMarks !== false, opt.paint === "level" ? rampEndSizes(c) : null, "built"); // view: trackOverlay
+  const xo: [number, number, number, number] = [linePx(zoom, dpr, c.k), 1 - lanes.t, pxPerUnitAt(zoom) * dpr, Math.max(rnd.stationStyle.radius[1], 0.5 * sizeAt(zoom) + 1) * dpr];
+  rnd.marks.draw(lc, vp, zoom, dpr, rnd.levelColours, c.flat, opt.rampMarks !== false, opt.paint === "level" ? rampEndSizes(c) : null, towerSizes(c), xo, "built"); // view: trackOverlay
   // T-2991: one-way loops' chevrons on the Line view's strokes (the Traffic view's bands move apart)
   if (c.setup.oneWayChevrons)
-    rnd.oneWay.draw(lc, vp, zoom, dpr, { wLine, band: bandOn, pitch: rnd.bandPitch, bends: rnd.lines?.bendTex?.tex, places: rnd.lines!.placeTex!.tex, placeScale: c.setup.placed ? rnd.placeScale : undefined, closed: c.setup.closed, mPx: pxPerUnitAt(zoom) * kAtY(0) * dpr, sel: mute ? opt.selLine : -1, selLine: opt.selLine, ease: [lanes.share * G, c.wSel, lanes.t] });
+    rnd.oneWay.draw(lc, vp, zoom, dpr, { wLine, band: bandOn, places: rnd.lines!.placeTex!.tex, placeScale: c.setup.placed ? rnd.placeScale : undefined, mPx: pxPerUnitAt(zoom) * kAtY(0) * dpr, sel: mute ? opt.selLine : -1 });
   // T-5264, T-6069: track chevrons, shown in the Direction view and while placing track/stations, editing stops, or deleting
   if (opt.showOneWayTrack) {
     rnd.oneWayTrack.draw(lc, vp, zoom, dpr, { wLine: Math.min(24 * dpr, Math.max(wLine * 1.6, lanes.share * G * 1.25)), band: 0, places: rnd.lines!.placeTex!.tex, mPx: pxPerUnitAt(zoom) * kAtY(0) * dpr, sel: -1, track: trackChevronStyle(c, c.paintCode === 5 ? 0 : c.paintCode) }); // view: trackOverlay
@@ -513,7 +553,7 @@ function ghostPass(rnd: NetworkRenderer, c: Ctx3) {
     gl.uniform1i(u.u_lane_mode, 0);
   }
   gl.uniform1i(u.u_ghost, 0);
-  rnd.marks.draw(lc, vp, zoom, dpr, rnd.levelColours, c.flat, opt.rampMarks !== false, opt.paint === "level" ? rampEndSizes(c) : null, "drawing"); // view: trackOverlay
+  rnd.marks.draw(lc, vp, zoom, dpr, rnd.levelColours, c.flat, opt.rampMarks !== false, opt.paint === "level" ? rampEndSizes(c) : null, towerSizes(c), [0, 0, 0, 0], "drawing"); // view: trackOverlay
   if (rnd.preview) rnd.oneWayGhost.draw(lc, vp, zoom, dpr, { wLine: Math.min(24 * dpr, Math.max(wLine * 1.6, c.lanes.share * c.G * 1.25)), band: 0, places: rnd.lines!.placeTex!.tex, mPx: pxPerUnitAt(zoom) * kAtY(0) * dpr, sel: -1, track: trackChevronStyle(c, 0) });
 }
 
@@ -528,6 +568,8 @@ function trackChevronStyle(c: Ctx3, mode: TrackPaint["mode"]) {
   };
 }
 
+const NO_STOPS = new Set<number>();
+
 function stationsPass(rnd: NetworkRenderer, c: Ctx3) {
   const { zoom, dpr, opt, view, gl, n, uTime, lc, vp, wLine, wTrack, boxes, hidden, ring, boxLinePx, boxRingPx, project, midX, midY, through, boxWhite, trackCap, cache, buses, stationsOff, u, lanes, shades, trackStrokes } = c;
   rnd.stationInstances = 0;
@@ -539,8 +581,7 @@ function stationsPass(rnd: NetworkRenderer, c: Ctx3) {
   // (a game's first station is drawn ahead while the network has none)
   if ((n.stationCount || rnd.standCount || rnd.movePlanStCount) && !stationsOff) {
     // Platforms along the track from STATION_BOX_ZOOM, each one shape at every zoom (T-204), dots
-    // further out (T-189), one for a whole complex (T-217), and below STATIONS_ZOOM only the
-    // selected ones (T-205).
+    // further out (T-189), joined within a complex (T-217).
     syncGroups(rnd, n, opt.groups ?? null);
     const also = (opt.selStations ?? []).filter((i) => i >= 0 && i < n.stationCount);
     const alsoKey = also.join(",");
@@ -550,6 +591,11 @@ function stationsPass(rnd: NetworkRenderer, c: Ctx3) {
       rnd.selectedAlso = new Set(also);
       rnd.selectedAlsoKey = alsoKey;
     }
+    const kept = opt.keptStations ?? NO_STOPS;
+    if (rnd.keptStations !== kept) {
+      rnd.keptStations = kept;
+      rnd.selDrawnKey = "";
+    }
     syncSelection(rnd, n);
     if (changed) rnd.onSelectionDrawn();
     const [r, rx] = rnd.stationStyle.radius.map((v) => v * dpr);
@@ -558,6 +604,7 @@ function stationsPass(rnd: NetworkRenderer, c: Ctx3) {
     setCamera(gl, su, lc);
     gl.uniform2f(su.u_viewport, vp[0], vp[1]);
     gl.uniform2f(su.u_radius, r, rx);
+    gl.uniform1fv(su.u_fades, rnd.stationStyle.fades);
     gl.uniform1f(su.u_ring, ring * dpr);
     gl.uniform3fv(su.u_ink, rnd.ink);
     gl.uniform3fv(su.u_bad, BAD_RGB);
@@ -578,11 +625,12 @@ function stationsPass(rnd: NetworkRenderer, c: Ctx3) {
     gl.useProgram(rnd.bridgeProg);
     gl.uniform4f(rnd.bridgeU.u_fade, casingRgb[0], casingRgb[1], casingRgb[2], fade);
     gl.useProgram(rnd.stationProg);
-    const hotSt =(opt.hotStations ?? []).filter((i) => i >= 0 && i < n.stationCount);
+    const hotSt = rnd.hotStations = (opt.hotStations ?? []).filter((i) => i >= 0 && i < n.stationCount).slice(0, HOT_STATIONS);
+    const skipDots = onlySelected(rnd);
     rnd.hotList.fill(-1);
-    hotSt.slice(0, HOT_STATIONS).forEach((i, k) => (rnd.hotList[k] = i));
+    hotSt.forEach((i, k) => (rnd.hotList[k] = i));
     gl.uniform1iv(su.u_hot_st, rnd.hotList);
-    gl.uniform1i(su.u_hot_n, Math.min(hotSt.length, HOT_STATIONS));
+    gl.uniform1i(su.u_hot_n, hotSt.length);
     // each platform's track line (T-254)
     gl.activeTexture(gl.TEXTURE0 + units.stationLine);
     gl.bindTexture(gl.TEXTURE_2D, rnd.tex.stationLine);
@@ -632,7 +680,7 @@ function stationsPass(rnd: NetworkRenderer, c: Ctx3) {
     let p0Vao = rnd.stationVao, p0Count = n.stationCount, p0Annexes = rnd.annexes, p0HasCrowd = any, p0Culled = false;
     let p0PlatVao = rnd.platVao, p0PlatCount = rnd.platCount;
     let p0BridgeVao = rnd.bridgeVao, p0BridgeCount = bridges, p0ConnVao = rnd.connVao, p0ConnCount = connectors;
-    if (!hidden && n.stationCount > 0) {
+    if (!skipDots && n.stationCount > 0) {
       const margin = stationMarginPx(rnd.stationStyle);
       const minLevel = zoom < 11 ? 1 : 0;
       const q = rnd.stationIndex.query(n, lc, vp[0] / dpr, vp[1] / dpr, margin, minLevel, !!view);
@@ -691,13 +739,28 @@ function stationsPass(rnd: NetworkRenderer, c: Ctx3) {
     // T-2219: a station building's floor in the stencil, where its members' rims are not drawn
     const floored = boxes && rnd.hasStencil && rnd.floors.markStencil(lc);
     gl.useProgram(rnd.stationProg);
+    const rawStations = rnd.standCount || rnd.movePlanStCount || rnd.planCount ? [
+      [rnd.standCount, rnd.standVao, rnd.standLineTex],
+      [rnd.movePlanStCount, rnd.movePlanStVao, rnd.movePlanStLineTex],
+      [rnd.planCount, rnd.planVao, rnd.planLineTex],
+    ] as const : null;
+    const visibleWedges = (pass: number, draw: (k: number, blueprint: boolean, off: boolean) => void) => {
+      const wedges = n.stationWedges!;
+      for (let k = 0; k < wedges.length; k++) {
+        const w = wedges[k];
+        if (pass === 0 && p0Culled && !rnd.stationIndex.isVisible(w.a) && !rnd.stationIndex.isVisible(w.b)) continue;
+        const bp = (w.flags & ST_BLUEPRINT) !== 0;
+        if ((vis.blueprints && bp) || drawnSelected(rnd, w.a) !== (pass === 1) || rnd.stationHidden(w.a)) continue;
+        draw(k, bp, (w.flags & ST_OFF) !== 0);
+      }
+    };
     // the annexes joined to the boxes (T-1416), in the same layers so box and annex are one
     // shape; no track runs through them
     const layerDraw = (pass: number, layer: number, withBridges: boolean, annexes = true) => {
       const stVao = pass === 0 ? p0Vao : p1Vao;
       const stCount = pass === 0 ? p0Count : p1Count;
       const stAnnexes = pass === 0 ? p0Annexes : p1Annexes;
-      const hasExtra = (boxes && rnd.extraCount > 0) || (pass === 0 && (rnd.standCount > 0 || rnd.movePlanStCount > 0 || rnd.planCount > 0 || rnd.heldCount > 0));
+      const hasExtra = (boxes && rnd.extraCount > 0) || (pass === 0 && rawStations !== null);
       if (stCount > 0 || hasExtra) {
         gl.useProgram(rnd.stationProg);
         gl.uniform1i(su.u_pass, pass);
@@ -727,58 +790,24 @@ function stationsPass(rnd: NetworkRenderer, c: Ctx3) {
         gl.activeTexture(gl.TEXTURE0);
         if (hotSt.length) {
           rnd.hotList.fill(-1);
-          hotSt.slice(0, HOT_STATIONS).forEach((i, k) => (rnd.hotList[k] = i));
+          hotSt.forEach((i, k) => (rnd.hotList[k] = i));
           gl.uniform1iv(su.u_hot_st, rnd.hotList);
         }
-        gl.uniform1i(su.u_hot_n, Math.min(hotSt.length, HOT_STATIONS));
+        gl.uniform1i(su.u_hot_n, hotSt.length);
         if (stCount > 0) gl.bindVertexArray(stVao);
       }
-      // T-4145: station boxes drawn ahead of the network, their centre lines from their own texture, never hovered
-      if (rnd.standCount && rnd.standVao && pass === 0) {
+      if (pass === 0 && rawStations) {
         gl.uniform1i(su.u_hot_n, 0);
         gl.activeTexture(gl.TEXTURE0 + units.stationLine);
-        gl.bindTexture(gl.TEXTURE_2D, rnd.standLineTex);
-        gl.bindVertexArray(rnd.standVao);
-        gl.drawArraysInstanced(gl.TRIANGLE_STRIP, 0, 4, rnd.standCount);
+        for (const [count, vao, tex] of rawStations) {
+          if (!count || !vao) continue;
+          gl.bindTexture(gl.TEXTURE_2D, tex);
+          gl.bindVertexArray(vao);
+          gl.drawArraysInstanced(gl.TRIANGLE_STRIP, 0, 4, count);
+        }
         gl.bindTexture(gl.TEXTURE_2D, rnd.tex.stationLine);
         gl.activeTexture(gl.TEXTURE0);
-        gl.uniform1i(su.u_hot_n, Math.min(hotSt.length, HOT_STATIONS));
-        if (stCount > 0) gl.bindVertexArray(stVao);
-      }
-      // T-4864: planned station boxes under MovePlan, drawn in blueprint blue alongside laid stations
-      if (rnd.movePlanStCount && rnd.movePlanStVao && pass === 0) {
-        gl.uniform1i(su.u_hot_n, 0);
-        gl.activeTexture(gl.TEXTURE0 + units.stationLine);
-        gl.bindTexture(gl.TEXTURE_2D, rnd.movePlanStLineTex);
-        gl.bindVertexArray(rnd.movePlanStVao);
-        gl.drawArraysInstanced(gl.TRIANGLE_STRIP, 0, 4, rnd.movePlanStCount);
-        gl.bindTexture(gl.TEXTURE_2D, rnd.tex.stationLine);
-        gl.activeTexture(gl.TEXTURE0);
-        gl.uniform1i(su.u_hot_n, Math.min(hotSt.length, HOT_STATIONS));
-        if (stCount > 0) gl.bindVertexArray(stVao);
-      }
-      // T-5066: blueprint boxes for platforms added beside a constructed station
-      if (rnd.planCount && rnd.planVao && pass === 0) {
-        gl.uniform1i(su.u_hot_n, 0);
-        gl.activeTexture(gl.TEXTURE0 + units.stationLine);
-        gl.bindTexture(gl.TEXTURE_2D, rnd.planLineTex);
-        gl.bindVertexArray(rnd.planVao);
-        gl.drawArraysInstanced(gl.TRIANGLE_STRIP, 0, 4, rnd.planCount);
-        gl.bindTexture(gl.TEXTURE_2D, rnd.tex.stationLine);
-        gl.activeTexture(gl.TEXTURE0);
-        gl.uniform1i(su.u_hot_n, Math.min(hotSt.length, HOT_STATIONS));
-        if (stCount > 0) gl.bindVertexArray(stVao);
-      }
-      // T-5159: blueprint preview boxes for constructed stations with pending held platform-face edits
-      if (rnd.heldCount && rnd.heldVao && pass === 0) {
-        gl.uniform1i(su.u_hot_n, 0);
-        gl.activeTexture(gl.TEXTURE0 + units.stationLine);
-        gl.bindTexture(gl.TEXTURE_2D, rnd.heldLineTex);
-        gl.bindVertexArray(rnd.heldVao);
-        gl.drawArraysInstanced(gl.TRIANGLE_STRIP, 0, 4, rnd.heldCount);
-        gl.bindTexture(gl.TEXTURE_2D, rnd.tex.stationLine);
-        gl.activeTexture(gl.TEXTURE0);
-        gl.uniform1i(su.u_hot_n, Math.min(hotSt.length, HOT_STATIONS));
+        gl.uniform1i(su.u_hot_n, hotSt.length);
         if (stCount > 0) gl.bindVertexArray(stVao);
       }
       if (annexes && boxes && stCount > 0 && stAnnexes) {
@@ -802,35 +831,27 @@ function stationsPass(rnd: NetworkRenderer, c: Ctx3) {
       }
       // T-3979: tapering wedge polygons fused with their two anchors' boxes
       if (boxes && rnd.wedgeCount > 0 && n.stationWedges && (layer === 0 || layer === 1)) {
-        const wedges = n.stationWedges, vertsPer = (PLATFORM_POINTS - 1) * 6;
+        const vertsPer = (PLATFORM_POINTS - 1) * 6;
         if (layer === 0 && withBridges && rnd.wedgeRimVao) {
           gl.useProgram(rnd.wedgeRimProg);
           setCamera(gl, rnd.wedgeRimU, lc);
           gl.uniform2f(rnd.wedgeRimU.u_viewport, vp[0], vp[1]);
           gl.uniform1f(rnd.wedgeRimU.u_half, ring * dpr);
           gl.bindVertexArray(rnd.wedgeRimVao);
-          for (let k = 0; k < wedges.length; k++) {
-            const w = wedges[k], fl = w.flags;
-            if (pass === 0 && p0Culled && !rnd.stationIndex.isVisible(w.a) && !rnd.stationIndex.isVisible(w.b)) continue;
-            if ((vis.blueprints && (fl & 2) !== 0) || drawnSelected(rnd, w.a) !== (pass === 1) || rnd.stationHidden(w.a)) continue;
-            const bp = (fl & 2) !== 0, off = (fl & 8) !== 0;
+          visibleWedges(pass, (k, bp, off) => {
             gl.uniform3fv(rnd.wedgeRimU.u_rgb, faded(pass, off ? [0.55, 0.55, 0.58] : bp ? BP_RAIL_RGB : rnd.ink));
             gl.uniform1f(rnd.wedgeRimU.u_alpha, off ? 0.55 : 1.0);
             gl.drawArrays(gl.TRIANGLES, k * 12, 12);
-          }
+          });
         } else if (layer === 1 && rnd.wedgeFillVao) {
           gl.useProgram(rnd.wedgeFillProg);
           setCamera(gl, rnd.wedgeFillU, lc);
           gl.bindVertexArray(rnd.wedgeFillVao);
-          for (let k = 0; k < wedges.length; k++) {
-            const w = wedges[k], fl = w.flags;
-            if (pass === 0 && p0Culled && !rnd.stationIndex.isVisible(w.a) && !rnd.stationIndex.isVisible(w.b)) continue;
-            if ((vis.blueprints && (fl & 2) !== 0) || drawnSelected(rnd, w.a) !== (pass === 1) || rnd.stationHidden(w.a)) continue;
-            const bp = (fl & 2) !== 0, off = (fl & 8) !== 0;
+          visibleWedges(pass, (k, bp, off) => {
             gl.uniform3fv(rnd.wedgeFillU.u_rgb, faded(pass, bp && !off ? BP_MID_RGB : [1, 1, 1]));
             gl.uniform1f(rnd.wedgeFillU.u_alpha, off ? 0.65 : 1.0);
             gl.drawArrays(gl.TRIANGLES, k * vertsPer, vertsPer);
-          }
+          });
         }
       }
     };
@@ -913,12 +934,7 @@ function stationsPass(rnd: NetworkRenderer, c: Ctx3) {
         gl.uniform3f(rnd.wedgeFillU.u_rgb, 0, 0, 0);
         gl.uniform1f(rnd.wedgeFillU.u_alpha, platAlpha);
         gl.bindVertexArray(rnd.wedgePlatVao);
-        for (let k = 0; k < n.stationWedges!.length; k++) {
-          const w = n.stationWedges![k], fl = w.flags;
-          if (stPass === 0 && p0Culled && !rnd.stationIndex.isVisible(w.a) && !rnd.stationIndex.isVisible(w.b)) continue;
-          if ((vis.blueprints && (fl & 2) !== 0) || drawnSelected(rnd, w.a) !== (stPass === 1) || rnd.stationHidden(w.a)) continue;
-          gl.drawArrays(gl.TRIANGLES, k * vertsPer, vertsPer);
-        }
+        visibleWedges(stPass, (k) => gl.drawArrays(gl.TRIANGLES, k * vertsPer, vertsPer));
       }
       // Soft edges must yield to every solid interior. Chevrons can cross any painted surface.
       gl.stencilMask(0);
@@ -932,8 +948,8 @@ function stationsPass(rnd: NetworkRenderer, c: Ctx3) {
     // dark shapes, then the white inside every rim, so stations drawn over each other are one white
     // shape with one outline (T-217), then the crowds and the track through them (T-236)
     for (const pass of [0, 1]) {
-      if (pass === 0 && hidden) continue;
-      if (pass === 0 && p0Culled && p0Count === 0 && !(boxes && rnd.extraCount) && !rnd.standCount && !rnd.movePlanStCount && !rnd.planCount && !rnd.heldCount && !p0BridgeCount && !p0ConnCount && !rnd.wedgeCount) continue;
+      if (pass === 0 && skipDots) continue;
+      if (pass === 0 && p0Culled && p0Count === 0 && !(boxes && rnd.extraCount) && !rnd.standCount && !rnd.movePlanStCount && !rnd.planCount && !p0BridgeCount && !p0ConnCount && !rnd.wedgeCount) continue;
       if (pass === 1) {
         const shapes = rnd.selectedShapes(project);
         if (!shapes.length) break;
@@ -1054,14 +1070,14 @@ function trainsPass(rnd: NetworkRenderer, c: Ctx3) {
       if (q.count > 0) gather.fill(cpu, q.idx, q.count);
       if (selIdx >= 0) {
         gather.fillOne(cpu, selIdx);
-        selCars = drawnCars(n.lineCars?.[profileLine(sel!.profile)] ?? 8);
+        selCars = carCount(n, profileLine(sel!.profile));
       }
     } else {
       flushLagBuf(rnd);
       if (selIdx >= 0) {
         const gather = (rnd.trainGather ??= new TrainGather(gl, rnd.trainProg));
         gather.fillOne(cpu, selIdx);
-        selCars = drawnCars(n.lineCars?.[profileLine(sel!.profile)] ?? 8);
+        selCars = carCount(n, profileLine(sel!.profile));
       }
     }
     gl.useProgram(rnd.trainProg);
@@ -1096,12 +1112,9 @@ function trainsPass(rnd: NetworkRenderer, c: Ctx3) {
     gl.activeTexture(gl.TEXTURE12);
     gl.bindTexture(gl.TEXTURE_2D, rnd.tex.curve);
     gl.uniform1i(rnd.trainU.u_curve, 12);
-    gl.uniform1i(rnd.trainU.u_curve_tail, 2 * rnd.sampleSlots!.cap);
-    gl.uniform1f(rnd.trainU.u_band_pitch, rnd.bandPitch);
     gl.uniform1f(rnd.trainU.u_lane, lanes.t);
     // on its line's band (T-1799)
     gl.uniform1f(rnd.trainU.u_bands, rnd.bandPx * dpr);
-    gl.uniform1f(rnd.trainU.u_bands_m, rnd.bandMPx * dpr);
     // T-3420: cars on a hidden level, by their sample's height
     gl.uniform1i(rnd.trainU.u_level_hide, vis.levels);
     if (vis.levels && !rnd.tex.slevel) putLevels(rnd, sampleLevels(n));
@@ -1129,7 +1142,7 @@ function trainsPass(rnd: NetworkRenderer, c: Ctx3) {
       draw(pass0Cars, pass0Count);
       rnd.trainInstances += pass0Count;
     }
-    if (sel && selIdx >= 0) {
+    if (sel && selIdx >= 0 && trainsDrawn(n, profileLine(sel.profile), rnd.detailedTrains)) {
       gl.bindVertexArray(rnd.trainGather!.selVao);
       gl.uniform1i(rnd.trainU.u_pass, 1);
       gl.uniform1i(rnd.trainU.u_detail, 0);
@@ -1216,6 +1229,7 @@ export function useBridges(rnd: NetworkRenderer, lc: LocalCamera, vp: readonly [
   gl.uniform2f(bu.u_viewport, vp[0], vp[1]);
   gl.uniform1f(bu.u_ring, ring);
   gl.uniform1f(bu.u_bridge, half);
+  gl.uniform1fv(bu.u_fades, rnd.stationStyle.fades);
   gl.uniform3fv(bu.u_ink, rnd.ink);
   gl.uniform3fv(bu.u_bad, BAD_RGB);
   gl.uniform3fv(bu.u_crowd_rgb, CROWD_RGB);
@@ -1230,16 +1244,17 @@ export function useBridges(rnd: NetworkRenderer, lc: LocalCamera, vp: readonly [
 export function projector(_rnd: NetworkRenderer, cam: Camera, a: Anchor, w: number, h: number): Project {
   if (!cam.globe) {
     // the flat map: one matrix, as the shaders' u_matrix
-    const m = mul4(cam.merc, localToMercMatrix(a));
+    const m = localCamera(cam, a).m;
     return (x, y) => {
       const out: [number, number] = [0, 0];
       clipToCss(m, x, y, w, h, out);
       return out;
     };
   }
+  const k = heldWorlds(cam, a);
   return (x, y) => {
     const out: [number, number] = [0, 0];
-    mercToCss(cam, a.merc[0] + x / EARTH_C, a.merc[1] + y / EARTH_C, w, h, out);
+    mercToCss(cam, a.merc[0] + x / EARTH_C, a.merc[1] + y / EARTH_C, w, h, out, 0, k);
     return out;
   };
 }
@@ -1255,7 +1270,10 @@ export function drawGlow(rnd: NetworkRenderer, shapes: StationShape[], dpr: numb
     const o = i * SEL_STRIDE * 4;
     d.fill(0, o, o + SEL_STRIDE * 4);
     d.set([s.x, s.y, s.ux, s.uy, s.nx, s.ny, s.halfLength, s.halfWidth, s.dot, ...(s.bulge ? [s.bulge.cy, s.bulge.hl, s.bulge.hw] : [])], o);
-    if (!(s.dot > 0)) d.set(shapePoints(s), o + 12);
+    if (!(s.dot > 0)) {
+      d.set(shapePoints(s), o + 12);
+      d[o + 12 + 2 * PLATFORM_POINTS] = s.corner;
+    }
     // every point of a shape is within its half length plus half width of its middle
     const r = (s.dot > 0 ? s.dot : Math.max(s.halfLength, s.bulge?.hl ?? 0) + s.halfWidth + (s.bulge ? s.bulge.hw + Math.abs(s.bulge.cy) : 0)) + reach;
     x0 = Math.min(x0, s.x - r); y0 = Math.min(y0, s.y - r); x1 = Math.max(x1, s.x + r); y1 = Math.max(y1, s.y + r);
@@ -1353,7 +1371,7 @@ export function syncSelection(rnd: NetworkRenderer, n: NetworkBuffers) {
   if (key === rnd.selDrawnKey) return;
   rnd.selDrawnKey = key;
   const flags = rnd.stationSelFlags.length >= n.stationCount ? rnd.stationSelFlags : (rnd.stationSelFlags = new Float32Array(Math.max(1, n.stationCount)));
-  for (let i = 0; i < n.stationCount; i++) flags[i] = rnd.stationHidden(i) ? -1 : drawnSelected(rnd, i) ? 1 : 0;
+  for (let i = 0; i < n.stationCount; i++) flags[i] = rnd.stationHidden(i) ? -1 : drawnSelected(rnd, i) ? 1 : rnd.keptStations.has(i) ? 0.25 : 0;
   // a bridge or connector is selected with both its stations, and faded when either is a blueprint
   const fillPairFlags = (idx: ArrayLike<number>, dst: Float32Array<ArrayBuffer>): Float32Array<ArrayBuffer> => {
     const need = Math.max(2, idx.length);
@@ -1361,7 +1379,9 @@ export function syncSelection(rnd: NetworkRenderer, n: NetworkBuffers) {
     for (let k = 0; k < idx.length / 2; k++) {
       const i = idx[k * 2], j = idx[k * 2 + 1];
       b[k * 2] = drawnSelected(rnd, i) && drawnSelected(rnd, j) ? 1 : 0;
-      b[k * 2 + 1] = (Math.round(n.stations[i * 3 + 2]) | Math.round(n.stations[j * 3 + 2])) & 2 ? 1 : 0;
+      const a = n.stations[i * 3 + 2], z = n.stations[j * 3 + 2];
+      const rank = Math.min(flags[i] > 0 ? 4 : dotRank(a), flags[j] > 0 ? 4 : dotRank(z));
+      b[k * 2 + 1] = 2 * rank + ((a | z) & ST_BLUEPRINT ? 1 : 0);
     }
     return b;
   };
@@ -1389,8 +1409,8 @@ export function bindTrainTextures(rnd: NetworkRenderer, u: Record<string, WebGLU
   bind(14, rnd.tex.bends, u.u_bends);
   bind(1, rnd.tex.lines, u.u_lines);
   bind(11, rnd.tex.tail, u.u_tail);
-  const backBase = rnd.net ? backBaseOf(rnd.net.lineTable, rnd.net.meta) : 0;
-  gl.uniform1i(u.u_tail_rows, rnd.net?.lineTail?.length ? (backBase || rnd.net.lineTable.length / 4) : 0);
+  const backBase = rnd.net ? backBaseOf(rnd.net.lineTable) : 0;
+  gl.uniform1i(u.u_tail_rows, rnd.net?.lineTail?.length ? backBase : 0);
   gl.uniform1i(u.u_back_base, backBase);
   gl.activeTexture(gl.TEXTURE0 + units.colours);
   gl.bindTexture(gl.TEXTURE_2D, rnd.tex.colours);

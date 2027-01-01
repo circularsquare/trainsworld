@@ -1,6 +1,16 @@
 // T-3450: what makes a Wikidata item the right one for a registry city or zone, shared by tools/place_names.mjs (which
 // matches) and checks/place_names_match.mjs (which fails on a wrong match). docs/localization.md "City names".
 
+import { readFileSync } from "node:fs";
+
+const game = (file) => JSON.parse(readFileSync(new URL(`../app/src/game/${file}`, import.meta.url), "utf8"));
+let zoneNames;
+/** The name the game shows for a zone (app/src/game/zoneNames.ts zoneName), so the name searched is the name shown. */
+export function shownName(id, raw) {
+  zoneNames ??= { hand: game("zone-names.json"), shown: game("zone-shown.json") };
+  return zoneNames.hand[id]?.name ?? zoneNames.shown[id] ?? raw;
+}
+
 /** A Wikidata item matches a registry city when one of its coordinates is this close to the city's centre. */
 export const NEAR_KM = 60;
 /** Only places count: human settlements and administrative units (not a stadium, an air base or a team). */
@@ -14,17 +24,15 @@ const HAN_COUNTRIES = new Set(["JP", "CN", "TW", "HK", "MO", "KR"]);
 
 /** Matches set by hand, where the rule picks a bigger unit of the same name over the city: Puebla's state (the city's
  * label is "Heroica Puebla de Zaragoza"), Puducherry's union territory, Siwan's district. */
-export const PINNED = { pue: "Q125293", pud: "Q639421", maj: "Q2234098", xxx: "Q1363262" };
+// seo is the city (ソウル): the zone's own name, Seoul Capital Area, gives 首都圏, which a Japanese reader takes for Tokyo's
+// jad, ngx, dig: the search takes a constituency for Tarn Taran and Aska (the town is labelled "Asika"), and a village
+// still carrying its old name for Rasra (T-8039)
+export const PINNED = { pue: "Q125293", pud: "Q639421", maj: "Q2234098", xxx: "Q1363262", paj: "Q14613", ssm: "Q463165", cfm: "Q191651", bah: "Q336966", buh: "Q670226", seo: "Q8684", jad: "Q2341728", ngx: "Q2718120", dig: "Q588678" };
 
 /** Names set by hand where the metro's name is a region, not the city its centre lies in (the registry's "Osaka" is
  * Keihanshin, four prefectures, shown as Kansai; Hyogo's players read 大阪 as another prefecture). Wins over Wikidata. */
 export const HAND_LABELS = {
   osa: { ja: "関西", "zh-Hans": "关西", "zh-TW": "關西" },
-  // T-3688: Hokkaido's four regions, which Wikidata's search for the romanised names does not reliably find
-  spk: { ja: "道央", "zh-Hans": "道央", "zh-TW": "道央" },
-  kmk: { ja: "道北", "zh-Hans": "道北", "zh-TW": "道北" },
-  tkc: { ja: "道東", "zh-Hans": "道东", "zh-TW": "道東" },
-  osh: { ja: "道南", "zh-Hans": "道南", "zh-TW": "道南" },
   dor: { ja: "ルール地方", "zh-Hans": "鲁尔区", "zh-TW": "魯爾區" },
   luo: { ja: "漯河", "zh-Hans": "漯河", "zh-TW": "漯河" }, // place_names_check.py cannot read 漯 (Luo), T-3324
   ram: { ja: "東エルサレム" }, // Wikidata's ja label came out as エルサレム, which reads as all of Jerusalem, T-3450
@@ -35,9 +43,22 @@ export const HAND_LABELS = {
   pca: { ja: "プカラニ" },
   anj: { ja: "ソコポ" },
   pcc: { ja: "ポコシ" },
+  // T-8027: labels Wikidata has wrong. undefined leaves the key out, so the Latin name shows: no Wikipedia title or other label gives a right one
+  irg: { "zh-Hans": undefined, "zh-TW": undefined }, // the only Chinese label is Arica (阿里卡)
+  tlb: { "zh-Hans": undefined, "zh-TW": undefined }, // the Chinese labels name the diocese
+  ghh: { ja: undefined }, // the ja label and article use the old name, Tribhuvannagar
+  rxs: { "zh-Hans": "罗哈斯" }, // the item's zh label; its zh-hans one is the province, Capiz
+  mpn: { "zh-Hans": "马蓬", "zh-TW": "馬蓬" }, // zh.wikipedia's title; the label is the old name, Cagayan de Sulu
+  tvr: { "zh-Hans": "塔夫里切斯科耶", "zh-TW": "塔夫里切斯科耶" }, // zh.wikipedia's title; the label has a stray "_"
+  // Wikidata's zh-hant label is left simplified
+  rdd: { "zh-TW": "紅鹿" }, // zh.wikipedia's title, less 市
+  ksl: { ja: undefined, "zh-Hans": undefined, "zh-TW": undefined }, // Wikidata still uses the old name, Hoshangabad
+  mdr: { ja: "プーンチ", "zh-Hans": "旁切", "zh-TW": "旁切" }, // Chinese Wikipedia's title for the Indian district
+  sop: { "zh-TW": "沙赫多爾" }, // Wikidata leaves the last character simplified
+  lwa: { "zh-Hans": "林梦", "zh-TW": "林夢" }, // Wikidata's simplified Chinese label names the airport
 };
 
-const UA = "trainworld-l10n/1.0 (rail game city names; batch label fetch)";
+const UA = "node (open data download)"; // as pipeline/netget.py: no project, person or contact
 /** Wikidata cuts a query off at 60 s; a request silent for longer is hung (a --zones run sat 13 min with no output, 2026-11-18). */
 const TIMEOUT_MS = 120e3;
 const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
@@ -88,12 +109,6 @@ export function km([lon1, lat1], [lon2, lat2]) {
  * town or state whose own point lies off the zone's centre: Vermont, Jefferson City). */
 export const near = (p, c) => km(p, c.center) <= NEAR_KM || (c.box && p[0] >= c.box[0] && p[0] <= c.box[2] && p[1] >= c.box[1] && p[1] <= c.box[3]);
 
-/** The same cleaning as app/src/game/zoneNames.ts cleanName, so the name searched is the name shown. */
-export function cleanName(raw) {
-  const s = raw.replace(/\s*\[[^\]]*\]/g, "").replace(/\s*\([^)]*\)\s*$/, "").replace(/ CC\b/g, "").replace(/\s+/g, " ").trim();
-  return s || raw;
-}
-
 /** A name compared without case, accents or punctuation: "Đà Lạt" as "da lat", "Washington, D.C." as "washington dc". */
 export const fold = (s) =>
   s.normalize("NFKD").replace(/\p{M}/gu, "").toLowerCase().replace(/đ/g, "d").replace(/ł/g, "l").replace(/ø/g, "o")
@@ -113,10 +128,9 @@ function editDistance(a, b) {
  * registry's own name only where it is a spelling of the shown one (Mahrajganj for Maharajganj). A zone renamed for its
  * main town (Sullivan County shown as Kingsport) is matched by the town, so Japanese and Chinese name what English does. */
 export function textsOf(c) {
-  const raw = cleanName(c.raw);
   const tight = (s) => fold(s).replace(/ /g, "");
   const texts = [c.name, c.name.split(/,| and | - /)[0].trim()];
-  if (editDistance(tight(raw), tight(c.name)) <= 2) texts.push(raw);
+  if (editDistance(tight(c.raw), tight(c.name)) <= 2) texts.push(c.raw);
   return [...new Set(texts)].filter(Boolean);
 }
 

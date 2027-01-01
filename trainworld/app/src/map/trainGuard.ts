@@ -28,19 +28,20 @@
 // trains of opposite directions take the stretch between passing points in turn, at every zoom: a
 // train due onto it while one coming the other way is on it, or is due on it first, stands at its stop
 // until that one has reached its own. The timetable already charges the stretch's wait as delay; this
-// only draws where it is spent. The two meet at a station, drawn there as on two tracks
-// (terminalBays.ts `singleSplitEnds`, its track split there, T-3212, and `terminalEnds` for a line's ends).
+// only draws where it is spent. Trains can meet at a passing loop.
 
-import { arriveS, profileS, trainFrame, trainFrameInto } from "./networkEval";
+import { lineOfRow } from "./trainEval";
+import { arriveS, backBaseOf, profileS, trainFrame, trainFrameInto } from "./networkEval";
 import { CameraKey, type LocalCamera } from "./gl";
-import { TRAM_MARK, vehicleLengthM, type NetworkBuffers } from "./networkTypes";
+import { LineKind } from "../workers/lineKind";
+import { isRailVehicle, vehicleKind, vehicleMetres, type NetworkBuffers } from "./networkTypes";
 import { throatAt } from "./lineTails";
-import { BAY_STRIDE, bayP } from "./terminalBays";
+import { BAY_SLOTS, BAY_STRIDE, bayP } from "./terminalBays";
 
 /** T-2980, T-7086: the place a trip leaving an end starts from (same frame as arrival codes), -1 none. */
-const leftFrom = (v: number) => (v < 4 ? -1 : v);
+const leftFrom = (v: number) => (v < BAY_SLOTS ? -1 : v);
 import type { EditTouched } from "../workers/protocol";
-import { metaAt, metaLines, nextTrip, pathLength, phaseCount, phaseFirst, profileLine, profileRun, TRAIN_TIME_EPS_S, tripDrawn, tripKey, tripsByLine, tripSeconds, type ProfileMeta } from "./profiles";
+import { LATE_MAX_S, metaAt, nextTrip, pathLength, phaseCount, phaseFirst, profileLine, profileRun, shownSeconds, TRAIN_TIME_EPS_S, tripDrawn, tripKey, tripsByLine, tripSeconds, type ProfileMeta } from "./profiles";
 import { sameNumbers } from "../same";
 import { trace } from "../game/freezeTrace";
 
@@ -54,11 +55,8 @@ export const GUARD_GAP_M = 30;
 /** A held train makes up its lag at this many seconds a game second: drawn up to 30% faster than
  * its timetable until it is back on it. */
 export const LAG_DECAY = 0.3;
-/** No train is held further behind its timetable than this, s: past it the timetable is too far
- * from what can be drawn (a pattern the following loss does not foresee) and it is let through. */
-const LAG_MAX = 1200;
 /** T-3264: the lag of a dropped trip, past any trip's length: drawn, picked and tagged nowhere. A train
- * the guard would hold later than LAG_MAX is dropped rather than drawn through the train it waits for,
+ * the guard would hold later than LATE_MAX_S is dropped rather than drawn through the train it waits for,
  * with its later trips already due; it comes back on time at its first departure not yet due. */
 export const LAG_DROPPED = 1e9;
 /** A clock step longer than this (a load, a jump of the clock) starts every train on its timetable. */
@@ -82,7 +80,12 @@ const MOVE_KEY = 2 ** 26;
 const SINGLE_STOP_M = 300;
 /** T-3202: a train goes onto a single-track stretch this long after one coming the other way has
  * reached its stop, game s */
-const SINGLE_AFTER_S = 5;
+export const SINGLE_AFTER_S = 5;
+const BOTH_WAYS = 2;
+
+/** A profile's time on a two-way single-track stretch (T-7791): the way it goes over it (-1: it turns back there), where the
+ * stretch starts and ends along its run (m), and the trip seconds it is on it (`singleSpan`). */
+export interface SingleUse { stretch: number; way: number; a: number; b: number; from: number; to: number }
 
 /** a network's single-track stretches by edge, each stretch's first edge, and each edge's orientation
  * relative to its stretch's first edge (0 same way, 1 opposite, `TrainGuard.readSingles`) */
@@ -113,6 +116,10 @@ export interface GuardFrame {
   /** zoomed in far enough for trains to wait at conflicts (renderer `CONFLICT_ZOOM`) */
   close?: boolean;
 }
+
+/** How long trip `i` lasts on screen, s (`shownSeconds`). */
+const lasts = (f: GuardFrame, meta: ProfileMeta, i: number): number =>
+  shownSeconds(tripSeconds(meta, metaAt(meta, f.trips[i * 2])), f.trips[i * 2 + 1], f.ends?.[i]);
 
 export class TrainGuard {
   /** per trip of the buffer: game seconds it is drawn behind its timetable */
@@ -173,7 +180,7 @@ export class TrainGuard {
   private tauCache = new Map<number, number>();
   private tauPhases: Float32Array | null = null;
   /** T-3202, per line: its two-way single-track stretches, 4 numbers each: stretch, where it starts and
-   * ends along run 0 (m), and which way run 0 runs over it (0 or 1, by the stretch's first edge) */
+   * ends along run 0 (m), and which way run 0 runs over it (0 or 1 by the first edge, or BOTH_WAYS) */
   private singleOn = new Map<number, number[]>();
   /** per profile and stretch start: the trip times it leaves its stop onto the stretch and reaches
    * its stop past it (`singleSpan`) */
@@ -183,12 +190,12 @@ export class TrainGuard {
   private standCache = new Map<number, number>();
   private standPhases: Float32Array | null = null;
   /** the last frame: trains standing for single track; since the last `resetCounts`, trains let on
-   * at LAG_MAX (checks) */
+   * at LATE_MAX_S (checks) */
   singleHeld = 0;
   singleLetOn = 0;
-  /** since the last `resetCounts`: trips dropped at LAG_MAX (checks) */
+  /** since the last `resetCounts`: trips dropped at LATE_MAX_S (checks) */
   droppedCount = 0;
-  /** this frame: trips held past LAG_MAX, dropped at the end of `update` */
+  /** this frame: trips held past LATE_MAX_S, dropped at the end of `update` */
   private drop = new Set<number>();  /** the game time of the last update: the lags hold for the frame drawn at it */
   lastTime = NaN;
   /** how many trips were guarded the last frame (checks) */
@@ -235,7 +242,7 @@ export class TrainGuard {
 
   /** T-4460: what the last `setNetwork` kept besides the flags and boxes: per edge the lines on it, one entry for each
    * path entry over it (a line's own entries and its return run's both count), and the stretches' lookup */
-  private kept: { edgeLines: Map<number, number[]>; lines: number; base: number; singleMaps: SingleMaps | null } | null = null;
+  private kept: { edgeLines: Map<number, number[]>; lines: number; singleMaps: SingleMaps | null } | null = null;
   /** checks: the last `setNetwork` patched the last network's state by the lines that changed */
   lastPatched = false;
 
@@ -257,10 +264,9 @@ export class TrainGuard {
     const T = n.pathTable, E = n.pathEntry;
     const lines = (n.lineTable.length / 4) | 0;
     // a row of the path table past the lines is a return run's own way back, its line's (T-3250)
-    const base = metaLines(n.meta), lineOf = (l: number) => (base > 0 && l >= base ? l - base : l);
-    const cars = (ln: number) => n.lineCars?.[ln] ?? 8;
+    const base = backBaseOf(n.lineTable), lineOf = lineOfRow(base);
     const patch = !!(kept && was && touched && !touched.all && n.patch && was.serial !== undefined && n.patch.base === was.serial && T && E && was.pathTable && was.pathEntry &&
-      was.pathTable.length === T.length && kept.lines === lines && kept.base === base && this.boxes && this.boxes.length === lines * 4 && (base <= 0 || lines <= 2 * base) &&
+      was.pathTable.length === T.length && kept.lines === lines && this.boxes && this.boxes.length === lines * 4 &&
       this.trackBase.length === lines && this.allBase.length === lines);
     this.moveRes = [];
     this.movePairs.clear();
@@ -278,10 +284,7 @@ export class TrainGuard {
     }
     /** a line's rows: its own and its return run's */
     const rowsOf = (ln: number) => {
-      const rows: number[] = [];
-      if (base <= 0 || ln < base) rows.push(ln);
-      if (base > 0 && ln + base < lines) rows.push(ln + base);
-      return rows.filter((r) => r < lines && 2 * r + 1 < T.length);
+      return ln < base ? [ln, ln + base].filter((r) => 2 * r + 1 < T.length) : [];
     };
     const edgeLines = patch ? kept!.edgeLines : new Map<number, number[]>();
     const dirty = new Set<number>(), boxDirty = new Set<number>(), singleDirty = new Set<number>();
@@ -314,7 +317,7 @@ export class TrainGuard {
       }
       const onEdge = (edge: number) => { for (const ln of edgeLines.get(edge) ?? []) dirty.add(ln); };
       for (const e of touchedEdges) onEdge(e);
-      for (let r = 0; r < lines; r++) if ((cars(r) < 1) !== ((was!.lineCars?.[r] ?? 8) < 1)) (dirty.add(lineOf(r)), boxDirty.add(lineOf(r)));
+      for (let l = 0; l < base; l++) if (isRailVehicle(n, l) !== isRailVehicle(was!, l)) (dirty.add(l), boxDirty.add(l));
       for (const id of touched!.paths) if (id >= 0 && id < lines) (boxDirty.add(id), singleDirty.add(id));
       // the flat crossings and junction moves by edge: a line is read again where one appeared or went
       if (!sameNumbers(n.conflicts ?? NO_LIST, was!.conflicts ?? NO_LIST)) {
@@ -375,15 +378,15 @@ export class TrainGuard {
       singleMaps = this.readSingles(n.singles, lines);
       this.guardedTrack = new Uint8Array(lines);
       this.guardedAll = new Uint8Array(lines);
-      for (let ln = 0; ln < lines; ln++) dirty.add(ln);
-            this.boxes = new Float32Array(lines * 4);
+      for (let ln = 0; ln < base; ln++) dirty.add(ln);
+      this.boxes = new Float32Array(lines * 4);
     }
     this.guarded = this.guardedTrack;
     // a line is guarded when another shares an edge with it (a bus runs on roads, and is not), or it has a place at
     // a crossing, or a single-track stretch
     for (const ln of dirty) {
       this.guardedTrack[ln] = this.guardedAll[ln] = 0;
-      if (cars(ln) < 1) continue;
+      if (!isRailVehicle(n, ln)) continue;
       for (const r of rowsOf(ln)) {
         const f = T[2 * r], c = T[2 * r + 1];
         for (let k = f; k < f + c; k++) {
@@ -400,7 +403,7 @@ export class TrainGuard {
     const box = this.boxes!, S = n.samples;
     const own = (l: number) => {
       box.fill(0, l * 4, l * 4 + 4);
-      if (cars(l) < 1) return false;
+      if (!isRailVehicle(n, lineOf(l))) return false;
       const first = n.lineTable[l * 4], count = n.lineTable[l * 4 + 1];
       let x0 = Infinity, y0 = Infinity, x1 = -Infinity, y1 = -Infinity;
       for (let k = first; k < first + count; k++) {
@@ -422,10 +425,10 @@ export class TrainGuard {
     if (patch) {
       for (const ln of boxDirty) {
         own(ln);
-        if (base > 0 && ln + base < lines && own(ln + base)) widen(ln, ln + base);
+        if (ln < base && own(ln + base)) widen(ln, ln + base);
       }
     } else for (let l = 0; l < lines; l++) if (own(l) && lineOf(l) !== l) widen(lineOf(l), l);
-    this.kept = { edgeLines, lines, base, singleMaps };
+    this.kept = { edgeLines, lines, singleMaps };
     this.lastPatched = patch;
   }
 
@@ -568,12 +571,13 @@ export class TrainGuard {
     for (let k = f; k < f + cnt; ) {
       const e0 = E[k] >> 1, s = of.get(e0), o0 = orient.get(e0);
       if (s === undefined || o0 === undefined) { k++; continue; }
-      const way = (E[k] & 1) ^ o0;
-      // the entries of this pass over it (a reversal partway splits into a separate opposite-way pass)
+      let way = (E[k] & 1) ^ o0;
+      // A reversal needs both ways from entry through the stand until the train clears the stretch.
       let j = k + 1;
       while (j < f + cnt) {
         const ej = E[j] >> 1, oj = orient.get(ej);
-        if (of.get(ej) !== s || oj === undefined || ((E[j] & 1) ^ oj) !== way) break;
+        if (of.get(ej) !== s || oj === undefined) break;
+        if (((E[j] & 1) ^ oj) !== way) way = BOTH_WAYS;
         j++;
       }
       out.push(s, PF[k], PF[j - 1] + PL[j - 1], way);
@@ -631,11 +635,11 @@ export class TrainGuard {
     this.guardedTrack.set(this.trackBase);
     this.guardedAll.set(this.allBase);
     if (!B) return true;
-    const lines = this.guardedTrack.length, cars = this.net?.lineCars;
+    const lines = this.guardedTrack.length;
     for (let i = 0; i < f.trips.length / 2; i++) {
-      if (B[i * BAY_STRIDE + 2] < 4) continue;
+      if (B[i * BAY_STRIDE + 2] < BAY_SLOTS) continue;
       const l = profileLine(f.trips[i * 2]);
-      if (l < lines && (cars?.[l] ?? 8) >= 1) this.guardedTrack[l] = this.guardedAll[l] = 1;
+      if (l < lines && isRailVehicle(this.net!, l)) this.guardedTrack[l] = this.guardedAll[l] = 1;
     }
     return true;
   }
@@ -651,7 +655,7 @@ export class TrainGuard {
     if (stamp !== this.frame - 1 && Number.isFinite(this.steadyTime)) {
       const time = this.steadyTime - f.epoch, tau = time - f.trips[i * 2 + 1];
       const meta = this.net!.meta, row = metaAt(meta, f.trips[i * 2]);
-      const drawn = phaseCount(meta, row) > 0 && tripDrawn(tau, tripSeconds(meta, row), time, f.ends?.[i]);
+      const drawn = phaseCount(meta, row) > 0 && tripDrawn(tau, lasts(f, meta, i), time, f.ends?.[i]);
       this.lastTau[i] = drawn || tau >= 0 ? tau : NaN;
       this.shownAt[i] = drawn ? this.lastFrame : NaN;
     }
@@ -821,7 +825,7 @@ export class TrainGuard {
       const tau = uTime - dep - li;
       const end = f.ends ? f.ends[i] : -Infinity;
       const row = metaAt(meta, p);
-      if (!phaseCount(meta, row) || !tripDrawn(tau, tripSeconds(meta, row), uTime, end)) {
+      if (!phaseCount(meta, row) || !tripDrawn(tau, lasts(f, meta, i), uTime, end)) {
         if (l0 !== li) { lag[i] = li; changed = true; }
         prevS[i] = NaN;
         this.singleWaitRes[i] = -1;
@@ -846,7 +850,7 @@ export class TrainGuard {
       }
       cand.push(i);
       cs.push(s);
-      half.push(Math.min(vehicleLengthM(n.lineCars?.[line] ?? 8), pathLength(meta, row)) / 2);
+      half.push(halfLength(n, p));
       tauOf.push(tau);
       if (l0 !== li) { lag[i] = li; changed = true; }
     }
@@ -983,23 +987,27 @@ export class TrainGuard {
         if (l < lag[i] - 0.5) { lag[i] = Math.max(0, l); changed = true; }
       }
       prevS[i] = sNew[c] < cs[c] - 1e-3 ? profileS(n, p, uTime - f.trips[i * 2 + 1] - lag[i]) : cs[c];
-      // still running when its train is due out again: its next trip leaves that much later
-      if (lag[i] > 0 && f.ends && f.nexts && !this.drop.has(i)) {
-        const dep = f.trips[i * 2 + 1], arrive = dep + tripSeconds(meta, metaAt(meta, p)) + lag[i];
+      // its train's next trip leaves as late as this one ends, no later when this one has made some up: else the train is
+      // on both, or on neither, in between
+      if (f.ends && f.nexts && !this.drop.has(i)) {
         // and on down its train's trips not started yet, which carry nothing themselves: else a trip
         // after the next would leave on time and draw the train twice (T-3264)
-        let at = i, end = arrive;
-        for (let k = 0; k < 8 && end > f.ends[at]; k++) {
-          const j = nextTrip(f.trips, f.ends, f.nexts, at), want = end - f.ends[at];
-          if (j < 0 || !(lag[j] < Math.min(LAG_MAX, want))) break;
+        let at = i, end = f.trips[i * 2 + 1] + lasts(f, meta, i) + lag[i];
+        for (let k = 0; k < 8; k++) {
+          const j = nextTrip(f.trips, f.ends, f.nexts, at), want = Math.max(0, end - f.ends[at]);
+          if (j < 0 || lag[j] >= LATE_MAX_S || (!want && !lag[j])) break;
+          // (trip i is still drawn, so `end` is no earlier than now: this never takes back a wait of j's own,
+          // which starts at its departure)
           this.visit(f, j);
-          lag[j] = this.capLag(j, want);
-          this.carried[j] = 1;
-          if (this.gapped[i]) this.gapped[j] = 1;
-          changed = true;
-          if (lag[j] >= LAG_MAX) break;
+          const l = Math.fround(this.capLag(j, want));
+          if (l > 0) {
+            this.carried[j] = 1;
+            if (this.gapped[i]) this.gapped[j] = 1;
+          }
+          if (l !== lag[j]) { lag[j] = l; changed = true; }
+          if (l >= LATE_MAX_S) break;
           at = j;
-          end = f.trips[j * 2 + 1] + tripSeconds(meta, metaAt(meta, f.trips[j * 2])) + lag[j];
+          end = f.trips[j * 2 + 1] + lasts(f, meta, j) + lag[j];
         }
       }
     }
@@ -1016,7 +1024,7 @@ export class TrainGuard {
       const i = this.visits[v];
       if (!(lag[i] > 0 && lag[i] < LAG_DROPPED)) continue;
       const elapsed = time - f.trips[i * 2 + 1], tau = elapsed - lag[i];
-      const duration = tripSeconds(meta, metaAt(meta, f.trips[i * 2]));
+      const duration = lasts(f, meta, i);
       let target: number;
       if (Math.abs(tau) < MIN_TAU_S) {
         // A carried trip's train is still on its earlier run.
@@ -1044,7 +1052,7 @@ export class TrainGuard {
       const profile = f.trips[i * 2], row = metaAt(net.meta, profile), dep = f.trips[i * 2 + 1];
       const elapsed = time - dep, tau = elapsed - lag[i], prev = lastTau[i];
       const consecutive = shownAt[i] === this.lastFrame && !Number.isNaN(prev);
-      const hidden = !tripDrawn(tau, tripSeconds(net.meta, row), time, f.ends?.[i] ?? -Infinity);
+      const hidden = !tripDrawn(tau, lasts(f, net.meta, i), time, f.ends?.[i]);
       if (lag[i] >= LAG_DROPPED || !phaseCount(net.meta, row) ||
           (hidden && (tau >= 0 || !consecutive || this.carried[i]))) {
         if (!Number.isNaN(shownAt[i])) shownAt[i] = NaN;
@@ -1082,11 +1090,11 @@ export class TrainGuard {
     return changed;
   }
 
-  /** A lag `l` for trip `i`, at most LAG_MAX; one past it marks the trip to be dropped (T-3264). */
+  /** A lag `l` for trip `i`, at most LATE_MAX_S; one past it marks the trip to be dropped (T-3264). */
   private capLag(i: number, l: number): number {
-    if (l <= LAG_MAX) return l;
+    if (l <= LATE_MAX_S) return l;
     this.drop.add(i);
-    return LAG_MAX;
+    return LATE_MAX_S;
   }
 
   /** T-3264: trip `i` is dropped, and so are its train's next trips already due (`uTime`, game s -
@@ -1130,7 +1138,7 @@ export class TrainGuard {
     });
     const leaving = (x: number) => {
       const ox = cand[x] * BAY_STRIDE;
-      return B[ox] >= 4 && cs[x] - half[x] < Math.max(bayP(B[ox + 1]), 2 * half[x] + 5);
+      return B[ox] >= BAY_SLOTS && cs[x] - half[x] < Math.max(bayP(B[ox + 1]), 2 * half[x] + 5);
     };
     const add = (m: Map<number, number[]>, k: number, c: number) => {
       const v = m.get(k);
@@ -1144,7 +1152,7 @@ export class TrainGuard {
       if (this.drop.has(cand[c])) continue;
       const o = cand[c] * BAY_STRIDE, lv = leaving(c);
       // (by one on its way in too: the nearest takes it first, below)
-      if (B[o + 2] >= 4) taken.add(B[o + 2]);
+      if (B[o + 2] >= BAY_SLOTS) taken.add(B[o + 2]);
       if (lv) taken.add(leftFrom(B[o]));
       if (this.singleWait.has(cand[c])) continue;
       if (stand[c]) add(standing, B[o + 2], c);
@@ -1159,7 +1167,7 @@ export class TrainGuard {
     const order = cand.map((_, c) => c).sort((a, b) => toEnd(a) - toEnd(b) || a - b);
     for (const c of order) {
       const i = cand[c], p = f.trips[i * 2], o = i * BAY_STRIDE, place = B[o + 2];
-      if (this.drop.has(i) || place < 4 || !taken.has(place) || stand[c]) continue;
+      if (this.drop.has(i) || place < BAY_SLOTS || !taken.has(place) || stand[c]) continue;
       const L = pathLength(meta, metaAt(meta, p)), plat = Math.max(bayP(B[o + 3]), 2 * half[c] + 5);
       const clear = Math.max(plat, throatAt(n.lineTail, profileLine(p), profileRun(p)));
       const short = L - clear - GUARD_GAP_M - half[c];
@@ -1236,7 +1244,7 @@ export class TrainGuard {
     if (this.tauPhases !== n.phases) { this.tauCache.clear(); this.tauPhases = n.phases; }
     const uTime = f.time - f.epoch;
     // per candidate: on a tram line (T-3032), which yields to trains at a flat crossing
-    const tram = cand.map((i) => ((n.lineCars?.[profileLine(f.trips[i * 2])] ?? 8) % 1) === TRAM_MARK);
+    const tram = cand.map((i) => vehicleKind(n, profileLine(f.trips[i * 2])) === LineKind.Tram);
     // per conflict: candidate, its route there (the edge at a crossing, the move at a junction), its
     // offset along its run
     const regs = new Map<number, number[]>();
@@ -1283,9 +1291,9 @@ export class TrainGuard {
     // hold point to its back clear, or to the end of its stand at the run's end when still over it
     // then (it is drawn standing there until `ends`)
     const span = (c: number, sx: number): [number, number] => {
-      const i = cand[c], p = f.trips[i * 2], [tIn, tOut] = this.tauAt(n, p, sx, half[c]);
-      const base = f.trips[i * 2 + 1] + lag[i];
-      return [base + tIn, f.ends && tOut >= tripSeconds(meta, metaAt(meta, p)) - 1e-3 ? Math.max(base + tOut, f.ends[i]) : base + tOut];
+      const i = cand[c], [tIn, tOut] = this.tauAt(n, f.trips[i * 2], sx, half[c]);
+      const base = f.trips[i * 2 + 1] + lag[i], last = lasts(f, meta, i);
+      return [base + tIn, tOut < last - 1e-3 ? base + tOut : Math.max(base + last, f.ends?.[i] ?? -Infinity)];
     };
     let changed = false;
     const M = this.moveRes.length;
@@ -1448,27 +1456,31 @@ export class TrainGuard {
       const i = cand[c], p = f.trips[i * 2], { geo, gr: run } = trainFrame(n, p, 0);
       const st = this.singleOn.get(geo);
       if (!st) continue;
-      const L = pathLength(meta, metaAt(meta, p)), base = f.trips[i * 2 + 1] + lag[i];
+      const L = pathLength(meta, metaAt(meta, p)), base = f.trips[i * 2 + 1] + lag[i], last = lasts(f, meta, i);
       // the stretches in the order this run meets them
       const step = run === 0 ? 4 : -4;
       for (let q = run === 0 ? 0 : st.length - 4; q >= 0 && q < st.length; q += step) {
-        const a = run === 0 ? st[q + 1] : L - st[q + 2], b = run === 0 ? st[q + 2] : L - st[q + 1];
-        const [tIn, tOut] = this.singleSpan(n, p, a, b, half[c]);
+        const [a, b] = alongRun(st, q, run, L);
+        const [tIn, clear] = this.singleSpan(n, p, a, b, half[c]);
+        // (a run that ends on the stretch holds it no longer than its trip lasts)
+        const tOut = Math.min(clear, last);
         if (base + tOut + SINGLE_AFTER_S <= uTime || tOut <= tIn) continue;
         const clearing = base + tOut <= uTime;
         const was = prevS[i], sIn = profileS(n, p, tIn);
         // (one first looked at this frame, come into view or after a clock jump, takes its turn by its
         // timetable like the rest, so two found on the stretch together are parted)
-        const on = clearing || (!Number.isNaN(was) && was > sIn + HOLD_TOL_M);
-        const v = regs.get(st[q]), row = [c, st[q + 3] ^ run, base + tIn, base + tOut, on ? 1 : 0];
+        const on = clearing || was > sIn + HOLD_TOL_M;
+        // Only trains going the same way can share a grant, so each reversal has its own group below zero.
+        const way = st[q + 3] === BOTH_WAYS ? -1 - c : st[q + 3] ^ run;
+        const v = regs.get(st[q]), row = [c, way, base + tIn, base + tOut, on ? 1 : 0];
         if (v) v.push(...row);
         else regs.set(st[q], row);
+        const qn = q + step;
         if (clearing) continue;
         // on a short passing loop where the train reaches the next stretch before its back clears
         // this one, register on the next stretch too so it cannot cross that hold point unguarded
-        const qn = q + step;
         if (on && qn >= 0 && qn < st.length) {
-          const an = run === 0 ? st[qn + 1] : L - st[qn + 2], bn = run === 0 ? st[qn + 2] : L - st[qn + 1];
+          const [an, bn] = alongRun(st, qn, run, L);
           const [tInN] = this.singleSpan(n, p, an, bn, half[c]);
           if (tInN <= tOut + SINGLE_AFTER_S) continue;
         }
@@ -1506,12 +1518,12 @@ export class TrainGuard {
             if (grants[g + 1] === way && grants[g + 2] <= go && grants[g + 3] + 1 > sameEnd) sameEnd = grants[g + 3] + 1;
           }
           for (let g = 0; g < grants.length; g += 4) {
-            if (grants[g + 1] === way || grants[g + 3] + SINGLE_AFTER_S <= go || grants[g + 2] >= sameEnd + SINGLE_AFTER_S) continue;
+            if (grants[g] === c || grants[g + 1] === way || grants[g + 3] + SINGLE_AFTER_S <= go || grants[g + 2] >= sameEnd + SINGLE_AFTER_S) continue;
             go = grants[g + 3] + SINGLE_AFTER_S;
             again = true;
           }
         }
-        if (go > A + 1e-6 && lag[i] + Math.min(go, uTime) - A > LAG_MAX) {
+        if (go > A + 1e-6 && lag[i] + Math.min(go, uTime) - A > LATE_MAX_S) {
           // waited too long behind a timetable that cannot be drawn: dropped rather than drawn through
           this.singleLetOn++;
           this.drop.add(i);
@@ -1547,6 +1559,34 @@ export class TrainGuard {
     return changed;
   }
 
+  /** T-7791: what profile `p` takes of two-way single track by its timetable, in the order it meets it, for the timetable
+   * chart. The network must be the guard's (`network`). */
+  singleUses(p: number): SingleUse[] {
+    const n = this.net, out: SingleUse[] = [];
+    if (!n || !phaseCount(n.meta, metaAt(n.meta, p))) return out;
+    if (this.singlePhases !== n.phases) { this.singleCache.clear(); this.singlePhases = n.phases; }
+    const { geo, gr: run } = trainFrame(n, p, 0), st = this.singleOn.get(geo) ?? [];
+    const L = pathLength(n.meta, metaAt(n.meta, p)), half = halfLength(n, p);
+    for (let i = 0; i < st.length; i += 4) {
+      const q = run === 0 ? i : st.length - 4 - i, [a, b] = alongRun(st, q, run, L);
+      const [from, to] = this.singleSpan(n, p, a, b, half);
+      if (to > from) out.push({ stretch: st[q], way: st[q + 3] === BOTH_WAYS ? -1 : st[q + 3] ^ run, a, b, from, to });
+    }
+    return out;
+  }
+
+  /** The network the guard was last given. */
+  get network() { return this.net; }
+
+  /** The lines with trains on the two-way single track `line` runs over, itself included; none where it runs over none. */
+  singleLines(line: number): number[] {
+    const base = this.net ? backBaseOf(this.net.lineTable) : 0, lineOf = lineOfRow(base);
+    const on = new Set<number>(), out = new Set<number>();
+    for (const [r, st] of this.singleOn) if (lineOf(r) === line) for (let i = 0; i < st.length; i += 4) on.add(st[i]);
+    for (const [r, st] of this.singleOn) for (let i = 0; i < st.length; i += 4) if (on.has(st[i])) { out.add(lineOf(r)); break; }
+    return [...out].sort((a, b) => a - b);
+  }
+
   /** Trip times when profile `p` leaves its stop onto the single-track stretch [a, b] along its run
    * (or its front reaches the stretch, `CONFLICT_BEFORE_M` short, where no stop is near) and reaches
    * its stop past it (or its back is `CONFLICT_AFTER_M` past). */
@@ -1557,13 +1597,6 @@ export class TrainGuard {
     const ph = n.phases, row = metaAt(n.meta, p), first = phaseFirst(n.meta, row), count = phaseCount(n.meta, row), dur = tripSeconds(n.meta, row);
     const mid = (a + b) / 2;
     const s0 = profileS(n, p, 0), sEnd = profileS(n, p, dur);
-    // a standstill strictly inside (a, b) is only safe to wait/meet at if the track splits there
-    // (a passing/dead-end split, not a no-passing one-track stop on single track, T-3332)
-    const splitAt = (s: number): boolean => {
-      if (!n.sampleLane) return s <= s0 + 1 || s >= sEnd - 1;
-      const { geo, d } = trainFrame(n, p, s);
-      return laneAt(n, geo, d) > 0.5;
-    };
     let x = NaN, y = NaN;
     for (let k = first; k < first + count; k++) {
       // where it stands still and from when: a stand, or the end of a braking phase that stops it (a
@@ -1576,8 +1609,8 @@ export class TrainGuard {
         s += (v * v) / (2 * -acc);
       }
       // the last stand near the start (where it leaves from), the first near the end (where it arrives)
-      if (s >= a - SINGLE_STOP_M && s <= Math.min(a + SINGLE_STOP_M, mid) && (s <= a + 1 || splitAt(s))) x = t1;
-      else if (Number.isNaN(y) && s >= Math.max(b - SINGLE_STOP_M, mid) && s <= b + SINGLE_STOP_M && (s >= b - 1 || splitAt(s))) y = from;
+      if (s >= a - SINGLE_STOP_M && s <= Math.min(a + SINGLE_STOP_M, mid) && s <= a + 1) x = t1;
+      else if (Number.isNaN(y) && s >= Math.max(b - SINGLE_STOP_M, mid) && s <= b + SINGLE_STOP_M && s >= b - 1) y = from;
     }
     if (Number.isNaN(x)) x = a - h - CONFLICT_BEFORE_M <= s0 + HOLD_TOL_M ? 0 : timeAt(n, p, a - h - CONFLICT_BEFORE_M + HOLD_TOL_M, dur);
     if (Number.isNaN(y)) y = b + h + CONFLICT_AFTER_M >= sEnd - HOLD_TOL_M ? dur : timeAt(n, p, b + h + CONFLICT_AFTER_M, dur);
@@ -1618,6 +1651,11 @@ export class TrainGuard {
   }
 }
 
+/** Where stretch `q` of a row (`TrainGuard.singleOn`) starts and ends along run `run` of length `L`, m. */
+const alongRun = (st: number[], q: number, run: number, L: number): readonly [number, number] => (run === 0 ? [st[q + 1], st[q + 2]] : [L - st[q + 2], L - st[q + 1]]);
+/** Half the length of profile `p`'s train, m. */
+const halfLength = (n: NetworkBuffers, p: number) => Math.min(vehicleMetres(n, profileLine(p)), pathLength(n.meta, metaAt(n.meta, p))) / 2;
+
 /** Numbers per registration on a track: candidate, offset to its coordinate there, the track's length. */
 const REG = 3;
 
@@ -1635,16 +1673,6 @@ function push(regs: Map<number, number[]>, keys: number[], key: number, c: numbe
   if (!v.length) keys.push(key);
   else for (let j = 0; j < v.length; j += REG) if (v[j] === c) return;
   v.push(c, off, zone);
-}
-
-/** How far apart the two tracks are at offset `d` along row `geo`, 0-1 (`sampleLane`). */
-function laneAt(n: NetworkBuffers, geo: number, d: number): number {
-  const sl = n.sampleLane;
-  if (!sl) return 1;
-  const first = n.lineTable[geo * 4], count = n.lineTable[geo * 4 + 1], step = n.lineTable[geo * 4 + 3];
-  if (count < 2 || !(step > 0)) return sl[first] ?? 1;
-  const x = Math.max(0, Math.min(count - 1, d / step)), i = Math.min(count - 2, Math.floor(x));
-  return sl[first + i] + (sl[first + i + 1] - sl[first + i]) * (x - i);
 }
 
 /** The first index in [lo, hi) whose value is above `x`. */

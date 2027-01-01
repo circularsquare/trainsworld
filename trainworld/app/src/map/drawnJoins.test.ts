@@ -1,33 +1,37 @@
 // docs/ui-map.md "Lines sharing track"
-// T-7029, T-7148: I5's drawn join check places every stroke end through lineShiftPx (shared with STROKE_VS),
-// with the shader's own drawn spread allowance 0.5 * |S_a - S_b| and visible gap threshold max(1 px, 0.25 * min width).
 // Run with: npm run test:ts --prefix trainworld/app src/map/drawnJoins.test.ts
 import "./testLocation";
-import { bendWriter, KNOT, lineShiftPx, newBand, writeBandEnd, writePlace, writeRailOff } from "./bandConstants";
+import { newBand, writeAcross, writePlace } from "./bandConstants";
 import { PLACE_KEYS, PLACE_SCALE, placeScale, PLACE_STRIDE } from "./linePlace";
 import { bandView, drawnEnd, drawnJoinBreaks, joinGapPx, type BandView, type DrawnEnd } from "./drawnJoins";
 import { kAtY, pxPerUnitAt, WORLD_ANCHOR } from "./geo";
 import type { LineEntry } from "./networkLines";
 import { F_BLUEPRINT, LANE_ONE, type Strokes } from "./networkTypes";
-import { LINE_PAIR, LINE_STROKE } from "../workers/railPolylines";
+import { LINE_PAIR, LINE_STROKE, LINE_TERMINAL, linePhases } from "../workers/railPolylines";
 import type { DrawnLineRow, LineRails } from "../workers/protocol";
-import { LINE_K, lineGrowth, lineRampPx, lineSpreadPx, TRAM_WIDTH } from "./strokeWidth";
+import { LINE_K, LINE_SPREAD_GLSL, lineRampPx, lineSpreadPx, TRAM_WIDTH } from "./strokeWidth";
 
 function assert(cond: unknown, msg: string): asserts cond {
   if (!cond) throw new Error(msg);
 }
 
-const closeView: BandView = { zoom: 15.7, placeScale: placeScale(15.7, 1), px: 1, pitch: 10, line: 8.58, on: 1, closed: 1, perM: 1, G: 4, gapPx: 1 };
-const end = (y: number, lane: number, metres: number, slot = 0, lineK = LINE_K): DrawnEnd => ({
+const growthBody = /float lineGrowth\([^{]+\{([\s\S]*?)\n\}/.exec(LINE_SPREAD_GLSL)?.[1];
+assert(growthBody, "LINE_SPREAD_GLSL missing lineGrowth");
+const lineGrowth = (G: number, partAt: number) => (new Function("G", "partAt", "clamp", growthBody) as (g: number, p: number, clamp: (x: number, a: number, b: number) => number) => number)(G, partAt, (x, a, b) => Math.min(b, Math.max(a, x)));
+
+const closeView: BandView = { zoom: 15.7, placeScale: placeScale(15.7, 1), px: 1, line: 8.58, closed: 1, G: 4 };
+/** An end drawn `metres` along its axis from its stroke. */
+const end = (y: number, lane: number, metres: number, lineK = LINE_K): DrawnEnd => ({
   x: 0,
   y,
   axis: { x: 0, y: 1 },
+  railSide: -1,
   at: (v) => {
     const width = v.line * lineK;
     const growth = lineGrowth(v.G, width);
     return {
-      shift: lineShiftPx(v.on, v.line * slot, metres * v.perM, v.line, 0, 1),
-      spread: lineSpreadPx(lane * v.G, growth, width, 0),
+      dy: metres * v.px,
+      spread: lineSpreadPx(lane * v.G, growth, width),
       width,
     };
   },
@@ -59,12 +63,12 @@ assert(Math.abs(g6.gap - 2) < 1e-9 && g6.gap <= g6.threshold, `2 px step on 8.58
 
 // 7. T-7138: 1.5 px step on a 4 px tram line is a gap (1 px floor).
 const tramView: BandView = { ...closeView, line: 4 };
-const g7 = joinGapPx(end(0, 0, 0, 0, LINE_K * TRAM_WIDTH), end(1.5, 0, 0, 0, LINE_K * TRAM_WIDTH), tramView);
+const g7 = joinGapPx(end(0, 0, 0, LINE_K * TRAM_WIDTH), end(1.5, 0, 0, LINE_K * TRAM_WIDTH), tramView);
 assert(g7.threshold === 1 && Math.abs(g7.gap - 1.5) < 1e-9 && g7.gap > g7.threshold, `1.5 px step on 4 px tram line should hit 1 px floor, got ${g7.gap} / ${g7.threshold}`);
 
 // 8. T-7147 at growth 0.5: single pulled to S_pair / 2 from a pair's middle reads 0 px.
-const halfGrowthView: BandView = { ...closeView, zoom: 16.8, px: 2.09, perM: 2.09, G: 8.36 };
-const sPair = lineSpreadPx(1 * halfGrowthView.G, lineGrowth(halfGrowthView.G, halfGrowthView.line * LINE_K), halfGrowthView.line * LINE_K, 0);
+const halfGrowthView: BandView = { ...closeView, zoom: 16.8, px: 2.09, G: 8.36 };
+const sPair = lineSpreadPx(1 * halfGrowthView.G, lineGrowth(halfGrowthView.G, halfGrowthView.line * LINE_K), halfGrowthView.line * LINE_K);
 const g8 = joinGapPx(end(0, 1, 0), end(-0.5 * sPair / halfGrowthView.px, 0, 0), halfGrowthView);
 assert(Math.abs(g8.gap) < 1e-9, `single at S_pair / 2 from pair middle at growth 0.5 should read 0, got ${g8.gap}`);
 
@@ -87,11 +91,7 @@ assert(Math.abs(g9.gap - 16) < 1e-9 && g9.gap > g9.threshold, `16 px step should
     const pair = makeRow(0, 0, 23, 0, -1, LINE_PAIR | LINE_STROKE, [0, 0, 0, 100 * k, 0, 0]);
     const before = makeRow(0, 0, 23, 0, 0, 0, [0, y, 0, 100 * k, y, 0]);
     const after = makeRow(0, 1, 23, 0, -1, 0, [100 * k, y, 0, 200 * k, y, 0]);
-    const band = newBand(2), profile = new Float32Array(KNOT);
-    profile[8] = 1;
-    const write = bendWriter([], { profile, count: 1, first: 0, base: 0 });
-    writeBandEnd(band, 1, 0, 0, 0, side * 3.5, write);
-    writeRailOff(band, 1, 0, side * 3.5);
+    const band = newBand(2);
     const lane = Math.round(1.75 * LANE_ONE);
     const line = { key, rows: [before, after], strokes: [pair] };
     const cut = {
@@ -102,8 +102,6 @@ assert(Math.abs(g9.gap - 16) < 1e-9 && g9.gap > g9.threshold, `16 px step should
       },
     } as unknown as LineEntry;
     const check = () => drawnJoinBreaks(new Map([[1, line]]), new Map([[1, cut]]), Uint32Array.of(1));
-    const gaps = check();
-    assert(!gaps.length, `lone member at 7 m cut: ${JSON.stringify(gaps)}`);
 
     // An empty path entry between the rows must not hide a displaced stroke.
     after.entry = 2;
@@ -135,7 +133,8 @@ assert(Math.abs(g9.gap - 16) < 1e-9 && g9.gap > g9.threshold, `16 px step should
   {
     // Two ends `m` metres apart, the first a double's (`lane`), stored `moved` of the way onto the second at each key.
     const joint = (m: number, moved: number, lane: number, flags: number, share = 0) => {
-      const rows = [makeRow(0, 0, 0, 0, -1, 0, [0, 0, 0, k, 0, 0]), makeRow(0, 1, 1, 0, -1, 0, [k, m * k, 0, 2 * k, m * k, 0])];
+      const y = lane ? 2 * k : 0;
+      const rows = [makeRow(0, 0, 0, 0, -1, 0, [0, y, 0, k, y, 0]), makeRow(0, 1, 1, 0, -1, 0, [k, m * k, 0, 2 * k, m * k, 0])];
       const line = { key, rows, strokes: [] }, band = newBand(2), places = new Int16Array(2 * PLACE_STRIDE);
       for (const i of [0, 1]) for (const side of [0, 1]) writePlace(band, i, side, i);
       places.fill(share * PLACE_SCALE, 10, 14).fill(share * PLACE_SCALE, PLACE_STRIDE + 10, PLACE_STRIDE + 14);
@@ -153,7 +152,7 @@ assert(Math.abs(g9.gap - 16) < 1e-9 && g9.gap > g9.threshold, `16 px step should
     // The slot also narrows the double while it opens, so the two part by up to an eighth of 4 m on screen.
     for (const share of [0, 1]) {
       const { line, entry } = joint(2, 1, LANE_ONE, 0, share);
-      const a = drawnEnd(entry, line.rows[0], 0, true, true), b = drawnEnd(entry, line.rows[1], 1, false, true);
+      const a = drawnEnd(entry, line.rows[0], 0, true), b = drawnEnd(entry, line.rows[1], 1, false);
       assert(a && b, "both ends are drawn");
       for (let zoom = 13; zoom <= 18.5; zoom += 0.05) {
         const { gap } = joinGapPx(a, b, bandView(k, zoom));
@@ -163,7 +162,7 @@ assert(Math.abs(g9.gap - 16) < 1e-9 && g9.gap > g9.threshold, `16 px step should
     assert(gaps(12, 0, 0, 0).length === 1, "ends 12 m apart do not meet");
     {
       const { line, entry } = joint(12, 1, 0, 0);
-      const a = drawnEnd(entry, line.rows[0], 0, true, true), b = drawnEnd(entry, line.rows[1], 1, false, true);
+      const a = drawnEnd(entry, line.rows[0], 0, true), b = drawnEnd(entry, line.rows[1], 1, false);
       assert(a && b, "both ends are drawn");
       for (const size of [0.5, 1, 2]) {
         let checked = 0;
@@ -178,8 +177,8 @@ assert(Math.abs(g9.gap - 16) < 1e-9 && g9.gap > g9.threshold, `16 px step should
       }
       const open = bandView(k, 17.2);
       for (const e of [a, b]) {
-        const { shift, dx, dy } = e.at(open);
-        assert(Math.abs(shift) + Math.abs(dx!) + Math.abs(dy!) === 0, "each end is on its own track once bundles are open");
+        const { dx, dy } = e.at(open);
+        assert(Math.abs(dx!) + Math.abs(dy!) === 0, "each end is on its own track once bundles are open");
       }
       assert(Math.abs(joinGapPx(a, b, open).gap - 12 * k * open.px) < 1e-2, "ends 12 m apart are drawn 12 m apart once bundles are open");
     }
@@ -206,6 +205,58 @@ assert(Math.abs(g9.gap - 16) < 1e-9 && g9.gap > g9.threshold, `16 px step should
     };
     assert(gapsOnto(2) < 0.01, "two doubles meet on the rail they share");
     assert(Math.abs(gapsOnto(6) - 4) < 0.01, "a line that goes on 4 m over has a gap, though the doubles share a rail");
+  }
+
+  {
+    // Distances along a whole line: out over a double, a double stored the other way and a track of its own, then back.
+    const pairs = [[0, 0, 100], [1, 1, 60]].map(([piece, dir, m]) => makeRow(0, piece, piece, dir, -1, LINE_PAIR | LINE_STROKE, [0, 0, 0, m, 0, 0]));
+    const row = (run: number, piece: number, dir: number, drawnBy: number, m = 0) => makeRow(run, 0, piece, dir, drawnBy, 0, [0, 0, 0, m, 0, 0]);
+    const out = [row(0, 0, 0, 0), row(0, 1, 0, 1), row(0, 2, 0, -1, 40)], back = [row(1, 2, 1, -1, 41), row(1, 1, 1, 1), row(1, 0, 1, 0)];
+    const lengthOf = (q: DrawnLineRow) => q.pts[3];
+    const starts = linePhases({ key, rows: [...out, ...back], strokes: pairs }, lengthOf);
+    const got = [...pairs, out[2], back[0]].map((q) => starts.get(q));
+    // (the double stored the other way runs from -160 to -100, the mirror of 100 to 160)
+    assert(got.join() === "0,-160,160,-200", `distances along a line start at ${got}`);
+    // a way back that goes on past the last stop before it turns, and the platform past that stop: both go on from the way out
+    const on = row(1, 3, 0, -1, 30), tail = { ...makeRow(0, 0, 4, 0, -1, LINE_TERMINAL, [0, 0, 0, 20, 0, 0]), branch: 0 };
+    const past = linePhases({ key, rows: [...out, on, tail], strokes: pairs }, lengthOf);
+    assert(past.get(on) === 200 && past.get(tail) === 200, `past the last stop: ${past.get(on)} and ${past.get(tail)}, not 200`);
+    // a run that takes the crossover beside a double, its points stored the double's way or the other, travelled either way
+    for (const [y0, y1, dir, from] of [[0, 100, 0, 0], [0, 100, 1, -100], [100, 0, 0, -100], [100, 0, 1, 0]]) {
+      const xo = [makeRow(0, 0, 5, dir, 0, 0, [0, y0, 0, 0, y1, 0]), row(0, 2, 0, -1, 40)];
+      const at = linePhases({ key, rows: xo, strokes: pairs }, lengthOf);
+      assert(at.get(pairs[0]) === from && at.get(xo[1]) === 100, `over a crossover folded into a double: ${at.get(pairs[0])}, then ${at.get(xo[1])}`);
+    }
+  }
+
+  {
+    // Atlantic City, line 233 run 1. The two strokes end a pitch apart on opposite sides of the same rail.
+    const rows = [
+      makeRow(1, 35, 13733, 1, 0, 0, [-8287146.43906, -4773972.88675, 8, -8287152.63058, -4773974.79429, 8]),
+      makeRow(1, 36, 13728, 1, 1, 0, [-8287132.49343, -4773968.03031, 8, -8287146.43902, -4773972.88673, 8]),
+    ];
+    const seg = Float64Array.of(-8287159.65937, -4773974.29772, -8287147.29080, -4773970.44104,
+      -8287131.64173, -4773970.47603, -8287145.58731, -4773975.33246);
+    const strokes = [13731, 13728].map((piece, i) => makeRow(1, 35 + i, piece, i, -1, LINE_PAIR | LINE_STROKE,
+      [seg[4 * i], seg[4 * i + 1], 8, seg[4 * i + 2], seg[4 * i + 3], 8]));
+    const line = { key, rows, strokes }, band = newBand(2);
+    for (const i of [0, 1]) {
+      writePlace(band, i, 1, i);
+      writeAcross(band, i, 1, Math.atan2(-0.94437, 0.32890));
+    }
+    const places = Int16Array.of(
+      -831, 2313, -829, 2295, -841, 2256, -810, 2195, -665, 1801, 1024, 1024, 1024, 1024,
+      -831, 2313, -858, 2379, -890, 2397, -895, 2439, -1056, 2924, 1024, 1024, 1024, 1024,
+    );
+    const entry = { rails: line, rowSegs: Int32Array.of(0, 1, 1, 2), strokes: {
+      band, places, seg, lane: Uint8Array.of(30, 36, 36, 36), flags: new Float32Array(2),
+    } } as unknown as LineEntry;
+    const check = () => drawnJoinBreaks(new Map([[233, line]]), new Map([[233, entry]]), Uint32Array.of(233));
+    const breaks = check();
+    assert(!breaks.length, `Atlantic City shared rail: ${JSON.stringify(breaks)}`);
+    seg[0] -= 8;
+    seg[2] -= 8;
+    assert(check().some(b => b.cause === "drawn gap"), "displaced folded stroke must leave a gap");
   }
 
   // Pair 0 on host piece 11 (7 m gap, rails at +-3.5 m, middle y = 0); pair 1 on crossover piece 13 (6.24 m gap,
@@ -248,4 +299,4 @@ assert(Math.abs(g9.gap - 16) < 1e-9 && g9.gap > g9.threshold, `16 px step should
     `host-piece 0.76 m rail offset should report parted rails, got ${JSON.stringify(hostParted)}`);
 }
 
-console.log("drawnJoins: 9 joinGapPx cases + Tashkent cuts + T-7156 pair-crossover parted check; ok");
+console.log("drawnJoins: rail gaps, Tashkent cuts and Atlantic City folded crossover ok");

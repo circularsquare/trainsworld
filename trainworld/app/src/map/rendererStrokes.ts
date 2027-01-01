@@ -7,10 +7,11 @@ import { pxPerUnitAt } from "./geo";
 import { chunkBoxes, chunkBoxesLater, mergeRanges, patchSignificance, patchSimplified, significance, simplified, simplifiedLater, visibleRanges, type ChunkBoxes } from "./strokeLod";
 import { StrokeGather, bindBands } from "./strokeGather";
 import { LANE_ONE, type Strokes } from "./networkTypes";
-import { BAND_STRIDE, BEND_ROW } from "./bandConstants";
+import { BAND_STRIDE } from "./bandConstants";
 import { shownSpeed, StrokeVao, plainWmul, fullAttr, STROKE_ATTRIBS, LOD_TOP_ZOOM, GATHER_MAX, GATHER_PAD_PX, cullLevel, StrokeLodState, StrokeBand, LOD_TOL_PX, CULL_ZOOM, CULL_MARGIN_PX, RANGE_GAP, type PickedStrokes } from "./rendererParts";
 import type { NetworkRenderer } from "./renderer";
 import { sameBytes } from "../same";
+import { timed } from "../game/stepTimes";
 
 type TextureFormat = keyof typeof GL_FORMAT;
 export type TexKind = Exclude<TextureFormat, "rgba16i">;
@@ -134,22 +135,23 @@ const emptyPlace = new Int16Array(4);
 /** Whether `v` is drawn at its stored places. A table past the graphics card's largest texture is drawn from `emptyPlace`:
  * any row of it reads 0, a line at its full width on its own track. */
 export const drawsPlaces = (v: StrokeVao | null) => v?.placeTex?.data !== emptyPlace;
-/** Puts a line set's bend and place tables on the GPU. Its simplified and gathered draws read the same textures. */
-export function strokeBends(rnd: NetworkRenderer, v: StrokeVao, { bends, places }: Strokes) {
+/** Puts a line set's place table on the GPU. Its simplified and gathered draws read the same texture. */
+export function strokePlaces(rnd: NetworkRenderer, v: StrokeVao, { places }: Strokes) {
   const drawn = v === rnd.lines ? undefined : rnd.net?.lines;
-  const put = (tex: "bendTex" | "placeTex", data: Int16Array | Float32Array, net: ArrayBufferView | undefined, kind: TextureFormat, width: number) => {
-    // A table's buffer is only added to, so the network's texture has the rows of every earlier view of it.
-    if (data.buffer === net?.buffer) { v[tex] = rnd.lines![tex]; return; }
-    const prev = v[tex], now = keepTexture(rnd, prev ?? null, data, kind, width, appendedRows(prev, data, width));
-    v[tex] = now;
-    if (!prev) v.res!.push({ del: () => rnd.gl.deleteTexture(v[tex]!.tex) });
+  const put = (data: Int16Array, width: number) => {
+    const prev = v.placeTex, now = keepTexture(rnd, prev ?? null, data, "rgba16i", width, appendedRows(prev, data, width));
+    v.placeTex = now;
+    if (!prev) v.res!.push({ del: () => rnd.gl.deleteTexture(v.placeTex!.tex) });
     else if (prev !== now) rnd.gl.deleteTexture(prev.tex);
   };
   const fits = !places || rowsFor(places.length, "rgba16i", PLACE_TEXTURE_WIDTH) <= rnd.textureMax;
-  if (places?.length && fits) put("placeTex", places, drawn?.places, "rgba16i", PLACE_TEXTURE_WIDTH);
+  if (places?.length && fits) {
+    // A table's buffer is only added to, so the network's texture has the rows of every earlier view of it.
+    if (places.buffer === drawn?.places?.buffer) v.placeTex = rnd.lines!.placeTex;
+    else put(places, PLACE_TEXTURE_WIDTH);
+  }
   // WebGL validates the integer sampler even when the shader skips the read, so the network's lines always have one.
-  else if (!drawn || !fits) put("placeTex", emptyPlace, undefined, "rgba16i", 1);
-  if (bends?.length) put("bendTex", bends, drawn?.bends, "rgba32f", BEND_ROW);
+  else if (!drawn || !fits) put(emptyPlace, 1);
 }
 
 export function buffer(rnd: NetworkRenderer, data: ArrayBufferView, list = rnd.res): WebGLBuffer {
@@ -236,7 +238,7 @@ function valuesFor(s: Strokes, more?: { wmul?: Float32Array | null; full?: Float
     [sub(s.seg, 4), 16], [sub(s.colour, 1), 4], [sub(s.edge, 1), 4], [sub(s.level, 1), 4], [sub(s.flags, 1), 4], [speedOf, 4],
     [lane ? sub(lane, 2) : (_, count) => new Uint8Array(count * 2).fill(LANE_ONE), 2],
     [band ? sub(band, BAND_STRIDE) : (_, count) => new Int16Array(count * BAND_STRIDE), BAND_STRIDE * 2],
-    [wm ? sub(wm, 3) : (_, count) => plainWmul(count), 12],
+    [wm ? sub(wm, 1) : (_, count) => plainWmul(count), 4],
     [given ? sub(given, 2) : (start, count) => fullFrom(s, start, count), 8],
   ];
 }
@@ -263,7 +265,7 @@ function vaoOf(rnd: NetworkRenderer, bufs: WebGLBuffer[], list: { del: () => voi
   attrib(rnd, p, "a_level", bufs[3], 1, gl.FLOAT, 1);
   attrib(rnd, p, "a_flags", bufs[4], 1, gl.FLOAT, 1);
   attrib(rnd, p, "a_speed", bufs[5], 1, gl.FLOAT, 1);
-  attrib(rnd, p, "a_wmul", bufs[WMUL], 3, gl.FLOAT, 1);
+  attrib(rnd, p, "a_wmul", bufs[WMUL], 1, gl.FLOAT, 1);
   attrib(rnd, p, "a_full", bufs[FULL], 2, gl.FLOAT, 1);
   const loc = gl.getAttribLocation(p, "a_lane");
   if (loc >= 0) {
@@ -279,8 +281,8 @@ function vaoOf(rnd: NetworkRenderer, bufs: WebGLBuffer[], list: { del: () => voi
 }
 
 /** per buffer: the typed array its values are and how many a segment */
-const KINDS: [new (n: number) => Float32Array | Uint32Array | Uint8Array | Int16Array, number][] = [[Float32Array, 4], [Uint32Array, 1], [Uint32Array, 1], [Float32Array, 1], [Float32Array, 1], [Float32Array, 1], [Uint8Array, 2], [Int16Array, BAND_STRIDE], [Float32Array, 3], [Float32Array, 2]];
-const BYTES = [16, 4, 4, 4, 4, 4, 2, BAND_STRIDE * 2, 12, 8];
+const KINDS: [new (n: number) => Float32Array | Uint32Array | Uint8Array | Int16Array, number][] = [[Float32Array, 4], [Uint32Array, 1], [Uint32Array, 1], [Float32Array, 1], [Float32Array, 1], [Float32Array, 1], [Uint8Array, 2], [Int16Array, BAND_STRIDE], [Float32Array, 1], [Float32Array, 2]];
+const BYTES = [16, 4, 4, 4, 4, 4, 2, BAND_STRIDE * 2, 4, 8];
 /** the `a_flags` buffer */
 const FLAGS = 4;
 const bufOf = (v: StrokeVao, i: number) => (i < WMUL ? v.attribs![i].buf : i === WMUL ? v.wmulBuf : v.fullBuf);
@@ -297,8 +299,8 @@ function slotted(rnd: NetworkRenderer, s: Strokes, list: { del: () => void }[], 
   let held: Float32Array | null = null;
   if (old && !old.wmulPlain && old.wmulHeld) {
     const was = old.wmulHeld, r = from!.runs;
-    held = new Float32Array(n * 3);
-    for (let k = 0; k < r.length; k += 3) held.set(r[k + 2] >= 0 ? was.subarray(r[k + 2] * 3, (r[k + 2] + r[k + 1]) * 3) : plainWmul(r[k + 1]), r[k] * 3);
+    held = new Float32Array(n);
+    for (let k = 0; k < r.length; k += 3) held.set(r[k + 2] >= 0 ? was.subarray(r[k + 2], r[k + 2] + r[k + 1]) : plainWmul(r[k + 1]), r[k]);
   }
   const valuesOf = valuesFor(s, more, held);
   if (!plan) {
@@ -339,7 +341,7 @@ function slotted(rnd: NetworkRenderer, s: Strokes, list: { del: () => void }[], 
   v.wmulHeld = held;
   v.wmulPlain = v.wmulPlain || !held;
   if (!v.wmulPlain && !held) {
-    writeSegs(rnd, v, v.wmulBuf, plainWmul(n), 3);
+    writeSegs(rnd, v, v.wmulBuf, plainWmul(n), 1);
     v.wmulPlain = true;
   }
   // (traffic marks made from other inputs than the last set's: all written)
@@ -416,8 +418,9 @@ export function unchangedRuns(runs: Int32Array, count: number, was: number): boo
   return count === was && (count === 0 ? runs.length === 0 : runs.length === 3 && runs[0] === 0 && runs[1] === count && runs[2] === 0);
 }
 
-export function checkStrokes(rnd: NetworkRenderer, name: string, v: StrokeVao | null, s: Strokes) {
-  if (!v?.attribs || !s.count) return;
+/** what of set `v` on the GPU differs from `s`, logged too; null: nothing to compare */
+export function checkStrokes(rnd: NetworkRenderer, name: string, v: StrokeVao | null, s: Strokes): string[] | null {
+  if (!v?.attribs || !s.count) return null;
   const gl = rnd.gl, n = s.count;
   const want: ArrayBufferView[] = [s.seg, s.colour, s.edge, s.level, s.flags, s.speed ? shownSpeed(s.speed, s.trainSpeed) : new Float32Array(n).fill(160), s.lane ?? new Uint8Array(n * 2).fill(LANE_ONE), s.band ?? new Int16Array(n * BAND_STRIDE)];
   const bad: string[] = [];
@@ -439,6 +442,7 @@ export function checkStrokes(rnd: NetworkRenderer, name: string, v: StrokeVao | 
     if (open) bad.push(`${open} slots holding no segment not marked as holes`); // i18n-ignore: diagnostics, not shown to players
   }
   if (bad.length) console.error(`T-1028 check: the ${name} strokes patched on the GPU differ from the network's in ${bad.join(", ")}`);
+  return bad;
 }
 
 /** `?patch=check` (T-2403): a set's `a_full` patched by runs against one worked out whole (the track's), or against
@@ -451,7 +455,7 @@ export function checkFull(rnd: NetworkRenderer, v: StrokeVao | null, s: Strokes,
     return x.some((b, k) => b !== y[k]);
   };
   if (differs(v.fullBuf, want.subarray(0, s.count * 2))) console.error(`T-2403 check: the ${wmul ? "lines'" : "track's"} a_full patched by runs differs from a whole one`); // i18n-ignore: diagnostics, not shown to players
-  if (wmul && differs(v.wmulBuf, wmul.subarray(0, s.count * 3))) console.error("T-4262 check: the lines' a_wmul after a network differs from the plain widths");
+  if (wmul && differs(v.wmulBuf, wmul.subarray(0, s.count))) console.error("T-4262 check: the lines' a_wmul after a network differs from the plain widths");
 }
 
 /** `?patch=check` (T-4262): each network texture kept from one network to the next read back and compared with the
@@ -509,9 +513,8 @@ export function pickStrokes(rnd: NetworkRenderer, s: StrokeVao | null, src: Stro
     rnd.lodOf.set(s, (st = { boxes, speed: undefined, sig: null, sigAt: 0, working: false, bands: new Map(), making: null }));
   }
   if (!st) rnd.lodOf.set(s, (st = { boxes: null, speed: undefined, sig: null, sigAt: 0, working: false, bands: new Map(), making: null }));
-  if (!st.boxes && !st.boxesWorking) workBoxes(rnd, s, st, src);
   if (!whole && !lines && !st.trackFull && !st.trackFullWorking) workTrackFull(rnd, s, st, src);
-  let vao = s, boxes = st.boxes, used: StrokeBand | null = null;
+  let used: StrokeBand | null = null;
   const bz = Math.ceil(zoom + Math.log2(dpr) - 1e-6);
   const copies = !lines || !rnd.place || rnd.placeScale <= PLACE_COPY_SCALE;
   if (!whole && grow === 0 && bz < LOD_TOP_ZOOM && copies && (st.sig && st.sigAt >= src.count || workLod(rnd, s, st, src))) {
@@ -521,13 +524,19 @@ export function pickStrokes(rnd: NetworkRenderer, s: StrokeVao | null, src: Stro
       st.drawn = bz;
       st.drawnAt = rnd.strokeRedraws;
       if (lines && band.v !== rnd.perSegV && band.refreshV !== rnd.perSegV) workBandRefresh(rnd, s, st, band);
-      vao = band.vao;
-      boxes = band.boxes;
       used = band;
     }
   }
+  const vao = used?.vao ?? s;
   const from = used ? "copy" : "whole";
-  if (zoom < CULL_ZOOM || !boxes) return { vao, ranges: null, from };
+  if (zoom < CULL_ZOOM) return { vao, ranges: null, from };
+  let boxes = used?.boxes ?? st.boxes;
+  if (!boxes) {
+    // Waiting even one frame would send the whole network to the graphics card.
+    boxes = st.boxes = chunkBoxes(src.seg, src.count, s.boxesFrom);
+    if (s.boxesFrom && rnd.checkPatch && !sameBoxes(boxes, chunkBoxes(src.seg, src.count))) console.error("T-4262 check: the culling boxes kept from the last set differ from whole ones");
+    s.boxesFrom = undefined;
+  }
   const cull = (margin: number) => visibleRanges(boxes, vao.count, viewPlanes(lc, w, h, margin), cullLevel(zoom));
   const near = CULL_MARGIN_PX + (lines ? rnd.placeReach * rnd.bandPx : 0);
   const ranges = cull(near);
@@ -569,26 +578,6 @@ function runEnd(b: Strokes, k: number): number {
   return Math.min(k, m);
 }
 
-/** build the full set's culling boxes in 8 ms slices; drawn unculled meanwhile */
-function workBoxes(rnd: NetworkRenderer, s: StrokeVao, st: StrokeLodState, src: Strokes) {
-  if (st.boxesWorking || st.boxes) return;
-  st.boxesWorking = true;
-  const from = s.boxesFrom;
-  const job = chunkBoxesLater(src.seg, src.count, from);
-  const run = () => {
-    if (rnd.lodOf.get(s) !== st) return;
-    const t0 = performance.now();
-    const done = job.step(t0 + 8);
-    rnd.lodMs += performance.now() - t0;
-    if (!done) { setTimeout(run, 0); return; }
-    st.boxes = job.boxes;
-    st.boxesWorking = false;
-    if (from && rnd.checkPatch && !sameBoxes(st.boxes, chunkBoxes(src.seg, src.count))) console.error("T-4262 check: the culling boxes kept from the last set differ from whole ones");
-    if (s.boxesFrom === from) s.boxesFrom = undefined;
-  };
-  setTimeout(run, 0);
-}
-
 /** build a track set's `a_full` in 8 ms slices for `StrokeGather`; drawn by ranges meanwhile */
 function workTrackFull(rnd: NetworkRenderer, s: StrokeVao, st: StrokeLodState, src: Strokes) {
   if (st.trackFullWorking || st.trackFull) return;
@@ -618,24 +607,14 @@ export function shownOf(rnd: NetworkRenderer, s: Strokes): Float32Array {
   return v;
 }
 
-/** A line band's `a_wmul`: a merged segment's width and shift at its start are its first segment's,
- * at its end its last's; null for plain widths. */
+/** A line band's `a_wmul`: a merged segment's width is its first segment's; null for plain widths. */
 export function bandWmul(rnd: NetworkRenderer, f: Uint32Array): Float32Array | null {
   const wm = rnd.linesWmul;
-  if (!wm) return null;
-  const out = new Float32Array(f.length * 3);
-  bandWmulRange(wm, f, 0, f.length, out);
-  return out;
+  return wm && Float32Array.from(f, (i) => wm[i]);
 }
 
 function bandWmulRange(wm: Float32Array, f: Uint32Array, from: number, to: number, out: Float32Array) {
-  const m = f.length, all = wm.length / 3;
-  for (let k = from; k < Math.min(to, m); k++) {
-    const i = f[k], last = (k + 1 < m ? f[k + 1] : all) - 1;
-    out[k * 3] = wm[i * 3];
-    out[k * 3 + 1] = wm[i * 3 + 1];
-    out[k * 3 + 2] = wm[last * 3 + 2];
-  }
+  for (let k = from; k < Math.min(to, f.length); k++) out[k] = wm[f[k]];
 }
 
 /** A band's `a_full` for merged segments `from` to `to` into `out`, the traffic marks from `fu`
@@ -655,7 +634,7 @@ function workBandRefresh(rnd: NetworkRenderer, s: StrokeVao, st: StrokeLodState,
   const targetV = rnd.perSegV, wmSrc = rnd.linesWmul, fuSrc = rnd.linesFull;
   band.refreshV = targetV;
   const b = band.strokes, f = band.first, m = f.length;
-  const wm = wmSrc ? new Float32Array(m * 3) : null;
+  const wm = wmSrc ? new Float32Array(m) : null;
   const fu = new Float32Array(Math.max(1, m) * 2);
   let phase = wm ? 0 : 1, at = 0;
   const step = (): boolean => {
@@ -670,7 +649,7 @@ function workBandRefresh(rnd: NetworkRenderer, s: StrokeVao, st: StrokeLodState,
       at = to;
       if (at >= m) phase = 2;
     } else if (phase === 2) {
-      writeSegs(rnd, band.vao, band.vao.wmulBuf, wm ?? plainWmul(m), 3);
+      writeSegs(rnd, band.vao, band.vao.wmulBuf, wm ?? plainWmul(m), 1);
       phase = 3;
     } else {
       writeSegs(rnd, band.vao, band.vao.fullBuf, fu, 2);
@@ -765,7 +744,7 @@ export function workBand(rnd: NetworkRenderer, s: StrokeVao, st: StrokeLodState,
     } else if (phase === 1) {
       if (boxesJob!.step(deadline)) {
         boxes = boxesJob!.boxes;
-        if (lines) { v = rnd.perSegV; wmSrc = rnd.linesWmul; wm = wmSrc ? new Float32Array(m * 3) : null; fuSrc = rnd.linesFull; }
+        if (lines) { v = rnd.perSegV; wmSrc = rnd.linesWmul; wm = wmSrc ? new Float32Array(m) : null; fuSrc = rnd.linesFull; }
         full = new Float32Array(Math.max(1, m) * 2);
         phase = wm ? 2 : 3;
         at = 0;
@@ -816,9 +795,11 @@ export function workLod(rnd: NetworkRenderer, s: StrokeVao, st: StrokeLodState, 
   const step = () => {
     if (rnd.lodOf.get(s) !== st) return;
     const t0 = performance.now();
-    if (st.speed === undefined) st.speed = src.speed ? shownSpeed(src.speed, src.trainSpeed) : null;
-    st.sig ??= new Float32Array(src.count);
-    st.sigAt = significance(src, st.speed, st.sig, st.sigAt, t0 + 8);
+    if (st.speed === undefined) timed("strokes.speeds", () => {
+      st.speed = src.speed ? shownSpeed(src.speed, src.trainSpeed) : null;
+      st.sig = new Float32Array(src.count);
+    });
+    else st.sigAt = significance(src, st.speed, st.sig!, st.sigAt, t0 + 8);
     rnd.lodMs += performance.now() - t0;
     // the picture drawn meanwhile is the same, so nothing is redrawn when done: the next
     // stroke redraw takes the copy
@@ -848,7 +829,7 @@ export function bindAt(rnd: NetworkRenderer, v: StrokeVao, start: number) {
   set("a_speed", a[5].buf, 1, gl.FLOAT, 4);
   set("a_lane", a[6].buf, 2, gl.UNSIGNED_BYTE, 2, false, true);
   bindBands(gl, a[7].buf, name => rnd.strokeLoc[name], start);
-  set("a_wmul", v.wmulBuf, 3, gl.FLOAT, 12);
+  set("a_wmul", v.wmulBuf, 1, gl.FLOAT, 4);
   set("a_full", v.fullBuf, 2, gl.FLOAT, 8);
   gl.bindBuffer(gl.ARRAY_BUFFER, null);
 }

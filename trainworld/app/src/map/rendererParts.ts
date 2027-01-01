@@ -1,17 +1,13 @@
-import { placesOn } from "./linePlace";
 // Constants, option types and helpers of the network renderer (renderer.ts), moved out of it (T-2374).
 
 import type { SlotLayout } from "./strokeSlots";
-import { BAD_RED, rgbf } from "../game/palette";
+import { BAD_RED, rgbf, TRACK_GREY } from "../game/palette";
 import { STATION_BOX_ZOOM } from "./stationGeometry";
 import { kAtY, pxPerUnitAt } from "./geo";
 import { type ChunkBoxes } from "./strokeLod";
-import { perfOff } from "../perfFlags";
-import { LANE_HALF_M, TRACK, type Strokes } from "./networkTypes";
+import { F_LOOK, F_MONORAIL, LANE_HALF_M, TRACK, type Strokes } from "./networkTypes";
 import { BAY_STRIDE } from "./terminalBays";
-import type { TrafficBands } from "./trafficBands";
 import { LANE_SHARE, SEL_SET_MAX } from "./rendererShaders";
-import { FIXED_PITCH, pitchAt } from "./bandConstants";
 import { LINE_K, lineRampPx, TRAM_WIDTH } from "./strokeWidth";
 
 /** The render epoch moves to the start of each game hour. */
@@ -19,7 +15,7 @@ export const EPOCH_S = 3600;
 /** The longest a staged state waits for its trips, wall ms (T-1071). */
 export const STAGE_WAIT_MS = 2000;
 export type TripArgs = [epoch: number, version: number, data: Float32Array, board?: Float32Array, ends?: Float32Array, nexts?: Float32Array, bays?: Float32Array];
-export const TRACK_RGB = rgbf("#77746f");
+export const TRACK_RGB = rgbf(TRACK_GREY);
 export const BAD_RGB = rgbf(BAD_RED);
 /** Blueprint track (T-322): a light blue middle between dark blue rails (their widths: strokeWidth.ts `bpRailsPx`). */
 export const BP_MID_RGB = rgbf("#a9cdf3");
@@ -33,8 +29,6 @@ export { LINE_PX } from "./strokeWidth";
 export const HSR_WIDTH: [number, number][] = [[9, 1.4], [11, 1.25], [13, 1]];
 export const HSR_STRIPE_PX = [3, 5] as const;
 
-/** The Speed view's value per segment (T-1271): the trains' speed where a line with trains runs,
- * else the limit. */
 export const selSetBuf = new Int32Array(SEL_SET_MAX);
 /** T-2980: per trip, no place at either end */
 export const noBays = (n: number) => new Float32Array(Math.max(1, n) * BAY_STRIDE).fill(-1);
@@ -46,13 +40,15 @@ export function setSelLines(gl: WebGL2RenderingContext, u: Record<string, WebGLU
   gl.uniform1iv(u.u_sel_set, selSetBuf);
 }
 
+/** The Speed view's value per segment (T-1271): the trains' speed where a line with trains runs,
+ * else minus the limit, so that track with trains is drawn over track without. */
 export function shownSpeed(limit: Float32Array, trains?: Float32Array): Float32Array {
   if (!trains || trains.length !== limit.length) return limit;
   // (a loop: `map` with a closure took 18 ms over her Asia save's track in the frame after each edit, T-4262)
   const out = new Float32Array(limit.length);
   for (let i = 0; i < limit.length; i++) {
     const t = trains[i];
-    out[i] = t >= 0 ? t : limit[i];
+    out[i] = t >= 0 ? t : -limit[i];
   }
   return out;
 }
@@ -68,30 +64,26 @@ export const LANE_M = 2 * LANE_HALF_M, LANE_GROW_PX = 4, LANE_PART_PX = 7, LANE_
  * the individual tracks by around 20%" so the riders waiting behind them show), reached at
  * LANE_NARROW_PX; trains keep their 3 m. */
 export const LANE_NARROW = 0.2, LANE_NARROW_PX = 16;
-/** T-1799 (Anita, 2026-10-29): lines sharing track fold into one stroke as a line's width falls
- * through these CSS px zoomed out (about zoom 9.5 to 10) */
-export const BAND_FOLD_PX = [1.25, 1.75] as const;
 /** T-2058: with a line picked, the others' width share and how far their colour is mixed towards the
  * casing's, drawn solid (Anita: "thin and faded") */
 export const MUTE = [0.45, 0.5] as const;
 /** T-5748: a piece of the selected track picked in part (one track of it, or between stations): the picked track and the
  * rest of the piece, each as polylines (local x, y, z triples), which the stroke shader tells apart by the nearer */
 export interface PickShape { on: Float32Array[]; off: Float32Array[] }
-/** T-2980: trains take a place at their line's ends (`?perfOff=bays`: all at the end of the arrival track, as before) */
-export const BAYS = !perfOff("bays");
 export const smoothstep = (a: number, b: number, x: number) => {
   const t = Math.max(0, Math.min(1, (x - a) / (b - a)));
   return t * t * (3 - 2 * t);
 };
 
-/** With places on, bundles start to open at this share of the fold's end: the square root of the share with places off, so
- * the slide takes half as many zoom levels (Anita 12-23: it started too early and lasted too long). */
+/** Bundles start to open at this share of the fold's end: the square root of the share double track grows over, so the
+ * slide takes half as many zoom levels (Anita 12-23: it started too early and lasted too long). */
 export const PLACE_OPEN_FROM = Math.sqrt(LANE_GROW_PX / LANE_PART_PX);
+const BUNDLE_ZOOM_OUT = 2;
 
 // Slot offsets must be gone by the first possible split (a tram line's width).
 export function bandFold(linePx: number) {
-  const end = Math.min(LANE_PART_PX, LINE_K * TRAM_WIDTH * linePx);
-  return { start: end * (placesOn ? PLACE_OPEN_FROM : LANE_GROW_PX / LANE_PART_PX), end };
+  const end = Math.min(LANE_PART_PX, LINE_K * TRAM_WIDTH * linePx) / BUNDLE_ZOOM_OUT;
+  return { start: end * PLACE_OPEN_FROM, end };
 }
 
 /** How closed the map's bundles are, 1 to 0 as 4 m on screen (`gap`) goes through the fold. A line is drawn at its track
@@ -100,8 +92,6 @@ export function placesClosed(linePx: number, gap: number) {
   const { start, end } = bandFold(linePx);
   return Math.max(0, Math.min(1, (end - gap) / (end - start)));
 }
-
-export const bandStrength = (linePx: number, gap: number) => smoothstep(...BAND_FOLD_PX, linePx) * placesClosed(linePx, gap);
 
 /** The widths double track is drawn with at `zoom`, by the size of 4 m on screen at scale `k`: the gap in CSS
  * px, the growth and parting (0-1, width ramps only: every track sits at its true offset at every zoom, track-rules
@@ -130,9 +120,8 @@ export interface ViewStrokeSetup {
   placed: boolean;
   /** a line is no wider through a station's box than the box allows (`lineCapPx`) */
   boxLimit: boolean;
-  /** `placesClosed`, which doubles part by in both views; -1 with places off */
+  /** `placesClosed`, which doubles part by in both views */
   closed: number;
-  pitch: number;
   trafficUniform: 0 | 1;
   oneWayChevrons: boolean;
 }
@@ -142,19 +131,17 @@ export function viewStrokeSetup(
   zoom: number,
   lanes: { gap: number },
   k: number,
-  flags: { lineBands: boolean; paint: boolean; hasTrafficBands: boolean; hasTrafficPlaces?: boolean; lineScale?: number },
+  flags: { lineBands: boolean; paint: boolean; hasTrafficPlaces?: boolean },
 ): ViewStrokeSetup {
   const traffic = view === "traffic";
   const wLineCss = lineRampPx(zoom, 1, k);
-  const banded = flags.lineBands && !flags.paint && !(traffic && !(placesOn ? flags.hasTrafficPlaces : flags.hasTrafficBands)); // view: ridersRibbon
-  const placed = placesOn && banded;
+  const placed = flags.lineBands && !flags.paint && !(traffic && !flags.hasTrafficPlaces); // view: ridersRibbon
   const boxLimit = !placed || traffic; // view: ridersWidth
-  const closed = placesOn ? placesClosed(wLineCss, lanes.gap) : -1;
-  const bandOn = !banded ? 0 : placed ? closed : bandStrength(wLineCss, lanes.gap);
-  const pitch = traffic ? FIXED_PITCH : pitchAt(zoom, flags.lineScale); // view: ribbonFittedOnce
+  const closed = placesClosed(wLineCss, lanes.gap);
+  const bandOn = placed ? closed : 0;
   const trafficUniform: 0 | 1 = traffic ? 1 : 0; // view: ridersWidth
   const oneWayChevrons = !flags.paint && !traffic; // view: oneWayChevrons
-  return { bandOn, placed, boxLimit, closed, pitch, trafficUniform, oneWayChevrons };
+  return { bandOn, placed, boxLimit, closed, trafficUniform, oneWayChevrons };
 }
 /** Platform crowds (T-164, T-219): drawn from this zoom, where platforms are (T-204), as each side's
  * half of the box filling from its middle outwards in `CROWD_RGB`, red (BAD_RGB) once that side is
@@ -202,6 +189,7 @@ export interface DrawOptions {
   /** more stations drawn selected, indices in the station buffer: in complex view, the selected
    * station's whole complex (T-163) */
   selStations?: number[];
+  keptStations?: ReadonlySet<number>;
   /** Track issue badges default to visible. */
   flatMarks?: boolean;
   /** T-5245: also show inactive/blueprint flat crossings and junctions (while placing track) */
@@ -237,7 +225,6 @@ export interface PickedStrokes { vao: StrokeVao; ranges: number[] | null; from: 
 
 export interface StrokeVao {
   placeTex?: import("./rendererStrokes").KeptTex;
-  bendTex?: import("./rendererStrokes").KeptTex;
   vao: WebGLVertexArrayObject;
   count: number;
   /** the per-segment width multipliers, rewritten by `setLayers` */
@@ -248,6 +235,8 @@ export interface StrokeVao {
   /** T-4262 stage 2: a network's set, where its segments sit in its buffers (strokeSlots.ts), and the slots drawn */
   layout?: SlotLayout;
   drawn?: number;
+  /** a gathered set's blueprint strokes, null for none; absent on every other set, which keeps them among the rest */
+  planned?: StrokeVao | null;
   /** T-4262: the last set's culling boxes, whose chunks before segment `upTo` are this set's too (`chunkBoxes`) */
   boxesFrom?: { boxes: ChunkBoxes; upTo: number };
   /** per segment its traffic mark (T-819, `writeFull`) and where along its run it starts (`fullAttr`) */
@@ -260,27 +249,23 @@ export interface StrokeVao {
 
 export type TexName = "phases" | "meta" | "samples" | "bendAt" | "bends" | "lines" | "colours" | "fill" | "cars" | "stretch" | "stationLine" | "platformOffsets" | "lane" | "curve" | "slevel" | "tail";
 
-/** `a_wmul` for `n` plain segments: width 1, no Traffic view band shift (T-1799) */
-export function plainWmul(n: number): Float32Array {
-  const v = new Float32Array(n * 3);
-  for (let i = 0; i < n; i++) v[i * 3] = 1;
-  return v;
-}
+/** `a_wmul` for `n` plain segments: width 1 */
+export const plainWmul = (n: number) => new Float32Array(n).fill(1);
 
 /** `a_full` for `n` segments (2 a segment: the traffic mark, from `marks` or 0, on track (T-6169) its local units
  * along its piece from end a (`Strokes.dist`, the Profit view's parts); and the local units
  * from the start of its run of joined segments of one line and edge to its start, which the dashes
  * are measured along so they keep one length round curves, T-2184); with `start`, segments `start` on,
  * a run taken to begin there (a network piece's first segment always begins one: no two pieces share an
- * edge and line) */
-export function fullAttr(s: { seg: Float32Array; colour: Uint32Array; edge: Uint32Array; dist?: Float32Array }, n: number, marks?: (i: number) => number, start = 0): Float32Array {
+ * edge and line). A monorail line's dots are measured along the whole line instead (`Strokes.dist`, `linePhases`) */
+export function fullAttr(s: { seg: Float32Array; colour: Uint32Array; edge: Uint32Array; flags: Float32Array; dist?: Float32Array }, n: number, marks?: (i: number) => number, start = 0): Float32Array {
   const out = new Float32Array(Math.max(1, n) * 2), g = s.seg, dist = s.dist;
   let at = 0;
   for (let i = start, o = 0; o < n; i++, o++) {
     if (o > 0 && (s.colour[i] !== s.colour[i - 1] || s.edge[i] !== s.edge[i - 1] || g[i * 4] !== g[i * 4 - 2] || g[i * 4 + 1] !== g[i * 4 - 1])) at = 0;
     if (marks) out[o * 2] = marks(i);
     else if (s.colour[i] === TRACK && dist && i < dist.length) out[o * 2] = dist[i];
-    out[o * 2 + 1] = at;
+    out[o * 2 + 1] = dist && s.colour[i] !== TRACK && (s.flags[i] & F_LOOK) === F_MONORAIL ? dist[i] : at;
     at += Math.hypot(g[i * 4 + 2] - g[i * 4], g[i * 4 + 3] - g[i * 4 + 1]);
   }
   return out;
@@ -317,7 +302,6 @@ export interface GameTimeLayer {
 /** a network stroke set's chunk boxes, and its simplified copies by zoom band (T-1639) */
 export interface StrokeLodState {
   boxes: ChunkBoxes | null;
-  boxesWorking?: boolean;
   /** a track set's `a_full` built in slices for `StrokeGather` */
   trackFull?: Float32Array | null;
   trackFullWorking?: boolean;
@@ -349,9 +333,7 @@ export interface NetworkLayers {
   fill: ReadonlyMap<number, Float32Array>;
   /** the widths are the riders' (the traffic view) */
   traffic?: boolean;
-  /** the traffic view's bands side by side (T-1799 stage 2), null where no track is shared */
-  bands?: TrafficBands | null;
-  /** T-4284: every width 1 and no bands (the plain drawing's widths) */
+  /** T-4284: every width 1 (the plain drawing's widths) */
   plain?: boolean;
   /** T-4284, T-4314: `fill` differs from `from` (the last layers' fill) only in the line table's rows `keys` (`rowKey`) */
   fillChanged?: { from: ReadonlyMap<number, Float32Array>; keys: ReadonlySet<number> };

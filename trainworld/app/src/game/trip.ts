@@ -9,13 +9,14 @@
 
 import { t as tr } from "../i18n";
 import { signal } from "@preact/signals";
-import { cityById, cityWithin } from "./cities";
+import { activeCity, cityById, cityWithin, type CityId } from "./cities";
 import { lngLatToPack, packToLngLat } from "./coords";
+import { metresBetween } from "./frame";
 import { fareWeight } from "./income";
 import { stationNameNear } from "./places";
 import type { Flows } from "./demand";
 import { PERIODS } from "./periods";
-import { EVERYDAY_KEYS, LONG_LEGS, PURPOSES, shownKey, type PurposeFilter, type PurposeKey } from "./purposes";
+import { EVERYDAY_KEYS, LONG_LEGS, PURPOSES, shownKey, type LongKey, type PurposeFilter, type PurposeKey } from "./purposes";
 import type { CommutersOneWay, Selection } from "./types";
 import { MARKET_TRIP_LAYOUT, TRIP_LAYOUT } from "../workers/demandProtocol";
 import { lineVehicle, stationNames, stationsById, world } from "./world";
@@ -53,7 +54,7 @@ export interface TripLeg {
   changePerceived: number;
   /** the part of `waitMin` (and of `waitPerceived`) spent waiting for a train with room (T-188) */
   fullWaitMin: number;
-  /** T-3888: a train's way in (the route's first ride) and out (its last), perceived minutes */
+  /** Perceived minutes for the route's first boarding and final disembarking. */
   endsPerceived: number;
   /** T-3784: a ride whose change onto it is inside a fare zone run, so pays no transfer fare */
   freeChange?: boolean;
@@ -300,6 +301,8 @@ export interface MarketPeriod {
   rail: number;
   air: number;
   car: number;
+  /** T-7842: of `trips`, the holidays */
+  holidays: number;
   /** rail's perceived cost over the zone pairs it can serve, the car's, and the reference mode's
    * (the car's, or the plane's where no car goes), trip weighted; NaN none */
   railPerceived: number;
@@ -349,7 +352,7 @@ export function readMarketPeriod(v: Float64Array, at: RouteNodes): MarketPeriod 
   }
   const nan = (x: number) => (x < 0 ? NaN : x);
   return {
-    round: v[1], trips: v[2], rail: v[3], air: v[4], car: v[5], railPerceived: nan(v[6]), carPerceived: nan(v[7]), refPerceived: v[17],
+    round: v[1], trips: v[2], rail: v[3], air: v[4], car: v[5], holidays: v[2] * Math.max(0, v[29]), railPerceived: nan(v[6]), carPerceived: nan(v[7]), refPerceived: v[17],
     km: v[8], zonePairs: v[18], served: v[15], baseFarePerceived: v[9], minPerUsd: v[10], why: MARKET_WHY[v[14]] ?? "noRail",
     pairs, routes: readRoutes(v, MT_HEAD + np * MT_PAIR_LEN, nr, at), cut: v[13],
     everyday: { legs: v[19], rail: v[20], walk: v[21], none: v[28] },
@@ -363,15 +366,17 @@ export function readMarketPeriod(v: Float64Array, at: RouteNodes): MarketPeriod 
 export const longerNone = (p: MarketPeriod): number => Math.max(0, p.trips - p.rail - p.air - p.car);
 
 /** The three kinds of trips between two ends over a day's periods, legs a day: the longer trips (`LONG_LEGS`),
- * the commutes and the everyday outings (already legs), with their rail and walking parts and those no mode carries. The
+ * the commutes and the everyday outings (already legs), with their rail, walking and plane parts and those no mode carries. The
  * trip explorer's total and the zone hover's are this one sum (T-4606). */
 export function marketKinds(periods: readonly (MarketPeriod | null)[]) {
   const sum = (f: (p: MarketPeriod) => number) => periods.reduce((s, p) => s + (p ? f(p) : 0), 0);
   const long = LONG_LEGS * sum((p) => p.trips), everyday = sum((p) => p.everyday.legs), commute = sum((p) => p.commute.legs);
   return {
     long, commute, everyday, total: long + commute + everyday,
+    holidays: LONG_LEGS * sum((p) => p.holidays),
     rail: LONG_LEGS * sum((p) => p.rail) + sum((p) => p.everyday.rail) + sum((p) => p.commute.rail),
     walk: sum((p) => p.everyday.walk),
+    air: LONG_LEGS * sum((p) => p.air),
     none: LONG_LEGS * sum(longerNone) + sum((p) => p.everyday.none) + sum((p) => p.commute.none),
   };
 }
@@ -464,7 +469,7 @@ export function mergeMarketPeriods(xs: (MarketPeriod | null)[], label: (r: TripR
   const all = (p: MarketPeriod) => marketKinds([p]).total;
   const { pairs, routes, cut } = mergeRoutes([...ps].sort((a, b) => all(b) - all(a)).map((p) => ({ pairs: p.pairs, routes: p.routes, weight: riders(p) })), label);
   return {
-    ...top, trips, rail, everyday, commute, air: sum((p) => p.air), car: sum((p) => p.car),
+    ...top, trips, rail, everyday, commute, air: sum((p) => p.air), car: sum((p) => p.car), holidays: sum((p) => p.holidays),
     railPerceived: wmean((p) => p.railPerceived, (p) => p.trips * p.served),
     otherPerceived: wmean((p) => p.otherPerceived, (p) => p.trips * p.served),
     // T-991: ends with no trips worked out (not open) still carry a distance and a car, by place
@@ -523,8 +528,9 @@ export function routeCrowding(r: TripRoute) {
 }
 
 /** What the rides that waited for room run, for the words of that wait: their vehicle where it is one kind,
- * "ride" where the row sums rides of different kinds. */
-export const roomVehicle = (r: TripRoute): Vehicle | "ride" => ridesVehicle(r.legs.filter((l) => l.kind === "ride" && l.fullWaitMin >= 0.05));
+ * else "ride". A figure that compares routes takes all of them. */
+export const roomVehicle = (...rs: TripRoute[]): Vehicle | "ride" =>
+  ridesVehicle(rs.flatMap((r) => r.legs).filter((l) => l.kind === "ride" && l.fullWaitMin >= 0.05));
 
 /** T-3823: a market route as the market costs it: the first boarding waits the planned time (T-1430, the sim's
  * `planned_board_cost`: the least of half the headway, 5 min plus a sixth of it, and 30 min), the legs carrying
@@ -549,7 +555,7 @@ export const routeVehicle = (r: TripRoute): Vehicle | "ride" => ridesVehicle(r.l
 
 function ridesVehicle(rides: TripLeg[]): Vehicle | "ride" {
   const kinds = new Set(rides.map((l) => lineVehicle(l.line)));
-  return kinds.size === 1 ? [...kinds][0] : kinds.size === 0 ? "train" : "ride"; // i18n-ignore: code id
+  return kinds.size === 1 ? [...kinds][0] : "ride"; // i18n-ignore: code id
 }
 
 /** T-3822: a station pair's cost as the model counts it, perceived minutes: the walks (or the drive) at both ends,
@@ -626,26 +632,35 @@ export const routeLabel = (names: Map<string, string>) => (r: TripRoute) =>
  * new rounds and periods while the trip is the same. */
 export const openRoute = signal<string | null>(null);
 
-let query: ((from: [number, number], to: [number, number], purpose: number) => Promise<Trip | null>) | null = null;
+/** A trip's home and destination cells (pack cell ids). */
+export type CellPair = [number, number];
+/** A cell id means nothing outside the zone it came from. */
+export interface TripCells { zone: CityId; cells: CellPair }
+let query: ((from: [number, number], to: [number, number], purpose: number, known?: TripCells) => Promise<Trip | null>) | null = null;
 /** Set by workers/demandClient.ts when the pool starts. */
 export function setTripQuery(q: typeof query) {
   query = q;
 }
 /** Ask the demand workers about a trip as a commute (`purpose` -1) or as an everyday purpose
- * (an `EVERYDAY_KEYS` index), for the solve `demandView` shows. */
-export const askTrip = (from: [number, number], to: [number, number], purpose = -1): Promise<Trip | null> => query?.(from, to, purpose) ?? Promise.resolve(null);
+ * (an `EVERYDAY_KEYS` index), for the solve `demandView` shows; between the cells `known` while their zone has the
+ * focus, else the pack's own cells nearest the points. */
+export const askTrip = (from: [number, number], to: [number, number], purpose = -1, known?: TripCells): Promise<Trip | null> => query?.(from, to, purpose, known) ?? Promise.resolve(null);
 
 /** The two places the explorer counts trips between (T-586): the cells at the end the view
  * counts by (a bubble selection's end, else the trip's start as homes), and the cells at the
  * other end (pack cell ids). */
 export interface TripPlaces {
+  /** the zone every cell id here is from; null with no cells (a place as the near end) */
+  zone: CityId | null;
   end: "home" | "work";
   near: Uint32Array;
   far: Uint32Array;
+  /** the two cells the trip is between; none where the far end is in another zone */
+  cells?: CellPair;
   /** T-865: an end of more than one bubble: how many at each end, the station nearest each end's
    * centre (or ""), and the cell pairs the routes and times are averaged over, `from` homes to
    * `to` destinations (world metres), each weighted by its two bubbles' trips */
-  group?: { near: number; far: number; nearName: string; farName: string; samples: { from: [number, number]; to: [number, number]; w: number }[] };
+  group?: { near: number; far: number; nearName: string; farName: string; samples: { from: [number, number]; to: [number, number]; cells: CellPair; w: number }[] };
   /** T-885: a group of far places or 6 km zones (a box over inter-region bubbles), merged */
   fars?: MarketEnd[];
 }
@@ -772,6 +787,8 @@ export interface TripShown {
 export interface MarketShown {
   far: { place: number; gid: number };
   periods: (MarketPeriod | null)[];
+  /** T-7842: the purpose filter left one kind of longer trips alone in `periods` */
+  long?: LongKey;
   /** T-885: every far end merged (more than one: a group), and the near end when it is a place
    * or 6 km zone rather than cells */
   fars?: MarketEnd[];
@@ -785,6 +802,20 @@ export interface MarketShown {
   fromRows?: boolean;
 }
 
+/** The length of the line the map draws between a trip's two ends (pack metres), m: the distance shown. */
+export const endsApartM = (from: [number, number], to: [number, number]): number =>
+  metresBetween(...packToLngLat(from[0], from[1]), ...packToLngLat(to[0], to[1]));
+
+/** Whether period `p`'s distance and car are the two places' centre to centre: the map's rows, or the sim
+ * with no zones to work from at an end (`head_from_rows`). */
+export const fromCentres = (m: MarketShown, p: MarketPeriod): boolean =>
+  !!m.fromRows || p.why === "farClosed" || p.why === "unmatched";
+
+/** Whether period `p`'s road km is the drive between the two ends drawn: the answer is their own areas',
+ * not whole places', a group's, or the places' centre to centre. */
+export const ownRoad = (m: MarketShown, p: MarketPeriod): boolean =>
+  !m.fars && m.far.gid >= 0 && (!m.near || m.near.gid >= 0) && !fromCentres(m, p);
+
 /** The trip shown (asked for by map/tripView.ts when the selection, the purpose filter or the
  * demand result changes). */
 export const tripView = signal<TripShown | null>(null);
@@ -797,7 +828,7 @@ export const tripOpenedFrom = signal<{ trip: Selection; from: Selection; places:
  * group. Returns the trip selection. */
 export function openFarTrip(sel: CommutersOneWay, from: Selection, near: [number, number], at: [number, number], far: MarketEnd, fars: MarketEnd[] = []): Selection {
   const trip: Selection = sel.end === "home" ? { kind: "trip", from: near, to: at, far } : { kind: "trip", from: at, to: near, far };
-  tripOpenedFrom.value = { trip, from, places: { end: sel.end, near: Uint32Array.from(sel.cells), far: new Uint32Array(0), ...(fars.length > 1 ? { fars } : {}), ...marketGroup(sel, near) } };
+  tripOpenedFrom.value = { trip, from, places: { zone: activeCity.peek(), end: sel.end, near: Uint32Array.from(sel.cells), far: new Uint32Array(0), ...(fars.length > 1 ? { fars } : {}), ...marketGroup(sel, near) } };
   return trip;
 }
 /** The period the explorer shows: null follows the busiest period of the purpose shown. */

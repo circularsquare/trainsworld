@@ -34,7 +34,7 @@ fn lines_within(src: &Network, edges: &HashSet<u32>, stations: &HashSet<u32>) ->
             let Some(d) = src.line_data(l) else { return false };
             d.bus.is_none() && d.ferry.is_none() && d.stops.len() >= 2 && !d.path.is_empty()
                 && d.stops.iter().all(|s| stations.contains(s))
-                && (!d.exact || d.runs.iter().flatten().all(|s| stations.contains(&s.node)))
+                && (!d.exact || d.circuit.runs().iter().flatten().all(|s| stations.contains(&s.node)))
                 && d.path.iter().all(|&p| edges.contains(&path_edge(p)))
         })
         .collect()
@@ -74,29 +74,6 @@ impl Want {
     }
     fn is_empty(&self) -> bool {
         self.edges.is_empty() && self.stations.is_empty()
-    }
-}
-
-/// The edges, nodes and lines an issue names.
-fn named(i: &Issue) -> (Vec<u32>, Vec<u32>, Vec<u32>) {
-    use Issue::*;
-    match *i {
-        Geom { edge, .. } | GroundOverWater { edge, .. } | WaterTooLong { edge } | NoSuchEdge { edge } | StationTrack { edge } | EdgeLoop { edge }
-        | Tracks { edge } | KeepsKind { edge, .. } | SplitPoint { edge } | PointOnCrossover { edge } | NoRoomForCrossover { edge } | CrossoverOnPlatform { edge } | SplitRamp { edge } | NodeHeading { edge, .. }
-        | AddTrack { edge, .. } => (vec![edge], vec![], vec![]),
-        Crossing { e1, e2, .. } | FlatCrossing { e1, e2 } => (vec![e1, e2], vec![], vec![]),
-        NoSuchNode { node } | NodeOneSided { node } | NodeLevel { node } | NodeInUse { node } | StationPorts { node }
-        | StationFamily { node } | JoinsOwnOnly { node, .. } | BuswayStation { node } | StationJunction { node } | PlatformLength { node }
-        | PlatformRoom { node, .. } | PlatformNotLevel { node }
-        | PlatformCrossing { node } | TrackPlatformBlock { node } | StationGroundOverWater { node } | OneTrackHere { node } | PassingHere { node } | NotAtPort { node }
-        | PortBerth { node } | NotAtBrtStation { node } | PlatformOffTrack { node }
-        | NoRoomToSpread { node, .. }
-        | PlatformsThere { node } | IslandHere { node } | OneTrackJoined { node } => (vec![], vec![node], vec![]),
-        PassageTooLong { a, b } => (vec![], vec![a, b], vec![]),
-        NoSuchLine { line } | LineStops { line } | StopTwice { line, .. } | StopNotStation { line, .. } | StopsOffPath { line } | LinePath { line }
-        | TramTrack { line } | NoTrackStop { line, .. } | NoWayBack { line } | NoLapBack { line } | OneWayReach { line } | PlatformTwice { line } | OneTrackStop { line, .. } | TurnsBackHere { line } | LineSchedule { line }
-        | NeedCrossovers { line } | NoRoomForCrossovers { line, .. } => (vec![], vec![], vec![line]),
-        _ => (vec![], vec![], vec![]),
     }
 }
 
@@ -149,45 +126,22 @@ impl TrackApi {
     pub fn paste(&mut self, bytes: &[u8], level: u32) -> u32 {
         self.pasted = vec![0, 0, 0, 0];
         self.left_why.clear();
-        let converted;
-        let bytes = if save::is_merc(bytes) {
-            bytes
-        } else {
-            let Ok(c) = save::convert_frame(bytes, FrameKind::Merc) else {
+        // A clip is a save, so open it as one (its own origin and side come from `decode_at`).
+        // Drop the temporary `TrackApi` (and its service build) before `place_ids` edits `self`.
+        let src = {
+            let mut tmp = TrackApi::new(0.0, 0.0, true);
+            tmp.auto_crossovers = self.auto_crossovers;
+            #[cfg(test)]
+            {
+                tmp.auto_turnbacks = self.auto_turnbacks;
+            }
+            tmp.set_load_level(level);
+            if !tmp.open_save(bytes) {
                 self.issues.clear();
                 return 1;
-            };
-            converted = c;
-            &converted
-        };
-        let Ok(mut src) = save::decode_at(bytes, level) else {
-            self.issues.clear();
-            return 1;
-        };
-        // T-5656 / T-5729 / T-6062: derive the clip so old faces turn onto pieces, old stations home under the clip's
-        // own ruler, and old balloon lines fill from `lap_kind`.
-        src.touch_all();
-        let t = src.take_touch();
-        src.derive(&t);
-        if src.store_old_side_ways() {
-            let t = src.take_touch();
-            src.derive(&t);
-        }
-        if src.links_old {
-            src.store_linked_ends();
-        }
-        if src.conns_old {
-            let dropped = src.drop_cross_pairs();
-            if !src.settle_old_joins().is_empty() || !dropped.is_empty() {
-                let t = src.take_touch();
-                src.derive(&t);
             }
-        }
-        src.old_side_joins.clear();
-        if src.faces_old {
-            src.faces_onto_pieces();
-        }
-        crate::track::world::home_saved(&mut src);
+            std::mem::replace(&mut tmp.w.net, Network::new(0.0, 0.0, true))
+        };
         let edges: Vec<u32> = (0..src.edge_count() as u32).filter(|&e| src.edge_ok(e)).collect();
         let stations: Vec<u32> = (0..src.node_count() as u32).filter(|&n| src.station_data(n).is_some()).collect();
         let want = want_of(&src, &edges, &stations);
@@ -274,14 +228,14 @@ impl TrackApi {
             let mut dropped = false;
             let issues = std::mem::take(&mut self.issues);
             // a refusal naming a line names it by this network's id, which the player's game does not share
-            last = issues.iter().filter(|i| named(i).2.is_empty()).map(|i| issue_kind(&self.w.net, i)).collect();
+            last = issues.iter().filter(|i| !matches!(i.named(), crate::track::net::IssueTarget::Line(_))).map(|i| issue_kind(&self.w.net, i)).collect();
             for i in &issues {
                 let had = want.edges.len() + want.stations.len();
-                let (es, ns, ls) = named(i);
-                for e in es {
+                let named = i.named();
+                for &e in named.pieces() {
                     if let Some(&s) = edge_src.get(&e) { dropped |= want.drop_edge(src, s); }
                 }
-                for n in ns {
+                for &n in named.blamed_nodes() {
                     let Some(&s) = node_src.get(&n) else { continue };
                     if want.stations.contains(&s) {
                         dropped |= want.drop_station(src, s);
@@ -290,7 +244,7 @@ impl TrackApi {
                         for e in at { dropped |= want.drop_edge(src, e); }
                     }
                 }
-                for l in ls {
+                if let crate::track::net::IssueTarget::Line(l) = named {
                     if let Some(&s) = line_src.get(&l) {
                         if let Some(k) = want.lines.iter().position(|&x| x == s) { want.lines.swap_remove(k); dropped = true; }
                     }
@@ -364,19 +318,13 @@ impl TrackApi {
             let node = |n: &u32| ids.node[n];
             d.stops = d.stops.iter().map(node).collect();
             d.path = d.path.iter().map(|&p| with_piece(p, ids.edge[&path_edge(p)])).collect();
-            // T-4929: a waypoint's piece and the stops of its hop; one whose piece is not in the copy is left out
-            d.vias = d.vias.iter().filter_map(|v| Some(crate::track::vias::Via { piece: *ids.edge.get(&v.piece)?, hop: (*ids.node.get(&v.hop.0)?, *ids.node.get(&v.hop.1)?), ..*v })).collect();
             d.only = d.only.into_iter().filter_map(|(n, k)| ids.node.get(&n).map(|&m| (m, k))).collect();
-            for run in &mut d.runs {
-                *run = run
-                    .iter()
-                    .filter_map(|s| {
-                        let &node = ids.node.get(&s.node)?;
-                        let serves = ids.node.get(&s.serves).copied().unwrap_or(node);
-                        Some(crate::track::net::RunStop { node, serves, ..*s })
-                    })
-                    .collect();
-            }
+            let stop = |s: &crate::track::net::RunStop| {
+                let &node = ids.node.get(&s.node)?;
+                let serves = ids.node.get(&s.serves).copied().unwrap_or(node);
+                Some(crate::track::net::RunStop { node, serves, stop_s: None, ..*s })
+            };
+            d.circuit = d.circuit.filter_map(stop, |v| Some(crate::track::vias::TrackSpot { piece: *ids.edge.get(&v.piece)?, ..*v }));
             // T-7430: the periods and hours it runs by: this network's where they are the same, else as its own
             let runs_by = (src.rows(l as usize) as u8, src.hours(l as usize));
             (d.rows, d.x.hours) = if runs_by == (net.rows_default, net.hours_default) { (0, [0; 5]) } else { runs_by };
@@ -387,10 +335,10 @@ impl TrackApi {
             // T-5834: dropped crossover spots are the source game's
             d.xo_drops.clear();
             // its kept return run (a balloon loop's, an exact line's own way back), where the copy holds all of it
-            d.back = src.line_back.get(l as usize).and_then(|b| b.as_ref()).and_then(|b| {
-                let stops: Option<Vec<u32>> = b.stops.iter().map(|n| want.stations.contains(n).then(|| ids.node[n])).collect();
+            let held = src.line_runs(l)[1].iter().all(|s| want.stations.contains(&s.node));
+            d.back = src.line_back.get(l as usize).and_then(|b| b.as_ref()).filter(|_| held).and_then(|b| {
                 let path: Option<Vec<PathEntry>> = b.path.iter().map(|&p| picked.contains(&path_edge(p)).then(|| with_piece(p, ids.edge[&path_edge(p)]))).collect();
-                Some(RoutedBack { stops: stops?, path: path? })
+                Some(RoutedBack { path: path? })
             });
             ops.push(Op::Line { id, data: Some(d) });
         }

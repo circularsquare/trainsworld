@@ -1,11 +1,12 @@
 use super::super::hours_tests::corridor;
 use super::super::params::HIGH;
 use super::super::moves::{MoveKind, Train};
+use super::super::net::Weekend;
 use super::super::overtake::tests::{set_passing, shinkansen};
-use super::super::service::Trip;
+use super::super::service::{Cal, Trip};
 use super::super::tests::{edge, edit_line, headway_line, node, set_headway, station, terminals_at_dead_ends, world};
 use super::super::moves::{self, Move};
-use super::super::params::slots_to_rows;
+use super::super::params::{slots_to_rows, WEEKDAYS, WEEKEND};
 use super::super::timing::DAY_REF;
 use super::super::world::{Op, TrackWorld};
 use super::Why;
@@ -46,6 +47,19 @@ fn walk(w: &mut TrackWorld, l: u32, t: &Trip, by: f64, steps: &mut usize) -> (f6
     panic!("never refused")
 }
 
+
+/// Line `id` at half its trains on weekends, on a weekend pattern of its own.
+fn half_weekends(w: &mut TrackWorld, id: u32) {
+    w.apply(Op::Weekend { id, weekend: Weekend { share: 50, ..Weekend::default() } }).unwrap();
+    assert!(w.svc.lattice(&w.net, id as usize).unwrap().rest_on, "line {id} runs its own weekends");
+}
+
+/// An edit late in a game, and every line's calendar all public holidays from its day on.
+const LATE: f64 = 3684.0 * DAY + 9.0 * 3600.0;
+fn holidays_after(w: &mut TrackWorld) {
+    let cal = Cal::from_days(&(3684..3696).map(|d| (d, WEEKEND as u8)).collect::<Vec<_>>());
+    w.svc.set_cal(vec![cal; w.net.line_count()], true);
+}
 
 fn dump(w: &TrackWorld, l: usize) -> String {
     format!("{:?}", trips(w, l, 2.0 * DAY, 3.0 * DAY))
@@ -155,6 +169,12 @@ fn a_move_leaves_an_era_at_the_edit() {
     assert_eq!(get(&early).draw, early.draw, "a train that has left stays");
     assert_eq!(get(&late).draw, late.draw + 60.0, "a later one moves");
     assert!(w.svc.moves_of(c).iter().all(|m| m.kind == MoveKind::Own) && w.svc.moves_of(c).len() == 2);
+    // a second click on the train that has left counts from the first
+    let op = w.move_op(c as u32, 0, early.dep, 60.0).unwrap().unwrap();
+    w.apply(op).unwrap();
+    assert_eq!(w.move_range(c as u32, 0, early.dep).unwrap().now, 120.0);
+    assert!(w.svc.moves_of(c).iter().any(|m| m.secs == 120.0) && w.svc.moves_of(c).len() == 2);
+    assert_eq!(trips(&w, c, early.draw - 10.0, early.draw + 10.0).iter().find(|x| x.run == 0 && x.dep == early.dep).unwrap().draw, early.draw);
 }
 
 
@@ -259,7 +279,8 @@ fn a_turned_round_or_removed_line_takes_its_moves_along() {
 }
 
 /// Seconds stored beyond the room a train has run clamped to it, and the stored value stays; a move no departure is near
-/// waits, counted, and runs nothing.
+/// waits, counted, and runs nothing. The room is the one on the move's own kind of day: the same where the days after the
+/// line's last edit are all holidays.
 #[test]
 fn stored_seconds_run_clamped_and_a_move_with_no_train_waits() {
     let (mut w, _, c) = corridor(3);
@@ -280,12 +301,65 @@ fn stored_seconds_run_clamped_and_a_move_with_no_train_waits() {
     assert_eq!(w.net.stored_moves(c).len(), 1);
     w.undo().unwrap().unwrap();
     assert_eq!(w.svc.moves_waiting(&w.net, c), 0);
-    assert_eq!(moved_trains(&w, c, t.run), vec![(t.dep, 60.0)]);}
+    assert_eq!(moved_trains(&w, c, t.run), vec![(t.dep, 60.0)]);
+    // T-6613: edited late in a game, right before a stretch of holidays, on a line with its own weekend trains
+    half_weekends(&mut w, c as u32);
+    let before = w.svc.before_edit(&w.net, LATE, None);
+    w.set_moves(c, vec![Move::new(t.run, key, 500.0, moves::MoveKind::Own, 0)]);
+    w.retime();
+    w.svc.note_changes(&w.net, &before, LATE);
+    assert!(w.svc.ref_day_row(c, WEEKDAYS) >= 3685, "its reference day is after the edit");
+    w.retime();
+    let limit = w.svc.moves_of(c)[0].secs;
+    assert!((limit as f64 - r.hi).abs() < 1.0, "no calendar: {limit} against {}", r.hi);
+    holidays_after(&mut w);
+    w.retime();
+    assert_eq!(w.svc.moves_of(c)[0].secs, limit, "held at its limit over the holidays");
+
+    // next to a holiday, a train goes as far as it is then held at: Monday's (day 8) late trains, 10 min apart, before a
+    // Tuesday holiday's, 20 min apart
+    let (mut w, h, _) = corridor(3);
+    set_headway(&mut w, h as u32, [6.0; 3]);
+    half_weekends(&mut w, h as u32);
+    w.svc.set_cal(vec![Cal::from_days(&[(9, WEEKEND as u8)]); w.net.line_count()], true);
+    // (weekend nights 5 minutes earlier, so the first train of Tuesday's timetable leaves before midnight)
+    w.apply(w.nudge_op(h as u32, 2, -300.0, true).unwrap().unwrap()).unwrap();
+    let (from, to) = (8.0 * DAY + 23.0 * 3600.0, 9.0 * DAY);
+    let (monday, tuesday): (Vec<Trip>, Vec<Trip>) = trips(&w, h, from, to).into_iter().filter(|t| t.dep >= from && t.dep < to).partition(|t| t.day == 8);
+    assert!(monday.len() > 5 && !tuesday.is_empty(), "{} trains of Monday's timetable, {} of Tuesday's", monday.len(), tuesday.len());
+    // (a train of Tuesday's timetable leaving before midnight is on no Monday but this one: it moves all the same)
+    for t in &tuesday {
+        assert!(w.move_op(h as u32, t.run, t.dep, -60.0).is_ok_and(|op| op.is_some()), "{t:?}");
+    }
+    for t in &monday {
+        let r = w.move_range(h as u32, t.run, t.dep).unwrap();
+        for (far, end) in [(40_000.0, r.hi), (-40_000.0, r.lo)] {
+            w.set_moves(h, vec![Move::new(t.run, key_at(&w, h, t.dep), far, MoveKind::Own, WEEKDAYS as u8)]);
+            w.retime();
+            let held = w.svc.moves_of(h)[0].secs as f64;
+            assert!((held - end).abs() < 1e-3, "offered {end}, held at {held}: {t:?} {r:?}");
+        }
+        w.set_moves(h, vec![]);
+        w.retime();
+    }
+
+    // the first move of a line with no weekend trains of its own, made on a public holiday (day 2), is the holiday's
+    let (mut w, _, c) = corridor(3);
+    let (t, before) = (pick(&w, c), w.svc.trips_key(&w.net, c));
+    w.svc.set_cal(vec![Cal::from_days(&[(2, WEEKEND as u8)]); w.net.line_count()], true);
+    assert_eq!(w.svc.trips_key(&w.net, c), before, "a calendar changes nothing for a line with no moves");
+    let op = w.move_op(c as u32, t.run, t.dep, 60.0).unwrap().unwrap();
+    w.apply(op).unwrap();
+    assert_eq!(w.net.stored_moves(c)[0].row, WEEKEND as u8, "a move of the holiday's kind of day");
+    assert_eq!(moved_trains(&w, c, t.run), vec![(t.dep, 60.0)], "it runs that day");
+    let on = |day: f64| trips(&w, c, day * DAY, (day + 1.0) * DAY).iter().filter(|t| t.moved != 0.0).count();
+    assert_eq!((on(3.0), on(6.0)), (0, 1), "no weekday has it, the next Saturday does");
+}
 
 /// Local and express headways (minutes) on the test line: far enough apart that a train has room to move.
-// 36/24 min (was 30/20 min, same 3:2 ratio): HSR turnbacks pushed 20 min onto a 3600 s stand boundary so expresses had < 30 s of spare stand
-const HL: f32 = 36.0;
-const HX: f32 = 24.0;
+// (a 3:2 ratio whose expresses have over 30 s of spare time at their ends: 36/24 and 30/20 leave them 2 s)
+const HL: f32 = 45.0;
+const HX: f32 = 30.0;
 
 /// Every mid-morning departure of run 0 of `line` with a train timed with it that the group can move 40 s either way, and its
 /// partners (T-4548).
@@ -311,6 +385,7 @@ fn run_secs(w: &TrackWorld, t: Train) -> f64 {
 
 /// An express with nowhere to pass follows its local: a step of the local moves its express by the same seconds, the express
 /// keeps the waits it had behind it, the whole group stops at the tightest range, and a step back to 0 takes the express back.
+/// Resetting the local's moved trains takes the express back too, on any date, and leaves the express's weekend moves.
 #[test]
 fn a_local_moves_the_express_timed_behind_it() {
     let (mut w, _, local, express) = shinkansen();
@@ -357,6 +432,29 @@ fn a_local_moves_the_express_timed_behind_it() {
     w.apply(w.move_op(local, t.run, t.dep, -now).unwrap().unwrap()).unwrap();
     assert!(w.svc.moves_of(local as usize).is_empty() && w.svc.moves_of(express as usize).is_empty());
     assert_eq!(dump_both(&w, local, express), base);
+    // T-6613: both lines with weekend trains of their own, the local moved late in a game, right before a stretch of holidays
+    for id in [local, express] {
+        half_weekends(&mut w, id);
+    }
+    let (t, ps) = partnered(&w, local).into_iter().next().expect("still timed on weekdays");
+    let before = w.svc.before_edit(&w.net, LATE, None);
+    w.apply(w.move_op(local, t.run, t.dep, 30.0).unwrap().unwrap()).unwrap();
+    w.svc.note_changes(&w.net, &before, LATE);
+    let with = w.net.stored_moves(express as usize).to_vec();
+    assert!(with.len() == ps.len() && with.iter().all(|m| m.kind == MoveKind::With), "{with:?}");
+    // a weekend train of the express moved at the same time of day is no partner of the local's
+    let rest = Move::new(with[0].run, with[0].at, 30.0, MoveKind::Own, WEEKEND as u8);
+    w.apply(Op::MoveTrain { line: express, moves: with.iter().copied().chain([rest]).collect() }).unwrap();
+    holidays_after(&mut w);
+    w.retime();
+    let stored = |w: &TrackWorld| [local, express].map(|l| w.net.stored_moves(l as usize).to_vec());
+    let was = stored(&w);
+    assert_eq!((was[0].len(), was[1].len()), (1, with.len() + 1));
+    let op = w.reset_moves_op(local).unwrap();
+    w.apply(op).unwrap();
+    assert_eq!(stored(&w), [vec![], vec![rest]], "the express's trains go back with the local, its weekend move stays");
+    w.undo().unwrap().unwrap();
+    assert_eq!(stored(&w), was, "one undo brings both back");
 }
 
 fn dump_both(w: &TrackWorld, a: u32, b: u32) -> String {
@@ -565,9 +663,9 @@ fn a_stored_move_past_midnight_runs_before_it() {
 }
 
 /// T-7214: rule 1 and `timing::floor` share `LineSvc::stand_left` on the real stand.
-/// 1. Where no step catches a new express (`30/30` later; `30/10`, `20/10`, `30/30` earlier), walking in 60 s steps
+/// 1. Where every step's waits still fit (`30/15` later; `30/10`, `20/10`, `30/30` earlier), walking in 60 s steps
 ///    stops at rule 1 (`Why::Leaves` / `Why::Arrives`) with the trip's own variant still kept (`var > 0`).
-/// 2. Gap 1 (T-7214-design.md): on `30/10` and `20/10`, a +60 s step later catches a new express (+428 s of waits)
+/// 2. Gap 1 (T-7214-design.md): on `30/10` and `40/10`, a +60 s step later catches a new express
 ///    whose own timetable no longer fits before the original next departure, so `floor` drops it to variant 0 without
 ///    jumping a headway in `hand_over`.
 #[test]
@@ -583,20 +681,20 @@ fn a_moved_local_keeps_its_own_waits() {
     let day = DAY_REF as f64 * DAY;
     let (a, b) = (day + 6.0 * 3600.0, day + 14.0 * 3600.0);
 
-    // 1a. Later walk with no new express catch inside the walk (30/30): rule 1 stops where the train's own waits still
+    // 1a. Later walk whose every step's waits fit (30/15): rule 1 stops where the train's own waits still
     // fit, and floor agrees (keeps var > 0) all the way to Why::Leaves.
     {
-        let (mut w, local) = setup(30.0, 30.0);
+        let (mut w, local) = setup(30.0, 15.0);
         let ts = trips(&w, local as usize, a + 3.0 * 3600.0, a + 5.0 * 3600.0);
         let room = |w: &TrackWorld, t: &Trip| w.move_range(local, t.run, t.dep).map_or(0.0, |r| r.hi);
-        let t = *ts.iter().filter(|t| t.run == 0 && t.var > 0).max_by(|x, y| room(&w, x).total_cmp(&room(&w, y))).expect("30/30 local with own timetable");
+        let t = *ts.iter().filter(|t| t.run == 0 && t.var > 0).max_by(|x, y| room(&w, x).total_cmp(&room(&w, y))).expect("30/15 local with own timetable");
         let mut steps = 0;
         let (total, why) = walk(&mut w, local, &t, 60.0, &mut steps);
         let now = *trips(&w, local as usize, t.draw - 600.0, t.draw + 3.0 * 3600.0).iter().find(|x| x.run == t.run && x.dep == t.dep).expect("moved trip");
-        assert!(matches!(why, Why::Leaves { .. }), "30/30 later: expected Why::Leaves, got {why:?}");
-        assert!(now.var > 0, "30/30 later: moved local fell back to variant 0 after +{total:.0}s ({why:?})");
-        assert_eq!(now.next, t.next, "30/30 later: next departure must not jump a headway");
-        assert!(now.next.is_some_and(|nx| now.end <= nx + 1e-3), "30/30 later: end {:?} > next {:?}", now.end, now.next);
+        assert!(matches!(why, Why::Leaves { .. }), "30/15 later: expected Why::Leaves, got {why:?}");
+        assert!(now.var > 0, "30/15 later: moved local fell back to variant 0 after +{total:.0}s ({why:?})");
+        assert_eq!(now.next, t.next, "30/15 later: next departure must not jump a headway");
+        assert!(now.next.is_some_and(|nx| now.end <= nx + 1e-3), "30/15 later: end {:?} > next {:?}", now.end, now.next);
     }
 
     // 1b. Earlier walk (30/10, 20/10, 30/30): moving a train earlier behind a trip with its own waits stops where those
@@ -620,10 +718,10 @@ fn a_moved_local_keeps_its_own_waits() {
         assert_eq!(t2_now.next, t2_ref.next, "{hl}/{hx} earlier: drawn pairing must match var-0 ref_trips pairing");
     }
 
-    // 2. Gap 1 pinned: on 30/10 and 20/10, rule 1 tightens step 0's hi using me.var, but a +60 s step later catches a
+    // 2. Gap 1 pinned: on 30/10 and 40/10, rule 1 tightens step 0's hi using me.var, but a +60 s step later catches a
     // new express whose waits exceed the remaining stand; floor drops it to variant 0 while keeping its original next
     // departure (no headway jump).
-    for (hl, hx) in [(30.0f32, 10.0f32), (20.0, 10.0)] {
+    for (hl, hx) in [(30.0f32, 10.0f32), (40.0, 10.0)] {
         let (mut w, local) = setup(hl, hx);
         let ts = trips(&w, local as usize, a + 3.0 * 3600.0, a + 5.0 * 3600.0);
         let room = |w: &TrackWorld, t: &Trip| w.move_range(local, t.run, t.dep).map_or(0.0, |r| r.hi);

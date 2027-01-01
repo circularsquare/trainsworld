@@ -11,15 +11,15 @@ import { clock } from "../game/clock";
 import { lngLatToPack } from "../game/coords";
 import { hasUpgrade, UPGRADE } from "../game/upgrades";
 import { count, duration } from "../game/format";
-import { nearestStation, stationNameNear } from "../game/places";
+import { nameWithin, nearestStation } from "../game/places";
 import { readToday, type LineToday } from "../game/today";
-import type { LineInput, Selection, WorldView } from "../game/types";
+import type { LineInput, LineStats, Selection, WorldView } from "../game/types";
 import { PERIOD_CODE } from "../game/periods";
 import { display, selection, tool, troubleOpen } from "../game/ui";
 import { brokenLineText, routeFaults, showFault, type RouteFault } from "../game/routeFaults";
 import { pickTool } from "./toolKeys";
 import { sortLines } from "../game/placeLineOrder";
-import { world } from "../game/world";
+import { rowWas, stationsById, world } from "../game/world";
 import { nearestJunction, tramSpot } from "../map/capacityMarkers";
 import { toLngLat } from "../map/geo";
 import { reversalsOf } from "../map/reversalMarks";
@@ -27,13 +27,14 @@ import { locateLine, locateStation } from "./locate";
 import { useClockQuery } from "./useClockQuery";
 import { vehicleOf } from "./inspector/schedule";
 import { crowdingShown } from "./inspector/CrowdingPanel";
+import { scheduleShown } from "./inspector/SchedulePanel";
 import { Chip, Icon } from "./widgets";
-import { t, tNumber } from "../i18n";
+import { language, t, tNumber } from "../i18n";
 
 const STORE = "anitabuilder-trouble-open";
 
 /** Whether a station (by id) has a terminal, for advice that differs where it does. */
-const hasTerminal = (w: WorldView, id: string) => hasUpgrade(w.save.stations.find((s) => s.id === id)?.upgrades, UPGRADE.terminal);
+const hasTerminal = (w: WorldView, id: string) => hasUpgrade(stationsById(w).get(id)?.upgrades, UPGRADE.terminal);
 /** a line is listed for crowding past these: riders left at the platform as a share of those who
  * wanted its trains, or trains that left full as a share of those that ran, in the past 24 hours */
 const LEFT_SHARE = 0.03, LEFT_MIN = 10, FULL_SHARE = 0.25;
@@ -42,7 +43,7 @@ const NEAR_RHO = 0.9;
 
 type Item = {
   key: string;
-  /** worst first: 0 broken line, 1 reversal, 2 spot over capacity, 3 riders left behind, 4 delay, 5 full trains, 6 line with no stations */
+  /** worst first: 0 broken line, 1 reversal, 2 spot over capacity, 3 riders left behind, 4 delay, 5 full trains, 6 line running less than set, 7 line with no stations */
   tier: number;
   size: number;
   lead: ComponentChildren;
@@ -58,12 +59,18 @@ const selecting = () => tool.peek() === "select";
 const pick = (s: Selection) => { if (selecting()) selection.value = s; };
 const goLine = (l: LineInput) => () => { locateLine(l.stops); pick({ kind: "line", line: l.id }); };
 const goLineCrowding = (l: LineInput) => () => { locateLine(l.stops); pick({ kind: "line", line: l.id }); crowdingShown.value = { line: l.id }; };
+const goLineSchedule = (l: LineInput) => () => { goLine(l)(); scheduleShown.value = { kind: "line", line: l.id }; };
+/** whether a weekday or weekend row still runs less than it was set to, full track having lowered it */
+const lowered = (st: LineStats, weekend: boolean) => Array.from({ length: st.periods }).some((_, k) => rowWas(st, k, weekend));
 
-function itemsOf(w: WorldView, level: number, day: Map<string, LineToday> | null, faults?: Map<number, RouteFault | null>): Item[] {
+type Mark = WorldView["capacity"][number][number];
+const byStations = new WeakMap<WorldView["save"]["stations"], WeakMap<Mark, ReturnType<typeof nearestStation>>>();
+
+export function itemsOf(w: WorldView, level: number, day: Map<string, LineToday> | null, faults?: Map<number, RouteFault | null>): Item[] {
   const out: Item[] = [];
   for (const l of w.save.lines) {
     if (!l.stops.length) {
-      out.push({ key: "n" + l.id, tier: 6, size: 0, lead: <Chip line={l} size="sm" plain />, label: l.name,
+      out.push({ key: "n" + l.id, tier: 7, size: 0, lead: <Chip line={l} size="sm" plain />, label: l.name,
         value: <span class="trouble-fig"><Icon.alert /></span>, tip: t("troubleList.noStations"), go: goLine(l) });
       continue;
     }
@@ -81,9 +88,18 @@ function itemsOf(w: WorldView, level: number, day: Map<string, LineToday> | null
         value: <span class="crowd-bad"><Icon.alert /></span>, tip, go });
       continue;
     }
-    const d = st.status === "running" ? day?.get(l.id) : undefined;
-    const vehicle = vehicleOf(st);
+    if (st.status !== "running") continue;
+    // above the day's counts, which this row doesn't wait for
+    const weekdays = lowered(st, false);
+    if (weekdays || lowered(st, true)) {
+      // the line's panel has weekdays only, so a cut on weekends alone opens the timetable too
+      out.push({ key: "w" + l.id, tier: 6, size: 0, lead: <Chip line={l} size="sm" plain />, label: t("troubleList.below", { name: l.name }),
+        value: <span class="trouble-fig trouble-cut"><Icon.alert /></span>, tip: weekdays ? "" : t("schedule.weekends"),
+        go: weekdays ? goLine(l) : goLineSchedule(l) });
+    }
+    const d = day?.get(l.id);
     if (!d) continue;
+    const vehicle = vehicleOf(st);
     const wanted = d.came;
     if (d.leftBehind >= LEFT_MIN && d.leftBehind >= LEFT_SHARE * wanted) {
       out.push({ key: "l" + l.id, tier: 3, size: d.leftBehind, lead: <Chip line={l} size="sm" plain />, label: t("troubleList.crowding", { name: l.name }),
@@ -101,21 +117,28 @@ function itemsOf(w: WorldView, level: number, day: Map<string, LineToday> | null
     const ls = r.lines.map((x) => lines.get(x.id)).filter((x): x is LineInput => !!x);
     out.push({ key: "r" + r.station, tier: 1, size: ls.length, lead: <i class="trouble-rev"><Icon.uturn /></i>, label: r.name,
       value: <span class="trouble-chips">{sortLines(ls).slice(0, 3).map((l) => <Chip line={l} size="sm" plain />)}</span>,
-      tip: [...r.lines.map((x) => t("troubleList.reverses", { name: x.name, n: Math.floor(x.tph * 10) / 10, vehicle: x.tram ? "tram" : "train" })), capacityKind(r.station.startsWith("end:") ? 15 : 3, lineVehicle(w, r.lines[0]?.id), hasTerminal(w, r.station)).fix].filter((x) => x !== undefined).join("\n"),
+      tip: [...r.lines.map((x) => t("troubleList.reverses", { name: x.name, n: Math.floor(x.tph * 10) / 10, vehicle: x.vehicle })), capacityKind(r.station.startsWith("end:") ? 15 : 3, lineVehicle(w, r.lines[0]?.id), hasTerminal(w, r.station)).fix].filter((x) => x !== undefined).join("\n"),
       go: () => { locateStation(r.lng, r.lat); if (r.lines[0]) pick({ kind: "line", line: r.lines[0].id }); } });
   }
   // the orange and red tags only (90% and up) that are over capacity or make trains wait; a kind's tags by one station are one row, the worst
   const spots = new Map<string, Item>();
+  const stations = w.save.stations;
+  let nearest = byStations.get(stations);
+  if (!nearest) byStations.set(stations, nearest = new WeakMap());
   for (const m of [...(w.capacity[level] ?? [])].sort((a, b) => b.delayS - a.delayS || b.rho - a.rho)) {
     const d = Math.round(m.delayS), over = m.rho > 1 || m.held;
     // a line alone has no wait until it is over capacity: a row with no wait is no problem (T-2945)
     if (!over && (m.rho < NEAR_RHO || d < 2)) continue;
     const vehicle = tramSpot(w, m.x, m.y) ? "tram" : "train";
     // the tags are in the draw anchor's local units, the stations in the pack's
-    const [lng, lat] = toLngLat(m.x, m.y), p = lngLatToPack(lng, lat);
-    const near = nearestStation(p.x, p.y);
+    const [lng, lat] = toLngLat(m.x, m.y);
+    let near = nearest.get(m);
+    if (near === undefined) {
+      const p = lngLatToPack(lng, lat);
+      nearest.set(m, near = nearestStation(p.x, p.y, stations));
+    }
     const k = capacityKind(m.kind, vehicle, atStation(m.kind) && !!near && hasTerminal(w, near.id), false, m.why);
-    const place = atStation(m.kind) ? near?.name ?? "" : stationNameNear(p.x, p.y);
+    const place = k.prep === "at" ? near?.name ?? "" : nameWithin(near);
     // (by its words: turning is several kinds, which one station can have together)
     const key = `c${k.name},${k.prep},${place || m.x + "," + m.y}`;
     if (spots.has(key)) continue;
@@ -155,7 +178,7 @@ function Trouble({ w }: { w: WorldView }) {
   // four times a second
   const day = useClockQuery({ what: "today" }, [hour, acct], readToday);
   const open = troubleOpen.value, faults = open ? routeFaults.value : undefined;
-  const items = useMemo(() => itemsOf(w, level, day, faults), [w, level, day, faults, display.value.placeLineOrder]);
+  const items = useMemo(() => itemsOf(w, level, day, faults), [w, level, day, faults, display.value.placeLineOrder, language.value]);
   // the map's attribution sits left of the button, whatever its width (a count of 10+ is wider)
   const btn = useRef<HTMLButtonElement>(null);
   const shown = items.length > 0;
@@ -178,7 +201,7 @@ function Trouble({ w }: { w: WorldView }) {
       {open && (
         <ul class="rows pick trouble-list">
           {items.map((it) => (
-            <li key={it.key} data-tip={it.tip} onClick={it.go}>
+            <li key={it.key} data-tip={it.tip || undefined} onClick={it.go}>
               {it.lead}
               <span class="grow">{it.label}</span>
               <span class="val">{it.value}</span>

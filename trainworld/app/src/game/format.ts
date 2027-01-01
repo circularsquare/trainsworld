@@ -1,9 +1,15 @@
 // Number and time formatting for the UI. "−" (U+2212) for negatives, as in the mock.
 
-import { CURRENCY, isCurrency, roundTo, type CurrencySpec } from "./currency";
+import { CURRENCY, roundTo, type CurrencySpec } from "./currency";
+import { fleetStock, trainFleet } from "./fleets";
+import { flatRate, TRACK_SPECS } from "./trackKinds";
+import { TRAIN_TYPES } from "./trackSpecs";
+import type { TrainType } from "./trainTypes";
 import { fifths, type Level } from "./types";
-import { display } from "./ui";
-import { language, t, tCompact, tDuration, tDurationMin, tList, tMyriad, tNumber } from "../i18n";
+import { display, shownCurrency } from "./ui";
+import { upkeepScale } from "./income";
+import { language, t, tCompact, tCountry, tDuration, tDurationMin, tList, tMyriad, tNumber } from "../i18n";
+import type { MoneyState } from "../workers/protocol";
 
 // one formatter each: `toLocaleString` makes a new one per call, 5-10 µs, which a panel of a few
 // thousand rows felt (T-1165)
@@ -62,10 +68,10 @@ export function shorten(n: number, fig: (v: number, scale: number) => string): s
 export const count = (n: number): string => shorten(n, (v) => figure(v, sigOf(n)));
 
 // Money (T-2798). Every amount the game holds is US$; these turn one into the player's currency
-// (`display.currency`, game/currency.ts) at a fixed rate, and the two `typed` helpers turn what the
+// (game/currency.ts) at a fixed rate, and the two `typed` helpers turn what the
 // player types or steps back. The thresholds below are in the shown currency, so "$0" under $500 is
 // "¥0" under ¥500, and the red for a loss (`moneyNegative`) follows the same line as the text.
-const cu = (): CurrencySpec => CURRENCY[isCurrency(display.value.currency) ? display.value.currency : "USD"];
+const cu = (): CurrencySpec => CURRENCY[shownCurrency.value];
 /** The shown currency's rate, symbol and steps (game/currency.ts). */
 export const currencySpec = cu;
 /** US$ in the shown currency. */
@@ -74,8 +80,6 @@ export const toShown = (usd: number): number => usd * cu().rate;
 export const fromShown = (v: number): number => v / cu().rate;
 /** Whether money is shown in US$, as the game counts it. */
 export const usingUsd = (): boolean => cu().rate === 1;
-/** The shown currency's symbol: "$", "£", "€", "¥", "₩". */
-export const currencySymbol = (): string => cu().symbol;
 /** A formatted amount with a plain "$" told apart ("A$96.4B"), where the player might not notice it isn't US$. */
 export const withFullSymbol = (s: string): string => { const c = cu(); return c.full ? s.replace(c.symbol, c.full) : s; };
 /** A price the player typed or dragged to, in the shown currency, kept to the currency's smallest
@@ -279,7 +283,7 @@ export function perDistance(perKm: number): number {
   return us() ? perKm * (M_PER_MILE / 1000) : perKm;
 }
 
-const perUnitText = (perKm: number) => smallMoney(perDistance(perKm));
+export const perUnitText = (perKm: number) => smallMoney(perDistance(perKm));
 /** T-807: "$9 per train-km plus $2 per car-km", in the shown unit. */
 export function runCostRule(m: { runCostTrainKm: number; runCostCarKm: number }): string {
   return t("format.runCostRule", { train: perUnitText(m.runCostTrainKm), car: perUnitText(m.runCostCarKm), unit: distUnit() });
@@ -287,14 +291,31 @@ export function runCostRule(m: { runCostTrainKm: number; runCostCarKm: number })
 type UpkeepRates = { upkeepTrackKm: number; upkeepViaductKm: number; upkeepCutKm: number; upkeepBoredKm: number; upkeepStation: number; upkeepStationUnder: number; economy: number };
 /** T-2676: an upkeep rate over a viaduct's, "0.7x" (the level whose cost multiple is 1.0x too). */
 const upkeepMult = (v: number, m: UpkeepRates) => tNumber(m.upkeepViaductKm > 0 ? v / m.upkeepViaductKm : 1, { minimumFractionDigits: 1, maximumFractionDigits: 1 }) + "x"; // i18n-ignore
-/** T-1838, T-1931, T-2619, T-2676: the Upkeep row's hover, seven lines: "$50k per km of viaduct per day", "Ground 0.7x", "Cut and cover 2.0x", "Bored tunnel 2.6x", "$50k per station per day", "$200k underground", "High speed rail 1.5x". */
-export function upkeepLines(m: UpkeepRates & { upkeepHsr: number }): string {
-  const km = (v: number) => money(perDistance(v * m.economy));
-  return t("format.upkeepLines", { viaduct: km(m.upkeepViaductKm), unit: distUnit(), ground: upkeepMult(m.upkeepTrackKm, m), cut: upkeepMult(m.upkeepCutKm, m), bored: upkeepMult(m.upkeepBoredKm, m), station: money(m.upkeepStation * m.economy), under: money(m.upkeepStationUnder * m.economy), hsr: m.upkeepHsr });
+/** A km of track's upkeep a day, US$ at `rate` a km, in the shown unit to three figures: "$15k", "$32.5k". */
+export const trackRate = (rate: number, m: { economy: number }): string => {
+  const v = perDistance(rate * m.economy);
+  return cu().symbol + shorten(v * cu().rate, (x) => String(Number(x.toPrecision(3))));
+};
+/** What a train (or tram) pays towards the track's upkeep per km it runs, in the shown unit: "$50"; "" where it pays none. */
+export const wearRate = (type: TrainType, m: { economy: number }): string => {
+  const wear: number = TRAIN_TYPES[type].wearTrainKm;
+  const v = perDistance(wear * m.economy);
+  // cents for the Modes window's amounts before the economy's multiple ("$0.50")
+  return wear > 0 ? (v * cu().rate < 10 ? smallMoney(v) : moneyWhole(v)) : "";
+};
+/** T-1838, T-1931, T-2619, T-2676: the Upkeep row's hover, eight lines: "$30k per km of viaduct per day", "Ground 0.5x", "Cut and cover 2.7x", "Bored tunnel 3.7x", "$10k per station per day, $10 per rider boarding or disembarking", "$40k underground", high-speed track's own price ("$55k per km of viaduct per day") and a last line of what trains pay. */
+export function upkeepLines(m: UpkeepRates & { upkeepRider: number }): string {
+  const flat = (rate: number) => flatRate(TRACK_SPECS.regular, rate);
+  const own = { ...m, upkeepViaductKm: flat(m.upkeepViaductKm) }, mult = (rate: number) => upkeepMult(flat(rate), own);
+  return t("format.upkeepLinesRiders", { unit: distUnit(), station: money(m.upkeepStation * m.economy), under: money(m.upkeepStationUnder * m.economy), viaduct: trackRate(own.upkeepViaductKm, m), ground: mult(m.upkeepTrackKm), cut: mult(m.upkeepCutKm), bored: mult(m.upkeepBoredKm), rider: smallMoney(m.upkeepRider * m.economy), hsr: trackRate(flatRate(TRACK_SPECS.highSpeed, m.upkeepViaductKm), m), train: wearRate("train", m), tram: wearRate("tram", m) });
 }
 /** T-2006, T-2676: the elevation hovers' line, "0.7x upkeep"; `mult` is the level's upkeep over a viaduct's, written (`ui/trackPrice.ts` `upkeepAt`). */
 export function levelUpkeepLine(mult: string): string {
   return t("format.levelUpkeepLine", { mult });
+}
+/** T-7983: under a list of upkeep prices, "Upkeep in Mexico: 0.53x" for each of `countries` whose upkeep is not at them. */
+export function upkeepHereLines(countries: Iterable<string | null>): string[] {
+  return [...new Set(countries)].flatMap((c) => (c && upkeepScale(c) !== 1 ? [t("format.upkeepHere", { name: tCountry(c), factor: factorText(upkeepScale(c)) })] : []));
 }
 /** T-1838: the Running trains row's hover: "Trains cost $4 per km, plus $2 per train car". */
 export function runCostLine(m: { runCostTrainKm: number; runCostCarKm: number }): string {
@@ -310,14 +331,10 @@ export const factorText = (f: number) => tNumber(f, { minimumFractionDigits: 2, 
 export const runCostHere = (name: string, f: number) => t("format.runCostHere", { name, factor: factorText(f) });
 /** T-2669: a line's running costs over the world list, "Running costs on this line: 0.39x". */
 export const runCostLineFactor = (f: number) => t("format.runCostLineFactor", { factor: factorText(f) });
-type Fleets = { carPrice: number; runCostTrainKm: number; runCostCarKm: number; hsCarPrice: number; hsRunCostTrainKm: number; hsRunCostCarKm: number; fleet: number; carsNeeded: number; fleetFast: number; carsNeededFast: number; fleetTram: number; tramsNeeded: number; tramPrice: number };
-/** One kind of train's car price, running costs and spare cars (T-817: high-speed or ordinary). */
-export function trainKind(m: Fleets, fast: boolean, tram = false): { carPrice: number; runCostTrainKm: number; runCostCarKm: number; spare: number } {
-  // T-2926: a tram car's own price and fleet, the running costs of an ordinary train
-  if (tram) return { carPrice: m.tramPrice, runCostTrainKm: m.runCostTrainKm, runCostCarKm: m.runCostCarKm, spare: Math.max(0, m.fleetTram - m.tramsNeeded) };
-  return fast
-    ? { carPrice: m.hsCarPrice, runCostTrainKm: m.hsRunCostTrainKm, runCostCarKm: m.hsRunCostCarKm, spare: Math.max(0, m.fleetFast - m.carsNeededFast) }
-    : { carPrice: m.carPrice, runCostTrainKm: m.runCostTrainKm, runCostCarKm: m.runCostCarKm, spare: Math.max(0, m.fleet - m.carsNeeded) };
+/** One type of train's car price, running costs and spare cars. */
+export function trainKind(m: MoneyState, type: TrainType): { carPrice: number; runCostTrainKm: number; runCostCarKm: number; spare: number } {
+  const { carPrice, runTrainKm, runCarKm } = TRAIN_TYPES[type], { owned, needed } = fleetStock(m, trainFleet(type));
+  return { carPrice, runCostTrainKm: runTrainKm, runCostCarKm: runCarKm, spare: Math.max(0, owned - needed) };
 }
 
 export const busesText = (n: number) => t("format.buses", { n });
@@ -377,3 +394,10 @@ export const levelName = (height: Level): string => {
   const l = Math.round(height);
   return t(l >= 3 ? "format.levelHighViaduct" : l > 0 ? "format.levelViaduct" : l === 0 ? "format.levelGround" : l === -1 ? "format.levelCutCover" : l === -2 ? "format.levelTunnel" : "format.levelDeepTunnel");
 };
+
+/** Local clock text for an exact train departure (`H:MM` or `H:MM:SS` when not on a whole minute). */
+export function exactTimeText(at: number, shift: number): string {
+  const s = ((Math.round(at + shift) % 86400) + 86400) % 86400;
+  const h = Math.floor(s / 3600), m = Math.floor((s % 3600) / 60), sec = s % 60;
+  return sec ? `${h}:${String(m).padStart(2, "0")}:${String(sec).padStart(2, "0")}` : `${h}:${String(m).padStart(2, "0")}`;
+}

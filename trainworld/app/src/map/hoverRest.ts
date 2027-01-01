@@ -12,20 +12,22 @@ import type { Map as MlMap } from "maplibre-gl";
 import type { Selection, WorldView } from "../game/types";
 import { ask, display, selection, tool } from "../game/ui";
 import { world } from "../game/world";
+import { worldDiff } from "../game/worldDiff";
 import { busPlaceOf } from "../game/busLinks";
 import { hoverHeld } from "../game/blurHold";
 import { complexOf } from "../game/complexView";
+import { travelOpen } from "./travelState";
 import { hoverAt, hoverDisc } from "./demandHover";
 import { setListHot, type Hot } from "./hovered";
 import { markAt } from "./gradeMarks";
 import { TAG_OFFSET_PX } from "./labelLayout";
 import { live } from "./live";
 import type { Overlay } from "./overlay";
-import { hoverPick, linesAt, SLOP_PX } from "./pick";
+import { hoverOnly, hoverPick, linesAt, SLOP_PX } from "./pick";
 import { lineBullet } from "./trackTagRows";
 import { sortByLine } from "../game/placeLineOrder";
 
-const REST_MS = 250;
+export const REST_MS = 250;
 const MAX_LINES = 3;
 
 /** One entry: its row and what clicking it selects. */
@@ -66,11 +68,13 @@ export function startRestList(map: MlMap, ov: Overlay, bubbleSelect: (x: number,
   el.style.display = "none";
   container.appendChild(el);
   let timer = 0;
+  let restWorld: WorldView | null = null;
 
   const hide = () => {
     clearTimeout(timer);
     if (!restAt) return;
     restAt = box = null;
+    restWorld = null;
     el.style.display = "none";
     el.replaceChildren();
     setListHot(null);
@@ -109,7 +113,7 @@ export function startRestList(map: MlMap, ov: Overlay, bubbleSelect: (x: number,
     return out;
   };
 
-  const rest = (px: number, py: number) => {
+  const rest = (px: number, py: number) => hoverOnly(() => {
     if (tool.peek() !== "select" || ask.peek() || live.nodeDrag?.dragging) return;
     const entries = entriesAt(px, py);
     if (!entries.length) return;
@@ -135,16 +139,16 @@ export function startRestList(map: MlMap, ov: Overlay, bubbleSelect: (x: number,
     el.style.display = "";
     el.style.transform = `translate(${Math.round(px + TAG_OFFSET_PX)}px, ${Math.round(top)}px)`;
     restAt = [px, py];
-    restKey = networkKey(world.peek()!);
+    restWorld = world.peek();
     box = { l: px + TAG_OFFSET_PX, t: py + TAG_OFFSET_PX, r: Math.max(right, px + TAG_OFFSET_PX + el.offsetWidth), b: top + el.offsetHeight };
-  };
+  });
 
   container.addEventListener("mousemove", (e) => {
     const r = container.getBoundingClientRect();
     const px = e.clientX - r.left, py = e.clientY - r.top;
     if (restHolds(px, py)) return;
     hide();
-    if (e.buttons || e.target !== map.getCanvas()) return;
+    if (travelOpen.peek() || e.buttons || e.target !== map.getCanvas()) return;
     timer = window.setTimeout(() => rest(px, py), REST_MS);
   });
   // a press on the list is the list's own, never the map's (no drag, no pick beneath it)
@@ -156,29 +160,38 @@ export function startRestList(map: MlMap, ov: Overlay, bubbleSelect: (x: number,
   effect(() => {
     selection.value;
     tool.value;
+    travelOpen.value;
     display.value;
     ask.value;
     hide();
   });
-  // Most world changes (demand settling, the clock's live figures) leave the network as it was; only
-  // an edit that changes what is under the pointer drops the list (T-753). The key is built only
-  // while the list is up.
+  // Keep the diff within the clock's recent steps even when the pointer rests for a long time.
   effect(() => {
     const w = world.value;
-    if (restAt && w && networkKey(w) !== restKey) hide();
+    if (!restWorld || !w) return;
+    if (networkChanged(restWorld, w)) hide();
+    else restWorld = w;
   });
 }
 
-/** the network's shape when the list came up */
-let restKey = "";
+function different(a: readonly unknown[], b: readonly unknown[]) {
+  return a !== b && (a.length !== b.length || a.some((v, i) => v !== b[i]));
+}
 
-/** What decides what is under a point: track, which lines run where, stations and their places,
- * line names. */
-function networkKey(w: WorldView): string {
-  const e = w.edges.map((x) => `${x.id}:${x.a}:${x.b}:${x.lengthM}:${x.lines.join(",")}`).join("|");
-  const s = w.save.stations.map((x) => `${x.id}:${x.x}:${x.y}:${x.heading}:${x.length}:${x.name}`).join("|");
-  const l = w.save.lines.map((x) => `${x.id}:${x.num}:${x.name}`).join("|");
-  return `${e}/${s}/${l}`;
+function networkChanged(a: WorldView, b: WorldView): boolean {
+  const d = worldDiff(a, b)!;
+  for (const [x, y] of d.edges.values()) {
+    if (!x || !y || x.a !== y.a || x.b !== y.b || x.lengthM !== y.lengthM || different(x.lines, y.lines)) return true;
+  }
+  for (const [x, y] of d.stations.values()) {
+    if (!x || !y || x.x !== y.x || x.y !== y.y || x.heading !== y.heading || x.length !== y.length || x.name !== y.name) return true;
+  }
+  // The diff's lines include new trip figures, which leave the list in place (T-753).
+  const before = a.save.lines, now = b.save.lines;
+  return before !== now && (before.length !== now.length || before.some((x, i) => {
+    const y = now[i];
+    return x !== y && (x.id !== y.id || x.num !== y.num || x.name !== y.name || different(x.stops, y.stops));
+  }));
 }
 
 function row(text: string, lead?: HTMLElement): HTMLDivElement {

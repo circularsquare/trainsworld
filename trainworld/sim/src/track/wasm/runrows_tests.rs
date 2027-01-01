@@ -3,13 +3,14 @@
 use super::runrows::{MIRROR, ROW, RUNS_ON_0, RUNS_ON_1, WHY_1};
 use super::*;
 use crate::track::net::EndWhy;
-use crate::track::wasm::test_util::{api_rich as api, mid_of};
+use crate::track::wasm::test_util::{api_rich as api, mid_of, place_of};
 
 /// One partner-platform way in `line_run_rows`.
 #[allow(dead_code)]
 pub(in crate::track::wasm) struct SentWay {
     pub run: u8,
     pub end: u8,
+    pub place: u8,
     pub s0: f64,
     pub s1: f64,
     pub pts: Vec<[f64; 2]>,
@@ -26,16 +27,18 @@ pub(in crate::track::wasm) struct SentWalk {
     pub pts: Vec<[f64; 2]>,
 }
 
-/// A line's rows as `line_run_rows` sends them: flags, each block's rows, throat lengths, partner ways, and end walks.
+/// A line's rows as `line_run_rows` sends them: flags, each block's rows, throat lengths, end places, partner ways, and end walks.
 #[allow(dead_code)]
 pub(in crate::track::wasm) struct Sent {
     pub flags: u32,
     pub own: Vec<Vec<f64>>,
     pub back: Vec<Vec<f64>>,
     pub throat: [f64; 2],
+    pub places: [Vec<u8>; 2],
     pub ways: Vec<SentWay>,
     pub walks: Vec<SentWalk>,
     pub drawing: Vec<Vec<[usize; 4]>>,
+    pub against: Vec<[f64; 4]>,
 }
 pub(in crate::track::wasm) fn sent(a: &TrackApi, l: u32) -> Sent {
     let v = a.line_run_rows(l);
@@ -51,15 +54,24 @@ pub(in crate::track::wasm) fn sent(a: &TrackApi, l: u32) -> Sent {
     drop(block);
     let throat = [v[at], v[at + 1]];
     at += 2;
+    let mut read_places = || {
+        let n = v[at] as usize;
+        at += 1;
+        let out = v[at..at + n].iter().map(|&x| x as u8).collect();
+        at += n;
+        out
+    };
+    let places = [read_places(), read_places()];
+    drop(read_places);
     let n_ways = v[at] as usize;
     at += 1;
     let mut ways = Vec::with_capacity(n_ways);
     for _ in 0..n_ways {
-        let (run, end, s0, s1, n) = (v[at] as u8, v[at + 1] as u8, v[at + 2], v[at + 3], v[at + 4] as usize);
-        at += 5;
+        let (run, end, place, s0, s1, n) = (v[at] as u8, v[at + 1] as u8, v[at + 2] as u8, v[at + 3], v[at + 4], v[at + 5] as usize);
+        at += 6;
         let pts = v[at..at + n * 2].chunks_exact(2).map(|p| [p[0], p[1]]).collect();
         at += n * 2;
-        ways.push(SentWay { run, end, s0, s1, pts });
+        ways.push(SentWay { run, end, place, s0, s1, pts });
     }
     let n_walks = v[at] as usize;
     at += 1;
@@ -78,13 +90,17 @@ pub(in crate::track::wasm) fn sent(a: &TrackApi, l: u32) -> Sent {
         at += 4 * n;
         ranges
     }).collect();
+    let n = v[at] as usize;
+    at += 1;
+    let against = v[at..at + 4 * n].chunks_exact(4).map(|q| q.try_into().unwrap()).collect();
+    at += 4 * n;
     assert_eq!(at, v.len());
     if !a.w.owes() {
         let mut pieces: Vec<u32> = back.iter().map(|r| (r[0] as u32) << 1 | r[4] as u32).collect();
         pieces.dedup();
         assert_eq!(a.line_back_path(l), pieces, "an edit's map patch sends the way back the settled rows have");
     }
-    Sent { flags: v[0] as u32, own, back, throat, ways, walks, drawing }
+    Sent { flags: v[0] as u32, own, back, throat, places, ways, walks, drawing, against }
 }
 
 fn t7749_first_stop_removed() {
@@ -100,7 +116,7 @@ fn t7749_first_stop_removed() {
     }
     let stations = anchors(a);
     let l = a.new_line_id();
-    assert_eq!(a.set_line_with_trains(l, &stations, 4, 4, 4, 30.0, 60.0, 4, 0, "Mid".into()), 0, "{}", a.issues());
+    assert_eq!(a.set_line_with_trains(l, &stations, 4, 4, 4, 4, 0, "Mid".into()), 0, "{}", a.issues());
     assert_eq!(a.construct_line(l), 0, "{}", a.issues());
     a.settle_owed();
     a.set_answer_first(true);
@@ -165,7 +181,7 @@ fn t4811_a_loop_terminal_sends_run_1_round_the_loop() {
     }
     assert_eq!((ways.len(), node), (on_loop.len(), s.junction), "round the loop: {ways:?}");
     for &(e, way) in &ways {
-        assert_eq!(a.set_edge_oneway(e, way), 0, "{}", a.issues());
+        assert_eq!(a.set_edges_oneway(&[e], &[way]), 0, "{}", a.issues());
     }
     // a stop in the middle of the arc's second half, past K
     let lp = piece_near(&a, jx + 1900.0, -500.0);
@@ -173,7 +189,7 @@ fn t4811_a_loop_terminal_sends_run_1_round_the_loop() {
     assert_eq!(a.add_station(3, lp, x, y, 200, "K2".into()), 0, "{}", a.issues());
     let an = anchors(&a).into_iter().find(|&n| a.w.net.station_name(n) == "K2").expect("K2 an anchor");
     let l = a.new_line_id();
-    assert_eq!(a.set_line_with_trains(l, &[a0, b, m, an], 6, 4, 2, 30.0, 180.0, 0, 0, "L".into()), 0, "{}", a.issues());
+    assert_eq!(a.set_line_with_trains(l, &[a0, b, m, an], 6, 4, 2, 0, 0, "L".into()), 0, "{}", a.issues());
     if a.blueprint_cost() > 0.0 {
         assert_eq!(a.construct_all(), 0, "{}", a.issues());
     }
@@ -189,8 +205,8 @@ fn t4811_a_loop_terminal_sends_run_1_round_the_loop() {
     // counted from the stop
     let back: Vec<_> = s.back.iter().map(|r| (r[0] as u32, r[1] as u32, r[4] as u32, r[5] as u32, r[6])).collect();
     assert_eq!(back[1].0, loop_back, "{}", s.show());
-    assert_eq!(back[2..5], [(stem, 1, 1, 0, 0.0), (stem, 1, 1, 1, 0.0), (stem, 1, 1, 2, 0.0)], "{}", s.show());
-    assert!(s.own.iter().filter(|r| r[0] as u32 == stem).all(|r| r[1] == 0.0 && r[6] == 0.0), "out along the stem's first track: {}", s.show());
+    assert_eq!(back[2..5], [(stem, 0, 1, 0, 0.0), (stem, 0, 1, 1, 0.0), (stem, 0, 1, 2, 0.0)], "{}", s.show());
+    assert!(s.own.iter().filter(|r| r[0] as u32 == stem).all(|r| r[1] == 1.0 && r[6] == 0.0), "out along the stem's second track: {}", s.show());
     assert_eq!(a.toggle_stop(l, b), 0, "{}", a.issues());
     assert!(a.owes_trains());
     assert_eq!(sent(&a, l).back, s.back, "return trains still use the previous run");
@@ -206,7 +222,7 @@ fn t4811_a_ring_of_one_way_track_sends_both_halves() {
     let mut a = api();
     a.w = w;
     for &x in &e {
-        assert_eq!(a.set_edge_oneway(x, 1), 0, "{}", a.issues());
+        assert_eq!(a.set_edges_oneway(&[x], &[1]), 0, "{}", a.issues());
     }
     for &x in &e[..2] {
         let (px, py) = mid_of(&a, x);
@@ -215,7 +231,7 @@ fn t4811_a_ring_of_one_way_track_sends_both_halves() {
     assert_eq!(a.construct_all(), 0, "{}", a.issues());
     let an = anchors(&a);
     let l = a.new_line_id();
-    assert_eq!(a.set_line_with_trains(l, &an, 6, 4, 2, 30.0, 180.0, 0, 0, "R".into()), 0, "{}", a.issues());
+    assert_eq!(a.set_line_with_trains(l, &an, 6, 4, 2, 0, 0, "R".into()), 0, "{}", a.issues());
     let s = sent(&a, l);
     // run 0 over the second half of the first piece and the first half of the next; run 1 over the rest of the second, the third
     // and the first half of the first: both halves, none of it mirrored, trains carry on at both ends
@@ -224,19 +240,58 @@ fn t4811_a_ring_of_one_way_track_sends_both_halves() {
     assert_eq!(rows(&s.own), [(e[0], 0, 0, 0.5, 1.0), (e[1], 0, 0, 0.0, 0.5)], "{}", s.show());
     assert_eq!(rows(&s.back), [(e[1], 0, 0, 0.5, 1.0), (e[2], 0, 0, 0.0, 1.0), (e[0], 0, 0, 0.0, 0.5)], "{}", s.show());
     assert!(s.own.iter().chain(&s.back).all(|r| r[6] == -1.0), "single track is drawn alone");
+    t8637_the_high_speed_share_follows_the_route_the_click_made();
+    t8637_a_loop_run_one_way_has_the_share_of_its_way_round();
+}
+
+/// X - M - Y has four tracks between double approaches. From the left looking east: two-way, two-way, east, west (the east and west pair keeping left, against the
+/// running side). Three lines: L0 W to E on slot 0, L1 E to W on slot 1 (its path runs b to a), L2 W to E east on
+/// slot 2 (and back on its partner, slot 3), so every track carries a line. Built and running. Returns the api, the two four-track pieces and the lines.
+fn four_tracks() -> (TrackApi, [u32; 2], [u32; 3]) {
+    use crate::track::compile::{WAY_AB, WAY_BA};
+    use crate::track::wasm::test_util::api_no_auto;
+    use crate::track::wasm::test_util::scenes::{chain_with_tracks, piece_between, Chain};
+    // Automatic crossovers would split the pieces whose track slots the test checks.
+    let Chain { mut a, nodes: [w, x, _, y, e], stations: [st_w, st_e], xm, my } = chain_with_tracks(api_no_auto(), [2, 4, 4, 2], None);
+    let quads = [xm, my];
+    let both = WAY_AB | WAY_BA;
+    // T-6150: fan (two-way approaches so all 4 tracks of `quads` reach W/E through Auto's 4x2 fan).
+    for p in [piece_between(&a, w, x), piece_between(&a, y, e)] {
+        assert_eq!(a.set_tracks_way(&[p, p], &[0, 1], &[both, both]), 0, "{}", a.issues());
+    }
+    assert_eq!(a.set_tracks_way(&[xm; 4], &[0, 1, 2, 3], &[both, both, WAY_AB, WAY_BA]), 0, "{}", a.issues());
+    assert_eq!(a.construct_all(), 0, "{}", a.issues());
+    let colours = [0xe6b800, 0x3a7bd5, 0xc2185b];
+    let lines = [0, 1, 2].map(|k| {
+        let l = a.new_line_id();
+        let stops = if k == 1 { [st_e, st_w] } else { [st_w, st_e] };
+        assert_eq!(a.set_line_with_trains(l, &stops, 6, 4, 2, 0, colours[k], format!("L{k}")), 0, "{}", a.issues());
+        assert_eq!(a.add_line_via(l, xm, k as u32, 0.5), 0, "{}", a.issues());
+        if k < 2 {
+            assert_eq!(a.put_via(l, xm, k as u32, 0.5, None, Some(place_of(&a, l, 1, 0)), false), 0, "{}", a.issues());
+        }
+        l
+    });
+    // The return rows come from services, which the last waypoint edit can leave pending.
+    a.settle_owed();
+    (a, quads, lines)
 }
 
 /// T-4814 (T-4951): on a piece drawn track by track (4 tracks), a return run on another track (partner slot 3 vs slot 2)
-/// is not collapsed into `MIRROR`, so the app gets its track index from `back` rows without needing `line_back_tracks`;
+/// is not collapsed into `MIRROR`, so the app gets its slot from `back` rows;
 /// a line using the same two-way track both ways stays a mirror.
 #[test]
 fn t4814_by_track_return_sends_back_rows() {
-    let (a, quads, [l0, _l1, l2]) = super::trackdraw_tests::four_tracks();
-    let s0 = sent(&a, l0);
-    for &q in &quads {
-        let fwd = s0.own.iter().find(|r| r[0] as u32 == q).expect("l0 fwd row on quad");
-        if let Some(ret) = s0.back.iter().find(|r| r[0] as u32 == q) {
-            assert_eq!(fwd[1], ret[1], "same two-way track on piece {q}: {}", s0.show());
+    let (a, quads, [l0, l1, l2]) = four_tracks();
+    for (line, slot) in [(l0, 0.0), (l1, 1.0)] {
+        let s = sent(&a, line);
+        for &q in &quads {
+            let fwd = s.own.iter().find(|r| r[0] as u32 == q).expect("fwd row on quad");
+            assert_eq!(fwd[1], slot, "piece {q}: {}", s.show());
+            if !s.has(MIRROR) {
+                let ret = s.back.iter().find(|r| r[0] as u32 == q).expect("back row on quad");
+                assert_eq!(fwd[1], ret[1], "same two-way track on piece {q}: {}", s.show());
+            }
         }
     }
     let s2 = sent(&a, l2);
@@ -244,7 +299,7 @@ fn t4814_by_track_return_sends_back_rows() {
     for q in quads {
         let fwd = s2.own.iter().find(|r| r[0] as u32 == q).expect("fwd row on quad");
         let ret = s2.back.iter().find(|r| r[0] as u32 == q).expect("back row on quad");
-        assert_ne!(fwd[1], ret[1], "return runs on partner track on piece {q}: {}", s2.show());
+        assert_eq!((fwd[1], ret[1]), (2.0, 3.0), "return runs on partner track on piece {q}: {}", s2.show());
         assert_eq!((fwd[6], ret[6]), (-1.0, -1.0));
     }
     // T-7086: when both runs share the same track of a paired double piece (e.g. a double stub fed by single track),
@@ -263,7 +318,7 @@ fn t4814_by_track_return_sends_back_rows() {
     assert_eq!(b.construct_all(), 0, "{}", b.issues());
     let an = anchors(&b);
     let l = b.new_line_id();
-    assert_eq!(b.set_line_with_trains(l, &an, 6, 4, 2, 30.0, 180.0, 0, 0, "R".into()), 0, "{}", b.issues());
+    assert_eq!(b.set_line_with_trains(l, &an, 6, 4, 2, 0, 0, "R".into()), 0, "{}", b.issues());
     let s = sent(&b, l);
     assert!(!s.has(MIRROR) && !s.back.is_empty(), "same track on paired double must send back rows: {}", s.show());
     assert!(
@@ -275,6 +330,11 @@ fn t4814_by_track_return_sends_back_rows() {
     t6477_curved_mid_piece_and_joint_own_walks();
     t6477_mirrored_line_run1_walk_on_run1_track();
     t6477_scissors_terminal_other_walk();
+    let past = crate::track::wasm::crossovers::turns::turns_tests::turn_past_an_end(false, false);
+    let east = super::test_util::scenes::piece_near(&past, 3200.0, 0.0);
+    let (at_e, _) = past.w.net.project(east, 3200.0, 0.0);
+    let pos = at_e / past.w.net.edge_len[east as usize];
+    assert!(sent(&past, 0).against.iter().all(|&[e, _, lo, hi]| e != east as f64 || pos < lo || pos > hi));
     t6477_runs_on_sends_no_walk();
     t7749_first_stop_removed();
 }
@@ -308,7 +368,7 @@ fn t6477_curved_mid_piece_and_joint_own_walks() {
     let sc = single_curve();
     let s = sent(&sc.a, sc.line);
     let end_half = sc.a.w.net.platform_len(sc.end) as f64 / 2.0;
-    let w_end = s.walks.iter().find(|w| w.run == 0 && w.end == 1 && w.place == 0).expect("own walk at curved End");
+    let w_end = s.walks.iter().find(|w| w.run == 0 && w.end == 1 && w.place == s.places[0][0]).expect("own walk at curved End");
     assert!((w_end.s1 - w_end.s0 - end_half).abs() < 0.5, "curved End walk span {} vs half {end_half}", w_end.s1 - w_end.s0);
     assert!((walk_arc_len(&w_end.pts) - end_half).abs() < 0.5, "curved End walk arc len");
     let end_p = *sc.a.w.svc.lines[sc.line as usize].runs[0].piece_path(&sc.a.w.net).last().unwrap();
@@ -320,13 +380,13 @@ fn t6477_curved_mid_piece_and_joint_own_walks() {
     // 2. Curved double-track mid-piece anchor terminus (double_ring with an open 2-stop line A -> B)
     let mut dr = double_ring();
     let l = dr.a.new_line_id();
-    assert_eq!(dr.a.set_line_with_trains(l, &[dr.st_a, dr.st_b], 6, 4, 2, 30.0, 180.0, 0, 0, "C".into()), 0, "{}", dr.a.issues());
+    assert_eq!(dr.a.set_line_with_trains(l, &[dr.st_a, dr.st_b], 6, 4, 2, 0, 0, "C".into()), 0, "{}", dr.a.issues());
     if dr.a.blueprint_cost() > 0.0 {
         assert_eq!(dr.a.construct_all(), 0, "{}", dr.a.issues());
     }
     let sd = sent(&dr.a, l);
     let half_b = dr.a.w.net.platform_len(dr.st_b) as f64 / 2.0;
-    let wb = sd.walks.iter().find(|w| w.run == 0 && w.end == 1 && w.place == 0).expect("own walk at curved B");
+    let wb = sd.walks.iter().find(|w| w.run == 0 && w.end == 1 && w.place == sd.places[0][0]).expect("own walk at curved B");
     assert!((wb.s1 - wb.s0 - half_b).abs() < 0.5, "curved B walk span {} vs {half_b}", wb.s1 - wb.s0);
     let b_p = *dr.a.w.svc.lines[l as usize].runs[0].piece_path(&dr.a.w.net).last().unwrap();
     let b_t = dr.a.w.net.entry_track(b_p).unwrap();
@@ -341,13 +401,13 @@ fn t6477_curved_mid_piece_and_joint_own_walks() {
     // whose platform crosses the joint onto M-Y)
     let mut js = joint_station();
     let l2 = js.a.new_line_id();
-    assert_eq!(js.a.set_line_with_trains(l2, &[js.west, js.mid], 6, 4, 2, 30.0, 180.0, 0, 0, "J".into()), 0, "{}", js.a.issues());
+    assert_eq!(js.a.set_line_with_trains(l2, &[js.west, js.mid], 6, 4, 2, 0, 0, "J".into()), 0, "{}", js.a.issues());
     if js.a.blueprint_cost() > 0.0 {
         assert_eq!(js.a.construct_all(), 0, "{}", js.a.issues());
     }
     let sj = sent(&js.a, l2);
     let half_m = js.a.w.net.platform_len(js.mid) as f64 / 2.0;
-    let wm = sj.walks.iter().find(|w| w.run == 0 && w.end == 1 && w.place == 0).expect("own walk across joint at Mid");
+    let wm = sj.walks.iter().find(|w| w.run == 0 && w.end == 1 && w.place == sj.places[0][0]).expect("own walk across joint at Mid");
     assert!((wm.s1 - wm.s0 - half_m).abs() < 0.5, "joint Mid walk span {} vs {half_m}", wm.s1 - wm.s0);
     // Walk points lie on one of M-Y's tracks (the continuation past Mid)
     let my_tracks: Vec<_> = js.a.w.net.piece_tracks(js.my).collect();
@@ -364,7 +424,7 @@ fn t6477_curved_mid_piece_and_joint_own_walks() {
     assert_eq!(da.set_station(nb, 200, "DeadB".into()), 0, "{}", da.issues());
     assert_eq!(da.construct_all(), 0, "{}", da.issues());
     let ld = da.new_line_id();
-    assert_eq!(da.set_line_with_trains(ld, &[na, nb], 6, 4, 2, 30.0, 180.0, 0, 0, "D".into()), 0, "{}", da.issues());
+    assert_eq!(da.set_line_with_trains(ld, &[na, nb], 6, 4, 2, 0, 0, "D".into()), 0, "{}", da.issues());
     if da.blueprint_cost() > 0.0 {
         assert_eq!(da.construct_all(), 0, "{}", da.issues());
     }
@@ -379,8 +439,8 @@ fn t6477_mirrored_line_run1_walk_on_run1_track() {
     let sl = single_loop();
     let s = sent(&sl.a, sl.line);
     assert!(s.has(MIRROR) && s.back.is_empty(), "expected mirrored line with empty back: {}", s.show());
-    let w1_end0 = s.walks.iter().find(|w| w.run == 1 && w.end == 0 && w.place == 0).expect("run 1 end 0 walk");
-    let w1_end1 = s.walks.iter().find(|w| w.run == 1 && w.end == 1 && w.place == 0).expect("run 1 end 1 walk");
+    let w1_end0 = s.walks.iter().find(|w| w.run == 1 && w.end == 0 && w.place == s.places[0][0]).expect("run 1 end 0 walk");
+    let w1_end1 = s.walks.iter().find(|w| w.run == 1 && w.end == 1 && w.place == s.places[1][0]).expect("run 1 end 1 walk");
     let half_e = sl.a.w.net.platform_len(sl.east) as f64 / 2.0;
     let half_w = sl.a.w.net.platform_len(sl.west) as f64 / 2.0;
     assert!((w1_end0.s1 - w1_end0.s0 - half_e).abs() < 0.5 && (w1_end0.s1 - 0.0).abs() < 1e-6, "end 0 walk spans [-{half_e}, 0]");
@@ -413,15 +473,23 @@ fn t6477_scissors_terminal_other_walk() {
     let mut st = straight(2, 2400.0, &[(400.0, "W"), (1800.0, "E")]);
     let es = st.stations[1];
     let l = st.a.new_line_id();
-    assert_eq!(st.a.set_line_with_trains(l, &st.stations, 6, 4, 2, 30.0, 180.0, 0, 0, "X".into()), 0, "{}", st.a.issues());
+    assert_eq!(st.a.set_line_with_trains(l, &st.stations, 6, 4, 2, 0, 0, "X".into()), 0, "{}", st.a.issues());
     assert_eq!(st.a.set_station_upgrade(&[es], crate::track::upgrades::TERMINAL, true), 0, "{}", st.a.issues());
+    crate::track::wasm::test_util::light_all_ends(&mut st.a);
     assert_eq!(st.a.construct_all(), 0, "{}", st.a.issues());
     let s = sent(&st.a, l);
     let half_e = st.a.w.net.platform_len(es) as f64 / 2.0;
-    let w_in = s.ways.iter().find(|w| w.run == 0 && w.end == 1).expect("way_in");
-    let w_out = s.ways.iter().find(|w| w.run == 1 && w.end == 0).expect("way_out");
-    let wk_in = s.walks.iter().find(|w| w.run == 0 && w.end == 1 && w.place == 1).expect("other walk end 1");
-    let wk_out = s.walks.iter().find(|w| w.run == 1 && w.end == 0 && w.place == 1).expect("other walk end 0");
+    let (own_k, alt_k) = (s.places[0][0], s.places[0][1]);
+    let last = s.own.last().unwrap();
+    let e = last[0] as usize;
+    for key in [own_k, alt_k] {
+        let slot = st.a.w.net.edge_recs[e].slot_of(key).unwrap();
+        assert!(s.against.contains(&[last[0], slot as f64, last[2], last[3]]), "platform {key} to crossover: {last:?} {:?}", s.against);
+    }
+    let w_in = s.ways.iter().find(|w| w.run == 0 && w.end == 1 && w.place == alt_k).expect("way_in");
+    let w_out = s.ways.iter().find(|w| w.run == 1 && w.end == 0 && w.place == alt_k).expect("way_out");
+    let wk_in = s.walks.iter().find(|w| w.run == 0 && w.end == 1 && w.place == alt_k).expect("other walk end 1");
+    let wk_out = s.walks.iter().find(|w| w.run == 1 && w.end == 0 && w.place == alt_k).expect("other walk end 0");
     assert!((wk_in.s1 - wk_in.s0 - half_e).abs() < 0.5, "other walk end 1 length");
     assert!((wk_out.s1 - wk_out.s0 - half_e).abs() < 0.5, "other walk end 0 length");
     // Continuous with way_in's stop end and way_out's stop end
@@ -430,7 +498,7 @@ fn t6477_scissors_terminal_other_walk() {
     assert!((wk_in.pts[0][0] - p_in[0]).hypot(wk_in.pts[0][1] - p_in[1]) < 0.1, "other walk end 1 continuous with way_in");
     assert!((wk_out.pts.last().unwrap()[0] - p_out[0]).hypot(wk_out.pts.last().unwrap()[1] - p_out[1]) < 0.1, "other walk end 0 continuous with way_out");
     // Alt walk is on the alt rail (distinct from run 0's own walk)
-    let wk_own = s.walks.iter().find(|w| w.run == 0 && w.end == 1 && w.place == 0).expect("own walk end 1");
+    let wk_own = s.walks.iter().find(|w| w.run == 0 && w.end == 1 && w.place == own_k).expect("own walk end 1");
     assert!((wk_in.pts[0][1] - wk_own.pts[0][1]).abs() > 1.0, "other walk on alt track, not own track");
 }
 
@@ -440,7 +508,7 @@ fn t6477_runs_on_sends_no_walk() {
     let mut a = api();
     a.w = w;
     for &x in &e {
-        assert_eq!(a.set_edge_oneway(x, 1), 0, "{}", a.issues());
+        assert_eq!(a.set_edges_oneway(&[x], &[1]), 0, "{}", a.issues());
     }
     for &x in &e[..2] {
         let (px, py) = mid_of(&a, x);
@@ -449,8 +517,62 @@ fn t6477_runs_on_sends_no_walk() {
     assert_eq!(a.construct_all(), 0, "{}", a.issues());
     let an = anchors(&a);
     let l = a.new_line_id();
-    assert_eq!(a.set_line_with_trains(l, &an, 6, 4, 2, 30.0, 180.0, 0, 0, "R".into()), 0, "{}", a.issues());
+    assert_eq!(a.set_line_with_trains(l, &an, 6, 4, 2, 0, 0, "R".into()), 0, "{}", a.issues());
     let s = sent(&a, l);
     assert_eq!(s.flags, (RUNS_ON_0 + RUNS_ON_1) as u32);
     assert!(s.walks.is_empty(), "runs-on ends send no walk, got {}", s.walks.len());
+}
+
+/// A built double track with two stations, high-speed or not, its track in slot `ordinary` made ordinary; and a line
+/// with only its first stop, as a new line has after one click.
+pub(super) fn one_stop_line(hsr: bool, ordinary: Option<u32>) -> (TrackApi, u32, [u32; 2]) {
+    use crate::track::params::TrackKind;
+    use crate::track::wasm::test_util::{ends, free, place};
+    let mut a = api();
+    a.set_route_hsr(hsr);
+    assert_eq!(a.add_route(&ends(free(0.0, 0.0), free(3000.0, 0.0)), &[], 2, false), 0, "{}", a.issues());
+    let stops = [place(&mut a, 300.0, 0.0, 120, "West"), place(&mut a, 2700.0, 0.0, 120, "East")];
+    if let Some(slot) = ordinary {
+        let edges: Vec<u32> = (0..a.w.net.edge_count() as u32).filter(|&e| a.w.net.edge_ok(e)).collect();
+        assert_eq!(a.set_edges_kind(&edges, TrackKind::Regular as i32 + 1, &vec![1 << slot; edges.len()]), 0, "{}", a.issues());
+    }
+    assert_eq!(a.construct_all(), 0, "{}", a.issues());
+    let l = a.new_line_id();
+    assert_eq!(a.set_line_with_trains(l, &stops[..1], 6, 4, 2, 0, 0, "R".into()), 0, "{}", a.issues());
+    (a, l, stops)
+}
+
+/// The high-speed share of line `l` as the click that sets `stops` leaves it, and once settled.
+fn shares_after_click(a: &mut TrackApi, l: u32, stops: &[u32]) -> [f64; 2] {
+    a.settle_owed();
+    a.set_answer_first(true);
+    assert_eq!(a.set_stops(l, stops), 0, "{}", a.issues());
+    assert!(a.owes());
+    let answered = a.w.net.line_fast_share(l);
+    a.settle_owed();
+    [answered, a.w.net.line_fast_share(l)]
+}
+
+fn t8637_the_high_speed_share_follows_the_route_the_click_made() {
+    // (one track of two ordinary: the automatic crossover at each end, 58 m, is ordinary track too)
+    for (hsr, ordinary, want) in [(true, None, 1.0), (false, None, 0.0), (true, Some(0), (2400.0 - 58.0) / 4800.0)] {
+        let (mut a, l, stops) = one_stop_line(hsr, ordinary);
+        let got = shares_after_click(&mut a, l, &stops);
+        assert!(got.iter().all(|s| (s - want).abs() < 0.01), "hsr {hsr}, ordinary {ordinary:?}: {got:?}, not {want}");
+    }
+}
+
+fn t8637_a_loop_run_one_way_has_the_share_of_its_way_round() {
+    let (mut w, n, e) = crate::track::tests::single_triangle();
+    for &x in &e {
+        w.net.edge_kind[x as usize] = crate::track::params::TrackKind::HighSpeed;
+    }
+    let mut a = api();
+    a.w = w;
+    let l = a.new_line_id();
+    assert_eq!(a.set_line_with_trains(l, &[n[0], n[1], n[0]], 6, 4, 2, 0, 0, "R".into()), 0, "{}", a.issues());
+    assert_eq!(a.set_line_one_way(l, true), 0, "{}", a.issues());
+    let got = shares_after_click(&mut a, l, &[n[0], n[1], n[2], n[0]]);
+    assert!(a.w.net.line_runs_once(l));
+    assert!(got.iter().all(|s| (s - 1.0).abs() < 0.01), "{got:?}");
 }

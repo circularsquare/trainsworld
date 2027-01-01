@@ -1,6 +1,7 @@
+use crate::demand::network::LineKind;
 use super::*;
 use crate::demand::lod::{self, Lod, Sampling};
-use crate::demand::network::{route_nodes, RealNet};
+use crate::demand::trip::HEAD;
 fn fixture(distance: f32) -> (String, Vec<u8>) {
     fixture_of(distance, 100.0)
 }
@@ -13,7 +14,7 @@ fn fixture_of(distance: f32, residents: f32) -> (String, Vec<u8>) {
         y: vec![0.0, 0.0],
         pop: vec![residents, 0.0],
         jobs: vec![0.0, 100.0],
-        region: vec![], gravity: None,
+        region: vec![], gravity: None, attractions: vec![],
     };
     let (header, mut bin) = pack::write(&city);
     let mut h: serde_json::Value = serde_json::from_str(&header).unwrap();
@@ -62,6 +63,9 @@ fn decay_table_with_blocks() {
     }
 }
 fn network(a: &mut EverydayApi, distance: f32, tph: [f32; 3]) {
+    network_kind(a, distance, tph, &[]).unwrap();
+}
+fn network_kind(a: &mut EverydayApi, distance: f32, tph: [f32; 3], kind: &[u8]) -> Result<(), String> {
     let times = [
         30.0, 0.0, 30.0, 0.0, 30.0, 0.0, 0.0, 30.0, 0.0, 30.0, 0.0, 30.0,
     ];
@@ -71,11 +75,9 @@ fn network(a: &mut EverydayApi, distance: f32, tph: [f32; 3]) {
         &[0, 1],
         &times,
         &tph,
-        &[4.0],
-    )
-    .unwrap();
-    a.set_fares(0.0, 0.0, &[distance / 1000.0, 0.0, 0.0, distance / 1000.0])
-        .unwrap();
+        &[4.0], NetIn { kind: kind.to_vec(), ..Default::default() },
+    )?;
+    a.set_fare_inputs(FareIn::linear(0., 0., &[distance / 1000.0, 0.0, 0.0, distance / 1000.0]))
 }
 #[test]
 fn cutoff_removes_all_modes_without_replacement_and_keeps_boundary() {
@@ -122,7 +124,7 @@ fn shown_selection_survives_a_new_network() {
             xy.extend([2000.0, 0.0]);
         }
         let times = [60.0, 0.0, 60.0, 0.0, 60.0, 0.0, 0.0, 60.0, 0.0, 60.0, 0.0, 60.0];
-        a.set_network(&xy, &[2], &[0, 1], &times, &[12.0; 3], &[4.0]).unwrap();
+        a.set_network(&xy, &[2], &[0, 1], &times, &[12.0; 3], &[4.0], NetIn::default()).unwrap();
         assert_eq!(a.engine.layout_kept(), same);
         assert!(a.solve(1));
         assert_eq!(a.shown_sig(), "first");
@@ -205,7 +207,7 @@ fn schedules_and_directional_service_are_independent() {
         &[0, 1],
         &times,
         &[12.0; 3],
-        &[4.0],
+        &[4.0], NetIn::default(),
     )
     .unwrap();
     a.solve(1);
@@ -275,7 +277,7 @@ fn school_enrollment_sets_budget_and_only_child_cells_supply_homes() {
 fn short_everyday_trips_walk_what_rail_leaves() {
     let city = pack::City { name: "short".into(), h3: vec![1,2,3],
         x: vec![0.0,100.0,700.0], y: vec![0.0;3],
-        pop: vec![100.0,100.0,0.0], jobs: vec![0.0,0.0,100.0], region: vec![], gravity: None };
+        pop: vec![100.0,100.0,0.0], jobs: vec![0.0,0.0,100.0], region: vec![], gravity: None, attractions: vec![] };
     let (h, mut b) = pack::write(&city);
     let mut h: serde_json::Value = serde_json::from_str(&h).unwrap();
     for name in ["errand_jobs", "leisure_jobs"] {
@@ -293,7 +295,7 @@ fn short_everyday_trips_walk_what_rail_leaves() {
     // proportion, so each cell walks its share of what rail leaves
     for c in 0..2 {
         let total = modes[c]+modes[3+c]+modes[6+c];
-        let pw = a.no_rail(0, c, 2, 700.0-city.x[c]);
+        let pw = a.no_rail(0, c, 2, 700.0-city.x[c], a.ep.home_park_cell(c));
         // (most of a 600-700 m trip walks, with no head start too: T-3888)
         assert!(pw>0.8, "{pw}");
         assert!(modes[c]>0.1*total, "rail takes some of them");
@@ -500,72 +502,6 @@ fn lanes_match_the_kernel_assignment() {
     assert!(a.seg(0).iter().sum::<f32>() > 0.0, "riders to compare");
 }
 
-/// T-158: the real New York pack's everyday layer on the real network (nyc_real_track.json),
-/// one period, free flow and a crowding round, with timings; the per-purpose loads must add up
-/// to the total. `cargo test --release --features demand everyday_real_network -- --ignored --nocapture`
-#[test]
-#[ignore]
-fn everyday_real_network() {
-    CHECK_LANES.with(|c| c.set(true));
-    let root = concat!(env!("CARGO_MANIFEST_DIR"), "/..");
-    let (h, b) = pack::load_raw(&format!("{root}/data/packs/nyc.json")).unwrap();
-    let t = now_ms();
-    let mut a = EverydayApi::new(&h, &b).unwrap();
-    println!("open {:.0} ms, {} purposes", now_ms() - t, a.purpose_count());
-    let (RealNet { st_xy, line_n, stops, times, tph, cars }, _) = RealNet::load(&format!("{root}/data/work/realnet/nyc_real_track.json"));
-    let hop_km = route_nodes(&st_xy, &line_n, &stops).2;
-    let ms = a.set_network(&st_xy, &line_n, &stops, &times, &tph, &cars).unwrap();
-    a.set_fares(2.9, 0.1, &hop_km).unwrap();
-    println!("set_network {ms:.0} ms, {} pairs, {} route nodes", a.pairs.len(), 2 * stops.len());
-    for q in [0usize, 1] {
-        let t = now_ms();
-        a.solve(q);
-        let free = now_ms() - t;
-        let total: Vec<f32> = a.seg(q).iter().map(|v| v * 3.0).collect();
-        let t = now_ms();
-        a.crowd_with_external(q, &total);
-        let round = now_ms() - t;
-        println!("period {q}: free flow {free:.0} ms, crowding round {round:.0} ms, rail {:.0}", a.summary(q)[2]);
-        let parts = a.part_loads(q);
-        let (seg, board, alight) = (a.seg(q), a.board(q), a.alight(q));
-        let nr = seg.len();
-        assert_eq!(parts.len(), 3 * nr * a.purpose_count() as usize);
-        for (block, whole) in [&seg, &board, &alight].into_iter().enumerate() {
-            let mut worst = 0.0f32;
-            for r in 0..nr {
-                let sum: f32 = (0..a.purpose_count() as usize).map(|k| parts[(3 * k + block) * nr + r]).sum();
-                worst = worst.max((sum - whole[r]).abs() / whole[r].max(1.0));
-            }
-            println!("  block {block}: parts against total, worst relative difference {worst:.2e}");
-            assert!(worst < 1e-3);
-        }
-        let by_kind: Vec<f64> = (0..a.purpose_count() as usize).map(|k| parts[3 * k * nr..(3 * k + 1) * nr].iter().map(|&v| v as f64).sum()).collect();
-        println!("  rider-segments by purpose {by_kind:.0?}");
-    }
-    // T-285: a selection's far end, visiting only its samples, against visiting them all
-    let n = a.engine.city.len();
-    let pop = a.engine.pop();
-    let busy: Vec<u32> = { let mut c: Vec<u32> = (0..n as u32).collect(); c.sort_by(|&x, &y| pop[y as usize].total_cmp(&pop[x as usize])); c };
-    let picks: Vec<Vec<u32>> = vec![busy[..1].to_vec(), busy[100..107].to_vec(), busy[..2000].iter().step_by(3).copied().collect(), (0..n as u32).step_by(997).collect()];
-    for cells in &picks {
-        for end in 0..2 {
-            for day in 0..2 {
-                let t = now_ms();
-                let old = selection_reference(&a, end, cells, day);
-                let old_ms = now_ms() - t;
-                let t = now_ms();
-                let new = a.selection_day(end, cells, day);
-                let new_ms = now_ms() - t;
-                let t = now_ms();
-                let sparse = a.selection_sparse_day(end, cells, day);
-                let sparse_ms = now_ms() - t;
-                assert!(old == new, "{} cells, end {end}, day {day}", cells.len());
-                println!("selection of {} cells, end {end}, day {day}: all samples {old_ms:.1} ms, its own {new_ms:.1} ms dense, {sparse_ms:.1} ms packed ({} numbers against {})", cells.len(), sparse.len(), new.len());
-            }
-        }
-    }
-}
-
 /// `selection_day` as it was before T-285: every sample weighed, then the selected kept.
 fn selection_reference(a: &EverydayApi, end: u32, cells: &[u32], day: u32) -> Vec<f32> {
     let day = day as usize;
@@ -663,7 +599,7 @@ fn facility_fixture_of(x: &[f32], airport: Option<&[f32]>, medical: Option<&[f32
         pop: one(residents),
         jobs: one(100.0),
         region: vec![],
-        gravity: None,
+        gravity: None, attractions: vec![],
     };
     let (h, mut b) = pack::write(&city);
     let mut h: serde_json::Value = serde_json::from_str(&h).unwrap();
@@ -680,6 +616,27 @@ fn facility_fixture_of(x: &[f32], airport: Option<&[f32]>, medical: Option<&[f32
         h["arrays"].as_array_mut().unwrap().push(serde_json::json!({"name":name,"dtype":"f32","per":"cell","count":n,"offset":offset}));
     }
     (h.to_string(), b)
+}
+
+/// docs/demand-rules.md "Roads, water and parking" M84. The two purposes share a route and differ only in car weight.
+#[test]
+fn airport_trips_favor_rail_over_identical_medical_trips() {
+    // A cell needs jobs or residents to enter a station's subzone.
+    let (h, b) = fixture(4000.0);
+    let (h, b) = with_array(&h, b, "airport_trips", &[0.0, 50.0]);
+    let (h, b) = with_array(&h, b, "medical_visits", &[0.0, 10.0]);
+    let mut a = EverydayApi::new(&h, &b).unwrap();
+    network(&mut a, 4000.0, [2.0; 3]);
+    assert!(a.solve(0));
+    let probability = |kind: usize| {
+        let i = a.pairs.iter().position(|pair| pair.kind() as usize == kind).unwrap();
+        a.per[0].as_ref().unwrap().probability[i]
+    };
+    let medical = crate::demand::purpose::MEDICAL;
+    for direction in 0..2 {
+        assert!(probability(AIRPORT)[direction] > probability(medical)[direction]);
+    }
+    assert_eq!((ev(AIRPORT).car_mul, ev(medical).car_mul), (1.5, 1.0));
 }
 
 #[test]
@@ -764,7 +721,7 @@ fn far_airport_fixture(trips: f32) -> (String, Vec<u8>) {
     x.extend((0..17).map(|i| 5000.0 + 10000.0 * i as f32));
     let n = x.len();
     let homes = |v: f32| (0..n).map(|c| if c == 0 { 0.0 } else { v }).collect::<Vec<f32>>();
-    let city = pack::City { name: "far".into(), h3: (1..=n as u64).collect(), x, y: vec![0.0; n], pop: homes(1000.0), jobs: homes(1000.0), region: vec![], gravity: None };
+    let city = pack::City { name: "far".into(), h3: (1..=n as u64).collect(), x, y: vec![0.0; n], pop: homes(1000.0), jobs: homes(1000.0), region: vec![], gravity: None, attractions: vec![] };
     let (h, mut b) = pack::write(&city);
     let mut h: serde_json::Value = serde_json::from_str(&h).unwrap();
     let air = (0..n).map(|c| if c == 0 { trips } else { 0.0 }).collect::<Vec<f32>>();
@@ -828,27 +785,106 @@ fn big_airports_reach_farther_and_small_ones_do_not() {
 fn attractions_keep_their_visits_and_stay_optional() {
     let x = [0.0, 4000.0, 9000.0];
     let (h, b) = facility_fixture(&x, Some(&[0.0, 50.0, 0.0]), None);
-    let commutes = DemandApi::new(&h, &b).unwrap();
-    // one a year figure near cell 2, one 5 km off the pack (no cell within reach)
+    let plain = DemandApi::new(&h, &b).unwrap();
+    let with = |level: u32, attractions: &[f32]| DemandApi::at_level(&h, &b, level, attractions).unwrap();
+    // one a year figure near cell 2, one far off the pack (no cell within reach)
     let year = 3_650_000.0;
-    let a = EverydayApi::beside_with(&commutes, &h, &b, &[9100.0, 50.0, year, 30000.0, 0.0, year]).unwrap();
+    let list = [30000.0, 0.0, year, 9100.0, 50.0, year];
+    let commutes = with(lod::FINE, &list);
+    assert_eq!((commutes.real_cells(), commutes.attractions()), (3, vec![1]), "the second of the list, in a cell after the pack's own");
+    assert_eq!(commutes.cell_xy()[6..], [9100.0, 50.0]);
+    assert_eq!(commutes.cell_xy(), with(lod::COARSE, &list).cell_xy(), "every opening has the same cells");
+    // it joins its nearest cell's zone, and adds no land, homes or jobs to it
+    assert_eq!(commutes.z.cell_zone, [&plain.z.cell_zone[..], &plain.z.cell_zone[2..]].concat());
+    assert_eq!((&commutes.z.ncell, &commutes.z.pop, &commutes.z.jobs), (&plain.z.ncell, &plain.z.pop, &plain.z.jobs));
+    let a = EverydayApi::beside(&commutes, &h, &b).unwrap();
     assert_eq!(a.purpose_count() as usize, ATTRACTION + 1, "attractions after empty medical");
     let p = everyday(ATTRACTION);
     let weekday = year as f64 * 7.0 / 365.0 / (5.0 + day_rate(SATURDAY, p) + day_rate(SUNDAY, p)) as f64;
     assert!((a.totals[ATTRACTION] / weekday - 1.0).abs() < 1e-4, "{} against {weekday}", a.totals[ATTRACTION]);
-    assert_eq!(a.attractions(), vec![0.0, 2.0, weekday as f32]);
+    assert_eq!(attraction_visits(&commutes.city), vec![0.0, 0.0, 0.0, weekday as f32]);
     for k in 0..a.destinations.len() {
         if let Some((ATTRACTION, _, site, _, _)) = a.edge(k) {
-            assert_eq!(site, 2);
+            assert_eq!(site, 3);
         }
     }
     // without attractions the layer is as before
-    let old = EverydayApi::beside(&commutes, &h, &b).unwrap();
+    let old = EverydayApi::beside(&plain, &h, &b).unwrap();
     assert_eq!(old.purpose_count() as usize, AIRPORT + 1);
     assert_eq!(&a.info()[..3 * (AIRPORT + 1)], &old.info()[..]);
     assert_eq!(&a.destinations[..old.destinations.len()], &old.destinations[..]);
-    let none = EverydayApi::beside_with(&commutes, &h, &b, &[30000.0, 0.0, year]).unwrap();
+    let none = EverydayApi::beside(&with(lod::FINE, &list[..3]), &h, &b).unwrap();
     assert_eq!(none.purpose_count() as usize, AIRPORT + 1);
+}
+
+/// docs/demand-runtime.md "Which packs a worker holds". Every attraction is placed against all of the pack's cells,
+/// however many came before it in the list: the second here is beside the last cell.
+#[test]
+fn a_later_attraction_still_finds_the_last_cell() {
+    let (h, b) = facility_fixture(&[0.0, 4000.0, 9000.0], None, None);
+    let year = 3_650_000.0;
+    let a = DemandApi::at_level(&h, &b, lod::FINE, &[4100.0, 0.0, year, 9100.0, 0.0, year]).unwrap();
+    assert_eq!((a.real_cells(), a.attractions()), (3, vec![0, 1]));
+    assert_eq!(a.cell_zone()[3..], a.cell_zone()[1..3]);
+    assert_ne!(a.cell_zone()[1], a.cell_zone()[2]);
+}
+
+/// docs/demand-rules.md "Who travels and where to" M37. A stop beside an attraction 1.5 km from the nearest cell gets its visitors; that cell, with no
+/// homes or jobs, is in no subzone, so visits ending there could not ride.
+#[test]
+fn a_stop_beside_an_attraction_gets_its_visitors() {
+    let (h, b) = facility_fixture(&[0.0, 4000.0, 9000.0], None, None);
+    let rail = |attractions: &[f32]| {
+        let commutes = DemandApi::at_level(&h, &b, lod::FINE, attractions).unwrap();
+        let mut a = EverydayApi::beside(&commutes, &h, &b).unwrap();
+        network(&mut a, 5500.0, [12.0; 3]);
+        assert_eq!(a.engine.sz.as_ref().unwrap().cell[1], NONE);
+        (0..PERIODS).map(|q| { assert!(a.solve(q)); a.summary(q)[2] }).sum::<f64>()
+    };
+    assert_eq!(rail(&[]), 0.0);
+    let riders = rail(&[5500.0, 0.0, 3_650_000.0]);
+    assert!(riders > 1000.0, "{riders} riders");
+}
+
+/// docs/demand-views.md "The trip explorer". The trip between a home's and an attraction's cells has the visits the views count and the walk to
+/// the attraction itself, 1.5 km from the nearest cell or 400 m, where a position finds no cell or that one.
+#[test]
+fn a_trip_between_cells_ends_at_the_attraction() {
+    let (h, b) = facility_fixture(&[0.0, 4000.0, 9000.0], None, None);
+    for (at, by_position) in [(5500.0f32, None), (4400.0, Some(4000.0))] {
+        let commutes = DemandApi::at_level(&h, &b, lod::FINE, &[at, 0.0, 3_650_000.0]).unwrap();
+        let mut a = EverydayApi::beside(&commutes, &h, &b).unwrap();
+        network(&mut a, at - 100.0, [12.0; 3]);
+        assert!(a.solve(1));
+        let trip = a.trip_cells(ATTRACTION as u32, 1, 0, 3);
+        assert_eq!((trip[0], trip[29]), (1.0, at as f64));
+        assert!(trip[34] > 1000.0, "{} trips a day", trip[34]);
+        assert_eq!(trip[13], 1.0, "rail is offered");
+        assert!((trip[HEAD + 6] - 100.0).abs() < 1.0, "{} m from the stop", trip[HEAD + 6]);
+        let near = a.trip(ATTRACTION as u32, 1, 0.0, 0.0, at, 0.0);
+        assert_eq!((near[0] == 1.0).then_some(near[29]), by_position);
+    }
+}
+
+/// docs/demand-runtime.md "Which packs a worker holds". Attractions, between the cells and past the city's edge, change no commute by a bit.
+#[test]
+fn attractions_leave_the_commutes_alone() {
+    let (h, b, net) = lod_tests::small_zone();
+    let list: Vec<f32> = [[130.0, 210.0], [-7030.0, 40.0], [60.0, 13_200.0], [-13_100.0, -300.0]].iter().flat_map(|p| [p[0], p[1], 1e6]).collect();
+    let run = |attractions: &[f32]| {
+        let mut a = DemandApi::at_level(&h, &b, lod::FINE, attractions).unwrap();
+        a.set_network(&net.st_xy, &net.line_n, &net.stops, &net.times, &net.tph, &net.cars, NetIn::default()).unwrap();
+        let mut out = vec![];
+        for q in 0..PERIODS {
+            assert!(a.solve(q));
+            out.extend(a.summary(q).into_iter().enumerate().filter(|&(i, _)| i != 4).map(|(_, v)| v.to_bits()));
+            out.extend(a.seg(q).iter().chain(&a.board(q)).chain(&a.alight(q)).map(|v| v.to_bits() as u64));
+        }
+        (a.attractions().len(), out)
+    };
+    let (plain, with) = (run(&[]), run(&list));
+    assert_eq!((plain.0, with.0), (0, 4));
+    assert!(plain.1 == with.1, "the commutes moved");
 }
 
 /// T-1932: an attraction's staff come out of the leisure lumps within reach, nearest first, down
@@ -856,12 +892,11 @@ fn attractions_keep_their_visits_and_stay_optional() {
 #[test]
 fn attraction_staff_leave_the_social_weight() {
     let (h, b) = facility_fixture(&[0.0, 500.0, 900.0, 3000.0], None, None);
-    let commutes = DemandApi::new(&h, &b).unwrap();
     let leisure = [5000.0, 3000.0, 2500.0, 500.0];
-    let out = social_leisure(&commutes, &[0.0, 0.0, 4_000_000.0], &leisure);
-    assert_eq!(out, vec![2000.0, 2000.0, 2500.0, 500.0]);
-    assert_eq!(social_leisure(&commutes, &[9000.0, 0.0, 4_000_000.0], &leisure), leisure.to_vec());
-    assert_eq!(social_leisure(&commutes, &[], &leisure), leisure.to_vec());
+    let out = |attractions: &[f32]| social_leisure(&DemandApi::at_level(&h, &b, lod::FINE, attractions).unwrap().city, &leisure);
+    assert_eq!(out(&[0.0, 0.0, 4_000_000.0]), vec![2000.0, 2000.0, 2500.0, 500.0]);
+    assert_eq!(out(&[9000.0, 0.0, 4_000_000.0]), leisure.to_vec());
+    assert_eq!(out(&[]), leisure.to_vec());
 }
 
 /// A pack's header and bin with one more f32 cell array.
@@ -980,7 +1015,7 @@ fn central_destinations_reach_a_dense_centre() {
         pop: (0..n).map(|c| if c == 0 { 1000.0 } else { 0.0 }).collect(),
         jobs: errands.clone(),
         region: vec![],
-        gravity: None,
+        gravity: None, attractions: vec![],
     };
     let (h, b) = pack::write(&city);
     let (h, b) = with_array(&h, b, "errand_jobs", &errands);
@@ -1028,7 +1063,7 @@ fn two_cells(pop: f32) -> impl Fn(f32, Lod) -> EverydayApi {
         pop: vec![pop, 0.0, 0.0],
         jobs: errands.clone(),
         region: vec![],
-        gravity: None,
+        gravity: None, attractions: vec![],
     };
     let (h, b) = pack::write(&city);
     let (h, b) = with_array(&h, b, "errand_jobs", &errands);
@@ -1036,10 +1071,10 @@ fn two_cells(pop: f32) -> impl Fn(f32, Lod) -> EverydayApi {
     let (h, b) = with_array(&h, b, "airport_trips", &[0.0, 50.0, 50.0]);
     let year = 3_650_000.0;
     move |share: f32, lod: Lod| {
-        let mut api = DemandApi::new(&h, &b).unwrap();
+        let mut api = DemandApi::at_level(&h, &b, lod::FINE, &[2100.0, 100.0, year, 3900.0, 100.0, year]).unwrap();
         api.lod = lod;
         api.params_mut().set_extra("central_share", share).unwrap();
-        EverydayApi::beside_with(&api, &h, &b, &[2100.0, 100.0, year, 3900.0, 100.0, year]).unwrap()
+        EverydayApi::beside(&api, &h, &b).unwrap()
     }
 }
 
@@ -1105,7 +1140,7 @@ fn cut_trips_are_not_spread_onto_kept_ones() {
             pop: vec![100.0, 0.0, 0.0],
             jobs: errands.clone(),
             region: vec![],
-            gravity: None,
+            gravity: None, attractions: vec![],
         };
         let (h, b) = pack::write(&city);
         let (h, b) = with_array(&h, b, "errand_jobs", &errands);
@@ -1207,6 +1242,14 @@ fn bits(v: &[f32]) -> Vec<u32> {
     v.iter().map(|x| x.to_bits()).collect()
 }
 
+fn fan_fixture(h: &str, b: &[u8]) -> EverydayApi {
+    let mut a = EverydayApi::new(h, b).unwrap();
+    // The train control must cost the same to board and leave as the ferry.
+    a.params_mut().train_in_min = 0.0;
+    a.params_mut().train_out_min = 0.0;
+    a
+}
+
 /// T-2196, T-3892: on a line that is a ferry its fans ride it more, in every purpose (errands and
 /// visits up); a network with no ferry (no flags, or all 0) as before to the bit, free flow and crowded.
 #[test]
@@ -1218,9 +1261,8 @@ fn ferry_fans_ride_every_purpose() {
     CHECK_LANES.with(|c| c.set(true));
     let (h, b) = fixture_of(4000.0, 1000.0);
     let solve = |ferry: &[u8], crowd: bool| {
-        let mut a = EverydayApi::new(&h, &b).unwrap();
-        network(&mut a, 4000.0, [12.0; 3]);
-        a.set_ferry(ferry).unwrap();
+        let mut a = fan_fixture(&h, &b);
+        network_kind(&mut a, 4000., [12.; 3], ferry).unwrap();
         for q in 0..5 {
             assert!(a.solve(q));
             if crowd {
@@ -1230,9 +1272,9 @@ fn ferry_fans_ride_every_purpose() {
         }
         a
     };
-    assert!(EverydayApi::new(&h, &b).map(|mut a| { network(&mut a, 4000.0, [12.0; 3]); a.set_ferry(&[1, 0]).is_err() }).unwrap());
+    assert!(network_kind(&mut EverydayApi::new(&h, &b).unwrap(), 4000., [12.; 3], &[LineKind::Ferry as u8, 0]).is_err());
     for crowd in [false, true] {
-        let (plain, zero, fans) = (solve(&[], crowd), solve(&[0], crowd), solve(&[1], crowd));
+        let (plain, zero, fans) = (solve(&[], crowd), solve(&[0], crowd), solve(&[LineKind::Ferry as u8], crowd));
         let nr = plain.seg(0).len();
         for q in 0..5 {
             assert_eq!(bits(&plain.part_loads(q)), bits(&zero.part_loads(q)));
@@ -1258,21 +1300,20 @@ fn ferry_fans_change_to_and_from_the_ferry() {
     CHECK_LANES.with(|c| c.set(true));
     let (h, b) = fixture_of(8000.0, 1000.0);
     let solve = |ferry: &[u8]| {
-        let mut a = EverydayApi::new(&h, &b).unwrap();
-        // (a ferry pays no train's way in and out, as the app says before the network, T-3888)
-        a.set_stairs(&[0, 1, 0], &[]);
+        let mut a = fan_fixture(&h, &b);
         // a train to a port 1.5 km out, a ferry 5 km on (20 minutes), a train on from its other port
         let line = |t: f32| [t, 0.0, t, 0.0, t, 0.0, 0.0, t, 0.0, t, 0.0, t];
         let times: Vec<f32> = [line(120.0), line(1200.0), line(120.0)].concat();
-        a.set_network(&[0.0, 0.0, 1500.0, 0.0, 6500.0, 0.0, 8000.0, 0.0], &[2, 2, 2], &[0, 1, 1, 2, 2, 3], &times, &[12.0; 9], &[4.0, 2.0, 4.0]).unwrap();
+        a.set_network(&[0.0, 0.0, 1500.0, 0.0, 6500.0, 0.0, 8000.0, 0.0], &[2, 2, 2], &[0, 1, 1, 2, 2, 3], &times, &[12.0; 9], &[4.0, 2.0, 4.0], NetIn { kind: ferry.to_vec(), ..Default::default() }).unwrap();
         a.set_fares(1.0, 0.1, &[1.5, 0.0, 0.0, 1.5, 5.0, 0.0, 0.0, 5.0, 1.5, 0.0, 0.0, 1.5]).unwrap();
-        a.set_ferry(ferry).unwrap();
         for q in 0..5 {
             assert!(a.solve(q));
+            // The middle line's track classification must not change departure spacing.
+            assert!(a.per[q].as_ref().unwrap().g.rn_even.is_empty());
         }
         a
     };
-    let (plain, fans) = (solve(&[]), solve(&[0, 1, 0]));
+    let (plain, fans) = (solve(&[]), solve(&[0, LineKind::Ferry as u8, 0]));
     let nr = plain.seg(0).len();
     let (mut rode, mut legs) = (false, false);
     for q in 0..5 {
@@ -1280,7 +1321,7 @@ fn ferry_fans_change_to_and_from_the_ferry() {
         // the ferry's route nodes are 4..8; errands have fans too (T-3892)
         assert!(f[4] + f[6] >= a[4] + a[6], "period {q}: errands on the ferry");
         let ferry = |v: &[f32]| v[3 * nr + 4] + v[3 * nr + 6];
-        // (4.6% here: the walk tier, a tenth, rides on ordinary costs, T-3888)
+        // The walk tier rides on ordinary costs (T-3888).
         rode |= ferry(&f) > ferry(&a) * 1.04;
         legs |= f[3 * nr] > a[3 * nr] && f[3 * nr + 8] > a[3 * nr + 8];
         for a in [&plain, &fans] {
@@ -1298,47 +1339,6 @@ fn ferry_fans_change_to_and_from_the_ferry() {
         assert!(f[3 * nr] >= a[3 * nr] && f[3 * nr + 8] >= a[3 * nr + 8]);
     }
     assert!(rode && legs, "the fans ride the ferry, and the trains to and from it");
-}
-
-/// T-2196: the ferry fans' cost on the real New York pack and network, the shortest lines taken as
-/// ferries (about as many ports as five harbour lines; a subway line at the fans' weight is a worst
-/// case, cheaper for them than nearly anything). `cargo test --release --features demand
-/// ferry_fans_real_cost -- --ignored --nocapture`
-#[test]
-#[ignore]
-fn ferry_fans_real_cost() {
-    let root = concat!(env!("CARGO_MANIFEST_DIR"), "/..");
-    let (h, b) = pack::load_raw(&format!("{root}/data/packs/nyc.json")).unwrap();
-    let (RealNet { st_xy, line_n, stops, times, tph, cars }, _) = RealNet::load(&format!("{root}/data/work/realnet/nyc_real_track.json"));
-    let hop_km = route_nodes(&st_xy, &line_n, &stops).2;
-    let mut order: Vec<usize> = (0..line_n.len()).collect();
-    order.sort_by_key(|&l| line_n[l]);
-    let mut ferry = vec![0u8; line_n.len()];
-    let mut ports = 0;
-    for &l in &order {
-        if ports >= 18 {
-            break;
-        }
-        ferry[l] = 1;
-        ports += line_n[l];
-    }
-    for flags in [vec![], ferry] {
-        let mut a = EverydayApi::new(&h, &b).unwrap();
-        a.set_network(&st_xy, &line_n, &stops, &times, &tph, &cars).unwrap();
-        a.set_fares(2.9, 0.1, &hop_km).unwrap();
-        a.set_ferry(&flags).unwrap();
-        let mut ms = 0.0;
-        let mut rail = 0.0;
-        for q in 0..5 {
-            let t = now_ms();
-            a.solve(q);
-            let total: Vec<f32> = a.seg(q).iter().map(|v| v * 3.0).collect();
-            a.crowd_with_external(q, &total);
-            ms += now_ms() - t;
-            rail += a.summary(q)[2];
-        }
-        println!("ferry lines {}: five periods, free flow and a round, {ms:.0} ms; rail {rail:.0}", flags.iter().filter(|&&f| f == 1).count());
-    }
 }
 /// T-2365: the outings by length add up to the periods' summaries, block by block.
 #[test]
@@ -1390,7 +1390,7 @@ fn trip_lengths_add_up_to_the_summary() {
     }
 }
 
-/// T-3512: the fare weight set again unchanged, as the worker does before each network, keeps
+/// T-3512: the fare weight set again unchanged after each network keeps
 /// every period, also when the last network kept none (a load's first, a stop edit); a train
 /// change at one level then drops only that level's periods
 #[test]
@@ -1403,14 +1403,14 @@ fn same_fare_weight_keeps_periods() {
     }
     assert_eq!(a.solved_mask(), 0b11111);
     let w = a.engine.base.fare_w;
-    a.set_fare_weight(w).unwrap();
+    network(&mut a, 4000.0, [12.0; 3]);
     assert_eq!(a.solved_mask(), 0b11111);
     network(&mut a, 4000.0, [12.0, 12.0, 6.0]);
     use crate::shared::PERIOD_ROW;
     let low: u32 = (0..PERIODS).filter(|&q| PERIOD_ROW[q] == 2).fold(0, |m, q| m | 1 << q);
     assert!(low != 0);
     assert_eq!(a.solved_mask(), 0b11111 & !low);
-    a.set_fare_weight(w * 2.0).unwrap();
+    a.set_fare_inputs(FareIn { weight: w * 2.0, ..FareIn::linear(0., 0., &[4., 0., 0., 4.]) }).unwrap();
     assert_eq!(a.solved_mask(), 0);
 }
 
@@ -1435,7 +1435,7 @@ fn columns_pack_uses_integer_nonzero_for_subnormals() {
     cols.rows[0] = true;
     cols.rows[3] = true;
     cols.rows[5] = true;
-    cols.pack(&mut od, s, 0);
+    cols.pack(&mut od, &Places::all(s), 0);
     assert_eq!(cols.off[0], vec![0, 1, 1, 2, 2, 2, 2, 2, 4]);
     assert_eq!(cols.src[0], vec![0, 5, 0, 3]);
     assert_eq!(cols.trips[0].iter().map(|v| v.to_bits()).collect::<Vec<_>>(), vec![1.5f32.to_bits(), neg_zero.to_bits(), sub1.to_bits(), sub2.to_bits()]);

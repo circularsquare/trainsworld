@@ -172,7 +172,7 @@ pub fn min_ramp_len(jump: f64, min_radius: f64) -> f64 {
     (6.0 * jump.abs() * min_radius.max(0.0)).sqrt()
 }
 
-/// Save conversion and drawn leads must agree with the original count-dependent ramps.
+/// The count-dependent ramps saves were made with, for stored profiles and save conversion.
 pub fn old_ramp(n: usize, d: [LineOff; 2], len: f64) -> (Shape, [f64; 2]) {
     let (shape, base) = if n == 1 { (Shape::Smooth, EASE_M) } else { (Shape::Linear, TAPER_M) };
     let has = ramp_ends(d.map(|v| v.0));
@@ -197,8 +197,7 @@ pub struct TrackEase {
 }
 
 impl TrackEase {
-    /// A record over the whole piece. Private: new track's ramps come from `spacing_ramps`, so no slide of all its tracks
-    /// can be stored where its line should have moved (R6).
+    /// A record over the whole piece. Private: no slide of all a piece's tracks is stored where its line should have moved (R6).
     fn from_m(key: u8, d: [LineOff; 2], pos: [f64; 2], len: [f64; 2], shape: Shape) -> Self {
         Self { key, d: d.map(|v| q(v.0)), pos: pos.map(q64), len: len.map(q64), win: [OPEN_LO, OPEN_HI], shape }
     }
@@ -319,23 +318,6 @@ impl TrackEase {
         let w = |v: i32| if v == OPEN_LO || v == OPEN_HI { v } else { sc(v) };
         Self { pos: self.pos.map(sc64), len: self.len.map(|v| sc64(v).max(0)), win: self.win.map(w), ..*self }.normalised(q(new_len))
     }
-}
-
-/// The ramps of a piece `len` m long whose tracks lie `tracks` (key, and how far off their own spacing at each end): all of
-/// its tracks, so what they share is no ramp but a move of the line's ends, handed back for the caller to lay (R6).
-pub fn spacing_ramps(tracks: &[(u8, [LineOff; 2])], len: f64) -> ([LineOff; 2], Vec<TrackEase>) {
-    let line = [0, 1].map(|w| {
-        let all = || tracks.iter().map(|t| t.1[w].0);
-        LineOff(all().fold(f64::INFINITY, f64::min).max(0.0) + all().fold(f64::NEG_INFINITY, f64::max).min(0.0))
-    });
-    let own = tracks.iter().map(|&(key, d)| (key, [0, 1].map(|w| LineOff(d[w].0 - line[w].0))));
-    let jump = own.clone().fold([0.0_f64; 2], |j, (_, d)| [0, 1].map(|w| j[w].max(d[w].out())));
-    let reach = ramp_lens(jump, len, |_| true);
-    let ramps = own
-        .filter(|(_, d)| d.iter().any(|v| v.out() > 1e-4) && reach.iter().any(|&r| r > 1e-6))
-        .map(|(key, d)| TrackEase::from_m(key, d, [0.0, len], reach, Shape::Smooth))
-        .collect();
-    (line, ramps)
 }
 
 /// The stored profile of track `key` at `s` m: the sum of its records whose window holds `s`. The only evaluator.
@@ -466,11 +448,12 @@ impl Network {
 pub(crate) fn slice_push(p: Push, ids: [u32; 2], len1: f64, orig_len: f64, shift: [f64; 2], out: &mut Vec<Push>) {
     let (lo, hi) = (p.s[0] - p.l[0], p.s[1] + p.l[1]);
     if lo < len1 - 1e-6 && hi > 1e-6 {
-        let s0 = if p.s[0] <= 1e-6 { p.s[0] } else { p.s[0] + shift[0] };
+        // (a push with an S there can still have its flat run out past the end)
+        let s0 = if p.s[0] <= 1e-6 || p.reaches_end(0, orig_len) { p.s[0] } else { p.s[0] + shift[0] };
         out.push(Push { piece: ids[0], s: [s0, p.s[1] + shift[0]], ..p });
     }
     if hi > len1 + 1e-6 {
-        let s1 = p.s[1] - len1 + if p.s[1] >= orig_len - 1e-6 { shift[1] } else { 0.0 };
+        let s1 = p.s[1] - len1 + if p.s[1] >= orig_len - 1e-6 || p.reaches_end(1, orig_len) { shift[1] } else { 0.0 };
         out.push(Push { piece: ids[1], s: [p.s[0] - len1, s1], ..p });
     }
 }
@@ -515,6 +498,20 @@ mod tests {
             let fb = [b.unwrap().flipped(180.0)];
             let back = concat(&[Part { along: &[], eases: &[a.unwrap()], len: 120.0, start: 0.0, flip: false, keys: vec![] }, Part { along: &[], eases: &fb, len: 180.0, start: 120.0, flip: true, keys: vec![] }]);
             assert_eq!(back, vec![r]);
+        }
+        // heights: up a level and down again
+        use crate::track::heights::{self, LaidRamp};
+        use crate::track::lv::Lv;
+        let (g, up) = (Lv::GROUND, Lv::of(1));
+        let whole = vec![LaidRamp::new(40.0, 100.0, up), LaidRamp::new(210.0, 280.0, g)];
+        for cut in [0.5, 40.0, 100.0, 150.0, 210.0, 299.5] {
+            let (_, a) = heights::slice(g, &whole, 0.0, cut);
+            let (at, b) = heights::slice(g, &whole, cut, 300.0);
+            assert_eq!(heights::end_level(g, &a), at, "cut {cut}: the halves meet at one level");
+            assert_eq!(heights::concat([(cut, &a[..]), (300.0 - cut, &b[..])]), whole, "cut {cut}");
+            let (fa, fb) = (heights::flip(g, &a, cut), heights::flip(at, &b, 300.0 - cut));
+            let back = heights::concat([(300.0 - cut, &fb[..]), (cut, &fa[..])]);
+            assert_eq!(heights::flip(g, &back, 300.0), whole, "cut {cut}, both halves turned round");
         }
     }
 

@@ -52,6 +52,15 @@ try {
     T.hold = () => { T.held = []; };
     /** what the renderer draws ahead now, counted */
     T.ahead = () => { const m = window.tw.renderer.ahead; return { lines: m.lines.size, edges: m.edges.size, hideEdges: m.hideEdges.size, stations: m.stations.length, hideStations: m.hideStations.size, rawStations: m.rawStations.length, colours: m.colours.size, entries: pm.pendingNow().entries.length }; };
+    T.undoAtClick = async () => {
+      const answer = wm.edit({ op: 'undo' });
+      // Let an idle undoTurn finish without admitting a frame or a worker reply that could clear the drawing.
+      for (let i = 0; i < 50; i++) await null;
+      const { entries, undoMiss } = pm.pendingNow(), m = window.tw.renderer.ahead;
+      const hidden = m.hideEdges.size + m.hideLines.size + m.hideStations.size;
+      const drawn = hidden + m.track.length + m.lineStrokes.length + m.rawStations.length + m.edges.size;
+      return { at: entries.length, drawn, hidden, miss: undoMiss, answer };
+    };
     T.release = () => { const q = T.held ?? []; T.held = null; for (const m of q) recv(m); };
     /** the final state is in: no edit unanswered, no stop click out, the network drawn is the world's (`rowsOnly`: edits
      * answered by their rows, after which no network comes) */
@@ -84,7 +93,7 @@ try {
       .sort((a, b) => touches(b) - touches(a) || a.lengthM - b.lengthM)[0];
     if (!edge) throw new Error('no built rail piece with room for the station');
     const at = window.tw.toLngLat(...window.tw.pointAlong(window.tw.renderer.net.edgePts.get(edge.id), 0.5));
-    return { line: line.num, fast: !!w.lineStats[line.id]?.fast, del: mid[Math.floor(mid.length / 2)]?.num, plat: mid[1]?.num, platLen: mid[1] ? nd(mid[1]).platform : 0, name: mid[1]?.name, edge: edge.id, at };
+    return { line: line.num, type: w.lineStats[line.id]?.type, del: mid[Math.floor(mid.length / 2)]?.num, plat: mid[1]?.num, platLen: mid[1] ? nd(mid[1]).platform : 0, name: mid[1]?.name, edge: edge.id, at };
   });
   console.log('site', JSON.stringify(site));
   /** `at` a quarter of the way in from the left, clear of the panels and the loading card */
@@ -155,13 +164,13 @@ try {
     const ps = [
       wm.edit({ op: 'copyLine', line: site.line }),
       wm.edit({ op: 'construct', edges: [], stations: st }),
-      wm.edit({ op: 'lineFast', line: site.line, fast: !site.fast }),
+      wm.edit({ op: 'lineType', line: site.line, type: site.type === 'highSpeed' ? 'train' : 'highSpeed' }),
       site.plat !== undefined ? wm.edit({ op: 'stationProps', node: site.plat, platform: site.platLen + 20, name: site.name }) : null,
       site.plat !== undefined ? wm.edit({ op: 'stationProps', node: site.plat, platform: site.platLen + 20, name: site.name + ' X' }) : null,
-      wm.edit({ op: 'lineFast', line: 987654, fast: true }),
+      wm.edit({ op: 'lineType', line: 987654, type: 'highSpeed' }),
       wm.edit({ op: 'removeStation', node: 98765432 }),
       // T-4148's old hook under a caller's own: the outer handle is never keyed
-      self ? pm.ahead({ cost: 0.001 }).send(() => pm.ahead({ fields: new Map([['line:1', { t4170: 1 }]]) }).send(() => wm.edit({ op: 'lineFast', line: site.line, fast: site.fast }))) : null,
+      self ? pm.ahead({ cost: 0.001 }).send(() => pm.ahead({ fields: new Map([['line:1', { t4170: 1 }]]) }).send(() => wm.edit({ op: 'lineType', line: site.line, type: site.type }))) : null,
     ];
     const at = pm.pendingNow().entries.length;
     const as = await Promise.all(ps);
@@ -178,10 +187,10 @@ try {
     let bad = 0;
     const stop = wm.notice.subscribe((n) => { if (n?.bad) bad++; });
     bad = 0;
-    const p = wm.edit({ op: 'lineFast', line: 987654, fast: true });
-    const shownAtClick = pm.shown('line:987654', 'fast', 'none');
+    const p = wm.edit({ op: 'lineType', line: 987654, type: 'highSpeed' });
+    const shownAtClick = pm.shown('line:987654', 'type', 'none');
     const a = await p;
-    const shownAfter = pm.shown('line:987654', 'fast', 'none'), notices = bad;
+    const shownAfter = pm.shown('line:987654', 'type', 'none'), notices = bad;
     bad = 0;
     const q = wm.edit({ op: 'removeStation', node: 98765432 });
     const hiddenAtClick = R.ahead.hideStations.has(98765432);
@@ -191,24 +200,67 @@ try {
     return { ok: a.ok, shownAtClick, shownAfter, notices, mapOk: b.ok, hiddenAtClick, hiddenAfter, notices2 };
   });
   console.log('refused', JSON.stringify(refused));
-  if (refused.ok !== false || refused.shownAtClick !== true || refused.shownAfter !== 'none' || refused.notices !== 1) fail('a refused panel edit shown ahead: ' + JSON.stringify(refused));
+  if (refused.ok !== false || refused.shownAtClick !== 'highSpeed' || refused.shownAfter !== 'none' || refused.notices !== 1) fail('a refused panel edit shown ahead: ' + JSON.stringify(refused));
   if (refused.mapOk !== false || !refused.hiddenAtClick || refused.hiddenAfter || refused.notices2 > 1) fail('a refused map edit shown ahead: ' + JSON.stringify(refused));
 
   // 4. a station deleted mid-line; once its network is in, an undo drawn at its click; then undo and redo at once
   const del = await page.evaluate(async (site) => { const a = await window.t4170.rm.removeThing({ kind: 'station', node: site.del }, true); return a ?? null; }, site);
   await settle('a station deleted');
   const dels = await page.evaluate(async () => {
-    const { wm, pm } = window.t4170, m0 = window.tw.renderer;
+    const { wm, pm, undoAtClick } = window.t4170;
     const kept = pm.pendingNow().undo;
-    const p = wm.edit({ op: 'undo' });
-    const m = m0.ahead, at = pm.pendingNow().entries.length;
-    const drawn = m.hideEdges.size + m.hideLines.size + m.hideStations.size + m.track.length + m.lineStrokes.length + m.rawStations.length, miss = pm.pendingNow().undoMiss;
-    const a = await p;
+    const { at, drawn, miss, answer } = await undoAtClick();
+    const a = await answer;
     const [b, c] = await Promise.all([wm.edit({ op: 'undo' }), wm.edit({ op: 'redo' })]);
     return { undo: a.ok, drawn, miss, kept, at, undo2: b.ok, redo: c.ok };
   });
   console.log('delete, undo, undo, redo', JSON.stringify(del), JSON.stringify(dels), JSON.stringify(await settle('a delete and undos')));
-  if (!dels.undo || !dels.undo2 || !dels.redo || dels.miss !== '' || !dels.drawn) fail('the undo of a delete was not drawn at its click, or an undo or redo was refused: ' + JSON.stringify(dels));
+  if (!dels.undo || !dels.undo2 || !dels.redo || !dels.at || dels.miss !== '' || !dels.drawn) fail('the undo of a delete was not drawn at its click, or an undo or redo was refused: ' + JSON.stringify(dels));
+  // T-7966: an undo while a stop click's trains are still being worked out leaves the line as the click before it did; and the
+  // undo of an edit refused after such a click takes nothing back, and the trains are still worked out
+  const stopsNow = () => page.evaluate((line) => window.t4170.wm.world.peek().save.lines.find((l) => l.num === line).stops.map(Number), site.line);
+  const [s1, s2, s3] = (await stopsNow()).slice(1, -1);
+  const quick = await page.evaluate(async ([line, s1, s2]) => {
+    const { wm } = window.t4170;
+    const a = await wm.edit({ op: 'toggleStop', line, station: s1 });
+    const as = await Promise.all([wm.edit({ op: 'toggleStop', line, station: s2 }), wm.edit({ op: 'undo' })]);
+    return [a, ...as].map((x) => x.ok);
+  }, [site.line, s1, s2]);
+  console.log('two stop clicks, the second undone', JSON.stringify(quick), JSON.stringify(await settle('two stop clicks and an undo')));
+  const afterQuick = await stopsNow();
+  if (quick.some((ok) => ok !== true) || afterQuick.includes(s1) || !afterQuick.includes(s2)) fail('the undo of the second of two stop clicks: ' + JSON.stringify({ quick, s1, s2, afterQuick }));
+  const mixed = await page.evaluate(async ([line, s3]) => {
+    const { wm } = window.t4170;
+    const as = await Promise.all([wm.edit({ op: 'toggleStop', line, station: s3 }), wm.edit({ op: 'removeStation', node: 98765432 }), wm.edit({ op: 'undo' })]);
+    return as.map((x) => x.ok);
+  }, [site.line, s3]);
+  console.log('a stop click, a refused edit, undo', JSON.stringify(mixed), JSON.stringify(await settle('a stop click, a refused edit and its undo')));
+  const afterMixed = await stopsNow();
+  if (!mixed[0] || mixed[1] || afterMixed.includes(s3)) fail('the undo of a refused edit after a stop click: ' + JSON.stringify({ mixed, s3, afterMixed }));
+
+  // T-7966: an undo sent as the waypoint it takes back is answered finds its trains not worked out: it is answered with the line's old
+  // path, before the network with those trains comes
+  const via = await page.evaluate(async (num) => {
+    const { wm } = window.t4170, c = window.tw.client, w = wm.world.peek(), line = w.save.lines.find((l) => l.num === num);
+    const vias = () => (wm.world.peek().lineStats[line.id].vias ?? []).length, before = vias();
+    const path = w.lineStats[line.id].path, edge = path[path.length >> 1] >> 1;
+    const recv = c.receive, seen = [];
+    let patch = false; // whether the map patch covered the undo, the later of the two
+    c.receive = (m) => {
+      if (m.kind === 'applied') patch = !!m.patch;
+      if (m.kind === 'edited' || m.kind === 'state' && !m.state.rows) seen.push(m.kind);
+      return recv(m);
+    };
+    const as = [await wm.edit({ op: 'linePlace', line: num, edge, slot: 0, at: 0.5 }), await wm.edit({ op: 'undo' })];
+    const atAnswer = seen.length;
+    const t0 = performance.now();
+    while (!seen.includes('state', atAnswer) && performance.now() - t0 < 10000) await new Promise((r) => setTimeout(r, 20));
+    c.receive = recv;
+    return { ok: as.map((a) => a.ok), patch, seen, atAnswer, before, after: vias() };
+  }, site.line);
+  console.log('a waypoint and its undo', JSON.stringify(via), JSON.stringify(await settle('a waypoint and its undo')));
+  if (via.ok.some((ok) => ok !== true) || !via.patch || via.after !== via.before) fail('a waypoint and its undo: not as set up: ' + JSON.stringify(via));
+  if (!via.seen.includes('state', via.atAnswer)) fail('the undo of a waypoint was answered only after its trains: ' + JSON.stringify(via));
 
   // 5. edits answered by their rows alone (no network follows): a rename through the platform op, a line's name
   const rowsOnly = await page.evaluate(async (site) => {
@@ -239,7 +291,7 @@ try {
   // the old anchor (that hid every edge, line and station), for a train count and for a deleted line
   for (const [what, far] of [['a train count', [-0.12, 51.5]], ['a deleted line', site.at]]) {
     const r = await page.evaluate(async ([what, far, site]) => {
-      const { wm, pm } = window.t4170, c = window.tw.client, R = window.tw.renderer, map = window.tw.map, w = wm.world.peek();
+      const { wm, undoAtClick } = window.t4170, c = window.tw.client, R = window.tw.renderer, map = window.tw.map, w = wm.world.peek();
       const l = w.save.lines.find((x) => x.num === site.line);
       const t = wm.rowTrainsShown(l.id);
       const e = await wm.edit(what === 'a train count' ? { op: 'setTrainCount', line: site.line, trains: [t[0] + 1, t[1], t[2]] } : { op: 'removeLine', line: site.line });
@@ -252,20 +304,18 @@ try {
       while (R.net.anchor?.version === v0 && performance.now() - t0 < 30000) await new Promise((r) => setTimeout(r, 100));
       const moved = R.net.anchor?.version !== v0;
       await idle();
-      const p = wm.edit({ op: 'undo' });
-      const m = R.ahead, hidden = m.hideEdges.size + m.hideLines.size + m.hideStations.size;
-      const u = await p;
-      return { edit: e.ok, moved, hidden, miss: pm.pendingNow().undoMiss, undo: u.ok };
+      const { at, hidden, miss, answer } = await undoAtClick();
+      return { edit: e.ok, moved, at, hidden, miss, undo: (await answer).ok };
     }, [what, far, site]);
     console.log('undo after the anchor moved,', what, JSON.stringify(r), JSON.stringify(await settle('an undo after the anchor moved', what === 'a train count')));
     if (!r.edit || !r.undo || !r.moved) fail(`${what}, anchor moved, undo: not as set up: ${JSON.stringify(r)}`);
-    if (r.hidden > 0) fail(`${what}: an undo after the anchor moved hid ${r.hidden} edges, lines and stations at its click`);
+    if (!r.at || r.miss !== 'the draw anchor moved' || r.hidden > 0) fail(`${what}: expected the anchor move to prevent hiding anything at undo: ${JSON.stringify(r)}`);
   }
   await g.act.camera(site.at, 15);
 
   // 8. the final review of 11-24 (notes/T-4144.md "Final review fixes"), each a case that went wrong
   const f8 = await page.evaluate(async (site) => {
-    const { wm, pm, la } = window.t4170, R = window.tw.renderer, c = window.tw.client;
+    const { wm, pm, la, undoAtClick } = window.t4170, R = window.tw.renderer, c = window.tw.client;
     const mm = await import('/src/game/money.ts'), qm = await import('/src/game/quotes.ts'), rb = await import('/src/game/rebuild.ts'), ui = await import('/src/game/ui.ts');
     const idle = async () => { const t0 = performance.now(); while (!window.t4170.settled() && performance.now() - t0 < 60000) await new Promise((r) => setTimeout(r, 50)); await new Promise((r) => setTimeout(r, 1200)); };
     const cash = () => mm.liveMoney.peek().cash, near = (a, b) => Math.abs(a - b) < 1e-6;
@@ -303,14 +353,12 @@ try {
       // T-4185: one undo takes the whole copy back (it was two steps: the badge, then the copy), drawn at its click
       const lines = () => wm.world.peek().save.lines.length;
       const before = lines() - 1;
-      const u = wm.edit({ op: 'undo' });
-      const m = R.ahead, drawn = m.hideEdges.size + m.hideLines.size + m.hideStations.size + m.track.length + m.lineStrokes.length + m.rawStations.length;
-      const miss = pm.pendingNow().undoMiss;
-      await u;
+      const { at, drawn, miss, answer } = await undoAtClick();
+      await answer;
       await idle();
-      out.notes.copyUndo = { drawn, miss, before, after: lines() };
+      out.notes.copyUndo = { at, drawn, miss, before, after: lines() };
       if (lines() !== before) bad('one undo right after a copy left ' + lines() + ' lines, not ' + before);
-      if (!drawn) bad('an undo right after a copy drew nothing at its click (' + miss + ')');
+      if (!at || !drawn) bad('expected a pending undo drawn at the copy undo click: ' + JSON.stringify(out.notes.copyUndo));
     }
     // T-4185: a new line (headways and weekend share go with it) is one undo too
     {
@@ -318,15 +366,13 @@ try {
       const a = await wm.edit({ op: 'addLine', stops: src.stops.slice(0, 3).map(Number), name: '', colour: '#336699' }, true);
       await idle();
       const made = wm.world.peek().save.lines.length;
-      const u = wm.edit({ op: 'undo' });
-      const m = R.ahead, drawn = m.hideEdges.size + m.hideLines.size + m.hideStations.size + m.track.length + m.lineStrokes.length + m.rawStations.length;
-      const miss = pm.pendingNow().undoMiss;
-      await u;
+      const { at, drawn, miss, answer } = await undoAtClick();
+      await answer;
       await idle();
-      out.notes.newLineUndo = { ok: a.ok, drawn, miss, before, made, after: wm.world.peek().save.lines.length };
+      out.notes.newLineUndo = { ok: a.ok, at, drawn, miss, before, made, after: wm.world.peek().save.lines.length };
       if (!a.ok || made !== before + 1) bad('a new line was not made as set up: ' + JSON.stringify(out.notes.newLineUndo));
       else if (wm.world.peek().save.lines.length !== before) bad('one undo right after a new line left ' + wm.world.peek().save.lines.length + ' lines, not ' + before);
-      if (!drawn) bad('an undo right after a new line drew nothing at its click (' + miss + ')');
+      if (!at || !drawn) bad('expected a pending undo drawn at the new line undo click: ' + JSON.stringify(out.notes.newLineUndo));
     }
     // a quoted price on an edit the worker charges nothing for: gone with the word, before any money comes
     {
@@ -389,10 +435,9 @@ try {
         if (aa.ok && !near(tAll, aa.charge)) bad('Construct all, quoted, took ' + tAll + ' at its click and charged ' + aa.charge);
         await idle();
         // no undo takes a construct back: nothing drawn at that undo's click
-        const u = wm.edit({ op: 'undo' });
-        const m = R.ahead, drawn = m.hideEdges.size + m.hideLines.size + m.hideStations.size + m.track.length + m.lineStrokes.length + m.rawStations.length + m.edges.size;
-        await u;
-        if (drawn) bad('an undo right after Construct drew ' + drawn + ' parts at its click');
+        const { at, drawn, miss, answer } = await undoAtClick();
+        await answer;
+        if (!at || !miss || drawn) bad('expected a pending undo with a reason for drawing nothing after Construct: ' + JSON.stringify({ at, drawn, miss }));
         await idle();
       }
     }

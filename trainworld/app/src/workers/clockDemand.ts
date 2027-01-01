@@ -2,10 +2,13 @@
 
 import { TrackApi } from "../wasm/track/sim"; // the track model only (T-051)
 import { asProfileMeta } from "../map/profiles";
+import { savedMark } from "./clockNames";
 import { mercK } from "../game/frame";
 import { PERIODS } from "../game/periods";
 import { headwaysFor, headwaysIn } from "../game/newLine";
-import { vehicleCarCapacity } from "../game/boarding";
+import { accountCars } from "../game/boarding";
+import { railFareOf } from "../game/fareCurve";
+import { trainTypeOf } from "../game/trainTypes";
 import { MEDIUM, type Boat } from "../game/boats";
 import type { BusSize } from "../game/buses";
 import { NEIGHBOUR_FARE_M } from "../game/fareZones";
@@ -16,7 +19,7 @@ import { BRT_STATION, IN_BUILDING } from "../game/upgrades";
 import { type NewHeadways } from "./saveFile";
 import { upgradesOf } from "./stateRows";
 import { NO_KEEP, type KeepInput } from "../game/types";
-import type { ClockBus, ClockNode, EditOp, FerryPortIn, FerryRow, NetworkSnapshot } from "./protocol";
+import type { ClockBus, ClockNode, EditOp, FerryRow, NetworkSnapshot } from "./protocol";
 import { TRAITS } from "./editTraits";
 import { demandFares, tidyLineFares } from "./clockFares";
 import { followUp, followUpState, whenNoneWaits } from "./clockFollowUp";
@@ -24,19 +27,16 @@ import { stateRows, termEnds, version } from "./clockMain";
 import { gameNow, moneyNow, shapeHour, todayState } from "./clockMoney";
 import { dayEntry, hourEntry, regionEntries } from "./ledgerStore";
 import { quiet } from "./clockPanic";
+import { saves } from "./slots";
 import { postCfg } from "./clockPost";
 import { inactiveAt, inactiveCities } from "../game/inactiveCities";
-import { city, cs, heldCharges, lapped, ledgerDay, packLngLat, send, SNAPSHOT_DEBOUNCE_MS, syncHolidays } from "./clockState";
+import { cs,heldCharges, lapped, ledgerDay, packLngLat, send, SNAPSHOT_DEBOUNCE_MS, syncHolidays } from "./clockState";
 import { LINE_COL, LINE_INFO_STRIDE, NODE_COL, NODE_INFO_STRIDE } from "./infoRows";
 import { sameNumbers } from "../same";
 
-let snapVersion = 0;
-
 export let snapTimer = 0;
 
-/** Lines of the boarding account worked out per step: a few ms on New York's real network, so an
- * edit or the money tick never waits long behind new riders (T-164, notes/T-164.md). */
-export const BOARDING_STEP_LINES = 3;
+const EDIT_STEP_LINES = 3;
 /** owned demand/boarding state: transfers held by the boarding account (T-1810) and last preview time (T-2404) */
 export const demandState = { xferSet: null as Float32Array | null, previewAt: -Infinity };
 let boardingTimer = 0;
@@ -49,18 +49,32 @@ const BOARD_REST_MS = 220;
 const BOARD_HOLD_MS = 3000;
 /** since when the steps have waited, 0 while they do not, -1 once they have waited their most */
 let boardHeldAt = 0;
-export function stepBoarding() {
+/** Timers can run between the awaits that replace the network, before its first state goes out. */
+const boardingApi = () => cs.midLoad || saves.rebuilding ? null : cs.api;
+export function forgetBoarding() {
+  clearTimeout(boardingTimer);
+  clearTimeout(nextHourTimer);
+  clearTimeout(typicalTimer);
+  boardSince = null;
+  boardHeldAt = 0;
+  typicalMade = false;
+  prep = { ms: 0, max: 0 };
+}
+export function scheduleBoarding(delay = 0) {
+  clearTimeout(boardingTimer);
+  boardingTimer = setTimeout(stepBoarding, delay) as unknown as number;
+}
+function stepBoarding() {
   lapped("boarding steps", stepBoardingNow); // i18n-ignore: diagnostics, not shown to players
 }
 function stepBoardingNow() {
-  clearTimeout(boardingTimer);
-  if (!cs.api) return;
+  const api = boardingApi();
+  if (!api) return;
   const now = performance.now();
   if (now - demandState.previewAt < BOARD_REST_MS && boardHeldAt >= 0) {
     if (!boardHeldAt) boardHeldAt = now;
     if (now - boardHeldAt < BOARD_HOLD_MS) {
-      boardingTimer = setTimeout(stepBoarding, BOARD_REST_MS - (now - demandState.previewAt) + 1) as unknown as number;
-      return;
+      return scheduleBoarding(BOARD_REST_MS - (now - demandState.previewAt) + 1);
     }
     boardHeldAt = -1;
   }
@@ -69,18 +83,19 @@ function stepBoardingNow() {
   // T-3550: a service edit's loads first, the hours' kind of day only (the rest of the account after them)
   const loads = boardSince !== null;
   let more: boolean;
-  do more = loads ? stepHours(BOARDING_STEP_LINES) : cs.api.boarding_step(BOARDING_STEP_LINES);
+  // One busy line can use the whole slice. Let queued edits in before starting another.
+  do more = loads ? stepHours(1) : api.boarding_step(1);
   while (more && performance.now() - t0 < STEP_SLICE_MS);
   const ms = performance.now() - t0;
   prep = { ms: prep.ms + ms, max: Math.max(prep.max, ms) };
-  if (more) return void (boardingTimer = setTimeout(stepBoarding, 0) as unknown as number);
+  if (more) return scheduleBoarding();
   sendTrips(true);
   if (loads) {
     // the lead covers the loads too, so the staged count's trains are drawn with them (T-1071)
     followUpState.serviceEditMs = performance.now() - boardSince!;
     boardSince = null;
     // the rest of the account after, its last step sending the hours again
-    if (cs.api.boarding_step(0)) return void (boardingTimer = setTimeout(stepBoarding, 0) as unknown as number);
+    if (api.boarding_step(0)) return scheduleBoarding();
   }
   boardHeldAt = 0;
 }
@@ -97,9 +112,10 @@ function typicalLater(ms = TYPICAL_QUIET_MS) {
   typicalTimer = setTimeout(() => lapped("whole days", typicalNow), ms) as unknown as number; // i18n-ignore: diagnostics, not shown to players
 }
 function typicalNow() {
-  if (!cs.api) return;
+  const api = boardingApi();
+  if (!api) return;
   if (followUp || performance.now() - demandState.previewAt < BOARD_REST_MS || accountStale()) return typicalLater();
-  if (cs.api.boarding_typical_step(STEP_SLICE_MS)) {
+  if (api.boarding_typical_step(STEP_SLICE_MS)) {
     typicalMade = true;
     return typicalLater(0);
   }
@@ -140,7 +156,7 @@ export function editSteps(budget: boolean): () => boolean {
   return () => {
     if (budget && n++ >= BOARD_STEPS_BEFORE_STATE) return false;
     todayState.todayGen++;
-    return stepHours(BOARDING_STEP_LINES);
+    return stepHours(EDIT_STEP_LINES);
   };
 }
 
@@ -159,7 +175,7 @@ function nextHourLater() {
   const waits = () => !!followUp;
   if (waits()) return whenNoneWaits(nextHourLater);
   const e = cs.epoch, h = e + 3600;
-  const due = () => !!cs.api && e === cs.epoch && !sentHours.has(h) && !accountStale();
+  const due = () => !!boardingApi() && e === cs.epoch && !sentHours.has(h) && !accountStale();
   nextHourTimer = setTimeout(() => lapped("next hour's trips", () => { // i18n-ignore: diagnostics, not shown to players
     if (waits()) return whenNoneWaits(nextHourLater);
     if (!due() || !tripsPrelude()) return;
@@ -188,8 +204,7 @@ export function turnHour() {
  * (their last one sends both hours anew). */
 function accountStale(): boolean {
   if (!cs.api?.has_riders() || !cs.api.boarding_step(0)) return false;
-  clearTimeout(boardingTimer);
-  boardingTimer = setTimeout(stepBoarding, 0) as unknown as number;
+  scheduleBoarding();
   return true;
 }
 /** The drawn trips and boarding slices of this hour and the next. `split` (T-1810): the next hour
@@ -326,7 +341,7 @@ export function bookCharge(seq: number, charge: number, trains: number) {
 // ---------------------------------------------------------------- the snapshot demand runs on
 
 /** T-3962: `TrackApi::demand_stations`' numbers per row, and its flag for a platform touching a station building */
-const DEMAND_ROW = 7, ROW_IN_BUILDING = 1;
+const DEMAND_ROW = 6, ROW_IN_BUILDING = 1;
 /** T-2217: the station buildings as the track model lists them; "" for a name nobody gave (T-3750) */
 function buildingsOf(a: TrackApi) {
   const info = a.buildings_info();
@@ -440,8 +455,8 @@ export function buildSnapshot(): NetworkSnapshot {
     // T-4041: a tram stop on street track (`TrackKind::StreetTram`) at ground
     const street = rows[i + 3] === 0 && a.node_kind(id) === 2;
     // T-2220: a change inside a station building is quicker; the bit is the snapshot's alone, never saved
-    const up = (u ?? 0) | (rows[i + 6] & ROW_IN_BUILDING ? IN_BUILDING : 0);
-    stations.push({ id, name: stateRows.nameOf(a, id, cs.frame), x: rows[i + 1], y: rows[i + 2], level: rows[i + 3] as any, platform: rows[i + 4], complex: rows[i + 5], ...(up ? { upgrades: up } : {}), ...(z ? { fare: z } : {}), ...(street ? { street: true as const } : {}) });
+    const up = (u ?? 0) | (rows[i + 5] & ROW_IN_BUILDING ? IN_BUILDING : 0);
+    stations.push({ id, x: rows[i + 1], y: rows[i + 2], level: rows[i + 3] as any, complex: rows[i + 4],...(up ? { upgrades: up } : {}), ...(z ? { fare: z } : {}), ...(street ? { street: true as const } : {}) });
   }
 
   // T-3378: a wait at a BRT station counts as in a waiting room; this bit too is the snapshot's alone
@@ -474,6 +489,7 @@ export function buildSnapshot(): NetworkSnapshot {
     // T-3892: a boat holds its size's cars' riders, and its fares take its size's multiple
     const boat = (ferry ? a.ferry_boat(id) : MEDIUM) as Boat;
     const bus = a.is_bus(id) ? busSnapshot(a, id, stations, keepOf) : null;
+    const type = trainTypeOf(a.line_type(id)), railFare = railFareOf(type);
     const hopS: number[][][] = [], dwellS: number[][][] = [];
     const span = a.line_span(id), gapList = gapAt.get(id);
     // T-3960: where the way out stops at a station other than the listed stop (a stored pick: the other leg of a
@@ -539,21 +555,22 @@ export function buildSnapshot(): NetworkSnapshot {
     const ro = a.line_runs_on(id);
     const runsOn: [number, number] | undefined = ro.length >= 2 && (ro[0] >= 0 || ro[1] >= 0) ? [ro[0], ro[1]] : undefined;
     lines.push({
-      id, name: a.line_name(id), stops: runStops, ...(!asymBackStops && back.length ? { backStops: [...back] } : {}), tph: Array.from(a.line_demand_tph(id)), runCost: Array.from(a.line_run_rates(id).subarray(0, PERIODS.length)), hopS, dwellS,
+      id, stops: runStops,...(!asymBackStops && back.length ? { backStops: [...back] } : {}), tph: Array.from(a.line_demand_tph(id)), runCost: Array.from(a.line_run_rates(id).subarray(0, PERIODS.length)), hopS, dwellS,
       hopKm,
-      ...(!bus && !ferry && a.line_fast(id) ? { fast: true } : {}),
+      ...(railFare ? { railFare } : {}),
       ...(ferry ? { ferry: true } : {}),
       ...(boat !== MEDIUM ? { boat: boat as 0 | 2 } : {}),
       // T-3915: and a BRT line's the BRT multiple
       ...(bus && a.bus_brt(id) ? { brt: true } : {}),
-      ...(!bus && !ferry && a.line_tram(id) ? { tram: true } : {}),
+      ...(type === "tram" ? { tram: true } : {}),
+      ...(type === "cabin" ? { cable: true } : {}),
       // T-3758: what fare zones read, only while the fares have areas
       ...(cs.fares.zones && a.line_fare_dist(id) ? { fareDist: true } : {}),
       ...passFaresObj,
-      turnaroundS: li[i + LINE_COL.turn], cars: vehicleCarCapacity({ bus: ferry ? { ferry: { boat } } : bus ? { size: a.bus_size(id) as BusSize } : undefined, cars: li[i + LINE_COL.carsFit] }),
+      cars: accountCars({ type, bus: ferry ? { ferry: { boat } } : bus ? { size: a.bus_size(id) as BusSize } : undefined, cars: li[i + LINE_COL.carsFit] }),
       ...(bus ? { catches: bus } : {}),
-      // T-6632: runs whose trains carry on past their last stop into another run (or the same run on a circle), standing the dwell there
-      ...(runsOn ? { runsOn, onS: Math.max(1, li[i + LINE_COL.dwell]) } : {}),
+      // T-6632: runs whose trains carry on past their last stop into another run (or the same run on a circle)
+      ...(runsOn ? { runsOn, onS: Array.from(a.line_closing_stands(id)) as [number, number] } : {}),
       ...(spanOut ? { span: spanOut } : {}),
       ...(gapsOut ? { gaps: gapsOut } : {}),
       ...(islandsOut ? { islands: islandsOut } : {}),
@@ -565,7 +582,7 @@ export function buildSnapshot(): NetworkSnapshot {
   const ids = new Set<number>();
   snapStations = { key: stationsKey(ni, ids), ids, read: stateRows.lastRead, hasZones: !!cs.fares.zones, connections: links.join(",") };
   tidyLineFares(a);
-  return { version: ++snapVersion, city, stations, lines, fare: demandFares(), ...(passages.length ? { passages } : {}), ...(apart.length ? { apart } : {}) };
+  return { stations,lines, fare: demandFares(), ...(passages.length ? { passages } : {}), ...(apart.length ? { apart } : {}) };
 }
 
 const CONNECTED_COMPLEX = 1 << 30;
@@ -644,6 +661,7 @@ function passFaresOf(a: TrackApi, id: number): { passFares?: number[][][] } {
 export function busRow(a: TrackApi, id: number, nodes: ClockNode[]): ClockBus {
   if (a.is_ferry(id)) return ferryRow(a, id);
   const r = a.bus_route(id), st = a.bus_stops(id), rs = a.bus_reach(id);
+  const stopMarks = a.bus_stop_marks(id);
   // T-2982: a stop at a station is on the route beside it; the station's own place, for the transfer's dashes
   const reachAt = new Map<number, [number, number]>();
   const reach: ClockBus["reach"] = [];
@@ -656,6 +674,13 @@ export function busRow(a: TrackApi, id: number, nodes: ClockNode[]): ClockBus {
   for (let k = 0; k + 7 < st.length; k += 8) {
     const [lng, lat] = packLngLat(st[k + 1], st[k + 2]);
     const s: ClockBus["stops"][number] = { id: st[k], x: st[k + 1], y: st[k + 2], lng, lat, kind: st[k + 4], station: st[k + 5] };
+    const mark = stopMarks[k / 8];
+    if (mark) {
+      s.mark = mark;
+      const name = a.bus_stop_name(mark);
+      if (name) s.name = name;
+      if (savedMark(mark)) s.old = true;
+    }
     const sxy = s.station >= 0 ? reachAt.get(s.station) : undefined;
     if (sxy) s.at = packLngLat(sxy[0], sxy[1]);
     stops.push(s);
@@ -719,24 +744,6 @@ function ferryRow(a: TrackApi, id: number): ClockBus {
   return { built: r[0] === 1, route, kinds, roadM: a.ferry_m(id), stops, street: [], spacing: 0, hand: false, firstOff: false, brt: false, brtBp: false, lanes: [], townM: 0, newM: 0, laneM: 0, reach: [], routeLL, streetLL: [], ferry: { speeds, ports, boat: a.ferry_boat(id) as Boat } };
 }
 
-/** T-2194: a ferry line's ports as the network's nodes, new ones added first as blueprint ports; null
- * when one is refused (those added before it are taken back). */
-export function addPorts(a: TrackApi, ports: FerryPortIn[]): Uint32Array | null {
-  const out: number[] = [];
-  let added = 0;
-  for (const p of ports) {
-    if ("node" in p) { out.push(p.node); continue; }
-    if ("again" in p) { out.push(out[p.again]); continue; }
-    if (a.add_port(p.x, p.y, p.bx, p.by, p.name) !== 0) {
-      for (; added > 0; added--) a.undo();
-      return null;
-    }
-    added++;
-    out.push(a.last_port());
-  }
-  return Uint32Array.from(out);
-}
-
 /** A new line's edits' answer: the first's, and where more than one edit made it, every edit's charges. */
 type Made = { r: number; line: number; charge?: number; trainCharge?: number };
 
@@ -767,13 +774,13 @@ export function nextBusName(a: TrackApi, word = "Bus "): string { // i18n-ignore
   return a.next_line_name(word);
 }
 
-/** T-1464: `TrackApi.bus_quote` with each stop's and street stop's longitude and latitude after
- * its x, y: [road m, US$M, 1 if it makes a line, n, then x, y, kind, lng, lat per stop, then m and
+/** T-1464: `TrackApi.bus_quote` with each stop's and street stop's longitude and latitude added:
+ * [road m, US$M, 1 if it makes a line, n, then x, y, kind, station node or -1, lng, lat per stop, then m and
  * x, y, lng, lat per street stop, then the run count and start m, end m, km/h, 1 on a trunk road per run]. */
 export function busQuoteLL(a: TrackApi, line: number, route: number[]): Float64Array {
   const q = a.bus_quote(line, Float64Array.from(route)), out = [q[0], q[1], q[2], q[3]];
   let k = 4;
-  for (let i = 0; i < q[3]; i++, k += 3) out.push(q[k], q[k + 1], q[k + 2], ...packLngLat(q[k], q[k + 1]));
+  for (let i = 0; i < q[3]; i++, k += 4) out.push(q[k], q[k + 1], q[k + 2], q[k + 3], ...packLngLat(q[k], q[k + 1]));
   const m = q[k++];
   out.push(m);
   for (let i = 0; i < m; i++, k += 2) out.push(q[k], q[k + 1], ...packLngLat(q[k], q[k + 1]));
@@ -788,7 +795,7 @@ function busSnapshot(a: TrackApi, id: number, stations: NetworkSnapshot["station
   const st = a.bus_stops(id), have = new Set(stations.map((s) => s.id)), keeps = keepOf ? a.bus_stop_keeps(id) : null;
   for (let k = 0; k + 7 < st.length; k += 8) {
     if (st[k + 5] >= 0 || have.has(st[k])) continue;
-    stations.push({ id: st[k], name: "", x: st[k + 1], y: st[k + 2], level: 0, platform: 0, bus: true });
+    stations.push({ id: st[k], x: st[k + 1], y: st[k + 2], level: 0, bus: true });
     have.add(st[k]);
     if (keeps && keeps[k / 8] >= 0) keepOf!.set(st[k], keeps[k / 8]);
   }
@@ -845,16 +852,21 @@ export function complexOfNodes(): Uint32Array {
 
 /** T-4585: what asked for the snapshot on its way, for the diagnostics (`why`) */
 const snapWhy = new Set<string>();
+export function snapshotUnchanged(through: number) {
+  // Joined edits share the next snapshot if any of them changed service.
+  if (!snapWhy.size) send({ kind: "snapshotUnchanged", through });
+}
 export function scheduleSnapshot(why = "edit") {
-  clearTimeout(snapTimer);
   if (cs.midLoad) return;
+  clearTimeout(snapTimer);
   snapWhy.add(why);
   armSnapshot();
 }
 function armSnapshot() {
   snapTimer = setTimeout(() => {
-    if (!cs.api || cs.midLoad) return;
-    if (!quiet(SNAPSHOT_DEBOUNCE_MS)) return armSnapshot();
+    if (!cs.api) return;
+    // A failed import leaves the current game owing its pre-load edits.
+    if (cs.midLoad || !quiet(SNAPSHOT_DEBOUNCE_MS)) return armSnapshot();
     lapped("demand's snapshot", () => send({ kind: "snapshot", snapshot: buildSnapshot(), why: takeSnapWhy() })); // i18n-ignore: diagnostics, not shown to players
   }, SNAPSHOT_DEBOUNCE_MS) as unknown as number;
 }

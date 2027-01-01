@@ -13,10 +13,10 @@ import { findStart } from "./NewGame";
 import { CITIES, cityById, zoneCountry } from "../game/cities";
 import { ALL_COUNTRIES, REGION_REALMS, isRegionRealm, realmName, regionOf } from "../game/realms";
 import { CONTINENT_IDS, continentEnglishName, continentId, continentIdLabel, continentOf, type ContinentId } from "../game/continents";
-import { accountConfig, accountOpen, accountState, boardSetting, boards, boardsOpen, fetchBoards, scoresRefused, session, setBoard, type BoardRow } from "../game/account";
+import { accountConfig, accountId, accountOpen,accountState, boardSetting, boards, boardsOpen, fetchBoards, scoresRefused, session, setBoard, type BoardRow } from "../game/account";
 import { BETA_BUILD } from "../game/trackBuild";
 import { exact, money, moneyExact } from "../game/format";
-import { t, tCountry } from "../i18n";
+import { language, t, tCountry } from "../i18n";
 import { countryName } from "../i18n/intl";
 import { moneyState } from "../game/money";
 import { POINTS_PER_KM, POINTS_PER_TRIP, pointsScore, pointsShort } from "../game/points";
@@ -135,7 +135,7 @@ export function CityPick({ boardKey, mine, all, countries, more, onPick }: { boa
     const lands = [...new Set([...(countries ?? []), ...(more?.findCountries ?? [])])].filter((cc) => countryHit(cc, q)).sort((a, b) => collate(countryLabel(a), countryLabel(b))).map(country);
     const areas = [...new Set([...(more?.regions ?? []), ...(more?.findRegions ?? [])])].filter((id) => wordHit([regionName(id)], q)).sort((a, b) => collate(regionName(a), regionName(b))).map(region);
     return (normalise(t("leaderboard.world")).startsWith(normalise(q)) ? [world] : []).concat(conts, lands, areas, hits).slice(0, MAX_SHOWN);
-  }, [text, mine, all, countries, more]);
+  }, [text, mine, all, countries, more, language.value]);
   const pick = (key: string) => { setText(null); if (onPick) onPick(key); else void fetchBoards(key); (document.activeElement as HTMLElement | null)?.blur(); };
   return <div class="lb-find">
     <FindInput type="text" class="new-game-find lb-pick" showClear={!!text} onClear={() => { setText(""); setCursor(0); }} aria-label={t("leaderboard.pick")} placeholder={t("newGame.findCity")} maxLength={60}
@@ -213,13 +213,13 @@ function Boards() {
 export function Leaderboard() {
   const open = boardsOpen.value;
   return <Modal open={open} onClose={() => (boardsOpen.value = false)} title={t("leaderboard.title")} cls="acct-panel lb-panel" head={<CommunityButton />}>
-    {open && <Boards />}
+    {open && <Boards key={accountId.value} />}
   </Modal>;
 }
 
 /** The trophy beside the achievements; nothing until accounts are on. */
 export function LeaderboardButton() {
   if (accountState.value !== "on") return null;
-  return <button class="btn icon mini lb-open" data-tip={t("leaderboard.title")} aria-label={t("leaderboard.title")}
+  return <button class="btn icon lb-open" data-tip={t("leaderboard.title")} aria-label={t("leaderboard.title")}
     onClick={(e) => { e.stopPropagation(); boardsOpen.value = true; }}><Icon.trophy /></button>;
 }

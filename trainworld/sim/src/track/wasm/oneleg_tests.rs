@@ -11,7 +11,7 @@ fn station_near(a: &mut TrackApi, x: f64, y: f64) -> u32 {
 
 fn new_line(a: &mut TrackApi, stops: &[u32]) -> u32 {
     let l = a.new_line_id();
-    assert_eq!(a.set_line_with_trains(l, stops, 4, 2, 0, 30.0, 180.0, 0, 0, "L".into()), 0, "{}", a.issues());
+    assert_eq!(a.set_line_with_trains(l, stops, 4, 2, 0, 0, 0, "L".into()), 0, "{}", a.issues());
     l
 }
 
@@ -29,7 +29,7 @@ fn pair_track(right_hand: bool, gap: f64) -> TrackApi {
     let east = |net: &crate::track::net::Network, e: u32, w: u8| (net.node_x[net.edge_a[e as usize] as usize] < net.node_x[net.edge_b[e as usize] as usize]) == (w == 1);
     for (k, &e) in legs.iter().enumerate() {
         let w = if east(&a.w.net, e, 1) == (k == 0) { 1 } else { 2 };
-        assert_eq!(a.set_edge_oneway(e, w), 0, "{}", a.issues());
+        assert_eq!(a.set_edges_oneway(&[e], &[w]), 0, "{}", a.issues());
     }
     let net = &a.w.net;
     assert!(east(net, legs[0], net.edge_way(legs[0])) != east(net, legs[1], net.edge_way(legs[1])), "the legs run opposite ways");
@@ -207,6 +207,44 @@ fn add_centre(a: &mut TrackApi) -> Vec<u32> {
     (0..net.edge_count() as u32).filter(|&e| net.edge_ok(e) && net.edge_tracks[e as usize] == 2 && mid(e) > 2000.0 && mid(e) < 4000.0).collect()
 }
 
+#[test]
+fn t7193_passing_stations_on_separate_one_way_legs() {
+    for reverse in [false, true] {
+        let (mut a, [west, x, y, east], north, south) = pair_wide(true, 200.0, &[0.0], &[0.0]);
+        let legs = [north[0], south[0]];
+        assert_eq!(a.construct_all(), 0, "{}", a.issues());
+        let inner = legs.map(|n| a.w.net.station_data(n).unwrap().at[0].place());
+        for n in legs {
+            assert_eq!(a.set_station_upgrade(&[n], crate::track::upgrades::PASSING, true), 0, "{}", a.issues());
+        }
+        assert_eq!(a.construct_all(), 0, "{}", a.issues());
+        let express = new_line(&mut a, &[west, north[0], south[0], east]);
+        super::passloop_tests::construct_if_planned(&mut a, express);
+        let mut stops = [west, x, north[0], south[0], y, east];
+        if reverse { stops.reverse(); }
+        let local = new_line(&mut a, &stops);
+        let net = &a.w.net;
+        assert_eq!(net.line_stops(local)[0], stops[0]);
+        for (n, key) in legs.into_iter().zip(inner) {
+            let place = |l| net.line_runs(l).iter().flatten().find(|s| s.node == n).unwrap().place.unwrap();
+            assert_eq!(place(express), key, "reverse={reverse} at {n}");
+            assert_ne!(place(local), key, "reverse={reverse} at {n}");
+        }
+        // A line that stops at neither leg counts as running through both, the one on its way back too.
+        let mut stops = [west, east];
+        if reverse { stops.reverse(); }
+        let nonstop = new_line(&mut a, &stops);
+        let net = &a.w.net;
+        let back = net.back_path(nonstop).unwrap();
+        for n in legs {
+            let p = net.line_path(nonstop).iter().chain(&back).copied().find(|&p| net.path_nodes(p).1 == n).unwrap();
+            let uses = net.plat_uses(&[n]);
+            let aim = net.aimed_platform(&uses[0].1, n, net.arrive_side(p).unwrap(), p, None);
+            assert_eq!(aim, crate::track::platgoal::Aim::RunThrough, "reverse={reverse} at {n}, way back: {}", back.contains(&p));
+        }
+    }
+}
+
 /// Neither run of line `l` uses any of `centre`.
 fn assert_off_centre(a: &TrackApi, l: u32, centre: &[u32], what: &str) {
     for (r, run) in a.w.svc.lines[l as usize].runs.iter().enumerate() {
@@ -372,7 +410,7 @@ fn t7186_one_way_single_station_takes_passing_tracks() {
         let leg_edges: Vec<u32> = (0..a3.w.net.edge_count() as u32).filter(|&e| a3.w.net.edge_ok(e)).collect();
         for &e in &leg_edges {
             let w = if a3.w.net.node_x[a3.w.net.edge_a[e as usize] as usize] < a3.w.net.node_x[a3.w.net.edge_b[e as usize] as usize] { WAY_AB } else { WAY_BA };
-            assert_eq!(a3.set_edge_oneway(e, w), 0, "{tag} node: {}", a3.issues());
+            assert_eq!(a3.set_edges_oneway(&[e], &[w]), 0, "{tag} node: {}", a3.issues());
         }
         let home_e = leg_edges[0];
         let home_end = if a3.w.net.edge_a[home_e as usize] == mid { 0 } else { 1 };

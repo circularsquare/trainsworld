@@ -1,11 +1,6 @@
 use super::*;
 use crate::demand::api::{chosen_cells, inside_legs};
 
-pub(super) struct SelectionPeriod<T> {
-    pub(super) probability: T,
-    pub(super) part: (u32, u32),
-}
-
 #[wasm_bindgen]
 impl EverydayApi {
     /// `cell_modes_of_day` with the none blocks after (as `cell_unreach_day`'s), the airport's terminals alone at
@@ -32,9 +27,7 @@ impl EverydayApi {
     pub fn keep_shown(&mut self, sig: String) {
         self.shown = Some(Shown {
             sig, mask: self.solved_mask(), edge_pair: self.edge_pair.clone(),
-            periods: std::array::from_fn(|q| self.per[q].as_ref().map(|p| SelectionPeriod {
-                probability: p.probability.clone(), part: p.part,
-            })),
+            periods: std::array::from_fn(|q| self.per[q].as_ref().map(|p| p.probability.clone())),
         });
     }
 
@@ -50,10 +43,6 @@ impl EverydayApi {
         self.shown.as_ref().map_or(0, |h| h.mask)
     }
 
-    /// Each enabled purpose: 30 timing values + 4 far-cell mode blocks (rail, walk, drive, no way). All legs; no cut.
-    pub fn selection(&self, end: u32, cells: &[u32]) -> Vec<f32> {
-        self.selection_day(end, cells, WEEKDAY as u32)
-    }
     /// `selection_day` packed for the demand worker (T-285, T-2256): only the far cells some sample of
     /// the selection reaches, the same numbers. Per purpose kind: 30 timing values, `m`, then `m`
     /// far cells (ascending), their rail, walking, driving and no-way legs, then the four legs among
@@ -88,17 +77,22 @@ impl EverydayApi {
 }
 
 impl EverydayApi {
-    pub(super) fn selection_figures<'a>(&'a self, shown: Option<&'a Shown>) -> (&'a [u32], [Option<SelectionPeriod<&'a [[f32; 2]]>>; PERIODS]) {
+    pub(super) fn selection_figures<'a>(&'a self, shown: Option<&'a Shown>) -> (&'a [u32], [Option<&'a [[f32; 2]]>; PERIODS]) {
         let edge_pair = shown.map_or(&self.edge_pair, |h| &h.edge_pair);
         let periods = std::array::from_fn(|q| match shown {
-            Some(h) => h.periods[q].as_ref().map(|p| SelectionPeriod { probability: p.probability.as_slice(), part: p.part }),
-            None => self.per[q].as_ref().map(|p| SelectionPeriod { probability: p.probability.as_slice(), part: p.part }),
+            Some(h) => h.periods[q].as_ref().map(|p| p.as_slice()),
+            None => self.per[q].as_ref().map(|p| p.probability.as_slice()),
         });
         (edge_pair, periods)
     }
 
-    /// `selection` on a kind of day (T-260): that day's trips and period shares.
-    pub fn selection_day(&self, end: u32, cells: &[u32], day: u32) -> Vec<f32> {
+    #[cfg(test)]
+    pub(super) fn selection(&self, end: u32, cells: &[u32]) -> Vec<f32> {
+        self.selection_day(end, cells, WEEKDAY as u32)
+    }
+
+    #[cfg(test)]
+    pub(super) fn selection_day(&self, end: u32, cells: &[u32], day: u32) -> Vec<f32> {
         let n = self.engine.city.len();
         let stride = 30 + 4 * n;
         let mut out = vec![0.0; self.totals.len() * stride];
@@ -158,8 +152,7 @@ impl EverydayApi {
                     if mask >> q & 1 == 0 {
                         continue;
                     }
-                    if let Some(st) = &periods[q] {
-                        let prs = st.probability;
+                    if let Some(prs) = periods[q] {
                         for direction in 0..2 {
                             let share = if direction == 0 { share_out(day, everyday(kind), q) } else { share_ret(day, everyday(kind), q) };
                             let pr = if pi == NONE { 0.0 } else { prs[pi as usize][direction] };

@@ -3,7 +3,7 @@
 import { t as tr } from "../i18n";
 import { mobileDevice } from "../workers/deviceMemory";
 import { distance } from "../game/format";
-import { type RouteEnd, type RouteTrackPick } from "../workers/protocol";
+import { type PreviewBox, type RouteEnd, type RouteTrackPick } from "../workers/protocol";
 import { toLngLat } from "./geo";
 
 /** the touch control bar's gap from the point it serves, so the finger does not cover it (px) */
@@ -36,13 +36,13 @@ export const OVERLAP_PX = 4;
 export type Snap =
   | { kind: "node"; node: number; lx: number; ly: number; pick?: RouteTrackPick; dot?: [number, number]; dots?: [number, number][]; connect?: true }
   | { kind: "edge"; edge: number; lx: number; ly: number; pick?: RouteTrackPick; dots?: [number, number][] }
-  | { kind: "free"; lx: number; ly: number };
+  | { kind: "free"; lx: number; ly: number; level?: number };
 
 export type Spot = Exclude<Snap, { kind: "free" }>;
 
 /** where a station would go for the candidates `key` (null: no ghost), and whether a click there
  * is taken; `held`: the ghost as it was, until the worker answers */
-export interface Verdict { key: string; spot: Spot | null; ok: boolean; why: string; held?: boolean; /** T-3963: the tracks the station covers (`TrackApi::preview_station_pick` rows, local units) */ pick?: number[]; /** local (lx, ly) where the box is drawn (the sim's resolved `way` middle, else where asked: T-5163, T-5827) */ pickAt?: [number, number]; /** T-5770: platform centre line from `TrackApi::preview_platform_way`, local `(dx, dy)` offsets from `pickAt` */ way?: Float32Array; /** T-6067: local (lx, ly) of what a refusal for room runs into (`roomMarks`), marked with a red dot */ mark?: [number, number] }
+export interface Verdict { key: string; spot: Spot | null; ok: boolean; why: string; held?: boolean; /** T-3963: the tracks the station covers (`TrackApi::preview_station_pick` rows, local units) */ pick?: number[]; /** the boxes drawn, one per run of tracks (T-5163, T-5827), and the island between two (`TrackApi::preview_island`) */ boxes?: PreviewBox[]; island?: number[];/** T-6067: local (lx, ly) of what a refusal for room runs into (`roomMarks`), marked with a red dot */ mark?: [number, number] }
 
 /** this many candidates under the pointer, not yet tried, and the ghost waits for the worker (T-695) */
 export const HOLD_AT = 7;
@@ -99,7 +99,8 @@ addEventListener("click", (e) => {
  * whose `detail` was decided by this when it was made. */
 export const doubleClick = (o?: { detail: number }) => (o instanceof Event ? doubles.has(o) : (o?.detail ?? 1) >= 2);
 
-export const tooFarText = () => tr(mobileDevice() ? "tools.tooFarTouch" : "tools.tooFar", { max: distance(MAX_PIECE_KM * 1000) });
+export const tooFarText = (reason: "length" | "meridian") => reason === "meridian" ? tr("issues.outsideWorld") :
+  tr(mobileDevice() ? "tools.tooFarTouch" : "tools.tooFar", { max: distance(MAX_PIECE_KM * 1000) });
 
 /** An x, y, z polyline less the shares `fromA` and `fromB` of its length at its two ends. */
 export function trimPolyline(pts: Float32Array, fromA: number, fromB: number): Float32Array {

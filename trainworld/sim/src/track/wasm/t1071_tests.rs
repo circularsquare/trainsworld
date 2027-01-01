@@ -1,4 +1,5 @@
 use super::*;
+use crate::track::wasm::test_util::via_at;
 
 /// A built line between two stations 6 km apart with two trains at every level, its id.
 fn line_api() -> (TrackApi, u32) {
@@ -22,7 +23,7 @@ fn line_between(end: f64) -> (TrackApi, u32) {
     let edges: Vec<u32> = (0..a.w.net.edge_count() as u32).filter(|&k| a.w.net.edge_ok(k)).collect();
     assert_eq!(a.construct(&edges, &[w, e]), 0, "{}", a.issues());
     let id = a.new_line_id();
-    assert_eq!(a.set_line_with_trains(id, &[w, e], 6, 4, 2, 30.0, 180.0, 0, 0, "L".into()), 0, "{}", a.issues());
+    assert_eq!(a.set_line_with_trains(id, &[w, e], 6, 4, 2, 0, 0, "L".into()), 0, "{}", a.issues());
     assert_eq!(a.construct_all(), 0, "{}", a.issues());
     assert_eq!(a.set_train_counts(id, 2, 2, 2), 0, "{}", a.issues());
     (a, id)
@@ -83,7 +84,7 @@ fn count_undo_is_a_service_edit_and_joined_edits_undo_with_the_first() {
     let (mut a, id) = line_api();
     let first = a.new_line_id();
     let stops = a.line_stops(id);
-    assert_eq!(a.set_line_with_trains(first, &stops, 6, 4, 2, 30.0, 180.0, 0, 0, "N".into()), 0, "{}", a.issues());
+    assert_eq!(a.set_line_with_trains(first, &stops, 6, 4, 2, 0, 0, "N".into()), 0, "{}", a.issues());
     a.join_edit(true);
     assert_eq!(a.set_line_badge(first, "N2".into(), 5, "Z".into()), 0, "{}", a.issues());
     assert_eq!(a.set_train_counts(first, 3, 3, 3), 0, "{}", a.issues());
@@ -118,11 +119,11 @@ fn a_stop_added_at_an_end_moves_no_train() {
     assert_eq!(a.construct(&edges, &ns), 0, "{}", a.issues());
     let id = a.new_line_id();
     // Pre-lay and construct the east terminus turnback so extending onto ns[2] stays wholly constructed.
-    assert_eq!(a.set_line_with_trains(id, &ns, 6, 4, 2, 30.0, 180.0, 0, 0, "L".into()), 0, "{}", a.issues());
+    assert_eq!(a.set_line_with_trains(id, &ns, 6, 4, 2, 0, 0, "L".into()), 0, "{}", a.issues());
     if a.blueprint_cost() > 0.0 {
         assert_eq!(a.construct_all(), 0, "{}", a.issues());
     }
-    assert_eq!(a.set_line_with_trains(id, &ns[..2], 6, 4, 2, 30.0, 180.0, 0, 0, "L".into()), 0, "{}", a.issues());
+    assert_eq!(a.set_line_with_trains(id, &ns[..2], 6, 4, 2, 0, 0, "L".into()), 0, "{}", a.issues());
     assert_eq!(a.construct_all(), 0, "{}", a.issues());
     assert_eq!(a.set_train_counts(id, 4, 4, 4), 0, "{}", a.issues());
     let now = 2.0 * 86400.0 + 11.0 * 3600.0 + 417.0;
@@ -142,7 +143,7 @@ fn a_stop_added_at_an_end_moves_no_train() {
     };
     let before = at_now(&a);
     assert!(before.iter().any(|t| t.0 == 1), "a train on the way back: {before:?}");
-    assert_eq!(a.set_line_with_trains(id, &ns, 6, 4, 2, 30.0, 180.0, 0, 0, "L".into()), 0, "{}", a.issues());
+    assert_eq!(a.set_line_with_trains(id, &ns, 6, 4, 2, 0, 0, "L".into()), 0, "{}", a.issues());
     if a.blueprint_cost() > 0.0 {
         assert_eq!(a.construct_all(), 0, "{}", a.issues());
     }
@@ -168,7 +169,7 @@ fn t3521_a_weekday_change_moves_a_weekend_at_its_percent() {
     assert_eq!(a.set_line_weekend_share(id, 50), 0, "{}", a.issues());
     assert_eq!(a.set_train_counts(id, 5, 3, 2), 0, "{}", a.issues());
     assert_eq!(weekend_of(&a, id), vec![3.0, 2.0, 1.0], "half, rounded up");
-    assert_eq!(a.set_line_weekend_counts(id, 1, 1, 0), 0, "{}", a.issues());
+    assert_eq!(a.set_line_row_weekend(id, vec![1, 1, 0], vec![]), 0, "{}", a.issues());
     assert_eq!(a.set_train_counts(id, 6, 3, 2), 0, "{}", a.issues());
     assert_eq!(a.line_weekend(id), vec![50.0, 1.0, 1.0, 1.0, 0.0, 0.0, 0.0, 0.0], "counts of its own are left as set");
     assert_eq!(a.set_line_weekend_share(id, 50), 0, "{}", a.issues());
@@ -229,7 +230,7 @@ fn t3521_a_headway_weekend_runs_its_headway() {
     assert_eq!(a.set_auto_headway(id, 480, 480, 600), 0, "{}", a.issues());
     runs_every(&a, "150% after a weekday edit", [300.0, 300.0, 360.0]);
     let more = a.w.net.line_trains[id as usize].unwrap().map(|x| x + 2);
-    assert_eq!(a.set_line_weekend_counts(id, more[0], more[1], more[2]), 0, "{}", a.issues());
+    assert_eq!(a.set_line_row_weekend(id, vec![more[0], more[1], more[2]], vec![]), 0, "{}", a.issues());
     let rest = a.line_tph_rest(id);
     assert!((0..3).all(|lev| rest[lev] > a.w.net.line_tph[id as usize][ROW_SLOT[lev]] * 1.2), "two trains more run more often: {rest:?}");
 
@@ -251,7 +252,7 @@ fn t3521_a_headway_weekend_runs_its_headway() {
 /// trip over the trains set (shorter than it by up to a train's share), and a count edit at another
 /// level keeps it; a percent drops it; it saves and loads.
 #[test]
-fn t3557_a_stepped_weekend_headway_is_run() {
+fn t3557_a_stepped_weekend_headway_is_run_t8484_growth_and_mode_switches() {
     let (mut a, id) = line_api();
     assert_eq!(a.set_auto_headway(id, 480, 480, 480), 0, "{}", a.issues());
     assert_eq!(a.set_auto_headway(id, 480, 480, 480), 0, "{}", a.issues());
@@ -265,26 +266,35 @@ fn t3557_a_stepped_weekend_headway_is_run() {
     // would otherwise run their own faster rate)
     let rest0 = a.line_tph_rest(id);
     let m = a.w.net.line_trains[id as usize].unwrap();
-    assert_eq!(a.set_line_weekend_headways(id, n, m[1], m[2], h, 0, 0), 0, "{}", a.issues());
+    assert_eq!(a.set_line_row_weekend(id, vec![n, m[1], m[2]], vec![h, 0, 0]), 0, "{}", a.issues());
     let rest1 = a.line_tph_rest(id);
     assert!((3600.0 / rest1[0] as f64 - h as f64).abs() <= 0.005 * h as f64 + 0.5, "High every {h} s: {}", 3600.0 / rest1[0] as f64);
     assert!((1..3).all(|lev| (rest1[lev] - rest0[lev]).abs() <= 0.005 * rest0[lev]), "the other levels as they ran: {rest0:?} then {rest1:?}");
-    assert_eq!(a.set_line_weekend_headways(id, n, n, n, h, h, h), 0, "{}", a.issues());
+    assert_eq!(a.set_line_row_weekend(id, vec![n, n, n], vec![h, h, h]), 0, "{}", a.issues());
     let run = |a: &TrackApi, lev: usize| 3600.0 / a.line_tph_rest(id)[lev] as f64;
     assert!((0..3).all(|lev| (run(&a, lev) - h as f64).abs() <= 0.005 * h as f64 + 0.5), "every {h} s: {} {} {}", run(&a, 0), run(&a, 1), run(&a, 2));
     assert_eq!(a.line_weekend(id)[5..], [h as f64; 3]);
     // a count edit at one level drops that level's headway only
-    assert_eq!(a.set_line_weekend_counts(id, n + 1, n, n), 0, "{}", a.issues());
+    assert_eq!(a.set_line_row_weekend(id, vec![n + 1, n, n], vec![]), 0, "{}", a.issues());
     assert_eq!(a.line_weekend(id)[5..], [0.0, h as f64, h as f64]);
     assert!(run(&a, 0) < h as f64 - 1.0, "that level runs its trains' own rate");
     // the headways save and load
-    assert_eq!(a.set_line_weekend_headways(id, n, n, n, h, h, h), 0, "{}", a.issues());
+    assert_eq!(a.set_line_row_weekend(id, vec![n, n, n], vec![h, h, h]), 0, "{}", a.issues());
     let mut b = TrackApi::new(-73.985, 40.758, true);
     assert!(b.load(&a.save()));
     assert_eq!(b.line_weekend(id), a.line_weekend(id));
     // a percent drops them
     assert_eq!(a.set_line_weekend_share(id, 70), 0, "{}", a.issues());
     assert_eq!(a.line_weekend(id)[5..], [0.0; 3]);
+
+    t8484_a_weekend_headway_set_by_hand_keeps_its_headway_when_the_line_grows();
+    t8484_matching_weekend_headways_keep_their_trains_on_switch_to_counts();
+    t8484_switching_back_to_headways_after_growing_on_counts_keeps_weekend_trains();
+    t8484_stopped_line_keeps_its_manual_weekend_headways_and_trains();
+    t8484_a_cut_row_remembers_and_goes_back();
+    t8484_part_of_the_room();
+    t8484_a_cut_weekend_gets_its_percent_back();
+    t8484_the_memory_through_save_copy_and_delete();
 }
 
 /// The fleet is the most trains a line runs on either kind of day at any level, so more weekend
@@ -293,16 +303,16 @@ fn t3557_a_stepped_weekend_headway_is_run() {
 fn the_fleet_is_the_most_of_either_kind_of_day() {
     let (mut a, id) = six_train_line();
     let cars = cars_needed(&a.w)[0];
-    assert_eq!(a.set_line_weekend_counts(id, 6, 2, 2), 0, "{}", a.issues());
+    assert_eq!(a.set_line_row_weekend(id, vec![6, 2, 2], vec![]), 0, "{}", a.issues());
     assert_eq!(cars_needed(&a.w)[0], cars * 3, "six trains on a weekend, two on weekdays");
     assert_eq!(a.set_train_counts(id, 1, 1, 1), 0, "{}", a.issues());
     assert_eq!(cars_needed(&a.w)[0], cars * 3, "a weekday cut keeps the weekend's six trains");
-    assert_eq!(a.set_line_weekend_counts(id, 1, 1, 1), 0, "{}", a.issues());
+    assert_eq!(a.set_line_row_weekend(id, vec![1, 1, 1], vec![]), 0, "{}", a.issues());
     assert_eq!(cars_needed(&a.w)[0], cars / 2, "one train every day");
     let (mut a, id) = line_api();
     assert_eq!(a.set_line_weekend_share(id, 200), 0, "{}", a.issues());
     assert_eq!(cars_needed(&a.w)[0], cars * 2, "twice the weekdays'");
-    assert_eq!(a.set_line_weekend_counts(id, 1, 1, 0), 0, "{}", a.issues());
+    assert_eq!(a.set_line_row_weekend(id, vec![1, 1, 0], vec![]), 0, "{}", a.issues());
     assert_eq!(cars_needed(&a.w)[0], cars, "fewer at the weekend: the weekdays' fleet");
 }
 
@@ -332,7 +342,7 @@ fn count(trips: &[u32]) -> usize {
 fn weekend_counts_undo_and_redo_to_the_bit() {
     let (mut a, id) = six_train_line();
     let (w0, sat0, tue0) = (a.line_weekend(id), saturday_trips(&a), tuesday_trips(&a));
-    assert_eq!(a.set_line_weekend_counts(id, 6, 2, 2), 0, "{}", a.issues());
+    assert_eq!(a.set_line_row_weekend(id, vec![6, 2, 2], vec![]), 0, "{}", a.issues());
     assert!(a.step_is_service(false), "a weekend edit is a service edit");
     let (rates, sat) = (a.line_tph_rest(id), saturday_trips(&a));
     assert!(count(&sat) > count(&sat0), "{} trips with six weekend trains, {} with two", count(&sat), count(&sat0));
@@ -347,7 +357,7 @@ fn weekend_counts_undo_and_redo_to_the_bit() {
     assert_eq!(saturday_trips(&a), sat);
 
     let (mut a, id) = six_train_line();
-    assert_eq!(a.set_line_weekend_counts(id, 6, 2, 2), 0, "{}", a.issues());
+    assert_eq!(a.set_line_row_weekend(id, vec![6, 2, 2], vec![]), 0, "{}", a.issues());
     assert_eq!(a.remove_line(id), 0, "{}", a.issues());
     a.settle_owed();
     assert!(a.line_weekend(id).is_empty());
@@ -364,7 +374,7 @@ fn weekend_counts_undo_and_redo_to_the_bit() {
 #[test]
 fn holidays_run_the_weekend_trains_and_load_as_they_ran() {
     let (mut a, id) = line_api();
-    assert_eq!(a.set_line_weekend_counts(id, 6, 2, 0), 0, "{}", a.issues());
+    assert_eq!(a.set_line_row_weekend(id, vec![6, 2, 0], vec![]), 0, "{}", a.issues());
     // local Tuesday (day 2) a public holiday
     let rows = [id as f64, 3.0, 1.0, 0.0, 2.0, 1.0, 3.0, 0.0];
     a.set_line_rows(rows.to_vec());
@@ -381,7 +391,7 @@ fn holidays_run_the_weekend_trains_and_load_as_they_ran() {
 
     // the holiday runs more trains than the weekday, and taken off it puts the weekday's back
     let (mut a, id) = line_api();
-    assert_eq!(a.set_line_weekend_counts(id, 8, 2, 2), 0, "{}", a.issues());
+    assert_eq!(a.set_line_row_weekend(id, vec![8, 2, 2], vec![]), 0, "{}", a.issues());
     let week = tuesday_trips(&a);
     a.set_line_rows(vec![id as f64, 3.0, 1.0, 0.0, 2.0, 1.0, 3.0, 0.0]);
     let hol = tuesday_trips(&a);
@@ -395,12 +405,12 @@ fn holidays_run_the_weekend_trains_and_load_as_they_ran() {
 #[test]
 fn weekend_only_and_weekday_only_lines_run_on_their_days() {
     let (mut a, id) = line_api();
-    assert_eq!(a.set_line_weekend_counts(id, 2, 2, 2), 0, "{}", a.issues());
+    assert_eq!(a.set_line_row_weekend(id, vec![2, 2, 2], vec![]), 0, "{}", a.issues());
     assert_eq!(a.set_train_counts(id, 0, 0, 0), 0, "{}", a.issues());
     assert_eq!(count(&tuesday_trips(&a)), 0, "no trains on a Tuesday");
     assert!(count(&saturday_trips(&a)) > 0, "trains on a Saturday");
     let (mut b, id) = line_api();
-    assert_eq!(b.set_line_weekend_counts(id, 0, 0, 0), 0, "{}", b.issues());
+    assert_eq!(b.set_line_row_weekend(id, vec![0, 0, 0], vec![]), 0, "{}", b.issues());
     assert!(count(&tuesday_trips(&b)) > 0, "trains on a Tuesday");
     assert_eq!(count(&saturday_trips(&b)), 0, "no trains on a Saturday");
 }
@@ -411,7 +421,7 @@ fn weekend_only_and_weekday_only_lines_run_on_their_days() {
 fn weekend_counts_equal_to_the_weekdays_settle_nothing_more() {
     let (mut a, id) = line_api();
     let sat = saturday_trips(&a);
-    assert_eq!(a.set_line_weekend_counts(id, 2, 2, 2), 0, "{}", a.issues());
+    assert_eq!(a.set_line_row_weekend(id, vec![2, 2, 2], vec![]), 0, "{}", a.issues());
     assert!(!a.w.net.rest_solved);
     assert!(!a.w.svc.lattice(&a.w.net, id as usize).unwrap().rest_on);
     assert_eq!(saturday_trips(&a), sat);
@@ -426,7 +436,7 @@ fn weekend_counts_equal_to_the_weekdays_settle_nothing_more() {
 #[test]
 fn a_percent_for_every_line_is_one_edit() {
     let (mut a, id) = six_train_line();
-    assert_eq!(a.set_line_weekend_counts(id, 6, 2, 2), 0, "{}", a.issues());
+    assert_eq!(a.set_line_row_weekend(id, vec![6, 2, 2], vec![]), 0, "{}", a.issues());
     assert_eq!(a.set_weekend_share_all(50), 0, "{}", a.issues());
     assert_eq!(a.line_weekend(id), vec![50.0, 0.0, 1.0, 1.0, 1.0, 0.0, 0.0, 0.0]);
     assert!(a.step_is_service(false));
@@ -451,7 +461,7 @@ fn t3521_accounts_and_running_costs_per_kind_of_day() {
     };
     let (wk0, we0) = (deps(&a, WEEKDAYS), deps(&a, WEEKEND));
     assert_eq!(wk0, we0, "the same trains every day at 100%");
-    assert_eq!(a.set_line_weekend_counts(id, 6, 2, 2), 0, "{}", a.issues());
+    assert_eq!(a.set_line_row_weekend(id, vec![6, 2, 2], vec![]), 0, "{}", a.issues());
     assert_eq!(deps(&a, WEEKDAYS), wk0, "the weekday account's trains as they were");
     assert!(deps(&a, WEEKEND) > we0, "{} weekend departures with six trains, {we0} with two", deps(&a, WEEKEND));
 
@@ -479,7 +489,7 @@ fn a_periods_run_rate_has_the_trains_finishing_after_service_ends() {
         let (n, l, slots, rates) = (&a.w.net, id as usize, a.w.net.period_slot(), a.line_run_rates(id));
         let s = &a.w.svc.lines[l];
         let train = TrainType::Train.spec();
-        let trip = s.lap_m() / 1000.0 * (train.run_train_km + s.cars as f64 * train.run_car_km) * ECONOMY;
+        let trip = s.lap_m() / 1000.0 * (train.run_train_km + s.cars as f64 * train.run_car_km) * ECONOMY * (1.0 - s.saving());
         let half_run_h = (s.runs[0].prof[MEDIUM].duration + s.runs[1].prof[MEDIUM].duration) / 4.0 / 3600.0;
         assert!(half_run_h > 0.0);
         for (row, dry) in dry.into_iter().enumerate() {
@@ -495,7 +505,7 @@ fn a_periods_run_rate_has_the_trains_finishing_after_service_ends() {
     };
     let (mut a, id) = line_api();
     check(&a, id, [false, false]);
-    assert_eq!(a.set_line_weekend_counts(id, 2, 2, 0), 0, "{}", a.issues());
+    assert_eq!(a.set_line_row_weekend(id, vec![2, 2, 0], vec![]), 0, "{}", a.issues());
     check(&a, id, [false, true]);
     let (mut a, id) = line_api();
     assert_eq!(a.set_train_counts(id, 2, 2, 0), 0, "{}", a.issues());
@@ -515,6 +525,265 @@ fn long_line() -> (TrackApi, u32, [u32; 3]) {
     assert_eq!(a.set_stops(id, &stops), 0, "{}", a.issues());
     assert_eq!(a.construct_all(), 0, "{}", a.issues());
     (a, id, stops)
+}
+
+fn t8484_a_weekend_headway_set_by_hand_keeps_its_headway_when_the_line_grows() {
+    let (mut a, id, stops) = long_line();
+    assert_eq!(a.set_stops(id, &stops[..2]), 0, "{}", a.issues());
+    run_every(&mut a, id, vec![900; 3]);
+    assert_eq!(a.set_line_row_weekend(id, vec![1, 0, 0], vec![600, 0, 0]), 0, "{}", a.issues());
+    assert_eq!(a.set_line_row_weekend(id, vec![1, 1, 0], vec![]), 0, "{}", a.issues());
+    assert_eq!(first_row_tph(&a, id)[WEEKEND], 6.0);
+    assert_eq!(a.set_stops(id, &stops), 0, "{}", a.issues());
+    a.settle_owed();
+    assert_eq!(first_row_tph(&a, id)[WEEKEND], 6.0);
+    let trains = weekend_of(&a, id);
+    assert!(trains[0] > 1.0);
+    assert_eq!(trains[1..], [1.0, 0.0]);
+
+    let good = runs_and_boxes(&a, id);
+    let l = id as usize;
+    a.w.net.line_tph_rest[l][ROW_SLOT[0]] = (3600.0 / a.w.svc.lines[l].round_trip[ROW_SLOT[0]]) as f32;
+    for pass in 0..2 {
+        assert_eq!(a.w.stale_weekend_lines(), if pass == 0 { vec![id] } else { vec![] });
+        let bytes = a.save();
+        assert!(a.load(&bytes));
+        assert_eq!(runs_and_boxes(&a, id), good);
+    }
+
+    assert_eq!(a.set_line_row_trains(id, vec![2; 3]), 0, "{}", a.issues());
+    a.w.net.line_weekend[l].counts = Some([1, 1, 0]);
+    a.w.net.line_weekend[l].headways = [600; 3];
+    assert_eq!(weekend_of(&a, id), vec![1.0, 1.0, 0.0]);
+}
+
+fn t8484_matching_weekend_headways_keep_their_trains_on_switch_to_counts() {
+    let (mut a, id, stops) = long_line();
+    assert_eq!(a.set_stops(id, &stops[..2]), 0, "{}", a.issues());
+    run_every(&mut a, id, vec![600; 3]);
+    assert_eq!(a.set_line_row_weekend(id, vec![1; 3], vec![600; 3]), 0, "{}", a.issues());
+    assert_eq!(a.set_stops(id, &stops), 0, "{}", a.issues());
+    a.settle_owed();
+    let trains = a.line_row_trains(id);
+    assert!(trains[0] > 1);
+    let weekend: Vec<_> = trains.iter().map(|&n| n as f64).collect();
+    assert_eq!(weekend_of(&a, id), weekend);
+    let before = runs_and_boxes(&a, id);
+    assert_eq!(a.clear_auto_headway(id), 0, "{}", a.issues());
+    assert_eq!(a.line_row_trains(id), trains);
+    assert_eq!(weekend_of(&a, id), weekend);
+    assert_eq!(a.line_weekend(id)[5..], [0.0; 3]);
+    assert_eq!(a.undo(), 0);
+    assert_eq!(runs_and_boxes(&a, id), before);
+    assert_eq!(a.set_stops(id, &stops[..1]), 0, "{}", a.issues());
+    a.settle_owed();
+    assert_eq!(weekend_of(&a, id), weekend);
+    assert_eq!(a.clear_auto_headway(id), 0, "{}", a.issues());
+    assert_eq!(a.set_stops(id, &stops), 0, "{}", a.issues());
+    a.settle_owed();
+    assert_eq!(weekend_of(&a, id), weekend);
+}
+
+fn t8484_switching_back_to_headways_after_growing_on_counts_keeps_weekend_trains() {
+    let (mut a, id, stops) = long_line();
+    assert_eq!(a.set_stops(id, &stops[..2]), 0, "{}", a.issues());
+    run_every(&mut a, id, vec![900; 3]);
+    assert_eq!(a.set_line_row_weekend(id, vec![1; 3], vec![600; 3]), 0, "{}", a.issues());
+    assert_eq!(a.set_line_row_trains(id, a.line_row_trains(id)), 0, "{}", a.issues());
+    assert_eq!(a.set_stops(id, &stops), 0, "{}", a.issues());
+    a.settle_owed();
+    assert_eq!(weekend_of(&a, id), vec![1.0; 3]);
+    let trip = a.w.svc.lines[id as usize].round_trip[ROW_SLOT[0]];
+    assert_eq!(a.set_line_row_headways(id, vec![trip.ceil() as u32; 3]), 0, "{}", a.issues());
+    assert_eq!(weekend_of(&a, id), vec![1.0; 3]);
+}
+
+fn t8484_stopped_line_keeps_its_manual_weekend_headways_and_trains() {
+    let (mut a, id) = six_train_line();
+    let l = id as usize;
+    let stops = a.line_stops(id);
+    run_every(&mut a, id, vec![900; 3]);
+    let n = auto_trains(a.w.svc.lines[l].round_trip[ROW_SLOT[0]], 600);
+    assert!(n > 0);
+    assert_eq!(a.set_line_row_weekend(id, vec![n; 3], vec![600; 3]), 0, "{}", a.issues());
+    let schedule = |a: &TrackApi| (a.line_row_trains(id), a.line_row_headways(id), a.line_row_weekend(id));
+    let before = schedule(&a);
+    let stored = a.w.net.line_weekend[l];
+    for reload in [false, true] {
+        assert_eq!(a.set_stops(id, &stops[..1]), 0, "{}", a.issues());
+        a.settle_owed();
+        assert_eq!(a.w.svc.lines[l].round_trip[ROW_SLOT[0]], 0.0);
+        if reload {
+            let bytes = a.save();
+            assert!(a.load(&bytes));
+        }
+        assert_eq!(a.w.net.line_weekend[l], stored, "stored while stopped, reload {reload}");
+        assert_eq!(schedule(&a), before, "shown while stopped, reload {reload}");
+        assert_eq!(a.set_stops(id, &stops), 0, "{}", a.issues());
+        a.settle_owed();
+        assert!(a.w.svc.lines[l].running);
+        assert_eq!(schedule(&a), before, "repaired, reload {reload}");
+        assert_eq!(first_row_tph(&a, id)[WEEKEND], 6.0);
+    }
+}
+
+/// `long_line` every 300 s and a copy of it with 6 trains, both cut as the East terminal goes down to one track.
+fn cut_lines(owed: bool) -> (TrackApi, [u32; 2], [u32; 3]) {
+    let (mut a, x, stops) = long_line();
+    crate::track::tests::terminals_at_dead_ends(&mut a.w);
+    a.reset_kept();
+    run_every(&mut a, x, vec![300; 3]);
+    let b = second_line(&mut a, x);
+    assert_eq!(a.set_line_row_trains(b, vec![6; 3]), 0, "{}", a.issues());
+    assert_eq!((a.line_row_headways(x), a.line_row_trains(b)), (vec![300; 3], vec![6; 3]), "both fit");
+    a.set_answer_first(owed);
+    assert_eq!(a.set_station_tracks(stops[2], true), 0, "{}", a.issues());
+    (a, [x, b], stops)
+}
+
+/// The East terminal as it was before `cut_lines`.
+fn room_back(a: &mut TrackApi, stop: u32) {
+    assert_eq!(a.set_station_tracks(stop, false), 0, "{}", a.issues());
+    assert_eq!(a.set_station_upgrade(&[stop], crate::track::upgrades::TERMINAL, true), 0, "{}", a.issues());
+    a.settle_owed();
+}
+
+type RowsAndLost = [(Vec<u32>, Vec<u32>, Vec<u64>, Vec<i32>); 2];
+fn boxes_and_lost(a: &TrackApi, lines: [u32; 2]) -> RowsAndLost {
+    lines.map(|l| {
+        let (_, headways, trains, weekends) = runs_and_boxes(a, l);
+        (headways, trains, weekends, a.line_rows_lost(l))
+    })
+}
+
+/// Without a headway line's trains, which follow its round trip (shorter once a terminal is less busy).
+fn boxes_only(rows: &RowsAndLost) -> RowsAndLost {
+    rows.clone().map(|(headways, mut trains, mut weekends, lost)| {
+        if !headways.is_empty() {
+            trains.clear();
+            weekends.drain(2..5);
+        }
+        (headways, trains, weekends, lost)
+    })
+}
+
+fn t8484_a_cut_row_remembers_and_goes_back() {
+    for owed in [false, true] {
+        let (mut a, [x, b], stops) = cut_lines(owed);
+        if owed {
+            assert_eq!(a.undo(), 0);
+            a.settle_owed();
+            assert_eq!((a.line_row_headways(x), a.line_row_trains(b)), (vec![300; 3], vec![6; 3]));
+            assert!(a.line_rows_lost(x).is_empty() && a.line_rows_lost(b).is_empty(), "undone while still calculating");
+            assert_eq!(a.redo(), 0);
+        }
+        a.settle_owed();
+        assert!(a.line_row_headways(x)[0] > 300 && a.line_row_trains(b)[0] < 6);
+        assert_eq!(a.line_rows_lost(x), [-300, -300, -300, 0, 0, 0, 0]);
+        assert_eq!(a.line_rows_lost(b), [6, 6, 6, 0, 0, 0, 0]);
+        let full = boxes_and_lost(&a, [x, b]);
+        room_back(&mut a, stops[2]);
+        let cut = boxes_and_lost(&a, [x, b]);
+        assert_eq!(boxes_only(&cut), boxes_only(&full), "nothing goes up by itself");
+        assert_eq!(a.set_line_row_headways(x, vec![300; 3]), 0, "{}", a.issues());
+        assert_eq!(a.set_line_row_trains(b, vec![6; 3]), 0, "{}", a.issues());
+        let back = boxes_and_lost(&a, [x, b]);
+        assert_eq!((&back[0].0, &back[1].1), (&vec![300; 3], &vec![6; 3]));
+        assert!(back.iter().all(|l| l.3.is_empty()), "{back:?}");
+        for _ in 0..2 { assert_eq!(a.undo(), 0); }
+        assert_eq!(boxes_and_lost(&a, [x, b]), cut, "undone");
+        for _ in 0..2 { assert_eq!(a.redo(), 0); }
+        assert_eq!(boxes_and_lost(&a, [x, b]), back, "redone");
+    }
+}
+
+fn t8484_part_of_the_room() {
+    let (mut a, [x, b], _) = cut_lines(false);
+    let cut = a.line_row_headways(x)[0];
+    let lost = a.line_rows_lost(x);
+    assert_eq!(a.set_line_row_headways(x, vec![300; 3]), 0, "{}", a.issues());
+    assert_eq!((a.line_row_headways(x), a.line_rows_lost(x)), (vec![cut; 3], lost.clone()), "no room yet");
+    let fewer = a.line_row_trains(b)[0] - 1;
+    assert_eq!(a.set_line_row_trains(b, vec![fewer; 3]), 0, "{}", a.issues());
+    assert!(a.line_rows_lost(b).is_empty(), "another number typed");
+    assert_eq!(a.set_line_row_headways(x, vec![300; 3]), 0, "{}", a.issues());
+    let some = a.line_row_headways(x)[0];
+    assert!(some > 300 && some < cut, "{some} s, cut to {cut} s");
+    assert_eq!(a.line_rows_lost(x), lost, "part of the way");
+    assert_eq!(a.set_line_row_headways(x, vec![900, some, some]), 0, "{}", a.issues());
+    assert_eq!(a.line_rows_lost(x), [0, -300, -300, 0, 0, 0, 0], "another number typed in one row");
+    assert_eq!(a.set_line_row_headways(x, vec![60, some, some]), 0, "{}", a.issues());
+    assert!(a.line_row_headways(x)[0] > 60);
+    assert_eq!(a.line_rows_lost(x)[0], 0, "a number asked for and not reached was never the row's");
+    assert_eq!(a.clear_auto_headway(x), 0, "{}", a.issues());
+    assert!(a.line_rows_lost(x).is_empty(), "switched to train counts");
+}
+
+fn t8484_a_cut_weekend_gets_its_percent_back() {
+    let (mut a, x, stops) = long_line();
+    crate::track::tests::terminals_at_dead_ends(&mut a.w);
+    a.reset_kept();
+    run_every(&mut a, x, vec![360; 3]);
+    assert_eq!(a.set_line_weekend_share(x, 200), 0, "{}", a.issues());
+    let was = boxes_and_lost(&a, [x, x]);
+    assert_eq!(was[0].2[..2], [200f64, 0.0].map(f64::to_bits), "the weekends follow the percent");
+    assert_eq!(a.set_station_tracks(stops[2], true), 0, "{}", a.issues());
+    a.settle_owed();
+    let lost = [0, 0, 0, -180, -180, -180, 200];
+    let full = boxes_and_lost(&a, [x, x]);
+    assert_eq!((a.line_row_headways(x), a.line_row_weekend(x)[1]), (vec![360; 3], 1.0), "only the weekends are cut");
+    assert_eq!(a.line_rows_lost(x), lost);
+    assert_eq!(a.set_line_weekend_share(x, 200), 0, "{}", a.issues());
+    assert_eq!(boxes_and_lost(&a, [x, x]), full, "no room yet");
+    room_back(&mut a, stops[2]);
+    let cut = boxes_and_lost(&a, [x, x]);
+    assert_eq!(boxes_only(&cut), boxes_only(&full), "nothing goes up by itself");
+    assert_eq!(a.set_line_weekend_share(x, 200), 0, "{}", a.issues());
+    assert_eq!(boxes_and_lost(&a, [x, x]), was, "the percent again");
+    assert_eq!(a.undo(), 0);
+    assert_eq!(boxes_and_lost(&a, [x, x]), cut, "undone");
+    let (n, h) = (a.line_row_weekend(x)[2] as u32, a.line_row_weekend(x)[5] as u32);
+    assert_eq!(a.set_line_row_weekend(x, vec![n; 3], vec![900, h, h]), 0, "{}", a.issues());
+    assert_eq!(a.line_rows_lost(x), [0, 0, 0, 0, -180, -180, 0], "a weekend row typed by hand leaves the percent");
+}
+
+fn t8484_the_memory_through_save_copy_and_delete() {
+    for owed in [false, true] {
+        let (mut a, [x, b], _) = cut_lines(false);
+        let cut = boxes_and_lost(&a, [x, b]);
+        let mut saves = vec![];
+        for _ in 0..2 {
+            let bytes = a.save();
+            assert!(a.load(&bytes));
+            assert_eq!(boxes_and_lost(&a, [x, b]), cut, "loaded");
+            saves.push(bytes);
+        }
+        assert!(saves[0] == saves[1], "two loads leave the same save");
+        let empty = second_line(&mut a, x);
+        assert!(a.line_rows_lost(empty).is_empty(), "a copy has none of its source's");
+        a.set_answer_first(owed);
+        let c = a.new_line_id();
+        assert_eq!(a.copy_line(x, c, "C".into(), None, Some(vec![300; 3]), None), 0, "{}", a.issues());
+        a.settle_owed();
+        assert_ne!(a.line_row_headways(c), [300; 3]);
+        assert_eq!(a.line_rows_lost(c)[..3], [-300; 3], "a copy keeps the headway it asked for");
+        let before = boxes_and_lost(&a, [x, b]);
+        assert_eq!(a.remove_line(x), 0, "{}", a.issues());
+        assert!(a.line_rows_lost(x).is_empty());
+        if !owed { a.settle_owed(); }
+        assert_eq!(a.undo(), 0);
+        a.settle_owed();
+        assert_eq!(boxes_and_lost(&a, [x, b]), before, "deleted and undone, owed {owed}");
+
+        // a count line with headways left from before, running as many trains as it had on weekends and more on weekdays
+        let net = &mut a.w.net;
+        net.line_weekend[b as usize] = crate::track::net::Weekend { counts: Some([3; 3]), headways: [600; 3], ..Default::default() };
+        let three = crate::track::params::places([3; 3], [0; 2]);
+        net.put_lost(b, crate::track::net::LostRows { week: three, rest: three, ..Default::default() });
+        let bytes = a.save();
+        assert!(a.load(&bytes));
+        assert!(a.line_row_trains(b)[0] > 3 && a.line_rows_lost(b).is_empty(), "{:?}", a.line_rows_lost(b));
+    }
 }
 
 fn assert_cut_back(a: &TrackApi, id: u32, stops: [u32; 3], old: u32) {
@@ -633,7 +902,7 @@ fn t7517_blueprints_constructed_together_share_alike_in_either_order() {
         if mid_first { lines.reverse(); }
         let ids = lines.map(|s| {
             let l = a.new_line_id();
-            assert_eq!(a.set_line_with_trains(l, &s, 1, 1, 1, 30.0, 180.0, 0, 0, "P".into()), 0, "{}", a.issues());
+            assert_eq!(a.set_line_with_trains(l, &s, 1, 1, 1, 0, 0, "P".into()), 0, "{}", a.issues());
             run_every(&mut a, l, vec![240; 3]);
             l
         });
@@ -691,7 +960,7 @@ fn t7517_a_line_rerouted_onto_full_track_takes_nothing() {
     // `b` runs on the short stretch only, and the first line fills the rest
     run_every(&mut a, x, vec![600; 3]);
     let b = a.new_line_id();
-    assert_eq!(a.set_line_with_trains(b, &stops[..2], 1, 1, 1, 30.0, 180.0, 0, 0, "B".into()), 0, "{}", a.issues());
+    assert_eq!(a.set_line_with_trains(b, &stops[..2], 1, 1, 1, 0, 0, "B".into()), 0, "{}", a.issues());
     run_every(&mut a, x, vec![120; 3]);
     let was = (first_row_tph(&a, x), a.line_row_headways(x));
     assert!(first_row_tph(&a, b)[0] > 0.0);
@@ -705,7 +974,7 @@ fn t7517_a_line_rerouted_onto_full_track_takes_nothing() {
     let (mut a, x, stops) = long_line();
     assert_eq!(a.set_line_row_trains(x, vec![4; 3]), 0, "{}", a.issues());
     let [b, c] = [0; 2].map(|_| second_line(&mut a, x));
-    run_every(&mut a, b, vec![600; 3]);
+    run_every(&mut a, b, vec![720; 3]);
     assert_eq!(a.set_line_weekend_share(b, 80), 0, "{}", a.issues());
     assert_eq!(a.set_line_row_trains(c, vec![40; 3]), 0, "{}", a.issues());
     assert_eq!(a.set_line_weekend_share(c, 200), 0, "{}", a.issues());
@@ -756,6 +1025,9 @@ fn t7517_a_line_rerouted_onto_full_track_takes_nothing() {
     let other = a.line_platforms(x).chunks_exact(7).find(|r| r[0] as u32 == stops[2] && r[3] == 0.0).map(|r| [r[1] as u32, r[4] as u32]).expect("another platform at the end");
     assert_eq!(a.platform_stop(x, stops[2], other[0], other[1]), 0, "{}", a.issues());
     assert_eq!(pinned(&a), [other]);
+    // (T-8050: the end moves there, and each run still starts where the other one ends)
+    let ends = a.w.net.line_runs(x).each_ref().map(|run| run.iter().map(|s| s.node).collect::<Vec<_>>());
+    assert_eq!(ends, [[stops[0], stops[2]], [stops[2], stops[0]]]);
     click(&mut a, true);
     assert_eq!((a.line_stops(x), pinned(&a)), (stops.to_vec(), vec![other]));
     for _ in 0..3 { assert_eq!(a.undo(), 0); }
@@ -772,7 +1044,7 @@ fn t7517_a_line_rerouted_onto_full_track_takes_nothing() {
     // a waypoint just added and taken out again
     assert_eq!(a.add_line_via(x, long, 0, 0.5), 0, "{}", a.issues());
     a.settle_owed();
-    assert_eq!(a.drop_line_via(x, 0), 0, "{}", a.issues());
+    assert_eq!(a.take_place(x, via_at(&a, x, 0)), 0, "{}", a.issues());
     a.settle_owed();
     assert_eq!(whole(&a), was, "the waypoint out again");
 
@@ -1009,8 +1281,8 @@ fn t7517_one_weekend_train_too_many_comes_off_a_big_fleet() {
 fn t7517_joining_full_track_keeps_a_lines_trains() {
     let (mut a, x, _) = long_line();
     let edge = (0..a.w.net.edge_count() as u32).find(|&e| a.w.net.edge_ok(e) && a.w.net.edge_len[e as usize] > 10000.0).unwrap();
-    let (node, new_edge) = (a.w.net.alloc_node(), a.w.net.alloc_edge());
-    assert_eq!(a.run(Op::Split { edge, s: 8000.0, node, new_edge }), 0, "{}", a.issues());
+    let (_, new_edge, cut) = a.w.net.split_op(edge, 8000.0);
+    assert_eq!(a.run(cut), 0, "{}", a.issues());
     run_every(&mut a, x, vec![480; 3]);
     let b = second_line(&mut a, x);
     run_every(&mut a, b, vec![900; 3]);
@@ -1060,7 +1332,7 @@ fn t7203_copy_and_construct_on_full_track_keep_the_first_lines_trains() {
     let (rate, cars) = (first_row_tph(&a, x)[0], cars_needed(&a.w)[0]);
     let mid = station_midway(&mut a);
     let p = a.new_line_id();
-    assert_eq!(a.set_line_with_trains(p, &[stops[0], mid, stops[2]], count[0], count[1], count[2], 30.0, 180.0, 0, 0, "P".into()), 0, "{}", a.issues());
+    assert_eq!(a.set_line_with_trains(p, &[stops[0], mid, stops[2]], count[0], count[1], count[2], 0, 0, "P".into()), 0, "{}", a.issues());
     a.settle_owed();
     assert_eq!((a.line_row_trains(p), cars_needed(&a.w)[0]), (count.clone(), cars), "planned: no trains yet");
     assert_eq!(a.construct_all(), 0, "{}", a.issues());
@@ -1072,6 +1344,17 @@ fn t7203_copy_and_construct_on_full_track_keep_the_first_lines_trains() {
     let own = |l: u32| a.line_row_trains(l)[0] * a.w.svc.lines[l as usize].cars;
     assert_eq!(cars_needed(&a.w)[0], [x, p, d].map(own).iter().sum::<u32>(), "only trains that run are bought");
     assert!(first_row_tph(&a, p)[0] + first_row_tph(&a, d)[0] < 0.1 * rate, "the track is full");
+    assert_eq!(a.set_line_daily_mode(x, true), 0);
+    assert_eq!(a.set_stop_time(x, 0, 1, 240), 0);
+    let copy = a.new_line_id();
+    assert_eq!(a.copy_line(x, copy, "Copy".into(), None, None, None), 0);
+    a.settle_owed();
+    assert_eq!(a.w.net.line_runs(x)[0][1].stop_s, Some(240));
+    assert_eq!(a.w.net.line_runs(copy)[0][1].stop_s, None);
+    let mut pasted = crate::track::wasm::test_util::api_rich();
+    assert_eq!(pasted.paste(&a.save(), TrackApi::save_level()), 0);
+    assert!(pasted.rail_lines().any(|l| pasted.w.net.line_runs(l)[0].len() == 3));
+    assert!(pasted.rail_lines().all(|l| pasted.w.net.line_runs(l).iter().flatten().all(|s| s.stop_s.is_none())));
 }
 
 /// Two planned lines on track that turns one train every 4 minutes, each set to run every 4 minutes.
@@ -1085,7 +1368,7 @@ fn t7499_constructed_lines_buy_only_trains_that_fit() {
     let mid = station_midway(&mut a);
     let planned = ["P", "Q"].map(|name| {
         let l = a.new_line_id();
-        assert_eq!(a.set_line_with_trains(l, &[stops[0], mid, stops[2]], 1, 1, 1, 30.0, 180.0, 0, 0, name.into()), 0, "{}", a.issues());
+        assert_eq!(a.set_line_with_trains(l, &[stops[0], mid, stops[2]], 1, 1, 1, 0, 0, name.into()), 0, "{}", a.issues());
         run_every(&mut a, l, vec![240; 3]);
         l
     });
@@ -1136,7 +1419,7 @@ fn t6412_a_cut_back_line_lowers_its_count_in_the_edit() {
     assert!(a.load(&bytes));
     assert_eq!(a.line_row_trains(id), old);
     assert!(!a.can_undo());
-    assert_eq!(a.drop_stop(id, 2), 0, "{}", a.issues());
+    assert_eq!(a.take_stop(id, a.w.net.line_stops(id)[2]), 0, "{}", a.issues());
     a.settle_owed();
     assert_cut_back(&a, id, stops, old[0]);
     let new = a.line_row_trains(id);
@@ -1182,7 +1465,7 @@ fn t6412_a_five_row_line_is_lowered() {
     let midday = row_caps(&a, id)[1];
     assert_eq!(a.set_line_row_trains(id, vec![2, midday, 2, 2, 2]), 0, "{}", a.issues());
     assert_eq!(a.line_row_trains(id)[1], midday);
-    assert_eq!(a.drop_stop(id, 2), 0, "{}", a.issues());
+    assert_eq!(a.take_stop(id, a.w.net.line_stops(id)[2]), 0, "{}", a.issues());
     a.settle_owed();
     assert_cut_back(&a, id, stops, midday);
     let counts = a.line_row_trains(id);
@@ -1219,7 +1502,9 @@ fn load_lowers_two_lines_together_for_free_off_history() {
     assert!(a.load(&saved));
     assert!(!a.take_counts_lowered());
     assert_eq!([id, copy].map(|l| a.line_row_trains(l)), counts);
-    // T-7852: `saved` with the `LWT1` that builds of 2026-12-25 wrote last: each line's 20 trains to go back to
+    // T-7852, T-8484: `saved` with the `LWT1` that builds of 2026-12-25 wrote last: each line's 20 trains, kept as its old number
+    a.w.net.line_lost.clear();
+    let saved = a.save();
     let runs = [id, copy].map(|l| runs_and_boxes(&a, l));
     let net_len = saves::split_eras(&saved).0.len();
     let targets = [0u8, 1].map(|line| [vec![line, 0], vec![20; 5], vec![0; 10]].concat()).concat();
@@ -1228,7 +1513,8 @@ fn load_lowers_two_lines_together_for_free_off_history() {
     assert!(a.load(&waiting));
     assert!(!a.take_counts_lowered());
     assert_eq!([id, copy].map(|l| runs_and_boxes(&a, l)), runs);
-    assert!(!a.save().windows(4).any(|w| w == b"LWT1"));
+    assert!(a.save().windows(4).any(|w| w == b"LWT1"));
+    for l in [id, copy] { assert_eq!(a.line_rows_lost(l), [20, 20, 20, 0, 0, 0, 0]); }
 }
 
 /// T-4149: the weekend reads of many lines at once, the track limits worked out once, are each line's own reads, number

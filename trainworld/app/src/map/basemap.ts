@@ -27,6 +27,8 @@ import { busRoadFilter, fastRoadExpr, railRoadFilter } from "./busRoads";
 import { townGeometry } from "./townArea";
 import { demBytes, flattenDem, onRedraw } from "./demFlat";
 import { canvasReadsTrue } from "./canvasRead";
+import { travelLand } from "./travelColours";
+import { travelOpen } from "./travelState";
 import { regionalPicture, type Rgb } from "./satTiles";
 import { TILEJSON_PROTOCOL, openMapTiles, routedTileJson } from "./openMapTiles";
 
@@ -58,10 +60,10 @@ const ROADS: Record<string, keyof typeof ROAD_WEIGHT> = {
 };
 /** Roads of the smaller classes appear later than Positron has them. */
 const ROAD_MINZOOM: Record<string, number> = { highway_minor: 11, highway_path: 14 };
-/** Positron layers that only add clutter: road casings, the airfield casing, minor road names. */
+/** Building footprints account for most of the geometry in dense city tiles. */
 const HIDDEN = new Set([
   "highway_major_casing", "highway_motorway_casing", "highway_motorway_bridge_casing", "tunnel_motorway_casing",
-  "aeroway-runway-casing", "highway-name-path", "highway-name-minor",
+  "building", "aeroway-runway-casing", "highway-name-path", "highway-name-minor",
 ]);
 
 /** T-1270: the optional hillshade (Settings, Terrain), from the Terrain Tiles on AWS Open Data
@@ -118,7 +120,7 @@ function addSatProtocol() {
  * drawn map at its 0% look (T-3278). */
 const SAT_SOURCES: { id: string; tiles: string; maxzoom: number; bounds?: [number, number, number, number]; painted?: Rgb[]; attribution: string }[] = [
   { id: "sat-eox", tiles: "https://tiles.maps.eox.at/wmts/1.0.0/s2cloudless-2024_3857/default/g/{z}/{y}/{x}.jpg", maxzoom: 14,
-    attribution: 'Sentinel-2 cloudless by <a href="https://s2maps.eu" target="_blank">EOX IT Services GmbH</a> (Contains modified Copernicus Sentinel data 2024)' },
+    attribution: '<a href="https://cloudless.eox.at" target="_blank">EOxCloudless</a> by <a href="https://eox.at" target="_blank">EOX IT Services GmbH</a> (Contains modified Copernicus Sentinel data 2024)' },
   { id: "sat-gsi", tiles: "https://cyberjapandata.gsi.go.jp/xyz/seamlessphoto/{z}/{x}/{y}.jpg", maxzoom: 18, bounds: [122.5, 20.3, 154.5, 46.3],
     // land, the sea from shallow to deep, and black where there is no photo
     painted: [[254, 252, 255], [0, 37, 115], [7, 36, 104], [12, 32, 91], [14, 30, 82], [16, 29, 74], [16, 25, 64], [15, 24, 55], [16, 20, 47], [15, 17, 38], [15, 17, 32], [15, 15, 27], [8, 8, 10], [0, 0, 0]],
@@ -153,7 +155,7 @@ const PLACE_PADDING = 28;
 
 /** Positron's layers repainted in one theme's colours. A layer or key the light theme leaves out
  * keeps Positron's own paint there. */
-function paintFor(c: ShadeColours, dark: boolean): Paint {
+function paintFor(c: ShadeColours, dark: boolean, roadOpacity = 1): Paint {
   const { land, basemapMix: warm } = c;
   const air = mixHex(land, warm, dark ? 0.1 : 0.08);
   const p: Paint = {
@@ -163,7 +165,6 @@ function paintFor(c: ShadeColours, dark: boolean): Paint {
     water: { "fill-color": c.water },
     waterway: { "line-color": c.water },
     landuse_residential: { "fill-color": mixHex(land, warm, 0.03) },
-    building: { "fill-color": mixHex(land, warm, 0.04), "fill-outline-color": mixHex(land, warm, 0.08) },
     road_area_pier: { "fill-color": land },
     road_pier: { "line-color": land },
     "aeroway-taxiway": { "line-color": air },
@@ -177,7 +178,7 @@ function paintFor(c: ShadeColours, dark: boolean): Paint {
     ? { "hillshade-shadow-color": "#000000", "hillshade-accent-color": "#000000", "hillshade-highlight-color": mixHex(land, "#ffffff", 0.12), "hillshade-exaggeration": 0.45 }
     : { "hillshade-shadow-color": "#5e4c33", "hillshade-accent-color": "#5e4c33", "hillshade-highlight-color": "#ffffff", "hillshade-exaggeration": 0.35 };
   p[WATER_OVER_SHADE] = { "fill-color": c.water };
-  for (const [id, weight] of Object.entries(ROADS)) p[id] = { "line-color": c.road, "line-opacity": id === "tunnel_motorway_inner" ? 0.5 : 1, "line-width": ROAD_WEIGHT[weight] };
+  for (const [id, weight] of Object.entries(ROADS)) p[id] = { "line-color": c.road, "line-opacity": id === "tunnel_motorway_inner" ? roadOpacity / 2 : roadOpacity, "line-width": ROAD_WEIGHT[weight] };
   for (const id of ["boundary_2", "boundary_3", "boundary_disputed"]) p[id] = { "line-color": mixHex(land, warm, 0.25) };
   return p;
 }
@@ -185,7 +186,9 @@ function paintFor(c: ShadeColours, dark: boolean): Paint {
 /** Each restyled layer's paint values in either theme: the keys that differ, every plain colour the
  * contrast setting mutes (`mute`, T-1249), and every label opacity it fades (`fade`). */
 type Fade = "mute" | "fade" | null;
-let themed: { id: string; key: string; light: unknown; dark: unknown; how: Fade }[] = [];
+type ThemePaint = { id: string; key: string; light: unknown; dark: unknown; travel: unknown; how: Fade };
+let themed: ThemePaint[] = [];
+const travelGround = "#" + travelLand.toString(16);
 /** Water is never muted (Anita, T-1249). */
 const UNMUTED = new Set(["water", "waterway", "background", WATER_OVER_SHADE]);
 const HEX = /^#[0-9a-f]{6}$/i;
@@ -195,6 +198,10 @@ const HEX = /^#[0-9a-f]{6}$/i;
 const atContrast = (v: unknown, how: Fade, land: string, contrast: number) =>
   how === "fade" ? (typeof v === "number" ? v * contrast : v)
   : how === "mute" && contrast < 1 && typeof v === "string" && HEX.test(v) ? mixHex(v, land, 1 - contrast) : v;
+function themeValue(t: ThemePaint, look: Shade, contrast: number) {
+  const travel = travelOpen.peek();
+  return atContrast(travel ? t.travel ?? t[look] : t[look], t.how, travel ? travelGround : SHADES[look].land, contrast);
+}
 /** Basemap symbol layers (not ours), whose visibility the "map labels" setting controls. */
 let basemapSymbols: string[] = [];
 /** T-2586: each symbol layer's guarded Positron text-field, before the player's language is preferred. */
@@ -366,7 +373,7 @@ export function loadBasemap(map: maplibregl.Map) {
     setSatellite(map, satelliteWanted);
     setBasemapShade(map, ...shadeAs);
     setDayTint(map, tintAs);
-    setBasemapLabels(map, ...labelsAs);
+    setBasemapLabels(map, labelsOn);
     setBasemapLanguage(map, basemapLang);
     setHillshade(map, hillshadeOn);
     repaintRoadHints(map);
@@ -391,6 +398,9 @@ function restyle(style: maplibregl.StyleSpecification): maplibregl.StyleSpecific
   themed = [];
   missed = false;
   const light = paintFor(SHADES.light, false), dark = paintFor(SHADES.dark, true);
+  // Transparent gaps and pending cities must read like unreachable land under the raster.
+  const travel = paintFor({ ...SHADES.dark, land: travelGround, basemapMix: travelGround, park: travelGround,
+    water: "#002330", road: "#ffffff" }, true, 0.42);
   // T-1270: the hillshade over the land cover and under the roads, off unless Settings has Terrain on
   const at = style.layers.findIndex((l) => l.id === "waterway");
   const water = style.layers.find((l) => l.id === "water");
@@ -399,7 +409,7 @@ function restyle(style: maplibregl.StyleSpecification): maplibregl.StyleSpecific
     const visibility = display.peek().hillshade ? "visible" : "none";
     style.layers.splice(at, 0,
       { id: HILLSHADE, type: "hillshade", source: DEM, layout: { visibility: demReadable() ? visibility : "none" }, paint: {} },
-      { ...(JSON.parse(JSON.stringify(water)) as typeof water), id: WATER_OVER_SHADE, layout: { visibility } } as maplibregl.LayerSpecification);
+      { ...(JSON.parse(JSON.stringify(water)) as typeof water), id: WATER_OVER_SHADE, layout: { visibility: showWater(display.peek().hillshade) ? "visible" : "none" } } as maplibregl.LayerSpecification);
   }
   for (const layer of style.layers) {
     const paint = ((layer as any).paint ??= {});
@@ -411,6 +421,7 @@ function restyle(style: maplibregl.StyleSpecification): maplibregl.StyleSpecific
     }
     if (layer.id in ROAD_MINZOOM) layer.minzoom = ROAD_MINZOOM[layer.id];
     const L = { ...light[layer.id] }, D = { ...dark[layer.id] };
+    const T = { ...travel[layer.id] };
     if (layer.type === "symbol") {
       basemapSymbols.push(layer.id);
       // T-978: the black dot beside a place name reads as a gameplay dot; the name stays, centred on the place
@@ -427,6 +438,9 @@ function restyle(style: maplibregl.StyleSpecification): maplibregl.StyleSpecific
         layout["text-field"] = localizeTextField(base, basemapLang);
         // T-1692: plain one-colour text, no halo (a halo in the land colour shows as an outline over shade)
         paint["text-halo-width"] = 0;
+        T["text-color"] = "#ffffff";
+        T["text-halo-width"] = 1.3;
+        T["text-halo-color"] = travelGround;
         L["text-color"] = placeNameInk("light");
         D["text-color"] = placeNameInk("dark");
         // T-1692: fewer labels at once, by a wider collision box
@@ -435,14 +449,15 @@ function restyle(style: maplibregl.StyleSpecification): maplibregl.StyleSpecific
       if (layer.id in LABEL_MINZOOM) layer.minzoom = LABEL_MINZOOM[layer.id];
       for (const k of ["text-opacity", "icon-opacity"]) if (paint[k] === undefined) paint[k] = 1;
     }
-    const s = shade.peek(), land = SHADES[s].land, contrast = display.peek().basemapContrast;
-    for (const key of new Set([...Object.keys(L), ...Object.keys(D), ...Object.keys(paint)])) {
+    const s = shade.peek(), contrast = display.peek().basemapContrast;
+    for (const key of new Set([...Object.keys(L), ...Object.keys(D), ...Object.keys(T), ...Object.keys(paint)])) {
       const l = key in L ? L[key] : paint[key], d = key in D ? D[key] : paint[key];
       const how: Fade = layer.type === "symbol" ? (key.endsWith("opacity") ? "fade" : null)
         : !UNMUTED.has(layer.id) && key.endsWith("color") ? "mute" : null;
-      if (l !== d || how) themed.push({ id: layer.id, key, light: l, dark: d, how });
-      const v = s === "dark" ? d : l;
-      if (v !== undefined) paint[key] = atContrast(v, how, land, contrast);
+      const entry = { id: layer.id, key, light: l, dark: d, travel: T[key], how };
+      if (l !== d || how || key in T) themed.push(entry);
+      const v = themeValue(entry, s, contrast);
+      if (v !== undefined) paint[key] = v;
     }
   }
   addSatellite(style);
@@ -518,7 +533,11 @@ function orderSatellite(map: maplibregl.Map, on: boolean) {
 
 /** Whether a basemap layer is drawn: the terrain setting takes the shading away. */
 function layerVisible(id: string) {
-  return id === HILLSHADE ? hillshadeOn && demReadable() : id === WATER_OVER_SHADE ? hillshadeOn : true;
+  return id === HILLSHADE ? hillshadeOn && demReadable() : id === WATER_OVER_SHADE ? showWater(hillshadeOn) : true;
+}
+
+function showWater(shade: boolean) {
+  return shade || travelOpen.peek();
 }
 
 /** The imagery's opacity is the Base map slider (0-1) over the drawn map at its 0% look, so 0% is Map mode's own
@@ -583,8 +602,7 @@ export function setBasemapShade(map: maplibregl.Map, s: Shade, contrast: number)
   if (satOn && map.getLayer("background")) map.setPaintProperty("background", "background-color", land);
   for (const t of themed) {
     if (!map.getLayer(t.id)) continue;
-    const v = look === "dark" ? t.dark : t.light;
-    map.setPaintProperty(t.id, t.key as any, atContrast(v, t.how, land, satOn && t.how !== "fade" ? 0 : contrast));
+    map.setPaintProperty(t.id, t.key as any, themeValue(t, look, satOn && t.how !== "fade" ? 0 : contrast));
   }
   if (satOn) paintSatellite(map);
   // T-3913: the town covered in the land as now painted
@@ -744,40 +762,9 @@ function hintPaint(kind: RoadHint, dark: 0 | 1): { colour: unknown; opacity: unk
   const mul = byFast(BUS_FAST_WIDTH, 1);
   return { colour: byFast(BUS_FAST_COLOUR[dark], h.colour[dark]), opacity: byFast(BUS_FAST_OPACITY[dark], h.opacity[dark]), width: hintWidth(h.width, mul), mul };
 }
-/** T-3913: the bus hint tints the ground by where a bus is in town for BRT (`townArea.ts`), under the streets: `town`
- * tints the town, `country` what is out of town (drawn over the whole world, then the town covered in the land's own
- * colour), each light and dark. `?town=<letter>` picks one and keeps it in this browser. Streets keep their colours:
- * splitting the street layer by `within` miscoloured whole tiles (notes/T-3913.md). */
-interface Tint { colour: [string, string]; opacity: [number, number] }
-const TOWN_GREEN: Tint = { colour: ["#22a43c", "#5fd070"], opacity: [0.044, 0.034] };
-const TOWN_TEAL: Tint = { colour: ["#1a9e94", "#3fd0c4"], opacity: [0.14, 0.12] };
-const TOWN_VIOLET: Tint = { colour: ["#7a4fc0", "#a98cf0"], opacity: [0.14, 0.12] };
-const COUNTRY_KHAKI: Tint = { colour: ["#9a8a3a", "#c8b468"], opacity: [0.2, 0.14] };
-const COUNTRY_ROSE: Tint = { colour: ["#c8505e", "#e88090"], opacity: [0.16, 0.12] };
-// a: green town (landed); b: violet town; c: rose out of town; now: the first teal town; khaki: out of town khaki
-const TOWN_LOOKS: Record<string, { town?: Tint; country?: Tint }> = {
-  none: {},
-  a: { town: TOWN_GREEN },
-  b: { town: TOWN_VIOLET },
-  c: { country: COUNTRY_ROSE },
-  now: { town: TOWN_TEAL },
-  khaki: { country: COUNTRY_KHAKI },
-};
-const TOWN_LOOK_DEFAULT = "a";
-const townLook = (() => {
-  let k = TOWN_LOOK_DEFAULT;
-  try {
-    const asked = new URLSearchParams(location.search).get("town");
-    if (asked && asked in TOWN_LOOKS) localStorage.setItem("twTownLook", asked);
-    const kept = localStorage.getItem("twTownLook");
-    if (kept && kept in TOWN_LOOKS) k = kept;
-  } catch {
-    // no storage: the default
-  }
-  return TOWN_LOOKS[k];
-})();
-const TOWN_SOURCE = "bus_town", WORLD_SOURCE = "bus_world";
-const TOWN_FILL = "bus_town_fill", COUNTRY_FILL = "bus_country_fill", TOWN_MASK = "bus_town_mask";
+// Keep the tint under the roads. Splitting the road layer by `within` miscoloured whole tiles.
+const TOWN_GREEN = { colour: ["#22a43c", "#5fd070"], opacity: [0.044, 0.034] };
+const TOWN_SOURCE = "bus_town", TOWN_FILL = "bus_town_fill";
 let townTimer: ReturnType<typeof setTimeout> | undefined;
 /** T-3913: the town's polygons changed: drawn again a moment later, once a burst of packs is in */
 export function townChanged(map: maplibregl.Map) {
@@ -786,39 +773,28 @@ export function townChanged(map: maplibregl.Map) {
     if (hintOn.bus) setTownFill(map, true);
   }, 300);
 }
-/** T-3913: the ground's tints under the bus hint, in the look's layers */
 function setTownFill(map: maplibregl.Map, on: boolean) {
-  const geometry = on ? townGeometry() : null;
-  const look = townLook;
-  const ids = [TOWN_FILL, COUNTRY_FILL, TOWN_MASK];
   if (!styleUp(map)) return;
-  if (!on || !(look.town || look.country)) {
-    for (const id of ids) if (map.getLayer(id)) map.removeLayer(id);
-    for (const id of [TOWN_SOURCE, WORLD_SOURCE]) if (map.getSource(id)) map.removeSource(id);
+  if (!on) {
+    if (map.getLayer(TOWN_FILL)) map.removeLayer(TOWN_FILL);
+    if (map.getSource(TOWN_SOURCE)) map.removeSource(TOWN_SOURCE);
     return;
   }
+  const geometry = townGeometry();
   const dark = shadeAs[0] === "dark" ? 1 : 0;
   // out of town where no pack's street speeds are in, as in the sim
   const data = { type: "FeatureCollection" as const, features: geometry ? [{ type: "Feature" as const, properties: {}, geometry }] : [] };
   const src = map.getSource(TOWN_SOURCE) as maplibregl.GeoJSONSource | undefined;
   if (src) src.setData(data);
   else map.addSource(TOWN_SOURCE, { type: "geojson", data, tolerance: 0 });
-  const put = (id: string, source: string, colour: string, opacity: number, before: string | undefined) => {
-    if (map.getLayer(id)) {
-      map.setPaintProperty(id, "fill-color", colour);
-      map.setPaintProperty(id, "fill-opacity", opacity);
-    } else map.addLayer({ id, type: "fill", source, minzoom: ROAD_HINTS.bus.minzoom, paint: { "fill-color": colour, "fill-opacity": opacity, "fill-antialias": false } }, before);
-  };
-  const layers = map.getStyle().layers;
-  // the town's tint under the water and the roads: the ground of the town only
-  if (look.town) put(TOWN_FILL, TOWN_SOURCE, look.town.colour[dark], look.town.opacity[dark], map.getLayer("water") ? "water" : layers.find((l) => l.type === "line")?.id);
-  if (look.country) {
-    if (!map.getSource(WORLD_SOURCE)) map.addSource(WORLD_SOURCE, { type: "geojson", data: { type: "Polygon", coordinates: [[[-180, -85], [180, -85], [180, 85], [-180, 85], [-180, -85]]] } }); // i18n-ignore: diagnostics, not shown to players
-    // right over the land, under imagery, parks and everything else
-    const above = layers.slice(layers.findIndex((l) => l.type === "background") + 1).find((l) => !ids.includes(l.id))?.id;
-    const land = map.getLayer("background") ? (map.getPaintProperty("background", "background-color") as string) : SHADES[shadeAs[0]].land;
-    put(COUNTRY_FILL, WORLD_SOURCE, look.country.colour[dark], look.country.opacity[dark], above);
-    put(TOWN_MASK, TOWN_SOURCE, land, 1, above);
+  const colour = TOWN_GREEN.colour[dark], opacity = TOWN_GREEN.opacity[dark];
+  if (map.getLayer(TOWN_FILL)) {
+    map.setPaintProperty(TOWN_FILL, "fill-color", colour);
+    map.setPaintProperty(TOWN_FILL, "fill-opacity", opacity);
+  } else {
+    const before = map.getLayer("water") ? "water" : map.getStyle().layers.find((l) => l.type === "line")?.id;
+    map.addLayer({ id: TOWN_FILL, type: "fill", source: TOWN_SOURCE, minzoom: ROAD_HINTS.bus.minzoom,
+      paint: { "fill-color": colour, "fill-opacity": opacity, "fill-antialias": false } }, before);
   }
 }
 function setRoadHint(map: maplibregl.Map, kind: RoadHint, on: boolean) {
@@ -885,13 +861,12 @@ function setBusOnewayArrows(map: maplibregl.Map, dark: boolean, before: string |
   }, before);
 }
 
-/** `noCities`: the names of cities, towns and villages hidden whatever `on` says (the start menu's map, T-974). */
-export function setBasemapLabels(map: maplibregl.Map, on: boolean, noCities = false) {
-  labelsAs = [on, noCities];
+export function setBasemapLabels(map: maplibregl.Map, on: boolean) {
+  labelsOn = on;
   if (!styleUp(map)) return void (missed = true);
-  for (const id of basemapSymbols) if (map.getLayer(id)) map.setLayoutProperty(id, "visibility", on && !(noCities && CITY_LABELS.has(id)) ? "visible" : "none");
+  for (const id of basemapSymbols) if (map.getLayer(id)) map.setLayoutProperty(id, "visibility", on ? "visible" : "none");
 }
-let labelsAs: [boolean, boolean] = [true, false];
+let labelsOn = true;
 
 /** T-2586: switches basemap labels to the player's language where OpenMapTiles carries it, without reloading tiles. */
 export function setBasemapLanguage(map: maplibregl.Map, lang: Lang) {
@@ -900,4 +875,3 @@ export function setBasemapLanguage(map: maplibregl.Map, lang: Lang) {
   for (const { id, base } of basemapTextFields)
     if (map.getLayer(id)) map.setLayoutProperty(id, "text-field", localizeTextField(base, lang) as maplibregl.DataDrivenPropertyValueSpecification<string>);
 }
-

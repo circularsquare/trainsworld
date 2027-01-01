@@ -3,9 +3,10 @@
 
 import type { TrackApi } from "../wasm/track/sim";
 import type { LineStatus } from "../game/types";
-import { backPathOf } from "../map/runRows";
-import type { ClockLine, PatchLine } from "./protocol";
+import { backPathOf, withWayBack } from "../map/runRows";
+import type { ClockEdge, ClockLine, DrawnLineRow, PatchLine } from "./protocol";
 import { LINE_COL, LINE_INFO_STRIDE } from "./infoRows";
+import { LINE_BLUEPRINT } from "./railPolylines";
 
 const ALL = 0xffffffff;
 
@@ -15,6 +16,21 @@ export function lineStatus(l: ClockLine): LineStatus {
   if (l.inactive) return "inactive";
   if (l.broken) return "broken";
   return l.ok || l.stops.length < 2 ? "planned" : "owed";
+}
+
+/** Whether the map draws the line: one with a service, or a rail line whose route is known while its trains are owed. */
+export const drawnLine = (l: ClockLine) => l.ok || (!l.bus && l.path.length > 0 && lineStatus(l) === "owed");
+
+/** Whether a line can run on its route as it stands, for one whose trains are owed: every piece of it, way back included,
+ * is built (`pieces` by id), every station it stops at (`stops`, whether each is) and every track `rows` draw it on.
+ * Before its rows are known, a piece with any planned track counts as unbuilt: the line may be on that one. */
+export function routeBuilt(pieces: Iterable<number>, pieceOf: (id: number) => Pick<ClockEdge, "built" | "plannedSlots"> | undefined, stops: readonly (boolean | undefined)[], rows?: readonly Pick<DrawnLineRow, "flags">[]): boolean {
+  if (!stops.every(Boolean)) return false;
+  for (const id of pieces) {
+    const e = pieceOf(id);
+    if (!e?.built || (!rows && e.plannedSlots?.length)) return false;
+  }
+  return !rows?.some((q) => q.flags & LINE_BLUEPRINT);
 }
 
 /** Returned by `movedPaths` when owed services must settle before patching a mended, partly-built, or return-run line. */
@@ -34,8 +50,8 @@ export interface MovedLines {
  * state (`patchedLines`). */
 export function movedPaths(api: TrackApi, postedLines: ReadonlyMap<number, ClockLine>, patchedLines?: ReadonlySet<number>, newRow?: (li: Float64Array, i: number) => ClockLine): MovedLines | string {
   // While answered edits owe their services, what those say of a line (ok and running,
-  // its return run's stops) is from before the edits, except a broken line, which reads as not running at once;
-  // what the track says (its path, stops and broken flag) is now. A line only the train work moved waits for the state.
+  // its return run's stops) is from before the edits. Broken lines and non-bus lines with fewer than two stops
+  // read as stopped at once. The path, stops and broken flag are current. A line only the train work moved waits for the state.
   const owed = api.owes(), noted = owed ? api.peek_edited_lines() : api.peek_noted_lines();
   if (noted[0] === ALL) return "every line noted";
   if (!noted.length) return { lines: [], goneLines: [], newLines: [] };
@@ -99,8 +115,7 @@ export function applyLinePatch(baseLines: ClockLine[], patchLines: PatchLine[] =
     const q = paths.get(l.id);
     if (!q) { out.push(l); continue; }
     if (q.broken) { out.push({ ...l, broken: true, ok: false, running: false, inactive: undefined, path: q.path, runRows: undefined }); continue; }
-    const back = (q.back ?? []).flatMap((p) => [p >> 1, 0, 0, 1, p & 1, 0, -1]);
-    const runRows = l.runRows ? { ...l.runRows, back, alt: l.runRows.alt.filter((w) => w.run !== 1), walks: l.runRows.walks.filter((w) => w.run !== 1) } : back.length ? { mirror: false, runsOn: [false, false] as [boolean, boolean], spreads: [false, false] as [boolean, boolean], own: [], back, throat: [0, 0] as [number, number], alt: [], walks: [] } : undefined;
+    const runRows = withWayBack(l.runRows, q.back ?? []);
     out.push({ ...l, path: q.path, ...(runRows ? { runRows } : {}), ok: q.ok ?? l.ok, running: q.running ?? l.running });
   }
   out.push(...newLines);

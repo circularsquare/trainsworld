@@ -1,7 +1,7 @@
 //! T-4720, T-4759: the trip explorer's and a selection's far-end longer trips between places from `NEAR_KM` apart are
 //! their corridor's.
 
-use super::tests::{have_packs, real_world, solve_all};
+use super::tests::{fixture_world, solve_all};
 use super::*;
 
 /// Duluth and Wausau, 312 km apart (a player's pair, Discord 11-28): nearly all their 6.6 million zone pairs are under
@@ -9,13 +9,9 @@ use super::*;
 /// weekday, both ways, within 1%.
 #[test]
 fn far_explorer_and_bubble_trips_are_the_corridors() {
-    let root = concat!(env!("CARGO_MANIFEST_DIR"), "/..");
-    if !have_packs(root, &["suo", "mtn"]) {
-        return;
-    }
-    let mut a = IntercityApi::new(&real_world(root, Some(&["suo", "mtn"]))).unwrap();
+    let mut a = IntercityApi::new(&fixture_world(&["suo", "mtn"])).unwrap();
     a.set_chunk(MARKET_CHUNK);
-    a.set_network_ll(&[], &[], &[], &[], &[], &[]).unwrap();
+    a.set_network_ll(&[], &[], &[], &[], &[], &[], NetIn::default()).unwrap();
     solve_all(&mut a);
     let (p, q) = (a.m.zones[0].place, a.m.zones.last().unwrap().place);
     assert!(p != q && !a.m.pr(p, q).near);
@@ -37,9 +33,10 @@ fn far_explorer_and_bubble_trips_are_the_corridors() {
         share.push(1f32);
     }
     let t0 = std::time::Instant::now();
-    let sel = a.selection(p as u32, &xy, &share, &[], WEEKDAY as u32, a.solved_mask(), true);
+    let sel = a.selection_all(p as u32, &xy, &share, &[], WEEKDAY as u32, a.solved_mask());
     let v = sel.dense(&a.m);
     // (in legs, as the app shows them)
+    let corridor = corridor * crate::demand::days::day_rate(WEEKDAY, LONGER) as f64;
     let bubble = selection::LEGS_OF_LONG * (v[1 + 8 * q] + v[1 + 8 * q + 4]);
     eprintln!("bubble {bubble:.1} ({} squares) in {} ms", share.len(), t0.elapsed().as_millis());
     assert!((bubble - corridor).abs() < 0.01 * corridor, "bubble {bubble} against the corridor's {corridor}");

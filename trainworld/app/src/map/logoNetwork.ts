@@ -11,12 +11,18 @@
 
 import { LINE_PALETTE, rgb } from "../game/palette";
 import { makeAnchor, pxPerUnitAt, unitPerPxAt } from "./geo";
-import type { NetworkBuffers, Strokes } from "./networkTypes";
-import { PLATFORM_HALF_M, platformPoints, platformShape } from "./stationGeometry";
+import { CAR_M } from "../game/boarding";
+import { LineKind } from "../workers/lineKind";
+import { setVehicle, VEHICLE_SIZE, type NetworkBuffers, type Strokes } from "./networkTypes";
+import { ST_SHARED, PLATFORM_HALF_M, platformPoints, platformShape } from "./stationGeometry";
+import { newLineTable } from "./trainEval";
 import { packMeta, profileOf } from "./profiles";
 
 /** The zoom the logo is drawn at: boxes as the game draws them close in. */
 export const LOGO_ZOOM = 15;
+export const LOGO_START = 300;
+/** Three quarters of the available width, up to 1.05 times the design size before shrinking. */
+export const logoWidth = (w: number) => `clamp(90px, 75vw - 24px, ${w * 1.05 * 0.75}px)`;
 /** Metres a design px spans at LOGO_ZOOM (on the equator a local unit is a metre). */
 const M = unitPerPxAt(LOGO_ZOOM);
 const ANCHOR = makeAnchor(0, 0, -1);
@@ -234,7 +240,7 @@ export function logoNetwork(): LogoNetwork {
   const toLocal = (p: P): P => [(p[0] - x0 + MARGIN) * M, (y1 - p[1] + MARGIN) * M];
 
   const seg: number[] = [], colour: number[] = [], dist: number[] = [], samples: number[] = [];
-  const lineTable: number[] = [], lineColours: number[] = [], lineCars: number[] = [], lineIds: string[] = [];
+  const lineTable = newLineTable(strokes.length), lineColours: number[] = [], vehicles = new Float32Array(strokes.length * VEHICLE_SIZE), lineIds: string[] = [];
   const phases: number[] = [], meta: Parameters<typeof packMeta>[1][number][] = [], trips: number[] = [], ends: number[] = [];
   const stations: number[] = [], axis: number[] = [], shape: number[] = [], stLine: number[] = [], stIds: string[] = [];
   const STEP = 2;
@@ -252,7 +258,7 @@ export function logoNetwork(): LogoNetwork {
     };
     const sh = platformShape((only ? [way(only)] : [way(1), way(-1)]).filter((p) => p.length >= 6), 0, PLATFORM_M / 2 - M * BOX_END_TRIM_PX);
     const at = path.at(d);
-    stations.push(at[0], at[1], 4);
+    stations.push(at[0], at[1], 0);
     axis.push(sh.ax, sh.ay);
     shape.push(sh.mx, sh.my, sh.phi, PLATFORM_HALF_M);
     stLine.push(...Array.from(platformPoints(sh)));
@@ -270,9 +276,9 @@ export function logoNetwork(): LogoNetwork {
     // run 0's samples every STEP m
     const first = samples.length / 2, count = Math.ceil(len / STEP) + 1;
     for (let k = 0; k < count; k++) samples.push(...path.at(Math.min(len, k * STEP)));
-    lineTable.push(first, count, len, STEP);
+    lineTable.set([first, count, len, STEP], li * 4);
     lineColours.push(...rgb(LINE_PALETTE[s.colour]), 255);
-    lineCars.push(1);
+    setVehicle(vehicles, li, CAR_M, 1, 1, LineKind.Train);
     lineIds.push(String(li));
     const stops = s.stops.map((x) => ({ arrive: x.arrive * M, leave: x.leave * M, rev: x.rev }));
     // a bare stroke (the dots, the t's bar) has no stations and no train
@@ -305,7 +311,7 @@ export function logoNetwork(): LogoNetwork {
   const S = stations;
   for (let i = 0; i < S.length / 3; i++)
     for (let j = 0; j < S.length / 3; j++)
-      if (i !== j && Math.hypot(S[i * 3] - S[j * 3], S[i * 3 + 1] - S[j * 3 + 1]) < PLATFORM_M) S[i * 3 + 2] = Math.round(S[i * 3 + 2]) | 1;
+      if (i !== j && Math.hypot(S[i * 3] - S[j * 3], S[i * 3 + 1] - S[j * 3 + 1]) < PLATFORM_M) S[i * 3 + 2] = Math.round(S[i * 3 + 2]) | ST_SHARED;
 
   const nSeg = colour.length;
   const empty: Strokes = { seg: new Float32Array(0), colour: new Uint32Array(0), edge: new Uint32Array(0), level: new Float32Array(0), flags: new Float32Array(0), dist: new Float32Array(0), count: 0 };
@@ -317,7 +323,7 @@ export function logoNetwork(): LogoNetwork {
     stationLine: new Float32Array(stLine), stationIds: stIds, stationCount, stationLength: new Float32Array(stationCount).fill(PLATFORM_M),
     junctions: new Float32Array(0), junctionIds: [],
     phases: new Float32Array(phases), meta: packMeta(strokes.length, meta), samples: new Float32Array(samples),
-    lineTable: new Float32Array(lineTable), lineCars: new Float32Array(lineCars), edgePts: new Map(), anchor: ANCHOR,
+    lineTable, vehicles, edgePts: new Map(), anchor: ANCHOR,
     trips: new Float32Array(trips), ends: new Float32Array(ends),
     w, h, mx: ANCHOR.merc[0] + (w / 2) * M / 40075016.686, my: ANCHOR.merc[1] + (h / 2) * M / 40075016.686, period: 3600,
   };

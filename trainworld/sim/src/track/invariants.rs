@@ -6,22 +6,41 @@
 //!   and no rail line's stored path names a gone track.
 //! - I2: every stored stop is where the train stands: a path entry arrives at its node, side and place, in stop order.
 //! - I3: sampled placed rails stay within 1 cm, allowing a station's own edit, a direct neighbour's closing curve
-//!   in that edit and the end ramps where those pushes changed.
+//!   in that edit and the end ramps where those pushes changed. A piece the edit gives no new heights keeps its
+//!   levels, and on its ramps its rails' height (5 cm).
 //! - I4: preview equals edit: an edit after its own preview on the same world is refused or not alike, with the same
 //!   issue kinds.
+//! - I6: a joint's stored track pairs meet on the track, and rails that meet are joined.
+//! - I7: a piece's ramps are in order, inside it, and end at its b node's level (`heights::broken`).
+//! - I8: on a piece a station pushes tracks of, each rail runs straight on to the piece's ends, and past a push that stops
+//!   inside it with no curve (`push_end_breaks`).
 //!
-//! I0, I3 and I4 are noted as they happen (`take_noted`); I1 and I2 are checked a line at a time (`line_breaks`).
+//! I0, I3, I4, I6, I7 and I8 are noted as they happen (`take_noted`); I1 and I2 are checked a line at a time
+//! (`line_breaks`). I8 also reads every pushed piece once when a game opens, and lets
+//! old platforms that fill their piece through there.
 
 use std::cell::{Cell, RefCell};
 use std::collections::{BTreeMap, BTreeSet};
 use std::hash::{Hash, Hasher};
 
-use super::net::{path_edge, split_parts, Issue, Network, PathEntry, PlatformAt, Push, Spreads, StationData, StationEdit};
-use super::runs::{exact_closed, run_ins, RunStop, Runs, EXACT_ONLY};
+use super::ends::LEAD_M;
+use super::geom::{self, Lv};
+use super::heights;
+use super::net::{add_part, path_edge, split_parts, Issue, Network, PathEntry, PlatformAt, Push, Spreads, StationData, StationEdit};
+use super::runs::{exact_closed, RunStop, Runs, EXACT_ONLY};
 use super::world::{Op, TrackRemap};
 
 /// I3: how far, ground m, a kept rail point may lie from every rail after an edit.
 pub const RAIL_KEPT_M: f64 = 0.01;
+/// I3: how far, m of height, a kept rail may move at a place: 5 cm. Not metres along the piece: a cut measures a
+/// curve's parts a little differently, so a ramp slides by more than anyone can see in its height.
+pub const HEIGHT_KEPT_M: f64 = 0.05;
+/// I8: how far inside a piece's end its rails are read, past the drift a push's stored end is allowed (`reaches_end`), m.
+const END_INSIDE_M: f64 = 0.1;
+/// I8: how far a rail may shift between there and the end, or over the place a push stops, ground m.
+const END_JUMP_M: f64 = 0.5;
+/// I8: how near its own station's platform end a push stops there, m.
+const PLATFORM_END_M: f64 = 0.1;
 /// I3: points per track of each piece sampled before an edit.
 const SAMPLES: usize = 5;
 /// What is held of the noted breaks before the page takes them; more are counted, not kept.
@@ -29,7 +48,7 @@ const NOTED_MAX: usize = 32;
 /// No line or node.
 pub const NONE: u32 = u32::MAX;
 
-/// One broken invariant: its id (`I0`-`I4`), the line and node it is at (`NONE` where it has none), and what broke.
+/// One broken invariant: its id (`I0`-`I8`), the line and node it is at (`NONE` where it has none), and what broke.
 #[derive(Clone, Debug, PartialEq)]
 pub struct Break {
     pub inv: &'static str,
@@ -87,7 +106,12 @@ pub fn note_dead(d: u32) {
     }
 }
 
-/// The I0, I3 and I4 breaks noted since the last call, and how many more were not kept.
+/// I8 on the pieces an edit may have moved the rails of (`Derived::rails`).
+pub(crate) fn note_push_ends(net: &Network, rails: &[u32]) {
+    net.push_end_breaks(rails.iter().copied(), false).into_iter().chain(net.push_join_breaks(rails)).for_each(note);
+}
+
+/// The breaks noted since the last call, and how many more were not kept.
 pub fn take_noted() -> (Vec<Break>, u32) {
     (NOTED.with(|n| std::mem::take(&mut *n.borrow_mut())), DROPPED.with(|d| d.replace(0)))
 }
@@ -138,11 +162,16 @@ impl Network {
 
     /// Requires a nonempty outward path. A missing return strands an open line even if that path closes on itself.
     pub fn line_gap(&self, runs: &Runs, path: &[PathEntry], back: &[PathEntry]) -> Option<(usize, usize)> {
+        self.line_gap_with_source(runs, path, back).map(|(step, _)| step)
+    }
+
+    /// The last outward entry only stands in for the gap when the return is missing.
+    pub(super) fn line_gap_with_source(&self, runs: &Runs, path: &[PathEntry], back: &[PathEntry]) -> Option<((usize, usize), bool)> {
         let closed = exact_closed(&runs[0]);
         if !closed && back.is_empty() {
-            return Some((0, path.len() - 1));
+            return Some(((0, path.len() - 1), true));
         }
-        self.runs_gap(closed, [path, back])
+        self.runs_gap(closed, [path, back]).map(|step| (step, false))
     }
 
     /// Shared by line_gap and cycle settling. Each lap closes onto itself for a loop (is_loop), else run 0 then
@@ -167,13 +196,13 @@ impl Network {
 
     /// Whether some stored stop of line `l` stands nowhere its path or return run stops (an I2 break).
     pub fn stops_off_path(&self, l: u32) -> bool {
-        self.invariant_line(l) && self.runs_off_path(self.line_runs(l), [self.line_path(l), &self.back_path(l).unwrap_or_default()], self.line_balloon(l))
+        self.invariant_line(l) && self.runs_off_path(self.line_runs(l), [self.line_path(l), &self.back_path(l).unwrap_or_default()])
     }
 
     /// I2 on `runs` run on `paths` (a line's runs as stored or as an edit settles them): whether some stop stands
     /// nowhere its run's path stops. False while a path names a dead piece (I1's break).
-    pub fn runs_off_path(&self, runs: &Runs, paths: [&[PathEntry]; 2], balloon: bool) -> bool {
-        self.gone_entry(paths).is_none() && self.stop_gaps(runs, paths, balloon).iter().any(Option::is_some)
+    pub fn runs_off_path(&self, runs: &Runs, paths: [&[PathEntry]; 2]) -> bool {
+        self.gone_entry(paths).is_none() && self.stop_gaps(runs, paths).iter().any(Option::is_some)
     }
 
     /// I1: the first entry of `paths` whose piece is dead or whose track key is gone from its piece, as (run, step).
@@ -184,9 +213,8 @@ impl Network {
     }
 
     /// I2: each run's first stop off its path (`stop_gap`).
-    fn stop_gaps(&self, runs: &Runs, paths: [&[PathEntry]; 2], balloon: bool) -> [Option<(usize, u32, String)>; 2] {
-        let ins = run_ins(runs, paths, balloon);
-        [0, 1].map(|r| self.stop_gap(&runs[r], paths[r], ins[r].map(|(_, p)| p), !runs[1 - r].is_empty()))
+    fn stop_gaps(&self, runs: &Runs, paths: [&[PathEntry]; 2]) -> [Option<(usize, u32, String)>; 2] {
+        [0, 1].map(|r| self.stop_gap(&runs[r], paths[r], paths[1 - r].last().copied(), !runs[1 - r].is_empty()))
     }
 
     /// Line `l`'s I1 and I2 breaks (for a broken rail line, only the I1 gone-track check).
@@ -218,7 +246,7 @@ impl Network {
             let detail = format!("run {r} step {k} of {} at {} is no move, turn or stub turn{}", paths[r].len(), path_edge(a), if wrap { " (the wrap)" } else { "" });
             out.push(Break { inv: "I1", line: l, node: self.path_nodes(a).1, detail });
         }
-        for (r, gap) in self.stop_gaps(runs, paths, self.line_balloon(l)).into_iter().enumerate() {
+        for (r, gap) in self.stop_gaps(runs, paths).into_iter().enumerate() {
             if let Some((k, node, why)) = gap {
                 out.push(Break { inv: "I2", line: l, node, detail: format!("run {r} stop {k}: {why}") });
             }
@@ -227,7 +255,7 @@ impl Network {
     }
 
     /// I2 for one run: the first stored stop no entry of `path` stands at (after the stops before it), as `settle_auto`
-    /// settles them: index, node, why. `came_in`: the hop the train comes in on at the first stop (`run_ins`); `other`:
+    /// settles them: index, node, why. `came_in`: the hop the train comes in on at an open line's first stop; `other`:
     /// the line has another run (with none routed in, where the first stop stands is unknown).
     fn stop_gap(&self, run: &[RunStop], path: &[PathEntry], came_in: Option<PathEntry>, other: bool) -> Option<(usize, u32, String)> {
         if run.len() < 2 || path.is_empty() {
@@ -238,8 +266,9 @@ impl Network {
         if n0 != s0.node && n0 != s0.serves {
             return Some((0, s0.node, format!("the run leaves from node {n0}")));
         }
-        let unknown = came_in.is_none() && !exact_closed(run) && other;
-        if s0.side < EXACT_ONLY && !unknown {
+        // (a loop's lap starts at its closing stop, looked at below as trains arrive there)
+        let known = !exact_closed(run) && (came_in.is_some() || !other);
+        if s0.side < EXACT_ONLY && known {
             if let Some((side, place)) = self.start_stand(came_in, path) {
                 if side != s0.side || (self.by_track(n0) && s0.place.is_some() && place != s0.place) {
                     return Some((0, s0.node, format!("stored side {} place {:?}, stands at side {side} place {place:?}", s0.side, s0.place)));
@@ -267,6 +296,50 @@ impl Network {
             }
         }
         None
+    }
+
+    /// I8's breaks on those of `pieces` a station pushes tracks of. As a game opens (`opening`), a push that stops where the
+    /// station's own platform does is none: older versions laid platforms that leave their piece no room to close up.
+    pub fn push_end_breaks(&self, pieces: impl IntoIterator<Item = u32>, opening: bool) -> Vec<Break> {
+        let spreads = self.spread_all();
+        let mut out = vec![];
+        for e in pieces.into_iter().filter(|e| spreads.pieces.contains(e)) {
+            let len = self.edge_len[e as usize];
+            for r in self.edge_recs[e as usize].recs() {
+                let rail = self.rail(e, r.key);
+                for (w, end, inside) in [(0, 0.0, END_INSIDE_M), (1, len, len - END_INSIDE_M)] {
+                    let jump = rail.off_at(end).gap(rail.off_at(inside)).abs();
+                    if jump >= END_JUMP_M {
+                        out.push(Break { inv: "I8", line: NONE, node: self.end_node(e, w), detail: format!("piece {e} track {} shifts {jump:.2} m at its end", r.key) });
+                    }
+                }
+                for (o, p) in track_pushes(&spreads, e, r.key) {
+                    for (w, s) in (0..2).filter(|&w| p.l[w] <= 0.0).map(|w| (w, p.s[w])).filter(|x| (END_INSIDE_M..len - END_INSIDE_M).contains(&x.1)) {
+                        let jump = rail.off_at(s - END_INSIDE_M).gap(rail.off_at(s + END_INSIDE_M)).abs();
+                        let at_platform = || self.platform_spans(*o, true).iter().any(|&(on, _, lo, hi)| on == e && ([lo, hi][w] - s).abs() <= PLATFORM_END_M);
+                        if jump >= END_JUMP_M && !(opening && at_platform()) {
+                            out.push(Break { inv: "I8", line: NONE, node: *o, detail: format!("piece {e} track {} shifts {jump:.2} m at {s:.0} m", r.key) });
+                        }
+                    }
+                }
+            }
+        }
+        out
+    }
+
+    /// I8's breaks at the joins of those of `pieces` a station pushes tracks of: two pieces of 2+ tracks, joined and apart.
+    /// Not looked at as a game opens: a join a save has apart is mended by the next edit there (`stale_ends`).
+    pub fn push_join_breaks(&self, pieces: &[u32]) -> Vec<Break> {
+        let spreads = self.spread_all();
+        let nodes: std::collections::BTreeSet<u32> = pieces.iter().filter(|e| spreads.pieces.contains(e)).flat_map(|&e| {
+            let planned = self.edge_recs[e as usize].blueprint_nodes().iter().map(|b| b.node);
+            [self.end_node(e, 0), self.end_node(e, 1)].into_iter().chain(planned)
+        }).collect();
+        let joins: Vec<[u32; 3]> = nodes.into_iter().flat_map(|n| self.conns_at(n).iter().map(move |&(a, b)| [n, a, b])).collect();
+        self.unmet_joins(&joins, LEAD_M).into_iter().map(|([node, ..], [a, b], _)| {
+            let gap = self.rail_gap_at_join(node, [a, b]);
+            Break { inv: "I8", line: NONE, node, detail: format!("piece {} track {} and piece {} track {} are joined {gap:.2} m apart", a.0 >> 1, a.1, b.0 >> 1, b.1) }
+        }).collect()
     }
 
     fn rail_points(&self, e: u32, spreads: &Spreads, out: &mut Vec<RailPoint>) {
@@ -362,6 +435,20 @@ fn op_names(net: &Network, op: &Op, edges: &mut Vec<u32>, nodes: &mut Vec<u32>, 
     }
 }
 
+/// The pieces `op` leaves deleted.
+fn op_deletes(op: &Op, gone: &mut BTreeSet<u32>) {
+    match op {
+        Op::Batch(v) => v.iter().for_each(|o| op_deletes(o, gone)),
+        Op::DeleteEdge { id } | Op::Edge { id, data: None } => {
+            gone.insert(*id);
+        }
+        Op::Edge { id, .. } => {
+            gone.remove(id);
+        }
+        _ => {}
+    }
+}
+
 fn moves_rails(op: &Op) -> bool {
     match op {
         Op::Batch(v) => v.iter().any(moves_rails),
@@ -370,14 +457,72 @@ fn moves_rails(op: &Op) -> bool {
     }
 }
 
-/// I3: a piece's endpoints and interior vertices (a piece whose endpoints or PIs moved was reshaped on purpose).
-fn piece_shape(net: &Network, e: u32) -> Vec<[f64; 2]> {
-    let [a, b] = [0, 1].map(|w| net.line_end(e, w));
-    let mut v = Vec::with_capacity(net.edge_vert(e).len() + 2);
-    v.push([a.0, a.1]);
-    v.extend_from_slice(net.edge_vert(e));
-    v.push([b.0, b.1]);
-    v
+/// I3: a piece whose ends or length changed was reshaped on purpose.
+#[derive(PartialEq)]
+struct Shape {
+    ends: [[f64; 2]; 2],
+    len: f64,
+}
+
+fn piece_shape(net: &Network, e: u32) -> Shape {
+    Shape { ends: [0, 1].map(|w| net.line_end(e, w).into()), len: net.edge_len[e as usize] }
+}
+
+/// I3: a piece's level at its a end, the levels its ramps go to, and the ground points and heights along each ramp.
+struct Heights {
+    level: Lv,
+    to: Vec<Lv>,
+    at: Vec<([f64; 2], f64)>,
+}
+
+fn piece_heights(net: &Network, e: u32) -> Heights {
+    let ramps = net.laid_ramps(e);
+    // (quarters too: a ramp laid shorter about its own middle keeps its height at both ends and the middle)
+    let along = ramps.iter().flat_map(|r| {
+        let (s0, s1) = r.span();
+        [0.0, 0.25, 0.5, 0.75, 1.0].map(|k| s0 + (s1 - s0) * k)
+    });
+    let at = along.map(|s| {
+        let (x, y, _) = geom::pos_at(net.edge_pieces(e), s);
+        ([x, y], geom::height_at(net.edge_vert(e), s))
+    });
+    Heights { level: net.node_level[net.edge_a[e as usize] as usize], to: ramps.iter().map(|r| r.to).collect(), at: at.collect() }
+}
+
+/// I3: the heights of each of `pieces`, or None where `op` changes them on purpose: it hands the piece other ramps
+/// (or any for a part it cuts the piece into), or another level to a node at its end.
+fn heights_before(net: &Network, op: &Op, pieces: &[u32], splits: &[(u32, Vec<u32>)]) -> Vec<Option<Heights>> {
+    fn walk(net: &Network, op: &Op, splits: &[(u32, Vec<u32>)], edges: &mut BTreeSet<u32>, nodes: &mut BTreeSet<u32>) {
+        match op {
+            Op::Batch(v) => v.iter().for_each(|o| walk(net, o, splits, edges, nodes)),
+            Op::Edge { id, data: Some(d) } => match splits.iter().find(|x| x.1.contains(id)) {
+                Some(x) => {
+                    edges.insert(x.0);
+                }
+                None => {
+                    if net.edge_ok(*id) && !heights::same(&d.ramps, net.laid_ramps(*id)) {
+                        edges.insert(*id);
+                    }
+                }
+            },
+            Op::Node { id, data: Some(d) } => {
+                if net.node_level.get(*id as usize) != Some(&d.level) {
+                    nodes.insert(*id);
+                }
+            }
+            _ => {}
+        }
+    }
+    let (mut edges, mut nodes) = (BTreeSet::new(), BTreeSet::new());
+    walk(net, op, splits, &mut edges, &mut nodes);
+    pieces
+        .iter()
+        .map(|&e| {
+            let [a, b] = [net.edge_a[e as usize], net.edge_b[e as usize]];
+            let meant = edges.contains(&e) || nodes.contains(&a) || nodes.contains(&b);
+            (!meant).then(|| piece_heights(net, e))
+        })
+        .collect()
 }
 
 #[derive(Debug)]
@@ -426,8 +571,9 @@ fn shares_at(spreads: &Spreads, e: u32, key: u8, rail: &super::drawn::Rail<'_>, 
     let total = rail.push_at(s);
     for &(owner, p) in track_pushes(spreads, e, key) {
         let share = shares.entry(owner).or_insert_with(|| Share { push: total.gap(rail.push_excluding(s, &[owner])), ..Share::default() });
-        share.flat |= p.s[0] <= s && s <= p.s[1];
-        share.reaches |= p.s[0] - p.l[0] <= s && s <= p.s[1] + p.l[1];
+        let [a, b] = p.held(rail.len());
+        share.flat |= a <= s && s <= b;
+        share.reaches |= a - p.l[0] <= s && s <= b + p.l[1];
     }
     shares
 }
@@ -469,10 +615,12 @@ pub struct EditProbe {
     rev: (usize, usize),
     trial: bool,
     pieces: Vec<u32>,
-    verts: Vec<Vec<[f64; 2]>>,
-    lens: Vec<f64>,
+    shapes: Vec<Shape>,
+    heights: Vec<Option<Heights>>,
     points: Vec<RailPoint>,
     splits: Vec<(u32, Vec<u32>)>,
+    /// Pieces the op deletes, by the number they had: the commit may give it to another one.
+    gone: BTreeSet<u32>,
     /// Pieces the commit itself cut, and the half each cut made, in order (`follow_cuts`).
     cuts: Vec<(u32, u32)>,
     stations: Vec<ProbedStation>,
@@ -520,9 +668,11 @@ impl EditProbe {
                 pushes.insert(owner, net.stored_spread(owner).to_vec());
             }
         }
-        let verts = pieces.iter().map(|&e| piece_shape(net, e)).collect();
-        let lens = pieces.iter().map(|&e| net.edge_len[e as usize]).collect();
-        Some(Self { world, print: h.finish(), rev, trial, pieces, verts, lens, points, splits, cuts: vec![], stations, pushes })
+        let shapes = pieces.iter().map(|&e| piece_shape(net, e)).collect();
+        let heights = heights_before(net, op, &pieces, &splits);
+        let mut gone = BTreeSet::new();
+        op_deletes(op, &mut gone);
+        Some(Self { world, print: h.finish(), rev, trial, pieces, shapes, heights, points, splits, gone, cuts: vec![], stations, pushes })
     }
 
     /// The commit's own cuts at blueprint nodes (`Touch::cuts`), which the op doesn't name.
@@ -530,12 +680,19 @@ impl EditProbe {
         self.cuts.extend(cuts.iter().filter_map(|c| if let TrackRemap::Split { edge, new_edge, .. } = c { Some((*edge, *new_edge)) } else { None }));
     }
 
-    /// I3 on the edit as applied (`touched`: the pieces it set or derived again), I6 at the end nodes of `touched`,
+    /// I3 on the edit as applied (`touched`: the pieces it set or derived again), I7 on `touched`, I6 at their end nodes,
     /// and I4 on how it went.
     pub fn after<T>(self, net: &Network, r: &Result<T, Vec<Issue>>, touched: &[u32]) {
         if r.is_ok() {
             if !self.points.is_empty() {
                 self.rails_kept(net, touched);
+            }
+            for &e in touched.iter().filter(|&&e| net.edge_ok(e)) {
+                let i = e as usize;
+                let (a, b) = (net.edge_a[i], net.edge_b[i]);
+                if let Some(why) = heights::broken(net.node_level[a as usize], net.laid_ramps(e), net.node_level[b as usize], net.edge_len[i]) {
+                    note(Break { inv: "I7", line: NONE, node: b, detail: format!("piece {e}: {why}") });
+                }
             }
             let mut nodes: Vec<u32> = touched
                 .iter()
@@ -549,8 +706,8 @@ impl EditProbe {
                 if !bad.is_empty() {
                     note(Break { inv: "I6", line: NONE, node: n, detail: format!("off-track pairs {bad:?}") });
                 }
-                if net.node_ok(n) && net.port_count(n) >= 2 {
-                    if net.node_ends(n).iter().any(|x| x.at.id == 0) {
+                if net.is_live_joint(n) {
+                    if net.has_unstored_end(n) {
                         note(Break { inv: "I6", line: NONE, node: n, detail: "unstored track end id at joint".into() });
                     }
                     let missing = net.meet_pairs_skip(&[n], |_, _| true);
@@ -604,33 +761,36 @@ impl EditProbe {
         // (a half the commit cut off a piece, or off a part of one the op split, is a part of that piece, next after what
         // it was cut from)
         let mut splits = self.splits.clone();
+        // (parts the op deleted go first, as a cut may take their number)
+        let mut lost = BTreeSet::new();
+        for (e, parts) in &mut splits {
+            let n = parts.len();
+            parts.retain(|q| !self.gone.contains(q));
+            if parts.len() < n {
+                lost.insert(*e);
+            }
+        }
         for &(edge, half) in &self.cuts {
-            if self.pieces.contains(&edge) && !splits.iter().any(|x| x.1.contains(&edge)) {
-                splits.push((edge, vec![edge]));
-            }
-            if let Some((parts, at)) = splits.iter_mut().find_map(|x| x.1.iter().position(|&q| q == edge).map(|at| (&mut x.1, at))) {
-                parts.insert(at + 1, half);
-            }
+            add_part(&mut splits, edge, half);
         }
         // (a piece reshaped or removed moved its rails on purpose; one split keeps them on its parts)
         let kept: Vec<u32> = self
             .pieces
             .iter()
-            .zip(&self.verts)
-            .zip(&self.lens)
-            .filter(|&((&e, v), &len)| {
+            .zip(&self.shapes)
+            .filter(|&(&e, was)| {
                 self.splits.iter().any(|x| x.0 == e)
                     || match splits.iter().find(|x| x.0 == e) {
                         Some((_, parts)) => parts.iter().all(|&q| net.live_piece(q)) && {
                             // (a cut in the first leg turns that leg by its rounding, and a line's end beside its node with it)
                             let kept = |q: u32, w: usize, was: [f64; 2]| { let (x, y) = net.line_end(q, w); (x - was[0]).hypot(y - was[1]) <= RAIL_KEPT_M };
                             let whole: f64 = parts.iter().map(|&q| net.edge_len[q as usize]).sum();
-                            (whole - len).abs() <= RAIL_KEPT_M && kept(e, 0, v[0]) && kept(parts[parts.len() - 1], 1, v[v.len() - 1])
+                            (whole - was.len).abs() <= RAIL_KEPT_M && kept(e, 0, was.ends[0]) && kept(parts[parts.len() - 1], 1, was.ends[1])
                         },
-                        None => net.live_piece(e) && piece_shape(net, e) == *v,
+                        None => net.live_piece(e) && piece_shape(net, e) == *was,
                     }
             })
-            .map(|((&e, _), _)| e)
+            .map(|(&e, _)| e)
             .collect();
         let parts = splits.iter().flat_map(|x| x.1.iter().copied());
         let mut near: Vec<u32> = self.pieces.iter().chain(touched).copied().chain(parts).filter(|&e| net.live_piece(e)).collect();
@@ -661,7 +821,7 @@ impl EditProbe {
                     let near_part = x.1.iter().filter(|&&q| net.live_piece(q)).map(|&q| (q, net.project(q, p.at[0], p.at[1]))).min_by(|a, b| a.1 .1.total_cmp(&b.1 .1));
                     let Some((q, (s, _))) = near_part else { continue };
                     // (a point past that part's end lay on a part the edit dropped)
-                    if (s <= 1e-6 || s >= net.edge_len[q as usize] - 1e-6) && x.1.iter().any(|&r| !net.live_piece(r)) {
+                    if (s <= 1e-6 || s >= net.edge_len[q as usize] - 1e-6) && (lost.contains(&p.edge) || x.1.iter().any(|&r| !net.live_piece(r))) {
                         continue;
                     }
                     (q, s)
@@ -705,10 +865,35 @@ impl EditProbe {
                     format!("a rail position is not finite while checking piece {} track {}", p.edge, p.key)
                 };
                 let station = culprit.map_or_else(String::new, |n| format!(" by station {n}"));
-                let detail = format!("{change}{station} at ({:.1}, {:.1}){}", p.at[0], p.at[1], if self.trial { " (preview)" } else { "" });
-                note(Break { inv: "I3", line: NONE, node: net.edge_a.get(p.edge as usize).copied().unwrap_or(NONE), detail });
+                self.note_moved(net, p.edge, format!("{change}{station} at ({:.1}, {:.1})", p.at[0], p.at[1]));
                 return;
             }
         }
+        for (&e, was) in self.pieces.iter().zip(&self.heights) {
+            let Some(was) = was.as_ref().filter(|_| kept.contains(&e)) else { continue };
+            let parts = splits.iter().find(|x| x.0 == e).map_or_else(|| vec![e], |x| x.1.clone());
+            // (a part the edit dropped took its stretch of the heights with it)
+            if lost.contains(&e) || !parts.iter().all(|&q| net.live_piece(q)) {
+                continue;
+            }
+            let level = net.node_level[net.edge_a[parts[0] as usize] as usize];
+            if level != was.level || !parts.iter().flat_map(|&q| net.laid_ramps(q)).map(|r| r.to).eq(was.to.iter().copied()) {
+                self.note_moved(net, e, format!("piece {e} changed level"));
+                return;
+            }
+            let moved = was.at.iter().filter_map(|&(at, height)| {
+                let near = parts.iter().map(|&q| (q, net.project(q, at[0], at[1]))).min_by(|a, b| a.1 .1.total_cmp(&b.1 .1));
+                near.map(|(q, (s, _))| ((geom::height_at(net.edge_vert(q), s) - height).abs(), at))
+            });
+            if let Some((by, at)) = moved.max_by(|a, b| a.0.total_cmp(&b.0)).filter(|m| m.0 > HEIGHT_KEPT_M) {
+                self.note_moved(net, e, format!("piece {e} ramp moved: {:.0} cm of height at ({:.1}, {:.1})", by * 100.0, at[0], at[1]));
+                return;
+            }
+        }
+    }
+
+    fn note_moved(&self, net: &Network, e: u32, what: String) {
+        let detail = format!("{what}{}", if self.trial { " (preview)" } else { "" });
+        note(Break { inv: "I3", line: NONE, node: net.edge_a.get(e as usize).copied().unwrap_or(NONE), detail });
     }
 }

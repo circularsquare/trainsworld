@@ -8,7 +8,7 @@
 // forgets it), so a dev page or a check makes no request that could fail. Everything waits for
 // `/noritetsu/config` to say `trainworld`: an older server, or none, keeps every icon hidden.
 //
-// While signed in, each normal game's points (the forecast weekday's, the Cities tab's) and its weekday profit (T-3879) are sent at
+// While signed in, each normal or modded game's points (the forecast weekday's, the Cities tab's) and its weekday profit (T-3879) are sent at
 // most every two wall minutes when they change and only from a whole final solve (T-3639), joined or
 // not, so a board is current the moment its player joins. A game owns a random id per browser slot
 // (`GAMES_KEY`), or its account game's id (T-988); a sandbox sends only the fact, once, which the server keeps for good. A slot deleted here
@@ -17,7 +17,7 @@
 // T-988: the games themselves go on the account too (workers/cloud.ts, game/accountGames.ts); this
 // file gives the clock worker the account (`cloudContext`) on every change.
 
-import { effect, signal } from "@preact/signals";
+import { computed, effect, signal } from "@preact/signals";
 import { incomeByDay, moneyState } from "./money";
 import { world } from "./world";
 import { dayProfit, dayProfitByRegion } from "./profitEstimate";
@@ -30,7 +30,7 @@ import { onAccountGone, postAccount, saveSlotsState } from "../workers/clockClie
 import { listGames, newGameId, onTokenGone, type CloudContext } from "../workers/cloud";
 import { listSlots, writeSync } from "../workers/saveFile";
 import { t } from "../i18n";
-import { BETA_BUILD, TRACK_BUILD } from "./trackBuild";
+import { BETA_BUILD } from "./trackBuild";
 import { BUILD } from "./buildInfo";
 import { patientFetch, CLOUD_STALL_MS } from "../workers/patientFetch";
 
@@ -58,6 +58,7 @@ export interface AccountConfig {
   trainworldCrash?: boolean;
   trainworldAchievements?: boolean;
   trainworldCommunity?: boolean;
+  trainworldFriends?: boolean;
   trainworldCommunityPreview?: boolean;
   trainworldCommunitySearch?: boolean;
   trainworldCommunityPages?: boolean;
@@ -100,7 +101,6 @@ const GAMES_ON_KEY = "trainworld.games-on.v1";
 const LOCAL = /^(localhost|127\.0\.0\.1)$/.test(location.hostname);
 
 function apiChoice(): "live" | "local" | null {
-  if (TRACK_BUILD) return null; // T-4126: the track build has no account
   const q = new URLSearchParams(location.search).get("acct");
   try {
     if (q === "off") localStorage.removeItem(API_KEY);
@@ -132,29 +132,37 @@ export const accountState = signal<"off" | "checking" | "on" | "unavailable">(BA
 export const accountConfig = signal<AccountConfig | null>(null);
 const readSession = (): Session | null => { const s = lsGet<Session>(AUTH_KEY); return s?.token ? s : null; };
 export const session = signal<Session | null>(readSession());
+/** Who is signed in, "" for nobody. Unlike `session` it stands still when a session is renewed: what the page holds
+ * for an account is emptied when this moves, and an answer asked for under another value is dropped. */
+export const accountId = computed(() => session.value?.account.id ?? "");
 /** The leaderboard setting, from `/trainworld/me`; null until it answers. */
 export const boardSetting = signal<BoardSetting | null>(null);
+type FriendsState = { on: boolean; requests: number };
+export const friendsState = signal<FriendsState | null>(null);
 export const accountOpen = signal(false);
 export const boardsOpen = signal(false);
 
 export class ApiError extends Error { constructor(msg: string, readonly status: number, readonly code = "", /** the rest of an error answer, e.g. `played` seconds on a "too-new" */ readonly extra: Record<string, unknown> | null = null) { super(msg); } }
 
-export async function api<T>(method: string, path: string, body?: unknown, opts: { auth?: boolean; keep401?: boolean; headers?: Record<string, string>; form?: FormData } = {}): Promise<T> {
+/** A signed-in request answered after `accountId` moved is refused with code "moved" and no message, so nothing asked
+ * for one account reaches the next one's page and no error shows for it. `anyAccount`: the answer only says the
+ * server did something, which stands whoever is signed in by now. */
+export async function api<T>(method: string, path: string, body?: unknown, opts: { auth?: boolean; keep401?: boolean; anyAccount?: boolean; headers?: Record<string, string>; form?: FormData } = {}): Promise<T> {
   const headers: Record<string, string> = { ...opts.headers };
   if (body !== undefined) headers["Content-Type"] = "application/json";
   const s = session.peek();
   if (opts.auth !== false && s) headers.Authorization = "Bearer " + s.token; // i18n-ignore
-  let r: Response;
+  let r: Response | null = null;
   try {
     r = await patientFetch(BASE + path, { method, headers, body: opts.form ?? (body === undefined ? undefined : JSON.stringify(body)) }, CLOUD_STALL_MS);
-  } catch {
-    throw new ApiError(t("account.unreachable"), 0);
-  }
+  } catch { /* unreachable */ }
   let j: any = null;
-  if (r.status !== 204) { try { j = await r.json(); } catch { /* no body */ } }
+  if (r && r.status !== 204) { try { j = await r.json(); } catch { /* no body */ } }
+  if (opts.auth !== false && !opts.anyAccount && s && s.account.id !== accountId.peek()) throw new ApiError("", 0, "moved");
+  if (!r) throw new ApiError(t("account.unreachable"), 0);
   if (!r.ok) {
     // a dead token means signed out; a wrong current password (keep401) does not
-    if (r.status === 401 && opts.auth !== false && !opts.keep401 && s) tokenGone();
+    if (r.status === 401 && opts.auth !== false && !opts.keep401 && s && s === session.peek()) tokenGone();
     const msg = typeof j?.error === "string" ? j.error : t("account.answered", { status: r.status });
     throw new ApiError(msg.charAt(0).toUpperCase() + msg.slice(1).replace(/([^.])$/, "$1."), r.status, typeof j?.code === "string" ? j.code : "", j && typeof j === "object" ? j : null);
   }
@@ -195,7 +203,7 @@ export async function sendFeedback(f: { name: string; message: string; context: 
   const threads = cfg?.trainworldFeedbackThreads === true;
   if (threads && !session.peek() && !readFeedbackKey()) makeFeedbackKey();
   await api("POST", "trainworld/feedback", { kind: threads && f.kind ? f.kind : "feedback", message: f.message, name: f.name, context: f.context, ...(threads && f.images?.length ? { images: f.images } : {}) },
-    { headers: threads ? keyHeaders() : undefined });
+    { headers: threads ? keyHeaders() : undefined, anyAccount: true });
 }
 
 // ---------------------------------------------------------------- feedback threads (T-2853)
@@ -252,7 +260,7 @@ async function claimFeedbackKey() {
   if (!k || !session.peek() || claiming) return;
   claiming = true;
   try {
-    await api("POST", "trainworld/feedback/claim", {}, { headers: { "X-Feedback-Key": k } });
+    await api("POST", "trainworld/feedback/claim", {}, { headers: { "X-Feedback-Key": k }, anyAccount: true });
     try { localStorage.removeItem(FB_KEY); } catch { /* blocked */ }
   } catch { /* the next check tries again */ } finally { claiming = false; }
 }
@@ -283,10 +291,11 @@ export function storeSession(j: { token: string; account: AccountView }) {
 }
 function tokenGone() {
   session.value = null;
-  boardSetting.value = null;
   lsSet(AUTH_KEY, null);
 }
 export function signOut() { tokenGone(); }
+/** A 401 from the cloud calls (either thread): only the token still in use can be found dead. */
+function deadToken(token: string) { if (session.peek()?.token === token) tokenGone(); }
 
 /** Sign in, register or log in: the answer is a session. */
 export async function signIn(path: "signin" | "login" | "register", body: unknown) {
@@ -299,8 +308,8 @@ export const SITE = "?site=trainsworld";
 /** Deleting asks again: the password, or a fresh Google credential for an account with none (shonei-server's checkReauth). */
 export async function deleteAccount(proof: { password: string } | { credential: string } = { password: "" }) {
   const acct = session.peek()?.account.id;
-  await api("DELETE", "noritetsu/account", proof);
-  tokenGone();
+  await api("DELETE", "noritetsu/account", proof, { anyAccount: true });
+  if (accountId.peek() === acct) tokenGone();
   lsSet(GAMES_KEY, null);
   // T-988: the games stay in this browser, tied to no account
   for (const s of await listSlots().catch(() => [])) if (acct && s.cloud?.acct === acct) await writeSync(s.key, null);
@@ -330,8 +339,15 @@ export function cloudContext(): CloudContext | null {
 export const deviceId = () => DEVICE;
 
 export async function loadBoardSetting() {
-  if (!session.peek() || accountState.peek() !== "on") return;
-  try { boardSetting.value = (await api<{ board: BoardSetting }>("GET", "trainworld/me")).board; }
+  const owner = session.peek(), previous = friendsState.peek();
+  if (!owner || accountState.peek() !== "on") return;
+  try {
+    const me = await api<{ board: BoardSetting; friends?: FriendsState }>("GET", "trainworld/me");
+    if (session.peek() !== owner) return;
+    boardSetting.value = me.board;
+    // A friend action may have returned a newer count while /me was in flight.
+    if (friendsState.peek() === previous) friendsState.value = me.friends ?? null;
+  }
   catch { /* shown as not joined; a 401 has signed out */ }
 }
 
@@ -382,12 +398,23 @@ export async function fetchBoards(key = boards.peek().key) {
     ]);
     boards.value = { list: list.boards ?? {}, data, key, at: Date.now(), error: "" };
   } catch (e) {
-    boards.value = { ...boards.peek(), at: Date.now(), error: (e as Error).message };
+    const { code, message } = e as ApiError;
+    boards.value = { ...boards.peek(), at: code === "moved" ? 0 : Date.now(), error: message };
   } finally {
     fetching = false;
-    if (wanted !== null && wanted !== key) void fetchBoards(wanted);
+    // also the board in hand: a panel remounted for another account asks for it while the old one's is under way
+    if (wanted !== null) void fetchBoards(wanted);
   }
 }
+
+// `data.me` is the account's own name and rank
+effect(() => {
+  void accountId.value;
+  boardSetting.value = null;
+  friendsState.value = null;
+  boards.value = { ...boards.peek(), data: null, at: 0, error: "" };
+  feedbackUnread.value = 0;
+});
 
 // ---------------------------------------------------------------- scores
 
@@ -412,6 +439,13 @@ const EARLIER = "earlier:";
 /** The slot's own entry, or none when it is an earlier game's. */
 const entryOf = (slot: string): GameEntry | undefined => { const e = games()[slot]; return isStale(slot, e) ? undefined : e; };
 const stamped = (slot: string, e: GameEntry): GameEntry => ({ ...e, origin: originOf(slot) ?? e.origin });
+
+/** The id follows the game across accounts. Only the same account can reuse a send, notice or share. */
+function scoreEntry(slot: string, acct: string): GameEntry {
+  const e = entryOf(slot);
+  const id = slotAt(slot)?.cloud?.id ?? e?.id ?? newGameId();
+  return e?.id === id && e.acct === acct ? e : { id, acct };
+}
 
 /** The playing game's slot, when it is a stored one this tab writes (not a `?new=1` page). */
 function playingSlot(): string | null {
@@ -446,16 +480,13 @@ export async function gameForShare(): Promise<string | null> {
   tidyEntries(); // an earlier game's entry in this slot is put aside first, never written over (T-3720)
   void dropDeleted();
   await sendScores(true);
-  const cid = saveSlotsState.peek().slots.find((x) => x.key === slot)?.cloud?.id;
-  let e = entryOf(slot) ?? { id: cid ?? newGameId() };
-  if (cid && e.id !== cid) e = { id: cid };
-  if (m && unranked(m) && !e.sandbox && m.game === listed) {
+  const e = scoreEntry(slot, s.account.id);
+  if (m && scoreMode(m) !== "normal" && !e.sandbox && m.game === listed) {
     try {
       await api("PUT", `trainworld/score/${e.id}`, latch(m));
       e.sandbox = true;
     } catch { /* shared untagged */ }
   }
-  e.acct = s.account.id;
   e.shared = true;
   lsSet(GAMES_KEY, { ...games(), [slot]: stamped(slot, e) });
   return e.id;
@@ -491,12 +522,11 @@ function figures(): { day: number; points: number; cities: Record<string, number
   return { day: Math.floor(hour / 24), points, cities, profit: clamp(profit), profitCities };
 }
 
-/** A game whose figures never rank: a sandbox, (T-3115) a copy of a shared network, or (T-3707) a modded game, which
- * the server is told is a sandbox so it never ranks there either, the copy's own play notwithstanding. */
-const unranked = (m: { mode: string; copy?: boolean; modded?: boolean }) => m.mode === "sandbox" || m.copy === true || m.modded === true;
+type ScoreGame = Pick<NonNullable<typeof moneyState.value>, "mode" | "copy" | "modded">;
+const scoreMode = (m: ScoreGame) => m.mode === "sandbox" || m.copy ? "sandbox" : m.modded ? "modded" : "normal";
 /** T-3707: the latch the server keeps for good; a modded game says so (older servers read it as a sandbox's). T-3721: a
  * copy played as a normal game says so too, which its share shows as Copy. */
-const latch = (m: { mode: string; copy?: boolean; modded?: boolean }) =>
+const latch = (m: ScoreGame) =>
   m.modded ? { mode: "sandbox", modded: true } : m.mode !== "sandbox" && m.copy === true ? { mode: "sandbox", copy: true } : { mode: "sandbox" };
 
 /** T-3707: the server keeps scores only from the published game, and refused this page's (shonei-server
@@ -505,6 +535,9 @@ const latch = (m: { mode: string; copy?: boolean; modded?: boolean }) =>
 export const scoresRefused = signal(false);
 let refusedAt = 0;
 const REFUSED_WAIT_MS = 10 * 60_000;
+// An older server rejects only the modded mode. Allow a deploy to catch up without suppressing normal scores.
+let moddedRetryAt = 0;
+const refusedModded = new Set<string>();
 
 let sending = false;
 /** Send the playing game's figures if they changed and the gap has passed (`now` skips the gap). */
@@ -516,60 +549,56 @@ export async function sendScores(now = false): Promise<void> {
   if (sending || !s || accountState.peek() !== "on" || !slot || !m || m.game !== saveSlotsState.peek().game) return;
   const acct = s.account.id;
   tidyEntries(); // T-3720: an earlier game's entry in this slot is put aside, never written over or waited on
-  // T-988: the slot's game id on the account names its figures too (a fork or a kept copy has a new one)
-  const cid = saveSlotsState.peek().slots.find((x) => x.key === slot)?.cloud?.id;
-  let e = entryOf(slot) ?? { id: cid ?? newGameId() };
-  if (cid && e.id !== cid) e = { id: cid };
-  let body: unknown;
-  if (unranked(m)) {
-    // only a game that may have figures on this account needs the notice; a modded one is latched anyway (T-3707), so
-    // a build that does not read the mark (an open tab of an older one) can never list it
-    if (e.sandbox || (!m.modded && (e.acct !== acct || !e.sent))) return;
-    body = latch(m);
-  } else {
-    const f = figures();
-    if (!f || (scoresRefused.peek() && Date.now() - refusedAt < REFUSED_WAIT_MS)) return;
-    // (the server's profit flag too: a server that dropped `profit` is sent to again once it keeps it)
-    const sig = JSON.stringify([f.points, f.cities, f.profit ?? null, f.profitCities ?? null, accountConfig.peek()?.trainworldProfit === true]);
-    const before = e.acct === acct ? e.sent : undefined;
-    if (sig === before || (!before && f.points <= 0)) return;
-    if (!now && before && Date.now() - (e.at ?? 0) < SEND_GAP_MS) return;
-    body = { mode: "normal", build: BUILD, ...f };
-    e.sent = sig;
-  }
+  const e = scoreEntry(slot, acct);
+  const refusalKey = `${acct}:${e.id}`;
+  const mode = scoreMode(m);
+  const before = e.sent;
+  // Hiding a previously ranked game cannot wait for a final solve, the send gap or a published build.
+  const notice = mode !== "normal" && (m.modded || before) && !e.sandbox;
+  const blocked = mode === "sandbox" || (scoresRefused.peek() && Date.now() - refusedAt < REFUSED_WAIT_MS)
+    || (mode === "modded" && (Date.now() < moddedRetryAt || refusedModded.has(refusalKey)));
+  const f = blocked || (!now && before && Date.now() - (e.at ?? 0) < SEND_GAP_MS) ? null : figures();
+  // A server that dropped profit gets another send once it keeps it.
+  const sig = f && JSON.stringify([mode, f.points, f.cities, f.profit ?? null, f.profitCities ?? null, accountConfig.peek()?.trainworldProfit === true]);
+  const submit = f && sig !== before && (before || f.points > 0) ? sig : null;
+  if (!submit && !notice) return;
   sending = true;
   try {
-    await api("PUT", `trainworld/score/${e.id}`, body);
-    if (unranked(m)) e.sandbox = true;
-    else {
-      delete e.sandbox; // listed, so not latched: a 403 remembered by mistake, or a latch taken off by hand
-      if (scoresRefused.peek()) scoresRefused.value = false;
+    const path = `trainworld/score/${e.id}`;
+    let needsNotice = !submit;
+    if (submit) {
+      try {
+        // `anyAccount` here and on the notice: the server has stored it, and the entry below is under `acct`
+        await api("PUT", path, { mode, build: BUILD, ...f }, { anyAccount: true });
+        e.sent = submit;
+        e.at = Date.now();
+        if (mode === "normal") delete e.sandbox;
+        scoresRefused.value = false;
+      } catch (error) {
+        const { status, code } = error as ApiError;
+        if (status === 403) {
+          if (mode === "modded") refusedModded.add(refusalKey);
+          e.sandbox = true;
+          e.sent = submit;
+        } else {
+          if (status === 426 || code === "unpublished") { scoresRefused.value = true; refusedAt = Date.now(); }
+          else if (mode === "modded" && status === 400) moddedRetryAt = Date.now() + REFUSED_WAIT_MS;
+          else return;
+          if (!notice) return;
+          needsNotice = true;
+        }
+      }
     }
-    e.acct = acct;
-    e.at = Date.now();
+    if (needsNotice) await api("PUT", path, latch(m), { anyAccount: true });
+    if (mode !== "normal") e.sandbox = true;
     // a share made while this went up (gameForShare) is kept: its mark takes the share down with the game
-    if (games()[slot]?.id === e.id && games()[slot]?.shared) e.shared = true;
-    lsSet(GAMES_KEY, { ...games(), [slot]: stamped(slot, e) });
+    const all = games(), current = all[slot];
+    if (current?.id === e.id && current.acct === acct && current.shared) e.shared = true;
+    lsSet(GAMES_KEY, { ...all, [slot]: stamped(slot, e) });
     if (boards.peek().at) boards.value = { ...boards.peek(), at: 0 }; // the boards may have moved
-  } catch (err) {
-    // T-3707: not the published build (a dev page, or a tab open since a publish): none of this page's will be kept
-    if ((err as ApiError).code === "unpublished") { scoresRefused.value = true; refusedAt = Date.now(); }
-    // a game the server knows as a sandbox: it stays unlisted, so stop asking
-    else if ((err as ApiError).status === 403) {
-      const shared = e.shared || (games()[slot]?.id === e.id && games()[slot]?.shared) || undefined;
-      lsSet(GAMES_KEY, { ...games(), [slot]: stamped(slot, { ...e, sandbox: true, acct, ...(shared ? { shared } : {}) }) });
-    }
-  } finally {
+  } catch { /* retry the notice on the next send */ } finally {
     sending = false;
   }
-}
-
-/** T-988: slots removed from this browser at sign-out whose games stay on the account, figures and all:
- * forgotten here, so they are not taken off as deleted. */
-export function forgetScoreSlots(keys: string[]) {
-  const all = games();
-  for (const k of keys) delete all[k];
-  lsSet(GAMES_KEY, all);
 }
 
 /** T-3720: each slot's entry matched to its game. One under the slot's account id takes the slot's origin, so a later new
@@ -645,7 +674,7 @@ async function dropOnce() {
     // a game another slot here holds lives on there (a tab's change kept aside, keepOtherTabs)
     const holder = holderOf(e.id);
     if (holder) { forgetEntry(slot, e.id, holder.key); continue; }
-    if ((e.sent && !e.sandbox) || e.shared) {
+    if (e.sent || e.shared) {
       if (!s || e.acct !== s.account.id || accountState.peek() !== "on") continue; // later, signed in
       if (!await goneFromAccount(e.id)) continue; // T-3720: later, once the account no longer has it
       if (games()[slot]?.id !== e.id || holderOf(e.id)) continue; // changed during the list's request
@@ -681,8 +710,8 @@ export function startAccount() {
   if (started || !BASE) return;
   started = true;
   // T-988: the clock worker gets the account on every change; a dead token found there signs out
-  onTokenGone(tokenGone);
-  onAccountGone(tokenGone);
+  onTokenGone(deadToken);
+  onAccountGone(deadToken);
   let posted = "";
   effect(() => {
     void session.value; void accountState.value; void accountConfig.value;
@@ -727,6 +756,9 @@ export function startAccount() {
       catch { /* a 401 has signed out; offline keeps the token for next time */ }
     }
     startFeedbackWatch(); // T-2853: after the refresh, so a lapsed session is found out before a claim
+    if (!BETA_BUILD && accountConfig.peek()?.trainworldFriends) setInterval(() => {
+      if (!document.hidden && friendsState.peek()?.on) void loadBoardSetting();
+    }, 3_600_000);
     setInterval(() => void sendScores(), 15_000);
     effect(() => { void saveSlotsState.value; void session.value; void accountState.value; void dropDeleted(); });
     document.addEventListener("visibilitychange", () => { if (document.visibilityState === "hidden") void sendScores(true); });
@@ -735,7 +767,6 @@ export function startAccount() {
   addEventListener("storage", (e) => {
     if (e.key !== AUTH_KEY) return;
     session.value = readSession();
-    boardSetting.value = null;
     void loadBoardSetting();
   });
 }

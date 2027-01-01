@@ -18,7 +18,8 @@ const asked: string[] = [], failing = new Set<string>();
 globalThis.fetch = (async (input: string) => {
   const file = String(input).split("/").pop()!;
   asked.push(file);
-  if (file === "market-drives.bin") return new Response(null, { status: 404 });
+  // the page's own files, no pack's: they take no place in the line
+  if (file === "market-drives.bin" || file === "attractions.json") return new Response(null, { status: 404 });
   if (open >= CAP) { refused++; throw new TypeError("Failed to fetch"); }
   most = Math.max(most, ++open);
   await new Promise((r) => realTimeout(r, 1));
@@ -45,8 +46,8 @@ const h: any = {
   failed: false, hold: null, newGame: false, lastKey: "x", computeN: 1, auxAt: 1, auxShared: true, latest: () => svc, workers: [worker], log: [], holding: null, idle: () => false,
   solvingHolders: () => [0], placedHolders: () => [0], checkHold() {},
   asides: { fpool: null, fshown: new Map(), focusSoon() {} }, memCtrl: { allReady: () => true, pendingCloses: [] },
-  levels: { levelPosted: new Map(), releveling: new Set(), openLevel: () => 0 }, cache: { cacheOn: false, cacheShown: () => false, hashPack() {} },
-  start: { loads: [] }, bars: { progress() {}, progressSoon() {} }, solver: { flush() {} }, pub: { cityVersion: new Map() }, queries: { dropCells() {} },
+  levels: { levelPosted: new Map(), releveling: new Set(), openLevel: () => 0 }, cache: { cacheOn: false, cacheShown: () => false, cachedRiders: () => false, hashPack() {} },
+  start: { loads: [] }, bars: { progress() {}, progressSoon() {} }, solver: { flush() {} }, pub: { cityVersion: new Map(), lookVersion() {} }, queries: { dropCells() {} },
 };
 const packs: any = (h.packs = new DemandClientPacks(h, false));
 packs.held = null;
@@ -66,8 +67,7 @@ for (const id of ids) packs.fetchMarket(id);
 // a re-deal asks for a market again while it is under way
 packs.fetching.delete(`market:${ids[0]}`);
 packs.fetchMarket(ids[0]);
-// (the corridor file is one more, outside the line)
-check(open === FETCH_PLACES + 1 && !times(`${LAST}.bin`), `${open} downloads began, for ${FETCH_PLACES} places`);
+check(open === FETCH_PLACES && !times(`${LAST}.bin`), `${open} downloads began, for ${FETCH_PLACES} places`);
 
 activeCity.value = viewedZone.value = LAST;
 packs.ensure();
@@ -110,6 +110,65 @@ packs.recovered(SHUT);
 check(zoneFailures.peek().has(SHUT), "a city arriving must not clear the message of a market not open yet");
 packs.openEverywhere(`market:${SHUT}`);
 check(!zoneFailures.peek().has(SHUT), "the message must go when the market opens");
+
+// T-8555: a city's failure. `AWAY` is never looked at unless the test looks.
+const AWAY = ids[500], HERE = ids[501], HOME = activeCity.value;
+const look = (id: (typeof ids)[number]) => { activeCity.value = viewedZone.value = id; packs.ensure(); };
+const failure = (id: (typeof ids)[number]) => zoneFailures.peek().get(id);
+reach = cities;
+
+// looked at while failing, then left: still asked for, by the click and until it arrives
+failing.add(`${HERE}.bin`);
+packs.fetchCity(HERE, "full");
+await until(() => !!failure(HERE), "the city's failure");
+look(HERE);
+look(HOME);
+packs.retryBroken();
+check(failure(HERE)?.trying, "a failed city looked at must be tried again after panning away");
+failing.clear();
+await until(() => !failure(HERE), "the city looked at, once it can be had");
+
+// both downloads failed and one comes back: the other is still said, and not as under way
+failing.add(`${AWAY}.bin`).add(`${AWAY}.market.json`);
+reach = [...cities, AWAY];
+packs.fetchCity(AWAY, "full");
+packs.fetchMarket(AWAY);
+await until(() => packs.misses.has(AWAY) && packs.misses.has(`market:${AWAY}`), "both failures");
+failing.delete(`${AWAY}.bin`);
+await until(() => !packs.misses.has(AWAY), "the city's own pack");
+await until(() => packs.broken.has(`market:${AWAY}`), "the market waiting out its delay");
+check(failure(AWAY)?.retry && !failure(AWAY)?.trying, "with its market still failing, nothing may read as under way");
+failing.clear();
+await until(() => !failure(AWAY) || !packs.broken.has(`market:${AWAY}`), "the market tried again");
+packs.openEverywhere(`market:${AWAY}`);
+await until(() => !failure(AWAY), "both in");
+
+// a pack that would not open twice is never tried again, whatever its market does
+look(AWAY);
+const posted = sent.get(AWAY)!;
+packs.openRejected({ id: AWAY, error: "test" }, false);
+packs.retryBroken();
+await until(() => sent.get(AWAY)! > posted, "the second try at the worker");
+packs.openRejected({ id: AWAY, error: "test" }, false);
+const before = times(`${AWAY}.bin`);
+failing.add(`${AWAY}.market.json`);
+packs.fetchMarket(AWAY);
+await until(() => packs.broken.has(`market:${AWAY}`), "its market failing too");
+failing.clear();
+packs.retryBroken();
+packs.openEverywhere(`market:${AWAY}`);
+packs.recovered(`market:${AWAY}`);
+check(times(`${AWAY}.bin`) === before && failure(AWAY) && !failure(AWAY)!.retry && !failure(AWAY)!.trying, "a pack that would not open twice must stay final");
+
+// a new save starts clean
+failing.add(`${HERE}.bin`);
+look(HOME);
+packs.fetchCity(HERE, "full");
+await until(() => !!failure(HERE), "a failure to carry over");
+look(HERE);
+look(HOME);
+packs.forgetFailures();
+check(!zoneFailures.peek().size && !packs.broken.size && !packs.misses.size && !packs.openFails.size && !packs.looked.size, "nothing may carry over to another save");
 
 globalThis.setTimeout = realTimeout;
 console.log(`ok: ${asked.length} downloads, at most ${most} at once`);

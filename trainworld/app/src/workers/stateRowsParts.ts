@@ -1,14 +1,17 @@
 // Pure row types, list patchers, model-set readers, and edge/node/line row builders
 // extracted from workers/stateRows.ts (T-5109).
+import { heldBox } from "./railPolylines";
+import { heldFrame } from "./heldRails";
 import type { PlatformLine } from "../map/stationGeometry";
 import type { TrackApi } from "../wasm/track/sim";
 import type { ClockEdge, ClockLine, ClockNode } from "./protocol";
 import type { DailyTrains, OuterGroup } from "../game/types";
 import { hexOf } from "../game/palette";
 import { nameSource } from "../game/complexLead";
-import { runRowsOf, type RunRows } from "../map/runRows";
+import { trainTypeOf } from "../game/trainTypes";
+import { runRowsOf, withWayBack, type RunRows } from "../map/runRows";
 import type { Taken } from "./regions";
-import { sameNumbers } from "../same";
+import { sameBytes, sameNumbers } from "../same";
 import { EDGE_COL, LINE_COL, NODE_COL } from "./infoRows";
 
 /** T-4113: stations per region at most (notes/T-4113.md: the curve it was picked from) */
@@ -26,8 +29,8 @@ export const PAIR = 2 ** 26;
 const SPLICE_MAX = 256;
 
 /** T-4291: the index of row `id` in `list` (rows in id order), -1 for none */
-function indexOfId(list: readonly { id: number }[], id: number): number {
-  let lo = 0, hi = list.length - 1;
+export function indexOfId(list: readonly { id: number }[], id: number, end = list.length): number {
+  let lo = 0, hi = end - 1;
   while (lo <= hi) {
     const m = (lo + hi) >> 1, v = list[m].id;
     if (v === id) return m;
@@ -92,7 +95,6 @@ export function patchList<T extends { id: number }>(list: T[], by: ReadonlyMap<n
 export interface RowEnv {
   /** world metres to longitude and latitude */
   lngLat(x: number, y: number): [number, number];
-  /** hours of each demand level in a day, for `line_upkeep` */
   /** hours a day in each demand period (T-3542) */
   periodHours: Float64Array;
   /** a bus line's row, and the nodes for its stops that are no station (`nodes` is the list so far) */
@@ -139,8 +141,6 @@ export interface Heavy {
   stopOnly: number[];
   /** T-5892: `[station, runs]` pairs (`TrackApi.line_stop_runs`) */
   stopRuns: number[];
-  /** T-3962: the stops the track chip shows (`TrackApi.line_stop_picks`) */
-  stopPicks: number[];
   /** T-4896: on exact stops (`TrackApi.line_exact`) */
   exact: boolean;
   /** T-5416: `TrackApi.line_visits`, on every rail line (a simple line's stops are Pinned or Auto too) */
@@ -161,7 +161,7 @@ export interface LineKept {
 export type LineOwn = Omit<LineRead, "i" | "id" | "ok" | "running" | "bus" | "prev" | "fresh" | "heavy" | "upkeep">;
 
 /** a node's own calls (`nodeOwnOf`); `anchor`: the piece a station stands inside (T-4037) */
-export type NodeOwn = { port: boolean; brtStation: boolean; kind: number; oneHeading: number | undefined; anchor: number | undefined; anchorM: number | undefined; slotsOn: number | undefined; placeSlots: number[] | undefined; slots: number[] | undefined; slotOffs: number[] | undefined; plannedSlots: number[] | undefined; faces: number[] | undefined; legacy: boolean; line: Float32Array | undefined; lineOffs?: Float32Array };
+export type NodeOwn = { port: boolean; brtStation: boolean; kind: number; oneHeading: number | undefined; anchor: number | undefined; anchorM: number | undefined; slotsOn: number | undefined; placeSlots: number[] | undefined; slots: number[] | undefined; slotOffs: number[] | undefined; plannedSlots: number[] | undefined; plannedFrame?: ClockNode["plannedFrame"]; faces: number[] | undefined; legacy: boolean; line: Float32Array | undefined; lineOffs?: Float32Array; unusableAt?: ClockNode["unusableAt"] };
 /** what a node row is made of beyond its `nodes_info` numbers and its own calls */
 export type NodeFields = { complex?: number; dots?: number; beside?: [number | null, number | null]; stationOff: boolean; upgrades: number; name: string; named: boolean; own: string; one: 0 | 1 | 2; onePlatform: boolean; fare: number; upgradeUpkeep: number };
 
@@ -211,11 +211,11 @@ export interface LineRead {
   fresh: boolean;
   heavy: Heavy;
   auto: Float64Array;
-  fast: boolean;
-  tram: boolean;
+  type: ClockLine["type"];
   loopKind: number;
   runsOn: [number, number] | undefined;
   oneWay: boolean;
+  loopMeet: boolean;
   limit: number;
   fareDist: boolean;
   weekend: number[];
@@ -238,10 +238,10 @@ export interface LineRead {
 export function periodsOf(a: TrackApi, id: number, rowWeekend: ArrayLike<number>): Pick<LineRead, "tphP" | "periods" | "periodsOwn" | "hours" | "hoursOwn" | "daily" | "rows"> {
   const periods = a.line_period_count(id), periodsOwn = a.line_periods_own(id), tphP = Array.from(a.line_tph_by_period(id));
   const hours = Array.from(a.line_hours(id)), hoursOwn = a.line_hours_own(id).length > 0;
-  const auto = a.line_row_headways(id);
+  const auto = a.line_row_headways(id), was = a.line_rows_lost(id);
   const byRun = (weekend: boolean): DailyTrains => { const d = a.line_daily_deps(id, weekend); return [d[3], d[4 + d[3]]]; };
   const daily: ClockLine["daily"] = a.line_daily_mode(id) ? [byRun(false), byRun(true)] : undefined;
-  return { tphP, periods, periodsOwn, hours, hoursOwn, daily, rows: { figs: Array.from(a.line_rows(id)), ...(auto.length ? { auto: Array.from(auto) } : {}), weekend: Array.from(rowWeekend) } };
+  return { tphP, periods, periodsOwn, hours, hoursOwn, daily, rows: { figs: Array.from(a.line_rows(id)), ...(auto.length ? { auto: Array.from(auto) } : {}), weekend: Array.from(rowWeekend), ...(was.length ? { was: Array.from(was) } : {}) } };
 }
 
 /** T-4149: `TrackApi.line_weekends` of these lines, by id: each line's `line_weekend` and `line_row_weekend`
@@ -271,7 +271,7 @@ export function upgradesOf(a: TrackApi): Map<number, number> {
 export const NO_TABLE = new Float32Array(0);
 
 /** a deep line's own calls before they are made (`StateRows.lines` makes them for every deep line after its first pass) */
-export const NO_OWN: Omit<LineOwn, "busRow"> = { auto: new Float64Array(0), fast: false, tram: false, loopKind: 0, runsOn: undefined, oneWay: false, limit: 0, fareDist: false, weekend: [], restTph: [], shift: 0,
+export const NO_OWN: Omit<LineOwn, "busRow"> = { auto: new Float64Array(0), type: undefined, loopKind: 0, runsOn: undefined, oneWay: false, loopMeet: false, limit: 0, fareDist: false, weekend: [], restTph: [], shift: 0,
   tphP: [], runRates: [], periods: 0, periodsOwn: 0, hours: [], hoursOwn: false, rows: { figs: [], weekend: [] } };
 
 /** a deep line's own calls, `w` its `weekendsOf` entry */
@@ -279,7 +279,7 @@ export function lineOwnOf(a: TrackApi, id: number, w: [Float64Array, Float64Arra
   const ro = a.line_runs_on(id);
   const runsOn: [number, number] | undefined = ro.length >= 2 && (ro[0] >= 0 || ro[1] >= 0) ? [ro[0], ro[1]] : undefined;
   return {
-    auto: a.line_auto(id), fast: a.line_fast(id), tram: a.line_tram(id), loopKind: a.line_loop(id), runsOn, oneWay: a.line_one_way(id), limit: a.line_limit(id), fareDist: a.line_fare_dist(id), weekend: weekendOf(w[0]), restTph: [...a.line_tph_rest(id)], shift: a.line_shift(id), runRates: Array.from(a.line_run_rates(id)),
+    auto: a.line_auto(id), type: trainTypeOf(a.line_type(id)), loopKind: a.line_loop(id), runsOn, oneWay: a.line_one_way(id), loopMeet: a.line_loop_meet(id), limit: a.line_limit(id), fareDist: a.line_fare_dist(id), weekend: weekendOf(w[0]), restTph: [...a.line_tph_rest(id)], shift: a.line_shift(id), runRates: Array.from(a.line_run_rates(id)),
     ...periodsOf(a, id, w[1]),
   };
 }
@@ -291,7 +291,7 @@ export function lineIssue(a: TrackApi, li: ArrayLike<number>, i: number): string
 
 /** a line's row from its `lines_info` entry at `i` and what was read of it (the state read's, and a patch's line new to the page) */
 export function lineRowOf(li: ArrayLike<number>, i: number, r: Omit<LineRead, "i" | "bus" | "prev" | "fresh">, issue: string | undefined): ClockLine {
-  const { id, ok, running, heavy, upkeep, auto, fast, tram, loopKind, runsOn, oneWay, limit, fareDist, weekend, restTph, shift, tphP, runRates, periods, periodsOwn, hours, hoursOwn, daily, rows, busRow } = r;
+  const { id, ok, running, heavy, upkeep, auto, type, loopKind, runsOn, oneWay, loopMeet, limit, fareDist, weekend, restTph, shift, tphP, runRates, periods, periodsOwn, hours, hoursOwn, daily, rows, busRow } = r;
   const broken = li[i + LINE_COL.broken] === 1;
   const t3 = (k: number) => [li[i + k], li[i + k + 1], li[i + k + 2]] as [number, number, number];
   return {
@@ -306,8 +306,8 @@ export function lineRowOf(li: ArrayLike<number>, i: number, r: Omit<LineRead, "i
     fromStart: heavy.fromStart,
     stopS: heavy.stopS,
     ...(heavy.backRun && { backRun: heavy.backRun }),
-    fast,
-    tram,
+    type,
+    tram: type === "tram",
     stretchSpeeds: heavy.stretchSpeeds,
     waterM: heavy.waterM,
     shift,
@@ -319,13 +319,14 @@ export function lineRowOf(li: ArrayLike<number>, i: number, r: Omit<LineRead, "i
     ...(heavy.vias.length ? { vias: heavy.vias } : {}),
     ...(heavy.stopOnly.length ? { stopOnly: heavy.stopOnly } : {}),
     ...(heavy.stopRuns.length ? { stopRuns: heavy.stopRuns } : {}),
-    ...(heavy.stopPicks.length ? { stopPicks: heavy.stopPicks } : {}),
     ...(heavy.exact ? { exact: true as const } : {}),
     ...(heavy.visits.length ? { visits: heavy.visits } : {}),
     loopKind,
     ...(runsOn ? { runsOn } : {}),
     oneWay,
+    ...(loopMeet ? { loopMeet: true as const } : {}),
     limit,
+    ...(li[i + LINE_COL.saving] ? { saving: li[i + LINE_COL.saving] } : {}),
     ...(fareDist ? { fareDist: true as const } : {}),
     ...(weekend.length ? { weekend } : {}),
     restTph,
@@ -375,7 +376,21 @@ export function edgeSets(a: TrackApi) {
   for (let k = 0; k + 1 < lm.length; k += 2) limits.set(lm[k], lm[k + 1]);
   const rp = a.edge_ramps(), ramps = new Map<number, number>();
   for (let k = 0; k + 1 < rp.length; k += 2) ramps.set(rp[k], rp[k + 1]);
-  return { offEdges, hsrEdges, oneWays, joins, limits, ramps };
+  const om = a.ordinary_tracks(), ordinary = new Map<number, number>();
+  for (let k = 0; k + 1 < om.length; k += 2) ordinary.set(om[k], om[k + 1]);
+  return { offEdges, hsrEdges, oneWays, joins, limits, ramps, ordinary };
+}
+
+export function plannedTracks(a: TrackApi, ids?: Uint32Array) {
+  // T-4085: tracks still in the blueprint on constructed pieces, by index and by slot
+  const pl = ids ? a.planned_tracks_of(ids) : a.planned_tracks(), planned = new Map<number, [number[], number[]]>();
+  for (let k = 0; k + 2 < pl.length; k += 3) {
+    let v = planned.get(pl[k]);
+    if (!v) planned.set(pl[k], (v = [[], []]));
+    v[0].push(pl[k + 1]);
+    v[1].push(pl[k + 2]);
+  }
+  return planned;
 }
 
 /** The track rework's records an edge row reads (T-3955, T-4038, T-4085), by piece: each piece's bundle and slot,
@@ -397,14 +412,9 @@ export function trackSets(a: TrackApi, ids?: Uint32Array) {
   // T-4038: pieces running ways of their own, each slot's way; drawn track by track, so their offsets stay
   const own = ids ? a.own_way_pieces_of(ids) : a.own_way_pieces(), ways = new Map<number, number[]>();
   for (let k = 0; k + 1 < own.length; k += 2 + own[k + 1]) ways.set(own[k], Array.from(own.subarray(k + 2, k + 2 + own[k + 1])));
-  // T-4085: tracks still in the blueprint on constructed pieces, by index and by slot
-  const pl = ids ? a.planned_tracks_of(ids) : a.planned_tracks(), planned = new Map<number, [number[], number[]]>();
-  for (let k = 0; k + 2 < pl.length; k += 3) {
-    let v = planned.get(pl[k]);
-    if (!v) planned.set(pl[k], (v = [[], []]));
-    v[0].push(pl[k + 1]);
-    v[1].push(pl[k + 2]);
-  }
+  const sides = ids ? a.own_way_sides_of(ids) : a.own_way_sides(), side = new Map<number, boolean>();
+  for (let k = 0; k + 1 < sides.length; k += 2) side.set(sides[k], sides[k + 1] === 1);
+  const planned = plannedTracks(a, ids);
   // a double whose two tracks are both at their own 2 m either side is drawn as without, in the order the app assumes
   // (track 0 on the right looking a to b); left-hand running lays them the other way round, and what is told per track
   // (loose ends, planned tracks) names them by that order
@@ -431,13 +441,19 @@ export function trackSets(a: TrackApi, ids?: Uint32Array) {
     if (!v) setSlots.set(st[k], (v = []));
     v.push(st[k + 1]);
   }
+  const joints = ids ? a.planned_joints_of(ids) : a.planned_joints(), plannedJoints = new Map<number, number[]>();
+  for (let k = 0; k < joints.length; k += 2) {
+    let nodes = plannedJoints.get(joints[k]);
+    if (!nodes) plannedJoints.set(joints[k], (nodes = []));
+    nodes.push(joints[k + 1]);
+  }
   // Keep stop codes as well as peer ids (ClockEdge.platNext).
   const pc = ids ? a.platform_continues_of(ids) : a.platform_continues(), platNext = new Map<number, [number, number]>();
   for (let k = 0; k + 2 < pc.length; k += 3) platNext.set(pc[k], [pc[k + 1], pc[k + 2]]);
   const width = new TrackWidth();
   for (const v of offsets.values()) width.offset(v, 1);
   for (const v of bundles.values()) width.bundle(v, 1);
-  return { bundles, offsets, ways, planned, loose, setSlots, spread, platNext, width };
+  return { bundles, offsets, ways, side, planned, loose, setSlots, spread, platNext, plannedJoints, width };
 }
 
 function setGroups(s: { complex: Map<number, number>; dots: Map<number, number> }, id: number, c: number, d: number) {
@@ -509,6 +525,7 @@ function trackKeys(sets: TrackSets) {
 }
 
 function sameTrack(was: TrackSets, now: TrackSets, key: TrackKey, id: number) {
+  if (key === "side") return was.side.get(id) === now.side.get(id);
   if (key === "planned") {
     const a = was.planned.get(id), b = now.planned.get(id);
     return a === b || !!a && !!b && sameNumbers(a[0], b[0]) && sameNumbers(a[1], b[1]);
@@ -528,8 +545,8 @@ export function patchTrackSets(kept: TrackSets, now: TrackSets, ids: Uint32Array
       kept.width.bundle(kept.bundles.get(id), -1);
       kept.width.bundle(now.bundles.get(id), 1);
     }
-    const dest: Map<number, number[] | [number[], number[]]> = kept[key], v = now[key].get(id);
-    if (v) dest.set(id, v);
+    const dest: Map<number, boolean | number[] | [number[], number[]]> = kept[key], v = now[key].get(id);
+    if (v !== undefined) dest.set(id, v);
     else dest.delete(id);
   }
 }
@@ -547,10 +564,10 @@ type EdgeOwn = Pick<ClockEdge, "kind" | "setWay" | "autoWay" | "crossover">;
 /** an edge's row from its `edges_info` numbers at `ei[i]`, the sets and its own calls (T-4214: the one place a row is made) */
 export function edgeRow(id: number, ei: ArrayLike<number>, i: number, s: EdgeSets, tk: TrackSets, own: EdgeOwn): ClockEdge {
   const { kind, setWay, autoWay, crossover } = own;
-  const bs = tk.bundles.get(id), ways = tk.ways.get(id), pt = tk.planned.get(id), lo = tk.loose.get(id), ss = tk.setSlots.get(id), sp = tk.spread.get(id), pn = tk.platNext.get(id);
-  return { id, a: ei[i + EDGE_COL.a], b: ei[i + EDGE_COL.b], tracks: ei[i + EDGE_COL.tracks], built: ei[i + EDGE_COL.built] === 1, off: s.offEdges.has(id), hsr: s.hsrEdges.has(id), kind, oneWay: s.oneWays.get(id) ?? 0, join: s.joins.get(id) ?? 0, setWay, autoWay, ...(crossover ? { crossover } : {}),
+  const bs = tk.bundles.get(id), ways = tk.ways.get(id), pt = tk.planned.get(id), lo = tk.loose.get(id), ss = tk.setSlots.get(id), sp = tk.spread.get(id), pn = tk.platNext.get(id), joints = tk.plannedJoints.get(id);
+  return { id, a: ei[i + EDGE_COL.a], b: ei[i + EDGE_COL.b], tracks: ei[i + EDGE_COL.tracks], built: ei[i + EDGE_COL.built] === 1, off: s.offEdges.has(id), hsr: s.hsrEdges.has(id), kind, oneWay: s.oneWays.get(id) ?? 0, join: s.joins.get(id) ?? 0, setWay, autoWay, ...(crossover ? { crossover } : {}), ...(s.ordinary.has(id) ? { ordinary: s.ordinary.get(id) } : {}),
     lengthM: ei[i + EDGE_COL.length], cost: ei[i + EDGE_COL.cost], vminKmh: ei[i + EDGE_COL.speed], slowRamp: ei[i + EDGE_COL.slowRamp] === 1, limit: s.limits.get(id) ?? 0, ramp: s.ramps.get(id) ?? 0,
-    bundle: bs?.[0] ?? 0, slot: bs?.[1] ?? 0, offsets: tk.offsets.get(id) ?? NO_OFFSETS, ...(sp ? { spread: sp } : {}), ...(ways ? { ways } : {}), ...(pt ? { planned: pt[0], plannedSlots: pt[1] } : {}), ...(lo ? { loose: lo } : {}),...(ss ? { setSlots: ss } : {}), ...(pn ? { platNext: pn } : {}), levelMin: ei[i + EDGE_COL.levelMin], levelMax: ei[i + EDGE_COL.levelMax] };
+    bundle: bs?.[0] ?? 0, slot: bs?.[1] ?? 0, offsets: tk.offsets.get(id) ?? NO_OFFSETS, ...(sp ? { spread: sp } : {}), ...(ways ? { ways } : {}), ...(pt ? { planned: pt[0], plannedSlots: pt[1] } : {}), ...(lo ? { loose: lo } : {}),...(ss ? { setSlots: ss } : {}), ...(tk.side.has(id) ? { side: tk.side.get(id) } : {}), ...(pn ? { platNext: pn } : {}), ...(joints ? { plannedJoints: joints } : {}), levelMin: ei[i + EDGE_COL.levelMin], levelMax: ei[i + EDGE_COL.levelMax] };
 }
 
 /** an edge's own calls: its kind, and on single track its crossover mark and ways */
@@ -565,12 +582,14 @@ export function edgeOwn(a: TrackApi, id: number, tracks: number): EdgeOwn {
 export function edgeSame(r: ClockEdge, ei: ArrayLike<number>, i: number, s: EdgeSets, tk: TrackSets, own: EdgeOwn): boolean {
   const { kind, setWay, autoWay, crossover } = own;
   const id = ei[i], bs = tk.bundles.get(id), pt = tk.planned.get(id);
-  return r.a === ei[i + EDGE_COL.a] && r.b === ei[i + EDGE_COL.b] && r.tracks === ei[i + EDGE_COL.tracks] && r.built === (ei[i + EDGE_COL.built] === 1) && r.off === s.offEdges.has(id) && r.hsr === s.hsrEdges.has(id) && r.kind === kind && r.oneWay === (s.oneWays.get(id) ?? 0)
+  return r.a === ei[i + EDGE_COL.a] && r.b === ei[i + EDGE_COL.b] && r.tracks === ei[i + EDGE_COL.tracks] && r.built === (ei[i + EDGE_COL.built] === 1) && r.off === s.offEdges.has(id) && r.hsr === s.hsrEdges.has(id) && r.ordinary === s.ordinary.get(id) && r.kind === kind && r.oneWay === (s.oneWays.get(id) ?? 0)
     && r.join === (s.joins.get(id) ?? 0) && r.limit === (s.limits.get(id) ?? 0) && r.ramp === (s.ramps.get(id) ?? 0) && r.setWay === setWay && r.autoWay === autoWay && Boolean(r.crossover) === Boolean(crossover)
     && r.bundle === (bs?.[0] ?? 0) && r.slot === (bs?.[1] ?? 0) && sameNumbers(r.offsets ?? NO_OFFSETS, tk.offsets.get(id) ?? NO_OFFSETS) && sameNumbers(r.spread ?? NO_OFFSETS, tk.spread.get(id) ?? NO_OFFSETS) && sameNumbers(r.ways ?? NO_OFFSETS, tk.ways.get(id) ?? NO_OFFSETS)
     && sameNumbers(r.planned ?? NO_OFFSETS, pt?.[0] ?? NO_OFFSETS) && sameNumbers(r.plannedSlots ?? NO_OFFSETS, pt?.[1] ?? NO_OFFSETS)
     && sameNumbers(r.loose ?? NO_OFFSETS, tk.loose.get(id) ?? NO_OFFSETS)
+    && r.side === tk.side.get(id)
     && sameNumbers(r.setSlots ?? NO_OFFSETS, tk.setSlots.get(id) ?? NO_OFFSETS)
+    && sameNumbers(r.plannedJoints ?? NO_OFFSETS, tk.plannedJoints.get(id) ?? NO_OFFSETS)
     && sameNumbers(r.platNext ?? NO_OFFSETS, tk.platNext.get(id) ?? NO_OFFSETS)
     && Object.is(r.lengthM, ei[i + EDGE_COL.length]) && Object.is(r.cost, ei[i + EDGE_COL.cost]) && Object.is(r.vminKmh, ei[i + EDGE_COL.speed]) && r.levelMin === ei[i + EDGE_COL.levelMin] && r.levelMax === ei[i + EDGE_COL.levelMax] && r.slowRamp === (ei[i + EDGE_COL.slowRamp] === 1);
 }
@@ -593,17 +612,25 @@ export function nodeOwnOf(a: TrackApi, env: RowEnv, id: number, ni: ArrayLike<nu
   const fc = place !== undefined ? a.station_faces(id) : undefined, faces = fc?.length ? Array.from(fc) : undefined;
   const legacy = anchor !== undefined && a.station_legacy(id);
   const line = platform > 0 && !port ? (changed ? env.platformLineNow?.(a, id, ni[i + NODE_COL.x], ni[i + NODE_COL.y], platform, changed) : env.platformLine?.(a, id, ni[i + NODE_COL.x], ni[i + NODE_COL.y], platform)) : undefined;
-  return { port, brtStation, kind, oneHeading, anchor, anchorM, slotsOn, placeSlots, slots, slotOffs, plannedSlots, faces, legacy, line: line?.line, lineOffs: line?.lineOffs };
+  let plannedFrame: ClockNode["plannedFrame"];
+  if (plannedSlots) {
+    const { station } = heldBox(a.planned_platform_box(id));
+    plannedFrame = heldFrame(station);
+  }
+  // T-8401: asked only at a station whose track is marked
+  const mark = platform > 0 && ni[i + NODE_COL.flags] >> 2 & 3 ? a.unusable_at(id) : NO_OFFSETS;
+  const unusableAt = mark.length ? env.lngLat(mark[0], mark[1]) : undefined;
+  return { plannedFrame, port, brtStation, kind, oneHeading, anchor, anchorM, slotsOn, placeSlots, slots, slotOffs, plannedSlots, faces, legacy, line: line?.line, lineOffs: line?.lineOffs, unusableAt };
 }
 
 /** a node's row from its `nodes_info` numbers at `ni[i]`, before names are folded (T-4214: the one place a row is made) */
 export function nodeRow(a: TrackApi, env: RowEnv, id: number, ni: ArrayLike<number>, i: number, f: NodeFields, o: NodeOwn): ClockNode {
   const flying = (ni[i + NODE_COL.flags] & 1) === 1, crosses = (ni[i + NODE_COL.flags] & 2) === 2, geomCrosses = (ni[i + NODE_COL.flags] & 16) === 16, unusable = ((ni[i + NODE_COL.flags] >> 2) & 3) as 0 | 1 | 2 | 3;
-  const { stationOff, upgrades, name, named, own, one, onePlatform, fare, upgradeUpkeep } = f, { port, brtStation, kind, oneHeading, anchor, anchorM, slotsOn, placeSlots, slots, slotOffs, plannedSlots, faces, legacy, line, lineOffs } = o;
+  const { stationOff, upgrades, name, named, own, one, onePlatform, fare, upgradeUpkeep } = f, { port, brtStation, kind, oneHeading, anchor, anchorM, slotsOn, placeSlots, slots, slotOffs, plannedSlots, faces, legacy, line, lineOffs, unusableAt } = o;
   const [lng, lat] = env.lngLat(ni[i + NODE_COL.x], ni[i + NODE_COL.y]);
   const berth = port ? a.port_berth(id) : null;
-  return { id, ...(f.complex !== undefined ? { complex: f.complex } : {}), ...(f.dots !== undefined ? { dots: f.dots } : {}), x: ni[i + NODE_COL.x], y: ni[i + NODE_COL.y], lng, lat, level: ni[i + NODE_COL.level], ports: ni[i + NODE_COL.ports], builtPorts: ni[i + NODE_COL.builtPorts], flying, ...(crosses ? { crosses: true as const } : {}), ...(geomCrosses ? { geomCrosses: true as const } : {}), ...(unusable ? { unusable } : {}), platform: ni[i + NODE_COL.platform], stationBuilt: ni[i + NODE_COL.built] === 1, stationOff, upgrades, ...(fare ? { fare } : {}), name, heading: ni[i + NODE_COL.heading], ...(named ? { named: true as const } : {}), ...(own ? { own } : {}), ...(line ? { line } : {}), ...(lineOffs ? { lineOffs } : {}), ...(kind ? { kind } : {}),
-    ...(one ? { one } : {}), ...(oneHeading !== undefined ? { oneHeading } : {}), ...(onePlatform ? { onePlatform: true as const } : {}), ...(anchor !== undefined ? { anchor, anchorM } : {}), ...(slotsOn !== undefined ? { slotsOn } : {}), ...(placeSlots ? { placeSlots } : {}), ...(slots ? { slots } : {}), ...(slotOffs ? { slotOffs } : {}), ...(plannedSlots ? { plannedSlots } : {}), ...(faces ? { faces } : {}), ...(f.beside ? { beside: f.beside } : {}), ...(legacy ? { legacy: true as const } : {}), ...(upgradeUpkeep ? { upgradeUpkeep } : {}),
+  return { id, ...(f.complex !== undefined ? { complex: f.complex } : {}), ...(f.dots !== undefined ? { dots: f.dots } : {}), x: ni[i + NODE_COL.x], y: ni[i + NODE_COL.y], lng, lat, level: ni[i + NODE_COL.level], ports: ni[i + NODE_COL.ports], builtPorts: ni[i + NODE_COL.builtPorts], flying, ...(crosses ? { crosses: true as const } : {}), ...(geomCrosses ? { geomCrosses: true as const } : {}), ...(unusable ? { unusable } : {}), ...(unusableAt ? { unusableAt } : {}), platform: ni[i + NODE_COL.platform], stationBuilt: ni[i + NODE_COL.built] === 1, stationOff, upgrades, ...(fare ? { fare } : {}), name, heading: ni[i + NODE_COL.heading], ...(named ? { named: true as const } : {}), ...(own ? { own } : {}), ...(line ? { line } : {}), ...(lineOffs ? { lineOffs } : {}), ...(kind ? { kind } : {}),
+    ...(one ? { one } : {}), ...(oneHeading !== undefined ? { oneHeading } : {}), ...(onePlatform ? { onePlatform: true as const } : {}), ...(anchor !== undefined ? { anchor, anchorM } : {}), ...(slotsOn !== undefined ? { slotsOn } : {}), ...(placeSlots ? { placeSlots } : {}), ...(slots ? { slots } : {}), ...(slotOffs ? { slotOffs } : {}), ...(plannedSlots ? { plannedSlots, plannedFrame: o.plannedFrame } : {}), ...(faces ? { faces } : {}), ...(f.beside ? { beside: f.beside } : {}), ...(legacy ? { legacy: true as const } : {}), ...(upgradeUpkeep ? { upgradeUpkeep } : {}),
     ...(berth && berth.length === 2 ? { port: env.lngLat(berth[0], berth[1]) } : {}), ...(brtStation ? { brtStation: true as const } : {}) };
 }
 
@@ -612,8 +639,12 @@ export function nodeSame(r: ClockNode, ni: ArrayLike<number>, i: number, f: Node
   const flags = ni[i + NODE_COL.flags];
   return r.complex === f.complex && r.dots === f.dots && r.beside?.[0] === f.beside?.[0] && r.beside?.[1] === f.beside?.[1] && r.x === ni[i + NODE_COL.x] && r.y === ni[i + NODE_COL.y] && r.level === ni[i + NODE_COL.level] && r.ports === ni[i + NODE_COL.ports] && r.builtPorts === ni[i + NODE_COL.builtPorts] && r.flying === ((flags & 1) === 1) && !!r.crosses === ((flags & 2) === 2) && !!r.geomCrosses === ((flags & 16) === 16)
     && (r.unusable ?? 0) === ((flags >> 2) & 3) && r.platform === ni[i + NODE_COL.platform] && r.stationBuilt === (ni[i + NODE_COL.built] === 1) && r.stationOff === f.stationOff && r.upgrades === f.upgrades && r.name === f.name && !!r.named === f.named
+    && (r.plannedFrame === o.plannedFrame || (!!r.plannedFrame && !!o.plannedFrame && sameNumbers(r.plannedFrame.slotOffs, o.plannedFrame.slotOffs)
+      && sameNumbers(r.plannedFrame.faces, o.plannedFrame.faces)
+      && r.plannedFrame.beside?.[0] === o.plannedFrame.beside?.[0] && r.plannedFrame.beside?.[1] === o.plannedFrame.beside?.[1]
+      && sameBytes(r.plannedFrame.line, o.plannedFrame.line) && sameBytes(r.plannedFrame.lineOffs, o.plannedFrame.lineOffs)))
     && (r.own ?? "") === f.own && Object.is(r.heading, ni[i + NODE_COL.heading]) && r.line === o.line && r.lineOffs === o.lineOffs && !!r.port === o.port && !!r.brtStation === o.brtStation && (r.kind ?? 0) === o.kind && (r.one ?? 0) === f.one
-    && r.oneHeading === o.oneHeading && r.anchor === o.anchor && r.anchorM === o.anchorM && r.slotsOn === o.slotsOn && sameNumbers(r.placeSlots ?? NO_OFFSETS, o.placeSlots ?? NO_OFFSETS) && sameNumbers(r.slots ?? NO_OFFSETS, o.slots ?? NO_OFFSETS) && sameNumbers(r.slotOffs ?? NO_OFFSETS, o.slotOffs ?? NO_OFFSETS) && sameNumbers(r.plannedSlots ?? NO_OFFSETS, o.plannedSlots ?? NO_OFFSETS) && sameNumbers(r.faces ?? NO_OFFSETS, o.faces ?? NO_OFFSETS) && !!r.legacy === o.legacy && !!r.onePlatform === f.onePlatform && (r.fare ?? 0) === f.fare && (r.upgradeUpkeep ?? 0) === f.upgradeUpkeep;
+    && r.oneHeading === o.oneHeading && r.anchor === o.anchor && r.anchorM === o.anchorM && r.slotsOn === o.slotsOn && sameNumbers(r.placeSlots ?? NO_OFFSETS, o.placeSlots ?? NO_OFFSETS) && sameNumbers(r.slots ?? NO_OFFSETS, o.slots ?? NO_OFFSETS) && sameNumbers(r.slotOffs ?? NO_OFFSETS, o.slotOffs ?? NO_OFFSETS) && sameNumbers(r.plannedSlots ?? NO_OFFSETS, o.plannedSlots ?? NO_OFFSETS) && sameNumbers(r.faces ?? NO_OFFSETS, o.faces ?? NO_OFFSETS) && sameNumbers(r.unusableAt ?? NO_OFFSETS, o.unusableAt ?? NO_OFFSETS) && !!r.legacy === o.legacy && !!r.onePlatform === f.onePlatform && (r.fare ?? 0) === f.fare && (r.upgradeUpkeep ?? 0) === f.upgradeUpkeep;
 }
 
 /** the touched nodes and edges (`take_touched`), for the regions to move */
@@ -632,11 +663,11 @@ export function setsMoved(was: Map<number, unknown> | Set<number> | undefined, n
   for (const k of was.keys()) if (!now.has(k)) into.add(k);
 }
 
-/** T-4299: `edge_flags_of`'s rows (id, off, high speed, way, joins, limit, ramp) into the sets, for
+/** T-4299: `edge_flags_of`'s rows (id, off, high speed, way, joins, limit, ramp, ordinary tracks) into the sets, for
  * `ids` (a gone edge has no row) */
 export function patchEdgeSets(s: EdgeSets, f: ArrayLike<number>, ids: readonly number[]) {
-  for (const id of ids) { s.offEdges.delete(id); s.hsrEdges.delete(id); s.oneWays.delete(id); s.joins.delete(id); s.limits.delete(id); s.ramps.delete(id); }
-  for (let k = 0; k + 6 < f.length; k += 7) {
+  for (const id of ids) { s.offEdges.delete(id); s.hsrEdges.delete(id); s.oneWays.delete(id); s.joins.delete(id); s.limits.delete(id); s.ramps.delete(id); s.ordinary.delete(id); }
+  for (let k = 0; k + 7 < f.length; k += 8) {
     const id = f[k];
     if (f[k + 1]) s.offEdges.add(id);
     if (f[k + 2]) s.hsrEdges.add(id);
@@ -644,12 +675,13 @@ export function patchEdgeSets(s: EdgeSets, f: ArrayLike<number>, ids: readonly n
     if (f[k + 4]) s.joins.set(id, f[k + 4]);
     if (f[k + 5]) s.limits.set(id, f[k + 5]);
     if (f[k + 6]) s.ramps.set(id, f[k + 6]);
+    if (f[k + 7]) s.ordinary.set(id, f[k + 7]);
   }
 }
 
 /** Edge flag sets for `ids` alone via `edge_flags_of`, matching `edgeSets` on those ids without scanning the map. */
 export function edgeSetsOf(a: TrackApi, ids: Uint32Array): EdgeSets {
-  const s: EdgeSets = { offEdges: new Set(), hsrEdges: new Set(), oneWays: new Map(), joins: new Map(), limits: new Map(), ramps: new Map() };
+  const s: EdgeSets = { offEdges: new Set(), hsrEdges: new Set(), oneWays: new Map(), joins: new Map(), limits: new Map(), ramps: new Map(), ordinary: new Map() };
   patchEdgeSets(s, a.edge_flags_of(ids), []);
   return s;
 }
@@ -680,7 +712,7 @@ export function nodeSetsOf(a: TrackApi, ids: Uint32Array): NodeSets {
   return s;
 }
 
-export function readHeavy(a: TrackApi, id: number, ok: boolean): Heavy {
+export function readHeavy(a: TrackApi, id: number, ok: boolean, runRows?: Float64Array): Heavy {
   return {
     stops: [...a.line_stops(id)],
     path: [...a.line_path(id)],
@@ -693,7 +725,8 @@ export function readHeavy(a: TrackApi, id: number, ok: boolean): Heavy {
     outer: [...a.line_group_outer(id)].map((group, k) => ({ group, name: a.line_group_outer_name(id, k), symbol: a.line_group_outer_symbol(id, k), colour: ((c) => (c < 0 ? "" : hexOf(c)))(a.line_group_outer_colour(id, k)) })),
     backStops: [...a.line_back_stops(id)],
     backRun: a.line_exact_asymmetric(id) ? [...a.line_back_run_stops(id)] : undefined,
-    runRows: runRowsOf(a.line_run_rows(id)),
+    // (none are named while the line's timetable is owed on track an edit took apart: its way back is the network's)
+    runRows: runRowsOf(runRows ?? a.line_run_rows(id)) ?? (ok ? withWayBack(undefined, a.line_back_path(id)) : undefined),
     fromStart: [0, 1, 2].map((lev) => [...a.stop_times(id, 0, lev)]),
     stopS: [[...a.line_stop_s(id, 0)], [...a.line_stop_s(id, 1)]],
     stretchSpeeds: ok ? [...a.line_stretch_speeds(id)] : [],
@@ -706,7 +739,6 @@ export function readHeavy(a: TrackApi, id: number, ok: boolean): Heavy {
     vias: [...a.line_vias(id)],
     stopOnly: [...a.line_stop_only(id)],
     stopRuns: [...a.line_stop_runs(id)],
-    stopPicks: [...a.line_stop_picks(id)],
     exact: a.line_exact(id),
     visits: [...a.line_visits(id)],
   };

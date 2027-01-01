@@ -1,21 +1,23 @@
 // The track model's problem kinds (`TrackApi.issue_kinds`, sim/src/track/wasm.rs) in plain
 // words for the player. Player-facing text: copy rules in Anita's CLAUDE.md.
 
-import { area, length, money, roughDistance } from "./format";
+import { area, exactTimeText, length, money, roughDistance } from "./format";
 import { t } from "../i18n";
 import type { Vehicle } from "./vehicle";
 import type { LineInput } from "./types";
-import { specOf, TRACK_SPECS, type TrackSpec } from "./trackKinds";
+import { rebuildSpec, specOf, TRACK_SPECS, type TrackSpec } from "./trackKinds";
 import type { EditOp } from "../workers/protocol";
 import { edgeOf } from "./worldDiff";
-import { trackSettings, stationOnTram, tool, tramTrack, TRAM_PLATFORM } from "./ui";
+import { trackSettings, stationOnTram, stationTrack, tool, tramTrack } from "./ui";
+import { SMALL_WATER_M } from "./trackSpecs";
+import { CAR_M } from "./boarding";
 import { linesByNum, world } from "./world";
 import { parseRoom } from "../map/stationSnap";
 
 export function refusalSpec(op: EditOp): TrackSpec | undefined {
   if (op.op !== "rebuild" && op.op !== "edgesKind" && op.op !== "edgesLevel") return;
   if (op.op !== "edgesLevel" && op.kind) {
-    return op.kind === 1 ? TRACK_SPECS.regular : op.kind === 2 ? TRACK_SPECS.highSpeed : TRACK_SPECS.tram;
+    return rebuildSpec(op.kind);
   }
   const w = world.peek();
   if (!w) return;
@@ -32,7 +34,7 @@ export function refusalSpec(op: EditOp): TrackSpec | undefined {
 
 /** T-2926: the track kind the player is working on, for the text of a limit that differs by kind */
 const onTram = (spec?: TrackSpec) => spec ? spec.family === TRACK_SPECS.tram.family : (tool.peek() === "station" ? stationOnTram.peek() : tool.peek() === "track" && tramTrack.peek());
-const currentSpec = (spec?: TrackSpec) => spec ?? (tool.peek() === "track" ? trackSettings.peek().kind : onTram() ? TRACK_SPECS.tram : TRACK_SPECS.regular);
+const currentSpec = (spec?: TrackSpec) => spec ?? (tool.peek() === "track" ? trackSettings.peek().kind : tool.peek() === "station" ? stationTrack.peek() : TRACK_SPECS.regular);
 
 const TEXT: Record<string, (spec?: TrackSpec) => string> = {
   "Geom:ZeroLeg": () => t("issues.zeroLeg"),
@@ -40,27 +42,37 @@ const TEXT: Record<string, (spec?: TrackSpec) => string> = {
   "Geom:RadiusTooSmall": (spec) => t("issues.radiusTooSmall", { radius: length(currentSpec(spec).minRadius) }),
   "Geom:LevelRange": () => t("issues.levelRange"),
   NodeLevel: () => t("issues.levelRange"),
-  GroundOverWater: () => t("issues.groundOverWater"),
+  GroundOverWater: () => t("issues.groundOverWater", { distance: length(SMALL_WATER_M) }),
   BridgeNoRoom: () => t("issues.bridgeNoRoom"),
   BridgeNoRoomStation: () => t("issues.bridgeNoRoomStation"),
   BridgeNoRoomJunction: () => t("issues.bridgeNoRoomJunction"),
   BridgeNoRoomBuilt: () => t("issues.bridgeNoRoomBuilt"),
   WaterTooLong: () => t("issues.waterTooLong", { distance: roughDistance(30000) }),
+  Crossing: () => t("issues.crossing"),
   CrossingOverlap: () => t("issues.crossingOverlap"),
-  FlatCrossing: () => t("issues.flatCrossing"), // T-5439: `plan_edges` in sim/src/track/wasm/rebuild.rs
+  "Cable:Branch": () => t("issues.cableBranch"),
+  "Cable:Shared": () => t("issues.cableShared"),
+  "Cable:Pair": () => t("issues.cablePair"),
+  "JoinsOwnOnly:Cable": () => t("issues.cableJoin"),
+  "KeepsKind:Cable": () => t("issues.cableJoin"),
+  FlatCrossing: () => t("issues.flatCrossing"), // `crossing_issue` in sim/src/track/net/validate.rs (cables)
   NodeHeading: () => t("issues.nodeHeading"),
   NodeOneSided: () => t("issues.nodeOneSided"),
   StationPorts: () => t("issues.stationHere"),
   // T-3963: the station tool's templates
   IslandHere: () => t("issues.islandHere"),
+  IslandTooFar: () => t("issues.islandTooFar"),
   NoRoomToSpread: () => t("issues.noRoomToSpread"),
   "NoRoomToSpread:Split": (spec) => t("issues.noRoomToSpreadSplit", { tram: onTram(spec) }),
   PlatformsThere: () => t("issues.platformsThere"),
   StationJunction: () => t("issues.stationOnJunction"),
-  PlatformLength: (spec) => t("issues.platformLength", onTram(spec) ? { tram: true, min: length(TRAM_PLATFORM.min), max: length(TRAM_PLATFORM.max) } : { tram: false, min: length(60), max: length(400) }),
+  PlatformLength: (spec) => {
+    const [min, max] = currentSpec(spec).platform;
+    return t("issues.platformLength", { tram: onTram(spec), min: length(min), max: length(max) });
+  },
   PlatformOffTrack: (spec) => t("issues.platformOffTrack", { tram: onTram(spec) }),
   PlatformNotLevel: (spec) => t("issues.platformNotLevel", { tram: onTram(spec) }),
-  PlatformCrossing: (spec) => t("issues.platformCrossing", { tram: onTram(spec) }),
+  PlatformCrossing: () => t("issues.platformCrossing"),
   TrackPlatformBlock: () => t("issues.trackPlatformBlock"),
   StationGroundOverWater: () => t("issues.stationInWater"),
   LineStops: () => t("issues.lineStops"),
@@ -71,18 +83,17 @@ const TEXT: Record<string, (spec?: TrackSpec) => string> = {
   LinePath: () => t("issues.linePath"),
   InsertStop: () => t("issues.insertStop"),
   DropStop: () => t("issues.dropStop"),
-  ViaRoute: () => t("issues.viaRoute"),
-  LineSchedule: () => t("issues.lineSchedule"),
+  LineSchedule: () => t("issues.scheduleChange"),
   StationCurveTight: () => t("issues.stationCurveTight"),
   PointOnCrossover: () => t("issues.pointOnCrossover"),
-  SplitPoint: () => t("issues.splitPoint"),
   NoRoomForCrossover: () => t("issues.noRoomForCrossover"),
   CrossoverOnPlatform: () => t("issues.crossoverOnPlatform"),
-  SplitRamp: () => t("issues.splitRamp"),
+  BuiltStationLevel: () => t("issues.builtStationLevel"),
   NodeInUse: () => t("issues.nodeInUse"),
   NoSuchEdge: () => t("issues.noSuchEdge"),
   StationTrack: () => t("issues.stationTrack"),
   NoSuchNode: () => t("issues.noSuchNode"),
+  NoSuchKeep: () => t("issues.noSuchNode"),
   NoSuchLine: () => t("issues.noSuchLine"),
   EdgeLoop: () => t("issues.edgeLoop"),
   Tracks: () => t("issues.tracks"),
@@ -111,8 +122,17 @@ const TEXT: Record<string, (spec?: TrackSpec) => string> = {
   TramTrack: () => t("issues.tramTrack"), // T-3889
   PortStop: () => t("issues.portStop"), // T-3911
   BrtStop: () => t("issues.brtStop"),
+  NotAtPort: () => t("issues.notAtPort"),
+  NotAtBrtStation: () => t("issues.notAtBrtStation"),
+  PortBerth: () => t("ferryDraw.sayFar"),
   StationFamily: () => t("issues.stationFamily"),
   "JoinsOwnOnly:Busway": () => t("issues.buswayJoin"), // T-3378
+  "JoinsOwnOnly:Monorail": () => t("issues.monorailJoin"),
+  "KeepsKind:Monorail": () => t("issues.monorailJoin"),
+  "JoinsOwnOnly:Maglev": () => t("issues.maglevJoin"),
+  "KeepsKind:Maglev": () => t("issues.maglevJoin"),
+  "JoinsOwnOnly:RubberTyred": () => t("issues.rubberTyredJoin"),
+  "KeepsKind:RubberTyred": () => t("issues.rubberTyredJoin"),
   BuswayStation: () => t("issues.buswayStation"),
   "KeepsKind:Busway": () => t("issues.buswayTrack"),
   NothingToConstruct: () => t("issues.nothingToConstruct"),
@@ -142,6 +162,11 @@ export function platformRefusal(kinds: string[]): string {
   return line ? t("issues.noPlatform", { line: line.name }) : describeIssues(kinds, "construction");
 }
 
+// LinePath describes missing track, which doesn't explain a bus or ferry route.
+export function routeRefusal(issues: string[], general: string): string {
+  return describeIssues(issues.filter((kind) => kind !== "LinePath")) || general;
+}
+
 /** T-5049: no room for the crossovers a line edit needs between stations `fromId` and `toId` (the same one: a turnback);
  * T-5237: also a platform button's hover */
 export function noRoomForCrossovers(fromId: number, toId: number): string {
@@ -155,7 +180,7 @@ export function noRoomForCrossovers(fromId: number, toId: number): string {
 }
 
 /** What a refused edit would have bought (T-1696): the money refusal names it. */
-export type Buys = "trains" | "construction";
+export type Buys = Vehicle | "construction";
 
 /** T-6067: what a platform short of room meets (`Meets` in sim/src/track/net.rs); an unnamed joint is `platformJoint` */
 const MEETS: Record<string, (tram: boolean) => string> = {
@@ -173,20 +198,21 @@ function platformRoom(kind: string, station: boolean, spec?: TrackSpec): string 
   const tram = onTram(spec);
   const what = (MEETS[meets] ?? ((tram: boolean) => t("issues.platformJoint", { tram })))(tram);
   if (!station || !(fits >= 0)) return what;
-  const step = tram ? TRAM_PLATFORM.step : 20; // PLATFORM_STEP in sim/src/track/params.rs
-  const longest = Math.floor(fits / step) * step;
-  const how = longest >= (tram ? TRAM_PLATFORM.min : 60) ? t("issues.platformFit", { tram, length: length(longest) }) : t("issues.platformNoRoom", { tram });
+  const longest = Math.floor(fits / CAR_M) * CAR_M;
+  const how = longest >= currentSpec(spec).platform[0] ? t("issues.platformFit", { tram, length: length(longest) }) : t("issues.platformNoRoom", { tram });
   return `${what} ${how}`;
 }
 
-export function describeIssue(kind: string, buys?: Buys, vehicle: Vehicle = "train", station = false, spec?: TrackSpec): string {
+export function describeIssue(kind: string, buys?: Buys, station = false, spec?: TrackSpec): string {
   if (kind.startsWith("PlatformRoom:")) return platformRoom(kind, station, spec);
+  if (kind.startsWith("DailyTaken:")) return t("issues.dailyTaken", { vehicle: buys, time: exactTimeText(Number(kind.split(":")[1]), 0) });
+  if (kind === "DailyGone") return t("issues.dailyGone", { vehicle: buys });
+  if (kind === "DailyFull") return t("issues.dailyFull", { vehicle: buys });
   if (kind.startsWith("Money:")) {
     const [, need, have] = kind.split(":").map(Number);
     const cost = t("issues.moneyCost", { need: money(need * 1e6), have: money(have * 1e6) });
-    if (buys === "trains") return t("issues.moneyTrains", { cost, vehicle });
     if (buys === "construction") return t("issues.moneyBuild", { cost });
-    return t("issues.moneyOther", { cost });
+    return buys ? t("issues.moneyTrains", { cost, vehicle: buys }) : t("issues.moneyOther", { cost });
   }
   // T-5049: deleting a crossover still needed by a line, or no room for auto-crossovers
   if (kind.startsWith("NeedCrossovers:")) return t("issues.needCrossovers", { line: shownLine(Number(kind.split(":")[1]))?.name ?? "" });
@@ -195,7 +221,7 @@ export function describeIssue(kind: string, buys?: Buys, vehicle: Vehicle = "tra
     return noRoomForCrossovers(fromId, toId);
   }
   if (kind.startsWith("Geom:RampTooShort:")) return t("issues.rampTooShort", { ramp: length(Number(kind.split(":")[2])) });
-  if (kind.startsWith("Crossing:")) return t("issues.crossing", { ramp: length(Number(kind.split(":")[1])) });
+  if (kind.startsWith("SplitRamp")) return t("issues.splitRamp", { what: (kind.split(":")[1] ?? "junction").toLowerCase() });
   // T-3964: the sim names the line; outside the station panel the stop's own text
   if (kind.startsWith("OneTrackStop:")) return t("issues.oneTrackStop");
   const text = TEXT[kind];
@@ -216,9 +242,9 @@ export function roomMarks(kinds: string[]): number[] {
 }
 
 /** `station`: the issues of a station trial, which draws no track: a too-tight curve there is one the split piece keeps from the track (an imported curve) */
-export function describeIssues(kinds: string[], buys?: Buys, vehicle: Vehicle = "train", station = false, spec?: TrackSpec): string {
-  if (station) kinds = kinds.map((k) => (k === "Geom:RadiusTooSmall" ? "StationCurveTight" : k));
+export function describeIssues(kinds: string[], buys?: Buys, station = false, spec?: TrackSpec): string {
+  if (station) kinds = kinds.map((k) => (k === "Geom:RadiusTooSmall" ? "StationCurveTight" : k === "PlatformNotLevel" ? "SplitRamp:Station" : k));
   const room = roomPick(kinds);
-  const parts = [...new Set(kinds.filter((k) => !ROOM.includes(kindName(k)) || k === room).map((k) => describeIssue(k, buys, vehicle, station, spec).trim()).filter(Boolean))];
+  const parts = [...new Set(kinds.filter((k) => !ROOM.includes(kindName(k)) || k === room).map((k) => describeIssue(k, buys, station, spec).trim()).filter(Boolean))];
   return parts.map((s, i) => (i < parts.length - 1 && !/[.!?。！？؟…]$/.test(s) ? `${s}.` : s)).join(" ");
 }

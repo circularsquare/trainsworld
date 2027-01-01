@@ -1,6 +1,6 @@
 // docs/code-map.md "Map, rendering and strokes" — CPU and shader must agree on each stored place.
 import "./testLocation";
-import { PLACE_KEYS, PLACE_SCALE, PLACE_STRIDE, placeAt, placeLodError, placeReach, placeRests, placeScale, setPlaces } from "./linePlace";
+import { PLACE_KEYS, PLACE_SCALE, PLACE_STRIDE, placeAt, placeLodError, placeReach, placeRests, placeScale } from "./linePlace";
 import { BAND_SHARE, looksAt, placeRow } from "./bandConstants";
 import { bandFold, laneState, viewStrokeSetup } from "./rendererParts";
 import { lineRampPx } from "./strokeWidth";
@@ -22,21 +22,15 @@ for (let k = 0; k <= keys.length; k++) {
 }
 for (let k = 0; k < keys.length; k++) table[base + 10 + k] = Math.round(k * PLACE_SCALE / 3);
 {
-  // Once 4 m is 7 px on screen lines are drawn on their own tracks, whatever is stored for them.
+  const { start, end } = bandFold(8);
+  assert(end === 3.5 && Math.abs(2 * Math.log2(end / start) - Math.log2(7 / 4)) < 1e-9, "bundles open over half the zoom range tracks part over");
   for (const lineScale of [0.5, 1, 1.5]) for (let zoom = 12; zoom <= 20; zoom += 0.05) {
-    const lanes = laneState(zoom), flags = { lineBands: true, paint: false, hasTrafficBands: true, lineScale };
+    const lanes = laneState(zoom), flags = { lineBands: true, paint: false, lineScale };
     const line = viewStrokeSetup("line", zoom, lanes, lineScale, flags), traffic = viewStrokeSetup("traffic", zoom, lanes, lineScale, flags);
-    if (lanes.gap >= 7) assert(line.bandOn === 0 && line.placed, `lines moved by ${line.bandOn} of their places at ${zoom}`);
-    if (lineScale === 1 && lanes.gap <= 5.29) assert(line.bandOn === 1, `bundles open at ${zoom}`);
+    if (lanes.gap >= end) assert(line.bandOn === 0 && line.placed, `lines moved by ${line.bandOn} of their places at ${zoom}`);
+    if (lineScale === 1 && lanes.gap <= start) assert(line.bandOn === 1, `bundles open at ${zoom}`);
     assert(line.closed === traffic.closed && line.bandOn === line.closed && traffic.bandOn === 0, "both views part doubles together");
   }
-  // Half the zoom range of the fold with places off, to the same end.
-  const placed = bandFold(8);
-  setPlaces(false);
-  const old = bandFold(8);
-  setPlaces(true);
-  assert(old.start === 4 && old.end === 7 && placed.end === 7, "the fold with places off, and its end, stay");
-  assert(Math.abs(2 * Math.log2(placed.end / placed.start) - Math.log2(old.end / old.start)) < 1e-9, "bundles open over half the fold's zoom range");
 }
 {
   const rows = new Int16Array(3 * PLACE_STRIDE);
@@ -57,9 +51,9 @@ for (let k = 0; k < keys.length; k++) table[base + 10 + k] = Math.round(k * PLAC
 }
 const shader = placeShader(table).placeAt;
 for (const zoom of [7, 10, ...keys, 13.5, 14.25, 15.7, 16.4, 18, 20]) {
-  const scale = placeScale(zoom, 1), cpu = placeAt(table, row, scale), gpu = shader(-1, row, scale);
+  const scale = placeScale(zoom, 1), cpu = placeAt(table, row, scale), gpu = shader(row, scale);
   assert(cpu.every((v, i) => Math.abs(v - gpu[i]) < 1e-9), "place mismatch at " + zoom);
-  assert(placeAt(table, -1, scale).every(v => v === 0) && shader(0, row, scale).every((v: number) => v === 0), "missing place");
+  assert(placeAt(table, -1, scale).every(v => v === 0) && shader(-1, scale).every((v: number) => v === 0), "missing place");
 }
 for (const [i, zoom] of keys.entries()) {
   const [x, y, width] = placeAt(table, row, placeScale(zoom, 1));
@@ -79,7 +73,7 @@ for (const [i, zoom] of keys.entries()) {
     for (let k = 10; k < 14; k++) rows[r * PLACE_STRIDE + k] = r % 2 * 40 * k;
   }
   for (const look of [0, 1]) for (const point of [0, 2, 4]) for (const zoom of [9, 13, 14.3, 16.05, 17, 19]) {
-    const scale = placeScale(zoom, 1), cpu = placeAt(rows, point, scale, look), gpu = placeShader(rows, look).placeAt(-2, point, scale);
+    const scale = placeScale(zoom, 1), cpu = placeAt(rows, point, scale, look), gpu = placeShader(rows, look).placeAt(point, scale);
     assert(cpu.every((v, i) => Math.abs(v - gpu[i]) < 1e-9), `views differ at ${zoom}`);
     assert(cpu.some((v) => v !== 0) === (look === 1), "each view reads its own row");
   }
@@ -122,7 +116,7 @@ const both = new Int16Array(8 * PLACE_STRIDE);
 for (let i = 0; i < 8; i++) both[i * PLACE_STRIDE] = ((i >> 1) + 10 * (i % 2)) * PLACE_SCALE;
 for (const [looks, places] of [[1, rows], [2, both]] as const) for (const reverse of [false, true]) {
   const builder = new StrokeBuilder(true, 0.1);
-  builder.add(pts, 0, 0, 0, reverse, 0, 0, 0, undefined, undefined, undefined, undefined, undefined, undefined, undefined, places);
+  builder.add(pts, 0, 0, 0, reverse, 0, 0, 0, undefined, undefined, places);
   const s = builder.keepLine();
   assert(s.count === 2 && s.places?.length === 3 * looks * PLACE_STRIDE, "keep one place per surviving point");
   for (const i of [0, 1]) for (const side of [0, 1]) {

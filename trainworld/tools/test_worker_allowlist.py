@@ -57,6 +57,7 @@ ALLOWED = [venv(c) for c in [
     "venv\\Scripts\\python.exe -I trainworld\\pipeline\\world_plan.py airports",
     "python trainworld/pipeline/hotel_rooms.py --dry",
     "python trainworld/pipeline/zone_successors.py --dry",
+    "python trainworld/pipeline/longtrip_fit.py --check",
     "python trainworld/board/linecounts.py --dry-run",
     "python -u trainworld/checks/old/x.py",   # any script under board/ and checks/, any option
     "node trainworld/checks/line-limit.mjs",
@@ -86,12 +87,13 @@ DENIED = [venv(c) for c in [
     "python trainworld/pipeline/world_plan.py zones --countries FR",
     "python trainworld/pipeline/hotel_rooms.py",
     "python trainworld/pipeline/zone_successors.py",
+    "python trainworld/pipeline/longtrip_fit.py --fit",
     "python trainworld/notes/T-3455/kit/plan_edit.py x.json --go",
     "python trainworld/tools/../pipeline/world_run.py",
     "python trainworld/tools/country/cambodia_census.py",   # curl -o into data/raw
     "python -m pip list", "python -m trainworld.pipeline.world_run", "python -m trainworld.tools.deploy",
     "python -m ruff format trainworld/tools", "python -m ruff check -o trainworld/data/x trainworld/tools",
-    "node trainworld/tools/perf_bench.mjs prune --days 0", "node trainworld/tools/edit_bench.mjs --baseline",
+    "node trainworld/tools/edit_bench.mjs --baseline",
     "node trainworld/tools/fps_bench.mjs", "node trainworld/tools/convert_legacy_saves.mjs",
     "cargo test",
     # the T-5576 review: case, quotes, scripts that write packs or act outside the tree, 8800 spelled apart
@@ -358,7 +360,7 @@ class SharedRules(Rooted):
                           (f"{at} continue other --take-deleted trainworld/sim/a.rs", "mine"),
                           (f"{at} rebase mine --take-deleted trainworld/sim/a.rs", "mine")):
             self.assertFalse(wl.verdict(bad, tree)["gemini"], bad)
-        for sub in ("finish", "remove", "new", "park", "land"):
+        for sub in ("finish", "remove", "new", "land"):
             self.assertFalse(wl.verdict(f"{at} {sub} mine", "mine")["gemini"], sub)
         self.assertEqual(wl.verdict("node trainworld/checks/line-limit.mjs", "mine"), {"gemini": True, "claude": True})
 
@@ -557,7 +559,7 @@ class SharedRules(Rooted):
             self.assertFalse(wl.agy_ok(cmd, [r"command(regex:.*)"], deny), cmd)
 
     def test_figure_diff_writes_where_the_write_guard_lets_python_write(self):
-        """save_net.py is a checks/ script under the venv's write guard; demand_mem (Rust) writes --lines and --meta, so
+        """save_net.py is a checks/ script under the venv's write guard; demand_mem (Rust) writes --lines, so
         agent_cargo.figure_args asks the guard's rule first."""
         sn, fig = venv("python trainworld/checks/save_net.py"), venv("python trainworld/tools/agent_cargo.py figures")
         for cmd in (f"{sn} a.save trainworld/sim/target/figures-nyc.net", f"{fig} --zones nyc --lines x.tsv"):
@@ -565,12 +567,11 @@ class SharedRules(Rooted):
         tmp = tempfile.mkdtemp()   # a test process may write only the temp folder (twpaths.writable)
         self.addCleanup(shutil.rmtree, tmp, True)
         here = os.path.join(tmp, "x.tsv")
-        self.assertEqual(agent_cargo.figure_args(["--zones", "nyc", "--lines", here, "--meta", here, "--save", "--x"]),
-                         ["--zones", "nyc", "--lines", here, "--meta", here, "--save", "--x"])
-        for flag in ("--lines", "--meta"):
-            with self.assertRaises(SystemExit):
-                agent_cargo.figure_args([flag, "C:/tw-not-temp/x.tsv"])
-        self.assertEqual(agent_cargo.figure_args(["--save", "a.save"])[1], os.path.abspath("a.save"))   # read, not written
+        self.assertEqual(agent_cargo.figure_args(["--zones", "nyc", "--lines", here, "--network", "--x"]),
+                         ["--zones", "nyc", "--lines", here, "--network", "--x"])
+        with self.assertRaises(SystemExit):
+            agent_cargo.figure_args(["--lines", "C:/tw-not-temp/x.tsv"])
+        self.assertEqual(agent_cargo.figure_args(["--network", "a.json"])[1], os.path.abspath("a.json"))   # read, not written
 
     def test_safety_hooks_still_run_for_claude(self):
         cmds = [h["command"] for m in claude_agent.worker_hooks()["PreToolUse"] for h in m["hooks"]]
@@ -830,9 +831,10 @@ class RerunCap(unittest.TestCase):
             mock.patch.object(agent_cargo, "SIM", sim),
             mock.patch.object(agent_cargo, "TREE", str(root.parent)),
             mock.patch.object(agent_cargo, "sim_changed_files", return_value=[]),
+            mock.patch.object(agent_cargo, "master_base", return_value=None),
             mock.patch.object(agent_cargo, "stamp_matches", return_value=True),
             mock.patch.object(agent_cargo, "sim_tree", return_value="tested"),
-            mock.patch.object(agent_cargo, "seed_target") as seed,
+            mock.patch.object(agent_cargo, "build_folder") as folder,
             mock.patch.object(agent_cargo, "compile_check", return_value=0),
             mock.patch.object(agent_cargo, "claim", return_value=1) as claim,
             mock.patch.object(agent_cargo, "win_pin"),
@@ -856,7 +858,7 @@ class RerunCap(unittest.TestCase):
                 check(args, 3)
             with mock.patch.object(agent_cargo, "_acquire_lock", return_value=False):
                 check(["foo"], 3)
-            seed.assert_not_called()
+            folder.assert_not_called()
             claim.assert_not_called()
             with mock.patch.dict(os.environ, {"TW_WORKER_RUN": "other"}):
                 self.failing(times=3)
@@ -984,7 +986,7 @@ class Grants1207(Rooted):
         roots = {twpaths._prefix(r) for r in wl.sandbox_roots(tree, run_dir)}
         excluded = {
             twpaths._prefix(twpaths._tempdir()),
-            twpaths._prefix(maps / ".tw-trees" / "_seed" / "readers"),
+            twpaths._prefix(maps / ".tw-trees" / "_build"),
             twpaths._prefix(twpaths.wasm_store()),
             twpaths._prefix(tree),
         }

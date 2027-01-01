@@ -11,7 +11,9 @@ import type { LineInput } from "../../game/types";
 import { selection } from "../../game/ui";
 import { t } from "../../i18n";
 import { complexOf } from "../../game/complexView";
-import { linesAtMap, linesByNum, stationNames, world } from "../../game/world";
+import { edgesById } from "../../game/stops";
+import { stationSide } from "../../game/trackShare";
+import { linesAtMap, linesByNum, rightHand, stationNames, world } from "../../game/world";
 import { useClockQuery } from "../useClockQuery";
 import { tracePhase } from "../../game/freezeTrace";
 import { oneWaySide, oneWayTip } from "./stopOnly";
@@ -43,7 +45,7 @@ export function useTightTimes(ref: RefObject<HTMLElement | null>) {
   }, [ref.current]);
 }
 
-export function RelatedStops({ l, stopS: routeS, colour, loop, flip, lRow, after, adder, onAdd, transfers, rows: turnRows }: {
+export function RelatedStops({ l, stopS: routeS, colour, loop, flip, lRow, leading, after, adder, onAdd, transfers, rows: turnRows }: {
   l: LineInput;
   /** T-3040: a turned line is drawn as one row per station: each row's first stop index on the line; the rows' stops
    * stand for every pass of the station, and what the other lines meet on the way back is left out */
@@ -59,12 +61,12 @@ export function RelatedStops({ l, stopS: routeS, colour, loop, flip, lRow, after
    * get no row (T-1894) */
   adder?: (station: string) => number | null;
   onAdd?: (node: number) => void;
-  /** the selected line's stop `i` as the plain list draws it, without the bullets of `drawn`
+  /** the selected line's row in display order, without the bullets of `drawn`
    * lines, with those of `marks` after the crossing lines' */
-  lRow: (i: number, drawn: ReadonlySet<number>, marks: LineInput[]) => ComponentChildren;
-  /** rows after the selected line's stop `i` that are not stops (the stations it passes while
-   * its stops are edited) */
-  after?: (i: number) => ComponentChildren;
+  lRow: (k: number, drawn: ReadonlySet<number>, marks: LineInput[]) => ComponentChildren;
+  leading?: ComponentChildren;
+  /** Display order, excluding side lines and the closing copy of a loop. */
+  after?: (k: number) => ComponentChildren;
   transfers: RowTransfers;
 }) {
   const w = world.value!;
@@ -72,11 +74,13 @@ export function RelatedStops({ l, stopS: routeS, colour, loop, flip, lRow, after
   const answer = useClockQuery({ what: "lineRelated", line: l.num }, [l.num, w.version], (d) => ({ line: l.num, groups: decodeRelated(d) }));
   const rowOf = new Map<number, number>();
   turnRows?.forEach((r, k) => r.occ.forEach((j) => rowOf.set(j, k)));
-  const lastS = turnRows ? stopS[turnRows[turnRows.length - 1].i] : Infinity;
+  const firstS = turnRows?.length ? stopS[turnRows[0].i] : 0;
+  const lastS = turnRows?.length ? stopS[turnRows[turnRows.length - 1].i] : Infinity;
   // T-3050: rows listed before the walk's first stop (a loop above the stem) lie a lap earlier along the line
   const lap = stopS[stopS.length - 1] ?? 0;
-  const leadS = turnRows?.find((r) => r.lead) ? stopS[turnRows.find((r) => r.lead)!.i] : Infinity;
-  const shift = (s: number) => (s <= lastS + 1 ? s : s >= leadS - 1 ? s - lap : null);
+  const leadRow = turnRows?.find((r) => r.lead);
+  const leadS = leadRow ? stopS[leadRow.i] : Infinity;
+  const shift = (s: number) => (leadRow ? (s <= lastS + 1 ? s : s >= leadS - 1 ? s - lap : null) : s >= firstS - 1 && s <= lastS + 1 ? s : null);
   const groups: RelatedGroup[] = (answer?.line === l.num ? answer.groups : []).flatMap((g) => {
     if (!turnRows) return [g];
     const s0 = shift(g.sL0);
@@ -85,7 +89,6 @@ export function RelatedStops({ l, stopS: routeS, colour, loop, flip, lRow, after
     const meetings = g.meetings.flatMap((m) => { const sL = shift(m.sL); return sL === null ? [] : [{ ...m, sL, stopL: rowOf.get(m.stopL) ?? -1 }]; });
     return [{ ...g, sL0: s0, sL1: g.sL1 + back, meetings, own: g.own.flatMap((o) => { const sL = shift(o.sL); return sL === null ? [] : [{ ...o, sL }]; }), gaps: g.gaps.map((x) => ({ ...x, sL0: x.sL0 + back, sL1: x.sL1 + back })) }];
   });
-  const nStops = turnRows ? turnRows.length : l.stops.length;
   const ul = useRef<HTMLUListElement>(null);
   useTightTimes(ul);
   // the rows' centres in the list, and the room kept above and below it for ends past the rows
@@ -146,12 +149,14 @@ export function RelatedStops({ l, stopS: routeS, colour, loop, flip, lRow, after
     return lines.slice(0, lines.length > ROUND_MAX ? TALL_MAX : ROUND_MAX);
   });
   const W = lay.width;
-  const rows: ComponentChildren[] = [];
-  const n = nStops;
+  const rows: ComponentChildren[] = [leading];
+  let k = 0;
   lay.rows.forEach((r) => {
-    // the stations passed between two stops go between their rows, whichever way up
-    if (after && (flip ? r.lStop >= 0 && r.lStop < n - 1 : r.lStop > 0)) rows.push(after(flip ? r.lStop : r.lStop - 1));
-    if (r.lStop >= 0) { rows.push(lRow(r.lStop, new Set(r.drawn), r.marks.map((n) => byNum.get(n)).filter((o) => o !== undefined))); return; }
+    if (r.lStop >= 0) {
+      if (after && k) rows.push(after(k - 1));
+      rows.push(lRow(k++, new Set(r.drawn), r.marks.map(n => byNum.get(n)).filter(o => o !== undefined)));
+      return;
+    }
     const add = addAt(r.ref.line, r.ref.stop), here = stopName(r.ref.line, r.ref.stop);
     rows.push(
       <li class="side" data-r>
@@ -164,6 +169,7 @@ export function RelatedStops({ l, stopS: routeS, colour, loop, flip, lRow, after
       </li>
     );
   });
+  if (after && k) rows.push(after(k - 1));
   return (
     <div class="related" style={{ "--c": colour, "--gw": W + "px", "--spine": lay.spineX + "px", paddingTop: geo.pad[0] + "px", paddingBottom: geo.pad[1] + "px" }}>
       {listH > 0 && <svg class="related-draw" width={W} height={listH + geo.pad[0] + geo.pad[1]}>
@@ -190,17 +196,17 @@ export function RelatedStops({ l, stopS: routeS, colour, loop, flip, lRow, after
         {lay.loopEnds.map((d) => <path d={d} fill="none" stroke={colour} stroke-width={BAR} />)}
         {lay.pills.map((p) => {
           if (!geo.rows[p.row]?.shown) return null;
-          const r = lay.rows[p.row], n = bars[p.row].length, h = pillHeight(n, p.big), w = Math.min(h, 10);
+          const r = lay.rows[p.row], n = bars[p.row].length, h = pillHeight(n, p.big), pillWidth = Math.min(h, 10);
           const stopId = r.lStop >= 0 ? l.stops[turnRows ? turnRows[r.lStop]?.i ?? -1 : r.lStop] ?? "" : "";
           // T-4333: single-column spine dot yields to the split semicircle/arrow control when restricted
           if (r.lStop >= 0 && !p.passed && p.x0 === p.x1 && !!stopOnly[stopId]) return null;
           // a stop the line serves one way (T-3041, T-3122, T-3332): half filled on the stopping direction's side
-          const side = r.lStop >= 0 && !p.passed ? oneWaySide(stats, stopId, flip) : null;
-          return <rect class={p.passed ? "pill passed" : "pill"} style={side ? { fill: `url(#${side === "right" ? halfRightId : halfId})` } : undefined} x={p.x0 - w / 2 - 1} y={r.y - h / 2 - 1} width={p.x1 - p.x0 + w + 2} height={h + 2} rx={w / 2 + 1} data-tip={side && stats ? oneWayTip(stats, side) + "\n" + p.tip : p.tip} />;
+          const side = r.lStop >= 0 && !p.passed ? oneWaySide(stats, stopId, flip, stationSide(w.nodes.get(Number(stopId)), edgesById(w), rightHand.value)) : null;
+          return <rect class={p.passed ? "pill passed" : "pill"} style={side ? { fill: `url(#${side === "right" ? halfRightId : halfId})` } : undefined} x={p.x0 - pillWidth / 2 - 1} y={r.y - h / 2 - 1} width={p.x1 - p.x0 + pillWidth + 2} height={h + 2} rx={pillWidth / 2 + 1} data-tip={side && stats ? oneWayTip(stats, side) + "\n" + p.tip : p.tip} />;
         })}
         </g>
       </svg>}
-      <ul class="stops related-rows" ref={ul}>
+      <ul class={"stops related-rows" + (stats?.exact ? " exact" : "")} ref={ul}>
         {rows}
       </ul>
     </div>

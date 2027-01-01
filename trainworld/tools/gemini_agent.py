@@ -45,7 +45,7 @@ it lacked or didn't need, and the answer goes in the report under "Permissions";
 A game (T-4261, --game): agy and everything a tool call starts sit in a job object that is killed when the call ends, so an
 agent can't keep a Vite or a play.mjs game alive between calls. With --game the runner (outside that job) starts the tree's
 Vite (checks/dev-nowatch.mjs, a free port in 6100-6199) and `play.mjs start <game> --port P --idle <timeout>` before
-the session, tells the agent in its prompt (port; use play.mjs do|sim|edits|reload only), and in its finally (a failure or
+the session, tells the agent in its prompt (port; use play.mjs do|sim|edits|reload|status|sleep only), and in its finally (a failure or
 timeout too; `stop` does it after killing the runner) runs `play.mjs stop --port P` and ends the Vite's process tree, the
 pids and port recorded in state.json, nothing broader. If the game can't be opened the agent is told and works without.
 The runner dying hard leaves the game to its --idle stop. Quoted arguments pass the command rules (agy_session.ARG: "..."
@@ -84,7 +84,9 @@ import sys
 import tempfile
 import time
 import urllib.request
+from dataclasses import dataclass
 from pathlib import Path
+from typing import Optional, TextIO
 
 HERE = Path(os.path.abspath(__file__)).parent
 sys.path.insert(0, str(HERE))
@@ -98,6 +100,7 @@ import inbox  # noqa: E402
 import question  # noqa: E402
 import reports  # noqa: E402
 import run_history  # noqa: E402
+import tasks  # noqa: E402
 import twpaths  # noqa: E402
 import win_pin  # noqa: E402
 import worker_allowlist  # noqa: E402
@@ -121,7 +124,8 @@ def runs_dir():
     return twpaths.maps() / "artifacts" / "trainworld" / "gemini" / "agents"
 
 
-GAME_DEFAULT_KINDS = ("UI, text, CSS", "App logic", "Edit speed")
+UI_KIND = "UI, text, CSS"
+GAME_DEFAULT_KINDS = (UI_KIND, "App logic", "Edit speed")
 MARK = "END OF REPORT"
 AGENT = "trainworld-coder"
 TOOLS = ["view_file", "write_to_file", "replace_file_content", "run_command", "command_status"]
@@ -183,11 +187,10 @@ WORKER_DELETE = ("- Use `git rm trainworld/<file>` for a committed file and "
                  "`node trainworld/checks/agent-tree.mjs delete {tree_name} trainworld/<file> ...` for untracked files you added.")
 
 WORKER_CORES = (
-    "- Cargo runs, checks and the test game claim their cores when they run, and wait when none are free. For the "
-    "pipeline or a script that starts its own browser, claim by hand under your tree's name: "
+    "- Cargo runs, checks and the test game claim their cores when they run, and wait until the computer has room. "
+    "Nobody reserves cores. For the pipeline or a script that starts its own browser, claim by hand under your tree's name: "
     "`venv/Scripts/python.exe cores.py claim <1-8> {tree_name}`, then `release {tree_name}`. Don't run tasks.py or handoff.py."
 )
-
 WORKER_REPORT = """- When you're done, reply with your report: {report_lines} (what you changed and where, check results, every in-game
   string you added or changed as old -> new, anything for Anita). End the reply with the line {mark}."""
 
@@ -281,9 +284,13 @@ def summary(sess, tree, minutes, undelivered=0, questions=None):
     return ", ".join(parts)
 
 
-GAME_TEXT = """- A game is open for you: {what}, paused, on :{port}, in a Vite and a headless Chrome that this run started outside your\n  tool calls and stops when you finish. Use only play.mjs do | sim | edits | reload | status, with calls in quotes (one game\n  in your tree, so --port is optional). Don't run play.mjs start, stop or serve, or your own Vite for it: a process you\n  start in a tool call ends with the call. For another city or save, use play.mjs reload <city|file.save>."""
+GAME_TEXT = """- A game is open for you: {what}, paused, on :{port}, in a Vite and a headless Chrome that this run started outside your\n  tool calls and stops when you finish. Use only play.mjs do | sim | edits | reload | status | sleep, with calls in quotes (one game\n  in your tree, so --port is optional). Don't run play.mjs start, stop or serve, or your own Vite for it: a process you\n  start in a tool call ends with the call. For another city or save, or to pick up your latest edits, use play.mjs reload [<city|file.save>].\n  Use play.mjs sleep to give cores back until reload. Unsaved edits are lost.\n  UI games start with 1 core, others with 3. Use play.mjs reload --cores 1 to wait for less or --cores 3 for trips. Changing a queued count goes to the back.\n  Check play.mjs status. For stale code or a failed load, restart your Vite and page with\n  node trainworld/checks/play.mjs reload --fresh. If the game fails, keep working and report what you could not check."""
 GAME_NONE = "- No game is open for you. A process you start in a tool call ends with the call, so play.mjs can't keep a game here."
 GAME_FAILED = "- A game could not be opened for you (" + "{err}" + "). Work without one and say so in your report."
+
+
+def play_dir():
+    return Path(tempfile.gettempdir()) / "tw-play"
 
 
 def free_port():
@@ -291,7 +298,7 @@ def free_port():
     base = random.randrange(100)
     for i in range(100):
         port = 6100 + (base + i) % 100
-        if (Path(tempfile.gettempdir()) / "tw-play" / ("%d.json" % port)).exists():
+        if (play_dir() / ("%d.json" % port)).exists():
             continue
         busy = False
         for host, fam in (("127.0.0.1", socket.AF_INET), ("::1", socket.AF_INET6)):
@@ -323,7 +330,7 @@ def _play_error(out, vite_log):
 
 
 def _resolve_game(tree, what):
-    """Resolve a .save path against tree, the maps root, and trainworld/ so bare names like T-007-real-nyc.save work in worktrees."""
+    """Resolve a .save path against tree and the maps root; a bare name like T-007-real-nyc.save is a kept test save."""
     if not what or not what.lower().endswith(".save"):
         return what
     p = Path(what)
@@ -332,21 +339,21 @@ def _resolve_game(tree, what):
     maps = twpaths.maps()
     candidates = [tree / what, maps / what]
     if len(p.parts) == 1:
-        candidates += [tree / "trainworld" / what, maps / "trainworld" / what]
+        candidates.append(maps / "artifacts" / "trainworld" / "saves" / what)
     for candidate in candidates:
         if candidate.is_file():
             return str(candidate.resolve())
     return what
 
 
-def open_game(tree, what, timeout_min, run_dir, say, banner_task=None):
+def open_game(tree, what, timeout_min, run_dir, say, banner_task=None, *, brief=""):
     """T-4261: agy's job object ends everything a tool call starts, so the harness (outside that job) starts the agent's Vite
     and its play.mjs game, and close_game stops them. Returns the cleanup record and worker instructions."""
     target = _resolve_game(tree, what)
     port = free_port()
     vite_log = run_dir / "vite.log"
     with open(vite_log, "w", encoding="utf-8") as log:
-        vite = subprocess.Popen(["node", str(tree / "trainworld" / "checks" / "dev-nowatch.mjs"), str(port)], cwd=str(tree),
+        vite = subprocess.Popen(["node", str(tree / "trainworld" / "checks" / "dev-nowatch.mjs"), str(port), "--hosted"], cwd=str(tree),
                                 stdin=subprocess.DEVNULL, stdout=log, stderr=subprocess.STDOUT, close_fds=True,
                                 creationflags=0x08000000 | 0x200)   # CREATE_NO_WINDOW, CREATE_NEW_PROCESS_GROUP
     game = {"port": port, "vite_pid": vite.pid, "vite_born": run_history.born(vite.pid)}
@@ -364,7 +371,9 @@ def open_game(tree, what, timeout_min, run_dir, say, banner_task=None):
                     raise RuntimeError("Vite not answering after 120 s")
                 time.sleep(1)
         cmd = ["node", "trainworld/checks/play.mjs", "start", target, "--port", str(port),
-               "--idle", str(timeout_min), "--timeout", "150"]
+               "--idle", str(timeout_min), "--timeout", "150", "--vite-pid", str(vite.pid)]
+        if agent_tokens.kind_of(brief) == UI_KIND:
+            cmd += ["--cores", "1"]
         if banner_task:
             cmd += ["--banner-task", banner_task]
         code, out = sh(cmd, cwd=tree, timeout=240)
@@ -384,15 +393,62 @@ def open_game(tree, what, timeout_min, run_dir, say, banner_task=None):
     return game, instructions
 
 
+def _stop_play(tree, port, say):
+    try:
+        code, out = sh(["node", "trainworld/checks/play.mjs", "stop", "--port", str(port)], cwd=tree, timeout=90)
+        say("play.mjs stop :%d: exit %d %s" % (port, code, out.strip()[-200:]))
+        return code == 0
+    except Exception as ex:
+        say("play.mjs stop :%d failed: %s" % (port, ex))
+        return False
+
+
+def tree_game_ports(tree, say=None):
+    """Ports of open play.mjs games belonging to `tree`, via `play.mjs status` (which verifies each PID)."""
+    pdir = play_dir()
+    if not pdir.is_dir() or not any(pdir.glob("*.json")):
+        return []
+    try:
+        code, out = sh(["node", "trainworld/checks/play.mjs", "status"], cwd=tree, timeout=60)
+    except Exception as ex:
+        if say:
+            say("play.mjs status failed: %s" % ex)
+        return []
+    if code != 0:
+        if say:
+            say("play.mjs status: exit %d %s" % (code, out.strip()[-200:]))
+        return []
+    want = os.path.normcase(os.path.normpath(str(Path(tree).resolve())))
+    ports = []
+    for line in out.splitlines():
+        head, sep, gtree = line.rpartition(", tree ")
+        if not sep:
+            continue
+        m = re.match(r"^:(\d+)\s", head)
+        if not m:
+            continue
+        if os.path.normcase(os.path.normpath(str(Path(gtree.strip()).resolve()))) == want:
+            port = int(m.group(1))
+            if port not in ports:
+                ports.append(port)
+    return sorted(ports)
+
+
+def close_other_games(tree, skip_port, say):
+    """Stop open play.mjs games on `tree` other than skip_port; return (port, ok) pairs."""
+    results = []
+    for port in tree_game_ports(tree, say):
+        if port == skip_port:
+            continue
+        results.append((port, _stop_play(tree, port, say)))
+    return results
+
+
 def close_game(tree, game, say):
     """Stop the game (play.mjs stop ends its Chrome) and the Vite, by the pids and port this run recorded, nothing broader."""
     if not game:
         return
-    try:
-        code, out = sh(["node", "trainworld/checks/play.mjs", "stop", "--port", str(game["port"])], cwd=tree, timeout=90)
-        say("play.mjs stop: exit %d %s" % (code, out.strip()[-200:]))
-    except Exception as ex:
-        say("play.mjs stop failed: %s" % ex)
+    _stop_play(tree, game["port"], say)
     vite_pid = game.get("vite_pid")
     if run_history.same_process(vite_pid, game.get("vite_born")):
         try:
@@ -419,7 +475,7 @@ def tree_unready(tree, *, refresh=False, new_tree=False):
     git_dir = handoff.git(tree, "rev-parse", "--absolute-git-dir")
     if not git_dir or not (Path(git_dir) / TREE_MARKER).is_file():
         return ("tree at %s is half-made (missing %s from agent-tree.mjs new; "
-                "remove with agent-tree.mjs remove --force %s and remake with agent-tree.mjs new)"
+                "remove with agent-tree.mjs remove %s and remake with agent-tree.mjs new)"
                 % (tree, TREE_MARKER, Path(tree).name))
     for marker, operation in (("tw-finish", "landing"), ("rebase-merge", "rebase"), ("rebase-apply", "rebase"),
                               ("MERGE_HEAD", "merge"), ("CHERRY_PICK_HEAD", "cherry-pick"), ("REVERT_HEAD", "revert")):
@@ -509,7 +565,7 @@ def prepare_run(a, tree, run_dir, state, state_path, say):
     if a.game:
         try:
             state["game"], game_text = open_game(
-                tree, a.game, a.timeout, run_dir, say, banner_task=getattr(a, "banner_task", None)
+                tree, a.game, a.timeout, run_dir, say, banner_task=getattr(a, "banner_task", None), brief=brief
             )
             save_json(state_path, state)
         except Exception as ex:   # the run goes on without a game, and the agent is told
@@ -687,7 +743,6 @@ def report_held(tree, say, state=None, text=None, run_dir=None, kind=None):
 
 
 def draft_hold(tree, say, ids, text, run_dir, kind):
-    import tasks
     marker = run_dir / "close-check-draft.txt"
     if not ids or not tasks.fate_done(text) or marker.exists():
         return None
@@ -818,32 +873,75 @@ def scribe_settings(note_path):
                             "deny": worker_allowlist.agy_deny_rules() + [r"command(regex:.*)"]}}
 
 
-def run(a):
+@dataclass
+class Run:
+    run_dir: Path
+    state_path: Path
+    state: dict
+    changed_before: Optional[list]
+    log: TextIO
+    t0: float
+
+    def say(self, msg):
+        self.log.write("%s %s\n" % (now(), msg))
+        self.log.flush()
+
+
+def _new_run_dir(parent, name):
+    return parent / ("%s-%s" % (name, time.strftime("%Y%m%d-%H%M%S")))
+
+
+def open_run(a, runs_dir, aside, *, hook=False, **extra):
     win_pin.pin_self()
-    run_dir = Path(a.run_dir) if a.run_dir else runs_dir() / ("%s-%s" % (a.name, time.strftime("%Y%m%d-%H%M")))
+    run_dir = Path(a.run_dir) if a.run_dir else _new_run_dir(runs_dir, a.name)
     run_dir.mkdir(parents=True, exist_ok=True)
     state_path = run_dir / "state.json"
-    state = {"name": a.name, "pid": os.getpid(), "born": run_history.born(os.getpid()),
-             "status": "running", "started": now(), "tree": a.tree,
-             "task": a.task, "model": a.model, "trial": a.trial, "effort": a.effort or None, "timeout": a.timeout,
-             "game_arg": a.game, "banner_task": getattr(a, "banner_task", None), "pool": getattr(a, "pool", None)}
-    changed_before = []
     if a.resume:
         old = load_json(state_path, {})
         worker_messages.migrate_count(run_dir, old)
         changed_before = old.get("changed")
         state = {**continued(old, a.note, now()), "timeout": a.timeout}
-        set_aside(run_dir, len(state["continued"]),
-                  ("agy.log", "report.md", "steps.txt", question.QUESTION, question.REPLY))
+        set_aside(run_dir, len(state["continued"]), (*aside, "report.md", question.QUESTION, question.REPLY))
+    else:
+        changed_before = []
+        state = {"name": a.name, "pid": os.getpid(), "born": run_history.born(os.getpid()),
+                 "status": "running", "started": now(), "tree": a.tree, "task": a.task, "model": a.model,
+                 "effort": a.effort or None, "timeout": a.timeout, "game_arg": a.game,
+                 "banner_task": getattr(a, "banner_task", None), "pool": getattr(a, "pool", None), **extra}
+    if hook:
+        state["hook"] = True
     save_json(state_path, state)
-    runner_log = open(run_dir / "runner.txt", "a", encoding="utf-8")
+    log = open(run_dir / "runner.txt", "a", encoding="utf-8")
+    return Run(run_dir, state_path, state, changed_before, log, time.time())
 
-    def say(msg):
-        runner_log.write("%s %s\n" % (now(), msg))
-        runner_log.flush()
 
+def end_work(run, a, tree, before, started):
+    close_game(tree, run.state.get("game"), run.say)
+    release_cores(a.tree, run.say)
+    changed = run_history.changed_since(tree, before) if started else []
+    run.state["changed"] = all_changed(run.changed_before, changed)
+    return round((time.time() - run.t0) / 60)
+
+
+def finish_run(run, a, tree, text, status, foot, notes_before, *, kind, agent_id, description, **fields):
+    with run.log:
+        report, status = runner_report(text, status, foot, notes_before, tree, a.task, a.name, run.state, run.say)
+        with open(run.run_dir / "report.md", "w", encoding="utf-8", newline="\n") as f:
+            f.write(report + "\n")
+        box = reports.Box(str(twpaths.main()))
+        rec = box.add(a.name, report, task=a.task, tree=a.tree, kind=kind, session=kind, model=a.model,
+                      agent_id=agent_id, description=description)
+        run.state.update(status=status, ended=now(), report=rec["id"], **fields)
+        save_json(run.state_path, run.state)
+        box.announce(rec, status)
+        run.say("report %s, status %s" % (rec["id"], status))
+    return status
+
+
+def run(a):
+    ctx = open_run(a, runs_dir(), ("agy.log", "steps.txt"), trial=a.trial)
     tree = trees_dir() / a.tree
-    t0 = time.time()
+    run_dir, state_path, state, say, t0 = ctx.run_dir, ctx.state_path, ctx.state, ctx.say, ctx.t0
     sess, wrap, text, status = None, None, "", "failed"
     before, started = None, False
     notes_before = rerun_notes(tree, a.task, a.name)
@@ -974,32 +1072,20 @@ def run(a):
         for s in (sess, wrap):
             if s:
                 s.close()
-        close_game(tree, state.get("game"), say)
-        release_cores(a.tree, say)
-        state["changed"] = all_changed(changed_before, run_history.changed_since(tree, before) if started else [])
-        minutes = round((time.time() - t0) / 60)
+        minutes = end_work(ctx, a, tree, before, started)
         undelivered = len(unread(run_dir, state))
         foot = "(Gemini agent %s, %s, tree %s: %s. Log: %s)" % (a.name, a.model, a.tree,
                                                                  summary(sess, tree, minutes, undelivered,
                                                                          state.get("questions")),
                                                                  run_dir / "agy.log")
-        report, status = runner_report(text, status, foot, notes_before, tree, a.task, a.name, state, say)
-        (run_dir / "report.md").write_text(report + "\n", encoding="utf-8")
         if sess:
             with open(run_dir / "steps.txt", "w", encoding="utf-8") as f:
                 for s in sess.steps:
                     f.write("%s %s %s %s\n" % (s["state"], s["name"], s["args"], s["error"]))
-        box = reports.Box(str(twpaths.main()))
-        rec = box.add(a.name, report, task=a.task, tree=a.tree, kind="gemini", model=a.model,
-                      agent_id="gemini-%s-%s" % (a.name, (sess.conversation if sess else None) or
-                                                 run_dir.name),
-                      description="Gemini agent %s in tree %s%s" % (a.name, a.tree,
-                                                                    " (trial)" if a.trial else ""))
-        state.update(status=status, ended=now(), report=rec["id"])
-        save_json(state_path, state)
-        box.announce(rec, status)
-        say("report %s, status %s" % (rec["id"], status))
-        runner_log.close()
+        conversation = sess.conversation if sess else None
+        finish_run(ctx, a, tree, text, status, foot, notes_before, kind="gemini",
+                   agent_id="gemini-%s-%s" % (a.name, conversation or run_dir.name),
+                   description="Gemini agent %s in tree %s%s" % (a.name, a.tree, " (trial)" if a.trial else ""))
 
 
 def release_from_board(name, tw=None):
@@ -1093,7 +1179,7 @@ def start_run(a, runs_dir, script, label, extra=()):
         print(f"can't start {a.name}: {why}")
         return 1
     win_pin.pin_self()
-    run_dir = runs_dir / ("%s-%s" % (a.name, time.strftime("%Y%m%d-%H%M%S")))
+    run_dir = _new_run_dir(runs_dir, a.name)
     run_dir.mkdir(parents=True, exist_ok=True)
     spawn_detached(run_dir, [*run_args(script, a, run_dir), *extra])
     print("started %s agent %s in tree %s, up to %d min; its report arrives in the inbox (reports.py list). "
@@ -1130,8 +1216,23 @@ def resume_run(a, runs_dir, script, label, key, extra=lambda r: [], held=lambda 
         print(line, flush=True)
     # The child moves question.json aside as soon as it resumes.
     asked = worker_messages.question_for_answer(r, resume=True) if a.note else None
-    spawn_detached(run_dir, run_args(script, again, run_dir) + extra(r) + ["--resume"] +
-                   (["--note=" + a.note] if a.note else []))
+    args = run_args(script, again, run_dir) + extra(r) + ["--resume"] + (["--note=" + a.note] if a.note else [])
+    root = tasks.Root(twpaths.main())
+    with root.locked():
+        board = root.board()
+        if not tasks.board_allows(board, [a.name], a):
+            return 2
+        added = None
+        if not any(row["name"] == a.name for row in board["agents"]):
+            added = tasks.put_on_board(board, a.name, worker_messages.task_ids(again.task), again.model, again.tree)
+            root.save_board(board)
+        try:
+            spawn_detached(run_dir, args)
+        except OSError:
+            if added:
+                board["agents"].remove(added)
+                root.save_board(board)
+            raise
     if a.note:
         worker_messages.record_message(r, asked, a.note)
     print("resumed %s agent %s in tree %s, up to %d min; its report arrives in the inbox (reports.py list). "
@@ -1199,6 +1300,7 @@ def parse_agent_cli(description, default_model, model_choices=None, add_extra=No
         s.add_argument("--resume", action="store_true", help=argparse.SUPPRESS)   # what `resume` spawns, with --run-dir
         s.add_argument("--note", help=argparse.SUPPRESS)
     r = sub.add_parser("resume", help="continue the conversation of a stopped run")
+    tasks.add_her_ok(r)
     r.add_argument("name")
     r.add_argument("--note", help="what changed: the review's findings, the allow rule added, or where a step's output is")
     r.add_argument("--timeout", type=int, help="minutes (default: the run's)")
@@ -1245,16 +1347,14 @@ def main():
         add_extra=lambda s: s.add_argument("--trial", action="store_true", help="a test run: not counted as a round"),
         say=True,
     )
-    if a.cmd in ("start", "run"):
-        return start(a) if a.cmd == "start" else run(a)
-    if a.cmd == "resume":
-        return resume(a)
-    if a.cmd == "stop":
-        return stop(a)
-    if a.cmd == "say":
-        return say_cmd(a)
-    list_runs(runs_dir(), a.all)
-    return 0
+    return dispatch(a, start, run, resume, stop, say_cmd, runs_dir)
+
+
+def dispatch(a, start, run, resume, stop, say, runs_dir):
+    if a.cmd == "list":
+        list_runs(runs_dir(), a.all)
+        return 0
+    return {"start": start, "run": run, "resume": resume, "stop": stop, "say": say}[a.cmd](a)
 
 
 if __name__ == "__main__":

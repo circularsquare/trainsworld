@@ -1,14 +1,17 @@
 // Inspector query dispatch extracted from workers/clock.worker.ts (T-5109).
 import type { TrackApi } from "../wasm/track/sim";
+import { trainTypeCode } from "../game/trainTypes";
 import { packStationUpgradeCost, packUpgradeCosts } from "../game/upgrades";
 import { lineProfile, type WaterDepth } from "./lineProfile";
-import type { ToClock } from "./protocol";
+import type { HoverEdit, ToClock } from "./protocol";
 import { busQuoteLL } from "./clockDemand";
-import { addTrackAnswer, buildingQuoteAnswer, rebuildQuoteAnswer, removalSpansAnswer } from "./clockEdits";
+import { addTrackAnswer, buildingQuoteAnswer, rebuildQuoteAnswer } from "./clockEdits";
 import { fetchWater, fetchWaterDepth, quoteGroundIn, WaterRaster, zonesOfPoints } from "./clockGround";
 import { linesPeriods, pastFares, today } from "./clockMoney";
-import { cs, editWaitsBehind, packLngLat, send, worldXY } from "./clockState";
+import { cs, editWaitsBehind, messageWaitsBehind, packLngLat, send, worldXY } from "./clockState";
 import { LINE_PT_STRIDE, LINE_STRIDE, packed, pathTail } from "./railPolylines";
+import { saves } from "./slots";
+import { signsWork, underSign } from "./stopSign";
 
 type QueryMsg = Extract<ToClock, { kind: "query" }>;
 type SyncQuery = Exclude<QueryMsg["q"], { what: "lineProfile" }>;
@@ -17,9 +20,9 @@ type QueryHandlers = {
 };
 
 function tailToWorld(data: Float64Array, prefix: number): Float64Array {
-  const tail = pathTail(data, prefix);
-  if (!tail || !tail.rows.length) return data;
-  const rows = tail.rows, p = packed(rows, LINE_STRIDE, LINE_PT_STRIDE);
+  const rows = pathTail(data, prefix);
+  if (!rows) return data;
+  const p = packed(rows, LINE_STRIDE, LINE_PT_STRIDE);
   for (let i = p.pt(0); i + 1 < rows.length; i += LINE_PT_STRIDE) {
     const [x, y] = worldXY(rows[i], rows[i + 1]);
     rows[i] = x;
@@ -28,19 +31,27 @@ function tailToWorld(data: Float64Array, prefix: number): Float64Array {
   return data;
 }
 
+/** The dry run of the call `applyInner` makes for `op`. */
+function editPath(a: TrackApi, op: HoverEdit): Float64Array {
+  switch (op.op) {
+    case "toggleStop": return a.click_path(op.line, op.station);
+    case "linePlace": return "edge" in op ? a.via_path(op.line, op.edge, op.slot, op.at) : a.place_path(op.line, op.out);
+  }
+}
+
 const QUERY_HANDLERS: QueryHandlers = {
   trackReach: (a, q) => Float64Array.from(a.track_reach(q.edge, q.slot, q.at)),
-  viaPath: (a, q) => tailToWorld(a.via_path(q.line, q.edge, q.slot, q.at), 3),
-  clickPath: (a, q) => tailToWorld(a.click_path(q.line, q.station), 3),
+  editPath: (a, q) => tailToWorld(editPath(a, q.op), 3),
   stopTiers: (a, q) => a.stop_tiers(q.line),
   markerTiers: (a, q) => a.marker_tiers(q.line),
   loopTiers: (a, q) => a.loop_tiers(q.line),
   linePlatformsAgainst: (a, q) => a.line_platforms_against(q.line),
   linePlatforms: (a, q) => a.line_platforms(q.line),
+  lineTurnSigns: (a, q) => a.line_turn_signs(q.line),
   linePlatformUsers: (a, q) => new Float64Array(a.line_platform_users(q.line)),
   linePlatformVisits: (a, q) => new Float64Array(a.line_platform_visits(q.line)),
   platformReach: (a, q) => {
-    const d = q.path && q.drop ? a.exact_drop_at(q.line, q.side, q.place, ...q.drop) : a.platform_reach_at(q.line, q.station, q.side, q.place, !!q.path);
+    const d = a.platform_reach_at(q.line, q.station, q.side, q.place, !!q.path);
     return q.path ? tailToWorld(d, 6) : d;
   },
   routeFaults: (a, q) => a.route_faults(new Uint32Array(q.lines), new Uint32Array(q.stations)),
@@ -56,6 +67,7 @@ const QUERY_HANDLERS: QueryHandlers = {
   // T-3982: Copy layout (`TrackApi.station_layout`)
   stationLayout: (a, q) => new Float64Array(a.station_layout(q.node)),
   upgradeCost: (a, q) => packStationUpgradeCost(q.node, (n, b) => a.station_upgrade_cost(n, b), (n) => a.station_passing_state(n)),
+  terminalWhys: (a, q) => a.terminal_whys(new Uint32Array(q.nodes), new Uint32Array(q.lines)),
   platformCost: (a, q) => new Float64Array(a.platform_cost(new Uint32Array(q.nodes), q.platform)),
   addTrack: (_a, q) => addTrackAnswer(q.edges, q.side, q.station),
   oneWays: (a, q) => new Float64Array(a.oneway_effects_many(new Uint32Array(q.edges), new Uint8Array(q.dirs))),
@@ -67,20 +79,30 @@ const QUERY_HANDLERS: QueryHandlers = {
   lineAccount: (a, q) => a.line_account(q.line, q.day),
   linePeriods: (a, q) => a.line_periods(q.line, q.day),
   lineAlight: (a, q) => a.line_alight(q.line, q.run, q.dep),
+  patternDep: (a, q) => a.pattern_dep(q.line, q.run, q.dep),
   lineCrowdingDetail: (a, q) => a.line_crowding_detail(q.line, q.day),
   linesPeriods: (a, q) => linesPeriods(a, q.lines, q.day),
   today: () => today(),
   pastFares: () => pastFares(),
+  editedAt: () => Float64Array.of(saves.editAt),
   lineHeld: (a, q) => (q.weekend ? a.line_row_limits_rest(q.line) : a.line_row_held(q.line)),
   lineNudges: (a, q) => a.line_nudges(q.line, !!q.weekend),
   lineMoveCount: (a, q) => Float64Array.of(a.line_move_count(q.line)),
   lineAutospace: (a, q) => Float64Array.of(a.line_autospace(q.line) ? 1 : 0),
+  fasterLines: (a, q) => new Float64Array(a.faster_lines(trainTypeCode(q.from), trainTypeCode(q.to))),
+  lineTypesCars: (a, q) => new Float64Array(a.line_types_cars(new Uint32Array(q.lines), trainTypeCode(q.type))),
+  lineStopTimes: (a, q) => new Float64Array(a.line_stop_times(q.line)),
   lineDaily: (a, q) => a.line_daily_deps(q.line, !!q.weekend),
+  movedFleet: (a, q) => a.moved_daily_fleet(q.line, q.run, q.fromSec, q.toSec, q.weekend),
   trainRoom: (a, q) => a.train_room(q.line, q.run, q.dep),
   lineMarks: (a, q) => a.line_marks(q.line),
+  lineStopPicks: (a, q) => a.line_stop_picks(q.line),
   lineRelated: (a, q) => a.line_related(q.line),
   // T-2603: the line's timetable and chart, `TRIP_STRIDE` numbers a trip (`TrackApi.line_trips`, ui/inspector/lineTrips.ts)
   lineTrips: (a, q) => a.line_trips(q.line, q.t0, q.t1),
+  // T-7791: the chart's trains meeting on single track (ui/inspector/mareyMeet.ts)
+  runVisits: (a, q) => a.run_visits(q.line),
+  exactSlots: (a, q) => a.exact_slots(q.line),
   // T-3346: a station's departures board, three numbers a departure (`TrackApi.station_departures`)
   stationDeps: (a, q) => a.station_departures(q.line, q.node, q.t0, q.t1),
   // T-3780: station or complex timetable across all running lines (`TrackApi.station_timetable`)
@@ -101,12 +123,16 @@ const QUERY_HANDLERS: QueryHandlers = {
     const gone = a.pick_stations(e, s), partial = a.pick_partial_stations(e, s);
     return new Float64Array([gone.length, ...gone, ...partial]);
   },
-  // T-4870, T-5123: what the delete tool's click would remove, for its ghost (`TrackApi.removal_spans` / `track_removal_spans`)
-  removalSpans: (_a, q) => removalSpansAnswer(q.edges, q.parts ?? [], q.stations, q.one, q.slots),
-  // T-7762: the part of each piece a delete at `at` names, or with `slot` the parts of that one track of the first piece
-  partsAt: (a, q) => Float64Array.from(q.slot === undefined ? q.edges.map((e) => a.part_at(e, ...q.at)) : a.track_parts_at(q.edges[0], q.slot, ...q.at)),
+  // T-7763: per-piece delete stretches (red spans, metres, parts, keeping stations) for the delete tool
+  deleteStretches: (a, q) => a.delete_stretches(new Uint32Array(q.edges)),
+  busStopTry: (a, q) => {
+    if (q.turn) return Float64Array.of(a.bus_stop_turn(q.line, q.x, q.y));
+    const d = a.bus_stop_try(q.line, q.x, q.y, !!q.exact, q.station, q.toward ?? 0), out: number[] = [];
+    for (let i = 0; i < d.length; i += 3) out.push(d[i], d[i + 1], d[i + 2], ...packLngLat(d[i + 1], d[i + 2]));
+    return Float64Array.from(out);
+  },
   busQuote: (a, q) => busQuoteLL(a, q.line, q.route),
-  rebuildQuote: (_a, q) => rebuildQuoteAnswer(q.edges, q.stations, q.level, q.kind),
+  rebuildQuote: (_a, q) => rebuildQuoteAnswer(q.edges, q.stations, q.level, q.kind, q.tracks),
   blueprintQuote: (a) => new Float64Array([+quoteGroundIn(), ...a.blueprint_quote()]),
   blueprintPieces: (a) => Float64Array.from(a.blueprint_piece_costs()),
   movePlanGroups: (a) => Float64Array.from(a.move_plan_groups()),
@@ -129,12 +155,17 @@ const QUERY_HANDLERS: QueryHandlers = {
   lineFollowSegments: (a, q) => a.line_follow_segments(q.line, q.period, q.weekend),
 };
 
+/** What `ask` gives; null where the page called it off by its sign at `url` meanwhile. */
+function unlessCalledOff(api: TrackApi, url: string, ask: () => Float64Array): Float64Array | null {
+  const { out, off } = underSign(api, url, ask);
+  return off ? null : out;
+}
+
 export async function handleQuery(msg: QueryMsg) {
   const q = msg.q;
-  const pointer = q.what === "loopTiers" || q.what === "clickPath" || q.what === "viaPath" || q.what === "platformReach";
-  if (pointer && await editWaitsBehind()) {
-    return send({ kind: "answer", seq: msg.seq, skipped: true, data: new Float64Array(0) });
-  }
+  const hover = q.what === "editPath" || q.what === "platformReach";
+  const skip = () => send({ kind: "answer", seq: msg.seq, skipped: true, data: new Float64Array(0) });
+  if (msg.sign && await editWaitsBehind()) return skip();
   const a = cs.api!;
   if (q.what === "lineProfile") {
     // T-2734: worked between the other messages, and answered when done
@@ -147,8 +178,16 @@ export async function handleQuery(msg: QueryMsg) {
       .then((data) => send({ kind: "answer", seq, data }, [data.buffer]));
     return;
   }
-  const t0 = performance.now();
   const fn = QUERY_HANDLERS[q.what] as (api: TrackApi, q: SyncQuery) => Float64Array;
-  const data = fn(a, q);
-  send({ kind: "answer", seq: msg.seq, data, ms: performance.now() - t0 }, [data.buffer]);
+  let ms = 0;
+  for (;;) {
+    const t0 = performance.now(), api = cs.api!;
+    const data = msg.sign && signsWork() ? unlessCalledOff(api, msg.sign, () => fn(api, q)) : fn(api, q);
+    ms += performance.now() - t0;
+    if (!data) return skip();
+    if (!hover || !api.pointer_paused()) return send({ kind: "answer", seq: msg.seq, data, ms }, [data.buffer]);
+    // The track model keeps what a paused hover worked out, so the next call goes on from there.
+    // (no model: a timer's panic took it, and its repair waits in the queue)
+    if (await messageWaitsBehind() || !cs.api) return skip();
+  }
 }

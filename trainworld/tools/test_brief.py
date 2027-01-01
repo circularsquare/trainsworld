@@ -50,6 +50,14 @@ class FiledUnderTheId(unittest.TestCase):
             out = brief.build(a, str(self.root))
         return out, err.getvalue()
 
+    def test_rust_plan_name_is_ignored_and_refused_path_is_missing(self):
+        root = tasks.Root(str(self.root))
+        plan = self.write("notes/T-100-plan.md", "")
+        self.assertEqual(tasks.plan_path(root, "T-100", "Context: Plan::new()"), str(plan))
+        with mock.patch.object(tasks.Path, "exists", side_effect=OSError("invalid path")):
+            with self.assertRaisesRegex(tasks.PlanError, "not found in the project"):
+                tasks.plan_path(root, "T-100", "Plan: notes/bad?.md")
+
     def test_resume_and_brief_share_the_closing_steps(self):
         rows = [{"label": "gates", "when": "always", "why": "every landing", "worker": ["node gates"]},
                 {"label": "rust tests", "when": "sim changed", "why": "", "worker": ["python test"]}]
@@ -148,6 +156,14 @@ class FiledUnderTheId(unittest.TestCase):
             out = brief.build(a, str(self.root))
             self.assertEqual("It loads by itself" in out, builder, model)
             self.assertEqual("Read trainworld/CLAUDE.md first" in out, not builder, model)
+
+    def test_draft_plan_proof_fits_the_budget(self):
+        self.write("notes/T-100-plan.md", "Proof: count nodes and run a Node test.\n")
+        out, _ = self.brief()
+        self.assertIn("allows every count, Node test and Rust test your plan names", out)
+        self.assertIn("uses the plan's number of game runs if specified", out)
+        self.assertIn("Work allowed by the budget rule above is no disagreement", out)
+        self.assertNotIn("Add no measuring beyond it", out)
 
     def test_plan_approved_only_with_a_passing_check(self):
         plan = self.write("notes/T-100-plan.md", "plan")
@@ -498,16 +514,41 @@ class CommittedPlan(unittest.TestCase):
             self.write(rel, "x")
         self.git("add", "trainworld")
         self.git("commit", "-q", "-m", "code")
-        for files, model, script, kind in (
-                ("net/a.rs,tools/test_a.py,checks/a.mjs,docs/x.md", "gemini-4-neon-medium", "gemini_agent.py", "sim"),
-                ("app/src/a.ts", "gpt-6.3-astra", "codex_agent.py", "logic"),
-                ("checks/a.mjs", "gpt-6.3-astra", "codex_agent.py", "tooling")):
-            out, (launch, start) = self.invoke("--files", files)
-            self.assertEqual(launch[launch.index("--model") + 1], model)
+        models = brief.worker_models
+        model = models.worker_model(models.CODE_MODEL)
+        script = next(tool for family, tool in (("claude", "builder.py"), ("codex", "codex_agent.py"),
+                                                ("gemini", "gemini_agent.py"))
+                      if models.CODE_MODEL in models.MODELS[family])
+        for files, row in (
+                ("net/a.rs,tools/test_a.py,checks/a.mjs,docs/x.md", "Trip figures, sim"),
+                ("app/src/a.ts", "App logic"),
+                ("checks/a.mjs", "Tooling")):
+            _, (launch, start) = self.invoke("--files", files)
+            for call in (launch, start):
+                self.assertEqual(call[call.index("--model") + 1], model)
             self.assertNotIn("--trivial", launch)
             self.assertEqual(start[0], script)
-            brief_text = (self.maps / "artifacts/trainworld/scratch/orchestrator/brief-t100.md").read_text(encoding="utf-8")
-            self.assertIn({"sim": "Trip figures, sim", "logic": "App logic", "tooling": "Kind: Tooling"}[kind], brief_text)
+            self.assertIn(f"Kind: {row}.", self.started_brief())
+
+    def started_brief(self):
+        return (self.maps / "artifacts/trainworld/scratch/orchestrator/brief-t100.md").read_text(encoding="utf-8")
+
+    def test_tooling_game_run_refused_before_writing(self):
+        proof = "Proof: one game run with play.mjs."
+        self.write("notes/T-100-plan.md", proof + "\n")
+        out, calls = self.invoke("--files", "none", code=2)
+        self.assertFalse(calls)
+        self.assertFalse((self.maps / "artifacts/trainworld/scratch/orchestrator/brief-t100.md").exists())
+        for hint in (proof, "--kind logic", "Budget: logic"):
+            self.assertIn(hint, out)
+
+    def test_plan_budget_overrides_files_and_yields_to_flag(self):
+        self.write("notes/T-100-plan.md", "Proof: one game run.\nBudget: logic\n")
+        with mock.patch.object(brief, "uncommitted_plan_error", return_value=None):
+            self.invoke("--files", "none")
+            self.assertIn("Kind: App logic.", self.started_brief())
+            self.invoke("--files", "none", "--kind", "edit")
+            self.assertIn("Kind: Edit speed.", self.started_brief())
 
     def test_refused_files_never_write(self):
         for entry in ("compile.rs", "sim/src/track/", "net/missing.rs", "tools/brief.py"):

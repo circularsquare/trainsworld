@@ -33,7 +33,8 @@ export interface Traits {
   journal?: "unjournalled" | "kept";
   /** ownState only: saved at once when it paid */
   autosaves?: true;
-  /** The crash copy's journal makes it again after a panic (T-4457) */
+  /** It changes only the network, with no money or worker state of its own, so the crash copy's journal makes it again by
+   * `apply` alone after a panic (T-4457) */
   replayable?: true;
   /** Outside the track model's undo history: "off", the page keeps its own steps (game/fareUndo.ts) or none; "drawn", it also
    * changes what is drawn, so an undo after it takes back an older edit than it shows (game/pending.ts) */
@@ -59,6 +60,9 @@ const BUILD: Traits = { buys: "construction" };
 const CONSTRUCT: Traits = { ...BUILD, snapshot: "paid", constructionNotice: true };
 const NAME: Traits = { nameOnly: true };
 const LINE_ROWS: Traits = { rowsFirst: true };
+// a line setting demand reads (room, running cost, fare) that need not move a time, and the sim lists a line for trips only
+// when its stops, running or times change
+const LINE_READ: Traits = { ...LINE_ROWS, snapshot: true };
 
 export const TRAITS: Record<OpName, Traits> = {
   // track
@@ -124,21 +128,16 @@ export const TRAITS: Record<OpName, Traits> = {
   copyLine: LINE_ROWS,
   setStops: LINE_STOPS,
   oneWayStop: LINE_STOPS,
-  lineVia: LINE_STOPS,
-  dropVia: LINE_STOPS,
-  moveVia: LINE_STOPS,
+  linePlace: LINE_STOPS,
   platformStop: LINE_STOPS,
   toggleStop: STOP,
   toggleStops: { ...TRAINS, replayable: true },
   stopOnly: {},
-  stationOnly: {},
   stopPick: { lineStops: true },
   dropStop: STOP,
   endLineAt: LINE_STOPS,
   stopPassed: LINE_STOPS,
-  lineExact: { lineStops: true, demand: "neutral" },
-  dropExactStop: LINE_STOPS,
-  addExactStopAfter: LINE_STOPS,
+  lineExact: LINE_STOPS,
   finalizeLineCrossovers: { ...BUILD, tidyUp: true },
   acceptCrossoverOffer: TRAINS,
   dropCrossover: LINE_STOPS,
@@ -154,9 +153,10 @@ export const TRAITS: Record<OpName, Traits> = {
   setHours: SIMPLE,
   rowWeekend: SIMPLE,
   nudgeRow: { ...SERVICE, simple: true },
-  moveTrain: SERVICE,
+  moveTrain: { ...SERVICE, ...TRAINS },
   resetMoves: SERVICE,
   autoSpace: { ...SERVICE, simple: true },
+  setStopTime: { ...SERVICE, ...TRAINS },
   setDailyMode: { ...SERVICE, ...TRAINS },
   setDailyCount: { ...SERVICE, ...TRAINS },
   stepDailyCount: { ...SERVICE, ...TRAINS },
@@ -166,11 +166,12 @@ export const TRAITS: Record<OpName, Traits> = {
   setDailyWeekendSame: { ...SERVICE, ...TRAINS },
   lineLook: { ...NAME, demand: "neutral" },
   removeLine: { demand: "wide" },
-  lineCars: { ...LINE_ROWS, ...TRAINS },
-  lineFast: LINE_ROWS,
+  lineCars: { ...LINE_READ, ...TRAINS },
+  lineType: LINE_READ,
+  lineTypes: { ...LINE_READ, ...TRAINS },
   lineOneWay: { ...LINE_ROWS, lineStops: true },
   lineLimit: LINE_ROWS,
-  lineFareDist: { ...LINE_ROWS, snapshot: true, demand: "wide" },
+  lineFareDist: { ...LINE_READ, demand: "wide" },
   groupMembers: { ...LINE_ROWS, demand: "neutral" },
   groupName: { ...LINE_ROWS, demand: "neutral" },
   groupLook: { ...LINE_ROWS, demand: "neutral" },
@@ -180,7 +181,7 @@ export const TRAITS: Record<OpName, Traits> = {
   fareCityScale: FARE,
   fareByCity: FARE,
   fareRef: { ownState: true, journal: "unjournalled", history: "off", demand: "neutral" },
-  fareHsr: FARE,
+  fareRail: FARE,
   fareFerry: FARE_NARROW,
   fareBus: FARE_NARROW,
   fareLine: FARE,

@@ -75,7 +75,7 @@ pub enum Reversal {
     /// A shunt whose legs are the `span` entries before the reversal and the `span` after it, reversing `rem` m into the
     /// last of them.
     Shunt { span: usize, rem: f64 },
-    /// A shunt with too little track past its switch: no train turns there.
+    /// The mirrored path is too short for a shunt. Its reversal needs an ordinary turn point.
     ShortShunt,
     /// A stop's or a track end's own turn, or no reversal at all.
     Other,
@@ -137,7 +137,7 @@ impl Network {
         walk: Walk<'_>,
         mut visit: impl FnMut(WalkStep) -> WalkAction<T>,
     ) -> Option<T> {
-        let mut dist = 0.0;
+        let mut dist = walk.from_m();
         let mut seen = vec![edge];
         for _ in 0..WALK_LEGS {
             let len = self.edge_len[edge as usize];
@@ -275,7 +275,7 @@ impl Network {
             let check = |away| {
                 let o = path_edge(away);
                 let back = with_part(entry(o, path_key(away), 1 - path_dir(away)), path_part(away));
-                if seen.contains(&o) || turn.barred(self, away) || turn.barred(self, back) {
+                if seen.contains(&(o, path_part(away))) || turn.barred(self, away) || turn.barred(self, back) {
                     return None;
                 }
                 self.track_of(back)?;
@@ -288,7 +288,7 @@ impl Network {
                 None => check(first)?,
                 Some(p) => self.shunt_next(p, View::Planned).filter(|&q| self.edge_tracks[path_edge(q) as usize] >= 2).find_map(check)?,
             };
-            seen.push(path_edge(away));
+            seen.push((path_edge(away), path_part(away)));
             facing_stub = facing;
             can_shunt &= reversible;
             let o = path_edge(away);
@@ -296,9 +296,11 @@ impl Network {
             let len = self.edge_len[o as usize];
             let cuts = self.cuts_of(o);
             let part = path_part(away) as usize;
-            let cut = if fwd { cuts.get(part) } else { cuts[..part].last() };
+            let lo = cuts[..part].last();
+            let hi = cuts.get(part);
+            let cut = if fwd { hi } else { lo };
             let limit = cut.map_or(if fwd { len } else { 0.0 }, |c| c.1);
-            let start = if prev.is_none() { s } else if fwd { 0.0 } else { len };
+            let start = if prev.is_none() { s } else if fwd { lo.map_or(0.0, |c| c.1) } else { hi.map_or(len, |c| c.1) };
             distance += (limit - start).abs();
             if can_shunt && distance >= turn.shunt_m {
                 return Some(turn.shunt_m);
@@ -342,7 +344,9 @@ impl Network {
     pub(super) fn shunt_next(&self, h: PathEntry, view: View) -> impl Iterator<Item = PathEntry> + '_ {
         let e = path_edge(h);
         let at_cut = self.at_cut(h);
-        let past_cut = (!view.planned_stations && at_cut && !self.station_built(self.path_nodes(h).1) && self.entry_built(h)).then(|| {
+        let past_cut = (at_cut && self.stub_platform(h).is_none_or(|arrival| {
+            !view.planned_stations && !self.station_ends_walk(h, arrival)
+        })).then(|| {
             let dir = path_dir(h);
             let next_part = if dir == 0 { path_part(h) + 1 } else { path_part(h) - 1 };
             with_part(entry(e, path_key(h), dir), next_part)
@@ -384,53 +388,57 @@ impl Network {
 
     /// Whether a run over `stops` along `path` reverses between `path[k - 1]` and `path[k]` in a shunt: `shunt_shape`, and
     /// `h` ends at none of its stops (a reversal there is that stop's own turn).
-    pub fn shunt_at(&self, stops: &[u32], path: &[PathEntry], k: usize) -> bool {
-        self.shunt_shape(path, k) && !stops.contains(&self.path_nodes(path[k - 1]).1)
+    pub fn shunt_at(&self, e: f64, stops: &[u32], path: &[PathEntry], k: usize) -> bool {
+        matches!(self.reversal(e, stops, path, k), Reversal::Shunt { .. })
     }
 
-    /// If `path[k - 1] -> path[k]` is a shunt's reversal (spanning `m >= 1` pieces from its
-    /// switch), returns `Some(m)`: switch entry is `path[k - m - 1]`, in-legs are `path[k - m..k]`, out-legs are
-    /// `path[k..k + m]`.
-    pub fn shunt_span(&self, path: &[PathEntry], k: usize) -> Option<usize> {
-        if k < 2 || k >= path.len() || path_edge(path[k]) != path_edge(path[k - 1]) || self.shunt_back(path[k - 1]) != Some(path[k]) {
-            return None;
-        }
-        let mut d = 0usize;
-        let mut nearest = None;
-        loop {
-            let prev = path[k - 2 - d];
-            let next = path[k - 1 - d];
-            // A merge can itself offer a shunt. A divergent return identifies the switch unambiguously.
-            // A return mirroring the approach to the stop measures from the last branch before reversal.
-            let retraced = k >= d + 3 && k + d + 1 < path.len()
-                && self.shunt_back(prev) == Some(path[k + d + 1])
+    /// A mirrored return can pass several switches that all lead to the same turning piece.
+    fn shunt_starts<'a>(&'a self, path: &'a [PathEntry], k: usize) -> impl Iterator<Item = usize> + 'a {
+        let turns = k >= 2 && k < path.len() && path_edge(path[k]) == path_edge(path[k - 1])
+            && self.shunt_back(path[k - 1]) == Some(path[k]);
+        std::iter::successors(turns.then_some(1), move |&m| {
+            let prev = path[k - m - 1];
+            let next = path[k - m];
+            (m < WALK_LEGS && k >= m + 2 && k + m < path.len()
+                && self.shunt_back(prev) == Some(path[k + m])
                 && self.shunt_track(path_edge(prev), path_edge(next))
-                && self.shunt_next(prev, View::AsBuilt).any(|p| p == next);
-            let start = || self.shunts_from(prev).any(|p| p == next).then_some(d + 1);
-            if !retraced {
-                return start().or(nearest);
-            }
-            nearest = nearest.or_else(start);
-            d += 1;
-        }
+                && self.shunt_next(prev, View::AsBuilt).any(|p| p == next)).then_some(m + 1)
+        }).filter(move |&m| self.shunts_from(path[k - m - 1]).any(|p| p == path[k - m]))
     }
 
-    /// What a train of a run over `stops` that shunts `e` m in (`shunt_m`) does between `path[k - 1]` and `path[k]`. A
-    /// turn at a track end is stored as a shunt is, and only whether `e` fits tells the two apart.
+    /// On a mirrored return, the first switch with room on the turning piece gives the shortest run.
     pub fn reversal(&self, e: f64, stops: &[u32], path: &[PathEntry], k: usize) -> Reversal {
-        let Some(span) = self.shunt_span(path, k) else { return Reversal::Other };
-        let (last, to) = (path[k - 1], self.path_nodes(path[k - 1]).1);
+        let mut starts = self.shunt_starts(path, k);
+        let Some(first) = starts.next() else { return Reversal::Other };
+        let last = path[k - 1];
+        let to = self.path_nodes(last).1;
         if stops.contains(&to) {
             return Reversal::Other;
         }
-        let rem = e - path[k - span..k - 1].iter().map(|&p| self.entry_len(p)).sum::<f64>();
-        if rem > 0.0 && self.entry_len(last) >= rem {
-            Reversal::Shunt { span, rem }
-        } else if self.turn_end(to) {
-            Reversal::Other
-        } else {
-            Reversal::ShortShunt
+        let mut best = None;
+        let mut rem = e;
+        let mut end = k - 1;
+        'starts: for span in std::iter::once(first).chain(starts) {
+            for &p in path[k - span..end].iter().rev() {
+                // A return that stays on the same track can turn beyond the station without crossing it in the shunt.
+                if best.is_some() && self.at_cut(p) && self.stub_platform(p).is_some()
+                    && self.shunt_back(path[k - span - 1]) == path.get(k + span).copied() {
+                    break 'starts;
+                }
+                if stops.contains(&self.path_nodes(p).1) {
+                    break 'starts;
+                }
+                rem -= self.entry_len(p);
+            }
+            if rem <= 0.0 {
+                break;
+            }
+            end = k - span;
+            if rem <= self.entry_len(last) {
+                best = Some(Reversal::Shunt { span, rem });
+            }
         }
+        best.unwrap_or_else(|| if self.turn_end(to) { Reversal::Other } else { Reversal::ShortShunt })
     }
 
     /// Each shunt of `path` (`reversal`): its `k`, span and `rem`.
@@ -441,26 +449,23 @@ impl Network {
         })
     }
 
-    /// Each shunt `(k, m)` of `path` (reversing between `path[k - 1]` and `path[k]`, spanning `m` pieces: in-legs `k - m..k`, out-legs `k..k + m`).
-    pub fn shunt_spans(&self, e: f64, stops: &[u32], path: &[PathEntry]) -> Vec<(usize, usize)> {
-        self.each_shunt(e, stops, path).map(|(k, m, _)| (k, m)).collect()
+    /// Each shunt `(k, m, rem)` of `path` (reversing between `path[k - 1]` and `path[k]`, spanning `m` pieces: in-legs `k - m..k`, out-legs `k..k + m`).
+    pub fn shunt_spans(&self, e: f64, stops: &[u32], path: &[PathEntry]) -> Vec<(usize, usize, f64)> {
+        self.each_shunt(e, stops, path).collect()
     }
 
-    /// `rem` of the shunt at `k` (`reversal`), whatever its run stops at.
-    pub fn shunt_len_at(&self, e: f64, path: &[PathEntry], k: usize) -> Option<f64> {
-        match self.reversal(e, &[], path, k) {
-            Reversal::Shunt { rem, .. } => Some(rem),
-            _ => None,
-        }
+    /// The router runs a shunt as one step, even where a longer stub turn uses the same switch.
+    pub(super) fn shunt_move(&self, spans: &[(usize, usize, f64)], i: usize, p: PathEntry, q: PathEntry) -> bool {
+        spans.iter().any(|&(k, m, _)| (k - m - 1..k + m - 1).contains(&i) || (i == k + m - 1 && self.shunt_out_ok(p, q)))
     }
 
     /// Whether `path[k - 1] -> path[k]` is a shunt's reversal.
     fn shunt_shape(&self, path: &[PathEntry], k: usize) -> bool {
-        self.shunt_span(path, k).is_some()
+        self.shunt_starts(path, k).next().is_some()
     }
 
     /// Whether a train runs from `path[k - 1]` into `path[k]`: a step (`steps_on`), a shunt's reversal (`shunt_shape`;
-    /// whether it is one, and its reach long enough, is the line check's, `shunt_short`), or a shunt's
+    /// the line check decides whether it needs a stop or a loan), or a shunt's
     /// entry, continuation, or trailing exit (`shunt_out_ok`).
     pub fn steps_on_at(&self, path: &[PathEntry], k: usize) -> bool {
         if self.steps_on(path[k - 1], path[k]) || self.shunt_shape(path, k) {
@@ -468,13 +473,13 @@ impl Network {
         }
         // Forward: step into a shunt or along its wrong-way in-legs towards reversal `r > k`.
         if let Some(r) = (k + 1..path.len()).find(|&r| self.shunt_back(path[r - 1]) == Some(path[r])) {
-            if self.shunt_span(path, r).is_some_and(|m| k >= r - m) {
+            if self.shunt_starts(path, r).any(|m| k >= r - m) {
                 return true;
             }
         }
         // Backward: step along a shunt's wrong-way out-legs or trailing exit from reversal `r < k`.
         if let Some(r) = (2..k).rev().find(|&r| self.shunt_back(path[r - 1]) == Some(path[r])) {
-            if self.shunt_span(path, r).is_some_and(|m| k < r + m || (k == r + m && self.shunt_out_ok(path[k - 1], path[k]))) {
+            if self.shunt_starts(path, r).any(|m| k < r + m || (k == r + m && self.shunt_out_ok(path[k - 1], path[k]))) {
                 return true;
             }
         }
@@ -484,11 +489,6 @@ impl Network {
     /// The `k` of each shunt of a run over `stops` along `path` for a train reversing `e` m in (`reversal`).
     pub fn shunts(&self, e: f64, stops: &[u32], path: &[PathEntry]) -> Vec<usize> {
         self.each_shunt(e, stops, path).map(|(k, ..)| k).collect()
-    }
-
-    /// The first `k` where a run over `stops` along `path` reverses in a shunt too short for `e`: no train turns there.
-    pub fn shunt_short(&self, e: f64, stops: &[u32], path: &[PathEntry]) -> Option<usize> {
-        (2..path.len()).find(|&k| self.reversal(e, stops, path, k) == Reversal::ShortShunt)
     }
 
     /// Path entry `p`'s running time (`entry_time`), or, as a leg of a shunt `e` m in, that share of it.
@@ -563,7 +563,16 @@ impl Network {
 
     /// How far line `l`'s run `r` goes over `path`, m: of a piece it reverses on, only the stretch it covers.
     pub fn line_run_m(&self, l: u32, r: usize, path: &[PathEntry]) -> f64 {
-        path.iter().zip(self.line_windows(l, r, path)).map(|(&p, w)| w.map_or_else(|| self.edge_len[path_edge(p) as usize], |(a, b)| b - a)).sum()
+        self.line_run_over(l, r, path, &self.edge_len)
+    }
+
+    /// `line_run_m` with the pieces as long as in `lens`: the stretch run of a piece that has another length now is scaled.
+    pub(crate) fn line_run_over(&self, l: u32, r: usize, path: &[PathEntry], lens: &[f64]) -> f64 {
+        path.iter().zip(self.line_windows(l, r, path)).map(|(&p, w)| {
+            let e = path_edge(p) as usize;
+            let (now, then) = (self.edge_len[e], lens.get(e).copied().unwrap_or(self.edge_len[e]));
+            w.map_or(then, |(a, b)| if then == now { b - a } else { (b - a) * then / now })
+        }).sum()
     }
 }
 

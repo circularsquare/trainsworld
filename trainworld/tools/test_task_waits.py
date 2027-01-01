@@ -48,6 +48,25 @@ class TaskWaits(unittest.TestCase):
             code = fn(self.r, SimpleNamespace(**kwargs))
         return code, out.getvalue()
 
+    def test_hold_and_unhold(self):
+        def run(cmd, reason=""):
+            return self.command(tasks.cmd_hold, cmd=cmd, id="T-2", reason=reason)[0]
+
+        for reason in ("cores are full", "a quiet computer", "the speed run", "waits for landing", "Anita", "x} {after:T-1"):
+            self.assertEqual(run("hold", reason), 2, reason)
+        self.assertEqual(run("hold", "her earlier hold"), 0)
+        head = tasks.open_heads(self.r)["T-2"]
+        self.assertIn("{waits:her earlier hold} Second task", head)
+        self.assertEqual(tasks.blocker("T-2", head, tasks.ends_of(self.r, [])), "waits for her earlier hold")
+        self.assertNotIn("T-2", sum(tasks.start_candidates(self.r)[1:3], []))
+        held = build.parse_tasks((self.root / "TASKS.md").read_text(encoding="utf-8"))[1]
+        self.assertEqual(build.wait_status(held, None), "after")   # a hold is not a question for her
+        self.assertEqual(run("unhold"), 0)
+        self.assertIn("T-2", tasks.start_candidates(self.r)[2])
+        self.task("{waits:Anita}")
+        self.assertEqual((run("hold", "her earlier hold"), run("unhold")), (1, 1))
+        self.assertIn("{waits:Anita}", tasks.open_heads(self.r)["T-2"])
+
     def test_add(self):
         def add(after):
             return self.command(tasks.cmd_add, id="T-3", line="x", title="Third task", context="Test",
@@ -82,7 +101,7 @@ class TaskWaits(unittest.TestCase):
         self.assertIn("T-2", tasks.start_candidates(self.r)[2])
         card = build.parse_tasks(text, ends)[1]
         self.assertEqual(build.task_status(card, {}, ends), "ready")
-        self.assertFalse(build._is_waiting({"T-2": card}, "T-2", ends))
+        self.assertEqual(build.wait_status(card, ends), "ready")
 
     def test_release(self):
         tag = "{after:v0.5.0.3}"

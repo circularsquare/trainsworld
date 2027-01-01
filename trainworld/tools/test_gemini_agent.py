@@ -279,9 +279,9 @@ class HostedGameTests(unittest.TestCase):
             mock.patch.object(gemini_agent, "sh") as start,
             mock.patch.object(gemini_agent, "close_game") as close,
         ):
-            def launch(code, output, banner_task=None):
+            def launch(code, output, banner_task=None, brief="Kind: App logic."):
                 start.return_value = code, output
-                return gemini_agent.open_game(tree, "nyc", 30, tree, lambda _m: None, banner_task=banner_task)
+                return gemini_agent.open_game(tree, "nyc", 30, tree, lambda _m: None, banner_task=banner_task, brief=brief)
 
             game, prompt = launch(0, slow)
             self.assertNotIn("--cores", start.call_args.args[0])
@@ -289,10 +289,11 @@ class HostedGameTests(unittest.TestCase):
             self.assertEqual(game["port"], 6150)
             self.assertIn("still loading", prompt)
             self.assertIn("first play.mjs do or reload call waits", prompt)
-            ready, prompt = launch(0, "ready: nyc", banner_task="T-1")
+            ready, prompt = launch(0, "ready: nyc", banner_task="T-1", brief="Kind: UI, text, CSS. Budget: one screenshot.")
             self.assertEqual(ready, game)
             self.assertNotIn("still loading", prompt)
             cmd = start.call_args.args[0]
+            self.assertEqual(cmd[cmd.index("--cores") + 1], "1")
             self.assertIn("--banner-task", cmd)
             self.assertEqual(cmd[cmd.index("--banner-task") + 1], "T-1")
             self.assertIn("Its opening banners are covered by T-1.", prompt)
@@ -980,6 +981,41 @@ class ReusedPidTests(unittest.TestCase):
         cmds = [c.args[0] for c in sh.call_args_list]
         self.assertIn(["taskkill", "/F", "/T", "/PID", str(self.pid)], cmds)
 
+    def test_close_other_games_stops_only_own_tree_and_skips_hosted_port(self):
+        pdir = self.root / "tw-play"
+        pdir.mkdir()
+        said = []
+        with mock.patch.object(gemini_agent, "play_dir", return_value=pdir), \
+                mock.patch.object(gemini_agent, "sh") as sh:
+            self.assertEqual(gemini_agent.close_other_games(self.root, 6104, said.append), [])
+            sh.assert_not_called()
+
+        (pdir / "6161.json").write_text("{}", encoding="utf-8")
+        tree = self.root / "tree, a"
+        other_tree = self.root / "other"
+        status_out = "\n".join([
+            f":6104 nyc ready, pid 10, 3 cores, since 7:35:56 AM, tree {tree}",
+            f":6161 nyc waiting-core, pid 11, 2 cores, since 7:46:41 AM, tree {tree}",
+            f":6162 my, save.save ready, pid 12, 2 cores, since 7:47:00 AM, tree {str(tree).upper()}",
+            f":6178 nyc ready, pid 13, 3 cores, since 7:26:58 AM, tree {other_tree}",
+        ])
+
+        def fake_sh(cmd, cwd=None, timeout=600):
+            if cmd[-1] == "status":
+                return 0, status_out
+            if cmd[-1] == "6161":
+                return 0, '{"ok":true}'
+            if cmd[-1] == "6162":
+                return 1, "cannot verify"
+            raise AssertionError(f"unexpected cmd {cmd}")
+
+        with mock.patch.object(gemini_agent, "play_dir", return_value=pdir), \
+                mock.patch.object(gemini_agent, "sh", side_effect=fake_sh) as sh:
+            res = gemini_agent.close_other_games(tree, 6104, said.append)
+        self.assertEqual(res, [(6161, True), (6162, False)])
+        stopped = [c.args[0][-1] for c in sh.call_args_list if "stop" in c.args[0]]
+        self.assertEqual(stopped, ["6161", "6162"])
+
 
 class InterruptTests(unittest.TestCase):
     """T-6194: unread messages interrupt a running worker at the first quiet moment, in the same conversation."""
@@ -995,7 +1031,7 @@ class InterruptTests(unittest.TestCase):
         with open(self.run_dir / gemini_agent.MESSAGES, "a", encoding="utf-8", newline="\n") as f:
             f.write(json.dumps({"at": at, "text": text}) + "\n")
 
-    def run_with_fakes(self, work_fn, times_fn=None):
+    def run_with_fakes(self, work_fn, times_fn=None, *, resume=False):
         sessions = []
 
         class FakeRunSession:
@@ -1027,7 +1063,7 @@ class InterruptTests(unittest.TestCase):
 
         a = argparse.Namespace(name="w1", brief="b.md", task="T-1", tree="w1", new_tree=False,
                                model="gemini-4-neon-medium", effort="", game=None, timeout=30,
-                               trial=False, run_dir=str(self.run_dir), resume=False, note=None, pool=None)
+                               trial=False, run_dir=str(self.run_dir), resume=resume, note=None, pool=None)
         patches = [
             mock.patch.object(gemini_agent.win_pin, "pin_self"),
             mock.patch.object(gemini_agent, "prepare_run", return_value=("Do T-1.", gemini_agent.GAME_NONE)),
@@ -1038,7 +1074,6 @@ class InterruptTests(unittest.TestCase):
             mock.patch.object(gemini_agent.agy_session, "work", side_effect=work_fn),
             mock.patch.object(gemini_agent, "pump_spinning"),
             mock.patch.object(gemini_agent, "close_game"),
-            mock.patch.object(gemini_agent, "release_cores"),
             mock.patch.object(gemini_agent, "sh", return_value=(0, "")),
             mock.patch.object(gemini_agent, "release_from_board"),
             mock.patch.object(worker_messages, "ASK_ROUNDS", 0),
@@ -1047,11 +1082,45 @@ class InterruptTests(unittest.TestCase):
         if times_fn is not None:
             patches.append(mock.patch.object(gemini_agent.worker_clock, "times", side_effect=times_fn))
         from contextlib import ExitStack
-        with ExitStack() as stack:
+        with ExitStack() as stack, mock.patch.object(gemini_agent, "release_cores") as release:
             for p in patches:
                 stack.enter_context(p)
             gemini_agent.run(a)
+        release.assert_called_once_with(a.tree, mock.ANY)
         return sessions
+
+    @mock.patch.object(gemini_agent.brief, "closing_lines", return_value=[])
+    def test_resume_old_conversation(self, closing):
+        path = self.run_dir / "state.json"
+        old = dict(name="w1", tree="w1", task="T-1", status="stopped", conversation="old",
+                   changed=["old.py"], messages_delivered=1, trial=True, timeout=15, effort="high",
+                   questions=[{"n": 1, "sent_to": "main"}])
+        gemini_agent.save_json(path, old)
+        pending = {"n": 1, "text": "Which fruit?"}
+        gemini_agent.save_json(self.run_dir / question.QUESTION, pending)
+        self.append_msg("already read")
+        (self.run_dir / "steps.txt").write_text("previous", encoding="utf-8")
+
+        def work(sess, prompt, marker, deadline, **kwargs):
+            return {"response": "Complete.\nFate: done\n" + marker}, 0
+
+        sessions = self.run_with_fakes(work, resume=True)
+        self.assertEqual(sessions[0].conversation, "old")
+        state = gemini_agent.load_json(path, {})
+        self.assertEqual(set(state), (set(old) - {"messages_delivered", "questions"}) |
+                         {"pid", "born", "resumed", "idle_s", "continued", "ended", "report"})
+        self.assertFalse((self.run_dir / question.QUESTION).exists())
+        self.assertEqual(gemini_agent.load_json(self.run_dir / "question-1.json", {}), pending)
+        self.assertEqual(state["pid"], os.getpid())
+        self.assertEqual(state["effort"], "high")
+        self.assertEqual(state["status"], "done")
+        self.assertTrue(state["trial"])
+        self.assertEqual(state["changed"], ["old.py"])
+        self.assertEqual(state["timeout"], 30)
+        self.assertEqual(state["continued"][0]["after"], "stopped")
+        self.assertEqual(worker_messages.delivered(self.run_dir, state), 1)
+        self.assertEqual((self.run_dir / "steps-1.txt").read_text(encoding="utf-8"), "previous")
+        self.assertTrue((self.run_dir / "steps.txt").exists())
 
     def test_message_waits_for_idle_then_restarts_same_conversation(self):
         checks = []

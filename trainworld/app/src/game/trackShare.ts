@@ -1,5 +1,11 @@
 export type Bound = "east" | "west" | "north" | "south";
 
+/** T-4085, T-5430: whether track `slot` of piece `e` (any slot: the piece) is constructed: a track added to constructed
+ * track stays blueprint until Construct (`plannedSlots`). */
+export function trackBuilt(e: { built: boolean; plannedSlots?: number[] }, slot?: number): boolean {
+  return e.built && !(slot !== undefined && e.plannedSlots?.includes(slot));
+}
+
 /** The compass word of heading `h` (rad, counter-clockwise from east), the nearest of the four. */
 export function compass(h: number): Bound {
   const a = ((h % (2 * Math.PI)) + 2 * Math.PI) % (2 * Math.PI);
@@ -20,6 +26,12 @@ export function defaultWayFor(slot: number, n: number, rightHand: boolean, quadB
   if (n === 4 && quadByDirection) return slot < 2 ? left : right;
   const s = n - 1 - slot;
   return s % 2 === 0 ? right : left;
+}
+
+export function stationSide(node: { anchor?: number; slotsOn?: number } | undefined, edges: ReadonlyMap<number, { side?: boolean }> | undefined, rightHand: boolean): boolean {
+  const piece = node?.anchor ?? node?.slotsOn;
+  const edge = piece === undefined ? undefined : edges?.get(piece);
+  return edge?.side ?? rightHand;
 }
 
 /** T-6069: the way (1 a to b, 2 b to a, 3 both) track `slot` of piece `e` runs, reading the sim's edge row:

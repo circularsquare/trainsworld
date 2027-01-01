@@ -58,10 +58,9 @@ impl StationGrid {
         let items = by_bucket.iter().map(|&(_, s)| s).collect();
         StationGrid { minx, miny, size, w, h, keys, off, items }
     }
-    pub(super) fn near(&self, x: f32, y: f32, mut f: impl FnMut(u32)) {
-        let bx = ((x - self.minx) / self.size).floor() as i32;
+    pub(super) fn near(&self, plane: crate::demand::network::Plane, x: f32, y: f32, mut f: impl FnMut(u32)) {
         let by = ((y - self.miny) / self.size).floor() as i32;
-        for gx in (bx - 1).max(0)..=(bx + 1).min(self.w - 1) {
+        for gx in plane.columns(x, y, self.minx, self.size).filter(|gx| (0..self.w).contains(gx)) {
             for gy in (by - 1).max(0)..=(by + 1).min(self.h - 1) {
                 let k = (gx as i64 * self.h as i64 + gy as i64) as u64;
                 if let Ok(i) = self.keys.binary_search(&k) {
@@ -80,6 +79,17 @@ impl Access {
     pub fn of(&self, c: usize) -> std::ops::Range<usize> {
         c * self.w..c * self.w + self.n[c] as usize
     }
+}
+
+/// Ring `r` round bucket (bx, by), itself on the `w` by `h` grid: the ids (`gx * h + gy`) of its
+/// buckets on the grid, by `gx` then `gy` (a search's ties go to the first). It walks the ring's
+/// edge only: walking the square it bounds would make a far station's search cost its distance cubed.
+pub(crate) fn ring_buckets(bx: i32, by: i32, r: i32, w: i32, h: i32) -> impl Iterator<Item = usize> {
+    ((bx - r).max(0)..=(bx + r).min(w - 1)).flat_map(move |gx| {
+        // the two side columns whole, those between at their top and bottom only
+        let (from, to, step) = if (gx - bx).abs() == r { ((by - r).max(0), (by + r).min(h - 1), 1) } else { (by - r, by + r, 2 * r) };
+        (from..=to).step_by(step as usize).filter(move |gy| (0..h).contains(gy)).map(move |gy| (gx * h + gy) as usize)
+    })
 }
 
 /// Bucket size of the cell grid the access search scatters stations over.
@@ -170,30 +180,32 @@ pub fn build_access(city: &City, net: &Network, p: &Params) -> Access {
         fill[b] += 1;
     }
     drop(fill);
-    // T-2214: a station's land part is its nearest cell's (a ferry port's, its own shore's)
+    // T-2214: a station's land part is its nearest cell's (a ferry port's, its own shore's). An attraction's cell
+    // gives none, but the land of its own island counts as a cell would
     let pp = p.parts.as_deref();
+    let real = city.real_cells();
     if let Some(pp) = pp {
+        // Bucket and first ring of the last search. Another station's first ring is at most the buckets between the two
+        // nearer, so its search starts there.
+        let mut last = (0, 0, 0);
         a.st_part = (0..net.n_stations())
             .map(|s| {
                 let (sx, sy) = (net.st_x[s], net.st_y[s]);
                 // a station off the cells' grid searches from the grid's edge
                 let (bx, by) = ((((sx - minx) / size).floor() as i32).clamp(0, w - 1), (((sy - miny) / size).floor() as i32).clamp(0, h - 1));
-                let mut best = (f32::INFINITY, pp.main);
+                let mut best = p.routes.as_ref().and_then(|r| pp.island_at(r.walk.as_ref()?, sx, sy)).unwrap_or((f32::INFINITY, pp.main));
+                // an island's station looks at rings 0 and 1 whatever they hold, so its search tells nothing of the cells
+                let open = best.0.is_infinite();
+                let start = if open { (last.2 - (bx - last.0).abs().max((by - last.1).abs())).max(0) } else { 0 };
                 // rings of buckets until one holds a cell, then one more (a nearer cell can lie
                 // in the next ring)
                 let mut found = None;
-                for r in 0..(w.max(h) + 1) {
-                    for gx in (bx - r).max(0)..=(bx + r).min(w - 1) {
-                        for gy in (by - r).max(0)..=(by + r).min(h - 1) {
-                            if (gx - bx).abs() != r && (gy - by).abs() != r {
-                                continue;
-                            }
-                            let k = (gx * h + gy) as usize;
-                            for &c in &cells[off[k] as usize..off[k + 1] as usize] {
-                                let d2 = (city.x[c as usize] - sx).powi(2) + (city.y[c as usize] - sy).powi(2);
-                                if d2 < best.0 {
-                                    best = (d2, pp.cell[c as usize]);
-                                }
+                for r in start..(w.max(h) + 1) {
+                    for k in ring_buckets(bx, by, r, w, h) {
+                        for &c in &cells[off[k] as usize..off[k + 1] as usize] {
+                            let d2 = (city.x[c as usize] - sx).powi(2) + (city.y[c as usize] - sy).powi(2);
+                            if d2 < best.0 && (c as usize) < real {
+                                best = (d2, pp.cell[c as usize]);
                             }
                         }
                     }
@@ -203,6 +215,9 @@ pub fn build_access(city: &City, net: &Network, p: &Params) -> Access {
                     if found.is_some_and(|f| r > f) {
                         break;
                     }
+                }
+                if let Some(f) = found.filter(|_| open) {
+                    last = (bx, by, f);
                 }
                 best.1
             })

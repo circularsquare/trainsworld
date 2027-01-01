@@ -1,14 +1,14 @@
 //! T-3979, T-5166: unified sim geometry rule for joined facing side platforms and Y wedges.
 //! One derived rule (`island_stretch`, no saved island record): same track family, within 2 m height and 45 deg,
 //! no live track between at that level, clear platform width 4 m and over up to 30 m (track centres 8 m to 34 m),
-//! over the longest contiguous qualifying stretch >= family minimum platform length (60 m rail, 20 m tram).
+//! over the longest contiguous qualifying stretch >= two thirds of the family's shortest platform (40 m rail).
 
 use super::super::draw::{Pick, TEMPLATE_ISLAND, TEMPLATE_OUTER, TEMPLATE_SIDE, TEMPLATE_SINGLE};
 use super::super::*;
 use super::{Place, PlannedPiece};
 use crate::track::building;
 use crate::track::frame::wrap_dx;
-use crate::track::net::{face_blueprint, face_planned, PlatformAt, FACE_LEFT, FACE_RIGHT, FACE_SIDES};
+use crate::track::net::{face_blueprint, face_planned, Lane, Network, PlatformAt, FACE_LEFT, FACE_RIGHT, FACE_SIDES};
 use crate::track::tracks::MAX_TRACKS;
 
 /// Minimum clear platform width between facing tracks of a joined island or Y wedge, ground m (>= 4 m).
@@ -19,6 +19,11 @@ pub const ISLAND_MAX_WIDTH_M: f64 = 30.0;
 pub const ISLAND_MIN_GAP_M: f64 = TRACK_PITCH_M + ISLAND_MIN_WIDTH_M;
 /// Maximum centre-to-centre gap (<= 34 m: 4 m track pitch + 30 m platform).
 pub const ISLAND_MAX_GAP_M: f64 = TRACK_PITCH_M + ISLAND_MAX_WIDTH_M;
+/// Share of the family's shortest platform that both platforms of an island must face each other over (T-7900): two
+/// platforms of that length on tracks at an angle never share all of it.
+const ISLAND_MIN_SHARE: f64 = 2.0 / 3.0;
+/// Centre-to-centre gap at the platform's middle past which a single track has no second track to speak of, ground m.
+const ISLAND_TOO_FAR_M: f64 = 60.0;
 /// Sampling step along track A when finding the qualifying island stretch, ground m.
 const ISLAND_SAMPLE_M: f64 = 5.0;
 /// Maximum heading divergence sin(|th_b - th_a|) for a joined island or Y wedge (~45 deg).
@@ -30,6 +35,13 @@ pub const WEDGE_LEVEL_M: f64 = 2.0;
 pub(in super::super) enum WedgePick {
     Parts(Vec<(u32, f64, Vec<PlatformAt>)>),
     TooNarrow,
+    TooFar,
+}
+
+/// Why two tracks' platforms make no island.
+enum Misfit {
+    TooNarrow,
+    TooWide,
 }
 
 /// Measured qualifying island stretch between two tracks on non-lane pieces.
@@ -49,6 +61,35 @@ pub(in super::super) struct IslandStretch {
     /// Minimum and maximum centre-to-centre gap over the qualifying stretch, ground m.
     pub min_gap: f64,
     pub max_gap: f64,
+}
+
+/// One station platform as the island rule reads it: its piece, middle and length (m) on it, and the slots it serves with
+/// their sides, ascending (`island_slots`).
+pub(in super::super) struct IslandLeg {
+    pub piece: u32,
+    pub mid: f64,
+    pub plat: f64,
+    pub slots: Vec<(usize, u16)>,
+}
+
+/// The slots of `piece` that `plats` serve, ascending, with the sides laid or planned at each; platforms still in the
+/// blueprint beside a built station count only where `blueprint`.
+pub(in super::super) fn island_slots(net: &Network, piece: u32, plats: impl IntoIterator<Item = PlatformAt>, blueprint: bool) -> Vec<(usize, u16)> {
+    let recs = &net.edge_recs[piece as usize];
+    let mut out: Vec<(usize, u16)> = vec![];
+    for PlatformAt::On { piece: p, key, face, .. } in plats {
+        if p != piece || (!blueprint && face_blueprint(face)) {
+            continue;
+        }
+        let Some(slot) = recs.slot_of(key) else { continue };
+        let f = face_planned(face) & FACE_SIDES;
+        match out.iter_mut().find(|x| x.0 == slot as usize) {
+            Some(x) => x.1 |= f,
+            None => out.push((slot as usize, f)),
+        }
+    }
+    out.sort_unstable_by_key(|x| x.0);
+    out
 }
 
 /// A facing station partner found when placing a Side/Single station across a qualifying gap.
@@ -227,7 +268,7 @@ impl TrackApi {
     /// - same track family, heights within 2 m, headings within 45 deg, lateral sign never flips (no crossing)
     /// - each slot is the facing-side outer slot of its piece (no own-piece track between)
     /// - clear platform width `gap - TRACK_PITCH_M` is `>= 4 m` and `<= 30 m` (centres `8 m` to `<= 34 m`)
-    /// - stretch length is at least the family's minimum platform length (60 m rail, 20 m tram)
+    /// - stretch length is at least `ISLAND_MIN_SHARE` of the family's minimum platform length
     /// - no other live track at that level (2 m) enters or crosses the island polygon over the stretch.
     /// When `allow_unfaced` is true, a platform with `face == 0` counts as eligible to face either way (used when
     /// offering/performing a join, which then lays the missing face).
@@ -269,7 +310,7 @@ impl TrackApi {
         let (b_start, b_end) = (mb - plat_b * 0.5, mb + plat_b * 0.5);
         let (a_lo, a_hi) = (a_start.clamp(0.0, len_a), a_end.clamp(0.0, len_a));
         let (b_lo, b_hi) = (b_start.clamp(0.0, len_b), b_end.clamp(0.0, len_b));
-        let min_len = spec_a.platform.0 as f64;
+        let min_len = spec_a.platform.0 as f64 * ISLAND_MIN_SHARE;
         if a_hi - a_lo < min_len - 1e-3 || b_hi - b_lo < min_len - 1e-3 {
             return None;
         }
@@ -356,7 +397,7 @@ impl TrackApi {
         let (i0, i1, side, turned, need_a, need_b, mut min_gap, mut max_gap) = best_run?;
         let matches = |sa: f64| probe(sa).filter(|p| p.1 == side && p.2 == turned);
 
-        // Bisect boundary intervals to ~8 cm precision so stretch endpoints and 60 m / 20 m cutoffs are accurate
+        // Bisect boundary intervals to ~8 cm precision so stretch endpoints and the minimum length are accurate
         let mut sa0 = sample_s(i0);
         if i0 > 0 {
             let (mut lo, mut hi) = (sample_s(i0 - 1), sa0);
@@ -405,14 +446,16 @@ impl TrackApi {
         Some(IslandStretch { turned, a0, a1, b0, b1, face_a: need_a, face_b: need_b, min_gap, max_gap })
     }
 
-    /// True if `(ea, slot_a)` and `(eb, slot_b)` run near each other at the same level & family with a gap < `ISLAND_MIN_GAP_M`
-    /// along their platforms (used by `wedge_parts` to report `TooNarrow` when hovering a tight Y tip).
+    /// Why `(ea, slot_a)` and `(eb, slot_b)`, running near each other at the same level and family, make no island along
+    /// their platforms: a gap < `ISLAND_MIN_GAP_M` somewhere, else one > `ISLAND_MAX_GAP_M` somewhere with a middle gap
+    /// within `ISLAND_TOO_FAR_M`.
     #[allow(clippy::too_many_arguments)]
-    fn is_narrow_wedge(&self, ea: u32, ma: f64, slot_a: usize, plat_a: f64, eb: u32, mb: f64, slot_b: usize, plat_b: f64) -> bool {
+    fn island_misfit(&self, ea: u32, ma: f64, slot_a: usize, plat_a: f64, eb: u32, mb: f64, slot_b: usize, plat_b: f64) -> Option<Misfit> {
         let net = &self.w.net;
         let (len_a, len_b) = (net.edge_len[ea as usize], net.edge_len[eb as usize]);
         let (a_lo, a_hi) = ((ma - plat_a * 0.5).clamp(0.0, len_a), (ma + plat_a * 0.5).clamp(0.0, len_a));
         let (b_lo, b_hi) = ((mb - plat_b * 0.5).clamp(0.0, len_b), (mb + plat_b * 0.5).clamp(0.0, len_b));
+        let (mut wide, mut near_mid) = (false, false);
         for i in 0..=4 {
             let sa = a_lo + (a_hi - a_lo) * (i as f64 / 4.0);
             let (ax, ay, ath, ka) = track_world_pos(net, ea, slot_a, sa);
@@ -430,16 +473,19 @@ impl TrackApi {
             }
             let gap = wrap_dx(bx - ax).hypot(by - ay) / ka;
             if gap < ISLAND_MIN_GAP_M - 1e-6 {
-                return true;
+                return Some(Misfit::TooNarrow);
             }
+            wide |= gap > ISLAND_MAX_GAP_M + 1e-6;
+            near_mid |= i == 2 && gap <= ISLAND_TOO_FAR_M;
         }
-        false
+        (wide && near_mid).then_some(Misfit::TooWide)
     }
 
     /// T-3979, T-5166: Island auto-wedge in a Y. Called when `TEMPLATE_ISLAND` hovers piece `e` and `across_parts`
-    /// found no parallel neighbour. Finds the nearest diverging leg `f` on the pointer's side of `e` (or either side
-    /// for single track when hovering near the centreline) that satisfies `island_stretch`. Returns `TooNarrow` when
-    /// a diverging leg exists but has no qualifying stretch because its gap is < `ISLAND_MIN_GAP_M` (8 m).
+    /// found no parallel neighbour. Finds the nearest diverging leg `f` that satisfies `island_stretch`: on the pointer's
+    /// side of `e`; on single track either side when hovering near the centreline, and otherwise the other side when the
+    /// pointer's has neither an island nor a gap too narrow. With no island, says why from `island_misfit` (`TooFar` on
+    /// single track only: 2+ tracks take an island between their own).
     pub(in super::super) fn wedge_parts(&self, e: u32, s: f64, platform: u16, pick: Pick) -> Option<WedgePick> {
         let pt = pick.pt.filter(|_| pick.template == TEMPLATE_ISLAND)?;
         let net = &self.w.net;
@@ -452,18 +498,22 @@ impl TrackApi {
         let sc = s.clamp(0.0, len_e);
         let (x, y, th) = geom::pos_at(net.edge_pieces(e), sc);
         let k = net.k_at(y);
-        let lp = wrap_dx(pt[0] - x) * -th.sin() + (pt[1] - y) * th.cos();
+        // the pointer is read at its own place: near a loose end `s` is the slid middle, metres off it on a curve
+        let sp = net.project(e, pt[0], pt[1]).0.clamp(0.0, len_e);
+        let (xp, yp, thp) = geom::pos_at(net.edge_pieces(e), sp);
+        let kp = net.k_at(yp);
+        let lp = wrap_dx(pt[0] - xp) * -thp.sin() + (pt[1] - yp) * thp.cos();
         let recs_e = net.edge_recs[e as usize].recs();
         let n_e = recs_e.len();
-        let e_left = net.track_off_at(e, recs_e[0].key, sc).own_line_m() * k;
-        let e_right = net.track_off_at(e, recs_e[n_e - 1].key, sc).own_line_m() * k;
+        let e_left = net.track_off_at(e, recs_e[0].key, sp).own_line_m() * kp;
+        let e_right = net.track_off_at(e, recs_e[n_e - 1].key, sp).own_line_m() * kp;
         let want_side: Option<f64> = if n_e >= 2 {
             // Pointer over `e`'s own tracks -> normal island on `e`, not a wedge
             if lp <= e_left && lp >= e_right {
                 return None;
             }
             Some(if lp > e_left { 1.0 } else { -1.0 })
-        } else if lp.abs() > 0.5 * TRACK_PITCH_M * k {
+        } else if lp.abs() > 0.5 * TRACK_PITCH_M * kp {
             Some(lp.signum())
         } else {
             None
@@ -474,8 +524,8 @@ impl TrackApi {
         let bbox = [x - reach, y - reach, x + reach, y + reach];
         let cand = net.grid.in_box(bbox).unwrap_or_else(|| (0..net.edge_count() as u32).collect());
 
-        let mut best: Option<(f64, u32, f64, usize, u16, usize, u16)> = None;
-        let mut saw_too_narrow = false;
+        // (f, sf, side, slot_e, face_e, slot_f, face_f)
+        let mut legs: Vec<(u32, f64, f64, usize, u16, usize, u16)> = vec![];
         for f in cand {
             if f == e || !net.edge_ok(f) || lanes_e.iter().any(|l| l.piece == f) {
                 continue;
@@ -504,38 +554,45 @@ impl TrackApi {
                 continue;
             }
             let side = lat_mid.signum();
-            if want_side.is_some_and(|ws| ws != side) {
-                continue;
-            }
             let turned = (thf - th).cos() < 0.0;
             let n_f = net.edge_recs[f as usize].recs().len();
             let (slot_e, face_e) = if side > 0.0 { (0, FACE_LEFT) } else { (n_e - 1, FACE_RIGHT) };
             let e_side_on_f = if turned { side } else { -side };
             let (slot_f, face_f) = if e_side_on_f > 0.0 { (0, FACE_LEFT) } else { (n_f - 1, FACE_RIGHT) };
+            legs.push((f, sf, side, slot_e, face_e, slot_f, face_f));
+        }
 
-            if let Some(st) = self.island_stretch(e, s, slot_e, face_e, plat, f, sf, slot_f, face_f, plat, false) {
-                let score = (st.min_gap + st.max_gap) * 0.5;
-                if best.as_ref().is_none_or(|b| score < b.0) {
-                    best = Some((score, f, sf, slot_e, face_e, slot_f, face_f));
+        let other = want_side.filter(|_| n_e == 1).map(|ws| Some(-ws));
+        let mut too_far = false;
+        for want in std::iter::once(want_side).chain(other) {
+            let wanted = || legs.iter().filter(move |l| want.is_none_or(|ws| ws == l.2));
+            let mut best: Option<(f64, u32, f64, usize, u16, usize, u16)> = None;
+            for &(f, sf, _, slot_e, face_e, slot_f, face_f) in wanted() {
+                if let Some(st) = self.island_stretch(e, s, slot_e, face_e, plat, f, sf, slot_f, face_f, plat, false) {
+                    let score = (st.min_gap + st.max_gap) * 0.5;
+                    if best.as_ref().is_none_or(|b| score < b.0) {
+                        best = Some((score, f, sf, slot_e, face_e, slot_f, face_f));
+                    }
                 }
-            } else if self.is_narrow_wedge(e, s, slot_e, plat, f, sf, slot_f, plat) {
-                saw_too_narrow = true;
+            }
+            if let Some((_, f, sf, slot_e, face_e, slot_f, face_f)) = best {
+                let key_e = recs_e[slot_e].key;
+                let key_f = net.edge_recs[f as usize].recs()[slot_f].key;
+                let (fe, ff) = if pick.room { (face_e, face_f) } else { (0, 0) };
+                return Some(WedgePick::Parts(vec![
+                    (e, s, vec![PlatformAt::On { piece: e, key: key_e, along: Where::Mid(s), face: fe }]),
+                    (f, sf, vec![PlatformAt::On { piece: f, key: key_f, along: Where::Mid(sf), face: ff }]),
+                ]));
+            }
+            for &(f, sf, _, slot_e, _, slot_f, _) in wanted() {
+                match self.island_misfit(e, s, slot_e, plat, f, sf, slot_f, plat) {
+                    Some(Misfit::TooNarrow) => return Some(WedgePick::TooNarrow),
+                    Some(Misfit::TooWide) => too_far = n_e == 1,
+                    None => {}
+                }
             }
         }
-        if let Some((_, f, sf, slot_e, face_e, slot_f, face_f)) = best {
-            let key_e = recs_e[slot_e].key;
-            let key_f = net.edge_recs[f as usize].recs()[slot_f].key;
-            let (fe, ff) = if pick.room { (face_e, face_f) } else { (0, 0) };
-            let parts = vec![
-                (e, s, vec![PlatformAt::On { piece: e, key: key_e, along: Where::Mid(s), face: fe }]),
-                (f, sf, vec![PlatformAt::On { piece: f, key: key_f, along: Where::Mid(sf), face: ff }]),
-            ];
-            Some(WedgePick::Parts(parts))
-        } else if saw_too_narrow {
-            Some(WedgePick::TooNarrow)
-        } else {
-            None
-        }
+        too_far.then_some(WedgePick::TooFar)
     }
 
 
@@ -578,7 +635,7 @@ impl TrackApi {
             let sc = mid_a.clamp(0.0, net.edge_len[pe as usize]);
             let (ax, ay, _) = geom::pos_at(net.edge_pieces(pe), sc);
             let k = net.k_at(ay);
-            // Cover overhangs between long platforms (up to 400 m platforms overlapping by 60 m -> 340 m centre distance)
+            // Cover overhangs between long platforms (up to 400 m platforms overlapping by 40 m -> 360 m centre distance)
             let reach = (ISLAND_MAX_GAP_M + plat_a * 0.5 + 250.0) * k;
             let bbox = [ax - reach, ay - reach, ax + reach, ay + reach];
             let cand = net.grid.in_box(bbox).unwrap_or_else(|| (0..net.edge_count() as u32).collect());
@@ -655,61 +712,50 @@ impl TrackApi {
     /// nodes `nb_list` that would form a joined island under `island_stretch(..., allow_unfaced = true)`.
     pub(in super::super) fn join_island_pairs(&self, na_list: &[u32], nb_list: &[u32]) -> Vec<(u32, usize, u16, u32, usize, u16)> {
         let net = &self.w.net;
-        let gather = |nodes: &[u32]| -> Vec<(u32, u32, f64, f64, Vec<(usize, u16)>)> {
-            let mut out = vec![];
-            for &m in nodes {
-                let Some((e, mid)) = net.anchor_of(m) else { continue };
-                if !net.edge_ok(e) {
-                    continue;
-                }
-                let recs = &net.edge_recs[e as usize];
-                let mut sf: Vec<(usize, u16)> = vec![];
-                for (_, p) in net.node_platforms(m) {
-                    let Some(PlatformAt::On { piece, key, face, .. }) = p.at() else { continue };
-                    if piece != e {
-                        continue;
-                    }
-                    let Some(slot) = recs.slot_of(key) else { continue };
-                    let f = face_planned(face) & FACE_SIDES;
-                    if let Some(x) = sf.iter_mut().find(|x| x.0 == slot as usize) {
-                        x.1 |= f;
-                    } else {
-                        sf.push((slot as usize, f));
-                    }
-                }
-                if !sf.is_empty() {
-                    sf.sort_unstable_by_key(|x| x.0);
-                    out.push((m, e, mid, net.platform_len(m) as f64, sf));
-                }
-            }
-            out
-        };
-        let aa = gather(na_list);
-        let bb = gather(nb_list);
+        let legs_b = self.island_legs(nb_list, true);
         let mut out = vec![];
-        for (na, ea, ma, pa, sfa) in &aa {
-            let lanes_a = net.lanes_around(*ea, *ma, *pa).0;
-            for (nb, eb, mb, pb, sfb) in &bb {
-                if ea == eb || lanes_a.iter().any(|l| l.piece == *eb) {
-                    continue;
-                }
-                let mut best: Option<(f64, usize, u16, usize, u16)> = None;
-                for &(sa, fa) in &[sfa[0], *sfa.last().unwrap()] {
-                    for &(sb, fb) in &[sfb[0], *sfb.last().unwrap()] {
-                        if let Some(st) = self.island_stretch(*ea, *ma, sa, fa, *pa, *eb, *mb, sb, fb, *pb, true) {
-                            let score = (st.min_gap + st.max_gap) * 0.5;
-                            if best.as_ref().is_none_or(|b| score < b.0) {
-                                best = Some((score, sa, st.face_a, sb, st.face_b));
-                            }
-                        }
-                    }
-                }
-                if let Some((_, sa, face_a, sb, face_b)) = best {
-                    out.push((*na, sa, face_a, *nb, sb, face_b));
+        for (na, a) in &self.island_legs(na_list, true) {
+            let lanes_a = net.lanes_around(a.piece, a.mid, a.plat).0;
+            for (nb, b) in &legs_b {
+                if let Some((st, sa, sb)) = self.island_between(a, &lanes_a, b, true) {
+                    out.push((*na, sa, st.face_a, *nb, sb, st.face_b));
                 }
             }
         }
         out
+    }
+
+    /// The anchor stations among `nodes` with a platform the island rule reads. `blueprint`: as `island_slots` takes it.
+    fn island_legs(&self, nodes: &[u32], blueprint: bool) -> Vec<(u32, IslandLeg)> {
+        let net = &self.w.net;
+        let leg = |&m: &u32| {
+            let (piece, mid) = net.anchor_of(m).filter(|a| net.edge_ok(a.0))?;
+            let slots = island_slots(net, piece, net.node_platforms(m).filter_map(|(_, p)| p.at()), blueprint);
+            (!slots.is_empty()).then(|| (m, IslandLeg { piece, mid, plat: net.platform_len(m) as f64, slots }))
+        };
+        nodes.iter().filter_map(leg).collect()
+    }
+
+    /// The joined island between platforms `a` and `b`, with the track of each it lies between: the narrowest
+    /// qualifying pair of their outer tracks. None where `b` runs side by side with `a` (`lanes_a`, the row round `a`).
+    /// `allow_unfaced`: as `island_stretch` takes it.
+    pub(in super::super) fn island_between(&self, a: &IslandLeg, lanes_a: &[Lane], b: &IslandLeg, allow_unfaced: bool) -> Option<(IslandStretch, usize, usize)> {
+        if a.piece == b.piece || lanes_a.iter().any(|l| l.piece == b.piece) {
+            return None;
+        }
+        let outer = |leg: &IslandLeg| leg.slots.first().copied().into_iter().chain(leg.slots.last().copied()).collect::<Vec<_>>();
+        let mut best: Option<(f64, IslandStretch, usize, usize)> = None;
+        for (sa, fa) in outer(a) {
+            for (sb, fb) in outer(b) {
+                if let Some(st) = self.island_stretch(a.piece, a.mid, sa, fa, a.plat, b.piece, b.mid, sb, fb, b.plat, allow_unfaced) {
+                    let score = (st.min_gap + st.max_gap) * 0.5;
+                    if best.as_ref().is_none_or(|x| score < x.0) {
+                        best = Some((score, st, sa, sb));
+                    }
+                }
+            }
+        }
+        best.map(|(_, st, sa, sb)| (st, sa, sb))
     }
 
     /// T-5166: derived joined-island and Y-wedge pairs across all stations.
@@ -725,54 +771,12 @@ impl TrackApi {
             if nodes.len() < 2 {
                 continue;
             }
-            let mut anchors: Vec<(u32, u32, f64, f64, Vec<(usize, u16)>)> = vec![];
-            for &m in nodes {
-                let Some((e, mid)) = net.anchor_of(m) else { continue };
-                if !net.edge_ok(e) {
-                    continue;
-                }
-                let recs = &net.edge_recs[e as usize];
-                let mut sf: Vec<(usize, u16)> = vec![];
-                for (_, p) in net.node_platforms(m) {
-                    let Some(PlatformAt::On { piece, key, face, .. }) = p.at() else { continue };
-                    if piece != e || face_blueprint(face) {
-                        continue;
-                    }
-                    let Some(slot) = recs.slot_of(key) else { continue };
-                    let f = face_planned(face) & FACE_SIDES;
-                    if let Some(x) = sf.iter_mut().find(|x| x.0 == slot as usize) {
-                        x.1 |= f;
-                    } else {
-                        sf.push((slot as usize, f));
-                    }
-                }
-                if sf.is_empty() {
-                    continue;
-                }
-                sf.sort_unstable_by_key(|x| x.0);
-                anchors.push((m, e, mid, net.platform_len(m) as f64, sf));
-            }
-            for i in 0..anchors.len() {
-                let (na, ea, ma, pa, ref sfa) = anchors[i];
-                let lanes_a = net.lanes_around(ea, ma, pa).0;
-                for j in i + 1..anchors.len() {
-                    let (nb, eb, mb, pb, ref sfb) = anchors[j];
-                    if ea == eb || lanes_a.iter().any(|l| l.piece == eb) {
-                        continue;
-                    }
-                    let mut best: Option<(f64, IslandStretch, usize, usize)> = None;
-                    for &(sa, fa) in &[sfa[0], *sfa.last().unwrap()] {
-                        for &(sb, fb) in &[sfb[0], *sfb.last().unwrap()] {
-                            if let Some(st) = self.island_stretch(ea, ma, sa, fa, pa, eb, mb, sb, fb, pb, false) {
-                                let score = (st.min_gap + st.max_gap) * 0.5;
-                                if best.as_ref().is_none_or(|b| score < b.0) {
-                                    best = Some((score, st, sa, sb));
-                                }
-                            }
-                        }
-                    }
-                    if let Some((_, st, sa, sb)) = best {
-                        out.push((na, nb, st.turned as u32, sa as u32, sb as u32, st.a0, st.a1, st.b0, st.b1, st.face_a, st.face_b));
+            let legs = self.island_legs(nodes, false);
+            for (i, (na, a)) in legs.iter().enumerate() {
+                let lanes_a = net.lanes_around(a.piece, a.mid, a.plat).0;
+                for (nb, b) in &legs[i + 1..] {
+                    if let Some((st, sa, sb)) = self.island_between(a, &lanes_a, b, false) {
+                        out.push((*na, *nb, st.turned as u32, sa as u32, sb as u32, st.a0, st.a1, st.b0, st.b1, st.face_a, st.face_b));
                     }
                 }
             }
@@ -794,22 +798,6 @@ impl TrackApi {
             out.extend([na as f64, nb as f64, turned as f64, sa as f64, sb as f64, a0, a1, b0, b1]);
         }
         out
-    }
-
-    /// T-5166: true if joining station `node` to station `to` (`join_station`) would form a joined island platform.
-    pub fn can_join_island(&self, node: u32, to: u32) -> bool {
-        let net = &self.w.net;
-        let (Some(a), Some(b)) = (net.station_of(node), net.station_of(to)) else { return false };
-        if a == b {
-            return false;
-        }
-        if [node, to].iter().any(|&n| net.station_berth(n).is_some() || net.station_road(n).is_some()) {
-            return false;
-        }
-        if net.station_built(node) != net.station_built(to) || net.station_upgrades(node) != net.station_upgrades(to) {
-            return false;
-        }
-        !self.join_island_pairs(net.station_nodes(a), net.station_nodes(b)).is_empty()
     }
 }
 

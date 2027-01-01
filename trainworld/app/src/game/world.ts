@@ -15,6 +15,7 @@ import { describeIssues, refusalSpec, type Buys } from "./issues";
 import { money } from "./format";
 import { vehicleOf, type Vehicle } from "./vehicle";
 import { tidyNodes, type FareNode } from "./fareCurve";
+import { pendingMoves } from "./trainMove";
 import { noteEdit } from "./editCap";
 import { asRun, sendingRun } from "./pending";
 import type { LineId, LineStats, WorldView } from "./types";
@@ -26,15 +27,18 @@ export { busStopsById, KEEP_M, lineIndicesAt, linesAtMap, linesById, linesByNum,
 export const world = signal<WorldView | null>(null);
 /** T-3159: the world just set is a stop click's rows alone (`ClockState.rows`); the network it goes with comes later */
 export const worldIsRows = { value: false };
-/** T-3297: the game's running side, false where trains, trams and buses keep left (`ClockState.rightHand`) */
+/** T-3297: the game's running side, false where trains and trams keep left (`ClockState.rightHand`) */
 export const rightHand = signal(true);
+/** T-8405: the side buses keep to, `rightHand` but in some games from a real network (`ClockState.busRightHand`) */
+export const busRightHand = signal(true);
 /** T-4774: the game has a piece of 3 or more tracks (`ClockState.wide`): the station bar shows its track count */
 export const wideTrack = signal(false);
 /** T-3297: the last side switch (ui/SideSwitch.tsx): the side it went to, and its sites as the sim gives them (`kind`
  * as `FLIP_*`, `id` the edge, line or node); null in a game not switched since it opened */
 export const flipSites = signal<{ right: boolean; sites: { kind: number; id: number }[] } | null>(null);
 /** A short message for the player: why an edit was refused, what a construct cost. */
-export const notice = signal<{ text: string; bad: boolean; at: number } | null>(null);
+type Notice = { text: string; bad: boolean; at: number; issueNodes?: number[] };
+export const notice = signal<Notice | null>(null);
 
 let sink: ((op: EditOp, early?: boolean | "rows" | "click", game?: number) => Promise<EditAnswer>) | null = null;
 /** workers/clockClient.ts hands over its edit function. */
@@ -53,7 +57,7 @@ export function setCrossoverOfferHandler(f: (offer: CrossoverOffer, accept: () =
 }
 /** Stop/route edits whose success supersedes any prior error notice in `ToolNotes` (T-5181). */
 const CLEAR_BAD_OPS = new Set<EditOp["op"]>([
-  "moveVia", "busHandStop", "acceptCrossoverOffer", "finalizeLineCrossovers",
+  "busHandStop", "acceptCrossoverOffer", "finalizeLineCrossovers",
 ]);
 
 /** T-1659: told of every refusal (map/buildSound.ts plays the knock). */
@@ -69,11 +73,11 @@ export function knock() {
 
 /** T-5237: every notice said, newest last, as checks read it (`tw.noticeLog`): a probe that looks after a notice's
  * 7 s still finds it */
-export const noticeLog: { text: string; bad: boolean; at: number }[] = [];
+export const noticeLog: Notice[] = [];
 
-export function say(text: string, bad = false) {
+export function say(text: string, bad = false, issueNodes?: number[]) {
   if (bad) onRefuse?.();
-  notice.value = { text, bad, at: performance.now() };
+  notice.value = { text, bad, at: performance.now(), issueNodes };
   noticeLog.push(notice.value);
   if (noticeLog.length > 50) noticeLog.shift();
 }
@@ -87,19 +91,9 @@ export function clearBadNotice() {
  * still (T-1130, game/fareUndo.ts). */
 export const editsSent = signal(0);
 
-/** What the player's click is about to do; a click behind folded or pasted edits names only the op. */
-export type Intent = EditOp | { op: "setTrainCount" | "setHeadway" | "lineCars" | "nudgeRow" };
-
-/** Told of every edit the player makes the moment they make it, before the worker answers
- * (map/buildSound.ts, T-1474): its sound plays at the click. Checks that send edits to the client
- * directly are not heard. */
-let beforeEdit: ((i: Intent) => void) | null = null;
-export function setBeforeEdit(f: (i: Intent) => void) {
-  beforeEdit = f;
-}
-export function clickSound(i: Intent) {
-  beforeEdit?.(i);
-}
+/** Moves once the world holds an edit that can bring back track, stations or lines the player did not just build. */
+export const broughtBack = signal(0);
+const BRINGS_BACK: ReadonlySet<EditOp["op"]> = new Set(["undo", "redo", "pasteClip"]);
 
 /** Told of every edit the worker accepted, with its answer (map/buildSound.ts, T-1683): the sounds of
  * a construct or an upgrade play here, so a refusal for want of cash is heard as the knock alone. */
@@ -123,16 +117,20 @@ export function queueStopEdit(f: () => Promise<void>): Promise<void> {
   if (stopsQueued.peek() === 0) stopsMoved = performance.now();
   stopsQueued.value++;
   chained++;
-  const p = stopQueue.then(f).finally(() => { chained--; stopsQueued.value--; stopsMoved = performance.now(); });
+  const undoes = undoing;
+  const p = stopQueue.then(() => undoes).then(f).finally(() => { chained--; stopsQueued.value--; stopsMoved = performance.now(); });
   stopQueue = p.catch(() => {});
   return p;
 }
 /** queued stop edits not yet answered (`queueStopEdit`) */
 let chained = 0;
+/** The undos and redos not yet answered, and how many of them still wait for the clicks made before them. */
+let undoing: Promise<unknown> = Promise.resolve(), undosWaiting = 0;
 /** T-4114: a plain stop click (`toggleStop`, which the worker reads against the stops it holds), sent at once, not after
- * the clicks still out; edits queued after it wait for it as for the others. Behind a queued edit it keeps its place. */
+ * the clicks still out; edits queued after it wait for it as for the others. Behind a queued edit, or an undo that waits, it
+ * keeps its place. */
 export function sendStopEdit(f: () => Promise<void>): Promise<void> {
-  if (chained > 0) return queueStopEdit(f);
+  if (chained > 0 || undosWaiting > 0) return queueStopEdit(f);
   if (stopsQueued.peek() === 0) stopsMoved = performance.now();
   stopsQueued.value++;
   const p = f().finally(() => { stopsQueued.value--; stopsMoved = performance.now(); });
@@ -144,8 +142,10 @@ const stopsStuck = () => performance.now() - stopsMoved >= STOPS_GIVE_UP_MS;
 /** Resolves once every stop click made so far is answered (at once when none is out), or when none has been answered
  * for `STOPS_GIVE_UP_MS`. */
 export async function afterStopEdits(): Promise<void> {
-  while (stopsQueued.peek() > 0 && !stopsStuck()) {
-    await Promise.race([stopQueue, new Promise((r) => setTimeout(r, STOPS_GIVE_UP_MS - (performance.now() - stopsMoved)))]);
+  let out = stopsQueued.peek() > 0;
+  const sent = stopQueue.then(() => { out = false; });
+  while (out && !stopsStuck()) {
+    await Promise.race([sent, new Promise((r) => setTimeout(r, STOPS_GIVE_UP_MS - (performance.now() - stopsMoved)))]);
   }
 }
 
@@ -166,6 +166,18 @@ function afterClicks(): Promise<unknown> {
   return Promise.race([new Promise<void>((r) => clickWaiters.push(r)), new Promise((r) => setTimeout(r, CLICKS_GIVE_UP_MS))]);
 }
 
+/** T-3731: an undo or redo takes back the last stop click shown, so it waits for the clicks still out; T-4214: and before
+ * that for the map clicks waiting for the map or being carried out. A stop edit queued after it names a place on the line it
+ * leaves, so that one waits until the undo calls what this gives. */
+async function undoTurn(): Promise<() => void> {
+  if (clicksBusy()) await afterClicks();
+  let done = () => {};
+  undoing = Promise.all([undoing, new Promise<void>((r) => (done = r))]);
+  undosWaiting++;
+  await afterStopEdits().finally(() => undosWaiting--);
+  return done;
+}
+
 /** Send an edit; a refusal is explained in `notice`. Resolves with the answer either way. `silent`:
  * its sound was played already (the click that sent it, or the one sound of a run of edits). `game`: the game stamp
  * (clockClient `gameStamp`) of an edit sent later than it was made, a queued stop edit's: refused under another. */
@@ -177,13 +189,17 @@ export async function edit(op: EditOp, quiet = false, silent = false, early: boo
       lineStops: "line" in op ? snapshot?.save.lines.find((l) => l.num === op.line)?.stops.slice(0, 256) : undefined });
   }
   breakDeleteRun();
-  if (!silent) beforeEdit?.(op);
-  if (!sink) return { ok: false, issues: [], charge: 0 };
-  // T-3731: an undo or redo takes back the last stop click shown, so it waits for the clicks still out; T-4214: and the
-  // last map click, waiting for the map or being carried out. T-4311: still sent as the track run that asked (`asRun`)
+  if (op.op === "stationProps" && world.peek()?.nodes.get(op.node)?.platform === op.platform) silent = true;
+  // T-4311: an undo that waits is still sent as the track run that asked (`asRun`)
   const run = sendingRun();
-  if ((op.op === "undo" || op.op === "redo") && stopsQueued.peek() > 0) await afterStopEdits();
-  if ((op.op === "undo" || op.op === "redo") && clicksBusy()) await afterClicks();
+  if (op.op !== "undo" && op.op !== "redo") return sendEdit(op, quiet, silent, early, game, run);
+  pendingMoves.value = [];
+  const undone = await undoTurn();
+  try { return await sendEdit(op, quiet, silent, early, game, run); } finally { undone(); }
+}
+
+async function sendEdit(op: EditOp, quiet: boolean, silent: boolean, early: boolean | "rows" | "click", game: number | undefined, run: ReturnType<typeof sendingRun>): Promise<EditAnswer> {
+  if (!sink) return { ok: false, issues: [], charge: 0 };
   noteEdit(op, world.peek());
   if (op.op !== "fares" && op.op !== "border" && op.op !== "undo" && op.op !== "redo") editsSent.value++;
   // `early` (T-1407): the answer may come before `world` holds the edit (`a.early`); "rows" (T-2766, a stop click):
@@ -192,6 +208,7 @@ export async function edit(op: EditOp, quiet = false, silent = false, early: boo
   const ctxBefore = editContext?.();
   const stamp = game ?? ctxBefore?.game;
   const a = await asRun(run, () => sink!(op, early, game));
+  if (a.ok && BRINGS_BACK.has(op.op)) broughtBack.value++;
   const wantFinalize = a.ok && early !== "rows" && TRAITS[op.op].lineStops && "line" in op && typeof op.line === "number";
   const shouldFinalizeOutside = () => {
     if (!wantFinalize) return false;
@@ -228,8 +245,10 @@ export async function edit(op: EditOp, quiet = false, silent = false, early: boo
       else if (a.ok) clearBadNotice();
     }
     if (a.ok && !silent) afterEdit?.(op, a);
-  } else if (!a.ok && !quiet && a.issues.length) say(refusalText(op, a.issues), true);
-  else if (a.ok) {
+  } else if (!a.ok && !quiet && a.issues.length) {
+    const empty = op.op === "constructAll" && a.issues.length === 1 && a.issues[0] === "NothingToConstruct";
+    if (!empty) say(refusalText(op, a.issues), true, a.issueNodes);
+  } else if (a.ok) {
     if (TRAITS[op.op].lineStops || CLEAR_BAD_OPS.has(op.op)) clearBadNotice();
     if (!silent) afterEdit?.(op, a);
   }
@@ -244,16 +263,20 @@ export async function edit(op: EditOp, quiet = false, silent = false, early: boo
 
 /** A refused edit's issues in plain words, as its notice says them (T-5237: and a tag at the pointer). */
 export function refusalText(op: EditOp, issues: string[]): string {
-  return describeIssues(issues, buysOf(op), lineVehicle((op as { line?: number }).line), false, refusalSpec(op));
+  return describeIssues(issues, buysOf(op), false, refusalSpec(op));
 }
 
-/** What a refused-for-money edit would have paid for: line edits cost trains only, track edits construction. */
-const buysOf = (op: EditOp): Buys | undefined => TRAITS[op.op].buys;
+/** What a refused-for-money edit would have paid for: line edits cost vehicles only, track edits construction. An edit
+ * that names no line names no vehicle. */
+function buysOf(op: EditOp): Buys | undefined {
+  const buys = TRAITS[op.op].buys, line = (op as { line?: number }).line ?? (op as { lines?: number[] }).lines?.[0];
+  return buys !== "trains" ? buys : line === undefined ? undefined : lineVehicle(line);
+}
 
 const num = (id: LineId) => Number(id);
 
 /** What a line runs, by its id or number (a train where it is unknown), for words that name its vehicle. */
-export const lineVehicle = (line: LineId | number | undefined): Vehicle => { const st = line === undefined ? undefined : world.peek()?.lineStats[String(line)]; return st ? vehicleOf(st) : "train"; };
+export const lineVehicle = (line: LineId | number): Vehicle => { const st = world.peek()?.lineStats[String(line)]; return st ? vehicleOf(st) : "train"; };
 
 // ---- T-3521: weekend trains (`RowFigs.weekend`): a percent of the weekdays' or counts set by
 // hand; the sim settles weekends on the track on their own and buys what the busier kind of day needs.
@@ -365,14 +388,14 @@ let carBuyCheck: ((id: LineId, more: number) => { need: number; have: number } |
 export function setCarBuyCheck(f: typeof carBuyCheck) {
   carBuyCheck = f;
 }
-const sayShort = (id: LineId, short: { need: number; have: number }) => say(describeIssues([`Money:${short.need.toFixed(1)}:${short.have.toFixed(1)}`], "trains", lineVehicle(id)), true); // i18n-ignore
+const sayShort = (id: LineId, short: { need: number; have: number }) => say(describeIssues([`Money:${short.need.toFixed(1)}:${short.have.toFixed(1)}`], lineVehicle(id)), true); // i18n-ignore
 
 /** T-1526: a line's train length asked for but not yet in `world`, folded like the train counts: a
  * click counts from it, not from the old length. `to` is the cars shown, `cap` what the line's
  * shortest platform fits (the most that fits is stored as 0, so the line follows its platforms). */
 export const pendingCars = signal<ReadonlyMap<LineId, { to: number; cap: number }>>(new Map());
 const sendCars = folded(pendingCars, async (id, v) => {
-  const a = await edit({ op: "lineCars", line: num(id), cars: v.to >= v.cap ? 0 : v.to }, false, true);
+  const a = await edit({ op: "lineCars", line: num(id), cars: v.to >= v.cap ? 0 : v.to });
   return a.ok;
 });
 
@@ -394,7 +417,6 @@ export function setLineCars(id: LineId, shown: number, cap: number, target: numb
     sayShort(id, short);
     return Promise.resolve(false);
   }
-  clickSound({ op: "lineCars" });
   sendCars(id, { to, cap });
   return true;
 }
@@ -500,18 +522,18 @@ export function rowHeadwayShown(id: LineId): number[] | null {
 
 const sendRowTrains = folded(pendingRowTrains, async (id, trains) => {
   const had = world.peek()?.lineStats[id]?.rows.trains;
-  const a = await edit({ op: "setRowTrains", line: num(id), trains }, false, true);
+  const a = await edit({ op: "setRowTrains", line: num(id), trains });
   noteAnswer(id, a, trains, had);
   return a.ok;
 });
 const sendRowHeadway = folded(pendingRowHeadway, async (id, secs) => {
   const had = world.peek()?.lineStats[id]?.rows.auto;
-  const a = await edit(secs ? { op: "setRowHeadways", line: num(id), seconds: secs } : { op: "setHeadway", line: num(id), seconds: null }, false, true);
+  const a = await edit(secs ? { op: "setRowHeadways", line: num(id), seconds: secs } : { op: "setHeadway", line: num(id), seconds: null });
   if (secs) noteAnswer(id, a, secs, had);
   return a.ok;
 });
 
-/** A line's new counts. Each click is heard as it is made, however the edits behind it are folded; a count the cash
+/** A line's new counts. A count the cash
  * cannot cover is refused here, with the knock alone and nothing sent. */
 function setRowCounts(id: LineId, trains: number[]) {
   const was = rowTrainsShown(id);
@@ -520,7 +542,6 @@ function setRowCounts(id: LineId, trains: number[]) {
     noteRefusal(id, trains, was, short.need);
     return sayShort(id, short);
   }
-  if (!was || trains.some((n, i) => n !== was[i])) clickSound({ op: "setTrainCount" });
   sendRowTrains(id, trains);
 }
 
@@ -561,10 +582,11 @@ function rowHeadwayTrains(id: LineId, secs: readonly number[], was: readonly num
   }
   return out;
 }
-/** Each click is heard as it is made. A headway whose trains the cash cannot cover is refused here, with the knock alone
+/** A headway whose trains the cash cannot cover is refused here, with the knock alone
  * and nothing sent (T-1800, as `setRowCounts`). */
 function queueRowHeadway(id: LineId, secs: number[] | null) {
   const was = rowHeadwayShown(id);
+  if (JSON.stringify(secs) === JSON.stringify(was)) return;
   const trains = secs && trainBuyCheck ? rowHeadwayTrains(id, secs, was) : null;
   if (trains) {
     const short = trainBuyCheck!(id, trains);
@@ -573,7 +595,6 @@ function queueRowHeadway(id: LineId, secs: number[] | null) {
       return sayShort(id, short);
     }
   }
-  if (JSON.stringify(secs) !== JSON.stringify(was)) clickSound({ op: "setHeadway" });
   sendRowHeadway(id, secs);
 }
 
@@ -626,6 +647,8 @@ export function setRowAuto(id: LineId, on: boolean) {
  * says what runs), its whole trains per row on weekends and the headways stepped to. */
 export interface WeekendRows { share: number; custom: boolean; counts: number[]; headways?: number[] }
 
+export const weekendCountsOf = (st: LineStats) => st.rows.weekend.slice(2, 2 + st.periods);
+
 /** A line's weekends as they show, per row; null without figures. A count line following its weekdays at a percent
  * follows a weekday count still on its way too. */
 export function rowWeekendShown(id: LineId): WeekendRows | null {
@@ -634,14 +657,14 @@ export function rowWeekendShown(id: LineId): WeekendRows | null {
   const p = pendingRowWeekend.value.get(id);
   if (p && p.counts.length === st.periods) return p;
   const n = st.periods, x = st.rows.weekend, wk = rowTrainsShown(id) ?? st.rows.trains;
-  const share = x[0] ?? 100, custom = x[1] === 1, counts = x.slice(2, 2 + n), hw = x.slice(2 + n, 2 + 2 * n);
+  const share = x[0] ?? 100, custom = x[1] === 1, counts = weekendCountsOf(st), hw = x.slice(2 + n, 2 + 2 * n);
   if (custom || st.rows.auto || !pendingRowTrains.value.has(id)) return { share, custom, counts, headways: hw.some(Boolean) ? hw : undefined };
   return { share, custom, counts: wk.map((k) => weekendCount(k, share)) };
 }
 
 function sendRowWeekend(id: LineId, next: WeekendRows, op: EditOp) {
   pendingRowWeekend.value = new Map(pendingRowWeekend.value).set(id, next);
-  void edit(op, false, true).finally(() => {
+  void edit(op).finally(() => {
     if (pendingRowWeekend.peek().get(id) !== next) return;
     const m = new Map(pendingRowWeekend.peek());
     m.delete(id);
@@ -731,6 +754,20 @@ export function typeRowWeekendHeadway(id: LineId, row: number, minutes: number, 
   return Number.isFinite(h) && setRowWeekendHeadway(id, row, autoTrainsFor(trip, h, loop), h, most) && h === want;
 }
 
+/** The number row `row` had before full track lowered it (`RowFigs.was`): trains, a headway as negative seconds, 0 none. */
+export const rowWas = (st: LineStats, row: number, weekend: boolean): number => st.rows.was?.[row + (weekend ? st.periods : 0)] ?? 0;
+/** Put a row back to the number it had before full track lowered it. Sent exact, past the track's limit too: the sim gives
+ * the row what fits, and keeps the old number only while it is the one asked for. */
+export function setRowBack(id: LineId, row: number, weekend: boolean) {
+  const st = world.value?.lineStats[id], was = st ? rowWas(st, row, weekend) : 0;
+  if (!st || !was) return;
+  if (!weekend) {
+    if (was < 0) setRowHeadway(id, row, -was);
+    else changeRow(id, row, () => was);
+  } else if (was < 0) setRowWeekendHeadway(id, row, Math.max(1, autoTrainsFor(st.rows.roundTrip[row], -was, loopHalves(st))), -was, Infinity);
+  else setRowWeekendCount(id, row, was, Infinity);
+}
+
 /** Set the game's rows (`line` undefined) or line `line`'s own (0: the game's). */
 export function setPeriods(rows: number, line?: LineId) {
   void edit(line === undefined ? { op: "setPeriods", rows } : { op: "setPeriods", line: num(line), rows });
@@ -744,6 +781,9 @@ export function setHours(cuts: number[], line?: LineId) {
 /** The fare curve for the whole network (T-883, game/fareCurve.ts): its nodes, km and US$. */
 export function setFares(nodes: FareNode[]) {
   return edit({ op: "fares", nodes: tidyNodes(nodes) });
+}
+export function setFarePerStop(perStop: number) {
+  return edit({ op: "fares", perStop });
 }
 
 /** T-4617: a sandbox's border multiplier for pair `pair` ("DE|FR"), null for the pair's own; through game/fareUndo.ts */
@@ -767,8 +807,8 @@ export function setFareRef(country: string) {
   return edit({ op: "fareRef", country });
 }
 /** T-1626: the fare multiplier on high-speed lines. */
-export function setFareHsr(mul: number) {
-  return edit({ op: "fareHsr", mul });
+export function setRailFare(railFare: import("./fareCurve").RailFare, mul: number) {
+  return edit({ op: "fareRail", railFare, mul });
 }
 /** T-2194: the fare multiplier on ferry lines; T-3892: on those of one boat size (Medium unless given). */
 export function setFareFerry(mul: number, boat: 0 | 1 | 2 = 1) {

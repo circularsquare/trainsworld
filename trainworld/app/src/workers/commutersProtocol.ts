@@ -8,6 +8,40 @@ export const BUBBLE_RES = [9, 8, 7, 6] as const;
 /** Average H3 cell area per resolution in BUBBLE_RES, m² (H3's own table). */
 export const RES_AREA_M2 = [105333, 737327, 5161293, 36129062];
 
+/** Each coarser H3 parent covers about seven children. */
+export const cellWidthM = (res: number) => Math.sqrt(RES_AREA_M2[BUBBLE_RES[0] - res] ?? RES_AREA_M2[0] * 7 ** (BUBBLE_RES[0] - res));
+
+export function parentIndex(res: number) {
+  const fill = (1n << BigInt(3 * (15 - res))) - 1n;
+  // Setting a common resolution groups merged res-8 cells with res-9 neighbours.
+  const parent = (BigInt(res) << 52n) | fill;
+  const unres = ~(0xfn << 52n);
+  return (id: bigint) => (id & unres) | parent;
+}
+
+// Resolutions through 9 end in at least 18 one bits. Omitting 16 fits the index exactly in a double.
+export const travelKey = (id: bigint) => Number(id >> 16n);
+export const travelIndex = (key: number) => (BigInt(key) << 16n) | 0xffffn;
+
+export function cellGroups(h3: BigUint64Array, res: number) {
+  const groupOf = new Uint32Array(h3.length);
+  let count = 0;
+  let indices: Iterable<bigint> = h3;
+  if (res === BUBBLE_RES[0]) for (let i = 0; i < h3.length; i++) groupOf[i] = count++;
+  else {
+    const keyOf = parentIndex(res);
+    const ids = new Map<bigint, number>();
+    for (let i = 0; i < h3.length; i++) {
+      const key = keyOf(h3[i]);
+      let g = ids.get(key);
+      if (g === undefined) ids.set(key, (g = count++));
+      groupOf[i] = g;
+    }
+    indices = ids.keys();
+  }
+  return { groupOf, count, indices };
+}
+
 /** Floats per disc: x, y (local units), radius (local units), r, g, b, a (0-1), edge (0 none,
  * 1 white edge, 2 dark outline). */
 export const DISC = 8;

@@ -2,7 +2,7 @@
 
 use super::*;
 use crate::track::boarding::{PERIODS, QUEUE_STRIDE};
-use crate::track::ferry::{BOAT_A, K_PORT, K_ROUTE, K_WAYPOINT};
+use crate::track::ferry::{K_PORT, K_ROUTE, K_WAYPOINT};
 use crate::track::upgrades;
 use crate::track::wasm::test_util::run_hour;
 
@@ -14,7 +14,11 @@ fn api() -> TrackApi {
 
 /// A port with its landing 100 m south of its berth at (x, 0).
 fn port(a: &mut TrackApi, x: f64, name: &str) -> u32 {
-    assert_eq!(a.add_port(x, -100.0, x, 0.0, name.into()), 0, "{}", a.issues());
+    port_at(a, x, 0.0, name)
+}
+
+fn port_at(a: &mut TrackApi, x: f64, y: f64, name: &str) -> u32 {
+    assert_eq!(a.add_port(x, y - 100.0, x, y, name.into()), 0, "{}", a.issues());
     a.last_port()
 }
 
@@ -25,7 +29,7 @@ fn straight(xs: &[f64], ports: &[usize], kmh: f64) -> Vec<f64> {
 
 fn ferry_line(a: &mut TrackApi, ports: &[u32], route: &[f64]) -> u32 {
     let l = a.new_line_id();
-    assert_eq!(a.set_ferry_line(l, ports, route, 900, 1200, 1800, 60.0, 300.0, 0x1f77b4, "Ferry 1".into()), 0, "{}", a.issues());
+    assert_eq!(a.set_ferry_line(l, ports, route, 900, 1200, 1800, 0x1f77b4, "Ferry 1".into()), 0, "{}", a.issues());
     l
 }
 
@@ -47,9 +51,10 @@ fn a_ferry_line_runs_its_boats_at_its_speeds_and_pays_ports_and_boats() {
     assert!(!a.w.svc.lines[l as usize].running && a.cash() == cash);
     assert_eq!(row(&mut a, 12.0), Some((2.0, 2.0 * PORT_COST)));
     assert_eq!(row(&mut a, 14.0), Some((8000.0, 0.0)));
-    // the run: 8 km at 25 km/h, one acceleration and one braking at 0.15 m/s²
+    // the run: 8 km at 25 km/h, one acceleration and one braking at the Medium boat's rate
+    let medium = TrainType::MediumBoat.spec();
     let v = crate::track::ferry::quant_v(25.0 / 3.6) as f64;
-    let run = 8000.0 / v + v / BOAT_A;
+    let run = 8000.0 / v + v / medium.accel;
     let t = a.stop_times(l, 0, 0);
     assert!((t[1] - run).abs() < 1e-6, "{t:?} {run}");
     assert!((a.stop_times(l, 1, 0)[1] - run).abs() < 1e-6);
@@ -64,19 +69,19 @@ fn a_ferry_line_runs_its_boats_at_its_speeds_and_pays_ports_and_boats() {
     // construct: the ports at $10M and the boats at $8M, out of the boat fleet only
     assert_eq!(a.construct_line(l), 0, "{}", a.issues());
     let ls = &a.w.svc.lines[l as usize];
-    assert!(ls.running && ls.ferry && ls.crush() == BOAT_CRUSH);
+    assert!(ls.running && ls.ferry && ls.crush() == 480.0);
     assert!((cash - a.cash() - (2.0 * PORT_COST + boats as f64 * BOAT_PRICE)).abs() < 1e-6, "{}", cash - a.cash());
     assert_eq!((a.fleets()[3], cars_needed(&a.w)[3], a.fleet(), a.fleets()[2]), (boats, boats, 0, 0));
     // running: a Medium boat's rate a boat-km at the economy scale
-    let hour = a.w.net.line_tph[l as usize][0] as f64 * 2.0 * 8.0 * RUN_COST_BOAT_KM * ECONOMY / 1e6;
+    let hour = a.w.net.line_tph[l as usize][0] as f64 * 2.0 * 8.0 * medium.run_train_km * ECONOMY / 1e6;
     // boats run all day, so no period has any finishing after it
     let rates = a.line_run_rates(l);
     assert!((rates[0] / 1e6 - hour).abs() < 1e-12, "{rates:?} {hour}");
-    // upkeep: $10k a port a game day, no station among them
-    let up = a.upkeep();
-    assert!((up[7] - 0.02).abs() < 1e-12 && up[8] == 2.0 && up[2] == 0.0 && up[4] == 0.0 && (up[0] - 0.02).abs() < 1e-12, "{up:?}");
+    // upkeep: the port rate for each port a game day, no station among them
+    let (up, ports) = (a.upkeep(), 2.0 * port_upkeep());
+    assert!((up[7] - ports).abs() < 1e-12 && up[8] == 2.0 && up[2] == 0.0 && up[4] == 0.0 && (up[0] - ports).abs() < 1e-12, "{up:?}");
     let shares = a.line_upkeep(&[4.0, 6.0, 4.0, 4.0, 6.0]);
-    assert!(shares.len() == 4 && shares[0] == l as f64 && (shares[1] - 0.02).abs() < 1e-12, "{shares:?}");
+    assert!(shares.len() == 4 && shares[0] == l as f64 && (shares[1] - ports).abs() < 1e-12, "{shares:?}");
     // a boat is drawn along the route, the way back from the far end
     let (x, y) = a.w.svc.position(&a.w.net, l, 0, 4000.0);
     assert!((x - 4000.0).abs() < 1e-9 && y.abs() < 1e-9);
@@ -118,8 +123,8 @@ fn a_ports_waiting_room_pays_upkeep_with_the_port() {
     assert_eq!(a.construct_line(l), 0, "{}", a.issues());
     assert_eq!(a.set_station_upgrade(&[p], upgrades::WAITING_ROOM, true), 0, "{}", a.issues());
     let room = upgrades::WAITING_ROOM_COST * upgrades::UPKEEP_SHARE;
-    let up = a.upkeep();
-    assert!((up[7] - 0.02 - room).abs() < 1e-12 && (up[9] - room).abs() < 1e-12 && up[2] == 0.0 && (up[0] - 0.02 - room).abs() < 1e-12, "{up:?}");
+    let (up, ports) = (a.upkeep(), 2.0 * port_upkeep());
+    assert!((up[7] - ports - room).abs() < 1e-12 && (up[9] - room).abs() < 1e-12 && up[2] == 0.0 && (up[0] - ports - room).abs() < 1e-12, "{up:?}");
     let shares = a.line_upkeep(&[4.0, 6.0, 4.0, 4.0, 6.0]);
     assert!(shares.len() == 4 && shares[0] == l as f64 && (shares[1] - up[0]).abs() < 1e-12, "{shares:?}");
 }
@@ -152,7 +157,7 @@ fn a_port_is_a_station_off_the_track() {
     assert!(a.brt_stations().is_empty());
     // a bus along the shore stops there as at a train station
     let b = a.new_line_id();
-    assert_eq!(a.set_bus_line(b, &[-3000.0, -250.0, 1.0, 3000.0, -250.0, 1.0], 480, 600, 1200, 30.0, 120.0, 0, "B".into()), 0, "{}", a.issues());
+    assert_eq!(a.set_bus_line(b, &[-3000.0, -250.0, 1.0, 3000.0, -250.0, 1.0], 480, 600, 1200, 0, "B".into()), 0, "{}", a.issues());
     assert!(a.bus_stops(b).chunks_exact(8).any(|c| c[5] == p as f64), "{:?}", a.bus_stops(b));
     // a passage to a station near it
     let q = port(&mut a, 250.0, "Pier 2");
@@ -208,7 +213,7 @@ fn t7699_removing_a_port_takes_it_off_its_lines() {
     assert!(runs(&a, l) && a.line_stops(l) == vec![p[0], p[2], p[3]] && a.ferry_m(l) == m);
     assert_eq!(way(&a, l), vec![(0.0, 0.0, K_PORT), (4000.0, 0.0, r), (6000.0, 50.0, w), (8000.0, 0.0, K_PORT), (9000.0, 0.0, r), (12000.0, 0.0, K_PORT)]);
     // the stand, and one braking and one acceleration
-    let stop = 60.0 + crate::track::ferry::quant_v(25.0 / 3.6) as f64 / BOAT_A;
+    let stop = 60.0 + crate::track::ferry::quant_v(25.0 / 3.6) as f64 / TrainType::MediumBoat.spec().accel;
     assert!((t - a.stop_times(l, 0, 0)[2] - stop).abs() < 1e-6, "{t} {stop}");
     let (was, cash) = (a.ferry_route(l), a.cash());
     remove(&mut a, &[p[3]]);
@@ -300,14 +305,88 @@ fn t7699_a_planned_line_with_one_port_is_not_constructed() {
     assert!(a.w.net.route_built(l) && a.w.net.station_built(s));
 }
 
+fn ferries_lie_over_180() {
+    use crate::track::frame::{canon_x, wrap_dx, WORLD_W};
+    let half = WORLD_W / 2.0;
+    let sail = |mid: f64, points: &[(f64, f64, u8)]| {
+        let mut a = api();
+        let mut ports = Vec::new();
+        let mut route = Vec::new();
+        for &(dx, y, kind) in points {
+            let x = if dx == 0.0 { mid } else { canon_x(mid + dx) };
+            if kind == K_PORT {
+                let id = if !ports.is_empty() && (dx, y, kind) == points[0] {
+                    ports[0]
+                } else {
+                    port_at(&mut a, x, y, "Port")
+                };
+                assert!((-half..half).contains(&a.port_berth(id)[0]));
+                ports.push(id);
+            }
+            route.extend([x, y, kind as f64, 7.0]);
+        }
+        let l = ferry_line(&mut a, &ports, &route);
+        assert_eq!(a.construct_all(), 0, "{}", a.issues());
+        assert_eq!(a.line_one_way(l), ports.first() == ports.last());
+        let way = a.ferry_route(l);
+        assert!(way[1..].chunks_exact(4).all(|p| (-half..half).contains(&p[0])));
+        assert!(a.nodes_info().chunks_exact(10).all(|p| (-half..half).contains(&p[1])));
+        let figures = |a: &TrackApi| {
+            let raw = a.run_samples(l, 0, 200.0, 0.25, 0, usize::MAX);
+            let samples = &raw[1..1 + 3 * raw[0] as usize];
+            let steps = samples.windows(6).step_by(3).flat_map(|p| [wrap_dx(p[3] - p[0]), p[4] - p[1]]).collect();
+            vec![vec![a.ferry_m(l)], a.stop_times(l, 0, 0), a.stop_times(l, 1, 0), steps]
+        };
+        let was = figures(&a);
+        assert_eq!(a.remove_line(l), 0);
+        assert_eq!(a.undo(), 0);
+        assert_eq!(a.ferry_route(l), way);
+        assert_eq!(a.redo(), 0);
+        assert_eq!(a.undo(), 0);
+        assert_eq!(a.ferry_route(l), way);
+        assert_eq!(figures(&a), was);
+        let saved = a.save();
+        let mut b = api();
+        assert!(b.load(&saved));
+        assert!(b.save() == saved);
+        assert_eq!(b.ferry_route(l), way);
+        assert_eq!(figures(&b), was);
+        was
+    };
+    let (p, w) = (K_PORT, K_WAYPOINT);
+    // Yokohama to Seattle, in steps up to 50 km as the water router returns them.
+    let frame = crate::track::frame::Frame::merc();
+    let (x, y) = frame.from_lonlat(-40.4, 35.4);
+    let (u, v) = frame.from_lonlat(57.6, 47.6);
+    let n = ((u - x).hypot(v - y) / 50_000.0).ceil() as usize;
+    let ocean: Vec<_> = (0..=n).map(|i| {
+        let t = i as f64 / n as f64;
+        (x + (u - x) * t, y + (v - y) * t, if i == 0 || i == n { p } else { K_ROUTE })
+    }).collect();
+    let trips: [&[_]; 4] = [
+        &[(-5000.0, 0.0, p), (5000.0, 0.0, p)],
+        &[(6000.0, 0.0, p), (0.0, -900.0, w), (-20.0, 0.0, p)],
+        &[(-9000.0, 0.0, p), (3000.0, 0.0, p), (0.0, 1400.0, w), (-3000.0, 0.0, p), (-9000.0, 0.0, p)],
+        &ocean,
+    ];
+    for (k, points) in trips.iter().enumerate() {
+        let (over, home) = (sail(half, points), sail(0.0, points));
+        for (part, (a, b)) in over.iter().zip(&home).enumerate() {
+            let apart = a.iter().zip(b).map(|(a, b)| (a - b).abs()).fold(0.0, f64::max);
+            assert!(a.len() == b.len() && apart < 0.01, "trip {k}, part {part}: {} and {} figures, {apart} apart", a.len(), b.len());
+        }
+    }
+}
+
 #[test]
 fn ferries_save_and_load_and_saves_without_them_are_unchanged() {
+    ferries_lie_over_180();
     let mut a = api();
     // track and a bus line, saved before any ferry
     let ends = [0.0, 0.0, 0.0, 2000.0, 0.0, 0.0, 0.0, 6000.0, 2000.0, 0.0];
     assert_eq!(a.add_route(&ends, &[], 2, false), 0, "{}", a.issues());
     let b = a.new_line_id();
-    assert_eq!(a.set_bus_line(b, &[0.0, 1000.0, 1.0, 3000.0, 1000.0, 1.0], 480, 600, 1200, 30.0, 120.0, 0, "B".into()), 0, "{}", a.issues());
+    assert_eq!(a.set_bus_line(b, &[0.0, 1000.0, 1.0, 3000.0, 1000.0, 1.0], 480, 600, 1200, 0, "B".into()), 0, "{}", a.issues());
     let plain = a.save();
     assert!(!plain.windows(4).any(|w| w == b"LFR3") && plain.windows(4).any(|w| w == b"LBS2"));
     assert!(a.load(&plain));
@@ -365,13 +444,14 @@ fn riders_wait_at_ports() {
     // 200 an hour each way all day: boarding at the first port of each run, alighting at the last
     let mut v = vec![1.0f32; PERIODS];
     v.extend([l as f32, 2.0, 2.0]);
+    v.extend([0.0; 2 * PERIODS]);
     for &(h0, h1) in PERIOD_HOURS.iter() {
         let x = 200.0 * (h1 - h0) as f32;
         v.extend([x, 0.0, x, 0.0, 0.0, x, 0.0, x]);
     }
     a.set_riders(v, 0);
     while a.boarding_step(8) {}
-    let h = a.boarding_hour(86400.0 + 8.0 * 3600.0);
+    let h = a.boarding_hour_kept(86400.0 + 8.0 * 3600.0);
     let (trips, loads, queues) = (h[0] as usize, h[1] as usize, h[2] as usize);
     assert!(trips > 0 && queues > 0, "{:?}", &h[..5]);
     let q0 = 5 + 2 * trips + loads;
@@ -401,16 +481,18 @@ fn boat_sizes_carry_buy_run_and_undo() {
     assert_eq!(a.set_ferry_boat(l, Boat::Large.code()), 0, "{}", a.issues());
     let ls = &a.w.svc.lines[l as usize];
     assert_eq!((ls.crush(), ls.rated(), ls.cars), (1920.0, 1280.0, 1));
-    assert_eq!((a.w.net.line_dwell[l as usize], a.w.net.line_turn[l as usize]), (300.0, 1200.0));
+    assert_eq!(a.w.net.line_stand_s(l), (300.0, 1200.0));
     let large = cars_needed(&a.w)[6];
     assert!(large > 0 && cars_needed(&a.w)[3] == 0 && a.fleets()[3] == medium && a.fleets()[6] == large);
     assert!((cash - a.cash() - large as f64 * LARGE_BOAT_PRICE).abs() < 1e-6, "{}", cash - a.cash());
-    let hour = a.w.net.line_tph[l as usize][0] as f64 * 2.0 * 20.0 * LARGE_RUN_COST_BOAT_KM * ECONOMY / 1e6;
+    let hour = a.w.net.line_tph[l as usize][0] as f64 * 2.0 * 20.0 * TrainType::LargeBoat.spec().run_train_km * ECONOMY / 1e6;
     assert!((run_hour(&a, 0) - hour).abs() < 1e-12, "{} {hour}", run_hour(&a, 0));
-    assert_eq!(a.stop_times(l, 0, 0)[1], run_m, "Large runs at Medium's speed");
+    // at Medium's speed, but slower to start and stop
+    let longer = a.stop_times(l, 0, 0)[1] - run_m;
+    assert!((longer - 45.0 / 3.6 * (1.0 / 0.15 - 1.0 / 0.2)).abs() < 0.1, "{longer} s longer");
     // undone: Medium again with its old dwell, the Large boats kept as spares
     assert_eq!(a.undo(), 0, "{}", a.issues());
-    assert_eq!((a.ferry_boat(l), a.w.net.line_dwell[l as usize], a.w.net.line_turn[l as usize]), (Boat::Medium.code(), 60.0, 300.0));
+    assert_eq!((a.ferry_boat(l), a.w.net.line_stand_s(l)), (Boat::Medium.code(), (60.0, 300.0)));
     assert_eq!(cars_needed(&a.w)[6], 0);
     // Small: 160 riders, 65 km/h in open water, so the run is shorter, at US$15M a boat
     let cash = a.cash();
@@ -418,8 +500,8 @@ fn boat_sizes_carry_buy_run_and_undo() {
     let ls = &a.w.svc.lines[l as usize];
     assert_eq!((ls.crush(), ls.rated()), (240.0, 160.0));
     let run_s = a.stop_times(l, 0, 0)[1];
-    let v = crate::track::ferry::SMALL_TOP;
-    assert!((run_s - (20000.0 / v + v / BOAT_A)).abs() < 0.5, "{run_s} against {run_m}");
+    let (v, accel) = (65.0 / 3.6, TrainType::SmallBoat.spec().accel);
+    assert!((run_s - (20000.0 / v + v / accel)).abs() < 1e-6, "{run_s} against {run_m}");
     let small = cars_needed(&a.w)[5];
     assert!(small > 0 && (cash - a.cash() - small as f64 * SMALL_BOAT_PRICE).abs() < 1e-6);
     // the drawing tool quotes the line's own boat
@@ -479,7 +561,7 @@ fn a_train_line_refuses_a_ferry_port_as_a_stop() {
     let mut a = api();
     let p = port(&mut a, 0.0, "Whitehall");
     let l = a.new_line_id();
-    assert_ne!(a.set_line_with_trains(l, &[p], 2, 1, 0, 30.0, 180.0, 0, 0, "Train".into()), 0);
+    assert_ne!(a.set_line_with_trains(l, &[p], 2, 1, 0, 0, 0, "Train".into()), 0);
     assert!(a.issue_kinds().contains("PortStop"), "{}", a.issue_kinds());
 }
 
@@ -519,6 +601,6 @@ fn ferry_and_bus_lines_sample_their_own_routes() {
     };
     endpoints(a.run_samples(f, 0, 50.0, 0.25, 0, usize::MAX), 1000.0, 5000.0);
     let b = a.new_line_id();
-    assert_eq!(a.set_bus_line(b, &[2000.0, 500.0, 1.0, 6000.0, 500.0, 1.0], 480, 600, 1200, 30.0, 120.0, 0, "B".into()), 0, "{}", a.issues());
+    assert_eq!(a.set_bus_line(b, &[2000.0, 500.0, 1.0, 6000.0, 500.0, 1.0], 480, 600, 1200, 0, "B".into()), 0, "{}", a.issues());
     endpoints(a.run_samples(b, 0, 50.0, 0.25, 0, usize::MAX), 2000.0, 6000.0);
 }

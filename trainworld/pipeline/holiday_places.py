@@ -9,7 +9,6 @@ the nearby count of the place they are in. A row belongs to the place its point 
 (checks/market_check.py). A country without a rate (its hotels not read, hotel_rooms.py) has no extra from rooms.
 """
 import csv
-import gzip
 import hashlib
 import json
 from collections import namedtuple
@@ -17,13 +16,13 @@ from pathlib import Path
 
 import numpy as np
 
+import borders
 import hotel_rooms
-import shared_lock
 import world_field as W
 
 LIST = Path(__file__).resolve().parent / "holiday_places.csv"
 PER_ROOM_FAR, PER_ROOM_NEAR = 100.0, 50.0
-LIST_STRENGTH = 0.7  # her 12-25, for the faraway numbers here and the shares abroad; longhaul.json takes it with the switch
+LIST_STRENGTH = borders.load_longhaul()["list_strength"]
 
 # one spread of extra people: points and each one's share, and what they share out (visits a year only from a town)
 Part = namedtuple("Part", "lon lat share faraway nearby visits")
@@ -42,9 +41,7 @@ class Holidays:
 
     def __init__(self, places, rooms=None, listed=None, locate=None):
         if rooms is None:
-            if not hotel_rooms.OUT.exists():
-                raise SystemExit(f"no {hotel_rooms.OUT}: run pipeline/hotel_rooms.py")
-            rooms = json.loads(gzip.decompress(shared_lock.read_bytes(hotel_rooms.OUT)))
+            rooms = hotel_rooms.read()
         listed = read_list() if listed is None else listed
         self.places, self.rates = places, rooms["countries"]
         self.lon, self.lat, self.rooms = np.array(rooms["cells"], float).reshape(-1, 3).T
@@ -80,16 +77,27 @@ class Holidays:
             return Part(np.array([row["lon"]]), np.array([row["lat"]]), np.ones(1), faraway, nearby, visits)
         return Part(self.lon[cells], self.lat[cells], w / w.sum(), faraway, nearby, visits)
 
+    def over(self, cells, people, country, abroad=False):
+        rate = self.rates.get(country)
+        if not rate:
+            return 0.0
+        rooms = max(0.0, self.rooms[cells].sum() - rate["usual"] * people)
+        return rooms * (1 - rate["home"] if abroad else rate["home"])
+
+    def abroad(self, cid, people, country):
+        rooms = self.over(self.cells[cid], people, country, abroad=True)
+        return PER_ROOM_FAR * rooms, self.whole.get(cid, {}).get("full_share")
+
     def extras(self, cid, people=None, country=None):
         """A place's extras as `Part`s, for its row's people and country, or those of a file being built."""
         had = self.places[cid]
         people, country = had[0] if people is None else people, country or had[1]
         if people is None:
             return []
-        own, row, rate = self.cells[cid], self.whole.get(cid), self.rates.get(country)
+        own, row = self.cells[cid], self.whole.get(cid)
         rest = own[~self.in_town[own]]
-        over = lambda cells: max(0.0, self.rooms[cells].sum() - rate["usual"] * people) * rate["home"] if rate else 0.0
-        faraway, nearby = PER_ROOM_FAR * over(own), PER_ROOM_NEAR * over(rest)
+        faraway = PER_ROOM_FAR * self.over(own, people, country)
+        nearby = PER_ROOM_NEAR * self.over(rest, people, country)
         if row and row["faraway"] is not None:
             faraway += LIST_STRENGTH * (row["faraway"] - faraway)
         if row and row["nearby"] is not None:

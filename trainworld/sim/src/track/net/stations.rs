@@ -4,7 +4,7 @@
 //! read by node is the station at that stop node, and a platform's id stays its stop node's.
 
 use super::*;
-use crate::track::compile::{TrackId, WAY_AB, WAY_BA};
+use crate::track::compile::{MoveEnds, TrackId, WAY_AB, WAY_BA};
 
 mod beside;
 mod shift;
@@ -225,7 +225,7 @@ impl Network {
             _ => {
                 let k = recs.recs().len();
                 if k >= 2 {
-                    if (2 * slot >= k) == self.right_hand { along } else { 3 - along }
+                    if (2 * slot >= k) == self.side_of(piece) { along } else { 3 - along }
                 } else {
                     1
                 }
@@ -605,7 +605,7 @@ impl Network {
         if n == 0 {
             return PlatformsAt(at);
         }
-        let ab = if self.right_hand { n - 1 } else { 0 };
+        let ab = if tracks.laid_side(self.right_hand).unwrap_or(self.right_hand) { n - 1 } else { 0 };
         let along = one_for_travel(th);
         let slots = if along == 1 { [ab, n - 1 - ab] } else { [n - 1 - ab, ab] };
         // the ways as the tracks run now: a track held until Construct runs both (`Tracks::holds`)
@@ -784,10 +784,9 @@ impl Network {
             && self.platform_len(n) > 0
             && (self.one_track(n) || self.node_tracks(n) == 1 || crate::track::loops::on_loop(self, n, self.station_built(n)))
     }
-    /// T-3332: a one-track station where trains cannot pass: on single track. A tram stop is the
-    /// same (T-3563): one placed as a passing station is a loop its trams meet at.
+    /// Extra platforms on the same track give opposing trains no room to pass.
     pub fn no_passing(&self, n: u32) -> bool {
-        self.node_ok(n) && self.node_tracks(n) == 1 && self.one_track(n)
+        self.node_ok(n) && self.node_tracks(n) == 1
     }
     /// Whether the node's heading points along the axis a one-track station's way is stored against
     /// (`one_for_travel`).
@@ -1023,14 +1022,17 @@ impl Network {
         }
     }
 
-    /// How far a station's platform reaches along each of its edges.
+    /// How far past an anchor's platform end a joint that stops the platform walk has to be, m.
+    pub const PLATFORM_CLEAR_M: f64 = 1.0;
+
     /// How near an anchor's middle, along its platform tracks, a joint that stops the platform walk may not lie, m:
     /// half its platform and 1 m. `check_anchor` refuses one nearer (`PlatformRoom`); a joint at this distance or
     /// farther stays as the player left it.
     pub fn platform_clear(platform: u16) -> f64 {
-        platform as f64 / 2.0 + 1.0
+        platform as f64 / 2.0 + Self::PLATFORM_CLEAR_M
     }
 
+    /// How far a station's platform reaches along each of its edges.
     pub fn platform_reach(&self, n: u32) -> f64 {
         let i = n as usize;
         let plat = self.platform_len(i as u32) as f64;
@@ -1080,9 +1082,10 @@ impl Network {
             out.push(Issue::PlatformLength { node: n });
         }
         let p = self.ports_at(n);
+        let mut wet = false;
         if p.n == 0 && self.by_track(n) {
-            self.check_anchor(n, idx, out);
-            self.check_ground_water(n, out);
+            self.check_anchor(n, idx, out, &mut wet);
+            self.check_ground_water(n, wet, out);
             return;
         }
         // A station whose track was removed waits for new track (its lines are broken).
@@ -1106,6 +1109,7 @@ impl Network {
                 out.push(Issue::PlatformRoom { node: n, meets, at: other, room: room.max(0.0) as f32 });
             }
             if let Some((a, b)) = self.node_platform_span(n, e, which) {
+                wet |= self.platform_low_over_water(e, a, b);
                 if geom::on_ramp(self.edge_vert(e), a, b) {
                     out.push(Issue::PlatformNotLevel { node: n });
                 }
@@ -1122,7 +1126,7 @@ impl Network {
                 }
             }
         }
-        self.check_ground_water(n, out);
+        self.check_ground_water(n, wet, out);
     }
 
     /// The room for a platform's reach on the piece at piece end `c`: its length less 1 m and the reach of a station at its
@@ -1132,11 +1136,18 @@ impl Network {
         self.edge_len[(c >> 1) as usize] - 1.0 - if self.platform_len(other) > 0 { self.platform_reach(other) } else { 0.0 }
     }
 
+    fn platform_low_over_water(&self, e: u32, a: f64, b: f64) -> bool {
+        self.edge_kind[e as usize] != TrackKind::StreetTram && self.edge_water(e).iter().any(|&[start, end]| {
+            let (lo, hi) = (a.max(start), b.min(end));
+            lo < hi && geom::low_wet(self.edge_vert(e), &[[lo, hi]]).is_some()
+        })
+    }
+
     /// A station at ground level over water: nearer the ground than a whole level, as flat track is (`geom::low_over_water`),
     /// which street tram track skips on the edge (T-4754: 0.4 and 0.6 too).
-    fn check_ground_water(&self, n: u32, out: &mut Vec<Issue>) {
+    fn check_ground_water(&self, n: u32, wet: bool, out: &mut Vec<Issue>) {
         let i = n as usize;
-        if self.node_level[i].is_near_ground() && self.water_mask.is_water(self.node_x[i], self.node_y[i]) {
+        if wet || self.node_level[i].is_near_ground() && self.water_mask.is_water(self.node_x[i], self.node_y[i]) {
             out.push(Issue::StationGroundOverWater { node: n });
         }
     }
@@ -1144,7 +1155,7 @@ impl Network {
     /// T-4035: an anchor's platforms: on one live piece, one middle, each its own track of the piece, the whole
     /// length on the piece clear of the stations at its ends and of other anchors' platforms, level, with no flat
     /// crossing. (No tool places one yet, so the issues are the station tool's: `Tracks` for a track not there.)
-    fn check_anchor(&self, n: u32, idx: Option<&PlatformIndex>, out: &mut Vec<Issue>) {
+    fn check_anchor(&self, n: u32, idx: Option<&PlatformIndex>, out: &mut Vec<Issue>, wet: &mut bool) {
         let ps: Vec<PlatformAt> = self.node_platforms(n).filter_map(|x| x.1.at()).collect();
         let Some(PlatformAt::On { piece: e, along: Where::Mid(mid), .. }) = ps.first().copied() else {
             out.push(Issue::room(n, Meets::End));
@@ -1183,6 +1194,7 @@ impl Network {
         // another anchor's platform on the same tracks of a piece this one stands on
         let overlap = |other: u32| Issue::PlatformRoom { node: n, meets: Meets::Station, at: other, room: -1.0 };
         for span in covers {
+            *wet |= self.platform_low_over_water(span.piece, span.from, span.to);
             let (mut ramp, mut bp_xo) = (false, false);
             for obs in self.span_obstacles(n, span.piece, span.from, span.to, &span.keys, idx) {
                 match obs.kind {
@@ -1726,13 +1738,13 @@ impl Network {
             let p = &self.ports_at(other);
             let my_port = p.find(cur_e, which).ok_or(Meets::Junction)?;
             let nt = self.node_compiled(other);
-            let mut mine: Vec<(f64, f64)> = Vec::with_capacity(cur_keys.len());
-            let mut others: Vec<(f64, f64)> = Vec::new();
-            let mut skipped_xo: Vec<(f64, f64)> = Vec::new();
+            let mut mine: Vec<MoveEnds> = Vec::with_capacity(cur_keys.len());
+            let mut others: Vec<MoveEnds> = Vec::new();
+            let mut skipped_xo: Vec<MoveEnds> = Vec::new();
             for (a, b) in self.junction_moves(other) {
                 let (x, y) = (&nt.ends[a], &nt.ends[b]);
                 let (i, j) = (self.end_at(other, x).port as usize, self.end_at(other, y).port as usize);
-                let mv = if p.side[i] == 0 { (x.pos as f64, y.pos as f64) } else { (y.pos as f64, x.pos as f64) };
+                let mv = self.move_ends(other, (a, b));
                 if built_xo_joint && (self.is_crossover_single(p.end[i] >> 1) || self.is_crossover_single(p.end[j] >> 1)) {
                     skipped_xo.push(mv);
                     continue;
@@ -1745,10 +1757,10 @@ impl Network {
                 }
             }
             for &m in &mine {
-                if others.iter().any(|&o| (m.0 - o.0) * (m.1 - o.1) < 0.0) {
+                if others.iter().any(|&o| self.moves_cross(other, m, o)) {
                     return Err(Meets::Junction);
                 }
-                if skipped_xo.iter().any(|&o| (m.0 - o.0) * (m.1 - o.1) < 0.0) {
+                if skipped_xo.iter().any(|&o| self.moves_cross(other, m, o)) {
                     used_over = true;
                 }
             }

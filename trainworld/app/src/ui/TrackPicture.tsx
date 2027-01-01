@@ -8,7 +8,7 @@
 
 import { useRef } from "preact/hooks";
 import { t } from "../i18n";
-import { addTrackPicked, bpPicked, canMakeAuto, directTracks, onePlace, oneWayPieces, onlyOneKind, pickedTracks, pickPlace, pickStretch, removeOuterTrack, selectPicked, tracedPick, withoutCrossovers, type BpPicked, type DirectionTarget } from "../game/blueprintPick";
+import { addTrackPicked, bpPicked, canMakeAuto, directTracks, onePlace, oneWayPieces, onlyOneKind, pickedState, pickedTracks, pickPlace, pickStretch, removeOuterTrack, selectPicked, tracedPick, withoutCrossovers, type BpPicked, type DirectionTarget } from "../game/blueprintPick";
 import { edgeOf } from "../game/worldDiff";
 import { boundOf, isPicked, leftUp, placeTracks, type Bound, type PlaceTrack } from "../game/oneTrack";
 import { tool } from "../game/ui";
@@ -19,6 +19,8 @@ import { money } from "../game/format";
 import { useLatestAnswer } from "./useClockQuery";
 import { queryClock } from "../workers/clockClient";
 import { TrackArrows, type TrackArrowRow } from "./TrackArrows";
+import { WholeOnly } from "./widgets";
+import { kindOf, trackAt, TRACK_SPECS } from "../game/trackKinds";
 
 const PLUS = 10;
 
@@ -33,8 +35,9 @@ export function useAddTrack(pieces: number[], side: -1 | 1, station?: number): {
     const d = await queryClock({ what: "addTrack", edges: pieces, side, ...(station !== undefined ? { station } : {}), asker }, false, live);
     if (!d) return null;
     const n = d.length > 3 ? d[3] : 0;
-    const why = d.length > 4 + n ? describeIssues(String.fromCharCode(...d.subarray(4 + n)).split("\n").filter(Boolean)) : "";
-    return { price: d[0], done: d[1], total: d[2], why };
+    const kinds = d.length > 4 + n ? String.fromCharCode(...d.subarray(4 + n)).split("\n").filter(Boolean) : [];
+    // worded when read, so the kept answer follows the language
+    return { price: d[0], done: d[1], total: d[2], get why() { return kinds.length ? describeIssues(kinds) : ""; } };
   } : null, [key, side, station, w?.version]);
   if (!pieces.length || !answer) return { tip: null, ok: false, counts: null };
   const ok = answer.price >= 0 && answer.done > 0;
@@ -45,7 +48,7 @@ export function useAddTrack(pieces: number[], side: -1 | 1, station?: number): {
         ...(station !== undefined ? [t("trackPicture.addShift")] : []),
       ].join("\n")
     : [t("blueprint.addTrack"), answer.why || t("blueprintPick.addNone")].join("\n");
-  return { tip, ok, counts: { done: answer.done, total: answer.total, why: answer.why } };
+  return { tip, ok, counts: answer };
 }
 
 export function directionRow(key: string, bound: Bound | "both", num: number | null, target: DirectionTarget): TrackArrowRow {
@@ -110,6 +113,7 @@ export function TrackPicture() {
   };
   const rows: TrackArrowRow[] = tracks.map((tr, i) => ({
     ...directionRow(`${tr.edge}:${tr.slot}`, tr.dir === null ? "both" : boundOf(w, row(tr.edge), tr.dir), i + 1, targetsFor(tr)),
+    fast: kindOf(trackAt(row(tr.edge), tr.slot ?? 0)) === TRACK_SPECS.highSpeed.id,
     bold: isPicked(tr, picked, p.edges),
     pressed: isPicked(tr, picked, p.edges),
     pick: () => pickTrack(tr),
@@ -118,16 +122,18 @@ export function TrackPicture() {
     const width = row(pieces[0]).tracks;
     const minus = width > 1 && t("trackPicture.remove", { segments: pieces.filter((id) => row(id).tracks === width).length });
     return (
-      <span class="tp-controls">
-        {minus && <button class="btn icon tp-remove" aria-label={minus} data-tip={minus}
-          onClick={(e) => void removeOuterTrack(pieces, side, e.shiftKey)}>
-          <svg width={PLUS} height={PLUS} viewBox="0 0 10 10" aria-hidden="true"><path d="M1.5 5h7" /></svg>
-        </button>}
-        <button class="btn icon tp-add" aria-label={t("trackPicture.addSide")} data-tip={a.tip ?? undefined} disabled={!a.ok}
-          onClick={() => void addTrackPicked(pieces, side, a.counts)}>
-          <svg width={PLUS} height={PLUS} viewBox="0 0 10 10" aria-hidden="true"><path d="M5 1.5v7M1.5 5h7" /></svg>
-        </button>
-      </span>
+      <WholeOnly off={pickedState.value.partly}>
+        <span class="tp-controls">
+          {minus && <button class="btn icon tp-remove" aria-label={minus} data-tip={minus}
+            onClick={(e) => void removeOuterTrack(pieces, side, e.shiftKey)}>
+            <svg width={PLUS} height={PLUS} viewBox="0 0 10 10" aria-hidden="true"><path d="M1.5 5h7" /></svg>
+          </button>}
+          <button class="btn icon tp-add" aria-label={t("trackPicture.addSide")} data-tip={a.tip ?? undefined} disabled={!a.ok}
+            onClick={() => void addTrackPicked(pieces, side, a.counts)}>
+            <svg width={PLUS} height={PLUS} viewBox="0 0 10 10" aria-hidden="true"><path d="M5 1.5v7M1.5 5h7" /></svg>
+          </button>
+        </span>
+      </WholeOnly>
     );
   };
   return (

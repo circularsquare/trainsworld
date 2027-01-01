@@ -16,6 +16,8 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::Mutex;
 use std::time::{Instant, SystemTime, UNIX_EPOCH};
 
+const REBUILD: [f64; 7] = [0., 1., 2., 4., 6., 7., 9.];
+
 /// The watchdog's view of the run: when the op under way started (ms, 0 none), the episode's ops so far and where a
 /// hang's ops go. An op that runs past TW_HANG_S (30) is written out as a hang and the process exits 3.
 static STARTED: AtomicU64 = AtomicU64::new(0);
@@ -39,6 +41,8 @@ fn watchdog() {
         }
     });
 }
+use trainworld_sim::shared::PERIODS;
+use trainworld_sim::track::params::TrainType;
 use trainworld_sim::track::wasm::{TrackApi, EDGE_INFO_STRIDE, LINE_INFO_STRIDE};
 
 thread_local! {
@@ -196,7 +200,7 @@ fn gen(a: &TrackApi, vw: &View, r: &mut Rng) -> Option<Op> {
         44..=45 => Op::new("deletePieces", vec![f(ed?.0)]),
         46..=49 => Op::new("addTrack", vec![f(ed?.0), [1.0, -1.0, 0.0][r.below(3)]]),
         50..=52 => Op::new("deleteTrack", vec![f(ed?.0), r.below(3) as f64]),
-        53..=54 => Op::new("rebuild", vec![f(ed?.0), [99.0, -1.0, 0.0, 1.0][r.below(4)], r.below(4) as f64]),
+        53..=54 => Op::new("rebuild", vec![f(ed?.0), [99.0, -1.0, 0.0, 1.0][r.below(4)], REBUILD[r.below(REBUILD.len())]]),
         55..=57 => Op::new("construct", vec![f(ed?.0)]),
         58 => Op::new("constructAll", vec![]),
         59..=64 => {
@@ -229,8 +233,9 @@ fn gen(a: &TrackApi, vw: &View, r: &mut Rng) -> Option<Op> {
         }
         70..=72 => {
             let l = ln?;
-            let n = a.line_stops(l).len().max(1);
-            Op::new(["dropStop", "endLineAt"][r.below(2)], vec![f(l), r.below(n) as f64])
+            let stops = a.line_stops(l);
+            let i = r.below(stops.len().max(1));
+            if r.below(2) == 0 { Op::new("dropStop", vec![f(l), f(*stops.get(i)?)]) } else { Op::new("endLineAt", vec![f(l), i as f64]) }
         }
         73 => Op::new("openLoop", vec![f(ln?)]),
         74..=75 => Op::new("removeLine", vec![f(ln?)]),
@@ -246,7 +251,7 @@ fn gen(a: &TrackApi, vw: &View, r: &mut Rng) -> Option<Op> {
             Op::new("setStops", [vec![f(l)], s].concat())
         }
         78 => Op::new("level", vec![f(ed?.0), [-1.0, 0.0, 1.0, 2.0][r.below(4)]]),
-        79 => Op::new("kind", vec![f(ed?.0), (1 + r.below(3)) as f64]),
+        79 => Op::new("kind", vec![f(ed?.0), REBUILD[1 + r.below(REBUILD.len() - 1)]]),
         80 => Op::new("oneWay", vec![f(ed?.0), r.below(3) as f64]),
         81 => Op::new("trackWay", vec![f(ed?.0), r.below(2) as f64, (1 + r.below(3)) as f64]),
         82..=83 => {
@@ -350,10 +355,10 @@ fn apply(a: &mut TrackApi, op: &Op, now: f64) {
             a.add_track(&[u(0)], v[1] as i32);
         }
         "deleteTrack" => {
-            a.delete_tracks(&[u(0)], &[v[1] as u8]);
+            a.delete_station_track(&[u(0)], &[v[1] as u8], &[], u32::MAX);
         }
         "rebuild" => {
-            a.rebuild_pieces(&[u(0)], &[], v[1] as f64, v[2] as i32);
+            a.rebuild_pieces(&[u(0)], &[], v[1] as f64, v[2] as i32, &[]);
         }
         "construct" => {
             let e = u(0);
@@ -373,7 +378,7 @@ fn apply(a: &mut TrackApi, op: &Op, now: f64) {
             let id = a.new_line_id();
             let stops: Vec<u32> = v.iter().map(|&x| x as u32).collect();
             let name = a.next_line_name(None);
-            a.set_line_with_trains(id, &stops, 4, 3, 2, 30.0, 300.0, 6, 0x2e86de, name);
+            a.set_line_with_trains(id, &stops, 4, 3, 2, 6, 0x2e86de, name);
         }
         "addStop" => {
             a.add_stop(u(0), u(1));
@@ -392,7 +397,7 @@ fn apply(a: &mut TrackApi, op: &Op, now: f64) {
             a.route_faults(&[u(0)], &[u(1)]);
         }
         "dropStop" => {
-            a.drop_stop(u(0), u(1));
+            a.take_stop(u(0), u(1));
         }
         "endLineAt" => {
             a.end_line_at(u(0), u(1));
@@ -424,7 +429,7 @@ fn apply(a: &mut TrackApi, op: &Op, now: f64) {
             a.set_edges_level(&[u(0)], (v[1] as i8) as f64);
         }
         "kind" => {
-            a.set_edges_kind(&[u(0)], v[1] as i32);
+            a.set_edges_kind(&[u(0)], v[1] as i32, &[]);
         }
         "oneWay" => {
             a.oneway_effects_many(&[u(0)], &[v[1] as u8]);
@@ -469,13 +474,13 @@ fn apply(a: &mut TrackApi, op: &Op, now: f64) {
             a.set_line_one_way(u(0), v[1] > 0.0);
         }
         "fast" => {
-            a.set_line_fast(u(0), v[1] > 0.0);
+            a.set_line_type(u(0), if v[1] > 0.0 { TrainType::HighSpeed } else { TrainType::Train } as u8);
         }
         "trains" => {
             a.set_train_counts(u(0), u(1), u(2), u(3));
         }
         "removalQ" => {
-            a.removal_lines(&[u(0)], &[]);
+            a.removal_report(&[u(0)], &[], &[], &[], u32::MAX);
         }
         k => panic!("unknown op {k}"),
     }
@@ -527,7 +532,7 @@ fn reads(a: &mut TrackApi, now: f64, all: bool) {
 }
 
 fn line_reads(a: &mut TrackApi, l: u32, now: f64) {
-    let _ = (a.line_shift(l), a.line_cars_cap(l), a.line_summary(l), a.line_dwell_split(l), a.line_tram(l), a.line_run_rates(l), a.line_train_cost(l), a.line_fast(l));
+    let _ = (a.line_shift(l), a.line_cars_cap(l), a.line_summary(l), a.line_dwell_split(l), a.line_tram(l), a.line_run_rates(l), a.line_train_cost(l), a.line_type(l));
     let _ = a.line_stretch_speeds(l);
     let _ = a.passed_stations(l);
     // stop_tiers is left out: tens of seconds a line on Vienna's longest lines natively (T-4116 notes), which
@@ -537,7 +542,7 @@ fn line_reads(a: &mut TrackApi, l: u32, now: f64) {
     let _ = (a.line_group(l), a.line_one_stops(l), a.line_stop_only(l), a.line_weekend(l), a.line_tph_rest(l), a.line_period_count(l), a.line_periods_own(l));
     let _ = (a.line_row_trains(l), a.line_row_headways(l), a.line_tph_by_period(l), a.line_demand_tph(l), a.line_hours(l), a.line_hours_own(l), a.line_rows(l), a.line_row_weekend(l));
     let _ = (a.line_auto(l), a.line_stop_picks(l), a.line_stops(l), a.line_path(l), a.line_path_windows(l));
-    let _ = (a.line_back_path(l), a.line_path_tracks(l), a.line_back_tracks(l), a.line_back_stops(l), a.line_fwd_stops(l), a.line_build_cost(l));
+    let _ = (a.line_back_path(l), a.line_back_stops(l), a.line_fwd_stops(l), a.line_costs(l));
     let stops = a.line_stops(l);
     for run in 0..2 {
         let _ = (a.line_stop_s(l, run), a.run_samples(l, run, 50.0, 0.25, 0, usize::MAX), a.stop_times_in(l, run, 0), a.stop_departures_in(l, run, 0));
@@ -545,8 +550,8 @@ fn line_reads(a: &mut TrackApi, l: u32, now: f64) {
             let _ = a.stop_times(l, run, lev);
         }
     }
-    for lev in 0..3 {
-        let _ = (a.line_delays(l, lev), a.line_waits(l, lev));
+    for p in 0..PERIODS {
+        let _ = (a.line_delays_in(l, p), a.line_waits_in(l, p));
     }
     let _ = a.line_trips(l, now, now + 3600.0);
     if let Some(&s) = stops.first() {

@@ -5,7 +5,7 @@
 
 import type { MessageKey } from "../i18n"; // type only: this worker sends keys, the page words them (docs/localization.md "Workers")
 import type { TrackApi } from "../wasm/track/sim";
-import { LEGACY_SAVE_CITY as city, listSlots, writeSlot, SlotTakenError, renameSlot, leaseSlot, ORIGINAL_SLOT, readStored, listBackups, writeBackup, dropOldBackups, backupSlot, BACKUP_STEPS, slotName, writePending, readSync, writeSync, withRoom, lastSync, deleteClipsOf, type PendingLoad, type SlotBackup, type SlotLease, type SlotSummary, type StoredSave } from "./saveFile";
+import { LEGACY_SAVE_CITY as city, hasGameContent, listSlots, fillEarned, writeSlot, SlotTakenError, renameSlot, leaseSlot, ORIGINAL_SLOT, readStored, listBackups, writeBackup, dropOldBackups, backupSlot, BACKUP_STEPS, slotName, writePending, readSync, writeSync, withRoom, lastSync, deleteClipsOf, type PendingLoad, type SlotBackup, type SlotLease, type SlotSummary, type StoredSave } from "./saveFile";
 import type { FromClock, ToClock } from "./protocol";
 import { claim, editedHere, editedThere, fetchGame, GAP_MS, lastListFailure, listGames, newGameId, onTokenGone, removeSlot, sendDeletes, settle as settleCloud, splitOff, tieNew, tiedTo, upload, writeFetched, type CloudContext } from "./cloud";
 import { editOf, slotOrigins, syncedEditOf } from "./versions";
@@ -15,6 +15,7 @@ import { saveDb } from "../game/trackBuild";
 /** What this module needs of the clock worker: the game in hand, its model and its message queue. */
 export interface SlotHost {
   api(): TrackApi | null;
+  drawings(): number[][];
   /** the worker's load count (`game`), which only its `restart` moves */
   game(): number;
   send(msg: FromClock): void;
@@ -235,12 +236,11 @@ async function flushBeforeSwitch() {
   if (!await autosave() && !panicState.modelDown) throw new Error("clockWorker.couldNotSaveLeaving" satisfies MessageKey);
 }
 
-/** T-743: New game, Open a file and a backup's restore each put the game in a slot of its own,
- * named `name`; the game being played is saved first and keeps its slot. `load` replaces the game
- * (throwing changes nothing). A new game's slot is written once something changes, a loaded one's
- * at once. A test page has no slot to keep: the game is replaced in the page and owns none. */
-export async function intoNewSlot(name: string, load: () => Promise<unknown> | void, writeNow: boolean, version?: { origin?: string; edit: number; at: number }) {
-  // T-2037: a backup opened is a version of its game (`version`); a file or a new game starts one
+/** T-743: Open a file and a backup's restore each put the game in a slot of its own, named `name`, written at once; the
+ * game being played is saved first and keeps its slot. `load` replaces the game (throwing changes nothing). A test page
+ * has no slot to keep: the game is replaced in the page and owns none. */
+export async function intoNewSlot(name: string, load: () => Promise<unknown> | void, version?: { origin?: string; edit: number; at: number }) {
+  // T-2037: a backup opened is a version of its game (`version`); a file starts one
   const held = () => { if (version) { heldFrom(version); saves.gameOrigin ??= newGameId(); saves.seenEdit = 0; } else heldNew(); };
   if (saves.testPage) {
     await load();
@@ -248,7 +248,7 @@ export async function intoNewSlot(name: string, load: () => Promise<unknown> | v
     saves.activeLease?.release();
     saves.activeSlot = "";
     saves.activeLease = null;
-    saves.dirty = writeNow || saves.loadLowered;
+    saves.dirty = true;
     await publishSlots();
     return;
   }
@@ -269,10 +269,10 @@ export async function intoNewSlot(name: string, load: () => Promise<unknown> | v
   saves.unwritten = key;
   saves.newSlotName = { key, name };
   saves.saveFailure = undefined;
-  saves.dirty = writeNow || saves.loadLowered;
+  saves.dirty = true;
   saves.savedAt = Date.now();
   // T-3687: an empty game is not written (autosave), and the page must still hear which slot it is in
-  if (!writeNow || !await autosave() || saves.unwritten === key) await publishSlots();
+  if (!await autosave() || saves.unwritten === key) await publishSlots();
   slotChanges?.postMessage({ key });
 }
 
@@ -314,7 +314,7 @@ function cloudRun(f: () => Promise<unknown>): Promise<unknown> {
   saves.cloudQueue = saves.cloudQueue.then(f).catch(() => {});
   return saves.cloudQueue;
 }
-onTokenGone(() => send({ kind: "accountGone" }));
+onTokenGone((token) => send({ kind: "accountGone", token }));
 
 /** After slot `key` was written: up now (`force`, a save by hand), or once the gap since its last
  * upload has passed. `fresh`: the slot's first write, which ties it to the account signed in. */
@@ -607,8 +607,7 @@ export function autosave(): Promise<boolean> {
   if (!saves.dirty) return Promise.resolve(true);
   const api = host.api();
   if (!api || saves.rebuilding || writeBlock(true)) return Promise.resolve(false);
-  // T-677: a new game whose slot was never written is not kept while its network is empty
-  if (saves.unwritten === saves.activeSlot && !api.nodes_info().length && !api.lines_info().length) {
+  if (saves.unwritten === saves.activeSlot && !hasGameContent(host.drawings(), () => !!api.nodes_info().length || !!api.lines_info().length)) {
     saves.dirty = saves.edited = false;
     return Promise.resolve(true);
   }
@@ -757,7 +756,21 @@ async function saveCopy(name?: string) {
   slotChanges?.postMessage({ key: saves.activeSlot });
 }
 
+let fillingEarned = false;
+async function refreshEarned() {
+  if (fillingEarned) return;
+  fillingEarned = true;
+  try {
+    if (await fillEarned()) {
+      await publishSlots();
+      slotChanges?.postMessage({ key: saves.activeSlot });
+    }
+  } catch { /* Storage may be unavailable. Keep this game's medals usable. */ }
+  finally { fillingEarned = false; }
+}
+
 export async function manageSlot(msg: Extract<ToClock, { kind: "saveSlot" }>) {
+  if (msg.action === "earned") return void refreshEarned();
   try {
     if (msg.action === "refresh") {
       if (saves.viewing !== null) saves.viewCard = await slotSummary().catch(() => saves.viewCard);
@@ -766,44 +779,19 @@ export async function manageSlot(msg: Extract<ToClock, { kind: "saveSlot" }>) {
     }
     if (msg.action === "save") { await saveByHand(); return; }
     if (msg.action === "create") return await saveCopy(msg.name);
-    if (msg.action === "open") {
-      const key = msg.key;
-      if (!key || key === saves.activeSlot) { await publishSlots(); return; }
-      await flushBeforeSwitch();
-      const lease = await leaseSlot(key);
-      try {
-        // Read after acquiring the guard: the previous owner may have saved just before release.
-        const stored = await readStored(key);
-        if (!stored) throw new Error("That save slot no longer exists.");
-        saves.switching = true;
-        saves.loadingInto = key;
-        const converted = await loadGame(stored.bytes, "file").finally(() => { saves.switching = false; saves.loadingInto = null; });
-        saves.activeLease?.release();
-        saves.activeSlot = key;
-        saves.slotGame = host.game();
-        hold(lease);
-        saves.viewing = saves.viewCard = null;
-        heldFrom(stored);
-        saves.saveFailure = undefined;
-        saves.dirty = converted || saves.loadLowered;
-        saves.savedAt = stored.at;
-        if (converted) await autosave();
-      } catch (err) { lease?.release(); throw err; }
-    } else {
-      const key = msg.key;
-      if (!key) throw new Error("Choose a save slot first.");
-      if (msg.action === "delete" && key === saves.activeSlot) { await deletePlaying(); return; }
-      const temporary = key === saves.activeSlot ? null : await leaseSlot(key);
-      if (key === saves.activeSlot ? !saves.activeLease : !temporary) throw new Error("That slot is open in another tab. Close it before changing this save.");
-      try {
-        if (msg.action === "rename") await renameSlot(key, msg.name ?? "");
-        else await removeSlot(key); // T-988: from the account too
-      } finally { temporary?.release(); }
-      // T-988: a rename goes up at once; a deletion now, or at the next chance
-      const ctx = saves.cloudCtx;
-      if (ctx && msg.action === "rename") void cloudRun(async () => { if (await upload(ctx, key) === "ok" && key === saves.activeSlot) saves.cloudClaimed = key; await publishSlots(); });
-      else if (ctx) void cloudRun(() => sendDeletes(ctx));
-    }
+    const key = msg.key;
+    if (!key) throw new Error("Choose a save slot first.");
+    if (msg.action === "delete" && key === saves.activeSlot) { await deletePlaying(); return; }
+    const temporary = key === saves.activeSlot ? null : await leaseSlot(key);
+    if (key === saves.activeSlot ? !saves.activeLease : !temporary) throw new Error("That slot is open in another tab. Close it before changing this save.");
+    try {
+      if (msg.action === "rename") await renameSlot(key, msg.name ?? "");
+      else await removeSlot(key); // T-988: from the account too
+    } finally { temporary?.release(); }
+    // T-988: a rename goes up at once; a deletion now, or at the next chance
+    const ctx = saves.cloudCtx;
+    if (ctx && msg.action === "rename") void cloudRun(async () => { if (await upload(ctx, key) === "ok" && key === saves.activeSlot) saves.cloudClaimed = key; await publishSlots(); });
+    else if (ctx) void cloudRun(() => sendDeletes(ctx));
     await publishSlots();
     slotChanges?.postMessage({ key: saves.activeSlot });
   } catch (err) { await publishSlots((err as Error).message); }

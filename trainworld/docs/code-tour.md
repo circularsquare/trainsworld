@@ -132,11 +132,10 @@ Lines are lines in files git tracks, blank lines and comments included. The Rust
 Things that look silly, doubled, oversized or tangled. None of these were changed.
 
 1. **The same job written twice, kept in step by hand or by a test.**
-   - The schematic's carry and map-grid solves are in Rust (`sim/src/diagram.rs`) and also in JavaScript (`app/src/diagram/sheetLines.ts`), meant to give the same result to the last bit; the JavaScript copy stays because `diagram.worker.ts` falls back to it when WASM fails to load, lacks those exports, or `?perfOff=carryWasm` is set.
    - The real-rail route finder is in the game (`workers/realRoute.worker.ts`) and copied into the pipeline (`pipeline/realroute.py`), which says it follows the same rules. The copy stays because it is Python, rail only, and runs offline in the pipeline.
    - Car speeds on streets used to be written twice in Rust; they are now one copy (`sim/src/shared/mod.rs`), which demand's `Params` defaults and `track/streets.rs` both read.
 2. **Checks named after tasks.** Most of the standing checks are named after the task that made them (`t3556-play.mjs`, and so on), so the name doesn't say what one guards; the `NIGHTLY` table in `checks/standing.mjs` lists the ones that run every night.
-3. **Ten scripts for real networks.** Building a city's real network for sandbox starts takes about ten Python scripts (`realnet.py`, `realcorridors.py`, `reallevels.py`, `realshared.py`, `realauto.py`, `realnet_n02.py` and more), roughly an eighth of the pipeline for one feature.
+3. **Real networks.** For sandbox starts, `realauto.py` runs the build. It shares settings in `realconfig.py` with `realnet.py` and `realcorridors.py`. The OSM extract comes from `realextract.py`, with names in `reallabels.py` and stop order in `realstops.py`. `realside.py` chooses which side trains run on.
 4. **Test files bigger than the code.** The track model's main test file was split by area into `sim/src/track/wasm/tests/*.rs` (T-3873); the intercity tests are almost 3,000.
 5. **Accounts named after another project.** Trainworld sign-in goes through the server's `/noritetsu/` routes, since the accounts are noritetsu's (`app/src/game/account.ts`). It works, but anyone reading the server sees "noritetsu" for every trainworld login.
 

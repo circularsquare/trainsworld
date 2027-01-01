@@ -12,6 +12,8 @@
 // gently with income (notes/T-2668.md). The income scale is anchored on the US's T-1521 figure, 11.6, so
 // every saved curve charges the US what it did.
 
+import { TRAIN_TYPES } from "./trackSpecs";
+import type { TrainType } from "./trainTypes";
 import table from "./countryIncome.json";
 import fareBits from "./fareBits.json";
 
@@ -39,20 +41,31 @@ const hundredth = (v: number) => Math.min(SCALE_MAX, Math.max(SCALE_MIN, Math.ro
 
 /** T-2669 (T-2668 option N): a country's train running costs over the world price list (the US's),
  * (its GDP per head over the US's)^`RUN_E`, to a hundredth; 1 outside every zone or for a country
- * without a figure. Mostly wages, so they follow income; upkeep, construction and trains stay at
- * world prices. */
+ * without a figure. Mostly wages, so they follow income, as upkeep does (`upkeepScale`), all but a type's `runFixed`
+ * share (half of maglev's); construction and trains stay at world prices. */
 export const RUN_E = 0.5;
 export const runScale = (country: string | null | undefined): number => {
   const g = country ? GDP[country] : undefined;
   return g ? Math.max(0.01, Math.round((g / GDP.US) ** RUN_E * 100) / 100) : 1;
 };
+/** T-7983: a country's upkeep over the world price list, which is France's: its running costs over
+ * France's; 1 outside every country and for one without an income figure. */
+export const upkeepScale = (country: string | null | undefined): number =>
+  country && GDP[country] ? runScale(country) / runScale("FR") : 1;
 /** T-2669: a line's running cost factor, its running km split between regions (`[zone, share]`,
- * game/regionMoney.ts `lineShares`'s `run`) each at its country's `runScale`; 1 with none. */
-export function runFactorOf(shares: readonly [string, number][] | undefined, countryOf: (zone: string) => string | null | undefined): number {
+ * game/regionMoney.ts `lineShares`'s `run`) each at its country's `runScale` (or another `scale`); 1 with none. */
+export function runFactorOf(shares: readonly [string, number][] | undefined, countryOf: (zone: string) => string | null | undefined, scale = runScale): number {
   if (!shares?.length) return 1;
   let f = 0, t = 0;
-  for (const [z, s] of shares) { f += s * runScale(z ? countryOf(z) : null); t += s; }
+  for (const [z, s] of shares) { f += s * scale(z ? countryOf(z) : null); t += s; }
   return t > 0 ? f / t : 1;
+}
+
+/** A line's running cost over the world price list: its type's `runFixed` share at that price, the rest at
+ * its countries' (`runFactorOf`). */
+export function lineRunFactorOf(type: TrainType | undefined, shares: Parameters<typeof runFactorOf>[0], countryOf: Parameters<typeof runFactorOf>[1]): number {
+  const fixed = type ? TRAIN_TYPES[type].runFixed : 0;
+  return fixed + (1 - fixed) * runFactorOf(shares, countryOf);
 }
 
 // T-4199: JS `**` gives other last bits in other engines (Chrome and Node differ on a few hundred market rows),

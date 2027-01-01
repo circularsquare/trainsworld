@@ -5,9 +5,10 @@ import path from 'node:path';
 import os from 'node:os';
 import test from 'node:test';
 import { fileURLToPath } from 'node:url';
-import { buildLanding, commitWipAndFlattenMerges, ffMerge, holders, pidAlive, rebaseOnto, stageResolved, targetUse, workerRefusal } from './agent-tree.mjs';
+import { buildLanding, commitWipAndFlattenMerges, ffMerge, holders, pidAlive, rebaseOnto, stageResolved, workerRefusal } from './agent-tree.mjs';
 import { deletedReport, dropDeleted, git, unmergedIn } from './lib/tree-files.mjs';
 import { alignBranch, benchName, buildChain, freeBench, takeBench } from './lib/chain.mjs';
+import { pendingFile } from './lib/tree-save.mjs';
 import { landing } from './lib/landing.mjs';
 import { progress, runChild } from './lib/progress.mjs';
 import { pythonExe } from './cores.mjs';
@@ -58,6 +59,10 @@ function scripts(main) {
     for (const [, rel] of text.matchAll(/from ['"](\.[^'"]+\.mjs)['"]/g)) copy(path.resolve(path.dirname(file), rel));
   }
   copy(path.join(checks, 'agent-tree.mjs'));
+  copy(path.join(checks, 'vite-config.mjs'));
+  write(main, 'trainworld/app/vite.config.mjs', 'export default {};');
+  write(main, 'trainworld/app/node_modules/vite/index.js', `const { pathToFileURL } = require('node:url');
+exports.resolveConfig = () => import(pathToFileURL('vite.config.mjs'));`);
   for (const tool of ['worker_models', 'twpaths', 'master_tests']) copy(path.join(checks, `../tools/${tool}.py`));
   for (const lib of ['shared_lock', 'checkout']) copy(path.join(checks, `../pipeline/${lib}.py`));
   write(main, 'trainworld/checks/finish.mjs', `import { main } from './agent-tree.mjs';
@@ -85,7 +90,7 @@ cmd = sys.argv[1]
 if cmd == 'check' and Path.cwd().name == os.getenv('FAIL_CHECK'):
     sys.exit(1)
 if cmd == 'test':
-    assert '--full' in sys.argv and Path.cwd().name != 'round-bench'
+    assert '--full' in sys.argv and '--force' in sys.argv and Path.cwd().name != 'round-bench'
     assert not (root / 'trainworld/data/work/landing.lock').exists() and not (root / '.tw-trees/round-bench.lock').exists()
     sim = lambda ref: subprocess.check_output(['git', 'rev-parse', ref + ':trainworld/sim'], text=True, creationflags=getattr(subprocess, 'CREATE_NO_WINDOW', 0)).strip()
     assert sim('HEAD') == sim('master')
@@ -94,7 +99,9 @@ if cmd == 'test':
         print(Path.cwd().name, *(archived.read_text().split() if archived.exists() else []), file=out)
     import master_tests
     failed = ['track::failure'] if os.getenv('FAIL_TESTS') else []
-    master_tests.record(sim('HEAD'), failed)
+    part = master_tests.needed(sim('HEAD'))
+    if part:
+        master_tests.record(sim('HEAD'), failed, part=part)
     sys.exit(1 if failed else 0)
 if cmd == 'wasm':
     sim = subprocess.check_output(['git', 'rev-parse', 'HEAD:trainworld/sim'], text=True, creationflags=getattr(subprocess, 'CREATE_NO_WINDOW', 0)).strip()
@@ -125,6 +132,80 @@ if (process.env.BAD_TYPES && fs.existsSync('../sim/t1')) process.exit(1);`);
 }
 
 const tested = main => fs.readFileSync(path.join(main, 'tested'), 'utf8').trim().split(/\r?\n/);
+
+test('the production config check fails when the app config throws', async t => {
+  const { main } = repo(t);
+  scripts(main);
+  write(main, 'trainworld/app/vite.config.mjs', 'throw Error("broken fixture config");');
+  const result = await runChild('fixture Vite config', process.execPath, ['trainworld/checks/vite-config.mjs'], { cwd: main });
+  assert.equal(result.code, 1, result.out);
+  assert.match(result.out, /Vite config failed: broken fixture config/);
+});
+
+function treeCommand(main, s, command, ...args) {
+  return runChild('fixture ' + command, process.execPath, ['trainworld/checks/finish.mjs', command, s.name, ...args],
+    { cwd: main, env: { ...workerEnv(s.dir), TW_TEST_ROOT: main, TW_WORKER_RUN: '' } });
+}
+
+// docs/orchestrator/handover.md, Handing over
+test('remove clears only the named missing registration and new can reuse its name', async t => {
+  const { main, tree, advance } = repo(t);
+  scripts(main);
+  advance();
+  const gone = tree('gone'), empty = tree('empty');
+  const registered = s => git(main, 'worktree', 'list', '--porcelain').includes('branch refs/heads/' + s.branch);
+  for (const s of [gone, empty]) {
+    git(s.dir, 'add', 'trainworld/sim');
+    git(s.dir, 'commit', '-qm', 'unlanded');
+    fs.rmSync(s.dir, { recursive: true });
+  }
+  fs.mkdirSync(empty.dir);
+  for (const s of [gone, empty]) {
+    assert.ok(registered(s));
+    const tip = git(main, 'rev-parse', s.branch);
+    const removed = await treeCommand(main, s, 'remove');
+    assert.equal(removed.code, 0, removed.out);
+    assert.ok(!registered(s));
+    assert.equal(git(main, 'branch', '--list', s.branch), '');
+    const patches = path.join(main, 'artifacts/trainworld/tree-patches');
+    const day = path.join(patches, fs.readdirSync(patches)[0]);
+    const saved = path.join(day, fs.readdirSync(day).find(n => n.startsWith(s.name + '-')));
+    assert.equal(git(main, 'bundle', 'list-heads', path.join(saved, 'commits.bundle')), tip + ' refs/heads/' + s.branch);
+    const created = await treeCommand(main, s, 'new');
+    assert.equal(created.code, 0, created.out);
+    assert.equal(head(s.dir), head(main));
+  }
+});
+
+test('remove refuses work held only by the missing checkout registration', async t => {
+  const { main, tree, advance } = repo(t);
+  scripts(main);
+  advance();
+  for (const [name, why] of [['detached', /HEAD outside/], ['staged', /staged changes/], ['pending', /pending changelog/]]) {
+    const s = tree(name);
+    const admin = git(s.dir, 'rev-parse', '--absolute-git-dir');
+    if (name === 'detached') {
+      git(s.dir, 'checkout', '-q', '--detach');
+      git(s.dir, 'commit', '--allow-empty', '-qm', 'only here');
+    } else if (name === 'staged') git(s.dir, 'add', 'trainworld/sim');
+    else fs.writeFileSync(pendingFile(s.dir), '["pending"]');
+    fs.rmSync(s.dir, { recursive: true });
+    const result = await treeCommand(main, s, 'remove');
+    assert.equal(result.code, 1, result.out);
+    assert.match(result.out, why);
+    assert.ok(fs.existsSync(path.join(admin, 'HEAD')));
+    assert.equal(git(main, 'branch', '--list', s.branch).slice(-s.branch.length), s.branch);
+  }
+});
+
+test('remove reports a branch that another checkout still holds', async t => {
+  const { main, s } = redRepo(t);
+  git(main, 'worktree', 'move', s.dir, path.join(main, 'elsewhere'));
+  const result = await treeCommand(main, s, 'remove');
+  assert.equal(result.code, 1, result.out);
+  assert.match(result.out, /Branch tw\/t0 remains/);
+  assert.doesNotMatch(result.out, /removed t0/);
+});
 
 async function finish(t, { bad, late, newer, ledgerFailure } = {}) {
   const { main, tree, dir, advance } = repo(t);
@@ -206,13 +287,11 @@ test('an unreadable record refuses a landing, and a failed run after one leaves 
   assert.equal(head(s.dir), head(main));
   assert.match(fs.readFileSync(path.join(main, 'sent'), 'utf8'), /track::failure/);
   assert.match(git(main, 'log', '-1', '--format=%s'), /Land t0/);
-  assert.deepEqual(JSON.parse(fs.readFileSync(record, 'utf8')), { [simAt(main, 'master')]: ['track::failure'] });
+  assert.deepEqual(JSON.parse(fs.readFileSync(record, 'utf8')), { [simAt(main, 'master')]: { full: ['track::failure'] } });
 
-  const park = () => runChild('fixture park', process.execPath, ['trainworld/checks/finish.mjs', 'park', '--dry-run'],
-    { cwd: main, env: { ...workerEnv(s.dir), TW_TEST_ROOT: main, TW_WORKER_RUN: '' } });
-  const held = await park();
-  assert.equal(held.code, 0, held.out);
-  assert.match(held.out, /keep t0: kept for the failed full Rust tests/);
+  const held = await treeCommand(main, s, 'remove');
+  assert.equal(held.code, 1, held.out);
+  assert.match(held.out, /kept for the failed full Rust tests/);
   write(s.dir, 'trainworld/sim/repair');
   const repaired = await land({}, '--fixes-master');
   assert.equal(repaired.code, 0, repaired.out);
@@ -233,7 +312,21 @@ test('red master refuses the next sim/ landing until --fixes-master passes', asy
   const fixed = await land({}, '--fixes-master');
   assert.equal(fixed.code, 0, fixed.out);
   assert.match(fixed.out, /full Rust tests passed/);
-  assert.deepEqual(JSON.parse(fs.readFileSync(record, 'utf8'))[simAt(main, 'master')], []);
+  assert.deepEqual(JSON.parse(fs.readFileSync(record, 'utf8'))[simAt(main, 'master')], { full: [] });
+});
+
+test('a remote pass needs only the local save tests and no GitHub push', async t => {
+  const { main, s, land, record } = redRepo(t);
+  git(s.dir, 'add', 'trainworld/sim');
+  const sim = git(s.dir, 'write-tree', '--prefix=trainworld/sim');
+  fs.mkdirSync(path.dirname(record), { recursive: true });
+  fs.writeFileSync(record, JSON.stringify({ [sim]: { elsewhere: [] } }));
+  const result = await land({});
+  assert.equal(result.code, 0, result.out);
+  assert.doesNotMatch(result.out, /master not pushed/);
+  assert.match(result.out, /full Rust tests passed/);
+  assert.equal(simAt(main, 'master'), sim);
+  assert.deepEqual(JSON.parse(fs.readFileSync(record, 'utf8'))[sim], { elsewhere: [], saves: [] });
 });
 
 for (const bad of [0, 1, 2]) test('finish sets aside t' + bad + ' and continues through archiving', async t => {
@@ -575,7 +668,6 @@ test('bench waits for a live owner, refuses orphans and recovers a stale rebase'
   let waited = false;
   const ops = { alive: () => true, wait() { waited = true; freeBench(f.dir); }, holders: () => [], link() {} };
   takeBench(f.dir, ops);
-  assert.ok(targetUse(path.dirname(f.runs), Date.now() - 3600000).recent);
   const take = list => takeBench(f.dir, { ...ops, holders: dir => holders(dir, false, () => list) });
   assert.throws(() => take([{ ProcessId: 123, Name: 'python', CommandLine: path.join(f.dir, 'agent_cargo.py') }]), /pid 123/);
   assert.throws(() => take([]), /process listing failed/);
@@ -831,4 +923,48 @@ test('take-deleted validates worker boundary, DU state, diff failure, rename not
     { cwd: main, env: workerEnv(s.dir) });
   assert.equal(mergeRun.code, 1, mergeRun.out);
   assert.match(mergeRun.out, /only for a rebase/);
+});
+
+// docs/orchestrator/handover.md, Handing over
+test('remove keeps the worktree on save failure and saves before deleting it on retry', async t => {
+  const { main, s } = redRepo(t);
+  const remove = () => treeCommand(main, s, 'remove');
+  const patches = path.join(main, 'artifacts/trainworld/tree-patches');
+  write(main, 'artifacts/trainworld/tree-patches', 'blocked');
+  const failed = await remove();
+  assert.equal(failed.code, 1, failed.out);
+  assert.ok(fs.existsSync(path.join(s.dir, 'trainworld/sim/t0')));
+  fs.unlinkSync(patches);
+  const done = await remove();
+  assert.equal(done.code, 0, done.out);
+  assert.ok(!fs.existsSync(s.dir));
+  const day = path.join(patches, fs.readdirSync(patches)[0]);
+  const saved = path.join(day, fs.readdirSync(day)[0]);
+  assert.equal(fs.readFileSync(path.join(saved, 'files/trainworld/sim/t0'), 'utf8').trim(), 'trainworld/sim/t0');
+});
+
+// docs/orchestrator/handover.md, Handing over
+test('a worker tree refuses --temp, a new process, and an edit between saving and deletion', async t => {
+  const { main, s } = redRepo(t);
+  const file = path.join(s.dir, 'trainworld/sim/t0');
+  write(main, 'trainworld/tools/ops/live_trees.py', `from pathlib import Path
+import sys
+assert '--processes' in sys.argv
+print('{"t0":"running process"}' if Path('artifacts/trainworld/tree-patches').is_dir() else '{}')`);
+  async function refused(reason, ...args) {
+    const result = await treeCommand(main, s, 'remove', ...args);
+    assert.equal(result.code, 1, result.out);
+    assert.match(result.out, reason);
+    assert.ok(fs.existsSync(file));
+  }
+  await refused(/--temp is only for/, '--temp');
+  await refused(/running process/);
+  write(main, 'trainworld/tools/ops/live_trees.py', `from pathlib import Path
+calls = Path('calls')
+if calls.exists():
+    Path('.tw-trees/t0/trainworld/sim/t0').write_text('late edit')
+calls.touch()
+print('{}')`);
+  await refused(/changed after saving/);
+  assert.equal(fs.readFileSync(file, 'utf8'), 'late edit');
 });

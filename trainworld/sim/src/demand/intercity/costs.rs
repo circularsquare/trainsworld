@@ -15,7 +15,6 @@ pub(super) const FAR_CHUNK_MAX: f64 = 16.;
 pub(super) const FAR_DEAL_KM: f64 = 250.;
 /// A destination's strategy for `IntercityApi::assigned`: a table's, or searched for it alone.
 pub(super) enum Held<'a> {
-    #[allow(dead_code)]
     Ref(Strategy<'a>),
     Own(DestStrategy),
 }
@@ -34,10 +33,12 @@ impl Held<'_> {
         }
     }
 }
+/// The weighted copies of the longer trips' riders a pass loads beside them (`Pass::r_loads`).
+pub(super) const WEIGHTS: usize = 3;
 pub(super) struct Pass {
     pub(super) loads: Loads,
     pub(super) c_loads: Loads,
-    pub(super) r_loads: [Option<Loads>; 2],
+    pub(super) r_loads: [Option<Loads>; WEIGHTS],
     pub(super) rail: f64,
     pub(super) c_rail: f64,
     pub(super) c_frac: Vec<f32>,
@@ -190,7 +191,7 @@ pub(super) fn sorted(mut v: Vec<u32>) -> Vec<u32> {
     v
 }
 /// T-1849: every place's airports' direct places as bits, for a pass over millions of pairs
-/// (`corridor_rows_modes`), where searching the lists was most of the time; about 2.5 MB for the
+/// (`book_rows` / `table_summary`), where searching the lists was most of the time; about 2.5 MB for the
 /// world's 4,500 places, made for the pass and dropped.
 pub(super) struct Directs {
     pub(super) words: usize,
@@ -235,9 +236,6 @@ pub(super) fn air_cost(km: f64, access: f64, direct: bool) -> Cost {
 /// T-1373: how far a superholiday's rush leans a pair's longer trips: going out, those from the
 /// larger place to the smaller up to `1 + LEAN` times, the other way down to `1 - LEAN` (70/30).
 pub const LEAN: f32 = 0.4;
-/// T-1373: the most memory the lean's station to station table may take (S x S floats beside the
-/// longer trips' own); a larger network's rush days take the longer trips unleaned.
-pub(super) const LEAN_OD_BYTES: usize = 256 << 20;
 /// T-1374: the rush's further lean towards touristy places: trips into a fully touristy zone from
 /// an ordinary one up to `1 + TOUR_LEAN` times going out (and the way back as much less), on top of
 /// the places' lean, the two together at most `LEAN_MAX` either way (90/10).
@@ -265,5 +263,35 @@ impl Place {
     /// towns and smaller cities).
     pub(super) fn lean_size(&self) -> f64 {
         if self.pop > 0. { self.pop * (self.pop / (self.zones.max(1) as f64)).sqrt() } else { 0. }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::super::tests::{air_packs, composition, rows_json};
+    use super::*;
+
+    /// docs/demand-rules.md "Between cities" M194-M197, M199 and M200, their numbers written out: a test that counts
+    /// with the code's own constants would not notice one of them change.
+    #[test]
+    fn a_longer_trip_costs_what_the_rules_say() {
+        let is = |got: Cost, min: f32, usd: f32| assert!((got.min - min).abs() < 1e-3 && (got.usd - usd).abs() < 1e-3, "{got:?}, not {min} and ${usd}");
+        // 85 km of road before the routed ratios, parking at 20 and 30 cents a km, two in the car
+        is(routed_car(68., 20., 2., 1.2, 0.3), (15. + 60.) * 2. + 10., 85. * 1.2 * 0.3 / 2.);
+        is(Drive { ferry_km: 60., ferries: 2, ..Drive::RULE }.ferry_cost(), 2. * 90. + 120., (2. * 80. + 60. * 0.5) / 2.);
+        let (london, belfast, paris) = (("GB", -0.1, 51.5), ("GB", -5.93, 54.6), ("FR", 2.3, 48.9));
+        is(crossing_cost(london, paris), 60., 150. / 2.);
+        is(crossing_cost(belfast, london), 60., 150. / 2.);
+        is(crossing_cost(belfast, paris), 0., 0.);
+        is(crossing_cost(("JP", 140.7, 41.3), ("JP", 140.7, 41.5)), 240., 170. / 2.);
+        is(air_cost(750., 35., true), 35. + 135. + 25. + 30. + 60., 100. + 0.05 * 750.);
+        is(air_cost(750., 35., false), 35. + 135. + 25. + 30. + 60. + 60., 100. + 0.05 * 750.);
+        // of each place's two airports, the pair with the least minutes: 30 and 5 to drive, a direct flight
+        let packs = air_packs(false);
+        let mut rows: serde_json::Value = serde_json::from_str(&rows_json(&packs)).unwrap();
+        rows[0]["air"] = serde_json::json!([[10., []], [30., [2]]]);
+        rows[2]["air"] = serde_json::json!([[40., []], [5., []]]);
+        let far = IntercityApi::new(&composition(&packs, Some(&rows.to_string()))).unwrap().m.pr(0, 2);
+        is(far.fl, 30. + 5. + 135. + 25. + 30. + far.km as f32 / 750. * 60., 100. + 0.05 * far.km as f32);
     }
 }

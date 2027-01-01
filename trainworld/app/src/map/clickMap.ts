@@ -8,19 +8,20 @@
 
 import { DrawMap, patchEdgeMap, type DrawnEdge, type NetworkBuffers } from "./networkTypes";
 import { putPlannedRails, setPatchedNetReader } from "./trackStrokes";
-import { packPtsToLocal } from "./movePlan";
+import { packPtsToLocal, plannedRails } from "./movePlan";
 import { drawnEdge } from "./networkEdges";
 import { groundScale, packToLngLat } from "../game/coords";
-import type { MovePlanView, WorldView } from "../game/types";
+import type { WorldView } from "../game/types";
 import { world } from "../game/world";
-import { carryEdgeGrid, edgesNear } from "./snapIndex";
+import { carryEdgeGrid, edgeGridOf } from "./snapIndex";
 import { patchEdges, pendingPatches, pendingRows } from "../game/pending";
 import { noteSide } from "../game/worldDiff";
 import { timed } from "../game/stepTimes";
-import { notePlanned, patchRows, toWorld } from "../workers/clockSnapshot";
+import { patchRows, toWorld } from "../workers/clockSnapshot";
 import { applyLinePatch } from "../workers/clockPatchLines";
 import type { ClockState, MapPatch } from "../workers/protocol";
 import { live } from "./live";
+import { hidden } from "./visibility";
 
 let base: ClockState | null = null;
 let cached: { rows: ReturnType<typeof pendingRows>; state: ClockState; view: WorldView } | null = null;
@@ -49,7 +50,7 @@ export function clickWorld(): WorldView | null {
 
 function buildWorld(from: WorldView, base: ClockState, rows: ReturnType<typeof pendingRows>) {
   const start = prefix(cached?.rows ?? null, rows);
-  let { edges, nodes, lines, movePlanRows } = start ? cached!.state : base;
+  let { edges, nodes, lines, movePlanRows, heldPatch } = start ? cached!.state : base;
   const ids = { edges: new Set<number>(), nodes: new Set<number>() };
   // Diffs are relative to the published world, including the prefix already in the cache.
   for (const [i, { patch: p }] of rows.entries()) {
@@ -60,15 +61,15 @@ function buildWorld(from: WorldView, base: ClockState, rows: ReturnType<typeof p
     if (i < start) continue;
     lines = applyLinePatch(lines, p.lines, p.goneLines, p.newLines);
     if ("movePlanRows" in p) movePlanRows = p.movePlanRows;
+    if (p.heldPatch) heldPatch = { full: !!heldPatch?.full, entries: new Map([...heldPatch?.entries ?? [], ...p.heldPatch.entries]) };
     timed("patch.rows", () => {
       edges = patchRows(edges, p.edges, p.goneEdges);
       nodes = patchRows(nodes, p.nodes, p.goneNodes);
     });
   }
   // Tool caches distinguish successive edits between the worker's whole-number versions.
-  const state = { ...base, edges, nodes, lines, movePlanRows, version: base.version + rows.length / 1000 };
+  const state = { ...base, edges, nodes, lines, movePlanRows, heldPatch, version: base.version + rows.length / 1000 };
   const view = toWorld(state, false, ids);
-  notePlanned(ids.nodes, from, view);
   noteSide(from, view, ids);
   cached = { rows, state, view };
   return view;
@@ -99,30 +100,35 @@ export function clickNet(drawn: NetworkBuffers | null): NetworkBuffers | null {
 }
 
 export interface ToolMap { w: WorldView | null; n: NetworkBuffers | null }
-let planned: { from: ToolMap; map: ToolMap } | null = null;
+let planned: { from: ToolMap; map: ToolMap; pushes: boolean } | null = null;
 
-/** The click map `from` with moved track and stations where their plan puts them (`WorldView.movePlan`). */
+/** The click map `from` with track and stations where Construct will put them (`plannedRails`, `WorldView.movePlan`). With
+ * blueprints hidden the pushed rails stay as drawn, but not a pending move's track: the sim fits new track to where it goes. */
 export function plannedMap(from: ToolMap): ToolMap {
-  const { w, n } = from, plan = w?.movePlan;
-  if (!w || !n || !plan) return from;
-  if (planned?.from.w !== w || planned.from.n !== n) planned = { from, map: layPlan(w, n, plan) };
+  const { w, n } = from;
+  const pushes = !hidden.blueprints;
+  if (!w || !n || (!w.movePlan && !(pushes && plannedRails(w).size))) return from;
+  if (planned?.from.w !== w || planned.from.n !== n || planned.pushes !== pushes) planned = { from, map: layPlan(w, n, pushes), pushes };
   return planned.map;
 }
 
-function layPlan(w: WorldView, n: NetworkBuffers, plan: MovePlanView): ToolMap {
+function layPlan(w: WorldView, n: NetworkBuffers, pushes: boolean): ToolMap {
+  const plan = w.movePlan, rails = new Map([...plannedRails(w)].filter(([, r]) => pushes || !r.pushed));
   const set = new Map<number, Float32Array>(), draw = new Map<number, DrawnEdge | undefined>();
-  for (const id of new Set([...plan.edges.keys(), ...plan.rails.keys()])) {
-    const laid = n.edgePts.get(id), moved = plan.edges.get(id)?.pts, r = plan.rails.get(id);
+  for (const id of new Set([...plan?.edges.keys() ?? [], ...rails.keys()])) {
+    const laid = n.edgePts.get(id), moved = plan?.edges.get(id)?.pts, r = rails.get(id);
     if (!laid) continue;
     const pts = moved && moved.length >= 6 ? packPtsToLocal(moved) : laid.slice();
-    const d = r?.tracks.length ? drawnEdge(false, pts, r.tracks.map(packPtsToLocal), r.order) : null;
+    const d = r ? drawnEdge(false, pts, r.tracks, r.order) : null;
     if (d) putPlannedRails(pts, d);
     set.set(id, pts);
     draw.set(id, d ?? undefined);
   }
   const net: NetworkBuffers = { ...n, edgePts: patchEdgeMap(n.edgePts, set, new Set()), edgeDraw: new DrawMap(n.edgeDraw, draw) };
-  edgesNear(n, 0, 0, 1);
+  edgeGridOf(n);
   carryEdgeGrid(n, net, false, set.keys());
+  // (a push moves rails only, no line or node)
+  if (!plan) return { w, n: net };
 
   const nodes = new Map(w.nodes), ids = { edges: new Set(plan.edges.keys()), nodes: new Set<number>() };
   for (const { id, x, y, level } of [...plan.nodes.values(), ...plan.anchors.values()]) {
@@ -171,7 +177,7 @@ function rebuild(drawn: NetworkBuffers, patches: readonly MapPatch[], start: num
   const edgeDraw = drawOverlay.size ? new DrawMap(drawn.edgeDraw, drawOverlay) : drawn.edgeDraw;
   const v: NetworkBuffers = { ...from, edgePts: pts, edgeDraw };
   // (the snap grid laid over by the edges the patches set or took out: worked out on first use)
-  edgesNear(from, 0, 0, 1);
+  edgeGridOf(from);
   carryEdgeGrid(from, v, false, [...set.keys(), ...gone]);
   view = v;
 }

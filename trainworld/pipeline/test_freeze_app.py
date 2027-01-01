@@ -18,6 +18,7 @@ TW = HERE.parent
 if str(HERE) not in sys.path:
     sys.path.insert(0, str(HERE))
 
+import freeze  # noqa: E402
 import simbin  # noqa: E402
 import world_run  # noqa: E402
 
@@ -31,11 +32,13 @@ def reached(folder, globs, pattern):
     out = []
     for g in globs:
         for f in (TW / folder).glob(g):
-            if "node_modules" in f.parts or "target" in f.parts:
+            # The gate serves the app without running its Node tests.
+            if "node_modules" in f.parts or "target" in f.parts or f.name.endswith((".test.ts", ".test.tsx")):
                 continue
             for ref in pattern.findall(f.read_text(encoding="utf-8", errors="replace")):
-                rel = Path(os.path.normpath(f.parent / ref)).relative_to(TW)
-                if rel.parts[0] != folder:
+                # An ancestor alone can identify a checkout without reading a file from it.
+                rel = Path(os.path.relpath(f.parent / ref, TW))
+                if rel.parts and rel.name != ".." and rel.parts[0] != folder:
                     out.append((rel, f.relative_to(TW)))
     return out
 
@@ -61,6 +64,33 @@ def make_tree(root):
 
 
 class FreezeAppTests(unittest.TestCase):
+    def test_failed_build_leaves_the_tree_as_it_was(self):
+        """T-8109: the tree's HEAD has one of the freeze's game files and lacks the other."""
+        with tempfile.TemporaryDirectory() as tmp:
+            tree, path = Path(tmp) / "tree", Path(tmp) / "freeze"
+            app = tree / "trainworld/app"
+            held, lacked = app / "src/game/registry.json", app / "src/game/zone-shown.json"
+            for f, text in (
+                (held, "head\n"),
+                (app / "node_modules/vite/bin/vite.js", ""),
+                (tree / "trainworld/tools/snap_wasm.py", ""),
+                (path / "manifest.json", '{"files": {}}'),
+                (path / "game/registry.json", "frozen\n"),
+                (path / "game/zone-shown.json", "frozen\n"),
+            ):
+                f.parent.mkdir(parents=True, exist_ok=True)
+                f.write_bytes(text.encode())
+            for args in (["init", "-q"], ["config", "core.autocrlf", "false"], ["add", "-A"],
+                         ["-c", "user.name=t", "-c", "user.email=t@t", "commit", "-q", "-m", "seed"]):
+                freeze.git(tree, *args, check=True)
+            # the freeze has no drives, so the build fails after its files are laid over the tree's
+            with self.assertRaises(SystemExit) as x:
+                freeze.build(path, tree, Path(tmp) / "out", for_check=True)
+            self.assertEqual(held.read_bytes(), b"head\n")
+            self.assertFalse(lacked.exists())
+            self.assertEqual(freeze.git(tree, "status", "--porcelain", check=True), "")
+            self.assertIn("market-drives.bin is missing", str(x.exception.code))
+
     def test_hand_step_keeps_its_runner_and_scratch_root(self):
         with tempfile.TemporaryDirectory() as tmp:
             run = world_run.Run(world_run.parse_kind("build", ["T-1", "a", "--root", tmp]))
@@ -70,16 +100,35 @@ class FreezeAppTests(unittest.TestCase):
             self.assertEqual(Path(spawn.call_args.args[0][3]), HERE / "world_run.py")
             self.assertEqual(Path(spawn.call_args.kwargs["env"]["TW_RUN_ROOT"]), run.root)
 
-    def test_every_path_the_app_and_sim_reach_is_in_their_copy(self):
+    def assert_app_paths(self):
         app = reached("app", ["vite.config.ts", "src/**/*.ts", "src/**/*.tsx"], APP_REF)
-        sim = reached("sim", ["src/**/*.rs", "build.rs"], SIM_REF)
         self.assertTrue(any(r.parts[0] == "data" for r, _ in app))  # the scan sees vite.config's ../data
-        self.assertTrue(any(r.parts[0] == "app" for r, _ in sim))  # and sim's include_str! of app files
         app_has = set(simbin.beside(TW, "app", "sim"))
-        sim_has = set(simbin.beside(TW, "sim"))
         for rel, by in app:
             self.assertTrue(rel.parts[0] in app_has or rel.parts[:2] == ("sim", "save-levels"),
                             f"{by} reaches {rel.as_posix()}, which the gate's app copy lacks")
+
+    def test_app_scan_rejects_outside_files_but_allows_ancestor_comparisons_and_node_tests(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp) / "trainworld"
+            src = root / "app/src"
+            src.mkdir(parents=True)
+            (root / "data").mkdir()
+            (root / "app/vite.config.ts").write_text('resolve(here, "../../..") === tree; resolve(here, "../data")')
+            read = 'readFileSync("../../../outside.json")'
+            for name in ("unit.test.ts", "unit.test.tsx"):
+                (src / name).write_text(read)
+            with mock.patch.object(sys.modules[__name__], "TW", root):
+                self.assert_app_paths()
+                (src / "main.ts").write_text(read)
+                with self.assertRaisesRegex(AssertionError, r"main\.ts reaches \.\./outside\.json"):
+                    self.assert_app_paths()
+
+    def test_every_path_the_app_and_sim_reach_is_in_their_copy(self):
+        self.assert_app_paths()
+        sim = reached("sim", ["src/**/*.rs", "build.rs"], SIM_REF)
+        self.assertTrue(any(r.parts[0] == "app" for r, _ in sim))  # and sim's include_str! of app files
+        sim_has = set(simbin.beside(TW, "sim"))
         for rel, by in sim:
             self.assertIn(rel.parts[0], sim_has, f"{by} reaches {rel.as_posix()}, which the frozen sim copy lacks")
 

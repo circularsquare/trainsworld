@@ -2,14 +2,12 @@
 // schedule panel. Everything the Money tab's fare rows set, plus points added to and removed from the
 // curve (1 to 12, "Add point" then a click on the graph), and every country's (T-3766: or every city's) multiple
 // and base fare.
-// Room is left below the countries for fare zones (T-3740) and a fare per stop (T-3744).
 // docs/ui-panels.md "Advanced fares".
 
 import { FareLimitNote } from "./MoneyText";
 import { signal } from "@preact/signals";
-import { useEffect, useRef, useState } from "preact/hooks";
-import type { ComponentChildren } from "preact";
-import { brtFare, busFare, fareAt, HSR_FARE, hsrFare, isCustomCurve, passesLimit, MAX_NODES, NODE_KM, scaleNodes, transferFare, type FareArea, type FareNode, type Fares } from "../game/fareCurve";
+import { useEffect, useState } from "preact/hooks";
+import { brtFare, busFare, fareAt, isCustomCurve, passesLimit, MAX_NODES, NODE_KM, scaleNodes, perStopFare, transferFare, type FareArea, type FareNode, type Fares } from "../game/fareCurve";
 import { chargedPrices, MAX_ZONES } from "../game/fareZones";
 import { newArea, removeArea, renameArea, setAreaOff, setZonePrice, startPainting, topZone } from "../game/fareZonePaint";
 import { roundTo } from "../game/currency";
@@ -17,18 +15,17 @@ import { countryFareScales, faresIn } from "../game/fareDefault";
 import { cityById, isCity, zoneCountry } from "../game/cities";
 import { goToCity } from "./Cities";
 import { moneyState, stationCity, stationCountry } from "../game/money";
-import { undoKeys, changeFares } from "../game/fareUndo";
+import { undoKeys, changeFarePerStop, changeFares } from "../game/fareUndo";
 import { ask, selection } from "../game/ui";
 import { setFareByCity, setFareRef, world } from "../game/world";
 import { currencySpec, fromShown, price, priceTyped, toShown, unitMetres, unitShort } from "../game/format";
-import { playBuild } from "../map/buildSound";
 import { t, tCountry, tNumber, tRich } from "../i18n";
-import { tipKeys } from "./tip";
 import type { StationInput } from "../game/types";
-import { useModalDialog, useOutsideClose } from "./Modal";
+import { Modal } from "./Modal";
+import { WindowNotice } from "./WindowNotice";
 import { advancedFares, fareAdding, FareButtons, FareGraph, FareNodeRows } from "./FareGraph";
-import { BusFareRow, chargedAt, fareCity, FareEffect, fareKindsInUse, fareRef, FerryFareRows, HsrFareRow, placeMultiple, placeName, stepMultiple, TransferFareRow } from "./MoneyTab";
-import { Check, Icon, Segmented, Stepper } from "./widgets";
+import { BusFareRow, chargedAt, fareCity, FareEffect, fareKindsInUse, fareRef, FerryFareRows, RailFareRow, placeMultiple, placeName, stepMultiple, TransferFareRow } from "./MoneyTab";
+import { Check, focusWindow, Icon, Segmented, Stepper } from "./widgets";
 import { composing } from "../game/keys";
 
 /** The panel's own drag preview: its country's scale may differ from the dock's graph's. */
@@ -111,9 +108,16 @@ function FareAreas({ f, scale }: { f: Fares; scale: number }) {
           <>
             <li class="af-area">
               <span class="fr-what">
-                <input class="af-name" value={a.name} aria-label={t("advancedFares.areaLabel")} maxLength={80}
-                  onChange={(e) => renameArea(a.id, e.currentTarget.value)}
-                  onKeyDown={(e) => { if (!composing(e) && e.key === "Enter") e.currentTarget.blur(); }} />
+                {/* named as the box is left, not by onChange: preact/compat fires that per key, and Escape needs the old name */}
+                <input class="af-name" key={a.name} defaultValue={a.name} aria-label={t("advancedFares.areaLabel")} maxLength={80}
+                  onBlur={(e) => { if (!renameArea(a.id, e.currentTarget.value)) e.currentTarget.value = a.name; }}
+                  onKeyDown={(e) => {
+                    if (composing(e)) return;
+                    const el = e.currentTarget;
+                    if (e.key === "Enter") { el.blur(); focusWindow(el); }
+                    // a changed name goes back and the key stops here; unchanged, it closes the window
+                    if (e.key === "Escape" && el.value !== a.name) { e.stopPropagation(); e.preventDefault(); el.value = a.name; }
+                  }} />
               </span>
               <button class="btn text mini" onClick={() => paint(a.id)}><Icon.brush />{t("advancedFares.paint")}</button>
               <span class="group">
@@ -147,35 +151,47 @@ function FareAreas({ f, scale }: { f: Fares; scale: number }) {
   );
 }
 
-/** T-3915: the kinds' multiples, each only while one of its lines exists, and the transfer fare: high speed, bus and
- * BRT, then the transfer fare, on the left, the boat sizes on the right, where the panel has the room (`.af-cols`);
- * one column, the transfer fare last, where it hasn't, or when there are no boats. */
-function KindFareRows({ f, transfer }: { f: Fares; transfer: ComponentChildren }) {
+function FarePerStopRow({ f, scale }: { f: Fares; scale: number }) {
+  const grain = currencySpec().grain;
+  const shown = roundTo(toShown(perStopFare(f) * scale), grain);
+  const set = (v: number) => void changeFarePerStop(fromShown(v) / scale);
+  const sign = shown < 0 ? "−" : shown > 0 ? "+" : "";
+  return (
+    <li>
+      <span class="fr-what">{t("advancedFares.perStop")}</span>
+      <Stepper value={sign + price(fromShown(Math.abs(shown)))} wide label={t("advancedFares.perStopLabel")} onStep={(d) => set(shown + d * grain)}
+        type={{ text: priceTyped(fromShown(shown)), set, parse: (s) => parseFloat(s.replace("−", "-").replace(/[^0-9.\-]/g, "")), tip: t("advancedFares.perStopTip") }} />
+      <span />
+    </li>
+  );
+}
+
+function KindFareRows({ f, scale }: { f: Fares; scale: number }) {
   const w = world.value;
   if (!w) return null;
   const k = fareKindsInUse(w);
   const left = <>
-    {k.fast && <HsrFareRow mul={hsrFare(f)} own={hsrFare(f) !== HSR_FARE} />}
+    {k.fast && <RailFareRow kind="hsr" fares={f} />}
+    {k.maglev && <RailFareRow kind="maglev" fares={f} />}
     {k.bus && <BusFareRow mul={busFare(f)} />}
     {k.brt && <BusFareRow mul={brtFare(f)} brt />}
+    <TransferFareRow fare={transferFare(f)} base={f.nodes[0]?.[1] ?? f.base} scale={scale} />
+    <FarePerStopRow f={f} scale={scale} />
   </>;
-  if (!k.boats.length) return <>{left}{transfer}</>;
+  if (!k.boats.length) return left;
   // Medium's row ("Ferry") with any ferry line, as before T-3915; Small's and Large's with a line of theirs
   const sizes = ([0, 1, 2] as const).filter((b) => b === 1 || k.boats.includes(b));
   return (
     <li class="af-cols">
-      <ul class="rows fare-rows">{left}{transfer}</ul>
+      <ul class="rows fare-rows">{left}</ul>
       <ul class="rows fare-rows"><FerryFareRows fares={f} sizes={sizes} /></ul>
     </li>
   );
 }
 
 function Panel({ start }: { start: string }) {
-  const dialog = useRef<HTMLDialogElement>(null);
-  useModalDialog(dialog, true);
   const [picked, setPicked] = useState(start);
   const close = () => (advancedFares.value = null);
-  const outsideClose = useOutsideClose(close);
   const w = world.value, m = moneyState.value;
   useEffect(() => () => { fareAdding.value = false; panelPreview.value = null; }, []);
   if (!w || !m) return null;
@@ -203,25 +219,12 @@ function Panel({ start }: { start: string }) {
       text: t("advancedFares.simpleAsk", { a: km(NODE_KM[1]), b: km(NODE_KM[2]), unit }),
       yes: t("advancedFares.simple"),
       no: t("toolNotes.cancel"),
-      run: () => { playBuild("pop"); void changeFares(scaleNodes(NODE_KM.map((k) => [k, fareAt(shown, k)] as FareNode), 1 / scale)); },
+      run: () => { void changeFares(scaleNodes(NODE_KM.map((k) => [k, fareAt(shown, k)] as FareNode), 1 / scale)); },
     };
   };
   return (
-    <dialog class="saves-panel sched-panel fares-panel" ref={dialog} aria-label={t("advancedFares.title")}
-      onCancel={(e) => { e.preventDefault(); escape(); }}
-      {...outsideClose}
-      onKeyDown={(e) => {
-        e.stopPropagation();
-        // Esc in a typed value's box only cancels the typing (the box's own handler)
-        if (e.key === "Escape") { e.preventDefault(); if (!(e.target instanceof HTMLInputElement)) escape(); return; }
-        // the game's undo keys, which stop at the dialog: fare changes and then the track's (T-1130)
-        undoKeys(e);
-      }}>
-      <div class="saves-inner">
-        <div class="saves-head sp-title">
-          <h2>{t("advancedFares.title")}</h2>
-          <button class="btn icon sp-close" autofocus aria-label={t("modal.close")} data-tip={tipKeys(t("modal.closeTip"))} onClick={close}><Icon.cross /></button>
-        </div>
+    // the game's undo keys, which stop at the dialog: fare changes and then the track's (T-1130)
+    <Modal open cls="sched-panel fares-panel" title={t("advancedFares.title")} headCls="sp-title" head={<WindowNotice />} onClose={close} onEscape={escape} onKey={undoKeys}>
         <div class="af-tools">
           <span class="af-country">{tRich("advancedFares.faresIn", {
             country: <select aria-label={f.byCity ? t("advancedFares.city") : t("advancedFares.country")} value={place} onChange={(e) => { panelPreview.value = null; setPicked(e.currentTarget.value); }}>
@@ -242,7 +245,7 @@ function Panel({ start }: { start: string }) {
                 {custom && <button class="btn text mini" onClick={simple}>{t("advancedFares.simple")}</button>}
               </span>
             </li>
-            <KindFareRows f={f} transfer={<TransferFareRow fare={transferFare(f)} base={f.nodes[0]?.[1] ?? f.base} scale={scale} />} />
+            <KindFareRows f={f} scale={scale} />
             {passesLimit(shown, 1) && <FareLimitNote />}
           </>} />
         <FareEffect preview={panelPreview.value} scale={scale} />
@@ -258,8 +261,7 @@ function Panel({ start }: { start: string }) {
           </li>
           {listed.map((c) => <PlaceRow f={f} place={c} />)}
         </ul>
-      </div>
-    </dialog>
+    </Modal>
   );
 }
 

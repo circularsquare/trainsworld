@@ -32,8 +32,9 @@ const n = {
   lines: strokes([0, 3], [1, 2]), track: strokes([0, 3], [10, 20]),
   junctionIds: [], junctions: F([]),
   meta: packMeta(2, [[0, 0, 1, 100, 100], [PROFILES_PER_LINE, 0, 1, 100, 100]]),
-  phases: F([0, 0, 0, 0]), lineTable: F([0, 2, 100, 100, 2, 2, 100, 100]),
+  phases: F([0, 0, 0, 0]), lineTable: F([0, 2, 100, 100, 2, 2, 100, 100, 0, 0, 0, 0, 0, 0, 0, 0]),
   samples: F([0, 0, 100, 0, 3, 0, 103, 0]),
+  vehicles: F([100, 100, 1, 0, 100, 100, 1, 0]),   // per line: length, capacity, cars, LineKind (networkTypes.ts)
 };
 const ov = { camMatrix: [], toScreen: (x, y) => [x, y], toScreenInto: (x, y, out, at = 0) => { out[at] = x; out[at + 1] = y; }, renderer: Object.assign(new NetworkRenderer(), {
   net: n, slotPx: 6, trips: F([0, 0, PROFILES_PER_LINE, 0]), tripEpoch: 0, tripCount: 2, detailedTrains: false,

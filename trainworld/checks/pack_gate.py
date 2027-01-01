@@ -48,6 +48,7 @@ sys.path.insert(0, os.path.join(ROOT, "pipeline"))
 import checkout  # noqa: E402
 import shared_lock  # noqa: E402
 import simbin  # noqa: E402
+from packio import UNIVERSITY_RATE_MAX  # noqa: E402
 PACKS = os.path.join(ROOT, "data", "packs")
 WORK = os.path.join(ROOT, "data", "work")
 REGISTRY = os.path.join(ROOT, "app", "src", "game", "registry.json")
@@ -67,7 +68,7 @@ THRESHOLDS = {
     "water_points_in_water_other": {"warn": (0.95, None)},  # ... in Toronto's StatCan mask
     "stations_on_land": {"fail": (0.95, None)},            # OSM railway=station|halt, outside the mask
     "school_rate": {"fail": (0.06, 0.35)},                 # weekday outings a resident
-    "university_rate": {"fail": (0.001, 0.08)},
+    "university_rate": {"fail": (0.001, UNIVERSITY_RATE_MAX)},
     # plausibility
     "pop_vs_plan": {"fail": (0.7, 1.5), "warn": (0.85, 1.2)},    # pack people / the plan row's GHSL people
     "pop_vs_fua": {"fail": (0.7, 1.5), "warn": (0.8, 1.3)},          # pack people / its FUAs' GHSL 2015 people
@@ -308,14 +309,13 @@ def write_water_points(city, extracts, outline=None):
 
 def water_points(header, mask, outline, city=None, row=None):
     """T-424, T-5931: one point a polygon, its polylabel in pack metres, where the polygon is at least
-    2 x WATER_MIN_RADIUS_M across; the share of them the mask calls water. Reads data/work/<city>.water_points.json
+    2 x WATER_MIN_RADIUS_M across and as wide as the mask keeps (`min_width_m`: narrower water was dropped from it on
+    purpose); the share of them the mask calls water. Reads data/work/<city>.water_points.json
     when present so re-gating after extract sweep still checks water; a parked row missing both file and cache FAILs."""
     if city and os.path.exists(water_points_path(city)):
         with open(water_points_path(city), encoding="utf-8") as f:
             doc = json.load(f)
         rows, exs = doc["points"], doc.get("extracts", [])
-        if len(rows) < 3:
-            return {"skip": f"{len(rows)} water polygons {2 * WATER_MIN_RADIUS_M:.0f} m across in the outline"}
         sx, sy = to_xy(header, [p[0] for p in rows], [p[1] for p in rows])
         xy = np.column_stack([sx, sy, [p[2] for p in rows]])
     else:
@@ -323,10 +323,11 @@ def water_points(header, mask, outline, city=None, row=None):
         if polys is None:
             msg = f"no OSM water cache for {', '.join(exs) or 'its extracts'}"
             return {"fail": f"no water_points file or {msg}"} if (row or {}).get("status") == "parked" else {"skip": msg}
-        pts = _sample_water_points(polys, header["origin"]["lon"], header["origin"]["lat"])
-        if len(pts) < 3:
-            return {"skip": f"{len(pts)} water polygons {2 * WATER_MIN_RADIUS_M:.0f} m across in the outline"}
-        xy = np.array(pts)
+        xy = np.array(_sample_water_points(polys, header["origin"]["lon"], header["origin"]["lat"])).reshape(-1, 3)
+    width = max((header.get("water") or {}).get("min_width_m") or 0.0, 2 * WATER_MIN_RADIUS_M)
+    xy = xy[2 * xy[:, 2] >= width]
+    if len(xy) < 3:
+        return {"skip": f"{len(xy)} water polygons {width:.0f} m across in the outline"}
     wet = mask.at(xy[:, 0], xy[:, 1])
     lo, la = lonlat(header, xy[~wet, 0], xy[~wet, 1])
     return {"value": float(wet.mean()), "n": len(xy), "extracts": exs, "points": xy,
@@ -550,23 +551,11 @@ def osm_signal(city, header, logs):
             "top_place": f["top_place"], "top_place_name": urllib.parse.unquote(f.get("top_place_name", "-"))}
 
 
-def figures(city, reg, logs):
-    """Every figure of one pack, or a reason it could not be read."""
-    import shapely  # noqa: F401
-    with timed(city, "read_pack"):
-        out = fig_read_pack(city, reg)
-    with timed(city, "load"):
-        header, a = load(city)
-    out["header"] = header
-    src = {s.get("what"): s.get("name", "") for s in header.get("sources", [])}
-    out["proxy_jobs"] = src.get("jobs", "").startswith("tier 0 proxy")
-    # GHSL scaled to census totals by unit (tier0's admin_totals) is census-built (T-2038)
-    out["ghsl_pop"] = src.get("population", "").startswith("GHSL") and ", scaled to " not in src.get("population", "")
-    out["osm_mask"] = "OpenStreetMap" in (header.get("water") or {}).get("source", "")
-    pop = a["pop"].astype(np.float64)
+def job_figures(out, header, a):
+    from job_density import proxy_source
+    out["proxy_jobs"] = proxy_source(header) is not None
     jobs = a["jobs"].astype(np.float64)
     zone = a["zone"].astype(np.int64)
-    out["jobs_per_resident"] = jobs.sum() / max(pop.sum(), 1.0)
     out["top_cell_jobs"] = float(jobs.max())
     out["top_cell_jobs_vs_size"] = float(jobs.max() / math.sqrt(max(jobs.sum(), 1.0) / 1000.0))
     out["top_cell_jobs_share"] = jobs.max() / max(jobs.sum(), 1.0)
@@ -578,6 +567,36 @@ def figures(city, reg, logs):
     gx, gy, zm = int(a["zone_gx"][iz]), int(a["zone_gy"][iz]), header["gravity"]["zone_m"]
     x0, y0 = header["gravity"]["grid_origin_m"]
     out["top_zone_at"] = [round(float(v), 4) for v in lonlat(header, x0 + (gx + 0.5) * zm, y0 + (gy + 0.5) * zm)]
+
+
+def job_checks(f):
+    c = []
+    c.append(judge("top_cell_jobs", f["top_cell_jobs"], f"at {f['top_cell_at']}"))
+    if f["proxy_jobs"]:
+        c.append(judge("top_cell_jobs_vs_size", f["top_cell_jobs_vs_size"],
+                       f"{f['top_cell_jobs']:,.0f} jobs, {f['top_cell_jobs_share']:.2%}, at {f['top_cell_at']}"))
+    else:
+        c.append(judge("top_cell_jobs_share_other", f["top_cell_jobs_share"], f"at {f['top_cell_at']}"))
+    c.append(judge("top_zone_jobs_share", f["top_zone_jobs_share"], f"at {f['top_zone_at']}"))
+    return c
+
+
+def figures(city, reg, logs):
+    """Every figure of one pack, or a reason it could not be read."""
+    import shapely  # noqa: F401
+    with timed(city, "read_pack"):
+        out = fig_read_pack(city, reg)
+    with timed(city, "load"):
+        header, a = load(city)
+    out["header"] = header
+    src = {s.get("what"): s.get("name", "") for s in header.get("sources", [])}
+    # GHSL scaled to census totals by unit (tier0's admin_totals) is census-built (T-2038)
+    out["ghsl_pop"] = src.get("population", "").startswith("GHSL") and ", scaled to " not in src.get("population", "")
+    out["osm_mask"] = "OpenStreetMap" in (header.get("water") or {}).get("source", "")
+    pop = a["pop"].astype(np.float64)
+    jobs = a["jobs"].astype(np.float64)
+    out["jobs_per_resident"] = jobs.sum() / max(pop.sum(), 1.0)
+    job_figures(out, header, a)
     if "school_enrollment" in a:
         out["top_school_cell_pupils"] = float(a["school_enrollment"].max())
     out["university_enrollment"] = float(a["university_enrollment"].astype(np.float64).sum()) if "university_enrollment" in a else 0.0
@@ -797,13 +816,7 @@ def checks_of(city, f, rates, browser, joint=None):
         c.append(judge("near_main_piece_pop_share", f["near_main_piece_pop_share"], f"{f['pieces']} pieces"))
     c.append(judge("area_km2", f["area_km2"]))
     c.append(judge("jobs_per_resident", f["jobs_per_resident"]))
-    c.append(judge("top_cell_jobs", f["top_cell_jobs"], f"at {f['top_cell_at']}"))
-    if f["proxy_jobs"]:
-        c.append(judge("top_cell_jobs_vs_size", f["top_cell_jobs_vs_size"],
-                       f"{f['top_cell_jobs']:,.0f} jobs, {f['top_cell_jobs_share']:.2%}, at {f['top_cell_at']}"))
-    else:
-        c.append(judge("top_cell_jobs_share_other", f["top_cell_jobs_share"], f"at {f['top_cell_at']}"))
-    c.append(judge("top_zone_jobs_share", f["top_zone_jobs_share"], f"at {f['top_zone_at']}"))
+    c += job_checks(f)
     c.append(judge("mean_commute_km", f["mean_commute_km"]))
     c.append(judge("top_school_cell_pupils", f.get("top_school_cell_pupils")))
     h = f["hospital"]
@@ -839,16 +852,16 @@ def relaxed(c, f):
 
 
 def joint_figures(city, reg, rated=False):
-    """T-930: the figures of the re-gate after a joint solve (--joint): only those reading what the
+    """T-930: the figures of the re-gate after a joint solve (--joint): job concentration and what the
     solve writes (GRAVITY_ONLY, the header's gravity block, the joint report). Every other check reads
     the pack's own build or a file beside it (the water cache, GHSL, the FUAs, the plan's people, the
     station file, the audits) and was answered at the pack's own gate; the pack is held to the snapshot
     instead (own_pack_unchanged), so a change outside the gravity still FAILs and a newer cache cannot
     park its group (T-3656: Kuala Terengganu on a water cache rebuilt after its build)."""
     out = fig_read_pack(city, reg)
-    header = shared_lock.read_json(os.path.join(PACKS, f"{city}.json"))
+    header, a = load(city)
+    job_figures(out, header, a)
     if rated:  # what tells a pack with no sites of a purpose from a rate of 0 (rate_checks)
-        a = load(city)[1]
         out["university_enrollment"] = float(a["university_enrollment"].astype(np.float64).sum()) if "university_enrollment" in a else 0.0
         out["sites"] = purpose_sites(a)
     out["gate_relax"] = (plan_row(city, header) or {}).get("gate_relax") or {}
@@ -863,6 +876,8 @@ def joint_checks_of(city, f, own, joint, rates, before=None):
          {"name": "own_pack_unchanged", "status": "FAIL" if own else "PASS", "value": len(own),
           "detail": ", ".join(own[:10]) or "only its gravity changed"},
          judge("mean_commute_km", f["mean_commute_km"])]
+    if f["proxy_jobs"]:
+        c += job_checks(f)
     rc = rate_checks(city, f, rates, "no built rates program (TW_TRIP_BANDS_EXE): the solve's everyday_kept_* rates were not checked")
     # a rate that was already out of range before the solve is not the solve's doing (an older member against
     # today's thresholds or sim, as T-3656's water cache): a WARN, so it cannot park the group
@@ -1080,10 +1095,14 @@ def browser_row(city, header, a, f, reg, out_dir):
     required, unreached = purposes_in_reach(header, a, line)
     # no water run within 30 km (Tamanrasset, Tanta): the page skips the crossing check (T-2897)
     pair = water_pair(header, f, reg) if f.get("mask") is not None else None
-    names = os.path.join(ROOT, "app", "src", "game", "zone-names.json")  # the name the game shows (T-825)
-    # with no hand-set name, zoneNames.ts's cleanName: "Minneapolis [Saint Paul]" shows "Minneapolis" (T-1078)
-    shown = re.sub(r"\s+", " ", re.sub(r" CC\b", "", re.sub(r"\s*\([^)]*\)\s*$", "",
-                                                             re.sub(r"\s*\[[^\]]*\]", "", reg["name"])))).strip() or reg["name"]
+    # the name the game shows, as zoneNames.ts's zoneName (docs/zones.md "Names")
+    game = os.path.join(ROOT, "app", "src", "game")
+    shown = reg["name"]
+    names = os.path.join(game, "zone-shown.json")
+    if os.path.exists(names):
+        with open(names, encoding="utf-8") as fh:
+            shown = json.load(fh).get(city) or shown
+    names = os.path.join(game, "zone-names.json")
     if os.path.exists(names):
         with open(names, encoding="utf-8") as fh:
             shown = (json.load(fh).get(city) or {}).get("name") or shown
@@ -1137,8 +1156,7 @@ def failure_signature(res, ids):
 def _kill_tree(p):
     if os.name == "nt":
         subprocess.run(["taskkill", "/PID", str(p.pid), "/T", "/F"], capture_output=True)
-    else:
-        p.kill()
+    p.kill()  # our own handle still ends the session where taskkill is refused (a Codex agent's sandbox)
     try:
         p.wait(timeout=60)
     except subprocess.TimeoutExpired:

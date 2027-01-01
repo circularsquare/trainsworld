@@ -12,12 +12,11 @@
 
 import { t } from "../i18n";
 import { cityById, isCity } from "./cities";
-import { decodeSave, readStored, type SaveHeader } from "../workers/saveFile";
+import { decodeSaveHeader, readStored, type SaveHeader } from "../workers/saveFile";
 import { poolBytes, workersFor } from "../workers/demandClient";
 import { Holding, MARKET_UNIT } from "../workers/demandPlan";
 import { deviceGB } from "../workers/deviceMemory";
 import { COARSE_SHARE, GB_PER_MTRIPS } from "../workers/demandLod";
-import { SPLIT } from "../workers/exactSum";
 import { coarseDemand } from "./ui";
 
 
@@ -27,7 +26,7 @@ const WORKER_BASE_GB = 0.2;
 /** GB of a solving worker's WebAssembly memory that no zone adds (the market and the network's set-up),
  * then `GB_PER_MTRIPS` per million local trips a day held fine: 0.38 on New York, 1.29 on all of China */
 const WASM_BASE_GB = 0.29;
-/** GB of WebAssembly memory a solving worker without the market starts at under `?split=1` (33 MB WASM floor) */
+/** GB of WebAssembly memory a solving worker without the market starts at (33 MB WASM floor) */
 const SPLIT_WASM_FLOOR_GB = 0.033;
 /** GB the page takes besides the solving workers (map, network, the clock worker, the aux worker),
  * and per zone (T-3071: New York's real save peaks 2.4 GB at one worker, all of China 4.5) */
@@ -42,7 +41,7 @@ const WORKER_CAP_GB = 3.5;
 const DEVICE_SHARE = 0.75;
 
 /** `wasmGB`: one solving worker's WebAssembly memory holding everything; `maxWasmGB`: the largest solving
- * worker's WebAssembly memory under the plan (`wasmGB` when unsplit or on one worker); `workerGB` with its JS
+ * worker's WebAssembly memory under the plan (`wasmGB` on one worker); `workerGB` with its JS
  * heap; `auxGB`: the aux worker's WebAssembly memory */
 export interface MemoryNeed { zones: number; wasmGB: number; maxWasmGB: number; workerGB: number; auxGB: number; workers: number; totalGB: number }
 
@@ -59,7 +58,7 @@ export function memoryNeed(zones: readonly string[]): MemoryNeed {
   const workerGB = WORKER_BASE_GB + wasmGB;
   const workers = workersFor(workerGB * 2 ** 30);
   let maxWasmGB = wasmGB;
-  if (SPLIT === "plan" && workers > 1) {
+  if (workers > 1) {
     const h = new Holding(workers);
     const per = new Array<number>(workers).fill(SPLIT_WASM_FLOOR_GB);
     per[h.holder(MARKET_UNIT)] = WASM_BASE_GB;
@@ -99,7 +98,7 @@ export async function saveRefusal(src: { bytes: Uint8Array; cities?: string[]; i
   try {
     const slot = "bytes" in src ? src : await readStored(src.key);
     if (!slot?.bytes) return null;
-    const header = slot.cities?.length ? null : (await decodeSave(slot.bytes)).header;
+    const header = slot.cities?.length ? null : await decodeSaveHeader(slot.bytes);
     return memoryRefusal(zonesOf(header, slot), soft);
   } catch { return null; }
 }

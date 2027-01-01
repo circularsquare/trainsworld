@@ -1,9 +1,10 @@
-// Attractions (T-263, docs/demand-sources.md 4.5): museums, zoos, theme parks, temples, castles and
+// Attractions (T-263, docs/demand-rules.md M31): museums, zoos, theme parks, temples, castles and
 // the like from Wikidata, each with its visitors a year (attractions.json, pipeline/attractions_json.py),
 // fetched as a JSON asset and held as typed arrays (T-3160: no JS chunk source resident, no ~32k JS objects).
-// The demand workers hand each pack's to its everyday layer (`EverydayApi.beside_with`); the map marks them
+// The demand workers open each pack with those near it (`DemandApi.at_level`); the map marks them
 // (map/attractionMarks.ts). Plain data: the demand workers import it too.
 
+import { signal } from "@preact/signals";
 import { AVERAGE_DAY, AWAY_DAY, BACK_DAY, OUT_DAY, type DemandDay } from "./days";
 import { PURPOSE_DAYS } from "./purposeTable";
 import { patientFetch } from "../workers/patientFetch";
@@ -97,34 +98,35 @@ function packAttractions(rows: Row[]): Attractions {
 }
 
 let data: Promise<Attractions> | null = null;
-let loaded: AttractionPoints = EMPTY_ATTRACTIONS;
+export const attractionPoints = signal<AttractionPoints>(EMPTY_ATTRACTIONS);
 
-/** Every attraction in the world, rows with a figure first, each part largest first; empty if the file does not load. */
+/** Every attraction in the world, rows with a figure first, each part largest first; empty if the file does not load.
+ * The first answer stands until the page reloads, an empty one too: the demand workers number a zone's cells by it. */
 export function loadAttractions(): Promise<Attractions> {
   return (data ??= patientFetch(ATTRACTIONS_URL)
     .then((r) => (r.ok ? (r.json() as Promise<{ rows: Row[] }>) : Promise.reject(new Error(`attractions: ${r.status}`))))
     .then((m) => {
       const packed = packAttractions(m.rows);
-      loaded = packed;
+      setAttractions(packed);
       return packed;
     })
-    .catch(() => { data = null; return EMPTY_ATTRACTIONS; }));
+    .catch(() => EMPTY_ATTRACTIONS));
 }
 
 /** The attractions a demand worker was handed by the page (T-4696), which fetched the file once for all of them. */
 export function setAttractions(rows: AttractionPoints): void {
-  loaded = rows;
+  attractionPoints.value = rows;
 }
 
 /** The attractions once `loadAttractions` or `setAttractions` has them, else empty (T-1374: the demand workers load
  * them before they compose the market). */
-export const attractionsLoaded = (): AttractionPoints => loaded;
+export const attractionsLoaded = (): AttractionPoints => attractionPoints.peek();
 
 /** Attractions' Saturday and Sunday per weekday (social's), and a superholiday's away day per Sunday (T-264). */
 const { dayRate: WEEKEND, away: AWAY } = PURPOSE_DAYS.attractions;
 
 /** Visits a day to an attraction of `visitors` a year on `day`: the year's over 365 days, set on
- * weekdays so the weekend's factors bring a week back to them (as the sim's `attraction_sites`). */
+ * weekdays so the weekend's factors bring a week back to them (as the sim's `attraction_visits`). */
 export function visitsOn(visitors: number, day: DemandDay): number {
   const weekday = (visitors * 7) / 365 / (5 + WEEKEND[0] + WEEKEND[1]);
   // a going-out day is a weekday's, a coming-back day a Sunday's (T-1373)

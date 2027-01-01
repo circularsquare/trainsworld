@@ -11,17 +11,32 @@ import numpy as np
 
 TOOLS = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(TOOLS.parent / "pipeline"))
-import longhaul_fit  # noqa: E402
 import longtrip_fit as fit  # noqa: E402
 import survey_targets as surveys  # noqa: E402
 
-EDGES = longhaul_fit.BANDS
+# the distance bands of a place's trips, km; 20,040 km is the far side of the earth
+BANDS = np.array([25, 30, 40, 50, 60, 80, 100, 120, 150, 200, 250, 300, 400, 500, 700, 1000, 1500, 2500, 5000, 20040.0])
+# where trips abroad go, as survey_targets.json names it in `dest`
+REGIONS = ["Canada, Mexico", "Europe", "Asia, Oceania", "elsewhere"]
 VERDICTS = ("ok", "near", "past")
 MAP_RULE = TOOLS.parent / "app/src/map/intercityView.ts"
 
 
 def read(path):
     return json.loads(path.read_text(encoding="utf-8"))
+
+
+def region_of(country):
+    """Which of REGIONS a world field country is in."""
+    s = country["subregion"]
+    if country["iso2"] in ("CA", "MX"):
+        return REGIONS[0]
+    if "Europe" in s:
+        return REGIONS[1]
+    if s in ("Eastern Asia", "South-Eastern Asia", "Southern Asia", "Central Asia", "Australia and New Zealand",
+             "Melanesia", "Micronesia", "Polynesia"):
+        return REGIONS[2]
+    return REGIONS[3]
 
 
 def flights(m):
@@ -79,7 +94,6 @@ class Explorer:
     def __init__(self):
         reg = read(fit.REG)
         m = self.m = fit.Market(rule=reg["market"]["rule"])
-        self.scenario = m.scenario()
         names = {c["id"]: c["name"] for c in reg["cities"]}
         self.places = [dict(id=z, name=names[z], country=m.codes[m.c[i]], lon=m.lon[i], lat=m.lat[i],
                             people=m.pop[i]) for i, z in enumerate(m.ids)]
@@ -132,13 +146,11 @@ class Explorer:
 
     def aggregate(self, ends, targets):
         m = self.m
-        countries = m.field().wf.countries
-        regions = {c["iso2"]: longhaul_fit.REGIONS[k] for c, k in zip(countries, longhaul_fit.region_of(countries))}
+        regions = {c["iso2"]: region_of(c) for c in m.field().wf.countries}
         region = np.array([regions.get(m.codes[c]) for c in m.c])
         n, nc = len(m.ids), len(m.codes)
-        tour = np.array([m.tour(i) for i in range(n)])
         self.pop = dict(zip(m.codes, np.bincount(m.c, weights=m.pop)))
-        self.hist = np.zeros((n, 2, len(EDGES)))
+        self.hist = np.zeros((n, 2, len(BANDS)))
         self.dest = np.zeros((n, 2, nc))
         self.nearest = np.full((nc, nc), np.inf)
         self.bands = defaultdict(lambda: np.zeros(2))
@@ -147,7 +159,7 @@ class Explorer:
             ci = m.c[i]
             # Zero-trip neighbours count for the 300 km test too.
             np.minimum.at(self.nearest[ci], m.c, m.km(i, np.arange(n)))
-            js, km, domestic, parts, unassigned = self.scenario.legs(i)
+            js, km, domestic, parts, _ = m.legs(i)
             resident = parts * m.day
             for k in range(2):
                 self.dest[i, k] = np.bincount(m.c[js], weights=resident[k], minlength=nc)
@@ -162,12 +174,10 @@ class Explorer:
                     take &= region[js] == r["dest"]
                 self.bands[r["id"]] += resident[:, take].sum(axis=1)
 
-            # A packed near pair can have trips even when the centre rule assigns neither end any.
-            parts[0] += unassigned
-            parts *= m.average_day(tour[i], tour[js])
-            bins = np.searchsorted(EDGES[:-1], km, side="right")
+            parts = m.average_legs(i, js, km, parts)
+            bins = np.searchsorted(BANDS[:-1], km, side="right")
             for k in range(2):
-                self.hist[i, k] += np.bincount(bins, weights=parts[k], minlength=len(EDGES))
+                self.hist[i, k] += np.bincount(bins, weights=parts[k], minlength=len(BANDS))
                 self.hist[js, k, bins] += parts[k]
             if i in ends:
                 values = np.zeros((n, 2))
@@ -204,14 +214,14 @@ class Explorer:
         for j, other in enumerate(self.m.ids):
             if i == j:
                 continue
-            parts, km = self.scenario.average_pair(i, j)
+            parts, km = self.m.average_pair(i, j)
             trips = parts.sum()
             if trips > 0 or other in observed:
                 pairs.append([other, km, trips])
         pairs.sort(key=lambda p: -p[2])
         c = self.m.codes[self.m.c[i]]
         air = self.air.get(z)
-        return dict(pairs=pairs, bins=self.hist[i].sum(axis=0).tolist(), edges=EDGES.tolist(),
+        return dict(pairs=pairs, bins=self.hist[i].sum(axis=0).tolist(), edges=BANDS.tolist(),
                     comparisons=list(filter(visible, self.by_place[z])), flights=air if visible(air) else None,
                     national=list(filter(visible, self.national[c])), visits=list(filter(visible, self.visits[c])),
                     fit=c in self.fit)

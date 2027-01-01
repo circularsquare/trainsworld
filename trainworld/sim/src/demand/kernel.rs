@@ -19,7 +19,7 @@
 //! 7. Crowding: penalty per segment from the loads, repeat 4-6, average loads (MSA).
 
 use super::lanes::{F4, F8};
-use super::network::Network;
+use super::network::{LineKind, Network};
 use super::pack::{City, PackGravity};
 use std::collections::HashMap;
 
@@ -64,13 +64,12 @@ pub struct Params {
     /// A fixed cost per change of train, perceived minutes (Anita, T-717): a change costs this, its
     /// wait and the walk between the two platforms.
     pub transfer_min: f32,
-    /// Anita, 2026-11-20 (T-3888, T-3910): perceived minutes a trip pays where its first boarding
-    /// (`train_in_min`) and where its last ride leaves (`train_out_min`): a general boarding cost on a
-    /// train or tram at any level but a tram stop on the street (T-4041, `Network::pays_ends`). Never
-    /// at a change; buses and ferries pay neither (`Graph::rn_in`). In the
-    /// station pair's cost (`DestSearch::run_by`), not in its real minutes (`Skims::walk`).
+    /// Perceived minutes for first boarding and final disembarking only. Changes have
+    /// their own cost and the walking comparison uses real minutes (M117).
     pub train_in_min: f32,
     pub train_out_min: f32,
+    pub cable_in_min: f32,
+    pub cable_out_min: f32,
     /// The player's transfer fare (T-1801), perceived minutes, paid on each boarding after a
     /// trip's first; 0 unless set.
     pub xfer_fare: f32,
@@ -330,6 +329,8 @@ impl Default for Params {
             // T-3888: Anita's 2 + 2 (2026-11-20)
             train_in_min: 2.0,
             train_out_min: 2.0,
+            cable_in_min: 1.0,
+            cable_out_min: 1.0,
             xfer_fare: 0.0,
             fare_min: 6.0,
             fare_w: super::api::FARE_MIN_PER_USD,
@@ -426,6 +427,14 @@ impl Default for Params {
 }
 
 impl Params {
+    fn ends_min(&self, kind: LineKind) -> (f32, f32) {
+        match kind {
+            LineKind::Train | LineKind::Tram => (self.train_in_min, self.train_out_min),
+            LineKind::Cable => (self.cable_in_min, self.cable_out_min),
+            LineKind::Bus | LineKind::Ferry => (0.0, 0.0),
+        }
+    }
+
     /// What every boarding adds besides its wait, perceived minutes: the change's fixed cost and
     /// the transfer fare; the trip's first boarding takes it off again (`DestSearch::run_by`).
     #[inline]
@@ -458,11 +467,12 @@ impl Params {
             "park_min" => self.park_min = v,
             "fare_min" => self.fare_min = v,
             "xfer_fare" => self.xfer_fare = v,
-            // before `set_fares`, which reads it
             "fare_w" => self.fare_w = v,
             "transfer_min" => self.transfer_min = v,
             "train_in_min" => self.train_in_min = v,
             "train_out_min" => self.train_out_min = v,
+            "cable_in_min" => self.cable_in_min = v,
+            "cable_out_min" => self.cable_out_min = v,
             "crowd_alpha" => self.crowd_alpha = v,
             "xfer_walk_m" => self.xfer_walk_m = v,
             "walk_rule" => self.walk_rule = v,
@@ -929,9 +939,8 @@ impl NoRail {
     }
 }
 
-/// T-2214: the pack's land parts (its `part` per cell, T-2213; demand-mode.md 4.3 "Land parts"):
-/// between two there is no car and no walk, and stations are reached only within one. Each
-/// zone's cells by part are its slots, CSR by zone in part order.
+/// Slots group cells by land part within each zone (CSR in part order) so access
+/// respects road connectivity (docs/demand-runtime.md "Routed walking and driving").
 #[derive(Debug)]
 pub struct Parts {
     pub cell: Vec<u16>,
@@ -945,6 +954,8 @@ pub struct Parts {
     pub cell_slot: Vec<u32>,
     /// The zones with a slot off `main`, ascending.
     pub mixed: Vec<u32>,
+    /// The walking raster's pixels that are an attraction's own island (`islands::parts`), ascending, each with its part.
+    pub islands: Vec<(u32, u16)>,
 }
 
 impl Parts {
@@ -966,7 +977,7 @@ impl Parts {
                 l.push(part[c]);
             }
         }
-        let mut pp = Parts { cell: vec![], main, z_off: vec![0], s_part: vec![], s_pop: vec![], s_jobs: vec![], cell_slot: vec![0; city.len()], mixed: vec![] };
+        let mut pp = Parts { cell: vec![], main, z_off: vec![0], s_part: vec![], s_pop: vec![], s_jobs: vec![], cell_slot: vec![0; city.len()], mixed: vec![], islands: vec![] };
         for (i, l) in by_zone.iter_mut().enumerate() {
             l.sort_unstable();
             pp.s_part.extend_from_slice(l);
@@ -1021,7 +1032,10 @@ pub struct NoRailSlots {
 mod gravity;
 mod access;
 mod subzones;
+mod places;
 mod search;
+mod stop_fares;
+pub(crate) use stop_fares::*;
 mod mode;
 mod choice;
 mod assign;
@@ -1031,7 +1045,9 @@ mod fans;
 mod shared;
 pub use gravity::*;
 pub use access::*;
+pub(crate) use access::ring_buckets;
 pub use subzones::*;
+pub use places::*;
 pub use search::*;
 pub use mode::*;
 pub use choice::*;
@@ -1041,5 +1057,9 @@ pub use fare_zones::*;
 pub use fans::*;
 pub use shared::*;
 
+#[cfg(all(test, feature = "track-api"))]
+mod effective_table;
 #[cfg(test)]
 mod tests;
+#[cfg(test)]
+pub(crate) use tests::common_test_net;

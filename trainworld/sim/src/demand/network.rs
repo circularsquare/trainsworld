@@ -2,6 +2,9 @@
 //! per hop, headway per period, seats and crush load per train. Plus a hand-made New York-ish
 //! network for the synthetic city (25 lines, ~400 stations, radial, crosstown and orbital).
 
+#[cfg(not(target_arch = "wasm32"))]
+use super::api::NetIn;
+
 /// Morning peak, midday, evening peak, evening, night: the periods of `shared::PERIOD_HOURS`,
 /// the one definition schedules and demand share.
 pub const PERIODS: usize = crate::shared::PERIOD_HOURS.len();
@@ -24,8 +27,6 @@ pub const BUS_RIDE_WEIGHT: f32 = 1.1;
 /// The least a bus line's expected wait counts, however often it runs (Anita 2026-11-24, T-4224: "waits at least 2
 /// minutes"). A line's headway counts as at least twice this, which is also what its boarding share is worked from.
 pub const BUS_MIN_WAIT_MIN: f32 = 2.0;
-/// A tram section's share of a rail car's riders (T-2926; `track::params` `riders_scale` of the tram kinds).
-pub const TRAM_CARS: f32 = 0.75;
 /// T-4079: a bus stop's walks to change reach this far, m, against `Params::xfer_walk_m` (300) between
 /// stations: at 300 m a dense bus network's stops all joined (notes/T-4079.md).
 pub const BUS_WALK_M: f32 = 150.0;
@@ -33,8 +34,96 @@ pub const BUS_WALK_M: f32 = 150.0;
 /// minutes more than its walk, so a passage there saves one minute.
 pub const CONNECTION_MIN: f32 = 1.0;
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[repr(u8)]
+pub enum LineKind {
+    Train = 0,
+    Tram = 1,
+    Bus = 2,
+    Ferry = 3,
+    Cable = 4,
+}
+
+impl LineKind {
+    pub fn from_code(code: u8) -> Option<Self> {
+        [Self::Train, Self::Tram, Self::Bus, Self::Ferry, Self::Cable].into_iter().find(|&k| k as u8 == code)
+    }
+}
+
+use crate::shared::frame::{Frame, EARTH_R, WORLD_W};
+
+/// Only the market spans latitudes. Local packs already use metres.
+#[derive(Clone, Copy, Default, PartialEq)]
+pub(crate) struct Plane(Option<Frame>);
+
+impl Plane {
+    pub(crate) fn new(anchor: Option<Frame>) -> Self {
+        Self(anchor)
+    }
+
+    fn scale(f: Frame, y: f64) -> f64 {
+        f.scale_at(f.lat0 + (y / EARTH_R).to_degrees()).0
+    }
+
+    fn width(f: Frame) -> f64 {
+        WORLD_W * f.scale_at(0.).0
+    }
+
+    fn short(dx: f64, width: f64) -> f64 {
+        if dx.abs() > width / 2. { dx - width.copysign(dx) } else { dx }
+    }
+
+    pub(crate) fn step(self, (x, y): (f32, f32), (u, v): (f32, f32)) -> (f32, f32) {
+        let dx = match self.0 {
+            None => u - x,
+            Some(f) => (Self::short(u as f64 - x as f64, Self::width(f)) / Self::scale(f, (y as f64 + v as f64) / 2.)) as f32,
+        };
+        (dx, v - y)
+    }
+
+    fn from_platform(self, a: (f32, f32), offset: (f32, f32), b: (f32, f32)) -> (f32, f32) {
+        // Preserve local rounding. In the market the offset is already in ground metres.
+        if self.0.is_none() {
+            self.step((a.0 + offset.0, a.1 + offset.1), b)
+        } else {
+            let (dx, dy) = self.step(a, b);
+            (dx - offset.0, dy - offset.1)
+        }
+    }
+
+    /// A mean straddling 180 must stay with its members.
+    pub(crate) fn add_x(self, sum: &mut f32, count: f32, x: f32) {
+        let mut next = x;
+        if let Some(f) = self.0 {
+            if count > 0. {
+                let near = *sum as f64 / count as f64;
+                next = (near + Self::short(x as f64 - near, Self::width(f))) as f32;
+            }
+        }
+        *sum += next;
+    }
+
+    /// Keep cells local to avoid widening every search for one northern station.
+    pub(crate) fn columns(self, x: f32, y: f32, origin: f32, size: f32) -> impl Iterator<Item = i32> {
+        let col = |x: f32| ((x - origin) / size).floor() as i32;
+        let mut rx = 1;
+        let mut across = None;
+        if let Some(f) = self.0 {
+            rx = Self::scale(f, y as f64).ceil() as i32;
+            let width = Self::width(f);
+            let from_centre = x as f64 + width * f.lon0 / 360.;
+            if from_centre.abs() + rx as f64 * size as f64 >= width / 2. {
+                across = Some(col((x as f64 - width.copysign(from_centre)) as f32));
+            }
+        }
+        let bx = col(x);
+        (bx - rx..=bx + rx).chain(across.into_iter().flat_map(move |b| b - rx..=b + rx))
+    }
+}
+
 #[derive(Clone)]
 pub struct Network {
+    pub(crate) plane: Plane,
     /// Station position, metres from the pack origin.
     pub st_x: Vec<f32>,
     pub st_y: Vec<f32>,
@@ -77,7 +166,7 @@ pub struct Network {
     /// everywhere.
     pub gap_f: Vec<f32>,
     /// T-3978: per route node (as `kernel::build_graph` numbers them), its island platform id (0 where the platform
-    /// has tracks on one edge only); a change between two route nodes with the same non-zero id counts 1 fixed minute
+    /// has tracks on one edge only); a change between two route nodes with the same non-zero id counts 0 fixed minutes
     /// instead of 2 (decision 23). Empty: none.
     pub rn_island: Vec<u32>,
     /// Each station's upgrades, `track::upgrades` bits (T-1281): park and ride cuts a ride's fixed
@@ -101,9 +190,8 @@ pub struct Network {
     /// line's two directions stop at different platforms (one-way track): the platform on the
     /// return run's own track. Empty: every reverse stop at the listed stop's station.
     pub back_stops: Vec<u32>,
-    /// T-3888: per line, whether it is a ferry, whose trips pay no stairs (`Params::train_in_min`).
-    /// Empty: none is.
-    pub line_pier: Vec<bool>,
+    /// Empty when all lines are trains.
+    pub line_kind: Vec<LineKind>,
     /// T-4041: per stop (parallel to `line_stops`), whether it is a tram stop on the street, where a
     /// trip pays no boarding cost (both runs take the listed stop's). Empty: none is.
     pub stop_street: Vec<bool>,
@@ -166,30 +254,18 @@ impl Network {
     pub fn back_stop(&self, k: usize) -> u32 {
         self.back_stops.get(k).copied().unwrap_or(self.line_stops[k])
     }
-    /// Whether line `l` is a bus line (T-1577): its vehicle holds less than a tram section, the smallest rail vehicle
-    /// (every bus size does, T-5565: a Standard bus `BUS_CARS`, an Articulated one half a car), whatever its stops are (a
-    /// short bus between two train stations has no bus-only stop), or it has a bus-only stop.
+    #[inline]
+    pub fn kind(&self, l: usize) -> LineKind {
+        self.line_kind.get(l).copied().unwrap_or(LineKind::Train)
+    }
     #[inline]
     pub fn bus_line(&self, l: usize) -> bool {
-        self.line_crush.get(l).is_some_and(|&c| c > 0.0 && c < TRAM_CARS * super::api::CRUSH_PER_CAR)
-            || self.line_stops[self.line_off[l] as usize..self.line_off[l + 1] as usize].iter().any(|&st| self.bus_only(st as usize))
-    }
-    /// T-3888: whether line `l`'s trips can pay the stairs: a train or a tram, not a bus or a ferry
-    /// (`line_pier`).
-    #[inline]
-    pub fn stairs_line(&self, l: usize) -> bool {
-        !self.line_pier.get(l).copied().unwrap_or(false) && !self.bus_line(l)
+        self.kind(l) == LineKind::Bus
     }
     /// T-4041: whether stop `k` (an index into `line_stops`) is a tram stop on the street (`stop_street`).
     #[inline]
     pub fn street_stop(&self, k: usize) -> bool {
         self.stop_street.get(k).copied().unwrap_or(false)
-    }
-    /// T-3910, T-4041: whether a train or tram trip pays its boarding cost at stop `k`: every stop
-    /// but a tram stop on the street (Anita 11-22: "we can also drop 2+2 boarding cost for street stops").
-    #[inline]
-    pub fn pays_ends(&self, k: usize) -> bool {
-        !self.street_stop(k)
     }
 }
 
@@ -283,6 +359,7 @@ const MERGE_KM: f64 = 0.35;
 
 pub fn synth_network() -> Network {
     let mut net = Network {
+        plane: Plane::default(),
         st_x: vec![],
         st_y: vec![],
         line_name: vec![],
@@ -309,7 +386,7 @@ pub fn synth_network() -> Network {
         st_bus: vec![],
         st_tram: vec![],
         back_stops: vec![],
-        line_pier: vec![],
+        line_kind: vec![],
         stop_street: vec![],
         bus_walks: None,
     };
@@ -366,6 +443,21 @@ pub fn synth_network() -> Network {
 }
 
 impl Network {
+    /// T-4094: a folded bus group's walks use the closest real stops, not the group's centre.
+    pub(crate) fn walk_d2(&self, a: usize, b: usize, offset: (f32, f32)) -> f32 {
+        match self.bus_walks.as_deref().filter(|w| w.merged(a) || w.merged(b)) {
+            Some(w) => w.between(a as u32, b as u32).map_or(f32::INFINITY, |d| d * d),
+            None => {
+                let (dx, dy) = self.plane.from_platform(self.station(a), offset, self.station(b));
+                dx.powi(2) + dy.powi(2)
+            }
+        }
+    }
+
+    pub(crate) fn station(&self, s: usize) -> (f32, f32) {
+        (self.st_x[s], self.st_y[s])
+    }
+
     pub fn n_stations(&self) -> usize {
         self.st_x.len()
     }
@@ -461,202 +553,311 @@ pub fn route_nodes(st_xy: &[f32], line_n: &[u32], stops: &[u32]) -> (Vec<usize>,
     (rn_st, rn_line, hop_km)
 }
 
-/// A loaded save packed for the demand solver (`pack_save_net`): stations as `(lon, lat)`,
-/// lines (rail, tram, and bus; no ferries), bus stop route stretches, and per-line track indices.
-#[cfg(all(feature = "track-api", feature = "demand", not(target_arch = "wasm32")))]
-pub struct PackedSave {
-    pub net: RealNet,
-    pub ll: Vec<f64>,
-    pub catch_n: Vec<u32>,
-    pub catch_ll: Vec<f64>,
-    pub at: Vec<(u32, usize, usize)>,
+/// FNV-1a over 64-bit words: two runs' numbers compared to the bit.
+#[cfg(not(target_arch = "wasm32"))]
+pub fn hash_words(words: impl IntoIterator<Item = u64>) -> u64 {
+    words.into_iter().fold(0xcbf2_9ce4_8422_2325, |h, w| (h ^ w).wrapping_mul(0x100_0000_01b3))
 }
 
-/// Pack every running non-ferry line (rail, tram, and bus) from a loaded `TrackApi` using the same
-/// `TrackApi` methods the game's `clockDemand.ts` (`buildSnapshot`, `busSnapshot`) calls:
-/// `bus_stops`, `bus_catches`, and `bus_size` (`BUS_SIZE_CARS`).
-///
-/// For bus lines, `ls.stops` and `api.bus_stops(id)` share run-0 order and ids (asserted per row);
-/// street stops (`station < 0`) use `bus_stops`'s `(x, y)` while station stops use `node_x/node_y`.
-#[cfg(all(feature = "track-api", feature = "demand", not(target_arch = "wasm32")))]
-pub fn pack_save_net(api: &crate::track::wasm::TrackApi) -> PackedSave {
-    let w = api.world();
-    let frame = w.net.frame();
-    let slot = w.net.period_slot();
-    let (mut ll, mut node_st) = (vec![], std::collections::HashMap::<u32, u32>::new());
-    let (mut line_n, mut stops, mut times, mut tph, mut cars) = (vec![], vec![], vec![], vec![], vec![]);
-    let (mut catch_n, mut catch_ll) = (vec![], vec![]);
-    let mut at: Vec<(u32, usize, usize)> = vec![];
-    for l in 0..w.svc.lines.len() {
-        let ls = &w.svc.lines[l];
-        let id = l as u32;
-        if !ls.running || ls.ferry || !w.net.line_ok(id) || ls.stops.len() < 2 {
-            continue;
+#[cfg(not(target_arch = "wasm32"))]
+mod population {
+    use super::hash_words;
+    use crate::demand::{api::{DemandApi, FareIn}, everyday::EverydayApi, intercity::IntercityApi};
+    use serde::Deserialize;
+    use serde_json::Value;
+    use std::collections::BTreeMap;
+
+    #[derive(Deserialize)]
+    #[serde(rename_all = "camelCase", deny_unknown_fields)]
+    pub(super) struct Zones {
+        pub st: Vec<u32>,
+        pub off: Vec<u32>,
+        pub usd: Vec<f32>,
+        pub dist: Vec<u8>,
+        pub pass_off: Vec<u32>,
+        pub pass: Vec<u32>,
+    }
+
+    /// The inputs of one population, already scaled and rounded by the game's `popFares`.
+    #[derive(Deserialize)]
+    #[serde(rename_all = "camelCase", deny_unknown_fields)]
+    pub struct PopFares {
+        pub(super) weight: f32,
+        pub(super) limit: [f32; 2],
+        pub(super) base: f32,
+        pub(super) per_km: f32,
+        pub(super) mul: Vec<f32>,
+        pub(super) base_mul: Vec<f32>,
+        pub(super) base_at: Vec<f32>,
+        pub(super) curve: Vec<f32>,
+        pub(super) zones: Zones,
+        pub(super) transfer: f32,
+        #[serde(default)]
+        pub(super) per_stop: f32,
+        #[serde(default)]
+        pub(super) stop_at: Vec<f32>,
+        pub(super) factors: Option<BTreeMap<String, f32>>,
+    }
+
+    pub trait SetOn<T> {
+        fn set_on(&self, api: &mut T, km: &[f32]) -> Result<(), String>;
+    }
+
+    impl PopFares {
+        fn input(&self, km: &[f32]) -> FareIn {
+            let z = &self.zones;
+            FareIn {
+                weight: self.weight, limit: self.limit.to_vec(), base: self.base, per_km: self.per_km,
+                km: km.to_vec(), mul: self.mul.clone(), base_mul: self.base_mul.clone(), base_at: self.base_at.clone(),
+                curve: self.curve.clone(), per_stop: self.per_stop, stop_at: self.stop_at.clone(), transfer: Some(self.transfer),
+                st: z.st.clone(), off: z.off.clone(), usd: z.usd.clone(), dist: z.dist.clone(), pass_off: z.pass_off.clone(), pass: z.pass.clone(),
+            }
         }
-        let n = ls.stops.len();
-        at.push((id, stops.len(), n));
-        if ls.is_bus() {
-            let bs = api.bus_stops(id);
-            let rows: Vec<&[f64]> = bs.chunks_exact(8).collect();
-            assert_eq!(rows.len(), n, "bus line {id}: bus_stops len {} != ls.stops len {n}", rows.len());
-            for (&s, c) in ls.stops.iter().zip(&rows) {
-                assert_eq!(c[0] as u32, s, "bus line {id}: bus_stops id {} != ls.stops id {s}", c[0] as u32);
-                let k = *node_st.entry(s).or_insert_with(|| {
-                    // Station stops use the station node's position (not bus_stops's route point), matching clockDemand.ts.
-                    let (x, y) = if c[5] < 0.0 {
-                        (c[1], c[2])
+    }
+
+    macro_rules! setters {
+        ($api:ty $(, $set_factors:ident)?) => {
+            impl SetOn<$api> for PopFares {
+                fn set_on(&self, api: &mut $api, km: &[f32]) -> Result<(), String> {
+                    api.set_fare_inputs(self.input(km))?;
+                    $(let factors = self.factors.as_ref().ok_or("no market fare factors")?;
+                    api.$set_factors(&serde_json::to_string(factors).unwrap())?;)?
+                    Ok(())
+                }
+            }
+
+            impl SetOn<$api> for Option<&PopFares> {
+                fn set_on(&self, api: &mut $api, km: &[f32]) -> Result<(), String> {
+                    match self {
+                        Some(fares) => fares.set_on(api, km),
+                        None => api.set_fare_inputs(FareIn::linear(1.5, 0.1, km)),
+                    }
+                }
+            }
+        };
+    }
+    setters!(DemandApi);
+    setters!(EverydayApi);
+    setters!(IntercityApi, set_fare_factors);
+
+    pub(super) fn read(value: Value, inputs: &mut Vec<(String, usize, u64)>) -> Result<BTreeMap<String, PopFares>, String> {
+        let rows: BTreeMap<String, Value> = serde_json::from_value(value).map_err(|e| format!("fares: {e}"))?;
+        let mut fields = BTreeMap::new();
+        let mut fares = BTreeMap::new();
+        for (id, row) in rows {
+            // Include the population and list boundaries so moving a price to another city changes the hash.
+            let mut record = |name: String, v: &Value| {
+                let (count, hashes) = fields.entry(name).or_insert((0, Vec::new()));
+                *count += match v {
+                    Value::Array(a) => a.len(),
+                    Value::Object(m) => m.len(),
+                    _ => 1,
+                };
+                hashes.push(hash_words(serde_json::to_vec(&(&id, v)).unwrap().into_iter().map(u64::from)));
+            };
+            if let Some(obj) = row.as_object() {
+                for (key, v) in obj {
+                    if let ("zones", Some(lists)) = (key.as_str(), v.as_object()) {
+                        for (list, a) in lists { record(format!("zones.{list}"), a); }
                     } else {
-                        (w.net.node_x[s as usize], w.net.node_y[s as usize])
-                    };
-                    let (lon, lat) = frame.to_lonlat(x, y);
-                    ll.extend([lon, lat]);
-                    (ll.len() / 2 - 1) as u32
-                });
-                stops.push(k);
-            }
-            let bc = api.bus_catches(id);
-            let (mut off, mut cn) = (0usize, 0usize);
-            while off < bc.len() {
-                let m = bc[off] as usize;
-                catch_n.push(m as u32);
-                for pt in bc[off + 1..off + 1 + 2 * m].chunks_exact(2) {
-                    let (lon, lat) = frame.to_lonlat(pt[0], pt[1]);
-                    catch_ll.extend([lon, lat]);
-                }
-                off += 1 + 2 * m;
-                cn += 1;
-            }
-            assert_eq!(cn, n, "bus line {id}: bus_catches count {cn} != stops len {n}");
-            cars.push(BUS_SIZE_CARS[api.bus_size(id) as usize]);
-        } else {
-            for &s in &ls.stops {
-                let k = *node_st.entry(s).or_insert_with(|| {
-                    let (lon, lat) = frame.to_lonlat(w.net.node_x[s as usize], w.net.node_y[s as usize]);
-                    ll.extend([lon, lat]);
-                    (ll.len() / 2 - 1) as u32
-                });
-                stops.push(k);
-            }
-            catch_n.extend(std::iter::repeat(0u32).take(n));
-            cars.push(w.net.line_data(id).unwrap().cars as f32);
-        }
-        let mut t = vec![0f32; 10 * n];
-        for run in 0..2 {
-            for q in 0..PERIODS {
-                let p = &ls.runs[run].prof[slot[q]];
-                for j in 0..n.min(p.arr.len()).saturating_sub(1) {
-                    let dwell = if j == 0 { 0.0 } else { p.dep[j] - p.arr[j] };
-                    let k = if run == 0 { j } else { n - 1 - j };
-                    t[(run * PERIODS + q) * n + k] = (p.arr[j + 1] - p.dep[j] + dwell) as f32;
+                        record(key.clone(), v);
+                    }
                 }
             }
+            let f = serde_json::from_value(row).map_err(|e| format!("fares for {id}: {e}"))?;
+            fares.insert(id, f);
         }
-        times.extend(t);
-        tph.extend(w.svc.demand_tph(&w.net, l));
-        line_n.push(n as u32);
-    }
-    if catch_ll.is_empty() {
-        catch_n.clear();
-    } else {
-        assert_eq!(catch_n.len(), stops.len());
-    }
-    PackedSave {
-        net: RealNet { st_xy: vec![], line_n, stops, times, tph, cars },
-        ll,
-        catch_n,
-        catch_ll,
-        at,
+        inputs.extend(fields.into_iter().map(|(key, (count, hashes))| (key, count, hash_words(hashes))));
+        Ok(fares)
     }
 }
 
-#[cfg(all(test, feature = "track-api", feature = "demand", not(target_arch = "wasm32")))]
-mod pack_save_tests {
-    use super::*;
-    use crate::track::wasm::test_util::tool_station;
-    use crate::track::wasm::TrackApi;
+#[cfg(not(target_arch = "wasm32"))]
+pub use population::{PopFares, SetOn};
 
-    /// Checks docs/demand-kernel.md "Access and station-to-station times" (bus corridors and street
-    /// stops) and "Loading and crowding" (bus car sizes).
+/// A save's network as the game packs it for demand: the file `checks/figure-net.mjs` writes with the app's own code.
+#[cfg(not(target_arch = "wasm32"))]
+#[derive(Default)]
+pub struct GameNet {
+    /// The cities to solve, by default the save's open cities without its inactive ones.
+    pub zones: Vec<String>,
+    /// Each packed line's id in the game, a way back packed on its own as `<id>:back`.
+    pub lines: Vec<String>,
+    /// Stations, and the points of the bus stretches, as longitude and latitude.
+    pub ll: Vec<f64>,
+    pub bus_ll: Vec<f64>,
+    pub line_n: Vec<u32>,
+    pub stops: Vec<u32>,
+    pub times: Vec<f32>,
+    pub tph: Vec<f32>,
+    pub cars: Vec<f32>,
+    pub hop_km: Vec<f32>,
+    /// Everything else `set_network` takes, but `bus_pts`, which are in each population's own units (`net_in`).
+    pub extra: NetIn,
+    /// Only a real track network without a save has no fare records.
+    pub fares: Option<std::collections::BTreeMap<String, PopFares>>,
+    /// Each input's name, its entries (0: not in this save) and their hash.
+    pub inputs: Vec<(String, usize, u64)>,
+    /// The inputs the file holds that no field here takes.
+    pub unused: Vec<&'static str>,
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+impl GameNet {
+    const UNUSED: [&'static str; 1] = ["borders"];
+
+    /// Takes every key out by name, so an input the app gains is an error here until it is passed on.
+    pub fn from_json(mut j: serde_json::Value) -> Result<GameNet, String> {
+        use serde_json::Value;
+        let names = |v: &Value| v.as_array().into_iter().flatten().filter_map(|x| x.as_str().map(String::from)).collect();
+        let (zones, lines): (Vec<String>, Vec<String>) = (names(&j["zones"]), names(&j["lines"]));
+        let raw_fares = j["fares"].take();
+        let net = j["net"].as_object_mut().ok_or("no `net` in the network file")?;
+        let mut inputs = vec![];
+        let mut take = |key: &'static str| -> Result<Vec<f64>, String> {
+            let v = match net.remove(key) {
+                None => vec![],
+                Some(Value::Array(a)) => a.iter().map(|x| x.as_f64().ok_or_else(|| format!("{key}: {x} is not a number"))).collect::<Result<Vec<f64>, String>>()?,
+                Some(_) => return Err(format!("{key} is not a list")),
+            };
+            inputs.push((key.to_owned(), v.len(), hash_words(v.iter().map(|x| x.to_bits()))));
+            Ok(v)
+        };
+        let f32s = |v: Vec<f64>| v.into_iter().map(|x| x as f32).collect::<Vec<f32>>();
+        let u32s = |v: Vec<f64>| v.into_iter().map(|x| x as u32).collect::<Vec<u32>>();
+        let u8s = |v: Vec<f64>| v.into_iter().map(|x| x as u8).collect::<Vec<u8>>();
+        let mut out = GameNet {
+            zones,
+            lines,
+            ll: take("stLL")?,
+            bus_ll: take("catchLL")?,
+            line_n: u32s(take("lineN")?),
+            stops: u32s(take("stops")?),
+            times: f32s(take("times")?),
+            tph: f32s(take("tph")?),
+            cars: f32s(take("cars")?),
+            hop_km: f32s(take("hopKm")?),
+            // (every field named: one `NetIn` gains fails to compile here)
+            extra: NetIn {
+                complex: u32s(take("complex")?),
+                ups: u8s(take("ups")?),
+                passages: u32s(take("passages")?),
+                apart: u32s(take("apart")?),
+                bus_n: u32s(take("catchN")?),
+                bus_pts: vec![],
+                kind: u8s(take("kind")?),
+                street: u8s(take("streetStops")?),
+                back: u32s(take("back")?),
+                on: u32s(take("on")?),
+                span: f32s(take("span")?),
+                gaps: f32s(take("gaps")?),
+                islands: u32s(take("islands")?),
+            },
+            fares: Some(population::read(raw_fares, &mut inputs)?),
+            inputs: vec![],
+            unused: vec![],
+        };
+        out.inputs = inputs;
+        out.unused = Self::UNUSED.into_iter().filter(|k| net.remove(*k).is_some()).collect();
+        if !net.is_empty() {
+            let left: Vec<&str> = net.keys().map(String::as_str).collect();
+            return Err(format!("the game packs inputs the figure comparison doesn't know: {} (add them to GameNet)", left.join(", ")));
+        }
+        out.require_fares(&out.zones)?;
+        Ok(out)
+    }
+
+    pub fn require_fares(&self, zones: &[String]) -> Result<(), String> {
+        if let Some(fares) = &self.fares {
+            for id in zones.iter().map(String::as_str).chain(["market"]) {
+                if !fares.contains_key(id) { return Err(format!("no fares for {id}")); }
+            }
+        }
+        Ok(())
+    }
+
+    /// A missing city on a save is an error, never a request for the flat fare of a real track run.
+    pub fn fares_for(&self, id: &str) -> Option<&PopFares> {
+        self.fares.as_ref().map(|rows| &rows[id])
+    }
+
+    /// What `set_network` takes beside the stations, lines and trains, with the bus stretches' points as `bus_pts`.
+    pub fn net_in(&self, bus_pts: Vec<f64>) -> NetIn {
+        NetIn { bus_pts, ..self.extra.clone() }
+    }
+}
+
+#[cfg(all(test, not(target_arch = "wasm32")))]
+mod game_net_tests {
+    use super::GameNet;
+    use serde_json::json;
+
+    /// Every network and fare input the game packs reaches its field, and one it gains is refused by name
+    /// (docs/demand-runtime.md "Station search" and docs/demand-runtime.md "Loading and crowding").
     #[test]
-    fn pack_save_net_includes_buses() {
-        let mut a = TrackApi::new(-73.985, 40.758, true);
-        a.set_cash(1e6);
-        let step = 5000.0;
-        let mut ns = vec![];
-        for i in 0..2 {
-            let from = if i == 0 { [0.0, 0.0, 0.0, 0.0, -1.0] } else { [1.0, ns[i] as f64, 0.0, 0.0, 0.0] };
-            let ends: Vec<f64> = from.iter().chain([0.0, 0.0, (i + 1) as f64 * step, 0.0, -1.0].iter()).copied().collect();
-            assert_eq!(a.add_route(&ends, &[], 2, false), 0, "{}", a.issue_text());
-            if i == 0 {
-                ns.push(a.nodes_info()[0] as u32);
-            }
-            ns.push(a.route_end());
-        }
-        let st: Vec<u32> = ns.iter().enumerate().map(|(i, &s)| tool_station(&mut a, s, 120, &format!("S{i}"))).collect();
-        let rail = a.new_line_id();
-        assert_eq!(a.set_line_with_trains(rail, &st, 6, 4, 2, 30.0, 180.0, 0, 0xd7263d, "Rail".into()), 0, "{}", a.issue_text());
-        let b0 = a.new_line_id();
-        assert_eq!(a.set_bus_line(b0, &[5000.0, 6100.0, 1.0, 5000.0, 100.0, 1.0], 480, 600, 1200, 30.0, 120.0, 0x2d7dd2, "B1".into()), 0, "{}", a.issue_text());
-        let b1 = a.new_line_id();
-        assert_eq!(a.set_bus_line(b1, &[10000.0, 6100.0, 1.0, 10000.0, 100.0, 1.0], 480, 600, 1200, 30.0, 120.0, 0x2d7dd2, "B2".into()), 0, "{}", a.issue_text());
-        assert_eq!(a.set_bus_size(b1, 1), 0, "{}", a.issue_text());
-        assert_eq!(a.construct_all(), 0, "{}", a.issue_text());
+    fn every_input_is_taken_or_refused() {
+        let fare = json!({
+            "weight": 21, "limit": [22, 23], "base": 24, "perKm": 25, "mul": [26], "baseMul": [27],
+            "baseAt": [28], "curve": [29, 30], "transfer": 31,
+            "zones": {"st": [32], "off": [33], "usd": [34], "dist": [35], "passOff": [36], "pass": [37]}
+        });
+        let mut market = fare.clone();
+        market["factors"] = json!({"US": 38});
+        let file = json!({ "zones": ["nyc"], "lines": ["7", "7:back"], "fares": {"nyc": fare, "market": market}, "net": {
+            "stLL": [-73.98, 40.75], "catchLL": [-73.97, 40.76], "lineN": [2], "stops": [3], "times": [4.5], "tph": [5.5],
+            "cars": [6.5], "hopKm": [7.5], "complex": [8], "ups": [9], "passages": [10, 11], "apart": [12, 13], "catchN": [14],
+            "kind": [15], "streetStops": [17], "back": [18], "on": [19, 4294967295u32], "span": [-1.0, 0.25],
+            "gaps": [1.25], "islands": [20],
+            "borders": "{}",
+        } });
+        let g = GameNet::from_json(file.clone()).unwrap();
+        assert_eq!((g.zones, g.lines), (vec!["nyc".to_string()], vec!["7".to_string(), "7:back".to_string()]));
+        assert_eq!((g.ll, g.bus_ll), (vec![-73.98, 40.75], vec![-73.97, 40.76]));
+        assert_eq!((g.line_n, g.stops), (vec![2], vec![3]));
+        assert_eq!((g.times, g.tph, g.cars, g.hop_km), (vec![4.5], vec![5.5], vec![6.5], vec![7.5]));
+        let e = g.extra;
+        assert_eq!((e.complex, e.ups, e.passages, e.apart), (vec![8], vec![9], vec![10, 11], vec![12, 13]));
+        assert_eq!((e.bus_n, e.kind, e.street), (vec![14], vec![15], vec![17]));
+        assert_eq!((e.back, e.on, e.islands), (vec![18], vec![19, u32::MAX], vec![20]));
+        assert_eq!((e.span, e.gaps), (vec![-1.0, 0.25], vec![1.25]));
+        let fares = g.fares.unwrap();
+        let f = &fares["nyc"];
+        assert_eq!((f.weight, f.limit, f.base, f.per_km), (21., [22., 23.], 24., 25.));
+        assert_eq!((&f.mul, &f.base_mul, &f.base_at), (&vec![26.], &vec![27.], &vec![28.]));
+        assert_eq!(f.curve, [29., 30.]);
+        assert_eq!(f.transfer, 31.);
+        assert_eq!(f.per_stop, 0.);
+        let z = &f.zones;
+        assert_eq!(z.st, [32]);
+        assert_eq!(z.off, [33]);
+        assert_eq!(z.usd, [34.]);
+        assert_eq!(z.dist, [35]);
+        assert_eq!(z.pass_off, [36]);
+        assert_eq!(z.pass, [37]);
+        assert_eq!(fares["market"].factors.as_ref().unwrap()["US"], 38.);
+        assert_eq!(g.inputs.len(), 20 + 16);
+        let mut priced = file.clone();
+        priced["fares"]["market"]["perStop"] = json!(-0.25);
+        priced["fares"]["market"]["stopAt"] = json!([1., 2.]);
+        let fares = GameNet::from_json(priced).unwrap().fares.unwrap();
+        assert_eq!(fares["market"].per_stop, -0.25);
+        assert_eq!(fares["market"].stop_at, [1., 2.]);
+        assert_eq!(g.unused, ["borders"]);
 
-        let packed = pack_save_net(&a);
-        let w = a.world();
-        let frame = w.net.frame();
-        let rail_cars = w.net.line_data(rail).unwrap().cars as f32;
-        assert_eq!(packed.net.line_n.len(), 3);
-        assert_eq!(packed.net.cars, vec![rail_cars, BUS_CARS, 0.5]);
-        assert_eq!(packed.catch_n.len(), packed.net.stops.len());
+        let mut changed = file.clone();
+        changed["fares"]["nyc"]["zones"]["usd"] = json!([39]);
+        let other = GameNet::from_json(changed).unwrap();
+        let diff: Vec<_> = g.inputs.iter().zip(&other.inputs).filter(|(a, b)| a != b).map(|(a, _)| a.0.as_str()).collect();
+        assert_eq!(diff, ["zones.usd"]);
+        let mut unknown = file.clone();
+        unknown["fares"]["nyc"]["weekend"] = json!(40);
+        assert!(GameNet::from_json(unknown).err().unwrap().contains("weekend"));
+        let mut missing = file.clone();
+        missing["zones"] = json!(["tyo"]);
+        assert!(GameNet::from_json(missing).err().unwrap().contains("tyo"));
 
-        // Rail line stops have zero catches.
-        let (_, rail_off, rail_n) = packed.at[0];
-        assert!(packed.catch_n[rail_off..rail_off + rail_n].iter().all(|&c| c == 0));
-
-        // Walk catch_ll alongside bus lines b0 and b1.
-        let mut catch_pt_off = 0usize;
-        for (line_idx, bus_id) in [(1usize, b0), (2usize, b1)] {
-            let (id, stop_off, n) = packed.at[line_idx];
-            assert_eq!(id, bus_id);
-            let bs = a.bus_stops(bus_id);
-            let rows: Vec<&[f64]> = bs.chunks_exact(8).collect();
-            assert_eq!(rows.len(), n);
-            let mut saw_station = false;
-            let mut saw_street = false;
-            for (j, c) in rows.iter().enumerate() {
-                let st_idx = packed.net.stops[stop_off + j] as usize;
-                let (lon, lat) = (packed.ll[2 * st_idx], packed.ll[2 * st_idx + 1]);
-                let cn = packed.catch_n[stop_off + j];
-                if c[5] >= 0.0 {
-                    saw_station = true;
-                    let node = c[5] as usize;
-                    let (ex, ey) = frame.to_lonlat(w.net.node_x[node], w.net.node_y[node]);
-                    assert!((lon - ex).abs() < 1e-9 && (lat - ey).abs() < 1e-9, "station stop position mismatch");
-                    assert_eq!(cn, 0);
-                } else {
-                    saw_street = true;
-                    let (ex, ey) = frame.to_lonlat(c[1], c[2]);
-                    assert!((lon - ex).abs() < 1e-9 && (lat - ey).abs() < 1e-9, "street stop position mismatch");
-                    assert!(cn > 0);
-                }
-            }
-            assert!(saw_station && saw_street);
-            let bc = a.bus_catches(bus_id);
-            let mut off = 0usize;
-            for j in 0..n {
-                let m = bc[off] as usize;
-                assert_eq!(packed.catch_n[stop_off + j] as usize, m);
-                for (p, pt) in bc[off + 1..off + 1 + 2 * m].chunks_exact(2).enumerate() {
-                    let (ex, ey) = frame.to_lonlat(pt[0], pt[1]);
-                    let k = 2 * (catch_pt_off + p);
-                    assert!((packed.catch_ll[k] - ex).abs() < 1e-9 && (packed.catch_ll[k + 1] - ey).abs() < 1e-9);
-                }
-                catch_pt_off += m;
-                off += 1 + 2 * m;
-            }
-        }
-        assert_eq!(2 * catch_pt_off, packed.catch_ll.len());
+        let mut more = file;
+        more["net"]["stairs"] = json!([1]);
+        assert!(GameNet::from_json(more).err().unwrap().contains("doesn't know: stairs"));
     }
 }
-

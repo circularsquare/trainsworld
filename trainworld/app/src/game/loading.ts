@@ -18,7 +18,7 @@ import { clock } from "./clock";
 import { cityById, type CityId } from "./cities";
 import { webgl2State } from "../map/webgl2";
 import { cardLine, keepLossLine } from "../map/graphicsInfo";
-import { stopped } from "./lighter";
+import { lighter, stepWords, stopped } from "./lighter";
 import { marketOff } from "./ui";
 import { coresByRule, poolSize } from "../workers/demandClientCores";
 import { slotOpenElsewhere } from "../workers/saveFile";
@@ -108,9 +108,12 @@ const failure = signal<{ shown: string; report: string } | null>(null);
 export const loadFailure = computed(() => failure.value?.shown ?? null);
 /** T-7172: English failure line for crash counts (same write as `loadFailure`, never translated). */
 export const loadFailureReport = computed(() => failure.value?.report ?? null);
-/** T-484, T-492: zones whose pack could not be downloaded or opened, with why and whether it is tried
- * again. Demand carries on without them (workers/demandClient.ts); a zone leaves once its pack opens. */
-export const zoneFailures = signal<ReadonlyMap<CityId, string>>(new Map());
+/** `retry`: it is tried again (a pack that would not open twice is not). `trying`: a try is under way. The reason goes
+ * to the console and `DemandClientPacks.failWhy`, never to the player. */
+export interface ZoneFailure { retry: boolean; trying: boolean }
+/** T-484, T-492: zones whose pack could not be downloaded or opened. Demand carries on without them
+ * (workers/demandClient.ts); a zone leaves once its pack opens. */
+export const zoneFailures = signal<ReadonlyMap<CityId, ZoneFailure>>(new Map());
 
 /** True while a loaded game's clock waits for its demand (T-180), whether the card is up or closed (T-4346). */
 export function loadingHeld(): boolean {
@@ -120,7 +123,7 @@ export function loadingHeld(): boolean {
 /** True while the loading card is up in the middle of the map (T-180, T-4346). The card stands in only for the load's own
  * news (its stage, bar and time left); everything else is said with it up too. */
 export function loadingCardShown(): boolean {
-  return loadingHeld() && !cardDismissed.value && !quietLoad.value;
+  return gameLoadSeq.value > 0 && loadingHeld() && !cardDismissed.value && !quietLoad.value;
 }
 
 /** T-1051: the game in hand has been loaded and its first demand is in (the moment the clock is let go,
@@ -143,20 +146,15 @@ export const quietLoad = signal(false);
 effect(() => { if (gameReady.value || demandIdle.value) quietLoad.value = false; });
 /** T-1051: the map shows only the basemap: behind the start menu, and while a game opens, so its shade, circles and cities
  * arrive in one step. Not while demand has nothing to load (demandIdle). */
-export const mapBlank = computed(() => choosing.value || (!gameReady.value && !demandIdle.value && !viewFigures.value && !quietLoad.value));
+export const mapBlank = computed(() => choosing.value || (!gameReady.value && !demandIdle.value && !stateIn.value && !quietLoad.value));
 /** T-1533: the map shows the game being loaded, behind the card while the clock waits for the final. */
-const viewFigures = signal(false);
-/** counts the loads, so the demand client tells figures of this load from the last game's */
+const stateIn = signal(false);
+/** counts the loads (demand's focus pool and kept downloads are one load's) */
 export const gameLoadSeq = signal(0);
-/** the zone in view's first figures of this load are in (a cached result, a rough solve's, an estimate) */
-export function viewFiguresIn() {
-  viewFigures.value = true;
-}
-/** T-7914: a whole state of the opened game is on the page (workers/clockClient.ts). The first game opened in this tab shows from
- * then, its figures still to come: a save still loading is a game in use. A later one waits for its figures, since what the
- * page still holds until then is the last game's. */
+/** T-7914: a whole state of the opened game is on the page (workers/clockClient.ts): the map shows it from then, its figures
+ * still to come. A save still loading is a game in use. */
 export function gameStateIn() {
-  if (gameLoadSeq.peek() <= 1) viewFigures.value = true;
+  stateIn.value = true;
 }
 
 /** The clock waits for the next game's demand: set at startup and by every whole-game load. */
@@ -182,7 +180,7 @@ export function startGameWait(key: string, choice?: { slot?: string; newGame?: b
   converting = null;
   cardDismissed.value = false;
   gameReady.value = false;
-  viewFigures.value = false;
+  stateIn.value = false;
   gameLoadSeq.value++;
   markAlive(); // the quiet counts from the pick
 }
@@ -194,7 +192,7 @@ export function holdForGameLoad(key?: string, quiet = false) {
   cardDismissed.value = false;
   gameReady.value = false;
   quietLoad.value = quiet;
-  if (!holdArmed) { viewFigures.value = false; gameLoadSeq.value++; }
+  if (!holdArmed) { stateIn.value = false; gameLoadSeq.value++; }
   wait = holdArmed ? { ...wait, key: key ?? wait.key } : { seq: wait.seq + 1, since: performance.now(), key: key ?? "last" };
   holdArmed = true;
   clock?.setHeld(true);
@@ -236,6 +234,8 @@ export function loadComplete() {
  * its save's step, game/lighter.ts): no demand pool starts, and the load is over once the network is in. Calculating trips
  * reloads the page into the game with the pool (workers/clockClient.ts `calculateTrips`). Set once, as the game starts. */
 export const tripsOff = signal(false);
+/** No new trip figures can arrive, even if the player continues after a failed start. */
+export const noTrips = computed(() => tripsOff.value || loadFailure.value !== null);
 export function startWithoutTrips() {
   tripsOff.value = true;
   noteLoadWorkers(0);
@@ -264,17 +264,24 @@ let graphicsTimer = 0;
  * by a kept result, a load given up on and a game opened without trips. */
 let figuresIn = false;
 export function finalFiguresIn() { figuresIn = true; }
-const calculatingFirst = () => !figuresIn && !tripsOff.peek() && !loadFailure.peek() && !demandIdle.peek();
+const calculatingFirst = () => !figuresIn && !noTrips.peek() && !demandIdle.peek();
 /** T-7628: where the player was when the graphics went: a pick made while the page waits for them to come back does not
  * move it. "calculating": in a game whose first final figures are not in; "recalculating": they are, and trips were being
  * calculated again. */
 export type GraphicsPlace = "start" | "menu" | "calculating" | "recalculating" | "game";
 let lossPlace: GraphicsPlace = "start";
 export const graphicsLossPlace = () => lossPlace;
+let lossBig = false;
+export const graphicsLossBig = () => lossBig;
 /** T-7649: what the page was running when its graphics went (main.ts): no slot, name, place or id in it; and whether
  * trips are being calculated (handed in, since game/demand.ts reads this module) */
 let lossState: () => string = () => "", solving: () => boolean = () => false;
-export function onGraphicsLoss(state: () => string, calculating: () => boolean) { lossState = state; solving = calculating; }
+let bigDraw = () => false;
+export function onGraphicsLoss(state: () => string, calculating: () => boolean, big = () => false) {
+  lossState = state;
+  solving = calculating;
+  bigDraw = big;
+}
 let loss: { at: number; when: string; state: string } | null = null;
 /** Kept at once, since the page that lost them may never send a report, or run on until the notice. A hidden page loses its
  * canvases as a matter of course, which says nothing. */
@@ -292,7 +299,10 @@ function noteLoss() {
 /** T-2794: tell the player, and pause, when `canvas`'s context is lost and does not come back. */
 export function watchGraphics(canvas: HTMLCanvasElement) {
   canvas.addEventListener("webglcontextlost", () => {
-    if (!lostCanvases.size) lossPlace = choosing.peek() ? "menu" : !gameLoadSeq.peek() ? "start" : calculatingFirst() ? "calculating" : solving() ? "recalculating" : "game";
+    if (!lostCanvases.size) {
+      lossPlace = choosing.peek() ? "menu" : !gameLoadSeq.peek() ? "start" : calculatingFirst() ? "calculating" : solving() ? "recalculating" : "game";
+      lossBig = bigDraw();
+    }
     lostCanvases.add(canvas);
     armGraphicsTimer();
     noteLoss();
@@ -319,7 +329,10 @@ export const failureScreenUp = computed(() => startup.value === "failed" || grap
 let graphicsGoneSave: () => void = () => {};
 export function onGraphicsGone(save: () => void) { graphicsGoneSave = save; }
 export function loadGraphicsGone(reason: string) {
-  if (!graphicsGone.peek()) lossPlace = "start";
+  if (!graphicsGone.peek()) {
+    lossPlace = "start";
+    lossBig = false;
+  }
   graphicsGone.value = true;
   gameFailed.value = true;
   loadFailed(`WebGL2 context refused${reason ? ` (${reason})` : ""}`); // i18n-ignore: console and the failure's reason only
@@ -371,7 +384,7 @@ const LOAD_FLAG = "tw-load-started";
  * T-3933: also what a retry needs, kept out of the report: the most solving workers the load ran (`workers`; a worker
  * that ran out of memory may have cut them before the tab died) and the slot the game is in once the page knows it
  * (`slot`). T-7121: `playing` once the game is ready, so a tab death mid-play reopens it too. */
-interface LoadMark { kind: string; zones?: string; city?: string; stations?: number; lines?: number; step: string; ms: number; workers?: number; slot?: string; playing?: true; hidden?: true }
+interface LoadMark { kind: string; zones?: string; city?: string; stations?: number; lines?: number; step: string; ms: number; workers?: number; slot?: string; playing?: true; hidden?: true; light: number }
 let mark: (LoadMark & { t0: number }) | null = null;
 function writeMark() {
   try {
@@ -383,7 +396,7 @@ function writeMark() {
 function setLoadFlag(on: boolean, kind = "unknown") {
   if (on) {
     const hidden = typeof document !== "undefined" && document.visibilityState === "hidden";
-    mark = { kind, step: "picked", ms: 0, t0: Date.now(), ...(hidden ? { hidden: true as const } : {}) };
+    mark = { kind, step: "picked", ms: 0, t0: Date.now(), light: lighter().step, ...(hidden ? { hidden: true as const } : {}) };
   } else mark = null;
   writeMark();
 }
@@ -443,8 +456,14 @@ export function noteClockStep(step: string) {
 export const clockStepNow = () => (clockStep ? `${clockStep.step}, ${Math.round((performance.now() - clockStep.at) / 1000)} s ago` : ""); // i18n-ignore
 /** T-3933: what a retry of the died load needs (null when none died, or an old flag); `hidden`: the tab was closed in the background, or it
  * is another tab's still open */
-let died: { workers?: number; slot?: string; hidden?: boolean } | null = null;
+let died: { workers?: number; slot?: string; hidden?: boolean; light?: number; playing?: boolean } | null = null;
 export const diedLoad = () => died;
+/** T-8658: the crash count's words for the game that stopped (game/crashCount.ts): counts only. */
+export const stoppedWhen = (step: number | undefined, playing: boolean) => `(${stepWords(step ?? "?")}, ${playing ? "playing" : "loading"})`;
+/** The died game's row; an older flag says neither step nor when. */
+export const diedLine = (outcome: string) => `page died last time, ${outcome}${died ? ` ${stoppedWhen(died.light, !!died.playing)}` : ""}`; // i18n-ignore: the report
+/** The row of a game opening again by itself, one step lighter. */
+export const lighterReopening = signal("");
 /** Whether the last load or game in this tab never ended; the flag is cleared. */
 export async function lastLoadDied(): Promise<boolean> {
   try {
@@ -477,6 +496,8 @@ export async function lastLoadDied(): Promise<boolean> {
         died = {
           workers: Number.isInteger(m.workers) && m.workers! >= 0 ? m.workers : undefined,
           slot,
+          light: Number.isInteger(m.light) ? m.light : undefined,
+          playing: !!m.playing,
         };
         if (died.slot) setDiedSlot(died.slot);
       }
@@ -522,7 +543,7 @@ if (typeof document !== "undefined") {
 effect(() => {
   if (!(gameReady.value || demandIdle.value)) return;
   // T-3940: the slot that died loaded whole this time
-  if (mark?.slot && mark.slot === diedSlot() && !loadFailure.peek() && !tripsOff.peek()) setDiedSlot(null);
+  if (mark?.slot && mark.slot === diedSlot() && !noTrips.peek()) setDiedSlot(null);
   markPlaying();
 });
 
@@ -531,7 +552,8 @@ effect(() => {
 export function loadFailed(why: string, retried = false, updated = false, report?: string) {
   // (the track model running out is no stop: nothing a step lowers makes it smaller)
   const memory = isMemoryFailure(why) && !gameFailed.peek();
-  if (!retried && mark && !mark.playing && onLoadFail?.(why, memory, report)) { console.warn("load failed, opening it again:", why); return; } // i18n-ignore
+  // asked with no load in hand too: a page already leaving to open again takes what still arrives
+  if (!retried && onLoadFail?.(why, memory && !!mark && !mark.playing, report)) { console.warn("load failed, opening it again:", why); return; } // i18n-ignore
   console.error("load failed:", why); // i18n-ignore
   if (memory) gameStopped();
   failure.value = { shown: why, report: report ?? why };
@@ -566,16 +588,11 @@ export const lastAlive = () => aliveAt;
 let stepAt = performance.now();
 export const markStep = () => { stepAt = performance.now(); };
 export const lastStep = () => stepAt;
-/** (`?stallMs=N` sets it, for checks) */
-export const STALL_MS = Number(typeof location === "undefined" ? 0 : new URLSearchParams(location.search).get("stallMs")) || 90_000;
+export const STALL_MS = 90_000;
 /** T-2524: what each zone of `zoneLoads` is waiting on (the stage, game/loadBar.ts `STAGE_TEXT`) and the time
  * still expected, ms, as of `at` (performance.now()); null while there is no estimate */
 export interface ZoneStep { step: string; leftMs: number | null; at: number }
 export const zoneSteps = signal<ReadonlyMap<CityId, ZoneStep>>(new Map());
-/** T-2524: the running whole solve's time still expected (a load's, or the same network solved again after
- * a cached result), as of `at`; null when no such solve runs or there is no estimate. T-6202: `measured` when its
- * passes measure it (game/loadBarCore.ts `passesLeft`), not the model's guess. */
-export const solveLeft = signal<{ version: number; leftMs: number; at: number; measured: boolean } | null>(null);
 /** The quiet since the last step, ms, once it is STALL_MS or more; else 0. */
 export const stalledMs = (now = performance.now()) => (now - stepAt >= STALL_MS ? now - stepAt : 0);
 /** how long nothing has moved, for a player */
@@ -625,6 +642,18 @@ export function loadCannotFinish(why: string, game = false, report?: string) {
   if (loadFailure.peek()) return;
   if (stopDemand) stopDemand(why, report);
   else loadFailed(why, false, false, report);
+}
+
+/** Whether a window `error` event is from the game's own scripts, all under the page's folder: its file is one, or its
+ * stack names one (Safari can leave an event without its file and still write the address in the stack). An in-app
+ * browser's or an extension's script names no file, one elsewhere, or the page itself, where the game has no script. */
+export function ownError(e: { filename?: unknown; error?: unknown }, page = location.href): boolean {
+  const home = new URL("./", page).href, bare = (url: string) => url.split(/[?#]/)[0];
+  const stack = (e.error as { stack?: unknown } | null | undefined)?.stack;
+  // an address followed by :line:column
+  const files: string[] = typeof stack === "string" ? stack.match(/https?:\/\/[^\s()]+(?=:\d+:\d+)/g) ?? [] : [];
+  if (typeof e.filename === "string") files.push(e.filename);
+  return files.some((file) => file.startsWith(home) && bare(file) !== bare(page));
 }
 
 /** T-3307: this browser has no WebGL2, so the map cannot start. The failure screen says what to do and has no

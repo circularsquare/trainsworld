@@ -7,14 +7,16 @@
 import { signal } from "@preact/signals";
 import { useEffect, useMemo, useRef, useState } from "preact/hooks";
 import type { City } from "../../game/cities";
-import { demandAskTurn, demandView, intercityDemand, rowsOf } from "../../game/demand";
+import { placeCorridors } from "../../game/corridorFigures";
+import { demandAskTurn, demandView } from "../../game/demand";
 import { count } from "../../game/format";
-import { t, tNumber, type MessageKey } from "../../i18n";
+import { language, t, tNumber, type MessageKey } from "../../i18n";
 import { purposeColour, purposeName, type PurposeKey } from "../../game/purposes";
 import { axisSpan, bandAt, binSums, LAYERS, layerCurves, lengthLayers, purposeLayers, type Layer, type LengthLayers } from "../../game/tripLengths";
 import { shownDay } from "../../game/ui";
 import { farTrips, lengthsOf, wantLengths } from "../../game/zoneLengths";
-import { tipBullet, tipGrid } from "../tip";
+import { loadMarketRows, marketRowsReady } from "../../game/marketRule";
+import { pointedTip, tipBullet, tipGrid } from "../tip";
 import { Segmented } from "../widgets";
 import { pct1 } from "../../game/tripText";
 
@@ -36,7 +38,7 @@ const COLOUR_KEY: Record<Layer, "train" | "walk" | "drive" | "none" | "other"> =
 const fmt = (v: number) => tNumber(v);
 
 /** The trips of the band `lo`-`hi` km as the hover's title. */
-const bandTitle = (lo: number, hi: number) =>
+export const bandTitle = (lo: number, hi: number) =>
   lo === 0 ? t("tripGraph.under", { km: fmt(hi) }) : hi === Infinity ? t("tripGraph.over", { km: fmt(lo) }) : t("tripGraph.between", { from: fmt(lo), to: fmt(hi) });
 
 /** The band's hover: each mode's share and trips, all of them, and those to other places. */
@@ -156,20 +158,22 @@ export function TripGraph({ city }: { city: City }) {
   const [hoverKm, setHoverKm] = useState<number | null>(null);
   const band0 = useRef<number | null>(null);
   const local = lengthsOf(city.id);
-  const market = intercityDemand.value;
+  // the graph waits for the trips to other places
+  const market = placeCorridors(city.place);
   const by = layersBy.value;
-  // T-2136: the zone's rows, asked of the workers; the graph waits for them
-  const rows = market ? rowsOf(market.corridors, city.place) : null;
+  // T-7842: the holidays among the trips to other places need the places' rows
+  const placeRows = marketRowsReady.value;
+  if (by === "purpose") void loadMarketRows();
   const g = useMemo(() => {
-    const far = market ? farTrips(city.place, market.corridors) : [];
-    if (!local || !far) return null;
+    if (!local || !market) return null;
+    const far = farTrips(city.place, market);
     if (by === "purpose") {
       const Ls = purposeLayers(local, far);
       return drawGraph(Ls, purposeColour, (km) => purposeTip(Ls, km));
     }
     const Ls = lengthLayers(local, far);
     return drawGraph(Ls, modeColour, (km) => modeTip(Ls, km));
-  }, [local, market, rows, city.place, by]);
+  }, [local, market?.c, market?.r, placeRows, city.place, by, language.value]);
   if (!g) return null;
   const { edges, u0, u1, hx, drawn, tip } = g;
   const hb = hoverKm === null ? null : bandAt(edges, hoverKm);
@@ -193,8 +197,7 @@ export function TripGraph({ city }: { city: City }) {
       <svg class="trip-graph" viewBox={`0 0 ${W} ${H}`}>
         {drawn}
         {hb && <rect class="tg-band" x={hx(hb.lo)} y={T} width={Math.max(1, hx(hb.hi) - hx(hb.lo))} height={S1 - T} />}
-        <rect class="tg-hover" x={L} y={T} width={R - L} height={S1 - T} data-tip={hoverKm === null ? undefined : tip(hoverKm)}
-          onPointerMove={pointer} onPointerDown={pointer} onPointerLeave={leave} />
+        <rect class="tg-hover" x={L} y={T} width={R - L} height={S1 - T} {...pointedTip(hoverKm === null ? undefined : tip(hoverKm), pointer, leave)} />
       </svg>
     </>
   );

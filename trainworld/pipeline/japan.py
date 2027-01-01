@@ -4,9 +4,7 @@ and everything below is national.
 
 - **Outline and municipalities**: KSJ N03 administrative areas (MLIT, 2025-01-01, per prefecture),
   municipalities dissolved from their parts; designated cities by ward, the unit the census uses.
-  Tokyo's Izu Islands are in Tokyo, and of Ogasawara village only the Bonin Islands (`BONIN`). Reclaimed coastal land and
-  near-shore islands from the OSM coastline join the bordering prefecture via `osm_units.reclaimed`
-  (T-3530), excluding foreign land, neighbouring Japanese units and other packs.
+  Tokyo's Izu Islands are in Tokyo, and of Ogasawara village only the Bonin Islands (`BONIN`).
 - **Population**: 2020 census 500 m mesh (e-Stat T001141, JGD2011, per first mesh). A suppressed
   mesh's people are counted in the mesh it was merged into (HTKSAKI), so the numbered meshes sum
   to the census. Each mesh is spread over the signal cells inside it by GHSL; a mesh cut by the
@@ -41,9 +39,10 @@ import shapely
 from shapely import STRtree, make_valid
 from shapely.geometry import mapping
 
-from geom import clip, overlay, poly_parts, unite
+from geom import overlay, unite
 import build_city as b
 import england
+import netget
 import row_caches
 
 ESTAT_MESH = "https://www.e-stat.go.jp/gis/statmap-search/data?statsId={sid}&code={code}&downloadType=2"
@@ -98,6 +97,7 @@ def _get(url, path):
     gets the same file in seconds (T-432, T-441). A read slower than 1 kB/s for a minute aborts."""
     if not os.path.exists(path):
         import subprocess
+        netget.require_download(url, path, f"japan._get({url!r}, {path!r})")
         os.makedirs(os.path.dirname(path), exist_ok=True)
         for attempt in range(3):
             r = subprocess.run(["curl", "-sSfL", "--retry", "2", "--connect-timeout", "30", "--speed-limit", "1000",
@@ -144,26 +144,35 @@ def first_meshes(bounds):
     return [f"{p}{u}" for p in range(int(s * 1.5), int(n * 1.5) + 1) for u in range(int(w) - 100, int(e) - 100 + 1)]
 
 
+def _mesh_path(sid, code):
+    path = raw("mesh", f"{sid}_{code}.zip")
+    if os.path.exists(path):
+        return path
+    if os.path.exists(path + ".none"):
+        return None
+    import requests
+    url = ESTAT_MESH.format(sid=sid, code=code)
+    netget.require_download(url, path, f"japan._mesh_path({sid!r}, {code!r})")
+    r = requests.get(url, headers=b.UA, timeout=600)
+    if r.status_code != 404:
+        r.raise_for_status()
+    os.makedirs(os.path.dirname(path), exist_ok=True)
+    if r.status_code == 404 or not r.content.startswith(b"PK"):  # no land with figures in this first mesh
+        open(path + ".none", "w").close()
+        return None
+    with open(path + ".part", "wb") as f:
+        f.write(r.content)
+    os.replace(path + ".part", path)
+    return path
+
+
 def mesh_table(sid, codes):
     """A 500 m mesh table over the first meshes: DataFrame indexed by the 9-digit code, numeric
     columns (suppressed '*' and '-' as 0), rows for meshes with figures only."""
     parts = []
     for code in codes:
-        path = raw("mesh", f"{sid}_{code}.zip")
-        if not os.path.exists(path) and not os.path.exists(path + ".none"):
-            import requests
-            r = requests.get(ESTAT_MESH.format(sid=sid, code=code), headers=b.UA, timeout=600)
-            if r.status_code != 404:
-                r.raise_for_status()
-            if r.status_code == 404 or not r.content.startswith(b"PK"):  # no land with figures in this first mesh
-                os.makedirs(os.path.dirname(path), exist_ok=True)
-                open(path + ".none", "w").close()
-                continue
-            os.makedirs(os.path.dirname(path), exist_ok=True)
-            with open(path + ".part", "wb") as f:
-                f.write(r.content)
-            os.replace(path + ".part", path)
-        if not os.path.exists(path):
+        path = _mesh_path(sid, code)
+        if path is None:
             continue
         with zipfile.ZipFile(path) as z:
             name = next(n for n in z.namelist() if n.lower().endswith((".txt", ".csv")))
@@ -256,58 +265,12 @@ def _drop_far_islets(parts):
     return keep
 
 
-def _has_reclaimed(path):
-    try:
-        with open(path, encoding="utf-8") as f:
-            return '"reclaimed": true' in f.read(256)
-    except OSError:
-        return False
-
-
-def reclaim_coastal(city, prefs, geoms, sea=None, foreign=None, neighbours=(), cut_existing=True):
-    """Add reclaimed coastal land to `geoms` (one per unit in `prefs`) using `osm_units.reclaimed` (T-3530),
-    excluding foreign countries' land, neighbouring Japanese units' land and other existing packs."""
-    import osm_units as ou
-    if not geoms:
-        return list(geoms)
-    geoms = list(geoms)
-    bounds = unite(geoms).bounds
-    lat0 = (bounds[1] + bounds[3]) / 2
-    if sea is None:
-        sea = ou.sea_union(bounds, lat0)
-    if sea.is_empty:
-        return geoms
-    if foreign is None:
-        rbox = ou.reclaim_box(bounds, lat0)
-        excl = [ou.foreign_land({"JPN"}, rbox)]
-        if neighbours:
-            nb_geom = unite([m[3] for m in municipalities(list(neighbours))])
-            if not nb_geom.is_empty:
-                excl.append(clip(nb_geom, *rbox))
-        excl = [g for g in excl if g is not None and not g.is_empty]
-        foreign = unite(excl) if excl else None
-    for j, piece in ou.reclaimed(geoms, sea, lat0, foreign):
-        if cut_existing:
-            rest = ou.cut_packs(piece, {city})
-            kept = [q for q in poly_parts(rest) if ou.km2(q, lat0) >= ou.RECLAIM_MIN_KM2]
-            if not kept:
-                continue
-            piece = unite(kept)
-        print(f"  {city}: {prefs[j]} takes {ou.km2(piece, lat0):.1f} km2 of reclaimed land at "
-              f"{piece.centroid.x:.3f}, {piece.centroid.y:.3f}", flush=True)
-        geoms[j] = overlay(geoms[j], "union", piece)
-    return geoms
-
-
 def boundary_file(city, prefs, far_islets=True, neighbours=None, refresh=False):
-    """The prefectures, each dissolved from its municipalities plus reclaimed coastal land
-    (`osm_units.reclaimed`, T-3530), as one GeoJSON for tier0's `boundary_file`; its path.
+    """The prefectures dissolved from their municipalities.
     far_islets=False (stage 3 zones) leaves out uninhabited far islets."""
-    out = raw(f"{city}_prefectures.geojson")
-    if not refresh and _has_reclaimed(out) and row_caches.holds_units(out, lambda p: p["pref"], prefs):
+    out = raw(f"{city}_n03.geojson")
+    if not refresh and row_caches.holds_units(out, lambda p: p["pref"], prefs):
         return out
-    if neighbours is None:
-        neighbours = b.CITIES.get(city, {}).get("neighbours", ())
     ms = municipalities(prefs)
     geoms = []
     for p in prefs:
@@ -317,10 +280,9 @@ def boundary_file(city, prefs, far_islets=True, neighbours=None, refresh=False):
         if not far_islets:
             parts = _drop_far_islets(parts)
         geoms.append(unite(parts))
-    geoms = reclaim_coastal(city, prefs, geoms, neighbours=neighbours)
     feats = [{"type": "Feature", "properties": {"pref": p}, "geometry": mapping(g)} for p, g in zip(prefs, geoms)]
     with open(out + ".part", "w", encoding="utf-8") as f:
-        json.dump({"type": "FeatureCollection", "reclaimed": True, "features": feats}, f)
+        json.dump({"type": "FeatureCollection", "features": feats}, f)
     os.replace(out + ".part", out)
     return out
 

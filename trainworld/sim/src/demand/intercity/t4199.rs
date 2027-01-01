@@ -50,7 +50,6 @@ fn corridors_from_the_file_are_those_worked_out() {
         assert!(b.m.cw.table.get().is_none(), "rows answered without the table");
         // asked for every corridor, the table is made, the same
         assert_eq!(bits(&a.corridor_trips()), bits(&b.corridor_trips()));
-        assert_eq!(a.corridor_rows(), b.corridor_rows());
     }
     assert!(crossed > 0, "no corridor between zones on two lands");
 }
@@ -110,13 +109,11 @@ fn a_file_of_other_drives_or_another_build_is_not_used() {
     let w = world(&rows_json(&packs));
     // made with no drives table
     let file = packs_of(&w, None, &[]).corridor_file().unwrap();
-    // (a table with no pairs: "TWD1", no places, no ferries; the second has the groups' count too)
-    let empty = |extra: bool| {
+    // (a table with no pairs: "TWD1", no places, no ferries, an index of no places; the two differ in the zones file's hash)
+    let empty = |other: bool| {
         let mut b = b"TWD1".to_vec();
-        b.extend([0u8; 8]);
-        if extra {
-            b.extend([0u8; 4]);
-        }
+        b.extend([0u8; 16]);
+        b.extend([other as u8; 32]);
         b
     };
     let mut m = MarketPacks::new(&w).unwrap();

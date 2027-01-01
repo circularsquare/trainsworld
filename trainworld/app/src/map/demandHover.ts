@@ -5,6 +5,9 @@ import type { Map as MlMap } from "maplibre-gl";
 import { DISC } from "../workers/commutersProtocol";
 import { toLocal, unitPerPxAt, type Anchor } from "./geo";
 import { hoverHeld } from "../game/blurHold";
+import { hoverOnly } from "./pick";
+import { touchInput } from "./touch";
+import { travelOpen, travelTag } from "./travelState";
 import { restHolds } from "./hoverRest";
 import { bubblePad, setPointerDisc, type DiscHit } from "./hovered";
 import { placeMapTag } from "./labelLayout";
@@ -18,8 +21,8 @@ export interface Pointer {
   /** local units per CSS px at the current zoom; without it discs have no minimum pick radius */
   lpx?: number;
 }
-/** A disc drawn smaller than this radius (CSS px) is still hit within it (T-566). */
-export const MIN_PICK_PX = 8;
+/** A disc drawn smaller than this radius (CSS px) is still hit within it (T-566); a finger's is wider. */
+const MIN_PICK_PX = 8, TOUCH_PICK_PX = 16;
 /** A finder gets the pointer and answers the tag's lines, or null. */
 export type Finder = (p: Pointer) => string[] | null;
 const finders: { order: number; f: Finder; tagOnly: boolean }[] = [];
@@ -32,7 +35,7 @@ export function addFinder(order: number, f: Finder, tagOnly = false) {
 }
 
 /** The topmost disc of a set (drawn last, built relative to anchor `a`) containing the pointer,
- * or -1; radii times `scale`. A disc drawn under MIN_PICK_PX counts as that wide, unless the
+ * or -1; radii times `scale`. A disc drawn under the least pick radius counts as that wide, unless the
  * topmost disc containing the pointer is drawn above it; where those wider areas overlap the
  * nearest centre wins (T-566). */
 export function discAt(discs: Float32Array | null, p: Pointer, a: Anchor, scale = 1): number {
@@ -54,7 +57,7 @@ export function hoverDisc(): DiscHit | null {
 function discIn(discs: Float32Array | null, p: Pointer, a: Anchor, scale: number): number {
   if (!discs) return -1;
   const [x, y] = toLocal(p.lng, p.lat, a);
-  const n = discs.length / DISC, minR = (p.lpx ?? 0) * MIN_PICK_PX, pad = (p.lpx ?? 0) * bubblePad.px;
+  const n = discs.length / DISC, minR = (p.lpx ?? 0) * (touchInput.peek() ? TOUCH_PICK_PX : MIN_PICK_PX), pad = (p.lpx ?? 0) * bubblePad.px;
   let top = -1;
   for (let i = n - 1; i >= 0; i--) {
     const dx = discs[i * DISC] - x, dy = discs[i * DISC + 1] - y, r = discs[i * DISC + 2] * scale + pad;
@@ -87,6 +90,7 @@ export const hoverAbove: { at: ((px: number, py: number) => boolean) | null } = 
  * `click`: asked for a click, so `tagOnly` finders are passed over. */
 export function hoverAt(map: MlMap, px: number, py: number, under = false, click = false): string[] | null {
   answered = null;
+  if (travelOpen.peek()) return click ? null : travelTag();
   if (!finders.length || (!under && hoverAbove.at?.(px, py))) return null;
   const p = pointerAt(map, px, py);
   asking = true;
@@ -117,17 +121,17 @@ export function startHover(map: MlMap) {
   tag.style.display = "none";
   map.getContainer().appendChild(tag);
   let last = "";
-  let at: { e: MouseEvent; px: number; py: number } | null = null;
+  let at: { px: number; py: number } | null = null;
   const hide = () => {
     at = null;
     tag.style.display = "none";
     last = "";
     setPointerDisc(null);
   };
-  const show = (e: MouseEvent, px: number, py: number) => {
-    at = { e, px, py };
+  const show = (px: number, py: number, move?: MouseEvent) => hoverOnly(() => {
+    at = { px, py };
     if (restHolds(px, py)) return; // on the way to the resting hover's list (T-732)
-    if (e.buttons) return hide();
+    if (move?.buttons) return hide();
     const t = hoverAt(map, px, py);
     if (!t) return hide();
     setPointerDisc(hoverDisc());
@@ -138,16 +142,16 @@ export function startHover(map: MlMap) {
     }
     tag.style.display = "";
     placeMapTag(tag, map.getContainer(), px, py);
-  };
-  redoHover = () => { if (at && tag.style.display !== "none") show(at.e, at.px, at.py); };
+  }, move);
+  redoHover = () => { if (at && tag.style.display !== "none") show(at.px, at.py); };
   // after the move's other handlers, so a build tool's tag is up to date (main.ts, T-526)
-  map.on("mousemove", (e) => queueMicrotask(() => show(e.originalEvent, e.point.x, e.point.y)));
+  map.on("mousemove", (e) => queueMicrotask(() => show(e.point.x, e.point.y, e.originalEvent)));
   // A lower capacity tag is a DOM target even when an upper demand disc covers it. MapLibre
   // canvas events need not fire there, so use the actual pointer for those targets too.
   map.getContainer().addEventListener("mousemove", (e) => {
     if (!(e.target as HTMLElement | null)?.closest?.(".cap-mark")) return;
     const r = map.getContainer().getBoundingClientRect();
-    show(e, e.clientX - r.left, e.clientY - r.top);
+    show(e.clientX - r.left, e.clientY - r.top, e);
   });
   map.getContainer().addEventListener("mouseleave", () => hoverHeld() || hide());
   map.on("movestart", hide);

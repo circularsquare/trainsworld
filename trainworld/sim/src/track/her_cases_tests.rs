@@ -15,7 +15,7 @@
 use super::geom;
 use super::params::PLATFORM_MIN;
 use super::wasm::test_util::scenes::{self, TEMPLATE_SIDE, TEMPLATE_SINGLE};
-use super::wasm::test_util::{api_rich, ends, free, node_near};
+use super::wasm::test_util::{api_rich, ends, free, node_near, place_of};
 use super::wasm::{TrackApi, REACH_STRIDE};
 
 /// Every platform button of line `l` that isn't its stop yet, clicked on its own copy of `a`: where the hover says the
@@ -83,7 +83,7 @@ fn her_s1_stop_clicks_respected() {
                 }
                 if variant == "exact, last stop off" {
                     let last = a.w.net.line_runs(l)[0].len() as u32 - 1;
-                    assert_eq!(a.remove_exact_stop(l, 0, last), 0, "{}", a.issue_text());
+                    assert_eq!(a.take_place(l, place_of(&a, l, 0, last)), 0, "{}", a.issue_text());
                 }
                 clicks_respected(&mut a, l, &format!("{scene} {variant}"));
             }
@@ -110,7 +110,7 @@ fn her_r3_reverse_right_past_a_switch() {
     assert!(a.w.net.node_compiled(sw).ends.iter().all(|x| x.arrive && x.leave), "tracks at switch are two-way");
     let build_line = |a: &mut TrackApi, stops: &[u32], name: &str| {
         let l = a.new_line_id();
-        assert_eq!(a.set_line_with_trains(l, stops, 4, 2, 1, 30.0, 180.0, 0, 0, name.into()), 0, "{name}: {}", a.issue_text());
+        assert_eq!(a.set_line_with_trains(l, stops, 4, 2, 1, 0, 0, name.into()), 0, "{name}: {}", a.issue_text());
         assert!(!a.line_broken(l), "{name} runs");
         (l, a.line_plan_info(l)[0])
     };
@@ -127,9 +127,9 @@ fn her_r3_reverse_right_past_a_switch() {
     let k = revs[0];
     assert_eq!(net.path_nodes(path[k - 1]).0, sw, "Spur - East runs in from the switch to reverse");
     let stops = net.line_stops(l_east);
-    assert!(net.shunt_at(stops, path, k) && net.free_turn(stops, path, k), "a shunt, needing no stop");
-    let ls = a.w.svc.lines[l_east as usize].clone();
     let e = net.shunt_m(&net.line_run_stops(l_east));
+    assert!(net.shunt_at(e, stops, path, k) && net.free_turn(e, stops, path, k), "a shunt, needing no stop");
+    let ls = a.w.svc.lines[l_east as usize].clone();
     let run = &ls.runs[0];
     let at = run.shunts.first().map(|&k| k as usize).expect("the run reverses in a shunt");
     assert!((run.seg_len(at - 1) - e).abs() < 1e-6 && (run.seg_len(at) - e).abs() < 1e-6, "both legs run E = {e} m");
@@ -199,7 +199,7 @@ fn her_t5348_turn_past_crossover() {
         let net = &a.w.net;
         assert!(!a.line_broken(l), "{label}: line runs");
         let back = net.line_back[l as usize].as_ref().expect("return run");
-        let stops = [net.line_stops(l).to_vec(), back.stops.clone()];
+        let stops = [net.line_stops(l).to_vec(), net.back_rows(l)];
         let paths = [net.line_path(l).to_vec(), back.path.clone()];
         let used_edges: Vec<u32> = paths.iter().flatten().map(|&p| path_edge(p)).collect();
         for &s in drawn {
@@ -218,7 +218,7 @@ fn her_t5348_turn_past_crossover() {
             let revs = net.path_reversals(&paths[r]);
             assert_eq!(revs.len(), 1, "{label} run {r}: one reversal ({revs:?})");
             let k = revs[0];
-            assert!(net.shunt_at(&stops[r], &paths[r], k), "{label} run {r}: reversal is a shunt");
+            assert!(net.shunt_at(e, &stops[r], &paths[r], k), "{label} run {r}: reversal is a shunt");
             let run = &ls.runs[r];
             let at = run.shunts.first().map(|&x| x as usize).expect("run shunts");
             assert!((run.seg_len(at - 1) - e).abs() < 1e-6 && (run.seg_len(at) - e).abs() < 1e-6, "{label} run {r}: both legs E={e}");
@@ -284,7 +284,7 @@ fn her_t5348_turn_past_crossover() {
         let add_line = |a: &mut TrackApi| {
             let (w, es) = (node_near(a, 2100.0, 0.0), node_near(a, 3900.0, 0.0));
             let l = a.new_line_id();
-            assert_eq!(a.set_line_with_trains(l, &[w, es], 4, 2, 0, 30.0, 180.0, 0, 0, "L".into()), 0, "{label}: {}", a.issue_text());
+            assert_eq!(a.set_line_with_trains(l, &[w, es], 4, 2, 0, 0, 0, "L".into()), 0, "{label}: {}", a.issue_text());
             l
         };
         let bare = a.save();
@@ -329,7 +329,7 @@ fn her_t5348_turn_past_crossover() {
         let pts = [2.0, mid as f64, 2400.0, -2.0, 0.0, 2.0, mid as f64, 3400.0, -2.0, 0.0];
         assert_eq!(a.add_route(&pts, &[2650.0, -250.0, 0.0, 0.0, 3150.0, -250.0, 0.0, 0.0], 1, false), 0, "{label} siding: {}", a.issue_text());
         let siding = singles(&a).into_iter().find(|s| !drawn.contains(s)).expect("siding single");
-        assert_eq!(a.set_edge_oneway(siding, 1), 0, "{label} oneway: {}", a.issue_text());
+        assert_eq!(a.set_edges_oneway(&[siding], &[1]), 0, "{label} oneway: {}", a.issue_text());
         let (wx, wy, _) = geom::pos_at(a.w.net.edge_pieces(siding), a.w.net.edge_len[siding as usize] * 0.5);
         assert_eq!(a.add_station_as(3, siding, wx, wy, 120, "W".into(), TEMPLATE_SINGLE, 0, wx, wy - 10.0), 0, "{label} W: {}", a.issue_text());
         assert_eq!(a.construct_all(), 0, "{label}: {}", a.issue_text());
@@ -337,7 +337,7 @@ fn her_t5348_turn_past_crossover() {
         assert!(a.w.net.turnless(w), "{label}: stop 0 W is turnless");
         let before = singles(&a).len();
         let l = a.new_line_id();
-        assert_eq!(a.set_line_with_trains(l, &[w, es], 4, 2, 0, 30.0, 180.0, 0, 0, "L".into()), 0, "{label}: {}", a.issue_text());
+        assert_eq!(a.set_line_with_trains(l, &[w, es], 4, 2, 0, 0, 0, "L".into()), 0, "{label}: {}", a.issue_text());
         check_shunts(&a, l, &drawn, before - drawn.len(), true, label);
     }
 }
@@ -393,7 +393,7 @@ fn her_t5348_shunt_through_plain_joint() {
         let before = singles(&a).len();
         let (w, es) = (node_near(&a, 2100.0, 0.0), node_near(&a, 3900.0, 0.0));
         let l = a.new_line_id();
-        assert_eq!(a.set_line_with_trains(l, &[w, es], 4, 2, 0, 30.0, 180.0, 0, 0, "L".into()), 0, "{label}: {}", a.issue_text());
+        assert_eq!(a.set_line_with_trains(l, &[w, es], 4, 2, 0, 0, 0, "L".into()), 0, "{label}: {}", a.issue_text());
         let net = &a.w.net;
         assert!(!a.line_broken(l), "{label}: line runs");
         assert_eq!(net.line_breaks(l), vec![], "{label}: all invariants hold");
@@ -410,13 +410,13 @@ fn her_t5348_shunt_through_plain_joint() {
             let revs = net.path_reversals(&paths[r]);
             assert_eq!(revs.len(), 1, "{label} run {r}: one reversal");
             let k = revs[0];
-            assert_eq!(net.shunt_span(&paths[r], k), Some(2), "{label} run {r}: shunt spans 2 pieces across plain joint");
+            let super::shunt::Reversal::Shunt { span: 2, rem } = net.reversal(e, &net.line_run_stops(l)[r], &paths[r], k)
+                else { panic!("{label} run {r}: shunt spans 2 pieces across plain joint") };
             let run = &ls.runs[r];
             let at = run.shunts.first().map(|&x| x as usize).expect("run shunts");
             let in_len = run.seg_len(at - 2) + run.seg_len(at - 1);
             let out_len = run.seg_len(at) + run.seg_len(at + 1);
             assert!((in_len - e).abs() < 1e-3 && (out_len - e).abs() < 1e-3, "{label} run {r}: total shunt legs = E ({e}), got {in_len}/{out_len}");
-            let rem = net.shunt_len_at(e, &paths[r], k).unwrap();
             let (w0, w1, _) = run.window(net, at);
             assert!((w1 - w0 - rem).abs() < 1e-6, "{label} run {r}: reversal leg drawn over rem={rem}: {w0}..{w1}");
         }

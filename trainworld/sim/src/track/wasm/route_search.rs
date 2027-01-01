@@ -113,18 +113,29 @@ pub(super) fn turn_data(net: &Network, line: u32, t: &Turn) -> Option<LineData> 
     let mut d = net.line_data(line)?;
     let closing = !closed(&d.stops);
     // Both of the open line's runs supply platform choices for the first lap.
-    let old = std::mem::take(&mut d.runs);
-    d.runs = crate::track::runs::autofill(net, &old, &t.stops, true, crate::track::runs::PathHint::Stops(&t.lap));
-    if !d.one_way {
-        d.runs[1] = crate::track::runs::return_lap(net, &d.runs[0], &old.concat(), &t.lap);
+    let mut old = d.circuit.runs().clone();
+    if !closing {
+        // Autofill reserves the last visit for the closing arrival, now at the new start.
+        crate::track::runs::rotate_lap(&mut old[0], t.stops[0]);
+    }
+    let mut runs = crate::track::runs::autofill(net, &old, &t.stops, true, crate::track::runs::PathHint::Stops(&t.lap));
+    if d.one_way {
+        let [lap, _] = runs;
+        d.circuit.run_once(net, lap);
+    } else {
+        // Both laps can reach a stem stop on the same side. Its own arrival owns the time, even when unset.
+        let [out, back] = old;
+        runs[1] = crate::track::runs::return_lap(net, &runs[0], &[back, out].concat(), &t.lap);
+        d.circuit.set_runs(net, runs);
     }
     d.path = t.lap.clone();
     d.loop_kind = kind;
     d.back = None;
-    if !d.one_way && d.runs[1].is_empty() && !super::lines::single_lap(net, &mut d) {
-        return None;
+    if !d.one_way && d.circuit.runs()[1].is_empty() {
+        super::lines::single_lap(net, &mut d);
     }
     if closing {
+        super::platforms::settle_edit(net, line, &mut d, true);
         super::lines::close_way(net, line, &mut d);
     }
     Some(d)
@@ -145,6 +156,7 @@ pub(super) fn turn_offers(net: &Network, line: u32) -> Vec<Turn> {
     let old_rev = line_partway_reversals(net, &cur);
     let tram = net.line_tram(line);
     let own = net.line_run_stops(line);
+    let e = net.shunt_m(&own);
 
     let accept = |stops: Vec<u32>, lap: Vec<PathEntry>, branch: u32| -> Option<Turn> {
         if !closed(&stops) || stops.windows(2).any(|w| w[0] == w[1]) {
@@ -175,10 +187,10 @@ pub(super) fn turn_offers(net: &Network, line: u32) -> Vec<Turn> {
         if !cur.balloon() {
             return vec![];
         }
-        let fwd = crate::track::runs::run_nodes(&cur.runs, stops, 0);
+        let fwd = crate::track::runs::run_nodes(cur.circuit.runs(), stops, 0);
         let n = fwd.len();
         let sn = net.stop_nodes_for(path, &own[0]);
-        let Some((at, _)) = net.match_rows(&sn.nodes, &fwd, &net.line_stands(line), &net.stop_turns(&sn, path), net.line_rules(line).with_ones(&[]), &sn.arr) else {
+        let Some((at, _)) = net.match_rows(&sn.nodes, &fwd, &net.line_stands(line), &net.stop_turns(e, &sn, path), net.line_rules(line).with_ones(&[]), &sn.arr) else {
             return vec![];
         };
         let Some((round, k)) = net.loop_back(path, false, sn.path_from(at[open_prefix(&fwd)]), old_cost, tram) else {
@@ -206,7 +218,7 @@ pub(super) fn turn_offers(net: &Network, line: u32) -> Vec<Turn> {
         lap.extend(round);
         let sn = net.stop_nodes_for(end_path, &own[run as usize]);
         let k = sn.at[pk];
-        let (at, stopped) = net.match_rows(&sn.nodes, end_stops, &net.line_stands(line), &net.stop_turns(&sn, end_path), net.line_rules(line).for_run(run), &sn.arr)?;
+        let (at, stopped) = net.match_rows(&sn.nodes, end_stops, &net.line_stands(line), &net.stop_turns(e, &sn, end_path), net.line_rules(line).for_run(run), &sn.arr)?;
         let branch = (0..n).rev().find(|&i| at[i] <= k && (i == 0 || stopped[i]))?;
         let mut new = end_stops.to_vec();
         new.extend((0..n - 1).rev().filter(|&i| at[i] <= k).map(|i| back_nodes[i]));
@@ -217,10 +229,10 @@ pub(super) fn turn_offers(net: &Network, line: u32) -> Vec<Turn> {
         accept(new, lap, end_stops[branch])
     };
 
-    let fwd_nodes = crate::track::runs::run_nodes(&cur.runs, stops, 0);
+    let fwd_nodes = crate::track::runs::run_nodes(cur.circuit.runs(), stops, 0);
     let real_back = stored_back(&cur);
-    let r1_in_order = if real_back.is_some() { crate::track::runs::run_nodes(&cur.runs, stops, 1) } else { fwd_nodes.clone() };
-    let back_stops: Vec<u32> = real_back.map_or_else(|| fwd_nodes.iter().rev().copied().collect(), |b| b.stops.clone());
+    let r1_in_order = if real_back.is_some() { crate::track::runs::run_nodes(cur.circuit.runs(), stops, 1) } else { fwd_nodes.clone() };
+    let back_stops: Vec<u32> = real_back.map_or_else(|| fwd_nodes.iter().rev().copied().collect(), |_| cur.return_rows().0);
     let back_path = net.return_path(stops, path, real_back.map(|b| b.path.as_slice()));
     let fwd_rev: Vec<u32> = fwd_nodes.iter().rev().copied().collect();
     let r1_return: &[u32] = if real_back.is_some() && !net.exact_asymmetric(line) && fwd_rev.len() == back_stops.len() { &fwd_rev } else { &back_stops };
@@ -247,9 +259,11 @@ pub(super) fn unturn_at(net: &Network, line: u32) -> Option<u32> {
     if !closed(stops) || net.line_loop(line) != LoopKind::Balloon || path.is_empty() {
         return None;
     }
-    let fwd = crate::track::runs::run_nodes(net.line_runs(line), stops, 0);
-    let sn = net.stop_nodes_for(path, &net.line_run_stops(line)[0]);
-    let (at, stopped) = net.match_rows(&sn.nodes, &fwd, &net.line_stands(line), &net.stop_turns(&sn, path), net.line_rules(line).with_ones(&[]), &sn.arr)?;
+    let fwd = crate::track::runs::way_rows(net.line_runs(line), stops, 0).nodes;
+    let own = net.line_run_stops(line);
+    let e = net.shunt_m(&own);
+    let sn = net.stop_nodes_for(path, &own[0]);
+    let (at, stopped) = net.match_rows(&sn.nodes, &fwd, &net.line_stands(line), &net.stop_turns(e, &sn, path), net.line_rules(line).with_ones(&[]), &sn.arr)?;
     // Skip any turnaround tail behind `fwd[0]` before the outbound stem begins.
     let start = (at[0]..at[1]).rfind(|&k| sn.nodes[k] == fwd[0]).unwrap_or(at[0]);
     let mut seen: HashMap<u32, usize> = HashMap::new();
@@ -262,14 +276,14 @@ pub(super) fn unturn_at(net: &Network, line: u32) -> Option<u32> {
 /// before or after another at the same station: a turn round a loop with no stop of its own between
 /// stops there once. The path is kept. An open line, or stops that do not match the path, come back
 /// as they are.
-pub(crate) fn every_pass(net: &Network, stops: &[u32], path: &[PathEntry]) -> Vec<u32> {
+pub(crate) fn every_pass(net: &Network, e: f64, stops: &[u32], path: &[PathEntry]) -> Vec<u32> {
     if !closed(stops) || path.is_empty() {
         return stops.to_vec();
     }
     let sn = net.stop_nodes_for(path, stops);
     let nodes = &sn.nodes;
     let last = nodes.len() - 1;
-    let Some(at) = crate::track::net::match_stops(nodes, stops, &net.stop_turns(&sn, path)).filter(|at| at[at.len() - 1] == last) else { return stops.to_vec() };
+    let Some(at) = crate::track::net::match_stops(nodes, stops, &net.stop_turns(e, &sn, path)).filter(|at| at[at.len() - 1] == last) else { return stops.to_vec() };
     // the walk round, closing stop left out: per pass of a stop's station, whether it is a stop now
     let mut walk: Vec<(u32, bool)> = vec![];
     let mut j = 0;
@@ -336,9 +350,11 @@ pub(super) fn stop_spread(net: &Network, d: &LineData, rules: StopRules) -> f64 
     if path.is_empty() {
         return 0.0;
     }
-    let sn = net.stop_nodes_for(path, &crate::track::net::run_stop_nodes(d)[0]);
-    let rows = crate::track::runs::run_nodes(&d.runs, &d.stops, 0);
-    let Some((at, _)) = net.match_rows(&sn.nodes, &rows, &crate::track::runs::both_stands(&d.runs, d.one_way), &net.stop_turns(&sn, path), rules, &sn.arr) else { return f64::INFINITY };
+    let own = crate::track::net::run_stop_nodes(d);
+    let e = net.shunt_m(&own);
+    let sn = net.stop_nodes_for(path, &own[0]);
+    let rows = crate::track::runs::run_nodes(d.circuit.runs(), &d.stops, 0);
+    let Some((at, _)) = net.match_rows(&sn.nodes, &rows, &crate::track::runs::both_stands(d.circuit.runs(), d.one_way), &net.stop_turns(e, &sn, path), rules, &sn.arr) else { return f64::INFINITY };
     let n = at.len() as f64;
     at.iter().enumerate().map(|(i, &k)| sn.off[k] * (2.0 * i as f64 - n + 1.0)).sum()
 }

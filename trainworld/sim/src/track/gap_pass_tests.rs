@@ -225,14 +225,14 @@ fn an_edit_works_out_only_the_components_it_touches() {
     let shorter = {
         let mut d = w.net.line_data(b2).unwrap();
         let rev: Vec<u32> = nb[..4].iter().rev().copied().collect();
-        let [path, _] = w.net.plain_cycle([&nb[..4], &rev], None, &[], crate::track::net::View::Planned).unwrap().runs;
+        let [path, _] = w.net.plain_cycle([&nb[..4], &rev], None, None, crate::track::net::View::Planned.with_pick(crate::track::params::TrainType::Train)).unwrap().runs;
         (d.stops, d.path) = (nb[..4].to_vec(), path);
-        super::wasm::mend::cycle_line(&mut w, b2, d)
+        super::wasm::mend::cycle_line(&mut w, b2, d).0
     };
     let ops: Vec<(&str, Op, bool)> = vec![
         ("a headway", Op::AutoTrains { id: a2, auto: Some([780; 3]), trains: w.net.line_trains[a2 as usize] }, true),
         ("a player's move", moved(&w, b2), true),
-        ("a dwell", data(&w, a1, &|d| d.dwell_s = 55.0), true),
+        ("a dwell", data(&w, a1, &|d| d.pick = super::params::TrainType::Intercity), true),
         ("a speed limit", data(&w, b1, &|d| d.limit = 50), true),
         ("a stop that takes no one on", data(&w, a2, &|d| d.only = vec![(na[2], crate::track::net::pack_only(ALIGHT_ONLY, ALIGHT_ONLY))]), true),
         ("a shorter route", shorter, true),
@@ -497,10 +497,13 @@ fn a_line_sharing_two_stops_of_twenty_moves_little() {
 
 /// T-4728: one of two interlined lines runs other trains on weekends (the 11's at half the weekdays', 22 minutes). The gap
 /// and auto-space work out Saturday against Saturday's trains: the other line runs its weekday trains then, so its moves
-/// are the weekday row's alone and the player's weekend row holds the 11's.
+/// are the weekday row's alone and the player's weekend row holds the 11's. On a weekday holiday both lines run their weekend
+/// moves, where only one has a weekend pattern of its own (an offset held on weekends).
 #[test]
 fn weekend_gaps_are_worked_out_against_the_weekends_trains() {
     use super::net::Weekend;
+    use super::params::WEEKEND;
+    use super::service::Cal;
     let (mut w, a, b) = eleven_and_fourteen();
     let on_day = |w: &TrackWorld, day: f64| {
         let mut out = vec![];
@@ -544,6 +547,22 @@ fn weekend_gaps_are_worked_out_against_the_weekends_trains() {
     w.gap_on = false;
     auto(&mut w, b, false);
     assert_eq!((on_day(&w, 2.0), on_day(&w, 6.0)), (tuesday, saturday), "off puts every train back to the bit");
+
+    // T-6613: no line with weekend rates of its own, the 11's held 2 minutes later on weekends, and day 2 a holiday
+    let (mut w, a, b) = eleven_and_fourteen();
+    let op = w.nudge_op(a, 0, 120.0, true).unwrap().unwrap();
+    w.apply(op).unwrap();
+    assert!(!w.net.rest_solved && w.net.any_offset_rest(a) && !w.net.any_offset_rest(b));
+    w.gap_on = true;
+    w.retime();
+    assert!(rows(&w, b).0 > 0 && rows(&w, b).1 > 0, "the 14's trains move on both kinds of day: {:?}", rows(&w, b));
+    w.svc.set_cal(vec![Cal::from_days(&[(2, WEEKEND as u8)]); w.net.line_count()], true);
+    let gap = least_gap(&stop_deps(&w, &[a, b]));
+    assert!(gap >= MIN_GAP_S - 1e-3, "the holiday: {gap}");
+    // a calendar sent as moving no weekend trains is still a change to a line with moves
+    w.svc.take_changed();
+    w.svc.set_cal(vec![], false);
+    assert!(w.svc.take_changed().contains(&b), "the 14's departures are read again");
 }
 
 /// T-5223: turning auto-space on says why it moved nothing. "packed" and "allFixed" have no case here: a small world that
@@ -665,8 +684,7 @@ fn second_edit_late_in_game_leaves_unedited_corridor_bit_identical() {
     }
     let now = 3684.0 * DAY + 9.0 * 3600.0;
     let before1 = w.svc.before_edit(&w.net, now, None);
-    let mut d = w.net.line_data(a1).unwrap();
-    d.dwell_s = 55.0;
+    let d = w.net.odd_stand(a1, |s| s.0 = 55.0);
     w.apply(Op::Line { id: a1, data: Some(d) }).unwrap();
     w.retime();
     w.svc.note_changes(&w.net, &before1, now);
@@ -684,8 +702,7 @@ fn second_edit_late_in_game_leaves_unedited_corridor_bit_identical() {
     // second edit, ten minutes later, on the other corridor
     let now2 = now + 600.0;
     let before2 = w.svc.before_edit(&w.net, now2, None);
-    let mut d = w.net.line_data(b1).unwrap();
-    d.dwell_s = 55.0;
+    let d = w.net.odd_stand(b1, |s| s.0 = 55.0);
     w.apply(Op::Line { id: b1, data: Some(d) }).unwrap();
     w.retime();
     w.svc.note_changes(&w.net, &before2, now2);
@@ -717,8 +734,7 @@ fn gap_moves_do_not_depend_on_calendar() {
 
     let now = 3684.0 * DAY + 9.0 * 3600.0;
     let before = w.svc.before_edit(&w.net, now, None);
-    let mut d = w.net.line_data(b).unwrap();
-    d.dwell_s = 55.0;
+    let d = w.net.odd_stand(b, |s| s.0 = 55.0);
     w.apply(Op::Line { id: b, data: Some(d) }).unwrap();
     w.retime();
     w.svc.note_changes(&w.net, &before, now);

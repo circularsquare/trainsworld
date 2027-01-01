@@ -1,13 +1,12 @@
 //! What the last edit changed, and the network for the main thread's snapshot.
 
-use crate::track::net::PathEntry;
 use super::*;
 use super::touched::Ahead;
 
 /// Packed row strides for `edges_info`, `nodes_info`, and `lines_info` (`app/src/workers/infoRows.ts`).
 pub const EDGE_INFO_STRIDE: usize = 11;
 pub(super) const NODE_INFO_STRIDE: usize = 10;
-pub const LINE_INFO_STRIDE: usize = 26;
+pub const LINE_INFO_STRIDE: usize = 27;
 
 #[wasm_bindgen]
 impl TrackApi {
@@ -57,7 +56,8 @@ impl TrackApi {
         self.keep_stamps(a.now);
         a.out
     }
-    /// [line, length, line_polylines_of(&[line])...] for each stamped line returned by the take, including a whole read.
+    /// [line, length, line_polylines_of(&[line])..., length, line_run_rows(line)...] for each stamped line returned by the
+    /// take, including a whole read.
     pub fn take_stamped_rows(&mut self) -> Vec<f64> {
         std::mem::take(&mut self.stamped_rows)
     }
@@ -254,6 +254,11 @@ impl TrackApi {
         }
         out
     }
+    /// T-8401: where the mark of track no train can use stands at a station, [x, y]; empty without one.
+    pub fn unusable_at(&self, node: u32) -> Vec<f64> {
+        self.w.net.unusable_at(node).map_or(vec![], |p| p.to_vec())
+    }
+
     /// T-4214: `nodes_info`'s numbers for the live nodes among `ids` (a gone one has none); the lines' conflict nodes
     /// are worked out only for a built junction among them.
     pub fn nodes_info_of(&mut self, ids: &[u32]) -> Vec<f64> {
@@ -277,6 +282,76 @@ impl TrackApi {
     pub fn inactive_crossings_info(&mut self) -> Vec<f64> {
         self.kept_now();
         self.kept.inactive_crossings(&self.w)
+    }
+    /// Per cable tower: x, y, heading along the cable (rad), built (1/0), level, half the turn of the bend it stands in (rad, + to
+    /// the left along that heading; 0 for none) and that bend's radius (m).
+    pub fn cable_towers(&self) -> Vec<f64> {
+        let n = &self.w.net;
+        let mut out = vec![];
+        let mut near = std::collections::HashMap::new();
+        // Cable that waits to move isn't drawn where the network has it.
+        let cables = (0..n.edge_count() as u32).filter(|&e| n.edge_kind[e as usize] == TrackKind::Cable && n.edge_ok(e) && !n.waits_to_move(&n.move_plan, e));
+        let cables: Vec<(u32, Vec<Turn>)> = cables.map(|e| (e, turns_of(n.edge_pieces(e)))).collect();
+        let joints = turned_joints(n, &cables);
+        let cables = cables.into_iter().map(|(e, turns)| {
+            let i = e as usize;
+            let len = n.edge_len[i];
+            let mut bends: Vec<(f64, f64, f64)> = vec![];
+            for t in turns {
+                let mut bend = Some(((t.s0 + t.s1) / 2.0, t.angle / 2.0, t.r));
+                // A turn at a click already carries that node's tower.
+                for (node, end, at) in [(n.edge_a[i], 0.0, t.at_ends(len)[0]), (n.edge_b[i], len, t.at_ends(len)[1])] {
+                    if at && n.port_count(node) > 1 {
+                        if let Some(&(on, tower)) = joints.get(&node) {
+                            bend = (on == e).then_some(tower);
+                        }
+                        if let Some((s, ..)) = bend {
+                            near.insert(node, (e, (s - end).abs()));
+                        }
+                    }
+                }
+                bends.extend(bend);
+            }
+            (e, bends)
+        });
+        let cables: Vec<_> = cables.collect();
+        let mut placed = std::collections::HashSet::new();
+        for (e, bends) in cables {
+            let i = e as usize;
+            let (len, pieces, vert) = (n.edge_len[i], n.edge_pieces(e), n.edge_vert(e));
+            // Measure through a shared end to the neighbouring bend, so the gap across the join counts too.
+            let mut anchors: Vec<f64> = bends.iter().map(|b| b.0).collect();
+            let mut at = bends;
+            for (node, end, sign) in [(n.edge_a[i], 0.0, -1.0), (n.edge_b[i], len, 1.0)] {
+                let index = if end == 0.0 { 0 } else { anchors.len() };
+                match near.get(&node) {
+                    Some(&(other, offset)) if other != e => anchors.insert(index, end + sign * offset),
+                    Some(_) => (),
+                    None => {
+                        anchors.insert(index, end);
+                        if placed.insert(node) {
+                            at.push((end, 0.0, 0.0));
+                        }
+                    }
+                }
+            }
+            for w in anchors.windows(2) {
+                let k = ((w[1] - w[0]) / TOWER_GAP_M).ceil() as u32;
+                at.extend((1..k).map(|j| w[0] + (w[1] - w[0]) * j as f64 / k as f64).map(|s| (s, 0.0, 0.0)));
+            }
+            // a train at the end of a line stands half a platform in
+            let stand = |k: u32| n.is_station(k).then(|| if n.port_count(k) == 1 { n.platform_len(k) as f64 / 2.0 } else { 0.0 });
+            let mut stops: Vec<f64> = n.cuts_of(e).iter().map(|c| c.1).collect();
+            stops.extend(stand(n.edge_a[i]));
+            stops.extend(stand(n.edge_b[i]).map(|d| len - d));
+            for (s, half, r) in at {
+                if stops.iter().all(|p| (p - s).abs() > TOWER_STATION_M) {
+                    let (x, y, th) = geom::pos_at(pieces, s);
+                    out.extend([x, y, th, n.edge_built[i] as u8 as f64, crate::track::cost::level_of(geom::height_at(vert, s)).levels(), half, r]);
+                }
+            }
+        }
+        out
     }
     /// Where the last route, edge or node-move preview makes a crossing or a flat junction:
     /// x, y, kind (0 crossing, 1 junction), tram tracks of a crossing (`Network::crossing_trams`,
@@ -311,7 +386,7 @@ impl TrackApi {
     }
     /// Per live line, `LINE_INFO_STRIDE` numbers: id, colour (0xRRGGBB), ok, running, broken, tph high, medium,
     /// low, cars, path length m, round trip s x3, trains needed x3, delay s x3, dwell s,
-    /// turnaround s, cars that fit, lap m, turning ends, total stop dwell s, built.
+    /// turnaround s, cars that fit, lap m, turning ends, total stop dwell s, built, running cost saving.
     pub fn lines_info(&self) -> Vec<f64> {
         self.line_rows_for(0..self.w.net.line_count() as u32)
     }
@@ -343,7 +418,7 @@ impl TrackApi {
                     out.extend(n.rows_of(s.round_trip));
                     out.extend(self.line_trains_now(i).map(|t| t as f64));
                     out.extend(n.rows_of(s.delay));
-                    out.extend([n.line_dwell[i] as f64, n.line_turn[i] as f64, s.cars as f64]);
+                    out.extend([s.stand.dwell_s, s.stand.terminus_s, s.cars as f64]);
                     out.extend([s.lap_m(), s.carries_on[..s.live_runs()].iter().filter(|&&on| !on).count() as f64]);
                     out.push(self.stop_seconds(i));
                 }
@@ -351,10 +426,12 @@ impl TrackApi {
                     out.extend([0.0; 4]);
                     out.extend(self.line_trains_now(i).map(|t| t as f64));
                     out.extend([0.0; 3]);
-                    out.extend([n.line_dwell[i] as f64, n.line_turn[i] as f64, 0.0, 0.0, 0.0, 0.0]);
+                    let (dwell, turn) = n.line_stand_s(l);
+                    out.extend([dwell as f64, turn as f64, 0.0, 0.0, 0.0, 0.0]);
                 }
             }
             out.push(svc.is_some_and(|s| s.built) as u8 as f64);
+            out.push(svc.filter(|s| s.ok).map_or(0.0, |s| s.saving()));
             debug_assert_eq!(out.len() - start, LINE_INFO_STRIDE);
         }
         out
@@ -470,6 +547,15 @@ impl TrackApi {
     pub fn own_way_pieces_of(&self, ids: &[u32]) -> Vec<u32> {
         self.own_way_pieces_from(ids.iter().copied())
     }
+
+    /// Directions alone cannot distinguish a widened double from a quad drawn with alternating directions.
+    pub fn own_way_sides(&self) -> Vec<u32> {
+        self.own_way_sides_from(0..self.w.net.edge_count() as u32)
+    }
+
+    pub fn own_way_sides_of(&self, ids: &[u32]) -> Vec<u32> {
+        self.own_way_sides_from(ids.iter().copied())
+    }
     /// T-4775, T-6082, T-6080: the tracks of 2+ whose way the player set (`TrackRec::set`), as pairs: edge, slot
     /// (from the left looking a to b).
     pub fn set_way_tracks(&self) -> Vec<u32> {
@@ -488,6 +574,14 @@ impl TrackApi {
         self.platform_continues_from(ids.iter().copied())
     }
 
+    pub fn planned_joints(&self) -> Vec<u32> {
+        self.planned_joints_from(0..self.w.net.edge_count() as u32)
+    }
+
+    pub fn planned_joints_of(&self, ids: &[u32]) -> Vec<u32> {
+        self.planned_joints_from(ids.iter().copied())
+    }
+
     /// T-4085: the tracks still in the blueprint on constructed pieces (`TrackRec::planned`), as threes: edge, the
     /// track's index among its piece's tracks (`track_rows`' order), its slot (from the left looking a to b).
     pub fn planned_tracks(&self) -> Vec<u32> {
@@ -496,24 +590,6 @@ impl TrackApi {
 
     pub fn planned_tracks_of(&self, ids: &[u32]) -> Vec<u32> {
         self.planned_tracks_from(ids.iter().copied())
-    }
-    /// T-4034: per entry of `line_path`, the track it runs on as its index among its piece's tracks (`track_rows`'
-    /// order); empty where no piece on it is drawn track by track (`Network::drawn_by_track`: a train there keeps to its
-    /// side of its piece).
-    pub fn line_path_tracks(&self, id: u32) -> Vec<u8> {
-        if !self.w.net.line_ok(id) {
-            return vec![];
-        }
-        entry_tracks(&self.w.net, self.w.net.line_path(id))
-    }
-    /// T-4034: per entry of the return run's path, last stop to first (`line_back_path` where that is not empty,
-    /// else the run path backward), its track as `line_path_tracks` gives it.
-    /// Empty where `line_back_path` has no return of its own to give (a line run one way round, a bus or a ferry).
-    pub fn line_back_tracks(&self, id: u32) -> Vec<u8> {
-        let n = &self.w.net;
-        let rail = n.line_bus.get(id as usize).map_or(true, |b| b.is_none()) && n.line_ferry.get(id as usize).map_or(true, |f| f.is_none());
-        let Some(l) = self.svc_line(id).filter(|l| rail && n.line_ok(id) && !l.one_way && !n.line_runs_once(id)) else { return vec![] };
-        entry_tracks(n, &l.runs[1].piece_path(n))
     }
     /// T-3348: the stations the return run stops at, first stop to last (the order of `line_stops`),
     /// where one is not the line's own stop (a platform on its own track beside it); else empty.
@@ -609,15 +685,6 @@ impl TrackApi {
     }
 }
 
-/// T-4034: `line_path_tracks` for a path of entries (`net::entry`), one per `app_path` entry.
-fn entry_tracks(n: &Network, path: &[PathEntry]) -> Vec<u8> {
-    if !path.iter().any(|&p| n.drawn_by_track(path_edge(p))) {
-        return vec![];
-    }
-    let key = crate::track::net::path_key;
-    crate::track::net::app_groups(path).into_iter().map(|r| path[r.start]).map(|p| n.piece_tracks(path_edge(p)).position(|t| n.track(t).key == key(p)).unwrap_or(0) as u8).collect()
-}
-
 #[cfg(test)]
 mod drawn_tests {
     //! T-3955: where each track is drawn at its ends (`track_rows`, stored when laid: `ends.rs`), both running sides.
@@ -684,7 +751,7 @@ mod drawn_tests {
             let off = (laid.0 - net.node_x[j as usize]).hypot(laid.1 - net.node_y[j as usize]) / net.k_at(laid.1);
             assert!((off - 2.0).abs() < 1e-3, "drawn on a track of the main: {off} m off its node");
             for way in [1u8, 2] {
-                assert_eq!(a.set_edge_oneway(s, way), 0, "{}", a.issues());
+                assert_eq!(a.set_edges_oneway(&[s], &[way]), 0, "{}", a.issues());
                 assert_eq!(at_j(&a), laid,"right_hand {right_hand} way {way}: the leg stays where it was laid");
             }
         }
@@ -702,7 +769,8 @@ impl TrackApi {
         let i = e as usize;
         // the track's own: the player's limit on it (T-3405) is not a curve
         // a ramp is named only where it is slower than every curve
-        let (vmin, slow_ramp) = n.edge_limits(e, n.v_kind_cap(e)).iter().fold((n.v_kind_cap(e), false), |(v, ramp), l| if l.v < v || (l.v == v && !l.ramp) { (l.v, l.ramp) } else { (v, ramp) });
+        let cap = n.v_kind_cap(e, n.edge_kind[i]);
+        let (vmin, slow_ramp) = n.edge_limits(e, cap).iter().fold((cap, false), |(v, ramp), l| if l.v < v || (l.v == v && !l.ramp) { (l.v, l.ramp) } else { (v, ramp) });
         let zs = n.edge_vert(e).iter().map(|v| v[1]);
         let (lo, hi) = zs.fold((f64::INFINITY, f64::NEG_INFINITY), |(a, b), z| (a.min(z), b.max(z)));
         let row: [f64; EDGE_INFO_STRIDE] = [e as f64, n.edge_a[i] as f64, n.edge_b[i] as f64, n.edge_tracks[i] as f64, n.edge_built[i] as u8 as f64, n.edge_len[i], n.edge_cost[i], vmin * 3.6, crate::track::cost::level_of(lo).levels(), crate::track::cost::level_of(hi).levels(), slow_ramp as u8 as f64];
@@ -772,6 +840,14 @@ impl TrackApi {
             .collect()
     }
 
+    fn own_way_sides_from(&self, ids: impl Iterator<Item = u32>) -> Vec<u32> {
+        let n = &self.w.net;
+        ids.filter(|&e| n.edge_ok(e) && n.piece_own_ways(e))
+            .filter_map(|e| n.edge_recs[e as usize].laid_side(n.right_hand).map(|right| [e, if right { 1 } else { 2 }]))
+            .flatten()
+            .collect()
+    }
+
     fn set_way_tracks_from(&self, ids: impl Iterator<Item = u32>) -> Vec<u32> {
         let n = &self.w.net;
         ids
@@ -812,6 +888,17 @@ impl TrackApi {
         out
     }
 
+    fn planned_joints_from(&self, ids: impl Iterator<Item = u32>) -> Vec<u32> {
+        let net = &self.w.net;
+        let mut out = vec![];
+        for e in ids.filter(|&e| net.edge_ok(e)) {
+            for n in net.joints_on(e) {
+                out.extend([e, n]);
+            }
+        }
+        out
+    }
+
     fn planned_tracks_from(&self, ids: impl Iterator<Item = u32>) -> Vec<u32> {
         let n = &self.w.net;
         let mut out = vec![];
@@ -826,4 +913,67 @@ impl TrackApi {
         }
         out
     }
+}
+
+/// Curves of one piece that follow each other the same way round, as one turn: from `s0` to `s1` along it, m, its angle (rad, + to
+/// the left) and its radius, m.
+struct Turn {
+    s0: f64,
+    s1: f64,
+    angle: f64,
+    r: f64,
+}
+
+impl Turn {
+    /// Whether it turns at the start and at the end of its piece, `len` m long.
+    fn at_ends(&self, len: f64) -> [bool; 2] {
+        [self.s0 < TURN_GAP_M, len - self.s1 < TURN_GAP_M]
+    }
+}
+
+/// Curves this near each other, or a joint, are one turn, m: a slight one starts at the shortest lead-in.
+const TURN_GAP_M: f64 = 1.0;
+
+fn turns_of(pieces: &[geom::Piece]) -> Vec<Turn> {
+    let mut turns: Vec<Turn> = vec![];
+    let mut s0 = 0.0;
+    for p in pieces {
+        let (s1, angle) = (s0 + p.len, p.k * p.plen);
+        match turns.last_mut().filter(|t| s0 - t.s1 < TURN_GAP_M && t.angle * angle > 0.0) {
+            Some(t) => (t.s1, t.angle) = (s1, t.angle + angle),
+            None if angle != 0.0 => turns.push(Turn { s0, s1, angle, r: p.len / angle.abs() }),
+            None => (),
+        }
+        s0 = s1;
+    }
+    turns
+}
+
+/// The one tower of each joint both of whose pieces turn there (a dragged one): the piece it stands on, and how far along, half
+/// the turn of the two together and its radius (`TrackApi::cable_towers`). It stands at the middle of the two, on the longer one.
+fn turned_joints(n: &Network, cables: &[(u32, Vec<Turn>)]) -> std::collections::HashMap<u32, (u32, (f64, f64, f64))> {
+    // Per node: the piece, +1 where it leaves the node along itself (-1 where it arrives), and its turn there.
+    let mut at: std::collections::HashMap<u32, Vec<(u32, f64, &Turn)>> = Default::default();
+    for &(e, ref ts) in cables {
+        let i = e as usize;
+        if let Some(t) = ts.first().filter(|t| t.at_ends(n.edge_len[i])[0]) {
+            at.entry(n.edge_a[i]).or_default().push((e, 1.0, t));
+        }
+        if let Some(t) = ts.last().filter(|t| t.at_ends(n.edge_len[i])[1]) {
+            at.entry(n.edge_b[i]).or_default().push((e, -1.0, t));
+        }
+    }
+    let pairs = at.into_iter().filter(|(_, sides)| sides.len() == 2);
+    pairs
+        .map(|(node, mut sides)| {
+            sides.sort_by(|x, y| y.2.angle.abs().total_cmp(&x.2.angle.abs()).then(x.0.cmp(&y.0)));
+            let ((e, way, long), (_, other, short)) = (sides[0], sides[1]);
+            let near = if way > 0.0 { long.s0 } else { long.s1 };
+            // Read leaving the joint, the two angles of one bend through it are opposite; two of the same sign take from each other.
+            let (l, s) = (long.angle.abs(), short.angle.abs());
+            let half = if long.angle * way * short.angle * other < 0.0 { l + s } else { l - s } / 2.0;
+            let tower = (near + way * (l - half) * long.r, half.copysign(long.angle), long.r);
+            (node, (e, tower))
+        })
+        .collect()
 }

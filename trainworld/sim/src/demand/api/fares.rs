@@ -2,6 +2,85 @@
 
 use super::*;
 
+/// In snapshot order, `km`, `mul`, `base_mul` and `dist` are per route node, `base_at`, `stop_at`
+/// and `st` per station. Zone codes in `st` and `pass` pack `((area + 1) << 8) | zone` (zone 1–255,
+/// code 0 for no zone). `pass_off` indexes passed codes by route node, `off` indexes `usd` by area.
+#[wasm_bindgen(getter_with_clone)]
+#[derive(Default, Clone)]
+pub struct FareIn {
+    pub weight: f32,
+    pub base: f32,
+    pub per_km: f32,
+    /// Omit to keep calibration's transfer cost in minutes.
+    pub transfer: Option<f32>,
+    pub km: Vec<f32>,
+    pub per_stop: f32,
+    /// Dollars and dollars per km. Empty means uncapped.
+    pub limit: Vec<f32>,
+    pub mul: Vec<f32>,
+    pub base_mul: Vec<f32>,
+    pub base_at: Vec<f32>,
+    pub stop_at: Vec<f32>,
+    pub curve: Vec<f32>,
+    pub st: Vec<u32>,
+    pub off: Vec<u32>,
+    pub usd: Vec<f32>,
+    pub dist: Vec<u8>,
+    pub pass_off: Vec<u32>,
+    pub pass: Vec<u32>,
+}
+
+#[wasm_bindgen]
+impl FareIn {
+    #[wasm_bindgen(constructor)]
+    pub fn new() -> Self {
+        Self::default()
+    }
+}
+
+impl FareIn {
+    #[cfg(not(target_arch = "wasm32"))]
+    pub fn linear(base: f32, per_km: f32, km: &[f32]) -> Self {
+        Self { weight: FARE_MIN_PER_USD, base, per_km, km: km.to_vec(), ..Self::default() }
+    }
+}
+
+impl FareInputs {
+    // Keep earlier changes visible to period invalidation even if a later field fails validation.
+    pub(crate) fn apply(&mut self, p: &mut Params, svc: Option<&Service>, input: FareIn, changed: &mut bool) -> Result<(), String> {
+        let limit = match input.limit.as_slice() {
+            [] => None,
+            &[usd, rate] => Some((usd, rate)),
+            _ => return Err("fare arrays disagree".into()),
+        };
+        // Prices are converted to minutes at the new weight. Every field must run even after a change.
+        *changed = Self::set_weight(p, input.weight)?;
+        *changed |= self.limit != limit;
+        self.limit = limit;
+        *changed |= self.set_fares(p, svc, input.base, input.per_km, &input.km)?;
+        *changed |= self.set_mul(svc, &input.mul)?;
+        *changed |= self.set_base_mul(svc, &input.base_mul)?;
+        *changed |= self.set_base_at(svc, &input.base_at)?;
+        *changed |= self.set_curve(&input.curve)?;
+        *changed |= self.set_zones(svc, &input.st, &input.off, &input.usd, &input.dist, &input.pass_off, &input.pass)?;
+        *changed |= self.set_per_stop(svc, input.per_stop, &input.stop_at)?;
+        if let Some(usd) = input.transfer {
+            *changed |= Self::set_transfer(p, usd)?;
+        }
+        Ok(())
+    }
+
+    pub(crate) fn set_transfer(p: &mut Params, usd: f32) -> Result<bool, String> {
+        if !(usd.is_finite() && usd >= 0.0) {
+            return Err("invalid transfer fare".into());
+        }
+        let v = usd * p.fare_w;
+        let changed = v.to_bits() != p.xfer_fare.to_bits();
+        p.xfer_fare = v;
+        Ok(changed)
+    }
+}
+
 /// The player's fares as one population pays them (`DemandApi`, its everyday layer and `IntercityApi` each hold one),
 /// the base fare and the fare weight apart, which are `Params`' (`fare_min`, `fare_w`). A setter takes figures as the
 /// page numbers route nodes and stations, `svc` the network they are for, and says whether anything changed: the
@@ -10,6 +89,8 @@ use super::*;
 pub(crate) struct FareInputs {
     /// Perceived minutes a fare km.
     pub(crate) per_km: f32,
+    pub(crate) per_stop: f32,
+    pub(crate) stop_at: Vec<f32>,
     /// Each route node's fare km to the next stop.
     pub(crate) km: Vec<f32>,
     /// T-1626: each route node's fare multiplier; empty: all 1.
@@ -40,11 +121,16 @@ fn route_mul(svc: Option<&Service>, mul: &[f32]) -> Result<Vec<f32>, String> {
     Ok(if mul.iter().all(|&v| v == 1.0) { vec![] } else { mul })
 }
 
+fn station_mul(svc: Option<&Service>, mul: &[f32]) -> Result<Vec<f32>, String> {
+    check_fare_mul(mul, svc.map_or(0, |s| s.st_map.len()))?;
+    Ok(svc.map_or_else(Vec::new, |s| demand_base_at(&s.st_map, s.st_x.len(), mul)))
+}
+
 impl FareInputs {
     /// Empties what is numbered by the network's route nodes and stations, for a network of another layout: the
     /// caller sets them again after it.
     pub(crate) fn clear_layout(&mut self) {
-        *self = FareInputs { per_km: self.per_km, curve: std::mem::take(&mut self.curve), limit: self.limit, ..FareInputs::default() };
+        *self = FareInputs { per_km: self.per_km, per_stop: self.per_stop, curve: std::mem::take(&mut self.curve), limit: self.limit, ..FareInputs::default() };
     }
 
     pub(crate) fn set_fares(&mut self, p: &mut Params, svc: Option<&Service>, base_usd: f32, per_km_usd: f32, hop_km: &[f32]) -> Result<bool, String> {
@@ -67,8 +153,7 @@ impl FareInputs {
     }
 
     pub(crate) fn set_base_at(&mut self, svc: Option<&Service>, mul: &[f32]) -> Result<bool, String> {
-        check_fare_mul(mul, svc.map_or(0, |s| s.st_map.len()))?;
-        Ok(put_new(&mut self.base_at, svc.map_or_else(Vec::new, |s| demand_base_at(&s.st_map, s.st_x.len(), mul))))
+        Ok(put_new(&mut self.base_at, station_mul(svc, mul)?))
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -97,11 +182,24 @@ impl FareInputs {
         Ok(put_new(&mut self.curve, knots.to_vec()))
     }
 
-    pub(crate) fn set_limit(&mut self, usd: f32, usd_per_km: f32) -> bool {
-        let limit = Some((usd, usd_per_km));
-        let new = self.limit != limit;
-        self.limit = limit;
-        new
+    pub(crate) fn set_per_stop(&mut self, svc: Option<&Service>, usd: f32, at: &[f32]) -> Result<bool, String> {
+        let mul = station_mul(svc, at)?;
+        let changed = self.per_stop != usd;
+        self.per_stop = usd;
+        Ok(put_new(&mut self.stop_at, mul) || changed)
+    }
+
+    pub(crate) fn graph(&self, net: &Network, p: &Params, svc: &Service) -> Graph {
+        service_graph(net, p, self.per_stop != 0.0, svc.fold.as_ref())
+    }
+
+    pub(crate) fn free_flow(&self, svc: &Service, p: &Params, base: &Params) -> (Network, Graph, Vec<f32>) {
+        let net = DemandApi::period_net(svc, p.period);
+        let mut g = self.graph(&net, p, svc);
+        self.put(&mut g, base);
+        let fac = vec![1.0; g.rn_ride.len()];
+        set_crowding(&mut g, &fac);
+        (net, g, fac)
     }
 
     /// Lays the fares onto `g`, at `p`'s base fare and weight: each ride edge's distance fare times its route node's
@@ -113,8 +211,16 @@ impl FareInputs {
         let m = |r: usize| self.mul.get(r).copied().unwrap_or(1.0);
         g.rn_fare = (0..n).map(|r| km(r) * per_km * m(r)).collect();
         let knots = if self.curve.len() < 4 { &[][..] } else { &self.curve[..] };
-        if !knots.is_empty() || !self.zones.is_empty() {
+        if !knots.is_empty() || !self.zones.is_empty() || self.per_stop != 0.0 {
             g.fare_curve = FareCurve {
+                per_stop: self.per_stop * fare_w,
+                discount_rate: (self.per_stop < 0.0 && !knots.is_empty()).then(|| {
+                    let i = knots.len() - 2;
+                    crate::shared::stop_discount_rate(knots[0], knots[1], knots[i], knots[i + 1]) * fare_w
+                }),
+                stop_at: self.stop_at.clone().into(),
+                calls: std::mem::take(&mut g.fare_curve.calls),
+                folded: std::mem::take(&mut g.fare_curve.folded),
                 km: knots.iter().step_by(2).copied().collect(),
                 min: knots.iter().skip(1).step_by(2).map(|v| v * fare_w).collect(),
                 base: fare_min,
@@ -182,7 +288,7 @@ pub(crate) fn demand_fare_zones(st_map: &[u32], n: usize, st: &[u32], off: &[u32
     FareZones { st: out, off: off.to_vec(), min: usd.to_vec(), dist, pass_off, pass }
 }
 
-/// T-3740: checks fare zones (`set_fare_zones`): areas' price offsets rising from 0 to the prices'
+/// T-3740: checks fare zones (`FareIn`): areas' price offsets rising from 0 to the prices'
 /// count, prices finite and not below 0, each code's area among them and its zone from 1. T-3758:
 /// `dist` one per route node (`routes` of them) or none; `pass_off` one more than the route nodes,
 /// rising from 0 to the codes' count, or none with no codes; each passed code as a station's.
@@ -223,7 +329,10 @@ fn limit_on(g: &Graph, hops: &[f32], base: f32, rate: f32, (at, slope): (f32, f3
         return true;
     }
     let highest = |v: &[f32]| v.iter().copied().fold(1.0, f32::max);
-    let fixed = base * highest(&g.st_base_at) * highest(&g.rn_base_mul);
+    let mut fixed = base * highest(&g.st_base_at) * highest(&g.rn_base_mul);
+    if c.per_stop > 0.0 {
+        fixed += (0..g.rn_next.len()).filter(|&r| g.rn_next[r] != u32::MAX).map(|r| g.stop_charge(r, true)).sum::<f32>();
+    }
     let mul = highest(&g.rn_fare_mul);
     let end = hops.iter().sum::<f32>();
     let passes = |k| fixed + mul * (rate * k + c.extra(k)) > at + slope * k;
@@ -256,3 +365,31 @@ pub(crate) fn fare_extra_usd(v: &[f32], p: &Params, g: &Graph, xi: &XferIndex, x
     }
     out
 }
+
+#[cfg(test)]
+macro_rules! test_fares {
+    ($api:ident) => {
+        impl $api {
+            pub(crate) fn set_fares(&mut self, base: f32, per_km: f32, km: &[f32]) -> Result<(), String> {
+                self.fares.set_fares(&mut self.base, self.svc.as_ref(), base, per_km, km).map(|c| self.refare(c))
+            }
+            pub(super) fn set_base_at(&mut self, mul: &[f32]) -> Result<(), String> {
+                self.fares.set_base_at(self.svc.as_ref(), mul).map(|c| self.refare(c))
+            }
+            pub(super) fn set_fare_curve(&mut self, knots: &[f32]) -> Result<(), String> {
+                self.fares.set_curve(knots).map(|c| self.refare(c))
+            }
+            pub(super) fn set_per_stop(&mut self, usd: f32, at: &[f32]) -> Result<(), String> {
+                self.fares.set_per_stop(self.svc.as_ref(), usd, at).map(|c| self.refare(c))
+            }
+            pub(super) fn set_fare_limit(&mut self, usd: f32, rate: f32) {
+                let limit = Some((usd, rate));
+                let changed = self.fares.limit != limit;
+                self.fares.limit = limit;
+                self.refare(changed);
+            }
+        }
+    };
+}
+#[cfg(test)]
+pub(crate) use test_fares;

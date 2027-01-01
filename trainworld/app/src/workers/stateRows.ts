@@ -79,6 +79,7 @@ import {
 } from "./stateRowsParts";
 import { StatePhases } from "./stateRowsPhases";
 import { sameNumbers } from "../same";
+import { trainTypeCode } from "../game/trainTypes";
 
 export {
   REGION_CAP,
@@ -151,6 +152,8 @@ export class StateRows {
   work = { edges: 0, nodes: 0, lines: 0, buses: 0, leaves: 0, left: 0, busWhy: "", foldMs: 0, takeMs: 0 };
   /** T-4291: what each read changed, numbered (workers/rowLog.ts): the post takes it instead of comparing every row */
   readonly log = new RowLog();
+  // A waiting side or a distant curve can change without changing the station row.
+  private overlayTouched?: ReturnType<typeof touchedIds>;
   /** T-4291: the read in progress (from `begin` to the end of `lines`): per kind the ids whose row in the list is another
    * object or is gone, and whether ids came, went or moved in order; `readAll` for a read that walked every record */
   private chg: [Set<number>, Set<number>, Set<number>] = [new Set(), new Set(), new Set()];
@@ -205,6 +208,10 @@ export class StateRows {
     }
     return s.ids[k];
   }
+  noteMovedNodes(ids: ReadonlySet<number>) {
+    for (const id of ids) this.chg[1].add(id);
+  }
+
   /** T-4291: the changes of the read in progress (or the last one): per kind (0 edges, 1 nodes, 2 lines) the ids whose row
    * in the list is another object or is gone; null for a read that walked every record */
   changes(k: 0 | 1 | 2): ReadonlySet<number> | null { return this.readAll ? null : this.chg[k]; }
@@ -255,7 +262,7 @@ export class StateRows {
   private commit() {
     if (!this.reading) return;
     this.reading = false;
-    this.log.add(this.readAll, this.chg, this.ord);
+    this.log.add(this.readAll, this.chg, this.ord, this.overlayTouched);
   }
 
   /** A kept model node's row (not a bus stop's). */
@@ -290,12 +297,6 @@ export class StateRows {
   }
 
   /** A station's name: kept, read once per change. */
-  nameOf(a: TrackApi, id: number, frameKey: unknown): string {
-    this.bind(a, frameKey);
-    this.syncNames(a);
-    return this.name(a, id);
-  }
-
   private name(a: TrackApi, id: number): string {
     let n = this.names.get(id);
     if (n === undefined) {
@@ -327,14 +328,15 @@ export class StateRows {
     const wasLeft = this.left;
     const changed = this.takeLines(a, li, !!focus && touched[0] !== ALL && this.lineKept.size > 0);
     const packed = a.take_stamped_rows();
-    // A focused rows-only read never draws lines. The next read needs its own stamps.
-    if (!focus) {
-      for (let i = 0; i < packed.length; ) {
-        const id = packed[i++], length = packed[i++];
-        const rows = linesById(packed.subarray(i, i + length)).get(id);
-        if (rows) this.stampedRows.set(id, rows);
-        i += length;
-      }
+    // the stamps built these lines' run rows too: `readHeavy` takes them from here
+    const runRows = new Map<number, Float64Array>();
+    for (let i = 0; i < packed.length; ) {
+      const id = packed[i++], part = () => { const length = packed[i++]; return packed.subarray(i, (i += length)); };
+      const drawn = part();
+      runRows.set(id, part());
+      // A focused rows-only read never draws lines. The next read needs its own stamps.
+      const rows = focus ? undefined : linesById(drawn).get(id);
+      if (rows) this.stampedRows.set(id, rows);
     }
     const takeMs = performance.now() - takeAt;
     this.oweFlags(a.take_flag_changes());
@@ -351,6 +353,7 @@ export class StateRows {
     const walk = all || linesAll;
     const R = this.regions;
     const t = all ? undefined : touchedIds(touched);
+    this.overlayTouched = t;
     // T-4291: otherwise the model is asked for the records the edits touched alone, and the regions move by them: it lists
     // every record whose numbers an edit moves, those it works out again included (an edge's ends, a run of single track's
     // ways and their ends: `Network::derive`); what the lines move is found below (notes/T-4291.md "What names a change")
@@ -411,7 +414,7 @@ export class StateRows {
       const flags = this.flagsKept(li, i);
       if (kept && flags) continue;
       fresh.add(id);
-      const h = readHeavy(a, id, ok);
+      const h = readHeavy(a, id, ok, runRows.get(id));
       heavies.set(id, h);
       // (a line that stops or starts counting, ok, running, or active tph, moves what its track derives from the lines, such as a
       // junction's crossing moves, with no entry of its path moving: its whole track is read again. T-4291: so does one
@@ -943,11 +946,11 @@ export class StateRows {
     if (this.busKept.size) for (const id of this.busKept.keys()) if (!seen.has(id) || !busOf.get(id)) this.busKept.delete(id);
     const chg = this.chg[2];
     for (const r of read) {
-      const { i, id, prev, fresh, heavy, auto, fast, tram, loopKind, runsOn, oneWay, limit, fareDist, weekend, restTph, shift, upkeep, tphP, runRates, periods, periodsOwn, hours, hoursOwn, daily, rows } = r;
+      const { i, id, prev, fresh, heavy, auto, type, loopKind, runsOn, oneWay, loopMeet, limit, fareDist, weekend, restTph, shift, upkeep, tphP, runRates, periods, periodsOwn, hours, hoursOwn, daily, rows } = r;
       // the numbers behind the cheap fields: when all are as kept (and the heavy parts are), the row is the kept one
       const raw = li.slice(i, i + LINE_INFO_STRIDE);
-      const extra = [upkeep, fast ? 1 : 0, tram ? 1 : 0, loopKind, runsOn?.[0] ?? -1, runsOn?.[1] ?? -1, oneWay ? 1 : 0, limit, fareDist ? 1 : 0, shift, ...auto, weekend.length, ...weekend, ...restTph,
-        ...tphP, ...runRates, periods, periodsOwn, ...hours, hoursOwn ? 1 : 0, ...(daily?.flat() ?? [-1]), rows.figs.length, ...rows.figs, rows.auto?.length ?? -1, ...(rows.auto ?? []), rows.weekend.length, ...rows.weekend];
+      const extra = [upkeep, type ? trainTypeCode(type) : -1, loopKind, runsOn?.[0] ?? -1, runsOn?.[1] ?? -1, oneWay ? 1 : 0, loopMeet ? 1 : 0, limit, fareDist ? 1 : 0, shift, ...auto, weekend.length, ...weekend, ...restTph,
+        ...tphP, ...runRates, periods, periodsOwn, ...hours, hoursOwn ? 1 : 0, ...(daily?.flat() ?? [-1]), rows.figs.length, ...rows.figs, rows.auto?.length ?? -1, ...(rows.auto ?? []), rows.weekend.length, ...rows.weekend, ...(rows.was ?? [])];
       const { i: _i, id: _id, ok: _ok, running: _running, bus: _bus, prev: _prev, fresh: _fresh, heavy: _heavy, upkeep: _upkeep, ...own } = r;
       const issue = lineIssue(a, li, i);
       if (!fresh && prev && prev.row.bus === r.busRow && prev.row.issue === issue && sameNumbers(raw, prev.raw) && sameNumbers(extra, prev.extra)) {

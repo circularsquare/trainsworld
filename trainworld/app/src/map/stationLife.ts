@@ -17,22 +17,30 @@ import { effect } from "@preact/signals";
 import type { Map as MlMap } from "maplibre-gl";
 import { boardedBy, QUEUE_STRIDE, stoppedAt, tripLoad, waitingAt, type BoardHour } from "../game/boarding";
 import { clock } from "../game/clock";
+import { membersOf } from "../game/complexes";
+import { complexes } from "../game/complexView";
 import { ridesOn, run0Stretch, runStops } from "../game/lineRuns";
+import { boxHolds } from "../game/frame";
+import { shiftAt } from "../game/localTime";
+import { hourOfDay } from "../game/periods";
 import { display } from "../game/ui";
 import type { LineInput, StationInput } from "../game/types";
-import { world } from "../game/world";
+import { linesAtMap, world } from "../game/world";
 import { Faces, type Mood, type PlatformSpot } from "./faces";
-import { lineAt, platformShapeAt, profileS, stationIndexOf } from "./networkEval";
+import { goneS, lineAt, platformShapeAt, stationIndexOf } from "./networkEval";
 import type { NetworkBuffers } from "./networkTypes";
-import { toLngLat } from "./geo";
+import { toLngLat, viewBox } from "./geo";
 import type { Overlay } from "./overlay";
 import { platformPoints, STATION_BOX_ZOOM } from "./stationGeometry";
 import { soundOn } from "./audioOut";
-import { lineNote, popsFor, StationSound } from "./stationSound";
+import { arrivalAudible, lineNote, popsFor, StationSound } from "./stationSound";
 import { stationZone } from "../game/listScope";
 import { moneyState } from "../game/money";
 import { zonesLoaded } from "../game/zones";
-import { profileLine, profileRun } from "./profiles";
+import { nextTrip, profileLine, profileRun } from "./profiles";
+import { modeOf } from "../game/vehicle";
+import type { ClockBus } from "../workers/protocol";
+import { ShapeGrid } from "./shapeGrid";
 import { hidden, stationOff } from "./visibility";
 
 /** Samples a second. */
@@ -49,11 +57,26 @@ export const CROWDED_LEFT = 20;
 const RIDERS_PER_FACE = 20;
 const MAX_FACES_PER_TRAIN = 4;
 
+type ArrivalStop = StationInput | ClockBus["stops"][number];
+type Visit = { k: number; s: ArrivalStop };
+
+const grids = new WeakMap<ClockBus["stops"], ShapeGrid<number>>();
+function stopGrid(stops: ClockBus["stops"]) {
+  let grid = grids.get(stops);
+  if (!grid) {
+    // Roughly a screen at platform zoom, so panning only revisits nearby stops.
+    grid = new ShapeGrid<number>(0.05);
+    for (const [k, s] of stops.entries()) grid.add(k, s.lng, s.lat, s.lng, s.lat);
+    grids.set(stops, grid);
+  }
+  return grid;
+}
+
 interface VisLine {
   line: LineInput;
-  num: number;
+  mode: ReturnType<typeof modeOf>;
   /** per run, the stops in view in that run's order: its index and station */
-  runs: [{ k: number; s: StationInput }[], { k: number; s: StationInput }[]];
+  runs: [Visit[], Visit[]];
 }
 
 const queueIndex = new WeakMap<BoardHour, Map<string, number>>();
@@ -107,7 +130,7 @@ function platformSpot(net: NetworkBuffers | null, s: StationInput, board: BoardH
     if (d >= 0) {
       const [ax, ay] = lineAt(net, line, d - 5), [bx, by] = lineAt(net, line, d + 5);
       const along = (bx - ax) * (net.stationAxis?.[i * 2] ?? 1) + (by - ay) * (net.stationAxis?.[i * 2 + 1] ?? 0);
-      side = along * (run === 1 ? -1 : 1) * (net.keep ?? 1) >= 0 ? 1 : -1;
+      side = along * (run === 1 ? -1 : 1) * (net.keep?.[i] ?? 1) >= 0 ? 1 : -1;
     }
   }
   const P = pts.length / 2, line = new Float64Array(P * 2), across = new Float64Array(P * 2);
@@ -192,19 +215,36 @@ export function startStationLife(map: MlMap, overlay: Overlay, post: (notes: Rec
     prevT = now;
     if (!(now - prev > 0) || now - prev > MAX_GAP_S) return;
 
-    const bounds = map.getBounds();
-    const west = bounds.getWest(), east = bounds.getEast(), south = bounds.getSouth(), north = bounds.getNorth();
+    const view = viewBox(map), over180 = view[0] < -180 || view[2] > 180;
+    const inside = (s: ArrivalStop) => boxHolds(view, s.lng, s.lat);
     const inView = new Map<string, StationInput>();
     // T-4400: nothing at a station the player hid, or from a line they hid
     const offs = !!(hidden.levels || hidden.modes);
     for (const s of w.save.stations) {
-      if (s.built && s.lng >= west && s.lng <= east && s.lat >= south && s.lat <= north && !(offs && stationOff(s.id))) inView.set(s.id, s);
+      if (s.built && inside(s) && !(offs && stationOff(s.id))) inView.set(s.id, s);
     }
-    if (!inView.size) return;
+    const speed = clock.speed.peek(), audible = soundOn() && arrivalAudible(speed);
+    if (!inView.size && !audible) return;
     const lines = new Map<string, VisLine>();
     for (const l of w.save.lines) {
       const st = w.lineStats[l.id];
-      if (st?.bus || hidden.lines.has(Number(l.id))) continue; // a bus uses no platform (T-1464)
+      if (!st || hidden.lines.has(l.num)) continue;
+      if (st.bus) {
+        if (!audible || st.status !== "running") continue;
+        // Ports use their station nodes. A bus stops on its own route even beside a station.
+        if (!st.bus.ferry) {
+          const stops = st.bus.stops, runs: VisLine["runs"] = [[], []];
+          for (const k of over180 ? stops.keys() : stopGrid(stops).box(...view)) {
+            const s = stops[k];
+            if (!inside(s)) continue;
+            runs[0].push({ k, s });
+            runs[1].push({ k: stops.length - 1 - k, s });
+          }
+          if (runs[0].length) lines.set(l.id, { line: l, mode: modeOf(st), runs });
+          continue;
+        }
+      }
+      if (!inView.size) continue;
       const visible = (id: string) => inView.has(id);
       if (!l.stops.some(visible) && !(st?.backRun ?? st?.backStops)?.some(visible)) continue;
       // T-3348: the return run stops at its own platforms where they differ
@@ -217,12 +257,12 @@ export function startStationLife(map: MlMap, overlay: Overlay, post: (notes: Rec
         return out;
       };
       const back = runStops(st?.backStops ?? l.stops, st?.backRun, 1);
-      lines.set(l.id, { line: l, num: Number(l.id), runs: [platforms(l.stops), platforms(back)] });
+      lines.set(l.id, { line: l, mode: modeOf(st), runs: [platforms(l.stops), platforms(back)] });
     }
     if (!lines.size) return;
 
     const trips = r.trips, epoch = r.tripsEpoch, board = r.board;
-    const speed = clock.speed.peek();
+    const buses: (Visit & { i: number; vl: VisLine; run: number })[] = [];
     for (let i = 0; i < r.tripCount; i++) {
       const profile = trips[i * 2];
       const owner = profileLine(profile);
@@ -233,27 +273,32 @@ export function startStationLife(map: MlMap, overlay: Overlay, post: (notes: Rec
       const run = profileRun(profile), lst = w.lineStats[vl.line.id];
       const S = lst?.stopS?.[run];
       if (!S) continue;
-      const sNow = profileS(net, profile, tau), sPrev = profileS(net, profile, Math.max(0, prev - dep));
+      const sNow = goneS(net, profile, tau), sPrev = goneS(net, profile, Math.max(0, prev - dep));
       if (sNow <= sPrev) continue;
       for (const { k, s } of vl.runs[run]) {
         // the train's offset passes the stop's (the first stop is where the trip starts: not an arrival)
         const at = S[k];
         if (at === undefined || at <= 2 || sPrev >= at - 2 || sNow < at - 2) continue;
-        arrive(i, vl, run, k, s, now - epoch, board, d, speed);
+        if (vl.mode === "bus") buses.push({ i, vl, run, k, s });
+        else arrive(i, vl, run, k, s, now - epoch, board, d, speed);
       }
     }
+    for (const { i, vl, run, k, s } of buses) arrive(i, vl, run, k, s, now - epoch, board, d, speed);
   };
 
-  const arrive = (i: number, vl: VisLine, run: number, k: number, s: StationInput, tEpoch: number, board: BoardHour | null, d: ReturnType<typeof display.peek>, speed: number) => {
+  const arrive = (i: number, vl: VisLine, run: number, k: number, s: ArrivalStop, tEpoch: number, board: BoardHour | null, d: ReturnType<typeof display.peek>, speed: number) => {
     let off = 0, on = 0, mood: Mood = "happy";
     const st = world.peek()!.lineStats[vl.line.id], n = st.stopS[run].length;
     // a train whose riders stay on past its last stop boards the run it carries on into; one leaving service has no next trip
     const staysOn = k === n - 1 && !Number.isNaN(overlay.renderer.tripNexts?.[i] ?? NaN) && ridesOn(st, run);
-    const q = board ? queueOf(board, s.num, vl.num, staysOn ? st.runsOn![run] : run) : -1;
+    const q = board ? queueOf(board, "num" in s ? s.num : s.id, vl.line.num, staysOn ? st.runsOn![run] : run) : -1;
     if (board) {
       const stretch = (seg: number) => run0Stretch(vl.line.stops, st.backRun, run, seg);
       const before = k > 0 ? tripLoad(board, i, stretch(k - 1)) : 0;
-      const after = k < n - 1 ? tripLoad(board, i, stretch(k)) : staysOn ?overlay.renderer.tripStands?.[i * 4 + 3] ?? 0 : 0;
+      const r = overlay.renderer;
+      const j = staysOn ? nextTrip(r.trips, r.tripEnds, r.tripNexts, i) : -1;
+      const after = k < n - 1 ? tripLoad(board, i, stretch(k)) : !staysOn ? 0
+        : (j >= 0 ? tripLoad(board, j, run0Stretch(vl.line.stops, st.backRun, st.runsOn![run], 0)) : null) ?? before;
       if (before !== null && after !== null) {
         const b = q >= 0 ? boardedAt(board, q, tEpoch) : { boarded: 0, waited: 0, left: 0 };
         on = b.boarded;
@@ -262,12 +307,26 @@ export function startStationLife(map: MlMap, overlay: Overlay, post: (notes: Rec
       }
     }
     const p = map.project([s.lng, s.lat]);
-    sound.play({ pan: (p.x / Math.max(1, overlay.cssW)) * 2 - 1, zoom: map.getZoom(), speed, off: popsFor(off), on: popsFor(on), offRiders: off, note: lineNotes(world.peek()!.save).get(vl.line.id) ?? 0, crowded: mood !== "happy" });
-    if (d.faces && off >= 1) {
+    sound.play({ mode: vl.mode, pan: (p.x / Math.max(1, overlay.cssW)) * 2 - 1, zoom: map.getZoom(), speed, off: popsFor(off), on: popsFor(on), offRiders: off, note: lineNotes(world.peek()!.save).get(vl.line.id) ?? 0, crowded: mood !== "happy" });
+    if (d.faces && off >= 1 && !st.bus && "num" in s) {
       const count = Math.min(MAX_FACES_PER_TRAIN, Math.floor(off / RIDERS_PER_FACE + Math.random()));
       const spot = count > 0 ? platformSpot(overlay.renderer.net, s, board, q) : null;
-      if (spot) faces.spawn(s.id, s.lng, s.lat, spot, count, mood);
+      if (spot) faces.spawn(s.id, s.lng, s.lat, spot, count, mood, () => near(s, vl.line));
     }
+  };
+
+  /** The local hour at `s`, and the names of the running, shown lines at its complex other than
+   * the one `from` goes by. */
+  const near = (s: StationInput, from: LineInput) => {
+    const w = world.peek()!, atMap = linesAtMap(w);
+    const names = new Set<string>();
+    for (const id of membersOf(complexes.peek(), s.id)) {
+      for (const l of atMap.get(id) ?? []) {
+        if (w.lineStats[l.id]?.status === "running" && !hidden.lines.has(l.num) && l.name.trim()) names.add(l.name);
+      }
+    }
+    names.delete(from.name);
+    return { hour: hourOfDay(clock.now() + shiftAt(s.lng, s.lat)), lines: [...names] };
   };
 
   const sync = () => {

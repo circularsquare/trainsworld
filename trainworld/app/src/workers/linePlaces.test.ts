@@ -1,7 +1,7 @@
 // docs/architecture.md "Workers": a layout shows only on the very rows it was made from.
 // Run with: npm run test:ts --prefix trainworld/app src/workers/linePlaces.test.ts
 import "../map/testLocation";
-import { placeLooks, PLACE_STRIDE, setPlaces } from "../map/linePlace";
+import { placeLooks, PLACE_STRIDE } from "../map/linePlace";
 import { sameBytes } from "../same";
 import { askPlaces as askFor, placeFigures, placesFinal, setTrafficWidths, settlePass, whenPlaced, type PlaceAsk, type Placed, type PlacePass } from "./linePlaces";
 import type { ClockLine, DrawnLineRow, LineRails, TrafficWidths } from "./protocol";
@@ -62,7 +62,7 @@ function packedLine(id: number, y: number, xs: number[]): Float64Array {
   for (let k = 0; k + 1 < xs.length; k++) {
     const n = Math.round(Math.abs(xs[k + 1] - xs[k]) / 500) + 1;
     rows.push(id, 0, k, id * 10 + k, 0, east ? 0 : 1, 0, Math.abs(xs[k + 1] - xs[k]), 0, k, k, k, k + 1, -1, -1, pts.length / LINE_PT_STRIDE, n);
-    for (let i = 0; i < n; i++) pts.push(xs[k] + (xs[k + 1] - xs[k]) * i / (n - 1), y, 0, 0, east ? 1 : -1, 0, 0);
+    for (let i = 0; i < n; i++) pts.push(xs[k] + (xs[k + 1] - xs[k]) * i / (n - 1), y, 0, 0, east ? 1 : -1, 0);
   }
   assert(rows.length === (xs.length - 1) * LINE_STRIDE, "a line row's columns");
   return Float64Array.from([xs.length - 1, ...rows, ...pts]);
@@ -77,12 +77,6 @@ const taken = () => passes.length;
 const one = packedLine(1, 0, [0, 3000, 6000]), two = packedLine(2, 5, [6000, 0]), far = packedLine(3, 20_000, [0, 6000]);
 const rails = railsOf(one, two);
 
-setPlaces(false);
-askPlaces(rails);
-await task();
-assert(!fetched && !FakeWorker.made.length, "with the switch off nothing starts");
-assert(placesFinal(rails), "with the switch off the drawing is checked at once");
-setPlaces(true);
 assert(placesFinal(new Map()) && !placesFinal(rails), "the drawing isn't checked before its layout");
 await nothingOwed(new Map(), "without lines");
 assert(!fetched, "without lines the module is not fetched");

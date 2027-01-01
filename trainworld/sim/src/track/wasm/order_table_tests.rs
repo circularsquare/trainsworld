@@ -48,7 +48,7 @@ pub(crate) fn city_loop(through: bool) -> (TrackApi, u32, [u32; 5], u32) {
         [s.first, s.mid, l1, s.k, l3]
     };
     let id = a.new_line_id();
-    assert_eq!(a.set_line_with_trains(id, &[s.first], 6, 4, 2, 30.0, 180.0, 0, 0, "L".into()), 0, "{}", a.issues());
+    assert_eq!(a.set_line_with_trains(id, &[s.first], 6, 4, 2, 0, 0, "L".into()), 0, "{}", a.issues());
     (a, id, stops, s.junction)
 }
 
@@ -78,7 +78,7 @@ fn check_pairs(mut a: TrackApi, id: u32, stops: &[u32]) -> usize {
     for (i, &x) in stops.iter().enumerate() {
         for &y in &stops[i + 1..] {
             let runs = CycleRuns {
-                runs: [&[x, y], &[y, x]], line: Some(id), tram: net.stops_tram(&[x, y]), motion,
+                runs: [&[x, y], &[y, x]], line: Some(id), tram: net.run_type([&[x, y], &[]], net.line_pick[id as usize]) == TrainType::Tram, motion,
                 one_way: false, turn_s: TurnCosts::line(net, id), exact: [&[], &[]],
                 vias: [&[], &[]], lap: LapMode::Either, no_partway: false, is_exact: false, view: crate::track::net::View::Planned, own: [&[], &[]],
             };

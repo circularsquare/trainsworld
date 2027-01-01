@@ -82,7 +82,7 @@ fn y_at_x(part: &[[f64; 3]], x: f64) -> f64 {
 /// alike, built or blueprint; on a centred piece it sits on its PI.
 #[test]
 fn t6028_corner_squares_sit_on_the_drawn_middle() {
-    let rows = |raw: &[f64]| -> Vec<[f64; 4]> { raw.chunks_exact(EDGE_PI_N).map(|c| [c[0], c[1], c[8], c[9]]).collect() };
+    let rows = |raw: &[f64]| -> Vec<[f64; 4]> { raw.chunks_exact(EDGE_PI_N).map(|c| [c[0], c[1], c[7], c[8]]).collect() };
     let same = |r: &[[f64; 4]], pc: &[f64], tol: f64| {
         assert_eq!(pc.len(), 2 * r.len(), "{pc:?}");
         for (k, (r, q)) in r.iter().zip(pc.chunks_exact(2)).enumerate() {
@@ -124,7 +124,7 @@ fn t6028_corner_squares_sit_on_the_drawn_middle() {
     }
 
     // 2. the reshape preview sends the squares the edit then has
-    let pis = [2000.0, 800.0, 0.0, 0.0];
+    let pis = [2000.0, 800.0, 0.0];
     assert_eq!(a.preview_edge(e, &pis)[0], 1.0, "{}", a.issues());
     let pc = a.preview_corners();
     assert_eq!(a.set_edge_pis(e, &pis), 0, "{}", a.issues());
@@ -132,7 +132,7 @@ fn t6028_corner_squares_sit_on_the_drawn_middle() {
 
     // 4. built, reshaped into the move plan: the planned preview's squares are the ones edge_pis then sends
     assert_eq!(a.construct_all(), 0, "{}", a.issues());
-    let pis = [2000.0, 500.0, 0.0, 0.0];
+    let pis = [2000.0, 500.0, 0.0];
     assert_eq!(a.preview_edge(e, &pis)[0], 1.0, "{}", a.issues());
     let pc = a.preview_corners();
     assert_eq!(a.set_edge_pis(e, &pis), 0, "{}", a.issues());
@@ -144,7 +144,7 @@ fn t6028_corner_squares_sit_on_the_drawn_middle() {
 
     // 3. a centred piece: each square on its PI, a station's spread at the corner included
     let (mut a, main) = blueprint_four_track();
-    assert_eq!(a.set_edge_pis(main, &[2000.0, 150.0, 0.0, 0.0]), 0, "{}", a.issues());
+    assert_eq!(a.set_edge_pis(main, &[2000.0, 150.0, 0.0]), 0, "{}", a.issues());
     let raw = a.edge_pis(main);
     assert_eq!(raw.len(), EDGE_PI_N, "one corner");
     for r in rows(&raw) {
@@ -156,13 +156,13 @@ fn t6028_corner_squares_sit_on_the_drawn_middle() {
 fn t5858_previews_draw_the_trial_rails() {
     // 1. Reshape preview vs committed set_edge_pis
     let (mut a, main) = blueprint_four_track();
-    let pv = a.preview_edge(main, &[2000.0, 150.0, 0.0, 0.0]);
+    let pv = a.preview_edge(main, &[2000.0, 150.0, 0.0]);
     assert_eq!(pv[0], 1.0, "reshape preview: {}", a.issues());
     assert!(a.preview_member(), "reshape preview sets member");
     let vn = pv[3] as usize;
     let parts = split_parts(&pv[5 + 4 * vn..], &a.preview_render_speeds());
     assert_eq!(parts.len(), 4, "reshape preview has 4 tracks");
-    assert_eq!(a.set_edge_pis(main, &[2000.0, 150.0, 0.0, 0.0]), 0, "reshape commit: {}", a.issues());
+    assert_eq!(a.set_edge_pis(main, &[2000.0, 150.0, 0.0]), 0, "reshape commit: {}", a.issues());
     let rails = decode_rails(&a.rail_polylines_of(&[main]));
     assert_eq!(rails.len(), 4);
     for (ti, part) in parts.iter().enumerate() {
@@ -174,6 +174,30 @@ fn t5858_previews_draw_the_trial_rails() {
     let ys: Vec<f64> = parts.iter().map(|p| y_at_x(p, 2000.0)).collect();
     let spread = ys.iter().copied().fold(f64::NEG_INFINITY, f64::max) - ys.iter().copied().fold(f64::INFINITY, f64::min);
     assert!(spread > 3.0 * TRACK_PITCH_M + 1.0, "reshape pushes drawn at x=2000: spread={spread:.2}");
+
+    // 1b. T-8144: reshaping a four-track piece at 20 km/h keeps its centre-line radius >= 31 m
+    let (mut a, main) = blueprint_four_track();
+    a.set_design_speed(20.0);
+    let pv = a.preview_edge(main, &[2000.0, 200.0, 0.0]);
+    assert_eq!(pv[0], 1.0, "4-track 20 km/h reshape preview: {}", a.issues());
+    assert_eq!(a.set_edge_pis(main, &[2000.0, 200.0, 0.0]), 0, "4-track 20 km/h reshape commit: {}", a.issues());
+    let pis = a.edge_pis(main);
+    assert!(pis[3] >= 31.0 - 1e-6, "4-track 20 km/h reshape radius {} < 31 m", pis[3]);
+    // a right angle whose legs lack 3 mm for 31 m takes it, one whose legs lack 7.5 mm is refused
+    for (across, fits) in [(43.836, true), (43.83, false)] {
+        let mut a = api();
+        a.set_design_speed(20.0);
+        assert_eq!(a.add_route(&ends(free(0.0, 0.0), free(across, 0.0)), &[], 4, false), 0, "{}", a.issues());
+        let e = alive(&a)[0];
+        let pis = [across / 2.0, across / 2.0, 0.0];
+        assert_eq!(a.preview_edge(e, &pis)[0] == 1.0, fits, "reshape preview {across} m across: {}", a.issues());
+        assert_eq!(a.set_edge_pis(e, &pis) == 0, fits, "reshape {across} m across: {}", a.issues());
+        if fits {
+            assert!((a.edge_pis(e)[3] - 31.0).abs() < 1e-6, "reshape {across} m across is laid at {} m", a.edge_pis(e)[3]);
+        } else {
+            assert!(a.issues().contains("RadiusTooSmall"), "reshape {across} m across: {}", a.issues());
+        }
+    }
 
     // 2. Node drag preview vs committed move_node, followed by refused drag
     let (mut a, main) = blueprint_four_track();
@@ -264,7 +288,7 @@ fn t6081_loose_quad_setup() -> (TrackApi, u32, u32, u32, u32, u32) {
     let s1 = *alive(&a).iter().find(|&&e| a.w.net.edge_tracks[e as usize] == 1 && e != s0).unwrap();
     // Left NE single one-way arriving at `far`
     let way_into_far = if a.w.net.edge_b[s0 as usize] == far { 1 } else { 2 };
-    assert_eq!(a.set_edge_oneway(s0, way_into_far), 0, "oneway s0: {}", a.issues());
+    assert_eq!(a.set_edges_oneway(&[s0], &[way_into_far]), 0, "oneway s0: {}", a.issues());
     // Delete the quad between station end and far node
     assert_eq!(a.delete_edge(quad_ext), 0, "delete quad_ext: {}", a.issues());
     (a, mid, far, s0, s1, east_d)
@@ -473,17 +497,15 @@ fn t6081_a_quad_into_a_junction_pairs_one_to_one() {
     // The quad's own moves at `far` do not cross each other (the west siding double forms a flat Y with `east_d1`).
     let nt = a.w.net.node_compiled(far);
     let p = &a.w.net.node_ports[far as usize];
-    let q_moves: Vec<(f32, f32)> = nt.moves.iter().filter_map(|&(f, t)| {
+    let q_moves: Vec<_> = nt.moves.iter().filter(|&&(f, t)| {
         let (ef, et) = (&nt.ends[f as usize], &nt.ends[t as usize]);
         let (pf, pt) = (p.end[ef.port.real(p).unwrap()] >> 1, p.end[et.port.real(p).unwrap()] >> 1);
-        if pf == new_q { Some((ef.pos, et.pos)) } else if pt == new_q { Some((et.pos, ef.pos)) } else { None }
-    }).collect();
+        pf == new_q || pt == new_q
+    }).map(|&(f, t)| a.w.net.move_ends(far, (f as usize, t as usize))).collect();
     assert_eq!(q_moves.len(), 4, "all 4 quad tracks have a move at far");
     for i in 0..q_moves.len() {
         for j in i + 1..q_moves.len() {
-            let (q1, e1) = q_moves[i];
-            let (q2, e2) = q_moves[j];
-            assert!((q1 - q2) * (e1 - e2) > 0.0, "quad moves cross: {:?} vs {:?}", q_moves[i], q_moves[j]);
+            assert!(!a.w.net.moves_cross(far, q_moves[i], q_moves[j]), "quad moves cross: {:?} vs {:?}", q_moves[i], q_moves[j]);
         }
     }
 }
@@ -537,7 +559,7 @@ fn t6081_opposite_ways_join_shows_unusable_badge() {
     assert_eq!(b.add_station_as(2, east_d, 3000.0, 0.0, 120, "East".into(), 0, 2, 3000.0, 0.0), 0, "east station: {}", b.issues());
     let st_e = b.last_stations()[0];
     let lid = b.new_line_id();
-    assert_ne!(b.set_line_with_trains(lid, &[st_w, st_e], 4, 2, 1, 30.0, 180.0, 0, 0, "L".into()), 0, "line across dead 2+ join refused");
+    assert_ne!(b.set_line_with_trains(lid, &[st_w, st_e], 4, 2, 1, 0, 0, "L".into()), 0, "line across dead 2+ join refused");
     assert!(b.issue_kinds().contains("OneWayReach"), "dead 2+ join reports OneWayReach, got: {}", b.issue_kinds());
 
     // 3. T-7829: two double pieces with one track deleted from each on opposite sides leave two unjoined singles and no badge
@@ -554,8 +576,8 @@ fn t6081_opposite_ways_join_shows_unusable_badge() {
     } else {
         (pieces[1], pieces[0])
     };
-    assert_eq!(c.delete_tracks(&[e_w], &[0]), 0, "delete one track from west double: {}", c.issues());
-    assert_eq!(c.delete_tracks(&[e_e], &[1]), 0, "delete opposite track from east double: {}", c.issues());
+    assert_eq!(c.delete_station_track(&[e_w], &[0], &[], u32::MAX), 0, "delete one track from west double: {}", c.issues());
+    assert_eq!(c.delete_station_track(&[e_e], &[1], &[], u32::MAX), 0, "delete opposite track from east double: {}", c.issues());
     assert!(!c.w.net.one_sided(mid_c), "mid_c remains two-sided");
     assert!(c.w.net.one_way_single(e_w) && c.w.net.one_way_single(e_e), "both remaining pieces are one-way singles");
     assert_eq!(c.w.net.node_unusable(mid_c), 0, "unjoined opposite-side singles show no converging/diverging badge");

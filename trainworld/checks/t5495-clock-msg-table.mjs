@@ -21,8 +21,10 @@ const {
   passesFollowUp,
   waitsFollowUp,
   TRAITS,
+  answerAt,
 } = await loadApp(`
   export {
+    answerAt,
     CLOCK_MSG_CLASS,
     EPOCH_OVERDUE_S,
     clockMsgClass,
@@ -88,6 +90,7 @@ const sampleMsg = (kind, extra = {}) => {
   if (kind === 'query') return { kind: 'query', seq: 1, q: { what: extra.what ?? 'today' } };
   if (kind === 'edit') return { kind: 'edit', seq: 1, op: { op: extra.op ?? 'addTrack' }, ...('game' in extra ? { game: extra.game } : {}) };
   if (kind === 'stationName') return { kind: 'stationName', ticket: 1, name: 'Central', game: extra.game ?? 7 };
+  if (kind === 'busStopNames') return { kind, names: [[1, 'Central']], game: extra.game ?? 7 };
   if (kind === 'epoch') return { kind: 'epoch', epoch: extra.epoch ?? 36000 };
   return { kind };
 };
@@ -124,8 +127,8 @@ for (const kind of protocolKinds) {
     for (const what of queryWhats) {
       const msg = sampleMsg('query', { what });
       checkInvariants(msg, `query:${what}`);
-      const isRemoval = what === 'removal' || what === 'removalSpans' || what === 'partsAt';
-      assert.equal(clockMsgClass(msg), isRemoval ? 'preview' : 'wait', `query:${what} class`);
+      const isPreviewQuery = what === 'removal' || what === 'deleteStretches' || what === 'busStopTry';
+      assert.equal(clockMsgClass(msg), isPreviewQuery ? 'preview' : 'wait', `query:${what} class`);
     }
   } else {
     const msg = sampleMsg(kind);
@@ -248,9 +251,11 @@ for (const op of opNames) {
   assert.equal(goesAheadRule(msgSame, { ...baseEnv, hasPostedNet: false }), false, `edit:${op} (!hasPostedNet)`);
 }
 
-// Non-edit, non-stationName kinds never go ahead
+assert.equal(clockMsgClass(sampleMsg('busStopNames')), 'edit');
+assert.equal(goesAheadRule(sampleMsg('busStopNames'), baseEnv), true);
+assert.equal(goesAheadRule(sampleMsg('busStopNames', { game: 8 }), baseEnv), false);
 for (const kind of protocolKinds) {
-  if (kind === 'edit' || kind === 'stationName') continue;
+  if (kind === 'edit' || kind === 'stationName' || kind === 'busStopNames') continue;
   assert.equal(goesAheadRule(sampleMsg(kind), baseEnv), false, `${kind}: non-edit never goesAhead`);
 }
 
@@ -258,6 +263,51 @@ for (const kind of protocolKinds) {
 assert.match(workerSrc, /\bconst due\s*=\s*!!followUp\s*&&\s*holdCapped\(msg\)\s*&&\s*performance\.now\(\)\s*-\s*followUp\.ask\.at\s*>=\s*holdLimitMs\(cs\.clk\.rate\);/);
 assert.match(workerSrc, /\bwaitsFollowUp\(msg,\s*\{\s*epoch:\s*cs\.epoch\s*\}\)/);
 assert.match(workerSrc, /\bdropKeptSuperseded\(msg\);/);
+
+// 7. When an accepted edit is answered (`answerAt`, T-8360): docs/architecture.md "Order of answers".
+const answered = (op, more = {}) => answerAt({ op, early: false, rows: false, click: false, service: false, named: false, trips: false, charge: 0, patched: undefined, rowsCanGo: true, ...more });
+const noNetwork = { rowsCanGo: false };
+for (const [op, more, want, what] of [
+  ['route', { early: true }, 'early', "the track tool's segment"],
+  ['route', { early: true, ...noNetwork }, 'early', "the track tool's first segment"],
+  ['route', { early: true, charge: 5, patched: 3 }, 'early', 'one that pays for a junction'],
+  ['route', { early: true, trips: true, patched: 3 }, 'state', 'one that changes the trips'],
+  ['toggleStop', { rows: true, trips: true }, 'stopRows', 'a stop click'],
+  ['toggleStops', { rows: true, trips: true }, 'stopRows', 'stop clicks taken together'],
+  ['toggleStop', { rows: true, ...noNetwork }, 'state', 'a stop click before any network'],
+  ['stationProps', { named: true }, 'rows', 'a rename'],
+  ['stationProps', { named: true, ...noNetwork }, 'state', 'a rename before any network'],
+  ['stationProps', { patched: 1 }, 'state', "a station's other settings"],
+  ['stopPick', { trips: true }, 'stateRows', 'a stop edit from a panel'],
+  ['stopPick', noNetwork, 'stateRows', 'the same before any network'],
+  ['lineOneWay', {}, 'stateRows', 'a stop edit whose rows could go first'],
+  ['removeEdge', { click: true, patched: 0 }, 'patch', 'a free map click with an empty patch'],
+  ['construct', { click: true, charge: 5, patched: 2 }, 'patch', 'a paid map click with rails in its patch'],
+  ['construct', { click: true, charge: 5, patched: 0 }, 'state', 'a paid map click with none'],
+  ['construct', { click: true, charge: 5 }, 'state', 'a map click without a patch'],
+  ['construct', { charge: 5, patched: 2 }, 'state', 'a Construct from a panel'],
+  ['setTrainCount', { service: true, trips: true }, 'state', 'a train count'],
+  ['setPeriods', { service: true, trips: true }, 'state', 'a change of periods'],
+  ['undo', { patched: 2, trips: true }, 'state', 'an undo'],
+  ['redo', { patched: 0 }, 'state', 'a redo'],
+  ['undo', { service: true, trips: true }, 'state', "an undo of a train count"],
+]) {
+  assert.ok(TRAITS[op], `no edit ${op}`);
+  assert.equal(answered(op, more), want, `${what} (${op})`);
+}
+for (const op of opNames) {
+  const { rowsFirst, lineStops, patchFirst, nameOnly, service } = TRAITS[op];
+  // `noNet` in handleEdit counts on it: a rename is answered by its rows
+  assert.ok(!nameOnly || (!service && !lineStops), `edit:${op} is a rename and a service or stop edit`);
+  if (rowsFirst && !lineStops) {
+    assert.equal(answered(op, { trips: true, patched: 1 }), 'rows', `edit:${op} (its rows first)`);
+    assert.equal(answered(op, { trips: true, patched: 1, ...noNetwork }), 'state', `edit:${op} (its rows first, no network)`);
+  }
+  if (patchFirst) {
+    assert.equal(answered(op, { trips: true, patched: 0 }), 'patch', `edit:${op} (its patch first)`);
+    assert.equal(answered(op, { trips: true }), 'state', `edit:${op} (its patch first, none made)`);
+  }
+}
 
 console.log(
   `t5495-clock-msg-table ok: ${protocolKinds.size} ToClock kinds, ${queryWhats.length} query variants, ${opNames.length} edit ops verified`,

@@ -13,9 +13,41 @@ impl Network {
         geom::Ramps::of(self.edge_ramp[e as usize], self.edge_kind[e as usize])
     }
 
-    /// `fit` of `v` as edge `e`'s shape, its ramps laid as its own are.
-    pub fn fit_edge(&self, e: u32, v: &[Pi]) -> geom::Fit {
-        geom::with_ramps(self.edge_ramps(e), || self.fit(v))
+    /// The shape through `v`, with no heights (`geom::fit_shape`).
+    pub fn fit_shape<V: geom::Vertex>(&self, v: &[V]) -> geom::Fit {
+        geom::fit_shape(v, self.frame.scaled(), R_CAP)
+    }
+
+    /// The shape and heights of a laid line.
+    pub fn fit_line(&self, l: &Line) -> geom::Fit {
+        let mut f = self.fit_shape(&l.v);
+        f.vert = heights::vert(l.from, &l.ramps, f.len);
+        f
+    }
+
+    /// Edge `e` as it lies.
+    pub fn edge_line(&self, e: u32) -> Line {
+        let i = e as usize;
+        Line { v: self.edge_vertices(e), from: self.node_level[self.edge_a[i] as usize], ramps: self.laid_ramps(e).to_vec() }
+    }
+
+    /// Edge `e`'s ramps, from its a end.
+    pub fn laid_ramps(&self, e: u32) -> &[LaidRamp] {
+        self.laid_ramps.get(self.edge_laid_ramps[e as usize])
+    }
+
+    /// The ramps a drawing gets when it is laid as track with ramps `r` (`heights::decide`).
+    pub fn decide(&self, v: &[Pi], r: geom::Ramps) -> Vec<LaidRamp> {
+        if v.windows(2).all(|w| w[0].level == w[1].level) {
+            return vec![];
+        }
+        heights::decide(v, &geom::with_ramps(r, || self.fit(v)))
+    }
+
+    /// `decide` for a drawing's corners between nodes `a` and `b`.
+    pub fn drawn_ramps(&self, [a, b]: [u32; 2], pis: &[Pi], r: geom::Ramps) -> Vec<LaidRamp> {
+        let end = |n: u32| Pi::new(self.node_x[n as usize], self.node_y[n as usize], 0.0, self.node_level[n as usize]);
+        self.decide(&std::iter::once(end(a)).chain(pis.iter().copied()).chain([end(b)]).collect::<Vec<_>>(), r)
     }
 
     /// T-3027: edge `e`'s speed limits from its a end, capped at `cap` (`geom::limits`).
@@ -76,6 +108,7 @@ impl Network {
             edge_day: vec![],
             edge_off: vec![],
             edge_pis: vec![],
+            edge_laid_ramps: vec![],
             edge_kind: vec![],
             edge_sep: vec![],
             edge_recs: vec![],
@@ -101,8 +134,10 @@ impl Network {
             edge_roads: vec![],
             edge_cost: vec![],
             edge_time: vec![],
+            ordinary_time: Default::default(),
             edge_free: vec![],
             pis: Pool::default(),
+            laid_ramps: Pool::default(),
             pieces: Pool::default(),
             verts: Pool::default(),
             water: Pool::default(),
@@ -111,8 +146,7 @@ impl Network {
             line_alive: vec![],
             line_day: vec![],
             line_exact: vec![],
-            line_runs: vec![],
-            line_vias: vec![],
+            line_circuit: vec![],
             line_xo_drops: vec![],
             line_ones: vec![],
             line_beside: vec![],
@@ -125,6 +159,7 @@ impl Network {
             line_limit: vec![],
             line_fare_dist: vec![],
             line_weekend: vec![],
+            line_lost: Default::default(),
             line_tph_rest: vec![],
             rest_solved: false,
             settle_kept_rest: vec![],
@@ -141,11 +176,10 @@ impl Network {
             rates_settled: false,
             rates_from_save: false,
             settle_kept: vec![],
-            line_dwell: vec![],
-            line_turn: vec![],
             line_cars: vec![],
-            line_fast: vec![],
+            line_pick: vec![],
             line_bus: vec![],
+            stop_names: vec![],
             line_ferry: vec![],
             line_group: vec![],
             line_group_name: vec![],
@@ -178,6 +212,8 @@ impl Network {
             mix_moved: vec![],
             #[cfg(test)]
             slots_pinned: false,
+            #[cfg(test)]
+            odd_stands: Default::default(),
             line_broken: vec![],
             stops: Pool::default(),
             paths: Pool::default(),
@@ -210,6 +246,8 @@ impl Network {
             busways: Default::default(),
             busways_planned: Default::default(),
             spread_index: Default::default(),
+            held: Default::default(),
+            hover: Default::default(),
             spreads_known: true,
             ends_state: EndsState::PushFree,
             axes_old: false,
@@ -221,6 +259,8 @@ impl Network {
             axes_turned: [0; 2],
             faces_old: false,
             conns_old: false,
+            ends_old: false,
+            one_way_marks_old: false,
             links_old: false,
             old_side_joins: vec![],
             move_plan: MovePlan::default(),
@@ -468,6 +508,7 @@ impl Network {
         self.edge_day.push(0);
         self.edge_off.push(false);
         self.edge_pis.push(Span::default());
+        self.edge_laid_ramps.push(Span::default());
         self.edge_kind.push(TrackKind::Regular);
         self.edge_sep.push(false);
         self.edge_recs.push(Tracks::new(2));
@@ -497,10 +538,8 @@ impl Network {
         self.line_tph_rest.push([0.0; SLOTS]);
         self.line_trains.push(None);
         self.line_auto.push(None);
-        self.line_dwell.push(DEFAULT_DWELL_S);
-        self.line_turn.push(DEFAULT_TURNAROUND_S);
         self.line_cars.push(0);
-        self.line_fast.push(false);
+        self.line_pick.push(TrainType::Train);
         self.line_bus.push(None);
         self.line_ferry.push(None);
         self.line_group.push(0);
@@ -510,8 +549,7 @@ impl Network {
         self.line_broken.push(false);
         self.line_day.push(0);
         self.line_exact.push(false);
-        self.line_runs.push([vec![], vec![]]);
-        self.line_vias.push(vec![]);
+        self.line_circuit.push(Default::default());
         self.line_xo_drops.push(vec![]);
         self.line_ones.push(vec![]);
         self.line_beside.push(false);
@@ -563,7 +601,7 @@ impl Network {
     pub fn edge_data(&self, e: u32) -> Option<EdgeData> {
         self.edge_ok(e).then(|| {
             let i = e as usize;
-            EdgeData { a: self.edge_a[i], b: self.edge_b[i], tracks: self.edge_recs[i].clone(), pis: self.pis.get(self.edge_pis[i]).to_vec(), built: self.edge_built[i], off: self.edge_off[i], kind: self.edge_kind[i], sep: self.edge_sep[i], day: self.edge_day[i], limit: self.edge_limit[i], ramp: self.edge_ramp[i], bundle: self.edge_bundle[i], shift: self.edge_shift[i] }
+            EdgeData { a: self.edge_a[i], b: self.edge_b[i], tracks: self.edge_recs[i].clone(), pis: self.pis.get(self.edge_pis[i]).to_vec(), ramps: self.laid_ramps(e).to_vec(), built: self.edge_built[i], off: self.edge_off[i], kind: self.edge_kind[i], sep: self.edge_sep[i], day: self.edge_day[i], limit: self.edge_limit[i], ramp: self.edge_ramp[i], bundle: self.edge_bundle[i], shift: self.edge_shift[i] }
         })
     }
 
@@ -613,10 +651,8 @@ impl Network {
                 tph: self.rows_of(self.line_tph[i]),
                 trains: self.line_trains[i],
                 auto: self.line_auto[i],
-                dwell_s: self.line_dwell[i],
-                turnaround_s: self.line_turn[i],
                 cars: self.line_cars[i],
-                fast: self.line_fast[i],
+                pick: self.line_pick[i],
                 bus: self.line_bus[i].clone(),
                 ferry: self.line_ferry[i].clone(),
                 group: self.line_group[i],
@@ -625,8 +661,7 @@ impl Network {
                 outer: self.line_group_outer[i].clone(),
                 day: self.line_day[i],
                 exact: self.line_exact[i],
-                runs: self.line_runs[i].clone(),
-                vias: self.line_vias[i].clone(),
+                circuit: self.line_circuit[i].clone(),
                 xo_drops: self.line_xo_drops[i].clone(),
                 back: self.line_back[i].clone(),
                 only: self.line_only[i].clone(),
@@ -706,9 +741,12 @@ impl Network {
             _ => 0.0,
         }
     }
-    /// What a station costs built new as it stands, US$M (T-3059: a rebuild is charged it).
+    /// What a station costs built new as it stands, US$M (T-3059: a rebuild is charged it): of a constructed one without
+    /// what its tracks and platforms still in the blueprint add, which Construct charges.
     pub fn station_build_price(&self, n: u32) -> f64 {
-        self.station_price(n as usize, || self.node_is_wet(n as usize))
+        let wet = || self.node_is_wet(n as usize);
+        let owed = if self.station_built(n) { self.station_price_owed(n as usize, wet) } else { 0.0 };
+        self.station_price(n as usize, wet) - owed
     }
     /// A station's price, US$M: a port's or a BRT station's flat price, any other by its level, platform, tracks
     /// and the water under it (`wet`, asked only for those).
@@ -960,7 +998,7 @@ impl Network {
     }
     /// T-4771: a line's one-way stops and platform picks as routing reads them (`StopRules`).
     pub fn line_rules(&self, l: u32) -> super::StopRules<'_> {
-        super::StopRules { ones: self.line_ones(l), plats: self.line_plats(l), vias: self.line_vias(l), line: Some(l), run: 0 }
+        super::StopRules { ones: self.line_ones(l), plats: self.line_plats(l), vias: Some(self.circuit(l)), line: Some(l), run: 0 }
     }
     /// Read cache of the runs' platform picks (`write_line_views`).
     pub fn line_plats(&self, l: u32) -> &[(u32, u8, u8)] {
@@ -969,7 +1007,7 @@ impl Network {
     /// T-5416: a rail line's per-run stored stop lists (`LineData::runs`).
     pub fn line_runs(&self, l: u32) -> &Runs {
         static EMPTY: Runs = [Vec::new(), Vec::new()];
-        self.line_runs.get(l as usize).unwrap_or(&EMPTY)
+        self.line_circuit.get(l as usize).map_or(&EMPTY, |c| c.runs())
     }
     /// T-4013: a line's boarding-only and getting-off-only stops (`LineData::only`).
     pub fn line_only(&self, l: u32) -> &[(u32, u8)] {
@@ -988,7 +1026,7 @@ impl Network {
         &self.edge_lines[self.edge_lines_off[i] as usize..self.edge_lines_off[i + 1] as usize]
     }
     /// The edge's vertices (`line_points`).
-    pub fn edge_vertices(&self, e: u32) -> Vec<Pi> {
+    pub fn edge_vertices(&self, e: u32) -> Vec<Corner> {
         let i = e as usize;
         let mut v = self.line_points([self.edge_a[i], self.edge_b[i]], self.edge_shift[i], self.pis.get(self.edge_pis[i]), |_| None);
         if self.frame.scaled() {

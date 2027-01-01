@@ -43,7 +43,8 @@ import simbin  # noqa: E402
 import solve_stage  # noqa: E402
 import work_from_home  # noqa: E402
 from gate_record import pack_sha  # noqa: E402
-from rebuild import KINDS, Rebuild, build_rows, parse_kind, places  # noqa: E402
+from netget import UA  # noqa: E402
+from rebuild import KINDS, Rebuild, build_rows, live_claim, parse_kind, places  # noqa: E402
 from run_redirect import Redirect, run_main  # noqa: E402
 from run_report import STOPPED  # noqa: E402
 
@@ -55,18 +56,16 @@ if sys.argv[1:2] != ["step"]:
 REAL = HERE.parent
 MAPS = checkout.MAPS
 OSM = REAL / "data/raw/osm"
-UA = {"User-Agent": "trainworld-pipeline/0.1 (rail game data build; python-requests)"}
 BUILD_STEPS = ["build", "stations", "places", "routes", "merge", "everyday"]
 VITE_FILES = (".json", ".bin", ".boundary.geojson", ".places.json", ".market.json")  # vite.config.ts copies these
 QUIET_S = 1200  # a step whose log has not grown this long dumps its stack into the log (T-764)
 STEP_ALARM_S = 3600  # a step still running after 1 h dumps its stack once and alerts the orchestrator (T-6037)
-MODULE_OUTLINES = {"england", "france", "germany", "usa"}  # plan_hooks giving a boundary_file (T-555)
 # A step still running after this long is stopped and its row parks (four times as long for a row
 # over BIG_PEOPLE): the longest seen, a 20M pack's build, takes under an hour on 3 cores.
 STEP_LIMIT_S = {"build_city": 5400, "routes": 3600, "pack_gate": 5400, "intercity": 7200, "fit_board": 7200, None: 1800}
 SHARE_S_PER_PACK = 30
 MARKET_BASE_S, MARKET_S_PER_ZONE = 1800, 2  # the solve's market step: 1800 s plus 2 s per registered zone (T-2627)
-DRIVES_S = 3600  # the solve's routed drives (T-2054): minutes for a country; routing every place, after a recipe change, is longer
+DRIVES_BASE_S, DRIVES_S_PER_PLACE = 3600, 20  # Twice the time per place China needed on two workers.
 BIG_PEOPLE = 15e6
 # T-1978, T-5932: a region's built rows are gated in chunks of at most this many (while building once
 # GATE_CHUNK wait, and in chunks of GATE_CHUNK after builds end so a fault costs one small chunk;
@@ -163,8 +162,12 @@ def step_main(argv):
     name, args = argv[0], argv[1:]
     if not name.startswith("@"):
         return run_main(name, args)
-    out = {"@read_extract": read_extract, "@groups": groups_of,
-           "@corridors": corridors_file}[name](args)
+    if name == "@borders":
+        import zone_borders
+        out = zone_borders.prepare(*json.loads(Path(args[0]).read_text(encoding="utf-8")))
+    else:
+        out = {"@read_extract": read_extract, "@groups": groups_of,
+               "@corridors": corridors_file}[name](args)
     if out is not None:
         print("RESULT " + json.dumps(out))
 
@@ -234,7 +237,6 @@ class Run(Rebuild):
     def __init__(self, opts):
         self.o = opts
         self.root = Path(opts["root"]).resolve() if opts.get("root") else REAL
-        built_dirs.res9(self.root)
         self.scratch = self.root != REAL
         self.plan_path, self.reg_path = self.root / "pipeline/world_plan.json", self.root / "app/src/game/registry.json"
         self.packs, self.work = self.root / "data/packs", self.root / "data/work"
@@ -244,8 +246,7 @@ class Run(Rebuild):
         self.jobs = max(1, int(opts.get("jobs", 2)))
         self.browser = not self.scratch
         self.lock = threading.Lock()
-        # T-1978, T-1980: builds, a gate chunk during builds (GATE_SLOTS) and a region's read ahead
-        # (one) share the run's slots; gate chunks go one at a time
+        # Builds share the slots with one gate chunk at a time.
         self.slots = Slots(self.jobs)
         self.gate_turn = threading.Lock()
         self.streak = (None, 0)  # T-775: the last park's reason, as compared, and how many in a row
@@ -509,8 +510,8 @@ class Run(Rebuild):
 
     def claimed(self, r):
         """The batch of another run that is live and has claimed this row, else None (T-786)."""
-        b = (r.get("run") or {}).get("claim")
-        return b if b and b != self.batch and shared().is_held(f"batch-{b}", self.root) else None
+        b = live_claim(r, self.root)
+        return b if b != self.batch else None
 
     def claim(self, rows):
         """Mark the rows as this run's, under the plan lock; rows another live run claimed in the
@@ -652,16 +653,17 @@ class Run(Rebuild):
             solve_stage.drop(self.root, asked, job=self.job)
 
     def clean_up(self, asked):
-        """A batch's end (T-5888): its finished extracts' downloads, then the sweep of fully shipped ones."""
+        """A batch's end (T-5888): its finished extracts' downloads, then the sweep of every extract nothing may still build from."""
         if not self.report.get("stopped_by"):
             self.clean_finished(asked)
             if "fault" not in self.report and not self.scratch:
-                osm_sweep.run(self.rows(), REAL, OSM, go=True)
+                osm_sweep.sweep(self.rows, REAL, OSM, go=True)
 
     def run_rows(self, rows):
         signal.signal(signal.SIGINT, self.on_ctrl_c)
         t0 = time.time()
         # T-5883: rows gated earlier (their packs unchanged since, regate_changed) go straight to the solve
+        selected = rows
         ready = [r["id"] for r in rows if r["status"] == "gated"]
         rows = [r for r in rows if r["status"] != "gated"]
         regs = self.regions(rows)
@@ -675,6 +677,7 @@ class Run(Rebuild):
                 self.freeze_app()
             self.everyday = self.build_everyday()
             self.country_inputs(rows)
+            self.prepare(selected)
             gated = ready + self.run_regions(regs)
             if self.solving() and not self.stop_asked():
                 t = time.time()
@@ -694,6 +697,15 @@ class Run(Rebuild):
             self.drop_frozen_sim()
             self.stop_vite()  # one still serving the app copy would keep it from going
             self.drop_frozen()
+        if not self.stop_asked():
+            from zone_borders import waiting
+            self.report["waiting"] = waiting(self.places, self.root)
+            for r in self.report["waiting"]:
+                msg = f"border {r['owner']} -> {r['host']} {r['km2']} km2 at {r['at']}"
+                if r["fault"]:
+                    self.problem(msg)
+                else:
+                    print("waiting:", msg, flush=True)
         self.write_report(t0)
 
     def sim_vs_head(self):
@@ -807,31 +819,92 @@ class Run(Rebuild):
     def rec(self, cid, **kv):
         self.report["rows"].setdefault(cid, {}).update(kv)
 
+    def prepare(self, rows):
+        from plan_config import MODULE_OUTLINES
+        self.prepared = time.time()
+        todo = [r for r in rows if self.needs_build(r)]
+        if not todo:
+            return
+        for r in todo:
+            self.clear_row_caches(r["id"])
+        extracts = sorted({e for r in todo for e in r["extracts"]})
+        admin = {e for r in todo if r.get("module") not in MODULE_OUTLINES for e in r["extracts"]}
+        with contextlib.ExitStack() as locks:
+            for e in extracts:
+                locks.enter_context(self.held("extract-" + e.replace("/", "_"), "prepare", root=REAL))
+            before = {e: set(self.caches(e)) for e in extracts}
+            try:
+                failed = self.downloads(extracts, admin)
+                for e in extracts:
+                    if self.stop_asked():
+                        return
+                    if e in failed:
+                        continue
+                    ok, _, tail = self.step("@read_extract", [e] + (["--admin"] if e in admin else []),
+                                            self.logs / "prepare.read.log", threads=min(self.jobs, 2))
+                    if not ok:
+                        failed[e] = tail
+            finally:
+                self.made({e: sorted(set(self.caches(e)) - before[e]) for e in extracts})
+            if self.stop_asked():
+                return
+            if failed:
+                for r in todo:
+                    bad = next((e for e in r["extracts"] if e in failed), None)
+                    if bad:
+                        self.fail_row(r["id"], "extract", f"extract {bad}: {str(failed[bad])[-300:]}")
+                raise RunFault("cannot settle borders without " + ", ".join(failed))
+            active = [r["id"] for r in todo]
+            # Skipped parked packs have no registry entry and never reach the build queue.
+            fixed = sorted(i for i in (set(self.places) | {r["id"] for r in rows}) - set(active)
+                           if (self.packs / f"{i}.boundary.geojson").exists())
+            spec = self.logs / "borders.json"
+            spec.parent.mkdir(parents=True, exist_ok=True)
+            spec.write_text(json.dumps([active, fixed]), encoding="utf-8")
+            ok, _, moves = self.step("@borders", [str(spec)], self.logs / "borders.log",
+                                     limit=STEP_LIMIT_S["build_city"] * len(active))
+            if not ok:
+                raise RunFault(f"settling borders failed: {moves}")
+            if moves:
+                self.record_moves(moves)
+        self.report["prepare_seconds"] = round(time.time() - self.prepared)
+
+    def record_moves(self, moves, clear=False):
+        with self.held("plan", "border moves"):
+            doc = self.plan_doc()
+            for r in build_rows(doc):
+                relevant = [m for m in moves if r["id"] in (m["from"], m["to"])]
+                if not relevant:
+                    continue
+                rec = r.setdefault("run", {})
+                old = rec.get("moves", [])
+                keep = [m for m in old if m not in relevant]
+                if not clear:
+                    keep.extend(relevant)
+                if keep:
+                    rec["moves"] = keep
+                else:
+                    rec.pop("moves", None)
+            shared().write_atomic(self.plan_path, json.dumps(doc, indent=1, ensure_ascii=False) + "\n")
+
     def run_regions(self, regs):
-        """The regions as a pipeline, each in its own thread holding its extracts throughout (T-786).
-        Region k+1 downloads and reads while region k builds and gates (T-1980), one region ahead at
-        most (a GDAL read commits about 6 GB, T-1080): it reads once region k's builds have started,
-        and builds once region k's builds are done, while k's last gate chunk runs (T-1978). A fault
-        in one region stops the others at their next stage, and is raised here."""
+        """The last gate chunk can overlap the next region's builds."""
         n = len(regs)
-        may_read = [threading.Event() for _ in range(n + 1)]
         may_build = [threading.Event() for _ in range(n + 1)]
-        may_read[0].set()
         may_build[0].set()
         out, errors, threads = [[] for _ in regs], [None] * n, []
 
         def go(i):
             try:
-                out[i] = self.region(i + 1, regs[i], (may_read[i], may_read[i + 1], may_build[i], may_build[i + 1]))
+                out[i] = self.region(i + 1, regs[i], may_build[i + 1])
             except BaseException as x:  # noqa: BLE001 (raised again in the main thread)
                 errors[i] = x
                 self.stopping = True
             finally:
-                may_read[i + 1].set()
                 may_build[i + 1].set()
 
         for i in range(n):
-            while not self.wait_or_stop(may_read[i]):
+            while not self.wait_or_stop(may_build[i]):
                 pass
             if self.stop_asked():
                 break
@@ -850,21 +923,20 @@ class Run(Rebuild):
         """Wait for an event a while; True once it is set or the run is stopping."""
         return ev.wait(secs) or self.stop_asked()
 
-    def region(self, k, reg, turns):
+    def region(self, k, reg, next_build):
         """One region, holding its extracts (T-786: another run sharing one waits, and a run's end deletes none
         another holds; data/raw is this tree's in a scratch run too)."""
         with contextlib.ExitStack() as st:
             for e in sorted({e for r in reg if self.needs_build(r) for e in r["extracts"]}):
                 st.enter_context(self.held("extract-" + e.replace("/", "_"), f"region {k}", root=REAL))
-            return self.region_held(k, reg, *turns)
+            return self.region_held(k, reg, next_build)
 
-    def region_held(self, k, reg, may_read, next_read, may_build, next_build):
+    def region_held(self, k, reg, next_build):
         ids = [r["id"] for r in reg]
         exs = sorted({e for r in reg for e in r["extracts"]})
         rr = {"n": k, "extracts": exs, "rows": ids, "seconds": {}}
         self.report["regions"].append(rr)
         print(f"region {k}: {' '.join(ids)} ({', '.join(exs)})", flush=True)
-        L = self.logs / f"region{k}"
         # a row registered with no ship verdict (a run that died mid-gate, or a gated row whose pack changed since) is
         # taken out first; a gated row never reaches a region (run_rows)
         stale = [i for i in ids if i in {c["id"] for c in self.registry()["cities"]}]
@@ -872,40 +944,8 @@ class Run(Rebuild):
             print(f"  unregistering {stale}: not shipped", flush=True)
             with self.held("packs", "unregister stale packs"):
                 self.unregister(stale)
-        # downloads and reads, once a region, while the region before builds (T-1980)
         already = [r["id"] for r in reg if not self.needs_build(r)]
         todo = [r for r in reg if r["id"] not in already]
-        if todo:
-            while not self.wait_or_stop(may_read):
-                pass
-            if self.stop_asked():
-                return []
-            t = time.time()
-            # osm_units' outline reads the admin relations, unless the country module draws its own
-            bexs = sorted({e for r in todo for e in r["extracts"]})
-            admin = {e for r in todo if r.get("module") not in MODULE_OUTLINES for e in r["extracts"]}
-            before = {e: self.caches(e) for e in bexs}
-            failed = self.downloads(bexs, admin)
-            rr["seconds"]["download"] = round(time.time() - t)
-            t = time.time()
-            for e in bexs:
-                if e in failed:
-                    continue
-                with self.slots_held(1, first=True):  # a read is one core, taken from the builds under way
-                    ok, _, tail = self.step("@read_extract", [e] + (["--admin"] if e in admin else []), f"{L}.read.log", threads=2)
-                if not ok:
-                    failed[e] = tail
-            self.made({e: sorted(set(self.caches(e)) - set(before[e])) for e in bexs})
-            rr["seconds"]["read"] = round(time.time() - t)
-            for r in todo:
-                bad = [e for e in r["extracts"] if e in failed]
-                if bad:
-                    self.fail_row(r["id"], "extract", f"extract {bad[0]}: {str(failed[bad[0]])[-300:]}")
-            todo = [r for r in todo if not any(e in failed for e in r["extracts"])]
-        # builds once the region before has built, its gate's last chunk meanwhile (T-1978)
-        while not self.wait_or_stop(may_build):
-            pass
-        next_read.set()
         built, done, kick = list(already), threading.Event(), threading.Event()
         gater = None
         if not self.stop_asked():
@@ -1016,6 +1056,8 @@ class Run(Rebuild):
         """Each extract whose caches are not all on disk, unless its .osm.pbf is: four tries."""
         failed = {}
         for e in exs:
+            if self.stop_asked():
+                break
             stem = str(OSM / e.replace("/", "_"))
             need = osm_sweep.CACHES + ((".admin.fgb",) if e in admin else ())
             if all(Path(stem + c).exists() for c in need) or Path(stem + ".osm.pbf").exists():
@@ -1046,8 +1088,6 @@ class Run(Rebuild):
         if self.stop_asked():
             return
         print(f"  {cid} {r['name']}: building", flush=True)
-        # every row that actually builds clears its old caches first (T-2437)
-        self.clear_row_caches(cid)
         self.set_row(cid, "planned", run_batch=self.batch, reason=None, failed=None, steps=None, gate=None, gated=None,
                      gate_sha=None, built_sha=None, built_on=None, parked=None, ran_on=None, again=self.o.get("retry_unchanged"))
         L = self.logs / cid
@@ -1077,7 +1117,7 @@ class Run(Rebuild):
                 self.set_row(cid, steps=steps)
                 self.fail_row(cid, f"build:{s}", f"{s} failed: {str(tail)[-400:]}")
                 return
-        old = self.reused_caches(cid, t0)
+        old = self.reused_caches(cid, self.prepared)
         if old:
             self.set_row(cid, steps=steps)
             self.fail_row(cid, "build:caches", f"built on caches older than its build, an earlier row's of its id: {', '.join(old)[:300]}")
@@ -1431,15 +1471,17 @@ class Run(Rebuild):
             # the packs are registered and gated; a market failure leaves them so and says it
             self.problem(f"market step failed: {str(tail)[-300:]}")
             return ok
-        self.drives(L)
+        self.drives(ids, L)
         return ok
 
-    def drives(self, L):
+    def drives(self, ids, L):
         """T-2054: the routed drives (market_drives.py) for the places the market step added or moved, over the market
         rows it wrote. Each place's searches are cached, so a solve routes its new places and their partners within
         ZONE_MAX_KM only. A failure leaves the old table, where a missing place takes the drive rule, so it parks
         nothing and does not stop the freeze."""
-        ok, _, tail = self.step("market_drives", ["build", "--jobs", str(self.jobs)], f"{L}.drives.log", threads=1, limit=DRIVES_S)
+        places = len(ids or self.registry()["cities"])
+        limit = DRIVES_BASE_S + DRIVES_S_PER_PLACE * places
+        ok, _, tail = self.step("market_drives", ["build", "--jobs", str(self.jobs)], f"{L}.drives.log", threads=1, limit=limit)
         if not ok:
             self.problem(
                 f"routed drives not rebuilt, so the new zones take the drive rule (again: world_run.py step market_drives build): {str(tail)[-300:]}")
@@ -1473,6 +1515,13 @@ class Run(Rebuild):
         if any(p.startswith("market step failed") for p in self.report.get("problems", [])):
             print("  not frozen for publishing: the market step failed", flush=True)
             return
+        from zone_borders import verify_moves
+        complete = []
+        rows = self.rows()
+        if any(r.get("run", {}).get("moves") for r in rows):
+            complete, faults = verify_moves(rows, self.registry(), self.packs)
+            if faults:
+                return self.problem("not frozen: rebuild " + ", ".join(faults))
         args = ["settle", "--before", str(self.logs / "fit-before.json")] + self.fit_args
         ok, _, res = self.step("fit_board", args, self.logs / "fit.log")
         if self.stop_asked():
@@ -1497,6 +1546,8 @@ class Run(Rebuild):
             return
         if not ok:
             return self.problem(f"freeze failed: {str(res)[-300:]}")
+        if complete:
+            self.record_moves(complete, clear=True)
         for note in freeze.run_notes(res):
             self.problem(note, note=True)
         self.commit_outputs(sync_only=True)
@@ -1556,12 +1607,11 @@ class Run(Rebuild):
         except OSError as x:
             raise RunFault(f"joint group {name}: its stage was not made ({x}); the live packs are untouched")
         # the re-gate's baseline: the packs just before this solve, and the rates (a member already outside them is not its doing, T-3682)
-        rates = [("pre-solve rates", "pack_gate", ["rates", ",".join(g), "--to", str(solve_stage.rates_before(self.root, name))])] if self.everyday else []
+        from job_density import needs_jobs
+        packs = solve_stage.tree(self.root, name) / "data/packs"
         res9 = solve_stage.tree(self.root, name) / built_dirs.RES9
         back = [i for i in g if (res9 / f"{i}.json").exists()]
-        steps = [("snapshot", "pack_gate", ["snapshot", str(solve_stage.snapshot(self.root, name))]), *rates, ("merge_cells", "merge_cells", back + ["--undo"]),
-                 ("intercity", "intercity", ["--solve", ",".join(g), "--name", name] + (["--fixed", ",".join(fixed)] if fixed else [])),
-                 ("merge_cells", "merge_cells", back)]
+
         def run(what, mod, args, **kw):
             solo = mod == "intercity"  # nothing else runs during the solve: each step takes every core, and a big unit's solve the long limit
             ok, _, tail = self.step(mod, args, f"{tag}.log", threads=1 if what == "snapshot" else None, env=env, big=solo and len(g) > 100, **kw)
@@ -1573,7 +1623,22 @@ class Run(Rebuild):
                 raise RunFault(f"joint group {name}: {why}; the live packs are untouched and its new packs ({' '.join(new)}) stay registered for the next run (see {tag}.log)")
             return tail
         work_from_home.put_at_share(run, g, back)  # T-6307, before the snapshot
-        [run(*s) for s in steps if s[1] != "merge_cells" or back]
+        if self.everyday:
+            run("pre-solve rates", "pack_gate", ["rates", ",".join(g), "--to", str(solve_stage.rates_before(self.root, name))])
+        update = [i for i in g if needs_jobs(shared_lock.read_json(packs / f"{i}.json"))]
+        if update:
+            fine = [i for i in update if i in back]
+            if fine:
+                run("merge_cells", "merge_cells", [*fine, "--undo"])
+            run("jobs", "tier0", [*update, "--jobs"], share_packs=len(update))
+            if fine:
+                run("merge_cells", "merge_cells", [*fine, "--unsolved"])
+        run("snapshot", "pack_gate", ["snapshot", str(solve_stage.snapshot(self.root, name))])
+        if back:
+            run("merge_cells", "merge_cells", [*back, "--undo"])
+        run("intercity", "intercity", ["--solve", ",".join(g), "--name", name] + (["--fixed", ",".join(fixed)] if fixed else []))
+        if back:
+            run("merge_cells", "merge_cells", back)
         solve_stage.mark(self.root, name, "solved")
 
     def regate(self, u, new, tag, env):
@@ -1623,23 +1688,22 @@ class Run(Rebuild):
 
     def clean_finished(self, asked):
         """T-5888: at the end, the .osm.pbf files and the OSM caches runs made (those there before stay, and the small
-        .admin.fgb) of each extract whose rows asked of this run all ended shipped or parked (osm_sweep.finished): a run
+        .admin.fgb) of each extract no row asked of this run may still build from (osm_sweep.finished): a run
         stopped or faulted keeps them for the next, as does an extract a run holds, a live run's row or a queued job
         uses, and in a scratch tree one any row of the real plan uses (data/raw is the real tree's). Each is judged
         again holding its extract lock, so no run starts reading it while it goes."""
-        def finished():
-            now = {r["id"]: r for r in self.rows()}
-            return osm_sweep.finished([now[i] for i in asked if i in now], list(now.values()), osm_sweep.main_tree(REAL), self.claimed, self.packs)
         real = {e for r in shared().read_json(REAL / "pipeline/world_plan.json")["metros"] for e in r.get("extracts", [])} if self.scratch else set()
         gone = []
-        for e in [e for e in finished() if e not in real]:
-            lock = "extract-" + e.replace("/", "_")
-            if shared().is_held(lock, REAL):
-                continue
-            with self.held(lock, "clean up", root=REAL):
-                if e in finished():
-                    gone += osm_sweep.remove(OSM, [e], self.made())
-                    self.made(drop=[e])
+
+        def finished():
+            now = {r["id"]: r for r in self.rows()}
+            done = osm_sweep.finished([now[i] for i in asked if i in now], list(now.values()), osm_sweep.main_tree(REAL), self.packs, self.claimed)
+            return [e for e in done if e not in real]
+
+        def delete(e):
+            gone.extend(osm_sweep.remove(OSM, [e], self.made()))
+            self.made(drop=[e])
+        osm_sweep.take(finished, delete, REAL, f"world_run {self.batch}: clean up")
         if gone:
             print(f"  downloads of the run's finished extracts deleted: {', '.join(gone)}", flush=True)
 

@@ -4,14 +4,17 @@
 // never below the base and a longer trip never costs less.
 //
 // `base` and `perKm` are the first stretch as a line (the fare at 0 km and its slope). Demand's
-// route search charges them on each ride (`set_fares`), the sim adds the rest of the curve on each
-// trip's expected length (`set_fare_curve`, `curveKnots`) and reports that extra on the lines the
+// route search uses the average slope during stop discounts and the first stretch otherwise (`set_fare_inputs`), the sim adds the rest of the curve on each
+// trip's expected length (`FareIn.curve`, `curveKnots`) and reports that extra on the lines the
 // trips ride, by km (T-1516); fare income is `faresFor` plus that extra (game/money.ts), so demand and income
-// charge the same trips the same fares. A new game starts at `START_NODES`; an older save's straight
-// line becomes nodes on it at 0, 20 and 100 km.
+// charge the same trips the same fares. A new game starts at `startNodes` (game/fareDefault.ts); an
+// older save's straight line becomes nodes on it at 0, 20 and 100 km.
 
 /** [trip km, US$] */
 export type FareNode = [number, number];
+
+export const sameNodes = (a: FareNode[] | undefined, b: FareNode[]) =>
+  !!a && a.length === b.length && a.every(([km, fare], i) => km === b[i][0] && fare === b[i][1]);
 
 export interface Fares {
   base: number;
@@ -31,6 +34,7 @@ export interface Fares {
   income?: number;
   /** T-1626: the fare multiplier on high-speed lines; absent for `HSR_FARE` */
   hsr?: number;
+  maglev?: number;
   /** T-2194: the fare multiplier on ferry lines of Medium boats (T-3892; an older save's one multiplier
    * for every ferry); absent for the default (`FERRY_FARES`) */
   ferry?: number;
@@ -47,6 +51,7 @@ export interface Fares {
   /** T-1801: the transfer fare, paid on each boarding after a trip's first, in the curve's units
    * (times a country's scale where charged); absent for 0 */
   transfer?: number;
+  perStop?: number;
   /** T-2679: the reference country (ISO alpha-2), whose fares the Money tab's multiples are of: the
    * first built station's until the player picks another. It changes no fare, so demand never sees
    * it. Absent until a station is built, and in a save from before, whose own scales are then
@@ -92,15 +97,31 @@ export function tidyTransfer(v: number): number {
   return Number.isFinite(v) ? capFare(Math.round(v * 1e4) / 1e4) : 0;
 }
 
+export function tidyPerStop(v: number): number {
+  return Number.isFinite(v) ? Math.sign(v) * tidyTransfer(Math.abs(v)) : 0;
+}
+export function meanStopDiscount(sim: typeof import("../wasm/track/sim"), nodes: FareNode[], amount: number, meanKm: number, mul: number): number {
+  const rate = nodes.length > 1 ? sim.stop_discount_rate(...nodes[0], ...nodes[nodes.length - 1]) : 0;
+  return sim.stop_charge(amount, rate * mul * meanKm);
+}
+
+export function perStopFare(f: { perStop?: number } | undefined): number {
+  return tidyPerStop(f?.perStop ?? 0);
+}
+
 /** T-1626: a high-speed line's fares are the curve's times this unless the player sets another.
  * The base is paid once a trip; the rest of a trip's fare is times the share of its km on such
  * lines (docs: the Money section of SPEC.md). */
 export const HSR_FARE = 1.25;
+export const MAGLEV_FARE = 1.5; // guess
+export const RAIL_FARES = { hsr: HSR_FARE, maglev: MAGLEV_FARE };
+export type RailFare = keyof typeof RAIL_FARES;
+export const railFareOf = (type: import("./trainTypes").TrainType | undefined): RailFare | undefined =>
+  type === "highSpeed" ? "hsr" : type === "maglev" ? type : undefined;
 export const HSR_FARE_MAX = 5;
-/** The high-speed multiplier of `f`, or the default. */
-export function hsrFare(f: { hsr?: number } | undefined): number {
-  const v = f?.hsr;
-  return v !== undefined && Number.isFinite(v) && v >= 0 ? v : HSR_FARE;
+export function railFare(key: RailFare, f: Partial<Record<RailFare, number>> | undefined): number {
+  const v = f?.[key];
+  return v !== undefined && Number.isFinite(v) && v >= 0 ? v : RAIL_FARES[key];
 }
 /** A multiplier the player typed or stepped to: 0 to `HSR_FARE_MAX`, in hundredths. */
 export function tidyHsr(v: number): number {
@@ -139,7 +160,7 @@ export function brtFare(f: { brt?: number } | undefined): number {
 }
 /** The `Fares` fields holding a kind of line's multiplier, each 0 to `HSR_FARE_MAX` (`tidyHsr`); every copy of
  * the fares field by field goes through this list, so a new kind is never dropped by one of them. */
-export const KIND_FARE_KEYS = ["hsr", ...FERRY_FARE_KEYS, "bus", "brt"] as const;
+export const KIND_FARE_KEYS = ["hsr", "maglev", ...FERRY_FARE_KEYS, "bus", "brt"] as const;
 /** The kinds' multipliers set in `f`, tidied; a key not set (or not a number) is left out. */
 export function kindFares(f: Partial<Record<(typeof KIND_FARE_KEYS)[number], unknown>>): Partial<Record<(typeof KIND_FARE_KEYS)[number], number>> {
   const out: Partial<Record<(typeof KIND_FARE_KEYS)[number], number>> = {};
@@ -161,9 +182,9 @@ export function ownLineFare(f: { lines?: Record<string, number> } | undefined, i
   return v !== undefined && Number.isFinite(v) && v >= 0 ? v : 1;
 }
 /** The multiplier a line's rides pay on the part of the fare above the base: a ferry's, a
- * bus's (T-3915: a BRT line's own), a high-speed line's, else 1; times the line's own (T-3567). */
-export function lineFareMul(line: { id: string; fast?: boolean; ferry?: boolean; boat?: Boat; bus?: boolean; brt?: boolean }, f: { hsr?: number; ferry?: number; ferrySmall?: number; ferryLarge?: number; bus?: number; brt?: number; lines?: Record<string, number> } | undefined): number {
-  const kind = line.ferry ? ferryFare(f, line.boat) : line.bus ? (line.brt ? brtFare(f) : busFare(f)) : line.fast ? hsrFare(f) : 1;
+ * bus's (T-3915: a BRT line's own), a high-speed or maglev line's, else 1; times the line's own (T-3567). */
+export function lineFareMul(line: { id: string; railFare?: RailFare; ferry?: boolean; boat?: Boat; bus?: boolean; brt?: boolean }, f: { hsr?: number; maglev?: number; ferry?: number; ferrySmall?: number; ferryLarge?: number; bus?: number; brt?: number; lines?: Record<string, number> } | undefined): number {
+  const kind = line.ferry ? ferryFare(f, line.boat) : line.bus ? (line.brt ? brtFare(f) : busFare(f)) : line.railFare ? railFare(line.railFare, f) : 1;
   const own = ownLineFare(f, line.id);
   return own === 1 ? kind : kind * own;
 }
@@ -180,11 +201,11 @@ export function scaledKnots(f: { base: number; perKm: number; nodes?: FareNode[]
 }
 
 export const NODE_KM = [0, 20, 100];
-/** A new game's curve's first stretch (T-028, T-883), for the baseline country (T-1277,
- * game/income.ts): New York, at its income's scale of 11.6, starts at $1.00 plus $0.08 a km. */
+/** `START_NODES`' first stretch (T-028, T-883). */
 export const START_FARE = { base: 0.0862, perKm: 0.006895 };
-/** A new game's curve (T-1670): one straight line, in New York $1.00 plus 8 cents a km ($2.60 at
- * 20 km, $9.00 at 100). */
+/** The start curve's shape (T-1670): one straight line. A new game charges it scaled up
+ * (`startNodesAt`, game/fareDefault.ts: $2.50 plus 20 cents a km in the US); unscaled it is the curve
+ * of a save from before T-1906 and the fallback for a save with none. */
 export const START_NODES: FareNode[] = [[0, 0.0862], [20, 0.2241], [100, 0.7757]];
 /** Nodes keep at least this far apart, km (so f32 keeps them in order in the sim). */
 export const NODE_GAP_KM = 0.1;
@@ -197,10 +218,20 @@ export const FARE_LIMIT = {
   perKm: 5,
 };
 
+/** `fare` with `baseMul` on the base fare and `restMul` on the part above it (where a kind of line's multiple goes). */
+const multiplied = (base: number, fare: number, baseMul: number, restMul: number): number => base * baseMul + (fare - base) * restMul;
+
+/** The share of `room` a vehicle must average, all on trips of `km`, for their fares on the curve through `nodes`, at
+ * its line's multiple `mul`, to pay its `runKm` US$ a km; null with a free fare. */
+export function breakEvenLoad(nodes: FareNode[], mul: number, km: number, runKm: number, room: number): number | null {
+  const fare = multiplied(nodes[0]?.[1] ?? 0, fareAt(nodes, km), 1, mul);
+  return fare > 0 ? runKm / ((fare / km) * room) : null;
+}
+
 // Between the points both prices are straight. Kind multiples apply only above the base.
 export function passesLimit(nodes: FareNode[], baseMul: number, restMul = baseMul): boolean {
   const base = nodes[0]?.[1] ?? 0;
-  const over = (km: number, fare: number) => base * baseMul + (fare - base) * restMul > FARE_LIMIT.base + FARE_LIMIT.perKm * km;
+  const over = (km: number, fare: number) => multiplied(base, fare, baseMul, restMul) > FARE_LIMIT.base + FARE_LIMIT.perKm * km;
   return nodes.some(([k, v]) => over(k, v)) || over(MAX_KM, fareAt(nodes, MAX_KM));
 }
 
@@ -300,7 +331,7 @@ export function isStraight(f: Fares): boolean {
   return f.nodes.every(([k, v]) => Math.abs(v - (f.base + f.perKm * k)) < 1e-6);
 }
 
-/** The knots the sim takes (`set_fare_curve`): km and US$ in pairs, none for a straight line. */
+/** The knots the sim takes (`FareIn.curve`): km and US$ in pairs, none for a straight line. */
 export function curveKnots(f: { base: number; perKm: number; nodes?: FareNode[] }): Float32Array {
   const full = faresOf(f, f);
   return isStraight(full) ? new Float32Array(0) : new Float32Array(full.nodes.flat());

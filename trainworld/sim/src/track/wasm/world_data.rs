@@ -162,8 +162,8 @@ impl TrackApi {
         self.build_ground(self.move_group_ops(root).0, vec![], vec![])
     }
 
-    pub fn rebuild_ground(&mut self, edges: &[u32], stations: &[u32], level: f64, kind: i32) -> Vec<f64> {
-        let (plan, mut changed, charged) = self.rebuild_plan(edges, stations, level, kind);
+    pub fn rebuild_ground(&mut self, edges: &[u32], stations: &[u32], level: f64, kind: i32, tracks: &[u32]) -> Vec<f64> {
+        let (plan, mut changed, charged) = self.rebuild_plan(edges, stations, level, kind, tracks);
         changed.extend(plan.beyond.iter().map(|x| x.0));
         self.build_ground(plan.take, changed, charged)
     }
@@ -268,14 +268,6 @@ impl TrackApi {
     pub fn from_lonlat(&self, lon: f64, lat: f64) -> Vec<f64> {
         let (x, y) = self.w.net.frame().from_lonlat(lon, lat);
         vec![x, y]
-    }
-    /// The pack's water mask (notes/T-004.md): header `cell_m`, `origin_m`, `size`, and the
-    /// `water_row` (u32) and `water_x` (u16) arrays.
-    pub fn set_water(&mut self, cell: f64, x0: f64, y0: f64, w: u32, h: u32, row: &[u32], xs: &[u16]) {
-        let m = RunMask::pack(cell, x0, y0, w, h, row.to_vec(), xs.to_vec());
-        self.rasters.clear();
-        self.w.net.set_water_mask(Box::new(m));
-        self.reload_paid();
     }
 }
 

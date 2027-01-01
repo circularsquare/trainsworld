@@ -48,7 +48,8 @@ fn t7558_a_missing_return_counts_as_the_way_out_run_back() {
         net.set_line(l, Some(line)).unwrap();
         net.load_table.lines.resize_with(i + 1, Default::default);
         net.load_table.lines[i].ones.extend(one.map(|side| (mid, side)));
-        (net.line_runs[i], net.line_back[i]) = ([vec![], vec![]], None);
+        net.line_back[i] = None;
+        net.set_line_runs(i as u32, [vec![], vec![]]);
         net.cycle_lenient = true;
         // With no partner track, the load can't fill the return from the way out.
         for track in net.edge_recs[piece as usize].recs_mut() {
@@ -77,6 +78,31 @@ fn restoring_a_stop_edit_skips_construction_pricing() {
     line.stops.remove(2);
     let op = Op::Line { id, data: Some(line) };
     let tallies = || scans::take()[scans::Scan::TotalCost as usize];
+    tallies();
+    let full = |w: &TrackWorld| (state(w), w.line_rates_all(), w.svc.spans.clone(), w.redo.len());
+    let initial = full(&w);
+    let next = |w: &mut TrackWorld| {
+        let r = w.apply(op.clone()).unwrap();
+        (full(w), r.charge)
+    };
+    let expected = next(&mut shinkansen().0);
+    for looks in 0.. {
+        let mut trial = shinkansen().0;
+        scans::take_steps();
+        trial.net.hover.begin_question();
+        let result = crate::track::hover::with_looks(looks, || trial.trial_with(op.clone(), |_| ()));
+        let steps = scans::take_steps();
+        if !trial.net.hover.end_question() {
+            assert!(result.is_ok() && looks > 2);
+            break;
+        }
+        assert!(result.is_err());
+        if looks == 2 {
+            assert!(steps.iter().all(|s| s.name != "tw.services_begin"), "{steps:?}");
+        }
+        assert_eq!(full(&trial), initial, "after {looks} looks");
+        assert_eq!(next(&mut trial), expected, "next edit after {looks} looks");
+    }
     tallies();
     let (quote, stops) = w.trial_with(op.clone(), |w| w.net.line_data(id).unwrap().stops).unwrap();
     assert_eq!(tallies(), 2, "only the forward quote");
@@ -119,19 +145,22 @@ fn t6723_nearly_full_trunk_settles_in_few_rounds() {
     assert_eq!(trunk, branch);
     assert!((0.99..FULL_RHO).contains(&rho), "shared load {rho}");
 
+    // (the bound guards against a small headway change that crawls, not the choice of probe)
     SETTLE_UPDATES.set(0);
-    assert_eq!(a.set_auto_headway(y.branch_line, 580, 1200, 1200), 0);
-    a.settle_owed();
-    let updates = SETTLE_UPDATES.get();
-    assert!(updates <= 6, "{updates} updates");
-    for l in lines {
-        for lev in a.w.net.slots() {
-            let trip = a.w.svc.lines[l].round_trip[lev];
-            let used = a.w.net.line_tph[l][lev] as f64 * trip / 3600.0;
-            assert!((used - a.w.net.running_trains(l, lev, trip)).abs() < SETTLED, "line {l}, level {lev}, used {used}");
+    for headway in [580, 575, 570, 565] {
+        assert_eq!(a.set_auto_headway(y.branch_line, headway, 1200, 1200), 0);
+        a.settle_owed();
+        for l in lines {
+            for lev in a.w.net.slots() {
+                let trip = a.w.svc.lines[l].round_trip[lev];
+                let used = a.w.net.line_tph[l][lev] as f64 * trip / 3600.0;
+                assert!((used - a.w.net.running_trains(l, lev, trip)).abs() < SETTLED, "{headway} s, line {l}, level {lev}, used {used}");
+            }
         }
+        assert!(a.w.svc.cap.rho.iter().flatten().all(|&r| r <= 1.0), "{headway} s");
     }
-    assert!(a.w.svc.cap.rho.iter().flatten().all(|&r| r <= 1.0));
+    let updates = SETTLE_UPDATES.get();
+    assert!(updates <= 28, "{updates} updates");
 }
 
 impl TrackWorld {
@@ -223,32 +252,87 @@ mod circle_tests {
         let (mut w, local, express) = weekend_express();
         let edge = w.net.line_path(express).iter().map(|&p| crate::track::net::path_edge(p)).max_by(|&a, &b| w.net.edge_len[a as usize].total_cmp(&w.net.edge_len[b as usize])).unwrap();
         let s = w.net.edge_len[edge as usize] / 2.0;
-        let (node, new_edge) = (w.net.alloc_node(), w.net.alloc_edge());
-        let split = Op::Split { edge, s, node, new_edge };
+        let (_, new_edge, split) = w.net.split_op(edge, s);
         let mut cut = weekend_express().0;
+        let two_way = cut.net.alloc_line();
+        let mut data = cut.net.line_data(express).unwrap();
+        let path = cut.net.return_path(&data.stops, &data.path, data.back.as_ref().map(|b| b.path.as_slice()));
+        data.back = Some(crate::track::net::RoutedBack { path });
+        cut.apply(Op::Line { id: two_way, data: Some(data) }).unwrap();
         // (applied raw to read what it marks, so left underived; the split below is checked as an edit)
         cut.allow_invariant_breaks();
         cut.net.touch.route_lines.clear();
+        cut.net.touch.backs.clear();
+        cut.net.touch.built_edges.clear();
         cut.apply_raw(split.clone()).unwrap();
+        assert_eq!(cut.net.touch.built_edges, [0; 0], "a cut alone changes no track");
         assert_eq!(cut.net.touch.route_lines, [0; 0]);
-        w.apply(split).unwrap();
+        assert!(cut.net.back_path(two_way).unwrap().iter().any(|&p| crate::track::net::path_edge(p) == new_edge));
+        assert!(cut.net.touch.backs.is_empty());
+        w.apply(split.clone()).unwrap();
         assert!(w.net.line_path(express).iter().any(|&p| crate::track::net::path_edge(p) == new_edge));
         let (mut ops, _) = w.unjoin_near(edge, s - 1.0, 2.0).expect("the halves join");
         let mut slower = crate::track::world::ops::last_line(&ops, local).cloned().flatten().expect("the join carries both lines");
-        slower.dwell_s += 10.0;
+        slower.limit = 100;
         ops.push(Op::Line { id: local, data: Some(slower) });
         w.allow_invariant_breaks();
         w.net.touch.route_lines.clear();
+        w.net.touch.built_edges.clear();
         w.apply_raw(Op::Batch(ops)).unwrap();
         assert!(!w.net.edge_ok(new_edge));
         assert_eq!(w.net.touch.route_lines, [local]);
+        assert!(w.net.edge_built[edge as usize] && !w.net.touch.built_edges.contains(&edge), "a join alone changes no track");
+
+        let limit = |w: &TrackWorld, id: u32| Op::Edge { id, data: w.net.edge_data(id).map(|d| crate::track::net::EdgeData { limit: 100, ..d }) };
+        let mut limited = weekend_express().0;
+        limited.allow_invariant_breaks();
+        limited.net.touch.built_edges.clear();
+        limited.apply_raw(Op::Batch(vec![limit(&limited, edge), split.clone()])).unwrap();
+        assert_eq!(limited.net.touch.built_edges, [edge, new_edge], "a piece changed before it is cut in the same edit");
+
+        let mut limited = weekend_express().0;
+        limited.apply(split).unwrap();
+        limited.allow_invariant_breaks();
+        limited.net.touch.built_edges.clear();
+        for id in [edge, new_edge] {
+            limited.apply_raw(limit(&limited, id)).unwrap();
+        }
+        let (ops, _) = limited.unjoin_near(edge, s - 1.0, 2.0).expect("the halves join");
+        limited.apply_raw(Op::Batch(ops)).unwrap();
+        assert!(limited.net.touch.built_edges.contains(&edge), "a part changed in the same edit");
+    }
+
+    fn old_manual_weekend(neighbor: bool) {
+        let (mut w, local, express) = weekend_express();
+        let l = express as usize;
+        for _ in 0..2 {
+            w.apply(Op::AutoTrains { id: express, auto: Some([900; 3]), trains: Some([12; 3]) }).unwrap();
+        }
+        let weekdays = w.net.line_tph.clone();
+        w.net.end_k_old = true;
+        w.net.line_weekend[l] = Weekend { counts: Some([1; 3]), headways: [if neighbor { 1200 } else { 900 }; 3], ..Weekend::default() };
+        w.net.line_tph_rest[l] = w.svc.lines[l].round_trip.map(|t| (3600.0 / t) as f32);
+        if neighbor {
+            w.net.held_rest_old.insert(local);
+            w.settle_weekend_for(&[local]);
+            assert_eq!(w.net.line_weekend[l].counts, Some([1; 3]), "a neighbor's repair precedes end waits");
+        } else {
+            w.net.line_weekend[local as usize] = Weekend::default();
+            w.weekend_as_saved = true;
+            w.settle_weekend(false);
+            assert!(w.net.rest_solved, "matching headways still have distinct saved weekend rates");
+        }
+        assert_eq!(w.net.line_tph, weekdays);
     }
 
     #[test]
-    fn a_stale_saved_weekend_rate_is_settled_at_load() {
+    fn a_stale_saved_weekend_rate_is_settled_at_load_t8484() {
         use crate::track::save::{decode, encode};
+        old_manual_weekend(true);
+        old_manual_weekend(false);
         let reload = |w: &TrackWorld| TrackWorld::new(decode(&encode(&w.net)).unwrap());
         let (mut w, local, express) = weekend_express();
+        w.apply(Op::AutoTrains { id: express, auto: None, trains: Some([16; 3]) }).unwrap();
         let back = reload(&w);
         assert!(back.svc_rest.is_none());
         assert!(back.stale_weekend_lines().is_empty());
@@ -262,8 +346,35 @@ mod circle_tests {
         // the local shares the track the express now overfills
         assert_eq!(w.stale_weekend_lines(), [local, express]);
         let back = reload(&w);
-        back.assert_weekend_fleet(l, back.svc.ref_day_row(l, WEEKEND), 12);
+        back.assert_weekend_fleet(l, back.svc.ref_day_row(l, WEEKEND), 16);
         assert!(reload(&back).svc_rest.is_none(), "a repaired save settles only once");
+        // a headway line whose weekends run a count set by hand, off full track, its saved rate worked out on a
+        // longer round trip: checked by its trains
+        let (mut w, _, express) = weekend_express();
+        w.apply(Op::AutoTrains { id: express, auto: Some([900; 3]), trains: Some([12; 3]) }).unwrap();
+        w.apply(Op::Weekend { id: express, weekend: Weekend { counts: Some([3; 3]), ..Weekend::default() } }).unwrap();
+        assert!(w.stale_weekend_lines().is_empty());
+        for rate in &mut w.net.line_tph_rest[l] { *rate *= 0.6; }
+        assert_eq!(w.stale_weekend_lines(), [express]);
+        let back = reload(&w);
+        back.assert_weekend_fleet(l, back.svc.ref_day_row(l, WEEKEND), 3);
+        assert!(reload(&back).svc_rest.is_none(), "a repaired save settles only once");
+        // in a save from before `END_GAPS_LEVEL`, a weekend headway set by hand that runs slower is mended after its end waits
+        let (mut w, _, express) = weekend_express();
+        for _ in 0..2 {
+            w.apply(Op::AutoTrains { id: express, auto: Some([900; 3]), trains: Some([12; 3]) }).unwrap();
+        }
+        w.apply(Op::Weekend { id: express, weekend: Weekend { counts: Some([12; 3]), headways: [1200; 3], ..Weekend::default() } }).unwrap();
+        w.net.line_weekend[l].counts = Some([1; 3]);
+        w.net.line_tph_rest[l] = w.svc.lines[l].round_trip.map(|t| (3600.0 / t) as f32);
+        let mut old = decode(&encode(&w.net)).unwrap();
+        old.end_k_old = true;
+        let back = TrackWorld::new(old);
+        for lev in back.net.slots() {
+            let run_s = 3600.0 / back.net.line_tph_rest[l][lev] as f64;
+            assert!((run_s - 1200.0).abs() <= 0.005 * 1200.0, "every {run_s} s on weekends in slot {lev}");
+        }
+        assert!(back.stale_weekend_lines().is_empty());
     }
 
     #[test]
@@ -626,12 +737,15 @@ mod run_tests {
     /// T-4442: two clicks on a trunk two lines share (passing tracks taken off at two stations, which moves both lines'
     /// trains), owed together: worked out as the whole path's one edit making both, also when the second came between the
     /// train work's pieces (begun again, after the settle with the rates put back); and undoing both puts back the rates
-    /// before them to the bit.
+    /// and services before them to the bit, the weekend's too. T-7966: a click undone before its train work ends leaves everything as before it, and
+    /// redone as the click does, also where the settle was called off.
     #[test]
     fn a_run_owed_together_ends_as_one_edit_making_all_of_it() {
         let make = || {
             let (mut w, n, local, express) = shinkansen();
             set_passing(&mut w, &n[1..6], true);
+            // (a train count, so its rate follows its round trip and a settle takes more than one round)
+            w.apply(Op::AutoTrains { id: express, auto: None, trains: Some([16; 3]) }).unwrap();
             w.apply(Op::Weekend { id: express, weekend: Weekend { share: 50, ..Weekend::default() } }).unwrap();
             let _ = local;
             (w, n)
@@ -675,11 +789,101 @@ mod run_tests {
             for _ in 0..2 {
                 assert!(c.step_paid(false, f64::INFINITY, &|_| 0.0).is_some_and(|r| r.is_ok()));
             }
-            assert_eq!(settled(&c).0, start.0, "both undone after {k} pieces: the rates before the run");
+            assert_eq!(settled(&c), start, "both undone after {k} pieces: all as before the run");
         }
         for _ in 0..2 {
             assert!(a.step_paid(false, f64::INFINITY, &|_| 0.0).is_some_and(|r| r.is_ok()));
         }
-        assert_eq!(settled(&a).0, start.0, "both undone: the rates before the run");
+        assert_eq!(settled(&a), start, "both undone: all as before the run");
+
+        let click = |w: &mut TrackWorld, k: usize| {
+            let op = passing_off(w, n[k]);
+            assert!(matches!(w.commit_local(op), Ok(Local::Answered(_))));
+        };
+        let (mut one, _) = make();
+        click(&mut one, 2);
+        assert!(one.settle_owed());
+        let (one, both) = (settled(&one), settled(&b));
+        // how often a settle of the clicks owed looks at the sign
+        let looks_of = |clicks: &[usize]| {
+            let (mut c, _) = make();
+            clicks.iter().for_each(|&k| click(&mut c, k));
+            for _ in 0..2 {
+                assert!(c.settle_owed_step(), "more to come");
+            }
+            crate::track::hover::with_looks(1000, || {
+                c.net.hover.begin_question();
+                c.settle_owed_step();
+                assert!(!c.net.hover.end_question(), "a settle of 1000 rounds");
+                1000 - crate::track::hover::looks_left()
+            })
+        };
+        let (looks_one, looks_both) = (looks_of(&[2]), looks_of(&[2, 4]));
+        assert!(looks_one > 1 && looks_both > 1, "a settle called off after a round of its own: {looks_one}, {looks_both} looks");
+        // a click, then `pieces` of its train work, or two and the settle called off after `looks`
+        let begun = |pieces: usize, looks: Option<usize>| {
+            let (mut c, _) = make();
+            click(&mut c, 2);
+            for _ in 0..pieces {
+                assert!(c.settle_owed_step(), "more to come");
+            }
+            if let Some(looks) = looks {
+                call_off(&mut c, looks);
+                assert_eq!(c.line_rates_all(), start.0, "the rates go back in the call that stops");
+            }
+            c
+        };
+        let cases = (0..=3).map(|pieces| (pieces, None)).chain((0..looks_one).map(|looks| (2, Some(looks))));
+        for (pieces, looks) in cases {
+            let tag = format!("{pieces} pieces, called off after {looks:?} looks");
+            let mut c = begun(pieces, looks);
+            // (set by the settle, the headway line's trains are not those the click's undo holds: that one goes the whole way)
+            let taken = c.take_back_local(true).is_some();
+            assert_eq!(taken, pieces < RATES_SET as usize, "{tag}: the click leaves the run");
+            assert!(!taken || c.take_back_local(true).is_none(), "{tag}: the edit before the run stays");
+            c.settle_owed();
+            if !taken {
+                assert!(c.step_paid(false, f64::INFINITY, &|_| 0.0).is_some_and(|r| r.is_ok()));
+            }
+            assert_eq!(settled(&c), start, "{tag}: undone");
+            if taken {
+                assert!(matches!(c.redo_click(), Some(Ok(_))), "{tag}: redone as a click");
+            } else {
+                assert!(c.redo_click().is_none() && c.step_paid(true, f64::INFINITY, &|_| 0.0).is_some_and(|r| r.is_ok()));
+            }
+            c.settle_owed();
+            assert_eq!(settled(&c), one, "{tag}: redone");
+
+            let mut c = begun(pieces, looks);
+            click(&mut c, 4);
+            c.settle_owed();
+            assert_eq!(settled(&c), both, "{tag}: a second click");
+        }
+        for looks in 0..looks_both {
+            let mut c = begun(0, None);
+            click(&mut c, 4);
+            for _ in 0..2 {
+                assert!(c.settle_owed_step(), "more to come");
+            }
+            call_off(&mut c, looks);
+            assert!(c.take_back_local(true).is_some());
+            let mut pieces = 1;
+            while c.settle_owed_step() {
+                pieces += 1;
+            }
+            assert!(pieces <= 4, "{pieces} pieces");
+            assert_eq!(settled(&c), one, "the second of two undone, called off after {looks} looks");
+        }
+    }
+
+    /// The settle piece, called off after `looks` looks at the sign.
+    fn call_off(w: &mut TrackWorld, looks: usize) {
+        assert_eq!(w.owed_piece(), 2);
+        crate::track::hover::with_looks(looks, || {
+            w.net.hover.begin_question();
+            assert!(w.settle_owed_step(), "it begins again");
+            assert!(w.net.hover.end_question(), "called off after {looks} looks");
+        });
+        assert_eq!(w.owed_piece(), 0);
     }
 }

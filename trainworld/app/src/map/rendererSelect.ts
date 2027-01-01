@@ -1,16 +1,13 @@
-// Station selection, hit-testing, shapes, and reach (T-5108, moved out of renderer.ts).
+// Station selection, hit-testing, and shapes (T-5108, moved out of renderer.ts).
 
 import { kAtY } from "./geo";
-import { ANNEX_ROOM, PLATFORM_POINTS, ST_BUFFER, ST_BUILDING, ST_ONE, ST_ONE_NEG, ST_ROOM, ST_TERMINAL, TERMINAL_CAP, boxKind, bridgeShape, connectorHalfPx, insideStation, platformPoints, pointInPoly, stationAnnexes, stationCoords, stationMarginPx, stationReachPx, stationShape, type Project, type StationShape } from "./stationGeometry";
+import { ANNEX_ROOM, PLATFORM_POINTS, ST_SHARED, ST_BUFFER, ST_BUILDING, ST_ONE, ST_ONE_NEG, ST_ROOM, ST_TERMINAL, TERMINAL_CAP, boxKind, bridgeShape, connectorHalfPx, dotPickable, insideStation, pointInPoly, stationAnnexes, stationCoords, stationMarginPx, stationShape, type Project, type StationShape } from "./stationGeometry";
 import { UPGRADE } from "../game/upgrades";
-import { timed } from "../game/stepTimes";
-import { checkPatches } from "../game/worldDiff";
 import { LOT_STRIDE } from "./facilityPlace";
 import { platformShapeAt } from "./networkEval";
 import type { NetworkBuffers } from "./networkTypes";
 import { HOT_STATIONS } from "./rendererShaders";
 import { rewrite } from "./rendererStrokes";
-import { sameBytes } from "../same";
 import type { NetworkRenderer } from "./renderer";
 import { lotHidden } from "./rendererHidden";
 
@@ -51,7 +48,7 @@ export function stationShapeOf(rnd: NetworkRenderer, i: number, project: Project
   const flag = Math.round(n.stations[i * 3 + 2]);
   const one = (flag & ST_ONE) === 0 ? 0 : (flag & ST_ONE_NEG) !== 0 ? -1 : 1;
   const sh = platformShapeAt(n, i), y = n.stations[i * 3 + 1];
-  return stationShape(n.stations[i * 3], y, sh, n.stationShape?.[i * 4 + 3] ?? 0, project, rnd.stationStyle, (flag & 1) !== 0, plain ? 0 : one, boxKind(flag, kAtY(y + sh.my, n.anchor)));
+  return stationShape(n.stations[i * 3], y, sh, n.stationShape?.[i * 4 + 3] ?? 0, project, rnd.stationStyle, (flag & ST_SHARED) !== 0, plain ? 0 : one, boxKind(flag, kAtY(y + sh.my, n.anchor)));
 }
 
 /** T-5063: extra platform box `k` of `net.extraBoxes` on screen (`boxes` mode only). */
@@ -59,7 +56,7 @@ export function extraShapeOf(rnd: NetworkRenderer, k: number, project: Project):
   const eb = rnd.net!.extraBoxes!;
   const flag = Math.round(eb.st[k * 3 + 2]), P2 = 2 * PLATFORM_POINTS;
   const sh = { mx: eb.shape[k * 4], my: eb.shape[k * 4 + 1], ax: eb.axis[k * 2], ay: eb.axis[k * 2 + 1], phi: eb.shape[k * 4 + 2], pts: eb.line.subarray(k * P2, (k + 1) * P2) };
-  return stationShape(eb.st[k * 3], eb.st[k * 3 + 1], sh, eb.shape[k * 4 + 3], project, rnd.stationStyle, (flag & 1) !== 0, 0, boxKind(flag, kAtY(eb.st[k * 3 + 1] + sh.my, rnd.net!.anchor)));
+  return stationShape(eb.st[k * 3], eb.st[k * 3 + 1], sh, eb.shape[k * 4 + 3], project, rnd.stationStyle, (flag & ST_SHARED) !== 0, 0, boxKind(flag, kAtY(eb.st[k * 3 + 1] + sh.my, rnd.net!.anchor)));
 }
 
 /** The bridge program's hovered instances (T-730): the pairs in `pairs` (station indices, two
@@ -107,22 +104,27 @@ function wedgesAt(rnd: NetworkRenderer, n: NetworkBuffers, sel: boolean, px: num
   return -1;
 }
 
+export function onlySelected(rnd: NetworkRenderer) {
+  return rnd.stationStyle.hidden && !rnd.keptStations.size && !rnd.hotStations.length;
+}
+
+export function dotShown(rnd: NetworkRenderer, i: number) {
+  return drawnSelected(rnd, i) || rnd.keptStations.has(i) || rnd.hotStations.includes(i)
+    || dotPickable(rnd.stationStyle, rnd.net!.stations[i * 3 + 2]);
+}
+
 /** The topmost station drawn at a point, with a small pointer tolerance; demand halos are not
- * targets. Selected stations are drawn last (T-189), so they come first; zoomed far out they are
- * the only ones drawn (T-205). Zoomed out each dot gives its own station (T-313): of dots that
+ * targets. Selected stations are drawn last (T-189), so they come first. Zoomed out each dot gives its own station (T-313): of dots that
  * overlap, the one whose centre is nearest. */
 export function stationAt(rnd: NetworkRenderer, px: number, py: number, project: Project, padding = 7): number {
   const n = rnd.net;
   if (!n || rnd.stationsOff) return -1;
   const selHit = selectedStationAt(rnd, px, py, project, padding);
-  if (selHit >= 0 || rnd.stationStyle.hidden) return selHit;
+  if (selHit >= 0 || onlySelected(rnd)) return selHit;
   const dots = !rnd.stationStyle.boxes;
   const [ox, oy] = project(0, 0), [ex, ey] = project(1000, 0), [nx, ny] = project(0, 1000), [fx, fy] = project(1000, 1000);
   const a = (ex - ox) / 1000, c = (ey - oy) / 1000, b = (nx - ox) / 1000, e = (ny - oy) / 1000;
   const flat = Math.abs(fx - (ex + nx - ox)) + Math.abs(fy - (ey + ny - oy)) < 0.01;
-  const reach = flat ? stationReachNow(rnd, n) : null;
-  const perLoc = reach ? 1.01 * Math.max(Math.hypot(a, c), Math.hypot(b, e)) : 0;
-  const extra = reach ? stationReachPx(rnd.stationStyle, reach.halfWidth, perLoc) + padding + 2 : 0;
   let best = -1, bestD = Infinity;
   // T-1763 Stage 3: test StationIndex spatial candidates for unselected stations
   // (O(log N + K) on both flat and globe cameras, preserving exact descending order).
@@ -130,13 +132,7 @@ export function stationAt(rnd: NetworkRenderer, px: number, py: number, project:
   const { idx, count } = rnd.stationIndex.queryPoint(n, px, py, project, margin, flat ? [ox, oy, a, b, c, e] : null);
   for (let k = 0; k < count; k++) {
     const i = idx[k];
-    if (drawnSelected(rnd, i) || rnd.stationHidden(i)) continue;
-    if (reach) {
-      const annexed = !dots && (n.stations[i * 3 + 2] & ST_ROOM) !== 0;
-      const x = n.stations[i * 3], y = n.stations[i * 3 + 1], r = reach.r[i] * perLoc + extra * (annexed ? 3 : 1);
-      const sx = ox + a * x + b * y, sy = oy + c * x + e * y;
-      if (Math.abs(sx - px) > r || Math.abs(sy - py) > r) continue;
-    }
+    if (drawnSelected(rnd, i) || rnd.stationHidden(i) || (dots && !dotShown(rnd, i))) continue;
     const s = stationHit(rnd, n, i, px, py, project, padding, dots);
     if (!s) continue;
     if (!dots) return i;
@@ -147,14 +143,6 @@ export function stationAt(rnd: NetworkRenderer, px: number, py: number, project:
   const ef = extrasAt(rnd, n, false, px, py, project, padding, dots);
   if (ef >= 0) return ef;
   return wedgesAt(rnd, n, false, px, py, project, padding, dots);
-}
-
-/** Per station, local units from its node to the farthest point of its platform's centre line,
- * and the widest true half width of any (stationAt's skip, T-724); worked out when first asked
- * for, a few ms where scanning every station's shape cost Japan's network 100 ms a move (T-1020). */
-export function stationReachNow(rnd: NetworkRenderer, n: NetworkBuffers): { r: Float32Array; halfWidth: number } {
-  if (rnd.reachOf?.net === n) return rnd.reachOf;
-  return timed("station.reach", () => (rnd.reachOf = stationReachStep(n, rnd.reachOf, rnd.checkPatch || checkPatches())));
 }
 
 /** The selected stations drawn, by index: the selected one, or its complex in complex view. */
@@ -281,96 +269,4 @@ export function flushCrowdBuf(rnd: NetworkRenderer) {
   rnd.crowdBufStale = false;
   if (rnd.crowdBuf) rewrite(rnd, rnd.crowdBuf, rnd.crowds.crowds);
   if (rnd.dotCrowdBuf) rewrite(rnd, rnd.dotCrowdBuf, rnd.crowds.dotCrowds);
-}
-
-export interface StationReach { net: NetworkBuffers; r: Float32Array; halfWidth: number; maxHwAt: number }
-
-/** T-4314: work counters for the stations' reach pass (last call and totals) */
-export const reachWork = { calls: 0, patched: 0, whole: 0, lastStations: 0, stations: 0 };
-
-/** `?reachTest=drop` (checks): skips the first named station in `patch.stations.changed`, which `?patch=check` must catch */
-export const reachTest = { drop: typeof location !== "undefined" && new URLSearchParams(location.search).get("reachTest") === "drop" };
-
-function stationReachAt(n: NetworkBuffers, i: number): number {
-  const sh = platformShapeAt(n, i);
-  const q = platformPoints(sh);
-  let m = Math.hypot(sh.mx, sh.my) + Math.hypot(sh.ax, sh.ay);
-  for (let j = 0; j + 1 < q.length; j += 2) m = Math.max(m, Math.hypot(q[j], q[j + 1]));
-  return m;
-}
-
-function stationReachWhole(n: NetworkBuffers): StationReach {
-  const r = new Float32Array(n.stationCount), s = n.stationShape;
-  let halfWidth = 0, maxHwAt = -1;
-  for (let i = 0; i < n.stationCount; i++) {
-    const hw = s?.[i * 4 + 3] ?? 0;
-    if (hw > halfWidth) { halfWidth = hw; maxHwAt = i; }
-    r[i] = stationReachAt(n, i);
-  }
-  return { net: n, r, halfWidth, maxHwAt };
-}
-
-/** T-4314: stations' reach for `n`, patched from `prev` using `n.patch.stations` (touching only the named stations)
- * when `prev` is `n.patch.base`, else built whole; under `check`, compared against a fresh whole build. */
-export function stationReachStep(n: NetworkBuffers, prev: StationReach | null, check: boolean): StationReach {
-  const sp = prev && n.patch?.stations && prev.net.serial === n.patch.base ? n.patch.stations : null;
-  let out: StationReach;
-  let touched = 0;
-  if (sp) {
-    const s = n.stationShape;
-    const changed = reachTest.drop && sp.changed.length ? sp.changed.slice(1) : sp.changed;
-    let r: Float32Array;
-    let halfWidth = 0, maxHwAt = -1;
-    if (sp.runs === null && changed.length === 0) {
-      r = prev!.r;
-      halfWidth = prev!.halfWidth;
-      maxHwAt = prev!.maxHwAt;
-    } else {
-      if (sp.runs === null) {
-        r = prev!.r.slice();
-        if (prev!.maxHwAt >= 0 && !changed.includes(prev!.maxHwAt)) {
-          halfWidth = prev!.halfWidth;
-          maxHwAt = prev!.maxHwAt;
-        }
-      } else {
-        r = new Float32Array(n.stationCount);
-        for (let k = 0; k + 2 < sp.runs.length; k += 3) {
-          const i0 = sp.runs[k], j0 = sp.runs[k + 1], count = sp.runs[k + 2];
-          r.set(prev!.r.subarray(j0, j0 + count), i0);
-          if (maxHwAt < 0 && prev!.maxHwAt >= j0 && prev!.maxHwAt < j0 + count) {
-            halfWidth = prev!.halfWidth;
-            maxHwAt = i0 + (prev!.maxHwAt - j0);
-          }
-        }
-      }
-      for (const i of changed) {
-        r[i] = stationReachAt(n, i);
-        touched++;
-        if (maxHwAt >= 0) {
-          const hw = s?.[i * 4 + 3] ?? 0;
-          if (hw > halfWidth) { halfWidth = hw; maxHwAt = i; }
-        }
-      }
-      if (maxHwAt < 0 && n.stationCount > 0) {
-        for (let i = 0; i < n.stationCount; i++) {
-          const hw = s?.[i * 4 + 3] ?? 0;
-          if (hw > halfWidth) { halfWidth = hw; maxHwAt = i; }
-        }
-      }
-    }
-    out = { net: n, r, halfWidth, maxHwAt };
-    reachWork.patched++;
-    if (check) timed("dev.check.reach", () => {
-      const whole = stationReachWhole(n);
-      if (!sameBytes(whole.r, r) || whole.halfWidth !== halfWidth) console.error("T-4314 check: the stations' reach patched from the last network differs from a whole build");
-    });
-  } else {
-    out = stationReachWhole(n);
-    touched = n.stationCount;
-    reachWork.whole++;
-  }
-  reachWork.calls++;
-  reachWork.lastStations = touched;
-  reachWork.stations += touched;
-  return out;
 }

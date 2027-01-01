@@ -2,17 +2,18 @@ import { effect } from "@preact/signals";
 import { linking } from "../game/links";
 import { BAD_RED } from "../game/palette";
 import { dismissFault, faultText, missingTrack, REASON, visibleDetours, visibleFault } from "../game/routeFaults";
+import { vehicleOf } from "../game/vehicle";
 import { world } from "../game/world";
 import { shadeColours } from "../game/shades";
-import { stopEditing, stopRowAdd, tool, viaTap } from "../game/ui";
+import { stopEditing, tool, viaTap } from "../game/ui";
 import { t } from "../i18n";
 import { fitSparse } from "./gl";
 import { QUIET_ALPHA } from "./gradeMarks";
 import { live } from "./live";
 import { SLOP_PX } from "./pick";
 import { quietBadgeRadius } from "./stationGeometry";
+import { aimAt } from "./lineTool";
 import type { Tools } from "./tools";
-import { xoAt } from "./xoDrop";
 
 export class RouteMarks {
   private canvas = document.createElement("canvas");
@@ -38,7 +39,7 @@ export class RouteMarks {
     if (linking.peek() !== null || live.nodeDrag?.dragging) return false;
     const tk = this.tk, { overlay } = tk;
     if (overlay.renderer.stationAt(x, y, (a, b) => overlay.toScreen(a, b), SLOP_PX) >= 0) return false;
-    return !stopEditing.peek() || !(viaTap.peek() || stopRowAdd.peek() || tk.stops?.pick(x, y) || tk.stops?.viaAt(x, y) || xoAt(tk, x, y));
+    return !stopEditing.peek() || (!viaTap.peek() && !aimAt(tk, x, y, false));
   }
 
   at(x: number, y: number) {
@@ -61,9 +62,9 @@ export class RouteMarks {
     const f = this.at(x, y);
     const mark = f ?? this.detourAt(x, y);
     if (!mark) return null;
-    const tram = world.peek()?.lineStats[String(mark.line)]?.tram;
-    if (!f) return [t("routeFault.noSwitch", { vehicle: tram ? "tram" : "train" })];
-    return faultText(f, tram);
+    const st = world.peek()?.lineStats[String(mark.line)], vehicle = st ? vehicleOf(st) : "train";
+    if (!f) return [t("routeFault.noSwitch", { vehicle })];
+    return faultText(f, vehicle);
   }
   private draw() {
     const { map, overlay } = this.tk;

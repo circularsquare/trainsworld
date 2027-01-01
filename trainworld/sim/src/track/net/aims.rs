@@ -2,7 +2,9 @@
 //! cycle can cost.
 
 use super::*;
+use crate::track::compile::TrackId;
 use crate::track::net::validate::Lends;
+use crate::track::vias::TrackSpot;
 
 pub(super) type StopNodes = [u32; 2];
 /// A node, and what is left from it for a train arriving by each side, s.
@@ -22,7 +24,8 @@ pub(super) fn distance_to(net: &Network, n: u32, [a, b]: StopNodes) -> f64 {
 pub(super) struct SideTable {
     from: StopNodes,
     turn: f64,
-    v_top: f64,
+    pub(super) v_top: f64,
+    max_seed: f64,
     /// Each state's time, and whether it is finished. One still waiting can be too dear, so only finished ones may be read.
     best: HashMap<(u32, u8), (f64, bool)>,
     open: BinaryHeap<std::cmp::Reverse<(u64, u32, u8, u64)>>,
@@ -30,9 +33,10 @@ pub(super) struct SideTable {
 
 impl SideTable {
     fn new(net: &Network, from: StopNodes, to: &[Seed], turn: f64, v_top: f64) -> Self {
-        let mut t = SideTable { from, turn, v_top, best: HashMap::new(), open: BinaryHeap::new() };
+        let mut t = SideTable { from, turn, v_top, max_seed: 0.0, best: HashMap::new(), open: BinaryHeap::new() };
         for &(n, by_side) in to {
             for (s, time) in by_side.into_iter().enumerate() {
+                t.max_seed = t.max_seed.max(time);
                 t.push(net, (n, s as u8), time);
             }
         }
@@ -53,6 +57,29 @@ impl SideTable {
     }
 
     fn time(&mut self, net: &Network, want: (u32, u8)) -> f64 {
+        self.time_over(net, want, |_| true)
+    }
+
+    /// Removing the largest charge for the way on leaves a lower bound even for a different arrival side.
+    pub(super) fn hop_floor(&mut self, net: &Network) -> f64 {
+        if !self.max_seed.is_finite() {
+            return 0.0;
+        }
+        self.from_time(net, |_| true) - self.max_seed
+    }
+
+    /// The shared estimate may use shortcuts this line cannot take and carries costs beyond the stop.
+    pub(super) fn direct_s(&self, net: &Network, to: StopNodes, allows: impl Fn(u32) -> bool) -> f64 {
+        let mut table = Self::new(net, self.from, &to.map(|n| (n, [0.0; 2])), self.turn, self.v_top);
+        table.from_time(net, allows)
+    }
+
+    fn from_time(&mut self, net: &Network, allows: impl Fn(u32) -> bool) -> f64 {
+        self.from.into_iter().flat_map(|n| [(n, 0), (n, 1)])
+            .map(|at| self.time_over(net, at, &allows)).fold(f64::INFINITY, f64::min)
+    }
+
+    fn time_over(&mut self, net: &Network, want: (u32, u8), allows: impl Fn(u32) -> bool) -> f64 {
         if let Some(&(t, true)) = self.best.get(&want) {
             return t;
         }
@@ -65,7 +92,7 @@ impl SideTable {
             self.best.insert(at, (time, true));
             let mut steps = vec![];
             net.undirected_steps(n, |p, t| {
-                if net.leave_side(p).is_none_or(|x| x == side) {
+                if net.leave_side(p).is_none_or(|x| x == side) && allows(path_edge(p)) {
                     steps.push((net.path_nodes(p).1, net.arrive_side(p), t));
                 }
             });
@@ -111,11 +138,17 @@ impl SideTable {
 pub(super) type HopAim = (Rc<RefCell<SideTable>>, f64);
 type TableKey = (StopNodes, Vec<(u32, [u64; 2])>, u64);
 
-/// What searches on one unchanged network share: hop tables, and the lines at each station's platforms.
+/// A node, a waypoint's piece and the bits of its place on it, whether the line may use tram track, and its train type.
+type SpotWalk = (u32, u32, u32, bool, u8);
+
+/// What searches on one unchanged network share: hop tables, the lines at each station's platforms, built parts, and the side
+/// trains leave a station by towards a waypoint.
 pub struct HopBounds {
-    v_top: f64,
+    v_top: [f64; crate::track::params::TRACK_KINDS],
     tables: HashMap<TableKey, Rc<RefCell<SideTable>>>,
     plats: HashMap<u32, Rc<PlatUses>>,
+    built_parts: HashMap<Vec<u32>, Vec<std::collections::HashSet<u32>>>,
+    spot_sides: HashMap<SpotWalk, Option<u8>>,
 }
 
 thread_local! {
@@ -124,19 +157,29 @@ thread_local! {
 
 impl HopBounds {
     fn new(net: &Network) -> Self {
-        let v_top = net.edge_kind.iter().map(|k| k.spec().v_cap_kmh).fold(TrackKind::Regular.spec().v_cap_kmh, f64::max) / 3.6;
-        Self { v_top, tables: HashMap::new(), plats: HashMap::new() }
+        // R109 keeps a search in its join group, even when another group has much faster track.
+        let mut v_top = [TrackKind::Regular.v_cap(); crate::track::params::TRACK_KINDS];
+        for kind in &net.edge_kind {
+            let top = &mut v_top[kind.spec().join_group as usize];
+            *top = top.max(kind.v_cap());
+        }
+        Self { v_top, tables: HashMap::new(), plats: HashMap::new(), built_parts: HashMap::new(), spot_sides: HashMap::new() }
     }
 
     fn table(&mut self, net: &Network, from: StopNodes, to: &[Seed], turn: f64) -> Rc<RefCell<SideTable>> {
         let key = (from, to.iter().map(|&(n, s)| (n, s.map(f64::to_bits))).collect(), turn.to_bits());
-        Rc::clone(self.tables.entry(key).or_insert_with(|| Rc::new(RefCell::new(SideTable::new(net, from, to, turn, self.v_top)))))
+        Rc::clone(self.tables.entry(key).or_insert_with(|| {
+            // The backward search can visit any seed's group, even when the origin is disconnected.
+            let top = to.iter().map(|&(n, _)| self.v_top[net.node_kind(n).spec().join_group as usize])
+                .fold(TrackKind::Regular.v_cap(), f64::max);
+            Rc::new(RefCell::new(SideTable::new(net, from, to, turn, top)))
+        }))
     }
 
-    /// The lines at the platforms of every station `layers` may stop at with no pick, stand-ins included.
+    /// The lines at the platforms of every station where `layers` leave a platform to choose, stand-ins included.
     pub(super) fn plats_of(&mut self, net: &Network, layers: &[Layer]) -> HashMap<u32, Rc<PlatUses>> {
         let mut nodes: Vec<u32> = layers.iter().filter_map(|l| match l {
-            Layer::Stop { stand, .. } if stand.pinned.is_none() => Some([stand.node, stand.serves]),
+            Layer::Stop { stand, .. } if !stand.fixed() => Some([stand.node, stand.serves]),
             _ => None,
         }).flatten().collect();
         nodes.sort_unstable();
@@ -146,25 +189,58 @@ impl HopBounds {
         nodes.into_iter().map(|n| (n, Rc::clone(&self.plats[&n]))).collect()
     }
 
+    /// The connected part of built rail/tram track (plus `own` crossovers) holding piece `seed`, walked once and kept.
+    pub(in crate::track::net) fn built_part(&mut self, net: &Network, seed: u32, own: &[u32]) -> Option<&std::collections::HashSet<u32>> {
+        if !net.piece_built(seed, own) {
+            return None;
+        }
+        let parts = self.built_parts.entry(own.to_vec()).or_default();
+        if let Some(idx) = parts.iter().position(|p| p.contains(&seed)) {
+            return Some(&parts[idx]);
+        }
+        let (part, _) = net.walk_pieces([seed], |e| net.piece_built(e, own), |_| false);
+        parts.push(part);
+        parts.last()
+    }
+
     /// Share one `HopBounds` cache across every cycle search and floor check on `net` during `f`. A scope inside another
-    /// on the same network keeps the outer one's.
+    /// on the same network keeps the outer one's, and a hover that goes on after a pause keeps its own.
     pub fn scoped<R>(net: &Network, f: impl FnOnce() -> R) -> R {
         let key = net as *const Network as usize;
         if SCOPED_BOUNDS.with(|cell| cell.borrow().as_ref().is_some_and(|(k, _)| *k == key)) {
             return f();
         }
-        let prev = SCOPED_BOUNDS.with(|cell| cell.borrow_mut().replace((key, HopBounds::new(net))));
-        struct Guard(Option<(usize, HopBounds)>);
-        impl Drop for Guard {
+        let own = net.hover.bounds_left().unwrap_or_else(|| HopBounds::new(net));
+        let prev = SCOPED_BOUNDS.with(|cell| cell.borrow_mut().replace((key, own)));
+        struct Guard<'a>(&'a Network, Option<(usize, HopBounds)>);
+        impl Drop for Guard<'_> {
             fn drop(&mut self) {
-                SCOPED_BOUNDS.with(|cell| *cell.borrow_mut() = self.0.take());
+                let own = SCOPED_BOUNDS.with(|cell| std::mem::replace(&mut *cell.borrow_mut(), self.1.take()));
+                if let Some((_, bounds)) = own {
+                    self.0.hover.leave_bounds(bounds);
+                }
             }
         }
-        let _g = Guard(prev);
+        let _g = Guard(net, prev);
         f()
     }
 
-    pub(super) fn with<R>(net: &Network, f: impl FnOnce(&mut HopBounds) -> R) -> R {
+    /// What `walk` finds for `key`, walked once in a scope. Outside one it is walked each time: a `HopBounds` of its own would
+    /// read every piece of the network.
+    pub(in crate::track) fn spot_side(net: &Network, key: SpotWalk, walk: impl FnOnce() -> Option<u8>) -> Option<u8> {
+        let scope = net as *const Network as usize;
+        let held = SCOPED_BOUNDS.with(|cell| cell.borrow().as_ref().filter(|x| x.0 == scope).map(|x| x.1.spot_sides.get(&key).copied()));
+        if let Some(Some(side)) = held {
+            return side;
+        }
+        let side = walk();
+        if held.is_some() {
+            SCOPED_BOUNDS.with(|cell| cell.borrow_mut().iter_mut().for_each(|x| _ = x.1.spot_sides.insert(key, side)));
+        }
+        side
+    }
+
+    pub(in crate::track::net) fn with<R>(net: &Network, f: impl FnOnce(&mut HopBounds) -> R) -> R {
         let key = net as *const Network as usize;
         SCOPED_BOUNDS.with(|cell| {
             if let Ok(mut slot) = cell.try_borrow_mut() {
@@ -197,7 +273,7 @@ impl Trip {
     pub(super) fn new(net: &Network, c: &CycleRuns, prefs: bool, circle: bool, bounds: &mut HopBounds) -> Option<Trip> {
         let (mut layers, mut laps) = (vec![], vec![]);
         for r in 0..if c.one_way { 1 } else { 2 } {
-            append_layers(net, c, r, prefs, &mut layers);
+            append_layers(net, c, r, prefs, circle, &mut layers);
             laps.push(layers.len().checked_sub(1)?);
         }
         let first = *c.runs[0].first()?;
@@ -283,6 +359,17 @@ fn build_aims(net: &Network, c: &CycleRuns, layers: &[Layer], k0: usize, circle:
     Some((aims.into_iter().collect::<Option<Vec<_>>>()?, floor))
 }
 
+/// Where `least_hop_m` goes.
+#[derive(Clone, Copy)]
+pub(in crate::track) enum HopEnd {
+    Node(u32),
+    Spot(TrackSpot),
+}
+
+impl From<u32> for HopEnd {
+    fn from(n: u32) -> Self { HopEnd::Node(n) }
+}
+
 impl Network {
     pub(in crate::track) fn hop_track_ok(&self, view: LineView, p: PathEntry) -> bool {
         self.entry_d(p).is_some() && !self.waits_on(view, p)
@@ -294,10 +381,28 @@ impl Network {
             .filter(move |&q| self.hop_track_ok(view, q))
     }
 
+    /// Straight-line distance from node `from` to the end of a hop, m.
+    pub(in crate::track) fn straight_m(&self, from: u32, to: HopEnd) -> f64 {
+        match to {
+            HopEnd::Node(n) => self.passage_m(from, n),
+            HopEnd::Spot(v) => self.apart_m((self.node_x[from as usize], self.node_y[from as usize]), self.via_xy(&v)),
+        }
+    }
+
+    /// How far along entry `p` the waypoint `v` is, m, on whichever of the piece's tracks. None where `p` doesn't pass it.
+    fn metres_to(&self, p: PathEntry, v: &TrackSpot) -> Option<f64> {
+        let (a, b) = self.path_window(p).filter(|_| path_edge(p) == v.piece)?;
+        let s = (v.s as f64).min(self.edge_len[v.piece as usize]);
+        (a <= s && s <= b).then(|| if path_dir(p) == 0 { s - a } else { b - s })
+    }
+
     // Measure the track between stops independently of which tracks connect at each joint.
-    pub(in crate::track) fn least_hop_m(&self, from: u32, to: u32, tram: bool, view: LineView, limit: f64) -> Option<(f64, Vec<PathEntry>)> {
+    pub(in crate::track) fn least_hop_m(&self, from: u32, to: impl Into<HopEnd>, tram: bool, view: LineView, limit: f64) -> Option<(f64, Vec<PathEntry>)> {
         use std::cmp::Reverse;
-        let estimate = self.passage_m(from, to);
+        let end = to.into();
+        // (a waypoint is no node)
+        let to = if let HopEnd::Node(n) = end { n } else { u32::MAX };
+        let estimate = self.straight_m(from, end);
         if from == to || estimate >= limit {
             return None;
         }
@@ -323,12 +428,12 @@ impl Network {
                     return;
                 }
                 let Some(q) = self.hop_tracks(view, p).next() else { return };
-                let m = self.path_nodes(q).1;
-                let cost = metres + self.entry_len(q);
+                let on_it = if let HopEnd::Spot(v) = end { self.metres_to(q, &v) } else { None };
+                let (m, cost) = on_it.map_or_else(|| (self.path_nodes(q).1, metres + self.entry_len(q)), |part| (to, metres + part));
                 if best.get(&m).is_some_and(|b| b.0 <= cost) {
                     return;
                 }
-                let f = cost + self.passage_m(m, to);
+                let f = cost + if m == to { 0.0 } else { self.straight_m(m, end) };
                 if f < limit {
                     best.insert(m, (cost, Some(q)));
                     open.push(Reverse((f.to_bits(), m, cost.to_bits())));
@@ -343,11 +448,13 @@ impl Network {
         self.piece_nodes(e).chain(self.stops_cut_on(e))
     }
 
-    /// Every step off node `n` on some track, whichever way its trains run, with its time. All of a piece's tracks share
-    /// its cuts and running times. Even a wrong-way stub leg must be possible here.
+    /// Every step off node `n` on some track, whichever way its trains run, with its time on its piece's fastest track. All
+    /// of a piece's tracks share its cuts. Even a wrong-way stub leg must be possible here.
     pub(super) fn undirected_steps(&self, n: u32, mut visit: impl FnMut(PathEntry, f64)) {
+        let alike = self.ordinary_time.is_empty();
         let mut step = |e, k, dir, start| {
-            let Some(t) = self.piece_tracks(e).next() else { return };
+            let fastest = |&t: &TrackId| alike || !self.edge_hsr(e) || self.track_kind(e, self.track(t).key).is_hsr();
+            let Some(t) = self.piece_tracks(e).find(fastest) else { return };
             let mut span = [0; 2];
             span[dir as usize] = start;
             for p in self.windows_ahead(with_span(with_part(self.track_entry(t, dir), k), span)) {
@@ -393,7 +500,8 @@ impl Network {
         let last = order.len() - 1;
         let at_end = [[Some(RunStop::auto(new.station)); 2]];
         let ways = if [order[0], order[last]].contains(&new.station) { &at_end[..] } else { &new.ways };
-        let motion = self.run_type([order, &[]], self.line_fast[line as usize]).spec().motion();
+        let pick = self.line_pick[line as usize];
+        let had = crate::track::runs::all_nodes(self.line_runs(line));
         ways.iter().filter_map(|way| {
             let run = |r: usize| -> Vec<RunStop> {
                 order.iter().enumerate().filter_map(|(i, &s)| {
@@ -407,8 +515,11 @@ impl Network {
             let (out, mut back) = (run(0), run(1));
             back.reverse();
             let [out_at, back_at] = [&out, &back].map(|run| run.iter().map(|s| s.node).collect::<Vec<_>>());
+            let stops = [order, &[&had[..], &out_at, &back_at].concat()];
+            let kind = self.run_type(stops, pick);
             self.cycle_floor(&CycleRuns {
-                runs: [&out_at, &back_at], motion, vias: [&[], &[]], one_way: false, tram: self.stops_tram(&out_at), line: Some(line), turn_s: TurnCosts::line(self, line),
+                runs: [&out_at, &back_at], motion: kind.spec().motion(), vias: [&[], &[]], one_way: false, tram: kind == TrainType::Tram,
+                line: Some(line), turn_s: self.stands_on(line, stops).into(),
                 exact: [&out, &back], lap: LapMode::Either, no_partway: false, is_exact: false, view: View::Planned, own: [&[], &[]],
             })
         }).min_by(f64::total_cmp)

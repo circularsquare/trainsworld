@@ -2,17 +2,61 @@
 
 use super::*;
 use crate::track::derived::DEntry;
-use crate::track::runs::{both_stands, run_visits, serve_walk, stand_list, Stand, Visits};
+use crate::track::runs::{both_stands, hop_targets, run_visits, serve_walk, stand_list, Stand, Visits};
 use crate::track::shunt::Reversal;
+use crate::track::tracks::LineOff;
+use crate::track::vias::HopVia;
+use std::borrow::Cow;
+use std::collections::HashMap;
+
+type WaterSpans = fn(&Network, u32) -> Cow<'_, [[f64; 2]]>;
+
+struct WaterWalk<'a> {
+    read: WaterSpans,
+    root: (u32, Cow<'a, [[f64; 2]]>),
+    spans: HashMap<u32, Cow<'a, [[f64; 2]]>>,
+    path: Vec<(u32, u32)>,
+    least_room: HashMap<(u32, u32), f64>,
+    #[cfg(test)]
+    steps: usize,
+}
+
+impl<'a> WaterWalk<'a> {
+    fn new(e: u32, spans: Cow<'a, [[f64; 2]]>, read: WaterSpans) -> Self {
+        Self {
+            read, root: (e, spans), spans: HashMap::new(), path: vec![], least_room: HashMap::new(),
+            #[cfg(test)]
+            steps: 0,
+        }
+    }
+}
 
 /// `match_rows`' answer for a run: each row's place among its path's nodes, and whether the run stops there.
 pub(super) type Placed = (Vec<usize>, Vec<bool>);
+/// One way of a line for `missed_stops`.
+pub(super) type Way<'a> = (&'a [u32], &'a [PathEntry], &'a Placed);
 
+/// An end of an open line whose trains turn beyond its last stop: the way up to the stop, on from it to the turn, and back.
 pub(crate) struct FarEnd<'a> {
+    /// Empty where a turn before the stop would not do: trains go on past it before they stop, or have a waypoint to pass.
     pub approach: &'a [PathEntry],
     pub past: &'a [PathEntry],
     pub returning: &'a [PathEntry],
+    /// The turn itself: the last of `past`, a shunt's legs, the first of `returning`.
+    pub turn: &'a [PathEntry],
     pub reach: f64,
+    /// Trains turn before they stop, not after.
+    pub passed: bool,
+    /// How far along `past` the last waypoint lies that they have to pass there, m; 0 without one.
+    pub from: f64,
+    past_m: f64,
+}
+
+impl FarEnd<'_> {
+    /// Whether they turn over 450 m past the last thing they have to pass.
+    pub fn is_far(&self) -> bool {
+        self.past_m - self.from.max(self.reach) > crate::track::throat::THROAT_MAX_M
+    }
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -33,10 +77,9 @@ impl Turn {
     }
 }
 
-/// The reversals of `turns` that stand no turnaround of their own, and which of them are lent.
-fn covered_turns(turns: &[(usize, Turn)]) -> (Vec<usize>, Vec<usize>) {
-    let at = |keep: fn(Turn) -> bool| turns.iter().filter(|x| keep(x.1)).map(|x| x.0).collect();
-    (at(Turn::covered), at(|t| t == Turn::Lent))
+/// The reversals of `turns` that stand no turnaround of their own.
+fn covered_turns(turns: &[(usize, Turn)]) -> Vec<usize> {
+    turns.iter().filter(|x| x.1.covered()).map(|x| x.0).collect()
 }
 
 const FRESH: u8 = 1;
@@ -131,23 +174,18 @@ impl TurnState {
     }
 }
 
+/// Whether a track `inward` m inside a curve of radius `r` is over half a standard pitch in and tighter than `min_r`.
+fn inside_tight(r: f64, inward: f64, min_r: f64) -> bool {
+    inward > TRACK_PITCH_M / 2.0 + 1e-6 && r - inward < min_r - 1e-6
+}
+
 impl Network {
-    fn crossing_issue(&self, c: &Crossing, edges: &[u32]) -> Issue {
+    fn crossing_issue(&self, c: &Crossing) -> Issue {
         let overlap = c.kind == CrossKind::Overlap;
-        let ramp = if overlap {
-            0
-        } else {
-            let r1 = geom::on_ramp(self.edge_vert(c.e1), c.s1, c.s1);
-            let r2 = geom::on_ramp(self.edge_vert(c.e2), c.s2, c.s2);
-            let e = match (r1, r2) {
-                (true, false) => c.e1,
-                (false, true) => c.e2,
-                _ if edges.binary_search(&c.e2).is_ok() && edges.binary_search(&c.e1).is_err() => c.e2,
-                _ => c.e1,
-            };
-            self.edge_kind[e as usize].spec().ramp_floor.round() as u16
-        };
-        Issue::Crossing { e1: c.e1, e2: c.e2, x: c.x, y: c.y, overlap, ramp }
+        if !overlap && !self.edge_kind[c.e1 as usize].crosses_flat(self.edge_kind[c.e2 as usize]) {
+            return Issue::FlatCrossing { e1: c.e1, e2: c.e2 };
+        }
+        Issue::Crossing { e1: c.e1, e2: c.e2, x: c.x, y: c.y, overlap }
     }
 
     /// Problems with the given edges, nodes (with their stations) and lines, and the crossings of
@@ -167,7 +205,7 @@ impl Network {
                 continue;
             }
             if !matches!(c.kind, CrossKind::Flat(_)) {
-                out.push(self.crossing_issue(c, edges));
+                out.push(self.crossing_issue(c));
             } else if e1_in != e2_in {
                 // Both sides edited means the platform's own piece is in scope, so `check_anchor`/`check_station` covers it.
                 flat_other.push(if e1_in { (c.e2, c.s2) } else { (c.e1, c.s1) });
@@ -232,6 +270,24 @@ impl Network {
         out
     }
 
+    /// Where on piece `edge` its fault `issue` is, plane metres: its corner, or the end of its ramp that is at fault.
+    pub(crate) fn fault_place(&self, edge: u32, issue: GeomIssue) -> [f64; 2] {
+        let ramp = |i: usize, end: usize| {
+            let (x, y, _) = geom::pos_at(self.edge_pieces(edge), <[f64; 2]>::from(self.laid_ramps(edge)[i].span())[end]);
+            [x, y]
+        };
+        let corner = |i: usize| {
+            let c = self.edge_vertices(edge)[i];
+            [c.x, c.y]
+        };
+        match issue {
+            GeomIssue::ZeroLeg(i) | GeomIssue::Reversal(i) | GeomIssue::RadiusTooSmall(i) => corner(i),
+            GeomIssue::LevelRange(0) => corner(0),
+            GeomIssue::LevelRange(i) => ramp(i - 1, 1),
+            GeomIssue::RampTooShort(i, _) => ramp(i, 0),
+        }
+    }
+
     /// Validate only the named edges, nodes and lines, without `anchors_near` fan-out (for checking whether a refused
     /// sketch's specific issues were already present).
     pub(crate) fn validate_only(&self, edges: &[u32], nodes: &[u32], lines: &[u32]) -> Vec<Issue> {
@@ -243,7 +299,7 @@ impl Network {
         }
         for c in &self.crossings {
             if !matches!(c.kind, CrossKind::Flat(_)) && (edges.binary_search(&c.e1).is_ok() || edges.binary_search(&c.e2).is_ok()) {
-                out.push(self.crossing_issue(c, edges));
+                out.push(self.crossing_issue(c));
             }
         }
         for &n in nodes {
@@ -262,47 +318,90 @@ impl Network {
     }
 
     pub(super) fn check_edge(&self, e: u32, out: &mut Vec<Issue>) {
-        let verts = self.edge_vertices(e);
+        let line = self.edge_line(e);
+        let verts = &line.v;
         if let Some(p) = verts.iter().find(|p| !self.inside_world(p.x, p.y)) {
             out.push(Issue::OutsideWorld { x: p.x, y: p.y });
         }
         let spec = self.edge_kind[e as usize].spec();
-        let f = geom::with_ramps(self.edge_ramps(e), || geom::fit_min(&verts, self.frame.scaled(), R_CAP, spec.min_radius));
-        if spec.lowest_level > Lv::MIN {
-            for (i, p) in verts.iter().enumerate() {
-                if (Lv::MIN..spec.lowest_level).contains(&p.level) {
-                    out.push(Issue::Geom { edge: e, issue: GeomIssue::LevelRange(i) });
-                }
-            }
-        }
-        for &issue in &f.issues {
+        let f = geom::at_least(self.fit_shape(verts), spec.min_radius);
+        for issue in f.issues.iter().copied().chain(heights::issues(line.from, &line.ramps, self.edge_ramps(e).floor, spec.lowest_level)) {
             out.push(Issue::Geom { edge: e, issue });
         }
         self.tight_track(e, &f, spec.min_radius, out);
         let vert = self.edge_vert(e);
         // T-3106: street tram track runs at ground level over the bridge its street has
         let street = self.edge_kind[e as usize] == TrackKind::StreetTram;
-        for w in self.edge_water(e).iter().filter(|_| !street) {
-            if let Some(s) = geom::low_wet(vert, &[*w]) {
-                out.push(Issue::GroundOverWater { edge: e, s });
+        // Each bank can shift half a sample in both the drawing and its cut pieces.
+        let limit = SMALL_WATER_M + 2.0 * WATER_STEP;
+        let wet = self.edge_water(e);
+        if !street && !wet.is_empty() {
+            let mut all = WaterWalk::new(e, wet.into(), |net, o| net.edge_water(o).into());
+            for &w in wet {
+                if let Some(s) = geom::low_wet(vert, &[w]).filter(|_| self.water_through(e, w, limit, &mut all) > limit) {
+                    out.push(Issue::GroundOverWater { edge: e, s });
+                }
             }
         }
-        if !self.edge_water(e).is_empty() && self.bridged_water_through(e) > WATER_SPAN_MAX {
+        if !wet.is_empty() && self.bridge_too_long(e, &mut WaterWalk::new(e, self.bridged_water(e), Self::bridged_water)) {
             out.push(Issue::WaterTooLong { edge: e });
         }
+        if spec.ring {
+            if !self.edge_recs[e as usize].blueprint_nodes().is_empty() {
+                out.push(Issue::Cable { edge: e, why: "Branch" });
+            } else if !self.one_each_way(e) {
+                out.push(Issue::Cable { edge: e, why: "Pair" });
+            }
+        }
+    }
+
+    /// T-8132: whether the crossover's own track, laid as a copy of `lo` to `hi` m of piece `e` with its track `off` m left
+    /// of the centre line, would have a curve `check_edge` refuses.
+    pub(crate) fn single_tight(&self, e: u32, [lo, hi]: [f64; 2], off: LineOff) -> bool {
+        let min_r = self.edge_kind[e as usize].spec().min_radius;
+        // (stored in cm, as the single will have it)
+        let off = LineOff::from_cm(off.cm()).own_line_m();
+        let tight = |p: &geom::Piece, r: f64| {
+            p.k != 0.0 && p.turn() >= MIN_TURN && (r < min_r - 1e-6 || inside_tight(r, off * p.k.signum(), min_r))
+        };
+        // (cut only where the piece has such a curve there: legal track mostly has none; laid pieces keep no fitted
+        // radius, so this first look takes their mean, some 0.01 mm off it)
+        self.edge_pieces(e).iter().any(|p| p.s0 < hi && p.s0 + p.len > lo && tight(p, p.ground_radius()))
+            && self.stretch_plan(e, lo, hi).is_ok_and(|line| {
+                let f = geom::at_least(self.fit_shape(&line.v), min_r);
+                f.issues.iter().any(|i| matches!(i, GeomIssue::RadiusTooSmall(_)))
+                    || f.pieces.iter().enumerate().any(|(i, p)| tight(p, f.radius[f.piece_at_vertex[i] as usize]))
+            })
+    }
+
+    /// Whether laying the ends `laid` again would bend a track tighter than `check_edge` allows, where it isn't yet.
+    pub(crate) fn laid_tight(&self, laid: &crate::track::ends::LaidEnds) -> bool {
+        let tight = |net: &Network, e: u32| {
+            let min_r = net.edge_kind[e as usize].spec().min_radius;
+            let mut out = vec![];
+            net.tight_track(e, &geom::at_least(net.fit_shape(&net.edge_line(e).v), min_r), min_r, &mut out);
+            out
+        };
+        let mut layout = self.spread_all();
+        self.ease_over(&mut layout, laid);
+        let pieces: std::collections::BTreeSet<u32> = laid.tracks.iter().map(|t| t.0 >> 1).collect();
+        pieces.into_iter().any(|e| {
+            let was = tight(self, e);
+            self.in_layout(layout.clone(), |net| tight(net, e)).iter().any(|i| !was.contains(i))
+        })
     }
 
     /// Any track more than half a standard pitch inside its piece's centre line must keep `min_r` itself.
     fn tight_track(&self, e: u32, f: &geom::Fit, min_r: f64, out: &mut Vec<Issue>) {
         let recs = self.edge_recs[e as usize].recs();
-        let has_eases = !self.edge_recs[e as usize].eases().is_empty();
+        let has_eases = !self.eases_laid(e).as_deref().unwrap_or_else(|| self.edge_recs[e as usize].eases()).is_empty();
         let mut s0 = 0.0;
         for (i, p) in f.pieces.iter().enumerate() {
             let s1 = s0 + p.len;
             if p.k != 0.0 && p.turn() >= MIN_TURN {
                 let j = f.piece_at_vertex[i] as usize;
                 if !f.issues.contains(&GeomIssue::RadiusTooSmall(j)) {
-                    let (sign, r) = (p.k.signum(), p.ground_radius());
+                    let (sign, r) = (p.k.signum(), f.radius[j]);
                     let tight = recs.iter().any(|rec| {
                         let mut inward = self.track_laid_at(e, rec.key, s0).own_line_m() * sign;
                         if has_eases {
@@ -315,7 +414,7 @@ impl Network {
                                 s += OFFSET_STEP_M;
                             }
                         }
-                        inward > TRACK_PITCH_M / 2.0 + 1e-6 && r - inward < min_r - 1e-6
+                        inside_tight(r, inward, min_r)
                     });
                     if tight {
                         out.push(Issue::Geom { edge: e, issue: GeomIssue::RadiusTooSmall(j) });
@@ -328,7 +427,7 @@ impl Network {
 
     /// The parts of an edge's water spans that are not bored tunnel (level -1 or above), as
     /// chainage intervals sampled every `BRIDGED_STEP` (T-1930).
-    pub(super) fn bridged_water(&self, e: u32) -> Vec<[f64; 2]> {
+    fn bridged_water(&self, e: u32) -> Cow<'_, [[f64; 2]]> {
         const BRIDGED_STEP: f64 = 25.0;
         let vert = self.edge_vert(e);
         let mut out: Vec<[f64; 2]> = vec![];
@@ -351,50 +450,81 @@ impl Network {
                 out.push([s0, w[1]]);
             }
         }
-        out
+        out.into()
     }
 
-    /// The longest stretch of viaduct or cut and cover over unbroken water that runs through edge
-    /// `e`, m, counting the same stretch on the edges meeting it at a node in the water (T-1930).
-    /// Stops adding past `WATER_SPAN_MAX`.
-    pub(super) fn bridged_water_through(&self, e: u32) -> f64 {
+    fn bridge_too_long<'a>(&'a self, e: u32, walk: &mut WaterWalk<'a>) -> bool {
+        (0..walk.root.1.len()).any(|i| self.water_through(e, walk.root.1[i], WATER_SPAN_MAX, walk) > WATER_SPAN_MAX)
+    }
+
+    #[cfg(test)]
+    pub(crate) fn bridge_walk_steps(&self, e: u32) -> usize {
+        let mut walk = WaterWalk::new(e, self.bridged_water(e), Self::bridged_water);
+        assert!(!self.bridge_too_long(e, &mut walk));
+        walk.steps
+    }
+
+    /// A joint in the water does not break a stretch. Only the long crossing limit excludes bored tunnels.
+    fn water_through<'a>(&'a self, e: u32, r: [f64; 2], limit: f64, walk: &mut WaterWalk<'a>) -> f64 {
         const TOL: f64 = 1.0;
         let len = self.edge_len[e as usize];
-        let mut best = 0.0f64;
-        for r in self.bridged_water(e) {
-            let mut total = r[1] - r[0];
-            for (which, touches) in [(0u32, r[0] <= TOL), (1, r[1] >= len - TOL)] {
-                if touches && total <= WATER_SPAN_MAX {
-                    total += self.bridged_water_beyond(e, which, &mut vec![e], WATER_SPAN_MAX - total);
-                }
+        let mut total = r[1] - r[0];
+        for (which, touches) in [(0u32, r[0] <= TOL), (1, r[1] >= len - TOL)] {
+            if touches && total <= limit {
+                let node = self.end_node(e, which);
+                walk.least_room.clear();
+                walk.path.push((e, self.end_node(e, 0)));
+                total += self.water_beyond(node, e << 1 | which, limit - total, walk);
+                walk.path.pop();
             }
-            best = best.max(total);
         }
-        best
+        total
     }
 
-    /// The most water run an end of edge `e` can add, m: of the other edges at that end's node, the
-    /// one whose run from the node is longest, through its far end in turn where it spans the edge.
-    /// `room` is how much more matters.
-    pub(super) fn bridged_water_beyond(&self, e: u32, which: u32, seen: &mut Vec<u32>, room: f64) -> f64 {
+    /// A planned junction splits a host for this walk just as Construct will. Identify each
+    /// part by its piece and the node at its lower chainage, whichever way we reach it.
+    fn water_beyond<'a>(&'a self, node: u32, incoming: u32, room: f64, walk: &mut WaterWalk<'a>) -> f64 {
         const TOL: f64 = 1.0;
-        let node = self.end_node(e, which) as usize;
+        #[cfg(test)]
+        { walk.steps += 1; }
+        let p = self.ports_at(node);
+        let side = p.side[p.find(incoming >> 1, incoming & 1).unwrap()];
         let mut best = 0.0f64;
-        for &c in self.node_ports[node].ends() {
-            let (o, ow) = (c >> 1, c & 1);
-            if o == e || seen.contains(&o) || !self.edge_ok(o) {
+        for (i, &c) in p.ends().iter().enumerate() {
+            let (o, forward) = (c >> 1, c & 1 == 0);
+            if p.side[i] == side || !self.edge_ok(o) {
                 continue;
             }
-            let olen = self.edge_len[o as usize];
-            let Some(r) = self.bridged_water(o).into_iter().find(|r| if ow == 0 { r[0] <= TOL } else { r[1] >= olen - TOL }) else { continue };
-            let mut total = r[1] - r[0];
-            if total < room && r[0] <= TOL && r[1] >= olen - TOL {
-                seen.push(o);
-                total += self.bridged_water_beyond(o, 1 - ow, seen, room - total);
-                seen.pop();
+            let from = self.port_s(node, c);
+            let (next, to) = self.next_blueprint_node(o, from, forward)
+                .unwrap_or_else(|| (self.end_node(o, u32::from(forward)), if forward { self.edge_len[o as usize] } else { 0.0 }));
+            let part = (o, if forward { node } else { next });
+            if walk.path.contains(&part) {
+                continue;
+            }
+            // At a merge only a longer approach can increase the distance through this outgoing port.
+            let least = walk.least_room.entry((node, c)).or_insert(f64::INFINITY);
+            if room >= *least {
+                continue;
+            }
+            *least = room;
+            let (lo, hi) = (from.min(to), from.max(to));
+            let spans = if o == walk.root.0 {
+                &walk.root.1
+            } else {
+                walk.spans.entry(o).or_insert_with(|| (walk.read)(self, o))
+            };
+            let Some([a, b]) = spans.iter().copied().find(|r| {
+                r[1] > lo && r[0] < hi && if forward { r[0] <= from + TOL } else { r[1] >= from - TOL }
+            }) else { continue };
+            let mut total = hi.min(b) - lo.max(a);
+            if total <= room && a <= lo + TOL && b >= hi - TOL {
+                walk.path.push(part);
+                total += self.water_beyond(next, c ^ 1, room - total, walk);
+                walk.path.pop();
             }
             best = best.max(total);
-            if best >= room {
+            if best > room {
                 break;
             }
         }
@@ -499,6 +629,9 @@ impl Network {
         if lowest < highest.spec().join_group {
             out.push(Issue::JoinsOwnOnly { node: n, kind: highest });
         }
+        if p.ends().len() > 1 && self.edge_kind[(p.ends()[0] >> 1) as usize].spec().ring && (p.ends().len() > 2 || self.one_sided(n)) {
+            out.push(Issue::Cable { edge: p.ends()[0] >> 1, why: "Branch" });
+        }
         let on_busway = busway || self.anchor_of(n).is_some_and(|(e, _)| self.edge_busway(e));
         if on_busway && self.platform_len(i as u32) > 0 && self.station_berth(i as u32).is_none() && self.station_road(i as u32).is_none() {
             out.push(Issue::BuswayStation { node: n });
@@ -533,6 +666,32 @@ impl Network {
                 out.push(Issue::Tracks { edge: c >> 1 });
             }
         }
+    }
+
+    /// Whether the cable piece `e` is part of carries more than one line: it is one rope, however many pieces it is drawn
+    /// in. Not in `check_line`, by which a second line would break the one already there.
+    pub(crate) fn ring_shared(&self, e: u32) -> bool {
+        let rope = self.cable_rope(e);
+        let mut lines = rope.iter().flat_map(|&p| self.lines_on_edge(p));
+        let first = lines.next();
+        lines.any(|l| Some(l) != first)
+    }
+
+    pub(crate) fn cable_rope(&self, e: u32) -> std::collections::HashSet<u32> {
+        let ring = |o: u32| self.edge_ok(o) && self.edge_kind[o as usize].spec().ring;
+        let mut rope = std::collections::HashSet::new();
+        if !ring(e) { return rope; }
+        let mut pending = vec![e];
+        rope.insert(e);
+        while let Some(p) = pending.pop() {
+            for n in [self.edge_a[p as usize], self.edge_b[p as usize]] {
+                for &c in self.node_ports[n as usize].ends() {
+                    let o = c >> 1;
+                    if ring(o) && rope.insert(o) { pending.push(o); }
+                }
+            }
+        }
+        rope
     }
 
     /// The node sequence of a line's path, or the first problem with it.
@@ -583,7 +742,7 @@ impl Network {
             }
         };
         self.line_runs(l).iter().all(|run| {
-            run.iter().enumerate().all(|(k, rs)| !(rs.is_pinned() && rs.side < 2) || rs.place.map_or(true, |pl| ok(k, rs, pl)))
+            run.iter().enumerate().all(|(k, rs)| !(rs.picked() && rs.side < 2) || rs.place.map_or(true, |pl| ok(k, rs, pl)))
         })
     }
 
@@ -595,11 +754,11 @@ impl Network {
     }
 
     /// Whether a train runs `path` on the track as it is: each entry a live non-busway track of its piece running its
-    /// way (and the part it names there), each step on one it may take (`steps_on_at`).
-    pub fn path_runs(&self, path: &[PathEntry]) -> bool {
+    /// way (and the part it names there), each step on one it may take (`steps_on_at`). `stops`: the ones its line makes.
+    pub fn path_runs(&self, path: &[PathEntry], stops: &[Vec<u32>; 2]) -> bool {
         path.iter().all(|&p| self.edge_ok(path_edge(p)) && self.entry_d(p).is_some() && !self.edge_busway(path_edge(p)))
             && (1..path.len()).all(|k| self.steps_on_at(path, k))
-            && self.stubs_use_single(path.iter().rev().copied())
+            && self.ways_hold(path, stops.each_ref().map(|run| &run[..]))
     }
 
     /// Check one run (forward or stored return): stops are stations with no adjacent duplicate, path entries are live
@@ -621,30 +780,21 @@ impl Network {
         if stops.len() < 2 {
             return Err(Issue::LineStops { line: l });
         }
-        if !self.path_runs(path) {
+        let own = stands.each_ref().map(|run| run.iter().map(|s| s.node).collect::<Vec<u32>>());
+        if !self.path_runs(path, &own) {
             return Err(Issue::LinePath { line: l });
-        }
-        if stops_closed(stops) {
-            let ok = path.iter().position(|&p| self.track_of(p).is_some())
-                .is_some_and(|i| self.stubs_use_single(path[i..].iter().chain(&path[..=i]).rev().copied()));
-            if !ok {
-                return Err(Issue::LinePath { line: l });
-            }
         }
         if self.path_tram(path) && !tram {
             return Err(Issue::TramTrack { line: l });
         }
-        let own: Vec<u32> = stands[usize::from(rules.run)].iter().map(|s| s.node).collect();
-        if self.shunt_short(shunt_m, &own, path).is_some() {
-            return Err(Issue::LinePath { line: l });
-        }
+        let own = &own[usize::from(rules.run)];
         let mut nodes = Vec::with_capacity(path.len() + 1);
         nodes.push(self.path_nodes(path[0]).0);
         nodes.extend(path.iter().map(|&p| self.path_nodes(p).1));
         if stops[0] != nodes[0] || *stops.last().unwrap() != *nodes.last().unwrap() {
             return Err(Issue::StopsOffPath { line: l });
         }
-        let turns = self.stop_reversals(&own, path);
+        let turns = self.stop_reversals(shunt_m, own, path);
         let Some(at) = self.match_rows(&nodes, stops, stands, &turns, rules, path) else {
             return Err(if turns.is_empty() { Issue::StopsOffPath { line: l } } else { Issue::LinePath { line: l } });
         };
@@ -661,14 +811,18 @@ impl Network {
             }
             return Ok(stops.to_vec());
         }
-        let fwd = crate::track::runs::run_nodes(runs, stops, 0);
-        let tram = self.stops_tram(stops) || self.stops_tram(&fwd) || back.is_some_and(|k| self.stops_tram(&k.stops));
+        let [fwd, ret] = [0, 1].map(|r| crate::track::runs::way_rows(runs, stops, r));
+        let pick = self.line_pick[l as usize];
+        let tram = self.run_type([stops, &[]], pick) == TrainType::Tram
+            || self.run_type([&fwd.nodes, &[]], pick) == TrainType::Tram
+            || !once && self.run_type([&ret.nodes, &[]], pick) == TrainType::Tram;
         let own = super::cycle::stop_nodes_of(runs, once);
         let stands = both_stands(runs, once);
         let e = self.shunt_m(&own);
-        let (nodes, at) = self.check_run(l, &fwd, &stands, path, rules, tram, e)?;
+        let (nodes, at) = self.check_run(l, &fwd.nodes, &stands, path, rules, tram, e)?;
         // T-4772 (b4): a loop arrives at its first stop on the platform it leaves from, where two or more serve that way
-        if stops_loop_kind(stops, self.line_balloon(l)) == LoopKind::Circle && !self.closes_on_track(path[0], path[path.len() - 1]) {
+        let circle = stops_loop_kind(stops, self.line_balloon(l)) == LoopKind::Circle;
+        if circle && !self.closes_on_track(path[0], path[path.len() - 1]) {
             return Err(Issue::LinePath { line: l });
         }
         // the return run goes round one-way track when the path back is against it (T-3094), and each
@@ -678,19 +832,24 @@ impl Network {
             let Some(k) = back else {
                 return Err(if closed { Issue::NoLapBack { line: l } } else { Issue::NoWayBack { line: l } });
             };
-            let back_at = match self.check_run(l, &k.stops, &stands, &k.path, rules.for_run(1), tram, e) {
+            let back_at = match self.check_run(l, &ret.nodes, &stands, &k.path, rules.for_run(1), tram, e) {
                 Ok((_, back_at)) => back_at,
                 Err(err) => return Err(if closed { Issue::NoLapBack { line: l } } else { err }),
             };
             if crate::track::runs::has_unserved(runs, stops) {
                 return Err(Issue::StopsOffPath { line: l });
             }
+            // (the line's one list has no row for the first stop of a lap that starts at another station)
+            let starts = runs.each_ref().map(|run| run.first().map(|s| s.serves));
+            if closed && !runs[1].is_empty() && starts[0] != starts[1] && !crate::track::runs::asymmetric(runs, self.line_exact.get(l as usize) == Some(&true), stops, once) {
+                return Err(Issue::NoLapBack { line: l });
+            }
             Some((k, back_at))
         };
         let one = |s: &[u32]| s.iter().any(|&s| self.one_side(s).is_some() || self.by_track(s));
-        if one(stops) || one(&fwd) || back.as_ref().is_some_and(|(k, _)| one(&k.stops)) {
-            let back = back.as_ref().map(|(k, at)| (&k.stops[..], &k.path[..], at));
-            if let Some(&node) = self.missed_stops(l, stops, path, &at, back, false).first() {
+        if one(stops) || one(&fwd.nodes) || back.is_some() && one(&ret.nodes) {
+            let back = back.as_ref().map(|(k, at)| (&ret.stations[..], &k.path[..], at));
+            if let Some(&node) = self.missed_stops(l, stops, (&fwd.stations, path, &at), back, false).first() {
                 return Err(Issue::OneTrackStop { line: l, node });
             }
         }
@@ -704,31 +863,32 @@ impl Network {
         Ok(nodes)
     }
 
-    /// T-3332: the stops of a line where a run stops on a track with no platform (none built yet, with `built_only`) and
-    /// that is no help: at an end (a loop's first stop too), or where its other run stops at no platform there either.
-    /// `at` places run 0's stop nodes on `path`; `back` is run 1: its stop nodes in its order (T-3348), its path and
-    /// their places on it.
-    pub(super) fn missed_stops(&self, l: u32, stops: &[u32], path: &[PathEntry], at: &Placed, back: Option<(&[u32], &[PathEntry], &Placed)>, built_only: bool) -> Vec<u32> {
-        const STOPS: Option<bool> = Some(true);
-        const MISSES: Option<bool> = Some(false);
+    /// T-3332: the stations where a way of the line stops on a track with no platform (none built yet, with `built_only`)
+    /// and that is no help: at its ends (a loop's first stop too) and where it turns back, or where the other way stops at
+    /// no platform of the station either. Each way is the stations its stops serve in its order, its path, and their
+    /// places on it.
+    pub(super) fn missed_stops(&self, l: u32, stops: &[u32], out: Way, back: Option<Way>, built_only: bool) -> Vec<u32> {
         let circle = stops_loop_kind(stops, self.line_balloon(l)) == LoopKind::Circle;
-        let fwd = self.row_platforms(path, at, circle, built_only);
-        let back = back.map(|(rows, path, at)| (rows, self.row_platforms(path, at, circle, built_only)));
-        let n = stops.len();
-        let turns = self.path_reversals(path);
-        // a turn back partway arrives on the same track both ways
-        let end = |j: usize| j == 0 || j + 1 == n || turns.contains(&at.0[j]);
-        if back.as_ref().is_some_and(|(rows, _)| rows.len() != n) || self.exact_asymmetric(l) {
-            let (rows, rev) = back.unwrap_or_default();
-            let stops_at = |rows: &[u32], run: &[Option<bool>], s: u32| rows.iter().zip(run).any(|(&x, &p)| x == s && p == STOPS);
-            let out = (0..n).filter(|&j| fwd[j] == MISSES && (end(j) || !stops_at(rows, &rev, stops[j]))).map(|j| stops[j]);
-            let ret = (0..rows.len()).filter(|&k| rev[k] == MISSES && (k == 0 || k + 1 == rows.len() || !stops_at(stops, &fwd, rows[k])));
-            return out.chain(ret.map(|k| rows[k])).collect();
+        let ways: Vec<Way> = std::iter::once(out).chain(back).collect();
+        let platforms: Vec<_> = ways.iter().map(|&(_, path, at)| self.row_platforms(path, at, circle, built_only)).collect();
+        let mut missed = vec![];
+        for (r, &(stations, path, at)) in ways.iter().enumerate() {
+            let mut turns = self.path_reversals(path);
+            // (a way back with stops of its own may turn at a platform still to be built where the way out has one: a line
+            // that runs so runs on, and passes that stop on the way back)
+            if r == 1 && !turns.is_empty() && self.exact_asymmetric(l) {
+                turns.clear();
+            }
+            for (j, &s) in stations.iter().enumerate() {
+                // (a turn back partway arrives on the same track both ways)
+                let end = j == 0 || j + 1 == stations.len() || turns.contains(&at.0[j]);
+                let other = || ways.get(1 - r).is_some_and(|x| x.0.iter().zip(&platforms[1 - r]).any(|(&x, &p)| x == s && p == Some(true)));
+                if platforms[r][j] == Some(false) && (end || !other()) {
+                    missed.push(s);
+                }
+            }
         }
-        (0..n).filter(|&j| {
-            let ways = [fwd[j], back.as_ref().and_then(|(_, rev)| rev[n - 1 - j])];
-            ways.contains(&MISSES) && (end(j) || !ways.contains(&STOPS))
-        }).map(|j| stops[j]).collect()
+        missed
     }
 
     /// Whether a path turns back between entries `a` and `b`: it arrives at their node and leaves
@@ -797,8 +957,8 @@ impl Network {
 
     /// `path_reversals` of a run over `stops` that must fall on a stop: all but `free_turn` reversals (at a track end, by a stub move, or a
     /// shunt right past a switch on two-way track).
-    pub fn stop_reversals(&self, stops: &[u32], path: &[PathEntry]) -> Vec<usize> {
-        self.path_reversals(path).into_iter().filter(|&k| !self.free_turn(stops, path, k)).collect()
+    pub fn stop_reversals(&self, e: f64, stops: &[u32], path: &[PathEntry]) -> Vec<usize> {
+        self.path_reversals(path).into_iter().filter(|&k| !self.free_turn(e, stops, path, k)).collect()
     }
 
     /// L2: a lap over loop stops `stops` is a balloon lap when it turns back from its last
@@ -854,18 +1014,18 @@ impl Network {
     }
 
     /// Internal turns covered by the terminus stands, without platform or waypoint constraints.
-    pub fn end_turns(&self, stops: &[u32], path: &[PathEntry], kind: LoopKind, came_in: Option<PathEntry>) -> Vec<usize> {
+    pub fn end_turns(&self, e: f64, stops: &[u32], path: &[PathEntry], kind: LoopKind, came_in: Option<PathEntry>) -> Vec<usize> {
         let visits = serve_walk(self, &stand_list(stops, &[]), &[], 0.0, path);
-        self.end_turns_on(stops, path, &visits, kind, came_in).0
+        self.end_turns_on(e, stops, path, &visits, kind, came_in)
     }
 
     /// The sim stands no extra turnaround for a reversal covered by `TurnState`.
-    pub(crate) fn end_turns_on(&self, stops: &[u32], path: &[PathEntry], visits: &Visits, kind: LoopKind, came_in: Option<PathEntry>) -> (Vec<usize>, Vec<usize>) {
-        covered_turns(&self.run_turns(stops, path, visits, kind, came_in, &mut [false; 2]))
+    pub(crate) fn end_turns_on(&self, e: f64, stops: &[u32], path: &[PathEntry], visits: &Visits, kind: LoopKind, came_in: Option<PathEntry>) -> Vec<usize> {
+        covered_turns(&self.run_turns(e, stops, path, visits, kind, came_in, &mut [false; 2]))
     }
 
     /// Only stops this run serves bound a stretch or end a fresh departure.
-    pub(super) fn run_turns(&self, stops: &[u32], path: &[PathEntry], visits: &Visits, kind: LoopKind, came_in: Option<PathEntry>, lent: &mut [bool; 2]) -> Vec<(usize, Turn)> {
+    pub(super) fn run_turns(&self, e: f64, stops: &[u32], path: &[PathEntry], visits: &Visits, kind: LoopKind, came_in: Option<PathEntry>, lent: &mut [bool; 2]) -> Vec<(usize, Turn)> {
         if stops.len() < 2 || path.len() < 2 {
             return vec![];
         }
@@ -888,7 +1048,7 @@ impl Network {
                 state = state.stopped(false, rev);
                 next += 1;
             } else if rev {
-                let (turn, after) = state.reverse(self, p, own, self.shunt_at(stops, path, k), stretch, false);
+                let (turn, after) = state.reverse(self, p, own, self.shunt_at(e, stops, path, k), stretch, false);
                 out.push((k, turn));
                 state = after;
             } else {
@@ -930,8 +1090,9 @@ impl Network {
     /// `open_end_turns`, and per run whether the end it arrives at has lent its turnaround.
     fn open_turns(&self, c: &CycleRuns, paths: [&[PathEntry]; 2], visits: [&Visits; 2]) -> ([Vec<(usize, Turn)>; 2], [bool; 2]) {
         let mut lent = [false; 2];
+        let e = self.shunt_m(&c.runs);
         let turns = std::array::from_fn(|r| {
-            let turns = self.run_turns(c.runs[r], paths[r], visits[r], LoopKind::None, paths[1 - r].last().copied(), &mut lent);
+            let turns = self.run_turns(e, c.runs[r], paths[r], visits[r], LoopKind::None, paths[1 - r].last().copied(), &mut lent);
             lent.swap(0, 1);
             turns
         });
@@ -952,22 +1113,15 @@ impl Network {
     /// trains stop there before or after it (R28). An end has one, so where it comes before the stop, the first reversal
     /// after the stop is a turn partway. Route choice charges a turn before the stop all the same (`open_end_turns`):
     /// free, it would make passing the platform on the way in the cheaper route.
-    pub(crate) fn own_turns(&self, c: &CycleRuns, paths: [&[PathEntry]; 2], visits: [&Visits; 2]) -> ([(Vec<usize>, Vec<usize>); 2], [bool; 2]) {
+    pub(crate) fn own_turns(&self, c: &CycleRuns, paths: [&[PathEntry]; 2], visits: [&Visits; 2]) -> ([Vec<usize>; 2], [bool; 2]) {
         let (mut turns, mut turned) = self.open_turns(c, paths, visits);
         let first = turns.each_ref().map(|t| t.iter().position(|x| x.1 == Turn::RunEnd));
         for r in 0..2 {
             let d = 1 - r;
             turned[r] |= first[d].is_some();
-            let Some(end) = paths[r].last().map(|&p| self.path_nodes(p).1) else { continue };
-            let after = first[d].is_some_and(|i| {
-                let back = paths[d].iter().position(|&p| self.path_nodes(p).1 == end);
-                back.is_some_and(|b| turns[d][i].0 <= b && self.turn_beyond(c.runs[d], &paths[d][..=b]))
-            });
-            let out = paths[r].iter().rposition(|&p| self.path_nodes(p).0 == end);
-            let before = out.filter(|&o| !after && self.turn_beyond(c.runs[r], &paths[r][o..]))
-                .and_then(|o| turns[r].iter().rposition(|&(k, turn)| k > o && turn == Turn::Bare));
+            let Some((end, _, own)) = self.turn_before_stop(c, paths, &turns, first[d], r) else { continue };
             // (a `turnless` end lends its turnaround by its own rule)
-            let Some(own) = before.filter(|_| !self.turnless(end)) else { continue };
+            if self.turnless(end) { continue }
             turns[r][own].1 = Turn::RunEnd;
             if let Some(i) = first[d] { turns[d][i].1 = Turn::Bare; }
             turned[r] = true;
@@ -975,39 +1129,79 @@ impl Network {
         (turns.each_ref().map(|t| covered_turns(t)), turned)
     }
 
-    pub(crate) fn far_end_turns<'a>(&self, c: &CycleRuns, paths: [&'a [PathEntry]; 2]) -> Vec<FarEnd<'a>> {
+    /// Where the end run `r` arrives at has its turn before the stop: the end's station, the entry `r` last leaves it on, and
+    /// the turn's index in `turns[r]`. `first`: the index of the other run's `RunEnd` turn.
+    fn turn_before_stop(&self, c: &CycleRuns, paths: [&[PathEntry]; 2], turns: &[Vec<(usize, Turn)>; 2], first: Option<usize>, r: usize) -> Option<(u32, usize, usize)> {
+        let d = 1 - r;
+        let end = self.path_nodes(*paths[r].last()?).1;
+        let after = first.is_some_and(|i| {
+            let back = paths[d].iter().position(|&p| self.path_nodes(p).1 == end);
+            back.is_some_and(|b| turns[d][i].0 <= b && self.turn_beyond(c.runs[d], &paths[d][..=b]))
+        });
+        let out = paths[r].iter().rposition(|&p| self.path_nodes(p).0 == end)?;
+        if after || !self.turn_beyond(c.runs[r], &paths[r][out..]) {
+            return None;
+        }
+        turns[r].iter().rposition(|&(k, turn)| k > out && turn == Turn::Bare).map(|i| (end, out, i))
+    }
+
+    /// The ends of an open line whose trains turn beyond the last stop. Only an edit of the line (`edit`) asks for turns before
+    /// the stop and for waypoints: a line nobody edits keeps the way it has.
+    pub(crate) fn far_end_turns<'a>(&self, c: &CycleRuns, paths: [&'a [PathEntry]; 2], edit: bool) -> Vec<FarEnd<'a>> {
         use crate::track::runs::stops_closed;
-        use crate::track::throat::THROAT_MAX_M;
 
         if c.one_way || stops_closed(c.runs[0]) {
             return vec![];
         }
         let visits = [0, 1].map(|r| run_visits(self, c, r, paths[r]));
         let turns = self.open_end_turns(c, paths, [&visits[0], &visits[1]]);
+        let first = turns.each_ref().map(|t| t.iter().position(|x| x.1 == Turn::RunEnd));
         let mut ends = Vec::new();
-        for (r, run) in turns.iter().enumerate() {
-            let Some(&(k, _)) = run.iter().find(|(_, t)| *t == Turn::RunEnd) else { continue };
-            let path = paths[r];
-            // Shunt legs retrace one track. Only the distance to the switch counts.
-            let span = match self.reversal(self.shunt_m(&c.runs), c.runs[r], path, k) {
-                Reversal::Shunt { span, .. } => span,
-                _ => 0,
-            };
-            let past = &path[..k - span];
-            let reach = self.platform_reach(c.runs[r][0]);
-            if past.iter().map(|&p| self.entry_len(p)).sum::<f64>() - reach > THROAT_MAX_M {
+        for (r, path) in paths.into_iter().enumerate() {
+            let next = visits[r].entries().nth(1).map_or(path.len(), |i| i as usize);
+            let after = first[r].map(|i| (c.runs[r][0], 0, i, next));
+            let before = if edit { self.turn_before_stop(c, paths, &turns, first[1 - r], r) } else { None };
+            for (passed, (end, out, turn, back)) in [(false, after), (true, before.map(|(end, out, i)| (end, out, i, path.len())))].into_iter().filter_map(|(b, x)| Some((b, x?))) {
+                let k = turns[r][turn].0;
+                // Shunt legs retrace one track. Only the distance to the switch counts.
+                let span = match self.reversal(self.shunt_m(&c.runs), c.runs[r], path, k) {
+                    Reversal::Shunt { span, .. } => span,
+                    _ => 0,
+                };
+                if k <= out + span { continue }
+                let (past, returning) = (&path[out..k - span], &path[(k + span).min(back)..back]);
+                let hop = if passed { c.runs[r].len() - 2 } else { 0 };
+                let from = if edit { self.last_via_along(c.vias[r], hop, past, returning) } else { 0.0 };
                 let previous = visits[1 - r].entries().map(|i| i as usize)
                     .take_while(|&i| i < paths[1 - r].len()).last().unwrap_or(0);
-                let next = visits[r].entries().nth(1).map_or(path.len(), |i| i as usize);
                 ends.push(FarEnd {
-                    approach: &paths[1 - r][previous..],
-                    past,
-                    returning: &path[(k + span).min(next)..next],
-                    reach,
+                    approach: if passed || from > 0.0 { &[] } else { &paths[1 - r][previous..] },
+                    past, returning, passed, from,
+                    turn: &path[k - span - 1..(k + span + 1).min(path.len())],
+                    reach: self.platform_reach(end),
+                    past_m: past.iter().map(|&p| self.entry_len(p)).sum(),
                 });
             }
         }
         ends
+    }
+
+    /// How far along `past` the last waypoint of hop `hop` lies, m, on the track of `past` there or the one `returning` takes; 0
+    /// without one.
+    fn last_via_along(&self, vias: &[(usize, HopVia)], hop: usize, past: &[PathEntry], returning: &[PathEntry]) -> f64 {
+        let (mut at, mut last) = (0.0, 0.0f64);
+        for &p in past {
+            for (piece, key, dm) in hop_targets(self, vias, hop).filter(|v| v.0 == path_edge(p)) {
+                let s = (dm as f64 / 10.0).min(self.edge_len[piece as usize]);
+                let over = |x: PathEntry| self.path_window(x).filter(|&(a, b)| a <= s && s <= b);
+                let mut there = std::iter::once(&p).chain(returning).filter(|&&x| path_edge(x) == piece && path_key(x) == key);
+                if let Some((a, b)) = over(p).filter(|_| there.any(|&x| over(x).is_some())) {
+                    last = last.max(at + if path_dir(p) == 0 { s - a } else { b - s });
+                }
+            }
+            at += self.entry_len(p);
+        }
+        last
     }
 
     /// Changes of ends in the closed cycle formed by the non-empty `laps` in order, beyond `ends`
@@ -1050,13 +1244,13 @@ impl Network {
     pub fn turn_count(&self, l: u32, stops: &[u32], path: &[PathEntry]) -> usize {
         match stops_loop_kind(stops, self.line_balloon(l)) {
             LoopKind::None => {
-                let stored = (path == self.line_path(l)).then(|| self.back_run(l).map(|b| b.1)).flatten();
+                let stored = (path == self.line_path(l)).then(|| self.back_path(l)).flatten();
                 let back = self.return_path(stops, path, stored.as_deref());
                 self.partway(&[path, &back], 2)
             }
             LoopKind::Balloon => {
                 let turns = |lap: &[PathEntry]| self.partway(&[lap], 1) + 1;
-                turns(path) + self.back_run(l).map_or(0, |(_, back)| turns(&back))
+                turns(path) + self.back_path(l).map_or(0, |back| turns(&back))
             }
             LoopKind::Circle => self.partway(&[path], 0),
         }

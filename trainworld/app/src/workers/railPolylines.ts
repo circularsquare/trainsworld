@@ -4,21 +4,47 @@ import { placeLooks, PLACE_STRIDE } from "../map/linePlace";
 // rows the I5 invariant checks.
 import { LANE_ONE } from "../map/networkTypes";
 import type { Frame } from "../game/frame";
+import type { TrackApi } from "../wasm/track/sim";
 import type { InvariantBreak } from "./protocolState";
 import { axisAngle, mixAxis } from "../map/bandConstants";
 import { edgeBox, kAtY, WORLD_ANCHOR } from "../map/geo";
 import { sameBytes, sameNumbers } from "../same";
 import { backStretches, run0Stretch } from "../game/lineRuns";
 import type { ClockLine, DrawnLineRow, LineRails } from "./protocol";
+import type { HeldBox, MovePlanAnchor, MovePlanNode } from "../game/types";
+
+function stationRow(rows: Float64Array, k: number, anchor: boolean): { station: MovePlanNode | MovePlanAnchor; next: number } {
+  const id = rows[k++], root = rows[k++], off = rows[k++] !== 0;
+  const piece = rows[k], mid = rows[k + 1];
+  if (anchor) k += 2;
+  const x = rows[k++], y = rows[k++], level = rows[k++], heading = rows[k++], platformLen = rows[k++], nOff = rows[k++];
+  const slotOffs = Array.from(rows.subarray(k, k + nOff));
+  k += nOff;
+  const node = { id, root, off, x, y, level, heading, platformLen, slotOffs };
+  if (!anchor) return { station: node, next: k };
+  const nWay = rows[k++] ?? 0;
+  return { station: { ...node, piece, mid, way: rows.slice(k, k + nWay) }, next: k + nWay };
+}
+
+export function heldBox(rows: Float64Array, k = 0): { station: HeldBox; next: number } {
+  const anchor = rows[k++] !== 0, count = rows[k++];
+  const faces = Array.from(rows.subarray(k, k + count));
+  k += count;
+  const left = rows[k++], right = rows[k++];
+  const { station, next } = stationRow(rows, k, anchor);
+  const beside: HeldBox["beside"] = Number.isFinite(left) || Number.isFinite(right)
+    ? [Number.isFinite(left) ? left : null, Number.isFinite(right) ? right : null] : undefined;
+  return { station: { ...station, faces, beside }, next };
+}
 
 /** Numbers per rail row, line entry row and stand row, and per point (`TrackApi.polyline_strides`). */
-export const RAIL_STRIDE = 11, LINE_STRIDE = 17, STAND_STRIDE = 16, PT_STRIDE = 3, LINE_PT_STRIDE = 7;
+export const RAIL_STRIDE = 11, LINE_STRIDE = 17, STAND_STRIDE = 16, PT_STRIDE = 3, LINE_PT_STRIDE = 6;
 /** `line_polylines` row flags (the sim's `LINE_*`): faded (no train runs it yet), blueprint, a turn leg off the spines, a
  * terminal platform past a spine's end, an alt end, on the middle of a double's two rails, and (T-6004, track-rules E19)
  * a stroke row, drawing the routed rows that name it */
-export const LINE_FADED = 4, LINE_BLUEPRINT = 8, LINE_TURN = 16, LINE_TERMINAL = 32, LINE_ALT = 64, LINE_PAIR = 128, LINE_STROKE = 256;
+export const LINE_FADED = 4, LINE_BLUEPRINT = 8, LINE_TURN = 16, LINE_TERMINAL = 32, LINE_ALT = 64, LINE_PAIR = 128, LINE_STROKE = 256, LINE_ROUND = 512;
 /** A rail row's kind: a piece's track, or a single-lead link */
-export const RAIL_TRACK = 0, RAIL_LEAD = 1;
+export const RAIL_TRACK = 0, RAIL_LEAD = 1, RAIL_ROUND = 2;
 
 /** Throws where the sim's strides are not the ones read here (a WASM built against another layout). */
 export function checkStrides(s: ArrayLike<number>) {
@@ -32,17 +58,45 @@ export function packed(buf: Float64Array, stride: number, pointStride = PT_STRID
   return { n, row: (k: number) => 1 + k * stride, pt: (i: number) => p0 + i * pointStride };
 }
 
-/** T-6966: `[n, edges(n), rows...]` tail appended by `dry_click` (`put_tail`) after `prefix` numbers, or null. */
-export function pathTail(data: Float64Array, prefix: number): { edges: Float64Array; rows: Float64Array } | null {
-  if (data.length <= prefix) return null;
-  const n = data[prefix], rowStart = prefix + 1 + n;
-  if (rowStart > data.length) return null;
-  return { edges: data.subarray(prefix + 1, rowStart), rows: data.subarray(rowStart) };
+export function pathTail(data: Float64Array, prefix: number): Float64Array | null {
+  return data.length > prefix ? data.subarray(prefix) : null;
 }
 
 /** The rows a line is drawn with: ungrouped routed rows (`drawnBy < 0`), then its E19 stroke rows. */
 export function drawnRows(lr: LineRails): DrawnLineRow[] {
   return [...lr.rows.filter((q) => q.drawnBy < 0), ...lr.strokes];
+}
+
+/** Whether row `q` is travelled the way row `p` is, end to end, and not back. */
+function headsOn(p: DrawnLineRow, q: DrawnLineRow) {
+  const a = p.pts, b = q.pts, an = a.length - 3, bn = b.length - 3;
+  const along = (a[an] - a[0]) * (b[bn] - b[0]) + (a[an + 1] - a[1]) * (b[bn + 1] - b[1]);
+  return p.dir === q.dir ? along > 0 : along < 0;
+}
+
+/** Where a distance counted along the whole line starts on each of `drawnRows`, `lengthOf` each one's length. A stroke is
+ * counted the first time a run comes over it, below 0 where that run goes against it: marks at multiples of a spacing
+ * are the same either way. The way back counts from minus the way out's end, so on tracks of their own the two have
+ * their marks beside each other, and from that end itself where it goes on past the last stop to turn. The platform past a
+ * run's last stop goes on from the run. */
+export function linePhases(lr: LineRails, lengthOf: (q: DrawnLineRow) => number): Map<DrawnLineRow, number> {
+  const starts = new Map<DrawnLineRow, number>(), ends = [0, 0];
+  let at = 0, before: DrawnLineRow | undefined;
+  for (const q of lr.rows) {
+    if (before && !consecutiveRows(before, q)) {
+      if (q.branch < 0) at = headsOn(before, q) ? ends[0] : -ends[0];
+      else at = q.flags & LINE_TERMINAL ? ends[q.run] : 0;
+    }
+    before = q;
+    const by = lr.strokes[q.drawnBy] ?? q;
+    // (a run takes a crossover folded into a double in place of the double, so the double's length is the run's too)
+    const against = (q.dir !== by.dir) !== runsAgainstStroke(q, by);
+    const length = lengthOf(by), start = starts.get(by) ?? (against ? -(at + length) : at);
+    starts.set(by, start);
+    at = against ? -start : start + length;
+    if (q.branch < 0) ends[q.run] = at;
+  }
+  return starts;
 }
 
 export interface PairCrossover { row: DrawnLineRow; flip: boolean }
@@ -90,16 +144,28 @@ export function pairCrossovers(lr: LineRails): Map<DrawnLineRow, PairCrossover[]
 
 /** A piece's rails in the sim's plane (x, y, height each, a to b): its tracks in id order (`ClockEdge.offsets`' order)
  * and their keys, `order`: per slot from the left looking a to b (the sim's), its track's index in them, and its
- * single-lead links, each with whether it is built (both its pieces are). */
-export interface PlaneRails { tracks: Float64Array[]; keys: number[]; order: number[]; leads: Float64Array[]; leadBuilt: boolean[] }
+ * single-lead links, each with whether it is built (both its pieces are), the track key it closes (-1 if none), and
+ * the piece end it leaves from (0 a, 1 b). `rounds`: at its a and b end, the half circle a cable's wire goes round on there, in
+ * place of the rest of its two tracks. */
+export interface PlaneRails { tracks: Float64Array[]; keys: number[]; order: number[]; leads: Float64Array[]; leadKind?: number[]; leadBuilt: boolean[]; leadClose: number[]; leadEnd: number[]; rounds: Float64Array[] }
+
+const NO_POINTS = new Float64Array();
 
 const samePaths = (a: Float64Array[], b: Float64Array[]) =>
   a.length === b.length && a.every((p, i) => sameBytes(p, b[i]));
 
 export function sameRails(a: PlaneRails, b: PlaneRails): boolean {
-  return sameNumbers(a.keys, b.keys) && sameNumbers(a.order, b.order) &&
+  return sameNumbers(a.keys, b.keys) && sameNumbers(a.order, b.order) && sameNumbers(a.leadKind ?? [], b.leadKind ?? []) &&
+    sameNumbers(a.leadClose, b.leadClose) && sameNumbers(a.leadEnd, b.leadEnd) &&
     a.leadBuilt.length === b.leadBuilt.length && a.leadBuilt.every((built, i) => built === b.leadBuilt[i]) &&
-    samePaths(a.tracks, b.tracks) && samePaths(a.leads, b.leads);
+    samePaths(a.tracks, b.tracks) && samePaths(a.leads, b.leads) && samePaths(a.rounds, b.rounds);
+}
+
+/** The two reads can order tracks by id differently. Slots count from the left in both. */
+export function withPlannedSlots(laid: PlaneRails, moved: PlaneRails, slots: readonly number[]): PlaneRails {
+  const tracks = laid.tracks.slice();
+  for (const slot of slots) tracks[laid.order[slot]] = moved.tracks[moved.order[slot]];
+  return { ...laid, tracks };
 }
 
 /** `rail_polylines` by piece. */
@@ -108,10 +174,18 @@ export function railsByPiece(buf: Float64Array): Map<number, PlaneRails> {
   for (let k = 0; k < p.n; k++) {
     const r = p.row(k), piece = buf[r], first = buf[r + 9], count = buf[r + 10];
     let v = out.get(piece);
-    if (!v) out.set(piece, (v = { tracks: [], keys: [], order: [], leads: [], leadBuilt: [] }));
+    if (!v) out.set(piece, (v = { tracks: [], keys: [], order: [], leads: [], leadBuilt: [], leadClose: [], leadEnd: [], rounds: [] }));
     const pts = buf.slice(p.pt(first), p.pt(first + count));
-    if (buf[r + 5] === RAIL_LEAD) (v.leads.push(pts), v.leadBuilt.push(buf[r + 7] === 1));
-    else {
+    if (buf[r + 5] === RAIL_LEAD) {
+      v.leads.push(pts);
+      v.leadBuilt.push(buf[r + 7] === 1);
+      (v.leadKind ??= []).push(buf[r + 8]);
+      v.leadClose.push(buf[r + 2]);
+      v.leadEnd.push(buf[r + 4]);
+    } else if (buf[r + 5] === RAIL_ROUND) {
+      while (v.rounds.length <= buf[r + 4]) v.rounds.push(NO_POINTS);
+      v.rounds[buf[r + 4]] = pts;
+    } else {
       const slot = buf[r + 3];
       if (slot >= 0) v.order[slot] = v.tracks.length;
       else if (import.meta.env.DEV) console.error(`T-5837: rail_polylines piece ${piece} track ${v.tracks.length} has slot ${slot}`); // i18n-ignore: dev only
@@ -174,7 +248,7 @@ export function lineEntryRows(buf: Float64Array): LineEntryRow[] {
 }
 
 /** `line_polylines` split into one packed `[n, rows, points]` buffer per line, each row's `first` rebased to its own points. */
-export function linesById(buf: Float64Array): Map<number, Float64Array> {
+export function linesById(buf: Float64Array, movedRails?: ReadonlyMap<number, PlaneRails>): Map<number, Float64Array> {
   const out = new Map<number, Float64Array>(), p = packed(buf, LINE_STRIDE, LINE_PT_STRIDE);
   const FIRST = LINE_STRIDE - 2, COUNT = LINE_STRIDE - 1;
   for (let k0 = 0; k0 < p.n; ) {
@@ -188,7 +262,12 @@ export function linesById(buf: Float64Array): Map<number, Float64Array> {
     const sub = new Float64Array(1 + n * LINE_STRIDE + ptCount * LINE_PT_STRIDE);
     sub[0] = n;
     sub.set(buf.subarray(p.row(k0), p.row(k1)), 1);
-    if (baseFirst !== 0) for (let i = 0; i < n; i++) sub[1 + i * LINE_STRIDE + FIRST] -= baseFirst;
+    if (baseFirst !== 0 || movedRails) for (let i = 0; i < n; i++) {
+      const r = 1 + i * LINE_STRIDE;
+      sub[r + FIRST] -= baseFirst;
+      // A built rail shown in its new place is drawn in the blueprint pass.
+      if (movedRails?.has(sub[r + 3])) sub[r + 8] |= LINE_BLUEPRINT;
+    }
     if (ptCount > 0) sub.set(buf.subarray(p.pt(baseFirst), p.pt(endPt)), 1 + n * LINE_STRIDE);
     out.set(line, sub);
     k0 = k1;
@@ -245,7 +324,7 @@ export function lineRailsOf(buf: Float64Array, world: (p: Float64Array) => Float
     const n = pts.length / LINE_PT_STRIDE, ab = new Float64Array(n * PT_STRIDE);
     const across = new Float32Array(n);
     const places = table && new Int16Array(n * words);
-    let lane: number | Uint8Array = 0, mid: Float32Array | undefined;
+    let lane: number | Uint8Array = 0;
     for (let i = 0; i < n; i++) {
       const j = (dir === 1 ? n - 1 - i : i) * LINE_PT_STRIDE;
       if (places && table) {
@@ -257,15 +336,13 @@ export function lineRailsOf(buf: Float64Array, world: (p: Float64Array) => Float
       ab[i * PT_STRIDE + 2] = pts[j + 2];
       // Local Mercator flips y. Subtracting local Float32 positions loses the normal far from the anchor.
       across[i] = axisAngle(pts[j + 4], -pts[j + 5]);
-      const m = pts[j + 6];
-      if (m) (mid ??= new Float32Array(n))[i] = m;
       const v = Math.min(255, Math.round(LANE_ONE * pts[j + 3]));
       if (!i) lane = v;
       else if (typeof lane === "number" && lane !== v) lane = new Uint8Array(n).fill(lane, 0, i);
       if (typeof lane !== "number") lane[i] = v;
     }
     if (places) next += places.length;
-    (flags & LINE_STROKE ? strokes : rows).push({ places, run, entry, piece, key, dir, from, to, flags, appEntry, stretch, branch, drawnBy, lane, across, mid, pts: world(ab) });
+    (flags & LINE_STROKE ? strokes : rows).push({ places, run, entry, piece, key, dir, from, to, flags, appEntry, stretch, branch, drawnBy, lane, across, pts: world(ab) });
   }
   return { key: buf, rows, strokes };
 }
@@ -324,8 +401,8 @@ export function keepPlaces(was: LineRails | undefined, now: LineRails): LineRail
   const keep = (row: DrawnLineRow, i: number): DrawnLineRow => {
     const same = byName.get(nameOf(nowSim[i]))?.find((j) => sameBytes(wasSim[j].pts, nowSim[i].pts));
     if (same !== undefined) {
-      const { pts, places, across, lane, mid } = old[same];
-      return { ...row, pts, places, across, lane, mid };
+      const { pts, places, across, lane } = old[same];
+      return { ...row, pts, places, across, lane };
     }
     return placeByTrack(row, (parts ??= drawnRows(was).flatMap(partsOf)), words);
   };
@@ -366,14 +443,13 @@ function placeByTrack(row: DrawnLineRow, parts: readonly OldPart[], words: numbe
   }
 
   const count = at.length, places = new Int16Array(count * words);
-  const out = { pts: new Float64Array(count * PT_STRIDE), across: new Float32Array(count), mid: row.mid && new Float32Array(count), lane: typeof row.lane === "number" ? row.lane : new Uint8Array(count) };
+  const out = { pts: new Float64Array(count * PT_STRIDE), across: new Float32Array(count), lane: typeof row.lane === "number" ? row.lane : new Uint8Array(count) };
   const along = new Float64Array(count);
   let known = 0;
   at.forEach(({ k: s, f }, i) => {
     const next = Math.min(s + 1, n - 1), read = (v: ArrayLike<number>, c = 0, stride = 1) => mix(v[s * stride + c], v[next * stride + c], f);
     for (let c = 0; c < PT_STRIDE; c++) out.pts[i * PT_STRIDE + c] = read(pts, c, PT_STRIDE);
     out.across[i] = f ? mixAxis(row.across[s], row.across[next], f) : row.across[s];
-    if (out.mid && row.mid) out.mid[i] = read(row.mid);
     if (typeof out.lane !== "number" && typeof row.lane !== "number") out.lane[i] = Math.round(read(row.lane));
     const x = out.pts[i * PT_STRIDE], y = out.pts[i * PT_STRIDE + 1];
     if (i) along[i] = along[i - 1] + Math.hypot(x - out.pts[(i - 1) * PT_STRIDE], y - out.pts[(i - 1) * PT_STRIDE + 1]);
@@ -445,10 +521,10 @@ export function consecutiveRows(p: ChainRow, q: ChainRow) {
 
 /** I5 over `line_polylines` (`lines`) and `stop_stand_points` (`stands`), on the routed rows (T-6004: stroke rows left
  * out): consecutive entries of one chain (same line, run and branch) that end and start more than `I5_JOIN_M` apart,
- * branches with neither end node on a spine of their line, and stand points more than `I5_STAND_M` off their line's
+ * branches off their rail or disconnected from their line, and stand points more than `I5_STAND_M` off their line's
  * routed rows on their own piece. */
-export function i5Breaks(lines: Float64Array, stands: Float64Array, frame: Frame): I5Break[] {
-  const rows = lineEntryRows(lines).filter((q) => !(q.flags & LINE_STROKE)), out: I5Break[] = [];
+export function i5Breaks(model: TrackApi, lines: Float64Array, stands: Float64Array, frame?: Frame): I5Break[] {
+  const all = lineEntryRows(lines), rows = all.filter((q) => !(q.flags & LINE_STROKE)), out: I5Break[] = [];
   const byLine = new Map<number, Map<number, LineEntryRow[]>>();
   // a row's first and last point
   const ends = (q: LineEntryRow): [number, number, number, number] | null => {
@@ -456,8 +532,6 @@ export function i5Breaks(lines: Float64Array, stands: Float64Array, frame: Frame
     const n = q.pts.length - LINE_PT_STRIDE;
     return [q.pts[0], q.pts[1], q.pts[n], q.pts[n + 1]];
   };
-  const spineNodes = new Map<number, Set<number>>();
-  const branches: { line: number; run: number; branch: number; first: LineEntryRow; lastB: number }[] = [];
   for (let k = 0; k < rows.length; k++) {
     const q = rows[k];
     let pieces = byLine.get(q.line);
@@ -465,35 +539,28 @@ export function i5Breaks(lines: Float64Array, stands: Float64Array, frame: Frame
     const v = pieces.get(q.piece);
     if (v) v.push(q);
     else pieces.set(q.piece, [q]);
-    if (q.branch === -1) {
-      let s = spineNodes.get(q.line);
-      if (!s) spineNodes.set(q.line, (s = new Set()));
-      s.add(q.nodeA);
-      s.add(q.nodeB);
-    } else {
-      const prev = branches[branches.length - 1];
-      if (prev && prev.line === q.line && prev.run === q.run && prev.branch === q.branch) prev.lastB = q.nodeB;
-      else branches.push({ line: q.line, run: q.run, branch: q.branch, first: q, lastB: q.nodeB });
-    }
     const p = rows[k - 1];
     if (!p || p.line !== q.line || !consecutiveRows(p, q)) continue;
     const pe = ends(p), qe = ends(q);
     if (!pe || !qe) continue;
     const gap = Math.hypot(pe[2] - qe[0], pe[3] - qe[1]);
     if (gap > I5_JOIN_M) out.push({ inv: "I5", line: q.line, node: p.nodeB, cause: "routed rows apart",
-      at: frame.toLonLat(pe[2], pe[3]), size: { value: gap, unit: "m" }, detail: `run ${q.run} entries ${p.entry} -> ${q.entry} (pieces ${p.piece} -> ${q.piece}) drawn ${gap.toFixed(1)} m apart` }); // i18n-ignore: dev only
+      at: frame?.toLonLat(pe[2], pe[3]), size: { value: gap, unit: "m" }, detail: `run ${q.run} entries ${p.entry} -> ${q.entry} (pieces ${p.piece} -> ${q.piece}) drawn ${gap.toFixed(1)} m apart` }); // i18n-ignore: dev only
   }
-  for (const b of branches) {
-    const nodes = spineNodes.get(b.line);
-    if (!nodes || (!nodes.has(b.first.nodeA) && !nodes.has(b.lastB))) {
-      out.push({ inv: "I5", line: b.line, node: b.first.nodeA, cause: "branch off its spine",
-        at: b.first.pts.length ? frame.toLonLat(b.first.pts[0], b.first.pts[1]) : undefined, detail: `run ${b.run} branch ${b.branch} does not attach to its spine` }); // i18n-ignore: dev only
-    }
+  const faults = model.i5_branch_breaks(lines);
+  for (let i = 0; i < faults.length; i += 2) {
+    const q = all[faults[i]], gap = faults[i + 1];
+    const where = `run ${q.run} branch ${q.branch}`; // i18n-ignore: dev only
+    const at = Number.isFinite(q.pts[0]) && Number.isFinite(q.pts[1]) ? frame?.toLonLat(q.pts[0], q.pts[1]) : undefined;
+    out.push({ inv: "I5", line: q.line, node: q.nodeA, at,
+      cause: gap < 0 ? "branch off its spine" : "branch off its rail", // i18n-ignore: dev only
+      size: gap >= 0 && Number.isFinite(gap) ? { value: gap, unit: "m" } : undefined,
+      detail: gap < 0 ? `${where} does not attach to its spine` : `${where} piece ${q.piece} is ${gap.toFixed(2)} m off its rail` }); // i18n-ignore: dev only
   }
   for (const s of standRows(stands)) {
     let d = Infinity;
     for (const r of byLine.get(s.line)?.get(s.piece) ?? []) d = Math.min(d, distTo(s.x, s.y, r.pts));
-    if (!(d <= I5_STAND_M)) out.push({ inv: "I5", line: s.line, node: s.node, cause: "stand off its line", at: frame.toLonLat(s.x, s.y),
+    if (!(d <= I5_STAND_M)) out.push({ inv: "I5", line: s.line, node: s.node, cause: "stand off its line", at: frame?.toLonLat(s.x, s.y),
       size: Number.isFinite(d) ? { value: d, unit: "m" } : undefined, detail: `run ${s.run} stop ${s.stop} stands ${Number.isFinite(d) ? d.toFixed(1) : "?"} m off its line (piece ${s.piece})` }); // i18n-ignore: dev only
   }
   return out;

@@ -16,13 +16,14 @@
 import assert from 'node:assert/strict';
 import { writeFileSync, mkdirSync } from 'node:fs';
 import { join, relative } from 'node:path';
-import { ARTIFACTS, SHOTS, bundleDemandWorker, startWorker, workerPack as pack, marketPacks, marketRows, registry } from './lib.mjs';
+import { ARTIFACTS, SHOTS, bundleDemandWorker, startWorker, workerPacks, marketPacks, marketRows, registry } from './lib.mjs';
 import { KINDS, TRIPS, WALK, NAMES, pairData, lineNet } from './t1177-data.mjs';
 import { CROSS_KINDS, PURPOSE_DAYS } from '../app/src/game/purposeTable.ts';
 const wrapper = await bundleDemandWorker(relative(ARTIFACTS, join(SHOTS, 't1177')));
 const ids = (process.env.IDS ?? 'bos,pvd').split(',');
 const real = !!process.env.IDS;
 const [homeId, awayId] = ids;
+const pack = await workerPacks(ids);
 const ROUNDS = 2;
 // Saturday trips per weekday trip by everyday kind
 const SATURDAY = NAMES.map((k) => PURPOSE_DAYS[k].dayRate[0]);
@@ -72,8 +73,9 @@ for (let q = 0; q < 5; q++) {
     const actual = r.citySummary[id], what = `period ${q} ${id}: city figures do not move`;
     // Peak load is an f32 ratio. Allow four rounding units relative to its size, even below 1.
     assert(Math.abs(actual[7] - expected[7]) <= 4 * 2 ** -23 * Math.abs(expected[7]), `${what}: peak load ${actual[7]} vs ${expected[7]}`);
-    const exact = v => v.filter((_, i) => i !== 4 && i !== 7);
-    assert.deepEqual(exact(actual), exact(expected), what);
+    assert.equal(actual.length, expected.length, what);
+    // f64 totals can round differently between the two solves; a count off by one is still far outside 1e-12
+    expected.forEach((v, i) => { if (i !== 4 && i !== 7) close(actual[i], v, 1e-12, `${what} (${i})`); });
   }
 }
 if (!real) {
@@ -116,9 +118,9 @@ const sel = async (id, end, day, version = 1) => {
   assert(r.packed, `icSel ${id} end ${end}`); assert.equal(r.mask, 31);
   return r.packed;
 };
-// T-2747: the far zones packed after the head, each gid, x, y, place and 44 numbers (T-3500 added airports) (the everyday ones from +12)
-const layout = (v) => { const h = 1 + 12 * P, nz = v[h]; assert(v.length === h + 1 + 48 * nz, `layout: ${v.length} numbers, ${P} places`); return { nz, r0: h + 1 }; };
-const block = (v, ki, dir) => { const { nz, r0 } = layout(v); const rows = []; for (let z = 0; z < nz; z++) { const o = r0 + 48 * z + 12 + 6 * ki + 3 * dir; if (v[o] > 0) rows.push([v[r0 + 48 * z], v[o], v[o + 1], v[o + 2]]); } return rows; };
+// T-2747: the far zones packed after the head, each gid, x, y, place and 48 numbers (T-3500 added airports, T-7842 holidays) (the everyday ones from +12)
+const layout = (v) => { const h = 1 + 16 * P, nz = v[h]; assert(v.length === h + 1 + 52 * nz, `layout: ${v.length} numbers, ${P} places`); return { nz, r0: h + 1 }; };
+const block = (v, ki, dir) => { const { nz, r0 } = layout(v); const rows = []; for (let z = 0; z < nz; z++) { const o = r0 + 52 * z + 12 + 6 * ki + 3 * dir; if (v[o] > 0) rows.push([v[r0 + 52 * z], v[o], v[o + 1], v[o + 2]]); } return rows; };
 const EK = CROSS_KINDS;
 for (const [id, end, dir] of [[homeId, 0, 0], [awayId, 1, 1]]) {
   const v = await sel(id, end, 0);

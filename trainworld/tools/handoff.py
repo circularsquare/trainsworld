@@ -7,7 +7,8 @@ claude_agent.py runners with their pids, audits from the process list), her unha
 uncommitted trainworld paths in the main tree, open asks, unread agent reports (tools/reports.py), core claims, a running
 world run, the unpublished changelog count. notes/handoff.md keeps only the plan, her words and judgement; this prints
 the rest. Both modes print each tree's health (T-5502): runs and agent hours on it (tools/run_history.py), trainworld files
-changed, commits behind master, and a RETRY LIMIT mark once tasks.py launch would need --diagnosis for it. Her stalled
+changed, commits behind master, and a RETRY LIMIT mark once tasks.py launch would need --diagnosis for it. How long Rust
+test builds took and waited for cores (T-8079) is one line, in --wake only when they are slow (SLOW BUILDS). Her stalled
 rebuild-queue asks are world data's (tools/stalled.py), shown in --world.
 --wake prints about 10 lines plus one per tree for a routine wakeup (T-5500): what changed since the last status, the board
 count, agent runs, landing, tree health, unread reports and asks. Both modes write only that snapshot (artifacts/trainworld/orchestrator/).
@@ -21,6 +22,7 @@ import collections
 import glob
 import json
 import os
+import statistics
 import subprocess
 import sys
 import time
@@ -276,18 +278,57 @@ def section_health(root, main, board, out, now=None):
     out += [f"  {tree_health(root, p, board, now, src)}" for p in paths] or ["  no trees"]
 
 
+BUILDS_HOURS = 6
+BUILT_S = 5              # a test run compiling for less built nothing
+SLOW_LATER_S = 4 * 60    # later builds with a median over this, from at least SLOW_LATER_N, are flagged
+SLOW_LATER_N = 5
+
+
+def builds_line(logs, now):
+    """(line, slow): the median times of the test builds in `logs` (agent_cargo.py's run logs, one a tree) that ended in
+    the BUILDS_HOURS before `now`. A build is its tree's first, one after a rebase (`base` moved since the build before
+    it), or a later one, which it also counts as when either of the two has no `base`."""
+    kinds, waits, blind = {"first": [], "after a rebase": [], "later": []}, [], 0
+    for log in logs:
+        before = None
+        for run in log:
+            t, took, wait = (run.get(k) for k in ("t", "compile_s", "wait_s"))
+            if not isinstance(t, (int, float)) or not isinstance(took, (int, float)) or took < BUILT_S:
+                continue
+            prev, before = before, run
+            if t < now - BUILDS_HOURS * 3600:
+                continue
+            known = prev is None or (prev.get("base") and run.get("base"))
+            blind += not known
+            kinds["first" if prev is None else "after a rebase" if known and prev["base"] != run["base"] else "later"].append(took)
+            if isinstance(wait, (int, float)):
+                waits.append(wait)
+    minutes = lambda secs: f"{statistics.median(secs) / 60:.1f} min"
+    head, later = f"builds, last {BUILDS_HOURS} hours: ", kinds["later"]
+    if not any(kinds.values()):
+        return head + "none", False
+    slow = len(later) >= SLOW_LATER_N and statistics.median(later) > SLOW_LATER_S
+    return (("SLOW BUILDS: " if slow else "") + head + ", ".join(f"{k} {minutes(v)} ({len(v)})" for k, v in kinds.items() if v)
+            + (f"; wait for cores {minutes(waits)}" if waits else "") + (f" ({blind} without a base)" if blind else "")), slow
+
+
+def section_build_times(main, out, now, slow_only=False):
+    import agent_cargo
+    line, slow = builds_line([agent_cargo.read_runs(agent_cargo.runs_log(os.path.join(p, "trainworld", "sim")))
+                              for p in (main, *tree_paths(main))], now)
+    if slow or not slow_only:
+        out.append(line)
+
+
 def section_trees(main, board, out, procs, *, now=None):
     wt = _worktrees_mod()
     entries = wt.parse_porcelain(git(main, "worktree", "list", "--porcelain") or "")
-    report = wt.scan(main, board=board, now=now, worktree_entries=entries)
     trees = [t for t in entries if "prunable" not in t and "/.tw-trees/" in t["worktree"].replace("\\", "/")]
-    unreg_stale = [s for s in report["stale"] if not s["registered"]]
-    prunable = report["prunable"]
-    if not trees and not unreg_stale and not prunable:
+    prunable = [os.path.basename(os.path.normpath(t["worktree"])) for t in entries if "prunable" in t]
+    if not trees and not prunable:
         out.append("no worktrees under .tw-trees")
         return
     agents_by_tree = wt.board_agents_by_tree(board)
-    stale_by_name = {s["name"].lower(): s for s in report["stale"]}
     now_t = time.time() if now is None else now
     for t in trees:
         path = t["worktree"]
@@ -302,21 +343,15 @@ def section_trees(main, board, out, procs, *, now=None):
                 newest = max(newest, os.path.getmtime(os.path.join(path, d[3:].split(" -> ")[-1].strip('"'))))
             except OSError:
                 pass
-        stale_info = stale_by_name.get(name.lower())
-        if stale_info and stale_info["last_touched"] > newest:
-            newest = stale_info["last_touched"]
         key = path.replace("\\", "/").lower()
         n = len(pids_running(procs, key))
         held = ", processes unknown" if procs is None else (f", {n} process(es)" if n else "")
         who = ",".join(agents_by_tree.get(name.lower(), [])) or "no agent on the board"
-        tag = " [STALE]" if stale_info else ""
         out.append(f"  {name} [{branch}] +{ahead}/-{behind} vs master, {len(dirty)} dirty, changed {ago(now_t - newest) if newest else '?'} ago"
-                   f"{held}; {who}{tag}")
-    for s in unreg_stale:
-        out.append(f"  {s['name']} (not a git worktree), changed {ago(s['age_s'])} ago; no agent on the board [STALE]")
+                   f"{held}; {who}")
     if prunable:
-        names = ", ".join(p["name"] for p in prunable)
-        out.append(f"  STALE prunable ghost git worktree entries ({len(prunable)}): {names} (`git worktree prune`)")
+        names = ", ".join(prunable)
+        out.append(f"  prunable ghost git worktree entries ({len(prunable)}): {names} (review each with notes/tree-review.md)")
 
 
 def section_agents(board, out):
@@ -454,10 +489,12 @@ def section_changelog(root, out):
     out.append(f"  {len(items) - hidden} unpublished items ({hidden} hidden); `changelog.py list` shows them")
 
 
-def board_line(board):
+def board_line(board, target=None, waiting=0):
     ags = (board or {}).get("agents") or []
     q = (board or {}).get("upnext") or []
-    return (f"board: {len(ags)} agents (target {tasks.TARGET_AGENTS})"
+    t = tasks.TARGET_AGENTS if target is None else target
+    why = f", {waiting} wait to land" if waiting > tasks.BACKLOG_AT else ""
+    return (f"board: {len(ags)} agents (target {t}{why})"
             + (f"; up next {', '.join(q[:4])}" + (f" +{len(q) - 4}" if len(q) > 4 else "") if q else "; up next empty"))
 
 
@@ -680,8 +717,14 @@ def main(argv=None):
     except Exception:  # noqa: BLE001 (sandboxed status must never fail on queue state)
         pass
     board = jload(os.path.join(live_root, "notes", "board-live.json"))
+    root_obj = tasks.Root(live_root)
     if board:
-        board["upnext"] = tasks.chain_first(board.get("upnext") or [], tasks.open_heads(tasks.Root(live_root)))
+        board["upnext"] = tasks.chain_first(board.get("upnext") or [], tasks.open_heads(root_obj))
+    try:
+        import startlist
+        target, waiting = startlist.agent_target(root_obj)
+    except (OSError, ValueError):
+        target, waiting = tasks.TARGET_AGENTS, 0
     t0 = time.time()
     out = [f"handoff status {datetime.now().strftime('%Y-%m-%d %H:%M')} local (orchestrator on the board: {(board or {}).get('orchestrator', '?')})"]
     head = section_git(main_tree, out)
@@ -704,12 +747,13 @@ def main(argv=None):
             out.append("unsent messages:")
             out += [f"  {ln}" for ln in unsent_inbox]
         section_actions(live_root, out)
-        out.append(board_line(board))
+        out.append(board_line(board, target=target, waiting=waiting))
         out.append("agent runs:")
         out += worker_lines(rows, procs, t0, cap=6)
         out.append(landing)
         out.append("tree health (runs, agent hours, files changed, commits behind):")
         section_health(live_root, main_tree, board, out)
+        section_build_times(main_tree, out, t0, slow_only=True)
         out.append(f"{len(unread)} unread report(s) (reports.py list); {len(jload(os.path.join(live_root, 'notes', 'asks.json')) or [])} open ask(s)")
         print("\n".join(out))
         return
@@ -722,7 +766,9 @@ def main(argv=None):
     section_trees(main_tree, board, out, procs)
     out.append("tree health (runs, agent hours, files changed, commits behind):")
     section_health(live_root, main_tree, board, out)
-    out.append("agents on the board:")
+    section_build_times(main_tree, out, t0)
+    why = f", {waiting} wait to land" if waiting > tasks.BACKLOG_AT else ""
+    out.append(f"agents on the board (target {target}{why}):")
     section_agents(board, out)
     out.append("agent runs (gemini_agent.py / claude_agent.py list; audits from the process list):")
     out += worker_lines(rows, procs, t0)

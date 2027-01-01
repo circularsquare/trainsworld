@@ -1,8 +1,11 @@
 // Who holds which trainworld file (T-5761, T-6061): each open tree (a board agent with a tree) holds the files it changed (committed,
-// uncommitted or untracked, against its merge base with master) and the files declared for it at launch; the main tree holds its
-// uncommitted and untracked files. Two owners may hold one code file (.rs, .ts/.tsx/.mjs/.js) only when no named part (function,
-// item, or `use`) is held by both: declare `path#fn1#fn2` (`#use` for use/import lines) or `path#*` for a whole file (bare code files
-// and folders are refused at launch; an unknown name or stored bare path counts as the whole file).
+// uncommitted or untracked, excluding master's text and changes inherited by both trees) and, until its agent reports the
+// code written, the files declared for it at launch; the main tree holds its uncommitted and untracked files. Two owners may hold one code file (.rs, .ts/.tsx/.mjs/.js) only when no named part (function,
+// item, `use`, or `top`) is held by both: declare `path#fn1#fn2` (`#use` for use/import lines, `#top` for what stands above the first item) or `path#*` for a whole file (bare code files
+// and folders are refused at launch; an unknown name or stored bare path counts as the whole file). The flat message files
+// (l10n-write.mjs isKeyed) clash by key: `path#key`, the file alone holding only the keys the tree has changed, `path#*` all.
+//   node trainworld/checks/overlap.mjs startable                      stdin [{tree, entries}]: each plan's launch blocks, and the
+//                                                                     earlier items it would be refused after (tasks.py Up next)
 //   node trainworld/checks/overlap.mjs [--json]                       the clashes now (board/watch.py prints them as "clash:")
 //   node trainworld/checks/overlap.mjs launch <tree> [--files a,b#f]  why a new tree may not start (tasks.py launch); exit 1 when refused
 //   node trainworld/checks/overlap.mjs declare --files a,b#f          a plan's file list as --files takes it, as JSON (brief.py)
@@ -15,17 +18,10 @@ import { createHash } from 'node:crypto';
 import fs from 'node:fs';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
-import { changedFiles, isTest } from './line-limit.mjs';
+import { changedKeys, isKeyed } from './l10n-write.mjs';
+import { blobs, changedFiles, isTest } from './line-limit.mjs';
 import { maps as twMaps } from './twpaths.mjs';
 
-// Files trees change without planning to (the save format, the worker allowlist): a launch that declares no
-// files is refused while another owner holds one of these.
-export const HOTSPOTS = [
-  'trainworld/sim/src/track/save.rs', 'trainworld/sim/src/track/save/encode.rs', 'trainworld/sim/src/track/save/decode.rs',
-  'trainworld/sim/src/track/save/blocks.rs', 'trainworld/sim/src/track/save/blocks/early.rs',
-  'trainworld/sim/src/track/save/blocks/mid.rs', 'trainworld/sim/src/track/save/blocks/late.rs',
-  'trainworld/sim/src/track/net.rs', 'trainworld/tools/worker_allowlist.py',
-];
 export const CHANGELOG = 'trainworld/changelog/next.json';
 export const MAIN = 'the main tree';
 
@@ -46,10 +42,19 @@ export function copiedAsMain(dir, root = twMaps()) {
   const same = (a, b) => { try { return fs.readFileSync(a).equals(fs.readFileSync(b)); } catch { return false; } };
   return Object.keys(copiedRecord(dir)).filter((rel) => same(path.join(dir, rel), path.join(root, rel)));
 }
-// A tree's own work under trainworld/: unedited copies and the changelog (moved item by item at landing) are not it.
+// Line ends aside, absent on both sides is the same too.
+// latin1 keeps every byte, so binary files compare exactly.
+function unlike(dir, files, ref) {
+  const lf = (text) => text && text.replaceAll('\r\n', '\n');   // null (absent) and undefined (unreadable) pass through
+  const now = (rel) => { try { return fs.readFileSync(path.join(dir, rel), 'latin1'); } catch (e) { return e.code === 'ENOENT' ? null : undefined; } };
+  const before = blobs(dir, ref, files, 'latin1');
+  return files.filter((f, i) => lf(now(f)) !== lf(before[i]));
+}
+// A tree's own work under trainworld/: unedited copies, copies of master's file and the changelog (moved item by item at
+// landing) are not it.
 export function treeFiles(dir) {
   const drop = new Set(copiedUnedited(dir));
-  return changedFiles(dir).filter((f) => f.startsWith('trainworld/') && !drop.has(f) && f !== CHANGELOG);
+  return unlike(dir, changedFiles(dir).filter((f) => f.startsWith('trainworld/') && !drop.has(f) && f !== CHANGELOG), 'master');
 }
 // The main tree's uncommitted and untracked files under trainworld/ (each file of an untracked folder, both names of a rename).
 export function mainDirty(root = twMaps()) {
@@ -70,7 +75,8 @@ export const normPath = (p) => { const s = p.trim().replace(/\\/g, '/').replace(
 export function declEntry(entry) {
   const [raw, ...rest] = String(entry).split('#');
   const fns = rest.map((s) => s.trim()).filter(Boolean);
-  return { file: normPath(raw), fns: fns.length && !fns.includes('*') ? [...new Set(fns)] : null };
+  const file = normPath(raw);
+  return { file, fns: fns.includes('*') ? null : fns.length || isKeyed(file) ? [...new Set(fns)] : null };
 }
 const isDirOnDisk = (p) => { try { return fs.statSync(p).isDirectory(); } catch { return false; } };
 export function declProblems(declared, root = twMaps()) {
@@ -94,10 +100,15 @@ export function declProblems(declared, root = twMaps()) {
 }
 // Docs and markdown files never count as overlap between trees (T-6049; landings still check mainBlockers).
 export const isDoc = (f) => { const p = declEntry(f).file.toLowerCase(); return p.endsWith('.md') || p.startsWith('trainworld/docs/') || p.startsWith('trainworld/wiki/'); };
+// Docs, and the changelog (landing moves it item by item), never make two owners clash.
+const neverClashes = (f) => isDoc(f) || declEntry(f).file === CHANGELOG;
 
 const RS_MOD = '(?:pub(?:\\([^)]*\\))?\\s+)?(?:(?:async|const|unsafe|extern(?:\\s+"[^"]*")?)\\s+)*';
 const RS_ITEM = new RegExp(`^( {0,4})${RS_MOD}(?:fn|struct|enum|union|trait|mod|macro_rules!)\\s+([A-Za-z_]\\w*)`);
-const RS_BLOCK = /^(?:pub(?:\([^)]*\))?\s+)?(?:unsafe\s+)?(?:impl|trait|mod)\b/;
+const RS_VALUE = /^( {0,4})(?:pub(?:\([^)]*\))?\s+)?(?:static\s+(?:mut\s+)?|const\s+)([A-Za-z_]\w*)\s*:/;
+// Parts with no name of their own: the import lines, and whatever stands above the file's first item.
+const UNNAMED = ['use', 'top'];
+const RS_BLOCK =/^(?:pub(?:\([^)]*\))?\s+)?(?:unsafe\s+)?(?:impl|trait|mod)\b/;
 const RS_COL0_FN = new RegExp(`^${RS_MOD}fn\\s+[A-Za-z_]\\w*`);
 const RS_USE = /^(?:(?:pub(?:\([^)]*\))?\s+)?use\b|(?:pub(?:\([^)]*\))?\s+)?mod\s+[A-Za-z_]\w*\s*;)/;
 const JS_ITEM = /^(?:export\s+)?(?:default\s+)?(?:async\s+)?(?:function\*?|class|const|let|var|interface|type|enum)\s+([A-Za-z_$][\w$]*)/;
@@ -115,6 +126,8 @@ const isAttrOrComment = (line) => {
 
 export function itemName(line, file) {
   if (isRs(file)) {
+    const value = RS_VALUE.exec(line);
+    if (value) return value[2];
     const m = RS_ITEM.exec(line);
     return m && !stripComment(line).endsWith(';') ? m[2] : null;
   }
@@ -148,15 +161,24 @@ export function fileItems(text, file) {
   return out;
 }
 
-// Named parts of `file` changed in `dir` against its merge base with master, or null for the whole file.
-export function partsOf(dir, file) {
-  if (!dir || !supportsParts(file)) return null;
+const commonBase = (dir, tip = 'master') => git(dir, 'merge-base', 'HEAD', tip).trim();
+const tipOf = (dir) => git(dir, 'rev-parse', 'HEAD').trim();
+
+export function partsOf(dir, file, base) {
+  if (!dir || !(supportsParts(file) || isKeyed(file))) return null;
   const full = path.join(dir, file);
   if (!fs.existsSync(full)) return null;
+  if (isKeyed(file)) {
+    try {
+      base ??= commonBase(dir);
+      const before = git(dir, 'ls-tree', base, '--', file) ? git(dir, 'show', `${base}:${file}`) : '{}';
+      const keys = changedKeys(before, fs.readFileSync(full, 'utf8'));
+      return keys.size ? keys : null;
+    } catch { return null; }
+  }
   let diff;
   try {
-    const base = git(dir, 'merge-base', 'master', 'HEAD').trim();
-    diff = git(dir, 'diff', '-U0', base, '--', file);
+    diff = git(dir, 'diff', '-U0', base ?? commonBase(dir), '--', file);
   } catch { return null; }
   if (!diff || /^(?:new file mode|deleted file mode|rename from|Binary files) /m.test(diff)) return null;
   const lines = fs.readFileSync(full, 'utf8').split(/\r?\n/);
@@ -201,15 +223,22 @@ export function partsOf(dir, file) {
     }
     if (above) parts.add(above);
     if (below) parts.add(below);
-    if (!above) {
-      const allMeta = otherAdded.every((a) => isAttrOrComment(a.text)) && otherDeleted.every(isAttrOrComment);
-      if (!below || !allMeta) return null;
+    const onlyMeta = otherAdded.every((a) => isAttrOrComment(a.text)) && otherDeleted.every(isAttrOrComment);
+    if (!above && !(below && onlyMeta)) {
+      if (!items.some(Boolean)) return null;   // no parts to stand apart from
+      parts.add('top');
     }
   }
   return parts.size ? parts : null;
 }
 
 const unionParts = (a, b) => (a === null || b === null ? null : new Set([...a, ...b]));
+// What two holders of one file both hold: [] for nothing, null when a whole file is involved. An empty set (a message file
+// only named) holds nothing.
+function sharedParts(a, b) {
+  if (a?.size === 0 || b?.size === 0) return [];
+  return a === null || b === null ? null : [...a].filter((p) => b.has(p)).sort();
+}
 
 const masterText = (root, file) => { try { return git(root, 'show', `master:${file}`); } catch { return null; } };
 
@@ -224,25 +253,30 @@ function masterItems(root, file, cache) {
 
 function resolveDecl(fns, file, root, cache) {
   if (!fns) return { parts: null, unknown: [] };
+  if (isKeyed(file)) return { parts: new Set(fns), unknown: [] };   // a key may be new
   const known = masterItems(root, file, cache);
   if (!known) return { parts: null, unknown: [] };
-  const unknown = fns.filter((n) => n !== 'use' && !known.has(n));
+  const unknown = fns.filter((n) => !UNNAMED.includes(n) && !known.has(n));
   return unknown.length ? { parts: null, unknown } : { parts: new Set(fns), unknown: [] };
 }
 
 // Resolve against the same master snapshot used for function ownership, including files absent from the working tree.
-export function declarable(entries, root = twMaps()) {
+function masterListing(root) {
   const tracked = new Set(), folders = new Set();
   for (const row of git(root, 'ls-tree', '-rtz', 'master', '--', 'trainworld').split('\0')) {
     if (!row) continue;
     const [metadata, file] = row.split('\t');
     (metadata.includes(' tree ') ? folders : tracked).add(file);
   }
+  return { tracked, folders };
+}
+
+export function declarable(entries, root = twMaps(), { tracked, folders } = masterListing(root)) {
   const byFile = new Map();
-  const refused = [], bare = [], added = [], left = [], tests = [], files = [];
+  const refused = [], bare = [], added = [], left = [], tests = [], files = [], docs = [];
   for (const entry of entries) {
     let { file, fns } = declEntry(entry);
-    if (isDoc(file) || file === CHANGELOG) continue;
+    if (neverClashes(file)) { docs.push(file); continue; }
     const short = file.slice('trainworld/'.length);
     if (!short.includes('/') && !tracked.has(file) && !folders.has(file)) {
       bare.push(entry);
@@ -274,12 +308,16 @@ export function declarable(entries, root = twMaps()) {
   for (const [file, parts] of byFile) {
     if (isTest(file)) tests.push(file);
     if (!tracked.has(file)) added.push(file);
+    if (isKeyed(file)) {
+      files.push(parts === undefined ? file : [file, ...(parts ?? ['*'])].join('#'));
+      continue;
+    }
     if (tracked.has(file) && parts) {
       const fns = [...parts];
       const text = masterText(root, file);
       if (text === null) throw new Error('Cannot read master:' + file);
       const words = new Set(text.match(/[\w$]+/g));
-      const known = fns.filter((n) => n === 'use' || words.has(n));
+      const known = fns.filter((n) => UNNAMED.includes(n) || words.has(n));
       if (known.length) {
         for (const n of fns) if (!known.includes(n)) left.push(file + '#' + n);
         files.push([file, ...known].join('#'));
@@ -288,14 +326,16 @@ export function declarable(entries, root = twMaps()) {
     }
     files.push(supportsParts(file) ? file + '#*' : file);
   }
+  // Docs never clash, so they are dropped beside other files; alone they stay, or the tree reads as declaring nothing.
+  if (!byFile.size && !refused.length) files.push(...new Set(docs));
   return { files, left, refused, added, tests };
 }
 
-function ownerPartsFor(o, file, root, cache) {
+function ownerPartsFor(o, file, root, cache, base) {
   if (o.name === MAIN) return null;
   let held = false;
   let parts = new Set();
-  for (const raw of o.declared ?? []) {
+  for (const raw of o.holds ?? o.declared ?? []) {
     const d = declEntry(raw);
     if (isDoc(d.file) || d.file !== file) continue;
     held = true;
@@ -304,7 +344,7 @@ function ownerPartsFor(o, file, root, cache) {
   }
   if (o.changed.includes(file)) {
     held = true;
-    parts = unionParts(parts, partsOf(o.dir, file));
+    parts = unionParts(parts, partsOf(o.dir, file, base));
   }
   return held ? parts : undefined;
 }
@@ -325,117 +365,159 @@ export function unplanned(o) {
     if (isDoc(file) || isTest(file)) continue;
     const declared = declByFile.has(file);
     const decl = declByFile.get(file);
-    if (declared && decl === null) continue;
-    const parts = partsOf(o.dir, file);
+    if (declared && (decl === null || isKeyed(file))) continue;   // a named message file is planned, whatever its keys
+    const parts = isKeyed(file) ? null : partsOf(o.dir, file);
     if (!parts) { out.push({ file }); continue; }
-    const fns = [...parts].filter((p) => p !== 'use' && !(declared && decl.has(p))).sort();
+    const fns = [...parts].filter((p) => !UNNAMED.includes(p) && !(declared && decl.has(p))).sort();
     if (fns.length) out.push({ file, fns });
     else if (!declared) out.push({ file });
   }
   return out;
 }
 
+// A report's line without its markdown, lower case (tasks.py bare).
+const bare = (line) => line.replace(/[*`]/g, '').replace(/^[#\->\s]+/, '').trim().toLowerCase();
+const saysWritten = (text) => {
+  const lines = String(text ?? '').split('\n').map(bare).filter(Boolean);
+  return !!lines.length && (lines[0].startsWith('code written') || lines.includes('fate: done'));
+};
+// The board rows whose agent has reported its code written (or done) since the row was started.
+function writtenRows(root, rows) {
+  const found = new Set();
+  const since = rows.map((a) => Date.parse(a.started)).filter((t) => !Number.isNaN(t));
+  if (!since.length) return found;
+  const box = path.join(root, 'trainworld', 'notes', 'agent-reports');
+  for (const dir of [box, path.join(box, 'read')]) {
+    for (const f of fs.existsSync(dir) ? fs.readdirSync(dir) : []) {
+      if (!/^r-.*\.json$/.test(f)) continue;
+      try {
+        const file = path.join(dir, f);
+        if (fs.statSync(file).mtimeMs < Math.min(...since)) continue;   // the read/ folder only grows
+        const rec = JSON.parse(fs.readFileSync(file, 'utf8'));
+        const hit = rows.filter((a) => a.name === rec.name && Date.parse(rec.at) >= Date.parse(a.started));
+        if (hit.length && saysWritten(rec.text)) for (const a of hit) found.add(a);
+      } catch { /* a report being moved to read/ */ }
+    }
+  }
+  return found;
+}
+
+// Each tree's declaration, and what of it still holds: nothing of an agent's once its code is written.
 function boardTrees(root) {
   try {
     const b = JSON.parse(fs.readFileSync(path.join(root, 'trainworld', 'notes', 'board-live.json'), 'utf8'));
+    const rows = (b.agents ?? []).filter((a) => a.tree);
+    const written = writtenRows(root, rows.filter((a) => a.files?.length));
     const byTree = new Map();
-    for (const a of b.agents ?? []) {
-      const t = path.basename(String(a.tree ?? '').replace(/[/\\]+$/, ''));
-      if (t) byTree.set(t, [...(byTree.get(t) ?? []), ...(a.files ?? []).filter((s) => String(s).trim()).map(normPath)]);
+    for (const a of rows) {
+      const t = path.basename(String(a.tree).replace(/[/\\]+$/, ''));
+      const files = (a.files ?? []).filter((s) => String(s).trim()).map(normPath);
+      const was = byTree.get(t) ?? { declared: [], holds: [] };
+      byTree.set(t, { declared: [...was.declared, ...files], holds: [...was.holds, ...(written.has(a) ? [] : files)] });
     }
     return byTree;
   } catch { return new Map(); }
 }
 
-// [{ name, dir, changed, declared }] for each open tree and the main tree.
+// [{ name, dir, changed, declared, holds }] for each open tree and the main tree.
 export function owners(root = twMaps()) {
-  const out = [{ name: MAIN, changed: mainDirty(root), declared: [] }];
+  const out = [{ name: MAIN, changed: mainDirty(root), declared: [], holds: [] }];
   const dirTrees = path.join(root, '.tw-trees');
-  for (const [name, declared] of boardTrees(root)) {
+  for (const [name, decl] of boardTrees(root)) {
     const dir = path.join(dirTrees, name);
     // a tree still being checked out reads as deleting most of master
     const made = fs.existsSync(path.join(dir, '.git')) && fs.existsSync(copiedFile(dir));
-    out.push({ name, dir, changed: made ? treeFiles(dir) : [], declared });
+    out.push({ name, dir, changed: made ? treeFiles(dir) : [], ...decl });
   }
   return out;
 }
 
-// Files two or more owners changed with overlapping parts: [{ file, owners, fns? }] (fns omitted on whole-file clashes).
+// A third tree can share different history with each side, so a file's owners cannot be grouped before comparison.
 export function clashes(list, root = twMaps()) {
-  const by = new Map();
-  for (const o of list) for (const f of new Set(o.changed)) if (!isDoc(f)) by.set(f, [...(by.get(f) ?? []), o]);
-  const cache = new Map();
   const out = [];
-  for (const [file, holders] of by) {
-    if (holders.length < 2) continue;
-    const hp = holders.map((o) => ({ name: o.name, parts: ownerPartsFor(o, file, root, cache) }));
-    const hitOwners = new Set();
-    const shared = new Set();
-    let whole = false;
-    for (let i = 0; i < hp.length; i++) {
-      for (let j = i + 1; j < hp.length; j++) {
-        const a = hp[i], b = hp[j];
-        if (a.parts === null || b.parts === null) {
-          whole = true; hitOwners.add(a.name); hitOwners.add(b.name);
-        } else {
-          const both = [...a.parts].filter((p) => b.parts.has(p));
-          if (both.length) {
-            hitOwners.add(a.name); hitOwners.add(b.name);
-            for (const p of both) shared.add(p);
-          }
-        }
+  for (const [i, a] of list.entries()) {
+    const files = new Set(a.changed.filter((f) => !neverClashes(f)));
+    for (const b of list.slice(i + 1)) {
+      let common = b.changed.filter((f) => files.has(f));
+      if (!common.length) continue;
+      const owners = [a.name, b.name];
+      if (owners.includes(MAIN)) {
+        for (const file of common) out.push({ file, owners });
+        continue;
+      }
+      const base = commonBase(a.dir, tipOf(b.dir));
+      common = unlike(b.dir, unlike(a.dir, common, base), base);
+      for (const file of common) {
+        const both = sharedParts(partsOf(a.dir, file, base), partsOf(b.dir, file, base));
+        if (both && !both.length) continue;
+        out.push(both ? { file, owners, fns: both } : { file, owners });
       }
     }
-    if (!hitOwners.size) continue;
-    const names = holders.map((o) => o.name).filter((n) => hitOwners.has(n));
-    out.push(whole ? { file, owners: names } : { file, owners: names, fns: [...shared].sort() });
   }
   return out.sort((a, b) => a.file.localeCompare(b.file));
 }
 export const clashLine = (c) => `${c.file.replace(/^trainworld\//, '')}${c.fns?.length ? ` (${c.fns.join(', ')})` : ''} changed by ${c.owners.join(' and ')}`;
 
-// Why a tree named `name` declaring `declared` may not start, one line each; [] lets it start.
-export function launchRefusals(name, declared, list, hotspots = HOTSPOTS, root = twMaps()) {
+// Why a tree named `name` declaring `declared` may not start, [] lets it start: { line } each, and where another owner
+// holds the files { owner, what } too.
+export function launchBlocks(name, declared, list, root = twMaps()) {
   const problems = declProblems(declared, root);
-  if (problems.length) return problems;
+  if (problems.length) return problems.map((line) => ({ line }));
   const mineByFile = new Map();
   for (const raw of declared) {
     const d = declEntry(raw);
-    if (isDoc(d.file)) continue;
+    if (neverClashes(d.file)) continue;
     const prev = mineByFile.get(d.file);
     mineByFile.set(d.file, prev === undefined ? (d.fns ? new Set(d.fns) : null) : unionParts(prev, d.fns ? new Set(d.fns) : null));
   }
   const cache = new Map();
   const out = [];
   const unknownLines = new Set();
-  for (const o of list) {
+  const dir = path.join(root, '.tw-trees', name);
+  const tip = fs.existsSync(path.join(dir, '.git')) ? tipOf(dir) : 'master';
+  for (let o of list) {
     if (o.name === name) continue;
-    const heldFiles = [...new Set([...o.changed, ...(o.declared ?? []).map((d) => declEntry(d).file)])].filter((f) => !isDoc(f));
+    const candidates = o.changed.filter((f) => mineByFile.has(f));
+    const base = o.name !== MAIN && candidates.length ? commonBase(o.dir, tip) : null;
+    if (base) o = { ...o, changed: unlike(o.dir, candidates, base) };
+    const held = o.holds ?? o.declared ?? [];
+    const heldFiles = [...new Set([...o.changed, ...held.map((d) => declEntry(d).file)])].filter((f) => !neverClashes(f));
     const hits = [];
     for (const f of heldFiles) {
       if (!mineByFile.has(f)) continue;
       const myFns = mineByFile.get(f);
       if (o.name === MAIN) { hits.push({ file: f, fns: null }); continue; }
-      const op = ownerPartsFor(o, f, root, cache);
+      const op = ownerPartsFor(o, f, root, cache, base);
       const mine = resolveDecl(myFns ? [...myFns] : null, f, root, cache);
       for (const u of mine.unknown) unknownLines.add(`${f.replace(/^trainworld\//, '')}#${u}: no such function in master's file, so the whole file counts`);
-      if (op === null || mine.parts === null) { hits.push({ file: f, fns: null }); continue; }
-      const shared = [...mine.parts].filter((p) => op.has(p)).sort();
-      if (shared.length) hits.push({ file: f, fns: shared });
+      const shared = sharedParts(mine.parts, op);
+      if (!shared || shared.length) hits.push({ file: f, fns: shared });
     }
     if (hits.length) {
       const fmt = (h) => `${h.file.replace(/^trainworld\//, '')}${h.fns ? ` (${h.fns.join(', ')})` : ''}`;
       const what = hits.slice(0, 6).map(fmt).join(', ') + (hits.length > 6 ? ` and ${hits.length - 6} more` : '');
       const fnOnly = hits.every((h) => h.fns);
-      out.push(o.name === MAIN ? `the main tree has ${what} uncommitted: commit it first, so the tree starts with it`
-        : fnOnly ? `${o.name} already holds ${what}: wait for it to land, or declare other functions`
-          : `${o.name} already holds ${what} (changed or declared): wait for it to land, or declare other files`);
+      const line = o.name === MAIN ? `the main tree has ${what} uncommitted: commit it first, so the tree starts with it`
+        : fnOnly ? `${o.name} already holds ${what}: wait for it to land, or declare other ${hits.every((h) => isKeyed(h.file)) ? 'keys' : 'functions'}`
+          : `${o.name} already holds ${what} (changed or declared): wait for it to land, or declare other files`;
+      out.push({ owner: o.name, what, line });
     }
-    const hot = declared.length ? [] : hotspots.filter((h) => heldFiles.includes(h));
-    if (hot.length) out.push(`${o.name} holds the shared file(s) ${hot.map((f) => f.replace(/^trainworld\//, '')).join(', ')}: declare this tree's files with --files (they must not include them), or wait for it to land`);
   }
-  out.push(...unknownLines);
-  return out;
+  return [...out, ...[...unknownLines].map((line) => ({ line }))];
+}
+export const launchRefusals = (...args) => launchBlocks(...args).map((b) => b.line);
+
+// Each plan's Production-file entries resolved and checked as a launch would, the owners read once for all of them.
+function startable(items, root) {
+  const list = owners(root), listing = masterListing(root);
+  const earlier = [];
+  return items.map(({ tree, entries }) => {
+    const { files, refused } = declarable(entries, root, listing);
+    // meets: the earlier items whose files would refuse this one once they have started.
+    const meets = earlier.filter((o) => launchBlocks(tree, files, [o], root).some((b) => b.owner)).map((o) => o.name);
+    earlier.push({ name: tree, dir: path.join(root, '.tw-trees', tree), changed: [], declared: files, holds: files });
+    return { files, refused, blocks: launchBlocks(tree, files, list, root), meets };
+  });
 }
 
 // The landing's files the main tree has uncommitted or untracked copies of: git refuses the fast-forward over them.
@@ -456,9 +538,13 @@ function main() {
   const [cmd, name] = args.filter((a) => a !== '--json');
   if (cmd === 'launch') {
     if (!name) { console.error('overlap.mjs launch <tree> [--files a,b#f] [--maps <dir>]'); process.exit(2); }
-    const why = launchRefusals(name, (files ?? '').split(',').filter((s) => s.trim()), owners(root), HOTSPOTS, root);
+    const why = launchRefusals(name, (files ?? '').split(',').filter((s) => s.trim()), owners(root), root);
     for (const w of why) console.log(`launch refused: ${w}`);
     process.exit(why.length ? 1 : 0);
+  }
+  if (cmd === 'startable') {
+    console.log(JSON.stringify(startable(JSON.parse(fs.readFileSync(0, 'utf8')), root)));
+    return;
   }
   if (cmd === 'declare') {
     console.log(JSON.stringify(declarable((files ?? '').split(',').filter((s) => s.trim()), root)));

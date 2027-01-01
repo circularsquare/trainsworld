@@ -7,7 +7,7 @@ import { distance, unitMetres } from "../game/format";
 import { legsRevision } from "./cellLegs";
 import { clickWaiting } from "./toolWait";
 import { metresBetween } from "../game/frame";
-import { buildLevel, besideOn, singleTrack, stationKind, tool, trackType } from "../game/ui";
+import { besideOn, singleTrack, stationKind, tool, trackType } from "../game/ui";
 import { clickWorld } from "./clickMap";
 import { endNode } from "./trackDraw";
 import { pinned, reachOn } from "./trackReach";
@@ -25,7 +25,7 @@ import { screenRatio } from "./graphicsInfo";
 import { boxVisibility } from "./strokeLod";
 import { localCamera, viewPlanes } from "./gl";
 import { arcOnScreen, drawTangent, endHeading } from "./curveCircle";
-import { keepKids, placeAt, shiftPlaced } from "./screenPlace";
+import { keepKids, placeAt, placeDirectionTag, shiftPlaced } from "./screenPlace";
 import { curveLabels, legCurveLabels, placeCurveLabels, placementTag, rampLabels, slowestFirst, wayArrow } from "./trackTagRows";
 import { STATION_KINDS } from "../game/modes";
 import { drawingSpec } from "../game/trackKinds";
@@ -34,6 +34,7 @@ import { NEAR_BAR_LO, NEAR_BAR_HI, BESIDE_PX, type Snap, tooFarText, withName } 
 import { tripsNear, lastPlacedName, el, svgMark, stationGhost, stationRings, checkGhost, brtRoads, brtSpot, boxGhost, BRT_STATION_PLATFORM, pickWords, roadCheck, boxSpot } from "./stationTool";
 import { hidePortGhost, portMarks } from "./stationPort";
 import { freeGhost, freeHint, freeStarted } from "./stationFree";
+import { ST_TRAM } from "./stationGeometry";
 import type { Tools } from "./tools";
 
 export function curveCircle(tk: Tools, pv: PreviewAnswer | null) {
@@ -57,7 +58,7 @@ export function curveTangent(tk: Tools, pv: PreviewAnswer | null) {
     return;
   }
   tk.tangent ??= svgMark(tk, ["line"], true);
-  drawTangent(tk.tangent, h, pv!.ok, (x, y) => tk.screen(x, y));
+  return drawTangent(tk.tangent, h, pv!.ok, (x, y) => tk.screen(x, y));
 }
 
 const bandBoxes = new WeakMap<Float32Array, Float64Array>();
@@ -122,7 +123,7 @@ function stationKey(tk: Tools, real: string | null) {
   if (tk.overlay.cam?.globe !== null || freeStarted()) return null;
   const s = tk.overlay.renderer.stationStyle;
   return [
-    tk.hover, tk.verdict(), tk.ghostSpent, real, clickWaiting(tk),
+    tk.hover, tk.verdict(), real, clickWaiting(tk),
     clickWorld(), tk.pickNet, legsRevision(), tk.lastPlaced, unitMetres(), stationKind.peek(),
     tk.map.getZoom(), tk.map.getBearing(),
     s.ringPx, s.linePx, s.halfPitchPx, s.trackHalfPx, s.doubleOuterPx,
@@ -193,7 +194,8 @@ export function placeMarks(tk: Tools) {
         }
       }
       const from = k;
-      k += placeCurveLabels(slowestFirst(legCurveLabels(pv.legs), rampLabels(pv.ramps), curveLabels(pv.verts)), (x, y) => tk.screen(x, y), tk.overlay.cssW, tk.overlay.cssH, (i) => el(tk, from + i, "pi-label"));
+      const top = drawingSpec(trackType.peek(), tk.street.active).vCapKmh;
+      k += placeCurveLabels(slowestFirst(legCurveLabels(pv.legs, top), rampLabels(pv.ramps), curveLabels(pv.verts, top)), (x, y) => tk.screen(x, y), tk.overlay.cssW, tk.overlay.cssH, (i) => el(tk, from + i, "pi-label"));
     }
   }
   // T-5255 / T-6189: hovering adjacent tracks of a wider piece (end or mid-way) shows one yellow dot per chosen track
@@ -224,11 +226,11 @@ export function placeMarks(tk: Tools) {
   }
   for (let i = k; i < tk.marks.length; i++) tk.marks[i].style.display = "none";
   curveCircle(tk, start ? tk.shownPreview : null);
-  curveTangent(tk, start ? tk.shownPreview : null);
+  const tangent = curveTangent(tk, start ? tk.shownPreview : null);
 
   // the platform ghost shows only while the station tool snaps (below)
   if (tk.ghost) tk.ghost.style.display = "none";
-  if (tk.rings) tk.rings.style.display = "none";
+  if (tk.rings && !(t === "line" && tk.busStops?.placingStop)) stationRings(tk, null);
   const draw = tk.drawTool(t);
   if (draw) {
     tk.ring.style.display = "none";
@@ -273,12 +275,12 @@ export function placeMarks(tk: Tools) {
     tk.ring.style.display = "none";
     tk.shown = null;
     const p = tk.pointer;
-    if (!p || !tk.hover || tk.ghostSpent) return void (tk.tag.style.display = "none");
+    if (!p || !tk.hover) return void (tk.tag.style.display = "none");
     const b = brtSpot(tk, p.lng, p.lat, brtRoads()), here: Snap = { kind: "free", lx: 0, ly: 0 };
     if (b) {
       // T-4989: refused where the sim would refuse the click's edit
       const c = roadCheck(tk, { kind: "brt", x: b.x, y: b.y, heading: b.heading });
-      boxGhost(tk, b.lx, b.ly, b.ways, b.perM, c.ok === false, BRT_STATION_PLATFORM, 0, true);
+      boxGhost(tk, b.lx, b.ly, b.ways, b.perM, c.ok === false, BRT_STATION_PLATFORM, 0, ST_TRAM);
       stationRings(tk, { ...here, lx: b.lx, ly: b.ly });
       const lines = helpLines(tk, { ...here, lx: b.lx, ly: b.ly }, null);
       if (c.ok === false) showTag(tk, c.why, true, p.px, p.py);
@@ -293,7 +295,7 @@ export function placeMarks(tk: Tools) {
     // T-3999 (T-794, T-907): after the first click on open ground, the station and its own piece toward the pointer
     tk.ring.style.display = "none";
     tk.shown = null;
-    const g = freeGhost(tk, (lx, ly, ways, perM, bad, plat, tram, span) => boxGhost(tk, lx, ly, ways, perM, bad, plat, 0, tram, span));
+    const g = freeGhost(tk, (lx, ly, ways, perM, bad, plat, look, span) => boxGhost(tk, lx, ly, ways, perM, bad, plat, 0, look, span));
     const p = tk.pointer;
     if (!g || !p) return void (tk.tag.style.display = "none");
     stationRings(tk, g.mid);
@@ -304,7 +306,7 @@ export function placeMarks(tk: Tools) {
     return;
   }
   if (t === "station") checkGhost(tk);
-  const h = t === "station" ? (tk.ghostSpent ? null : tk.stationSpot()) : tk.hover;
+  const h = t === "station" ? tk.stationSpot() : tk.hover;
   const v = t === "station" ? tk.verdict() : null;
   if (t === "station") tk.shown = h && h.kind !== "free" ? v : null;
   if (t === "station" && h?.kind === "free") {
@@ -320,24 +322,25 @@ export function placeMarks(tk: Tools) {
   // T-1721: the track tool's point: red branching off a piece, yellow joining at a node, blue beside track
   const hb = t === "track" && h?.kind === "free" ? tk.hoverBeside : null;
   tk.ring.className = "snap-ring" + (t !== "track" ? "" : hb ? " beside" : h?.kind === "edge" ? " branch" : h?.kind === "node" ? " join" : ""); // i18n-ignore: diagnostics, not shown to players
-  if ((t === "track" || t === "station") && h && h.kind !== "free" && !(t === "track" && endPick)) {
+  if (t === "station" && h && h.kind !== "free") {
     // (a station shows its box, or nothing before its track's first answer, never the snap ring; T-6067: a station
     // refused for room has the red dot on what it runs into)
-    const mark = t === "station" && v?.ok === false ? v.mark : undefined;
-    tk.ring.style.display = t === "station" ? "none" : "";
-    if (t === "station") {
-      stationRings(tk, boxSpot(h, v) ?? h);
-      stationGhost(tk, h);
-      if (mark) {
-        tk.ring.className = "snap-ring branch"; // i18n-ignore: class names
-        tk.ring.style.display = "";
-        put(tk.ring, ...mark);
-      }
-    } else put(tk.ring, h.lx, h.ly, ...(h.kind === "node" && h.dot ? h.dot : [0, 0]));
+    const mark = v?.ok === false ? v.mark : undefined;
+    tk.ring.style.display = "none";
+    stationRings(tk, boxSpot(h, v) ?? h);
+    stationGhost(tk, h);
+    if (mark) {
+      tk.ring.className = "snap-ring branch"; // i18n-ignore: class names
+      tk.ring.style.display = "";
+      put(tk.ring, ...mark);
+    }
+  } else if (t === "track" && h && !endPick && (h.kind !== "free" || h.level !== undefined)) {
+    tk.ring.style.display = "";
+    put(tk.ring, h.lx, h.ly, ...(h.kind === "node" && h.dot ? h.dot : [0, 0]));
   } else if (hb) {
     tk.ring.style.display = "";
     put(tk.ring, hb.lx, hb.ly);
-  } else if (t === "track" && tk.real.ringAt) {
+  } else if (t === "track" && h && tk.real.ringAt) {
     tk.ring.style.display = "";
     put(tk.ring, ...toLocal(...tk.real.ringAt));
   } else if (t === "track" && !tk.start && h?.kind === "free" && tk.street.ringAt) {
@@ -346,17 +349,18 @@ export function placeMarks(tk: Tools) {
   } else tk.ring.style.display = "none";
   const pv = tk.shownPreview, rt = t === "track" && tk.start && h ? tk.real.tag() ?? tk.street.tag() : null;
   const at = h ? tk.screen(h.lx, h.ly) : null;
+  const refusal = !rt && t === "track" && tk.ghostStart && h && !tk.snapped && tk.tooFar(h, tk.ghostStart);
   if (rt) {
     // T-727d: a real route still being found (the spinner once it takes a while), or none
     const kids: (string | Node)[] = [];
     if (rt.spin) kids.push(Object.assign(document.createElement("i"), { className: "spin" }));
     if (rt.text) kids.push(rt.text);
-    if (kids.length) showTag(tk, kids, rt.bad, ...at!);
+    if (kids.length) showTag(tk, kids, rt.bad, ...at!, tangent);
     else tk.tag.style.display = "none";
-  } else if (t === "track" && tk.ghostStart && h && !tk.snapped && tk.tooFar(h, tk.ghostStart)) {
-    showTag(tk, tooFarText(), true, ...at!);
+  } else if (refusal) {
+    showTag(tk, tooFarText(refusal), true, ...at!, tangent);
   } else if (t === "track" && tk.ghostStart && h && (pv || tk.waiting())) {
-    const rows: HTMLDivElement[] = pv ? placementTag(pv, buildLevel.peek(), drawingSpec(trackType.peek(), tk.street.active)) : [document.createElement("div")];
+    const rows: HTMLDivElement[] = pv ? placementTag(pv, tk.freeLevel(h), drawingSpec(trackType.peek(), tk.street.active)) : [document.createElement("div")];
     if (activeSlotConflict) {
       const warn = document.createElement("div");
       warn.className = "bad";
@@ -365,23 +369,23 @@ export function placeMarks(tk: Tools) {
     }
     // T-1039: still working on the newest ghost or the click
     if (tk.waiting()) rows[0].prepend(Object.assign(document.createElement("i"), { className: "spin row-dot" }));
-    showTag(tk, rows, false, ...at!);
+    showTag(tk, rows, false, ...at!, tangent);
   } else if (t === "station" && h && h.kind !== "free") {
-    if (v?.ok === false) showTag(tk, ...withName(real, v.why), ...at!);
+    if (v?.ok === false) showTag(tk, ...withName(real, v.why), ...at!, tangent);
     else {
       const lines = helpLines(tk, h, real);
-      if (lines.length) showTag(tk, lines, false, ...at!);
+      if (lines.length) showTag(tk, lines, false, ...at!, tangent);
       else tk.tag.style.display = "none";
     }
     const key = stationKey(tk, real);
     if (key) tk.stationKept = { key, lx: h.lx, ly: h.ly, x: at![0], y: at![1] };
   } else if (t === "track" && !tk.start && h?.kind === "node" && h.connect) {
-    showTag(tk, tr("tools.connectTrack"), false, ...at!);
+    showTag(tk, tr("tools.connectTrack"), false, ...at!, tangent);
   } else tk.tag.style.display = "none";
 }
 
 /** The cursor tag with `content`, red when `bad`, by the screen point (x, y). */
-export function showTag(tk: Tools, content: string | (string | Node)[], bad: boolean, x: number, y: number) {
+export function showTag(tk: Tools, content: string | (string | Node)[], bad: boolean, x: number, y: number, tangent?: ReturnType<typeof drawTangent>) {
   tk.tag.style.display = "";
   tk.tag.className = "tool-tag build-tag" + (bad ? " bad" : "");
   const nodes = (typeof content === "string" ? [content] : content).map(
@@ -393,7 +397,7 @@ export function showTag(tk: Tools, content: string | (string | Node)[], bad: boo
     else nodes.unshift(spin);
   }
   keepKids(tk.tag, nodes);
-  placeAt(tk.tag, x, y, 14, 12);
+  placeDirectionTag(tk.tag, x, y, tangent);
 }
 
 /** The station tool's tag lines: `first` if any, how far from the station placed last (T-312),

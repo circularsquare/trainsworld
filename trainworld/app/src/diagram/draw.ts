@@ -3,18 +3,20 @@
 // station a white pill with an ink outline along an axis its lines cross, its stops where they cross it.
 // Paths are in layout units (y north), drawn through one canvas transform.
 
-import type { DiagramGraph } from "./graph";
+import type { DiagramGraph, DiagramLook } from "./graph";
 import type { DiagramLayout, Piece } from "./layout";
 import { atan2, DIRS8, hyp } from "./fmath";
 import type { DiagramBorders } from "./borders";
 import type { DiagramWater } from "./water";
 import type { ThinDrawn } from "./thin";
-import { HSR_WHITE_SHARE, TRAM_WIDTH, WIRE_OFF, WIRE_SHARE } from "../map/strokeWidth";
+import { toPath, type PaintContext } from "./svgContext";
+import { CABLE_WIDTH, DOT_APART, DOT_SHARE, HSR_WHITE_SHARE, RUBBER_LINE, TRAM_WIDTH, WIRE_OFF, WIRE_SHARE } from "../map/strokeWidth";
+import { TRACK_GREY } from "../game/palette";
 
 /** a stroke is this share of a pitch wide; the rest is the gap between neighbours */
 export const STROKE_SHARE = 5 / 6.4;
 /** a corner's radius is this many stroke widths, plus the bundle's half width and the offset */
-const RADIUS_W = 6;
+export const RADIUS_W = 6;
 /** at a station, so a line turning there passes near its place and under its pill (T-2244) */
 const RADIUS_STATION_W = 3;
 /** a pill's half width and its outline, in stroke widths */
@@ -24,9 +26,14 @@ export const SMALL_R = 0.5, SMALL_OUTLINE = 0.24;
 /** rail and high-speed lines' width, in layout strokes; above 1 neighbours in a bundle touch, since the layout keeps their
  * spacing (Anita 2026-11-10 kept it at 1) */
 const RAIL_W = 1.0;
+/** a cable car line's tower marks, after the map's (gradeMarks.ts): one every TOWER_GAP strokes along its ribbon, a bar
+ * TOWER_BAR line widths across and TOWER_BEAM thick under a white dot of radius TOWER_DOT in a grey rim TOWER_RIM wide,
+ * drawn from TOWER_MIN_PX a line wide. The bar stays inside the line's own place in a bundle. */
+const TOWER_GAP = 6, TOWER_BAR = 2.4, TOWER_BEAM = 0.47, TOWER_DOT = 0.35, TOWER_RIM = 0.24, TOWER_MIN_PX = 2.25;
 /** a tram's two wires (shares from strokeWidth.ts); none drawn where the tram is under TRAM_WIRE_MIN_PX wide */
 const TRAM_WIRE_MIN_PX = 5;
 const tramWire = (theme: DiagramTheme): string => theme.wire ?? theme.ink;
+const maglevMid = (theme: DiagramTheme): string => theme.maglevMid ?? "#c6c3bf";
 /** a one-way loop's chevrons (T-2991, the map's white ones), one every CHEVRON_GAP strokes along its ribbon, its
  * arms CHEVRON_ARM strokes long, drawn from CHEVRON_MIN_PX a stroke wide */
 const CHEVRON_GAP = 5, CHEVRON_ARM = 0.34, CHEVRON_LINE = 0.15, CHEVRON_MIN_PX = 4.5, CHEVRON_COLOUR = "#ffffff";
@@ -57,7 +64,7 @@ export interface Drawing {
   casing?: number;
   /** per line its path as commands (`toPath`), built in the layout worker and posted, the Path2D made
    * on the page when first painted */
-  lines: { colour: string; fast: boolean; tram?: boolean; oneWay?: boolean; bus?: boolean; ferry?: boolean; cmds: Float64Array; path?: Path2D }[];
+  lines: { colour: string; look?: DiagramLook; oneWay?: boolean; bus?: boolean; ferry?: boolean; cmds: Float64Array; path?: Path2D }[];
   /** per line, its index in the graph's lines */
   lineOf: number[];
   /** per line, its drawn ribbon sampled: x, y pairs (the names keep off them) */
@@ -249,6 +256,14 @@ export function besideShifts(g: DiagramGraph, lay: DiagramLayout): Float64Array 
   return out;
 }
 
+/** Straight rail can lean slightly off its axis. Use the midpoint so reversing a leg keeps its lane. */
+export function railLeg(x: number, y: number, xx: number, yy: number) {
+  const dir = ((Math.round(atan2(yy - y, xx - x) / (Math.PI / 4)) % 8) + 8) % 8;
+  const axis = dir % 4, [u, v] = DIRS8[axis];
+  const a = u * x + v * y, b = u * xx + v * yy;
+  return { dir, axis, c: (-v * (x + xx) + u * (y + yy)) / 2, lo: Math.min(a, b), hi: Math.max(a, b) };
+}
+
 /** Legs of two pieces still drawn along each other, nearer than their bundles' half widths together (the
  * layout's spacing failed there), over more than a pitch: the piece with fewer strokes moved aside until the
  * two bundles sit side by side, the way it already lies, else the way its stations lie in reality
@@ -263,9 +278,8 @@ function apart(g: DiagramGraph, lay: DiagramLayout, shift: Float64Array): void {
     for (let j = 2; j < v.length; j += 2) {
       const dx = v[j] - v[j - 2], dy = v[j + 1] - v[j - 1], l = hyp(dx, dy);
       if (l < pu) continue;
-      const p = ((Math.round(atan2(dy, dx) / (Math.PI / 4)) % 8) + 8) % 8, q = p % 4, [ux, uy] = DIRS8[q];
-      const ta = ux * v[j - 2] + uy * v[j - 1], tb = ux * v[j] + uy * v[j + 1];
-      legs.push({ k, q, sgn: p < 4 ? 1 : -1, c: (-uy * (v[j - 2] + v[j]) + ux * (v[j - 1] + v[j + 1])) / 2, t0: Math.min(ta, tb), t1: Math.max(ta, tb) });
+      const { dir, axis, c, lo, hi } = railLeg(v[j - 2], v[j - 1], v[j], v[j + 1]);
+      legs.push({ k, q: axis, sgn: dir < 4 ? 1 : -1, c, t0: lo, t1: hi });
     }
   });
   if (legs.length < 2) return;
@@ -496,7 +510,7 @@ export function drawing(g: DiagramGraph, lay: DiagramLayout): Drawing {
   const ribbons: Float64Array[] = [], lineOf: number[] = [], chainAt: Int32Array[] = [];
   ribs.forEach(({ r, cmds }, li) => {
     if (!cmds) return;
-    lines.push({ colour: Vs[li][0].colour, fast: !!Vs[li][0].fast, ...(Vs[li][0].tram ? { tram: true } : {}), ...(Vs[li][0].oneWay ? { oneWay: true } : {}), ...(Vs[li][0].bus ? { bus: true } : {}), ...(Vs[li][0].ferry ? { ferry: true } : {}), cmds });
+    lines.push({ colour: Vs[li][0].colour, ...(Vs[li][0].look ? { look: Vs[li][0].look } : {}), ...(Vs[li][0].oneWay ? { oneWay: true } : {}), ...(Vs[li][0].bus ? { bus: true } : {}), ...(Vs[li][0].ferry ? { ferry: true } : {}), cmds });
     ribbons.push(Float64Array.from(r.pts));
     lineOf.push(li);
     const V = Vs[li][1], at = new Int32Array(r.vi.length);
@@ -558,18 +572,6 @@ export function drawing(g: DiagramGraph, lay: DiagramLayout): Drawing {
   return { pitch, stroke: W, lines, lineOf, ribbons, chainAt, pills, pillOf, passages, passageOf, hooks, small: localStops(g), ...(dot ? { dot } : {}), box: [x0, y0, x1, y1] };
 }
 
-/** a line's (or the borders') commands as a Path2D: 0 move to x, y; 1 line to x, y; 2 a quadratic through cx, cy
- * to x, y */
-function toPath(c: Float64Array): Path2D {
-  const p = new Path2D();
-  for (let i = 0; i < c.length; ) {
-    const op = c[i];
-    if (op === 2) p.quadraticCurveTo(c[i + 1], c[i + 2], c[i + 3], c[i + 4]), (i += 5);
-    else (op ? p.lineTo(c[i + 1], c[i + 2]) : p.moveTo(c[i + 1], c[i + 2])), (i += 3);
-  }
-  return p;
-}
-
 /** whether any ribbon crosses the segment from (x0, y0) to (x1, y1) */
 function crossesAny(ribs: { r: Ribbon }[], x0: number, y0: number, x1: number, y1: number): boolean {
   if ((x1 - x0) * (x1 - x0) + (y1 - y0) * (y1 - y0) < 1e-18) return false;
@@ -592,6 +594,30 @@ function crossesAny(ribs: { r: Ribbon }[], x0: number, y0: number, x1: number, y
 /** a line's drawn ribbon, sampled: x, y pairs, and per point the index in V it belongs to */
 interface Ribbon { pts: number[]; vi: number[] }
 const CURVE_SAMPLES = 8;
+
+export function sampleBend(x0: number, y0: number, cx: number, cy: number, x2: number, y2: number, at: (x: number, y: number) => void) {
+  for (let k = 0; k <= CURVE_SAMPLES; k++) {
+    const u = k / CURVE_SAMPLES, a = (1 - u) * (1 - u), b = 2 * (1 - u) * u, c = u * u;
+    at(a * x0 + b * cx + c * x2, a * y0 + b * cy + c * y2);
+  }
+}
+
+/** Straight-through stations add ribbon samples without adding a path command. */
+export function* straightPieces(cmds: Float64Array, ribbon: Float64Array): Generator<[number, number]> {
+  let at = 0;
+  for (let k = 3; k < cmds.length;) {
+    if (cmds[k] === 2) {
+      at += CURVE_SAMPLES;
+      k += 5;
+    } else {
+      const start = at++;
+      k += 3;
+      while (2 * at < ribbon.length && (ribbon[2 * at] !== cmds[k - 2] || ribbon[2 * at + 1] !== cmds[k - 1])) at++;
+      if (2 * at >= ribbon.length) return;
+      yield [start, at];
+    }
+  }
+}
 
 /** a path through V with each corner rounded, its radius by offset so a bundle's bends are concentric;
  * `out` gets the same path sampled */
@@ -628,10 +654,7 @@ function filleted(V: V[], R0: number, out: Ribbon, RS = R0): Float64Array | null
     const x0 = P[i][0] - ax * t, y0 = P[i][1] - ay * t, x2 = P[i][0] + bx * t, y2 = P[i][1] + by * t;
     path.lineTo(x0, y0);
     path.quadraticCurveTo(P[i][0], P[i][1], x2, y2);
-    for (let k = 0; k <= CURVE_SAMPLES; k++) {
-      const u = k / CURVE_SAMPLES, a = (1 - u) * (1 - u), b = 2 * (1 - u) * u, c = u * u;
-      at(a * x0 + b * P[i][0] + c * x2, a * y0 + b * P[i][1] + c * y2, i);
-    }
+    sampleBend(x0, y0, P[i][0], P[i][1], x2, y2, (x, y) => at(x, y, i));
   }
   path.lineTo(P[P.length - 1][0], P[P.length - 1][1]);
   at(P[P.length - 1][0], P[P.length - 1][1], P.length - 1);
@@ -667,6 +690,8 @@ export interface DiagramTheme {
   water?: string;
   /** a tram's wires, the map's `tramWire` (T-3006) */
   wire?: string;
+  /** a maglev line's middle, the map's `maglevMid` (T-8180) */
+  maglevMid?: string;
 }
 /** the water is drawn this share of the way from the background to the map's water, so a river or coast drawn a little
  * wrong shows less (T-2516) */
@@ -699,7 +724,7 @@ const THIN_ALPHA = 0.25;
 export const FADE_ALPHA = 0.35;
 
 /** the drawing on `ctx` at `scale` px per layout unit, (cx, cy) in the canvas's middle */
-export function paint(ctx: CanvasRenderingContext2D, d: Drawing, w: number, h: number, cx: number, cy: number, scale: number, theme: DiagramTheme, focus?: DiagramFocus, under?: (ctx: CanvasRenderingContext2D) => void): void {
+export function paint(ctx: PaintContext, d: Drawing, w: number, h: number, cx: number, cy: number, scale: number, theme: DiagramTheme, focus?: DiagramFocus, under?: (ctx: PaintContext) => void): void {
   ctx.setTransform(1, 0, 0, 1, 0, 0);
   ctx.globalAlpha = 1;
   ctx.fillStyle = theme.bg;
@@ -710,6 +735,7 @@ export function paint(ctx: CanvasRenderingContext2D, d: Drawing, w: number, h: n
   // the water under everything (T-2169): the sea filled, the rivers as bands, at least a device px wide
   const wa = d.water;
   if (wa && theme.water) {
+    ctx.group?.("water");
     ctx.fillStyle = ctx.strokeStyle = theme.water;
     if (wa.sea?.length) ctx.fill((wa.seaPath ??= toPath(wa.sea)), "evenodd");
     // square-cut where a band's width steps, round at its ends (T-2528)
@@ -729,6 +755,7 @@ export function paint(ctx: CanvasRenderingContext2D, d: Drawing, w: number, h: n
   // the zones' borders under everything else; the lines' casings cut them
   const bd = d.borders;
   if (bd && theme.border && bd.cmds.length) {
+    ctx.group?.("borders");
     ctx.strokeStyle = theme.border;
     const px = BORDER_W * d.pitch * scale;
     ctx.lineWidth = px < 1 ? 1 / scale : BORDER_W * d.pitch;
@@ -743,7 +770,9 @@ export function paint(ctx: CanvasRenderingContext2D, d: Drawing, w: number, h: n
   // casings first, so neighbours sit a gap apart and bundles read as one ribbon
   const full = (i: number) => !focus?.lines || focus.lines.has(i);
   // T-3360: a bus or ferry line of a network with no rail near it is drawn as the thin lines are, its casing as much thinner
-  const lineW = (l: Drawing["lines"][number]) => (l.tram ? RAIL_W * TRAM_WIDTH : l.bus || l.ferry ? THIN.w : RAIL_W);
+  const lineW = (l: Drawing["lines"][number]) => (l.look === "tram" ? RAIL_W * TRAM_WIDTH : l.look === "cable" ? RAIL_W * CABLE_WIDTH : l.bus || l.ferry ? THIN.w : RAIL_W);
+  /** the kinds with a stripe down the middle: its colour and its share of the line's width */
+  const stripes: Partial<Record<DiagramLook, [string, number]>> = { hsr: [theme.bg, HSR_WHITE_SHARE], maglev: [maglevMid(theme), HSR_WHITE_SHARE], rubber: ["#000000", RUBBER_LINE] };
   const casingW = (l: Drawing["lines"][number]) => (d.casing ?? d.pitch) - (l.bus || l.ferry ? d.stroke * (1 - THIN.w) : 0);
   const ribbon = (i: number, casing: boolean) => {
     const l = d.lines[i];
@@ -759,7 +788,7 @@ export function paint(ctx: CanvasRenderingContext2D, d: Drawing, w: number, h: n
     if (l.ferry) (ctx.lineCap = "round"), ctx.setLineDash([]);
     ctx.globalAlpha = 1;
     // a tram: its two wires, a band of the wire colour either side of the middle, its line's colour between and over them
-    if (l.tram && sw * scale >= TRAM_WIRE_MIN_PX) {
+    if (l.look === "tram" && sw * scale >= TRAM_WIRE_MIN_PX) {
       const hw = Math.max(WIRE_SHARE * sw, 0.7 / scale) / 2, off = WIRE_OFF * sw;
       if (off > hw) {
         ctx.strokeStyle = tramWire(theme);
@@ -771,35 +800,70 @@ export function paint(ctx: CanvasRenderingContext2D, d: Drawing, w: number, h: n
       }
     }
     if (l.oneWay && !thin && sw * scale >= CHEVRON_MIN_PX) chevrons(i, sw);
-    // a high-speed line: two strokes of its colour either side of a stripe of the background
-    if (l.fast && !thin) {
-      ctx.strokeStyle = theme.bg;
-      ctx.lineWidth = sw * HSR_WHITE_SHARE;
+    const stripe = l.look && stripes[l.look];
+    if (stripe && !thin) {
+      ctx.strokeStyle = stripe[0];
+      ctx.lineWidth = sw * stripe[1];
       ctx.stroke(l.path);
     }
+    // a monorail line's white dots: round caps on dashes of no length
+    if (l.look === "monorail" && !thin) {
+      ctx.strokeStyle = tramWire(theme);
+      ctx.lineWidth = sw * DOT_SHARE;
+      ctx.setLineDash([0, sw * DOT_APART]);
+      ctx.lineDashOffset = sw * DOT_APART / 2;
+      ctx.stroke(l.path);
+      ctx.setLineDash([]);
+      ctx.lineDashOffset = 0;
+    }
+    if (l.look === "cable" && sw * scale >= TOWER_MIN_PX) towers(i, sw);
   };
-  /** a one-way loop's chevrons along its ribbon, pointing the way it runs (its chain's order) */
-  const chevrons = (i: number, sw: number) => {
+  /** calls `at` every `gap` along drawn line i's ribbon, from half a gap in, with the way it runs there */
+  const along = (i: number, gap: number, at: (x: number, y: number, ux: number, uy: number) => void) => {
     const r = d.ribbons[i];
     if (!r) return;
-    const gap = CHEVRON_GAP * d.stroke, arm = CHEVRON_ARM * sw;
-    ctx.strokeStyle = CHEVRON_COLOUR;
-    ctx.lineWidth = CHEVRON_LINE * sw;
-    ctx.beginPath();
     let next = gap / 2;
     for (let j = 0, run = 0; j + 3 < r.length; j += 2) {
       const dx = r[j + 2] - r[j], dy = r[j + 3] - r[j + 1], len = hyp(dx, dy);
       if (!(len > 0)) continue;
       const ux = dx / len, uy = dy / len;
-      for (; run + len >= next; next += gap) {
-        const t = next - run, x = r[j] + ux * t, y = r[j + 1] + uy * t;
-        // the arms trail behind the tip, a quarter turn either side of back
-        ctx.moveTo(x - ux * arm - uy * arm, y - uy * arm + ux * arm);
-        ctx.lineTo(x + ux * arm * 0.5, y + uy * arm * 0.5);
-        ctx.lineTo(x - ux * arm + uy * arm, y - uy * arm - ux * arm);
-      }
+      for (; run + len >= next; next += gap) at(r[j] + ux * (next - run), r[j + 1] + uy * (next - run), ux, uy);
       run += len;
     }
+  };
+  const towers = (i: number, sw: number) => {
+    const half = (TOWER_BAR * sw) / 2, at: [number, number, number, number][] = [];
+    along(i, TOWER_GAP * d.stroke, (...mark) => at.push(mark));
+    const marks = (colour: string, width: number, cap: CanvasLineCap, dx: (ux: number, uy: number) => [number, number]) => {
+      ctx.strokeStyle = colour;
+      ctx.lineWidth = width;
+      ctx.lineCap = cap;
+      ctx.beginPath();
+      for (const [x, y, ux, uy] of at) {
+        const [ex, ey] = dx(ux, uy);
+        ctx.moveTo(x - ex, y - ey);
+        ctx.lineTo(x + ex, y + ey);
+      }
+      ctx.stroke();
+    };
+    /** a dot: a dash too short to see, its round caps the circle */
+    const speck = (ux: number, uy: number): [number, number] => [ux * sw * 1e-3, uy * sw * 1e-3];
+    marks(TRACK_GREY, TOWER_BEAM * sw, "butt", (ux, uy) => [-uy * half, ux * half]);
+    marks(TRACK_GREY, 2 * (TOWER_DOT + TOWER_RIM) * sw, "round", speck);
+    marks("#ffffff", 2 * TOWER_DOT * sw, "round", speck);
+  };
+  /** a one-way loop's chevrons along its ribbon, pointing the way it runs (its chain's order) */
+  const chevrons = (i: number, sw: number) => {
+    const arm = CHEVRON_ARM * sw;
+    ctx.strokeStyle = CHEVRON_COLOUR;
+    ctx.lineWidth = CHEVRON_LINE * sw;
+    ctx.beginPath();
+    along(i, CHEVRON_GAP * d.stroke, (x, y, ux, uy) => {
+      // the arms trail behind the tip, a quarter turn either side of back
+      ctx.moveTo(x - ux * arm - uy * arm, y - uy * arm + ux * arm);
+      ctx.lineTo(x + ux * arm * 0.5, y + uy * arm * 0.5);
+      ctx.lineTo(x - ux * arm + uy * arm, y - uy * arm - ux * arm);
+    });
     ctx.lineCap = "butt";
     ctx.stroke();
     ctx.lineCap = "round";
@@ -828,6 +892,7 @@ export function paint(ctx: CanvasRenderingContext2D, d: Drawing, w: number, h: n
       ctx.globalAlpha = 1;
     } else for (let i = 0; i < d.lines.length; i++) if (isThinLine(d.lines[i]) === thinGroup && i !== focus?.hot && !off?.[i]) ribbon(i, false);
   };
+  ctx.group?.("lines");
   paintGroup(true);
   paintGroup(false);
   if (focus?.lines) {
@@ -837,6 +902,7 @@ export function paint(ctx: CanvasRenderingContext2D, d: Drawing, w: number, h: n
   if (focus && focus.hot >= 0 && d.lines[focus.hot] && !off?.[focus.hot]) ribbon(focus.hot, true);
   // far out a pill is a speck on its lines: none
   if (d.pitch * scale < PILL_MIN_PX) return;
+  ctx.group?.("stations");
   const faded = (k: number) => !!focus?.stations && !focus.stations.has(k) && !focus.selected.has(k);
   const outline = (k: number) => (focus?.selected.has(k) ? theme.selected : theme.ink);
   const bar = (x0: number, y0: number, x1: number, y1: number, width: number, colour: string, alpha = 1) => {
@@ -883,8 +949,9 @@ export function paint(ctx: CanvasRenderingContext2D, d: Drawing, w: number, h: n
 const thinMuted = (i: number, focus?: DiagramFocus) => !!focus?.lines && !focus.thin?.has(i);
 
 /** T-3360: the bus and ferry lines, a ferry's dashed; muted with the rail lines when something else is picked */
-function paintThin(ctx: CanvasRenderingContext2D, d: Drawing, scale: number, theme: DiagramTheme, focus?: DiagramFocus): void {
+function paintThin(ctx: PaintContext, d: Drawing, scale: number, theme: DiagramTheme, focus?: DiagramFocus): void {
   const T = d.thin!, w = d.stroke * THIN.w;
+  ctx.group?.("buses-ferries");
   T.forEach((l, i) => {
     if (d.offThin?.[i]) return;
     ctx.strokeStyle = l.colour;
@@ -900,7 +967,7 @@ function paintThin(ctx: CanvasRenderingContext2D, d: Drawing, scale: number, the
 }
 
 /** T-3360: the thin lines' stops off any station: small white dots with the ink outline, as the local stops */
-function paintThinStops(ctx: CanvasRenderingContext2D, d: Drawing, theme: DiagramTheme, focus?: DiagramFocus): void {
+function paintThinStops(ctx: PaintContext, d: Drawing, theme: DiagramTheme, focus?: DiagramFocus): void {
   if (THIN.stop === "none") return;
   const r = THIN.stopR * d.stroke, o = THIN.stopOutline * d.stroke;
   // "ring": the ink round the background's white; "dot": the line's colour

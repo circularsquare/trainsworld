@@ -8,7 +8,25 @@ import { PURPOSE_KEYS } from "./purposeTable";
 // market (`IntercityApi`), which has no purposes of its own. The keys and their order are the sim's
 // (purposeTable.ts, generated from sim/src/demand/purpose.rs); the rest of this file is how the app shows them.
 
-export type PurposeKey = (typeof PURPOSE_KEYS)[number];
+export type ModelPurpose = (typeof PURPOSE_KEYS)[number];
+/** The model's purposes, and (T-7842) "holidays", which the app alone knows: the model's longer trips are shown as
+ * Holidays and, the rest of them, Long trips (`longer`). */
+export type PurposeKey = ModelPurpose | "holidays";
+/** The two parts of the model's longer trips. */
+export type LongKey = "longer" | "holidays";
+export const isLong = (key: PurposeFilter): key is LongKey => key === "longer" || key === "holidays";
+/** `filter` for figures holding `holidays` and `longer` riders. Long trips with no Holidays among them were not split
+ * (a network over the sim's station limit), so under Holidays they are all Long trips. */
+export const splitFilter = <F extends PurposeFilter>(filter: F, holidays: number, longer: number): F | "longer" =>
+  filter === "holidays" && holidays === 0 && longer > 0 ? "longer" : filter;
+/** What a count of `long` longer trips, `holidays` of them holidays, is called (T-7990): by what it holds, so that
+ * "long trips" alone means what it does under the Long trips filter. The Holidays filter names them holidays even
+ * when the count is under one trip. */
+export function longKind(long: number, holidays: number, filter?: LongKey): "holidays" | "mixed" | "long" {
+  if (filter === "holidays") return "holidays";
+  if (holidays < 0.5) return "long";
+  return long - holidays < 0.5 ? "holidays" : "mixed";
+}
 /** The map's filter: one purpose, or every purpose together. */
 export type PurposeFilter = PurposeKey | "all";
 /** The purposes a bubble is coloured by under the Purpose scheme (T-2886): work and school, errands and leisure, and the rest. */
@@ -41,6 +59,7 @@ export const PURPOSES: { key: PurposeKey; name: string }[] = [
   { key: "medical", get name() { return t("purposes.medical"); } },
   { key: "airport", get name() { return t("purposes.airports"); } },
   { key: "attractions", get name() { return t("purposes.attractions"); } },
+  { key: "holidays", get name() { return t("purposes.holidays"); } },
   { key: "longer", get name() { return t("purposes.intercity"); } },
 ];
 
@@ -52,6 +71,7 @@ export const purposeName = (key: PurposeFilter): string => (key === "all" ? t("p
 export const purposeWords = (key: PurposeKey): string => {
   if (key === "airport") return t("purposes.airportWord");
   if (key === "longer") return t("purposes.longWord");
+  if (key === "holidays") return t("purposes.holidayWord");
   return lowerWord(purposeName(key));
 };
 
@@ -65,6 +85,7 @@ const COLOUR: Record<PurposeKey, string> = {
   airport: "#a8a032",
   medical: "#e98abd",
   attractions: "#d9822b",
+  holidays: "#f0c808",
   longer: "#2f6b3a",
 };
 

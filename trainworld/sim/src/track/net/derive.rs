@@ -28,14 +28,14 @@ impl Touch {
     pub(crate) fn is_empty(&self) -> bool {
         let Touch {
             built_edges, built_nodes, built_lines, nodes, edges, stations, lines, route_lines, schedules, weekend, backs, paths_changed, busways,
-            keeps, station_places, bus_routes, ports_before, spread_edges, joined, laid, cuts, op_cuts,
+            keeps, station_places, bus_routes, ports_before, spread_edges, joined, laid, cuts, op_cuts, joins,
         } = self;
         built_edges.is_empty() && built_nodes.is_empty() && built_lines.is_empty()
             && nodes.is_empty() && edges.is_empty() && stations.is_empty() && lines.is_empty() && route_lines.is_empty()
             && schedules.is_empty() && weekend.is_empty() && backs.is_empty() && !paths_changed
             && !busways && keeps.is_empty() && station_places.is_empty() && bus_routes.is_empty()
             && ports_before.is_empty() && spread_edges.is_empty() && joined.is_empty()
-            && laid.is_empty() && cuts.is_empty() && op_cuts.is_empty()
+            && laid.is_empty() && cuts.is_empty() && op_cuts.is_empty() && joins.is_empty()
     }
 }
 
@@ -138,16 +138,22 @@ impl Network {
                 self.edge_len[i] = 0.0;
                 self.edge_cost[i] = 0.0;
                 self.edge_time[i] = 0.0;
+                self.ordinary_time.remove(&e);
                 continue;
             }
-            let f = self.fit_edge(e, &self.edge_vertices(e));
+            let f = self.fit_line(&self.edge_line(e));
             let (wet, ground, cross) = self.ground_along(&f, !self.edge_kind[i].spec().on_sight);
             self.edge_len[i] = f.len;
             self.edge_cost[i] = self.edge_price(i, &f.vert, &wet, &ground, &cross);
             self.edge_terrain[i] = self.terrain_spans.replace(self.edge_terrain[i], &ground);
             self.edge_roads[i] = self.road_spans.replace(self.edge_roads[i], &cross);
-            let cap = self.v_cap_on(e, &f.vert);
-            self.edge_time[i] = geom::run_time(&f.pieces, &f.vert, self.edge_ramp[i] == 0, cap).max(1e-3);
+            let time = |kind| geom::run_time(&f.pieces, &f.vert, self.edge_ramp[i] == 0, self.v_cap_on(e, kind, &f.vert)).max(1e-3);
+            let ordinary = self.edge_recs[i].any_ordinary().then(|| time(TrackKind::Regular));
+            self.edge_time[i] = time(self.edge_kind[i]);
+            match ordinary {
+                Some(t) => self.ordinary_time.insert(e, t),
+                None => self.ordinary_time.remove(&e),
+            };
             if was.is_none_or(|(p, v, len, time)| p != f.pieces || v != f.vert || len != f.len || time != self.edge_time[i]) {
                 refit.push(e);
             }
@@ -248,12 +254,13 @@ impl Network {
                 refit.push(e);
             }
         }
+        let mut turned = vec![];
         let reached = if let Some(saved) = saved {
             // A removed anchor no longer leads to its former host.
             let hosts = recut.iter().filter(|&&e| self.edge_ok(e)).flat_map(|&e| self.piece_nodes(e));
-            let (part, reached_edges) = self.track_part(nodes.iter().chain(&t.stations).copied().chain(hosts));
-            self.update_stub_turns(saved, &reached_edges, &edges);
-            part
+            let starts: Vec<u32> = nodes.iter().chain(&t.stations).copied().chain(hosts).collect();
+            turned = self.update_stub_turns(saved, &self.stub_reach(&starts), &edges);
+            self.track_part(starts.into_iter())
         } else {
             vec![]
         };
@@ -340,7 +347,7 @@ impl Network {
                     }
                     if single && self.line_balloon(l) {
                         self.line_one_way[i] = true;
-                        self.line_runs[i][1].clear();
+                        self.update_line_runs(i as u32, |runs| runs[1].clear());
                         self.line_back[i] = None;
                     }
                 }
@@ -415,6 +422,11 @@ impl Network {
         }
         d.rails = rails;
         d.edges = edges;
+        if !turned.is_empty() {
+            nodes.extend(turned);
+            nodes.sort_unstable();
+            nodes.dedup();
+        }
         d.nodes = nodes;
         #[cfg(test)]
         {
@@ -622,47 +634,49 @@ impl Network {
             .map(|(p, w)| { let (x, y, _) = geom::pos_at(self.edge_pieces(p), if w == 0 { 0.0 } else { self.edge_len[p as usize] }); (p, w, x, y) })
             .collect();
         let (v1, v2) = (self.edge_vert(e), self.edge_vert(f));
+        let may_be_flat = self.edge_kind[ie].crosses_flat(self.edge_kind[i_f]);
         let eligible = |s1, s2, x: f64, y: f64| {
             if ends.iter().any(|&(_, _, nx, ny)| frame::wrap_dx(nx - x).hypot(ny - y) < SHARED_NODE_CLEAR * self.k_at(y)) {
                 return None;
             }
-            let (z1, z2) = (geom::height_at(v1, s1), geom::height_at(v2, s2));
-            let dz = (z1 - z2).abs();
-            (dz < LEVEL_H - 1e-6).then_some((z1, dz))
+            CrossKind::at(v1, s1, v2, s2)
         };
         let mut candidates = vec![];
         for (s1, s2, overlap) in hits {
             let (x, y, _) = geom::pos_at(self.edge_pieces(e), s1);
-            let Some((z1, dz)) = eligible(s1, s2, x, y) else { continue };
+            let Some(kind) = eligible(s1, s2, x, y) else { continue };
             let own = |&(p, w, ..): &(u32, usize, f64, f64)| {
                 let (s, o) = if p == e { (s1, f) } else { (s2, e) };
-                parts_across(self.edge_pieces(p), w, s, self.edge_pieces(o))
+                junctions_own(kind, self.edge_pieces(p), w, s, self.edge_pieces(o))
             };
-            if ends.iter().any(own) {
-                continue;
-            }
+            let own = ends.iter().any(own);
             let kind = if overlap {
                 CrossKind::Overlap
-            } else if dz < 1e-6 && !geom::on_ramp(v1, s1 - 1.0, s1 + 1.0) && !geom::on_ramp(v2, s2 - 1.0, s2 + 1.0) {
-                CrossKind::Flat(cost::level_of(z1))
+            } else if may_be_flat {
+                kind
             } else {
                 CrossKind::Bad
             };
             let x = if self.frame.scaled() { frame::canon_x(x) } else { x };
-            candidates.push((Crossing { e1: e, s1, e2: f, s2, x, y, kind }, false));
+            candidates.push((Crossing { e1: e, s1, e2: f, s2, x, y, kind }, false, own));
         }
         if candidates.is_empty() {
             return;
         }
         // Several rails can confirm the same crossing, but one rail hit cannot confirm two.
         for (s, t, _, x, y) in self.rail_hits(e, f) {
-            if eligible(s, t, x, y).is_some() {
+            if let Some(kind) = eligible(s, t, x, y) {
                 let distance = |c: &Crossing| (c.s1 - s).abs();
-                candidates.iter_mut().min_by(|a, b| distance(&a.0).total_cmp(&distance(&b.0))).unwrap().1 = true;
+                let (c, confirmed, own) = candidates.iter_mut().min_by(|a, b| distance(&a.0).total_cmp(&distance(&b.0))).unwrap();
+                *confirmed = true;
+                // A junction's own crossing is on one level at each rail too, which lie further out than the center lines.
+                if *own && !matches!(kind, CrossKind::Flat(_)) {
+                    (c.kind, *own) = (CrossKind::Bad, false);
+                }
             }
         }
-        for (c, confirmed) in candidates {
-            if confirmed {
+        for (c, confirmed, own) in candidates {
+            if confirmed && !own {
                 changed.push([c.x, c.y, self.crossing_trams(e, f) as f64]);
                 self.crossings.push(c);
             }
@@ -711,6 +725,9 @@ impl Network {
         if self.pis.needs_compact() {
             self.pis.compact(&mut self.edge_pis);
         }
+        if self.laid_ramps.needs_compact() {
+            self.laid_ramps.compact(&mut self.edge_laid_ramps);
+        }
         if self.pieces.needs_compact() {
             self.pieces.compact(&mut self.edge_pieces);
         }
@@ -740,9 +757,10 @@ impl Network {
 /// A move or turn from a track end, as the piece end code and track id it leaves on.
 type MoveSeen = (u32, u32);
 
-/// One track end at a piece end: its track id, whether trains arrive and leave on it, its place across the node, and
-/// its moves and turns.
-type TrackSeen = (u32, bool, bool, f32, Vec<MoveSeen>, Vec<MoveSeen>);
+/// One track end at a piece end: its track id, whether trains arrive and leave on it, its place across the node, its
+/// moves and turns, and the other pieces' ends on its side that lie left and right of it (its own piece's go by place, and
+/// a node of two pieces orders none).
+type TrackSeen = (u32, bool, bool, f32, [Vec<MoveSeen>; 4]);
 
 /// T-4249: what a line through a node reads of one piece end there (the compile's `NodeTracks`): its end code, side
 /// and rank, and its track ends.
@@ -753,9 +771,13 @@ fn ends_seen(p: &Ports, nt: &NodeTracks) -> Vec<EndSeen> {
     let to = |list: &[(u16, u16)], a: usize| -> Vec<MoveSeen> {
         list.iter().filter(|m| m.0 as usize == a).filter_map(|m| nt.ends.get(m.1 as usize)).filter_map(|y| Some((p.end[y.port.real(p)?], y.track.0))).collect()
     };
+    let lie = |a: usize, side: i8| -> Vec<MoveSeen> {
+        nt.ends.iter().enumerate().filter(|&(b, y)| y.port != nt.ends[a].port && nt.beside(b, a) == side).filter_map(|(_, y)| Some((p.end[y.port.real(p)?], y.track.0))).collect()
+    };
     (0..p.n as usize)
         .map(|j| {
-            let tracks = nt.ends.iter().enumerate().filter(|(_, x)| x.port.real(p) == Some(j)).map(|(a, x)| (x.track.0, x.arrive, x.leave, x.pos, to(&nt.moves, a), to(&nt.turns, a))).collect();
+            let tracks = nt.ends.iter().enumerate().filter(|(_, x)| x.port.real(p) == Some(j))
+                .map(|(a, x)| (x.track.0, x.arrive, x.leave, x.pos, [to(&nt.moves, a), to(&nt.turns, a), lie(a, 1), lie(a, -1)])).collect();
             (p.end[j], p.side[j], p.rank[j], tracks)
         })
         .collect()
@@ -779,8 +801,7 @@ fn built_ends(net: &Network, n: u32, ends: &[EndSeen]) -> Vec<EndSeen> {
     ends.iter().filter(|a| built(a.0)).map(|a| {
         let rank = ends.iter().filter(|b| b.1 == a.1 && b.2 < a.2 && built(b.0)).count();
         let tracks = a.3.iter().filter(|x| laid(a.0, x.0)).cloned().map(|mut x| {
-            x.4.retain(|&(c, t)| laid(c, t));
-            x.5.retain(|&(c, t)| laid(c, t));
+            x.4.iter_mut().for_each(|v| v.retain(|&(c, t)| laid(c, t)));
             x
         }).collect();
         (a.0, a.1, rank as u16, tracks)
@@ -792,7 +813,7 @@ fn built_ends(net: &Network, n: u32, ends: &[EndSeen]) -> Vec<EndSeen> {
 fn same_end(b: &EndSeen, a: &EndSeen, before: &[EndSeen], after: &[EndSeen]) -> bool {
     let kept = |c: u32| before.iter().any(|x| x.0 == c) && after.iter().any(|x| x.0 == c);
     let both = |v: &[MoveSeen]| v.iter().filter(|m| kept(m.0)).copied().collect::<Vec<MoveSeen>>();
-    let same_track = |x: &TrackSeen, y: &TrackSeen| (x.0, x.1, x.2, x.3) == (y.0, y.1, y.2, y.3) && both(&x.4) == both(&y.4) && both(&x.5) == both(&y.5);
+    let same_track = |x: &TrackSeen, y: &TrackSeen| (x.0, x.1, x.2, x.3) == (y.0, y.1, y.2, y.3) && x.4.iter().zip(&y.4).all(|(v, w)| both(v) == both(w));
     b.0 == a.0 && (b.1, b.2) == (a.1, a.2) && b.3.len() == a.3.len() && b.3.iter().zip(&a.3).all(|(x, y)| same_track(x, y))
 }
 

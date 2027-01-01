@@ -14,11 +14,13 @@ import {
   demandSolving,
   demandStep,
   demandUpdating,
+  sentNetwork,
+  submittedNetwork,
   demandView,
-  demandWork,
   finalWorld,
   focusZones,
   lineLoadsFor,
+  noDays,
   settledDemand,
   NO_CORRIDORS,
   type CorridorBook,
@@ -34,8 +36,9 @@ import { linesSettled } from "../game/lineFigures";
 import { noteEditSolve } from "../game/editLeft";
 import { takesMarketless } from "../game/fareInEffect";
 import type { Fares } from "../game/fareCurve";
-import type { ToDemand } from "./demandProtocol";
-import { foldedLayout, dayFactor, dayResultOf, dayViews, summaryOnDay, unpackDays, type CorridorRail, type DayInput, type DayViews, type PackedDays } from "./demandSums";
+import type { BareFigures, ToDemand } from "./demandProtocol";
+import type { ModelPurpose } from "../game/purposes";
+import { foldedLayout, dayFactor, dayResultOf, dayViews, lookResults, type DayResult, summaryOnDay, unpackDays, type CorridorRail, type DayInput, type DayViews, type PackedDays } from "./demandSums";
 import { periodsOfWorker, PERIOD_STRIDE } from "./demandPack";
 import { localStep } from "./demandSteps";
 import { EARLY_ROUND, ROUNDS } from "./demandLoadModel";
@@ -50,6 +53,9 @@ import {
   type Solve,
   type Step,
 } from "./demandClientCores";
+
+/** thrown by `daysOf` to end the publish of a solve whose game was replaced while its days were worked out */
+const OUTDATED = new Error("outdated"); // i18n-ignore
 
 export class DemandClientPublish {
   /** T-1208: the publishes waiting for their views (`inOrder`) */
@@ -102,11 +108,55 @@ export class DemandClientPublish {
   constructor(private readonly h: DemandClient) {}
 
   /** the shown figures, which every publish merges into and writes */
-  get days(): DayDemand[] { return demandByDay.peek(); }
-  set days(days: DayDemand[]) { demandByDay.value = days; }
+  get days(): DayDemand[] { return this.away ?? demandByDay.peek(); }
+  set days(days: DayDemand[]) { if (this.away) this.away = days; else demandByDay.value = days; }
+
+  /** The figures in hand while no one sees them: the lines were numbered again, and whether they are for the network as
+   * numbered now is known once it comes. Their solve, still running, goes on writing here. */
+  private away: DayDemand[] | null = null;
+  putAway() {
+    this.away ??= demandByDay.peek();
+    demandByDay.value = noDays();
+  }
+  /** The network came, and is the one the figures put away are for (`same`) or another. */
+  judgeAway(same: boolean) {
+    if (!this.away) return;
+    if (!same) return this.forgetFigures();
+    demandByDay.value = this.away;
+    this.away = null;
+  }
+
+  /** Nothing in hand is for the network that came: back to a first open. */
+  forgetFigures() {
+    const s = this.h.cur;
+    this.away = null;
+    this.h.cur = this.h.waiting = null;
+    this.h.lastKey = "";
+    if (s && s.published < ROUNDS) this.h.solver.endWork(s);
+    this.h.versionBeforeGame = this.h.version;
+    sentNetwork.value = null;
+    submittedNetwork.value = null;
+    batch(() => {
+      this.days = noDays();
+      this.pushed.clear();
+      this.cityVersion.clear();
+      this.marketVersion = undefined;
+      this.settled = null;
+      this.showSettled();
+    });
+  }
 
   clearRefreshTimer() {
     clearTimeout(this.refreshTimer);
+    if (this.refreshFor !== -1) {
+      this.refreshFor = -1;
+      this.h.levels.refreshFine.clear();
+    }
+  }
+
+  /** The final may show before the workers confirm whether local figures remain. */
+  refreshComes(): boolean {
+    return this.h.solver.doneBy.size < this.h.computeN ? !!this.h.cur?.endLocal : this.localEdits > 0;
   }
 
   noteCachedLocal() {
@@ -128,8 +178,11 @@ export class DemandClientPublish {
   }
 
   /** The bubble sums of `s`'s rounds before `round` are never read again (T-2485: 20 MB a load) */
-  private dropSums(s: Solve, round: number) {
-    for (const k of [...this.pushed.keys()]) { const [v, r] = k.split(":"); if (Number(v) === s.version && Number(r) < round) this.pushed.delete(k); }
+  private dropSums(s: Solve, round: number, cities?: CityId[]) {
+    for (const key of this.pushed.keys()) {
+      const [v, r, id] = key.split(":");
+      if (+v === s.version && +r < round && (!cities || cities.includes(id))) this.pushed.delete(key);
+    }
   }
 
   /** T-7552: the solves whose figures are on screen: the view's, and those of the clusters and the market put in it since */
@@ -159,25 +212,30 @@ export class DemandClientPublish {
   legsKey(zone: CityId = activeCity.peek()): string {
     const f = this.h.asides.focusSource(zone), view = demandView.peek(), market = this.localBubbles() ? "none" : this.marketVersion ?? "";
     if (f) return `f${f.s.version}${f.round >= ROUNDS ? "F" : ""}:${market}`;
+    const look = this.lookVersion(zone);
+    if (look !== undefined) return `look${look}`;
     const src = this.cityVersion.get(zone);
     return `${src !== undefined ? `c${src}` : `v${view?.version}`}:${market}`;
   }
 
   /** T-1208: `work` once every earlier publish has been applied, so the views change in the order
    * they were published while their sums are worked out in the sums worker. The network of `s` is held until then: a
-   * newer solve may replace `s` meanwhile (`replaceSolve`). */
-  inOrder(s: { svc: Service }, work: () => Promise<void> | void) {
+   * newer solve may replace `s` meanwhile (`replaceSolve`). None of it for a solve of the game before (`daysOf` too). */
+  inOrder(s: Pick<Solve, "version" | "svc">, work: () => Promise<void> | void) {
     const held = { svc: s.svc };
     this.publishing.add(held);
     this.dayQueue = this.dayQueue
-      .then(async () => { await yieldNow(); await work(); })
-      .catch((err) => console.error("demand publish:", err))
+      .then(async () => { await yieldNow(); if (!this.outdated(s)) await work(); })
+      .catch((err) => { if (err !== OUTDATED) console.error("demand publish:", err); })
       .finally(() => void this.publishing.delete(held));
+  }
+  private outdated(s: Pick<Solve, "version">): boolean {
+    return s.version <= this.h.versionBeforeGame;
   }
 
   /** T-1208: a solve's views of every kind of day for the lines of `layout`, worked out in the sums
    * worker (here where it fails), with the zones open bare among the cities and the corridors' table. */
-  async daysOf(s: Pick<Solve, "version" | "svc">, layout: Solve["layout"], round: number, final: boolean, res: Result[], noCorridors = false): Promise<DayDemand[]> {
+  async daysOf(s: Pick<Solve, "version" | "svc">, layout: Solve["layout"], round: number, final: boolean, res: DayResult[], noCorridors = false): Promise<DayDemand[]> {
     // T-1373: the going-out and coming-back days only while one is near; meanwhile each is the
     // ordinary day's it stands in for (`PLAIN_KIND`). The away day is always made (T-1372).
     const made = madeDays();
@@ -186,12 +244,12 @@ export class DemandClientPublish {
       version: s.version, round, final, layout, res: res.map(dayResultOf), dayTable: this.h.solver.dayTable,
       peakHourFactor: PERIODS.map((_, q) => this.h.solver.periodTable[q * PERIOD_STRIDE + 5] ?? 1),
       // only the cities this solve covered (T-149: a city not loaded has no view, and its controls wait)
-      solved: CITIES.filter(({ id }) => res.every((r) => r.citySummary[id])).map(({ id }) => id),
+      solved: round < 0 ? Object.keys(res[0].citySummary) : CITIES.filter(({ id }) => res.every((r) => r.citySummary[id])).map(({ id }) => id),
       days: made, noCorridors,
     };
     // packed in the worker (`packDays`), worked out whole here where it fails
     const got = (await this.h.queries.inSums<PackedDays | DayViews[]>({ kind: "days", input }, [], () => dayViews(input)))!;
-    const service = new Map(s.svc.lines.map((l) => [l.id, l]));
+    const service = new Map(layout.length ? s.svc.lines.map((l) => [l.id, l] as const) : []);
     // T-2266, T-2286: the riders pay the fares this solve priced them at
     const fares = s.svc.fare.nodes ? s.svc.fare as Fares : undefined;
     const madeOut: DayDemand[] = [];
@@ -203,11 +261,15 @@ export class DemandClientPublish {
         // (T-3542: per period, as the service's)
         if (d) { d.stops = l.stops; if (sl) { d.tph = Array.from(sl.tph); d.cars = sl.cars; d.runCost = sl.runCost; } }
       }
-      if (fares) for (const d of v.view.lines.values()) d.solvedFares = fares;
+      if (fares) {
+        v.view.solvedFares = fares;
+        for (const d of v.view.lines.values()) d.solvedFares = fares;
+      }
       madeOut.push({ view: v.view, cities: v.cities, intercity: { ...v.intercity, corridors: this.corridorsOf(v.intercity.corridors) } });
       // Unpack one kind of day per task, and keep signal subscribers out of the last day's task.
       await yieldNow();
     }
+    if (this.outdated(s)) throw OUTDATED;
     // A zone can open during the yields and update only the views about to be replaced.
     const bare = this.bareIds();
     for (let i = 0; i < madeOut.length; i++) {
@@ -254,11 +316,45 @@ export class DemandClientPublish {
     return { book, ...rail };
   }
 
+  lookVersion(id: CityId): number | undefined {
+    const v = cityDemandViews.peek().get(id);
+    return v && v.round < 0 ? v.version : undefined;
+  }
+
+  publishLooks(s: Solve, id: CityId, figures: BareFigures) {
+    const looks = s.got.looks ??= { rows: new Map(), queued: false };
+    looks.rows.set(id, figures);
+    if (looks.queued) return;
+    looks.queued = true;
+    const current = () => s === this.h.cur && s.showEstimates && s.published < 0;
+    this.inOrder(s, async () => {
+      looks.queued = false;
+      if (!current() || !looks.rows.size) return;
+      const rows = new Map(looks.rows);
+      const days = await this.daysOf(s, [], -1, false, lookResults(rows), true);
+      if (!current()) return;
+      const shown = this.days[0].view;
+      if (!shown || shown.round < 0 || this.outdated(shown)) this.days = days;
+      else {
+        // Keep a cluster already shown, including its lines. A restarted load may replace older looks.
+        this.days = this.days.map((d, k) => {
+          const cities = new Map(d.cities);
+          for (const id of rows.keys()) {
+            const old = cities.get(id), v = days[k].cities.get(id);
+            if (v && (!old || old.round < 0 || !this.h.packs.solvedShown(id))) cities.set(id, v);
+          }
+          return { ...d, view: d.view && { ...d.view }, cities };
+        });
+      }
+    });
+  }
+
   /** Every period has reached `round`: build the view the UI reads. */
   publish(s: Solve, round: number) {
     if (round === 0) s.firstAt = performance.now();
     if (s === this.h.cur && s.barrier) demandStep.value = { done: round + 1, of: ROUNDS + 1 };
-    this.dropSums(s, round - 1);
+    if (round === 0) s.got.looks = undefined;
+    this.dropSums(s, Math.max(0, round - 1));
     // T-232: a round before the final one is shown only when nothing final would be held instead
     const final = round >= ROUNDS && !s.rough;
     const res = s.got.results as Result[];
@@ -281,10 +377,12 @@ export class DemandClientPublish {
         if (final) {
           this.cityVersion.clear();
           this.marketVersion = undefined;
+          this.h.packs.noteMissing(s.cities);
         }
         this.days = this.h.asides.withFocus(days, s, round, final);
         if (final) this.settle(s, res, days);
       });
+      this.h.asides.refineShown();
       if (final) { finalWorld.value = this.netWorld.get(s.svc) ?? -1; finalFiguresIn(); }
       this.h.levels.lodShown(s.cities, this.h.asides.shownCoarse(s));
       if (final && s === this.h.cur && !this.h.asides.refineKept(s)) this.h.asides.endFocus();
@@ -299,6 +397,8 @@ export class DemandClientPublish {
         this.h.queries.aheadP.clear();
         this.h.memCtrl.flushPendingCloses(s.version);
         this.dropSums(s, ROUNDS);
+        // (also with a newer solve in hand, sent while this one's days were worked out)
+        if (s.version > this.h.versionBeforeGame) this.unsettled = null;
         if (s === this.h.cur) {
           // T-4055: a pack that began opening during the solve (a zone at another level, a market) makes it stale:
           // its figures show, and its network waits to be solved again once the pack is open, that solve the final
@@ -307,10 +407,9 @@ export class DemandClientPublish {
           if (stale) this.h.waiting = { svc: s.svc, arrivedAt: performance.now() };
           else demandUpdating.value = false;
           demandSolving.value = null;
-          this.unsettled = null;
           if (!stale) setTimeout(() => void this.h.cache.writeCache(s), 0); // T-328; a task of its own (T-789)
           // T-1734: what was held back meanwhile
-          if (s.barrier === false || stale) this.h.solver.flush();
+          if (s.barrier === false || this.h.waiting) this.h.solver.flush();
           // T-2560: the levels of detail waited for this solve as for a load's card (`checkHold`)
           this.cacheSolved(s);
         }
@@ -345,10 +444,9 @@ export class DemandClientPublish {
       this.coverEdits(s);
       demandUpdating.value = false;
       demandSolving.value = null;
-      demandWork.value = null;
       this.unsettled = null;
-      // the figures kept may be a local result's, whose refresh this solve put off: it waits its 2 minutes again (a refused
-      // refresh does not come back by itself, or it would for good)
+      // the figures kept may be a local result's, or this solve itself may be owed one quiet refresh after two holes:
+      // it waits its 2 minutes again (a refused refresh does not come back by itself, or it would for good)
       if (!s.refresh) { this.localAt = performance.now(); this.refreshSoon(); }
       this.h.solver.flush();
       this.cacheSolved(s);
@@ -501,9 +599,14 @@ export class DemandClientPublish {
     }
   }
 
-  /** Local results are shown, or zones wait to go coarse (T-7621). */
+  /** A non-rough, non-refresh solve refused twice for holes still owes one quiet refresh. */
+  private refusedOwed(s: Solve | null = this.h.cur): boolean {
+    return !!s?.refused && !!s.fresh && !s.rough && !s.refresh;
+  }
+
+  /** Local results are shown, zones wait to go coarse (T-7621), or the solve in hand was refused twice. */
   private refreshOwed(): boolean {
-    return this.localEdits > 0 || this.h.levels.leaving().length > 0;
+    return this.localEdits > 0 || this.h.levels.leaving().length > 0 || this.refusedOwed();
   }
 
   /** Any solve sent clears the timer. A solve's end or a cached local result can be newer than the last edit. */
@@ -515,7 +618,7 @@ export class DemandClientPublish {
   }
 
   /** T-2188: the network shown solved whole again, quietly, while nothing else waits; a game paused with "Recalculate
-   * trips while paused" off waits for it to run, as an edit does (T-3427). T-7621: the zones waiting to go coarse open
+   * trips while paused" off waits for it to run, as an edit does (T-3427). The zones waiting to change level open
    * again first, and `flush` comes back here once they have: a solve sent before would leave them out. */
   refreshNow() {
     const s = this.h.cur, again = () => { this.refreshTimer = setTimeout(() => this.refreshNow(), REFRESH_IDLE_MS); };
@@ -525,9 +628,12 @@ export class DemandClientPublish {
     if (!s || s.published < ROUNDS || s.rough || this.h.waiting || this.h.hold || gameLoadArmed() || (!display.peek().recalcWhilePaused && !clock.running.peek())) return again();
     const need = this.h.packs.solveNeed(s.svc);
     const opening = this.h.levels.leave() || !need || !this.h.packs.allOpen(need);
-    this.refreshFor = opening ? s.version : -1;
-    if (opening) return again();
-    if (this.localEdits || !this.h.solver.covers(s, need)) this.h.solver.dispatch(s.svc, performance.now(), true);
+    if (opening) {
+      this.refreshFor = s.version;
+      return again();
+    }
+    this.clearRefreshTimer();
+    if (this.localEdits || this.refusedOwed(s) || !this.h.solver.covers(s, need)) this.h.solver.dispatch(s.svc, performance.now(), true);
   }
 
   /** T-2188: an edit waits for the refresh (T-3925: past 40% of it), which then shows as an edit's whole solve does */
@@ -538,8 +644,6 @@ export class DemandClientPublish {
     demandStep.value = { done: 0, of: 1 };
     demandScope.value = s.cities.length;
     demandSolving.value = s.refresh.solving ? new Set(s.refresh.solving) : null;
-    const w = s.work;
-    demandWork.value = w && Array.from({ length: this.h.computeN }, (_, k) => w[k]).every(Boolean) ? w.slice(0, this.h.computeN) : null;
   }
 
   /** T-2453: views ask their questions again (`demandAskTurn`) */
@@ -653,6 +757,10 @@ export class DemandClientPublish {
    */
   publishCluster(s: Solve, res: Result[], c: { cities: CityId[]; market: boolean; lines: Uint32Array; local?: boolean }, round: number) {
     if (s !== this.h.cur) return;
+    if (round === 0 && s.got.looks) {
+      for (const id of c.cities) s.got.looks.rows.delete(id);
+      this.dropSums(s, 0, c.cities);
+    }
     const final = round >= ROUNDS;
     // T-2879: two crowding rounds shown early after an edit, refined to three at `final`
     const early = !final && round === EARLY_ROUND && s.barrier === false && !s.rough && !s.refresh && (c.local ? !s.wholeSent : s.localShownAt === undefined);
@@ -676,8 +784,15 @@ export class DemandClientPublish {
       // (a final's zones are its version's before the figures go out: the bubbles' effect asks at once where they
       // come from, T-2508)
       const settle = () => { if (!final) return; for (const id of c.cities) this.cityVersion.set(id, s.version); if (c.market) this.marketVersion = s.version; };
-      if (alone) { const days = await this.daysOf(s, fresh, round, false, res); settle(); this.days = this.h.asides.refineOver(days, s); }
-      else {
+      if (alone) {
+        const days = await this.daysOf(s, fresh, round, false, res);
+        if (s.got.looks) days.forEach((d, k) => {
+          for (const [id, v] of this.days[k].cities) if (v.round < 0 && !c.cities.includes(id)) d.cities.set(id, v);
+        });
+        settle();
+        this.days = this.h.asides.refineOver(days, s);
+        this.h.asides.refineShown();
+      } else {
         const ests = await this.daysOf(s, fresh, round, final, res, !c.market);
         if (s !== this.h.cur || (early && (c.local ? s.wholeSent : s.localShownAt !== undefined))) return;
         const ids = new Set(s.layout.map((l) => l.id));
@@ -762,12 +877,13 @@ export class DemandClientPublish {
     const b = (this.h.packs.bareOpen.get(id) ?? this.h.packs.bareKept.get(id))!;
     let trips = 0, rail = 0, walk = 0, none = 0;
     const trainShareByPeriod: [string, number][] = PERIODS.map((period, q) => {
-      const s = day !== 0 && this.h.solver.dayTable.length ? summaryOnDay(b.summary[q], b.parts[q], b.keys, (key) => dayFactor(this.h.solver.dayTable, day, key, q)) : b.summary[q];
+      const s = day !== 0 && this.h.solver.dayTable.length ? summaryOnDay(b.summary[q], b.parts[q], b.keys, (key) => dayFactor(this.h.solver.dayTable, day, key as ModelPurpose, q)) : b.summary[q];
       const [, t, ra, wa] = s;
       trips += t; rail += ra; walk += wa; none += s[13] ?? 0;
       return [period.name, t > 0 ? 100 * ra / t : 0];
     });
-    return { ...network, tripsPerDay: trips, railTripsPerDay: rail, trainShareByPeriod, split: splitOf(trips, rail, walk, none) };
+    // A bare copy solves every period. It must never inherit a morning's bubble key.
+    return { ...network, round: Math.max(0, network.round), tripsPerDay: trips, railTripsPerDay: rail, trainShareByPeriod, split: splitOf(trips, rail, walk, none) };
   }
 
   /** Zones with bare figures: open bare, or closed since (T-301). */

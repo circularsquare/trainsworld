@@ -9,7 +9,8 @@ import { signal } from "@preact/signals";
 import { BOATS, boatOf, type Boat } from "./boats";
 import { BUSES, busSizeOf, type BusSize } from "./buses";
 import type { DemandView } from "./demand";
-import { ridesOn, run0Stretch, runStops } from "./lineRuns";
+import { figuresFit, ridesOn, run0Stretch, runStops } from "./lineRuns";
+import { TRAIN_TYPES } from "./trackSpecs";
 import type { LineStats } from "./types";
 import { nextTrip, profileLine, profileRun } from "../map/profiles";
 
@@ -21,11 +22,12 @@ export const accountVersion = signal(0);
 export const QUEUE_STRIDE = 13;
 
 /** Demand's riders as `TrackApi.set_riders` reads them: the busiest-hour factors, then per line
- * its id, run 0 and run 1 stop counts (`n0`, `n1`) and, per period, boardings then alightings
- * at each route node (`n0 + n1`). Null while a result has no per-node riders. */
+ * its id, run 0 and run 1 stop counts (`n0`, `n1`), per period the riders aboard as run 0's and run 1's
+ * trains reach their first stop (0 where the loads don't fit the stops) and, per period, boardings then
+ * alightings at each route node (`n0 + n1`). Null while a result has no per-node riders. */
 export function packRiders(dv: DemandView): Float32Array | null {
   let size = 5;
-  for (const [, l] of dv.lines) if (l.board && l.alight) size += 3 + 2 * (l.board[0]?.length ?? 0) * l.board.length;
+  for (const [, l] of dv.lines) if (l.board && l.alight) size += 3 + 2 * (1 + (l.board[0]?.length ?? 0)) * l.board.length;
   if (size === 5) return null;
   const out = new Float32Array(size);
   for (let p = 0; p < 5; p++) out[p] = dv.peakHourFactor[p] ?? 1;
@@ -38,6 +40,12 @@ export function packRiders(dv: DemandView): Float32Array | null {
     out[i++] = Number(id);
     out[i++] = n0;
     out[i++] = n1;
+    const known = figuresFit(l.loads, n0, l.backCount, l) && l.loads.length === l.board.length;
+    for (let p = 0; p < l.board.length; p++) {
+      for (const [stretch, stop] of [[0, 0], [n0 - 1, n0]]) {
+        out[i++] = known ? Math.max(0, l.loads[p][stretch] - l.board[p][stop] + l.alight[p][stop]) : 0;
+      }
+    }
     for (let p = 0; p < l.board.length; p++) {
       out.set(l.board[p], i);
       i += nodes;
@@ -223,28 +231,75 @@ export function platformRoom(lengthM: number): number {
 export const SEATS_PER_CAR = 44;
 export const RATED_PER_CAR = 160;
 export const CRUSH_PER_CAR = 240;
-/** T-2195: a Medium boat holds two train cars' riders (T-3892: each size its own, game/boats.ts `BOATS`). */
-export const BOAT_CARS = 2;
 /** A car's length, m. */
 export const CAR_M = 20;
 
-/** Car-equivalent rider capacity of a line's vehicle: boats from BOATS, buses from BUSES, rail/tram from cars. */
-export function vehicleCarCapacity(line: { bus?: { ferry?: { boat?: Boat }; size?: BusSize }; cars: number }): number {
-  return line.bus?.ferry ? BOATS[boatOf(line.bus)].cars : line.bus ? BUSES[busSizeOf(line.bus)].cars : line.cars;
+type VehicleSize = Pick<LineStats, "type"> & { bus?: { ferry?: { boat?: Boat }; size?: BusSize }; cars: number };
+
+/** A vehicle in ordinary train cars, by the riders it holds. */
+export function accountCars(line: VehicleSize): number {
+  if (line.type) return line.cars * TRAIN_TYPES[line.type].ridersScale;
+  return line.bus?.ferry ? BOATS[boatOf(line.bus)].ridersScale : BUSES[busSizeOf(line.bus)].cars;
 }
 
 /** Seats, riders at the rated load and at crush of a train of `cars` cars, or of a bus (T-2919: its size's share of a
- * car, game/buses.ts `BUSES`, so its crowding reads as a train's) or boat (`BOAT_CARS`). */
+ * car, game/buses.ts `BUSES`, so its crowding reads as a train's) or boat (game/boats.ts `BOATS`). */
 export function capacity(cars: number): { seats: number; rated: number; crush: number } {
   return { seats: SEATS_PER_CAR * cars, rated: RATED_PER_CAR * cars, crush: CRUSH_PER_CAR * cars };
 }
 
-/** The platform lengths a player can set, m, a car apart. */
-export const PLATFORM_MIN_M = 60;
-export const PLATFORM_MAX_M = 400;
+/** Everyone in a cabin sits, so its rated load equals its limit. */
+export function vehicleRoom(st: VehicleSize) {
+  const room = capacity(accountCars(st));
+  return st.type === "cabin" ? { seats: room.crush, rated: room.crush, crush: room.crush } : room;
+}
+
+const fullAt = (crush: number) => crush - 0.5;
+const cabin = vehicleRoom({ type: "cabin", cars: 1 });
+export const CABIN_FULL_SHARE = fullAt(cabin.crush) / cabin.rated;
+
+export function loadShare(riders: number, trips: number, { rated, crush }: ReturnType<typeof vehicleRoom>): number | null {
+  return trips > 0 && rated > 0 ? Math.min(crush / rated, riders / (trips * rated)) : null;
+}
+
+/** Hour-relative float32 departures lose precision across slices. Round to whole seconds
+ * before hashing in centiseconds so whole-second departures keep their variation. */
+function tripVariation(way: number, departure: number): number {
+  let x = Math.imul(way, 0x9e3779b1) ^ Math.round(departure) * 100;
+  x = Math.imul(x ^ (x >>> 16), 0x7feb352d);
+  x = Math.imul(x ^ (x >>> 15), 0x846ca68b);
+  return (x ^ (x >>> 16)) / 2 ** 31;
+}
+
+/** One variation per departure, bounded on each stretch so the displayed load stays in its crowding band. */
+export function shownLoads(h: Pick<BoardHour, "epoch" | "offs" | "loads">, trips: Float32Array, lineOf: (line: number) => { stops: string[]; st: VehicleSize } | null): Float32Array {
+  const loads = h.loads.slice();
+  for (let i = 0; i < trips.length; i += 2) {
+    const start = h.offs[i];
+    if (start < 0) continue;
+    const line = profileLine(trips[i]), l = lineOf(line);
+    if (!l) continue;
+    const { rated, crush } = vehicleRoom(l.st), full = fullAt(crush);
+    const z = tripVariation(line * 2 + profileRun(trips[i]), h.epoch + trips[i + 1]);
+    for (let j = start; j < start + l.stops.length - 1; j++) {
+      const load = loads[j];
+      if (load <= 0 || load >= full) continue;
+      // The second fill starts at rated, the panel says crowded half a rider later.
+      const crowded = rated + 0.5;
+      const lo = load > crowded ? crowded : load > rated ? rated : 0;
+      const hi = Math.min(full, load <= rated ? rated : load <= crowded ? crowded : full);
+      const a = Math.min(1.5 * Math.sqrt(load), load - lo, hi - load);
+      const shown = Math.fround(load + z * a);
+      // Float32 rounding can land on the open edge of the band.
+      if (shown > lo && shown <= hi && shown < full) loads[j] = shown;
+    }
+  }
+  return loads;
+}
+
 /** A platform length stepped `dir` cars longer (negative: shorter), kept within the limits. */
-export const stepPlatform = (lengthM: number, dir: number): number =>
-  Math.max(PLATFORM_MIN_M, Math.min(PLATFORM_MAX_M, lengthM + dir * CAR_M));
+export const stepPlatform = (track: { readonly platform: readonly [number, number] }, lengthM: number, dir: number): number =>
+  Math.max(track.platform[0], Math.min(track.platform[1], lengthM + dir * CAR_M));
 
 /** One platform of a station in the inspector: a line and direction. */
 export interface PlatformNow {

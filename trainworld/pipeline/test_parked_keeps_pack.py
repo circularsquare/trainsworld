@@ -11,6 +11,8 @@ import unittest
 from pathlib import Path
 from unittest import mock
 
+import shapely
+
 HERE = Path(__file__).resolve().parent
 for d in (HERE, HERE.parent / "tools", HERE.parent / "tools" / "country", HERE.parent / "checks"):
     if str(d) not in sys.path:
@@ -66,6 +68,58 @@ class ParkedKeepsPack(unittest.TestCase):
     def row_of(self, cid):
         return next(r for r in json.loads(self.plan.read_text(encoding="utf-8"))["metros"] if r["id"] == cid)
 
+    def test_restart_keeps_parked_neighbour_and_rebuilds_move_pair(self):
+        make_pack(self.packs, "a")
+        a = self.make_row("a", "parked")
+        a["run"] = gate_record.built_record(self.packs, a)
+        b = self.make_row("b", order=2)
+        for moved in (False, True):
+            with self.subTest(moved=moved), mock.patch.object(simbin, "code_on", return_value="old"), \
+                    mock.patch.object(simbin, "unchanged", return_value=True):
+                if moved:
+                    a["run"]["moves"] = b["run"]["moves"] = [{"from": "a", "to": "b", "at": [1, 1]}]
+                self.write_plan([a, b])
+                run = self.named("a,b", "T-1")
+                rows = run.select()
+                self.assertEqual([r["id"] for r in rows], ["a", "b"] if moved else ["b"])
+                if moved:
+                    self.assertTrue(run.resets(rows[0]))
+                with mock.patch.object(world_run, "REAL", self.root), mock.patch.object(run, "downloads", return_value={}), \
+                        mock.patch.object(run, "step", return_value=(True, 0, [])), mock.patch.object(run, "made"):
+                    run.prepare(run.claim(rows))
+                spec = json.loads((run.logs / "borders.json").read_text(encoding="utf-8"))
+                self.assertEqual(spec, [["a", "b"], []] if moved else [["b"], ["a"]])
+
+    def test_stop_after_read_records_only_new_caches(self):
+        row = self.make_row("a", extracts=["first", "next"])
+        self.write_plan([row])
+        run = self.named("a", "T-1")
+        osm = self.root / "osm"
+        old, new = osm_sweep.CACHES[:2]
+        (osm / ("first" + old)).touch()
+
+        def read(name, args, *a, **kw):
+            self.assertEqual((name, args[0]), ("@read_extract", "first"))
+            (osm / ("first" + new)).touch()
+            run.stopping = True
+            return True, 0, []
+
+        with mock.patch.object(world_run, "REAL", self.root), mock.patch.object(world_run, "OSM", osm), \
+                mock.patch.object(run, "downloads", return_value={}), mock.patch.object(run, "step", side_effect=read):
+            run.prepare([row])
+            self.assertEqual(run.made(), {"first": [new]})
+
+    def test_stop_between_downloads(self):
+        self.write_plan([self.make_row("a")])
+        run = self.named("a", "T-1")
+        with mock.patch.object(world_run, "OSM", self.root / "osm"), \
+                mock.patch.object(world_run.geofabrik, "url", return_value="local") as url, \
+                mock.patch.object(world_run, "requests") as http:
+            http.get.return_value.__enter__.return_value.iter_content.return_value = [b"test"]
+            run.stop_asked = lambda: (self.root / "osm/first.osm.pbf").exists()
+            run.downloads(["first", "next"], set())
+            url.assert_called_once_with("first")
+
     def _run_region_once(self, run, rows, gate_verdict="ship"):
         calls = []
 
@@ -82,7 +136,7 @@ class ParkedKeepsPack(unittest.TestCase):
                         "city": i, "verdict": gate_verdict, "gated": "2026-12-09T00:00:00",
                         "checks": [{"name": "pop_vs_fua", "status": "FAIL", "value": 2.0}] if fail else [],
                     }), encoding="utf-8")
-            return True, 0, "ok"
+            return True, 0, [] if name == "@borders" else "ok"
 
         downloads_called = []
 
@@ -98,6 +152,7 @@ class ParkedKeepsPack(unittest.TestCase):
                 mock.patch.object(run, "clear_row_caches") as clear_caches, \
                 mock.patch.object(run, "unregister"), \
                 contextlib.redirect_stdout(io.StringIO()):
+            run.prepare(rows)
             shipped = run.run_regions([rows])
         return shipped, calls, downloads_called, clear_caches.call_count
 
@@ -265,6 +320,30 @@ class ParkedKeepsPack(unittest.TestCase):
             res_ok = pack_gate.water_points(hdr, FakeMask(), None, city="a", row={"status": "parked"})
             self.assertAlmostEqual(res_ok["value"], 2 / 3)
             self.assertEqual(res_ok["n"], 3)
+
+    def test_water_narrower_than_the_mask_keeps_is_not_asked_for(self):
+        """docs/adding-a-city-by-hand.md "5. Check each pack": a 50 m mask drops water under 100 m wide."""
+        class DryMask:
+            def at(self, x, y):
+                return pack_gate.np.zeros(len(x), bool)
+
+        hdr = {"origin": {"lon": 0.0, "lat": 0.0}, "water": {"cell_m": 50.0, "min_width_m": 100.0}}
+        k = pack_gate.math.degrees(1 / pack_gate.R_EARTH)
+        widths = [90, 110, 110, 110]
+        stored = {"points": [[2000 * i * k, 0.0, w / 2] for i, w in enumerate(widths)]}
+        rivers = [shapely.box(2000 * i * k, 0, (2000 * i + w) * k, 1000 * k) for i, w in enumerate(widths)]
+        with mock.patch.object(pack_gate, "WORK", str(self.root / "data/work")), \
+                mock.patch.object(pack_gate, "water_polygons", return_value=(rivers, [])):
+            for source in ("sampled", "stored"):
+                if source == "stored":
+                    (self.root / "data/work/a.water_points.json").write_text(json.dumps(stored), encoding="utf-8")
+                with self.subTest(source=source):
+                    res = pack_gate.water_points(hdr, DryMask(), None, city="a")
+                    self.assertEqual([round(2 * r, -1) for r in res["points"][:, 2]], [110] * 3)
+                    wide = pack_gate.water_points({**hdr, "water": {"min_width_m": 120.0}}, DryMask(), None, city="a")
+                    self.assertEqual(wide, {"skip": "0 water polygons 120 m across in the outline"})
+                    old = pack_gate.water_points({**hdr, "water": {}}, DryMask(), None, city="a")
+                    self.assertEqual(old["n"], 4)
 
     def test_osm_sweep_finished_uses_needs_build(self):
         make_pack(self.packs, "a")

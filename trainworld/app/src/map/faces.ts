@@ -1,16 +1,21 @@
 // Faces rising from platforms as riders get off a train (T-686): a happy one, a tired one when the
 // platform's riders waited long, a sad one when it is crowded (map/stationLife.ts decides), a few
-// with a rare look (T-1154). Sprites drawn once per look, on a 2D canvas of their own over the network, moved on the map's own projection. The canvas is
+// with a rare look (T-1154), and now and then one with a speech bubble (T-5887, map/facePhrases.ts).
+// Sprites drawn once per look, on a 2D canvas of their own over the network, moved on the map's own projection. The canvas is
 // drawn only while a face is alive: an animation frame loop starts with the first face and stops
 // with the last, so with none there is no work at all. Motion by design, like the trains.
 
 import type { Map as MlMap } from "maplibre-gl";
+import { moneyState } from "../game/money";
+import { hatAt, hats, type Hat } from "../game/shop";
+import { drawings } from "./riderHats";
 import { fitSparse } from "./gl";
 import type { Overlay } from "./overlay";
 import { SKIN, toneFor } from "./faceTones";
 import { mixHex } from "../game/palette";
 import { countryAt } from "../game/holidays";
 import { plainBoxHalfPx } from "./stationGeometry";
+import { phraseFor } from "./facePhrases";
 
 /** Faces alive at once, all platforms together. */
 const MAX_ALIVE = 36;
@@ -19,10 +24,18 @@ export const MAX_PER_PLATFORM = 5;
 /** A face's life, ms, and how far it rises, CSS px. */
 const LIFE_MS = 2000;
 const RISE_PX = 30;
+/** The chance that a face with no rare expression says something. */
+const SAY_CHANCE = 0.01;
+/** A talking face's life, ms: long enough to read its bubble. */
+const SAY_MS = 3500;
+/** A line with a longer name than this in the bubble's text, CSS px, isn't asked about. */
+const MAX_NAME_PX = 120;
+const BUBBLE_H = 18;
+const TAIL_PX = 5;
 
 /** A sprite's side, px, with room for a hat; a face's size on the map is that of a 48 px sprite
  * (T-686's), so a sprite is drawn SPRITE / 48 times it. */
-const SPRITE = 64;
+const SPRITE = 84, FACE_Y = 55;
 const SPRITE_SCALE = SPRITE / 48;
 
 /** Where a platform's faces rise (T-2751): its drawn centre line, PLATFORM_POINTS lng, lat pairs
@@ -55,6 +68,14 @@ interface Face {
   look: Look;
   /** sideways sway, px */
   sway: number;
+  say: string | null;
+}
+
+/** What a talking face could talk about: the local hour at its station and the other lines' names
+ * there. */
+export interface Near {
+  hour: number;
+  lines: readonly string[];
 }
 
 export type Mood = "happy" | "tired" | "sad";
@@ -71,8 +92,9 @@ const LOOK: Record<Mood, { fill: string; edge: string; ink: string }> = {
  * others); a hat or sunglasses goes over any face but a dead or sleepy one's eyes; a child is drawn
  * at CHILD_SCALE. */
 export type Expression = "" | "flat" | "sleepy" | "crying" | "dead";
-export type Accessory = "" | "bucket" | "cap" | "shades";
-/** T-1852: hair, in one of `HAIR` colours; a face with a hat has none. */
+type BasicAccessory = "bucket" | "cap" | "shades";
+export type Accessory = "" | BasicAccessory | Hat;
+/** T-1852: hair, in one of `HAIR` colours. */
 export type Hair = "" | "short" | "long" | "ponytail" | "wavy";
 export interface Look {
   mood: Mood;
@@ -86,7 +108,7 @@ export interface Look {
   skin: number;
 }
 export const EXPR_CHANCE: Record<Exclude<Expression, "">, number> = { flat: 0.04, sleepy: 0.04, crying: 0.08, dead: 0.03 };
-export const ACC_CHANCE: Record<Exclude<Accessory, "">, number> = { bucket: 0.04, cap: 0.04, shades: 0.03 };
+export const ACC_CHANCE: Record<BasicAccessory, number> = { bucket: 0.04, cap: 0.04, shades: 0.03 };
 /** T-2789: with the hats, about half of all faces have hair or a hat. T-2906: wavy's is times the
  * country's factor (faceTones `wavy`: more for Black and white faces, fewer for Asian ones). */
 export const HAIR_CHANCE: Record<Exclude<Hair, "">, number> = { short: 0.14, long: 0.12, ponytail: 0.08, wavy: 0.1 };
@@ -101,7 +123,7 @@ const HAIR = [
 ];
 
 /** `country`: the station's (T-1907), which sets the skin tone and hair colour (map/faceTones.ts). */
-export function pickLook(mood: Mood, rand: () => number = Math.random, country: string | null = null): Look {
+export function pickLook(mood: Mood, rand: () => number = Math.random, country: string | null = null, bought: readonly string[] = []): Look {
   let expr: Expression = "", acc: Accessory = "";
   const re = rand(), ra = rand();
   const exprs: Exclude<Expression, "">[] = mood === "sad" ? ["crying", "dead"] : ["flat", "sleepy"];
@@ -109,11 +131,13 @@ export function pickLook(mood: Mood, rand: () => number = Math.random, country: 
   for (const e of exprs) if (!expr && re < (t += EXPR_CHANCE[e])) expr = e;
   t = 0;
   for (const a of ["bucket", "cap", "shades"] as const) if (!acc && ra < (t += ACC_CHANCE[a])) acc = a;
+  const hat = !acc && bought.length ? hatAt((ra - t) * 100, bought) : undefined;
+  if (hat) acc = hat.id;
   if (acc === "shades" && (expr === "dead" || expr === "sleepy" || expr === "crying")) acc = "";
   const child = rand() < CHILD_CHANCE;
   let hair: Hair = "";
   const rh = rand(), { skin, tint, wavy } = toneFor(country, HAIR.length, rand(), rand());
-  if (!acc || acc === "shades") {
+  if (!acc || acc === "shades" || hat?.hair) {
     t = 0;
     for (const k of ["short", "long", "ponytail", "wavy"] as const) if (!hair && rh < (t += HAIR_CHANCE[k] * (k === "wavy" ? wavy : 1))) hair = k;
   }
@@ -140,19 +164,26 @@ const HATS = {
   cap: { fill: "#f4a983", edge: "#c9714d" },
 };
 
-/** One face, its centre at SPRITE/2 across and 4 px under SPRITE/2 down, leaving room above for a
- * hat. */
-export function sprite(look: Look | Mood): HTMLCanvasElement {
+export function sprite(look: Look | Mood, c = document.createElement("canvas"), pixelRatio = 1): HTMLCanvasElement {
   const l: Look = typeof look === "string" ? { mood: look, expr: "", acc: "", child: false, hair: "", tint: 0, skin: -1 } : look;
   const { mood, expr, acc, hair } = l;
-  const c = document.createElement("canvas");
-  c.width = c.height = SPRITE;
+  c.width = c.height = Math.round(SPRITE * pixelRatio);
   const g = c.getContext("2d")!;
-  const m = SPRITE / 2, mx = m, my = m + 4;
+  g.scale(c.width / SPRITE, c.height / SPRITE);
+  const mx = SPRITE / 2, my = FACE_Y;
   const { fill, edge, ink } = faceColours(l);
   g.lineCap = "round";
   g.lineJoin = "round";
   const h = hair ? HAIR[l.tint % HAIR.length] : null;
+  const hat = h && acc && hats.find(hat => hat.id === acc);
+  if (hat) {
+    // Keep the top of the clip hidden inside the headband or brim.
+    const top = my - (hat.hair ? 22 : 14);
+    g.save();
+    g.beginPath();
+    g.roundRect(mx - 28, top, 56, SPRITE, 16);
+    g.clip();
+  }
   if (h && hair === "long") drawLongBack(g, mx, my, h);
   else if (h && hair === "ponytail") drawPonytail(g, mx, my, h);
   else if (h && hair === "wavy") drawWavyBack(g, mx, my, h);
@@ -164,13 +195,15 @@ export function sprite(look: Look | Mood): HTMLCanvasElement {
   g.strokeStyle = edge;
   g.stroke();
   if (h) { if (hair === "wavy") drawWavyFringe(g, mx, my, h); else drawFringe(g, mx, my, h, hair === "long"); }
+  if (hat) g.restore();
   g.fillStyle = ink;
   g.strokeStyle = ink;
   g.lineWidth = 3;
   if (expr) drawExpression(g, expr, mx, my, ink, acc);
   else drawMood(g, mood, mx, my, edge, ink, acc === "shades");
   if (acc === "shades") drawShades(g, mx, my);
-  else if (acc) drawHat(g, acc, mx, my);
+  else if (acc === "cap" || acc === "bucket") drawHat(g, acc, mx, my);
+  else if (acc) drawings[acc](g, mx, my);
   return c;
 }
 
@@ -459,8 +492,8 @@ export class Faces {
 
   /** `count` faces from the platform of `station` (`lng`, `lat` its position, for its country),
    * rising from `spot`'s side of its drawn box, each in a free place along it, staggered over the
-   * next stretch of the train's stop. */
-  spawn(station: string, lng: number, lat: number, spot: PlatformSpot, count: number, mood: Mood) {
+   * next stretch of the train's stop. `near` is asked only for a face that talks. */
+  spawn(station: string, lng: number, lat: number, spot: PlatformSpot, count: number, mood: Mood, near: () => Near) {
     const room = Math.min(count, MAX_PER_PLATFORM - this.on(station), MAX_ALIVE - this.faces.length);
     if (room <= 0) return;
     this.ensure();
@@ -480,12 +513,26 @@ export class Faces {
       const t = Math.max(0, Math.min(1, 0.1 + (0.8 * (slot + 0.5 + (Math.random() - 0.5) * 0.4)) / SLOTS)) * (n - 1);
       const j = Math.min(n - 2, Math.floor(t)), r = t - j;
       const at = (p: ArrayLike<number>, o: number) => p[j * 2 + o] + (p[j * 2 + 2 + o] - p[j * 2 + o]) * r;
+      const look = pickLook(mood, Math.random, country, moneyState.peek()?.bought);
       this.faces.push({
         station, side, slot, lng: at(spot.line, 0), lat: at(spot.line, 1), alng: at(spot.across, 0), alat: at(spot.across, 1),
-        born: now + i * 160 + Math.random() * 220, look: pickLook(mood, Math.random, country), sway: (Math.random() * 2 - 1) * 5,
+        born: now + i * 160 + Math.random() * 220, look, sway: (Math.random() * 2 - 1) * 5,
+        // nobody asleep or knocked out talks
+        say: !look.expr && Math.random() < SAY_CHANCE ? this.say(country, mood, near()) : null,
       });
     }
     if (!this.raf) this.raf = requestAnimationFrame(() => this.frame());
+  }
+
+  private say(country: string | null, mood: Mood, { hour, lines }: Near): string | null {
+    const ctx = this.ctx;
+    if (!ctx) return null;
+    ctx.font = this.bubbleFont();
+    return phraseFor(country, mood, hour, lines.filter((n) => ctx.measureText(n).width <= MAX_NAME_PX), Math.random);
+  }
+
+  private bubbleFont() {
+    return `600 11px ${getComputedStyle(this.map.getContainer()).fontFamily || "sans-serif"}`;
   }
 
   /** Drop every face (the switch turned off, or the view left the platforms' zoom). */
@@ -522,7 +569,8 @@ export class Faces {
     const ctx = this.ctx, sp = this.sprites;
     if (!ctx || !this.canvas) return;
     const now = performance.now(), dpr = this.map.getPixelRatio(), zoom = this.map.getZoom();
-    this.faces = this.faces.filter((f) => now - f.born < LIFE_MS);
+    const life = (f: Face) => (f.say ? SAY_MS : LIFE_MS);
+    this.faces = this.faces.filter((f) => now - f.born < life(f));
     fitSparse(this.canvas, this.map, this.faces.length > 0);
     if (!this.faces.length) return;
     ctx.setTransform(1, 0, 0, 1, 0, 0);
@@ -531,8 +579,10 @@ export class Faces {
     // a little larger the closer the view, from 14 px at the platforms' zoom to 20 px
     const size = 14 + 6 * Math.min(1, Math.max(0, (zoom - 14) / 3));
     const out = ACROSS * plainBoxHalfPx(this.overlay.renderer.stationStyle, zoom);
+    // bubbles go on after every face, so that no face covers one
+    const bubbles: { text: string; x: number; y: number; alpha: number }[] = [];
     for (const f of this.faces) {
-      const u = (now - f.born) / LIFE_MS;
+      const u = (now - f.born) / life(f);
       if (u < 0) continue;
       const p = this.map.project([f.lng, f.lat]), q = this.map.project([f.alng, f.alat]);
       const ql = Math.hypot(q.x - p.x, q.y - p.y) || 1;
@@ -542,11 +592,51 @@ export class Faces {
       const x = px + f.sway * Math.sin(u * Math.PI * 2), y = py - RISE_PX * ease - 4;
       const key = lookKey(f.look);
       let img = sp.get(key);
-      if (!img) sp.set(key, (img = sprite(f.look)));
+      if (!img) {
+        if (sp.size >= 500) sp.clear();
+        img = sprite(f.look);
+        sp.set(key, img);
+      }
       const s = size * SPRITE_SCALE * (f.look.child ? CHILD_SCALE : 1);
-      // the face sits 4 sprite px under the sprite's centre
-      ctx.drawImage(img, x - s / 2, y - s / 2 - (4 * s) / SPRITE, s, s);
+      ctx.drawImage(img, x - s / 2, y - (FACE_Y * s) / SPRITE, s, s);
+      if (f.say) {
+        const clearance = f.look.acc in drawings ? FACE_Y : FACE_R + 10;
+        bubbles.push({ text: f.say, x, y: y - (clearance * s) / SPRITE, alpha: ctx.globalAlpha });
+      }
+    }
+    if (bubbles.length) {
+      ctx.font = this.bubbleFont();
+      ctx.textAlign = "center";
+      ctx.textBaseline = "middle";
+      // whatever way the page reads: an Arabic phrase carries its own direction
+      ctx.direction = "ltr";
+      for (const b of bubbles) {
+        ctx.globalAlpha = b.alpha;
+        drawBubble(ctx, b.text, b.x, b.y);
+      }
     }
     ctx.globalAlpha = 1;
   }
+}
+
+/** A speech bubble whose tail ends at (x, y), in the context's font. */
+function drawBubble(ctx: CanvasRenderingContext2D, text: string, x: number, y: number) {
+  const w = ctx.measureText(text).width + 12, r = 6;
+  const left = x - w / 2, right = x + w / 2, bottom = y - TAIL_PX, top = bottom - BUBBLE_H;
+  ctx.beginPath();
+  ctx.moveTo(x - 4, bottom);
+  ctx.arcTo(left, bottom, left, top, r);
+  ctx.arcTo(left, top, right, top, r);
+  ctx.arcTo(right, top, right, bottom, r);
+  ctx.arcTo(right, bottom, left, bottom, r);
+  ctx.lineTo(x + 3, bottom);
+  ctx.lineTo(x, y);
+  ctx.closePath();
+  ctx.fillStyle = "#ffffff";
+  ctx.fill();
+  ctx.lineWidth = 1;
+  ctx.strokeStyle = LOOK.happy.ink;
+  ctx.stroke();
+  ctx.fillStyle = LOOK.happy.ink;
+  ctx.fillText(text, x, top + BUBBLE_H / 2 + 0.5);
 }

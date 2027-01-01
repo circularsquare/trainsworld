@@ -1,4 +1,4 @@
-// Kinds of day (T-260, T-262, docs/demand-timing.md): weekday, Saturday and Sunday. The calendar is
+// Kinds of day (T-260, T-262, docs/demand-rules.md "Calendar"): weekday, Saturday and Sunday. The calendar is
 // `day_kind_at` in sim/src/track/params.rs (the boarding account reads it); this is its copy for
 // the main thread and the clock worker. Game day 1, a new game's first, is a Monday, so days 6 and
 // 7 of each week are Saturday and Sunday where a place's country says nothing else (its holidays
@@ -11,7 +11,7 @@ import { t } from "../i18n";
 import { lazyTexts } from "./lazyText";
 
 /** 0 weekday, 1 Saturday, 2 Sunday, 3 a superholiday's away day (T-264, a scaled Sunday), 4 its
- * going-out day and 5 its coming-back day (T-1373: a weekday and a Sunday with twice a weekday's
+ * going-out day and 5 its coming-back day (T-1373: a weekday and a Sunday with 1.885 times a weekday's
  * longer trips, leaning out of big places and back): an index into the per-day results. */
 export type DayKind = 0 | 1 | 2 | 3 | 4 | 5;
 export const DAY_KINDS: DayKind[] = [0, 1, 2, 3, 4, 5];
@@ -73,10 +73,6 @@ export function shortDate(day: number): string {
 export function dateName(day: number): string {
   return t("days.dateName", { weekday: weekdayName(day), date: shortDate(day) });
 }
-
-/** The kind of day at time `t` (seconds). Callers pass local time (T-309, game/localTime.ts): a
- * line's or a view's, never the bare game clock outside New York's time zone. */
-export const dayKindAt = (t: number): DayKind => dayKindOf(Math.floor(t / 86400));
 
 /** The kind of day it is in the local time in view (T-309), kept by game/clock.ts as the minutes
  * pass and the view pans (main thread only). */

@@ -1,7 +1,7 @@
 //! Cash, the fleet, running costs, upkeep and the quotes for what an edit costs.
 
 use super::*;
-use crate::track::inactive::{bus_paid, edge_inactive, inactive_at};
+use crate::track::inactive::{edge_inactive, inactive_at};
 use crate::track::net::ConstructionBill;
 
 /// Pieces shorter than this (m) set no stretch's limit when longer ones are on it (`line_stretch_speeds`).
@@ -54,9 +54,10 @@ impl TrackApi {
     /// `ECONOMY` times (T-081).
     pub fn money_params(&self) -> Vec<f64> {
         let (train, high_speed) = (TrainType::Train.spec(), TrainType::HighSpeed.spec());
+        let (boat_km, rates) = (|t: TrainType| t.spec().run_train_km, upkeep_rates());
         vec![
             CAR_PRICE, train.run_car_km, ECONOMY, train.run_train_km, HS_CAR_PRICE, high_speed.run_car_km, high_speed.run_train_km,
-            UPKEEP_GROUND_KM, UPKEEP_STATION, crate::track::cost::track_factor(1, TrackKind::Regular), crate::track::cost::track_factor(2, TrackKind::HighSpeed),
+            UPKEEP_GROUND_KM, rates.station, crate::track::cost::tracks_share(1), TrackKind::HighSpeed.spec().upkeep,
             // T-1464: a bus's price US$M, running cost per bus-km and a route's upkeep a day per
             // road-km US$, a route's price per road-km US$M
             BUS_PRICE, RUN_COST_BUS_KM, UPKEEP_BUS_KM, BUS_ROUTE_COST_PER_KM,
@@ -65,14 +66,14 @@ impl TrackApi {
             UPKEEP_VIADUCT_KM, UPKEEP_CUT_KM, UPKEEP_BORED_KM,
             // T-2193: a boat's price US$M, running cost per boat-km US$, a port's upkeep a day US$
             // and its price US$M
-            BOAT_PRICE, RUN_COST_BOAT_KM, UPKEEP_PORT, PORT_COST,
+            BOAT_PRICE, boat_km(TrainType::MediumBoat), rates.port, PORT_COST,
             // T-2619: an underground station's upkeep a day US$ (index 8 is any other station's)
-            UPKEEP_STATION_UNDER,
+            rates.station_under,
             // a one-platform station's share of either station figure
             UPKEEP_ONE_PLATFORM_SHARE,
             // T-3892: a Small boat's price US$M and running cost per boat-km US$, then a Large one's
             // (indices 18 and 19 are Medium's)
-            SMALL_BOAT_PRICE, SMALL_RUN_COST_BOAT_KM, LARGE_BOAT_PRICE, LARGE_RUN_COST_BOAT_KM,
+            SMALL_BOAT_PRICE, boat_km(TrainType::SmallBoat), LARGE_BOAT_PRICE, boat_km(TrainType::LargeBoat),
             // T-3907: BRT's price per road-km US$M, its upkeep a day per road-km in place of a bus route's US$, and
             // its buses' least moving speed km/h
             BRT_COST_PER_KM, UPKEEP_BRT_KM, crate::track::streets::lane_kmh(true),
@@ -81,6 +82,9 @@ impl TrackApi {
             // T-5565: an Articulated bus's price US$M and running cost per bus-km US$ (indices 11 and 12 are a
             // Standard one's)
             ART_BUS_PRICE, ART_RUN_COST_BUS_KM,
+            // a tram stop's and a bus station's upkeep a day US$, then what each rider on or off costs at a station or
+            // port, a tram stop and a bus station US$
+            rates.stop, rates.bus_station, rates.rider, rates.rider_stop, rates.rider_bus,
         ]
     }
     /// Line `line`'s running cost, US$ a game hour at world prices, in each demand period (`PERIOD_HOURS`) on weekdays,
@@ -91,7 +95,7 @@ impl TrackApi {
         let (n, l) = (&self.w.net, line as usize);
         let Some(s) = self.w.svc_any(line).filter(|s| s.running) else { return vec![0.0; DAY_ROWS * PERIOD_HOURS.len()] };
         let (train_km, car_km) = run_costs(n, l);
-        let trip = s.lap_m() / 1000.0 * (train_km + s.cars as f64 * car_km) * ECONOMY;
+        let trip = s.lap_m() / 1000.0 * (train_km + s.cars as f64 * car_km) * ECONOMY * (1.0 - s.saving());
         let (lead_h, slots) = (s.lead(n, l) / 3600.0, n.period_slot());
         (0..DAY_ROWS).flat_map(|row| {
             let tph = move |q: usize| n.line_tph_on(l, row, slots[q]) as f64;
@@ -144,13 +148,14 @@ impl TrackApi {
         if !flags.is_empty() {
             out.push(flags);
         }
-        let list_pairs: [(&str, Vec<u32>, Vec<u32>); 13] = [
+        let list_pairs: [(&str, Vec<u32>, Vec<u32>); 14] = [
             ("off_edges", self.kept.edge_flag_list(0, false), self.off_edges()),
             ("hsr_edges", self.kept.edge_flag_list(1, false), self.hsr_edges()),
             ("oneway_edges", self.kept.edge_flag_list(2, true), self.oneway_edges()),
             ("join_edges", self.kept.edge_flag_list(3, true), self.join_edges()),
             ("edge_limits", self.kept.edge_flag_list(4, true), self.edge_limits()),
             ("edge_ramps", self.kept.edge_flag_list(5, true), self.edge_ramps()),
+            ("ordinary_tracks", self.kept.edge_flag_list(6, true), self.ordinary_tracks()),
             ("off_stations", self.kept.node_flag_list(0, false), self.off_stations()),
             ("named_stations", self.kept.node_flag_list(1, false), self.named_stations()),
             ("unbound_stations", self.kept.node_flag_list(2, false), self.unbound_stations()),
@@ -187,28 +192,23 @@ impl TrackApi {
     /// Each running line's share of the upkeep a game day, US$M, as `[line, share]` pairs, then
     /// `[-1, rest]` for the track and stations no running line uses (T-867). Each edge's upkeep is
     /// split between the lines on it by their vehicles a day, each station's between the lines
-    /// stopping there. `hours`: hours a day at each demand level.
-    pub fn line_upkeep(&self, hours: &[f64]) -> Vec<f64> {
-        let n = &self.w.net;
-        let w: Vec<f64> = self.w.svc.lines.iter().enumerate().map(|(l, s)| {
-            if !s.running { return 0.0 }
-            (0..ROWS).map(|k| n.line_tph[l][n.row_slot(l, k)] as f64 * hours.get(k).copied().unwrap_or(0.0)).sum()
-        }).collect();
-        self.upkeep_shares(w)
-    }
-    /// T-3542: `line_upkeep` with `hours` a day in each demand period (`PERIOD_HOURS`), each period
-    /// at the slot serving it; periods sharing a slot weigh as one stretch, so with every line on
-    /// three rows it gives `line_upkeep`'s shares.
-    ///
+    /// stopping there. `hours`: hours a day in each demand period (`PERIOD_HOURS`), each period
+    /// at the slot serving it (T-3542); periods sharing a slot weigh as one stretch.
     pub fn line_upkeep_periods(&mut self, hours: &[f64]) -> Vec<f64> {
         self.kept_now();
         self.kept.shares_for(&self.w, hours)
     }
 }
 
+#[cfg(test)]
 impl TrackApi {
-    /// The upkeep shares from each line's weight (its trains a day), as `line_upkeep` gives them.
-    fn upkeep_shares(&self, w: Vec<f64>) -> Vec<f64> {
+    /// `line_upkeep_periods` worked out with nothing kept, `hours` a day at each demand level.
+    pub fn line_upkeep(&self, hours: &[f64]) -> Vec<f64> {
+        let n = &self.w.net;
+        let w: Vec<f64> = self.w.svc.lines.iter().enumerate().map(|(l, s)| {
+            if !s.running { return 0.0 }
+            (0..ROWS).map(|k| n.line_tph[l][n.row_slot(l, k)] as f64 * hours.get(k).copied().unwrap_or(0.0)).sum()
+        }).collect();
         upkeep_shares_of(&self.w, w)
     }
 }
@@ -228,7 +228,8 @@ pub(super) fn edge_shares(n: &Network, e: usize, bus_at: &std::collections::Hash
     }
 }
 
-/// `TrackApi::upkeep_shares` of `world` (each line's weight in `w`).
+/// `TrackApi::line_upkeep` of `world` (each line's weight in `w`, its trains a day).
+#[cfg(test)]
 fn upkeep_shares_of(world: &TrackWorld, w: Vec<f64>) -> Vec<f64> {
     {
         let n = &world.net;
@@ -240,7 +241,7 @@ fn upkeep_shares_of(world: &TrackWorld, w: Vec<f64>) -> Vec<f64> {
         let grid = std::cell::OnceCell::new();
         for l in n.bus_lines() {
             let usage = n.bus_busways(l, || grid.get_or_init(|| n.busways()).clone());
-            if let Some(u) = bus_upkeep_with(n, l, n.bus_road_m(l), usage.built_m, bus_paid(n, l), &lanes) {
+            if let Some(u) = bus_upkeep_with(n, l, n.bus_road_m(l), usage.built_m, crate::track::inactive::bus_paid(n, l), &lanes) {
                 if weight(l) > 0.0 { share[l as usize] += u } else { rest += u }
             }
             for e in usage.edges {
@@ -290,7 +291,7 @@ fn upkeep_shares_of(world: &TrackWorld, w: Vec<f64>) -> Vec<f64> {
 impl TrackApi {
     /// Even one piece or station can put a line into service. A refused edit has no price.
     pub fn construct_cost(&mut self, edges: &[u32], stations: &[u32]) -> Option<f64> {
-        self.pay_owed();
+        if !self.begin_quote() { return None; }
         let ops = self.construct_ops(edges, stations, &[]);
         self.construct_quote(ops, None).map(|(r, buy)| r.charge + fleet_price(buy))
     }
@@ -300,27 +301,71 @@ impl TrackApi {
     }
     /// Infrastructure and fleet, US$M. Even a running line can have construction pending.
     pub fn line_costs(&mut self, line: u32) -> Vec<f64> {
-        self.pay_owed();
+        if !self.begin_quote() { return vec![0.0; 2]; }
         let Some((edges, stops, buses)) = self.line_parts(line) else { return vec![0.0; 2] };
         let ops = self.construct_ops(&edges, &stops, &buses);
         self.construct_quote(ops, None).map_or_else(|| vec![0.0; 2], |(r, buy)| vec![r.charge, fleet_price(buy)])
     }
-    /// Whether a line runs high-speed trains (T-817).
-    pub fn line_fast(&self, line: u32) -> bool {
-        self.w.net.line_fast.get(line as usize).copied().unwrap_or(false)
+    /// The type of train a line runs, its place in `TRAIN_TYPES`; 255 for a bus or ferry line, or no line.
+    pub fn line_type(&self, line: u32) -> u8 {
+        let net = &self.w.net;
+        if net.line_ok(line) && !net.is_bus(line) && !net.is_ferry(line) { net.line_type(line) as u8 } else { u8::MAX }
     }
-    /// A line's trains: high-speed (true) or ordinary (T-817). Choosing high-speed buys the cars
-    /// the line needs beyond the spare high-speed ones; its ordinary cars stay as spares, and the
-    /// other way round.
-    pub fn set_line_fast(&mut self, id: u32, fast: bool) -> u32 {
-        let Some(mut d) = self.w.net.line_data(id) else { return self.refuse(Issue::NoSuchLine { line: id }) };
-        d.fast = fast;
-        self.run(Op::Line { id, data: Some(d) })
+    /// Pick the type of train a line runs (`TrainType::PICKS`), by its place in `TRAIN_TYPES`: only for a line that runs one of
+    /// them. It buys the cars the line needs beyond the spare ones of that type's fleet; the ones it ran
+    /// stay as spares.
+    pub fn set_line_type(&mut self, id: u32, code: u8) -> u32 {
+        self.set_line_types(&[id], code)
+    }
+    /// Pick the type of train for several lines in one undo step (`Op::Batch`).
+    pub fn set_line_types(&mut self, ids: &[u32], code: u8) -> u32 {
+        if ids.is_empty() { return 0; }
+        match self.line_types_batch(ids, code) {
+            Ok(op) => self.run(op),
+            Err(issue) => self.refuse(issue),
+        }
+    }
+    /// Cars `set_line_types(ids, code)` would buy beyond what the game owns, by fleet (`FLEET_ROWS`).
+    pub fn line_types_cars(&mut self, ids: &[u32], code: u8) -> Vec<u32> {
+        self.pay_owed();
+        if ids.is_empty() { return vec![]; }
+        let Ok(op) = self.line_types_batch(ids, code) else { return vec![] };
+        self.batch_quote(op, &super::crossovers::MovedCrossovers::default(), None)
+            .map_or_else(Vec::new, |(_, buy)| buy.to_vec())
+    }
+    /// Ids of built lines running `from` that `to` would cover from first stop to last sooner on straight level track
+    /// and whose trains fit `to`'s car limit.
+    pub fn faster_lines(&self, from: u8, to: u8) -> Vec<u32> {
+        let Some(from) = TrainType::ALL.into_iter().find(|&t| t as u8 == from) else { return vec![] };
+        let Some(to) = TrainType::ALL.into_iter().find(|&t| t as u8 == to) else { return vec![] };
+        let max_cars = u32::from(to.spec().max_cars);
+        let net = &self.w.net;
+        let mut out = vec![];
+        for (i, s) in self.w.svc.lines.iter().enumerate() {
+            let id = i as u32;
+            if !s.built || !net.line_ok(id) || net.is_bus(id) || net.is_ferry(id) || net.line_type(id) != from || s.cars > max_cars {
+                continue;
+            }
+            let stops = &s.runs[0].stop_s;
+            if stops.len() < 2 {
+                continue;
+            }
+            let (mut t_from, mut t_to) = (0.0, 0.0);
+            for w in stops.windows(2) {
+                let d = (w[1] - w[0]).max(0.0);
+                t_from += profile::stop_to_stop_s(from, d);
+                t_to += profile::stop_to_stop_s(to, d);
+            }
+            if t_to < t_from {
+                out.push(id);
+            }
+        }
+        out
     }
     /// Per stretch between stops of run 0 (T-817): the highest speed the trains reach there, the
     /// highest the limits allow, km/h, and what sets that limit: 0 the trains' top speed, 1 the
     /// track (ordinary track's 160), 2 curves, 3 a crossover, 4 a piece's own speed limit (T-3405), 5 a ramp
-    /// (T-3027).
+    /// (T-3027), 6 street-running tram track, 7 dedicated tram track.
     pub fn line_stretch_speeds(&self, line: u32) -> Vec<f64> {
         let net = &self.w.net;
         let Some(s) = self.svc_line(line) else { return vec![] };
@@ -336,8 +381,9 @@ impl TrackApi {
             let segs = || (n0..n1).filter(|&i| net.d_live(run.segs[i].edge()));
             let long = segs().any(|i| net.edge_pieces(net.d_piece(run.segs[i].edge())).iter().any(|pc| pc.len >= SHORT_PIECE_M));
             for i in segs() {
-                let e = net.d_piece(run.segs[i].edge());
-                let cap = net.v_cap(e);
+                let track = net.track(net.d_track(run.segs[i].edge()));
+                let e = track.piece;
+                let (cap, kind) = (net.track_cap(e, track.key), net.track_kind(e, track.key));
                 let pcs = net.edge_pieces(e);
                 let (w0, w1, whole) = run.window(net, i);
                 for l in net.edge_limits(e, f64::INFINITY) {
@@ -349,7 +395,19 @@ impl TrackApi {
                     let v = own.min(cap).min(top);
                     if v > best + 1e-9 {
                         best = v;
-                        why = if top <= cap && top <= own { 0.0 } else if cap <= own { if cap < net.v_kind_cap(e) { 4.0 } else { 1.0 } } else if l.ramp { 5.0 } else { 2.0 };
+                        why = if top <= cap && top <= own {
+                            0.0
+                        } else if cap <= own {
+                            if cap < net.v_kind_cap(e, kind) {
+                                4.0
+                            } else {
+                                match kind {
+                                    TrackKind::StreetTram => 6.0,
+                                    TrackKind::Tram => 7.0,
+                                    _ => 1.0,
+                                }
+                            }
+                        } else if l.ramp { 5.0 } else { 2.0 };
                     }
                 }
             }
@@ -420,7 +478,7 @@ impl TrackApi {
     /// US$M left unbuilt, then Construct all's seven-number rows including new cars.
     pub fn blueprint_quote(&mut self) -> Vec<f64> {
         // (T-4272: the trains owed services need are bought first, as on the whole path, so the quote prices only its own)
-        self.pay_owed();
+        if !self.begin_quote() { return vec![]; }
         let ops = self.construct_all_ops();
         if ops.is_empty() { return vec![self.kept_unbuilt()]; }
         let net = &self.w.net;
@@ -431,6 +489,7 @@ impl TrackApi {
         }).collect();
         let mut bill = ConstructionBill::new(moves, ferries);
         let Some((r, buy)) = self.construct_quote(ops, Some(&mut bill)) else {
+            if self.w.net.hover.called_off() { return vec![]; }
             // (Construct all is refused then, charging nothing: the blueprint's own prices and the moves' own are all there is
             // to show, and a row keeps Construct pressable so the refusal reaches the player)
             let mut rows = self.w.net.blueprint_cost_items();
@@ -446,7 +505,7 @@ impl TrackApi {
         let mut rows = bill.finish(&self.w.net, &r);
         // A crossover laid again costs money without reducing the unbuilt value.
         rows.insert(0, (r.cost_after - r.built_after).max(0.0));
-        for (row_kind, vehicle) in [(5.0, 1), (11.0, 3), (15.0, 2), (13.0, 4)] {
+        for (row_kind, vehicle) in [(5.0, 1), (11.0, 3), (15.0, 2), (13.0, 4), (19.0, 5)] {
             let mut qty = 0u32;
             let mut cost = 0.0;
             for (k, r) in FLEET_ROWS.iter().enumerate() {
@@ -464,6 +523,27 @@ impl TrackApi {
 }
 
 impl TrackApi {
+    pub(super) fn begin_quote(&mut self) -> bool {
+        crate::track::hover::without_sign(self, |a| &a.w.net.hover, Self::pay_owed);
+        !self.w.net.hover.called_off()
+    }
+
+    fn line_type_op(&self, id: u32, code: u8) -> Result<Op, Issue> {
+        let Some(mut d) = self.w.net.line_data(id) else { return Err(Issue::NoSuchLine { line: id }) };
+        let pick = TrainType::PICKS.into_iter().find(|&t| t as u8 == code);
+        let Some(pick) = pick.filter(|_| d.bus.is_none() && d.ferry.is_none() && d.pick.is_picked()) else {
+            return Err(Issue::LineSchedule { line: id });
+        };
+        d.pick = pick;
+        Ok(Op::Line { id, data: Some(d) })
+    }
+
+    fn line_types_batch(&self, ids: &[u32], code: u8) -> Result<Op, Issue> {
+        let ops: Result<Vec<Op>, Issue> = ids.iter().map(|&id| self.line_type_op(id, code)).collect();
+        let ops = ops?;
+        Ok(if ops.len() == 1 { ops.into_iter().next().unwrap() } else { Op::Batch(ops) })
+    }
+
     fn kept_unbuilt(&mut self) -> f64 {
         self.kept_now();
         let [total, built] = self.kept.costs(&self.w);
@@ -505,7 +585,7 @@ impl TrackApi {
         if let Some(b) = bill.as_deref_mut() {
             b.set_moved(&moved.edges, &moved.junctions);
         }
-        let (mut r, need) = self.w.trial_with_bill(op, cars_needed, bill).ok()?;
+        let (mut r, need) = self.with_trial_reader(|w, reader| w.service_trial(op, cars_needed, Some((bill, reader)))).ok()?;
         if moved.value > 0.0 {
             r.charge = r.replacement_charge(moved.value);
             r.rise += moved.value;
@@ -540,8 +620,8 @@ pub(super) fn cars_needed(w: &TrackWorld) -> [u32; FLEETS] {
     out
 }
 
-/// One fleet: price per car/vehicle (US$M), a bus's or boat's running cost per km (real US$; None for cars, whose
-/// train type has it), and vehicle noun (1 trains, 2 trams, 3 buses, 4 boats).
+/// One fleet: price per car/vehicle (US$M), a bus's running cost per km (real US$; None for cars and boats, whose
+/// type's row has it), and vehicle noun (1 trains, 2 trams, 3 buses, 4 boats, 5 cabins).
 pub(crate) struct FleetRow {
     pub price: f64,
     pub run_km: Option<f64>,
@@ -549,29 +629,30 @@ pub(crate) struct FleetRow {
 }
 
 /// Every fleet, by fleet number: 0 ordinary cars, 1 high-speed cars, 2 Standard buses, 3 Medium boats,
-/// 4 trams, 5 Small boats, 6 Large boats, 7 Articulated buses, 8 monorail cars.
-pub(crate) const FLEET_ROWS: [FleetRow; 9] = [
+/// 4 trams, 5 Small boats, 6 Large boats, 7 Articulated buses, 8 monorail cars, 9 rubber-tyred metro cars,
+/// 10 cable cars, 11 maglev cars.
+pub(crate) const FLEET_ROWS: [FleetRow; 12] = [
     FleetRow { price: CAR_PRICE, run_km: None, vehicle: 1 },
     FleetRow { price: HS_CAR_PRICE, run_km: None, vehicle: 1 },
     FleetRow { price: BUS_PRICE, run_km: Some(RUN_COST_BUS_KM), vehicle: 3 },
-    FleetRow { price: BOAT_PRICE, run_km: Some(RUN_COST_BOAT_KM), vehicle: 4 },
+    FleetRow { price: BOAT_PRICE, run_km: None, vehicle: 4 },
     FleetRow { price: TRAM_CAR_PRICE, run_km: None, vehicle: 2 },
-    FleetRow { price: SMALL_BOAT_PRICE, run_km: Some(SMALL_RUN_COST_BOAT_KM), vehicle: 4 },
-    FleetRow { price: LARGE_BOAT_PRICE, run_km: Some(LARGE_RUN_COST_BOAT_KM), vehicle: 4 },
+    FleetRow { price: SMALL_BOAT_PRICE, run_km: None, vehicle: 4 },
+    FleetRow { price: LARGE_BOAT_PRICE, run_km: None, vehicle: 4 },
     FleetRow { price: ART_BUS_PRICE, run_km: Some(ART_RUN_COST_BUS_KM), vehicle: 3 },
     FleetRow { price: MONORAIL_CAR_PRICE, run_km: None, vehicle: 1 },
+    FleetRow { price: RUBBER_CAR_PRICE, run_km: None, vehicle: 1 },
+    FleetRow { price: CABIN_PRICE, run_km: None, vehicle: 5 },
+    FleetRow { price: MAGLEV_CAR_PRICE, run_km: None, vehicle: 1 },
 ];
 
 pub(super) const FLEETS: usize = FLEET_ROWS.len();
 
 /// Which fleet number (`FLEET_ROWS`) a line's vehicles come from.
 pub(super) fn fleet_kind(n: &Network, l: usize) -> usize {
-    if let Some(r) = n.line_bus[l].as_ref() {
-        r.size.fleet()
-    } else if let Some(r) = n.line_ferry[l].as_ref() {
-        r.boat.fleet()
-    } else {
-        n.line_type(l as u32).spec().fleet
+    match &n.line_bus[l] {
+        Some(r) => r.size.fleet(),
+        None => n.line_type(l as u32).spec().fleet,
     }
 }
 
@@ -602,8 +683,12 @@ fn fleet_price(buy: [u32; FLEETS]) -> f64 {
 
 /// A constructed edge's upkeep a game day, US$M; None for blueprint and in an inactive city.
 pub(super) fn edge_upkeep(n: &Network, e: usize) -> Option<f64> {
-    (n.edge_alive[e] && n.edge_built[e] && !edge_inactive(n, e))
-        .then(|| n.edge_len[e] / 1000.0 * edge_upkeep_km(n, e) * crate::track::cost::share_factor(n.built_share(e as u32), n.edge_kind[e]) * ECONOMY / 1e6)
+    (n.edge_alive[e] && n.edge_built[e] && !edge_inactive(n, e)).then(|| {
+        let (km, rate) = (n.edge_len[e] / 1000.0, edge_upkeep_km(n, e));
+        let [own, ordinary] = n.track_shares(e as u32, crate::track::net::Priced::Built)
+            .map(|(kind, share)| crate::track::cost::track_upkeep(km, rate, share, kind));
+        (own + ordinary) * ECONOMY / 1e6
+    })
 }
 /// An edge's upkeep rate a route-km, real US$ (T-1931): the dearest structure between its lowest and
 /// highest level. The app reads the same two levels from `edges_info`, so its figures match
@@ -615,7 +700,7 @@ pub(super) fn edge_upkeep_km(n: &Network, e: usize) -> f64 {
 pub(super) fn upkept_station(n: &Network, i: usize) -> bool {
     n.station_berth(i as u32).is_none() && upkept_node(n, i)
 }
-/// A constructed port (T-2193) outside the inactive cities, upkept at `UPKEEP_PORT`.
+/// A constructed port (T-2193) outside the inactive cities.
 pub(super) fn upkept_port(n: &Network, i: usize) -> bool {
     n.station_berth(i as u32).is_some() && upkept_node(n, i)
 }
@@ -623,7 +708,7 @@ fn upkept_node(n: &Network, i: usize) -> bool {
     n.node_alive[i] && n.platform_len(i as u32) > 0 && n.station_built(i as u32) && !inactive_at(n.node_x[i], n.node_y[i])
 }
 pub(super) fn port_upkeep() -> f64 {
-    UPKEEP_PORT * ECONOMY / 1e6
+    upkeep_rates().port * ECONOMY / 1e6
 }
 /// A constructed bus route's upkeep a game day, US$M, a BRT one's lanes included (T-3907); None for a
 /// planned one (T-1464). `lanes`: each line's part of the lanes' upkeep, road metres (`Network::brt_upkeep_m`); `paid`:
@@ -637,9 +722,15 @@ pub(super) fn bus_upkeep_with(n: &Network, l: u32, road: f64, busway_m: f64, pai
     })
 }
 pub(super) fn station_upkeep(n: &Network, i: usize) -> f64 {
-    if n.station_road(i as u32).is_some() {
-        return UPKEEP_BRT_STATION * ECONOMY / 1e6;
-    }
-    let share = if n.one_platform(i as u32) { UPKEEP_ONE_PLATFORM_SHARE } else { 1.0 };
-    n.node_kind(i as u32).spec().station_upkeep.unwrap_or_else(|| crate::track::cost::station_upkeep(n.node_level[i]) * share) * ECONOMY / 1e6
+    let kind = if n.station_road(i as u32).is_some() { StationRate::BusStation } else { n.node_kind(i as u32).spec().station_rate };
+    let day = match kind {
+        StationRate::BusStation => upkeep_rates().bus_station,
+        StationRate::Stop => upkeep_rates().stop,
+        StationRate::Cable => upkeep_rates().port,
+        StationRate::Station => {
+            let share = if n.one_platform(i as u32) { UPKEEP_ONE_PLATFORM_SHARE } else { 1.0 };
+            crate::track::cost::station_upkeep(n.node_level[i]) * share
+        }
+    };
+    day * ECONOMY / 1e6
 }

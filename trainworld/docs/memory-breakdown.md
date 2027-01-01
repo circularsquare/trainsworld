@@ -60,7 +60,7 @@ Rates: a reached zone is a median 3.0 MB in a solving worker (Shanghai 30, T-116
 
 **Solving worker.** Asia 1,489: cities about 572, market about 662 (split by pass share, T-3373 B), 247 above the live
 heap at the peak. WASM never shrinks (T-3472): 400-470 MB of Asia's sits empty once zones go coarse, and returning it
-costs a whole re-solve (T-3492). Under the split pool (`?split`, on by default) each solving worker holds only its
+costs a whole re-solve (T-3492). Under the split pool each solving worker holds only its
 zones and the market's holder (T-3373 B), so this is per worker, not per pool.
 
 **Aux worker.** It opens the zones on or near screen or selected (`auxWanted`), fine, with no everyday layer and no market (`demandWorkerPacks.ts`
@@ -101,7 +101,7 @@ the private `_maxTileCacheZoomLevels` to 40 for recording). The GPU process grew
 between cities (T-3917); on a phone after five jumps 12-13 tiles were cached a source (T-3497).
 
 **Other workers.** The app's own: `clock`, `demand` (solving, aux; and the focus pool's while it runs), `demandSums`,
-`commuters`, `shadeMesh`, `outlineTopo`, `demFlat`, `realRoute` (track and street snapping), `ferryWater`,
+`commuters`, `shadeMesh`, `travelDraw` (while the isochrone map is open), `outlineTopo`, `demFlat`, `realRoute` (track and street snapping), `ferryWater`,
 `countryNear`, `placeSearch`, `diagram`, `gzip`, `cacheWrite`, `freezeTrace`; plus MapLibre's workers, which parse
 vector tiles and hold every GeoJSON source's data and index. MapLibre's worker held up to 90 MB committed after the
 basemap's tiles parsed, collected late (T-2802). The harness lists every worker by file.
@@ -124,7 +124,7 @@ the memory-infra table below shows `malloc` and the partitions moving most.
   PNG cache is 5 x that count (was 400).
 - **The aux worker's consumers** are the list above; none needs a zone off screen.
   *Stage 1 done:* `demandClient.ts` (`solvingHolders` solving holders only; `auxFetching`/`auxOpen`/`onAuxOpen`),
-  `demandClientPacks.ts` (`auxWanted`/`auxKeepSet`/`ensureAux`/`fetchAux`/`whenAuxOpen`/`closeAux`, swept with
+  `demandClientPacks.ts` (`auxWanted`/`ensureAux`/`fetchAux`/`whenAuxOpen`/`closeAux`, swept even during loading with
   `CLOSE_MS` 60 s and `KEEP_SPARE` 2), `demandWorkerPlan.ts` (`setupAuxCity` from `auxJobs`, kept by `pruneVersions`: the newest 6 and those on screen)
   and `demandWorkerQuery.ts` (lazy `cellModes` subzone setup on demand); `auxShared` (phones) unchanged.
 
@@ -301,8 +301,7 @@ Once an edit replaces a network, a demand result or an edge map, only what is st
 | Trip view rebuild guard | `map/tripView.ts` `builtOn` | one reference to the drawn network: not a cache, but a stale one pinned the old network until T-5382 6a; rebuilds when `overlay.renderer.net` differs | Main | `renderer.setNetwork`, `lastNet` held by the page and clock |
 | Bus and rail road routing | `map/busRoads.ts` `BusRoads`: `tiles`, `legs`, `snaps` | `legs` cleared past 300, `snaps` past 400, all cleared on a graph reset; `MAX_TILES` 100 caps a leg's length, not the cache | Main | `RoadFeed`, `ferryWater` |
 | Ferry water | `workers/ferryWater.worker.ts` `tiles`, `rasters`, `legs`, `assembled` | `KEEP_TILES` 160, `KEEP_RASTERS` 12, `KEEP_LEGS` 200 | Other worker | `clockGround` `waterFetches`, `ferry/ferryWater.ts` (page side) |
-| Band memo | `map/lineBands.ts` `BandMemo` (`memo`): each sample's ribbon in typed columns (`RibbonPool`, `ShapePool`, `DepPool`, T-4310) | replaced when the network's bands are rebuilt (past 400 changed edges, the pools start again); interned ids never renumber while it lasts | Clock | `map/ribbonSlots.ts` `SlotState` (the lines' slots and Traffic ribbons) |
-| Demand worker zone and market state | `workers/demandWorkerState.ts` `cities`, `everyday`, `marketParts`, `sumsByRound`, `cityOn`, `auxJobs`; `demandWorkerNet.ts` `capRatio`, `marketOn`, `sharedMkt`, `sharedTrail` (`Kept`) | by open zones, never an inactive city (T-7505) (solving holders hold their assigned zones; dedicated aux holds only near-screen + bare zones, swept after `CLOSE_MS` 60 s, `KEEP_SPARE` 2); `auxJobs` capped at the newest 6 and those on screen (`pruneVersions`); `capRatio` drops its oldest past 32 and those of clusters nothing holds as each solve starts; each figure in a `Kept` holds its network's lines and stops, and a copy on the network in hand until the next solve | Solving / Aux | `demandWorkerPacks.ts` `reopenLater`, `spareParts` |
+| Demand worker zone and market state | `workers/demandWorkerState.ts` `cities`, `everyday`, `marketParts`, `sumsByRound`, `cityOn`, `auxJobs`; `demandWorkerNet.ts` `capRatio`, `marketOn` (`Kept`) | by open zones, never an inactive city (T-7505) (solving holders hold their assigned zones; dedicated aux holds only near-screen + bare zones, swept after `CLOSE_MS` 60 s, `KEEP_SPARE` 2); `auxJobs` capped at the newest 6 and those on screen (`pruneVersions`); `capRatio` drops its oldest past 32 and those of clusters nothing holds as each solve starts; each figure in a `Kept` holds its network's lines and stops, and a copy on the network in hand until the next solve | Solving / Aux | `demandWorkerPacks.ts` `reopenLater`, `spareParts` |
 
 ### Past memory fixes and regressions
 
@@ -322,7 +321,7 @@ Newest last; MB are what the task recorded, not re-measured here. Where a row ha
 | 2026-12-22 | T-7423 | older trip results and replaced solves' networks: the money, achievement and station figures' keys, the lines list's kept rows, the zoomed-out station layer | see `notes/T-7423.md` | New York save, two edits with the panels opened: 1 of 26 results' figures still held, and only the current network; MB not measured |
 
 Measuring this again: `node trainworld/tools/perf_bench.mjs run <dist> --label L --saves typical --pan asia` records settled and
-after-pan MB by bucket (GPU, page, clock, solving, aux, native) in `notes/perf-ledger.jsonl`; `perf_bench.mjs trend`
+after-pan MB by bucket (GPU, page, clock, solving, aux, other, arrays by owner, V8 spare, browser) in `notes/perf-ledger.jsonl`; `perf_bench.mjs trend`
 prints them by release, and a big save against its city alone when both were run (`na-nyc` / `nyc-alone`,
 `asia-tyo` / `tyo-alone`). The bench's buckets are Windows private bytes of a production build, so they sit below
 `memory-breakdown.mjs`'s dev-server figures.

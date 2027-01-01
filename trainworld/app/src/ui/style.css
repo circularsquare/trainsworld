@@ -1,21 +1,10 @@
-/* trainworld UI. Three colour tokens per colour theme and light or dark (--bg, --text, --accent),
+/* trainworld UI. Three colour tokens (index.html) per colour theme and light or dark (--bg, --text, --accent),
    two for warnings (--bad, --warn); everything else in the UI is mixed from them. The map's own
    light and dark colours (--map-land, --map-ink) are set from game/shades.ts. Line, mode and level
    colours never change (game/palette.ts). Nunito, Zen Maru Gothic for kana and kanji; sizes 12, 14, 18 px (16 for the top bar's figures); weights 400, 700 and 500 (the top bar's figures). No transitions. */
 
-/* --light-bg and --light-accent keep their value in dark, for what stays light there (--handle-hot) */
-:root,
-:root[data-theme="pink"]  { --light-bg: #fbf7f0; --light-accent: #d9788e; --text: #4b403a; }
-:root[data-theme="blue"]  { --light-bg: #f6f9fb; --light-accent: #4f8ac6; --text: #2f4255; }
-:root[data-theme="green"] { --light-bg: #f6f6ec; --light-accent: #7f9f4f; --text: #3d4535; }
-:root { --bg: var(--light-bg); --accent: var(--light-accent); }
-/* T-039: the dark theme, each colour's background a near-black tinted towards it */
-:root[data-shade="dark"],
-:root[data-shade="dark"][data-theme="pink"]  { --bg: #262120; --text: #ebe3de; --accent: #e08aa0; }
-:root[data-shade="dark"][data-theme="blue"]  { --bg: #1d232a; --text: #dfe7ef; --accent: #6fa3da; }
-:root[data-shade="dark"][data-theme="green"] { --bg: #22241d; --text: #e3e6d8; --accent: #9dbb68; }
 :root { --bad: #b23a3a; --warn: #c0661c; --yellow: #c9a01c; --good: #3f8a3a; --map-land: #f2f2ef; --map-ink: #2b2b2b; }
-:root[data-shade="dark"] { color-scheme: dark; --dark-ink: 100%; --bad: #ec7b7b; --warn: #eb9a52; --yellow: #e5c34a; --good: #7cc576; }
+:root[data-shade="dark"] { --dark-ink: 100%; --bad: #ec7b7b; --warn: #eb9a52; --yellow: #e5c34a; --good: #7cc576; }
 /* T-1835, T-1852: every hotkey hint (key letters on buttons, bracketed keys in hovers, the Help panel's keys) is in the theme's accent */
 .key, .key.muted, .tip-key, .help-panel dt { color: var(--accent); }
 /* T-2157: a hint, not a figure: the keys on buttons and in hovers (brackets and all) at 0.7; the Help panel's list keeps full ink */
@@ -35,21 +24,25 @@
 /* T-2273: the ferry tool's leg from the active port to the pointer, over light or dark water */
 :root { --ferry-ghost: #1d4f91; }
 :root[data-shade="dark"] { --ferry-ghost: #9cc2ee; }
+/* an orange-to-blue scale (worst to best), distinct for red-green colour blindness; the Modes window's is red to
+   green unless the demand bubbles are Color blind (`data-colorblind`, game/palette.ts) */
+:root { --cb-worst: #d55e00; --cb-best: #0d8299; --mode-worst: var(--bad); --mode-best: var(--good); }
+:root[data-shade="dark"] { --cb-worst: #ec8432; --cb-best: #3dc0cf; }
+:root[data-colorblind] { --mode-worst: var(--cb-worst); --mode-best: var(--cb-best); }
 
 :root {
-  --font: "Nunito", "Zen Maru Gothic", system-ui, sans-serif;
-  --muted: color-mix(in srgb, var(--text) 58%, var(--bg));
-  --rule: color-mix(in srgb, var(--text) 22%, var(--bg));
   --shade: color-mix(in srgb, var(--text) 6%, var(--bg));
   --tint: color-mix(in srgb, var(--accent) 18%, var(--bg));
   /* a map handle under the pointer: light in dark too, or it is lost on the dark map */
   --handle-hot: color-mix(in srgb, var(--light-accent) 18%, var(--light-bg));
   --net-ink: #2b2b2b; /* station rims, in both themes */
   --dock-w: clamp(304px, 24vw, 352px);
-  --bar-h: 44px; /* T-349: one centre line; the status lies under the bar. T-1853: the sky beside the time */
   /* T-1695: one device pixel inside the zoomed panels (game/ui.ts sets --ui and --dpr): a hairline
      measured in these is the same whole pixels at every UI scale */
   --px: calc(1px / (var(--ui, 1) * var(--dpr, 1)));
+  /* one CSS px of the window in there. A control's size is in these, rounded to --px, so it is as big on a sharp screen;
+     --px alone is for line widths and small gaps */
+  --win-px: calc(1px / var(--ui, 1));
   /* the window's size in a zoomed panel's own px: a panel's limits are in these, since a bare vw or vh is zoomed too */
   --win-w: calc(100vw / var(--ui, 1)); --win-h: calc(100dvh / var(--ui, 1));
 }
@@ -63,8 +56,8 @@
 /* T-2889: Korean takes the system's hangul face after Nunito; lines break between words, not inside one */
 [lang]:lang(ko) { --font: "Nunito", "Pretendard", "Apple SD Gothic Neo", "Malgun Gothic", "Noto Sans KR", "Source Han Sans K", system-ui, sans-serif; }
 :root:lang(ko) body { word-break: keep-all; }
-/* T-3398: Arabic takes a clean modern Arabic face after Nunito (so Latin and digits stay Nunito's) */
-[lang]:lang(ar) { --font: "Nunito", "Cairo", "IBM Plex Sans Arabic", "Geeza Pro", "Segoe UI", "Tahoma", "Noto Sans Arabic", system-ui, sans-serif; }
+/* T-3398: Arabic takes Parastoo (i18n/parastoo.css, Anita's pick) after Nunito (so Latin and digits stay Nunito's) */
+[lang]:lang(ar) { --font: "Nunito", "Parastoo", "Geeza Pro", "Segoe UI", "Tahoma", "Noto Sans Arabic", system-ui, sans-serif; }
 /* Element-scoped [lang] nodes resolve their own --font instead of inheriting body's resolved font-family */
 [lang]:is(:lang(ja), :lang(zh), :lang(ko), :lang(ar)):not(:root) { font-family: var(--font); }
 /* T-2680: Huninn and Hanzi Round have no bold, and the browser's made-up bold fills in dense hanzi (圓圈, 顯); a system bold face
@@ -78,13 +71,6 @@
 :root:is(:lang(ja), :lang(zh)) body { text-autospace: normal; }
 :root:lang(ja) body { word-break: auto-phrase; }
 
-* { box-sizing: border-box; }
-html, body { margin: 0; height: 100%; }
-body {
-  background: var(--bg); color: var(--text);
-  font-family: var(--font); font-size: 14px; line-height: 1.45;
-  overflow: hidden;
-}
 *, *::before, *::after { transition: none !important; animation: none !important; }
 /* T-647, Anita: the one exception to no animation, a small calm spinner for demand still loading */
 @keyframes spin { to { transform: rotate(360deg); } }
@@ -92,38 +78,12 @@ body {
   border: 2px solid color-mix(in srgb, var(--muted) 30%, transparent); border-top-color: var(--muted); vertical-align: 1px; animation: spin 1.2s linear infinite !important; }
 .spin.row-dot { margin-inline-end: 6px; }
 .status-tag .spin { width: 10px; height: 10px; vertical-align: 0; }
-/* T-677, T-1057: the bunny's train (ui/Spinner.tsx), the loading card's motion: wheels turn, the
-   track runs by, the car chugs, the ear tips bob */
-/* T-3160: layers over one box, each moving part a box of its own (moved without repainting) */
-.bunny-train { display: block; position: relative; width: 104px; aspect-ratio: 100 / 69; margin: 0 auto 4px; }
-.bt-l { position: absolute; left: 0; top: 0; width: 100%; height: 100%; overflow: visible; }
-/* the ties' clip spans x -12 to 112 of the drawing's 100; the ties' own box sits back on the drawing's */
-.bt-clip { left: -12%; width: 124%; overflow: hidden; }
-.bt-ties { left: calc(1200% / 124); width: calc(10000% / 124); }
-.bt-rail { stroke: var(--muted); }
-.bt-body { fill: color-mix(in srgb, var(--accent) 72%, #fff); }
-.bt-roof { fill: color-mix(in srgb, var(--accent) 30%, #f4efec); }
-.bt-curtain { fill: color-mix(in srgb, var(--accent) 52%, #fffdfb); }
-@keyframes bt-turn { to { transform: rotate(360deg); } }
-@keyframes bt-run { to { transform: translateX(-12%); } }
-/* 1.2 of the drawing's 69 high */
-@keyframes bt-chug { to { transform: translateY(-1.7391%); } }
-@keyframes bt-bob { to { transform: rotate(-6deg); } }
-.bt-wheel { animation: bt-turn .7s linear infinite !important; }
-.bt-ties { animation: bt-run .35s linear infinite !important; }
-.bt-train { animation: bt-chug .35s steps(2, jump-none) infinite alternate !important; }
-.bt-ears { animation: bt-bob .7s ease-in-out infinite alternate !important; }
 * { scrollbar-width: thin; scrollbar-color: var(--rule) transparent; }
-.muted { color: var(--muted); }
 /* Keep blueprint marks distinct from the blue arrows on built track. */
 :root { --bp-fill: #7c9fb8; --bp-ink: #2f62b3; }
 :root[data-shade="dark"] { --bp-fill: #adc9df; --bp-ink: #8db6ee; }
 .blueprint-tag { color: var(--bp-ink); font-weight: 600; }
-.big { font-size: 18px; font-weight: 700; }
-.small { font-size: 12px; }
 b, .b { font-weight: 700; }
-.num { font-variant-numeric: tabular-nums; }
-p { margin: 0; }
 
 #game { position: absolute; inset: 0; display: flex; }
 #dock-root, #topbar-root, #tools-root, #debug-root { display: contents; }
@@ -131,6 +91,12 @@ p { margin: 0; }
 /* ---------- buttons ---------- */
 
 button, input, select, textarea { font: inherit; color: inherit; }
+input:not(:where([type=range], [type=color], [type=file])), textarea, select, .purpose-filter {
+  border: 1px solid var(--rule); border-radius: 0; background: var(--bg); color: var(--text);
+}
+select { height: 28px; padding-inline: 6px 4px; cursor: pointer; }
+textarea, .new-game-find, .acct-panel input:not([type=checkbox], [type=radio]) { width: 100%; min-width: 0; padding: 4px 6px; }
+textarea { resize: vertical; }
 /* iOS Safari zooms the page on focusing a field whose text is under 16px. Divided by --ui so it is still 16px inside
    a panel zoomed down; !important because the boxes' own rules are more specific. A wide stepper's box grows with it,
    to hold a six-digit fare (VND, IDR). */
@@ -139,7 +105,7 @@ button, input, select, textarea { font: inherit; color: inherit; }
   .stepper.wide input.v { width: 64px; }
 }
 /* T-1292: a dropdown's list is drawn on the option's own background, white unless set */
-select, option, optgroup { background-color: var(--bg); color: var(--text); }
+option, optgroup { background-color: var(--bg); color: var(--text); }
 .btn {
   height: 28px; min-width: 28px; padding: 0 8px;
   border: 1px solid var(--rule); border-radius: 0;
@@ -181,9 +147,14 @@ svg { width: 16px; height: 16px; fill: none; stroke: currentColor; stroke-width:
 svg .solid { fill: currentColor; }
 svg .bg { fill: var(--bg); }
 svg .stroke2 { stroke-width: 2; }
+svg.mode { container: mode / inline-size; }
+@container mode (width < 16px) {
+  svg.mode > :not([stroke-width]) { stroke-width: 1.9; }
+}
 /* T-2959: the track-count icons are 20 px (even inside a 26 px button, so no half pixel) with 2-unit lines
    4 units apart, which land on whole device pixels at 1, 1.25 and 1.5 */
-.tool-bar .btn.icon svg.tracks { width: 20px; height: 20px; stroke-width: 2; stroke-linecap: butt; }
+.btn.icon > svg.mode, .tool-bar .btn.icon svg.tracks { width: 20px; height: 20px; }
+.tool-bar .btn.icon svg.tracks { stroke-width: 2; stroke-linecap: butt; }
 
 /* ---------- dock ---------- */
 
@@ -229,6 +200,7 @@ svg .stroke2 { stroke-width: 2; }
   max-height: calc(100% - 48px); overflow-y: auto; padding: 4px 14px 12px; background: var(--bg);
   border: 1px solid var(--rule); box-shadow: 0 2px 8px rgb(0 0 0 / 18%); }
 .help-panel h3 { font-size: inherit; margin: 10px 0 4px; }
+.help-tops { display: flex; flex-wrap: wrap; gap: 6px; margin-top: 8px; }
 /* T-3527: the common questions above the controls, one answer open at a time, ruled off from the controls */
 .help-qs { list-style: none; margin: 8px 0 0; padding: 0 0 8px; border-bottom: 1px solid var(--rule); }
 .help-q { display: flex; align-items: center; gap: 4px; width: 100%; min-height: 24px; padding: 0; border: 0; background: none;
@@ -239,16 +211,6 @@ svg .stroke2 { stroke-width: 2; }
 .help-q.open svg { transform: rotate(90deg); }
 .help-a { margin: 0 0 6px 16px; white-space: pre-line; }
 .help-ctl { color: var(--accent); }
-/* T-2264: the explainer opened by the "?" beside the effective time */
-.help-topic p { margin: 0 0 6px; }
-.help-topic ul { margin: 0 0 8px; padding-left: 18px; }
-.help-topic li { margin-bottom: 2px; }
-.help-topic h3 { margin: 8px 0 2px; color: var(--muted); }
-.split-graph { display: block; width: 100%; height: auto; margin-top: 6px; }
-.split-graph text { stroke: none; }
-.sg-in { fill: #fff; font-size: 12px; }
-.sg-guide { stroke: #fff; stroke-width: 1; stroke-dasharray: 3 3; stroke-opacity: .8; }
-.sg-dot { fill: #fff; stroke: var(--text); stroke-width: 1.5; }
 /* T-2603: the timetable chart (MareyChart.tsx) under the schedule panel's timetable; T-3817: its trains on a canvas,
    redrawn as the table zooms and scrolls; the rules, labels and now line in SVG over and under it */
 .marey-chart { position: relative; }
@@ -280,7 +242,6 @@ svg .stroke2 { stroke-width: 2; }
 .stt-mode-btn { display: inline-flex; align-items: center; gap: 4px; height: 24px; padding: 0 7px; font-size: 11px; font-variant-numeric: tabular-nums; background: color-mix(in srgb, var(--lc) 25%, var(--bg)); border-color: color-mix(in srgb, var(--lc) 55%, var(--bg)); color: var(--text); }
 .stt-mode-btn:hover { background: color-mix(in srgb, var(--lc) 42%, var(--bg)); }
 .stt-mode-btn.on { background: var(--lc); color: var(--lk); border-color: color-mix(in srgb, var(--lc) 60%, var(--bg)); }
-.stt-mode-btn svg { width: 13px; height: 13px; flex: none; }
 .stt-line-btn { display: inline-flex; align-items: center; gap: 4px; height: 24px; padding: 0 6px 0 4px; font-size: 11px; font-variant-numeric: tabular-nums; opacity: 0.45; }
 .stt-line-btn:hover { opacity: 0.8; }
 .stt-line-btn.on { opacity: 1; background: color-mix(in srgb, var(--lc) 14%, var(--bg)); border-color: color-mix(in srgb, var(--lc) 50%, var(--bg)); color: var(--text); }
@@ -313,8 +274,8 @@ svg .stroke2 { stroke-width: 2; }
 .dep-item { display: inline-flex; align-items: center; gap: 4px; }
 .dep-sep { color: var(--muted); }
 .dep-mode { display: inline-flex; align-items: center; gap: 3px; }
-.dep-mode svg { width: 13px; height: 13px; flex: none; }
-.saves-head.sp-title h2 { display: flex; align-items: center; gap: 8px; flex: none; min-width: 0; }
+.stt-mode-btn svg, .dep-mode svg { width: 13px; height: 13px; flex: none; }
+.saves-head.sp-title h2 { display: flex; align-items: center; gap: 8px; flex: 0 1 auto; min-width: 0; }
 .sp-title .sp-name { white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
 .sp-title .sp-word { color: var(--muted); font-weight: 400; font-size: 14px; }
 .sp-title .sp-mode { margin-left: 14px; }
@@ -322,6 +283,10 @@ svg .stroke2 { stroke-width: 2; }
 .sp-title .cp-switch svg { width: 16px; height: 16px; flex: none; }
 .sp-title .sp-close { margin-left: auto; }
 .sp-title .cp-switch + .sp-close { margin-left: 8px; }
+.sp-title { position: sticky; top: 0; z-index: 5; background: var(--bg); }
+.window-notice { flex: 1 0 20%; min-width: 0; contain: inline-size; text-align: center; }
+.window-notice p { margin: 0; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+.window-notice .bad { color: var(--bad); }
 
 /* T-3456, T-5144, T-5281: Line crowding and upgrades panel (CrowdingPanel.tsx) */
 .saves-panel.crowd-panel { width: fit-content; max-width: min(1320px, calc(var(--win-w) - 40px)); }
@@ -390,7 +355,11 @@ table.sched td.sched-offset .stepper .v { min-width: 50px; }
 .sp-periods .btn.text.mini { height: 26px; padding: 0 7px; }
 .sp-exact { display: flex; flex-direction: column; gap: 8px; margin: 8px 0 12px; }
 .sp-exact-row { display: flex; align-items: center; gap: 10px; flex-wrap: wrap; }
-.sp-exact-fleet { font-size: 12px; }
+.sp-exact .bad { text-align: end; color: var(--bad); }
+.sp-exact-fleet { margin-inline-start: auto; font-size: 12px; }
+.sp-exact-way { flex-wrap: nowrap; }
+.sp-exact-way > .sp-periods-label { flex: 1; min-width: 0; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+.sp-exact-way > :last-child { flex-shrink: 0; }
 .sp-right, .sp-group { flex: 1; min-width: 0; }
 /* two long terminal names are wider than a phone on their own, so a switch's buttons wrap too */
 .sp-tabs, .sp-tabs .group { flex-wrap: wrap; }
@@ -416,6 +385,9 @@ table.sched td.sched-offset .stepper .v { min-width: 50px; }
 .sp-row.now { background: var(--tint); }
 .sp-row.now .sp-hour { background: color-mix(in srgb, var(--accent) 22%, var(--bg)); }
 @media (max-width: 720px) {
+  .sp-title { position: static; }
+  .window-notice { position: absolute; inset-inline: 0; bottom: 0; z-index: 5; pointer-events: none; }
+  .window-notice p { white-space: normal; overflow-wrap: anywhere; padding: 6px 10px; background: var(--bg); border-top: 1px solid var(--rule); }
   .sp-body { flex-direction: column; gap: 8px; }
   .sp-left, .sp-left.sp-nudge { flex: none; width: 100%; }
   .sp-right { width: 100%; }
@@ -423,6 +395,10 @@ table.sched td.sched-offset .stepper .v { min-width: 50px; }
 /* T-3469: the timetable (TrainTable.tsx), as a printed one: a column per train, small type */
 .tt-scroll { overflow: auto; cursor: grab; user-select: none; touch-action: pan-x pan-y; border-top: 1px solid var(--rule); border-bottom: 1px solid var(--rule); font-size: 10px; line-height: 1; font-variant-numeric: tabular-nums; }
 .tt-inner { position: relative; }
+.tt.adding { position: relative; }
+.tt-place { position: absolute; bottom: 0; z-index: 4; pointer-events: none; border-left: 1px solid var(--accent); }
+.tt.adding :is(.tt-scroll, .tt-chart, .tt-head, .marey-layer) { cursor: crosshair !important; }
+.tt.adding .tt-scroll.dragging, .tt.adding .tt-scroll.dragging *, .tt.adding .dragging ~ .tt-chart * { cursor: grabbing !important; }
 .tt-head { position: sticky; top: 0; z-index: 3; background: var(--bg); border-bottom: 1px solid var(--rule); }
 .tt-corner { position: sticky; left: 0; z-index: 2; height: 100%; background: var(--bg); }
 .tt-hour { position: absolute; top: 2px; padding-left: 3px; color: var(--muted); border-left: 1px solid var(--shade); line-height: 10px; white-space: nowrap; }
@@ -461,16 +437,6 @@ table.sched td.sched-offset .stepper .v { min-width: 50px; }
 .tt-scroll.dragging, .tt-scroll.dragging *, .tt-chart:active { cursor: grabbing; }
 /* T-3817: over a drawn column the hovered one lands on, the table's own background */
 .tt-cover { position: absolute; top: 0; bottom: 0; z-index: 1; background-color: var(--bg); background-image: inherit; pointer-events: none; }
-/* T-4276: a group's looks b and c, each line on rows of its own: a column's border and hover only where it has a time */
-.tt-body.lanes { background-image: none; }
-.tt-body.lanes .tt-col { border-left: none; pointer-events: none; }
-.tt-body.lanes .tt-col span:not(:empty) { border-left: 1px solid var(--shade); pointer-events: auto; }
-.tt-rule { position: absolute; left: 0; right: 0; z-index: 2; height: 1px; background: var(--rule); pointer-events: none; }
-.tt-rule.faint { background: var(--shade); }
-.tt-names span.ln { display: flex; justify-content: flex-end; align-items: center; gap: 4px; }
-.tt-names span.ln.band { justify-content: flex-start; padding-left: 2px; font-weight: 700; }
-.tt-names span.ln > .nm { height: auto; min-width: 0; padding: 0; line-height: inherit; }
-.tt-names span.tt-lane { flex: none; height: 11px; min-width: 11px; padding: 0 2px; border-radius: 3px; background: var(--c); color: var(--ct); font-weight: 700; line-height: 11px; text-align: center; overflow: visible; }
 .help-panel dl { display: grid; grid-template-columns: 170px 1fr; gap: 3px 12px; margin: 0; }
 .help-panel dt { color: var(--muted); }
 .help-panel dd { margin: 0; }
@@ -499,9 +465,10 @@ body.resizing, body.resizing * { user-select: none; }
 
 /* T-1237: no rules between rows within a section (trainworld/CLAUDE.md); the row height spaces them */
 .rows { list-style: none; margin: 0; padding: 0; }
-/* T-1802: a row of plain text is 24 px, one holding a stepper, button or box keeps 28 */
-.rows > li { display: flex; align-items: center; gap: 8px; min-height: 24px; }
-.rows > li:has(:where(.stepper, .btn:not(.mini), input, select, textarea)) { min-height: 28px; }
+/* T-1802: a row of plain text is 24 px, one holding a stepper, button or box keeps 28; a name box is as tall as the
+   text it stands in for */
+.rows > li { --row-gap: 8px; display: flex; align-items: center; gap: var(--row-gap); min-height: 24px; }
+.rows > li:has(:where(.stepper, .btn:not(.mini), input:not(.name-edit), select, textarea)) { min-height: 28px; }
 .rows .grow { flex: 1; min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
 .rows .val { font-variant-numeric: tabular-nums; text-align: end; }
 /* T-751: the sentence under a refused train length, its button on the line below at the right */
@@ -513,12 +480,16 @@ body.resizing, body.resizing * { user-select: none; }
 .rows.pick > li.on { background: var(--tint); }
 .w-trains { width: 68px; }
 .w-num { width: 44px; }
-/* T-378: inter-region trips by train, car and plane */
-.w-mode { width: 36px; }
-.rows .val.w-mode .mode-icon { display: inline-flex; justify-content: flex-end; width: 100%; }
-.rows .val.w-mode svg { width: 14px; height: 14px; }
 .w-riders { width: 56px; }
 .w-near { width: 58px; white-space: nowrap; }
+/* T-8596: the room a column's heading may take from the names (ui/headWidths.ts) */
+:is(.sort-head, .rows) .w-city { min-width: var(--head-w-city, 0px); }
+:is(.sort-head, .rows) .w-riders { min-width: var(--head-w-riders, 0px); }
+:is(.sort-head, .rows) .w-linemoney { min-width: var(--head-w-linemoney, 0px); }
+:is(.sort-head, .rows) .w-trains { min-width: var(--head-w-trains, 0px); }
+:is(.sort-head, .rows) .w-kind { min-width: var(--head-w-kind, 0px); }
+:is(.sort-head, .rows) .w-near { min-width: var(--head-w-near, 0px); }
+:is(.sort-head, .rows) .w-num { min-width: var(--head-w-num, 0px); }
 /* T-3808: a line's type icon, its own column */
 .lines-box .w-kind { width: 38px; display: inline-flex; justify-content: flex-end; }
 .lines-box .rows .w-kind svg { width: 14px; height: 14px; }
@@ -528,39 +499,54 @@ body.resizing, body.resizing * { user-select: none; }
 /* T-735, T-746: the Lines list. The name keeps about six characters (`.line-name`); the columns are
    as wide as their figures, and the money column goes first when the dock is too narrow (each
    width: the bullet, the columns before the name's 56 px and the 8 px gaps between them). */
-.lines-box { container-type: inline-size; container-name: lines; }
+.lines-box { container-type: inline-size; container-name: lines; --line-money-width: 56px; }
 .lines-box .w-riders { width: 40px; }
-.lines-box .w-linemoney { width: 56px; white-space: nowrap; }
+.lines-box .w-linemoney { width: var(--line-money-width); white-space: nowrap; }
 /* T-2730: as wide as its label; its figures are short */
 .lines-box .w-trains { width: 32px; }
 .lines-box .sort-btn.grow { min-width: 56px; }
 /* T-1818: a wide bullet takes room from the name, not from the columns, so they stay in line */
-.lines-box .rows .grow.line-name { min-width: 0; }
-/* T-2152: "calculating..." is wider than the riders column: it takes the room from the name, so
-   the right-aligned columns stay in line and Money keeps its place */
-.lines-box .rows .val.w-riders.pending { width: auto; white-space: nowrap; }
-/* T-2392: a pending line's label sits small above its old riders figure, inside the row's height */
-.rows .val.pending.stacked { display: flex; flex-direction: column; align-items: flex-end; line-height: 13px; }
-.rows .val.pending .pending-label { font-size: 11px; line-height: 11px; }
+.line-name:has(> .ln-head) { display: flex; }
+.ln-head { min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: pre; }
+.ln-tail { flex: none; max-width: calc(100% - 1em); overflow: hidden; text-overflow: ellipsis; }
+/* Only the label can use an empty money cell, so the old rider count stays under its heading. */
+.lines-box .w-riders.pending { line-height: 12px; white-space: nowrap; }
+/* Leave room for descenders inside the clip without pushing the rider count down. */
+.lines-box .pending-label { display: block; font-size: 11px; line-height: 11px; padding-block: 2px; margin-block: -2px; overflow: hidden; text-overflow: ellipsis; }
+.lines-box:not([data-hide-cols~="money"]) .pending:has(+ .w-linemoney:empty) .pending-label {
+  width: calc(100% + var(--row-gap) + var(--line-money-width));
+}
 .h .pending-note { margin-left: auto; font-weight: 400; font-size: 12px; }
 @container lines (max-width: 360px) { .lines-box.with-city.near-on .w-city { display: none; } }
-/* T-3994: Money hides by what the shown columns need (LinesTab sets data-nomoney) */
-.lines-box[data-nomoney] .w-linemoney { display: none; }
+/* T-3994, T-8465: columns hidden when the list is too narrow (LinesTab sets data-hide-cols) */
+.lines-box[data-hide-cols~="city"] .w-city,
+.lines-box[data-hide-cols~="riders"] .w-riders,
+.lines-box[data-hide-cols~="money"] .w-linemoney,
+.lines-box[data-hide-cols~="trains"] .w-trains,
+.lines-box[data-hide-cols~="kind"] .w-kind { display: none; }
+/* When all three figure columns are hidden for width, move a non-running row's status word under its
+   name inside the 24 px row so the name keeps its full width and the state stays legible. */
+.lines-box[data-hide-cols~="riders"][data-hide-cols~="money"][data-hide-cols~="trains"] .w-status { display: none; }
+.lines-box[data-hide-cols~="riders"][data-hide-cols~="money"][data-hide-cols~="trains"] .line-name[data-status] { font-size: 12px; line-height: 12px; }
+.lines-box[data-hide-cols~="riders"][data-hide-cols~="money"][data-hide-cols~="trains"] .line-name[data-status]:has(> .ln-head) { flex-wrap: wrap; }
+.lines-box[data-hide-cols~="riders"][data-hide-cols~="money"][data-hide-cols~="trains"] .line-name[data-status]::after {
+  content: attr(data-status); display: block; flex: 0 0 100%; font-size: 11px; line-height: 11px;
+  padding-block: 1px; margin-block: -1px; color: var(--muted); overflow: hidden; text-overflow: ellipsis;
+}
 /* T-3020: the long words for million and billion make the figure columns wider (German, Russian and
    Turkish by about 18 px each, French, Spanish and Portuguese by 8), and the drops come at a wider list.
    T-5404: Arabic's ألف, مليون and مليار are as long as German's words, so it is in the long group */
 :root:is(:lang(de), :lang(ru), :lang(tr), :lang(ar)) { --dock-w: clamp(344px, 26vw, 396px); }
 :root:is(:lang(de), :lang(ru), :lang(tr), :lang(ar)) :is(.lines-box, .lines-box.with-city) .w-riders { width: 58px; }
-:root:is(:lang(de), :lang(ru), :lang(tr), :lang(ar)) .lines-box .w-linemoney { width: 84px; }
+:root:is(:lang(de), :lang(ru), :lang(tr), :lang(ar)) .lines-box { --line-money-width: 84px; }
 :root:is(:lang(de), :lang(ru), :lang(tr), :lang(ar)) .w-num { width: 58px; }
 /* "1.27 مليون" is 60 px, the riders figure the long group's 58 does not hold */
 :root:lang(ar) :is(.lines-box, .lines-box.with-city) .w-riders { width: 64px; }
-:root:lang(ru) .lines-box .w-trains { width: 44px; }
 :root:lang(ja) :is(.lines-box, .lines-box.with-city) .w-riders, :root:lang(ko) :is(.lines-box, .lines-box.with-city) .w-riders, :root:lang(zh) :is(.lines-box, .lines-box.with-city) .w-riders { width: 48px; }
-:root:lang(ja) .lines-box .w-linemoney, :root:lang(ko) .lines-box .w-linemoney, :root:lang(zh) .lines-box .w-linemoney { width: 62px; }
+:root:is(:lang(ja), :lang(ko), :lang(zh)) .lines-box { --line-money-width: 62px; }
 :root:lang(ja) .w-num, :root:lang(ko) .w-num, :root:lang(zh) .w-num { width: 48px; }
 :root:lang(fr) :is(.lines-box, .lines-box.with-city) .w-riders, :root:lang(es) :is(.lines-box, .lines-box.with-city) .w-riders, :root:lang(pt) :is(.lines-box, .lines-box.with-city) .w-riders { width: 48px; }
-:root:lang(fr) .lines-box .w-linemoney, :root:lang(es) .lines-box .w-linemoney, :root:lang(pt) .lines-box .w-linemoney { width: 70px; }
+:root:is(:lang(fr), :lang(es), :lang(pt)) .lines-box { --line-money-width: 70px; }
 :root:lang(fr) .w-num, :root:lang(es) .w-num, :root:lang(pt) .w-num { width: 48px; }
 @container lines (max-width: 406px) { :root:is(:lang(de), :lang(ru), :lang(tr), :lang(ar)) .lines-box.with-city.near-on .w-city { display: none; } }
 @container lines (max-width: 384px) { :root:lang(fr) .lines-box.with-city.near-on .w-city, :root:lang(es) .lines-box.with-city.near-on .w-city, :root:lang(pt) .lines-box.with-city.near-on .w-city { display: none; } }
@@ -572,7 +558,6 @@ body.resizing, body.resizing * { user-select: none; }
 .lines-box .chevron { margin: 0 -6px 0 -6px; }
 .lines-box .chevron svg { width: 12px; height: 12px; }
 .lines-box .chevron.open svg { transform: rotate(90deg); }
-.lines-box .group-chips { display: flex; gap: 2px; flex: none; max-width: 45%; overflow-x: clip; }
 /* T-3423: a step of 18 px for each group a row is in (24 px in all for one) */
 .lines-box .rows > li.in-group { padding-left: calc(6px + 18px * var(--depth, 1)); }
 .lines-box .rows > li .name-edit { min-width: 56px; }
@@ -589,23 +574,23 @@ body.resizing, body.resizing * { user-select: none; }
 .list-vis > * { flex: none; }
 .lines-gear .btn.filtered::after { content: ""; position: absolute; top: -4px; right: -4px; width: 8px; height: 8px; border-radius: 50%; background: var(--accent); box-shadow: 0 0 0 2px var(--bg); }
 .lines-gear .btn.filtered { position: relative; }
-.lines-gear-pop, .modes-gear-pop { position: absolute; right: 0; top: calc(100% + 4px); z-index: 30; width: max-content; max-width: 100%; box-sizing: border-box;
+.lines-gear-pop { position: absolute; right: 0; top: calc(100% + 4px); z-index: 30; width: max-content; max-width: 100%; box-sizing: border-box;
   padding: 10px 12px; background: var(--bg); border: 1px solid var(--rule); display: flex; flex-direction: column; gap: 14px; }
-:is(.lines-gear-pop, .modes-gear-pop) .h { margin: 0 0 4px; }
-.modes-gear-pop .mode-icon { display: inline-flex; flex: none; }
+.lines-gear-pop .h { margin: 0 0 4px; }
 .lines-gear-pop .h .check { font-weight: 700; }
+/* a mode's own ink is strong enough that a type left out reads as on without this */
+.lines-gear-pop .btn.icon:not(.on) svg { opacity: 0.35; }
 .lines-gear-pop .gear-cities { max-height: 186px; overflow-y: auto; gap: 4px; }
 .lines-gear-pop .gear-sec:has(.gear-cities) .h { margin-bottom: 6px; }
 .lines-box .rows > li.hidden-line > :is(.chip, .group-pill, .line-name) { opacity: 0.4; }
-.lines-box .vis-check { appearance: none; width: calc(12 * var(--px)); height: calc(12 * var(--px)); margin: 0; flex: none; cursor: pointer;
-  border: 1px solid var(--rule); background: var(--bg); }
+.lines-box .vis-check { width: round(nearest, 12 * var(--win-px), var(--px)); height: round(nearest, 12 * var(--win-px), var(--px)); }
 /* (the inner box as an inset ring, which stays square at any row position, where a centred ::after blurred) */
-.lines-box .vis-check:checked { border-color: var(--accent); background: var(--accent); box-shadow: inset 0 0 0 calc(2 * var(--px)) var(--tint); }
-.lines-box .vis-check.some { border-color: var(--accent); background: color-mix(in srgb, var(--accent) 40%, var(--tint)); box-shadow: inset 0 0 0 calc(2 * var(--px)) var(--tint); }
+.lines-box .vis-check:is(:checked, .some) { background: var(--accent); box-shadow: inset 0 0 0 round(nearest, 2 * var(--win-px), var(--px)) var(--tint); }
+.lines-box .vis-check.some { background: color-mix(in srgb, var(--accent) 40%, var(--tint)); }
 .lines-box .rows > li:has(> .vis-check) { min-height: 24px; }
 .lines-box.vis-on .rows > li.in-group { padding-left: 6px; }
 .lines-box.vis-on .rows > li.in-group > .vis-check { margin-right: calc(18px * var(--depth, 1) - 2px); }
-.lines-box.vis-on .sort-head > :is(.sort-btn, .sort-lead):first-child { padding-left: calc(11 * var(--px) + 8px); }
+.lines-box.vis-on .sort-head > :is(.sort-btn, .sort-lead):first-child { padding-left: calc(round(nearest, 11 * var(--win-px), var(--px)) + 8px); }
 /* T-3420, T-4406: Settings' Show level and mode buttons */
 :is(:root, :root[data-shade="dark"]) :is(.level-toggles .btn.lv, .mode-toggles .btn).on { border-color: color-mix(in srgb, var(--lc) 60%, var(--bg)); box-shadow: none; }
 .level-modes { display: flex; flex-wrap: wrap; align-items: center; gap: 6px; }
@@ -618,7 +603,6 @@ body.resizing, body.resizing * { user-select: none; }
 .row-ghost { position: fixed; z-index: 50; pointer-events: none; display: flex; align-items: center; gap: 6px; padding: 3px 8px;
   background: var(--bg); border: 1px solid var(--rule); border-radius: 4px; box-shadow: 0 2px 8px rgb(0 0 0 / 0.25); }
 /* T-1791 stage 2: the group view */
-.title .group-chips { display: flex; gap: 2px; flex: none; }
 .group-copy { display: flex; gap: 4px; margin: 0 0 8px; }
 .group-diagram { padding-bottom: 4px; }
 .group-diagram .group-col.idle, .group-bullet.idle .chip:not(.idle) { opacity: 0.7; }
@@ -686,6 +670,8 @@ body.resizing, body.resizing * { user-select: none; }
 .cities-box { display: grid; grid-template-columns: minmax(0, 1fr) repeat(5, auto); }
 .cities-box > .sort-head, .cities-box > .rows.cities, .cities-box > .rows.cities > li { grid-column: 1 / -1; display: grid; grid-template-columns: subgrid; column-gap: 0; }
 .cities-box .grow { grid-column: 1; }
+/* T-8596: a column is as wide as its figures; headWidths gives a heading more where the names can spare it */
+.cities-box .sort-btn.val { contain: inline-size; justify-self: stretch; }
 .cities-box .sort-btn.grow { grid-column: 1 / 3; }
 .cities-box .city-star { grid-column: 2; margin-left: 8px; }
 .cities-box :is(.w-citybar, .city-bar) { grid-column: 3; margin-left: 8px; justify-self: end; }
@@ -713,7 +699,6 @@ body.resizing, body.resizing * { user-select: none; }
 /* the World row and its divider evenly spaced: as far from the head's rule, the divider and the first city */
 .rows.pick.cities > li.total { margin: 6px -6px 2px; padding-bottom: 2px; border-bottom: 1px solid var(--rule); }
 .rows.cities .val.neg, .money-neg { color: var(--bad); }
-.group.scope .btn svg { width: 14px; height: 14px; flex: none; }
 /* T-310: the Lines and Stations lists' column headers, one button a column; the sorted one is dark
    and has an arrow (beside the label, before it on the number columns so the label keeps its place) */
 .sort-head { display: flex; align-items: center; gap: 8px; min-height: 22px; border-bottom: 1px solid var(--rule); position: relative; }
@@ -721,12 +706,16 @@ body.resizing, body.resizing * { user-select: none; }
             font-size: 12px; color: var(--muted); cursor: pointer; }
 .sort-btn.grow { flex: 1; min-width: 0; }
 .sort-btn.val { flex: none; justify-content: flex-end; }
-/* T-332: the Near header with no distance column under it sits beside "Name" instead */
-.sort-btn.near-off { position: absolute; left: 58px; }
-/* T-3798: headers with no column under them, in a row after the first one's label */
-.sort-lead { flex: 1; min-width: 0; display: flex; align-items: center; gap: 8px; }
-.sort-lead > .sort-btn.grow { flex: none; }
-.sort-lead > .sort-btn.near-off { position: static; }
+/* T-332, T-3798: headers with no column under them (Near with no distances), in a row after the first one's
+   label, going under it where the columns leave no room */
+.sort-lead { flex: 1; min-width: 0; display: flex; flex-wrap: wrap; align-items: center; column-gap: 8px; }
+.sort-lead > .sort-btn.grow { flex: 0 1 auto; }
+/* the heading over a column narrower than its words (Cities' bar) takes two lines (twoLines) */
+.sort-label.wrap { width: min-content; word-break: keep-all; text-align: end; }
+/* a heading with no room is cut: the first one where the columns leave it none, a column's where headWidths says */
+.sort-btn[data-cut] { overflow: hidden; }
+.sort-btn:is(.grow, [data-cut]) .sort-label { min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.sort-btn[data-cut] .sort-label.wrap { width: auto; white-space: normal; }
 .sort-btn:hover, .sort-btn.on { color: var(--text); }
 .sort-arrow { display: none; width: 0; height: 0; border-left: 3.5px solid transparent; border-right: 3.5px solid transparent; }
 .sort-arrow.up { display: block; border-bottom: 5px solid currentColor; }
@@ -737,7 +726,7 @@ body.resizing, body.resizing * { user-select: none; }
 .inspector-actions { display: flex; flex-wrap: wrap; justify-content: space-between; align-items: center; margin: 8px 0; gap: 6px 8px; }
 
 /* a hairline slider (the settings pane's) */
-.slider { display: flex; align-items: center; gap: 10px; margin-top: 8px; }
+.slider { display: flex; align-items: center; gap: 10px; margin-top: 8px; --thumb-h: round(nearest, 15 * var(--win-px), var(--px)); --bar-h: round(nearest, 3 * var(--win-px), var(--px)); }
 .memory-bad { color: var(--bad); }
 /* T-3932: the Cores slider, its lines closer under it than the list's rows are to each other */
 .cores { display: flex; flex-direction: column; gap: 2px; }
@@ -756,12 +745,13 @@ body.resizing, body.resizing * { user-select: none; }
 .slider.wide > span:first-child { min-width: 9.2em; }
 .slider .stepper span { min-width: 0; }
 .slider .slider-pct { flex: none; width: 4ch; min-width: 0; text-align: right; font-variant-numeric: tabular-nums; }
-.slider input { flex: 1; min-width: 0; appearance: none; height: calc(15 * var(--px)); background: transparent; margin: 0; }
+.slider input { flex: 1; min-width: 0; appearance: none; height: var(--thumb-h); background: transparent; margin: 0; }
+@media (pointer: coarse) { .slider input[type=range] { height: calc(24 * var(--win-px)); } }
 .settings-list .slider input[type="range"]:focus-visible { outline: 1px solid currentColor; outline-offset: 2px; }
-.slider input::-webkit-slider-runnable-track { height: calc(3 * var(--px)); background: var(--rule); }
-.slider input::-moz-range-track { height: calc(3 * var(--px)); background: var(--rule); }
-.slider input::-webkit-slider-thumb { appearance: none; width: calc(3 * var(--px)); height: calc(15 * var(--px)); margin-top: calc(-6 * var(--px)); background: var(--accent); }
-.slider input::-moz-range-thumb { width: calc(3 * var(--px)); height: calc(15 * var(--px)); border: 0; border-radius: 0; background: var(--accent); }
+.slider input::-webkit-slider-runnable-track { height: var(--bar-h); background: var(--rule); }
+.slider input::-moz-range-track { height: var(--bar-h); background: var(--rule); }
+.slider input::-webkit-slider-thumb { appearance: none; width: var(--bar-h); height: var(--thumb-h); margin-top: calc((var(--bar-h) - var(--thumb-h)) / 2); background: var(--accent); }
+.slider input::-moz-range-thumb { width: var(--bar-h); height: var(--thumb-h); border: 0; border-radius: 0; background: var(--accent); }
 /* T-804: the two colour pickers of the bubbles' train-share ramp */
 .pickers { display: flex; gap: 16px; }
 .pickers label { display: inline-flex; align-items: center; gap: 6px; cursor: pointer; }
@@ -793,13 +783,166 @@ body.resizing, body.resizing * { user-select: none; }
 .settings-list[data-searching] .settings-sec-h { pointer-events: none; cursor: default; }
 .settings-list[data-searching] .settings-sec-h > svg { display: none; }
 .check { display: inline-flex; align-items: center; gap: 8px; cursor: pointer; }
-.check input { appearance: none; width: calc(14 * var(--px)); height: calc(14 * var(--px)); margin: 0; flex: none;
-               border: 1px solid var(--rule); background: var(--bg); display: grid; place-items: center; }
-.check input:checked { border-color: var(--accent); background: var(--tint); }
-.check input:checked::after { content: ""; width: calc(6 * var(--px)); height: calc(6 * var(--px)); background: var(--accent); }
+input:where([type=checkbox], [type=radio]) {
+  appearance: none; width: round(nearest, 14 * var(--win-px), var(--px)); height: round(nearest, 14 * var(--win-px), var(--px)); margin: 0; flex: none;
+  display: grid; place-items: center; cursor: pointer;
+}
+input:is(:checked, .some) { border-color: var(--accent); background: var(--tint); }
+input:is(:checked, .some):not(.vis-check)::after { content: ""; width: round(nearest, 6 * var(--win-px), var(--px)); height: round(nearest, 6 * var(--win-px), var(--px)); background: var(--accent); }
 /* T-3826, T-3832: a part-ticked group box, a minus; the schematic's cities list and the Lines gear share it */
-.check input.some { border-color: var(--accent); background: var(--tint); }
-.check input.some::after { content: ""; width: calc(8 * var(--px)); height: calc(2 * var(--px)); background: var(--accent); }
+input.some:not(.vis-check)::after { width: round(nearest, 8 * var(--win-px), var(--px)); height: round(nearest, 2 * var(--win-px), var(--px)); }
+.check:has(input:disabled) { cursor: default; }
+input:where([type=checkbox], [type=radio]):disabled { opacity: 0.35; cursor: default; }
+.saves-panel:is(.modes-panel, .demand-panel, .effective-panel, .track-panel) { width: min(1080px, calc(var(--win-w) - 40px)); font-size: 12px; }
+:is(.modes-panel, .demand-panel, .effective-panel, .track-panel) .saves-inner { padding: 12px 14px 16px; container-type: inline-size; scrollbar-gutter: stable; }
+/* T-8559: the Navigation window; `.et-narrow` where the columns don't fit (EffectiveTimeSheet.tsx) */
+.saves-panel.effective-panel { font-size: 14px; }
+.et-intro { margin: 0 0 12px; max-width: 760px; }
+.et-head { font-weight: 700; line-height: 17px; }
+.et-between { display: flex; flex-wrap: wrap; justify-content: space-between; gap: 4px 14px; margin-bottom: 8px; }
+.effective-panel section + section { border-top: 1px solid var(--rule); padding: 14px 0 16px; }
+.effective-panel .muted, .et-key, .et-legend, .et-list, .et-top > b:not(.et-head) { font-size: 12px; }
+.et-row > .et-num.muted { font-size: inherit; }
+.et-key { display: flex; flex-wrap: wrap; gap: 3px 14px; }
+.et-key span, .et-legend { display: inline-flex; align-items: center; gap: 5px; }
+.et-key i { width: 11px; height: 11px; }
+.et-legend { font-weight: 400; }
+.et-dash { width: 24px; height: 6px; }
+.et-legend > svg:not(:first-child) { margin-inline-start: 8px; }
+.et-top, .et-row { display: grid; grid-template-columns: var(--et-name) minmax(0, 1fr) 64px 96px 92px; align-items: center; }
+.et-top { grid-template-columns: calc(256px + var(--et-name)) minmax(0, 1fr) 64px 96px 92px; align-items: end; padding-bottom: 6px; }
+.et-top > b:not(.et-head) { text-align: end; line-height: 15px; }
+.et-trip { display: grid; grid-template-columns: 256px minmax(0, 1fr); align-items: center; border-top: 1px solid var(--rule); padding: 11px 0; }
+.et-what { display: flex; align-items: center; gap: 10px; padding-inline-end: 10px; }
+.et-what .muted { line-height: 15px; }
+.et-scene { flex: none; width: 62px; height: 42px; color: var(--muted); stroke-width: 1.4; }
+.et-row { height: 26px; }
+.et-way { display: flex; align-items: center; gap: 7px; white-space: nowrap; }
+.et-icon { display: inline-flex; flex: none; }
+.et-icon svg { width: 20px; height: 20px; }
+.et-num { text-align: end; white-space: nowrap; font-variant-numeric: tabular-nums; }
+.et-best > :is(.et-way, .et-num:not(.muted)) { font-weight: 700; }
+.et-bar { display: flex; gap: 1px; height: 20px; font-size: 12px; line-height: 20px; }
+.et-bar i { flex: none; font-style: normal; text-align: center; white-space: nowrap; overflow: hidden; }
+.et-halves { display: flex; justify-content: space-between; }
+.et-half { position: relative; }
+.et-half p { position: absolute; margin: 0; line-height: 15px; text-align: right; text-wrap: balance; pointer-events: none; }
+.et-half svg, .et-curve { display: block; width: auto; height: auto; stroke: none; overflow: visible; }
+.et-half text, .et-curve text { stroke: none; }
+.et-line-name { fill: var(--text); font-size: 12px; font-weight: 700; }
+.et-ground { fill: color-mix(in srgb, var(--text) 4%, var(--bg)); }
+.et-curve text:not(.tg-label) { fill: var(--text); font-size: 12px; }
+.et-dot { fill: var(--text); stroke: var(--text); stroke-width: 1.5; }
+.et-guide { stroke: var(--text); stroke-width: 1; stroke-dasharray: 2 3; stroke-opacity: .7; }
+.et-lists { display: grid; grid-template-columns: 260px 260px minmax(0, 1fr); gap: 0 52px; }
+.et-lists > div > .et-head:not(.et-between) { margin-bottom: 8px; }
+.et-list { display: grid; grid-template-columns: minmax(0, 1fr) 76px 50px; gap: 0 6px; align-items: center; line-height: 19px; }
+.et-list i { height: 9px; }
+.et-narrow .et-top { grid-template-columns: minmax(0, 1fr) auto minmax(38px, auto); gap: 10px 14px; padding-bottom: 4px; }
+.et-narrow :is(.et-top > .et-head, .et-key) { grid-column: 1 / -1; }
+.et-narrow .et-top > .et-key + b { grid-column: 2; }
+.et-narrow .et-trip { display: block; padding: 12px 0; }
+.et-narrow .et-row { grid-template-columns: minmax(0, 1fr) auto 38px; height: auto; gap: 2px 14px; margin-top: 8px; }
+.et-narrow .et-bar { grid-column: 1 / -1; order: 1; height: 22px; line-height: 22px; }
+.et-narrow :is(.et-halves, .et-lists) { display: grid; grid-template-columns: minmax(0, 1fr); gap: 22px; }
+/* T-8618: the Track window (TrackSheet.tsx); one column where the drawings would get small */
+.saves-panel.track-panel { font-size: 14px; }
+.track-panel h3 { font-size: inherit; margin: 0 0 8px; }
+.track-panel p { margin-block: 8px 0; }
+.tk-top, .tk-halves, .tk-three { display: grid; gap: 16px 26px; align-items: start; border-top: 1px solid var(--rule); padding: 12px 0 14px; }
+.tk-three { padding-bottom: 0; }
+.tk-top { border-top: 0; padding-top: 0; grid-template-columns: minmax(0, 250fr) minmax(0, 608fr); }
+.tk-halves { grid-template-columns: repeat(2, minmax(0, 1fr)); }
+.tk-three { grid-template-columns: repeat(3, minmax(0, 1fr)); }
+.tk-turns { display: grid; grid-template-columns: repeat(3, minmax(0, 1fr)); gap: 10px; }
+.tk-art { display: block; width: 100%; height: auto; stroke: none; --tk-ground: color-mix(in srgb, var(--text) 4%, var(--bg)); }
+.tk-art path { stroke-linecap: butt; stroke-linejoin: miter; }
+.tk-art path.tk-chevron { stroke-width: 1.6; stroke-linecap: round; stroke-linejoin: round; }
+.tk-art text { fill: var(--text); stroke: none; font-size: 12px; }
+.tk-art text.tk-muted { fill: var(--muted); }
+.tk-ground { fill: var(--tk-ground); }
+.tk-box { fill: var(--bg); stroke: var(--text); stroke-width: 1.4; }
+.tk-platform { fill: color-mix(in srgb, var(--text) 16%, var(--bg)); }
+.tk-end { stroke: var(--text); stroke-width: 2; }
+.tk-key { margin-top: 6px; }
+.tk-tph { display: grid; grid-template-columns: auto minmax(70px, 1fr) auto; gap: 9px 10px; align-items: center; padding: 8px 0 1px; }
+.tk-tph i { display: block; height: 12px; }
+@container (max-width: 760px) {
+  .tk-top, .tk-halves, .tk-three, .tk-turns { grid-template-columns: minmax(0, 1fr); }
+  /* a wide drawing is scaled down here, so its words are drawn larger */
+  .tk-wide .tk-art text { font-size: 15px; }
+}
+.et-narrow .et-list { grid-template-columns: minmax(0, 1fr) 120px 58px; font-size: 13px; line-height: 21px; }
+.modes-panel section + section { margin-top: 14px; }
+.modes-key { display: flex; flex-wrap: wrap; gap: 4px 14px; align-items: center; }
+.modes-scroll { overflow-x: auto; }
+.modes-beside { display: flex; flex-wrap: wrap; align-items: flex-start; gap: 10px 28px; }
+.modes-beside > .modes-scroll { min-width: 0; max-width: 100%; }
+.modes-note { flex: 1 1 260px; max-width: 420px; font-size: 14px; }
+.modes-note p { margin: 0 0 8px; }
+.modes-panel table { border-spacing: 0 2px; white-space: nowrap; font-variant-numeric: tabular-nums; }
+.modes-panel :is(td, th) { text-align: end; font-weight: 400; padding: 2px; padding-inline-start: 1px; height: 23px; border-inline-end: 2px solid var(--bg); }
+/* keep-all: Chinese, Japanese and Korean headings also break only where twoLines left a space */
+.modes-panel thead :is(th, td) { vertical-align: bottom; white-space: normal; word-break: keep-all; }
+.modes-panel thead tr:not(:last-child) th:not(:first-child) { padding-bottom: 4px; border-bottom: 1px solid transparent; }
+.modes-panel thead tr:not(:last-child) th[scope=colgroup] { border-bottom-color: var(--rule); }
+.modes-panel thead tr:last-child :is(th, td) { border-bottom: 1px solid var(--rule); padding-bottom: 4px; }
+.modes-panel th[scope=colgroup] { text-align: center; }
+.modes-panel th[scope=rowgroup] { padding-top: 8px; }
+.modes-panel .start { text-align: start; }
+.modes-panel th:first-child { position: sticky; inset-inline-start: 0; z-index: 1; background: var(--bg); text-align: start;
+  width: min(170px, 40cqi); max-width: min(190px, 40cqi); white-space: normal; overflow-wrap: anywhere; padding-inline-start: 3px; }
+.modes-panel thead th:not(:first-child) { position: relative; }
+.modes-panel :is(.modes-row, .check) { display: flex; align-items: center; gap: 6px; font-size: 14px; width: max-content; max-width: 100%; }
+.modes-panel th[scope=rowgroup] .check { font-size: inherit; }
+.modes-panel .mode-icon { display: inline-flex; flex: none; }
+.modes-panel :is(td, thead, .modes-key) svg { display: inline-block; width: 12px; height: 12px; vertical-align: -2px; }
+.mode-level { display: inline-block; text-align: center; min-width: 24px; line-height: 18px; font-weight: 700; }
+.mode-level + .mode-level { margin-inline-start: 2px; }
+.sr-only { position: absolute; width: 1px; height: 1px; overflow: hidden; clip-path: inset(50%); white-space: nowrap; }
+/* T-8511: the Demand window: one grid per row, all on the same columns, so the curves share one distance axis */
+.ds-row { display: grid; grid-template: "what curve when num" minmax(58px, auto) / minmax(0, 330fr) minmax(0, 500fr) 92px 84px; column-gap: 20px; }
+.ds-row b { font-size: 14px; }
+.ds-top { grid-template: ". scene head city" auto ". ticks hours unit" 18px / minmax(0, 330fr) minmax(0, 500fr) 92px 84px; align-items: end; }
+.ds-city { grid-area: city; text-align: end; }
+.ds-unit { grid-area: unit; text-align: end; align-self: start; }
+.ds-scene { grid-area: scene; }
+.ds-land { display: block; width: 100%; height: auto; stroke: var(--muted); stroke-width: 1.3; }
+.ds-ticks { grid-area: ticks; position: relative; align-self: stretch; font-size: 11px; }
+.ds-ticks span { position: absolute; transform: translateX(-50%); white-space: nowrap; }
+.ds-when-head { grid-area: head; }
+.ds-hours { grid-area: hours; align-self: start; }
+.ds-what { grid-area: what; display: flex; align-items: center; gap: 10px; line-height: 1.2; text-wrap: balance; }
+.ds-tile { flex: none; width: 63px; height: 42px; stroke-width: 1.3; }
+.ds-curve { grid-area: curve; width: 100%; height: 100%; min-height: 37px; stroke: none; }
+.ds-curve * { vector-effect: non-scaling-stroke; }
+.ds-when { grid-area: when; align-self: center; }
+/* (justify-self: a total wider than its column grows toward the start, so its end stays in line) */
+.ds-num { grid-area: num; align-self: center; justify-self: end; text-align: end; font-variant-numeric: tabular-nums; }
+.ds-narrow { display: none; }
+.ds-between { --arc-mid: #b5a89c; margin-top: 14px; }
+:root[data-shade="dark"] .ds-between { --arc-mid: #a79a92; }
+.ds-between-head { display: flex; flex-wrap: wrap; align-items: center; justify-content: space-between; gap: 6px 14px; font-size: 14px; }
+.ds-map { display: block; margin: 8px 0; overflow: hidden; stroke: none; }
+.ds-coast { fill: color-mix(in srgb, var(--text) 9%, var(--bg)); }
+.ds-arc { fill: none; stroke-linecap: round; }
+.ds-dot { fill: color-mix(in srgb, var(--text) 75%, var(--bg)); }
+.ds-key { display: inline-flex; flex-wrap: wrap; align-items: center; gap: 2px 12px; margin-inline-end: 28px; }
+.ds-key > span { display: inline-flex; align-items: center; gap: 5px; }
+.ds-key-line { width: 26px; background: var(--arc-mid); }
+.ds-key-swatch { width: 10px; height: 10px; }
+@container (max-width: 720px) {
+  :is(.modes-panel, .demand-panel) .saves-head { flex-wrap: wrap; }
+  :is(.modes-key, .demand-panel .saves-head .group) { order: 1; flex-basis: 100%; }
+  .ds-row { grid-template: "what what what num" auto "curve . when when" auto / minmax(0, 1fr) 14px 40px 48px; gap: 4px 0; margin-top: 10px; }
+  .ds-top { grid-template: "city unit unit unit" auto "scene . head head" auto "ticks . hours hours" 16px / minmax(0, 1fr) 14px 40px 48px; }
+  .ds-city { text-align: start; }
+  .ds-when-head, .ds-wide { display: none; }
+  .ds-narrow { display: block; }
+  .ds-what { align-items: start; }
+  .ds-num { align-self: start; }
+  .ds-tile { width: 48px; height: 32px; }
+}
 
 .chip {
   display: inline-grid; place-items: center; flex: none;
@@ -851,10 +994,15 @@ body.resizing, body.resizing * { user-select: none; }
 .chip.lg { min-width: 30px; height: 30px; padding: 0 7px; font-size: 18px; }
 .chip.sm { min-width: 16px; height: 16px; padding: 0 4px; font-size: 12px; }
 /* T-7141: a long line bullet wraps onto multiple lines so a name beside it keeps a readable width */
-.chip.wrap { display: inline-flex; align-items: center; justify-content: center; width: auto; max-width: min(var(--chip-max), 100%); height: auto; min-height: 20px; padding: 3px 6px; border-radius: 10px; line-height: 1.15; text-align: center; white-space: normal; overflow-wrap: anywhere; }
+.chip.wrap { display: inline-flex; align-items: center; justify-content: center; width: auto; max-width: min(var(--chip-max), 100%); height: auto; min-height: 20px; padding: 3px 6px; border-radius: 10px; line-height: 1.15; text-align: center; white-space: normal; overflow-wrap: break-word; }
 .chip.wrap > span { min-width: 0; max-width: 100%; }
 .chip.lg.wrap { min-height: 30px; padding: 5px 9px; border-radius: 15px; }
 .chip.sm.wrap { min-height: 16px; padding: 2px 5px; border-radius: 8px; }
+.chip.diamond.wrap {
+  --point: 0.7em;
+  padding-inline: var(--point); border-radius: 0;
+  clip-path: polygon(0 50%, var(--point) 0, calc(100% - var(--point)) 0, 100% 50%, calc(100% - var(--point)) 100%, var(--point) 100%);
+}
 .chip.square.wrap { border-radius: 3px; }
 .chip.lg.square.wrap { border-radius: 5px; }
 .chip.ring.wrap { background: none; color: var(--c); box-shadow: inset 0 0 0 2.4px var(--c); }
@@ -864,17 +1012,20 @@ body.resizing, body.resizing * { user-select: none; }
 .train-stops .stop-name .name { flex: 0 1 auto; min-width: 24px; overflow: hidden; text-overflow: ellipsis; margin-right: 3px; }
 .train-stops .stop-name .chip { flex: none; }
 .h .one-rider-acts { display: inline-flex; align-self: center; margin-left: auto; font-weight: 400; }
-.one-rider .grow { flex: none; }
+.rider-details:has(canvas) { display: grid; grid-template-columns: minmax(0, 1fr) min(65px, 22.5%); gap: 8px; align-items: center; }
+.rider-details canvas { width: 100%; aspect-ratio: 1; }
+.one-rider .grow { flex: none; max-width: 45%; white-space: normal; overflow-wrap: anywhere; }
 .one-rider .val { min-width: 0; margin-left: auto; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
-.one-rider .val .mk { margin-right: 4px; }
+.one-rider .rider-purpose { display: flex; align-items: center; gap: 4px; white-space: normal; overflow-wrap: anywhere; }
 .badge-edit { display: inline-flex; padding: 0; border: 0; background: transparent; cursor: pointer; flex: none; font: inherit; }
 .badge-edit:focus-visible { outline: 2px solid var(--accent); outline-offset: 3px; }
 .line-list-actions, .line-stop-actions { display: flex; align-items: center; justify-content: space-between; flex-wrap: wrap; gap: 6px; margin-bottom: 8px; }
 /* the name filter under the Lines and Stations lists' buttons (ui/listParts.tsx `ListFind`) */
 .list-find { display: block; margin-bottom: 8px; }
-.line-identity input { font: inherit; color: var(--text); background: var(--bg); border: 1px solid var(--rule); }
 .line-stop-actions { justify-content: flex-start; margin-top: 12px; }
-.top-speed .val .btn { margin-left: 8px; }
+.top-speed .val > .btn { margin-left: 8px; }
+.limit-saving { display: inline-flex; align-items: center; vertical-align: middle; color: var(--good); white-space: nowrap; margin-right: 6px; }
+.limit-saving svg { width: 14px; height: 14px; }
 /* a busway's speed range wraps; its label stays whole */
 .top-speed .grow { flex: 1 0 auto; }
 .line-identity { margin-top: 8px; }
@@ -894,6 +1045,7 @@ body.resizing, body.resizing * { user-select: none; }
 .confirmation-lines li { display: flex; align-items: baseline; gap: 8px; }
 .confirmation-lines .chip { flex: none; }
 .confirmation-rows { overflow-y: auto; min-height: 0; margin-bottom: 18px; border-block: 1px solid var(--rule); }
+.confirmation-rows:first-child { border-top: 0; }
 .confirmation-row { display: grid; grid-template-columns: 16px minmax(0, 1fr); gap: 8px; overflow-wrap: anywhere; }
 .confirmation-rows .confirmation-row { padding-block: 10px; }
 .confirmation-row > svg { width: 16px; height: 16px; margin-top: 2px; }
@@ -901,4 +1053,3 @@ body.resizing, body.resizing * { user-select: none; }
 .confirmation-rows > .stopped > svg { color: var(--bad); }
 .confirmation-rows .confirmation-lines { margin: 6px 0 0; gap: 4px; }
 .confirmation-actions { display: flex; justify-content: flex-end; flex-wrap: wrap; gap: 8px; }
-

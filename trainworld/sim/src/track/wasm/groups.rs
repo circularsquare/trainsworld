@@ -60,11 +60,6 @@ impl TrackApi {
         }
         self.run_chains(chains)
     }
-    /// Put `lines` in `group` (0: out of any group), one undoable edit; a group no line is in yet is
-    /// made at the top. A line joining takes the group's name.
-    pub fn set_line_group(&mut self, lines: &[u32], group: u32) -> u32 {
-        self.set_group_members(lines, &[], group, 0)
-    }
     /// A line's group, 0 for none.
     pub fn line_group(&self, id: u32) -> u32 {
         if self.w.net.line_ok(id) { self.w.net.line_group[id as usize] } else { 0 }
@@ -140,6 +135,39 @@ impl TrackApi {
     }
     fn outer_at(&self, id: u32, k: u32) -> Option<&OuterGroup> {
         if self.w.net.line_ok(id) { self.w.net.line_group_outer[id as usize].get(k as usize) } else { None }
+    }
+    /// T-7839: if deleting `gone` leaves one line directly in the outermost group of `gone`'s
+    /// chain and that group has no name or custom bullet, return the op that ungroups that line.
+    pub(super) fn lone_group_op(&self, gone: u32) -> Option<Op> {
+        let n = &self.w.net;
+        if !n.line_ok(gone) {
+            return None;
+        }
+        let i = gone as usize;
+        let (g, name, look) = match n.line_group_outer[i].last() {
+            Some(o) => (o.group, o.name.as_str(), &o.look),
+            None => (n.line_group[i], n.line_group_name[i].as_str(), &n.line_group_look[i]),
+        };
+        if g == 0 || !name.is_empty() || *look != GroupLook::default() {
+            return None;
+        }
+        let mut lone = None;
+        for l in 0..n.line_count() as u32 {
+            if l == gone || !n.line_ok(l) {
+                continue;
+            }
+            let j = l as usize;
+            let own = n.line_group[j] == g;
+            let nested = n.line_group_outer[j].iter().any(|o| o.group == g);
+            if !own && !nested {
+                continue;
+            }
+            if !own || lone.is_some() {
+                return None;
+            }
+            lone = Some(l);
+        }
+        chain_ops(n, vec![(lone?, vec![])]).into_iter().next()
     }
 }
 

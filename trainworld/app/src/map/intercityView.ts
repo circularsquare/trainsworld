@@ -27,8 +27,9 @@ import { language, t as tr, tSeries } from "../i18n";
 import { tPlace } from "../i18n/places";
 import { computed, effect, signal, untracked } from "@preact/signals";
 import { gameReady, mapBlank, tripsOff, zoneLoads } from "../game/loading";
+import { travelOpen } from "./travelState";
 import type { Map as MlMap } from "maplibre-gl";
-import { activeCity, cityById, CITIES, type City } from "../game/cities";
+import { activeCity, cityById, CITIES, viewedZone, type City, type CityId } from "../game/cities";
 import { shownRealms, zoneShown } from "../game/realms";
 import { groundScale, lngLatToPack, packToLngLat } from "../game/coords";
 import { askMarketTrip, marketKinds, openFarTrip, tripOpenedFrom, workedOut } from "../game/trip";
@@ -40,7 +41,9 @@ import { BUBBLE_ALPHA, bubbleColour, purposeColour3, purposeSchemeOn, rgb, setBu
 import { inactiveCities, isInactive } from "../game/inactiveCities";
 import { openedZones } from "../game/openedZones";
 import { lineSetUp, startTier, type StartTier } from "../game/startDifficulty";
-import { PURPOSE_CLASS, purposeWords, type PurposeKey } from "../game/purposes";
+import { longKind, PURPOSE_CLASS, purposeWords, type PurposeKey } from "../game/purposes";
+import { tripsAmount } from "../game/tripText";
+import { holidayShare, loadMarketRows } from "../game/marketRule";
 import { display, purposeFilter, selection, mapShade, shownDayPhrase } from "../game/ui";
 import type { CommutersOneWay, Selection } from "../game/types";
 import { DISC, RES_AREA_M2 } from "../workers/commutersProtocol";
@@ -73,7 +76,7 @@ function mergePlaces(a: PlaceFlows, b: PlaceFlows): PlaceFlows {
   const zones = new Map<number, PlaceFlows["zones"][number]>();
   for (const z of [...a.zones, ...b.zones]) {
     const q = zones.get(z.gid);
-    zones.set(z.gid, !q ? { ...z } : { ...q, all: q.all + z.all, rail: q.rail + z.rail, walk: opt(q.walk, z.walk) });
+    zones.set(z.gid, !q ? { ...z } : { ...q, all: q.all + z.all, rail: q.rail + z.rail, air: q.air + z.air, walk: opt(q.walk, z.walk) });
   }
   return { all: a.all + b.all, rail: a.rail + b.rail, air: a.air + b.air, car: a.car + b.car, walk: opt(a.walk, b.walk),
     places: [...places.values()].sort((p, q) => q.all - p.all), zones: [...zones.values()].sort((p, q) => q.all - p.all) };
@@ -177,6 +180,11 @@ export const cityOverview = signal(false);
 /** The map is zoomed out to one bubble per zone (`OVERVIEW_ZOOM`), whatever the demand buttons say;
  * the buttons work there even over dead space (T-801). */
 export const zoomedOut = signal(false);
+/** The deactivated city at the centre of the view while trip bubbles are on and zoomed in, or null. */
+export const inactiveInView = computed<CityId | null>(() => {
+  const id = viewedZone.value;
+  return display.value.commuters && !zoomedOut.value && !cityOverview.value && id && isInactive(id) ? id : null;
+});
 
 /** A zone of the overview (`renderCities`): its trips, and how it is drawn and tagged. */
 interface CityPoint { all: number; rail: number; air: number; walk: number; none: number; city: City; isOwn: boolean; tag: () => string[]; unbuilt: boolean; tier: StartTier | null }
@@ -221,10 +229,11 @@ function flatBox(map: MlMap, W: number, H: number, m: Marks, k: number): [number
   let rMax = 0;
   for (let i = 0; i < m.discs.length / DISC; i++) rMax = Math.max(rMax, m.discs[i * DISC + 2]);
   const pad = rMax * k + LABEL_OFFSET;
-  const nw = map.unproject([-pad, -pad]), se = map.unproject([W + pad, H + pad]);
+  const north = map.unproject([0, -pad]).lat, south = map.unproject([0, H + pad]).lat;
+  const mid = map.getCenter().lng, half = ((W / 2 + pad) * 360) / (512 * 2 ** map.getZoom()), west = mid - half, east = mid + half;
   // a view that wraps past the antimeridian, or out of the poles, is left to the full pass
-  if (nw.lng < -180 || se.lng > 180 || !(se.lat > -85) || !(nw.lat < 85)) return null;
-  return [nw.lng, se.lat, se.lng, nw.lat];
+  if (west < -180 || east > 180 || !(south > -85) || !(north < 85)) return null;
+  return [west, south, east, north];
 }
 
 export function startIntercityView(view: DemandOverlay, map: MlMap) {
@@ -332,8 +341,10 @@ export function startIntercityView(view: DemandOverlay, map: MlMap) {
     if (had !== undefined) return had;
     const mine = pairKinds;
     mine.got.set(key, "asking");
-    void askMarketTrip("home", new Uint32Array(0), b, -1, { place: a, gid: -1 }).then((ps) => {
+    void askMarketTrip("home", new Uint32Array(0), b, -1, { place: a, gid: -1 }).then(async (ps) => {
       const done = workedOut(ps);
+      // the hover then reads the bubble's row, whose holidays come from the places' own rows
+      if (!done) await loadMarketRows();
       mine.got.set(key, done ? marketKinds(done) : null);
       if (pairKinds === mine) refreshHover();
     });
@@ -410,9 +421,14 @@ export function startIntercityView(view: DemandOverlay, map: MlMap) {
         if (asked === "asking") return [tr("cityInspector.calculating"), tr("intercityView.explore")];
         const k = asked ?? rowKinds(row!, zoneOf(b.place));
         const kinds = ([["inter", k.long], ["commute", k.commute], ["everyday", k.everyday]] as [string, number][]).filter(([, n]) => n >= 0.5)
-          .map(([kind, amount]) => tr("intercityView.kind", { kind, amount: count(amount) }));
+          .map(([kind, amount]) => {
+            const long = kind === "inter" ? longKind(amount, asked ? asked.holidays : amount * holidayShare(a.place, b.place)) : "long";
+            return long === "holidays" ? tripsAmount(count(amount), amount, "holidays")
+              : long === "mixed" ? tr("common.holidaysAndLong", { amount: count(amount) })
+                : tr("intercityView.kind", { kind, amount: count(amount) });
+          });
         const between = tr("intercityView.between", { count: count(k.total), when: day, a: tPlace(a.id, a.name), b: tPlace(b.id, b.name) });
-        return [between, modeBar(k.rail, k.walk, Math.max(0, k.total - k.rail - k.walk - k.none), k.none, 1, null), tSeries(kinds), tr("intercityView.explore")];
+        return [between, modeBar(k.rail, k.walk, Math.max(0, k.total - k.rail - k.walk - k.air - k.none), k.none, 1, null, k.air), tSeries(kinds), tr("intercityView.explore")];
       };
       const tag = () => {
         if (own && !isOwn) return pairTag(own, c);
@@ -424,7 +440,7 @@ export function startIntercityView(view: DemandOverlay, map: MlMap) {
         const inter = total(c.place);
         const interLine = tr("intercityView.interCity", { count: count(inter.all), when: day, name: tPlace(c.id, c.name) });
         const iw = interWalk(c.place);
-        const interBar = modeBar(inter.rail, iw, Math.max(0, inter.all - inter.rail - iw), 0, 1, zoneTransit(demandView.peek(), c.id, true));
+        const interBar = modeBar(inter.rail, iw, Math.max(0, inter.all - inter.rail - iw - inter.air), 0, 1, zoneTransit(demandView.peek(), c.id, true), inter.air);
         // T-3074: before any market result the inter-city figure is unknown, not 0: leave its row out
         // T-3658: a 0 just means it is not calculated yet: leave the row out then too
         const known = pairsIn && Math.round(inter.all) > 0;
@@ -490,7 +506,7 @@ export function startIntercityView(view: DemandOverlay, map: MlMap) {
     view.setLines("inter", null);
     // T-1006, T-1051: a blank map behind the start menu and while a game loads; the overview's place keeps the local bubbles off too
     // T-7505: the cities' own bubbles (map/cityPicks.ts) stand alone
-    if (mapBlank.peek() || pickingCities.peek()) {
+    if (mapBlank.peek() || pickingCities.peek() || travelOpen.peek()) {
       cityOverview.value = true;
       view.setDiscs("inter", null);
       return;
@@ -571,7 +587,7 @@ export function startIntercityView(view: DemandOverlay, map: MlMap) {
       const r = FAR_RADIUS * Math.sqrt((perTrip * z.all) / Math.PI) * kAtLat(lat);
       discs.set([x, y, r, c[0] / 255, c[1] / 255, c[2] / 255, BUBBLE_ALPHA, 0], i * DISC);
       const place = z.name || tr("intercityView.here");
-      const split = byPurpose ? purposeLines({ work: w, other: z.all - w - e, errands: e }) : [modeBar(z.rail, walk, rest)];
+      const split = byPurpose ? purposeLines({ work: w, other: z.all - w - e, errands: e }) : [modeBar(z.rail, walk, Math.max(0, rest - z.air), 0, 1, null, z.air)];
       tags.push([tr("intercityView.farTag", { verb, count: count(z.all), trips, when: shownDayPhrase.peek(), place }), ...split, tr("intercityView.explore")]);
       if (regional) label(tr("intercityView.label", { name: z.name, count: count(z.all) }));
     });
@@ -596,6 +612,7 @@ export function startIntercityView(view: DemandOverlay, map: MlMap) {
     mapBlank.value;
     gameReady.value; // (no zone waits in gray for figures any more)
     pickingCities.value;
+    travelOpen.value;
     tripsOff.value;
     farAreaPerTrip.value;
     render();
@@ -746,7 +763,7 @@ export function startIntercityView(view: DemandOverlay, map: MlMap) {
       return [p.x, p.y];
     };
     const trip: Selection = { kind: "trip", from: centre(own.place), to: centre(fars[0].place), far: fars[0], near: { place: own.place, gid: -1 } };
-    tripOpenedFrom.value = { trip, from: sel, places: { end: "home", near: new Uint32Array(0), far: new Uint32Array(0), ...(fars.length > 1 ? { fars } : {}) } };
+    tripOpenedFrom.value = { trip, from: sel, places: { zone: null, end: "home", near: new Uint32Array(0), far: new Uint32Array(0), ...(fars.length > 1 ? { fars } : {}) } };
     return trip;
   };
   /** T-881, T-885: the inter-region bubbles whose centres are in a box (screen px): a bubble

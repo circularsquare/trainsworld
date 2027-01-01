@@ -2,7 +2,7 @@
 //! only way (`Params::bound_share` against a drive over a bridge that is not there), against the
 //! solve with the rule off (`ISLANDS_OFF`, this thread only). notes/T-2216.md "Stage 1".
 
-use super::tests::{composition, real_world, rows_json, solve_all, world_packs};
+use super::tests::{composition, rows_json, solve_all, world_packs};
 use super::*;
 use crate::demand::kernel::skims_for;
 use serde_json::json;
@@ -63,7 +63,7 @@ fn lines(a: &mut IntercityApi, sea: Option<f32>) {
     if let Some(s) = sea {
         add(&[0., 50., 0., 49.], s);
     }
-    a.set_network_ll(&ll, &n, &stops, &times, &tph, &cars).unwrap();
+    a.set_network_ll(&ll, &n, &stops, &times, &tph, &cars, NetIn::default()).unwrap();
     let k = 2 * stops.len();
     a.set_fares(2., 0.1, &vec![20.; k]).unwrap();
 }
@@ -206,7 +206,7 @@ fn island_pairs_ride_by_the_bound_and_every_other_pair_as_before() {
     for off in [false, true] {
         set_off(off);
         let mut a = IntercityApi::new(&world).unwrap();
-        a.set_network_ll(&[], &[], &[], &[], &[], &[]).unwrap();
+        a.set_network_ll(&[], &[], &[], &[], &[], &[], NetIn::default()).unwrap();
         assert!(a.solve(0));
         let h = a.market_trip_between(0, WEEKDAY as u32, 0, -1, 0, 3, -1);
         assert_eq!(h[14], if off { 5. } else { 2. });
@@ -258,7 +258,7 @@ fn zones_off_their_main_land_ride_by_the_bound() {
         if net {
             lines(&mut a, None);
         } else {
-            a.set_network_ll(&[], &[], &[], &[], &[], &[]).unwrap();
+            a.set_network_ll(&[], &[], &[], &[], &[], &[], NetIn::default()).unwrap();
         }
         solve_all(&mut a);
         set_lands_off(false);
@@ -355,7 +355,7 @@ fn zone_legs_hold_the_island_trips_with_no_way() {
         if net {
             lines(&mut a, None);
         } else {
-            a.set_network_ll(&[], &[], &[], &[], &[], &[]).unwrap();
+            a.set_network_ll(&[], &[], &[], &[], &[], &[], NetIn::default()).unwrap();
         }
         solve_all(&mut a);
         a

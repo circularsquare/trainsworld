@@ -1,651 +1,70 @@
-"""T-3225: real networks with no hand work, from noritetsu's local OSM extract (notes/T-3225.md).
+"""T-3225: automatic real networks from noritetsu's local OSM extract (notes/T-3225.md).
 
     python pipeline/realauto.py extract [id ...]          # the extract cut to each city -> $REALNET_OUT/osm_<id>.json
     python pipeline/realauto.py build [id ...] [--jobs N] # extract, net, geom, corridors, realsave, gamesave; a report per city
     python pipeline/realauto.py report [id ...]           # the reports' table again
-    python pipeline/realauto.py ship [id ...] [--force]   # realnet.py ship for the cities that passed and lose no route or station the shipped save serves, and the app's list
+    python pipeline/realauto.py ship [id ...] [--accept <id>="reason"] [--exe <realsave>] # the builds in $REALNET_OUT that passed and lose nothing big against the shipped saves (`realcompare`) -> data/packs/real, and the app's list; --accept, repeatable, takes a city past its losses
+    python pipeline/realauto.py compare [id ...] [--exe <realsave>] # the same comparison, shipping nothing; with no --exe it needs REALSAVE_EXE
+    python pipeline/realauto.py compare <old.save> <new.save> [--exe <realsave>]
     python pipeline/realauto.py drop <id>                 # (a build step) the lines in auto_<id>_drop.json out of the network JSON
     python pipeline/realauto.py keep <id> <save> [label]  # the city's keep list from a save's lines (label: where the save is from)
 
-The cities are `realauto.json` (a city pack id each, how they were picked in its "what"); with no ids a
+The networks are in `realauto.json` (a city pack id or a country with a start pack); with no ids a
 command takes them all. Any registry city with a pack can be built: `build <id>` takes ids not in the
-list too, and `ship` ships only listed ones with "ship": true, so a city goes on the new game sheet by
-an entry there. realnet.py makes each listed city a `CITIES` entry with one `osm` source, so its own
-commands (net, geom, corridors, gamesave, ship) run on these as on the hand-made seven.
-
-The extract (`noritetsu/data/proc/<cc>/`, read only): every route relation (train, subway, light
-rail, tram, monorail) with two or more stops in the pack's boundary (+1 km), less:
-  - `service` high_speed, long_distance, night or tourism, `highspeed=yes`, a `state` of proposed,
-    construction or disused;
-  - routes whose ways are mostly high-speed track, or mostly preserved or tourist railway;
-  - routes mostly outside the pack: under half their stops inside, unless 8 or more are;
-  - routes whose stops inside lie over 15 km apart on average (intercity trains).
-A relation's stops are put right by its own ways (`tidy_stops`: sorted along the track when listed out of order,
-off-track and repeated stops out, a shuttle's out-and-back relation read as its first half, and for train and
-subway routes a station the track passes that the relation leaves out added between its first and last stop,
-see notes/T-3782.md); the extract counts `reordered` and `stops_added`.
-A station is the stops of one name within 400 m (realnet's `osm` adapter: the extract keeps no
-stop areas). Names in Latin letters: OSM's `name` where it is, else `name:en`, `int_name` or
-`name:latin`, else Cyrillic transliterated and (China, Hong Kong, Taiwan) Han characters in pinyin
-run together; else `name` (Japanese kana and kanji). A line is its route master's `ref` (if Latin
-letters or digits), else that name. Each relation's ways, chained, are its shape: where the router
-finds no real-network track (trams, light rail), the track follows them. Trains an hour from
-`interval` tags, else realnet.OSM_TPH by kind, shared by a route master's patterns each way
-(`split_tph`); a suburban train with no route master and no ref every SUBURBAN_INTERVAL minutes.
-Run times from the distance at realnet.OSM_KMH; train lengths realnet.OSM_TRAIN_M. A light-rail
-route on main-line track (S-Bahn Berlin and Hamburg, OSM's `railway=light_rail` + `usage=main`;
-HEAVY_*) runs commuter trains at commuter speed, through the extract's own `lines`. The extract
-lists what it dropped, by reason (`dropped_routes`). Levels, shared
-track, terminals and pacing as for the hand-made ones (realcorridors.py, reallevels.py, the
-`realsave` bin).
+list too. `ship` and `compare` take the hand-made seven and the listed ones with "ship": true, so a city goes on the
+new game sheet by an entry there.
+The side the trains keep to is measured from the two directions' own tracks (`realside.running_side`); a city whose tracks
+give no majority fails the build until its entry says `left` (which always wins; an entry needs no `ship`).
+realnet.py makes each of these cities a `CITIES` entry with one `osm` source, so its own commands (net,
+geom, corridors, gamesave, ship) run on these as on the hand-made seven.
 
 `build` runs each city's steps as subprocesses, `--jobs` cities at once (default 2), each city's log
 in $REALNET_OUT/auto_<id>.log. A city with a keep list (`realauto_keep/<id>.json`, written by `keep`
 from a save: each line's name and stop names) is built from the lines it picks only (`kept`: each
 listed line picks the line of its name sharing the most stop names), so it keeps the size it had
-(T-3790: Moscow keeps v0.4.2's lines, not the extract's ~358). Lines the track model still cannot run go into auto_<id>_drop.json, `drop` takes them out of the network
-JSON after `net` (with the lines the keep list does not pick), and the city is built again, until every line runs (at most BUILD_PASSES builds). It writes $REALNET_OUT/auto_<id>.json: stations,
-lines, lines running, names in Latin letters, track km off the real-network graph, high-demand holds
-against the free run, the network's price, the save's size, and `pass`: the save was written, 2 or
-more lines, at least 90% of them running.
+(T-3790: Moscow keeps v0.4.2's lines, not the extract's ~358). An end refused for lack of crossover
+room gets one retry farther out (auto_<id>_farther.json). Lines the track model still cannot run go into
+auto_<id>_drop.json, `drop` takes them out of the network
+JSON after `net` (with the lines the keep list does not pick), and the city is built again, until every line runs (at most BUILD_PASSES builds). The first build's network and
+corridors are kept (`<id>_first_real.json`, `<id>_first_real_corridors.json`) when another follows. It writes
+$REALNET_OUT/auto_<id>.json: stations, lines, the first build's lines (`lines_first`), those not running (`left_out`:
+name, ends, reason, refused turnback), routes with none running (`routes_lost`), lines running, names in Latin letters,
+track km off the real-network graph, high-demand holds against the free run, the network's price, the save's size,
+`detours` (hops over 1.5 times as long as in the corridor model and over 300 m longer), and
+`pass`: the save was written, 2 or more lines, at least 90% of the first build's running, no route lost
+and no reported detour over 2 km longer.
 """
 import json
-import math
 import os
-import pickle
 import re
+import shutil
 import subprocess
 import sys
 import time
-import unicodedata
 from collections import Counter, defaultdict
 from concurrent.futures import ThreadPoolExecutor
+from itertools import accumulate
 
-HERE = os.path.dirname(os.path.abspath(__file__))
-ROOT = os.path.dirname(HERE)
-sys.path.insert(0, HERE)  # a script run as `python -I` has no script folder on sys.path
-import checkout  # noqa: E402
+sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))  # python -I omits the script folder
+from realconfig import HERE, LIST, MAPS, OUT, ROOT, entry, farther_path, line_key, listed
+from realextract import cmd_extract
+from reallabels import latin
+from realside import side
 
-MAPS = str(checkout.MAPS)
-
-
-def shared_path(*parts):
-    """A path under the maps root; in a worktree (<maps>/.tw-trees/<name>), which has no untracked data, the main
-    tree's when the tree has none (noritetsu's extract and model, N02: all read only)."""
-    p = os.path.join(MAPS, *parts)
-    if not os.path.exists(p) and os.path.basename(os.path.dirname(MAPS)) == ".tw-trees":
-        return os.path.join(os.path.dirname(os.path.dirname(MAPS)), *parts)
-    return p
-
-
-NORI_PROC = shared_path("noritetsu", "data", "proc")
-LIST = os.path.join(HERE, "realauto.json")
 KEEP_DIR = os.path.join(HERE, "realauto_keep")
-OUT = os.path.abspath(os.environ.get("REALNET_OUT", os.path.join(ROOT, "data", "work", "realnet")))
 APP_LIST = os.path.join(ROOT, "app", "src", "game", "realNetworks.json")
 
-KINDS = ("train", "subway", "light_rail", "tram", "monorail")
-SKIP_SERVICE = {"high_speed", "long_distance", "night", "tourism"}
-SKIP_STATE = {"proposed", "construction", "disused", "abandoned"}
-INSIDE_SHARE, INSIDE_ENOUGH = 0.5, 8
-MAX_SPACING_M = 15000.0
-MOSTLY = 0.5
 PASS_RUNNING = 0.9
-SUBURBAN_INTERVAL = "30"
 # T-3790: leaving lines out changes the track model, so other lines can stop running (Saint Petersburg: 19 left out,
 # then 9 more broken in the save); the city is built again until every line runs, at most this many times in all
 BUILD_PASSES = 4
-# T-3265: a light-rail route on main-line track (Berlin's and Hamburg's S-Bahn, Copenhagen's S-tog:
-# `railway=light_rail` with `usage` main or branch, or plain rail) with stops this far apart on
-# average and this many inside runs commuter trains at commuter speed; it keeps light rail's own
-# track and frequency. The stop count keeps out airport people movers that OSM tags usage=main,
-# and track tagged unelectrified (Chongqing's Bishan SkyShuttle) does not count: S-Bahns are electric.
-HEAVY_USAGE = {"main", "branch"}
-HEAVY_SPACING_M = 1000.0
-HEAVY_STOPS = 5
-# regions whose names in Han characters read as Mandarin (not Japan: kanji read otherwise)
-HANZI_REGIONS = {"cn", "hk", "tw"}
-
-
-def listed():
-    return json.load(open(LIST, encoding="utf-8"))["cities"]
-
-
-def registry():
-    return {c["id"]: c for c in json.load(open(os.path.join(ROOT, "app", "src", "game", "registry.json"), encoding="utf-8"))["cities"]}
-
-
-def region_of(pack, reg=None):
-    """noritetsu's region code for a pack: its country, lower case (HK and TW are regions of their own)."""
-    c = (reg or registry())[pack]
-    cc = c["country"].lower()
-    if not os.path.isdir(os.path.join(NORI_PROC, cc)):
-        raise SystemExit(f"{pack}: no noritetsu extract for {cc}")
-    return cc
-
-
-def latin(s):
-    """Every letter of `s` is a Latin one (digits, spaces and marks pass)."""
-    letters = [ch for ch in s if ch.isalpha()]
-    return bool(letters) and all("LATIN" in unicodedata.name(ch, "") for ch in letters)
-
-
-CYR = dict(zip("абвгдеёжзийклмнопрстуфхцчшщъыьэюяіїєґ",
-               ["a", "b", "v", "g", "d", "e", "yo", "zh", "z", "i", "y", "k", "l", "m", "n", "o", "p", "r", "s", "t", "u", "f", "kh", "ts",
-                "ch", "sh", "shch", "", "y", "", "e", "yu", "ya", "i", "yi", "ye", "g"]))
-
-
-def translit(s):
-    """Cyrillic in Latin letters (BGN/PCGN, simplified), other letters as they are."""
-    out = []
-    for ch in s:
-        lo = ch.lower()
-        if lo in CYR:
-            v = CYR[lo]
-            out.append(v[:1].upper() + v[1:] if ch != lo else v)
-        else:
-            out.append(ch)
-    return "".join(out)
-
-
-def pick_name(t, cc=""):
-    n = t.get("name", "")
-    if not n or latin(n):
-        return n
-    for k in ("name:en", "int_name", "name:latin"):
-        v = t.get(k, "")
-        if v and latin(v):
-            return v
-    v = translit(n)
-    if latin(v):
-        return v
-    if cc in HANZI_REGIONS:
-        # pinyin without tones, run together as OSM's own name:en mostly has it ("Xianxinlu")
-        from unidecode import unidecode
-        v = "".join(unidecode(n).split()).capitalize()
-        if latin(v):
-            return v
-    return n
-
-
-def line_name(t, cc):
-    """A route's or route master's name for a line with no usable ref: as `pick_name`, but Chinese in
-    spaced pinyin (a line's long name run together is unreadable), and OSM's "Label: A => B"
-    form shortened to the label when it holds a number ("Tramvay t2"), else to "A - B"."""
-    n = pick_name(t, cc)
-    own = t.get("name", "")
-    if cc in HANZI_REGIONS and own and not latin(own) and not any(latin(t.get(k, "")) for k in ("name:en", "int_name", "name:latin")):
-        from unidecode import unidecode
-        n = " ".join(unidecode(own).split()).title()
-    if ": " in n:
-        label, rest = n.split(": ", 1)
-        n = label if any(ch.isdigit() for ch in label) else rest
-    return re.sub(r"\s*<?=>\s*", " - ", n)
-
-
-def pick_ref(t):
-    r = t.get("ref", "")
-    return r if r and (latin(r) or r.replace(" ", "").isdigit()) else ""
-
-
-def load_region(cc):
-    p = os.path.join(NORI_PROC, cc)
-    t0 = time.time()
-    rels = pickle.load(open(os.path.join(p, "rels.pkl"), "rb"))
-    stops = pickle.load(open(os.path.join(p, "stops.pkl"), "rb"))
-    ways = pickle.load(open(os.path.join(p, "ways.pkl"), "rb"))
-    print(f"{cc}: {len(rels):,} relations, {len(stops):,} stops, {len(ways):,} ways read in {time.time() - t0:.0f} s", flush=True)
-    return rels, stops, ways
-
-
-def coords(cc):
-    """noritetsu's node coordinates (for stops missing from stops.pkl): sorted ids, lon, lat."""
-    import numpy as np
-    z = np.load(os.path.join(NORI_PROC, cc, "coords.npz"))
-    ids, x, y = z["id"], z["x"], z["y"]
-    o = np.argsort(ids)
-    return ids[o], x[o] / 1e7, y[o] / 1e7
-
-
-def cut(pack, rels, stops, ways, xy_of):
-    """The pack's route relations as Overpass JSON (what realnet's `osm` adapter reads), and why the
-    rest were dropped."""
-    sys.path.insert(0, HERE)
-    import realnet
-    from shapely import prepared
-    from shapely.geometry import Point
-    cc = region_of(pack)
-    bnd = prepared.prep(realnet.boundary(pack))
-    w, s, e, n = realnet.boundary(pack).bounds
-    k = math.cos(math.radians((s + n) / 2))
-    masters = defaultdict(list)
-    for rid, (t, ms) in rels.items():
-        if t.get("type") == "route_master":
-            for ty, r, _ in ms:
-                if ty == "r":
-                    masters[r].append(rid)
-    why = Counter()
-    gone = defaultdict(list)
-    heavy = []
-
-    def drop(reason, t):
-        why[reason] += 1
-        gone[reason].append(" ".join(x for x in (t.get("route", ""), t.get("ref", ""), pick_name(t, cc)) if x))
-    keep, nodes = [], {}
-    for rid, (t, ms) in rels.items():
-        if t.get("type") != "route" or t.get("route") not in KINDS:
-            continue
-        pts = []
-        for ty, r, role in ms:
-            if ty != "n" or not role.startswith(("stop", "platform")):
-                continue
-            ll = (stops[r][1], stops[r][2]) if r in stops else xy_of(r)
-            if ll is not None:
-                pts.append((r, role, ll))
-        # stops, else platforms (realnet's adapter does the same)
-        st = [q for q in pts if q[1].startswith("stop")] or pts
-        inside = [q for q in st if w <= q[2][0] <= e and s <= q[2][1] <= n and bnd.contains(Point(q[2]))]
-        if len(inside) < 2:
-            continue
-        if t.get("service") in SKIP_SERVICE or t.get("highspeed") == "yes":
-            drop("service tag", t)
-            continue
-        if t.get("state") in SKIP_STATE or any(t.get(f"{x}:route") for x in ("disused", "proposed")) or \
-                re.search(r"out of service|disused|abandoned|closed", t.get("name:en", "") + " " + t.get("name", ""), re.I):
-            drop("not running", t)
-            continue
-        wt = [ways[r][0] for ty, r, role in ms if ty == "w" and r in ways and role in ("", "forward", "backward")]
-        if wt and sum(x.get("highspeed") == "yes" for x in wt) > MOSTLY * len(wt):
-            drop("high-speed track", t)
-            continue
-        if wt and sum(x.get("railway") == "preserved" or x.get("usage") == "tourism" for x in wt) > MOSTLY * len(wt):
-            drop("heritage track", t)
-            continue
-        if len(inside) < INSIDE_SHARE * len(st) and len(inside) < INSIDE_ENOUGH:
-            drop("mostly outside", t)
-            continue
-        gap = [math.hypot((a[2][0] - b[2][0]) * k, a[2][1] - b[2][1]) * 111195 for a, b in zip(inside, inside[1:])]
-        if sum(gap) / len(gap) > MAX_SPACING_M:
-            drop("stops far apart", t)
-            continue
-        if t.get("route") == "light_rail" and wt and len(inside) >= HEAVY_STOPS and sum(gap) / len(gap) >= HEAVY_SPACING_M and \
-                sum(x.get("railway") == "rail" or (x.get("usage") in HEAVY_USAGE and x.get("electrified") != "no") for x in wt) > MOSTLY * len(wt):
-            heavy.append(rid)
-        keep.append(rid)
-        for r, _, ll in st:
-            nodes[r] = ll
-    kept = set(keep)
-    shapes = defaultdict(list)
-    reordered, added = {}, Counter()
-
-    def in_pack(ll):
-        return w <= ll[0] <= e and s <= ll[1] <= n and bnd.contains(Point(ll))
-    import numpy as np
-    stop_ids = np.array(sorted(stops), dtype=np.int64)
-
-    def stop_tags(r):
-        return stops[r][0] if r in stops else {}
-    pending = {}
-    for rid in keep:
-        t, ms = rels[rid]
-        wl = [ways[r][1] for ty, r, role in ms if ty == "w" and r in ways and role in ("", "forward", "backward")]
-        q = chain(wl, xy_of, k)
-        if len(q) >= 2:
-            label = " ".join(str(x) for x in [t.get("name"), t.get("name:en"), t.get("ref"), t.get("service")] + [rels[m][0].get("name") for m in masters.get(rid, [])])
-            cands = [] if SKIPS_STOPS.search(label) or t.get("route") not in ADD_KINDS else track_stops(t, masters.get(rid), rels, wl, stops, stop_ids, nodes)
-            listed_stops = [(r, nodes[r]) for ty, r, role in ms if ty == "n" and r in nodes and role.startswith("stop")]
-            fixed, n_add = tidy_stops(listed_stops, q, k, cands, stop_tags=stop_tags, inside=in_pack, train=t.get("route") == "train")
-            pending[rid] = (q, cands, listed_stops, fixed, n_add)
-            key = f"m{max(masters[rid])}" if masters.get(rid) else f"r{rid}"
-            shapes[key].append([[round(a, 6), round(b, 6)] for a, b in q])
-    # the other direction of a route master was given a stop the relation lacks: this one gets it too
-    # (JR Tokaido Main Line's two relations each miss different stations), with no count limit
-    gave = defaultdict(set)
-    for rid, (q, cands, listed_stops, fixed, n_add) in pending.items():
-        if fixed and n_add:
-            have = {x for x, _ in listed_stops}
-            for m in masters.get(rid, []):
-                gave[m] |= {stop_tags(x).get("name") for x in fixed if x not in have}
-    for rid, (q, cands, listed_stops, fixed, n_add) in pending.items():
-        t = rels[rid][0]
-        names = set().union(*[gave[m] for m in masters.get(rid, [])]) if masters.get(rid) else set()
-        base = [(r, nodes.get(r) or (stops[r][1], stops[r][2])) for r in fixed] if fixed else listed_stops
-        have = {stop_tags(x).get("name") for x, _ in base}
-        more = [c for c in cands if stop_tags(c[0]).get("name") in names - have]
-        if more:
-            f2, n2 = tidy_stops(base, q, k, more, stop_tags=stop_tags, inside=in_pack, train=t.get("route") == "train", limit=False)
-            if f2:
-                fixed, n_add = f2, n_add + n2
-        if fixed:
-            reordered[rid] = fixed
-            added[rid] = n_add
-            for r in fixed:
-                if r not in nodes:
-                    nodes[r] = (stops[r][1], stops[r][2])
-    el = []
-    for rid in keep:
-        t, ms = rels[rid]
-        tags = {**t, "name": line_name(t, cc), "ref": pick_ref(t)}
-        # a suburban train with no line of its own (no route master, no ref) is one of many
-        # destinations out of a terminal (Russia's elektrichki): every half hour, not the
-        # commuter default, which would fill the terminal's tracks many times over
-        if t.get("route") == "train" and not masters.get(rid) and not t.get("ref") and not t.get("interval"):
-            tags["interval"] = SUBURBAN_INTERVAL
-        mem = [{"type": "node", "ref": r, "role": role} for ty, r, role in ms if ty == "n" and r in nodes and role.startswith(("stop", "platform"))]
-        if rid in reordered:
-            mem = [{"type": "node", "ref": r, "role": "stop"} for r in reordered[rid]]
-        el.append({"type": "relation", "id": rid, "tags": tags, "members": mem})
-    for mid in sorted({m for rid in keep for m in masters.get(rid, [])}):
-        t, ms = rels[mid]
-        el.append({"type": "relation", "id": mid, "tags": {**t, "name": line_name(t, cc), "ref": pick_ref(t)},
-                   "members": [{"type": "relation", "ref": r, "role": ""} for ty, r, _ in ms if ty == "r" and r in kept]})
-    for r, (lon, lat) in nodes.items():
-        tg = stops[r][0] if r in stops else {}
-        el.append({"type": "node", "id": r, "lon": lon, "lat": lat, "tags": {"name": pick_name(tg, cc)}})
-    # T-3935: lines OSM maps only as track, added where the city's entry says `tracks` (realtracks.py)
-    import realtracks
-    found, refused = realtracks.lines(cc, rels, stops, ways, xy_of, (w, s, e, n), in_pack, set(nodes))
-    if any(c["id"] == pack and c.get("tracks") for c in listed()):
-        t_el, t_shapes, t_nodes = realtracks.elements(found, cc)
-        el += t_el
-        shapes.update(t_shapes)
-        for r, ((lon, lat), nm) in t_nodes.items():
-            if r not in nodes:
-                el.append({"type": "node", "id": r, "lon": lon, "lat": lat, "tags": {"name": nm}})
-    track_lines = [{x: L[x] for x in ("line", "name", "route", "from", "to", "stops", "km", "covered", "source", "id")} | {"names": L["names"]} for L in found]
-    kinds = Counter(rels[r][0].get("route") for r in keep)
-    # realnet's osm adapter takes these as its `lines` (a regex on "name | name:en | ref | r<id>")
-    lines = [[r"\| r(" + "|".join(str(r) for r in heavy) + r")$",
-              {"train_m": realnet.OSM_TRAIN_M["commuter"], "kmh": realnet.OSM_KMH["commuter"]}]] if heavy else []
-    return {"elements": el, "shapes": shapes, "lines": lines,
-            "realauto": {"kept": len(keep), "kinds": dict(kinds), "heavy_light_rail": len(heavy), "reordered": len(reordered), "stops_added": sum(added.values()), "dropped": dict(why),
-                         "dropped_routes": {k: sorted(v) for k, v in gone.items()},
-                         "track_lines": track_lines, "track_added": len(track_lines) if any(c["id"] == pack and c.get("tracks") for c in listed()) else 0,
-                         "track_refused": Counter(x["why"] for x in refused), "track_refused_lines": refused,
-                         "track_partly_covered": [x for x in refused if x["why"] == "routes run on it" and x["covered"] < 0.9]}}
-
-
-ORDER_RATIO = 1.1
-ORDER_NEAR_M = 300.0
-ADD_FRAC = 0.15
-ADD_KINDS = ("train", "subway")
-SKIPS_STOPS = re.compile(r"express|rapid|limited|semi|\bexp\b|liner|rapide|expres|\bRE\d|\bICE?\b|快|急|特|準|экспресс|ekspres", re.I)
-ADD_TRAIN_SPACING_M = 5000.0
-UNOPENED = re.compile(r"planned|opening soon|under construction|proposed|zaijian|future|closed", re.I)
-_ONTRACK_KINDS = ("train", "subway", "light_rail", "tram", "monorail")
-
-
-def _point_at(q, k, d):
-    """The (lon, lat) `d` metres along chain `q`."""
-    run = 0.0
-    for a, b in zip(q, q[1:]):
-        seg = math.hypot((b[0] - a[0]) * k, b[1] - a[1]) * 111195.0
-        if run + seg >= d and seg > 0:
-            f = (d - run) / seg
-            return (a[0] + (b[0] - a[0]) * f, a[1] + (b[1] - a[1]) * f)
-        run += seg
-    return q[-1]
-
-
-def retrace_half(q, k):
-    """A relation that lists its ways out and back along the same track (a shuttle's one relation for
-    both directions: Nishitetsu Kaizuka Line, JR Kagoshima Main Line's Hakata - Omuta relations) is its
-    first half; None for any other chain. The chain's points a tenth to four tenths along it lie within
-    200 m of the ones the same distance from its end."""
-    if len(q) < 4:
-        return None
-    total = sum(math.hypot((b[0] - a[0]) * k, b[1] - a[1]) for a, b in zip(q, q[1:])) * 111195.0
-    if total < 2000.0:
-        return None
-    for f in (0.1, 0.2, 0.3, 0.4):
-        a, b = _point_at(q, k, f * total), _point_at(q, k, (1 - f) * total)
-        if math.hypot((a[0] - b[0]) * k, a[1] - b[1]) * 111195.0 > 200.0:
-            return None
-    half, run = [q[0]], 0.0
-    for a, b in zip(q, q[1:]):
-        seg = math.hypot((b[0] - a[0]) * k, b[1] - a[1]) * 111195.0
-        if run + seg >= total / 2:
-            half.append(_point_at(q, k, total / 2))
-            break
-        half.append(b)
-        run += seg
-    return half
-
-
-def _arcs(stops, q, k):
-    """For each (node id, (lon, lat)) its distance to the chain `q` and its arc position along it, metres."""
-    P = [(lon * k * 111195.0, lat * 111195.0) for lon, lat in q]
-    A = P[:-1]
-    sx = [(P[i + 1][0] - P[i][0], P[i + 1][1] - P[i][1]) for i in range(len(P) - 1)]
-    L = [math.hypot(*d) for d in sx]
-    cum = [0.0]
-    for v in L:
-        cum.append(cum[-1] + v)
-    out = []
-    for _, (lon, lat) in stops:
-        cx, cy = lon * k * 111195.0, lat * 111195.0
-        best = (1e18, 0.0)
-        for i, (a, d) in enumerate(zip(A, sx)):
-            ll = L[i] * L[i]
-            t = 0.0 if ll < 1e-9 else max(0.0, min(1.0, ((cx - a[0]) * d[0] + (cy - a[1]) * d[1]) / ll))
-            dist = math.hypot(cx - a[0] - d[0] * t, cy - a[1] - d[1] * t)
-            if dist < best[0]:
-                best = (dist, cum[i] + t * L[i])
-        out.append(best)
-    return out, cum[-1]
-
-
-def _span(stops, idx, k):
-    return sum(math.hypot((stops[a][1][0] - stops[b][1][0]) * k, stops[a][1][1] - stops[b][1][1]) for a, b in zip(idx, idx[1:])) * 111195.0
-
-
-def tidy_stops(stops, q, k, cands=(), stop_tags=None, inside=lambda ll: True, train=False, limit=True):
-    """T-3777, T-3782: a relation's stop members put right by its own chained ways `q`. `stops` is
-    [(node id, (lon, lat))] in member order. Nothing changes unless the ways carry the stops (90% of
-    them within ORDER_NEAR_M of the chain: not a branching or broken chain). Then
-      - stops off the chain by more than ORDER_NEAR_M go (a depot's or yard's stop, a platform
-        mapped elsewhere), which made a train run out to it and back;
-      - stops listed out of line order (JR Tokaido Main Line's two relations list Tokyo, Mishima,
-        Bentenjima, Araimachi, Futagawa...) are sorted along the chain, when the member order is
-        ORDER_RATIO times longer than the sorted one;
-      - `cands`, [(node id, (lon, lat))] passenger stops lying on the relation's ways that the relation
-        does not list (JR Tokaido Main Line skips Nagoya), are added in track order when the relation
-        misses at most 3 stops or 15% as many as it lists, and the stop is not within 400 m of a
-        same-named listed one (150 m of any other). A train route also needs its listed stops under
-        ADD_TRAIN_SPACING_M apart on average, and the relation not to name itself an express or
-        rapid (SKIPS_STOPS): those skip stations on purpose. Only train and subway routes, and only
-        between the relation's own first and last stop (a tram's or light rail's shared track makes
-        added stops break junction turns).
-    `limit` False (a stop the route master's other direction was given) skips the count and spacing limits.
-    Stops count only where `inside` (the pack): the line is cut to it anyway. Returns (node ids in order
-    or None when nothing changed, number added)."""
-    if len(stops) < 4:
-        return None, 0
-    back = retrace_half(q, k)
-    if back:
-        q = back
-    elif math.hypot((q[0][0] - q[-1][0]) * k, q[0][1] - q[-1][1]) * 111195.0 < 300.0:
-        return None, 0  # a loop (a circle line, a circular light rail): its order is the ring
-    ar, total = _arcs(stops, q, k)
-    if sum(d <= ORDER_NEAR_M for d, _ in ar) < 0.9 * len(stops):
-        return None, 0
-    # a terminus a little past the track's end (its building off the last way) stays
-    idx = [i for i in range(len(stops)) if ar[i][0] <= ORDER_NEAR_M or (ar[i][0] <= 1500.0 and (ar[i][1] < 1.0 or ar[i][1] > total - 1.0))]
-    changed = len(idx) != len(stops) or bool(back)
-    # a station listed again later (the return end of a shuttle, a depot stop, a platform listed twice) is
-    # listed once, unless the line is a loop that closes on its first station
-    loop = not back and len(idx) > 3 and stop_tags(stops[idx[0]][0]).get("name") and         stop_tags(stops[idx[0]][0]).get("name") == stop_tags(stops[idx[-1]][0]).get("name")
-    seen, once = [], []
-    for i in idx:
-        nm = stop_tags(stops[i][0]).get("name")
-        if nm and any(n == nm and math.hypot((stops[i][1][0] - p[0]) * k, stops[i][1][1] - p[1]) * 111195.0 < 400.0 for n, p in seen) and not (loop and i == idx[-1]):
-            continue
-        seen.append((nm, stops[i][1]))
-        once.append(i)
-    changed = changed or len(once) != len(idx)
-    idx = once
-    if len(idx) >= 4 and _span(stops, idx, k) >= ORDER_RATIO * _span(stops, sorted(idx, key=lambda i: ar[i][1]), k):
-        idx = sorted(idx, key=lambda i: ar[i][1])
-        changed = True
-    ids = [stops[i][0] for i in idx]
-    pos = {stops[i][0]: stops[i][1] for i in idx}
-    added = 0
-    if cands:
-        arc = {stops[i][0]: ar[i][1] for i in idx}
-        a0, a1 = arc[ids[0]], arc[ids[-1]]
-        mono = all((arc[b] - arc[a]) * (1 if a1 >= a0 else -1) >= -50.0 for a, b in zip(ids, ids[1:]))
-        names = [(stop_tags(r).get("name"), pos[r]) for r in ids]
-        new = []
-        for r, ll in cands:
-            nm = stop_tags(r).get("name")
-            if not nm or r in pos or not inside(ll):
-                continue
-            if any(math.hypot((ll[0] - p[0]) * k, ll[1] - p[1]) * 111195.0 < (400.0 if n == nm else 150.0) for n, p in names + [(stop_tags(x).get("name"), l) for x, l in new]):
-                continue
-            new.append((r, ll))
-        served = len({stop_tags(r).get("name") for r in ids if inside(pos[r])})
-        inner = [pos[r] for r in ids if inside(pos[r])]
-        gap = _span([(0, p) for p in inner], range(len(inner)), k) / max(1, len(inner) - 1)
-        if mono and new and (not limit or ((not train or gap <= ADD_TRAIN_SPACING_M) and len(new) <= max(3, ADD_FRAC * served))):
-            ar_new, _ = _arcs(new, q, k)
-            lo, hi = min(arc.values()), max(arc.values())
-            ok = [(a, r, ll) for (r, ll), (d, a) in zip(new, ar_new) if d <= ORDER_NEAR_M and lo < a < hi]
-            fwd = a1 >= a0
-            merged = sorted([(arc[r], r) for r in ids] + [(a, r) for a, r, _ in ok], reverse=not fwd)
-            if ok:
-                ids = [r for _, r in merged]
-                added = len(ok)
-                changed = True
-    return (ids if changed else None), added
-
-
-def track_stops(t, master_ids, rels, wl, stops, stop_ids, listed_nodes):
-    """Passenger stops (railway stop or halt) on the ways of a relation `t`, that its own network or
-    operator allows: a stop tagged with a network (or operator) must carry the relation's own
-    (`network`/`operator`, its name or its route master's); a stop for another kind of train
-    (`subway=yes` on a train route) is not this route's. [(node id, (lon, lat))]."""
-    import numpy as np
-    if not wl:
-        return []
-    on = np.intersect1d(stop_ids, np.unique(np.concatenate([np.asarray(w, dtype=np.int64) for w in wl])))
-    mine = {t.get("network"), t.get("operator"), t.get("name"), t.get("name:en")}
-    for m in master_ids or []:
-        mt = rels[m][0]
-        mine |= {mt.get("network"), mt.get("operator"), mt.get("name"), mt.get("name:en")}
-    mine.discard(None)
-    mine.discard("")
-    out = []
-    for r in on:
-        r = int(r)
-        tg = stops[r][0]
-        if tg.get("railway") not in ("stop", "halt") and tg.get("public_transport") != "stop_position":
-            continue
-        modes = {m for m in _ONTRACK_KINDS if tg.get(m) == "yes"}
-        if modes and t.get("route") not in modes:
-            continue
-        own = {tg.get("network"), tg.get("operator")} - {None, ""}
-        if own and mine and not own & mine:
-            continue
-        if not tg.get("name") or UNOPENED.search(tg.get("name", "") + " " + tg.get("name:en", "")) or                 any(tg.get(f"{x}:railway") or tg.get(x) for x in ("disused", "proposed", "construction", "abandoned")):
-            continue
-        out.append((r, (stops[r][1], stops[r][2])))
-    return out
-
-
-def chain(wlist, xy_of, k):
-    """A relation's ways (node id lists, in member order) as one polyline of (lon, lat): each way
-    turned to join the one before at a shared node, else at its nearer end across a gap."""
-    out = []
-    for n, nodes in enumerate(wlist):
-        nodes = [int(x) for x in nodes]
-        if not out:
-            out = nodes
-            continue
-        if n == 1 and out[-1] not in (nodes[0], nodes[-1]) and out[0] in (nodes[0], nodes[-1]):
-            out = out[::-1]  # the first way ran the other way
-        if out[-1] == nodes[0]:
-            out += nodes[1:]
-        elif out[-1] == nodes[-1]:
-            out += nodes[::-1][1:]
-        else:
-            e = xy_of(out[-1])
-            a, b = xy_of(nodes[0]), xy_of(nodes[-1])
-            if e and a and b:
-                da = math.hypot((a[0] - e[0]) * k, a[1] - e[1])
-                db = math.hypot((b[0] - e[0]) * k, b[1] - e[1])
-                out += nodes if da <= db else nodes[::-1]
-            else:
-                out += nodes
-    pts = [xy_of(x) for x in out]
-    return [p for p in pts if p is not None]
-
-
-def cmd_extract(ids):
-    reg = registry()
-    by_cc = defaultdict(list)
-    for i in ids:
-        by_cc[region_of(i, reg)].append(i)
-    os.makedirs(OUT, exist_ok=True)
-    for cc, ps in by_cc.items():
-        rels, stops, ways = load_region(cc)
-        lookup = {}
-
-        def xy_of(nid):
-            import numpy as np
-            if "c" not in lookup:
-                lookup["c"] = coords(cc)
-            a, x, y = lookup["c"]
-            j = int(np.searchsorted(a, nid))
-            return (float(x[j]), float(y[j])) if j < len(a) and a[j] == nid else None
-        for p in ps:
-            d = cut(p, rels, stops, ways, xy_of)
-            path = os.path.join(OUT, f"osm_{p}.json")
-            json.dump(d, open(path + ".part", "w", encoding="utf-8"), ensure_ascii=False)
-            os.replace(path + ".part", path)
-            print(f"{p}: {d['realauto']['kept']} route relations {d['realauto']['kinds']}, dropped {d['realauto']['dropped']} -> {path}", flush=True)
-
-
-def cmd_tracklines(ids):
-    """T-3935's dry run: the lines realtracks finds for each city, added or not (its `tracks`), printed and written
-    to $REALNET_OUT/tracklines.json. Writes nothing else."""
-    reg = registry()
-    by_cc = defaultdict(list)
-    for i in ids:
-        try:
-            by_cc[region_of(i, reg)].append(i)
-        except SystemExit as e:
-            print(e)
-    os.makedirs(OUT, exist_ok=True)
-    out = {}
-    for cc, ps in by_cc.items():
-        rels, stops, ways = load_region(cc)
-        lookup = {}
-
-        def xy_of(nid):
-            import numpy as np
-            if "c" not in lookup:
-                lookup["c"] = coords(cc)
-            a, x, y = lookup["c"]
-            j = int(np.searchsorted(a, nid))
-            return (float(x[j]), float(y[j])) if j < len(a) and a[j] == nid else None
-        for p in ps:
-            d = cut(p, rels, stops, ways, xy_of)["realauto"]
-            out[p] = {k: d[k] for k in ("track_lines", "track_added", "track_refused", "track_partly_covered", "track_refused_lines")}
-            print(f"{p}: {len(d['track_lines'])} lines from track ({d['track_added']} added), refused {dict(d['track_refused'])}", flush=True)
-            for L in d["track_lines"]:
-                print(f"   + {L['name']} [{L['route']}, {L['source']}] {L['names'][0]} - {L['names'][-1]}, {L['stops']} stops, {L['km']} km, covered {L['covered']}", flush=True)
-            for L in d["track_partly_covered"]:
-                print(f"   ? {L['line']} {L['from']} - {L['to']}, {L['stops']} stops, {L['km']} km, covered {L['covered']}", flush=True)
-            json.dump(out, open(os.path.join(OUT, "tracklines.json"), "w", encoding="utf-8"), ensure_ascii=False, indent=1)
+# T-8240: a hop this much longer in the save than in the corridor model, in metres and in proportion, is a detour
+DETOUR_M, DETOUR_RATIO = 300.0, 1.5
+REFUSE_M = 2000
 
 
 def py(*args):
     return [sys.executable, "-u", *args]
-
-
-def line_key(net, l):
-    """A line's key that stays put between builds: its route and its stations' keys in order."""
-    return l["route"] + ":" + ",".join(net["stations"][i]["key"] for i in l["stops"])
 
 
 def dropped(city):
@@ -734,37 +153,103 @@ def cmd_drop(city):
     os.replace(p + ".part", p)
 
 
-def not_running(city):
-    """{line key: name} of the lines the realsave log has not running."""
+def last_realsave(city):
+    """The log from the last realsave on: the finished build's, not the one before a drop."""
     log = open(os.path.join(OUT, f"auto_{city}.log"), encoding="utf-8", errors="replace").read()
-    log = log[log.rfind("== realsave"):]  # this build's, not the one before a drop
+    return log[log.rfind("== realsave"):]
+
+
+def not_running(city):
+    """{line key: its name, end stations, why and any refused turnback} of the network's lines that the last
+    realsave's `<city>_real_track.json` does not run. Why is the log's; realsave passes over a line `corridors`
+    left out of its model without a word."""
+    log = last_realsave(city)
     net = json.load(open(os.path.join(OUT, f"{city}_real.json"), encoding="utf-8"))
+    with open(os.path.join(OUT, f"{city}_real_track.json"), encoding="utf-8") as f:
+        ran = {l["index"] for l in json.load(f)["lines"]}
+    why = dict(re.findall(r"^line (\d+) \(.*\) not running: (.*?), back_stored=", log, re.M))
+    refused = dict(re.findall(r"^line (\d+) \(.*\) turnbacks refused: (.*)$", log, re.M))
     out = {}
-    for i in re.findall(r"^line (\d+) \(.*\) not running", log, re.M):
-        l = net["lines"][int(i)]
-        out[line_key(net, l)] = l["name"]
+    for i, l in enumerate(net["lines"]):
+        if i in ran:
+            continue
+        a, b = (net["stations"][l["stops"][j]]["name"] for j in (0, -1))
+        out[line_key(net, l)] = {"name": l["name"], "from": a, "to": b, "reason": why.get(str(i), "corridors"), "refused": refused.get(str(i))}
     return out
+
+
+def retry_ends(city, bad, farther):
+    """Map each newly refused terminal to its stop index. Node ids, unlike names, distinguish
+    the two ends even when stations share a name or realsave tidies it."""
+    model = None
+    retry = {}
+    for key, failure in bad.items():
+        if key in farther:
+            continue
+        # A reversal at an end names the same node twice (turns.rs no_room_stops).
+        match = re.fullmatch(r"NoRoomForCrossovers \{ line: \d+, from: (\d+), to: \1 \} (.+) to \2", failure["refused"] or "")
+        if not match:
+            continue
+        if model is None:
+            with open(os.path.join(OUT, f"{city}_real.json"), encoding="utf-8") as f:
+                net = json.load(f)
+            with open(os.path.join(OUT, f"{city}_real_corridors.json"), encoding="utf-8") as f:
+                lines = json.load(f)["model"]["lines"]
+            model = {line_key(net, l): m["stops"] for l, m in zip(net["lines"], lines) if m}
+        stops = model[key]
+        node = int(match[1])
+        if stops[0] != stops[-1] and node in (stops[0], stops[-1]):
+            retry[key] = 0 if node == stops[0] else -1
+    return retry
+
+
+def first_path(city, name):
+    """Where the first build's `<city>_<name>` is kept when the city is built again without some lines."""
+    return os.path.join(OUT, f"{city}_first_{name}")
+
+
+FIRST_KEPT = ("real.json", "real_corridors.json")
 
 
 def build_one(city, exe):
     """The city's steps; when some lines do not run (a terminal with more tracks than a game node
     takes), they are left out (`drop`) and the city is built again, until every line runs or
-    BUILD_PASSES builds."""
+    BUILD_PASSES builds. Every realnet.py step takes the city as its second argument, where
+    realnet._register_auto finds one realauto.json does not list."""
     log = os.path.join(OUT, f"auto_{city}.log")
     env = {**os.environ, "REALNET_OUT": OUT, "OMP_NUM_THREADS": "1", "PYTHONIOENCODING": "utf-8"}
+    with open(os.path.join(OUT, f"osm_{city}.json"), encoding="utf-8") as f:
+        sides = side(city, json.load(f))
+    if sides["left"] is None:
+        with open(log, "w", encoding="utf-8") as f:
+            f.write(f"== side unknown: give {city} `left` in {LIST}\n")
+        return report(city, {}, failed="side unknown")
+    flags = ["--left"] if sides["left"] else []
+    if sides["other"]:
+        flags += ["--other-side", ",".join(sides["other"])]
     steps = [("net", py(os.path.join(HERE, "realnet.py"), "net", city)),
              ("drop", py(os.path.abspath(__file__), "drop", city)),
              ("geom", py(os.path.join(HERE, "realnet.py"), "geom", city)),
-             ("corridors", py(os.path.join(HERE, "realcorridors.py"), city, "--out", OUT)),
-             ("realsave", [str(exe), "--dir", OUT, "--city", city, "--out", OUT, "--shared", "--slow"] + (["--left"] if any(c["id"] == city and c.get("left") for c in listed()) else [])),
+             ("corridors", py(os.path.join(HERE, "realnet.py"), "corridors", city)),
+             ("realsave", [str(exe), "--dir", OUT, "--city", city, "--out", OUT, "--shared", "--slow"] + flags),
              ("gamesave", py(os.path.join(HERE, "realnet.py"), "gamesave", city))]
+    if entry(city).get("country"):
+        steps += [("fleet", None), *steps[-2:]]
     times = {}
-    # a drop list from an earlier build would leave out lines this one could run
-    if os.path.exists(os.path.join(OUT, f"auto_{city}_drop.json")):
-        os.remove(os.path.join(OUT, f"auto_{city}_drop.json"))
+    farther = {}
+    ends_path = farther_path(OUT, city)
+    drop_path = os.path.join(OUT, f"auto_{city}_drop.json")
+    for p in (drop_path, ends_path, *(first_path(city, n) for n in FIRST_KEPT)):
+        if os.path.exists(p):
+            os.remove(p)
     for attempt in range(BUILD_PASSES):
         with open(log, "a" if attempt else "w", encoding="utf-8") as f:
             for name, cmd in steps[min(attempt, 1):]:  # again from the network JSON already made
+                if name == "fleet":
+                    import realcountry
+                    if not realcountry.fit_fleet(city, OUT):
+                        break
+                    continue
                 t0 = time.time()
                 f.write(f"== {name}: {' '.join(cmd)}\n")
                 f.flush()
@@ -776,11 +261,86 @@ def build_one(city, exe):
         bad = not_running(city)
         if not bad or attempt == BUILD_PASSES - 1:
             break
-        drop = {**dropped(city), **bad}
-        json.dump(drop, open(os.path.join(OUT, f"auto_{city}_drop.json"), "w", encoding="utf-8"), indent=1, ensure_ascii=False)
+        if not attempt:
+            for n in FIRST_KEPT:
+                shutil.copyfile(os.path.join(OUT, f"{city}_{n}"), first_path(city, n))
+        retry = retry_ends(city, bad, farther)
+        drop = {k: v for k, v in bad.items() if k not in retry}
+        if retry:
+            farther.update(retry)
+            with open(ends_path, "w", encoding="utf-8") as f:
+                json.dump(farther, f, indent=1, ensure_ascii=False)
+        if drop:
+            all_dropped = {**dropped(city), **drop}
+            with open(drop_path, "w", encoding="utf-8") as f:
+                json.dump(all_dropped, f, indent=1, ensure_ascii=False)
         with open(log, "a", encoding="utf-8") as f:
-            f.write(f"== again without {len(bad)} lines that did not run: {sorted(bad.values())}\n")
+            if retry:
+                f.write(f"== again with ends farther out: {sorted(bad[k]['name'] for k in retry)}\n")
+            if drop:
+                f.write(f"== again without {len(drop)} lines that did not run: {sorted(x['name'] for x in drop.values())}\n")
     return report(city, times)
+
+
+def hop_metres(stops, chain):
+    """Metres between consecutive model stops, or None for a stop off the track."""
+    from shapely.geometry import LineString, Point
+    track = [LineString(pts) for pts in chain]
+    start = [0.0, *accumulate(t.length for t in track)]
+    at, i, last = [], 0, 0.0
+    for x, y in stops:
+        p = Point(x, y)
+        hits = ((k, start[k] + t.project(p)) for k, t in enumerate(track[i:], i) if t.distance(p) < 1)
+        hit = next(((k, d) for k, d in hits if d >= last - 1), None)
+        if hit is None:
+            return None
+        i, last = hit
+        at.append(last)
+    return [b - a for a, b in zip(at, at[1:])]
+
+
+def detours(city, track):
+    """Longest detour per line, stop pair and direction. Older snapshots lack run distances."""
+    import reallevels
+    with open(os.path.join(OUT, f"{city}_real_corridors.json"), encoding="utf-8") as f:
+        model = json.load(f)["model"]
+    laid = [reallevels.edge_line(model, e) for e in model["edges"]]
+    found = {}
+    offset = 0
+    for line, count in zip(track["lines"], track["demand"]["line_n"]):
+        m = model["lines"][line["index"]]
+        if not m or len(m["stops"]) != count or "hop_m" not in line:
+            return None
+        want = hop_metres([model["nodes"][n]["xy"] for n in m["stops"]],
+                          [laid[c >> 1][::-1 if c & 1 else 1] for c in m["path"]])
+        if want is None:
+            return None
+        names = [track["stations"][n]["name"] for n in track["demand"]["stops"][offset:offset + count]]
+        offset += count
+        for direction, got, step in zip(("out", "back"), line["hop_m"], (1, -1)):
+            stops = names[::step]
+            for a, b, g, w in zip(stops, stops[1:], got, want[::step]):
+                if g <= max(w + DETOUR_M, DETOUR_RATIO * w):
+                    continue
+                hop = {"line": line["name"], "direction": direction, "from": a, "to": b,
+                       "save_m": round(g), "model_m": round(w)}
+                key = (line["name"], a, b, direction)
+                if key not in found or found[key]["save_m"] < g:
+                    found[key] = hop
+    return sorted(found.values(), key=lambda h: h["model_m"] - h["save_m"])
+
+
+def refuses_detour(r):
+    return any(h["save_m"] - h["model_m"] > REFUSE_M for h in r.get("detours") or [])
+
+
+def print_detours(r):
+    hops = r.get("detours")
+    if hops is None:
+        print(f"{r['city']}: detours not checked")
+        return
+    print("\n".join([f"{r['city']}: {len(hops)} hops with a detour"] + [
+        f"   {h['line']} {h.get('direction', '')}, {h['from']} to {h['to']}: {h['save_m']} m, {h['model_m']} in the model" for h in hops]))
 
 
 def report(city, times=None, failed=None):
@@ -790,9 +350,13 @@ def report(city, times=None, failed=None):
         old = json.load(open(os.path.join(OUT, f"auto_{city}.json"), encoding="utf-8"))
         times, failed = old.get("seconds"), old.get("failed")
     r = {"city": city, "failed": failed, "seconds": times or {}}
+    odd = []
     p = os.path.join(OUT, f"osm_{city}.json")
     if os.path.exists(p):
-        r["extract"] = json.load(open(p, encoding="utf-8"))["realauto"]
+        osm = json.load(open(p, encoding="utf-8"))
+        r["extract"] = osm["realauto"]
+        r["side"] = side(city, osm)
+        odd = r["side"].pop("odd")
     p = os.path.join(OUT, f"{city}_real.json")
     if os.path.exists(p):
         net = json.load(open(p, encoding="utf-8"))
@@ -801,14 +365,23 @@ def report(city, times=None, failed=None):
         r["kinds"] = dict(Counter(l["kind"] for l in net["lines"]))
         r["coloured"] = sum(1 for l in net["lines"] if l.get("colour"))
         r["latin_names"] = round(sum(1 for s in net["stations"] if latin(s["name"])) / max(len(net["stations"]), 1), 3)
+        if not failed:
+            p = first_path(city, "real.json")
+            first = json.load(open(p, encoding="utf-8")) if os.path.exists(p) else net
+            bad = not_running(city)
+            r["lines_first"] = len(first["lines"])
+            r["left_out"] = list({**dropped(city), **bad}.values())
+            running = {l["name"] for l in net["lines"] if line_key(net, l) not in bad}
+            r["running"], r["not_running"] = len(net["lines"]) - len(bad), len(bad)
+            r["routes_lost"] = sorted({l["name"] for l in first["lines"]} - running)
+            built = {l["route"] for l in net["lines"]}
+            outvoted = set(re.findall(r"^(\S+) line \d+ .* runs opposite to its side$", last_realsave(city), re.M))
+            r["odd"] = [{**o, "outvoted": o["route"] in outvoted} for o in odd if o["route"] in built]
     p = os.path.join(OUT, f"{city}_real_corridors.json")
     if os.path.exists(p):
         pcs = json.load(open(p, encoding="utf-8"))["pieces"]
         # pieces the router found no real-network track for (laid on the relation's own ways instead)
         r["off_graph_km"] = round(sum(P["km"] for P in pcs if P.get("off_graph")) / max(sum(P["km"] for P in pcs), 1e-9), 3)
-    m = re.findall(r"(\d+) lines running \((\d+) not\)", log)
-    if m:
-        r["running"], r["not_running"] = int(m[-1][0]), int(m[-1][1])
     m = re.findall(r"hops traced on real track (\d+) .*?from a shape or straight (\d+)", log)
     if m:
         a, b = int(m[-1][0]), int(m[-1][1])
@@ -825,29 +398,53 @@ def report(city, times=None, failed=None):
         r["crossings"], r["flat"], r["cost_busd"] = int(m[-1][0]), int(m[-1][1]), round(int(m[-1][2]) / 1000, 1)
     p = os.path.join(OUT, f"{city}_real.save")
     r["save_bytes"] = os.path.getsize(p) if os.path.exists(p) and not failed else None
-    r["pass"] = bool(r["save_bytes"]) and r.get("lines", 0) >= 2 and r.get("running", 0) >= PASS_RUNNING * r.get("lines", 1)
+    if r["save_bytes"]:
+        with open(os.path.join(OUT, f"{city}_real_track.json"), encoding="utf-8") as f:
+            track = json.load(f)
+        r["detours"] = detours(city, track)
+        r["capacity_rows"] = track.get("capacity_rows")
+        print_detours(r)
+    r["pass"] = bool(r["save_bytes"]) and r.get("lines", 0) >= 2 and not r.get("routes_lost") and \
+        r.get("running", 0) >= PASS_RUNNING * r.get("lines_first", 1) and not refuses_detour(r)
     json.dump(r, open(os.path.join(OUT, f"auto_{city}.json"), "w", encoding="utf-8"), indent=1, ensure_ascii=False)
     return r
+
+
+def side_note(odd):
+    """The lines drawn on the other side than their kind's: those on the side drawn, then those that are not."""
+    own, otherwise = [], []
+    for o in odd:
+        drawn, away = ("left", "right") if o["left"] else ("right", "left")
+        samples = f"({o['samples'][0]} of {o['samples'][1]})" + (", outvoted on shared track" if o["outvoted"] else "")
+        if o["follows"] != o["outvoted"]:
+            own.append(f"{o['name']} {drawn} {samples}")
+        else:
+            otherwise.append(f"{o['name']} runs {away}, drawn {drawn} {samples}")
+    return f"own side: {'; '.join(own) or 'none'}" + (f". Drawn otherwise: {'; '.join(otherwise)}" if otherwise else "")
 
 
 def table(rows):
     """One row per city: stations, lines, lines running, share of station names in Latin letters,
     share of track km off the real-network graph, high-demand holds against the free run, the
-    network's price, the save's size, build seconds."""
+    network's price, the save's size, build seconds; under it, its lines drawn on the other side than their kind's."""
     print(f"{'city':5} {'pass':5} {'stations':>8} {'lines':>5} {'run':>4} {'latin':>6} {'off':>6} {'held':>6} {'US$B':>6} {'KB':>5}  seconds / failed")
     for r in rows:
+        s = r.get("side") or {}
+        differs = s.get("measured") is not None and s["measured"] != s["left"]
+        note = f"  keeps {'left' if s['left'] else 'right'}, tracks say {'left' if s['measured'] else 'right'}" if differs else ""
+        if refuses_detour(r):
+            note += "  detour"
         print(f"{r['city']:5} {str(r['pass']):5} {r.get('stations', '-'):>8} {r.get('lines', '-'):>5} {r.get('running', '-'):>4} "
               f"{r.get('latin_names', '-'):>6} {r.get('off_graph_km', '-'):>6} {r.get('held_high', '-'):>6} "
-              f"{r.get('cost_busd', '-'):>6} {round((r.get('save_bytes') or 0) / 1e3):>5}  {sum((r['seconds'] or {}).values()):.0f} {r['failed'] or ''}")
+              f"{r.get('cost_busd', '-'):>6} {round((r.get('save_bytes') or 0) / 1e3):>5}  {sum((r['seconds'] or {}).values()):.0f} {r['failed'] or ''}{'lost ' + ', '.join(r['routes_lost']) if r.get('routes_lost') else ''}{note}")
+        if r.get("odd"):
+            print(f"      {side_note(r['odd'])}")
 
 
 def cmd_build(ids, jobs):
-    sys.path.insert(0, HERE)
     import simbin
     exe = os.environ.get("REALSAVE_EXE") or simbin.exe(ROOT, "realsave", features="demand,track-api")
-    need = [i for i in ids if not os.path.exists(os.path.join(OUT, f"osm_{i}.json"))]
-    if need:
-        cmd_extract(need)
+    cmd_extract(ids)
     with ThreadPoolExecutor(jobs) as ex:
         rows = list(ex.map(lambda c: build_one(c, exe), ids))
     table(rows)
@@ -858,59 +455,148 @@ def shipped_dir():
     return os.environ.get("REALNET_PACKS_REAL") or os.path.join(ROOT, "data", "packs", "real")
 
 
-def save_service(path):
-    """(routes, served stations) of a save: route = a line name, station = a stop name some line stops at."""
-    from readsave import read
-    d = read(path)
-    routes, stations = set(), set()
-    for l in d["lines"]:
-        routes.add(l["name"])
-        for s in l["stops"]:
-            n = d["nodes"][s].get("name", "")
-            if n:
-                stations.add(n)
-    return routes, stations
+def built_save(city):
+    return os.path.join(OUT, f"{city}_real.save")
 
 
-def lost_service(city):
-    """(routes, stations) the city's new save no longer serves against the save in the shipped folder;
-    both empty when nothing went or the city has no shipped save yet."""
+OSM_ID = re.compile(r"[mr](-\d+|\d{5,})")  # a line can be called m1 or r4; negative ids are realextract's own masters
+
+
+def unready(city):
+    """Why the city's build in OUT may not ship at all, or None. `build` never made the hand-made seven a report, so
+    theirs is read off the build's own files."""
+    if entry(city):
+        p = os.path.join(OUT, f"auto_{city}.json")
+        if not os.path.exists(p):
+            return "did not pass"
+        with open(p, encoding="utf-8") as f:
+            r = json.load(f)
+        if not r.get("pass"):
+            return "did not pass"
+        ends = (".save", ".json")
+    else:
+        ends = (".save", ".json", "_track.json", "_corridors.json")
+    for end in ends:
+        p = os.path.join(OUT, f"{city}_real{end}")
+        if not os.path.exists(p):
+            return f"no {p}"
+    with open(os.path.join(OUT, f"{city}_real.json"), encoding="utf-8") as f:
+        lines = json.load(f)["lines"]
+    for l in lines:
+        if not l["name"] or OSM_ID.fullmatch(l["name"]):
+            return f"line {l['route']} has no name a player can read"
+    if not entry(city):
+        with open(os.path.join(OUT, f"{city}_real_track.json"), encoding="utf-8") as f:
+            track = json.load(f)
+        stopped = len(lines) - len(track["lines"])
+        if stopped:
+            return f"{stopped} of {len(lines)} lines do not run"
+        r = {"city": city, "detours": detours(city, track)}
+    print_detours(r)
+    return "a detour over 2 km" if refuses_detour(r) else None
+
+
+def compared(ids, exe):
+    """{city: its build in OUT against its shipped save (`realcompare.compare`)}, for the cities that have one."""
+    import realcompare
+    out = {}
+    for k, city in enumerate(ids, 1):
+        old = os.path.join(shipped_dir(), f"{city}.save")
+        if not os.path.exists(old):
+            print(f"{k} of {len(ids)} {city}: no shipped save to compare with", flush=True)
+            continue
+        out[city] = realcompare.compare_saves(exe, old, built_save(city))
+        print(f"{k} of {len(ids)} {city} compared", flush=True)
+    return out
+
+
+def ship_args(a):
+    """(what is named, {city: why its loss is accepted}, the realsave program or None) of `ship`'s and `compare`'s
+    arguments."""
+    named, accepted, exe = [], {}, os.environ.get("REALSAVE_EXE")
+    rest = iter(a)
+    for x in rest:
+        if x == "--accept":
+            city, _, why = next(rest, "").partition("=")
+            if not why.strip():
+                sys.exit(f'--accept needs a city and a reason: --accept {city or "<id>"}="why"')
+            accepted[city] = why.strip()
+        elif x == "--exe":
+            exe = next(rest, None)
+        elif x.startswith("--"):
+            sys.exit(f"{x} is not an option of ship or compare")
+        else:
+            named.append(x)
+    return named, accepted, exe and os.path.abspath(exe)
+
+
+def shipped_ids(named):
+    """The real networks named, else all of them."""
     import realnet
-    old = os.path.join(shipped_dir(), f"{city}.save")
-    if not os.path.exists(old):
-        return [], []
-    ro, so = save_service(old)
-    rn, sn = save_service(realnet.out_or_work(f"{city}_real.save"))
-    return sorted(ro - rn), sorted(so - sn)
+    unknown = [i for i in named if i not in realnet.SHIPPED]
+    if unknown:
+        sys.exit(f"not a shipped real network: {', '.join(unknown)}")
+    return named or realnet.SHIPPED
 
 
-def cmd_ship(ids, force=False):
-    sys.path.insert(0, HERE)
-    ok = {c["id"] for c in listed() if c.get("ship")}
+def cmd_ship(a):
+    import realcompare
+    import realnet
+    named, accepted, exe = ship_args(a)
+    ids = shipped_ids(named)
+    stray = [i for i in accepted if i not in ids]
+    if stray:
+        sys.exit(f"--accept names cities this run does not ship: {', '.join(stray)}")
     go = []
     for i in ids:
-        p = os.path.join(OUT, f"auto_{i}.json")
-        r = json.load(open(p, encoding="utf-8")) if os.path.exists(p) else {}
-        if i not in ok or not r.get("pass"):
-            print(f"{i}: not shipped ({'not listed to ship' if i not in ok else 'did not pass'})")
-            continue
-        routes, stations = lost_service(i)
-        if (routes or stations) and not force:
-            print(f"{i}: not shipped, the new save loses {len(routes)} routes and {len(stations)} stations the shipped one serves (--force ships it anyway)")
-            print(f"   routes: {routes}")
-            print(f"   stations: {stations}")
-            continue
-        go.append(i)
+        why = unready(i)
+        if why:
+            print(f"{i}: not shipped ({why})")
+        else:
+            go.append(i)
     if go:
-        subprocess.run(py(os.path.join(HERE, "realnet.py"), "ship", *go), env={**os.environ, "REALNET_OUT": OUT}, check=True)
+        if not exe:
+            import simbin
+            exe = simbin.exe(ROOT, "realsave", features="demand,track-api")
+        results = compared(go, exe)
+        realcompare.table(results, accepted)
+        realnet.copy_shipped([i for i in go if i in accepted or not results.get(i, {}).get("stop")])
     write_app_list()
 
 
+def cmd_compare(a):
+    import realcompare
+    named, accepted, exe = ship_args(a)
+    if accepted:
+        sys.exit("compare ships nothing, so it takes no --accept")
+    if not exe:
+        sys.exit("compare builds no program: name a built realsave with --exe <path> or REALSAVE_EXE")
+    if named and all(x.endswith(".save") for x in named):
+        if len(named) != 2:
+            sys.exit("compare takes two saves: the old one, then the new one")
+        old, new = named
+        results = {os.path.basename(new).removesuffix(".save").removesuffix("_real"): realcompare.compare_saves(exe, old, new)}
+    else:
+        built = [i for i in shipped_ids(named) if named or os.path.exists(built_save(i))]
+        results = compared(built, exe)
+    realcompare.table(results, {})
+
+
 def write_app_list():
-    """The app's list of cities with a real network: every realnet.SHIPPED city whose save is in
-    data/packs/real."""
+    """Only offer networks with a shipped save. A region in two of them stops the write: a pick is a list of regions, so
+    it could not say which network to open."""
     import realnet
-    have = [c for c in realnet.SHIPPED if os.path.exists(os.path.join(ROOT, "data", "packs", "real", f"{c}.save"))]
+    have = []
+    for network in realnet.SHIPPED:
+        if os.path.exists(os.path.join(ROOT, "data", "packs", "real", f"{network}.save")):
+            row = entry(network)
+            item = {"id": network, "start": row.get("start", network)}
+            if row.get("country"):
+                item.update(country=row["country"], regions=row["regions"])
+            have.append(item)
+    count = Counter(region for item in have for region in item.get("regions", [item["start"]]))
+    if twice := sorted(region for region, n in count.items() if n > 1):
+        sys.exit(f"in more than one shipped network: {', '.join(twice)} (`ship` in {LIST})")
     body = json.dumps(have) + "\n"
     if not os.path.exists(APP_LIST) or open(APP_LIST, encoding="utf-8").read() != body:
         open(APP_LIST + ".part", "w", encoding="utf-8").write(body)
@@ -919,6 +605,7 @@ def write_app_list():
 
 
 if __name__ == "__main__":
+    sys.stdout.reconfigure(encoding="utf-8")  # station names outside English; a redirected log is cp1252 on Windows
     a = sys.argv[1:]
     cmd = a[0] if a else "report"
     jobs = 2
@@ -926,14 +613,9 @@ if __name__ == "__main__":
         i = a.index("--jobs")
         jobs = int(a[i + 1])
         del a[i:i + 2]
-    force = "--force" in a
-    if force:
-        a.remove("--force")
     ids = a[1:] or [c["id"] for c in listed()]
     if cmd == "extract":
         cmd_extract(ids)
-    elif cmd == "tracklines":
-        cmd_tracklines(ids)
     elif cmd == "build":
         cmd_build(ids, jobs)
     elif cmd == "report":
@@ -941,9 +623,10 @@ if __name__ == "__main__":
     elif cmd == "drop":
         cmd_drop(ids[0])
     elif cmd == "keep":
-        sys.path.insert(0, HERE)
         cmd_keep(a[1], a[2], a[3] if len(a) > 3 else None)
     elif cmd == "ship":
-        cmd_ship(ids, force)
+        cmd_ship(a[1:])
+    elif cmd == "compare":
+        cmd_compare(a[1:])
     else:
         sys.exit(__doc__)

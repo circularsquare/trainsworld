@@ -68,31 +68,35 @@ the render tiles are plain arithmetic, and the globe takes the same coordinates.
   through longitude and latitude and needs nothing.
 - **The plane's edges.** Track is refused above 85 N and below 85 S, and no edge crosses the
   antimeridian (180 degrees): no railway does. A node or PI there is `Issue::OutsideWorld`
-  ("Track cannot be built within 5 degrees of a pole or across the 180th meridian."). Decided,
+  ("Track cannot go within 5 degrees of a pole or across the 180th meridian."). Decided,
   not open.
-- **Running side** [T-3297]. One side per save, for trains, trams and buses alike: `right_hand`, one flag per
-  network, in every save's network bytes (every save before T-3297 is right-hand). A new game takes the side
-  the new game sheet works out without asking (`NewGameSpec.rightHand`; ui-panels.md "The new game sheet"; T-3367): the side its start country's railways keep to (`game/runningSide.ts`: where roads keep left, but
+- **Running side** [T-3297]. One default per save for trains and trams, also used by buses except in some real networks (below): `right_hand`, one flag per
+  network, in every save's network bytes (every save before T-3297 is right-hand). An empty game takes the side
+  the new game sheet works out without asking (`NewGameSpec.rightHand`; ui-windows.md "The new game sheet"; T-3367): the side its start country's railways keep to (`game/runningSide.ts`: where roads keep left, but
   Indonesia, whose railways keep right; and where railways kept left though roads keep right, British-built
   networks, Sweden, mainland China and South Korea's mainlines), on the world map the player's own country's side (browser time zone), else right; `?new=1` is right
-  unless `&side=left`. A real network keeps its metro's side: the saves of London, Tokyo, Osaka, Sendai, Hong
-  Kong, Singapore, Madrid, Cairo and New Delhi are left-hand (`realauto.json` `left`, `realsave --left`,
-  `pipeline/realside.py`), Paris, Seoul, Taipei, São Paulo and mainland China's right although their mainlines
-  keep left. `TrackApi::set_right_hand` sets an empty network's side. The sim reads it only through `compile.rs`
-  and `ways.rs` (which track carries which way, the way a joined single track runs, flyover legs); the map through
-  `ClockState.rightHand`, `NetworkBuffers.keep` and the `rightHand` signal (trains' track, picking,
-  platform sides, one-way stop dots). A left-hand game is the mirror image of a right-hand one.
+  unless `&side=left`. A real network stores its default side and the directions of tracks where trams, metro or mainline trains keep to the other side. On connected track the side with more trains per hour wins, with ties keeping the default. `TrackApi::set_right_hand` sets an empty network's side. Where no track was set by the player and the innermost pairs agree,
+  their directions give the local running side. A pair surrounding another pair is ignored, so a double keeps its side when tracks are added around it. A piece with no stored directions uses the game's default.
+  Joins, flyover legs and platform choices use the local side. A double with a local side draws as one pair
+  unless its tracks are spread or one is still planned. Waiting riders and rail stop dots use the station's home piece.
+- **Buses in a real network** [T-8405] keep to the country's road side, which is not the trains' in Cairo, Taiwan, Madrid,
+  Rome, Lisbon, Stockholm and Buenos Aires. The save's header stores `busesOpposite` (buses keep to the other side than trains),
+  set when such a game is first opened (`busesOppositeOf`, `roadRightHand` in `game/runningSide.ts`: `lineage.real` says it began as a real network,
+  `start` gives the country), so games from before T-8405 get it too, and a switch of side turns buses along. Games without it keep one side for all.
+  The page reads `ClockState.busRightHand` (the `busRightHand` signal); a bus's side shows only in its one-way and split stop dots, and the sim never reads it.
 - **Switching a game's side** [T-3297; `TrackApi::flip_right_hand`, `TrackWorld::flip_right_hand`], from
   Settings: in place, ids kept. Joins are ground left or right, so they stay; what was set for the other side is
   turned around: every single-track piece the player set one way on a run meeting double track where a join counts
   (`Network::flip_reversals`; a flyover's legs then still meet the tracks that run their way, and the leg that
   ramps over the main is again the one that crosses it), and every way set on a track of two or more (T-4770,
   `Tracks::mirror_ways`: an A A B B quad keeps its pairs on the other side). A line's entry on a track now running
-  the other way takes that track's partner (`Network::rekeyed`), so it keeps to its pair. Every line the switch leaves broken is moved through its
+  the other way takes that track's partner (`Network::rekeyed`), so it keeps to its pair. A picked platform moves as a
+  waypoint does (`Network::switched_place`); where trains can't get to an end's new platform, the end keeps the one it
+  had. Every line the switch leaves broken is moved through its
   same stops where it can be, and a line that was running takes built track first (R33); rates are settled again; the undo history is dropped. Reported, each a click from its
-  place: pieces turned around and lines moved (fixed), lines left broken, junctions whose moves now cross flat where
+  place: pieces turned around and lines moved (fixed), lines left broken or with no built route, junctions whose moves now cross flat where
   they did not and one-way track no train can use (to fix). The clock worker goes on as after a rebuilt model
-  (`restart(.., "rebuilt")`). A real network started on the other side is switched the same way as it opens.
+  (`restart(.., "rebuilt")`).
 
 ### Save format
 
@@ -155,6 +159,8 @@ arrives) changes, and every answer names its anchor. Disc sizes use k at the dis
   measured from the equator and prime meridian (`WORLD_ANCHOR`). Only the post subtracts the draw
   anchor and rounds positions to float32. This covers strokes, train samples, picking geometry,
   stations, marks, buildings and facilities [T-6774, T-6784, T-6785, T-6786].
+  The train shader keeps a train's place as a whole sample of its line plus metres past it, and counts its
+  time from the start of its phase, so neither is rounded more late in a long trip [T-8301].
   A far pan posts the kept network whole at the new anchor. The rows and trips stay in place.
   An edit can still wait for the post and the page's upload. Main-thread caches in view units (demand discs, bubbles,
   the trip view, label positions and station shapes) rebuild on the anchor version.
@@ -164,6 +170,19 @@ arrives) changes, and every answer names its anchor. Disc sizes use k at the dis
 - **Pick** works on the same anchored buffers with the camera matrix in f64, as now; nothing
   changes in its approach. Positions the player clicks go to the worker as longitude and latitude
   or world metres in f64.
+
+**Over 180** [T-4248]. Longitudes come as -180 to 180.
+A ferry stores each berth, waypoint and route point at its own longitude in [-180, 180).
+Each step takes the short way round. Zoomed out to the whole world, the line leaves at one edge and resumes at the other.
+A step in world metres takes the short way round with `worldStep`. A flat view over 180 and under 180 degrees wide
+uses a round draw anchor (`Anchor.round`, `anchorWanted` in `map/geo.ts`). Drawing and picking hold each place
+near the anchor and each rail segment near its first point. A view under 40 degrees wide asks for this while
+the map still moves. Wider views wait until the map stops. The anchor keeps its coordinates if it still reaches
+the view and can hold it whole. At 180 degrees wide and above, the map shows the network once at its own longitudes.
+The camera turns by whole worlds to follow a round anchor's network (`heldWorlds` in `map/gl.ts`).
+A label or a mark, given by longitude, goes to the side nearest the middle of a view over 180 (`worldsEast`), and `mapView.ts`
+`followOver180` gives MapLibre's own `project` the same rule; `unproject` answers in -180 to 180. What a map shows runs on past
+180: compare it with `boxHolds` or `boxesMeet` (`viewBox`).
 
 ### Globe view (T-033)
 
@@ -274,7 +293,7 @@ player is looking.
   rides and points settle at that kind's rates, each line's by its own local time and country.
   Each line's running costs follow the trains it runs that day in its own country (weekday or weekend ones). The demand views' Today follows the view
   centre's country, the line inspector its line's. Saturday, Sunday and a superholiday's days are
-  worked out from the weekday's solve ([demand-timing.md](demand-timing.md)); the going-out and
+  worked out from the weekday's solve ([demand-runtime.md](demand-runtime.md) "Kinds of day"); the going-out and
   coming-back days need the market's one more column, the longer trips' lean. A superholiday's
   days have their own boarding account only while one is within 8 days in a country the player
   has built in, and their fares and points only within 21; until then the account, fares and points

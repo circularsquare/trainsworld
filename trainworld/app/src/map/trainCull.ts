@@ -2,11 +2,12 @@
 // Two-level culling: per-network line AABBs (cached while camera is still) -> active-time +
 // 16-sample LineBlocks (shared with pick.ts) -> gathered into one interleaved DYNAMIC_DRAW VAO.
 
+import { timed } from "../game/stepTimes";
 import { backBaseOf, profileS, trainFrameInto } from "./networkEval";
-import { carsOf, vehicleLengthM, type NetworkBuffers } from "./networkTypes";
-import { metaAt, phaseCount, tripDrawn, tripsByLine, tripSeconds } from "./profiles";
+import { carCount, vehicleMetres, type NetworkBuffers } from "./networkTypes";
+import { metaAt, phaseCount, shownSeconds, tripDrawn, tripsByLine, tripSeconds } from "./profiles";
 import { LAG_DROPPED } from "./trainGuard";
-import { kAtY, type Anchor } from "./geo";
+import { eastStep, kAtY, type Anchor } from "./geo";
 import { CameraKey, InstanceGather, viewPlanes, type FloatAttr, type LocalCamera, type ViewPlanes } from "./gl";
 import { boxVisibility } from "./strokeLod";
 
@@ -19,16 +20,21 @@ export interface LineBlocks {
 }
 
 export const LINE_BLOCK = 16;
-const blocksOf = new WeakMap<NetworkBuffers, LineBlocks>();
+type LineGeometry = Pick<NetworkBuffers, "samples" | "lineTable" | "sampleBend" | "bends">;
+// mergeNet shares unchanged geometry across edits. Keep only its inputs, so the old network can go.
+const blocksOf = new WeakMap<Float32Array, Omit<LineGeometry, "samples"> & { blocks: LineBlocks }>();
 
 /** A network's line blocks, built when first asked for (T-1020). Shared by `pick.ts` and `TrainIndex`. */
-export function lineBlocks(n: NetworkBuffers): LineBlocks {
-  let lb = blocksOf.get(n);
-  if (!lb) blocksOf.set(n, (lb = buildBlocks(n)));
-  return lb;
+export function lineBlocks(n: LineGeometry): LineBlocks {
+  const { samples, lineTable, sampleBend, bends } = n;
+  const had = blocksOf.get(samples);
+  if (had && had.lineTable === lineTable && had.sampleBend === sampleBend && had.bends === bends) return had.blocks;
+  const blocks = timed("buildBlocks", () => buildBlocks(n));
+  blocksOf.set(samples, { lineTable, sampleBend, bends, blocks });
+  return blocks;
 }
 
-function buildBlocks(n: NetworkBuffers): LineBlocks {
+function buildBlocks(n: LineGeometry): LineBlocks {
   const T = n.lineTable, S = n.samples, lines = (T.length / 4) | 0;
   const blocks = (count: number) => Math.max(1, Math.ceil((count - 1) / LINE_BLOCK));
   let total = 0;
@@ -41,6 +47,7 @@ function buildBlocks(n: NetworkBuffers): LineBlocks {
     for (let b = 0; b === 0 || b * LINE_BLOCK < count - 1; b++) {
       let x0 = Infinity, y0 = Infinity, x1 = -Infinity, y1 = -Infinity;
       for (let j = b * LINE_BLOCK; j <= Math.min(count - 1, (b + 1) * LINE_BLOCK); j++) {
+        // Keep both endpoints even when the box spans the world. Drawing and picking need the block at both edges.
         const x = S[(s0 + j) * 2], y = S[(s0 + j) * 2 + 1];
         if (x < x0) x0 = x;
         if (x > x1) x1 = x;
@@ -49,7 +56,7 @@ function buildBlocks(n: NetworkBuffers): LineBlocks {
         // (T-4075: and the points where the track bends before the next sample)
         const code = j < count - 1 ? n.sampleBend?.[s0 + j] ?? 0 : 0, m = code % 32, start = (code - m) / 32;
         for (let q = 1; q <= m && n.bends; q++) {
-          const f = q / (m + 1), bx = x + (S[(s0 + j + 1) * 2] - x) * f + n.bends[(start + q - 1) * 3], by = y + (S[(s0 + j + 1) * 2 + 1] - y) * f + n.bends[(start + q - 1) * 3 + 1];
+          const f = q / (m + 1), bx = x + eastStep(S[(s0 + j + 1) * 2] - x) * f + n.bends[(start + q - 1) * 3], by = y + (S[(s0 + j + 1) * 2 + 1] - y) * f + n.bends[(start + q - 1) * 3 + 1];
           if (bx < x0) x0 = bx;
           if (bx > x1) x1 = bx;
           if (by < y0) y0 = by;
@@ -75,11 +82,6 @@ const TRAIN_GATHER_MAX = 2048;
 const STRIDE_F = 14;
 const TRAIN_ATTRS: readonly FloatAttr[] = [["a_trip", 2], ["a_end", 1], ["a_load", 2], ["a_stand", 4], ["a_lag", 1], ["a_bay", 4]];
 const MIN_CAP = 256;
-
-/** Drawn car count matching `TRAIN_VS` (boats and buses draw as 1; trams floor off +0.5). */
-export function drawnCars(raw: number): number {
-  return Math.max(1, carsOf(raw));
-}
 
 /** CPU-side per-trip arrays read by `TrainGather`. */
 export interface TrainCpu {
@@ -122,16 +124,14 @@ export class TrainIndex {
     this.net = n;
     const lb = lineBlocks(n);
     this.lb = lb;
-    const backBase = backBaseOf(n.lineTable, n.meta);
-    const rows = (n.lineTable.length / 4) | 0;
-    const lineCount = backBase > 0 ? backBase : rows;
+    const lineCount = backBaseOf(n.lineTable);
     const lineBoxes = new Float32Array(lineCount * 4);
     const linePad = new Float32Array(lineCount);
     const T = n.lineTable, b = lb.box, first = lb.first;
     for (let l = 0; l < lineCount; l++) {
       let x0 = Infinity, y0 = Infinity, x1 = -Infinity, y1 = -Infinity;
       const addRow = (r: number) => {
-        if (r >= rows || T[r * 4 + 1] < 1.5) return;
+        if (T[r * 4 + 1] < 1.5) return;
         for (let k = first[r], e = first[r + 1]; k < e; k++) {
           const o = k * 4;
           if (b[o] < x0) x0 = b[o];
@@ -141,11 +141,10 @@ export class TrainIndex {
         }
       };
       addRow(l);
-      if (backBase > 0 && l + backBase < rows) addRow(l + backBase);
+      addRow(l + lineCount);
       if (x0 <= x1) {
         const kLine = kAtY(0.5 * (y0 + y1), a);
-        const cars = drawnCars(n.lineCars?.[l] ?? 8);
-        const pad = Math.max(TRAIN_PAD_M, cars * 10 + 100) * kLine;
+        const pad = Math.max(TRAIN_PAD_M, vehicleMetres(n, l) / 2 + 100) * kLine;
         linePad[l] = pad;
         lineBoxes[l * 4] = x0 - pad;
         lineBoxes[l * 4 + 1] = y0 - pad;
@@ -195,7 +194,7 @@ export class TrainIndex {
     const maxGather = Math.min(TRAIN_GATHER_MAX, Math.floor(tripCount * 0.75));
     const lb = this.lb!, first = lb.first, bVis = this.blockVis;
     const { offsets: lineOff, indices: lineTrips } = tripsByLine(trips);
-    const meta = n.meta, T = n.lineTable, lineCars = n.lineCars;
+    const meta = n.meta, T = n.lineTable;
     const frame = this.frame;
     let visCount = 0, maxCars = 1;
 
@@ -203,9 +202,8 @@ export class TrainIndex {
       const start = lineOff[l], endOff = lineOff[l + 1];
       if (start === endOff || hiddenLines.has(l) || this.lineBoxes[l * 4] === Infinity) continue;
       if (!this.visible(this.lineBoxes, this.lineVis, l)) continue;
-      const rawCars = lineCars?.[l] ?? 8;
-      const cars = drawnCars(rawCars);
-      const blockMarginM = vehicleLengthM(rawCars) + 60;
+      const cars = carCount(n, l);
+      const blockMarginM = vehicleMetres(n, l) + 60;
       for (let p = start; p < endOff; p++) {
         const i = lineTrips[p];
         const lagI = lag ? (lag[i] ?? 0) : 0;
@@ -214,7 +212,7 @@ export class TrainIndex {
         const row = metaAt(meta, prof);
         const tau = uTime - dep - lagI;
         const endT = ends ? ends[i] : -1e9;
-        if (!phaseCount(meta, row) || !tripDrawn(tau, tripSeconds(meta, row), uTime, endT)) continue;
+        if (!phaseCount(meta, row) || !tripDrawn(tau, shownSeconds(tripSeconds(meta, row), dep, endT), uTime, endT)) continue;
 
         trainFrameInto(n, prof, profileS(n, prof, Math.max(0, tau)), frame);
         const geo = frame.geo;

@@ -57,24 +57,18 @@ pub fn tidy_station(name: &str) -> Option<String> {
     (out != name && !out.is_empty()).then_some(out)
 }
 
-/// Whether a part is in capitals and long enough to be an import's: no lower-case letter, and
+/// Whether a part is in Latin capitals and long enough to be an import's:
 /// two words or one of five letters. "MSU" and "UCLA" stay.
 fn shouting(part: &str) -> bool {
-    let mut upper = 0;
-    for c in part.chars() {
-        if c.is_lowercase() {
-            return false;
-        }
-        if c.is_uppercase() {
-            upper += 1;
-        }
-    }
-    if upper == 0 {
-        return false;
-    }
     let words = part.split(|c: char| !c.is_alphabetic()).filter(|w| !w.is_empty());
     let (mut n, mut longest) = (0, 0);
     for w in words {
+        // A Latin prefix on a name in another script (JR河内永和) is often a railway code.
+        if !w.chars().all(|c| c.is_uppercase() && matches!(c,
+            'A'..='Z' | 'À'..='Ö' | 'Ø'..='Þ' | 'Ā'..='ɏ' | 'Ḁ'..='ỿ' | 'Ⱡ'..='Ɀ' | '꜠'..='ꟿ' | 'Ａ'..='Ｚ'
+        )) {
+            return false;
+        }
         n += 1;
         longest = longest.max(w.chars().count());
     }
@@ -197,6 +191,22 @@ pub fn tidy_network(net: &mut Network) -> (usize, usize) {
     (stations, lines)
 }
 
+/// The names a line with these stops is called by, first end first.
+pub(crate) fn end_names(net: &Network, stops: &[u32]) -> Option<[String; 2]> {
+    let name = |n: u32| net.station_name(n).split(JOIN).next().unwrap().to_owned();
+    Some([name(*stops.first()?), name(*stops.last()?)])
+}
+
+/// `name` with the ends it is called by moved, either way round. A name that doesn't hold both stays.
+pub(crate) fn rename_ends(name: &str, [a, b]: &[String; 2], [p, q]: &[String; 2]) -> String {
+    for (old, new) in [(format!("{a} - {b}"), format!("{p} - {q}")), (format!("{b} - {a}"), format!("{q} - {p}"))] {
+        if name.contains(&old) {
+            return name.replacen(&old, &new, 1);
+        }
+    }
+    name.to_owned()
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -237,9 +247,48 @@ mod tests {
 
     #[test]
     fn names_left_alone() {
+        use crate::track::{params::QUANT, wasm::{test_util, TrackApi}};
+
         for n in ["Battersea Power Station", "Seoul Station", "34 St-Penn Station", "Times Sq-42 St/42 St-Port Authority Bus Terminal", "Abbey Wood / Abbey Wood", "MSU", "UCLA", "Central", "仙台駅", "", "Port Imperial HBLR"] {
             assert_eq!(tidy_station(n), None, "{n}");
         }
+        for name in ["JR河内永和", "НИИАТ", "ЦНИИТМАШ"] {
+            assert_eq!(tidy_station(name), None);
+        }
+
+        // docs/architecture.md, Real networks. A failed start must not rename the next game.
+        let (mut a, id) = test_util::three_row_line();
+        let net = &mut a.w.net;
+        let stops = net.line_stops(id).to_vec();
+        for &s in &stops {
+            net.station_mut(s).unwrap().name = "Shoji".into();
+        }
+        let xy: Vec<_> = stops.iter().flat_map(|&s| {
+            let i = s as usize;
+            [net.node_x[i], net.node_y[i]].map(|v| (v / QUANT).round())
+        }).collect();
+        let bytes = a.save();
+        let set = |a: &mut TrackApi| a.set_load_names(
+            xy.clone(), vec!["Wrong".into(), "小路".into(), "Shoji".into(), "少路".into()],
+            vec![id, id], vec!["Wrong".into(), "旧".into(), "W".into(), "Line".into(), "本線".into(), "L".into()],
+        );
+        set(&mut a);
+        assert!(!a.load(&[]));
+        assert!(a.load(&bytes));
+        assert_eq!(a.line_name(id), "Line");
+        set(&mut a);
+        assert!(a.load(&bytes));
+        let check = |a: &TrackApi| {
+            let stops = a.w.net.line_stops(id);
+            assert_eq!(a.w.net.station_name(stops[0]), "Shoji");
+            assert_eq!(a.w.net.station_name(stops[1]), "少路");
+            assert_eq!(a.line_name(id), "本線");
+            assert_eq!(a.line_symbol(id), "L");
+        };
+        check(&a);
+        let saved = a.save();
+        assert!(a.load(&saved));
+        check(&a);
     }
 
     #[test]

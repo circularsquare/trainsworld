@@ -4,11 +4,14 @@ it tests the format rather than this writer.
 import json
 import os
 import sys
+from pathlib import Path
 
 import numpy as np
 
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 import shared_lock  # noqa: E402
+
+UNIVERSITY_RATE_MAX = 0.08
 
 SIZES = {"f32": 4, "f64": 8, "u8": 1, "u16": 2, "u32": 4, "u64": 8, "i32": 4}  # bytes per value
 RETIRED_LAYER = "nocar"  # per-cell array and header block no pack is written with since T-926
@@ -58,11 +61,27 @@ def put_arrays(stem, header, arrays, block_key=None, block=None):
     return header
 
 
-def replace_cell_arrays(header, buf, replacements, per="cell"):
+def res9_copy(stem, header):
+    """The res-9 copy stem in `stem`'s own tree for a merged pack in data/packs, or None."""
+    import built_dirs
+    pack = Path(stem)
+    if "merged" in header and pack.parent.match("data/packs"):
+        original = built_dirs.res9(pack.parents[2]) / pack.name
+        if original.with_suffix(".json").exists() and original.with_suffix(".bin").exists():
+            return str(original)
+    return None
+
+
+def in_place_merged(stem, header):
+    return "merged" in header and res9_copy(stem, header) is None
+
+
+def replace_cell_arrays(header, buf, replacements, per="cell", merged_ok=False):
     """The .bin with the arrays named in `replacements` ({name: per-cell f32 values, or per `per`})
     dropped and written again at its end, every other array's bytes kept exactly; header["arrays"]
-    to match. Per-cell arrays of a merged pack are refused: the step runs on the res-9 pack (T-1261)."""
-    if per == "cell" and "merged" in header:
+    to match. Per-cell arrays of a merged pack are refused unless `merged_ok=True`: other steps run
+    on the res-9 pack (T-1261)."""
+    if per == "cell" and "merged" in header and not merged_ok:
         raise SystemExit(f"{header.get('city')}: merged; this step runs on the res-9 pack: merge_cells.py "
                          f"<id> --through \"<module> {{id}} <args>\" (T-1261)")
     out, arrays = bytearray(), []

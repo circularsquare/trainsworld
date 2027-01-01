@@ -20,6 +20,7 @@ pub mod api;
 /// T-4094: a line's consecutive bus stops within 300 m as one demand station, figures split back.
 pub(crate) mod busmerge;
 pub mod intercity;
+mod islands;
 pub mod everyday;
 /// T-5451: a pack's bare walk and no-trip shares, for the pipeline's `zone_summary`; native only.
 #[cfg(not(target_arch = "wasm32"))]
@@ -59,6 +60,7 @@ pub mod routes;
 pub mod synth;
 /// T-195: the trip explorer's query (one trip's route, costs and mode chances).
 pub mod trip;
+mod travel_time;
 #[cfg(test)]
 mod t720;
 /// T-173: the everyday warm-up a demand worker runs at startup.

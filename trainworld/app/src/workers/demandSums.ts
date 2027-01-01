@@ -3,7 +3,7 @@
 // selection's commuters and longer trips and a station's from the workers' answers. Pure functions
 // of their inputs, so the figures are the same wherever they run.
 
-import { EVERYDAY_KEYS, LONG_LEGS, membersOf, PURPOSES, shownKey, type PurposeFilter, type PurposeKey } from "../game/purposes";
+import { EVERYDAY_KEYS, isLong, LONG_LEGS, membersOf, PURPOSES, shownKey, type ModelPurpose, type PurposeFilter, type PurposeKey } from "../game/purposes";
 import { CROSS_KINDS, PURPOSE_KEYS } from "../game/purposeTable";
 import { PERIODS } from "../game/periods";
 import { getWorldFrame, marketToWorld, type CityId } from "../game/cities";
@@ -11,20 +11,21 @@ import { splitOf } from "../game/types";
 import { DEMAND_DAYS, type DemandDay } from "../game/days";
 import type { Corridors, DemandView, FarEnd, Flows, IntercityDemand, IntercitySelection, IntercityStation, LineDemand, PlaceFlows, PlaceTrips, PurposeDemand, PurposeLine, StationDemand, ZoneTrips } from "../game/demand";
 import type { DealtCells } from "../game/farChunks";
-import { type ExactParts, type FromDemand } from "./demandProtocol";
+import { type BareFigures, type ExactParts, type FromDemand, type ResultPart } from "./demandProtocol";
 import { addInto, toF32 } from "./exactSum";
 import { mergeEveryday } from "./selectionMerge";
 
 /** A selection's numbers per far zone (sim `SEL_Z`): all and rail of the longer trips starting in the
  * selection and ending there, the same of the commutes (T-276), then per `CROSS_KINDS` kind
- * (T-1229) legs, rail and walking legs at the home end and at the activity end. */
-export const SEL_Z = 8 + 6 * CROSS_KINDS.length;
+ * (T-1229) legs, rail and walking legs at the home end and at the activity end, then (T-7842) the
+ * holiday part of the first four. */
+export const SEL_Z = 12 + 6 * CROSS_KINDS.length;
 /** T-2747: where a longer-trip answer's far zones start, with `m` market places. A selection
- * (`IntercityApi.selection_all_day`) has the matched share, 8 per place, the commutes 4 per place. A station has 6 per place.
+ * (`IntercityApi.selection_all_day`) has the matched share, 8 per place, the commutes 4 per place, the longer trips' holiday part 4 per place. A station has 6 per place.
  * Then the count of far zones the answer reaches, and each (global zone ascending) as its gid, x,
  * y, market place and its numbers (`SEL_Z`; a station's: riders starting, ending). */
 export function intercityHead(kind: "icSel" | "icStation", m: number): number {
-  return kind === "icSel" ? 1 + 12 * m : 6 * m;
+  return kind === "icSel" ? 1 + 16 * m : 6 * m;
 }
 /** The numbers of one far zone of a longer-trip answer, its gid, x, y and place included. */
 export function intercityRow(kind: "icSel" | "icStation"): number {
@@ -95,9 +96,10 @@ export function selectionFlows(v: Float64Array, ctx: SumsCtx): Omit<IntercitySel
   // first, ends the second. Per far zone row (`intercityRow`) at `r0 + w * z`: gid, x, y, market,
   // then the same of the longer trips (+4) and of the commutes (+8), then (T-1229, +12) the everyday
   // outings across a zone line per kind of `CROSS_KINDS`: (legs, rail legs, walking legs) of the
-  // residents' outings and of those arriving
+  // residents' outings and of those arriving. The holidays among the longer trips (T-7842), all and rail of the starts
+  // and of the ends: per place after the commutes (`hol`), per far zone row at its `SEL_Z` last four (`r + SEL_Z`)
   const P = ctx.places;
-  const tail = 1 + 8 * P, h = intercityHead("icSel", P), nz = v[h], r0 = h + 1, w = intercityRow("icSel");
+  const tail = 1 + 8 * P, hol = 1 + 12 * P, h = intercityHead("icSel", P), nz = v[h], r0 = h + 1, w = intercityRow("icSel");
   const own = ctx.own ?? -1, modes = ctx.modes ?? null, centres = ctx.centres;
   // T-378: the longer trips not by rail by the corridor's shares (`[by plane, by car]`); commuters drive
   const split = (p: number, rest: number): [number, number] => {
@@ -110,7 +112,12 @@ export function selectionFlows(v: Float64Array, ctx: SumsCtx): Omit<IntercitySel
     return { x, y };
   };
   const flows = (dir: number, purpose: PurposeFilter, kinds: number[]): PlaceFlows => {
-    const longer = purpose === "all" || purpose === "longer", commute = purpose === "all";
+    const commute = purpose === "all";
+    // the legs of the longer trips at `v[at]` this purpose counts, `v[holidays]` of them holidays
+    const long = (at: number, holidays: number): number => {
+      if (purpose !== "all" && !isLong(purpose)) return 0;
+      return LONG_LEGS * (purpose === "holidays" ? v[holidays] : purpose === "longer" ? v[at] - v[holidays] : v[at]);
+    };
     const places: PlaceTrips[] = [];
     const zones: ZoneTrips[] = [];
     // the everyday outings of `kinds` by far zone, then by place
@@ -133,7 +140,7 @@ export function selectionFlows(v: Float64Array, ctx: SumsCtx): Omit<IntercitySel
     for (let p = 0; p < P; p++) {
       const o = 1 + 8 * p + 4 * dir;
       const ca = commute ? v[tail + 4 * p + 2 * dir] ?? 0 : 0, cr = commute ? v[tail + 4 * p + 2 * dir + 1] ?? 0 : 0;
-      const lo = longer ? LONG_LEGS * v[o] : 0, lr = longer ? LONG_LEGS * v[o + 1] : 0;
+      const lo = long(o, hol + 4 * p + 2 * dir), lr = long(o + 1, hol + 4 * p + 2 * dir + 1);
       const x = cp.get(p);
       const a = lo + ca + (x?.[0] ?? 0), r = lr + cr + (x?.[1] ?? 0), w = x?.[2] ?? 0;
       const [pa, pc] = split(p, lo - lr);
@@ -145,16 +152,16 @@ export function selectionFlows(v: Float64Array, ctx: SumsCtx): Omit<IntercitySel
       }
     }
     for (let z = 0; z < nz; z++) {
-      const r = r0 + w * z, l = r + 4 + 2 * dir, c = r + 8 + 2 * dir;
+      const r = r0 + w * z, l = r + 4 + 2 * dir, c = r + 8 + 2 * dir, hz = r + SEL_Z + 2 * dir;
       const e = cz.get(z);
-      const a = (longer ? LONG_LEGS * v[l] : 0) + (commute ? v[c] : 0) + (e?.[0] ?? 0);
-      if (a > 0) zones.push({ ...marketToWorld(v[r + 1], v[r + 2]), place: v[r + 3], gid: v[r], all: a, rail: (longer ? LONG_LEGS * v[l + 1] : 0) + (commute ? v[c + 1] : 0) + (e?.[1] ?? 0), ...(e && e[2] > 0 ? { walk: e[2] } : {}) });
+      const lo = long(l, hz), lr = long(l + 1, hz + 1), a = lo + (commute ? v[c] : 0) + (e?.[0] ?? 0);
+      if (a > 0) zones.push({ ...marketToWorld(v[r + 1], v[r + 2]), place: v[r + 3], gid: v[r], all: a, rail: lr + (commute ? v[c + 1] : 0) + (e?.[1] ?? 0), air: split(v[r + 3], lo - lr)[0], ...(e && e[2] > 0 ? { walk: e[2] } : {}) });
     }
     return { all, rail, air, car, ...(walk > 0 ? { walk } : {}), places: places.sort((a, b) => b.all - a.all), zones: zones.sort((a, b) => b.all - a.all) };
   };
   const every = CROSS_KINDS.map((_, i) => i);
   const byPurpose = new Map<PurposeKey, { starts: PlaceFlows; ends: PlaceFlows }>();
-  for (const key of new Set<PurposeKey>(["longer", ...CROSS_KINDS.map((k) => shownKey(EVERYDAY_KEYS[k]))])) {
+  for (const key of new Set<PurposeKey>(["holidays", "longer", ...CROSS_KINDS.map((k) => shownKey(EVERYDAY_KEYS[k]))])) {
     const ks = every.filter((i) => shownKey(EVERYDAY_KEYS[CROSS_KINDS[i]]) === key);
     const starts = flows(0, key, ks), ends = flows(1, key, ks);
     if (starts.all > 0 || ends.all > 0) byPurpose.set(key, { starts, ends });
@@ -191,7 +198,7 @@ export function stationFlows(answers: (Float64Array | null)[], ctx: SumsCtx): Pi
     const zones: ZoneTrips[] = [];
     for (let z = 0; z < nz; z++) {
       const r = r0 + w * z, c = v![r + 4 + dir];
-      if (c > 0) zones.push({ ...marketToWorld(v![r + 1], v![r + 2]), place: v![r + 3], gid: v![r], all: c, rail: c });
+      if (c > 0) zones.push({ ...marketToWorld(v![r + 1], v![r + 2]), place: v![r + 3], gid: v![r], all: c, rail: c, air: 0 });
     }
     return { all: rail, rail, air: 0, car: 0, places: places.sort((a, b) => b.all - a.all), zones: zones.sort((a, b) => b.all - a.all) };
   };
@@ -276,18 +283,12 @@ export function flowsBody(p: Float32Array, purposeParts: PurposePart[]): Omit<Fl
 export type DayResult = Pick<Extract<FromDemand, { kind: "result" }>, "summary" | "citySummary" | "cityParts" | "intercitySummary" | "intercityParts" | "corridorKey" | "corridorShares" | "corridorRail" | "everydayPlaces" | "seg" | "board" | "alight" | "arrive" | "loadOfCrush" | "fareX" | "baseX" | "xferIn" | "parts" | "fareSense"> & { corridorDay?: [number, number] };
 type PeriodResult = Extract<FromDemand, { kind: "result" }>;
 /**
- * T-1543: one period's result from its parts (`result.part`, one from each solving worker, a part
- * of its origins each): every figure added up, the market's taken from the part that holds it, and
- * the local fare sensitivity's reach worked out again from the added sums (`fareRaw`). The round,
- * the cluster and the version are the first part's; the times the longest part's.
- */
-/**
  * T-3373 B: parts from workers holding different populations can carry different purpose blocks (each worker's
  * own everyday kinds; the longer trips only from the market's holder). Each part laid out on the keys of them all,
  * as one worker holding every population gives them: the purposes a prefix of the commutes and `EVERYDAY_KEYS`,
  * then the longer trips; each city's `cityParts` padded to as many purposes. Parts that agree are returned as they came.
  */
-function alignParts(list: readonly PeriodResult[]): readonly PeriodResult[] {
+function alignParts(list: readonly ResultPart[]): readonly ResultPart[] {
   if (list.some((r) => !r.parts)) return list;
   const keys = list.map((r) => r.parts!.keys);
   if (keys.every((k) => k.join() === keys[0].join())) return list;
@@ -305,7 +306,7 @@ function alignParts(list: readonly PeriodResult[]): readonly PeriodResult[] {
     const p = r.parts!, e = r.exact;
     const cityParts = r.cityParts && Object.fromEntries(Object.entries(r.cityParts).map(([id, v]) => [id, [...v, ...new Array(Math.max(0, 4 * local.length - v.length)).fill(0)]])) as Record<CityId, number[]>;
     return { ...r, cityParts, parts: { ...p, keys: all, seg: lay(p.seg, from), board: lay(p.board, from), alight: lay(p.alight, from) },
-      ...(e ? { exact: { ...e, parts: { ...e.parts, seg: lay(e.parts.seg, from), board: lay(e.parts.board, from), alight: lay(e.parts.alight, from) } } } : {}) };
+      exact: { ...e, parts: { ...e.parts, seg: lay(e.parts.seg, from), board: lay(e.parts.board, from), alight: lay(e.parts.alight, from) } } };
   });
 }
 
@@ -324,28 +325,15 @@ export function holeAsZero({ corridorBook: _, ...r }: PeriodResult) {
 
 /** (`order`, T-3373 B: the zones' order a solving worker adds them in, the registry's, so a kind of day's totals, which
  * add the zones in their keys' order, come out the same as from one worker's result) */
-export function addParts(parts: readonly PeriodResult[], order?: ReadonlyMap<CityId, number>): PeriodResult {
+export function addParts(parts: readonly ResultPart[], order?: ReadonlyMap<CityId, number>): PeriodResult {
   const list = alignParts(parts);
   const [first] = list;
   const market = list.find((r) => r.intercitySummary.length) ?? first;
-  // T-3373 B stage 2: parts summed in whole steps (`exactSum`) carry their sums unrounded, which add exactly
-  // here and are rounded to f32 once, so the parts' figures are those of one worker adding every population
-  const exact = list.every((r) => r.exact) ? list.map((r) => r.exact!) : null;
-  const sum64 = (get: (e: ExactParts) => Float64Array | undefined): Float32Array | undefined => {
+  // Round once after adding whole steps so the figures match one worker adding every population.
+  const sum = (get: (e: ExactParts) => Float64Array | undefined): Float32Array | undefined => {
     let out: Float64Array | undefined;
-    for (const e of exact!) { const v = get(e); if (v) out = out ? addInto(out, v) : v.slice(); }
+    for (const r of list) { const v = get(r.exact); if (v) out = out ? addInto(out, v) : v.slice(); }
     return out && toF32(out);
-  };
-  const sum = <T extends Float32Array>(get: (r: PeriodResult) => T | undefined, ex?: (e: ExactParts) => Float64Array | undefined): T | undefined => {
-    if (exact && ex) return sum64(ex) as T | undefined;
-    let out: T | undefined;
-    for (const r of list) {
-      const v = get(r);
-      if (!v) continue;
-      if (!out) out = v.slice() as T;
-      else for (let k = 0; k < out.length; k++) out[k] += v[k] ?? 0;
-    }
-    return out;
   };
   // per zone: everything added but the round (0) and the time (4)
   const byZone = (get: (r: PeriodResult) => Record<CityId, number[]> | undefined, times: boolean) => {
@@ -364,15 +352,15 @@ export function addParts(parts: readonly PeriodResult[], order?: ReadonlyMap<Cit
   for (const k of [1, 2, 3, 5]) summary[k] = list.reduce((s, r) => s + (r.summary[k] ?? 0), 0);
   summary[4] = most((r) => r.summary[4] ?? 0);
   let fareSense = first.fareSense;
-  if (list.every((r) => r.fareRaw) && market.fareSense) {
-    const [d, dKm, rail, km] = [0, 1, 2, 3].map((k) => list.reduce((s, r) => s + r.fareRaw![k], 0));
+  if (market.fareSense) {
+    const [d, dKm, rail, km] = [0, 1, 2, 3].map((k) => list.reduce((s, r) => s + r.fareRaw[k], 0));
     // demand.worker.ts `figures`: the sensitivity-weighted mean km over the rider-weighted one
     const reach = d < 0 && km > 0 && rail > 0 ? dKm / d / (km / rail) : 1;
     fareSense = [d, market.fareSense[1], reach, market.fareSense[3]];
   }
   const { part: _p, fareRaw: _f, exact: _e, ...base } = first;
-  const board = sum((r) => r.board, (e) => e.board)!;
-  const arrive = sum((r) => r.arrive, (e) => e.arrive);
+  const board = sum((e) => e.board)!;
+  const arrive = sum((e) => e.arrive);
   return {
     ...base,
     summary,
@@ -386,19 +374,35 @@ export function addParts(parts: readonly PeriodResult[], order?: ReadonlyMap<Cit
     corridorShares: market.corridorShares,
     corridorRail: market.corridorRail,
     everydayPlaces: market.everydayPlaces,
-    seg: sum((r) => r.seg, (e) => e.seg)!,
+    seg: sum((e) => e.seg)!,
     board,
-    alight: sum((r) => r.alight, (e) => e.alight)!,
+    alight: sum((e) => e.alight)!,
     arrive,
-    loadOfCrush: sum((r) => r.loadOfCrush, (e) => e.loadOfCrush)!,
-    fareX: sum((r) => r.fareX, (e) => e.fareX),
-    baseX: sum((r) => r.baseX, (e) => e.baseX),
-    xferIn: sum((r) => r.xferIn, (e) => e.xferIn),
-    parts: first.parts && { keys: first.parts.keys, seg: sum((r) => r.parts?.seg, (e) => e.parts.seg)!, board: sum((r) => r.parts?.board, (e) => e.parts.board)!, alight: sum((r) => r.parts?.alight, (e) => e.parts.alight)!, ...(list.some((r) => r.parts?.lean) ? { lean: sum((r) => r.parts?.lean, (e) => e.parts.lean) } : {}) },
+    loadOfCrush: sum((e) => e.loadOfCrush)!,
+    fareX: sum((e) => e.fareX),
+    baseX: sum((e) => e.baseX),
+    xferIn: sum((e) => e.xferIn),
+    parts: first.parts && { keys: first.parts.keys, seg: sum((e) => e.parts.seg)!, board: sum((e) => e.parts.board)!, alight: sum((e) => e.parts.alight)!, ...(list.some((r) => r.parts?.lean) ? { lean: sum((e) => e.parts.lean) } : {}) },
     ms: most((r) => r.ms),
     setupMs: most((r) => r.setupMs),
     memBytes: most((r) => r.memBytes),
   };
+}
+
+export function lookResults(looks: Map<CityId, BareFigures>): DayResult[] {
+  const empty = new Float32Array(0);
+  const keys = [...looks.values()].reduce<string[]>((keys, f) => f.keys.length > keys.length ? f.keys : keys, []);
+  return PERIODS.map((_, q) => {
+    const citySummary: Record<CityId, number[]> = {}, cityParts: Record<CityId, number[]> = {};
+    const summary = [-1, 0, 0, 0];
+    for (const [id, f] of looks) {
+      citySummary[id] = f.summary[q];
+      cityParts[id] = f.parts[q];
+      for (const k of [1, 2, 3]) summary[k] += f.summary[q][k];
+    }
+    return { summary, citySummary, cityParts, intercitySummary: [], seg: empty, board: empty, alight: empty, loadOfCrush: empty,
+      parts: { keys, seg: empty, board: empty, alight: empty } };
+  });
 }
 
 /** A result's fields `DayResult` names, without the rest (the corridor table and modes are large and
@@ -481,12 +485,12 @@ export type CorridorRail = Omit<Corridors, "book"> & { key: string };
 export interface DayViews { view: DemandView; cities: Map<CityId, DemandView>; intercity: Omit<IntercityDemand, "corridors"> & { corridors: CorridorRail | null } }
 
 /** A purpose's place in `day_factors()`'s order (`PURPOSE_KEYS`). */
-const PURPOSE_INDEX = Object.fromEntries(PURPOSE_KEYS.map((k, i) => [k, i])) as Record<PurposeKey, number>;
+const PURPOSE_INDEX = Object.fromEntries(PURPOSE_KEYS.map((k, i) => [k, i])) as Record<ModelPurpose, number>;
 const PURPOSE_INDEX_COUNT = PURPOSE_KEYS.length;
 
 /** A kind of day's load factor for purpose `key` in period `q` in `dayTable`. */
-export function dayFactor(dayTable: ArrayLike<number>, day: DemandDay, key: string, q: number): number {
-  const p = PURPOSE_INDEX[key as PurposeKey] ?? 0;
+export function dayFactor(dayTable: ArrayLike<number>, day: DemandDay, key: ModelPurpose, q: number): number {
+  const p = PURPOSE_INDEX[key] ?? 0;
   return dayTable[(day * PURPOSE_INDEX_COUNT + p) * PERIODS.length + q] ?? 1;
 }
 
@@ -497,55 +501,84 @@ export function dayWeights(dayTable: ArrayLike<number>, day: DemandDay): [number
   return [dayTable[at] ?? 0, dayTable[at + 1] ?? 0];
 }
 
+/** T-7842: of a weekday period's longer trips, the share that are holidays at each route node: a block of the nodes
+ * each for segments, boardings and alightings, from `lean`'s blocks 6 to 8; null where the period was not split. Every
+ * kind of day's longer trips are split by these. */
+function holidayShares(r: DayResult): Float32Array | null {
+  const p = r.parts, nr = r.seg.length, at = p ? p.keys.indexOf("longer") : -1;
+  if (!p || at < 0 || p.lean?.length !== 9 * nr) return null;
+  const out = new Float32Array(3 * nr), lean = p.lean;
+  [p.seg, p.board, p.alight].forEach((longer, b) => {
+    for (let j = 0; j < nr; j++) {
+      const whole = longer[at * nr + j];
+      if (whole > 0) out[b * nr + j] = Math.min(1, Math.max(0, lean[(6 + b) * nr + j] / whole));
+    }
+  });
+  return out;
+}
+
 /**
  * The lines' and stations' riders by trip purpose (T-158), from every period's `parts`, laid out
  * as the totals are. A purpose no period reports is left out. Keyed by the shown purposes: school
  * counts university too (T-192, `membersOf`).
  */
-function purposeDemand(layout: DayInput["layout"], res: DayResult[]): Map<PurposeKey, PurposeDemand> {
+function purposeDemand(layout: DayInput["layout"], res: DayResult[], holidays: (Float32Array | null)[]): Map<PurposeKey, PurposeDemand> {
   const out = new Map<PurposeKey, PurposeDemand>();
   for (const { key } of PURPOSES) {
     const members = membersOf(key);
     if (!res.some((r) => members.some((m) => r.parts?.keys.includes(m)))) continue;
-    const lines: PurposeDemand["lines"] = new Map(), stations: PurposeDemand["stations"] = new Map();
-    for (const { id, o, n, stops, back } of layout) {
-      const boardings = stops.map(() => 0);
-      const loads: Float32Array[] = [];
-      const stAt = (s: string) => { let sd = stations.get(s); if (!sd) stations.set(s, (sd = { boardings: 0, alightings: 0 })); return sd; };
-      res.forEach((r) => {
-        const seg = new Float32Array(2 * (n - 1));
-        loads.push(seg);
-        const p = r.parts;
-        if (!p) return;
-        for (const m of members) {
-          const at = p.keys.indexOf(m);
-          if (at < 0) continue;
-          const nr = p.seg.length / p.keys.length, base = at * nr;
-          for (let k = 0; k < n; k++) {
-            const a = base + o + k, b = base + o + 2 * n - 1 - k;
-            boardings[k] += p.board[a] + p.board[b];
-            // T-3348: run 1 may stop at a platform beside the stop
-            const sa = stAt(stops[k]), sb = stAt(back?.[k] ?? stops[k]);
-            if (sa === sb) {
-              sa.boardings += p.board[a] + p.board[b];
-              sa.alightings += p.alight[a] + p.alight[b];
-            } else {
-              sa.boardings += p.board[a];
-              sa.alightings += p.alight[a];
-              sb.boardings += p.board[b];
-              sb.alightings += p.alight[b];
+    // T-7842: the longer trips are written as two, the holidays by each route node's share and the rest (Holidays has
+    // no parts of its own, so the loop passes it by)
+    const written: [PurposeKey, boolean | null][] = key === "longer" ? [["holidays", true], ["longer", false]] : [[key, null]];
+    for (const [as, holiday] of written) {
+      const lines: PurposeDemand["lines"] = new Map(), stations: PurposeDemand["stations"] = new Map();
+      for (const { id, o, n, stops, back } of layout) {
+        const boardings = stops.map(() => 0);
+        const loads: Float32Array[] = [];
+        const stAt = (s: string) => { let sd = stations.get(s); if (!sd) stations.set(s, (sd = { boardings: 0, alightings: 0 })); return sd; };
+        res.forEach((r, q) => {
+          const seg = new Float32Array(2 * (n - 1));
+          loads.push(seg);
+          const p = r.parts;
+          if (!p) return;
+          for (const m of members) {
+            const at = p.keys.indexOf(m);
+            if (at < 0) continue;
+            const nr = p.seg.length / p.keys.length, base = at * nr, share = holidays[q];
+            // route node `j`'s riders in `v`; `b`: `holidayShares`' block of it
+            const of = (v: Float32Array, b: number, j: number) => {
+              const x = v[base + j];
+              if (holiday === null) return x;
+              const h = x * (share?.[b * nr + j] ?? 0);
+              return holiday ? h : x - h;
+            };
+            for (let k = 0; k < n; k++) {
+              const a = o + k, b = o + 2 * n - 1 - k;
+              const ba = of(p.board, 1, a), bb = of(p.board, 1, b), aa = of(p.alight, 2, a), ab = of(p.alight, 2, b);
+              boardings[k] += ba + bb;
+              // T-3348: run 1 may stop at a platform beside the stop
+              const sa = stAt(stops[k]), sb = stAt(back?.[k] ?? stops[k]);
+              if (sa === sb) {
+                sa.boardings += ba + bb;
+                sa.alightings += aa + ab;
+              } else {
+                sa.boardings += ba;
+                sa.alightings += aa;
+                sb.boardings += bb;
+                sb.alightings += ab;
+              }
+            }
+            for (let k = 0; k < n - 1; k++) {
+              seg[k] += of(p.seg, 0, o + k);
+              seg[n - 1 + k] += of(p.seg, 0, o + n + k);
             }
           }
-          for (let k = 0; k < n - 1; k++) {
-            seg[k] += p.seg[base + o + k];
-            seg[n - 1 + k] += p.seg[base + o + n + k];
-          }
-        }
-      });
-      lines.set(id, { ridersPerDay: boardings.reduce((x, y) => x + y, 0), boardings, loads });
+        });
+        lines.set(id, { ridersPerDay: boardings.reduce((x, y) => x + y, 0), boardings, loads });
+      }
+      foldReturns(layout, lines);
+      out.set(as, { lines, stations });
     }
-    foldReturns(layout, lines);
-    out.set(key, { lines, stations });
   }
   return out;
 }
@@ -567,19 +600,19 @@ export function summaryOnDay(s0: number[], rows: number[], keys: readonly string
  * One period's result as it is on another kind of day (T-260): each purpose's riders times its
  * load factor, the totals their sum, the mode split from each city's purposes the same way, the
  * market's trips and corridors by its own factor. The busiest-hour load of crush follows the
- * segment's riders. Route and mode choices are the weekday's (docs/demand.md 4.2).
+ * segment's riders. Route and mode choices are the weekday's (docs/demand-runtime.md "Kinds of day").
  */
 function dayResult(dayTable: ArrayLike<number>, r: DayResult, q: number, day: DemandDay): DayResult {
   const p = r.parts;
   if (!p || !dayTable.length) return r;
-  const factor = (key: string) => dayFactor(dayTable, day, key, q);
+  const factor = (key: string) => dayFactor(dayTable, day, key as ModelPurpose, q);
   const nr = r.seg.length;
   const seg = new Float32Array(nr), board = new Float32Array(nr), alight = new Float32Array(nr);
   const ps = new Float32Array(p.seg.length), pb = new Float32Array(p.board.length), pa = new Float32Array(p.alight.length);
   // T-1373: a rush day's longer trips lean out of big places going out and back coming back;
   // T-5958: a weekend's and an away day's lean towards touristy places
   const [sign, tilt] = dayWeights(dayTable, day);
-  const lean = (sign || tilt) && p.lean?.length === 6 * nr ? p.lean : null;
+  const lean = (sign || tilt) && p.lean?.length === 9 * nr ? p.lean : null;
   // the weekday's riders added up from the same parts as the day's, never `r.seg`: a market window clamps the totals
   // and the parts apart (`applyWindow`), and a total near 0 under parts that are not would blow up the ratios below
   const seg0 = new Float64Array(nr), board0 = new Float64Array(nr);
@@ -656,7 +689,7 @@ function dayCorridors(res: DayResult[]): CorridorRail | null {
 }
 
 /** The views of one kind of day from its period results. */
-function dayViewsOf(input: DayInput, day: DemandDay, res: DayResult[]): DayViews {
+function dayViewsOf(input: DayInput, day: DemandDay, res: DayResult[], holidays: (Float32Array | null)[]): DayViews {
   let trips = 0, rail = 0, walk = 0, none = 0;
   const byPeriod: [string, number][] = [];
   res.forEach((r, q) => {
@@ -740,7 +773,7 @@ function dayViewsOf(input: DayInput, day: DemandDay, res: DayResult[]): DayViews
     railTripsPerDay: rail,
     lines,
     stations,
-    purposes: purposeDemand(input.layout, res),
+    purposes: purposeDemand(input.layout, res, holidays),
   };
   // only the cities this solve covered (T-149: a city not loaded has no view, and its controls wait)
   const cities = new Map<CityId, DemandView>(input.solved.map((id) => {
@@ -777,7 +810,9 @@ function dayViewsOf(input: DayInput, day: DemandDay, res: DayResult[]): DayViews
 /** T-260: each asked kind of day's views: the weekday is the solve itself; a weekend is worked out
  * from it, purpose by purpose. */
 export function dayViews(input: DayInput): DayViews[] {
-  return input.days.map((day) => dayViewsOf(input, day, day === 0 ? input.res : input.res.map((r, q) => dayResult(input.dayTable, r, q, day))));
+  // (from the weekday: a day's result carries no `lean`)
+  const holidays = input.res.map(holidayShares);
+  return input.days.map((day) => dayViewsOf(input, day, day === 0 ? input.res : input.res.map((r, q) => dayResult(input.dayTable, r, q, day)), holidays));
 }
 
 // ---------------------------------------------------------------- the day views packed (T-1208)

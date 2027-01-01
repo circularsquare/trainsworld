@@ -4,8 +4,10 @@ import { t as tr } from "../i18n";
 import { lineDraft, tool } from "../game/ui";
 import { gameStamp, queryClock } from "../workers/clockClient";
 import { clickWorld } from "./clickMap";
+import { type Aim, aimAt } from "./lineTool";
 import { pointerLocal } from "./pick";
-import { edgeById, railAt } from "./trackSnap";
+import { railAt } from "./trackSnap";
+import { edgeOf } from "../game/worldDiff";
 import { pieceStrokes } from "./trackStrokes";
 import type { Tools } from "./tools";
 
@@ -44,7 +46,7 @@ function droppableEdges(tk: Tools, line: number, version: number, game: number):
       for (let i = 0; i + 2 < data.length; i += 3) items.push({ edge: data[i], at: [data[i + 1], data[i + 2]] });
     }
     cache = { line, version, game, items };
-    if (lastPtr && !tk.busStops?.active) xoHover(tk, lastPtr.px, lastPtr.py);
+    if (lastPtr && !tk.busStops?.active) xoHover(tk, lastPtr.px, lastPtr.py, aimAt(tk, lastPtr.px, lastPtr.py, false));
   }).catch(() => {
     if (asking === req) asking = null;
   });
@@ -60,10 +62,9 @@ export function xoAt(tk: Tools, px: number, py: number): DroppableXo | null {
   const at = pointerLocal(tk.overlay, px, py);
   if (!at) return null;
   const unit = at[2] / 1.25, rnd = tk.overlay.renderer;
-  const byId = edgeById(tk, w);
   let best = Infinity, hit: DroppableXo | null = null;
   for (const item of items) {
-    const e = byId.get(item.edge), pts = n.edgePts.get(item.edge);
+    const e = edgeOf(w, item.edge), pts = n.edgePts.get(item.edge);
     if (!e || !pts || pts.length < 6) continue;
     const r = railAt(rnd, pts, e, at[0], at[1], unit);
     if (!r || r.px >= best) continue;
@@ -80,9 +81,9 @@ function drawXoPreview(tk: Tools, edge: number) {
 }
 
 /** Hover a droppable auto crossover in Edit stops: red preview stroke, pointer cursor and "Remove crossover" tag. */
-export function xoHover(tk: Tools, px: number, py: number) {
+export function xoHover(tk: Tools, px: number, py: number, aim: Aim | null) {
   lastPtr = { px, py };
-  const hit = xoAt(tk, px, py);
+  const hit = aim && "xo" in aim ? aim.xo : null;
   if (hit === null) {
     if (tag) tag.style.display = "none";
     if (hovered) {

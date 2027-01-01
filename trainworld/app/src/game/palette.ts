@@ -35,7 +35,7 @@ export const levelColour = (l: number): string => rampColour(LEVEL_STOPS, l);
 /** The Speed display's colours by km/h, one ramp for trains, trams, buses and ferries (T-3013);
  * the stroke shader is built from the same stops. Maroon to red, orange, yellow (a tram's top speed), yellow-green,
  * green, blue-green, blue, indigo and purple at high-speed track's 320. */
-export const SPEED_STOPS: [number, string][] = [[1, "#8a2232"], [20, "#d85b4b"], [40, "#e2922e"], [60, "#d9b92e"], [80, "#a3c23c"], [110, "#4aa850"], [160, "#4e9d95"], [200, "#397bc1"], [260, "#5b4fc9"], [320, "#a03fc2"]];
+export const SPEED_STOPS: [number, string][] = [[1, "#8a2232"], [20, "#d85b4b"], [40, "#e2922e"], [60, "#d9b92e"], [80, "#a3c23c"], [110, "#4aa850"], [160, "#4e9d95"], [200, "#397bc1"], [260, "#5b4fc9"], [320, "#a03fc2"], [600, "#d6409a"]];
 
 /** Each stop list's colours as numbers, parsed once. */
 const STOP_RGB = new WeakMap<[number, string][], [number, number, number][]>();
@@ -91,28 +91,24 @@ export const crowdRgb = (load: number, out: number[]) => rampRgb(CROWD_STOPS, lo
 /** Station rings and names on the map. */
 export const NET_INK = "#2b2b2b";
 
-/** A platform's edges inside its station box (T-236, Anita: "show the actual platforms as like
- * little blue lines"), on the map and in the complex map. A periwinkle: CIEDE2000 15 from the line
- * blue and the light blue (the palette's blues leave no room for more), 38 from white. */
-export const PLATFORM_BLUE = "#8085f0";
-
 /**
  * How commuters travel (T-097, Anita: red car, blue train, green walk):
  * the commuter bubbles and the mode-split bar in the top bar use these, whatever the
  * theme. Hand-tunable. Near-pure primaries, so a bubble's mix (`modeMix`) reads as RGB: all car
- * red, all train blue, half and half magenta.
+ * red, all train blue, half and half magenta. `other` is planes, the one mode that is not car, walk or
+ * train: orange under every bubble scheme (T-8564). Bubbles mix the first three only.
  */
 export const MODE_COLOURS = {
   train: "#1e3ce6",
   walk: "#1eaa3c",
   drive: "#e61e1e",
+  other: "#f07a14",
 } as const;
 
 /** T-833: the colours bars and swatches show modes in under Train share bubbles. Car red and train
- * blue are the default ramp's ends, lighter than the mode colours (Anita, T-1138); walking is the mode green in both schemes (T-1724) and "other" (planes: the one mode that is not car, walk or train) orange, a step from
- * both the yellow and the red. Under Mode mix, planes stay the muted grey. */
-const SHARE_MODE_COLOURS = { train: "#4d4dff", walk: MODE_COLOURS.walk, drive: "#ff4d4d", other: "#f07a14", none: "var(--none-grey)" } as const;
-const MIX_MODE_COLOURS = { ...MODE_COLOURS, other: "var(--muted)", none: "var(--none-grey)" } as const;
+ * blue are the default ramp's ends, lighter than the mode colours (Anita, T-1138). */
+const SHARE_MODE_COLOURS = { ...MODE_COLOURS, train: "#4d4dff", drive: "#ff4d4d", none: "var(--none-grey)" } as const;
+const MIX_MODE_COLOURS = { ...MODE_COLOURS, none: "var(--none-grey)" } as const;
 /** Vehicles owned that no line needs (the Money tab's bars), beside the kinds' own colours (`TRANSIT_COLOURS`). */
 export const SPARE_TAN = "#bdae9b";
 /** The scheme in force; a signal, so panels that read `modeColours()` follow a change. */
@@ -184,6 +180,8 @@ export function setBubbleColours(s: BubbleScheme, from: string, to: string) {
   // the shade is in the key under either scheme: the Not traveling grey (T-2215) follows it
   const key = (purposeOn ? "purpose-" : "") + (ramp ? `ramp${from}${to}` : "mode") + (lightMap ? "-light" : "");
   modeScheme.value = cbOn ? "colorblind" : ramp ? "ramp" : "mode";
+  // for the colors style.css picks; none in a worker or a Node test
+  globalThis.document?.documentElement.toggleAttribute?.("data-colorblind", cbOn);
   if (key === schemeKey) return;
   schemeKey = key;
   rampLut = ramp ? buildRamp(HEX.test(from) ? from : DEFAULT_RAMP.from, HEX.test(to) ? to : DEFAULT_RAMP.to) : null;
@@ -321,6 +319,8 @@ export function mixHex(a: string, b: string, t: number): string {
 
 /** The over-full red: a platform at capacity, a mark on bad track (map/renderer.ts, gradeMarks.ts). */
 export const BAD_RED = "#d23c3c";
+/** bare track's grey on the map, and a cable car's tower marks on the schematic */
+export const TRACK_GREY = "#77746f";
 /** T-2761: the flat crossing mark where a line runs on one of the two tracks only (map/gradeMarks.ts). */
 export const LOOSE_AMBER = "#e08a00";
 
@@ -349,6 +349,7 @@ export function legibleOn(hex: string, dark: boolean, target = dark ? 0.14 : 0.4
 /** T-2284: each click mode's colour, for the aura round the map and the descriptor's square; plain
  * selecting has none. Chosen against every colour the game draws, in both shades (notes/T-2267.md 3.7). */
 export const CLICK_MODE_COLOURS = {
+  draw: LINE_PALETTE[0],
   track: "#0a819d",
   station: "#8d71b1",
   delete: "#d63f73",
@@ -372,11 +373,17 @@ export const fareZoneColour = (zone: number): string => FARE_ZONE_COLOURS[(Math.
 /** T-4205, T-4207: each mode's colour for the tools' own marks: the station tool (the kind choice, the placing tag's icon and
  * its trips-near bar) and the track tool (aura, descriptor square, bar edge, track count icon, by `TRACK_TYPE_COLOURS`).
  * The same in both themes (an interface icon's ink on the dark shade: `iconInk`). A BRT station is a step more
- * magenta than the bus. */
+ * magenta than the bus. Cable cars use raspberry to stand apart from the blue and teal tools. */
 export const MODE_ICON_COLOURS = {
   rail: "#3a66ac",
+  metro: "#5b8fd6",
+  intercity: "#5c62c6",
   hsr: "#44519d",
   tram: "#469bcb",
+  monorail: "#4db9ad",
+  rubberTyred: "#2d7f96",
+  maglev: "#8b79d0",
+  cable: "#b15994",
   bus: "#7c55b0",
   brt: "#9158ad",
   ferry: "#1f736d",
@@ -392,6 +399,10 @@ export const TRACK_TYPE_COLOURS = {
   rail: MODE_ICON_COLOURS.rail,
   hsr: MODE_ICON_COLOURS.hsr,
   tram: MODE_ICON_COLOURS.tram,
+  monorail: MODE_ICON_COLOURS.monorail,
+  rubberTyred: MODE_ICON_COLOURS.rubberTyred,
+  maglev: MODE_ICON_COLOURS.maglev,
+  cable: MODE_ICON_COLOURS.cable,
 } as const;
 
 /** Letter colour on a line chip: dark on light lines (yellow), white on the rest. */

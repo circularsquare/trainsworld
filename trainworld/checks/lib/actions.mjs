@@ -20,6 +20,22 @@
 
 const PRESS_SETTLE_MS = 120;
 
+/** One row from `lines` or `stations` by number (or digits-only text), exact name, selection, or sole row. */
+function pickOne(rows, which, kind, selected) {
+  const num = (r) => r.num ?? r.id;
+  const show = (xs) => xs.slice(0, 10).map((r) => `${num(r)} "${r.name}"`).join(', ') + (xs.length > 10 ? ` (+${xs.length - 10} more)` : '');
+  const target = which ?? (selected?.kind === kind ? selected[kind] : null);
+  if (target === null || target === undefined) {
+    if (rows.length === 1) return rows[0];
+    throw new Error(`no ${kind} given and none selected; ${kind}s: ${rows.length ? show(rows) : 'none'}`);
+  }
+  const byNum = typeof target === 'number' || (typeof target === 'string' && /^\d+$/.test(target));
+  const matches = byNum ? rows.filter((r) => num(r) === Number(target)) : rows.filter((r) => r.name === target);
+  if (matches.length === 1) return matches[0];
+  if (!matches.length) throw new Error(`no ${kind} ${JSON.stringify(target)}; ${kind}s: ${rows.length ? show(rows) : 'none'}`);
+  throw new Error(`${matches.length} ${kind}s ${byNum ? 'with number' : 'named'} ${JSON.stringify(target)}: ${show(matches)}`);
+}
+
 /** poll `get` until `ok(value)`; the last value, or throws naming `what` after `timeout` ms */
 async function until(d, get, ok, { timeout = 30000, every = 150, what = 'a condition' } = {}) {
   const t0 = Date.now();
@@ -32,11 +48,11 @@ async function until(d, get, ok, { timeout = 30000, every = 150, what = 'a condi
   }
 }
 
-const TRACK_TYPES = { regular: 'Regular', hsr: 'High speed', tram: 'Tram', busway: 'Busway' };
+const TRACK_TYPES = { regular: 'Regular', hsr: 'High speed', tram: 'Tram', monorail: 'Monorail', rubberTyred: 'Rubber-tired metro', maglev: 'Maglev', cable: 'Cable car', busway: 'Busway' };
 const TRACK_COUNTS = { 1: 'Single track', 2: 'Double track', 4: '4 tracks' };
 const SNAPS = { streets: 'Snap to streets', real: 'Snap to real world network', roads: 'Snap to roads', beside: 'Snap beside track' };
 const TOOL_LABELS = { track: 'Track', station: 'Station', delete: 'Delete', select: 'Select' };
-const STATION_KINDS = { auto: 'Auto', rail: 'Train station', tram: 'Tram stop', bus: 'Bus station', port: 'Port' };
+const STATION_KINDS = { auto: 'Auto', rail: 'Train station', tram: 'Tram stop', monorail: 'Monorail station', rubberTyred: 'Rubber-tired metro station', maglev: 'Maglev station', cable: 'Cable car station', bus: 'Bus station', port: 'Port' };
 const STATION_TEMPLATES = { side: 'Side platforms', island: 'Island platform', single: 'Single platform', outer: 'Side platforms on outer tracks', draw: 'Draw platform' };
 const SELECT_MODES = { blueprint: 'Blueprints or track', track: 'Track only', demand: 'Demand' };
 const DELETE_MODES = { all: 'All tracks', one: 'One track' };
@@ -57,6 +73,62 @@ export async function placeStationEdit(page, { at, platform = 200, name = '' }) 
   }, { at, platform, name });
 }
 
+/** What is blueprint now: track edge ids and station numbers, as the `construct` edit takes them. */
+export const blueprints = (page) => page.evaluate(() => {
+  const w = window.tw.world.value;
+  return { edges: w.edges.filter((e) => e.built === false).map((e) => e.id), stations: w.save.stations.filter((s) => s.built === false).map((s) => s.num) };
+});
+
+/** An edit sent in the page, waiting for the world to take it: `{ line, refused }`, `refused` empty only on `ok: true`.
+ * `editNote`: through world.edit, which records the player's edits. */
+async function sendEdit(page, step, op, editNote) {
+  const a = await page.evaluate(async ([op, editNote]) => {
+    const tw = window.tw, c = editNote ? await import('/src/game/world.ts') : tw.client;
+    const w0 = tw.world.value, t = performance.now();
+    const a = await c.edit(op);
+    while (a?.ok === true && tw.world.value === w0 && performance.now() - t < 3000) await new Promise((r) => setTimeout(r, 30));
+    return { ok: a?.ok, issues: a?.issues, line: a?.line };
+  }, [op, editNote]);
+  const refused = a.ok === true ? [] : a.issues?.length ? a.issues.map((i) => `${step}: ${i}`) : [`${step}: refused`];
+  return { line: a.line, refused };
+}
+
+/** One Construct of what was drawn since `before` (`blueprints`), a new line's crossovers with it, as a player presses
+ * it once. Answers [] when all of it is built and `line` is running, else why not. */
+async function constructDrawn(page, before, line, editNote) {
+  const drawn = async () => {
+    const now = await blueprints(page);
+    return { edges: now.edges.filter((id) => !before.edges.includes(id)), stations: now.stations.filter((n) => !before.stations.includes(n)) };
+  };
+  const { refused } = await sendEdit(page, 'construct', { op: 'construct', ...await drawn() }, editNote);
+  if (refused.length) return refused;
+  const left = await drawn();
+  const names = [...left.edges.map((id) => `track ${id}`), ...left.stations.map((n) => `station ${n}`)];
+  if (names.length) return [`still blueprint after Construct: ${names.join(', ')}`];
+  const why = await page.evaluate(async (line) => {
+    const tw = window.tw, t = performance.now();
+    const found = () => tw.world.value.save.lines.find((l) => Number(l.id) === line);
+    const stats = () => tw.world.value.lineStats[found()?.id];
+    // `owed`: its trains are still being worked out
+    while (stats()?.status === 'owed' && performance.now() - t < 10000) await new Promise((r) => setTimeout(r, 30));
+    if (!found()) return `line ${line} is not in the save`;
+    const s = stats();
+    return s?.status === 'running' ? null : `line ${found().name} is not running: ${s?.status}${s?.issue ? ` (${s.issue})` : ''}`;
+  }, line);
+  return why ? [why] : [];
+}
+
+/**
+ * The end of a test line's edit, on stations drawn since `before` (`blueprints`): the line, its `trains`
+ * ([high, medium, low], null for none), then `constructDrawn`. `{ line, refused }`: `line` null when none was added.
+ */
+export async function lineDrawn(page, before, { stops, name, colour = '#0a7d3b', trains = null, editNote = false }) {
+  const added = await sendEdit(page, 'line', { op: 'addLine', stops, name, colour }, editNote);
+  if (added.refused.length) return { line: null, refused: added.refused };
+  const counted = trains ? (await sendEdit(page, 'trains', { op: 'setTrainCount', line: added.line, trains }, editNote)).refused : [];
+  return { line: added.line ?? null, refused: [...counted, ...await constructDrawn(page, before, added.line, editNote)] };
+}
+
 /**
  * The calls on a game through driver `d`: `act` (player input), `see` (what the screen shows), `state` (named
  * game-state reads for asserts, never for outside agents), `toScreen`/`toLngLat` (exact, the map's projection).
@@ -66,14 +138,22 @@ export function actions(d) {
   const state = (name, arg) => d.state(name, arg);
 
   const isAim = (p) => !!p && typeof p === 'object' && !Array.isArray(p) && p.edge !== undefined;
+  const placement = (p) => isAim(p) && p.frac != null && p.exact == null ? { ...p, exact: true } : p;
+
+  function reportMove(pt, why) {
+    if (!pt?.moved) return;
+    const { from, cover } = pt.moved;
+    const line = `${why} moved ${pt.metres} m on piece ${pt.edge} from ${from} to ${+pt.frac.toFixed(9)} (${cover})`;
+    (d.onAimMove ?? console.error)(line);
+  }
 
   async function project(p) {
     if (Array.isArray(p)) {
       const [screen] = await state('toScreen', [p]);
       return { lngLat: p, screen };
     }
-    if (!isAim(p)) throw new Error(`expected [lng, lat] or { edge, slot?, frac? }, got ${JSON.stringify(p)}`);
-    const pt = await state('trackPoint', { edge: p.edge, slot: p.slot ?? null, frac: p.frac ?? 0.5 });
+    if (!isAim(p)) throw new Error(`expected [lng, lat] or { edge, slot?, frac?, exact? }, got ${JSON.stringify(p)}`);
+    const pt = await state('trackPoint', p);
     if (!pt) throw new Error(`no drawn track for ${JSON.stringify(p)}`);
     return pt;
   }
@@ -91,18 +171,31 @@ export function actions(d) {
     return read();
   }
 
-  /** resolve either [lng, lat] or an edge aim hint { edge, slot?, frac? } to [lng, lat] */
+  // Camera centring needs the requested geography even when it isn't clickable yet.
+  async function zoomTo(p, zoom) {
+    await act.camera(Array.isArray(p) ? p : (await project({ ...p, exact: true })).lngLat, zoom);
+  }
+
+  function resolved(target, p) {
+    if (target && p?.exact) reachable(target, p, 'aim');
+    else reportMove(target, 'trackPoint');
+    return target;
+  }
+
   async function resolvePoint(p) {
     if (Array.isArray(p)) return p;
-    return (await aimAt([p]))[0].lngLat;
+    const [target] = await aimAt([p]);
+    return resolved(target, p).lngLat;
   }
 
   /** page px of a point, refusing one a press would not reach the map at (for an aim hint, would not hit its track) */
-  function reachable({ lngLat, screen: s }, p, why) {
+  function reachable(target, p, why) {
+    const { lngLat, screen: s } = target;
     if (!s.onMap) {
       const where = isAim(p) ? `on ${JSON.stringify(p)}` : `at [${lngLat}]`;
       throw new Error(`can't ${why} ${where}: ${s.cover} is there (page px ${Math.round(s.x)}, ${Math.round(s.y)}); move the camera or close the panel`);
     }
+    reportMove(target, why);
     return { ...s, lngLat };
   }
 
@@ -257,7 +350,7 @@ export function actions(d) {
       await d.sleep(PRESS_SETTLE_MS);
       for (let i = 1; i < points.length; i++) {
         const s = await at(points[i], 'press', center);
-        const before = await state('counts');
+        const before = await state('edgeIds');
         if (d.input === 'touch') await d.tap(s.x, s.y);
         else await d.move(s.x, s.y, { steps: 8 });
         const ghost = await until(d, () => state('drawing'), (g) => g.settled && !['search', 'fit', 'preview'].includes(g.street) && !['rest', 'search', 'fit', 'preview'].includes(g.real), { timeout, what: 'the ghost' }).catch((e) => ({ error: e.message }));
@@ -267,9 +360,10 @@ export function actions(d) {
         const last = i === points.length - 1;
         if (d.input === 'touch') await d.tap(s.x, s.y); // the second tap on the same spot confirms
         else await d.press(s.x, s.y, { shift: !last });
-        const done = await until(d, async () => ({ dr: await state('drawing'), c: await state('counts') }), (v) => !v.dr.placing && v.c.edges !== before.edges, { timeout, what: 'the segment to be placed' }).catch(() => null);
-        segments.push({ ok: !!done, edges: await state('edgesFrom', { from: before.edges }), ghost: g.preview ?? ghost.preview ?? null, notes: await see('notes') });
-        if (!done) break;
+        const edges = await until(d, async () => (await state('drawing')).placing ? [] : state('edgesFrom', { before }),
+          (added) => added.length > 0, { timeout, what: 'the segment to be placed' }).catch(() => []);
+        segments.push({ ok: edges.length > 0, edges, ghost: g.preview ?? ghost.preview ?? null, notes: await see('notes') });
+        if (!edges.length) break;
       }
       // a run left open ends: Enter with a keyboard, the touch bar's stop button (its cross) with a finger
       if ((await state('drawing')).start) await (d.input === 'touch' ? d.control({ css: '.touch-bar-host button.stop' }) : d.key('Enter'));
@@ -287,11 +381,12 @@ export function actions(d) {
     async placeStation(p, { timeout = 15000 } = {}) {
       if ((await see('toolbar')).tool !== 'Station') await act.tool('station');
       const before = await state('counts');
-      await pressAt(p);
-      if (d.input === 'touch') await pressAt(p);
+      const point = placement(p);
+      let hit = await pressAt(point);
+      if (d.input === 'touch') hit = await pressAt(point);
       const ok = await until(d, () => state('counts'), (c) => c.stations > before.stations, { timeout, what: 'the station' }).then(() => true, () => false);
       if (!ok) return { ok: false, notes: await see('notes') };
-      const [s] = await state('stations', { near: p, limit: 1 });
+      const [s] = await state('stations', { near: hit.lngLat, limit: 1 });
       return { ok: true, ...s };
     },
 
@@ -347,7 +442,7 @@ export function actions(d) {
         if (!filter.open) await d.control(findBtn);
         await d.fill(findInput, name);
       }
-      const row = id ? `#dock .pane li[data-drop="l:${id}"]` : `#dock .pane li:has(.line-name:text-is("${name}"))`;
+      const row = id ? `#dock .pane li[data-drop="l:${id}"]` : `#dock .pane li:has(.line-name[data-tip=${JSON.stringify(name)}])`;
       try {
         for (let k = 0; k < 3; k++) {
           await d.control({ css: row });
@@ -413,7 +508,7 @@ export function actions(d) {
      * Select tool already in hand keeps its mode (T-5497: Escape would drop it to plain selecting, where a line drawn
      * over the track is picked first); any other tool is dropped. */
     async pickTrack(p, { shift = false, double = false, selectTool = false, mode = null, zoom = null, timeout = 5000 } = {}) {
-      if (zoom !== null) await act.camera(await resolvePoint(p), zoom);
+      if (zoom !== null) await zoomTo(p, zoom);
       const inHand = (await see('toolbar')).tool;
       if (selectTool || mode) {
         await act.tool('select', mode ? { mode } : {});
@@ -556,18 +651,16 @@ export function actions(d) {
     /** T-5151: Add a rail waypoint at `at` ([lng, lat] or { edge, slot?, frac? }) while editing stops (`afterStop`: station name in exact-stops mode) */
     async addWaypoint(atPt, { afterStop = null, zoom = null, timeout = 8000 } = {}) {
       const b0 = await state('bonks');
-      if (zoom !== null) await act.camera(await resolvePoint(atPt), zoom);
+      const point = placement(atPt);
+      if (zoom !== null) await zoomTo(point, zoom);
       const beforeVias = (await see('exactStops'))?.vias?.length ?? 0;
       if (afterStop) {
         await d.control({ name: `Add a waypoint after ${afterStop}`, within: '#inspector' });
         await d.sleep(100);
-        await pressAt(atPt);
       } else if (d.input === 'touch') {
         await d.control({ name: 'Waypoint', within: '#tool-notes' });
-        await pressAt(atPt);
-      } else {
-        await pressAt(atPt, { shift: true });
       }
+      await pressAt(point, { shift: !afterStop });
       // T-5237: a refusal (the knock) ends the wait too, while its notice still shows
       const got = await until(d, async () => ({ vias: (await see('exactStops'))?.vias?.length ?? 0, knocks: (await state('bonks', { since: b0.total })).knocks }), (x) => x.vias > beforeVias || x.knocks > 0, { timeout, what: 'waypoint to be added' }).catch(() => null);
       const ok = !!got && got.vias > beforeVias;
@@ -585,13 +678,13 @@ export function actions(d) {
     /** T-5151: In exact-stops editing mode, arm "Add a stop after <name>" and click the station at `stationAt` */
     async addExactStop(afterStop, stationAt, { zoom = null, timeout = 8000 } = {}) {
       const b0 = await state('bonks');
-      const before = (await see('exactStops'))?.stops?.length ?? 0;
+      const before = (await see('exactStops'))?.calls ?? 0;
       await d.control({ name: `Add a stop after ${afterStop}`, within: '#inspector' });
       await d.sleep(100);
       const pt = await resolvePoint(stationAt);
       if (zoom !== null) await act.camera(pt, zoom);
       await pressAt(pt);
-      const got = await until(d, async () => ({ stops: (await see('exactStops'))?.stops?.length ?? 0, knocks: (await state('bonks', { since: b0.total })).knocks }), (x) => x.stops > before || x.knocks > 0, { timeout, what: `exact stop after ${afterStop}` }).catch(() => null);
+      const got = await until(d, async () => ({ stops: (await see('exactStops'))?.calls ?? 0, knocks: (await state('bonks', { since: b0.total })).knocks }), (x) => x.stops > before || x.knocks > 0, { timeout, what: `exact stop after ${afterStop}` }).catch(() => null);
       const ok = !!got && got.stops > before;
       return { ok, exactStops: await see('exactStops'), feedback: await see('feedback'), bonks: await state('bonks', { since: b0.total }) };
     },
@@ -653,15 +746,21 @@ export function actions(d) {
     state: {
       counts: () => state('counts'),
       lines: () => state('lines'),
+      line: async (which) => pickOne(await state('lines', { detail: true }), which, 'line', which == null ? await state('selection') : null),
       stations: (opts) => state('stations', opts ?? {}),
-      edgesFrom: (from = 0) => state('edgesFrom', { from }),
+      station: async (which) => {
+        const s = pickOne(await state('stations', {}), which, 'station', which == null ? await state('selection') : null);
+        return { ...s, at: [s.lng, s.lat] };
+      },
+      edgeIds: () => state('edgeIds'),
+      edgesFrom: (from = 0) => state('edgesFrom', Array.isArray(from) ? { before: from } : { from }),
       drawing: () => state('drawing'),
       demand: () => state('demand'),
       selection: () => state('selection'),
       picked: () => state('picked'),
       movePlan: () => state('movePlan'),
       bonks: (opts) => state('bonks', opts ?? {}),
-      trackPoint: (opts) => state('trackPoint', opts),
+      trackPoint: async (opts) => resolved(await state('trackPoint', opts), opts),
       snapTargets: (opts) => state('snapTargets', opts ?? {}),
       snapAt: (p) => state('snapAt', p),
       dragHandles: () => state('dragHandles'),

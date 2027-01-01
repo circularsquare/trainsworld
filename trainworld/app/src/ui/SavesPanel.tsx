@@ -12,7 +12,7 @@ import { money } from "../game/format";
 import { SHADES } from "../game/shades";
 import { shade } from "../game/ui";
 import { useThumbIn } from "./thumbShade";
-import { lastSaved } from "../game/money";
+import { lastSaved, moneyState } from "../game/money";
 import { storageKept } from "../game/saveSafety";
 import { choosing } from "../game/loading";
 import { exportGame, leaveToMenu, newGame, manageSaveSlot, savedByHand, saveSlotsState } from "../workers/clockClient";
@@ -26,7 +26,7 @@ import { ReleaseTag } from "./ReleaseTag";
 import { accountHeld, accountList, accountOnly, accountOtherOnly, addToAccount, cardOf, damagedAccount, deleteVersions, elsewhereAt, refreshAccountGames } from "../game/accountGames";
 import { download, endSaveRun, loadingSave, prepareOpen, runSave, saveAndReturn, SaveSays, type Source } from "./saveRun";
 import { estimateGB, gbText, overBudget } from "../game/memoryEstimate";
-import { tiedTo, whyText, WHY_DAMAGED, WHY_NEWER, type AccountGame, type CloudContext } from "../workers/cloud";
+import { tiedTo, whySentence, whyText, WHY_DAMAGED, WHY_NEWER, WHY_TOO_BIG, type AccountGame, type CloudContext } from "../workers/cloud";
 import { groupHeads, groupVersions, tieOf, type Copy, type GameGroup, type Version } from "../workers/versions";
 import { Icon } from "./widgets";
 import { startAtPicked } from "./locate";
@@ -36,12 +36,13 @@ import { refreshMyShares } from "../game/community";
 import { slotCopyTip } from "../game/lineageTip";
 import { Money } from "./MoneyText";
 import { gameSeconds, playedText } from "../game/gameTime";
-import { NewGameSheet } from "./NewGame";
+import { ModButton, newGameDraft, NewGameSheet } from "./NewGame";
 import { t, tDate, tList } from "../i18n";
 import { tipKeys } from "./tip";
 import { openFailText } from "../game/openFailures";
 import { tPlace } from "../i18n/places";
 import { composing } from "../game/keys";
+import { loginText } from "./AccountPanel";
 
 /** The saves panel is open. */
 export const savesOpen = signal(false);
@@ -118,9 +119,7 @@ export function SlotFacts({ slot, now, autosaved, mark, unsaved }: { slot: SaveS
       </>}
     </div>}
     {!!slot.stations && <div class={"small num " + (overBudget(slot.stations) ? "memory-bad" : "muted")} data-tip={t("savesPanel.memoryTip", { gb: gbText(estimateGB(slot.stations)) })}>{t("savesPanel.memory", { gb: gbText(estimateGB(slot.stations)) })}</div>}
-    {/* T-3395: the account refused this copy as damaged, or it failed to load as damaged; T-3773: or why it last
-        failed to open here */}
-    {slot.cloud?.error === WHY_DAMAGED || slot.cloud?.error === WHY_NEWER ? <div class="small bad save-damaged">{whyText(slot.cloud.error)}</div>
+    {slot.cloud?.error === WHY_DAMAGED || slot.cloud?.error === WHY_NEWER || slot.cloud?.error === WHY_TOO_BIG ? <div class="small bad save-damaged">{whyText(slot.cloud.error)}</div>
       : slot.damaged ? <div class="small bad save-damaged">{t("clockWorker.saveDamaged")}</div>
       : failed ? <div class="small bad save-damaged save-open-failed">{failed}</div> : null}
   </>;
@@ -156,7 +155,7 @@ function CloudMark({ slot, panel }: { slot: SaveSlot; panel?: boolean }) {
 function AccountMark({ slot, now }: { slot: SaveSlot; now: number }) {
   const ctx = useGamesOn(), c = slot.cloud;
   if (!ctx || !tiedTo(c, ctx) || c.gaveWay) return null;
-  const tip = c.error === WHY_DAMAGED || c.error === WHY_NEWER ? whyText(c.error) : c.error ? t("savesPanel.notSyncedWhy", { why: c.error.replace(/([^.])$/, "$1.") }) : t("savesPanel.notSynced");
+  const tip = c.error === WHY_DAMAGED || c.error === WHY_NEWER ? whyText(c.error) : c.error ? t("savesPanel.notSyncedWhy", { why: whySentence(c.error) }) : t("savesPanel.notSynced");
   if (c.error || !c.okAt) return <span class="save-cloud save-account warn" data-tip={tip}><Icon.cloudOff /></span>;
   return <span class="save-cloud save-account" data-tip={t("savesPanel.syncedAt", { time: atTime(c.okAt, now) })}><Icon.cloud /></span>;
 }
@@ -227,7 +226,7 @@ function SlotActions({ slot, playing, writable, copying, onCopy, onDelete }: { s
 }
 
 /** One saved game in this browser. */
-function SlotCard({ slot, playing, now, writable, renaming, onRename, onRenamed }: { slot: SaveSlot; playing: boolean; now: number; writable: boolean; renaming: boolean; onRename: () => void; onRenamed: () => void }) {
+function SlotCard({ slot, playing, now, writable, renaming, onRename, onRenamed }: { slot: SaveSlot; playing: boolean; now: number; writable: boolean; renaming: boolean; onRename?: () => void; onRenamed: () => void }) {
   const byHand = savedByHand.value;
   const autosaved = playing && writable && !(byHand && Math.abs(byHand - slot.at) < 2000);
   return (
@@ -237,7 +236,7 @@ function SlotCard({ slot, playing, now, writable, renaming, onRename, onRenamed 
         <div class="save-slot-title">
           {renaming
             ? <NameField slot={slot} onDone={onRenamed} />
-            : <span class="save-name" onDblClick={onRename}><SlotTitle slot={slot} panel />{playing && <button class="save-pen" data-tip={t("savesPanel.rename")} aria-label={t("savesPanel.rename")} onClick={onRename}><Icon.pencil /></button>}</span>}
+            : <span class="save-name" onDblClick={onRename}><SlotTitle slot={slot} panel />{onRename && <button class="save-pen" data-tip={t("savesPanel.rename")} aria-label={t("savesPanel.rename")} onClick={onRename}><Icon.pencil /></button>}</span>}
           {playing && <span class="save-playing small">{t("savesPanel.playing")}</span>}
         </div>
         <SlotFacts slot={slot} now={now} autosaved={autosaved} mark={playing ? <AccountMark slot={slot} now={now} /> : null} />
@@ -425,7 +424,7 @@ function HeadMark() {
   const s = session.value;
   if (accountState.value === "on") {
     const a = s?.account;
-    const tip = !a ? t("savesPanel.signedOutTip") : a.username ? t("savesPanel.signedInAs", { name: a.username }) : a.logins.includes("google") ? t("savesPanel.signedInGoogle") : t("savesPanel.signedIn");
+    const tip = a ? loginText() : t("savesPanel.signedOutTip");
     return <button class="btn icon save-head-mark" data-tip={tip} aria-label={a ? t("savesPanel.account") : t("savesPanel.signIn")} onClick={() => (accountOpen.value = true)}>{a ? <Icon.cloud /> : <Icon.cloudOff />}</button>;
   }
   if (storageKept.value === false) return <span class="save-head-mark" data-tip={t("savesPanel.mayBeLost")}><Icon.cloudOff /></span>;
@@ -443,6 +442,22 @@ export function pickSaveFile(onFile: (file: File) => void) {
 
 /** "New York copy" for the game being played; "" when it has no slot (a test page). */
 const copyName = (name: string | undefined) => (name ? t("savesPanel.copyName", { name }).slice(0, 80) : "");
+
+function ActiveMods() {
+  const money = moneyState.value;
+  if (!money?.modded || money.game !== saveSlotsState.value.game) return null;
+  return <div class="small" style={{ overflowWrap: "anywhere" }}>
+    {t("savesPanel.modded", { name: money.modded.join(", ") })}
+  </div>;
+}
+
+function NewGame({ onBack }: { onBack: () => void }) {
+  const [draft] = useState(newGameDraft);
+  return <NewGameSheet heading={false} draft={draft} onBack={onBack}
+    onStart={(game) => { endSaveRun(); newGame(game, "", startAtPicked()); savesOpen.value = false; }}>
+    <ModButton draft={draft} />
+  </NewGameSheet>;
+}
 
 function Saves({ onNewGame }: { onNewGame: () => void }) {
   const [rename, setRename] = useState<string | null>(null);
@@ -527,6 +542,7 @@ function Saves({ onNewGame }: { onNewGame: () => void }) {
               ? <SlotCard slot={slot} playing={playing} now={shownNow} writable={saves.writable} renaming={rename === slot.key}
                 onRename={() => setRename(slot.key)} onRenamed={() => setRename(null)} />
               : <AccountCard slot={slot} now={shownNow} />}
+            {playing && <ActiveMods />}
             <VersionsLine group={g} now={shownNow} act={actions(g)}>
               {top.kind === "slot"
                 ? <SlotActions slot={slot} playing={playing} writable={saves.writable} copying={copyFrom !== null} onCopy={copy} onDelete={() => setRemoving(g.origin)} />
@@ -613,7 +629,7 @@ function CopyTo() {
           const top = g.top, slot = top.kind === "slot" ? top.slot : cardOf(top.game);
           return <li key={g.origin} data-origin={g.origin}>
             {top.kind === "slot"
-              ? <SlotCard slot={slot} playing={false} now={now} writable={saves.writable} renaming={false} onRename={() => {}} onRenamed={() => {}} />
+              ? <SlotCard slot={slot} playing={false} now={now} writable={saves.writable} renaming={false} onRenamed={() => {}} />
               : <AccountCard slot={slot} now={now} />}
             <div class="save-versions"><div class="save-foot"><CopyActions group={g} slot={slot} /></div></div>
             <SaveSays id={slot.key} />
@@ -666,7 +682,7 @@ export function SavesPanel() {
   return (
     <Modal open={open} onClose={() => { endSaveRun(); savesOpen.value = false; }} title={copyMode ? t("copyPanel.title") : sheet ? t("savesPanel.newGame") : t("savesPanel.title")} head={sheet || copyMode ? null : <><CommunityButton /><HeadMark /></>}>
       {copyMode ? <CopyTo /> : sheet
-        ? <NewGameSheet heading={false} onBack={() => setSheet(false)} onStart={(game) => { endSaveRun(); newGame(game, "", startAtPicked()); savesOpen.value = false; }} />
+        ? <NewGame onBack={() => setSheet(false)} />
         : <Saves onNewGame={() => { endSaveRun(); setSheet(true); }} />}
     </Modal>
   );

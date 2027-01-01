@@ -2,6 +2,8 @@
 // `DemandClient.log` for its layout, cities and times, and neither its typed arrays, tens of MB, nor its network, about
 // 3 MB on a big save, may stay with it.
 
+import type { CityId } from "../game/cities";
+import type { BareFigures, ResultPart } from "./demandProtocol";
 import { PERIODS } from "../game/periods";
 import type { Result, Step } from "./demandClientCores";
 
@@ -9,6 +11,7 @@ import type { Result, Step } from "./demandClientCores";
 export type ByRound = (Result | null)[][];
 
 export interface SolveGot {
+  looks?: { rows: Map<CityId, BareFigures>; queued: boolean };
   /** the newest round every period has reached */
   results: (Result | null)[];
   byRound: ByRound;
@@ -16,8 +19,8 @@ export interface SolveGot {
    * round and period as they come in, the last round in from every worker, and when its final
    * round was shown */
   clusterRes?: Map<string, { byRound: ByRound; published: number; at?: number; roundAt?: number[]; steps?: Step }>;
-  /** T-1543: the parts of a period's result in so far, by cluster key, round and period */
-  partsIn?: Map<string, Result[]>;
+  /** T-3373: the parts of a period's result in so far, by cluster key, round and period */
+  partsIn?: Map<string, ResultPart[]>;
 }
 
 const noPeriods = (): (Result | null)[] => PERIODS.map(() => null);

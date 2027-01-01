@@ -1,25 +1,27 @@
 // T-2124, T-2179: the medal at the top of the Cities tab that opens the achievements view (the
-// leaderboards' trophy beside it), the medal itself, and the toasts at the map's bottom left as steps
-// are earned (in `#tools`, above the tool notes). A toast rises, stays 5 s (longer under the pointer),
-// fades; up to three stacked, one on a phone, newest at the bottom; more than three waiting fold into
-// one. They wait while a menu, the saved games or a confirmation is up, or the tab is hidden. A click
-// opens the view. Steps recorded on load (an older save's) never toast.
+// leaderboards' trophy beside it), the medal itself, and notices for achievements and region goals.
 
 import { effect, signal } from "@preact/signals";
-import { useEffect, useState } from "preact/hooks";
-import { earned, FIRSTS, STEPS, TIERED, tierText, type TieredId } from "../game/achievements";
-import { accountOpen, accountState, boardsOpen } from "../game/account";
-import { choosing } from "../game/loading";
+import { useEffect, useRef, useState } from "preact/hooks";
+import { earned, FIRSTS, setStepShower, STEPS, TIERED, tierText, type TieredId } from "../game/achievements";
+import { accountOpen, boardsOpen } from "../game/account";
+import { cityById } from "../game/cities";
+import { setGoalShower } from "../game/demandFeed";
+import { playBuild } from "../map/buildSound";
+import { choosing, noTrips } from "../game/loading";
 import { setHintShower } from "../game/deleteHint";
 import { moneyState } from "../game/money";
 import { touchInput } from "../map/touch";
-import { TOOLS } from "./toolKeys";
+import { travelOpen } from "../map/travelState";
+import { diagramShown } from "../diagram/view";
+import { pickTool, TOOLS } from "./toolKeys";
 import { startPickingCities } from "../game/pickCities";
 import { ask, selection, showCountries, tab, tool } from "../game/ui";
 import { builtCities } from "../game/worldTotals";
 import { live } from "../map/live";
 import type { ComponentChildren } from "preact";
-import { t, tRich } from "../i18n";
+import { t, tNumber, tRich } from "../i18n";
+import { tPlace } from "../i18n/places";
 import { canReloadIntoGame, gameStamp, saveSlotsState } from "../workers/clockClient";
 import type { Achieved } from "../workers/saveFile";
 import { LeaderboardButton } from "./Leaderboard";
@@ -33,15 +35,32 @@ export function openAchievements() {
   selection.value = { kind: "achievements" };
 }
 
-/** T-4631: the network diagram's button, the toggle between the cities and countries lists, and T-7505's inactive cities. */
+/** T-4631: the network diagram's button, the isochrone map's, the toggle between the cities and countries lists, and
+ * T-7505's inactive cities. */
 function LeftButtons() {
   const on = showCountries.value, tip = t("cities.showCountries");
   return (
     <span class="ach-btns">
       <DiagramButton />
+      {!noTrips.value && <TravelButton />}
       <button type="button" class={"btn icon" + (on ? " on" : "")} data-tip={tip} aria-label={tip} aria-pressed={on} onClick={() => (showCountries.value = !on)}><Icon.flag /></button>
       <DeactivateButton />
     </span>
+  );
+}
+
+function TravelButton() {
+  const on = travelOpen.value, title = t("travel.title");
+  return (
+    <button type="button" class={"btn icon travel-clock" + (on ? " on" : "")} data-tip={title} aria-label={title} aria-pressed={on}
+      onClick={() => {
+        if (!on) {
+          // the times are drawn on the map, which the diagram stands in for
+          diagramShown.value = false;
+          pickTool("select");
+        }
+        travelOpen.value = !on;
+      }}><Icon.travel /></button>
   );
 }
 
@@ -57,15 +76,12 @@ function DeactivateButton() {
 
 export function AchievementsButton() {
   const m = moneyState.value;
-  const sandbox = !m || m.mode === "sandbox";
   const on = selection.value?.kind === "achievements";
-  // T-2161: the network diagram's button at the row's left, in every mode (Anita, 2026-11-03)
-  if (sandbox && accountState.value !== "on") return <div class="ach-head"><LeftButtons /></div>;
   return (
     <div class="ach-head">
       <LeftButtons />
       <LeaderboardButton />
-      {!sandbox && <button class={"btn text ach-open" + (on ? " on" : "")} data-tip={t("achievements.title")} aria-label={t("achievements.title")} aria-pressed={on}
+      {m && <button class={"btn text ach-open" + (on ? " on" : "")} data-tip={t("achievements.title")} aria-label={t("achievements.title")} aria-pressed={on}
         onClick={() => (on ? (selection.value = null) : openAchievements())}>
         <Icon.medal /><span class="num">{earned.value}/{STEPS.value}</span>
       </button>}
@@ -91,22 +107,61 @@ export function Medal({ metal, of }: { metal: Metal; of: RibbonOf }) {
   );
 }
 
-interface Toast { id: number; title: string; line?: ComponentChildren; medal?: { metal: Metal; of: RibbonOf }; hint?: boolean }
+interface Toast {
+  id: number;
+  kind: "step" | "goal" | "hint";
+  title: string;
+  line?: ComponentChildren;
+  medal?: { metal: Metal; of: RibbonOf };
+  open?: () => void;
+  rings?: boolean;
+}
 const HOLD_MS = 10000, FADE_MS = 1200, GAP_MS = 1000, MAX_SHOWN = 3;
 const PHONE = matchMedia("(max-width: 600px) and (min-height: 560px)");
 
 const waiting = signal<Toast[]>([]);
 let nextId = 1, lastIn = -Infinity;
 
+function queueAwards(batch: Toast[]) {
+  if (!batch.length) return;
+  batch[0].rings = true;
+  waiting.value = [...waiting.peek(), ...batch];
+}
+
+function openCities(city?: string) {
+  tab.value = "cities";
+  if (!city) showCountries.value = false;
+  selection.value = city ? { kind: "city", city } : null;
+}
+
+setGoalShower(goals => queueAwards(goals.map(([city, share]) => ({
+  id: nextId++, kind: "goal", open: () => openCities(city),
+  title: tPlace(city, cityById(city).name),
+  line: t("achievements.goalToast", { share: tNumber(share) }),
+}))));
+
+function takeToast(q: Toast[]): Toast {
+  const awards = q.filter(s => s.kind !== "hint");
+  if (awards.length > MAX_SHOWN) {
+    waiting.value = q.filter(s => s.kind === "hint");
+    const steps = awards.some(s => s.kind === "step"), goals = awards.some(s => s.kind === "goal");
+    const key = !steps ? "achievements.moreGoals" : goals ? "achievements.moreBoth" : "achievements.more";
+    return { id: nextId++, kind: steps ? "step" : "goal", title: t(key, { count: awards.length }),
+      open: steps ? openAchievements : openCities, rings: awards.some(s => s.rings) };
+  }
+  waiting.value = q.slice(1);
+  return q[0];
+}
+
 /** The toasts for steps just earned: the highest tier of each tiered achievement, and each first. */
 function toastsFor(keys: string[], got: Record<string, Achieved>): Toast[] {
   const out: Toast[] = [];
   for (const a of TIERED) {
     const top = a.tiers.filter((x) => keys.includes(`${a.id}:${x}`)).at(-1);
-    if (top !== undefined) out.push({ id: nextId++, title: a.name, line: tierText(a.id as TieredId, top, got[`${a.id}:${top}`], true),
+    if (top !== undefined) out.push({ id: nextId++, kind: "step", open: openAchievements, title: a.name, line: tierText(a.id as TieredId, top, got[`${a.id}:${top}`], true),
       medal: { metal: METALS[a.tiers.indexOf(top)], of: a.id } });
   }
-  for (const f of FIRSTS) if (keys.includes(f.id)) out.push({ id: nextId++, title: f.name, line: f.text(got[f.id]), medal: { metal: "gold", of: "first" } });
+  for (const f of FIRSTS) if (keys.includes(f.id)) out.push({ id: nextId++, kind: "step", open: openAchievements, title: f.name, line: f.text(got[f.id]), medal: { metal: "gold", of: "first" } });
   return out;
 }
 
@@ -116,21 +171,11 @@ setHintShower((h) => {
   const name = h === "height" ? "deleteHint.heightSelect" : "deleteHint.select";
   // the height hint names the box drag, so it has no tool key
   const line = touchInput.peek() ? t(`${name}Touch`) : h === "height" ? t(name) : tRich(name, { key: <span class="key">{select}</span> });
-  waiting.value = [...waiting.peek(), { id: nextId++, title: t("deleteHint.title"), line, hint: true }];
+  waiting.value = [...waiting.peek(), { id: nextId++, title: t("deleteHint.title"), line, kind: "hint" }];
 });
 
-// what the game had when its first money state came, so only steps earned since then toast
-let known: Set<string> | null = null, knownGame = -1;
-effect(() => {
-  const g = gameStamp.value, m = moneyState.value;
-  if (g !== knownGame) { knownGame = g; known = null; waiting.value = []; }
-  const a = m?.achievements;
-  if (!m || !a) { known = null; return; }
-  if (!known) { known = new Set(Object.keys(a)); return; }
-  const fresh = Object.keys(a).filter((k) => !known!.has(k));
-  for (const k of fresh) known.add(k);
-  if (fresh.length && m.mode !== "sandbox") waiting.value = [...waiting.peek(), ...toastsFor(fresh, a)];
-});
+effect(() => { void gameStamp.value; waiting.value = []; });
+setStepShower((keys, got) => queueAwards(toastsFor(keys, got)));
 
 interface Shown extends Toast { held: number; out: boolean }
 
@@ -139,6 +184,15 @@ export function AchievementToasts() {
   const [over, setOver] = useState<number | null>(null);
   const blocked = choosing.value || savesOpen.value || !!ask.value || boardsOpen.value || accountOpen.value;
   const queue = waiting.value;
+  const newest = shown.at(-1), seen = useRef(0);
+  useEffect(() => {
+    // Dismissing the newest notice can expose one we've already heard.
+    if (!newest || newest.id <= seen.current || blocked || document.hidden) return;
+    seen.current = newest.id;
+    if (newest.rings && shown.every(s => s === newest || s.kind === "hint")) {
+      playBuild(newest.kind === "goal" ? "goal" : "achievement");
+    }
+  }, [newest?.id, blocked]);
   useEffect(() => {
     if (!shown.length && !queue.length) return;
     let last = performance.now();
@@ -153,14 +207,7 @@ export function AchievementToasts() {
         const room = (PHONE.matches ? 1 : MAX_SHOWN) - out.filter((s) => !s.out).length;
         const q = waiting.peek();
         if (room > 0 && q.length && now - lastIn >= GAP_MS) {
-          let toast: Toast;
-          if (q.length > MAX_SHOWN) {
-            toast = { id: nextId++, title: t("achievements.more", { count: q.length }) };
-            waiting.value = [];
-          } else {
-            toast = q[0];
-            waiting.value = q.slice(1);
-          }
+          const toast = takeToast(q);
           lastIn = now;
           out = [...out, { ...toast, held: 0, out: false }];
         }
@@ -176,8 +223,8 @@ export function AchievementToasts() {
     <div class="ach-toasts">
       {shown.map((s) => (
         <button key={s.id} class={"ach-toast" + (s.out ? " out" : "")} onPointerEnter={() => setOver(s.id)} onPointerLeave={() => setOver(null)}
-          onClick={() => { if (!s.hint) openAchievements(); setShown((l) => l.filter((x) => x.id !== s.id)); setOver(null); }}>
-          {s.medal ? <Medal metal={s.medal.metal} of={s.medal.of} /> : <span class="ach-mark">{s.hint ? <Icon.help /> : <Icon.medal />}</span>}
+          onClick={() => { s.open?.(); setShown((l) => l.filter((x) => x.id !== s.id)); setOver(null); }}>
+          {s.medal ? <Medal metal={s.medal.metal} of={s.medal.of} /> : <span class="ach-mark">{s.kind === "hint" ? <Icon.help /> : s.kind === "goal" ? <Icon.star /> : <Icon.medal />}</span>}
           <span class="ach-words">
             <b>{s.title}</b>
             {s.line && <span class="muted">{s.line}</span>}

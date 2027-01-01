@@ -1,5 +1,5 @@
 use super::*;
-use crate::track::wasm::test_util::three_row_line;
+use crate::track::wasm::test_util::{live, three_row_line};
 
 #[test]
 fn copy_defaults_are_one_answered_edit() {
@@ -18,7 +18,7 @@ fn copy_defaults_are_one_answered_edit() {
     let ends = [a.nodes_info()[0] as u32, last];
     let stops = ends.map(|n| tool_station(&mut a, n, 200, "S"));
     let source = a.new_line_id();
-    assert_eq!(a.set_line_with_trains(source, &stops, 0, 0, 0, 30.0, 180.0, 0, 0, "Line 1".into()), 0);
+    assert_eq!(a.set_line_with_trains(source, &stops, 0, 0, 0, 0, 0, "Line 1".into()), 0);
     assert_eq!(a.set_line_periods(source, 5), 0);
     assert_eq!(a.line_ground(source), a.blueprint_ground());
     assert_eq!(a.construct_all(), 0);
@@ -42,6 +42,60 @@ fn copy_defaults_are_one_answered_edit() {
     assert_eq!(a.redo(), 0);
     assert_eq!(a.line_row_headways(copy), h);
     assert_eq!(a.line_badges(&[source]), ["Line 2", "2"]);
+    // T-7839: deleting a line dissolves an unnamed, unbulleted, top-level group left with one line.
+    let g = a.line_group(source);
+    assert_eq!(a.remove_line(copy), 0);
+    assert_eq!(a.line_group(source), 0);
+    assert_eq!(a.undo(), 0);
+    assert_eq!(a.line_group(source), g);
+    assert_eq!(a.line_group(copy), g);
+    assert_eq!(a.set_line_group_name(g, "Main".into()), 0);
+    assert_eq!(a.remove_line(copy), 0);
+    assert_eq!(a.line_group(source), g);
+    assert_eq!(a.undo(), 0);
+    assert_eq!(a.undo(), 0);
+    assert_eq!(a.set_line_group_look(g, String::new(), 0x112233), 0);
+    assert_eq!(a.remove_line(copy), 0);
+    assert_eq!(a.line_group(source), g);
+    assert_eq!(a.undo(), 0);
+    assert_eq!(a.undo(), 0);
+    let outer = a.new_line_group();
+    assert_eq!(a.set_group_members(&[], &[g], outer, 0), 0);
+    assert_eq!(a.remove_line(copy), 0);
+    assert_eq!(a.line_group(source), g);
+    assert_eq!(a.line_group_outer(source), [outer]);
+    assert_eq!(a.undo(), 0);
+    assert_eq!(a.undo(), 0);
+    let copy2 = a.new_line_id();
+    assert_eq!(a.copy_line(source, copy2, "Line 3".into(), None, None, None), 0);
+    assert_eq!(a.remove_line(copy2), 0);
+    assert_eq!(a.line_group(source), g);
+    assert_eq!(a.line_group(copy), g);
+    // Outermost unnamed group G holds source directly and nested H holding copy alone:
+    // deleting copy ends H and dissolves G; one undo restores G, H, and copy.
+    let sub = a.new_line_group();
+    assert_eq!(a.set_group_members(&[copy], &[], sub, g), 0);
+    assert_eq!(a.remove_line(copy), 0);
+    assert_eq!(a.line_group(source), 0);
+    assert_eq!(a.undo(), 0);
+    assert_eq!(a.line_group(source), g);
+    assert_eq!(a.line_group(copy), sub);
+    assert_eq!(a.line_group_outer(copy), [g]);
+
+    // T-8203: a tram line without a tram stop, copied and pasted, is one still
+    let (mut a, st) = super::tram_tests::tram_between_rail();
+    let source = a.new_line_id();
+    assert_eq!(a.set_line_with_trains(source, &st, 2, 1, 0, 0, 0, "Tram".into()), 0, "{}", a.issues());
+    assert_eq!(a.take_stop(source, st[1]), 0, "{}", a.issues());
+    let copy = a.new_line_id();
+    assert_eq!(a.copy_line(source, copy, "Copy".into(), None, None, None), 0, "{}", a.issues());
+    let clip = a.clip(&live(&a), &st);
+    let mut b = api();
+    b.set_cash(1e6);
+    assert_eq!(b.paste(&clip, crate::track::save::LEVEL), 0, "{}", b.issues());
+    for (x, l) in [(&a, source), (&a, copy), (&b, 0), (&b, 1)] {
+        assert!(x.line_tram(l) && x.line_stops(l).len() == 2 && !x.w.net.line_path(l).is_empty(), "{}", x.w.net.line_name[l as usize]);
+    }
 }
 
 #[test]
@@ -65,17 +119,17 @@ fn an_express_added_over_constructed_track_runs() {
     }
     let st: Vec<u32> = nodes.iter().enumerate().map(|(i, &n)| tool_station(&mut a, n, 400, &format!("S{i}"))).collect();
     let all = a.new_line_id();
-    assert_eq!(a.set_line_with_trains(all, &st, 4, 3, 1, 30.0, 180.0, 0, 0, "All".into()), 0, "{}", a.issues());
-    assert_eq!(a.set_line_fast(all, true), 0, "{}", a.issues());
+    assert_eq!(a.set_line_with_trains(all, &st, 4, 3, 1, 0, 0, "All".into()), 0, "{}", a.issues());
+    assert_eq!(a.set_line_type(all, TrainType::HighSpeed as u8), 0, "{}", a.issues());
     assert_eq!(a.set_line_cars(all, 10), 0, "{}", a.issues());
     assert_eq!(a.set_auto_headway(all, 900, 1200, 3600), 0, "{}", a.issues());
     assert_eq!(a.construct_all(), 0, "{}", a.issues());
     assert!(a.w.svc.lines[all as usize].running);
     let ex = a.new_line_id();
     // as the app adds a line: no trains, then straight to headways (the edit API's setHeadway)
-    assert_eq!(a.set_line_with_trains(ex, &[st[0], st[2], st[4]], 0, 0, 0, 30.0, 180.0, 0, 0, "Ex".into()), 0, "{}", a.issues());
+    assert_eq!(a.set_line_with_trains(ex, &[st[0], st[2], st[4]], 0, 0, 0, 0, 0, "Ex".into()), 0, "{}", a.issues());
     assert!(a.w.svc.lines[ex as usize].running, "over constructed track the line runs at once");
-    assert_eq!(a.set_line_fast(ex, true), 0, "{}", a.issues());
+    assert_eq!(a.set_line_type(ex, TrainType::HighSpeed as u8), 0, "{}", a.issues());
     assert_eq!(a.set_line_cars(ex, 10), 0, "{}", a.issues());
     // (it turns where the all-stops line does, so takes its time, T-1965: a medium headway well
     // clear of a whole number of trains)
@@ -106,7 +160,7 @@ fn insert_stop_infill_ends_and_reduce_to_empty() {
     let station = |a: &TrackApi, x: f64| (0..a.w.net.node_count() as u32).find(|&n| a.w.net.platform_len(n) > 0 && a.w.net.node_x[n as usize] == x).unwrap();
     let (left, first, second, right) = (station(&a, 1000.0), station(&a, 2000.0), station(&a, 4000.0), station(&a, 5000.0));
     let id = a.new_line_id();
-    assert_eq!(a.set_line_with_trains(id, &[first, right], 0, 0, 0, 30.0, 180.0, 0, 0, "Test".into()), 0);
+    assert_eq!(a.set_line_with_trains(id, &[first, right], 0, 0, 0, 0, 0, "Test".into()), 0);
     assert_eq!(a.add_stop(id, second), 0, "{}", a.issues());
     assert_eq!(a.line_stops(id), [first, second, right]);
     assert_eq!(a.undo(), 0);
@@ -168,9 +222,9 @@ fn render_segment_speeds_and_whole_line_fleet_charge() {
     let s0 = tool_station(&mut a, n0, 200, "West");
     let s1 = tool_station(&mut a, n1, 200, "East");
     let id = a.new_line_id();
-    assert_ne!(a.set_line_with_trains(id, &[n0, n1], 2, 2, 1, 30.0, 180.0, 0, 0xd7263d, "Line".into()), 0);
+    assert_ne!(a.set_line_with_trains(id, &[n0, n1], 2, 2, 1, 0, 0xd7263d, "Line".into()), 0);
     assert!(matches!(a.issues.as_slice(), [Issue::StopNotStation { line, node }] if *line == id && *node == n0), "{:?}", a.issues);
-    assert_eq!(a.set_line_with_trains(id, &[s0, s1], 2, 2, 1, 30.0, 180.0, 0, 0xd7263d, "Line".into()), 0);
+    assert_eq!(a.set_line_with_trains(id, &[s0, s1], 2, 2, 1, 0, 0xd7263d, "Line".into()), 0);
     assert_eq!(slots_to_rows(a.w.svc.lines[id as usize].trains), [2, 2, 1]);
     let before = a.save();
     let (cash_before, undo_before) = (a.cash(), a.can_undo());
@@ -203,7 +257,7 @@ fn mixed_hours_none_low_reads_zero_trains_and_tph() {
     let s0 = tool_station(&mut a, n0, 200, "West");
     let s1 = tool_station(&mut a, n1, 200, "East");
     let id = a.new_line_id();
-    assert_eq!(a.set_line_with_trains(id, &[s0, s1], 4, 4, 0, 30.0, 180.0, 0, 0xd7263d, "Line".into()), 0);
+    assert_eq!(a.set_line_with_trains(id, &[s0, s1], 4, 4, 0, 0, 0xd7263d, "Line".into()), 0);
     assert_eq!(a.construct_all(), 0);
     assert_eq!(a.set_auto_headway(id, 360, 360, 0), 0);
     // High 5-20, Medium 20-24, Low 0-5 -> night slot (0-6) mixes 1h High + 5h Low
@@ -214,7 +268,7 @@ fn mixed_hours_none_low_reads_zero_trains_and_tph() {
     assert!(info[13] > 0.0 && info[5] > 0.0, "high weekday still runs");
     // Custom weekend with 0 trains in low
     let hi = info[13] as u32;
-    assert_eq!(a.set_line_weekend_headways(id, hi.saturating_sub(1).max(1), hi.saturating_sub(1).max(1), 0, 360, 360, 0), 0);
+    assert_eq!(a.set_line_row_weekend(id, vec![hi.saturating_sub(1).max(1), hi.saturating_sub(1).max(1), 0], vec![360, 360, 0]), 0);
     let wk = a.line_weekend(id);
     assert_eq!(wk[4], 0.0, "weekend low trains must be 0");
     let rest = a.line_tph_rest(id);
@@ -239,11 +293,11 @@ fn t6267_row_setters_match_three_level_on_three_rows() {
     };
     let (ra, rb) = (a.set_line_row_trains(id, vec![5, 3, 2]), b.set_train_counts(id, 5, 3, 2));
     same(&mut a, &mut b, ra, rb, "trains");
-    let (ra, rb) = (a.set_line_row_weekend(id, vec![3, 2, 1], vec![]), b.set_line_weekend_counts(id, 3, 2, 1));
+    let [ra, rb] = [&mut a, &mut b].map(|api| api.set_line_row_weekend(id, vec![3, 2, 1], vec![]));
     same(&mut a, &mut b, ra, rb, "weekend counts");
     let (ra, rb) = (a.set_line_row_headways(id, vec![600, 900, 1800]), b.set_auto_headway(id, 600, 900, 1800));
     same(&mut a, &mut b, ra, rb, "headways");
-    let (ra, rb) = (a.set_line_row_weekend(id, vec![2, 2, 1], vec![900, 0, 3600]), b.set_line_weekend_headways(id, 2, 2, 1, 900, 0, 3600));
+    let [ra, rb] = [&mut a, &mut b].map(|api| api.set_line_row_weekend(id, vec![2, 2, 1], vec![900, 0, 3600]));
     same(&mut a, &mut b, ra, rb, "weekend headways");
     let (ra, rb) = (a.set_line_row_trains(id, vec![6, 3, 1]), b.set_train_counts(id, 6, 3, 1));
     same(&mut a, &mut b, ra, rb, "trains on a headway line");

@@ -11,7 +11,7 @@
 // - A ridership circle away from any station: the same count, for the circle's complex.
 
 import { t, tNumber } from "../i18n";
-import { capacity, crowdAt, QUEUE_STRIDE, standLoad, tripLoad } from "../game/boarding";
+import { vehicleRoom, crowdAt, QUEUE_STRIDE, standLoad, tripLoad } from "../game/boarding";
 import { clock } from "../game/clock";
 import { run0Stretch, runStops } from "../game/lineRuns";
 import { complexes } from "../game/complexView";
@@ -19,7 +19,7 @@ import { membersOf } from "../game/complexes";
 import { demandView } from "../game/demand";
 import { exact, forecast } from "../game/format";
 import type { LineInput, WorldView } from "../game/types";
-import { nameBeforeNoun, stationVehicle, vehicleCars, vehicleOf } from "../game/vehicle";
+import { nameBeforeNoun, stationVehicle, vehicleOf } from "../game/vehicle";
 import { hasUpgrade, UPGRADE, UPGRADE_TEXT } from "../game/upgrades";
 import { display, purposeFilter, shownDayPhrase } from "../game/ui";
 import { tripAt } from "./networkEval";
@@ -27,7 +27,7 @@ import type { Overlay } from "./overlay";
 import { circleColour, circleColours, circleList, stationCircles, type Circle } from "./stationCircles";
 import { factRow, lineBullet, lineBullets } from "./trackTagRows";
 import { shapeOf } from "../game/lineShapeState";
-import { linesAtMap, world } from "../game/world";
+import { linesAtMap, linesById, world } from "../game/world";
 import { linesCalculating, pendingLabel } from "../game/lineFigures";
 import { headingOnScreen } from "./stopHeading";
 import { profileRun } from "./profiles";
@@ -79,7 +79,7 @@ function circleOf(ov: Overlay, w: WorldView, id: string): Circle | null {
 
 /** The tag for a train (`pick`'s train hit). */
 export function trainTip(ov: Overlay, w: WorldView, line: string, profile: number, dep: number): string[] | null {
-  const l = w.save.lines.find((x) => x.id === line);
+  const l = linesById(w).get(line);
   const net = ov.renderer.net;
   if (!l || !net) return null;
   const st = w.lineStats[l.id];
@@ -89,17 +89,18 @@ export function trainTip(ov: Overlay, w: WorldView, line: string, profile: numbe
   const i = r.tripIndex(profile, dep - r.tripsEpoch);
   // a train standing at a terminal for its next departure is drawn past its trip (T-206), and one
   // the guard holds behind its timetable (T-1965)
-  const at = tripAt(net, profile, dep + r.tripLag(i), clock.now(), i >= 0 && r.board && r.tripEnds ? r.tripEnds[i] + r.tripsEpoch : -Infinity);
+  const time = clock.pictureTime(ov);
+  const at = tripAt(net, profile, dep, time, i >= 0 && r.board && r.tripEnds ? r.tripEnds[i] + r.tripsEpoch : -Infinity, undefined, undefined, 0, r.tripLag(i));
   if (!at || !st) return [name];
   const run = profileRun(profile);
   const stopS = st.stopS[run] ?? [];
   const n = stopS.length;
   let seg = 0;
-  while (seg + 1 < n - 1 && stopS[seg + 1] <= at.s + 1) seg++;
-  const atEnd = at.s >= (stopS[n - 1] ?? Infinity) - 1;
-  const load = r.board && i >= 0 ? tripLoad(r.board, i, run0Stretch(l.stops, st.backRun, run, seg)) : null;
-  const own = load !== null && atEnd ? standLoad(r.tripStands, i, clock.now() - r.tripsEpoch) : load;
-  const { crush } = capacity(vehicleCars(st));
+  while (seg + 1 < n - 1 && stopS[seg + 1] <= at.gone + 1) seg++;
+  const atEnd = at.gone >=(stopS[n - 1] ?? Infinity) - 1;
+  const load = r.drawn && i >= 0 ? tripLoad(r.drawn, i, run0Stretch(l.stops, st.backRun, run, seg)) : null;
+  const own = load !== null && atEnd ? standLoad(r.tripStands, i, time - r.tripsEpoch) : load;
+  const { crush } = vehicleRoom(st);
   // full: drawn with a red edge (T-207)
   // T-324: a new or changed line's first figures, from an estimate the solve is still refining
   const est = !!demandView.peek()?.lines.get(l.id)?.estimate;
@@ -143,7 +144,7 @@ function crowdLines(ov: Overlay, w: WorldView, id: string, i: number): TipLine[]
     if (b.queues[base] !== node) continue;
     const { waiting } = crowdAt(b, q, now);
     if (waiting < 1) continue;
-    const l = w.save.lines.find((x) => x.id === String(b.queues[base + 1]));
+    const l = linesById(w).get(String(b.queues[base + 1]));
     if (!l) continue;
     const stops = runStops(l.stops, w.lineStats[l.id]?.backRun, b.queues[base + 2]);
     const to = names.get(stops[stops.length - 1]) ?? "";

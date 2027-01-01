@@ -6,7 +6,7 @@ import { useEffect, useLayoutEffect, useMemo, useRef, useState } from "preact/ho
 import { boardSetting, renameOn, setDisplayName } from "../game/account";
 import { flagCountry, flagGroups, flagName, flagUrl, flagsOn, homeCountry, isFlag, setFlag } from "../game/flags";
 import { normalise } from "../game/search";
-import { t } from "../i18n";
+import { language, t } from "../i18n";
 import { Icon } from "./widgets";
 import "./flag.css";
 import { composing } from "../game/keys";
@@ -85,13 +85,12 @@ type Item = { code: string; gap?: boolean };
 function FlagPicker({ anchor, current, onPick, onClose }: { anchor: { current: HTMLElement | null }; current: string; onPick: (code: string) => void; onClose: () => void }) {
   const [text, setText] = useState("");
   const [cursor, setCursor] = useState(0);
-  const [home, setHome] = useState("");
+  const [home] = useState(homeCountry);
   const [at, setAt] = useState<{ left: number; top?: number; bottom?: number; height: number } | null>(null);
   const box = useRef<HTMLDivElement>(null);
   const list = useRef<HTMLUListElement>(null);
   const input = useRef<HTMLInputElement>(null);
 
-  useEffect(() => { void homeCountry().then(setHome); }, []);
   useLayoutEffect(() => {
     const place = () => {
       const a = anchor.current;
@@ -134,7 +133,7 @@ function FlagPicker({ anchor, current, onPick, onClose }: { anchor: { current: H
     }
     const top = [...(current ? [""] : []), ...(home ? [home] : [])];
     return [top, ...groups].filter((f) => f.length).flatMap((f, i) => f.map((code, j) => ({ code, gap: i > 0 && j === 0 })));
-  }, [text, home, current]);
+  }, [text, home, current, language.value]);
 
   const move = (to: number) => {
     setCursor(to);

@@ -17,7 +17,7 @@ export function LanguageSelect({ class: cls = "" }: { class?: string }) {
       <label class={"purpose-filter" + (mouse ? " mouse" : "")}>
         <select aria-label={t("settingsTab.language")} value={language.value}
           onPointerDown={() => setMouse(true)} onKeyDown={() => setMouse(false)} onBlur={() => setMouse(false)}
-          onChange={(e) => { const v = (e.currentTarget as HTMLSelectElement).value; if (isLang(v)) chooseLanguage(v).catch(noteStaleBuild); }}>
+          onChange={(e) => { const v = (e.currentTarget as HTMLSelectElement).value; if (isLang(v) && v !== language.peek()) chooseLanguage(v).catch(noteStaleBuild); }}>
           {pickable.map((l) => <option key={l} value={l} lang={l}>{LANG_NAMES[l]}</option>)}
         </select>
       </label>

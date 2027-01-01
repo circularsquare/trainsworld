@@ -9,16 +9,16 @@ import { isMemoryFailure, loadFailKey } from "../game/loadText";
 import { allocFailed } from "./deviceMemory";
 import { letGoSlot, saves } from "./slots";
 import { TRAITS } from "./editTraits";
-import { PROFILE_VARS, SLOTS } from "../map/profiles";
-import { demandState } from "./clockDemand";
+import { LATE_MAX_S, PROFILE_VARS, SLOTS } from "../map/profiles";
+import { demandState, scheduleBoarding } from "./clockDemand";
 import { dropFollowUp, followUp, settleOwedNow } from "./clockFollowUp";
 import { blocksIn, forgetTrackGround, groundState, masksIn, openNetwork, roadFeed, streetsIn } from "./clockGround";
 import { restart } from "./clockMain";
 import { renumberLineRecords } from "./clockEdits";
 import { bindCashSync, cs, gameNow, mode, send, setMode, wasmMB } from "./clockState";
 import { forgetEnds } from "./clockRunEnds";
-import type { EditOp } from "./protocol";
-import { LINE_INFO_STRIDE } from "./infoRows";
+import type { EditOp, FromClock } from "./protocol";
+import { LINE_COL, LINE_INFO_STRIDE } from "./infoRows";
 
 // ---------------------------------------------------------------- Rust panics (T-1007)
 //
@@ -42,7 +42,7 @@ const MAX_PANICS = 8;
 
 type Counts = { cash: number; fleets: Uint32Array };
 /** the network as of the last whole copy (`journal` holds the edits after it), and cash and fleet as of the last edit */
-type Kept = Counts & { net: Uint8Array; lineIds: Map<string, string> | null };
+type Kept = Counts & { net: Uint8Array } & ReturnType<typeof savedLines>;
 export let kept: Kept | null = null;
 bindCashSync((cash) => { if (kept) kept.cash = cash; });
 function countsNow(a: TrackApi): Counts {
@@ -50,15 +50,19 @@ function countsNow(a: TrackApi): Counts {
 }
 /** T-4713: the id each live line has after a load: a save numbers lines densely (sim save.rs), so a line deleted
  * earlier moves every later line down by one. null when the model cannot answer, so ids stay as they are. */
-export function loadedLineIds(a: TrackApi): Map<string, string> | null {
+export function savedLines(a: TrackApi) {
   try {
-    const info = a.lines_info(), ids = new Map<string, string>();
-    for (let i = 0; i < info.length; i += LINE_INFO_STRIDE) ids.set(String(info[i]), String(ids.size));
-    return ids;
-  } catch { return null; }
+    const info = a.lines_info(), lineIds = new Map<string, string>(), running: number[] = [];
+    for (let i = 0; i < info.length; i += LINE_INFO_STRIDE) {
+      // Like load_changes, count built service even in an inactive city.
+      if (info[i + LINE_COL.built] === 1) running.push(lineIds.size);
+      lineIds.set(String(info[i + LINE_COL.id]), String(lineIds.size));
+    }
+    return { lineIds, running };
+  } catch { return { lineIds: null, running: undefined }; }
 }
 function modelNow(a: TrackApi): Kept {
-  return { net: a.save(), lineIds: loadedLineIds(a), ...countsNow(a) };
+  return { net: a.save(), ...savedLines(a), ...countsNow(a) };
 }
 
 // ---------------------------------------------------------------- the crash copy (T-4457)
@@ -69,11 +73,6 @@ function modelNow(a: TrackApi): Kept {
 // or once the journal is long. A recovery opens the last copy and makes the journalled edits again, in order. Every
 // other edit takes a whole copy where it always did, so the journal never holds an edit after one it cannot replay.
 
-/** edits that change only the network, with no money or worker state of their own: made again by `apply` alone (a
- * stop edit with `autoFast` swaps a line's type and settles owed services, so it is not one) */
-function replayable(op: EditOp): boolean {
-  return !!TRAITS[op.op].replayable && !("autoFast" in op && op.autoFast);
-}
 interface Journalled { op: EditOp; at: number }
 let journal: Journalled[] = [];
 /** edits applied so far (`noteApplied`), and how many the last whole copy holds: an edit whose follow-up ends after a
@@ -107,15 +106,13 @@ export const panicState = {
   /** `?debug=1` probes (dev server only): the next edit panics after it is applied */
   panicAfterEdit: false,
   panicOnPreview: false,
-  /** T-3773 probes (dev server only): the next game opened panics after its decode (`?debug=1&loadPanic=1`) */
-  panicOnLoad: false,
 };
 
 /** Take the crash copy. With `edit` (the edit's follow-up ended): a network-only edit is written down and only the cash and
  * fleet are read; any other edit, and a call with none, takes the whole copy. */
 export function keep(edit?: { op: EditOp; n: number; at: number }) {
   try {
-    if (edit && kept && copyKeepsIds && !unjournalled && replayable(edit.op) && cs.api!.save_keeps_ids()) {
+    if (edit && kept && copyKeepsIds && !unjournalled && TRAITS[edit.op.op].replayable && cs.api!.save_keeps_ids()) {
       if (edit.n > copyHolds && edit.n > lastJournalled) {
         journal.push({ op: edit.op, at: edit.at });
         lastJournalled = edit.n;
@@ -206,6 +203,7 @@ export function newModel(): TrackApi {
   cs.api = a;
   // T-3542: trips name profiles by map/profiles.ts's stride, the sim's `params::SLOTS`
   if (a.profile_slots() !== SLOTS) console.error("clock: map/profiles.ts SLOTS disagrees with sim/src/track/params.rs SLOTS", a.profile_slots()); // i18n-ignore
+  if (a.late_max_s() !== LATE_MAX_S) console.error("clock: map/profiles.ts LATE_MAX_S disagrees with sim/src/track/service.rs LATE_MAX_S", a.late_max_s()); // i18n-ignore
   const fleets = a.fleets().length;
   if (fleets !== FLEET_FIELDS.length) console.error("clock: saveFile.ts FLEET_FIELDS disagrees with money.rs FLEET_ROWS", fleets); // i18n-ignore
   // T-3346 stage 2: and each slot's train-by-train variants, the sim's `timing::PROFILE_VARS`
@@ -362,6 +360,7 @@ async function repair({ old, detail }: { old: TrackApi; detail: string }, notice
       repairs++;
     }
     const lost = await rebuildModel(old, fromKept);
+    scheduleBoarding();
     saves.dirty = !lost;
     send({ kind: "recovered", detail: lost ? `${detail}\n${lost} journalled edits not made again` : detail, notice: lost ? MODEL_RESTORED_LOST : notice }); // i18n-ignore
   } catch (e) {
@@ -387,11 +386,12 @@ export function panicLater(err: unknown, what: string) {
   cs.messages = cs.messages.then(repairPending)
     .catch((error) => send({ kind: "error", message: String(error) }));
 }
-/** T-3788: a load into the running game failed (the slot is untouched): the same ending as an open that failed */
-export function failInPlace(err: unknown, name: string) {
-  const panicked = isPanic(err) ? afterLoadPanic(err) : null;
-  const slot = saves.activeSlot;
+/** A game that did not open: no slot is held and the page goes to the start menu with the reason (T-3773, T-3788).
+ * `slot` is read by the caller, since letting go clears the active one; `panicked` is passed by a caller that has already
+ * dealt with its panic. Returns the panic's message, null for an ordinary error (which the caller may log). */
+export function failOpen(err: unknown, from: Extract<FromClock, { kind: "openFailed" }>["from"], name: string,
+  { slot, otherwise = loadFailKey(String(err)), panicked = isPanic(err) ? afterLoadPanic(err) : null }: { slot?: string; otherwise?: string; panicked?: string | null } = {}): string | null {
   letGoSlot();
-  send({ kind: "openFailed", from: "slot", slot, name, ...openFailReason(err, panicked, loadFailKey(String(err))) });
-  if (panicked === null) console.error("account copy did not load:", err);
+  send({ kind: "openFailed", from, slot, name, ...openFailReason(err, panicked, otherwise) });
+  return panicked;
 }

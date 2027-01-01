@@ -108,7 +108,14 @@ eq(figures.figuresStopped.value, false, "recovery clears stopped");
 
 // 2. loadCannotFinish keeps translated text in loadFailure and English in loadFailureReport, and startCrashCount sends the English lines.
 const sent: CrashReport[] = [];
+sessionStorage.setItem("tw-page-start", "script failed");
+crash.rowForNextPage("load ran short of memory, reopened lighter (step 1, loading)");
 crash.startCrashCount(async (r) => { sent.push(r); });
+eq(sent[0]?.line, "page files: script failed", "page-start.js's note is sent");
+eq(sessionStorage.getItem("tw-page-start"), null, "and cleared");
+eq(sent[1]?.line, "load ran short of memory, reopened lighter (step 1, loading)", "so is the row a reloading page left");
+eq(sessionStorage.getItem("tw-crash-row"), null, "and cleared");
+sent.length = 0;
 
 // Trigger figures stopped again to check crashCount reports figuresWhy verbatim.
 clockSince = 5_000;
@@ -123,6 +130,23 @@ eq(loading.loadFailure.value, translated, "loadFailure keeps shown text");
 eq(loading.loadFailureReport.value, "page died last time, out of memory", "loadFailureReport is English");
 eq(sent.length, 2, "load report sent");
 eq(sent[1].line, "page died last time, out of memory", "crashCount sends English report");
+
+// T-8658: a died game's record gives the row its step and loading or playing, both sent; a lighter reopening is a row.
+sessionStorage.setItem("tw-load-started", JSON.stringify({ kind: "saved slot", step: "demand data", ms: 0, slot: "a", light: 2, playing: true }));
+await loading.lastLoadDied();
+const died = loading.diedLine("reopened lighter");
+eq(died, "page died last time, reopened lighter (step 2, playing)", "the died game's row");
+eq(crash.failureLine(died), died, "the step survives the number strip");
+loading.lighterReopening.value = died;
+eq(sent[2]?.line, died, "and is sent");
+sent.length = 2;
+for (const other of ["step 0.5", "step 1,000", "step 4", "step 12"]) eq(crash.failureLine(other), "step N", `no lighter step: ${other}`);
+sessionStorage.setItem("tw-load-started", JSON.stringify({ kind: "saved slot", step: "demand data", ms: 0 }));
+await loading.lastLoadDied();
+eq(loading.diedLine("out of memory"), "page died last time, out of memory (step ?, loading)", "a record without a step");
+sessionStorage.setItem("tw-load-started", "1");
+await loading.lastLoadDied();
+eq(loading.diedLine("out of memory"), "page died last time, out of memory", "a bare flag");
 
 // 3. T-7628: the graphics line says where and on which step; a page lost and then refused sends one line.
 const lighter = await import("./lighter");
@@ -173,9 +197,41 @@ listeners.webglcontextlost();
 eq(loading.graphicsLossPlace(), "recalculating", "trips calculated again after the first figures");
 listeners.webglcontextrestored();
 calculating = false;
+let big = true;
+loading.onGraphicsLoss(() => "", () => calculating, () => big);
 listeners.webglcontextlost();
+big = false;
 eq(loading.graphicsLossPlace(), "game", "nothing calculating");
+eq(crash.graphicsLine("lost", loading.graphicsLossPlace(), loading.graphicsLossBig()), "graphics context lost (game, step 0, big)", "the draw at loss, before the notice");
 listeners.webglcontextrestored();
+loading.loadGraphicsGone("no context");
+eq(crash.graphicsLine("refused", loading.graphicsLossPlace(), loading.graphicsLossBig()), "graphics context refused (start, step 0)", "a refused start has no draw");
+
+// 5. T-8062: only the game's own scripts' errors stop a start, and a crash line keeps what Safari was evaluating.
+const page = "https://example.invalid/trainworld/?track=1";
+for (const [file, own] of [
+  ["https://example.invalid/trainworld/assets/index-a1.js", true],
+  ["", false],
+  ["user-script:3", false],
+  ["safari-web-extension://abc/content.js", false],
+  ["https://accounts.google.com/gsi/client", false],
+  ["https://example.invalid/cdn-cgi/inject.js", false],
+  ["https://example.invalid/trainworld/", false],
+] as const) eq(loading.ownError({ filename: file }, page), own, `own file: ${file}`);
+// Safari's stacks, on events that name no file
+for (const [stack, own] of [
+  ["start@https://example.invalid/trainworld/assets/x.js:1:2", true],
+  ["@https://example.invalid/trainworld/assets/x.js:1:2", true],
+  ["@user-script:3:5\nglobal code@user-script:9:1", false],
+  ["@https://example.invalid/trainworld/?track=1:3:5", false],
+  ["f@https://other.invalid/trainworld/assets/x.js:1:2", false],
+] as const) eq(loading.ownError({ filename: "", error: { stack } }, page), own, `own stack: ${stack}`);
+eq(loading.ownError({}, page), false, "an event with no file name");
+eq(loading.ownError({ filename: undefined, error: null }, page), false, "nor an error");
+const safari = (what: string) => `undefined is not an object (evaluating ${what})`;
+eq(crash.failureLine(safari("'a.b[i].$c_d'")), safari("'a.b[i].$c_d'"), "a chain of names stays");
+for (const what of [`'names["Home"].x'`, "'f(x).y'", "'a + b'"]) eq(crash.failureLine(safari(what)), safari("<text>"), `not a chain: ${what}`);
+eq(crash.failureLine("no line 'Red.Line'"), "no line <text>", "other quoted text goes");
 
 globalThis.setInterval = origSetInterval;
 globalThis.performance = origPerf;

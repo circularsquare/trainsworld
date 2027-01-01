@@ -5,19 +5,9 @@ impl DemandApi {
     // --- Demand views (T-078 for T-084; notes/T-078.md). A worker holds only its own periods,
     // so each answers for the periods it has solved and the main thread adds them up.
 
-    /// Periods this worker has a result for, as a bit mask (bit q = period q).
-    pub fn solved_mask(&self) -> u32 {
-        (0..PERIODS).filter(|&q| self.period(q).is_some()).fold(0, |m, q| m | 1 << q)
-    }
-
     /// Selected commute trip legs: outward then return, each mode-major, five periods.
-    /// Same endpoint allocation as cell_modes; this is a period-specific mode query.
-    pub fn purpose_timing(&self, end: u32, cells: &[u32]) -> Vec<f32> {
-        self.purpose_timing_day(end, cells, WEEKDAY as u32)
-    }
-
-    /// `purpose_timing` on a kind of day (T-260): each period's legs scaled by the commute's load
-    /// factor and split into to work and home by that day's shares.
+    /// Same endpoint allocation as cell_modes_day; this is a period-specific mode query.
+    /// Each period's legs use the commute load factor and the day's outward and return shares.
     pub fn purpose_timing_day(&self, end: u32, cells: &[u32], day: u32) -> Vec<f32> {
         self.purpose_timing_in(self.selection_view(None), end, cells, day, u32::MAX)
     }
@@ -59,7 +49,7 @@ impl DemandApi {
                 if c >= n { continue; }
                 let base = (end.min(1) as usize * 3) * n + c;
                 let rail = 2.0 * modes[base];
-                // cell_modes includes all-day walking/driving baselines: take this period's
+                // cell_modes_day includes all-day walking/driving baselines: take this period's
                 // baseline and subtract its actual rail diversion, rather than scaling daily rail.
                 let z = self.z.cell_zone[c] as usize;
                 let daily_total = if end == 0 { self.city.pop[c] * self.home_k[z] } else { self.city.jobs[c] * self.work_k[z] };
@@ -95,13 +85,8 @@ impl DemandApi {
     /// Rail trips by subzone summed over this worker's solved periods, six blocks of
     /// `n_subzones`: rail by home/work, the walkers rail takes by home/work, then (T-2214) the rail
     /// trips between two land parts by home/work (0 with no parts). Add the blocks of every
-    /// worker and pass the sum to `cell_modes`.
-    pub fn sub_sums(&self) -> Vec<f32> {
-        self.sub_sums_day(WEEKDAY as u32)
-    }
-
-    /// `sub_sums` on a kind of day (T-260, `days.rs`): each period's rail weighed by the commute's
-    /// load factor that day (exactly 1 on a weekday).
+    /// worker and pass the sum to `cell_modes_day`.
+    /// Each period is weighted by the commute load factor for this day.
     pub fn sub_sums_day(&self, day: u32) -> Vec<f32> {
         self.sub_sums_in(self.selection_view(None), day)
     }
@@ -132,12 +117,6 @@ impl DemandApi {
     /// six blocks of one value per cell (pack order), at the home end rail, walk, drive, then at
     /// the work end rail, walk, drive. Empty if `sums` does not fit the current network. A
     /// commuter is one person making a trip to work and one home.
-    pub fn cell_modes(&self, sums: &[f32]) -> Vec<f32> {
-        self.cell_modes_day(sums, WEEKDAY as u32)
-    }
-
-    /// `cell_modes` on a kind of day (T-260), from that day's `sub_sums_day`: everyone's trips
-    /// and the walkers scaled by the day's commute rate.
     pub fn cell_modes_day(&self, sums: &[f32], day: u32) -> Vec<f32> {
         let mut out = self.modes_cells(self.sz.as_ref(), sums, day);
         out.truncate(6 * self.city.len());
@@ -163,7 +142,7 @@ impl DemandApi {
             }
             let Some(st) = self.period(q) else { continue };
             let f = load_factor(day as usize, WORK, q) as f64;
-            let lead = if st.part.0 == 0 { st.p.period_share as f64 } else { 0.0 };
+            let lead = st.p.period_share as f64;
             for x in 0..2 {
                 for k in 0..N_LEN {
                     let i = x * N_LEN + k;
@@ -246,7 +225,14 @@ impl DemandApi {
     }
 
 
-    /// `station_riders` on a kind of day (T-260): each period weighed by the commute's load factor.
+    /// One station's riders over this worker's solved periods, commuters a day, packed (`station`
+    /// is an index into `set_network`'s station list; stations merged for demand answer as one):
+    /// `[n_home, n_work, walked, rode, home cells.., their riders.., work cells.., their riders..,
+    /// work zones of the home riders (one per zone).., home zones of the work riders (one per
+    /// zone)..]`. Home riders live in those cells and use this station at the home end of their
+    /// commute, `walked` of them on foot and `rode` by a ride (T-371, T-374; commutes only, the
+    /// same unit as the riders); work riders work there and use it at the work end. Cell and zone indices are exact in f32
+    /// (under 2^24). Empty if there is no network or no such station.
     pub fn station_riders_day(&self, station: u32, day: u32) -> Vec<f32> {
         let (Some(sz), Some(svc)) = (self.sz.as_ref(), self.svc.as_ref()) else { return vec![] };
         let Some(&a) = svc.st_map.get(station as usize) else { return vec![] };
@@ -344,4 +330,9 @@ impl DemandApi {
         out.extend(from_zone.iter().map(|&v| v / 2.0));
         out
     }
+}
+
+#[cfg(test)]
+impl DemandApi {
+    pub(crate) fn sub_sums(&self) -> Vec<f32> { self.sub_sums_day(WEEKDAY as u32) }
 }

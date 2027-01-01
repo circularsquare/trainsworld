@@ -1,4 +1,3 @@
-import { placesOn } from "../map/linePlace";
 import type { ProfileMeta } from "../map/profiles";
 // Main-thread side of the clock worker (T-025). Never waits on it: requests go out, answers
 // arrive as messages. Each "state" becomes the `world` snapshot (game/world.ts) and the
@@ -18,18 +17,20 @@ import { setLineShapeSink, takeLineShapes } from "../game/lineShapeState";
 import { setNewHeadwaySink, takeNewHeadway } from "../game/newHeadway";
 import { bindNewStations } from "../game/stationBinding";
 import { setHiddenLinesSink, takeHiddenLines } from "../game/lineVisibility";
+import { takeDrawings } from "../game/drawings";
+import { isCurrency, type Currency } from "../game/currency";
 import { takeDiagramCities } from "../game/diagramCities";
 import { setInactive } from "../game/inactiveCities";
 import { hiddenZones, setGameStart } from "../game/realms";
 import { home } from "../game/home";
 import { clockStepNow, fitView, gameStateIn, holdForGameLoad, loadCannotFinish, markAlive, networkInWithoutTrips, noteClockStep, noteConverting, noteLoad, noteLoadSlot } from "../game/loading";
-import { lastSaved, liveMoney, setMoneyState } from "../game/money";
+import { forgetMoneyWorld, lastSaved, liveMoney, setMoneyState } from "../game/money";
 import { chargeShares } from "../game/regionMoney";
 import { accountVersion } from "../game/boarding";
-import { demandUpdating } from "../game/demand";
-import { designSpeed, display, guideFinished, highSpeed, legacyPromptPending, levelReach, lineDraft, loadChanges, marketSlot, selection, tool } from "../game/ui";
+import { demandCovered, demandEdit, demandUpdating } from "../game/demand";
+import { display, gameCurrency, setDisplay, autoCrossovers, quadByDirection, reshapeSettings, guideFinished, legacyPromptPending, levelReach, lineDraft, loadBought, loadChanges, loadFrom04, marketSlot, selection, tool, typesPromptPending } from "../game/ui";
 import { modelStopped } from "../game/modelStopped";
-import { afterStopEdits, flipSites, rightHand, say, setCrossoverOfferHandler, setEditContext, setEditSink, stopsQueued, wideTrack, world, worldIsRows } from "../game/world";
+import { afterStopEdits, busRightHand, flipSites, rightHand, say, setCrossoverOfferHandler, setEditContext, setEditSink, stopsQueued, wideTrack, world, worldIsRows } from "../game/world";
 import { showCrossoverOffer } from "../game/crossoverOffer";
 import { dropEstimatedQuotes } from "../game/quotes";
 import { money } from "../game/format";
@@ -37,7 +38,7 @@ import { checkPatches, noteStep, sameBuilt } from "../game/worldDiff";
 import { timed } from "../game/stepTimes";
 import { invariants, invariantsOn, stateViolations } from "../game/invariants";
 import type { WorldView } from "../game/types";
-import type { ClockLine, ClockState, CrossoverFinalize, CrossoverOffer, EditOp, ClockDelivery, FromClock, MapPatch, MoneyPatch, MoneyState, NetworkSnapshot, PiInput, RoadStationAt, RouteAsk, StationAt, ToClock, VehiclePurchase } from "./protocol";
+import type { BuildSettings, ClockLine, ClockState, CornerInput, CrossoverFinalize, CrossoverOffer, EditOp, ClockDelivery, FromClock, MapPatch, MoneyPatch, MoneyState, NetworkSnapshot, PreviewBox, RoadStationAt, RouteAsk, StationAt, ToClock, VehiclePurchase } from "./protocol";
 import { applyPatch, sameValueDeep } from "./valuePatch";
 import { applyLedgerChanges, withLedgers } from "./ledgerStore";
 import { ChargeShareTracker } from "./clockShares";
@@ -50,7 +51,7 @@ import { setDrawParams } from "../map/trackStrokes";
 import { anchor, anchorShift, anchorWanted, HOME_ANCHOR, makeAnchor, setAnchor, type Anchor } from "../map/geo";
 import { workerText } from "../game/loadText";
 import { noteOpenFailure, openedFine } from "../game/openFailures";
-import { BETA_BUILD } from "../game/trackBuild";
+import { channel } from "../game/trackBuild";
 import { published } from "../game/localExtras";
 import { INVARIANTS_ON, clearInvariants, noteInvariants } from "../game/runtimeInvariants";
 import { writePending, type GuideSave } from "./saveFile";
@@ -59,6 +60,7 @@ import { DATA_BASE, dataUrl, TERRAIN_BASE } from "../game/dataBase";
 import { serveDataFiles } from "../game/dataFiles";
 import { onOutlinesUpdate, outlinesUnavailable, packedOutlinesNow, type PackedOutlines } from "../map/coarseOutlines";
 import { heapStep } from "./deviceMemory";
+import { startFiles } from "./startFiles";
 import { askBeforeLeaving, keepStorage } from "../game/saveSafety";
 import { afterPaint, BUSY_MS, expectedMs, hideBusy, learnBusy, showBusy } from "../game/busy";
 import { addTerrainGrid, dropTerrainGrids, groundNet, setTerrainIndex } from "../game/terrain";
@@ -66,6 +68,7 @@ import { addTownOutline, clearTownOutlines } from "../map/townArea";
 import { breakRun, canLayPatch, pendingAnswer, pendingClear, pendingOutside, pendingRows, pendingSent, pendingTaken, pendingWord, releaseClickWait } from "../game/pending";
 import { clickNetClear, clickUpTo, clickWorld, redrawClickBase, setClickBase } from "../map/clickMap";
 import { laidRows, nextWorld, sameObjects } from "./clockSnapshot";
+import { callOffFor, PriceRetry, signFor, signForEdit } from "./stopSign";
 import {
   downloadSave, endOpening, gameStamp, lastSlot, leavingGame, numberedAt, openEnded, openingFrom, openingSlots, resolveCopy, resolveShareExport, savedByHand, saveSlotsState, setClockHost,
   storageErrorText, toStartMenu, type GameChoice, type LeaveRequest,
@@ -85,13 +88,15 @@ export type { GameChoice } from "./clockSaves";
 const PANEL_READS = new Set(["today", "linesPeriods", "linePeriods", "lineCrowdingDetail", "lineFollowSegments", "lineAccount", "lineAlight"]);
 const PANEL_HOLD_MS = 250;
 /** T-2766: the line tool's reads of the track model's lines, which pass while a stop click is out */
-const STOP_READS = new Set(["stopTiers", "markerTiers", "linePlatforms", "linePlatformsAgainst", "linePlatformUsers", "linePlatformVisits", "platformReach", "routeFaults", "lineDetours", "clickPath", "viaPath", "passedStations"]);
-/** Identity distinguishes a skipped read from a computed empty answer. */
+const STOP_READS = new Set(["stopTiers", "markerTiers", "linePlatforms", "lineTurnSigns", "linePlatformsAgainst", "linePlatformUsers", "linePlatformVisits", "platformReach", "routeFaults", "lineDetours", "editPath", "passedStations"]);
+/** Identity distinguishes a skipped or failed read from a computed empty answer. */
 export const SKIPPED_QUERY = new Float64Array(0);
+export const FAILED_QUERY = new Float64Array(0);
+const copyAnswer = (d: Float64Array) => d === SKIPPED_QUERY || d === FAILED_QUERY ? d : d.slice();
 type ClockQ = Extract<ToClock, { kind: "query" }>["q"];
-type PickQuery = Extract<ClockQ, { what: "addTrack" | "rebuildQuote" }>;
+type PickQuery = Extract<ClockQ, { what: "addTrack" | "rebuildQuote" | "movedFleet" }>;
 type ClientQuery = Exclude<ClockQ, PickQuery> | (PickQuery & { asker: object });
-type PickRequest = { q: PickQuery; asker: object; live: () => boolean };
+type PickRequest = { q: PickQuery; asker: object; live: () => boolean; sign?: string };
 /** One asker of a read waiting on the page. `live` false once its panel no longer wants the answer (closed, or
  * asking anew): it is then never answered, and a read no live asker wants is dropped unsent, so a reopened panel's
  * reads never wait behind a closed one's. */
@@ -108,15 +113,15 @@ function addAsker(waits: Map<string, Waiting>, key: string, q: ClockQ, a: Asker)
 }
 /** each live asker its own copy */
 function answer(h: Waiting, d: Float64Array) {
-  h.askers.filter((a) => a.live()).forEach((a, k) => a.res(k && d !== SKIPPED_QUERY ? d.slice() : d));
+  h.askers.filter((a) => a.live()).forEach((a, k) => a.res(k ? copyAnswer(d) : d));
 }
 /** T-3801: the panels' reads, asked again as the clock, the network or the account moves (docs/architecture.md
  * "Workers"). The worker answers in turn, so an edit waits behind every one sent before it: they wait on the page
  * instead, one in the worker at a time, and after each answer the next waits POLL_REST times the worker's own time
  * for it (at most POLL_REST_MAX_MS), so they take at most a third of the worker. The rest paces repeats: a panel's first
  * ask, `fresh` (ui/useClockQuery.ts `useFirstAsk`), goes at once (T-5631). */
-const POLL_READS = new Set<ClockQ["what"]>(["today", "pastFares", "linesPeriods", "linePeriods", "lineCrowdingDetail", "lineAccount", "lineHeld", "lineDelays", "lineFollowSegments", "lineWaits", "lineMarks",
-  "lineTrips", "stationDeps", "stationTimetable", "stationDepCounts", "stationWait", "lineRelated", "upgradeCosts", "upgradeCost", "platformCost", "junction",
+const POLL_READS = new Set<ClockQ["what"]>(["today", "pastFares", "linesPeriods", "linePeriods", "lineCrowdingDetail", "lineAccount", "lineHeld", "lineDelays", "lineFollowSegments", "lineWaits", "lineMarks", "lineStopPicks",
+  "lineTrips", "runVisits", "exactSlots", "stationDeps", "stationTimetable", "stationDepCounts", "stationWait", "lineRelated", "upgradeCosts", "upgradeCost", "platformCost", "junction",
   "flyover", "blueprintQuote", "blueprintPieces", "movePlanGroups", "constructCost", "lineAlight"]);
 const POLL_REST = 2;
 const POLL_REST_MAX_MS = 3000;
@@ -136,9 +141,9 @@ const PREVIEW_CALC_MAX_MS = 250;
 export function postAccount(ctx: CloudContext | null, settle = false) {
   current?.post({ kind: "account", ctx, settle });
 }
-let accountGone = () => {};
+let accountGone: (token: string) => void = () => {};
 /** T-988: what to do when the worker's upload finds the session's token dead */
-export function onAccountGone(f: () => void) { accountGone = f; }
+export function onAccountGone(f: (token: string) => void) { accountGone = f; }
 /** A game has been picked, including while the worker's files download. */
 export const clockRunning = () => !!current?.running;
 
@@ -146,13 +151,15 @@ export const clockWorkerStatus = signal("loading");
 /** The newest network snapshot (what demand runs on); null until the worker has started. */
 const networkSnapshot = signal<NetworkSnapshot | null>(null);
 
-function purchaseText({ vehicle, cost }: VehiclePurchase) {
+export function purchaseText({ vehicle, cost }: VehiclePurchase) {
   return t("clockClient.trainsBought", { vehicle, price: money(cost * 1e6) });
 }
 
 export interface EditAnswer {
+  noop?: boolean;
   ok: boolean;
   issues: string[];
+  issueNodes?: number[];
   /** US$M paid */
   charge: number;
   purchaseText?: string;
@@ -194,7 +201,7 @@ export function onNetworkSnapshot(f: (s: NetworkSnapshot) => void) {
   if (networkSnapshot.peek()) f(networkSnapshot.peek()!);
 }
 
-type StationsAheadSink = (xy: Float64Array, fine: string[] | null, built: string[][] | null, home: string | undefined, costs?: Record<string, number[]> | null) => void;
+type StationsAheadSink = (xy: Float64Array, lines: number[][], fine: string[] | null, built: string[][] | null, home: string | undefined, costs?: Record<string, number[]> | null) => void;
 let trackAheadSink: ((net: NetworkBuffers) => void) | null = null;
 export function onTrackAhead(f: (net: NetworkBuffers) => void) {
   trackAheadSink = f;
@@ -228,6 +235,11 @@ let netAheadSink: ((key: string, saved: boolean) => void) | null = null;
 export function onNetAhead(f: (key: string, saved: boolean) => void) {
   netAheadSink = f;
 }
+let linesNumberedSink: ((repair: boolean) => void) | null = null;
+/** Call `f` just before `numberedAt` moves, so nothing reads the figures in hand under the new line numbers. */
+export function onLinesNumbered(f: (repair: boolean) => void) {
+  linesNumberedSink = f;
+}
 
 
 type StateKind = "load" | "redraw" | "network" | "state";
@@ -256,6 +268,16 @@ export function postModded(why: string[]) {
   current?.post({ kind: "modded", why });
 }
 /** T-1822: keep the Getting started card's progress in the save. */
+export function saveDrawings(lines: number[][]) {
+  current?.post({ kind: "drawings", lines });
+}
+
+export function setGameCurrency(code: Currency) {
+  gameCurrency.value = code;
+  setDisplay("currency", code);
+  current?.post({ kind: "currency", code });
+}
+
 export function saveGuide(guide: GuideSave) {
   current?.post({ kind: "guide", guide });
 }
@@ -269,6 +291,14 @@ export function setHome(place: string | null) {
 export function markLegacyAsked() {
   current?.post({ kind: "legacyAsked" });
 }
+/** T-7985: remember that this save has handled the v0.6 train-type notice/offer; `silent` waits for the next save instead of writing at once. */
+export function markTypesAsked(silent = false) {
+  current?.post(silent ? { kind: "typesAsked", silent: true } : { kind: "typesAsked" });
+}
+export function postShop(action: "buy" | "return", item: string) {
+  current?.post({ kind: "shop", action, item });
+}
+
 /** T-2124: achievement steps met (game/achievements.ts); the worker keeps each from the first time. */
 export function postAchievements(got: Record<string, Omit<import("./saveFile").Achieved, "at">>) {
   current?.post({ kind: "achieve", got });
@@ -278,14 +308,21 @@ export function queryClock(q: ClientQuery, soon = false, live?: () => boolean, f
   return current ? current.query(q, soon, live, fresh) : Promise.resolve(null);
 }
 
+export function retryPrice(refresh: () => void) {
+  current?.priceRetry.skipped(current.unansweredEdits, refresh);
+}
+
 /** T-3297: every train, tram and bus to the other side; the sites the flip fixed and left (`ToClock` "flipSide"). */
 export function flipSide(): Promise<Float64Array | null> {
   return current ? current.flipSide() : Promise.resolve(null);
 }
 
+/** What `checkStation` hands its callback ("stationCheck"). */
+type StationAnswer = [ok: boolean, issues: string[], cost: number, pick?: number[], boxes?: PreviewBox[], drawn?: { rails: Float32Array[]; offs: Float64Array }, island?: number[]];
+
 /** T-5011: preview a station or port with the live clock worker (`ClockClient.checkStation`).
  * False before the worker is there. */
-export function checkStation(at: StationAt | RoadStationAt, platform: number, cb: (ok: boolean, issues: string[], cost: number, pick?: number[], way?: Float32Array, drawn?: { rails: Float32Array[]; offs: Float64Array }, wayAt?: [number, number]) => void): boolean {
+export function checkStation(at: StationAt | RoadStationAt, platform: number, cb: (...answer: StationAnswer) => void): boolean {
   if (!current) return false;
   current.checkStation(at, platform, cb);
   return true;
@@ -320,28 +357,24 @@ class Newest<Q, A extends unknown[]> {
   }
 }
 
-/** T-4725: the download of the worker files the clock worker starts from (workers/workerWarm.ts, set by main.ts: it names
- * the files by URL, and a module of the demand code's graph naming the track WASM would put it in the demand cache's key);
- * null when they are in, else why not */
-let filesGate: (demand: boolean) => Promise<string | null> = async () => null;
-export const setFilesGate = (f: typeof filesGate) => { filesGate = f; };
-
-/** T-2710: the waits before each new start of a clock worker whose script did not download (as wasmInit.ts's) */
-const BOOT_WAITS_MS = [1_000, 4_000];
-/** T-4072: how long a clock worker's script may take to come (twice), and its WASM to run once it has, while the
- * page is visible. T-4725: the files are in the browser's cache before the worker is made (workers/workerWarm.ts, which
- * judges the download by its silence), so these only catch a worker that starts and does not finish; the time counts
- * from the worker's making */
+/** T-4072: the least a clock worker's script may take to come, and its WASM to run once it has, while the page is visible,
+ * from the worker's making. The page has downloaded both files by then (workers/workerWarm.ts), but a browser that kept
+ * none downloads them again for the worker, so each may take twice as long as the page's own download took */
 const BOOT_LIMIT_MS = 60_000, READY_LIMIT_MS = 180_000, START_WATCH_MS = 5_000;
 /** The failure screen must still let the player out if the worker stops answering. */
 const SAVE_WAIT_MS = 10_000;
 type Leaving = LeaveRequest & { save: "preparing" | "posted" | "saved"; timer?: number };
+
+const buildSettings = (): BuildSettings => ({
+  bindNew: bindNewStations.value, levelReach: levelReach.value, autoCrossovers: autoCrossovers.value, quadByDirection: quadByDirection.value,
+});
 
 export class ClockClient {
   private worker: Worker | null = null;
   private waiting: [ToClock, Transferable[]][] = [];
   private seq = 0;
   private pending = new Map<number, (a: EditAnswer) => void>();
+  readonly priceRetry = new PriceRetry();
   get unansweredEdits() { return this.pending.size; }
   /** T-3313: the edits and reads not answered yet, and when each went (the worker answers them in order) */
   private sent = new Map<number, { what: string; at: number }>();
@@ -361,7 +394,7 @@ export class ClockClient {
       `trips ${Number.isNaN(this.tripsAt) ? "none yet" : Math.round((now - this.tripsAt) / 1000) + "s ago"}`, // i18n-ignore
       `status ${clockWorkerStatus.peek()}`,
       // T-4072: whether the worker started and its script came, and its game load's last step until the game is in
-      !this.worker ? (this.running ? "worker waiting for its files" : "worker not started") : !this.booted ? `worker script not in after ${Math.round((now - this.spawnAt) / 1000)}s${this.respawned ? " (started again)" : ""}` : "", // i18n-ignore
+      !this.worker ? (this.running ? "worker waiting for its files" : "worker not started") : !this.booted ? `worker script not in after ${Math.round((now - this.spawnAt) / 1000)}s${this.startedAgain ? " (started again)" : ""}` : "", // i18n-ignore
       !world.peek() && clockStepNow() ? `load step ${clockStepNow()}` : "", // i18n-ignore
       ground.pending ? `ground pending ${ground.pending}` : "", // i18n-ignore
       this.groundWhy.length ? `ground failed ${this.groundWhy.join(", ")}` : "", // i18n-ignore
@@ -387,7 +420,7 @@ export class ClockClient {
     if (!first) return "nothing unanswered"; // i18n-ignore
     return `unanswered ${first.what}${this.sent.size > 1 ? ", others waiting" : ""}`; // i18n-ignore
   }
-  private stations = new Newest<{ at: StationAt | RoadStationAt; platform: number }, [ok: boolean, issues: string[], cost: number, pick?: number[], way?: Float32Array, drawn?: { rails: Float32Array[]; offs: Float64Array }, wayAt?: [number, number]]>();
+  private stations = new Newest<{ at: StationAt | RoadStationAt; platform: number }, StationAnswer>();
   private previews = new Newest<{ msg: (seq: number) => ToClock; ghostWaits: boolean }, [a: PreviewAnswer]>();
   private pickReads = new WeakMap<object, Newest<PickRequest, [Float64Array | null]>>();
   /** whether a preview is in flight (read by checks) */
@@ -419,15 +452,16 @@ export class ClockClient {
   /** called after the network at the new anchor is in place (main.ts) */
   onAnchor: (a: Anchor) => void = () => {};
 
-  /** The view moved (MapLibre's moveend): ask for a new draw anchor when it has travelled far. */
-  followView(lng: number, lat: number, zoom: number) {
-    const to = anchorWanted(lng, lat, zoom, this.wantedAnchor);
+  /** The view, `width` degrees wide, moved (MapLibre's moveend): ask for a new draw anchor when it has travelled far, or
+   * while it is still `moving`, only where the network is held on the other side of 180. */
+  followView(lng: number, lat: number, zoom: number, width: number, moving: boolean) {
+    const to = anchorWanted(lng, lat, zoom, this.wantedAnchor, width, moving);
     if (!to) return;
-    const a = makeAnchor(to[0], to[1], this.wantedAnchor.version + 1);
+    const a = makeAnchor(to.lng, to.lat, this.wantedAnchor.version + 1, to.round);
     this.anchors.set(a.version, a);
     for (const v of this.anchors.keys()) if (v < a.version - 8 && v !== anchor().version) this.anchors.delete(v);
     this.wantedAnchor = a;
-    this.post({ kind: "anchor", lng: a.lng, lat: a.lat, version: a.version });
+    this.post({ kind: "anchor", lng: a.lng, lat: a.lat, version: a.version, round: a.round });
   }
 
   /** The view's bounds after a move (T-302): the worker fetches the water masks near it ahead. */
@@ -441,10 +475,10 @@ export class ClockClient {
   }
 
   /** The anchor of `version`, as the worker reported it. */
-  private anchorOf(spec: { lng: number; lat: number; version: number }): Anchor {
+  private anchorOf(spec: Pick<Anchor, "lng" | "lat" | "version" | "round">): Anchor {
     let a = this.anchors.get(spec.version);
-    if (!a || a.lng !== spec.lng || a.lat !== spec.lat) {
-      this.anchors.set(spec.version, (a = makeAnchor(spec.lng, spec.lat, spec.version)));
+    if (!a || a.lng !== spec.lng || a.lat !== spec.lat || a.round !== spec.round) {
+      this.anchors.set(spec.version, (a = makeAnchor(spec.lng, spec.lat, spec.version, spec.round)));
     }
     return a;
   }
@@ -454,7 +488,7 @@ export class ClockClient {
   private toCurrentAnchor(version: number | undefined, verts: Float64Array, pts: Float32Array) {
     const from = version === undefined ? undefined : this.anchors.get(version), to = anchor();
     if (!from || from === to) return;
-    const [dx, dy] = anchorShift(from, to);
+    const [dx, dy] = anchorShift(from, to, verts[0] ?? pts[0]);
     for (let i = 0; i < verts.length; i += 4) { verts[i] += dx; verts[i + 1] += dy; }
     for (let i = 0; i < pts.length; i += 3) { pts[i] += dx; pts[i + 1] += dy; }
   }
@@ -467,31 +501,19 @@ export class ClockClient {
     openingFrom(choice);
     if (choice.noTrips) this.post({ kind: "moneyFrozen" }); // T-3851
     this.watchStart();
-    // T-4725: the worker is made once its script and WASM are in the browser's cache; a download that gives up (45 s with
-    // no byte, three tries) fails the load now
-    noteClockStep("files downloading"); // i18n-ignore: diagnostics, not shown to players
-    void filesGate(!choice.noTrips).then((why) => {
-      if (why) return this.failed(why, "timeout");
-      noteClockStep("files in"); // i18n-ignore: diagnostics, not shown to players
-      this.spawnWorker();
-      noteLoad("clock worker started"); // i18n-ignore: diagnostics, not shown to players
-    }).catch((err) => this.failed(err instanceof Error ? err.message : String(err)));
+    this.spawnOnce(startFiles.gate());
     const q = new URLSearchParams(location.search);
     const fresh = !!choice.fresh;
     // T-320: a check page never writes over a saved game
     this.testPage = fresh;
     const slot = choice.slot || lastSlot();
     const backupMs = Number(q.get("backupMs")) || undefined;
-    const readFails = q.get("debug") === "1" ? Number(q.get("readFails")) || undefined : undefined;
     const maskWaitMs = q.get("debug") === "1" && q.has("maskWaitMs") ? Number(q.get("maskWaitMs")) : undefined;
-    const loadPanic = q.get("debug") !== "1" ? undefined : q.get("loadPanic") === "1" ? true : q.get("loadPanic") === "late" ? "late" as const : undefined;
-    const room = q.get("debug") === "1" ? q.get("saveRoom") : null;
-    const saveRoom = room === "big" || room === "all" ? room : undefined;
     this.patchMode = q.get("patch") ?? "1";
     const files = new MessageChannel();
     serveDataFiles(files.port1);
     // (first, before any message posted ahead of the start)
-    this.waiting.unshift([{ kind: "init", pack: dataUrl(this.cityId), terrain: TERRAIN_BASE, data: DATA_BASE, files: files.port2, fresh, testPage: this.testPage, slot, newSlot: choice.newSlot, backupMs, game: choice.game, pending: choice.pending, patch: this.patchMode, guide: !guideFinished.peek(), readFails, maskWaitMs, loadPanic, saveRoom, heapStep: heapStep(), published, places: placesOn, ...(BETA_BUILD ? { beta: true } : {}), ...(INVARIANTS_ON ? { invariants: true } : {}) } satisfies ToClock, [files.port2, ...(choice.game?.real ? [choice.game.real] : [])]]);
+    this.waiting.unshift([{ kind: "init", browserCurrency: display.peek().currency, pack: dataUrl(this.cityId), terrain: TERRAIN_BASE, data: DATA_BASE, files: files.port2, fresh, testPage: this.testPage, slot, newSlot: choice.newSlot, backupMs, game: choice.game, pending: choice.pending, patch: this.patchMode, guide: !guideFinished.peek(), maskWaitMs, heapStep: heapStep(), published, channel, ...(INVARIANTS_ON ? { invariants: true } : {}) } satisfies ToClock, [files.port2, ...(choice.game?.real ?? []).map((p) => p.save)]]);
     // T-2802, T-984: send loaded realm outlines to the clock worker as they arrive (and null if unavailable)
     let sentOutlines: PackedOutlines | null | undefined;
     const sendOutlines = () => {
@@ -510,19 +532,15 @@ export class ClockClient {
   /** T-2710: the worker's script loaded (its `booted`): until then every message waits here, its
    * transfers whole, so a worker whose script did not download is started again with all of them */
   private booted = false;
-  private bootTries = 0;
-  /** T-4072: when the worker in hand was made, whether its start was tried again, its WASM running ("ready") */
+  /** T-4072: when the worker in hand was made, whether it is the second one, its WASM running ("ready") */
   private spawnAt = 0;
-  private respawned = false;
+  private startedAgain = false;
   private wasmReady = false;
   private startState: "idle" | "started" | "failed" = "idle";
-  /** T-4072: the worker's start watched while the page is visible: a script not in after BOOT_LIMIT_MS starts it once
-   * more; not in again, or its WASM not running READY_LIMIT_MS after the script, the load fails saying the game's
-   * files did not finish downloading (Safari 17.6 players sat 13 minutes on silent workers). `?startMs=N` sets both
-   * (checks); `?debug=1&clockStall=boot` drops the worker's `booted` (dev). */
+  /** T-4072: the worker's start watched while the page is visible: a script not in after its limit starts it once
+   * more; not in again, or its WASM not running within its own limit after the script, the load fails saying the game's
+   * files did not finish downloading (Safari 17.6 players sat 13 minutes on silent workers). */
   private watchStart() {
-    const q = new URLSearchParams(location.search), n = Number(q.get("startMs"));
-    const bootLimit = n > 0 ? n : BOOT_LIMIT_MS, readyLimit = n > 0 ? n : READY_LIMIT_MS;
     let waited = 0, last = performance.now(), firstSpawn = 0;
     const timer = setInterval(() => {
       const now = performance.now(), step = now - last;
@@ -533,54 +551,70 @@ export class ClockClient {
       // a hidden or frozen page counts no wait (its downloads may be held)
       if (document.visibilityState !== "visible" || step > 3 * START_WATCH_MS) return;
       waited += step;
-      if (!this.booted && waited >= bootLimit) {
-        if (!this.respawned) {
+      const least = this.booted ? READY_LIMIT_MS : BOOT_LIMIT_MS;
+      const limit = Math.max(least, 2 * startFiles.clockTookMs(this.booted ? "WebAssembly" : "script"));
+      // (the loading card's own quiet limit would end a longer wait first)
+      if (limit > least) markAlive();
+      if (waited < limit) return;
+      if (!this.booted) {
+        if (!this.startedAgain) {
           console.warn(`clock worker: its script not in after ${Math.round(waited / 1000)} s; starting it again`); // i18n-ignore
-          this.respawned = true;
-          waited = 0;
-          this.worker?.terminate();
-          this.spawnWorker();
-          return;
+          return this.startAgain();
         }
         clearInterval(timer);
         this.failed(`its script did not arrive, started twice, ${Math.round((now - firstSpawn) / 1000)} s`, "timeout"); // i18n-ignore
-      } else if (this.booted && waited >= readyLimit) {
+      } else {
         clearInterval(timer);
         this.failed(`its WebAssembly did not start, ${Math.round(waited / 1000)} s after its script`, "timeout"); // i18n-ignore
       }
-    }, n > 0 ? Math.min(START_WATCH_MS, Math.max(100, n / 4)) : START_WATCH_MS);
+    }, START_WATCH_MS);
     this.startWaitReset = () => { waited = 0; };
   }
   private startWaitReset = () => {};
+  /** Make the worker once `files` are in the browser's cache (null; else why they are not, which ends the load). */
+  private spawnOnce(files: Promise<string | null>) {
+    noteClockStep("files downloading"); // i18n-ignore: diagnostics, not shown to players
+    void files.then((why) => {
+      if (!this.running) return;
+      if (why) return this.failed(why, "timeout");
+      noteClockStep("files in"); // i18n-ignore: diagnostics, not shown to players
+      this.spawnWorker();
+      noteLoad("clock worker started"); // i18n-ignore: diagnostics, not shown to players
+    }).catch((err) => this.failed(err instanceof Error ? err.message : String(err)));
+  }
+  /** The worker's script did not come: end it, and make another once the page has fetched the script again. Only before
+   * `booted`: after it the messages held for the worker are gone, with their transfers. */
+  private startAgain() {
+    this.startedAgain = true;
+    this.worker?.terminate();
+    this.worker = null;
+    this.spawnOnce(startFiles.again("clock").then((failed) => failed && failed.message));
+  }
   private spawnWorker() {
     const w = new Worker(new URL("./clock.worker.ts", import.meta.url), { type: "module" });
     this.worker = w;
     this.spawnAt = performance.now();
+    this.startWaitReset();
     attachClockTrace(w);
     this.booted = false;
-    w.onmessage = (e: MessageEvent<ClockDelivery>) => this.arrive(e.data);
+    // (a `booted` already on its way when the worker was ended must not count for the next one)
+    w.onmessage = (e: MessageEvent<ClockDelivery>) => { if (this.worker === w) this.arrive(e.data); };
     w.onerror = (e) => {
       if (this.worker !== w) return;
       noteClockTrouble("worker error", e.message || "no message", e.error?.stack ?? (e.filename ? `${e.filename}:${e.lineno}:${e.colno}` : undefined)); // i18n-ignore
       // a script that did not download: an error with no message, before `booted`
-      if (!e.message && !this.booted && this.bootTries < BOOT_WAITS_MS.length) {
+      if (!e.message && !this.booted && !this.startedAgain) {
         console.warn("clock worker: its script did not download; trying again"); // i18n-ignore
-        w.terminate();
-        setTimeout(() => { if (this.worker === w) this.spawnWorker(); }, BOOT_WAITS_MS[this.bootTries++]);
-        return;
+        return this.startAgain();
       }
       this.failed(e.message || "its script did not load"); // i18n-ignore
     };
     w.onmessageerror = () => this.failed("a message could not be read"); // i18n-ignore
   }
   private onBooted() {
-    // (dev, T-4072: `?debug=1&clockStall=boot` the script never comes; `=ready` it comes and its WASM never starts)
-    const stall = import.meta.env.DEV && new URLSearchParams(location.search).get("debug") === "1" ? new URLSearchParams(location.search).get("clockStall") : null;
-    if (stall === "boot") return;
     this.booted = true;
     this.startWaitReset();
     noteClockStep("script in"); // i18n-ignore
-    if (stall === "ready") return;
     for (const [msg, transfer] of this.waiting) this.worker!.postMessage(msg, transfer);
     this.waiting = [];
   }
@@ -609,20 +643,15 @@ export class ClockClient {
     setLineShapeSink((line, shape) => this.post({ kind: "lineShape", line, shape }));
     setHiddenLinesSink((lines) => this.post({ kind: "hideLines", lines }));
     setNewHeadwaySink((seconds) => this.post({ kind: "newHeadway", seconds }));
-    // T-3759: the player's setting for new stations, again on each change (a worker with no game yet drops it,
-    // so each load sends it too)
-    effect(() => this.post({ kind: "bindNew", on: bindNewStations.value }));
-    effect(() => this.post({ kind: "levelReach", all: levelReach.value }));
-    effect(() => this.post({ kind: "autoCrossovers", on: display.value.autoCrossovers }));
-    effect(() => this.post({ kind: "quadByDirection", on: display.value.quadByDirection }));
+    // T-8359: again on each change (a worker with no game yet drops it, so each load sends it too)
+    effect(() => this.post({ kind: "buildSettings", ...buildSettings() }));
     current = this;
     setClockHost(this);
     if (moddedWhy.length) this.post({ kind: "modded", why: moddedWhy });
-    const feeds = attachClockFeeds((msg, transfer) => this.post(msg, transfer), () => gameStamp.peek());
+    const feeds = attachClockFeeds((msg, transfer) => this.post(msg, transfer), gameStamp);
     const fed = attachDemandFeed((msg) => this.post(msg), gameStamp);
     this.sendClock = feeds.sendClock;
     this.forgetSent = () => { feeds.forgetSent(); fed.forget(); };
-    this.resendFigures = () => { feeds.resendFigures(); fed.resend(); };
     this.onWorked = fed.onWorked;
     // Hidden or closing: write the autosave now (T-029).
     document.addEventListener("visibilitychange", () => document.visibilityState === "hidden" && this.post({ kind: "flush" }));
@@ -652,13 +681,14 @@ export class ClockClient {
   private testPage = false;
   private sendClock = () => {};
   private forgetSent = () => {};
-  private resendFigures = () => {};
   private onWorked = (_msg: WorkedFigures) => {};
   /** T-895: the next game loaded was opened by the player, so the camera fits its network (`fitView`) */
   private fitNext = false;
   private fitState = false;
   private checkLegacyState = false;
+  private checkTypesState = false;
   private pendingChanges: number[] = [];
+  private pendingBought: VehiclePurchase | null = null;
   fitNextGame() { this.fitNext = true; }
   /** the game loading now was opened by the player (T-1539: its built stations fit the camera ahead) */
   get fitPending() { return this.fitNext; }
@@ -733,6 +763,7 @@ export class ClockClient {
     if (tracing() && msg.kind === "edit") trace("clock-post", { seq: msg.seq, edit: editTrace(msg.op) });
     // (a clock report, several a second, changes nothing a question in flight reads)
     if (msg.kind !== "clock") this.posts++;
+    callOffFor(msg);
     if (this.worker && this.booted) this.worker.postMessage(msg, transfer);
     else this.waiting.push([msg, transfer]);
   }
@@ -930,7 +961,7 @@ export class ClockClient {
       stateOut = true;
       for (const f of stateOutListeners.splice(0)) f();
     }
-    if (msg.kind === "edited") trace("clock-answer", { seq: msg.seq, ok: msg.ok, ms: msg.ms });
+    if (msg.kind === "edited") trace("clock-answer", { seq: msg.seq, ok: msg.ok, ms: msg.ms, ...(!msg.ok && { issues: msg.issues.slice(0, 3) }) });
     if (msg.kind === "error") trace("clock-error", msg.message);
     if (this.deferred) { this.deferred.push(msg); return; }
     if ((msg.kind === "state" || msg.kind === "redraw") && !this.stateBusy) {
@@ -1021,9 +1052,17 @@ export class ClockClient {
         this.checkLegacyState = false;
         legacyPromptPending.value = world.value.save.stations.some((s) => s.legacy);
       }
+      if (this.checkTypesState) {
+        this.checkTypesState = false;
+        typesPromptPending.value = true;
+      }
       if (this.pendingChanges.length) {
         loadChanges.value = this.pendingChanges;
         this.pendingChanges = [];
+      }
+      if (this.pendingBought) {
+        loadBought.value = this.pendingBought;
+        this.pendingBought = null;
       }
     }
   }
@@ -1036,12 +1075,14 @@ export class ClockClient {
       this.worldBefore = world.value;
       worldIsRows.value = !!msg.state.rows;
       if (msg.state.rightHand !== undefined) rightHand.value = msg.state.rightHand;
+      if (msg.state.busRightHand !== undefined) busRightHand.value = msg.state.busRightHand;
       if (msg.state.wide !== undefined) wideTrack.value = msg.state.wide;
       if (import.meta.env.DEV) timed("dev.checkPatched", () => this.checkPatched(msg.state));
       if (invariantsOn()) timed("dev.invariants", () => invariants.snapshot("state", stateViolations(msg.state)));
       // T-4150 stage 2: the world says which of its records may differ from the last, for the readers' diffs
       const next = nextWorld(this.worldBefore, msg.state, this.since);
       this.since = { edges: new Set(), nodes: new Set() };
+      if (next.version !== this.worldBefore?.version) this.priceRetry.versionChanged();
       world.value = next;
       setClickBase(msg.state);
       pendingTaken(msg.state.upTo, { rows: true, money: true });
@@ -1174,6 +1215,12 @@ export class ClockClient {
       case "hiddenLines":
         takeHiddenLines(msg.lines);
         break;
+      case "drawings":
+        takeDrawings(msg.lines);
+        break;
+      case "currency":
+        gameCurrency.value = isCurrency(msg.code) ? msg.code : null;
+        break;
       case "diagramCities":
         takeDiagramCities(msg.cities);
         break;
@@ -1187,7 +1234,7 @@ export class ClockClient {
         if (!world.peek()?.save.stations.length) this.atAnchor(msg, () => trackAheadSink?.(msg.net));
         break;
       case "stationsAhead":
-        stationsAheadSink?.(msg.xy, msg.fine, msg.built, msg.home, msg.costs);
+        stationsAheadSink?.(msg.xy, msg.lines, msg.fine, msg.built, msg.home, msg.costs);
         break;
       case "home":
         home.value = msg.home;
@@ -1222,10 +1269,7 @@ export class ClockClient {
         break;
       case "loaded":
         if (msg.reason !== "rebuilt") clearInvariants();
-        this.post({ kind: "bindNew", on: bindNewStations.peek() });
-        this.post({ kind: "levelReach", all: levelReach.peek() });
-        this.post({ kind: "autoCrossovers", on: display.peek().autoCrossovers });
-        this.post({ kind: "quadByDirection", on: display.peek().quadByDirection });
+        this.post({ kind: "buildSettings", ...buildSettings() });
         this.lastLoad = { from: msg.from, converted: !!msg.converted };
         noteLoad(msg.error ? "clock worker: game did not open" : `game open in clock worker (${msg.from})`); // i18n-ignore: diagnostics, not shown to players
         this.fitState = this.fitNext && msg.from !== "new" && !msg.error;
@@ -1235,8 +1279,13 @@ export class ClockClient {
         const realLoad = msg.from !== "new" && opened;
         this.checkLegacyState = realLoad && !msg.skipLegacyPrompt;
         legacyPromptPending.value = false;
+        this.checkTypesState = realLoad && !msg.skipTypesPrompt;
+        typesPromptPending.value = false;
         this.pendingChanges = realLoad ? msg.changes ?? [] : [];
         loadChanges.value = [];
+        loadFrom04.value = !!msg.v04;
+        this.pendingBought = realLoad ? msg.bought ?? null : null;
+        loadBought.value = null;
         if (msg.error) {
           // T-2820: a panic's message goes in the notice and the console
           if (msg.why) console.error("clock worker: a game did not open:", msg.why); // i18n-ignore
@@ -1252,11 +1301,10 @@ export class ClockClient {
         tool.value = "select";
         lineDraft.value = { line: null, stops: [] };
         this.forgetSent();
-        // T-715: the clock the hold above sent is the old game's, which the worker ignores; T-5494: the figures sent again
-        // after it carry the new game's stamp
-        if (msg.game !== gameStamp.peek() && !msg.sameNumbers) numberedAt.value = msg.game;
-        gameStamp.value = msg.game;
-        if (msg.reason === "rebuilt") this.resendFigures(); // T-2848: only here; a real load would send the last game's
+        forgetMoneyWorld();
+        // T-715: the clock the hold above sent is the old game's, which the worker ignores
+        if (msg.game !== gameStamp.peek() && !msg.sameNumbers) { linesNumberedSink?.(msg.reason === "rebuilt"); numberedAt.value = msg.game; }
+        gameStamp.value = msg.game; // (the feeds send the figures shown again under it)
         pendingClear();
         clock.set(msg.clock);
         if (msg.from === "file") say(t("clockClient.loaded", { day: Math.floor(msg.clock / 86400) }));
@@ -1318,7 +1366,7 @@ export class ClockClient {
         lastSaved.value = msg.at;
         break;
       case "accountGone":
-        accountGone();
+        accountGone(msg.token);
         break;
       case "savedByHand":
         // a refusal is said with the saveSlots message that follows it
@@ -1331,7 +1379,7 @@ export class ClockClient {
         const f = this.queries.get(msg.seq);
         this.queries.delete(msg.seq);
         this.answered(msg.seq);
-        f?.(msg.skipped ? SKIPPED_QUERY : msg.data);
+        f?.(msg.failed ? FAILED_QUERY : msg.skipped ? SKIPPED_QUERY : msg.data);
         this.pollAnswered(msg.seq, msg.ms);
         break;
       }
@@ -1351,8 +1399,13 @@ export class ClockClient {
         if (patch) pendingOutside(patch, msg.upTo);
         break;
       }
+      case "snapshotUnchanged":
+        demandCovered(msg.through);
+        break;
       case "applied": {
         const { seq, word, upTo, patch } = msg;
+        if (!msg.noNet) this.priceRetry.versionComing();
+        if (msg.demand) demandEdit.value = upTo;
         applyColours(this.lastNet, word);
         const before = patch ? clickWorld() : null;
         pendingWord(seq, word, upTo, !!msg.noNet, this.takePatch(upTo, patch));
@@ -1364,13 +1417,14 @@ export class ClockClient {
         pendingAnswer(msg.seq, msg.ok, msg.upTo);
         const f = this.pending.get(msg.seq);
         this.pending.delete(msg.seq);
+        this.priceRetry.answered(this.pending.size);
         this.answered(msg.seq);
         this.editLog.push({ worker: msg.ms, stateMs: this.lastStateMs });
         if (this.editLog.length > 40) this.editLog.shift();
         // the world before and after this edit (patched click world or full state) say where its money went
         const sh = this.shares.onEdited(msg, msg.upTo, this.worldBefore, world.value);
         if (sh) this.post({ kind: "chargeShares", seq: sh.seq, ...chargeShares(sh.before, sh.after, sh.line, sh.paid) });
-        f?.({ ok: msg.ok, issues: msg.issues, charge: msg.charge, purchaseText: msg.purchase && purchaseText(msg.purchase), line: msg.line, node: msg.node, stations: msg.stations, skipped: msg.skipped, early: msg.early, pasted: msg.pasted, crossovers: msg.crossovers, crossoverOffer: msg.crossoverOffer, autoSpaceWhy: msg.autoSpaceWhy, clickTier: msg.clickTier });
+        f?.({ ok: msg.ok, noop: msg.noop, issues: msg.issues, issueNodes: msg.issueNodes, charge: msg.charge, purchaseText: msg.purchase && purchaseText(msg.purchase), line: msg.line, node: msg.node, stations: msg.stations, skipped: msg.skipped, early: msg.early, pasted: msg.pasted, crossovers: msg.crossovers, crossoverOffer: msg.crossoverOffer, autoSpaceWhy: msg.autoSpaceWhy, clickTier: msg.clickTier });
         break;
       }
       case "preview": {
@@ -1398,10 +1452,11 @@ export class ClockClient {
         if (msg.drawn) {
           for (const r of msg.drawn.rails) this.toCurrentAnchor(msg.anchor, new Float64Array(0), r);
         }
-        this.stations.answered((cb) => cb?.(msg.ok, msg.issues, msg.cost, msg.pick, msg.way, msg.drawn, msg.wayAt), (q, cb) => this.checkStation(q.at, q.platform, cb));
+        this.stations.answered((cb) => cb?.(msg.ok, msg.issues, msg.cost, msg.pick, msg.boxes, msg.drawn, msg.island), (q, cb) => this.checkStation(q.at, q.platform, cb));
         break;
       }
       case "snapshot":
+        msg.snapshot.upTo = msg.upTo;
         networkSnapshot.value = msg.snapshot;
         noteSnapshotWhy(msg.why);
         for (const f of snapshotListeners) f(msg.snapshot);
@@ -1450,7 +1505,7 @@ export class ClockClient {
     if (!slot) this.pickReads.set(asker, slot = new Newest());
     slot.waiting?.cb(null);
     if (!slot.ask(request, resolve)) return;
-    void this.sendQuery(q, "", false).then((d) => {
+    void this.sendQuery(q, "", false, request.sign).then((d) => {
       slot.answered((cb) => cb?.(live() ? d : null), (next, cb) => this.askPick(next, cb));
     });
   }
@@ -1462,7 +1517,8 @@ export class ClockClient {
   query(q: ClientQuery, soon = false, live = always, fresh = false): Promise<Float64Array | null> {
     if ("asker" in q) {
       const { asker, ...question } = q;
-      return new Promise((resolve) => this.askPick({ q: question, asker, live }, resolve));
+      // A new choice must call off the running quote before it waits for that quote's answer.
+      return new Promise((resolve) => this.askPick({ q: question, asker, live, sign: signFor(question) }, resolve));
     }
     return this.read(q, soon, live, fresh);
   }
@@ -1478,7 +1534,7 @@ export class ClockClient {
     // goals); with nothing posted since the first, one answer serves them all (each its own copy past the account reads)
     const poll = POLL_READS.has(q.what), key = poll || PANEL_READS.has(q.what) ? JSON.stringify(q) : "";
     const same = key ? this.readsOut.get(key) : undefined;
-    if (same && same.posts === this.posts && performance.now() - same.at < POLL_LOST_MS) return PANEL_READS.has(q.what) ? same.p : same.p.then((d) => d.slice());
+    if (same && same.posts === this.posts && performance.now() - same.at < POLL_LOST_MS) return PANEL_READS.has(q.what) ? same.p : same.p.then(copyAnswer);
     if (poll) this.dropUnwanted();
     if (poll && !fresh && (this.pollWait.has(key) || !this.pollGoes(key, soon))) {
       return new Promise((res) => {
@@ -1489,18 +1545,18 @@ export class ClockClient {
     const queued = poll ? this.pollWait.get(key) : undefined;
     if (queued) this.pollWait.delete(key);
     const p = this.sendQuery(q, key, poll);
-    if (queued) void p.then((d) => answer(queued, d.slice()));
+    if (queued) void p.then((d) => answer(queued, copyAnswer(d)));
     return p;
   }
-  private sendQuery(q: ClockQ, key: string, poll: boolean): Promise<Float64Array> {
+  private sendQuery(q: ClockQ, key: string, poll: boolean, sign = signFor(q)): Promise<Float64Array> {
     const seq = ++this.seq;
-    this.post({ kind: "query", seq, q });
+    this.post({ kind: "query", seq, q, sign });
     const at = performance.now();
     this.sent.set(seq, { what: q.what, at });
     if (poll) this.pollsOut.set(seq, at);
     // Deferred messages can deliver a newer edit before a query's promise callback runs.
-    const picture = q.what === "stationPicture" ? pictureRequest() : undefined;
-    const p = new Promise<Float64Array>((res) => this.queries.set(seq, q.what === "stationPicture" && picture?.node === q.node ? (data) => {
+    const picture = q.what === "stationPicture" ? pictureRequest(q.node) : undefined;
+    const p = new Promise<Float64Array>((res) => this.queries.set(seq, picture ? (data) => {
       takePicture(picture.id, data);
       res(data);
     } : res));
@@ -1573,17 +1629,18 @@ export class ClockClient {
     // T-4145: an undo names the newest edit still out, so it takes back nothing when that one is refused
     if ((op.op === "undo" || op.op === "redo") && op.after === undefined && this.pending.size) op = { ...op, after: Math.max(...this.pending.keys()) };
     pendingSent(seq, op, this.pending.size === 0, early === "rows");
+    const sign = signForEdit(op);
     if (early === "rows") {
       this.stopsOut++;
       this.lastStopSent = performance.now();
-      this.post({ kind: "edit", seq, op, rows: true, ...stamp });
+      this.post({ kind: "edit", seq, op, rows: true, sign, ...stamp });
       return new Promise((res) => this.pending.set(seq, (a) => {
         this.stopsOut--;
         if (this.stopsOut === 0 && this.heldReads.size) { clearTimeout(this.heldTimer); this.releaseHeld(); }
         res(a);
       }));
     }
-    this.post(early === true ? { kind: "edit", seq, op, early, ...stamp } : early === "click" ? { kind: "edit", seq, op, click: true, ...stamp } : { kind: "edit", seq, op, ...stamp });
+    this.post(early === true ? { kind: "edit", seq, op, early, sign, ...stamp } : early === "click" ? { kind: "edit", seq, op, click: true, sign, ...stamp } : { kind: "edit", seq, op, sign, ...stamp });
     this.sent.set(seq, { what: op.op, at: performance.now() });
     return new Promise((res) => this.pending.set(seq, res));
   }
@@ -1594,23 +1651,23 @@ export class ClockClient {
   }
 
   /** What giving blueprint track new PIs would do (T-064); shares the one-in-flight queue. */
-  previewEdge(edge: number, pis: PiInput[], cb: (a: PreviewAnswer) => void) {
-    this.ask((seq) => ({ kind: "previewEdge", seq, edge, pis, design: designSpeed.peek(), hsr: highSpeed.peek() }), cb);
+  previewEdge(edge: number, pis: CornerInput[], cb: (a: PreviewAnswer) => void) {
+    this.ask((seq) => ({ kind: "previewEdge", seq, edge, pis, ...reshapeSettings() }), cb);
   }
 
   /** What moving a blueprint node to pack metres (x, y) would do (T-093); the same queue. */
   previewNode(node: number, x: number, y: number, cb: (a: PreviewAnswer) => void) {
-    this.ask((seq) => ({ kind: "previewNode", seq, node, x, y, design: designSpeed.peek(), hsr: highSpeed.peek() }), cb);
+    this.ask((seq) => ({ kind: "previewNode", seq, node, x, y, ...reshapeSettings() }), cb);
   }
 
   previewNodes(nodes: number[], dx: number, dy: number, cb: (a: PreviewAnswer) => void) {
-    this.ask((seq) => ({ kind: "previewNodes", seq, nodes, dx, dy, design: designSpeed.peek(), hsr: highSpeed.peek() }), cb);
+    this.ask((seq) => ({ kind: "previewNodes", seq, nodes, dx, dy, ...reshapeSettings() }), cb);
   }
 
   /** Whether a station could be placed here (T-311): the worker tries `addStation` and rolls it
    * back, `cost` (US$M) what it would add to the blueprint. One request in flight; a newer one
    * replaces a waiting one. */
-  checkStation(at: StationAt | RoadStationAt, platform: number, cb: (ok: boolean, issues: string[], cost: number, pick?: number[], way?: Float32Array, drawn?: { rails: Float32Array[]; offs: Float64Array }, wayAt?: [number, number]) => void) {
+  checkStation(at: StationAt | RoadStationAt, platform: number, cb: (...answer: StationAnswer) => void) {
     this.lastPreviewAt = performance.now();
     if (!this.stations.ask({ at, platform }, cb)) return;
     this.post({ kind: "previewStation", seq: ++this.seq, at, platform });

@@ -5,7 +5,7 @@ use super::*;
 use crate::track::compile::{WAY_AB, WAY_BA};
 use crate::track::capacity::ResKind;
 use crate::track::net::{entry, path_key, PlatformAt, StationData};
-use crate::track::wasm::test_util::{api_no_auto as api, draw_xo};
+use crate::track::wasm::test_util::{api_no_auto as api, draw_xo, place_of};
 use crate::track::wasm::test_util::scenes::{chain_with_tracks, Chain};
 
 /// Single approaches let all three middle tracks reach both end stations through the 3x1 fan.
@@ -26,16 +26,16 @@ fn triple() -> (TrackApi, [u32; 5], [u32; 2], [u32; 2]) {
 
 fn line(a: &mut TrackApi, stops: &[u32]) -> u32 {
     let id = a.new_line_id();
-    assert_eq!(a.set_line_with_trains(id, stops, 4, 2, 0, 30.0, 180.0, 0, 0, "L".into()), 0, "{}", a.issues());
+    assert_eq!(a.set_line_with_trains(id, stops, 4, 2, 0, 0, 0, "L".into()), 0, "{}", a.issues());
     id
 }
 
 fn set_line(a: &mut TrackApi, stops: &[u32], piece: u32, slot: u32) -> (u32, u32) {
     let id = line(a, stops);
-    let r = a.add_line_via_at(id, piece, slot, 0.5, 0, 0, -1, -1, None);
+    let r = a.put_via(id, piece, slot, 0.5, None, Some(place_of(&a, id, 0, 0)), false);
     if r == 0 && slot == 0 {
         let back_hop = (stops.len() - 2) as u32;
-        return (id, a.add_line_via_at(id, piece, slot, 0.5, 1, back_hop, -1, -1, None));
+        return (id, a.put_via(id, piece, slot, 0.5, None, Some(place_of(&a, id, 1, back_hop)), false));
     }
     (id, r)
 }
@@ -104,7 +104,7 @@ fn t4035_station_on_home_piece_on_three_tracks() {
     let mut d = a.w.net.line_data(stop).unwrap();
     d.path = jump;
     d.back.as_mut().unwrap().path = back;
-    d.vias.clear();
+    d.circuit.retain_vias(|_, _| false);
     let id = a.new_line_id();
     let n = a.run(Op::Line { id, data: Some(d) });
     assert_ne!(n, 0, "changing track inside the station: no move");

@@ -78,7 +78,11 @@ Chinese take theirs, as Intl (ICU) writes them for the locale.
   INR MXN, then by code); a symbol ending in a letter carries its space ("CHF 2.90", "kr 20.00"); a player who has
   not chosen starts on the currency of the first browser language that says one (`defaultCurrency`): a language with a
   region by its region (en-GB, es-MX), a plain ja, ko or zh by yen, won and yuan, zh-Hant by Taiwan's dollar (T-3316), the first such entry in the
-  list wins (`["ja", "en-US"]` is yen); any other plain language says nothing; USD when none does. Not on the account.
+  list wins (`["ja", "en-US"]` is yen); any other plain language says nothing; USD when none does.
+  Each game keeps its display currency across devices and in downloaded files (T-3572). Choosing one
+  also sets this browser's default. New games, including real networks, older saves without a choice,
+  and Community views and copies use that default. An unknown code stays in the save until the player
+  picks another currency. In the meantime the browser's default applies.
 - **Durations** (`duration`, `minutesText`, `playedText`, `minText`, `minRound`, `i18n/intl.ts` `formatDuration` and
   `formatDurationMin`): English `"42s"`, `"4min 8s"`, `"45min"`, `"1h 5min"`, `"2h"`, `"25h 10min"` (no space inside
   each part, a space between parts, zero trailing part omitted, over a day kept in hours; see `docs/text-style.md`).
@@ -96,7 +100,12 @@ Chinese take theirs, as Intl (ICU) writes them for the locale.
 
 - Save data and anything stored: ids, kinds, slot keys, the names a player gave.
 - Station, line, zone and place names from the data (they are the data's, in their own language). Registry
-  cities, zones, basemap labels and CJK/Korean place search results are the exceptions (below).
+  cities, zones, basemap labels and CJK/Korean place search results are exceptions (below).
+  New games on [real networks](architecture.md#real-networks) use station and line names from the
+  map in the selected language where the city has enough translations. Later language changes
+  leave those names alone. Missing translations and names already in the target
+  script keep the saved wording. Line codes stay, numbered lines use `lineActions.defaultName`
+  and an express suffix uses the language's word for express.
 - Logs, `console.*`, thrown errors that only a developer sees, the `?debug` readouts, checks' output.
 - Message keys, CSS classes, `data-*` values other than `data-tip`, URLs.
 - The privacy and terms pages (the English is the binding text). The licence notices are on the about page
@@ -190,7 +199,8 @@ Gothic completed to GB2312) cut into 12 woff2 slices, `public/fonts/HanziRound-4
 Characters; the font's Reserved Font Name forbids keeping its name in a cut, so the family is renamed inside the
 files and in CSS, and the licence text is `public/fonts/OFL-HanziRound.txt`. Slice 0 is punctuation, slice 1 the
 hanzi the zh-Hans messages and place names use, then GB2312 in 500-650 character pieces. Fallback: PingFang SC,
-Hiragino Sans GB, Microsoft YaHei, Noto Sans SC, Source Han Sans SC (for the rare hanzi outside GB2312). Korean: Pretendard, Apple SD Gothic Neo, Malgun Gothic, Noto Sans KR, Source Han Sans K. Chinese never falls into Zen Maru, which lacks a third of common Simplified hanzi and draws
+Hiragino Sans GB, Microsoft YaHei, Noto Sans SC, Source Han Sans SC (for the rare hanzi outside GB2312). Korean: Pretendard, Apple SD Gothic Neo, Malgun Gothic, Noto Sans KR, Source Han Sans K. Arabic: Parastoo (SIL OFL; Google Fonts' Arabic
+subset, regular to bold in one 22 KB file, `public/fonts/Parastoo-arabic.woff2`, `i18n/parastoo.css`), then Geeza Pro, Segoe UI, Tahoma, Noto Sans Arabic. Chinese never falls into Zen Maru, which lacks a third of common Simplified hanzi and draws
 Japanese glyph shapes. In Japanese and Chinese the page sets `text-autospace` (the small gap between hanzi or kana
 and Latin letters or digits, so messages carry no space for it); Japanese lines break between phrases
 (`word-break: auto-phrase`). The line height is the page's fixed 1.45 in every language. MapLibre's own CJK/Korean
@@ -208,6 +218,18 @@ the player text still written inline in `app/src`, per folder (`--list <folder>`
 count is zero (T-4355), so a new line in it is a string to move or to mark `// i18n-ignore: <why>`. Whole files of data or
 diagnostics (`game/currency.ts`, `saveState.ts`, `crashCount.ts`, `freezeTrace.ts`, `oomRetry.ts`, `workers/clockPatch.ts`,
 `demandTrace.ts`) are skipped by the scan (`SKIP` in the check).
+
+**Texts worded by vehicle** (`{vehicle, select, ...}`). `other` stands for exactly one kind, so a kind nobody worded
+is a fault and never reads as "train": a text names all but one of every kind, or of one group in
+`game/vehicleKinds.ts` (rail, the bus and ferry panel). Six trip texts, listed in the check, are also shown for a
+trip over several kinds: they name every kind and their `other` is "ride". In dev the game also logs a console error
+when a text is shown for a vehicle it wasn't worded for. A function that words a vehicle has no "train" default: the
+caller names the vehicle, or the typecheck fails.
+
+To add a kind of vehicle, add it to `VEHICLES`, and to a group in `VEHICLE_GROUPS` only for texts it can show (not a
+group whose texts it never reaches, such as `rail` for a kind without capacity resources). The check then lists
+every text that needs words and the typecheck the tables. `--vehicles` prints the texts worded by vehicle, those
+under another placeholder name too, to read through.
 
 ## Translating
 

@@ -10,7 +10,8 @@ the water. The old layout's first stage and block placing are still in `layout.t
 ## The button and key M
 
 A button at the top left of the Cities tab, on the row with the leaderboards' trophy and the
-achievements' medal at its right (`ui/DiagramButton.tsx`, placed by `AchievementsButton`; Anita,
+achievements' medal at its right and the [isochrone map](ui-demand-views.md#isochrone-map)'s button beside it
+(`ui/DiagramButton.tsx`, placed by `AchievementsButton`; Anita,
 2026-11-03) swaps the map for the diagram, and back; so does **M** (`DIAGRAM_KEY`, `diagram/view.ts`).
 Its icon is a map folded in three panels (T-2615). Hover: "Show network diagram (M)", and while the diagram is up
 "Show map (M)". **Esc** goes back to the map too, once
@@ -55,16 +56,24 @@ zoom-out limit all of it stays in view; T-3825). A drawing that fits in the view
 - **Terminal line bullets** (T-5139): an optional toggle (`diagramBullets`, off by default, kept in localStorage as
   `anitabuilder-diagram-bullets`) with a circled-1 icon and hover "Show line bullets". When on, `diagram/terminalBullets.ts`
   paints small line bullets (`game/bullet.ts`, matching each line's colour and shape) near the terminal stations (and cut-city
-  stubs) of visible non-loop rail and tram lines at pitches of at least 2.5 CSS px. Lines ending at the same terminal are
+  stubs) of visible rail and tram lines at pitches of at least 2.5 CSS px. A circle line gets one bullet across all its
+  drawn segments, even when cut by the chosen cities. After placing terminal bullets, the diagram tries the outside of
+  the longest straight stretch with a station-free midpoint, breaking ties from top to bottom then left to right.
+  Lines ending at the same terminal are
   grouped into a compact row (at most 4 per row, deduplicated by letter, colour and shape), placed off the pill along the
   line's outward direction first or at the clearest octilinear spot off pills, station names, ribbons and other bullets;
   unselected lines' bullets fade with the focus, clicking selects the line and hovering shows its tag. Drawn at paint time
   only (instant toggle); the saved picture follows it.
-- **Save picture**: an icon button (download) with the hover "Save picture" saves the whole diagram,
-  unselected, in the current theme, as "<game name> diagram.png" ("Network diagram.png" without a
-  name), the busy tag saying "Saving picture" meanwhile. Its pitch is the largest names level of at
-  most 10 px (9.9 px) that keeps it within 16,000 px a side and 120 million px; failing all, the lines
-  alone as large as fits.
+- **Save picture**: an icon button (download) with the hover "Save picture" opens a list of two formats, PNG and SVG,
+  under it. Either saves the whole diagram, unselected, in the current theme, as "<game name> diagram.png" or ".svg"
+  ("Network diagram" without a name), the busy tag saying "Saving picture" meanwhile. Its pitch is the largest names
+  level of at most 10 px (9.9 px); a PNG's also keeps it within 16,000 px a side and 120 million px, and failing all
+  it is the lines alone as large as fits.
+- **The SVG** comes from the same painters as the PNG, which draw through `PaintContext` (`diagram/svgContext.ts`):
+  `SvgContext` writes each call as an element, in the picture's px to 2 decimals, grouped by kind (water, borders,
+  cities, buses-ferries, lines, stations, names, bullets). A painter may use only what `PaintContext` lists, and makes
+  its paths with `toPath`. Names are text in the page's font, which is not in the file: without that font, a program
+  shows its own sans-serif.
 
 ## The drawing
 
@@ -79,9 +88,13 @@ other over more than a pitch, nearer than their bundles' half widths together, h
 strokes moved aside until the bundles sit side by side, the way it already lies, else the way its stations
 lie (`apart`; up to 4 passes). So no line is drawn under another. A line with high-speed trains (T-817) has a
 stripe of the background colour along its middle, 0.34 of its stroke, so it reads as two thin strokes of its
-colour (T-2272; notes/T-2272.md for the maps this follows). A stroke that would be under a device px wide
-is drawn a px wide at its width's share of its opacity, at least a quarter of it, so no line vanishes far
-out; a high-speed line drawn so has no stripe (T-2408).
+colour (T-2272; notes/T-2272.md for the maps this follows); a maglev line has a light gray middle the same width. As
+on the map, a rubber-tired line has a black middle a twelfth of its width and a monorail line white dots a third of
+it, here at least 5 line widths apart along the line. A cable car line is half a train line's width, as on the map, with
+tower marks every 6 strokes along it (not at its real towers), each inside its own place in a bundle. A stroke that
+would be under a device px wide is drawn a px wide at its width's share of its opacity, at least a quarter of it, so
+no line vanishes far out; one drawn so has no stripe or dots (T-2408). A shared drawing holds only the high-speed
+stripe and the tram, so the community's cards show the other kinds as plain lines.
 
 **Pills.** Each station's pill lies along an axis: of the four octilinear axes through its place, the
 one every line stopping there crosses, and of those the one giving the shortest pill. Where none
@@ -124,6 +137,22 @@ networks"). The rail lines alone make the graph, so a network's rail layout is t
   degrees between the stations (within 2 pitches, a ferry 4, corners rounded at 2 pitches), and posted back. Nothing is
   laid out again, and a change to the buses alone asks for this only. The names were placed without them, so a thin line
   can pass under a name.
+- **Buses beside rail** (T-5987). After fitting and adding stubs, a whole straight bus run moves sideways until its
+  stop dots clear the rail casing. Each straight bus or rail segment uses its nearest 45 degree direction and its midpoint,
+  as for rail spacing. Touching clearance strips count as one bundle. The parallel overlap must exceed
+  both one pitch and the sideways move, which can be at most six pitches. Through turns and short jogs of up to one
+  pitch, keep one side until a U-turn.
+  Choose the smaller total move. Within half a pitch, prefer the side the bus comes from and leaves towards, then
+  the right going from the west end (south end for a north-south stretch). Adjacent runs meet at their new intersection,
+  including the last and first runs of a loop. A U-turn joins the two shifted ends even when they are on opposite sides.
+  When a jog shrinks to zero, its neighbours continuing in the same direction count as one straight run.
+  If a move would leave a run in place or fold one back, try the other side for the whole stretch. Prefer the side
+  that leaves less of the run length in place. Where neither side avoids a fold, skip the folded run and meet
+  its neighbours at their new intersection. Join their ends directly if they are parallel or meeting would
+  reverse either neighbour. Keep the terminus when the first or last approach folds.
+  Skip an unshifted jog of up to one pitch that would take the bus under the rail and back if its neighbours
+  can meet without reversing and a loop would keep at least three sides. Inside bends use the rail radius
+  (six strokes). A stop clear of its station pill gets its own dot. Buses on the same street can still cover each other.
 - **A ferry over the drawn water** (T-3824; Anita, 2026-11-20: "draw ferries after drawing water so that their ports
   actually line up closer to the coastline"): with the water on, the drawn sea, bands and fillets are put on a grid
   (half a pitch, coarser for a long route) within 12 pitches of the ferry's carried route. Each port that is no station
@@ -194,10 +223,12 @@ drawing as it comes (with the spots below), unless the player pans or zooms mean
 - **The whole network kept.** While cities are chosen, the whole network's layout stays in hand, so going back to it
   lays nothing out when the network has not changed. Clicks, hovers and the riders on a stretch count a run's stops from
   its place in its line.
-- **The picture** follows the choice. **Share network** always sends the whole network: with cities chosen it asks the
+- **The picture** follows the choice. **Share network** always sends the whole network: with cities chosen, or none, it asks the
   clock worker for the whole network's graphs too and uses the layout kept, else lays it out (not shown). That layout
   is lines and names alone (the shared drawing has no water, borders or city names): no carried map, no rivers, and a
-  region laid out this way is laid out again if the diagram is opened (T-3642).
+  region laid out this way is laid out again if the diagram is opened (T-3642). With the diagram closed the clock worker
+  stops sending graphs once the share's arrive. A share asked while another's drawing is under way waits for graphs of the
+  network as it is then.
 
 ## Zone borders
 
@@ -336,9 +367,9 @@ layout worker after the borders (names and anchors), chosen, sized and placed on
   biggest, only when no city or town is left). No name is shown twice. The page fetches a zone's list only when
   such a block exists, after the first drawing, and the worker names again when it arrives; until then (or with
   no list or no place left) the block has no name.
-- The saved picture, too big for station names at any level, is the lines alone at the largest scale that fits, with
+- A saved PNG, too big for station names at any level, is the lines alone at the largest scale that fits, with
   the city names under them (the count by the picture's size, at most 40).
-- The saved picture is drawn and encoded in strips (`PICTURE_STRIP_AREA`, `encodePngRows`), outside graphics memory, so a
+- A saved PNG is drawn and encoded in strips (`PICTURE_STRIP_AREA`, `encodePngRows`), outside graphics memory, so a
   big one doesn't cost the map its graphics. One that can't be made says so and the game goes on.
 
 ## The graph
@@ -349,7 +380,9 @@ by its lowest station node id on the lines. Each rail line becomes the chain of 
 through, first stop to last: its own path's stations (a station at a piece's end, or placed on a piece without
 cutting it inside the stretch of it the line runs, T-4807), and the stations whose platform is within
 35 m of its track and parallel (within about 25 degrees), found from `corridors.ts`' beside table (a
-station's own edges' end samples name the edges beside it, a station placed on a piece the sample it is in). A stop
+station's own edges' end samples name the edges beside it, a station placed on a piece the sample it is in). That table
+samples every edge with lines each 25 m (`SAMPLE_M`), and a sample names the other edges running the same way within
+20 m (`CORRIDOR_M`), or out to 30 m along from where they were within 20 m (`HOLD`). A stop
 none of that finds (its platform on a piece beside that no line runs on) goes where the sim puts it, its metres along
 the path (`stopS`). A complex met again within 300 m with
 one other between is met once. Edges join consecutive complexes of a chain and carry its lines, each with
@@ -448,7 +481,7 @@ those), so every browser, and the Node checks, lay a graph out to the same bits.
   that clears the pair, between its neighbours, only where it leaves fewer close pairs; failing that
   both of the pair part of the way. Key nodes stay, so no angle changes.
 - **Order**: on each piece one stroke per line, lines sharing a stroke on each of its edges sharing one,
-  left to right by `lineBands.ts`' pairwise rule on
+  left to right, pair by pair, on
   the diagram's own places (follow two lines ahead to where they part, the one turning left goes left;
   else look back), with a fixed order where three or more go around in a circle.
 - **Every layout starts afresh** from the stations' sheet places (The rubber sheet), not from the last drawing.
@@ -528,9 +561,7 @@ the sheet (a tenth), the lines and the carry (seven tenths) and the map.
   again, until none is (up to 12 rounds; a city map's 8 left one station of New York with a line to Binghamton off its land once the centres grew, T-3345). So water takes the difference between
   neighbouring land masses' moves, and every station is on its own land. Solved by conjugate gradients with a multigrid
   whose prolongation follows the matrix (black box multigrid), made once and again only where a solve does not settle.
-  The solve runs in WASM (`sim/src/diagram.rs`, in the track module, which the diagram worker loads), with the same
-  arithmetic in the same order as the JavaScript one in `sheetLines.ts`, so the same bits; `?perfOff=carryWasm` (or a
-  module that does not load) solves in JavaScript.
+  The solve runs in WASM (`sim/src/diagram.rs`, in the track module, which the diagram worker loads once).
 - **Past the lattice** (T-4806): a place past the lattice's box (the stations' box and its margin), such as a bus or ferry
   route leaving the network or a far town, is mapped as the box's nearest point, then the rest of the way by the turn and
   scale that best fit the whole lattice (`pastEdge` in sheet.ts), for the sheet's map and the carry alike. So it keeps
@@ -559,7 +590,9 @@ the sheet (a tenth), the lines and the carry (seven tenths) and the map.
   took out where it joined two pieces of water (a pill's land across a narrow river, a thin piece's band falling short)
   is joined again where the water within 12 pitches round the gap is in two pieces of 40 square pitches or more: the
   cheapest way by sides through the gap (land round a pill 6 times dearer, never a pill or the water a routed river took
-  out), carved a pitch round. So a river reads as one water to its mouth (Newark Bay with the Passaic and the
+  out), carved a pitch round. Skip a channel if it would separate land joined in that box both on the carried grid
+  and just before carving. Other pieces of water around the gap can still be joined.
+  So a river reads as one water to its mouth (Newark Bay with the Passaic and the
   Hackensack, the Harlem River into the East River).
 - **Narrow rivers** (with the water button on, on a city map; a map 600 km across or more draws only water wide enough
   to show as area; `riverRoute.ts`, T-3358, notes/T-3358.md): the river finder's arcs (Water above, a 25 m cell) joined
@@ -649,7 +682,10 @@ network is split into regions, each laid out on a sheet of its own, so a city ke
   500 km and the joined box stays within 1,200 km on a side (New York and Philadelphia, not New York and Chicago); and
   any two whose boxes overlap join, whatever the distance (a region inside another's box could not be placed apart
   from it where its geography puts it). A rail-connected network across a continent is one region, on one sheet with
-  the coarse grid as before (T-3453 is a finer grid near dense cities).
+  the coarse grid as before (T-3453 is a finer grid near dense cities). Every place in a region is held on the side of
+  the world nearest the region's middle, which is the middle of the narrowest stretch of longitude that holds the region,
+  so a region over 180 is drawn as it would be anywhere else (a thin line longer than half the world runs on from the stop
+  that put it in the region).
 - **Order**: the region with the station nearest the map's centre is laid out first and shown at once; then the
   others, nearest first, each drawn as it comes, until all are. A region the same as last time (its graph and names)
   is not laid out again after an edit elsewhere; while a region is being laid out again its old drawing stays up.

@@ -1,20 +1,21 @@
-//! T-3974 / T-4798 / T-3975: crossover geometry, free-spot finder and turnback crossover placement.
+//! T-3974 / T-4798 / T-3975: crossover geometry and turnback crossover placement.
 //!
 //! A crossover is single track between two nodes split out of a piece of two or more tracks (`plan_crossover`), linked
 //! at each end to one track across. Its speed is the highest its S allows up to the track's own (`Network::s_cap`).
-//! `Network::free_spans` and `spot_on_piece` are shared by turnback placement (T-4798) and the crossover placer (T-3975).
+//! Where one fits is asked of the network (`net/xo_room.rs`), by the route search and the placer alike.
 //! Which crossovers a line needs is one rule, its cheapest cycle (`turns.rs`, T-5415).
 
+use super::edits::EditHistory;
 use super::*;
 use crate::track::lateral::LineOff;
 use crate::track::net::{path_dir, path_edge, path_key, path_part, EditFrom, PathEntry, View, DAY_UNKNOWN};
-use crate::track::pair_walk::placement::{split_pair, Walk};
-use crate::track::shunt::{FarTurn, WalkAction, WalkStep, XoStretch, WALK_LEGS};
-use crate::track::throat::{SNAP_SLACK_M, THROAT_MAX_M};
-pub(super) use manual_crossover::{invert_map, ChainSeg, ManualCrossoverReq, NodeEnd, XoEnd};
-use manual_crossover::{XoCut, XoCuts, XoSingle};
+use crate::track::shunt::XoStretch;
+pub(super) use manual_crossover::{invert_map, xo_room, ChainSeg, ManualCrossoverReq, NodeEnd, XoCut, XoEnd};
+use manual_crossover::{XoCuts, XoSingle};
 pub(super) use turns::CycleInput;
-pub(super) use turns::{CycleSeed, Laid, LayErr, MidRun, Relay};
+#[cfg(test)]
+pub(super) use turns::LINES_ASKED;
+pub(super) use turns::{CycleSeed, EndWays, Laid, LayErr, MidRun, Relay};
 
 #[derive(Default)]
 pub(super) struct MovedCrossovers {
@@ -75,7 +76,7 @@ impl PlannedCrossover {
 pub(super) fn crossover_single_data(
     a: u32,
     b: u32,
-    pis: Vec<Pi>,
+    line: Line,
     single_id: u32,
     off_a: f64,
     off_b: f64,
@@ -91,179 +92,39 @@ pub(super) fn crossover_single_data(
     let mid_cm = ((off_a + off_b) * 50.0).round() as i16;
     tracks.recs_mut()[0].off = (mid_cm != 0).then(|| LineOff::from_cm(mid_cm));
     let day = if built { DAY_UNKNOWN } else { 0 };
-    EdgeData { a, b, tracks, pis, built, off: false, kind, sep: false, day, limit: 0, ramp, bundle: Default::default(), shift }
+    EdgeData { a, b, tracks, pis: line.corners(), ramps: line.ramps, built, off: false, kind, sep: false, day, limit: 0, ramp, bundle: Default::default(), shift }
 }
 
-/// How far (m) a split point's projected chainage may stray from where it was asked for and still count as not snapped.
-/// Projecting a point back onto a curved piece's fitted arcs is only good to about 0.2 mm; `split_plan`'s snaps move it
-/// metres.
-const PROJECT_EPS: f64 = 1e-3;
-
-/// A free spot for a turnback crossover on piece `edge` between `slots[0]` (arriving) and `slots[1]` (leaving).
-#[derive(Clone, Debug)]
-pub(super) struct TurnbackSpot {
-    pub edge: u32,
-    /// Chainage `[lo, hi]` with `lo < hi`.
-    pub span: [f64; 2],
-    /// Slots on `edge` (in `edge`'s a->b frame): `[slot_in, slot_out]`.
-    pub slots: [usize; 2],
-    /// True when the turning stop lies past `span[1]` (toward `b`), false when before `span[0]` (toward `a`).
-    pub toward_hi: bool,
-    /// T-5181: the crossover stretch it shares, for a parallel crossover on a disjoint track pair of 4+ tracks.
-    pub alongside: Option<XoStretch>,
-    pub fit: Fit,
-}
-
-/// Validate one split point `s` on piece `e`: `SPLIT_ROOM` from both ends, post-snap chainage within
-/// `PROJECT_EPS` of `SPLIT_ROOM`, not on a ramp, and not inside another track's platform. Returns post-snap chainage.
-fn split_point_ok(net: &Network, e: u32, s: f64, slots: Option<[usize; 2]>) -> Result<f64, Issue> {
-    let refuse = Issue::SplitPoint { edge: e };
-    if !net.edge_ok(e) {
-        return Err(refuse);
-    }
-    let len = net.edge_len[e as usize];
-    if s < SPLIT_ROOM || s > len - SPLIT_ROOM {
-        return Err(refuse);
-    }
-    let (nd, _, _) = net.split_plan(e, s)?;
-    let at = net.project(e, nd.x, nd.y).0;
-    if at < SPLIT_ROOM - PROJECT_EPS || at > len - SPLIT_ROOM + PROJECT_EPS {
-        return Err(refuse);
-    }
-    let (p_lo, p_hi) = (s.min(at), s.max(at));
-    if net.ramp_spans(e).into_iter().any(|(a, b)| a - 2.0 < p_hi && p_lo < b + 2.0) {
-        return Err(refuse);
-    }
-    if net.split_blocked_by_other_platform(e, s, slots) || net.split_blocked_by_other_platform(e, at, slots) {
-        return Err(Issue::NoRoomForCrossover { edge: e });
-    }
-    Ok(at)
-}
-
-/// Curvature-proof sliding search over span `(a, b)`: try `extra` anchors and 10 m steps nearest first, stepping
-/// length down from `want` to `least` at each anchor until `check` accepts.
-fn slide_spot<T>(
-    (a, b): (f64, f64),
-    near_hi: bool,
-    near_limit: Option<f64>,
-    min_margin: f64,
-    extra: &[f64],
-    mut lengths: impl FnMut(f64) -> Option<(f64, f64)>,
-    mut check: impl FnMut(f64, f64, f64) -> Option<T>,
-) -> Option<T> {
-    let mut anchors: Vec<f64> = vec![if near_hi { b } else { a }];
-    anchors.extend(extra.iter().copied().filter(|&x| x >= a && x <= b));
-    let step = 10.0;
-    let mut cur = if near_hi { b - step } else { a + step };
-    while (near_hi && cur >= a + min_margin) || (!near_hi && cur <= b - min_margin) {
-        anchors.push(cur);
-        cur = if near_hi { cur - step } else { cur + step };
-    }
-    anchors.sort_by(|x, y| if near_hi { y.total_cmp(x) } else { x.total_cmp(y) });
-    anchors.dedup_by(|x, y| (*x - *y).abs() < 0.5);
-    for anchor in anchors {
-        if near_limit.is_some_and(|lim| if near_hi { anchor < lim - 1e-6 } else { anchor > lim + 1e-6 }) {
-            continue;
-        }
-        let Some((least, want)) = lengths(anchor) else { continue };
-        let avail = if near_hi { anchor - a } else { b - anchor };
-        if avail < least - 1e-6 {
-            continue;
-        }
-        // Projection can shave a few µm off a split, so the shortest try keeps a small margin over `least`.
-        let floor = if avail >= least + 0.35 { least + 0.25 } else { least };
-        let mut try_len = avail.min(want).max(floor);
-        loop {
-            let (tlo, thi) = if near_hi { (anchor - try_len, anchor) } else { (anchor, anchor + try_len) };
-            if let Some(hit) = check(tlo, thi, least) {
-                return Some(hit);
+impl Network {
+    pub(crate) fn crossover_room_issue(&self, crossovers: &BTreeSet<u32>) -> Option<Issue> {
+        for &x in crossovers {
+            for &line in self.lines_on_edge(x) {
+                let mut path = self.line_path(line).to_vec();
+                path.extend(self.back_path(line).unwrap_or_default());
+                if let Some(i) = path.iter().position(|&p| path_edge(p) == x) {
+                    let stops = [0, 1].map(|r| crate::track::runs::run_nodes(self.line_runs(line), self.line_stops(line), r));
+                    let (from, to) = turns::no_room_stops(self, [&stops[0], &stops[1]], &path, i);
+                    return Some(Issue::NoRoomForCrossovers { line, from, to });
+                }
             }
-            if try_len <= floor + 1e-6 {
-                break;
-            }
-            try_len = (try_len - ((try_len - floor) / 2.0).clamp(2.0, 20.0)).max(floor);
         }
+        None
     }
-    None
-}
 
-/// A free spot for a turnback crossover between two split singles: `(edge, split_s, outward_fwd)` on arrival single
-/// `a` (outer half linked) and departure single `b` (inner half linked).
-#[derive(Clone, Copy, Debug)]
-pub(super) struct SplitSpot {
-    pub a: (u32, f64, bool),
-    pub b: (u32, f64, bool),
-}
-
-struct SingleSeg {
-    edge: u32,
-    fwd: bool,
-    dist0: f64,
-    len: f64,
-}
-
-fn single_chain(net: &Network, start_e: u32, start_w: u32, max_dist: f64, station: u32, fit: Fit) -> Vec<SingleSeg> {
-    let mut out = vec![];
-    let (mut cur_e, mut cur_w, mut dist) = (start_e, start_w, 0.0);
-    let mut seen = vec![start_e];
-    for _ in 0..WALK_LEGS {
-        if !net.edge_ok(cur_e) || net.edge_tracks[cur_e as usize] != 1 {
-            break;
-        }
-        let len = net.edge_len[cur_e as usize];
-        let fwd = cur_w == 0;
-        out.push(SingleSeg { edge: cur_e, fwd, dist0: dist, len });
-        let start_s = if fwd { 0.0 } else { len };
-        if net.anchor_obstacle(cur_e, start_s, fwd, station, Some([0, 0]), fit, crate::track::net::View::Planned).is_some() {
-            break;
-        }
-        dist += len;
-        if dist >= max_dist {
-            break;
-        }
-        let far_n = net.end_node(cur_e, fwd as u32);
-        let Some((ne, nw)) = net.plain_joint_other(far_n, cur_e) else { break };
-        if seen.contains(&ne) || net.edge_tracks[ne as usize] != 1 {
-            break;
-        }
-        seen.push(ne);
-        cur_e = ne;
-        cur_w = nw;
+    pub(crate) fn across_leads(&self, [a, b]: [Pi; 2], [dir_a, dir_b]: [f64; 2]) -> Vec<Pi> {
+        let scaled = self.frame().scaled();
+        let how = LeadHow { scaled, cap: R_CAP, full: false, street: None, between: R_CAP };
+        let [la, lb] = end_leads([&|_| Some(dir_a), &|_| Some(dir_b)], [a, b], &[], &how).map(|l| l.map(|l| l.p));
+        let mut v = vec![a];
+        v.extend(la);
+        v.extend(lb);
+        v.push(b);
+        tighten_leads(&mut v, la.is_some(), lb.is_some(), R_CAP, scaled);
+        v
     }
-    out
 }
 
 impl TrackApi {
-    /// T-3974 / T-4798 / T-5208: validate chainages `clicks` on piece `e` for a crossover between `slots[0]` and
-    /// `slots[1]`, as tight as `fit` allows.
-    fn crossover_span(&self, e: u32, clicks: [f64; 2], slots: [usize; 2], fit: Fit) -> Result<[f64; 2], Issue> {
-        let net = &self.w.net;
-        let (refuse, no_room) = (Issue::SplitPoint { edge: e }, Issue::NoRoomForCrossover { edge: e });
-        if !net.edge_ok(e) {
-            return Err(refuse);
-        }
-        let n = net.edge_recs[e as usize].n() as usize;
-        if n < 2 || slots[0] == slots[1] || slots[0] >= n || slots[1] >= n {
-            return Err(no_room);
-        }
-        let recs = net.edge_recs[e as usize].recs();
-        let d = net.track_off_at(e, recs[slots[1]].key, clicks[1]).gap(net.track_off_at(e, recs[slots[0]].key, clicks[0])).abs();
-        let least = fit.least_len(d, net.edge_kind[e as usize].spec().min_radius);
-        let (lo, hi) = (clicks[0].min(clicks[1]), clicks[0].max(clicks[1]));
-        let (lo_at, hi_at) = (split_point_ok(net, e, lo, Some(slots))?, split_point_ok(net, e, hi, Some(slots))?);
-        let (span_lo, span_hi) = (lo.min(lo_at), hi.max(hi_at));
-        if net.ramp_spans(e).into_iter().any(|(a, b)| a - 2.0 < span_hi && span_lo < b + 2.0) {
-            return Err(refuse);
-        }
-        if net.busy_spans(e, Some(slots), fit, false).iter().any(|&(a, b)| (a < hi && lo < b) || (a < hi_at && lo_at < b)) {
-            return Err(no_room);
-        }
-        if (hi_at - lo_at) < least - 1e-6 {
-            return Err(no_room);
-        }
-        Ok(clicks)
-    }
-
     /// T-3974 / T-5121: the S of a crossover along its centreline pieces `pcs` (length `l`), from offset `offs[0]` at
     /// `s = 0` to `offs[1]` at `s = l` (ground m, left looking a->b), two equal curves (`geom::s_radius`) whose tangent
     /// points lie on those two tracks' lines. Works for single-piece, non-adjacent, multi-piece, and scissors crossovers.
@@ -296,10 +157,10 @@ impl TrackApi {
     /// `clicks[1]` on `slots[1]`. `way` sets the single's `TrackRec::way` (0 automatic, 1 a->b, 2 b->a, 3 two-way);
     /// `built` sets whether the single is built (false for blueprint). Centred at the two tracks' midpoint (`TrackRec::off`).
     pub(crate) fn plan_crossover(&mut self, e: u32, clicks: [f64; 2], slots: [usize; 2], way: u8, built: bool, fit: Fit) -> Result<PlannedCrossover, Issue> {
-        let s = self.crossover_span(e, clicks, slots, fit)?;
+        let s = self.w.net.crossover_span(e, clicks, slots, fit)?;
         let net = &self.w.net;
         let fwd = s[0] <= s[1];
-        let ((nd0, _, _, at0), (nd1, _, _, at1)) = (net.split_plan_at(e, s[0])?, net.split_plan_at(e, s[1])?);
+        let ((nd0, at0), (nd1, at1)) = (net.split_joint(e, s[0])?, net.split_joint(e, s[1])?);
         let off = |slot: usize, at: f64| {
             let o = net.track_off_at(e, net.edge_recs[e as usize].recs()[slot].key, at);
             o.on_copy(fwd).own_line_m()
@@ -321,30 +182,19 @@ impl TrackApi {
         {
             return Err(Issue::NoRoomForCrossover { edge: a_edge });
         }
-        split_point_ok(net, a_edge, a_s, Some([0, 0]))?;
-        split_point_ok(net, b_edge, b_s, Some([0, 0]))?;
-        let ((ma, _, _, at_a), (mb, _, _, at_b)) = (net.split_plan_at(a_edge, a_s)?, net.split_plan_at(b_edge, b_s)?);
+        net.split_point_ok(a_edge, a_s, Some([0, 0]))?;
+        net.split_point_ok(b_edge, b_s, Some([0, 0]))?;
+        let ((ma, at_a), (mb, at_b)) = (net.split_joint(a_edge, a_s)?, net.split_joint(b_edge, b_s)?);
         let [(o_a, ax, ay, th_a), (o_b, bx, by, th_b)] = [(a_edge, at_a), (b_edge, at_b)].map(|(e, s)| {
             let key = net.edge_recs[e as usize].recs()[0].key;
             let (x, y, _) = net.track_pos_at(e, key, s);
             (net.track_off_at(e, key, s), x, y, geom::pos_at(net.edge_pieces(e), s).2)
         });
         let gap = (ax - bx).hypot(ay - by) / net.k_at(ay);
-        let scaled = net.frame().scaled();
-        let dir_a = if a_fwd { th_a + std::f64::consts::PI } else { th_a };
-        let dir_b = if b_fwd { th_b } else { th_b + std::f64::consts::PI };
-        let (la, lb) = end_leads(
-            |t| lead_in_capped(ma.x, ma.y, ma.level, dir_a, t, scaled, R_CAP),
-            |t| lead_in_capped(mb.x, mb.y, mb.level, dir_b, t, scaled, R_CAP),
-            (ma.x, ma.y),
-            (mb.x, mb.y),
-            &[],
+        let cverts = net.across_leads(
+            [Pi::new(ma.x, ma.y, 0.0, ma.level), Pi::new(mb.x, mb.y, 0.0, mb.level)],
+            [if a_fwd { th_a + PI } else { th_a }, if b_fwd { th_b } else { th_b + PI }],
         );
-        let mut cverts = vec![Pi::new(ma.x, ma.y, 0.0, ma.level)];
-        cverts.extend(la);
-        cverts.extend(lb);
-        cverts.push(Pi::new(mb.x, mb.y, 0.0, mb.level));
-        tighten_leads(&mut cverts, la.is_some(), lb.is_some(), R_CAP, scaled);
         let fit = net.fit(&cverts);
         if fit.len <= 1e-6 || gap <= 0.5 || ma.level != mb.level {
             return Err(Issue::NoRoomForCrossover { edge: a_edge });
@@ -353,15 +203,15 @@ impl TrackApi {
         let [ka, kb] = [a_edge, b_edge].map(|e| net.edge_kind[e as usize]);
         let s = XoSingle {
             verts: self.crossover_s_along(&fit.pieces, fit.len, [ma.level, mb.level], offs),
-            pis: cverts[1..cverts.len() - 1].to_vec(),
+            line: Line { v: geom::corners(&cverts), from: ma.level, ramps: vec![] },
             offs,
             way,
             built,
-            kind: if ka.spec().v_cap_kmh <= kb.spec().v_cap_kmh { ka } else { kb },
+            kind: ka.slower(kb),
             ramp: 0,
             shift: Default::default(),
         };
-        let mut cuts = XoCuts::new(net, XoCut::Real);
+        let mut cuts = XoCuts::new(XoCut::Real);
         let meets = self.cut_end(&mut cuts, a_edge, a_s, (at_a, ma), 0, a_fwd)
             .and_then(|m| Ok([m, self.cut_end(&mut cuts, b_edge, b_s, (at_b, mb), 0, !b_fwd)?]));
         match meets {
@@ -371,284 +221,6 @@ impl TrackApi {
                 Err(err)
             }
         }
-    }
-
-    /// T-4798 / T-3975 / T-5049: find the nearest free spot on piece `e` inside `window = (w0, w1)` for a `fit` crossover
-    /// between `slots[0]` and `slots[1]`, taking the highest speed that fits up to `AUTO_XO_V` or `e`'s own if lower (down
-    /// to `fit.least_len`), or a length of `want_cap` m where crossovers share a gap.
-    /// Curvature-proof: validates post-snap chainages and slides past arc-end snap zones / steps length down when needed.
-    pub(super) fn spot_on_piece(
-        &self,
-        e: u32,
-        window: (f64, f64),
-        slots: [usize; 2],
-        near_hi: bool,
-        near_limit: Option<f64>,
-        want_cap: Option<f64>,
-        turn: Option<FarTurn<'_>>,
-        fit: Fit,
-    ) -> Option<[f64; 2]> {
-        let net = &self.w.net;
-        if !net.edge_ok(e) || net.is_crossover_host(e) {
-            return None;
-        }
-        let n = net.edge_recs[e as usize].n() as usize;
-        if n < 2 || slots[0] == slots[1] || slots[0] >= n || slots[1] >= n {
-            return None;
-        }
-        let recs = &net.edge_recs[e as usize];
-        let (k0, k1) = (recs.recs()[slots[0]].key, recs.recs()[slots[1]].key);
-        let (r0, r1) = (net.rail(e, k0), net.rail(e, k1));
-        let base_d = r1.own.gap(r0.own).abs();
-        let v_cap = net.v_cap(e);
-        let r_min = net.edge_kind[e as usize].spec().min_radius;
-        let lengths = |gap| {
-            let full = geom::s_len(gap, AUTO_XO_V.min(v_cap));
-            let least = fit.least_len(gap, r_min);
-            (least, want_cap.map_or(full, |c| c.clamp(least, full)))
-        };
-        let (least, want) = lengths(base_d);
-        // (a cheap gate: `xo_room` answers for a tight fit only)
-        if fit == Fit::Tight && net.xo_room(e, window, slots) < least {
-            return None;
-        }
-        let want_in = |a: f64, b: f64| -> f64 {
-            if r0.plain && r1.plain {
-                return want;
-            }
-            let s0 = (b - a).min(want);
-            let (lo0, hi0) = if near_hi { (b - s0, b) } else { (a, a + s0) };
-            let d_true = r1.off_at(hi0).gap(r0.off_at(lo0)).abs().max(base_d);
-            lengths(d_true).1
-        };
-        let len = net.edge_len[e as usize];
-        let (w0, w1) = (window.0.max(0.0), window.1.min(len));
-        if w1 - w0 < least {
-            return None;
-        }
-        let mut free = net.free_spans(e, slots, fit);
-        if near_hi {
-            free.reverse();
-        }
-        let valid_in = |lo: f64, hi: f64, a: f64, b: f64| -> bool {
-            if lo < a - 1e-6 || hi > b + 1e-6 || hi - lo < least - 1e-6 {
-                return false;
-            }
-            let (Ok((nd0, _, _)), Ok((nd1, _, _))) = (net.split_plan(e, lo), net.split_plan(e, hi)) else {
-                return false;
-            };
-            let (lo_at, hi_at) = (net.project(e, nd0.x, nd0.y).0, net.project(e, nd1.x, nd1.y).0);
-            if lo_at < a - PROJECT_EPS || hi_at > b + PROJECT_EPS || hi_at - lo_at < least - PROJECT_EPS {
-                return false;
-            }
-            if near_limit.is_some_and(|lim| if near_hi { hi_at < lim - PROJECT_EPS } else { lo_at > lim + PROJECT_EPS }) {
-                return false;
-            }
-            let far = if near_hi { lo_at } else { hi_at };
-            turn.is_none_or(|t| net.far_turn_run(e, far, (!near_hi) as usize, slots, t).is_some())
-                && self.crossover_span(e, [lo, hi], slots, fit).is_ok()
-        };
-        let mut fit_pieces: Option<Vec<(f64, f64)>> = None;
-        for (fa, fb) in free {
-            let (a, b) = (fa.max(w0), fb.min(w1));
-            if b - a < least {
-                continue;
-            }
-            // A span flush with `len - SPLIT_ROOM` projects a hair past it, so keep clear of the exact edges.
-            let (a, b) = if b - a > least + 0.1 { (a + 0.05, b - 0.05) } else { (a, b) };
-            let span_want = want_in(a, b);
-            let s_len = (b - a).min(span_want);
-            let (lo, hi) = if near_hi { (b - s_len, b) } else { (a, a + s_len) };
-            if valid_in(lo, hi, a, b) {
-                return Some([lo, hi]);
-            }
-            // If `split_plan`'s 2 m boundary snap trimmed the length just under `least`, widen the far end if room allows.
-            let (lo2, hi2) = if near_hi { ((lo - SNAP_SLACK_M).max(a), hi) } else { (lo, (hi + SNAP_SLACK_M).min(b)) };
-            if valid_in(lo2, hi2, a, b) {
-                return Some([lo2, hi2]);
-            }
-            // T-5049: curvature-proof sliding search — jump past arc-end snap zones and step s_len down from want to least.
-            let pcs = fit_pieces.get_or_insert_with(|| {
-                let f = net.fit(&net.edge_vertices(e));
-                f.pieces.iter().map(|p| (p.s0, p.s0 + p.len)).collect()
-            });
-            let mut extra: Vec<f64> = pcs.iter().flat_map(|&(ps0, ps1)| [ps0, ps1]).collect();
-            if fit.plat_clear(false).is_none() {
-                let margin = fit.own_plat_clear();
-                for p in net.platforms_on(e, margin) {
-                    if !p.hits_slots(net, e, Some(slots)) {
-                        let c = net.platform_reach(p.node) + margin;
-                        extra.extend([p.mid - c, p.mid + c]);
-                    }
-                }
-            }
-            if let Some(hit) = slide_spot(
-                (a, b),
-                near_hi,
-                near_limit,
-                least,
-                &extra,
-                |_| Some((least, span_want)),
-                |tlo, thi, _| valid_in(tlo, thi, a, b).then_some([tlo, thi]),
-            ) {
-                return Some(hit);
-            }
-        }
-        None
-    }
-
-    /// T-6889: where a double ends within `THROAT_MAX_M` and splits into two singles (`trip`'s, at a fork: `split_pair`),
-    /// find the nearest free spot between them for an arrival-side turnback crossover.
-    pub(super) fn spot_past_split(
-        &self,
-        station: u32,
-        edge: u32,
-        start_s: f64,
-        fwd: bool,
-        slots: [usize; 2],
-        trip: Option<&[PathEntry]>,
-        fit: Fit,
-    ) -> Option<SplitSpot> {
-        let net = &self.w.net;
-        let mut last: Option<WalkStep> = None;
-        net.walk_turnback_side::<()>(edge, start_s, fwd, slots, Walk::Throat, |st| {
-            let obs = net.anchor_obstacle(st.edge, st.start_s, st.fwd, station, Some(st.slots), fit, crate::track::net::View::Planned);
-            if obs.is_some() {
-                last = None;
-                WalkAction::Stop
-            } else {
-                last = Some(st);
-                WalkAction::Continue
-            }
-        });
-        let st = last?;
-        let walked = st.dist + if st.fwd { net.edge_len[st.edge as usize] - st.start_s } else { st.start_s };
-        let remain = THROAT_MAX_M - walked;
-        if remain <= 0.0 {
-            return None;
-        }
-        let [(ea, wa, _), (eb, wb, _)] = split_pair(net, st.edge, st.fwd as u32, st.slots, trip)?;
-        let chain_a = single_chain(net, ea, wa, remain, station, fit);
-        let chain_b = single_chain(net, eb, wb, remain, station, fit);
-        if chain_a.is_empty() || chain_b.is_empty() {
-            return None;
-        }
-        let busy_b: Vec<Vec<(f64, f64)>> = chain_b.iter().map(|seg| net.busy_spans(seg.edge, Some([0, 0]), fit, true)).collect();
-        for seg_a in &chain_a {
-            let max_u = (remain - seg_a.dist0).min(seg_a.len);
-            if max_u <= 0.0 {
-                continue;
-            }
-            let (w0, w1) = if seg_a.fwd { (0.0, max_u) } else { (seg_a.len - max_u, seg_a.len) };
-            let near_hi = !seg_a.fwd;
-            let mut free = net.free_spans(seg_a.edge, [0, 0], fit);
-            if near_hi {
-                free.reverse();
-            }
-            let pcs: Vec<f64> = net.fit(&net.edge_vertices(seg_a.edge)).pieces.iter().flat_map(|p| [p.s0, p.s0 + p.len]).collect();
-            let a_key = net.edge_recs[seg_a.edge as usize].recs()[0].key;
-            let a_fam = net.edge_kind[seg_a.edge as usize].spec().family;
-            let a_v = net.v_cap(seg_a.edge);
-            let a_rmin = net.edge_kind[seg_a.edge as usize].spec().min_radius;
-            for (fa, fb) in free {
-                let (a, b) = (fa.max(w0), fb.min(w1));
-                if b - a <= 1e-6 {
-                    continue;
-                }
-                let (a, b) = if b - a > 0.2 { (a + 0.05, b - 0.05) } else { (a, b) };
-                let proj = std::cell::Cell::new(None::<(usize, f64)>);
-                let hit = slide_spot(
-                    (a, b),
-                    near_hi,
-                    None,
-                    0.0,
-                    &pcs,
-                    |anchor| {
-                        let (ax, ay, _) = net.track_pos_at(seg_a.edge, a_key, anchor);
-                        let best = chain_b
-                            .iter()
-                            .enumerate()
-                            .filter(|(_, sb)| net.edge_kind[sb.edge as usize].spec().family == a_fam)
-                            .filter_map(|(bi, sb)| {
-                                let (s_b, _) = net.project(sb.edge, ax, ay);
-                                let b_key = net.edge_recs[sb.edge as usize].recs()[0].key;
-                                let (bx, by, _) = net.track_pos_at(sb.edge, b_key, s_b);
-                                let d_b = (ax - bx).hypot(ay - by) / net.k_at(ay);
-                                let u_b = if sb.fwd { s_b } else { sb.len - s_b };
-                                (sb.dist0 + u_b <= remain + 1e-6 && d_b > 0.5).then_some((bi, s_b, d_b))
-                            })
-                            .min_by(|x, y| x.2.total_cmp(&y.2))?;
-                        proj.set(Some((best.0, best.1)));
-                        let sb = &chain_b[best.0];
-                        let v_cap = a_v.min(net.v_cap(sb.edge));
-                        let r_min = a_rmin.max(net.edge_kind[sb.edge as usize].spec().min_radius);
-                        let want = geom::s_len(best.2, AUTO_XO_V.min(v_cap));
-                        let least = fit.least_len(best.2, r_min);
-                        // (`s_cap` can hold a single joining two doubles under `S_LEAST_V`; a tight fit's least is its radius)
-                        Some((if fit == Fit::Normal { least.min(want) } else { least }, want))
-                    },
-                    |tlo, thi, least| {
-                        let (bi, s_b) = proj.get()?;
-                        let sb = &chain_b[bi];
-                        let (s_near, s_far) = if seg_a.fwd { (tlo, thi) } else { (thi, tlo) };
-                        let a_at = split_point_ok(net, seg_a.edge, s_far, Some([0, 0])).ok()?;
-                        if a_at < a - PROJECT_EPS || a_at > b + PROJECT_EPS || (a_at - s_near).abs() < least - PROJECT_EPS {
-                            return None;
-                        }
-                        let b_at = split_point_ok(net, sb.edge, s_b, Some([0, 0])).ok()?;
-                        if busy_b[bi].iter().any(|&(ba, bb)| (s_b > ba && s_b < bb) || (b_at > ba && b_at < bb)) {
-                            return None;
-                        }
-                        let (Ok((nd_a, _, _)), Ok((nd_b, _, _))) = (net.split_plan(seg_a.edge, s_far), net.split_plan(sb.edge, s_b)) else {
-                            return None;
-                        };
-                        if nd_a.level != nd_b.level {
-                            return None;
-                        }
-                        Some(SplitSpot { a: (seg_a.edge, s_far, seg_a.fwd), b: (sb.edge, s_b, sb.fwd) })
-                    },
-                );
-                if hit.is_some() {
-                    return hit;
-                }
-            }
-        }
-        None
-    }
-
-    /// Walk out from `(edge, start_s, fwd)` through the terminal throat (`THROAT_MAX_M`, so a train can turn on it by a
-    /// stub turn) along continuing tracks (`pair_on`) to find the nearest free spot for a turnback crossover between
-    /// `slots[0]` (arriving) and `slots[1]` (leaving).
-    fn spot_on_side(
-        &self,
-        station: u32,
-        edge: u32,
-        start_s: f64,
-        fwd: bool,
-        slots: [usize; 2],
-        want_cap: Option<f64>,
-        turn: Option<FarTurn<'_>>,
-        fit: Fit,
-        walk: Walk<'_>,
-    ) -> Option<TurnbackSpot> {
-        let net = &self.w.net;
-        let mut parallel_cand: Option<TurnbackSpot> = None;
-        let found = net.walk_turnback_side(edge, start_s, fwd, slots, walk, |st| {
-            let (window, obs) = net.turn_step_window(&st, station, fit);
-            if !st.host {
-                let remain = (THROAT_MAX_M - st.dist).max(0.0);
-                let near_limit = Some(if st.fwd { st.start_s + remain } else { st.start_s - remain });
-                if let Some(span) = self.spot_on_piece(st.edge, window, st.slots, !st.fwd, near_limit, want_cap, turn, fit) {
-                    return WalkAction::Take(TurnbackSpot { edge: st.edge, span, slots: st.slots, toward_hi: !st.fwd, alongside: None, fit });
-                }
-            }
-            if parallel_cand.is_none() {
-                parallel_cand = net.stretch_spot(&st, window, fit, None, turn)
-                    .map(|xs| TurnbackSpot { edge: st.edge, span: xs.span, slots: st.slots, toward_hi: !st.fwd, alongside: Some(xs), fit });
-            }
-            if obs.is_some() { WalkAction::Stop } else { WalkAction::Continue }
-        });
-        found.or(parallel_cand)
     }
 
     /// Whether edge `xo` is still an auto-placed blueprint crossover candidate for cleanup or finalization.
@@ -703,14 +275,31 @@ impl TrackApi {
         let mut d = d.clone();
         let from = self.w.net.edit_from(id);
         let view = from.see(&self.w.net, &d);
-        if d.runs[0].is_empty() {
-            d.runs = crate::track::runs::autofill(&self.w.net, &d.runs, &d.stops, d.one_way, crate::track::runs::PathHint::Search(view));
+        if d.circuit.runs()[0].is_empty() {
+            d.circuit.set_runs(&self.w.net, crate::track::runs::autofill(&self.w.net, d.circuit.runs(), &d.stops, d.one_way, crate::track::runs::PathHint::Search(view)));
         }
         if CycleInput::on_track(&self.w.net, id, &mut d, view) {
             Op::Line { id, data: Some(d) }
         } else {
             base_op
         }
+    }
+
+    /// `cycle_on_track`, with the line's new ends on free platforms (`pick_free_platforms`) there is a way to.
+    fn free_ends_on_track(&mut self, id: u32, base_op: Op, from: &EditFrom) -> Op {
+        let base_op = self.cycle_on_track(id, base_op);
+        let new_end = |d: &LineData| {
+            let paths = [&d.path[..], d.back.as_ref().map_or(&[], |b| &b.path[..])];
+            (0..2).any(|r| super::platforms::new_end(&self.w.net, from, d.loop_kind, d.circuit.runs(), paths, r))
+        };
+        if matches!(&base_op, Op::Line { data: Some(d), .. } if !new_end(d)) {
+            return base_op;
+        }
+        let Ok(inv) = self.w.sketch(base_op.clone(), false) else { return base_op };
+        let mut laid = Laid { sketched: vec![inv], from: from.clone(), ..Laid::default() };
+        self.pick_free_platforms(id, None, &mut laid);
+        self.unsketch_laid(&mut laid);
+        if laid.ops.is_empty() { base_op } else { Op::Batch(std::iter::once(base_op).chain(laid.ops).collect()) }
     }
 
     pub(super) fn note_placed_turnbacks(&mut self, placed: Vec<(u32, u32)>) {
@@ -740,7 +329,7 @@ impl TrackApi {
         let is_rail = d.bus.is_none() && d.ferry.is_none();
         let dup = kind != EditKind::Removal && self.w.net.new_dup_refused(id, &d, allow_dup);
         if !dup {
-            self.w.net.fit_kind(id, &mut d);
+            d.clear_circle_lists();
         }
         if let Some(inv) = pre_inv {
             self.w.unsketch(inv);
@@ -754,19 +343,39 @@ impl TrackApi {
         let base_op = if base_ops.len() == 1 { base_ops[0].clone() } else { Op::Batch(base_ops.clone()) };
         // Removals never refuse for NoRoomForCrossovers (notes/T-5416.md §2.3).
         let refuse_room = !removal && enabled && (!self.w.net.line_ok(id) || self.line_cycle_closes(id));
-        let old_xos = if enabled && self.w.net.line_ok(id) { self.line_crossovers(id) } else { vec![] };
+        let old_xos = if is_rail && self.w.net.line_ok(id) { self.line_crossovers(id) } else { vec![] };
         let from = self.w.net.edit_from(id);
+        let before = self.end_ways(id);
+        let earlier = match &base_ops.last() {
+            Some(Op::Line { data: Some(d), .. }) if enabled => self.earlier_xos(id, d, &old_xos),
+            _ => Default::default(),
+        };
         let base_inv = if enabled { self.w.sketch(base_op.clone(), false).ok() } else { None };
         let Some(base_inv) = base_inv else {
-            let base_op = if is_rail && !enabled { self.cycle_on_track(id, base_op) } else { base_op };
-            return self.commit_turnback_op(id, base_op, kind);
+            let sent = base_ops.last().cloned();
+            let base_op = if is_rail && !enabled { self.free_ends_on_track(id, base_op, &from) } else { base_op };
+            if let (true, true, Some(Op::Line { data: Some(data), .. })) = (is_rail && !enabled, !removal, sent) {
+                if let Some(why) = self.offer_way_to_platform(id, &base_op, PendingLineEdit::Line { id, data, allow_dup }, from, &before) {
+                    return Err(why);
+                }
+            }
+            let op = self.with_cleanup(&base_op, &old_xos);
+            return match op.map(|op| self.commit_turnback_op(id, op, kind)) {
+                Some(Ok(0)) => Ok(0),
+                _ => self.commit_turnback_op(id, base_op, kind),
+            };
         };
         let sent_unrouted = self.w.net.line_path(id).is_empty() && CycleInput::line(&self.w.net, id, crate::track::net::View::Planned).is_some();
         let mut laid = Laid { sketched: vec![base_inv], from, ..Laid::default() };
-        let no_room = self.lay_edit(id, refuse_room, &mut laid, seed).err();
+        let no_room = self.lay_edit(id, refuse_room, &mut laid, seed, &earlier).err();
         let still_empty = self.w.net.line_path(id).is_empty();
+        let no_way = if removal { None } else { self.lit_without_way(id, &before) };
         self.sketch_cleanup_turnbacks(&old_xos, &mut laid.sketched, &mut laid.ops);
         self.unsketch_laid(&mut laid);
+        if let Some(station) = no_way {
+            self.release(&laid.nodes, &laid.edges);
+            return Err(Issue::NoRoomForCrossovers { line: id, from: station, to: station });
+        }
         let short_room = match no_room {
             Some(LayErr::Refused(from, to)) => {
                 self.release(&laid.nodes, &laid.edges);
@@ -802,36 +411,95 @@ impl TrackApi {
             res => {
                 self.release(&laid.nodes, &laid.edges);
                 if res.is_err() { return finish(res); }
-                finish(self.commit_turnback_op(id, base_op, kind))
+                // refused both ways, the refusal with the crossovers is the cause
+                let cause = (std::mem::take(&mut self.issues), self.money_short.take());
+                let bare = finish(self.commit_turnback_op(id, base_op, kind));
+                if matches!(bare, Ok(0)) {
+                    return bare;
+                }
+                (self.issues, self.money_short) = cause;
+                res
             }
         }
+    }
+
+    /// With turnbacks off, a platform added at a line's end gets an offer of the crossovers it needs, `NeedCrossovers`: for a
+    /// way in and out, or `NoRoomForCrossovers` where they don't fit, and for the line to run on it alone, so that the others
+    /// can come off in any order. None where it needs none.
+    fn offer_way_to_platform(&mut self, id: u32, base_op: &Op, edit: PendingLineEdit, from: EditFrom, before: &[Option<EndWays>; 2]) -> Option<Issue> {
+        let inv = self.w.sketch(base_op.clone(), false).ok()?;
+        let mut laid = Laid { sketched: vec![inv], from: from.clone(), ..Laid::default() };
+        if let Some(station) = self.lit_without_way(id, before) {
+            self.lay_lit_turns(id, |n| n == station, false, View::Planned, &mut laid);
+            if self.lit_without_way(id, before).is_some() || laid.specs.len() != laid.singles.len() {
+                self.price_laid(&mut laid, false);
+                return Some(Issue::NoRoomForCrossovers { line: id, from: station, to: station });
+            }
+        }
+        if let Some(alone) = self.added_alone(id, before, &from) {
+            if self.dry.is_some() {
+                // (a hover only asks whether the click makes an offer, and the plan is a search of its own)
+                self.price_laid(&mut laid, false);
+                self.set_offer(CrossoverOffer { line: id, price: 0.0, previews: vec![], specs: vec![], edit, pre_ops: vec![], saved_s: None });
+                return Some(Issue::NeedCrossovers { line: id });
+            }
+            let (_, offer) = self.plan_crossovers_for_edit_inner(PendingLineEdit::Line { id, data: alone, allow_dup: true }, None, from);
+            let mark = laid.mark();
+            if !offer.is_some_and(|offer| self.lay_specs(&offer.specs, false, &mut laid)) {
+                self.unlay_to(&mut laid, mark);
+            }
+        }
+        let needs = !laid.specs.is_empty();
+        let price = self.price_laid(&mut laid, needs);
+        if !needs {
+            return None;
+        }
+        self.set_offer(CrossoverOffer { line: id, price, previews: laid.previews, specs: laid.specs, edit, pre_ops: vec![], saved_s: None });
+        Some(Issue::NeedCrossovers { line: id })
+    }
+
+    /// Line `l` with only the platform its sketched edit added at a Terminal end, where it has no route so.
+    fn added_alone(&self, l: u32, before: &[Option<EndWays>; 2], from: &EditFrom) -> Option<LineData> {
+        let (r, new) = self.end_ways(l).into_iter().zip(before).enumerate().find_map(|(r, (now, was))| {
+            let (now, was) = (now?, was.filter(|was| Some(was.station) == now.map(|now| now.station))?);
+            let new = now.keys & !was.keys;
+            (new.count_ones() == 1).then_some((r, new))
+        })?;
+        let (d, runs) = self.on_platform_alone(l, r, new, from)?;
+        runs.is_none().then_some(d)
+    }
+
+    /// Line `l` with only the platform `key` (a bit) at the end of its run `r`, and its route so.
+    pub(super) fn on_platform_alone(&self, l: u32, r: usize, key: u16, from: &EditFrom) -> Option<(LineData, Option<[Vec<PathEntry>; 2]>)> {
+        let net = &self.w.net;
+        let mut d = net.line_data(l)?;
+        let last = d.circuit.runs()[r].len().checked_sub(1)?;
+        d.circuit.change_stop(r, last, |s| s.pick(key));
+        let runs = CycleInput::route(net, l, &d, from.see(net, &d));
+        Some((d, runs))
     }
 
     /// Sketch `base_op`, clean up any blueprint auto crossovers in `old_xos` left unneeded, and commit both as one
     /// batch (falling back to `base_op` alone if the combined batch fails).
     pub(super) fn run_and_clean(&mut self, base_op: Op, old_xos: &[u32]) -> u32 {
-        if !old_xos.iter().any(|&xo| self.is_blueprint_turnback(xo)) {
-            return self.run_answered(base_op);
+        match self.with_cleanup(&base_op, old_xos).map(|op| self.run_answered(op)) {
+            Some(0) => 0,
+            _ => self.run_answered(base_op),
         }
-        let Ok(base_inv) = self.w.sketch(base_op.clone(), false) else {
-            return self.run_answered(base_op);
-        };
-        let mut sketched = vec![base_inv];
-        let mut extra_ops: Vec<Op> = vec![];
-        self.sketch_cleanup_turnbacks(old_xos, &mut sketched, &mut extra_ops);
+    }
+
+    /// `base_op` and the removal of the blueprint auto crossovers in `old_xos` it leaves unneeded; None where it leaves none.
+    fn with_cleanup(&mut self, base_op: &Op, old_xos: &[u32]) -> Option<Op> {
+        if !old_xos.iter().any(|&xo| self.is_blueprint_turnback(xo)) {
+            return None;
+        }
+        let mut sketched = vec![self.w.sketch(base_op.clone(), false).ok()?];
+        let mut all = vec![base_op.clone()];
+        self.sketch_cleanup_turnbacks(old_xos, &mut sketched, &mut all);
         for inv in sketched.into_iter().rev() {
             self.w.unsketch(inv);
         }
-        if extra_ops.is_empty() {
-            return self.run_answered(base_op);
-        }
-        let mut all = vec![base_op.clone()];
-        all.extend(extra_ops);
-        let r = self.run_answered(Op::Batch(all));
-        if r != 0 {
-            return self.run_answered(base_op);
-        }
-        r
+        (all.len() > 1).then_some(Op::Batch(all))
     }
 
     /// T-4798: run `remove_line` for a rail/tram line, removing any blueprint turnback crossovers left unused by it.
@@ -847,8 +515,7 @@ impl TrackApi {
     }
 }
 
-/// T-5350: alternate platform (the arrival track's partner, from `other_platform_slot`) & opposing crossover leg at a
-/// `TERMINAL` terminus with arrival-side scissors.
+/// One more platform a line's end uses (`EndTurn::alts`), and the rows of its ways that no run of the line covers.
 pub(super) struct TerminalAlt {
     pub run: u8,
     pub station: u32,
@@ -866,7 +533,7 @@ pub(super) fn alt_ends_in(net: &Network, id: u32, ls: &crate::track::service::Li
     if count == 0 || count > ls.runs.len() || ls.runs.iter().take(count).any(|r| r.segs.is_empty()) {
         return vec![];
     }
-    if ls.ends.iter().take(count).all(|e| e.alt.is_none()) {
+    if ls.ends.iter().take(count).all(|e| e.alts.is_empty()) {
         return vec![];
     }
     let paths: Vec<_> = ls.runs.iter().take(count).map(|r| r.piece_path(net)).collect();
@@ -881,39 +548,36 @@ pub(super) fn alt_ends_in(net: &Network, id: u32, ls: &crate::track::service::Li
         }
     }
     let mut out = vec![];
-    for r in 0..count {
+    // (per run: the ways of an end's platforms share track)
+    let mut emitted = vec![];
+    for (r, alt) in (0..count).flat_map(|r| ls.ends[r].alts.iter().map(move |alt| (r, alt))) {
         let Some(station) = ls.ends[r].station else { continue };
-        let Some(alt) = ls.ends[r].alt else { continue };
         let run = r as u8;
         let stretch = if r == 0 || ls.is_loop() { ls.runs[r].stop_idx.len().saturating_sub(2) as u32 } else { 0 };
-        let (e_stub, slot_alt, alt_track) = (alt.piece, alt.slot_alt, alt.alt_track);
-        if !net.edge_ok(e_stub) {
-            continue;
-        }
+        let (e_stub, alt_track) = (net.track(alt.track).piece, alt.track);
+        let Some(slot_alt) = net.edge_recs.get(e_stub as usize).and_then(|x| x.slot_of(alt.key)) else { continue };
         let mut rows: Vec<[f64; super::runrows::ROW]> = vec![];
         let push_key_row = |rows: &mut Vec<[f64; super::runrows::ROW]>, pe: u32, key: u8, w0: f64, w1: f64, dir: u32| {
-            let tracks: Vec<crate::track::compile::TrackId> = net.piece_tracks(pe).collect();
-            let Some(at) = tracks.iter().position(|&t| net.track(t).key == key) else { return };
+            let Some(slot) = net.edge_recs[pe as usize].slot_of(key) else { return };
             let (w0, w1) = (w0.clamp(0.0, 1.0), w1.clamp(0.0, 1.0));
             if let Some(r) = rows.last_mut().filter(|r| {
-                r[0] == pe as f64 && r[1] == at as f64 && r[4] == dir as f64 && r[5] == stretch as f64
+                r[0] == pe as f64 && r[1] == slot as f64 && r[4] == dir as f64 && r[5] == stretch as f64
                     && ((r[2] - w1).abs() < 1e-6 || (r[3] - w0).abs() < 1e-6)
             }) {
                 (r[2], r[3]) = (r[2].min(w0), r[3].max(w1));
             } else {
-                rows.push([pe as f64, at as f64, w0, w1, dir as f64, stretch as f64, -1.0]);
+                rows.push([pe as f64, slot as f64, w0, w1, dir as f64, stretch as f64, -1.0]);
             }
         };
-        // Partner ways' entries not already on either run (cut with `stretches` too so `used` and ways compare like with like).
-        let stub_fwd = alt.branch().first().is_some_and(|&p| path_dir(p) == 0);
-        let mut emitted = vec![];
-        for st in net.stretches(alt.way_out.as_slice()).into_iter().chain(net.stretches(alt.way_in.as_slice())) {
+        // The ways' entries not already on either run (cut with `stretches` too so `used` and ways compare like with like).
+        let stub_fwd = alt.way_out.entries.first().is_some_and(|&p| path_dir(p) == 0);
+        for st in net.stretches(&alt.way_out.entries).into_iter().chain(net.stretches(&alt.way_in.entries)) {
             let p = st.entry;
             let (pe, key, pf) = (path_edge(p), path_key(p), crate::track::net::part_field(p));
-            if !net.edge_ok(pe) || used.contains(&(pe, key, pf)) || emitted.contains(&(pe, key, pf)) {
+            if !net.edge_ok(pe) || used.contains(&(pe, key, pf)) || emitted.contains(&(r, pe, key, pf)) {
                 continue;
             }
-            emitted.push((pe, key, pf));
+            emitted.push((r, pe, key, pf));
             let len = net.edge_len[pe as usize].max(1e-9);
             let (a, b) = net.path_window(p).unwrap_or((0.0, len));
             let (n0, n1) = net.path_nodes(p);
@@ -931,7 +595,7 @@ pub(super) fn alt_ends_in(net: &Network, id: u32, ls: &crate::track::service::Li
         // Step B: continuing half-platform stub at a through node station (non-anchor).
         if net.anchor_of(station).is_none() && net.port_count(station) >= 2 {
             let st_w = if net.edge_a[e_stub as usize] == station { 0 } else { 1 };
-            if let Some((e2, w2, s2)) = net.track_on_past_crossover(e_stub, st_w, slot_alt) {
+            if let Some((e2, w2, s2)) = net.track_on_past_crossover(e_stub, st_w, slot_alt as usize) {
                 if net.edge_ok(e2) {
                     if let Some(key) = net.edge_recs.get(e2 as usize).and_then(|r| r.recs().get(s2)).map(|r| r.key) {
                         let half = net.platform_len(station) as f64 * 0.5;
@@ -948,17 +612,17 @@ pub(super) fn alt_ends_in(net: &Network, id: u32, ls: &crate::track::service::Li
 }
 
 impl TrackApi {
-    /// T-5350, T-6200, T-7000: alternate platform & opposing crossover legs from `LineSvc::ends`, for `line_polylines`
+    /// T-5350, T-6200, T-7000: the other platforms its ends use, from `LineSvc::ends`, for `line_polylines`
     /// (map drawing), `station_picture` (platform badges) and Edit stops.
     pub(super) fn terminal_alt_ends(&self, id: u32) -> Vec<TerminalAlt> {
         self.svc_geom(id).map_or_else(Vec::new, |ls| alt_ends_in(&self.w.net, id, ls))
     }
 
-    /// T-5049, T-5350: when `upgrades::TERMINAL` is turned on at `stations`, lay both legs of the arrival-side scissors
-    /// for every open rail/tram line terminating there (built on built station and track, blueprint on blueprint,
-    /// degrading cleanly if room allows one leg only); when turned off, clean up the blueprint ones no line uses.
-    pub(super) fn plan_terminal_scissors_ops(&mut self, base_ops: &[Op], stations: &[u32], on: bool) -> (Vec<Op>, Vec<u32>, Vec<u32>, Vec<(u32, u32)>) {
-        let lines: Vec<u32> = self.rail_lines().filter(|&l| self.line_turns(l).iter().any(|n| stations.contains(&n.station))).collect();
+    /// T-5049, T-5350: when `upgrades::TERMINAL` is turned on at `stations`, lay the crossovers every open rail/tram line
+    /// terminating there lacks for the platforms it turns back on (built on built station and track, blueprint on blueprint,
+    /// and those that fit where not all do); when turned off, clean up the blueprint ones no line uses.
+    pub(super) fn plan_terminal_turns_ops(&mut self, base_ops: &[Op], stations: &[u32], on: bool) -> (Vec<Op>, Vec<u32>, Vec<u32>, Vec<(u32, u32)>) {
+        let lines: Vec<u32> = self.rail_lines().filter(|&l| self.line_ends(l).iter().any(|(_, n)| stations.contains(&n.station))).collect();
         if !self.turnbacks_enabled() || base_ops.is_empty() || lines.is_empty() {
             return (vec![], vec![], vec![], vec![]);
         }
@@ -974,9 +638,20 @@ impl TrackApi {
         let mut laid = Laid { sketched: vec![base_inv], ..Laid::default() };
         if on {
             for l in lines {
-                let built = self.line_turns(l).iter().filter(|n| stations.contains(&n.station)).all(|n| self.w.net.station_built(n.station));
-                self.ensure_terminal_scissors(l, built, View::Planned, &mut laid);
-                self.write_cycle_runs(l, false, View::Planned, &mut laid, &mut None);
+                let built = self.line_ends(l).iter().filter(|(_, n)| stations.contains(&n.station)).all(|(_, n)| self.w.net.station_built(n.station));
+                if self.runs_join(l) {
+                    let view = View::of_built(self.w.was_built(l));
+                    self.lay_used(l, built, &mut laid, |api, laid, again| {
+                        if again {
+                            api.write_cycle_runs(l, true, view, laid, &mut None);
+                        } else {
+                            api.lay_end_turns(l, built, view, laid, &mut None);
+                        }
+                        true
+                    });
+                } else {
+                    self.relay_broken([(l, turns::Relay { built, running: self.w.net.edit_from(l).running })], &mut laid);
+                }
             }
         } else {
             self.sketch_cleanup_turnbacks(&old_xos, &mut laid.sketched, &mut laid.ops);
@@ -1002,6 +677,8 @@ pub(super) struct CrossoverSpec {
     pub turn: bool,
     /// The node its first end meets, where that was there already (`lay_join`).
     pub node: Option<u32>,
+    /// It goes on the two nodes of a crossover there already (`lay_alongside`).
+    pub alongside: bool,
 }
 
 /// T-3975: the line edit paired with a pending crossover offer.
@@ -1015,16 +692,10 @@ pub(super) enum PendingLineEdit {
     Via {
         id: u32,
         data: LineData,
-        via: crate::track::vias::Via,
-        /// World coordinates of `via` before crossovers split its piece, so `build_pending_line` relocates it.
-        xy: (f64, f64),
+        via: crate::track::vias::TrackSpot,
     },
-    /// T-5055: re-route an already-committed line onto newly built detour crossovers, relocating any split vias.
-    Detour {
-        id: u32,
-        data: LineData,
-        via_xys: Vec<Option<(f64, f64)>>,
-    },
+    /// T-5055: re-route an already-committed line, as it is stored, onto newly built detour crossovers.
+    Detour { id: u32 },
 }
 
 pub(super) enum OfferState {
@@ -1096,6 +767,21 @@ fn find_piece_for_spec(net: &Network, spec: &CrossoverSpec) -> Option<(u32, [f64
     best.map(|b| (b.1, b.2, b.3))
 }
 
+/// The crossover whose two nodes `spec` goes on, with `lay_alongside`'s slots and which node comes first.
+fn find_host_for_spec(net: &Network, spec: &CrossoverSpec) -> Option<(XoStretch, [usize; 2], bool)> {
+    (0..net.edge_count() as u32).filter(|&x| net.edge_ok(x)).find_map(|x| {
+        let st = net.crossover_stretch(x)?;
+        let recs = &net.edge_recs[st.edge as usize];
+        let [Some(a), Some(b)] = spec.keys.map(|k| recs.slot_of(k)) else { return None };
+        let at = |k: usize, w: usize| {
+            let n = st.nodes[w] as usize;
+            (net.node_x[n] - spec.ends[k][0]).hypot(net.node_y[n] - spec.ends[k][1]) < 0.5
+        };
+        let far = [false, true].into_iter().find(|&far| at(0, usize::from(far)) && at(1, usize::from(!far)))?;
+        Some((st, [usize::from(a), usize::from(b)], far))
+    })
+}
+
 /// Find the live 2+ track piece `spec` runs along from node `n`, returning `lay_join`'s end, slots and length.
 fn find_join_for_spec(net: &Network, n: u32, spec: &CrossoverSpec) -> Option<(u32, [usize; 2], f64)> {
     if !net.node_ok(n) {
@@ -1140,95 +826,61 @@ fn find_singles_for_spec(net: &Network, spec: &CrossoverSpec) -> Option<((u32, f
     Some(((ea, sa, a_fwd), (eb, sb, b_fwd)))
 }
 
-/// T-5416 / T-6460: whether a line edit is adding/moving stops, removing stops (always succeeds), or a
+/// T-5416 / T-6460: whether a line edit is adding stops, moving one to another platform, removing stops (always succeeds), or a
 /// priced service-setting edit (`set_line_with_trains` on a new line, `set_line_one_way`) that keeps the money check.
+/// `Light` changes the platforms a running line's trains turn back on: refused where they can't use the new ones, as the
+/// line runs on the ones it has.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(in crate::track) enum EditKind {
     Add,
+    Move,
     Removal,
     Priced,
+    Light,
 }
 
 /// Build and route `LineData` for `edit` on the current (sketched or live) network using `route_cycle` + `settle_auto`,
 /// with `laid` sketched for it.
 fn build_pending_line(net: &Network, edit: &PendingLineEdit, laid: &Laid) -> Option<(u32, LineData)> {
+    // `data` is from before the crossovers were laid.
+    let carried = |data: &LineData| {
+        let mut d = data.clone();
+        d.circuit.each_spot(|v| *v = v.past_splits(&laid.ops));
+        d
+    };
     match edit {
         PendingLineEdit::Line { id, data, allow_dup } => {
-            let mut d = data.clone();
+            let mut d = carried(data);
             if super::platforms::routes_simply(&d) {
                 if let Some(ld) = super::platforms::simple_split(net, *id, &d, laid.see(net, &d)) {
                     d = ld;
                 }
             }
             let runs = CycleInput::route(net, *id, &d, laid.see(net, &d))?;
-            d.back = CycleInput::apply_runs(net, *id, &mut d, runs);
+            d.back = CycleInput::apply_runs(net, &mut d, runs);
             if !super::platforms::on_track_ok(net, *id, &d, *allow_dup) {
                 return None;
             }
             Some((*id, d))
         }
-        PendingLineEdit::Via { id, data, via, xy } => {
-            let mut d = data.clone();
-            // Relocate `via` onto whichever live half contains `xy` after crossovers split its original piece.
-            let mut relocated = *via;
-            let mut best: Option<(f64, u32, f32)> = None;
-            for e in 0..net.edge_count() as u32 {
-                if !net.edge_ok(e) || net.edge_recs[e as usize].slot_of(via.key).is_none() {
-                    continue;
-                }
-                let (s, dist) = net.project(e, xy.0, xy.1);
-                if dist < 2.0 && best.as_ref().map_or(true, |b| dist < b.0) {
-                    best = Some((dist, e, s as f32));
-                }
-            }
-            if let Some((_, e, s)) = best {
-                relocated.piece = e;
-                relocated.s = s;
-                for v in &mut d.vias {
-                    if *v == *via {
-                        *v = relocated;
-                    }
-                }
-            }
+        PendingLineEdit::Via { id, data, via } => {
+            let (mut d, via) = (carried(data), via.past_splits(&laid.ops));
             // (a search leaves out a waypoint whose piece is gone)
-            if !net.via_live(&relocated) {
+            if !net.via_live(&via) {
                 return None;
             }
+            let run = d.circuit.all_vias().find(|x| x.2 == via)?.0;
             let runs = super::vias::route_via_cand(net, *id, &d, true, f64::INFINITY, laid.see(net, &d))?.runs;
-            if runs[relocated.run as usize].is_empty() {
+            if runs[run].is_empty() {
                 return None;
             }
-            d.back = CycleInput::apply_runs(net, *id, &mut d, runs);
+            d.back = CycleInput::apply_runs(net, &mut d, runs);
             Some((*id, d))
         }
-        PendingLineEdit::Detour { id, data, via_xys } => {
-            let mut d = data.clone();
-            for (v, xy_opt) in d.vias.iter_mut().zip(via_xys.iter()) {
-                let Some((x, y)) = *xy_opt else { continue };
-                if net.edge_ok(v.piece) && net.edge_recs[v.piece as usize].slot_of(v.key).is_some() {
-                    let (s, dist) = net.project(v.piece, x, y);
-                    if dist < 2.0 {
-                        v.s = s as f32;
-                        continue;
-                    }
-                }
-                let mut best: Option<(f64, u32, f32)> = None;
-                for e in 0..net.edge_count() as u32 {
-                    if !net.edge_ok(e) || net.edge_recs[e as usize].slot_of(v.key).is_none() {
-                        continue;
-                    }
-                    let (s, dist) = net.project(e, x, y);
-                    if dist < 2.0 && best.as_ref().map_or(true, |b| dist < b.0) {
-                        best = Some((dist, e, s as f32));
-                    }
-                }
-                if let Some((_, e, s)) = best {
-                    v.piece = e;
-                    v.s = s;
-                }
-            }
+        PendingLineEdit::Detour { id } => {
+            let mut d = net.line_data(*id)?;
             let runs = CycleInput::route(net, *id, &d, laid.see(net, &d))?;
-            d.back = CycleInput::apply_runs(net, *id, &mut d, runs);
+            d.back = CycleInput::apply_runs(net, &mut d, runs);
             Some((*id, d))
         }
     }
@@ -1257,14 +909,15 @@ impl TrackApi {
     /// `from` is the line before anything of the edit was sketched.
     pub(super) fn plan_crossovers_for_edit_inner(&mut self, edit: PendingLineEdit, seed: Option<CycleSeed>, from: EditFrom) -> (PlacerOutcome, Option<CrossoverOffer>) {
         let (id, d, via) = match &edit {
-            PendingLineEdit::Line { id, data, .. } | PendingLineEdit::Detour { id, data, .. } => (*id, data, false),
+            PendingLineEdit::Line { id, data, .. } => (*id, data, false),
             PendingLineEdit::Via { id, data, .. } => (*id, data, true),
+            PendingLineEdit::Detour { .. } => unreachable!("check_detour_offer lays its own"),
         };
         let Some(inp) = CycleInput::of(&self.w.net, id, d, from.see(&self.w.net, d)) else { return (PlacerOutcome::Unreachable, None) };
         let inp = if via { inp.without_plats() } else { inp };
         let mut laid = Laid { from, ..Laid::default() };
         let (mut seed, mut res) = (seed, Ok(()));
-        let verified = self.lay_used(id, &mut laid, |api, laid, again| {
+        let verified = self.lay_used(id, false, &mut laid, |api, laid, again| {
             if !again {
                 let mut known = turns::seed_known(laid, seed.take());
                 res = api.lay_input(&inp, false, MidRun::Lay, true, laid, &mut known);
@@ -1326,16 +979,24 @@ impl TrackApi {
         }
     }
 
-    /// Lays each of `specs` as a blueprint crossover; false at the first that does not fit.
-    pub(super) fn lay_specs(&mut self, specs: &[CrossoverSpec], laid: &mut Laid) -> bool {
+    /// Lays each of `specs` as a crossover, blueprint unless `built` and the track under it is; false at the first that does not fit.
+    pub(super) fn lay_specs(&mut self, specs: &[CrossoverSpec], built: bool, laid: &mut Laid) -> bool {
         specs.iter().all(|spec| {
             if let Some(n) = spec.node {
-                find_join_for_spec(&self.w.net, n, spec).is_some_and(|(c, slots, length)| self.lay_join(n, c, slots, length, false, laid))
+                find_join_for_spec(&self.w.net, n, spec).is_some_and(|(c, slots, length)| self.lay_join(n, c, slots, length, built, laid))
             } else {
+                let host = if spec.alongside { find_host_for_spec(&self.w.net, spec) } else { None };
+                if host.is_some_and(|(st, slots, from_hi)| self.lay_alongside(st, slots, from_hi, built, Fit::Tight, laid)) {
+                    return true;
+                }
                 let plan = if let Some((e, clicks, slots)) = find_piece_for_spec(&self.w.net, spec) {
-                    Fit::ORDER.into_iter().find_map(|fit| self.plan_crossover(e, clicks, slots, spec.way, false, fit).ok())
+                    let built = built && self.w.net.edge_built[e as usize];
+                    Fit::ORDER.into_iter().find_map(|fit| self.plan_crossover(e, clicks, slots, spec.way, built, fit).ok())
                 } else {
-                    find_singles_for_spec(&self.w.net, spec).and_then(|(a, b)| self.plan_crossover_across(a, b, spec.way, false).ok())
+                    find_singles_for_spec(&self.w.net, spec).and_then(|(a, b)| {
+                        let built = built && [a.0, b.0].iter().all(|&e| self.w.net.edge_built[e as usize]);
+                        self.plan_crossover_across(a, b, spec.way, built).ok()
+                    })
                 };
                 plan.is_some_and(|plan| self.lay_plan(plan, spec.keys, spec.turn, laid))
             }
@@ -1348,7 +1009,7 @@ impl TrackApi {
             return false;
         }
         let Some((id, mut d)) = build_pending_line(&self.w.net, edit, laid) else { return false };
-        self.w.net.fit_kind(id, &mut d);
+        d.clear_circle_lists();
         self.w.sketch(Op::Line { id, data: Some(d) }, true).map(|inv| laid.sketched.push(inv)).is_ok()
     }
 
@@ -1358,7 +1019,8 @@ impl TrackApi {
     pub(super) fn price_laid(&mut self, laid: &mut Laid, offered: bool) -> f64 {
         self.unsketch_laid(laid);
         // automatic crossovers lay the offer without asking, and a hover only asks whether there is one
-        let shown = offered && !self.auto_crossovers && self.dry.is_none();
+        // (nor inside an edit still sketched, which the kept prices know nothing of: that offer's price is never read)
+        let shown = offered && !self.auto_crossovers && self.dry.is_none() && !self.w.has_sketch();
         let price = if shown {
             let mut reader = super::kept::PriceReader::new(&mut self.kept, &mut self.touched);
             self.w.trial_cost(Op::Batch(laid.ops.clone()), &mut reader).unwrap_or(0.0)
@@ -1382,26 +1044,22 @@ impl TrackApi {
             laid.sketched.push(inv);
             laid.ops.extend(offer.pre_ops.iter().cloned());
         }
-        if !self.lay_specs(&offer.specs, &mut laid) {
+        if !self.lay_specs(&offer.specs, false, &mut laid) {
             return abort(self, laid);
         }
-        if !self.auto_crossovers {
-            let mut specs = offer.specs.iter();
-            laid.placed.retain(|_| specs.next().is_some_and(|s| s.turn));
-        }
         let Some((id, mut d)) = build_pending_line(&self.w.net, &offer.edit, &laid) else { return abort(self, laid) };
-        self.w.net.fit_kind(id, &mut d);
+        d.clear_circle_lists();
         let line_op = Op::Line { id, data: Some(d) };
+        let old_xos = if self.w.net.line_ok(id) { self.line_crossovers(id) } else { vec![] };
+        let Ok(inv) = self.w.sketch(line_op.clone(), false) else { return abort(self, laid) };
+        laid.sketched.push(inv);
+        laid.ops.push(line_op);
         if self.turnbacks_enabled() {
-            let old_xos = if self.w.net.line_ok(id) { self.line_crossovers(id) } else { vec![] };
-            let Ok(inv) = self.w.sketch(line_op.clone(), false) else { return abort(self, laid) };
-            laid.sketched.push(inv);
-            laid.ops.push(line_op);
-            let _ = self.lay_edit(id, false, &mut laid, None);
-            self.sketch_cleanup_turnbacks(&old_xos, &mut laid.sketched, &mut laid.ops);
+            let _ = self.lay_edit(id, false, &mut laid, None, &Default::default());
         } else {
-            laid.ops.push(line_op);
+            self.pick_free_platforms(id, None, &mut laid);
         }
+        self.sketch_cleanup_turnbacks(&old_xos, &mut laid.sketched, &mut laid.ops);
         self.unsketch_laid(&mut laid);
         let broken = |w: &crate::track::world::TrackWorld| w.net.line_ok(line) && w.net.line_broken[line as usize];
         let r = self.commit(Op::Batch(std::mem::take(&mut laid.ops)), EditMode::free(false));
@@ -1458,12 +1116,17 @@ impl TrackApi {
             for inv in sketched.into_iter().rev() {
                 self.w.unsketch(inv);
             }
-            if !clean_ops.is_empty() && self.commit(Op::Batch(clean_ops), EditMode::free(false)) == 0 {
+            if !clean_ops.is_empty() && self.commit(Op::Batch(clean_ops), EditMode { history: EditHistory::Off { with_edit: true }, ..EditMode::free(false) }) == 0 {
                 cleaned = stale.len();
             }
         }
         // 2. Collect auto-placed blueprint crossovers used by `line` and partition by host piece `built`.
-        let xos = self.line_crossovers(line);
+        let mut xos = self.line_crossovers(line);
+        let others: Vec<u32> = candidates.into_iter().filter(|&xo| self.is_blueprint_turnback(xo) && !xos.contains(&xo)).collect();
+        if !others.is_empty() {
+            let alone = self.alone_crossovers(line);
+            xos.extend(others.into_iter().filter(|xo| alone.contains(xo)));
+        }
         let mut to_build: Vec<u32> = vec![];
         let mut stay_bp: usize = 0;
         for xo in xos.into_iter().filter(|&xo| self.is_blueprint_turnback(xo)) {
@@ -1483,17 +1146,14 @@ impl TrackApi {
         let ops: Vec<Op> = to_build
             .iter()
             .filter_map(|&xo| {
-                let mut d = self.w.net.edge_data(xo)?;
-                d.built = true;
-                d.tracks = d.tracks.all_built();
-                Some(Op::Edge { id: xo, data: Some(d) })
+                Some(Op::Edge { id: xo, data: Some(self.w.net.edge_data(xo)?.all_built()) })
             })
             .collect();
         if ops.is_empty() {
             return vec![0.0, 0.0, 0.0, 0.0, stay_bp as f64, cleaned as f64];
         }
         let op = if ops.len() == 1 { ops[0].clone() } else { Op::Batch(ops) };
-        if self.commit(op, EditMode::charged()) != 0 {
+        if self.commit(op, EditMode { history: EditHistory::Built, ..EditMode::charged() }) != 0 {
             // a refused commit changes nothing, so the crossovers stay blueprint: unpaid only where money was the reason
             return match self.money_short {
                 Some((need, _)) => vec![0.0, 0.0, to_build.len() as f64, need, stay_bp as f64, cleaned as f64],

@@ -86,7 +86,7 @@ fn t5230_spread_quad_extend_and_outer_delete_preserve_positions() {
             r.off = Some(crate::track::lateral::LineOff::from_cm(off));
         }
         // T-6583: The preview sets explicit offsets.
-        assert!(a.w.sketch(Op::Edge { id: e1, data: Some(d) }, false).is_ok());
+        assert!(a.w.apply_and_derive_trial(Op::Edge { id: e1, data: Some(d) }).is_ok());
     }
     let len1 = a.w.net.edge_len[e1 as usize];
     let spread_offs = a.w.net.slot_offs_m(e1, len1);
@@ -124,7 +124,7 @@ fn t5230_spread_quad_extend_and_outer_delete_preserve_positions() {
     assert_eq!(a.w.net.edge_recs[e3 as usize].recs().iter().map(|r| r.off.map(|o| o.cm())).collect::<Vec<_>>(), e2_stored, "e3 continues the 4 m spacing");
 
     // 4. Delete the outermost north track (slot 0, +6 m) of e3: surviving 3 tracks stay at [+2, -2, -6] (zero shift)
-    assert_eq!(a.delete_tracks(&[e3], &[0]), 0, "{}", a.issues());
+    assert_eq!(a.delete_station_track(&[e3], &[0], &[], u32::MAX), 0, "{}", a.issues());
     assert_eq!(a.w.net.edge_tracks[e3 as usize], 3);
     assert_eq!(
         a.w.net.edge_recs[e3 as usize].recs().iter().map(|r| r.off.map(|o| o.cm())).collect::<Vec<_>>(),
@@ -150,9 +150,9 @@ fn t5230_spread_quad_extend_and_outer_delete_preserve_positions() {
     let mut c = api();
     assert_eq!(c.add_route(&ends(free(0.0, 0.0), free(1000.0, 0.0)), &[], 4, false), 0, "{}", c.issues());
     let q = (0..c.w.net.edge_count() as u32).find(|&e| c.w.net.edge_ok(e)).unwrap();
-    assert_eq!(c.delete_tracks(&[q], &[0]), 0, "{}", c.issues());
+    assert_eq!(c.delete_station_track(&[q], &[0], &[], u32::MAX), 0, "{}", c.issues());
     assert_eq!(c.w.net.edge_recs[q as usize].recs().iter().map(|r| r.off.map(|o| o.cm())).collect::<Vec<_>>(), vec![Some(200), Some(-200), Some(-600)]);
-    assert_eq!(c.delete_tracks(&[q], &[2]), 0, "{}", c.issues());
+    assert_eq!(c.delete_station_track(&[q], &[2], &[], u32::MAX), 0, "{}", c.issues());
     assert_eq!(c.w.net.edge_recs[q as usize].recs().iter().map(|r| r.off.map(|o| o.cm())).collect::<Vec<_>>(), vec![None, None]);
 
     // 7. Connecting a spread 4-track station end to an existing unspread 4-track end keeps placed rails put
@@ -276,7 +276,7 @@ fn t6647_lengthening_onto_track_drawn_off_the_curve() {
     }
 }
 
-fn connector_scene(template: u8, tracks: u8, click: Option<f64>) -> (TrackApi, u32, u32, Vec<u32>) {
+pub(in crate::track::wasm) fn connector_scene(template: u8, tracks: u8, click: Option<f64>) -> (TrackApi, u32, u32, Vec<u32>) {
     let mut a = api();
     assert_eq!(a.add_route(&ends(free(0.0, 0.0), free(400.0, 0.0)), &[], tracks, false), 0, "{}", a.issues());
     let e = a.route_pieces[0];
@@ -306,7 +306,7 @@ fn t6566_held_island_keeps_the_built_connectors_ease() {
     assert!(a.w.net.fully_held(st));
     assert_eq!(a.w.net.edge_data(conn), record);
     assert_rails_kept("held connector", &a.w.net, &before, 1.0);
-    assert_eq!(a.construct_all(), 0, "{}", a.issues());
+    constructs_as_drawn("held connector", &mut a);
     assert_connector_meets(&a, e, conn);
 }
 
@@ -318,6 +318,85 @@ fn t6762_a_track_beside_the_connector_is_not_refused() {
     let y = net.track_off_at(e, p.key, 290.0).own_line_m() + crate::track::net::CLEAR_OTHER_M + p.d.out() / 2.0;
     assert_eq!(a.add_route(&ends(free(410.0, y), free(1000.0, y)), &[], 1, false), 0, "{}", a.issues());
     lengthen_onto_connector(&mut a, st, e, &pieces);
+}
+
+/// R4: a stored end that drifted 6 mm short of its piece's end still holds to it, whole or cut. Where two stations'
+/// pushes meet inside a piece, a track is moved once.
+#[test]
+fn r4_a_push_that_stops_millimetres_short_holds_to_the_end() {
+    use crate::track::lateral::slice_push;
+    use crate::track::net::{push_at, Push};
+    let mut a = api();
+    // 10 m past each end of the platforms leave no room to close up, so the tracks stay apart to both ends.
+    assert_eq!(a.add_route(&ends(free(0.0, 0.0), free(220.0, 0.0)), &[], 2, false), 0, "{}", a.issues());
+    let e = a.route_pieces[0];
+    assert_eq!(a.add_station_as(3, e, 110.0, 0.0, 200, "S".into(), super::stations::TEMPLATE_ISLAND, 2, 110.0, 0.0), 0, "{}", a.issues());
+    let st = a.last_stations()[0];
+    let len = a.w.net.edge_len[e as usize];
+    let pushes = a.w.net.stored_spread(st).to_vec();
+    assert!(pushes.len() == 2 && pushes.iter().all(|p| p.piece == e && p.l == [0.0; 2] && p.d.out() > 1.0), "{pushes:?}");
+    let rails = |a: &TrackApi| [0.0, 0.003, 0.1, len / 2.0, len - 0.1, len - 0.003, len].map(|s| a.w.net.slot_offs_m(e, s));
+    let laid = rails(&a);
+    let short = |by: f64| pushes.iter().map(|p| Push { s: [by, len - by], ..*p }).collect::<Vec<_>>();
+    a.w.net.set_station_spread(st, short(0.006));
+    assert_eq!(rails(&a), laid);
+    assert_eq!(a.check_invariants_pushes(), "");
+
+    for p in short(0.006) {
+        // Each half also runs on 10 m past the old end.
+        let cut = 80.0;
+        let mut halves = vec![];
+        slice_push(p, [0, 1], cut, len, [10.0; 2], &mut halves);
+        assert_eq!(halves.len(), 2);
+        for (half, len) in halves.iter().zip([cut + 10.0, len - cut + 10.0]) {
+            for s in [0.0, 0.1, 40.0, len - 0.1, len] {
+                assert_eq!(push_at(half, s, len), p.d, "{half:?} at {s} of {len}");
+            }
+        }
+        let [left, right] = [[p.s[0], cut], [cut, p.s[1]]].map(|s| Push { s, ..p });
+        for s in [0.0, cut - 0.1, cut - 0.003, cut, cut + 0.003, cut + 0.1, len] {
+            assert_eq!(push_at(&left, s, len) + push_at(&right, s, len), p.d, "at {s}");
+        }
+    }
+
+    // Further in, a push stops where it says, and the check sees the rail jump.
+    a.w.net.set_station_spread(st, short(0.06));
+    assert_eq!(a.check_invariants_pushes().matches(r#""inv":"I8""#).count(), 4);
+
+    // The same halfway along, where nothing holds the tracks on. With another push from there on they run straight.
+    let half = |w: usize| pushes.iter().map(move |p| Push { s: if w == 0 { [0.0, len / 2.0] } else { [len / 2.0, len] }, ..*p });
+    a.w.net.set_station_spread(st, half(0).collect());
+    assert_eq!(a.check_invariants_pushes().matches(r#""inv":"I8""#).count(), 2);
+    a.w.net.set_station_spread(st, half(0).chain(half(1)).collect());
+    assert_eq!(a.check_invariants_pushes(), "");
+
+    // T-8365: `[piece, 160 m platform's middle, push from, push to]`, m. A push that stops where the station's own platform
+    // does, on a piece too short to close up, is let through as a game opens (two old stations have it) but not after an
+    // edit; one that stops anywhere else on the piece is reported by both.
+    for ([len, mid, from, to], opening, edit) in [
+        ([163.0, 81.55, 0.0, 161.55], 0, 2),
+        ([168.0, 84.0, 4.0, 168.0], 0, 2),
+        ([163.0, 81.55, 0.0, 161.3], 2, 2),
+        ([1000.0, 694.0, 500.0, 1000.0], 2, 2),
+    ] {
+        let mut a = api();
+        assert_eq!(a.add_route(&ends(free(0.0, 0.0), free(len, 0.0)), &[], 2, false), 0, "{}", a.issues());
+        let e = a.route_pieces[0];
+        let j = a.w.net.edge_b[e as usize];
+        assert_eq!(a.add_route(&ends(at_node(&a, j), free(len + 166.0, 0.0)), &[], 2, false), 0, "{}", a.issues());
+        let next = a.route_pieces[0];
+        assert_eq!(a.add_station(3, e, mid, 0.0, 160, "S".into()), 0, "{}", a.issues());
+        let st = a.last_stations()[0];
+        let on = |piece: u32, s: [f64; 2]| pushes.iter().map(|p| Push { piece, s, ..*p }).collect::<Vec<_>>();
+        a.w.net.set_station_spread(st, on(e, [from, to]));
+        let found = |a: &TrackApi, piece: u32| (a.check_invariants_pushes().matches(r#""inv":"I8""#).count(), a.w.net.push_end_breaks([piece], false).len());
+        assert_eq!(found(&a, e), (opening, edit), "{len} m, {from} to {to}");
+        if to == 161.55 {
+            // The same place on the next piece, where the station has no platform.
+            a.w.net.set_station_spread(st, on(next, [0.0, 161.55]));
+            assert_eq!(found(&a, next), (2, 2), "on the next piece");
+        }
+    }
 }
 
 /// T-5401: snapshot dense world rail polylines for every track of every live piece in `net`,
@@ -414,6 +493,13 @@ pub(in crate::track::wasm) fn assert_rails_kept(label: &str, net: &crate::track:
         }
     }
     assert!(worst_mm <= max_mm, "{label}: existing rail moved by {worst_mm:.3} mm > {max_mm} mm ({worst_info})");
+}
+
+/// R118: Construct lays every rail where it was drawn before.
+pub(in crate::track::wasm) fn constructs_as_drawn(label: &str, a: &mut TrackApi) {
+    let drawn = a.w.net.in_construct_layout(|net| snapshot_rails(net, 2.0));
+    assert_eq!(a.construct_all(), 0, "{label}: {}", a.issues());
+    assert_rails_kept(label, &a.w.net, &drawn, 1.0);
 }
 
 /// Split `preview_route` output polyline into disconnected rail polylines using `preview_speeds` (`< 0` breaks).
@@ -600,9 +686,8 @@ fn t5399_spread_double_to_spread_double_invariant() {
             );
             // Splitting the short piece mid-span must preserve all rail coordinates.
             let snap_split = snapshot_rails(&a.w.net, 2.0);
-            let sn = a.w.net.alloc_node();
-            let se = a.w.net.alloc_edge();
-            assert!(a.w.apply(crate::track::world::Op::Split { edge: conn, s: conn_len * 0.5, node: sn, new_edge: se }).is_ok());
+            let (_, _, cut) = a.w.net.split_op(conn, conn_len * 0.5);
+            assert!(a.w.apply(cut).is_ok());
             assert_rails_kept(&format!("{label} (split)"), &a.w.net, &snap_split, 1.0);
         } else {
             // Long piece tapers smoothly to selected spacing in the flat middle.
@@ -1040,7 +1125,7 @@ fn t6752_passing_tracks_run_the_whole_platform_across_a_kind_change() {
                               (super::stations::TEMPLATE_SIDE, 1600.5)] {
         let mut a = passing_line(false, &[joint]);
         let east = edge_at(&a, 1700.0);
-        assert_eq!(a.set_edges_kind(&[east], 2), 0, "{}", a.issues());
+        assert_eq!(a.set_edges_kind(&[east], 2, &[]), 0, "{}", a.issues());
         let st = passing_station(&mut a, 200, template);
         lay_passing(&mut a, st);
         assert_passing_spacing(&a, 200, template);
@@ -1073,9 +1158,9 @@ fn passing_count_joint(one_way: bool) -> (TrackApi, u32) {
     let west = edge_at(&a, 1450.0);
     let east = edge_at(&a, 1550.0);
     // Limit the third track to the east piece, on the left of the through tracks.
-    assert_eq!(a.set_edges_kind(&[east], 2), 0, "{}", a.issues());
+    assert_eq!(a.set_edges_kind(&[east], 2, &[]), 0, "{}", a.issues());
     assert_eq!(a.add_track(&[east], 1), 0, "{}", a.issues());
-    assert_eq!(a.set_edges_kind(&[east], 1), 0, "{}", a.issues());
+    assert_eq!(a.set_edges_kind(&[east], 1, &[]), 0, "{}", a.issues());
     assert_eq!(a.w.net.edge_tracks[east as usize], 3);
     assert!(a.w.net.tracks_into(east, 0, 0).is_empty());
     if one_way {
@@ -1207,6 +1292,7 @@ fn check_passing_obstacle(dist: f64, crossover: bool, template: u8) {
 fn assert_rail_to_rail_crossover(a: &TrackApi, xo: u32) {
     let net = &a.w.net;
     let run = net.crossover(xo).expect("a single drawn between two tracks of a line is a crossover");
+    assert!(a.edge_crossover(xo), "and marked as one");
     let spans = run.spans(net).0;
     for (w, h) in [(0, &spans[0]), (1, spans.last().unwrap())] {
         let (x, y) = net.line_end(xo, w);
@@ -1288,6 +1374,7 @@ fn t7631_a_single_between_two_lines_is_no_crossover() {
         let net = &a.w.net;
         assert_eq!(net.merges_tail(single), Some(false), "joined to a double at each end");
         assert!(net.host_run(single).is_none() && net.orphan_host(single).is_none(), "joined {joined}");
+        assert!(!a.edge_crossover(single), "joined {joined}: no mark");
     }
     // Between two tracks of one line, 800 m apart, bent after it is drawn: drawing one with two corners cuts it between them.
     let cases = [
@@ -1315,7 +1402,7 @@ fn t7631_a_single_between_two_lines_is_no_crossover() {
             let single = a.route_pieces[0];
             let mut data = a.w.net.edge_data(single).unwrap();
             let clicked = data.pis.iter().position(|p| (p.x - 1400.0).abs() < 1.0).unwrap();
-            data.pis.splice(clicked..=clicked, corners.iter().map(|c| Pi::new(c[0], c[1], 0.0, Lv::GROUND)));
+            data.pis.splice(clicked..=clicked, corners.iter().map(|c| Corner::new(c[0], c[1], 0.0)));
             a.w.apply(crate::track::wasm::test_util::lay_piece(&a.w.net, single, data)).unwrap();
             assert_eq!(a.w.net.merges_tail(single), Some(false), "{shape}: joined to the line at each end");
             assert_eq!(a.w.net.host_run(single).is_some(), crossover, "{shape}, back {back}");
@@ -1341,25 +1428,41 @@ fn t6579_passing_tracks_end_joined_past_crossovers() {
 
 #[test]
 fn t7631_a_tail_merge_counts_as_a_track() {
-    let mut a = api_rich();
-    assert_eq!(a.add_route(&ends(free(0.0, 0.0), free(1700.0, 0.0)), &[], 2, false), 0, "{}", a.issues());
-    let wide = a.route_pieces[0];
-    let j = node_near(&a, 1700.0, 0.0);
-    a.set_route_join(&[1700.0, 2.0, f64::NAN, f64::NAN]);
-    assert_eq!(a.add_route(&ends(at_node(&a, j), free(3000.0, 2.0)), &[], 1, false), 0, "{}", a.issues());
-    a.set_route_join(&[]);
-    let tail = a.route_pieces[0];
-    let st = passing_station(&mut a, 200, super::stations::TEMPLATE_SIDE);
-    assert_eq!(a.w.net.station_passing_state(st), 1, "a double fed by a single");
-    let net = &a.w.net;
-    let slot = 1 - net.linked_slot(tail << 1, 0, wide << 1 | 1).expect("the tail carries on one track");
-    let onto = [2.0, tail as f64, 1850.0, 2.0, 0.0];
-    let pick = [wide as f64, slot as f64, net.port_s(j, wide << 1 | 1), onto[1], 0.0, net.project(tail, 1850.0, 2.0).0];
-    a.set_route_pick(&pick);
-    assert_eq!(a.add_route(&ends(at_node(&a, j), onto), &[], 1, false), 0, "{}", a.issues());
-    let merge = a.route_pieces[0];
-    assert_eq!(a.w.net.merges_tail(merge), Some(true), "laid as a merge");
-    assert_eq!(a.w.net.station_passing_state(st), 0);
+    for back in [false, true] {
+        let mut a = api_rich();
+        assert_eq!(a.add_route(&ends(free(0.0, 0.0), free(1700.0, 0.0)), &[], 2, false), 0, "{}", a.issues());
+        let wide = a.route_pieces[0];
+        let j = node_near(&a, 1700.0, 0.0);
+        a.set_route_join(&[1700.0, 2.0, f64::NAN, f64::NAN]);
+        assert_eq!(a.add_route(&ends(at_node(&a, j), free(3000.0, 2.0)), &[], 1, false), 0, "{}", a.issues());
+        a.set_route_join(&[]);
+        let tail = a.route_pieces[0];
+        let st = passing_station(&mut a, 200, super::stations::TEMPLATE_SIDE);
+        assert_eq!(a.w.net.station_passing_state(st), 1, "a double fed by a single");
+        let net = &a.w.net;
+        let slot = 1 - net.linked_slot(tail << 1, 0, wide << 1 | 1).expect("the tail carries on one track");
+        let ways = net.slot_ways(tail);
+        assert!(ways == [1] || ways == [2], "the tail runs one way: {ways:?}");
+        let mut at = [
+            (at_node(&a, j), [wide as f64, slot as f64, net.port_s(j, wide << 1 | 1)]),
+            ([2.0, tail as f64, 1850.0, 2.0, 0.0], [tail as f64, 0.0, net.project(tail, 1850.0, 2.0).0]),
+        ];
+        if back {
+            at.reverse();
+        }
+        a.set_route_pick(&[at[0].1, at[1].1].concat());
+        assert_eq!(a.add_route(&ends(at[0].0, at[1].0), &[], 1, false), 0, "{}", a.issues());
+        let merge = a.route_pieces[0];
+        let net = &a.w.net;
+        assert_eq!(net.merges_tail(merge), Some(true), "laid as a merge");
+        assert_eq!(net.station_passing_state(st), 0);
+        assert_eq!(net.slot_ways(tail), ways, "back {back}: the tail keeps its direction");
+        let on_tail: Vec<u32> = net.node_ports[net.end_node(merge, u32::from(!back)) as usize].ends().iter().copied().filter(|c| c >> 1 != merge).collect();
+        assert_eq!(on_tail.len(), 2, "back {back}: the tail is cut at the merge");
+        for c in on_tail {
+            assert_eq!(net.edge_recs[(c >> 1) as usize].recs()[0].join[(c & 1) as usize], Join::Auto, "back {back}: the tail's joins stay automatic");
+        }
+    }
 }
 
 #[test]

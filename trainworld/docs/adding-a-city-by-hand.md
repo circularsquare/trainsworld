@@ -9,8 +9,8 @@ wherever the next run finds it wrong; timings and older worked-example detail ar
 
 Rules that apply: CLAUDE.md "Working here" (pragmatic metro extent, basic checks, no extent study or
 calibration for plan rows) and "General sources and methods only". A US city uses US national sources
-(LODES, Census blocks, ACS, TIGER, NCES, IPEDS, FAA; a planned US row the `usa` module's, `docs/world-run.md` "A planned city", with
-tier 0's schools, universities and airports until T-1019). A city in another country uses tier 0 from global
+(LODES, Census blocks, ACS, TIGER, NCES, IPEDS, FAA; a planned US row the `usa` module's, `docs/world-run.md` "A planned city", with IPEDS
+for universities from the next rebuild and tier 0 for schools and airports). A city in another country uses tier 0 from global
 sources, with a country module replacing inputs one at a time ("Outside the US").
 
 Logs, check outputs and images go in `../artifacts/trainworld/` (from the maps root
@@ -32,7 +32,7 @@ Logs, check outputs and images go in `../artifacts/trainworld/` (from the maps r
   metro area (OMB, BLS's list, StatCan's CMA) trimmed or widened by judgement to whole units; no
   study. Whole units are also docs/zones.md's unit for non-city zones. **No unit may belong to
   another pack**: compare with every `CITIES[*]["counties"]` in `build_city.py`.
-- **A national border** inside the extent needs a factor (SPEC 4, "Borders outside the US") and
+- **A national border** inside the extent needs a factor (docs/demand-rules.md M9) and
   a water mask that knows the other side is land (OSM's does; Canada's adapter adds the US states
   to StatCan's).
 - **Id.** Three lowercase letters, unused.
@@ -118,7 +118,7 @@ It needs the sim crate to compile (`pack_walk`), or `TW_SIM_DIR`. Its log gives 
 median drive factor (1.3-1.5 in the US packs) and the snapping distance (a median cell over about
 300 m from a road means the region's OSM roads are thin).
 
-Last, merge the sparse cells (T-044, docs/demand-sources.md 4.1): `venv\Scripts\python.exe
+Last, merge the sparse cells (T-044, docs/demand-runtime.md "The cells"): `venv\Scripts\python.exe
 trainworld\pipeline\merge_cells.py wor`, seconds. It keeps the res-9 pack in
 `data/built/res9/wor.json/.bin` and writes the merged one to `data/packs`: sparse res-8 parents
 become one cell, in busier parents the sparse children that touch merge among themselves (T-466), and
@@ -147,7 +147,8 @@ university lump among the top cells by jobs as normal LODES (T-043); the rest is
 `read_pack.py` must print OK on the cells, commute, gravity (worst row and column sums around
 1e-4 or better, zones split by state where it applies, the border factor) and water lines. Water
 and land test points need no hand list (T-424): the gate (section 8) tests OSM water polygons'
-polylabels and OSM stations against the mask; `WATER_TESTS` in `read_pack.py` keeps the older
+polylabels and OSM stations against the mask, leaving out polygons under 80 m wide there or under the
+mask's own `min_width_m`; `WATER_TESTS` in `read_pack.py` keeps the older
 cities' hand points. Look at the water image: rivers and lakes where they belong, nothing odd at
 the edges. Record cells, population, jobs, commutes, zones and `.bin` raw and gzipped size.
 (`look_pack.py`'s titles say "2020 Census" and "LODES WAC" for every pack.)
@@ -180,7 +181,7 @@ zone registered by hand needs too.
 
 ## 7. Regional market and zones
 
-Every registered zone is in the world market (docs/regional.md 5.1, T-377). Its pack header
+Every registered zone is in the world market ([The world market](demand-market.md#the-world-market), T-377). Its pack header
 should name its country (`"country"`, ISO 3166 alpha-2; absent means US), which the joint commute
 gravity reads for border factors. In `pipeline/borders.json`, every country uses its
 `commute_reach_km` entry (else `commute_reach_default_km` 10 km) and factor 1 within the country
@@ -215,7 +216,6 @@ docs/zones.md 2).
 
 ## 8. Tests that list cities
 
-- `checks/t066-worker-check.mjs` reads the registry: nothing to add.
 - The browser check needs no hand row: the gate (below) makes one from OSM stations and the mask.
   It requires the test line to carry work and social, and each of shopping, school and medical
   that the pack has sites for within 1.5 km of a station; a purpose with no sites there is
@@ -248,8 +248,6 @@ Native and Node (`npm run wasm --prefix trainworld/app` only if Rust changed):
 
     python trainworld/checks/pack_gate.py <id>
     npm run check --prefix trainworld/app
-    node trainworld/checks/t066-worker-check.mjs
-    node trainworld/checks/t149-worker-check.mjs
 
 The gate checks weekday outings per resident with `trip_bands`: school about 0.11-0.15, university
 0.02-0.08, errands and social at New York's rates by construction; the gate fails a pack outside
@@ -282,7 +280,7 @@ and water-mask fetches.
 
 - `SPEC.md` section 3 (what is covered), section 5 if the market changed.
 - `docs/data-register.md`: the country's row.
-- `docs/demand-worldwide.md`: every rule the new country's data changed or could not follow.
+- [docs/country-data.md](country-data.md): every rule the new country's data changed or could not follow.
 - `notes/T-###.md`: footprint and why, sources, the pack table, checks, what was deleted.
 - `DECISIONS.md` for anything decided; `ARCHIVE.md` line, task off TASKS.md.
 

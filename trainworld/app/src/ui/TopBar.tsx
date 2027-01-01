@@ -6,7 +6,7 @@ import type { ComponentChildren } from "preact";
 import { clock, DEMAND_CAP, REAL4_SPEED, REAL_SPEED, SLIDER_STOPS, SPEEDS } from "../game/clock";
 import { activeCity, cityById, viewedZone } from "../game/cities";
 import { cityDemandViews, demandAskTurn, demandView, modeRides, modeSplit, viewRecomputing, viewUpdating } from "../game/demand";
-import { builtCities, RIDES_PER_PERSON, smallPct, WORLD_PEOPLE, WORLD_RIDES, worldTotals, worldView } from "../game/worldTotals";
+import { RIDES_PER_PERSON, smallPct, WORLD_PEOPLE, WORLD_RIDES, worldTotals, worldView } from "../game/worldTotals";
 import { citiesTransit, zoneTransit, type TransitShares } from "../game/transitModes";
 import { clockTime, dayOf, exact, money, moneyCash, usingUsd, withFullSymbol } from "../game/format";
 import { AVERAGE_DAY, awayNear, dateName, dateOf, dateRange, MONTH_LONG, rushRun, weekdayOf, whenAway, yearOf } from "../game/days";
@@ -14,6 +14,7 @@ import { PERIODS, periodAt } from "../game/periods";
 import { SkyBanner } from "./SkyBanner";
 import { StatusTag } from "./StatusTag";
 import { BusyTag } from "./BusyTag";
+import { diagramShown } from "../diagram/view";
 import { ViewedLike } from "./Community";
 import { calculateViewTrips } from "../game/community";
 import { lighter } from "../game/lighter";
@@ -32,7 +33,7 @@ import { liveMoney, moneyState } from "../game/money";
 import { cashShown } from "../game/pending";
 import { pointsShort, pointsShown } from "../game/points";
 import { Icon, TransitSegs } from "./widgets";
-import { manageSaveSlot, saveSlotsState } from "../workers/clockClient";
+import { gameStamp, manageSaveSlot, saveSlotsState } from "../workers/clockClient";
 import { START_CASH } from "../workers/saveFile";
 import { CACHE_VERSION } from "../workers/demandCache";
 import { savesOpen } from "./SavesPanel";
@@ -198,7 +199,7 @@ export function MapSky() {
   return <div class="map-sky">
     <SkyBanner skyTip={hols.length ? hols.join("\n") : undefined} bandTip={periodTip(minute)} />
     <ViewedLike />
-    <div class="sky-status"><StatusTag /><BusyTag /></div>
+    {!diagramShown.value && <div class="sky-status"><StatusTag /><BusyTag /></div>}
   </div>;
 }
 
@@ -317,29 +318,33 @@ const joinWhere = (place: string, day: string) => tSpaced(place && day ? t("topB
 
 function SaveNotice() {
   const state = saveSlotsState.value, light = tripsOff.value, { step, cores } = lighter();
+  let text: string, action: ComponentChildren;
+  if (state.viewing) {
+    text = t(light ? "topBar.viewingNoTrips" : "topBar.viewing", { name: state.viewing.name });
+    action = <button class="btn" onClick={() => manageSaveSlot("save")}>{t("topBar.viewSave")}</button>;
+  } else if (state.writable) {
+    if (!light && !step) return null;
+    text = t(light ? (step === 3 ? "topBar.stepTrips" : "topBar.noTrips") : step === 2 ? "topBar.stepIntercity" : cores ? "topBar.stepCores" : "topBar.stepMap");
+    action = step > 0 && <button class="btn" onClick={useMySettings}>{t("topBar.mySettings")}</button>;
+  } else {
+    text = state.reason ?? t("topBar.autosaveOff");
+    action = <button class="btn" onClick={() => { savesOpen.value = true; }}>{t("topBar.saves")}</button>;
+  }
+  return <SaveBanner key={gameStamp.value + ":" + text} text={text} calculate={light && !!(state.viewing || state.writable)}>{action}</SaveBanner>;
+}
+
+function SaveBanner({ text, calculate, children }: { text: string; calculate: boolean; children: ComponentChildren }) {
   const [going, setGoing] = useState(false);
   const [closed, setClosed] = useState(false);
-  // T-3851: a game opened without its trips; the button opens it again with them
-  const calc = light && <button class="btn save-notice-trips" disabled={going} onClick={() => {
-    setGoing(true);
-    void calculateViewTrips().then((why) => { if (why) { say(why, true); setGoing(false); } });
-  }}>{t("topBar.calculateTrips")}</button>;
-  // T-3257: a network viewed from Community is kept nowhere until saved
-  if (state.viewing) return <div class="save-notice" role="status">
-    <span>{t(light ? "topBar.viewingNoTrips" : "topBar.viewing", { name: state.viewing.name })}</span>
-    {calc}
-    <button class="btn" onClick={() => manageSaveSlot("save")}>{t("topBar.viewSave")}</button>
-  </div>;
-  // T-7765: a save on a step says so at every opening, for as long as its trips are missing
-  if (state.writable) return light || (step && !closed) ? <div class="save-notice" role="status">
-    <span>{t(light ? (step === 3 ? "topBar.stepTrips" : "topBar.noTrips") : step === 2 ? "topBar.stepIntercity" : cores ? "topBar.stepCores" : "topBar.stepMap")}</span>
-    {calc}
-    {step > 0 && <button class="btn" onClick={useMySettings}>{t("topBar.mySettings")}</button>}
-    {step > 0 && !light && <button class="btn icon" aria-label={t("modal.close")} onClick={() => setClosed(true)}><Icon.cross /></button>}
-  </div> : null;
+  if (closed) return null;
   return <div class="save-notice" role="status">
-    <span>{state.reason ?? t("topBar.autosaveOff")}</span>
-    <button class="btn" onClick={() => { savesOpen.value = true; }}>{t("topBar.saves")}</button>
+    <span>{text}</span>
+    {calculate && <button class="btn save-notice-trips" disabled={going} onClick={() => {
+      setGoing(true);
+      void calculateViewTrips().then((why) => { if (why) { say(why, true); setGoing(false); } });
+    }}>{t("topBar.calculateTrips")}</button>}
+    {children}
+    <button class="btn icon" aria-label={t("modal.close")} onClick={() => setClosed(true)}><Icon.cross /></button>
   </div>;
 }
 
@@ -371,7 +376,7 @@ export function TopBar() {
   const worldTip = total ? t("topBar.worldTip", { cities: total.cities, stations: total.stations }) : undefined;
   // T-3695: the transit share by kind of line, with the setting on
   const views = cityDemandViews.value;
-  const shares = !known ? null : total ? citiesTransit(builtCities().keys(), views) : city ? zoneTransit(views.get(city.id), city.id) : null;
+  const shares = !known ? null : total ? citiesTransit(total.ids, views) : city ? zoneTransit(views.get(city.id), city.id) : null;
   return (
     // T-3635: a page translator leaves the bar alone (numbers, a clock and a place name, all shown in the
     // game's language already); text it replaces would stop updating

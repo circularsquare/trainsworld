@@ -3,20 +3,71 @@ use crate::track::lv::Lv;
 
 /// A terrain file (`cost::ClassGrid`) of one class over the whole degree block round a point.
 fn terrain_block(lon: f64, lat: f64, class: u8) -> Vec<u8> {
+    terrain_runs(lon, lat, &[(class, 240 * 240)])
+}
+
+/// A terrain file over the whole degree block round a point, `runs` as (class, cells) row after row.
+fn terrain_runs(lon: f64, lat: f64, runs: &[(u8, usize)]) -> Vec<u8> {
     let (c0, r0) = (((lon + 180.0).floor() as i32) * 240, ((lat + 90.0).floor() as i32) * 240);
     let mut b = crate::track::cost::TERRAIN_MAGIC.to_vec();
     for v in [240u32, 240, c0 as u32, r0 as u32, 240] {
         b.extend(v.to_le_bytes());
     }
-    b.push(class);
-    let mut n = 240 * 240usize;
-    loop {
-        let x = (n & 0x7f) as u8;
-        n >>= 7;
-        if n == 0 { b.push(x); break; }
-        b.push(x | 0x80);
+    for &(class, mut n) in runs {
+        b.push(class);
+        loop {
+            let x = (n & 0x7f) as u8;
+            n >>= 7;
+            if n == 0 { b.push(x); break; }
+            b.push(x | 0x80);
+        }
     }
     b
+}
+
+/// docs/track-and-service.md "An old save's station node": the ground in force when an old save opens (water, rough
+/// terrain, both or none) doesn't change which of its stations become anchors, nor where.
+fn an_old_save_converts_the_same_on_any_ground() {
+    use crate::track::{save::OLD_NODE_STATIONS, tests::{old_station, set_old_station}};
+    let mut a = api();
+    a.set_cash(1e6);
+    // (off y = 0, the edge of a terrain block)
+    let y = 2500.0;
+    assert_eq!(a.add_route(&[free(0.0, y), free(1503.0, y)].concat(), &[], 2, false), 0, "{}", a.issues());
+    let joint = a.route_end();
+    assert_eq!(a.add_route(&[vec![1.0, joint as f64, 0.0, 0.0, 0.0], free(4010.0, y).to_vec()].concat(), &[], 2, false), 0, "{}", a.issues());
+    assert_eq!(a.construct_all(), 0, "{}", a.issues());
+    set_old_station(&mut a.w, joint, old_station(200, "Mid", true, 0));
+    assert!(a.w.net.anchor_of(joint).is_none() && live_edges(&a).len() == 2, "premise: a station node between two pieces");
+    let bytes = a.save();
+    let ll = a.to_lonlat(1503.0, y);
+    let open = |water: bool, rough: bool| {
+        let mut b = api();
+        if water {
+            // a pond under the joint, x 1400 to 1600
+            let (w, h) = (80u32, 20u32);
+            let row: Vec<u32> = (0..=h).map(|r| r * 2).collect();
+            let xs: Vec<u16> = (0..h).flat_map(|_| [19, 21]).collect();
+            let o = b.to_lonlat(0.0, 0.0);
+            b.add_pack_water(100.0, -500.0, y - 1000.0, w, h, &row, &xs, o[0], o[1]);
+        }
+        if rough {
+            let runs: Vec<(u8, usize)> = (0..240 * 240).map(|i| (1 + (i % 2) as u8 * 2, 1)).collect();
+            assert!(b.add_terrain(&terrain_runs(ll[0], ll[1], &runs)));
+        }
+        b.set_load_level(OLD_NODE_STATIONS);
+        assert!(b.load(&bytes));
+        let net = &b.w.net;
+        let anchors: Vec<_> = (0..net.node_count() as u32).filter_map(|n| net.anchor_of(n).map(|(e, at)| (net.station_name(n).to_string(), e, at.to_bits()))).collect();
+        (anchors, net.edge_cost.iter().sum::<f64>())
+    };
+    let (bare, price) = open(false, false);
+    assert_eq!(bare.len(), 1, "the station is an anchor: {bare:?}");
+    for (water, rough) in [(true, false), (false, true), (true, true)] {
+        let (anchors, on_ground) = open(water, rough);
+        assert!(on_ground > price + 1.0, "premise: the track stands on it, {on_ground} against {price}");
+        assert_eq!(anchors, bare, "water {water}, rough ground {rough}");
+    }
 }
 
 #[test]
@@ -56,6 +107,7 @@ fn terrain_reprices_blueprints_and_spares_bored_tunnels() {
     let saved = a.save();
     assert!(a.load(&saved));
     assert!((a.blueprint_cost() - after).abs() < 1e-6);
+    an_old_save_converts_the_same_on_any_ground();
 
     // T-7737: a block prices the track on its own ground again, and nothing else is priced or read
     let near = |a: &TrackApi| { let ll = a.to_lonlat(3000.0, 2500.0); terrain_block(ll[0], ll[1], 3) };
@@ -254,7 +306,7 @@ fn the_quote_after_the_ground_lands_is_what_construct_all_charges() {
     let s0 = tool_station(&mut a, n0, 200, "West");
     let s1 = tool_station(&mut a, n1, 200, "East");
     let l = a.new_line_id();
-    assert_eq!(a.set_line_with_trains(l, &[s0, s1], 4, 2, 0, 30.0, 180.0, 0, 0xd7263d, "L".into()), 0, "{}", a.issues());
+    assert_eq!(a.set_line_with_trains(l, &[s0, s1], 4, 2, 0, 0, 0xd7263d, "L".into()), 0, "{}", a.issues());
     let total = |a: &mut TrackApi| a.blueprint_cost_items().chunks_exact(7).map(|r| r[6]).sum::<f64>();
     let stale = total(&mut a);
     let ll = a.to_lonlat(1500.0, 0.0);
@@ -270,7 +322,7 @@ fn the_quote_after_the_ground_lands_is_what_construct_all_charges() {
 
 #[test]
 fn upkeep_is_cheaper_for_track_that_stays_on_the_ground() {
-    // T-1931, T-2619: US$35k a km a game day on the ground, 50k on a viaduct, 100k in cut and cover, 130k bored
+    // T-1931, T-2619, T-7997: US$15k a km a game day on the ground, 30k on a viaduct, 80k in cut and cover, 110k bored
     let mut up = vec![];
     for level in [0.0, 1.0, 3.0, -1.0, -2.0, -3.0] {
         let mut a = api();
@@ -280,23 +332,51 @@ fn upkeep_is_cheaper_for_track_that_stays_on_the_ground() {
         assert_eq!(a.construct_all(), 0, "{}", a.issues());
         up.push(a.upkeep()[1]);
     }
-    for (got, want) in up.iter().zip([0.35, 0.5, 0.5, 1.0, 1.3, 1.3]) {
+    for (got, want) in up.iter().zip([0.15, 0.3, 0.3, 0.8, 1.1, 1.1]) {
         assert!((got - want).abs() < 1e-3, "{up:?}");
     }
+    upkeep_by_kind_and_level();
     let params = api().money_params();
     assert_eq!((params[7], params[15], params[16], params[17]), (350.0, 500.0, 1000.0, 1300.0));
     // an edge pays the dearest structure it touches
     use crate::track::cost::track_upkeep_km as rate;
     assert_eq!((rate(0, 0), rate(0, 2), rate(-1, 3), rate(-3, 1), rate(-2, -1), rate(-1, 0)), (350.0, 500.0, 1000.0, 1300.0, 1300.0, 1000.0));
-    // a station below ground pays 200k, any other 50k (T-2619)
+    // a station below ground pays 40k, any other 10k, and by its riders (T-7996)
     use crate::track::cost::station_upkeep as st;
-    assert_eq!((st(Lv::of(-3)), st(Lv::of(-1)), st(Lv::of(0)), st(Lv::of(2)), params[8], params[22]), (2000.0, 2000.0, 500.0, 500.0, 500.0, 2000.0));
+    let p = api().money_params();
+    let rates = ([st(Lv::of(-3)), st(Lv::of(-1)), st(Lv::of(0)), st(Lv::of(2)), p[8], p[22]], p[20], p[34..].to_vec());
+    assert_eq!(rates, ([400.0, 400.0, 100.0, 100.0, 100.0, 400.0], 20.0, vec![20.0, 10.0, 0.10, 0.05, 0.02]));
+}
+
+/// docs/track-and-service.md "Track upkeep by trains": what a km of track costs to keep, US$k a game day, by kind and level
+/// (the app's `edgeUpkeepAt` against the same table: moneyRules.test.ts), single track at 0.6 of it.
+fn upkeep_by_kind_and_level() {
+    use crate::track::cost::{track_upkeep, track_upkeep_km, tracks_share};
+    use crate::track::params::TrackKind::*;
+    // at ground, on a viaduct, in cut and cover, bored
+    let (uncut, cut) = ([35.0, 50.0, 100.0, 130.0], [15.0, 30.0, 80.0, 110.0]);
+    let rows = [
+        (Regular, cut), (HighSpeed, [32.5, 55.0, 130.0, 175.0]), (StreetTram, [11.0, 20.0, 50.0, 68.0]), (Tram, [25.0, 40.0, 90.0, 120.0]),
+        (Busway, uncut), (Monorail, cut), (RubberTyred, cut), (Cable, [7.0, 10.0, 20.0, 26.0]), (Maglev, [85.0, 130.0, 280.0, 370.0]),
+    ];
+    assert_eq!(rows.map(|r| r.0), TrackKind::ALL);
+    for level in [1, 3, 5] {
+        assert_eq!(track_upkeep(1.0, track_upkeep_km(level, level), tracks_share(2), Cable) * ECONOMY, 10_000.0);
+    }
+    for (kind, want) in rows {
+        for (level, want) in [0, 1, -1, -2].into_iter().zip(want) {
+            for (tracks, share) in [(2, 1.0), (1, 0.6)] {
+                let got = track_upkeep(1.0, track_upkeep_km(level, level), tracks_share(tracks), kind) * ECONOMY / 1000.0;
+                assert!((got - want * share).abs() < 1e-9, "{kind:?} at {level}, {tracks} tracks: {got}, want {}", want * share);
+            }
+        }
+    }
 }
 
 #[test]
 fn upkeep_of_a_ten_km_line_and_its_shares() {
-    // T-867: 10 km of double track at -1 with a station every km: $100k a km (T-1931: cut and
-    // cover) and $200k an underground station a day (T-2619)
+    // T-867: 10 km of double track at -1 with a station every km: $80k a km (T-7997: cut and cover) and $40k an
+    // underground station a day (T-7996)
     let mut a = api();
     a.set_auto_crossovers(false);
     a.set_cash(1e6);
@@ -313,39 +393,42 @@ fn upkeep_of_a_ten_km_line_and_its_shares() {
     let st: Vec<u32> = nodes.iter().enumerate().map(|(i, &n)| tool_station(&mut a, n, 120, &format!("S{i}"))).collect();
     assert_eq!(a.upkeep(), vec![0.0; 10], "blueprint costs nothing");
     let l1 = a.new_line_id();
-    assert_eq!(a.set_line_with_trains(l1, &st, 6, 4, 2, 30.0, 180.0, 0, 0xd7263d, "L1".into()), 0, "{}", a.issues());
+    assert_eq!(a.set_line_with_trains(l1, &st, 6, 4, 2, 0, 0xd7263d, "L1".into()), 0, "{}", a.issues());
     // by headway, 6, 4 and 2 an hour
     assert_eq!(a.set_auto_headway(l1, 600, 900, 1800), 0, "{}", a.issues());
     assert_eq!(a.set_line_cars(l1, 6), 0, "{}", a.issues());
     assert_eq!(a.construct_all(), 0, "{}", a.issues());
     let up = a.upkeep();
-    // (and the line's two turnbacks: each a 58.13 m crossover at $60k a km of single track, beside a double stub. The line
-    // turns over the west crossover, not the stub beside it at $100k; that stub and the east crossover no train runs.)
-    let (xo, turn, unrun) = (2.0 * 0.05813 * 0.06, 0.05813 * (0.1 - 0.06), 0.05813 * (0.1 + 0.06));
-    assert!((up[0] - 3.2 - xo).abs() < 1e-9 && (up[3] - 10.11626).abs() < 1e-9 && up[4] == 11.0, "{up:?}");
+    // (and the line's two turnbacks: each a 58.13 m crossover at $48k a km of single track, beside a double stub. The line
+    // turns over the west crossover, not the stub beside it at $80k; that stub and the east crossover no train runs.)
+    let (double, single) = (0.08, 0.048);
+    let (xo, turn, unrun) = (2.0 * 0.05813 * single, 0.05813 * (double - single), 0.05813 * (double + single));
+    // US$M a day: all of it, l1's and l2's shares, l2's alone and what l1 then leaves
+    let [all, l1s, l2s, l2_alone, left] = [1.24, 0.92, 0.32, 0.64, 0.6];
+    assert!((up[0] - all - xo).abs() < 1e-9 && (up[3] - 10.11626).abs() < 1e-9 && up[4] == 11.0, "{up:?}");
     let hours = [8.0, 10.0, 6.0];
     let day: f64 = hours.iter().zip([0, 3, 4]).map(|(h, q)| h * run_hour(&a, q)).sum();
-    let len = a.lines_info()[9] / 1000.0;
-    assert!((day - 2000.0 * len / 10.0 * (4.0 + 2.0 * 6.0) * ECONOMY / 1e6).abs() < 1e-6, "{day} for {len} km");
+    let (len, saving) = (a.lines_info()[9] / 1000.0, a.lines_info()[26]);
+    assert!((day - 2000.0 * len / 10.0 * (4.0 + 2.5 * 6.0) * (1.0 - saving) * ECONOMY / 1e6).abs() < 1e-6, "{day} for {len} km");
     let s = a.line_upkeep(&hours);
-    assert!(s.len() == 4 && s[0] == l1 as f64 && (s[1] - (3.2 - turn)).abs() < 1e-9 && (s[3] - unrun).abs() < 1e-9, "{s:?}");
+    assert!(s.len() == 4 && s[0] == l1 as f64 && (s[1] - (all - turn)).abs() < 1e-9 && (s[3] - unrun).abs() < 1e-9, "{s:?}");
     // a second line as busy over the first half shares that half's track and stations
     let l2 = a.new_line_id();
-    assert_eq!(a.set_line_with_trains(l2, &st[..6], 6, 4, 2, 30.0, 180.0, 0, 0x2d7dd2, "L2".into()), 0, "{}", a.issues());
+    assert_eq!(a.set_line_with_trains(l2, &st[..6], 6, 4, 2, 0, 0x2d7dd2, "L2".into()), 0, "{}", a.issues());
     assert_eq!(a.set_auto_headway(l2, 600, 900, 1800), 0, "{}", a.issues());
     assert_eq!(a.construct_all(), 0, "{}", a.issues());
-    let xo2 = 0.05813 * 0.06;
+    let xo2 = 0.05813 * single;
     let up2 = a.upkeep();
     assert!((up2[0] - (up[0] + xo2)).abs() < 1e-9, "{up2:?} vs {up:?}");
     let s = a.line_upkeep(&hours);
     let share = |l: f64| s.chunks(2).find(|c| c[0] == l).map_or(0.0, |c| c[1]);
     // (both turn over the west crossover and share what it saves; l2's built st[5] crossover is unrun)
-    assert!((share(l1 as f64) - (2.35 - turn / 2.0)).abs() < 1e-9 && (share(l2 as f64) - (0.85 - turn / 2.0)).abs() < 1e-9 && (s.chunks(2).map(|c| c[1]).sum::<f64>() - up2[0]).abs() < 1e-9, "{s:?}");
+    assert!((share(l1 as f64) - (l1s - turn / 2.0)).abs() < 1e-9 && (share(l2 as f64) - (l2s - turn / 2.0)).abs() < 1e-9 && (s.chunks(2).map(|c| c[1]).sum::<f64>() - up2[0]).abs() < 1e-9, "{s:?}");
     // without trains the first line carries nothing; its own half goes to the rest
     assert_eq!(a.set_train_counts(l1, 0, 0, 0), 0, "{}", a.issues());
     let s = a.line_upkeep(&hours);
     assert!(!s.chunks(2).any(|c| c[0] == l1 as f64), "{s:?}");
-    assert!(s.len() == 4 && s[0] == l2 as f64 && (s[1] - (1.7 - turn)).abs() < 1e-9 && (s[3] - (1.5 + unrun + xo2)).abs() < 1e-9 && (s.chunks(2).map(|c| c[1]).sum::<f64>() - up2[0]).abs() < 1e-9, "{s:?}");
+    assert!(s.len() == 4 && s[0] == l2 as f64 && (s[1] - (l2_alone - turn)).abs() < 1e-9 && (s[3] - (left + unrun + xo2)).abs() < 1e-9 && (s.chunks(2).map(|c| c[1]).sum::<f64>() - up2[0]).abs() < 1e-9, "{s:?}");
 }
 
 /// A line with an unbuilt station is Planned (not running) and pays no upkeep share until constructed.
@@ -366,7 +449,7 @@ fn a_partly_built_line_pays_no_upkeep_until_constructed() {
     }
     let st: Vec<u32> = nodes.iter().enumerate().map(|(i, &n)| tool_station(&mut a, n, 120, &format!("S{i}"))).collect();
     let l = a.new_line_id();
-    assert_eq!(a.set_line_with_trains(l, &st, 6, 4, 2, 30.0, 180.0, 0, 0xd7263d, "L1".into()), 0, "{}", a.issues());
+    assert_eq!(a.set_line_with_trains(l, &st, 6, 4, 2, 0, 0xd7263d, "L1".into()), 0, "{}", a.issues());
     assert_eq!(a.construct_all(), 0, "{}", a.issues());
     // S5 back to blueprint: the line is Planned and does not run until Construct
     let mut s5 = a.w.net.station_data(st[5]).unwrap();

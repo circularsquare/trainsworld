@@ -46,16 +46,6 @@ export const ROWS_OF: Record<3 | 4 | 5, Row[]> = {
 export const rowsOf = (n: number): Row[] => ROWS_OF[(n === 4 || n === 5 ? n : 3) as 3 | 4 | 5];
 /** The row of a line of `n` rows that period `p` is in. */
 export const rowOfPeriod = (n: number, p: number): number => rowsOf(n).findIndex((r) => r.periods.includes(p));
-/** A row's hours, [from, to) in order, neighbouring periods joined (as `levelHours`). */
-export function rowHours(r: Row): [number, number][] {
-  const out: [number, number][] = [];
-  for (const p of r.periods.map((i) => PERIODS[i]).sort((a, b) => a.from - b.from)) {
-    const last = out[out.length - 1];
-    if (last && last[1] === p.from) last[1] = p.to;
-    else out.push([p.from, p.to]);
-  }
-  return out;
-}
 
 /** T-3542 stage 2: the hours a line splits its day at (sim params.rs `Cuts`): where its morning (rush,
  * high), midday, afternoon, evening and night stretches start, local whole hours, the later ones past
@@ -85,9 +75,11 @@ export const rowSpans = (c: Cuts, r: Row): [number, number][] => rowGroups(r).ma
 export const rowHoursText = (c: Cuts, r: Row): string => rowSpans(c, r).map(([a, b]) => `${a % 24}-${b % 24 || 24}`).join(", ");
 /** A row's hours as the clock writes them, for hovers: ["06:00-10:00", ...]. */
 export const rowHourSpans = (c: Cuts, r: Row): string[] => rowSpans(c, r).map(([a, b]) => hourSpan(a % 24, b % 24 || 24));
+/** The hour of the day, 0 to 23, at time `t` (seconds, negative before the first midnight). */
+export const hourOfDay = (t: number): number => (Math.floor(t / 3600) % 24 + 24) % 24;
 /** The row of a line of `n` rows in force at local time `t` (seconds), by its hours `c`. */
 export function rowAt(c: Cuts, n: number, t: number): number {
-  const h = (Math.floor(t / 3600) % 24 + 24) % 24;
+  const h = hourOfDay(t);
   const i = [0, 1, 2, 3, 4].find((k) => { const [a, b] = stretch(c, k); return (h >= a && h < b) || (h + 24 >= a && h + 24 < b); }) ?? 0;
   return rowOfPeriod(n, i);
 }
@@ -138,7 +130,7 @@ export const hourSpan = (a: number, b: number): string => `${hourText(a)}-${hour
 /** The period at time `t` (seconds), as an index into PERIODS. Callers pass local time (T-309):
  * each region's periods run on its own hours. */
 export function periodAt(t: number): number {
-  const h = (Math.floor(t / 3600) % 24 + 24) % 24;
+  const h = hourOfDay(t);
   return PERIODS.findIndex((p) => h >= p.from && h < p.to);
 }
 

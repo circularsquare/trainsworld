@@ -7,8 +7,8 @@
 import { signal } from "@preact/signals";
 import { registry as registryJson } from "./registryData";
 import { oneNear } from "./oneNear";
-import { M_PER_DEG, makeFrame, type Frame, type FrameSpec } from "./frame";
-import { zoneAliases, zoneName } from "./zoneNames";
+import { lonsMeet, M_PER_DEG, makeFrame, type Frame, type FrameSpec } from "./frame";
+import { wasNamed, zoneAliases, zoneName } from "./zoneNames";
 import { carUsdPerKm, fareWeight, incomeGroups } from "./income";
 import { attractionsLoaded } from "./attractions";
 
@@ -39,6 +39,10 @@ interface Registry {
 export const REGISTRY = registryJson as unknown as Registry;
 const fold = (s: string) => s.normalize("NFKD").replace(/[̀-ͯ]/g, "").toLowerCase().trim();
 export const CITIES: City[] = REGISTRY.cities.map((c) => ({ ...c, name: zoneName(c.id, c.name), aliases: zoneAliases(c.id, c.name, fold) }));
+/** A record keeps a city's name as text (game/achievements.ts): the city that shows it, else the
+ * one that was named it, so a record outlives a rename. */
+export const cityOfRecord = (name: string): City | undefined =>
+  CITIES.find((c) => c.name === name) ?? CITIES.find((c, i) => wasNamed(c.id, REGISTRY.cities[i].name, name));
 /** The identity of the shared world in save headers and slot lists. */
 export const WORLD_ID = REGISTRY.world;
 /** Default zone before a city is selected. */
@@ -46,9 +50,6 @@ export const HOME_CITY: CityId = CITIES[0].id;
 export const NEW_GAME_FRAME: FrameSpec = REGISTRY.frame;
 /** The frame the market reports positions in. */
 export const MARKET_FRAME = makeFrame({ ...REGISTRY.market.frame, kind: "equirect" });
-/** T-4634: the country pairs closed to every crossing ("AM|AZ", in order): `market.national`'s zeros, which close a
- * border to the market's long trips as well as to commutes and everyday outings. */
-export const CLOSED_BORDERS: readonly string[] = Object.entries(REGISTRY.market.national?.pairs ?? {}).filter(([, f]) => f === 0).map(([k]) => k).sort();
 /** T-377: the world market's frame, rule, places and every registered zone's row in registry order,
  * as `MarketPacks` reads it; `rowsText` is market-rows.json ({zone id: row}, T-776). */
 export function marketWorld(rowsText: string): string {
@@ -61,7 +62,7 @@ export function marketWorld(rowsText: string): string {
   const att = attractionsLoaded();
   const attractions: [number, number, number][] = new Array(att.n);
   for (let i = 0; i < att.n; i++) attractions[i] = [att.lng[i], att.lat[i], att.visitors[i]];
-  return JSON.stringify({ frame: REGISTRY.market.frame, rule: REGISTRY.market.rule, places: REGISTRY.market.places.length, rows: CITIES.flatMap((c) => { const r = rows[c.id]; return r ? [withFw(r)] : []; }), closed: CLOSED_BORDERS, attractions });
+  return JSON.stringify({ frame: REGISTRY.market.frame, rule: REGISTRY.market.rule, places: REGISTRY.market.places.length, rows: CITIES.flatMap((c) => { const r = rows[c.id]; return r ? [withFw(r)] : []; }), attractions });
 }
 
 export const activeCity = signal<CityId>(HOME_CITY);
@@ -185,15 +186,15 @@ const centreGrid = () => {
   }), off });
 };
 
-/** The cells a box [w, s, e, n] in degrees covers; null for one the grid cannot hold (crossing the
- * antimeridian, or not a number). */
+/** The cells a box [w, s, e, n] in degrees covers, on over 180; null for one the grid cannot hold (its west past its
+ * east, or not a number). */
 function boxCells(w: number, s: number, e: number, n: number): number[] | null {
   if (!(w <= e && s <= n)) return null;
   // clamped, not cut, so two boxes that meet off the grid still share its edge cells
-  const cx = (v: number) => Math.min(GRID_W - 1, Math.max(0, Math.floor(v) + 180)), cy = (v: number) => Math.min(GRID_H - 1, Math.max(0, Math.floor(v) + 90));
-  const x0 = cx(w), x1 = cx(e), y0 = cy(s), y1 = cy(n);
+  const cy = (v: number) => Math.min(GRID_H - 1, Math.max(0, Math.floor(v) + 90));
+  const x0 = Math.floor(w) + 180, x1 = Math.min(Math.floor(e) + 180, x0 + GRID_W - 1), y0 = cy(s), y1 = cy(n);
   const out: number[] = [];
-  for (let y = y0; y <= y1; y++) for (let x = x0; x <= x1; x++) out.push(y * GRID_W + x);
+  for (let y = y0; y <= y1; y++) for (let x = x0; x <= x1; x++) out.push(y * GRID_W + ((x % GRID_W) + GRID_W) % GRID_W);
   return out;
 }
 let boxes: { grid: Grid; always: number[] } | null = null;
@@ -325,7 +326,7 @@ function widenedBy(marginM: number): Widened {
 }
 
 function meetsZone(box: Float64Array, i: number, w: number, s: number, e: number, n: number): boolean {
-  return w <= box[4 * i + 2] && e >= box[4 * i] && s <= box[4 * i + 3] && n >= box[4 * i + 1];
+  return s <= box[4 * i + 3] && n >= box[4 * i + 1] && lonsMeet(w, e, box[4 * i], box[4 * i + 2]);
 }
 
 /** The zones whose boxes, widened by `marginM` metres, meet the box [w, s, e, n] in degrees, in

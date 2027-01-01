@@ -3,31 +3,38 @@
 // junction inspector's flyover does. The passage (the player's link, T-197) starts a pick of the
 // other station instead; its passages are listed below the row.
 
-import { millionsRange, money, perArea, roughDistance } from "../../game/format";
+import { useState } from "preact/hooks";
+import { millionsRange, money, perArea, roughDistance, upkeepHereLines } from "../../game/format";
 import { LINK_MAX_M } from "../../game/complexes";
 import { BUILDING_PER_M2, offeredRectangle } from "../../game/buildings";
 import { buildingDraft, buildingOf } from "../../game/buildingView";
 import { complexOf } from "../../game/complexView";
 import { groundScale } from "../../game/coords";
-import { END_WHY, endWhyAt, endWhyText } from "../../game/endWhy";
+import { END_WHY, endingRuns, endWhys, endWhyText } from "../../game/endWhy";
 import { tool } from "../../game/ui";
 import { t } from "../../i18n";
 import { live } from "../../map/live";
 import { cancelLink, linking, linksAmong, oneEach, startLink, stationNodes } from "../../game/links";
 import type { StationInput } from "../../game/types";
 import { inBuilding, oneTrackAny, upgradeCellState } from "../../game/upgradeEligibility";
+import { complexUpgradeStations } from "../../game/upgradeRules";
 import { hasUpgrade, PASSAGE_BASE, PASSAGE_PER_KM, passingFromStationCost, UPGRADE, UPGRADE_BITS, UPGRADE_TEXT, upgradeUpkeep, type UpgradeText } from "../../game/upgrades";
 import { moneyState } from "../../game/money";
+import { boughtUpkeep, upkeepScaleAt } from "../../game/regionRules";
+import { zoneCountry } from "../../game/cities";
+import { stationZone } from "../../game/zonePlace";
 import { stationVehicle } from "../../game/vehicle";
 import { edit, linesAt, say, stationsById, world } from "../../game/world";
 import { useClockQuery } from "../useClockQuery";
 import { ahead } from "../../game/pending";
 import { shownStation } from "../../map/stationAhead";
 
-/** T-3922: the hover's price line and, once the money has come, its upkeep line under it. */
-export function priceLines(price: number): string {
-  const m = moneyState.value, costs = t("stationUpgrades.costs", { price: money(price * 1e6) });
-  return m ? `${costs}\n${t("common.upkeepDay", { amount: money(upgradeUpkeep(price, m)) })}` : costs;
+type PriceOf = (s: StationInput) => number;
+const priceOfAll = (list: readonly StationInput[], priceOf: PriceOf) => list.reduce((a, s) => a + priceOf(s), 0);
+/** T-3922: the hover's price line for an upgrade at each of `list` and, once the money has come, its upkeep line under it. */
+export function priceLines(list: readonly StationInput[], priceOf: PriceOf): string {
+  const m = moneyState.value, costs = t("stationUpgrades.costs", { price: money(priceOfAll(list, priceOf) * 1e6) });
+  return m ? `${costs}\n${t("common.upkeepDay", { amount: money(boughtUpkeep(list, priceOf, m)) })}` : costs;
 }
 
 export const UPGRADE_ICONS: Record<number, () => preact.JSX.Element> = {
@@ -78,10 +85,50 @@ export function StationUpgrades({ s, members }: { s: StationInput; members?: str
   );
 }
 
-/** Why a line ending at `s`, which has a terminal, still turns on one platform; none while the sim has yet to count the terminal. */
-function terminalWhy(s: StationInput): string | undefined {
+/** Why the lines ending at `s` turn on one platform, 0 where one of them has no reason. */
+function stationEndWhy(s: StationInput, preview?: Map<number, number[]>): number {
   const ids = stationNodes(s.id);
-  const why = Math.max(0, ...ids.flatMap(linesAt).map((line) => endWhyAt(line, world.value?.lineStats[line.id], ids)));
+  const whys = ids.flatMap(linesAt).flatMap((line) =>
+    endWhys(line, world.value?.lineStats[line.id], ids, preview ? preview.get(line.num) ?? [] : undefined));
+  return whys.includes(0) ? 0 : Math.max(0, ...whys);
+}
+
+function noRoomText(s: StationInput, preview?: Map<number, number[]>) {
+  return stationEndWhy(s, preview) === END_WHY.noRoom ? endWhyText(END_WHY.noRoom, stationVehicle(s)) : undefined;
+}
+
+export function useTerminalHover(stations: StationInput[]) {
+  const w = world.value;
+  const nodes = stations.map((s) => s.num);
+  const key = nodes.join(",");
+  const [asked, setAsked] = useState<{ key: string; version: number } | null>(null);
+  const current = asked?.key === key && asked.version === w?.version;
+  const ask = () => {
+    if (w && !current) setAsked({ key, version: w.version });
+  };
+  const lines = new Set<number>();
+  if (current) for (const s of stations) {
+    const ids = stationNodes(s.id);
+    for (const line of ids.flatMap(linesAt)) {
+      if (endingRuns(line, w?.lineStats[line.id], ids).length) lines.add(line.num);
+    }
+  }
+  const preview = useClockQuery(lines.size ? { what: "terminalWhys", nodes, lines: [...lines] } : null,
+    [key, w?.version, [...lines].join(",")], (data) => {
+      const rows = new Map<number, number[]>();
+      for (let i = 0; i < data.length; i += 3) rows.set(data[i], [data[i + 1], data[i + 2]]);
+      return rows;
+    }, true);
+  const warnings = preview ? stations.flatMap((s) => {
+    const text = noRoomText(s, preview);
+    return text ? [{ name: s.name, text }] : [];
+  }) : [];
+  return { events: stations.length ? { onPointerEnter: ask, onPointerMove: ask } : {}, warnings };
+}
+
+/** `stationEndWhy` of a station with a terminal, as text; none while the sim has yet to count the terminal. */
+function terminalWhy(s: StationInput): string | undefined {
+  const why = stationEndWhy(s);
   return why === END_WHY.noTerminal ? undefined : endWhyText(why, stationVehicle(s));
 }
 
@@ -89,6 +136,7 @@ function terminalWhy(s: StationInput): string | undefined {
 export function UpgradeButton({ s, u, price, housed = false, noRoom = false, passingState = 0 }: { s: StationInput; u: UpgradeText; price: number; housed?: boolean; noRoom?: boolean; passingState?: number }) {
   const track = u.bit === UPGRADE.passing;
   const on = track ? passingState > 0 : hasUpgrade(s.upgrades, u.bit);
+  const hover = useTerminalHover(!on && u.bit === UPGRADE.terminal ? [s] : []);
   const state = !on ? "" : (track ? passingState === 2 : s.built) ? " on" : " planned";
   const act = on
     ? t(s.built ? "stationUpgrades.actBuilt" : "stationUpgrades.actPlanned")
@@ -117,18 +165,22 @@ ${t("stationUpgrades.brtBuiltIn")}`}>
     // blueprint and paid at Construct
     const a = await ahead({ cost: !on && s.built && !track ? price : 0 }).send(() => edit({ op: "stationUpgrade", nodes: [s.num], bit: u.bit, on: !on }));
     if (!a.ok) return;
-    if (!on) say(a.charge > 0 && !track ? t("stationUpgrades.built", { name: u.name, station: s.name, price: money(a.charge * 1e6) }) : t("stationUpgrades.added", { name: u.name }));
-    else if (s.built) say(t("stationUpgrades.removed", { name: u.name, station: s.name }));
+    if (!on) {
+      const done = a.charge > 0 && !track ? t("stationUpgrades.built", { name: u.name, station: s.name, price: money(a.charge * 1e6) }) : t("stationUpgrades.added", { name: u.name });
+      const warning = u.bit === UPGRADE.terminal && noRoomText(s);
+      say(warning ? `${done} ${warning}` : done);
+    } else if (s.built) say(t("stationUpgrades.removed", { name: u.name, station: s.name }));
   };
   if (u.bit === UPGRADE.waitingRoom && housed && !on) return (
     <button class="btn icon upgrade" aria-label={u.name} disabled data-tip={`${u.name}\n${u.does(stationVehicle(s))}\n${housedText()}`}>
       <Ic />
     </button>
   );
-  const description = (on && u.bit === UPGRADE.terminal && terminalWhy(s)) || u.does(stationVehicle(s));
+  const description = hover.warnings[0]?.text || (on && u.bit === UPGRADE.terminal && terminalWhy(s)) || u.does(stationVehicle(s));
   return (
     <button class={"btn icon upgrade" + state} aria-label={u.name} aria-pressed={on}
-      data-tip={`${u.name}\n${description}\n${priceLines(price)}\n${act}`}
+      {...hover.events}
+      data-tip={`${u.name}\n${description}\n${priceLines([s], () => price)}\n${act}`}
       onClick={() => void toggle()}>
       <Ic />
     </button>
@@ -152,7 +204,10 @@ function BuildingButton({ s }: { s: StationInput }) {
   const d = buildingDraft.value;
   const drawing = tool.value === "building" && !!d && (b ? d.id === b.id : d.id === null);
   const state = drawing || b ? " on" : "";
-  const tip = t("stationUpgrades.buildingTip", { price: perArea(BUILDING_PER_M2 * 1e6), upkeep: perArea(upgradeUpkeep(BUILDING_PER_M2, moneyState.value), true), act: drawing ? "stop" : b ? "built" : "new" });
+  const lines = t("stationUpgrades.buildingTip", { price: perArea(BUILDING_PER_M2 * 1e6), upkeep: perArea(upgradeUpkeep(BUILDING_PER_M2, moneyState.value, 1), true), act: drawing ? "stop" : b ? "built" : "new" }).split("\n");
+  // under the upkeep, above what a click does
+  lines.splice(-1, 0, ...upkeepHereLines([zoneCountry(stationZone(s))]));
+  const tip = lines.join("\n");
   const click = () => {
     if (drawing) return live.tools?.exit();
     const w = world.peek();
@@ -175,35 +230,35 @@ function BuildingButton({ s }: { s: StationInput }) {
 function ComplexUpgrade({ u, members }: { u: UpgradeText; members: string[] }) {
   const w = world.value;
   const byId = w ? stationsById(w) : new Map<string, StationInput>();
-  // T-4012: a BRT station's waiting room is built in, so it is no part of the count
   // T-3964: a joined station once (its price is every stop node's)
-  const st = oneEach(members.map((id) => byId.get(id)).filter((x): x is StationInput => !!x && !(x.brt && u.bit === UPGRADE.waitingRoom)).map(shownStation));
+  const stations = oneEach(members.map((id) => byId.get(id)).filter((x): x is StationInput => !!x).map(shownStation));
+  const st = complexUpgradeStations(stations, u.bit);
   const nums = st.map((x) => x.num);
-  const costs = useClockQuery({ what: "upgradeCosts", nodes: nums, bit: u.bit }, [nums.join(","), w?.version], (d) => Array.from(d));
-  const priceOf = (list: StationInput[]) => list.reduce((a, x) => a + (costs?.[nums.indexOf(x.num)] ?? 0), 0);
+  const costs = useClockQuery(nums.length ? { what: "upgradeCosts", nodes: nums, bit: u.bit } : null, [nums.join(","), u.bit, w?.version], (d) => Array.from(d));
+  if (!st.length) return null;
+  const priceOf = (x: StationInput) => costs?.[nums.indexOf(x.num)] ?? 0;
   const have = st.filter((x) => hasUpgrade(x.upgrades, u.bit)), missing = st.filter((x) => !hasUpgrade(x.upgrades, u.bit));
-  const all = missing.length === 0, built = st.some((x) => x.built), name = st[0]?.name ?? "", allTram = st.length > 0 && st.every((x) => x.tram);
+  const all = missing.length === 0, built = st.some((x) => x.built), name = st[0].name;
   const state = !all ? "" : have.some((x) => x.built) ? " on" : " planned";
   const Ic = UPGRADE_ICONS[u.bit];
-  if (u.bit === UPGRADE.waitingRoom && !all && st.length && inBuilding(st.map((x) => x.id), true)) return (
-    <button class="btn icon upgrade" aria-label={u.name} disabled data-tip={`${u.name}\n${u.doesAll!(allTram)}\n${housedText()}`}>
+  if (u.bit === UPGRADE.waitingRoom && !all && inBuilding(st.map((x) => x.id), true)) return (
+    <button class="btn icon upgrade" aria-label={u.name} disabled data-tip={`${u.name}\n${u.doesAll!()}\n${housedText()}`}>
       <Ic />
     </button>
   );
-  const cost = priceOf(all ? st : missing);
   const act = all
     ? built ? t("stationUpgrades.allBuilt", { count: st.length }) : t("stationUpgrades.actPlanned")
     : t("stationUpgrades.someAct", { some: have.length > 0, have: have.length, count: st.length, missing: missing.length, blueprint: !built });
   const click = async () => {
     const to = all ? st : missing;
-    const a = await ahead({ cost: all ? 0 : priceOf(to.filter((x) => x.built)) }).send(() => edit({ op: "stationUpgrade", nodes: to.map((x) => x.num), bit: u.bit, on: !all }));
+    const a = await ahead({ cost: all ? 0 : priceOfAll(to.filter((x) => x.built), priceOf) }).send(() => edit({ op: "stationUpgrade", nodes: to.map((x) => x.num), bit: u.bit, on: !all }));
     if (!a.ok) return;
     if (!all) say(a.charge > 0 ? t("stationUpgrades.built", { name: u.name, station: name, price: money(a.charge * 1e6) }) : t("stationUpgrades.added", { name: u.name }));
     else if (built) say(t("stationUpgrades.removed", { name: u.name, station: name }));
   };
   return (
     <button class={"btn icon upgrade" + state} aria-label={u.name} aria-pressed={all}
-      data-tip={`${u.name}\n${u.doesAll!(allTram)}\n${priceLines(cost)}\n${act}`} onClick={() => void click()}>
+      data-tip={`${u.name}\n${u.doesAll!()}\n${priceLines(all ? st : missing, priceOf)}\n${act}`} onClick={() => void click()}>
       <Ic />
     </button>
   );
@@ -216,9 +271,9 @@ function PassageButton({ s }: { s: StationInput }) {
   const pairs = linksAmong([s.id]);
   const built = pairs.some(([a, b]) => byId.get(a)?.built && byId.get(b)?.built);
   const state = picking ? " on" : built ? " on" : pairs.length ? " planned" : "";
-  const most = Math.round(PASSAGE_BASE + PASSAGE_PER_KM * LINK_MAX_M / 1000), m = moneyState.value;
+  const most = Math.round(PASSAGE_BASE + PASSAGE_PER_KM * LINK_MAX_M / 1000), m = moneyState.value, scale = upkeepScaleAt(stationZone(s));
   // T-3922: a range as `millionsRange` writes one
-  const upkeep = `${money(upgradeUpkeep(PASSAGE_BASE, m))}-${money(upgradeUpkeep(most, m))}`; // i18n-ignore
+  const upkeep = `${money(upgradeUpkeep(PASSAGE_BASE, m, scale))}-${money(upgradeUpkeep(most, m, scale))}`; // i18n-ignore
   const lines = t("stationUpgrades.passageTip", { distance: roughDistance(LINK_MAX_M), range: millionsRange(PASSAGE_BASE, most), upkeep, picking }).split("\n");
   // T-4079: at a BRT station a transfer with no passage takes a minute more (sim demand `CONNECTION_MIN`), said after what it does
   if (s.brt) lines.splice(2, 0, t("stationUpgrades.passageSaves"));

@@ -15,8 +15,9 @@ pub struct OpposedJoint {
 
 impl CycleInput {
     /// The opposed joint that alone stops live line `l`, were it to run `runs`.
-    pub fn opposed_joint<'v>(net: &Network, l: u32, runs: &Runs, view: impl Into<LineView<'v>>) -> Option<OpposedJoint> {
-        let inp = Self::of(net, l, &LineData { runs: runs.clone(), ..net.line_data(l)? }, view)?;
+    pub fn opposed_joint<'v>(net: &Network, l: u32, runs: &Runs, view: impl LineTrack<'v>) -> Option<OpposedJoint> {
+        let d = net.line_data(l)?;
+        let inp = Self::of(net, l, &LineData { circuit: d.circuit.with_runs(net, runs.clone()), ..d }, view)?;
         net.opposed_joint(&inp.runs())
     }
 }
@@ -58,19 +59,19 @@ impl Pass<'_> {
     /// The trains setting out on each hop of the trip, up to the first hop none of them gets to the end of. None where
     /// every stop is reached, or `left` runs out. Waypoints are left out.
     fn set_out(&self, starts: &[PathEntry], left: &mut usize) -> Option<Vec<Vec<At>>> {
-        let mut out = vec![starts.iter().filter(|p| !self.barred(**p)).map(|&p| (p, false, false)).collect::<Vec<At>>()];
+        let mut out = vec![starts.iter().filter(|p| !self.barred(**p)).map(|&p| At::turned(self.net, p)).collect::<Vec<At>>()];
         for k in self.stop_layers() {
             let mut open = out[out.len() - 1].clone();
             let mut seen: HashSet<At> = open.iter().copied().collect();
             let mut there = vec![];
             while let Some(at) = open.pop() {
                 *left = left.checked_sub(1)?;
-                if !at.2 && self.stops(at.0, self.layers[k]).is_some() {
-                    there.push((at.0, false, true));
+                if !at.stands && at.way != Way::Owes && self.stops(at.p, self.layers[k]).is_some() {
+                    there.push(At::stops(at.p));
                     continue;
                 }
                 let mut successors = self.successors.borrow_mut();
-                open.extend(self.hop_steps(successors.entry(at.0).or_default(), at, k, None).into_iter().filter(|&to| seen.insert(to)));
+                open.extend(self.hop_steps(successors.entry(at.p).or_default(), at, k, None).into_iter().filter(|&to| seen.insert(to)));
             }
             if there.is_empty() {
                 return Some(out);
@@ -87,11 +88,11 @@ impl Pass<'_> {
     fn opposed(&self, p: PathEntry) -> Vec<PathEntry> {
         let net = self.net;
         // (at a planned branch a train runs through on its own track)
-        if net.track_of(p).is_none() || net.bp_through_from(p).next().is_some() || net.laid_crossover(path_edge(p)) {
+        if net.track_of(p).is_none() || net.bp_through_from(p).next().is_some() || net.is_crossover_single(path_edge(p)) {
             return vec![];
         }
         let mut on = net.joined_ahead(p);
-        on.retain(|&q| net.track_of(q).is_none() && !self.barred(q) && !net.laid_crossover(path_edge(q)));
+        on.retain(|&q| net.track_of(q).is_none() && !self.barred(q) && !net.is_crossover_single(path_edge(q)));
         on
     }
 
@@ -147,7 +148,7 @@ impl Pass<'_> {
             }
             *left = left.checked_sub(1)?;
             let (h, at, against) = on;
-            let (p, _, stands) = at;
+            let At { p, stands, .. } = at;
             let layer = self.layers[stops[h]];
             if !stands && if against { self.ends_at(p, layer) } else { self.stops(p, layer).is_some() } {
                 if let Some((_, joint)) = way.2 {
@@ -155,7 +156,7 @@ impl Pass<'_> {
                         return Some(Some(joint));
                     }
                     if !against {
-                        push(&mut best, &mut open, (h + 1, (p, false, true), false), way);
+                        push(&mut best, &mut open, (h + 1, At::stops(p), false), way);
                     }
                 }
                 continue;
@@ -163,7 +164,7 @@ impl Pass<'_> {
             let run_on = |q: PathEntry| {
                 let against = net.track_of(q).is_none();
                 let m = f64::from_bits(way.1) + if against { net.entry_len(q) } else { 0.0 };
-                ((h, (q, false, false), against), (way.0, m.to_bits(), way.2))
+                ((h, At::turned(net, q), against), (way.0, m.to_bits(), way.2))
             };
             if against {
                 for (on, way) in net.joined_ahead(p).into_iter().filter(|&q| !self.barred(q)).map(run_on) {
@@ -179,15 +180,18 @@ impl Pass<'_> {
                 }
                 continue;
             }
-            let steps = self.next(parts, p, stands.then_some(0.0), None, None, false);
+            let mut steps = self.next(parts, At { from_shunt: false, ..at }, stands.then_some(0.0), None, None);
             drop(successors);
-            if steps.iter().all(|x| x.leaves == Leaves::Back) {
+            // (the arrows ahead aren't what stops a train that must turn back at its stop)
+            if self.must_turn(at, stops[h]) {
+                steps.retain(|x| x.leaves == Leaves::Back);
+            } else if steps.iter().all(|x| x.leaves == Leaves::Back) {
                 for (on, (joints, m, first)) in self.opposed(p).into_iter().map(run_on) {
                     push(&mut best, &mut open, on, (joints + 1, m, first.or(Some((net.path_nodes(p).1, p)))));
                 }
             }
             for x in steps {
-                push(&mut best, &mut open, (h, (x.q, false, false), false), way);
+                push(&mut best, &mut open, (h, x.at(), false), way);
             }
         }
         Some(None)

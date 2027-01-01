@@ -2,7 +2,6 @@
 // draw and show of the edit until the first network (or rows) after it (game/pending.ts, notes/T-4145.md). Each kind
 // of edit has its part in a file of its own; this file runs them and merges their parts.
 
-import { LINE_PATH_AHEAD } from "../map/lineAhead";
 import type { TrackApi } from "../wasm/track/sim";
 import type { Applied } from "./clockEdits";
 import type { posted } from "./clockPost";
@@ -18,14 +17,10 @@ const kind = (m: Record<string, unknown>, name: string): Kind => ({ word: m[name
 /** built on first use: clockWordLines imports this file, so in a built bundle `lines` is not ready while this file loads */
 let kinds: Kind[] | undefined;
 const KINDS = (): Kind[] => (kinds ??= [
-  { word: pathWord, before: pathBefore },
   kind(stations, "stationWord"),
   kind(lines, "lineWord"),
   kind(pieces, "pieceWord"),
 ]);
-
-/** T-4114: the ops that can change which edges a line's strokes draw */
-const LINE_PATH_OPS = new Set<EditOp["op"]>(["toggleStop", "toggleStops", "oneWayStop", "lineVia", "dropVia", "moveVia", "platformStop", "dropExactStop", "addExactStopAfter", "setStops", "dropStop", "endLineAt", "stopPassed", "turnEnd", "openLoop", "dropCrossover", "removeLine"]);
 
 /** the edges a rail line's strokes draw: its plan's path and its return run's */
 export function lineEdges(api: TrackApi, line: number): Uint32Array {
@@ -35,18 +30,6 @@ export function lineEdges(api: TrackApi, line: number): Uint32Array {
   return Uint32Array.from(out);
 }
 
-/** T-4114: the rail line a path op names (a bus or ferry line has no strokes); read before the apply, a deleted line's too */
-function pathBefore(api: TrackApi, op: EditOp): number | undefined {
-  const line = LINE_PATH_OPS.has(op.op) ? (op as { line?: number }).line : undefined;
-  return line !== undefined && !api.is_bus(line) && !api.is_ferry(line) ? line : undefined;
-}
-function pathWord(api: TrackApi, op: EditOp, _answer: Applied, _posted: Posted, before?: unknown): Partial<EditWord> | undefined {
-  if (typeof before !== "number") return undefined;
-  if (op.op === "removeLine") return { lines: [{ line: before, edges: null }] };
-  if (!LINE_PATH_AHEAD) return undefined;
-  return { lines: [{ line: before, edges: lineEdges(api, before) }] };
-}
-
 /** Each kind's read before the edit is applied, to hand to `wordAfter`. */
 export function wordBefore(api: TrackApi, op: EditOp, p: Posted): unknown[] {
   return KINDS().map((k) => k.before?.(api, op, p));
@@ -54,7 +37,7 @@ export function wordBefore(api: TrackApi, op: EditOp, p: Posted): unknown[] {
 
 /** The word for an accepted edit: every kind's part, arrays joined (a kind that throws gives none, and says so). */
 export function wordAfter(api: TrackApi, op: EditOp, answer: Applied, p: Posted, before: unknown[], charge: number): EditWord {
-  const out: EditWord = { charge: Math.max(0, charge), ...(!api.can_undo() ? { noUndo: true as const } : {}) };
+  const out: EditWord = { charge, ...(!api.can_undo() ? { noUndo: true as const } : {}) };
   KINDS().forEach((k, i) => {
     let part: Partial<EditWord> | undefined;
     try { part = k.word(api, op, answer, p, before[i]); } catch (err) { console.error("T-4145: an edit's word part failed", err); }

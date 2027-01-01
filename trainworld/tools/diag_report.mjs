@@ -1,13 +1,15 @@
 // Reads a "Download diagnostics" file (?diagnostics=1, notes/T-4206.md) and prints each edit's wait to trips calculated,
 // then the demand passes, restarts, zones and the calls it counted instead of logging.
-//   node trainworld/tools/diag_report.mjs <file.json> [--session N] [--events] [--extract-save out.save]
+//   node trainworld/tools/diag_report.mjs <file.json> [--dist folder] [--session N] [--events] [--extract-save out.save]
 // --session N reads the Nth previous session (0 is the newest) instead of the current one; --events adds every event.
-import { readFileSync, writeFileSync } from 'node:fs';
+import { join } from 'node:path';
+import { createSourceMapper } from './bench_gate.mjs';
+import { readFileSync, readdirSync, writeFileSync } from 'node:fs';
 
 const args = process.argv.slice(2);
 const flag = (name) => (args.includes(name) ? args[args.indexOf(name) + 1] : undefined);
-const file = args.find((a, i) => !a.startsWith('--') && !['--extract-save', '--session'].includes(args[i - 1]));
-if (!file) { console.error('usage: node trainworld/tools/diag_report.mjs <file.json> [--session N] [--events] [--extract-save out.save]'); process.exit(2); }
+const file = args.find((a, i) => !a.startsWith('--') && !['--extract-save', '--session', '--dist'].includes(args[i - 1]));
+if (!file) { console.error('usage: node trainworld/tools/diag_report.mjs <file.json> [--dist folder] [--session N] [--events] [--extract-save out.save]'); process.exit(2); }
 const report = JSON.parse(readFileSync(file, 'utf8'));
 if (flag('--extract-save')) {
   if (!report.save) { console.error('no save in this file'); process.exit(1); }
@@ -43,6 +45,123 @@ const counts = Object.entries(session.counts ?? {});
 if (counts.length) console.log('counted, not logged: ' + counts.map(([k, v]) =>
   `${k} x${v.n}` + (v.maxMs ? ` (slowest ${v.maxMs} ms)` : '')).join(', '));
 
+function scriptNames(dist) {
+  const mapper = createSourceMapper(dist);
+  const files = readdirSync(join(dist, 'assets')).filter(f => f.endsWith('.js')).map(f => 'assets/' + f);
+  const stem = f => f.replace(/-[\w-]{8}\.js$/, '.js');
+  const matches = new Map();
+  return ({ file, position }) => {
+    if (!file) return;
+    if (!matches.has(file)) {
+      const candidates = files.includes(file) ? [file] : files.filter(f => stem(f) === stem(file));
+      if (candidates.length > 1) throw new Error(`ambiguous source map for ${file}: ${candidates.join(', ')}`);
+      const [actual] = candidates;
+      if (actual && actual !== file) console.log(`  different build hash: ${file} -> ${actual}`);
+      matches.set(file, actual);
+    }
+    const actual = matches.get(file);
+    return actual && mapper.resolveOffset(actual, position)?.formatted;
+  };
+}
+
+function activity(d) {
+  return [d.moving ? 'moving' : 'still', ...(d.calculating ? ['calculating'] : []),
+    ...(d.tool !== 'select' ? ['tool armed'] : [])];
+}
+
+const minutes = events.filter(e => e.event === 'frame-minute');
+const slow = events.filter(e => e.event === 'frame-slow');
+const frameGaps = events.filter(e => e.event === 'frame-gap');
+const missing = 'not recorded';
+const projection = d => d.globe == null ? missing : d.globe ? 'globe' : 'flat';
+function view(d) {
+  return `colour=${d.colour ?? missing} projection=${projection(d)} globeOn=${d.globeOn ?? missing} focus=${d.focus ?? missing}`;
+}
+function gapSummary() {
+  const changes = events.filter(e => e.event === 'page-focus');
+  if (changes.length) {
+    let away = 0;
+    for (const [i, e] of changes.entries()) {
+      if (!e.detail.focus) away += (changes[i + 1]?.at ?? session.updated) - e.at;
+    }
+    const gaps = frameGaps.filter(e => e.detail.focus === false);
+    console.log(`  without focus: ${sec(away)}, ${gaps.length} gap${gaps.length === 1 ? '' : 's'} (${sec(gaps.reduce((n, e) => n + e.detail.gap, 0))})`);
+  } else console.log('  without focus: ' + missing);
+  const totals = new Map();
+  const add = (key, ms) => totals.set(key, (totals.get(key) ?? 0) + ms);
+  for (const { detail: d } of frameGaps) {
+    add('colour ' + (d.colour ?? missing), d.gap);
+    add('projection ' + projection(d), d.gap);
+    if (!d.parts) add('part ' + missing, d.gap);
+    else {
+      for (const [name, [ms]] of Object.entries(d.parts)) add('part ' + name, ms);
+      add('part rest', Math.max(0, d.gap - (d.partMs ?? Object.values(d.parts).reduce((sum, [ms]) => sum + ms, 0))));
+    }
+  }
+  if (totals.size) console.log('  Gap time by colour, projection and part (nested parts overlap)');
+  for (const [key, ms] of [...totals].sort()) console.log(`    ${key}  ${ms.toFixed(1)} ms`);
+}
+function coveredMs(end, gap) {
+  // Long frames are sorted by start time, even when the browser delivered them late.
+  let cursor = end - gap, covered = 0;
+  for (const { at, detail } of slow) {
+    if (at >= end) break;
+    const to = Math.min(end, at + detail.duration);
+    covered += Math.max(0, to - Math.max(cursor, at));
+    cursor = Math.max(cursor, to);
+  }
+  return covered;
+}
+
+if (minutes.length || slow.length || frameGaps.length) {
+  console.log(`\nFRAMES  ${slow.length} long frames retained. Minutes by gaps over 50 ms, activity at end`);
+  for (const { at, detail: d } of minutes.sort((a, b) => b.detail.over50 - a.detail.over50)) {
+    console.log(`  ${rel(at)}  ${sec(d.elapsed)}  ${d.frames} frames  >25/33/50/100 ms ${d.over25}/${d.over33}/${d.over50}/${d.over100}`
+      + `  median ${d.median.toFixed(1)} worst ${d.worst.toFixed(1)} ms  hide/back/jump ${d.hide}/${d.back}/${d.jump}`
+      + `  ${activity(d).join(', ')} ${d.tool} ${d.panel} demand=${d.demand} zoom=${d.zoom} speed=${d.speed}`
+      + `${d.paused ? ' paused' : ''}${d.loading ? ' loading' : ''} lines=${d.lines} trains=${d.trains} ${view(d)}`);
+  }
+  gapSummary();
+  console.log(`  ${frameGaps.length} gaps over 50 ms kept. The longest, with changes since the previous kept gap and page totals`);
+  const rows = frameGaps.map(({ at, detail }, i) => ({ at, detail, prev: frameGaps[i - 1]?.detail }));
+  for (const { at, detail: d, prev } of rows.sort((a, b) => b.detail.gap - a.detail.gap).slice(0, 15)) {
+    const covered = coveredMs(at, d.gap);
+    const parts = d.parts ? Object.entries(d.parts).map(([name, [ms, n]]) => `${name} ${ms.toFixed(1)} ms x${n}`).join(', ') || 'none' : missing;
+    const mb = bytes => (bytes / 1e6).toFixed(2);
+    console.log(`  ${rel(at)}  gap ${d.gap.toFixed(0)} ms, ${covered.toFixed(0)} ms covered by long frames, ${(d.gap - covered).toFixed(0)} ms not known`
+      + `  ${activity(d).join(', ')} zoom=${d.zoom} speed=${d.speed}`
+      + `${d.paused ? ' paused' : ''} at ${String(Math.floor(d.gameMinute / 60)).padStart(2, '0')}:${String(d.gameMinute % 60).padStart(2, '0')}`
+      + `  strokes ${d.from.track}/${d.from.lines} x${d.instances}, redraws ${prev ? d.redraws - prev.redraws : '?'} (${d.redraws} total)`
+      + `, uploaded ${prev ? mb(d.upBytes - prev.upBytes) : '?'} MB (${mb(d.upBytes)} MB total), gpu ${d.gpuMs === null ? '?' : d.gpuMs.toFixed(1)} ms`
+      + `  ${view(d)} parts: ${parts}`);
+  }
+  const resolve = flag('--dist') && scriptNames(flag('--dist'));
+  const groups = new Map();
+  for (const { at, detail: d } of slow) {
+    for (const s of d.scripts) {
+      const key = s.file && s.position >= 0 ? s.file + '@' + s.position : JSON.stringify([s.file, s.fn, s.invoker]);
+      for (const doing of activity(d)) {
+        if (!groups.has(doing)) groups.set(doing, new Map());
+        const rows = groups.get(doing);
+        if (!rows.has(key)) {
+          const raw = `${s.file || '(inline)'}@${s.position} ${s.fn || s.invoker}`;
+          rows.set(key, { name: resolve?.(s) || raw, ms: 0, count: 0, at });
+        }
+        const row = rows.get(key);
+        row.ms += s.duration;
+        row.count++;
+      }
+    }
+  }
+  for (const [doing, rows] of groups) {
+    for (const by of ['ms', 'count']) {
+      console.log(`  ${doing} by ${by}`);
+      for (const r of [...rows.values()].sort((a, b) => b[by] - a[by]).slice(0, 10))
+        console.log(`    ${r.ms.toFixed(1)} ms x${r.count}  first ${rel(r.at)}  ${r.name}`);
+    }
+  }
+}
+
 // passes
 const passes = events.filter((e) => e.event === 'dm-pass').map((e) => {
   const d = e.detail, v = d.version;
@@ -70,17 +189,26 @@ for (const [i, click] of clicks.entries()) {
   const net = find(/^dm-network$/, click.at - 50);
   const pass = net?.detail.changed === false || (net && net.at - click.at > 20000) ? undefined : passes.find((p) => p.arrived >= (net?.at ?? click.at) - 50);
   const final = pass && finalFor(pass);
+  const end = final?.at;
+  const refused = answer?.detail.issues?.length;
   const head = `#${i + 1} ${op}${line !== undefined ? ' line ' + line : ''}  at ${rel(click.at)} into the session`;
-  if (!pass) {
-    const why = net && net.at - click.at > 20000 ? 'no network reached demand within 20 s (a change demand does not read, or its network came with a later edit)' : net?.detail.changed === false ? `its network reached demand ${sec(net.at - click.at)} later and changed nothing demand reads (no calculating)` : 'no demand pass followed (still waiting, or the recording ends first)';
-    console.log(head + '\n  ' + why);
+  console.log(head + (pass && !refused && next < (end ?? Infinity) ? `   (edit #${i + 2} came ${sec(next - click.at)} later, before this one finished)` : ''));
+  const ms = answer?.detail.ms;
+  if (ms?.queued !== undefined) console.log('  ' + Object.entries(ms)
+    .filter(([key]) => key === 'queued' || key.startsWith('behind:'))
+    .map(([key, value]) => `${key} ${value.toFixed(1)} ms`).join('  '));
+  if (refused) {
+    console.log('  refused: ' + answer.detail.issues.join(', '));
     continue;
   }
-  const end = final?.at;
+  if (!pass) {
+    const why = net && net.at - click.at > 20000 ? 'no network reached demand within 20 s (a change demand does not read, or its network came with a later edit)' : net?.detail.changed === false ? `its network reached demand ${sec(net.at - click.at)} later and changed nothing demand reads (no calculating)` : 'no demand pass followed (still waiting, or the recording ends first)';
+    console.log('  ' + why);
+    continue;
+  }
   const total = end ? end - click.at : undefined;
   const pct = (a, b) => (total && a !== undefined && b !== undefined ? ` ${Math.round(((b - a) / total) * 100)}%` : '');
   const seg = (label, a, b) => (a !== undefined && b !== undefined ? `  ${label.padEnd(44)} ${((b - click.at) / 1000).toFixed(1).padStart(7)} s  (+${sec(b - a)}${pct(a, b)})` : `  ${label.padEnd(44)}       -`);
-  console.log(head + (next < Infinity && next < (end ?? Infinity) ? `   (edit #${i + 2} came ${sec(next - click.at)} later, before this one finished)` : ''));
   if (post) console.log(`  clock: edit applied ${applied?.detail.ms !== undefined ? Math.round(applied.detail.ms) + ' ms' : '?'}, answered ${answer ? sec(answer.at - post.at) + ' after sent' : 'never seen'}`);
   let prev = click.at;
   const steps = [['network reached demand (clock, state, page)', pass.arrived], ['pass sent to the workers (queue / packs wait)', pass.sent],
@@ -156,4 +284,4 @@ if (report.demandNow) {
   console.log(`\nAT DOWNLOAD  workers (WASM MB): ${(report.demandNow.workers ?? []).map((w) => w.wasm + '/' + w.need).join(' ')}  zones open ${report.demandNow.zonesOpen}, market packs ${report.demandNow.marketPacksOpen}`);
   if ('load' in report.demandNow) console.log(`  load in hand: ${JSON.stringify(report.demandNow.load)}\n  shown: ${JSON.stringify(report.demandNow.shown)}`);
 }
-if (args.includes('--events')) { console.log('\nALL EVENTS'); for (const e of events) console.log(`  ${rel(e.at)}  ${e.source} ${e.event} ${JSON.stringify(e.detail ?? '').slice(0, 200)}`); }
+if (args.includes('--events')) { console.log('\nALL EVENTS'); for (const e of events) console.log(`  ${rel(e.at)}  ${e.source} ${e.event} ${JSON.stringify(e.detail ?? '').slice(0, e.event.startsWith('frame-') ? undefined : 200)}`); }

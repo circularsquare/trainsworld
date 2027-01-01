@@ -1,7 +1,6 @@
 """T-5976: survey_targets refuses a row that counts something else than its caller, every row cites a
-card, compare prints each row and the share of the country built,
-and longhaul_fit reads its abroad figures from it; T-5960's pair rows are floors that never anchor a fit unless they
-count all modes."""
+card and compare prints each row and the share of the country built; T-5960's pair rows are floors that never anchor
+a fit unless they count all modes."""
 import sys
 import unittest
 from pathlib import Path
@@ -16,7 +15,7 @@ FIELDS = ("unit", "who", "where", "purposes", "modes", "time_base", "distance", 
 
 
 def view(total):
-    return {"per_resident": {"total": total}, "totals_per_resident": {"total": sum(total)}}
+    return {"per_resident": {"total": total, "long": [0] * len(total)}, "totals_per_resident": {"total": sum(total)}}
 
 
 # shaped like `trip_bands --json --day average` on one pack
@@ -75,10 +74,12 @@ class File(unittest.TestCase):
 
 
 class Purposes(unittest.TestCase):
-    """T-6742: purpose rows and shares cite full cards and name purposes; rows() keeps them apart from the all-purpose
-    rows unless a purpose is asked for."""
+    """Survey cards retain the original purpose breakdowns alongside the all-purpose targets."""
 
-    US = [0.0, 25.0, 50.0, 100.0, 150.0, 200.0, 300.0, 500.0, 1000.0, None]
+    def assert_purposes(self, key, extra=()):
+        names = ("social", "business", "tourism", "outings") + extra
+        parts = key.split("+")
+        self.assertEqual(parts, [name for name in names if name in parts])
 
     def test_ids_are_unique_across_every_list(self):
         data = ST.load()
@@ -90,7 +91,7 @@ class Purposes(unittest.TestCase):
         for r in data["by_purpose"]:
             self.assertIn(r["source"], data["sources"], r["id"])
             self.assertIn(r["scope"], ST.SCOPES, r["id"])
-            ST.purpose_key(r["purpose"])
+            self.assert_purposes(r["purpose"])
             lo, hi = r["band"]
             self.assertTrue(hi is None or lo < hi, r["id"])
             self.assertGreater(r["value"], 0, r["id"])
@@ -106,7 +107,7 @@ class Purposes(unittest.TestCase):
             self.assertIn(r["scope"], ST.SCOPES, r["id"])
             self.assertTrue(r["steps"], r["id"])
             for k, v in r["shares"].items():
-                ST.purpose_key(k, extra=("other",))
+                self.assert_purposes(k, extra=("other",))
                 self.assertGreater(v, 0, (r["id"], k))
             self.assertAlmostEqual(sum(r["shares"].values()), 1, delta=0.005, msg=r["id"])
 
@@ -115,31 +116,6 @@ class Purposes(unittest.TestCase):
         for cc, scope in sorted({(r["country"], r["scope"]) for r in data["targets"] if not r.get("region")}):
             for r in ST.rows(cc, scope, edges=GAME_EDGES, by_dest=True, data=data):
                 self.assertNotIn("purpose", r, r["id"])
-
-    def test_a_purpose_reads_its_own_rows(self):
-        social = ST.rows("US", "domestic", edges=self.US, purpose="social")
-        self.assertEqual([r["band"][0] for r in social], [25, 50, 100, 150, 200, 300, 500, 1000])
-        self.assertEqual({r["purpose"] for r in social}, {"social"})
-        self.assertEqual(len(ST.rows("GB", "domestic", edges=GAME_EDGES, purpose="social+tourism")), 2)
-        with self.assertRaisesRegex(ST.Mismatch, "scope: no JP social rows"):
-            ST.rows("JP", "domestic", edges=GAME_EDGES, purpose="social")
-
-    def test_a_bad_purpose_key_is_refused_before_any_row_is_read(self):
-        for bad in ("visits", "tourism+social", "social+social", ""):
-            with self.assertRaises(ValueError, msg=bad):
-                ST.purpose_key(bad)
-        with self.assertRaisesRegex(ValueError, "purpose 'visits'"):
-            ST.rows("US", "domestic", edges=self.US, purpose="visits", data={"targets": [], "by_purpose": []})
-
-    def test_shares_are_read_by_scope(self):
-        (jp,) = ST.shares("JP", "domestic")
-        self.assertEqual(sorted(jp["shares"]), ["business", "social+outings", "tourism"])
-        with self.assertRaisesRegex(ST.Mismatch, r"scope: no BR share rows in scope domestic \(br-pnad-shares is both\)"):
-            ST.shares("BR", "domestic")
-        with self.assertRaisesRegex(ST.Mismatch, "scope: no XX share rows"):
-            ST.shares("XX", "both")
-        with self.assertRaisesRegex(ValueError, "scope 'abroad'"):
-            ST.shares("JP", "abroad")
 
 
 class Pairs(unittest.TestCase):
@@ -245,6 +221,18 @@ class Tiling(unittest.TestCase):
             ST.tiling(ST.rows("IT", "both", edges=GAME_EDGES)[:1])
 
 
+class DomesticMultiplier(unittest.TestCase):
+    def test_game_bands_take_it_off_domestic_trips_only(self):
+        def view(total, long):
+            return {"per_resident": {"total": total, "long": long}}
+
+        # counted with the multiplier at 2: domestic long trips are 3 as fitted, and 6 here
+        counted = {"domestic": view([1, 8], [0, 6]), "international": view([0, 4], [0, 4]), "both": view([1, 12], [0, 10])}
+        with patch.dict(ST.borders.load_longhaul(), domestic_multiplier=2):
+            got = {s: ST.game_bands(counted, s) for s in counted}
+        self.assertEqual(got, {"domestic": [1, 5], "international": [0, 4], "both": [1, 9]})
+
+
 class Compare(unittest.TestCase):
     def setUp(self):
         coverage = patch.object(ST, "built_share", return_value=0.75)
@@ -279,33 +267,6 @@ class Compare(unittest.TestCase):
     def test_refuses_another_countrys_packs(self):
         with self.assertRaisesRegex(ST.Mismatch, r"country: .*\['JP'\]"):
             ST.compare(FIXTURE, "FR", "both", out=lambda s: None)
-
-
-class LonghaulFit(unittest.TestCase):
-    """longhaul_fit's model is a weekday's, so it is refused until T-5960 moves it to the average day."""
-
-    @classmethod
-    def setUpClass(cls):
-        import longhaul_fit
-        cls.LF = longhaul_fit
-
-    def test_abroad_lookup(self):
-        us, other = self.LF.abroad(day="average")
-        want_us = {c: v * 2 / 365 / 328e6 for c, v in {1: 54.5e6, 2: 18.4e6, 3: 8.2e6, 4: 18.6e6}.items()}
-        want = {"jp": 0.16 * 2 / 365, "gb": 1.39 * 2 / 365, "in": 0.02 * 2 / 365}
-        self.assertEqual(sorted(us), sorted(want_us))
-        for c in want_us:
-            self.assertAlmostEqual(us[c] / want_us[c], 1, places=4)
-        for iso in want:
-            self.assertAlmostEqual(other[iso] / want[iso], 1, places=4)
-
-    def test_refused_until_t5960(self):
-        with self.assertRaisesRegex(ST.Mismatch, "day: "):
-            self.LF.abroad()
-        with self.assertRaisesRegex(ST.Mismatch, "scope: no US rows in scope both"):
-            self.LF.nhts(None, day="average")
-        with self.assertRaisesRegex(ST.Mismatch, "scope: no US region northeast rows"):
-            self.LF.nhts("northeast", day="average")
 
 
 if __name__ == "__main__":

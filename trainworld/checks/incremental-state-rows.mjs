@@ -36,11 +36,11 @@
 // after the read and the construct-all quote's trials. --self-test-tables skips bringing them up to date: the check must fail.
 // T-4125: after every step the page's nearest track node and junction to the capacity tags and to points near nodes
 // (map/snapIndex.ts `nearestNode`, from its grids) must be the ones a scan of every node finds.
-import { readFileSync } from 'node:fs';
-import { fileURLToPath } from 'node:url';
+import { existsSync, readFileSync } from 'node:fs';
+import { join } from 'node:path';
 import { gunzipSync } from 'node:zlib';
 import init, { TrackApi } from '../app/src/wasm/track/sim.js';
-import { loadApp, REAL_SAVE, ARTIFACTS } from './lib.mjs';
+import { loadApp, REAL_SAVE, SAVES, ARTIFACTS } from './lib.mjs';
 import { terrainBlock } from './lib/edit-steps.mjs';
 
 const { StateRows, upgradesOf, Regions, PlatformLines, EDGE_INFO_STRIDE, LINE_COL, LINE_INFO_STRIDE, MARKER_STRIDE } = await loadApp("export { EDGE_INFO_STRIDE, LINE_COL, LINE_INFO_STRIDE, MARKER_STRIDE } from '@app/src/workers/infoRows.ts';export { StateRows, upgradesOf } from '@app/src/workers/stateRows.ts'; export { Regions } from '@app/src/workers/regions.ts'; export { PlatformLines } from '@app/src/workers/platformLines.ts';");
@@ -53,7 +53,11 @@ const SELF = process.argv.includes('--self-test-tracks') ? 'tracks' : process.ar
 const args = process.argv.slice(2).filter((a) => !a.startsWith('--'));
 const SEEDS = Number(args[0] ?? 4), STEPS = Number(args[1] ?? 30), SETUP = args[2] ?? 'nyc';
 // T-3896: Tokyo's has lines timed train by train (T-3346), which New York's has none of
-const SAVE = SETUP === 'asia' ? ARTIFACTS + 't3600-asianita-1852.save' : SETUP === 'japan' ? ARTIFACTS + 't737-japan-trains.save' : SETUP === 'tokyo' ? fileURLToPath(new URL('fixtures/t3302-tokyo-day77.save', import.meta.url)) : REAL_SAVE;
+const SAVE = SETUP === 'asia' ? ARTIFACTS + 't3600-asianita-1852.save' : SETUP === 'japan' ? ARTIFACTS + 't737-japan-trains.save' : SETUP === 'tokyo' ? join(SAVES, 't3302-tokyo-day77.save') : REAL_SAVE;
+if (SETUP !== 'asia' && SETUP !== 'japan' && !existsSync(SAVES)) {
+  console.log('skipped: no artifacts/trainworld/saves');
+  process.exit(0);
+}
 const raw = gunzipSync(readFileSync(SAVE));
 const saveBytes = raw.subarray(8 + raw.readUInt32LE(4));
 
@@ -237,13 +241,13 @@ function makeModel(seed) {
       const l = pick(m.lines); const stops = [...api.line_stops(l.id)];
       if (stops.length < 3) return -1;
       const from = Math.floor(rnd() * (stops.length - 2)), to = from + 2 + Math.floor(rnd() * (stops.length - from - 1));
-      return api.set_line_with_trains(api.new_line_id(), Uint32Array.from(stops.slice(from, to)), 6, 6, 3, 30, 180, 8, 0x3366cc, 'Test ' + Math.floor(rnd() * 99));
+      return api.set_line_with_trains(api.new_line_id(), Uint32Array.from(stops.slice(from, to)), 6, 6, 3, 8, 0x3366cc, 'Test ' + Math.floor(rnd() * 99));
     },
     copyLine: (m) => api.copy_line(pick(m.lines).id, api.new_line_id(), 'Copy ' + Math.floor(rnd() * 99)),
     removeLine: (m) => api.remove_line(pick(m.lines).id),
     trains: (m) => { const l = pick(m.lines); return api.set_train_counts(l.id, 1 + Math.floor(rnd() * 12), 1 + Math.floor(rnd() * 8), 1 + Math.floor(rnd() * 4)); },
     headway: (m) => { const l = pick(m.lines); return rnd() < 0.6 ? api.set_auto_headway(l.id, 300 + Math.floor(rnd() * 600), 600, 900) : api.clear_auto_headway(l.id); },
-    lineFast: (m) => api.set_line_fast(pick(m.lines).id, rnd() < 0.5),
+    lineType: (m) => api.set_line_type(pick(m.lines).id, rnd() < 0.5 ? 1 : 0),
     lineCars: (m) => api.set_line_cars(pick(m.lines).id, Math.floor(rnd() * 12)),
     lineLook: (m) => { const l = pick(m.lines); return rnd() < 0.5 ? api.set_line_look(l.id, 'Look ' + Math.floor(rnd() * 99), Math.floor(rnd() * 0xffffff)) : api.set_line_badge(l.id, 'Badge ' + Math.floor(rnd() * 9), Math.floor(rnd() * 0xffffff), 'K'); },
     construct: (m) => { const es = m.edges.filter((e) => !e.built); const st = m.stations.filter((s) => !s.built); const e = es.slice(0, 1 + Math.floor(rnd() * 4)), s = st.slice(0, Math.floor(rnd() * 3)); return api.construct(Uint32Array.from(e.map((x) => x.id)), Uint32Array.from(s.map((x) => x.id))); },
@@ -259,12 +263,12 @@ function makeModel(seed) {
     undo: () => (api.can_undo() ? api.undo() : -1),
     redo: () => api.redo(),
     preview: (m) => { const [x, y] = nearby(m), [x2, y2] = nearby(m); api.preview_route(new Float64Array([...free(x, y), ...free(x2, y2)]), new Float64Array(), 2, false); return 0; },
-    busLine: (m) => { const [x, y] = nearby(m); const ang = rnd() * 2 * Math.PI; return api.set_bus_line(api.new_line_id(), Float64Array.from([x, y, 1, x + Math.cos(ang) * 2500, y + Math.sin(ang) * 2500, 1]), 480, 600, 1200, 30, 120, 0x2d7dd2, 'Bus ' + Math.floor(rnd() * 99)); },
+    busLine: (m) => { const [x, y] = nearby(m); const ang = rnd() * 2 * Math.PI; return api.set_bus_line(api.new_line_id(), Float64Array.from([x, y, 1, x + Math.cos(ang) * 2500, y + Math.sin(ang) * 2500, 1]), 480, 600, 1200, 0x2d7dd2, 'Bus ' + Math.floor(rnd() * 99)); },
     busRoute: (m) => { const l = m.lines.filter((x) => x.bus); if (!l.length) return -1; const [x, y] = nearby(m); return api.set_bus_route(pick(l).id, Float64Array.from([x, y, 1, x + 2200, y - 900, 1])); },
     fleet: () => { const fleets = api.fleets(); fleets[0] = Math.floor(rnd() * 400); api.set_fleets(fleets); return 0; },
     // T-4113: what only an edge's own calls answer (its one-way setting, its kind)
-    oneWay: (m) => { const es = m.edges.filter((e) => e.tracks === 1); return es.length ? api.set_edge_oneway(pick(es).id, pick([0, 1, 2, 3])) : -1; },
-    edgeKind: (m) => { const es = m.edges.filter((e) => !e.built); return es.length ? api.set_edges_kind(Uint32Array.from([pick(es).id, pick(es).id]), pick([1, 2, 3])) : -1; },
+    oneWay: (m) => { const es = m.edges.filter((e) => e.tracks === 1); return es.length ? api.set_edges_oneway(Uint32Array.of(pick(es).id), Uint8Array.of(pick([0, 1, 2, 3]))) : -1; },
+    edgeKind: (m) => { const es = m.edges.filter((e) => !e.built); return es.length ? api.set_edges_kind(Uint32Array.from([pick(es).id, pick(es).id]), pick([1, 2, 4, 6, 7, 9]), new Uint32Array(0)) : -1; },
     // T-4130: a piece of some train line's track, built or not, deleted (the line stops counting, with its path kept)
     breakLine: (m) => { const ls = m.lines.filter((l) => l.ok && !l.bus && api.line_path(l.id).length); if (!ls.length) return -1; const p = api.line_path(pick(ls).id); return api.delete_edge(p[Math.floor(rnd() * p.length)] >> 1); },
   };
@@ -278,7 +282,7 @@ function makeModel(seed) {
   return { api, model, water, terrain, edit: (kind) => ops[kind](model()) };
 }
 
-const kinds = ['routeFree', 'routeFromNode', 'stationAtNode', 'stationOnEdge', 'removeStation', 'rename', 'setStops', 'addLine', 'copyLine', 'removeLine', 'trains', 'headway', 'lineFast', 'lineCars', 'lineLook', 'construct', 'constructLine', 'constructAll', 'blueprintOff', 'addTrack', 'deleteEdge', 'flying', 'moveNode', 'link', 'upgrade', 'undo', 'redo', 'preview', 'busLine', 'busRoute', 'fleet', 'oneWay', 'edgeKind', 'breakLine'];
+const kinds = ['routeFree', 'routeFromNode', 'stationAtNode', 'stationOnEdge', 'removeStation', 'rename', 'setStops', 'addLine', 'copyLine', 'removeLine', 'trains', 'headway', 'lineType', 'lineCars', 'lineLook', 'construct', 'constructLine', 'constructAll', 'blueprintOff', 'addTrack', 'deleteEdge', 'flying', 'moveNode', 'link', 'upgrade', 'undo', 'redo', 'preview', 'busLine', 'busRoute', 'fleet', 'oneWay', 'edgeKind', 'breakLine'];
 const weights = { breakLine: 2, oneWay: 2, edgeKind: 2, busLine: 2, busRoute: 2, undo: 3, redo: 2, trains: 3, headway: 2, rename: 3, setStops: 3, routeFree: 2, routeFromNode: 2, stationAtNode: 3, removeStation: 2, construct: 3 };
 const kindPool = kinds.flatMap((k) => Array(weights[k] ?? 1).fill(k));
 
@@ -424,7 +428,7 @@ function leftDone(seed, rows, A, B, eA, eB) {
   if (!was) return;
   const ids = was.lines.filter((l) => l.ok && l.running && !l.bus && l.stops.length >= 4).slice(0, 4).map((l) => l.id);
   for (const id of ids) {
-    both(`line ${id}'s mate`, (a) => a.set_line_with_trains(a.new_line_id(), a.line_stops(id), 6, 6, 3, 30, 180, 8, 0x3366cc, `Mate ${id}`));
+    both(`line ${id}'s mate`, (a) => a.set_line_with_trains(a.new_line_id(), a.line_stops(id), 6, 6, 3, 8, 0x3366cc, `Mate ${id}`));
   }
   settle();
   was = compare('mates added');

@@ -4,11 +4,11 @@
 use super::*;
 use crate::track::building;
 use crate::track::complexes::Complexes;
-use crate::track::net::{face_blueprint, path_dir, path_edge, spread_face_swap, LoopKind, PlatformAt, PlatformId, FACE_LEFT, FACE_RIGHT, FACE_SIDES};
+use crate::track::net::{face_blueprint, spread_face_swap, PlatformAt, PlatformId, FACE_LEFT, FACE_RIGHT, FACE_SIDES};
 use std::collections::HashMap;
 
 /// Numbers per row of `demand_stations`.
-pub const DEMAND_ROW: usize = 7;
+pub const DEMAND_ROW: usize = 6;
 /// A row's flag: the stop node's platform touches a station building (a change there is quicker, T-2220).
 pub const ROW_IN_BUILDING: u32 = 1;
 
@@ -31,15 +31,15 @@ impl Network {
 
 #[wasm_bindgen]
 impl TrackApi {
-    /// Demand's station rows, `DEMAND_ROW` numbers each: id, x, y, level, platform length (m), complex (numbered by
-    /// its first row), flags (`ROW_IN_BUILDING`).
+    /// Demand's station rows, `DEMAND_ROW` numbers each: id, x, y, level, complex (numbered by its first row),
+    /// flags (`ROW_IN_BUILDING`).
     pub fn demand_stations(&self) -> Vec<f64> {
         let n = &self.w.net;
         let (cx, flags) = n.demand_rows();
         let mut out = Vec::with_capacity(DEMAND_ROW * cx.stations.len());
         for (j, &s) in cx.stations.iter().enumerate() {
             let i = s as usize;
-            out.extend([s as f64, n.node_x[i], n.node_y[i], n.node_level[i].levels(), n.platform_len(s) as f64, cx.of[j] as f64, flags[j] as f64]);
+            out.extend([s as f64, n.node_x[i], n.node_y[i], n.node_level[i].levels(), cx.of[j] as f64, flags[j] as f64]);
         }
         out
     }
@@ -171,40 +171,21 @@ impl TrackApi {
                 continue;
             }
             let n0 = ls.run_stop_count(0);
-            let circle = ls.kind == LoopKind::Circle;
             for r in 0..2 {
                 if r == 1 && ls.one_way {
                     continue;
                 }
                 let run = &ls.runs[r];
-                if run.segs.is_empty() {
-                    continue;
-                }
                 let nr = ls.run_stop_count(r);
-                let last = *run.segs.last().unwrap();
                 for (k, &idx) in run.stop_idx.iter().enumerate().take(nr) {
                     if run.passes(k) {
                         continue;
                     }
-                    let i = idx as usize;
-                    let Some(&node) = run.nodes.get(i) else { continue };
-                    let (side, x) = if i > 0 {
-                        (net.d_arrive_side(run.segs[i - 1]), run.segs[i - 1])
-                    } else if circle {
-                        (net.d_arrive_side(last), last)
-                    } else {
-                        let p = net.d_pentry(run.segs[0]);
-                        (net.port_side(path_edge(p), path_dir(p)), run.segs[0])
-                    };
-                    let side = if net.d_inner_to(x) { Some(0) } else { side };
-                    let sp = if i == 0 && !circle {
-                        net.first_stop_point(node, net.d_path_entry(x))
-                    } else {
-                        side.and_then(|sd| net.stop_point(node, sd, net.d_track(x.edge())))
-                    };
-                    if let Some(sp) = sp {
-                        if let Some(side) = [FACE_LEFT, FACE_RIGHT].into_iter().find(|&s| parent.contains_key(&(sp.platform, s))) {
-                            let root = find(&mut parent, (sp.platform, side));
+                    // one platform per stop: where trains stand twice at the first, the one they leave from
+                    let i = run.end_back.filter(|_| k == 0).map_or(idx, |(back, _)| back) as usize;
+                    if let Some(plat) = ls.stop_platform(net, r, i, ls.running) {
+                        if let Some(side) = [FACE_LEFT, FACE_RIGHT].into_iter().find(|&s| parent.contains_key(&(plat, s))) {
+                            let root = find(&mut parent, (plat, side));
                             let isl = *root_id.entry(root).or_insert_with(|| {
                                 let id = next_id;
                                 next_id += 1;
@@ -274,9 +255,8 @@ mod tests {
     fn t7290_anchor_across_a_joint() {
         let (mut a, n) = curved_anchor();
         let (edge, mid) = a.w.net.anchor_of(n).unwrap();
-        let node = a.w.net.alloc_node();
-        let new_edge = a.w.net.alloc_edge();
-        a.w.apply(Op::Split { edge, s: mid + 40.0, node, new_edge }).unwrap();
+        let (_, new_edge, cut) = a.w.net.split_op(edge, mid + 40.0);
+        a.w.apply(cut).unwrap();
         let net = &a.w.net;
         let (piece, mid) = net.anchor_of(n).unwrap();
         assert_eq!(piece, edge);
@@ -366,7 +346,7 @@ mod tests {
         let sts: Vec<u32> = (0..a.w.net.node_count() as u32).filter(|&n| a.w.net.is_station(n)).collect();
         assert_eq!(sts.len(), 2);
         let l = a.new_line_id();
-        assert_eq!(a.set_line_with_trains(l, &sts, 6, 4, 2, 30.0, 180.0, 4, 0xff0000, "L1".into()), 0, "{}", a.issues());
+        assert_eq!(a.set_line_with_trains(l, &sts, 6, 4, 2, 4, 0xff0000, "L1".into()), 0, "{}", a.issues());
         // (its turnbacks are laid as blueprints: built, the line runs)
         assert_eq!(a.construct_all(), 0, "{}", a.issues());
         let isl = a.demand_islands();
@@ -410,11 +390,11 @@ mod tests {
         assert_eq!(a.set_platform_edges(sts[1], p2, 0.0, 1, 0), 0, "{}", a.issues());
         assert_eq!(a.construct_all(), 0, "{}", a.issues());
         let l0 = a.new_line_id();
-        assert_eq!(a.set_line_with_trains(l0, &sts, 6, 4, 2, 30.0, 180.0, 4, 0xff0000, "L0".into()), 0, "{}", a.issues());
+        assert_eq!(a.set_line_with_trains(l0, &sts, 6, 4, 2, 4, 0xff0000, "L0".into()), 0, "{}", a.issues());
         let l1 = a.new_line_id();
-        assert_eq!(a.set_line_with_trains(l1, &sts, 6, 4, 2, 30.0, 180.0, 4, 0x00ff00, "L1".into()), 0, "{}", a.issues());
+        assert_eq!(a.set_line_with_trains(l1, &sts, 6, 4, 2, 4, 0x00ff00, "L1".into()), 0, "{}", a.issues());
         let l2 = a.new_line_id();
-        assert_eq!(a.set_line_with_trains(l2, &sts, 6, 4, 2, 30.0, 180.0, 4, 0x0000ff, "L2".into()), 0, "{}", a.issues());
+        assert_eq!(a.set_line_with_trains(l2, &sts, 6, 4, 2, 4, 0x0000ff, "L2".into()), 0, "{}", a.issues());
         // Pin each line to a distinct lane (0, 1, 2) at station B so all three lanes are exercised.
         let side_b = a.w.net.arrive_side(*a.w.net.line_path(l0).last().unwrap()).unwrap() as u32;
         for (l, k) in [(l0, lanes[0].key), (l1, lanes[1].key), (l2, lanes[2].key)] {
@@ -455,7 +435,7 @@ mod tests {
         let mut ql = [0u32; 4];
         for i in 0..4 {
             ql[i] = q.new_line_id();
-            assert_eq!(q.set_line_with_trains(ql[i], &qsts, 6, 4, 2, 30.0, 180.0, 4, 0x111111 * (i as u32 + 1), format!("QL{i}")), 0, "{}", q.issues());
+            assert_eq!(q.set_line_with_trains(ql[i], &qsts, 6, 4, 2, 4, 0x111111 * (i as u32 + 1), format!("QL{i}")), 0, "{}", q.issues());
         }
         let qside = q.w.net.arrive_side(*q.w.net.line_path(ql[0]).last().unwrap()).unwrap() as u32;
         for i in 0..4 {
@@ -509,9 +489,9 @@ mod tests {
         assert_eq!(j.join_station(s1b, s0b), 0, "{}", j.issues());
         assert!(!j.station_islands().is_empty(), "joined facing stations should form a joined island");
         let jl0 = j.new_line_id();
-        assert_eq!(j.set_line_with_trains(jl0, &[s0a, s0b], 6, 4, 2, 30.0, 180.0, 4, 0xff0000, "JL0".into()), 0, "{}", j.issues());
+        assert_eq!(j.set_line_with_trains(jl0, &[s0a, s0b], 6, 4, 2, 4, 0xff0000, "JL0".into()), 0, "{}", j.issues());
         let jl1 = j.new_line_id();
-        assert_eq!(j.set_line_with_trains(jl1, &[s1a, s1b], 6, 4, 2, 30.0, 180.0, 4, 0x00ff00, "JL1".into()), 0, "{}", j.issues());
+        assert_eq!(j.set_line_with_trains(jl1, &[s1a, s1b], 6, 4, 2, 4, 0x00ff00, "JL1".into()), 0, "{}", j.issues());
         assert_eq!(j.construct_all(), 0, "{}", j.issues());
         let jisl = j.demand_islands();
         let jid = |line: u32, place: u32| -> Option<u32> {
@@ -554,9 +534,9 @@ mod tests {
         }
         assert!(!s.station_islands().is_empty(), "joined facing side stations should form a joined island");
         let sl0 = s.new_line_id();
-        assert_eq!(s.set_line_with_trains(sl0, &[ss0a, ss0b, ss0c], 6, 4, 2, 30.0, 180.0, 4, 0xff0000, "SL0".into()), 0, "{}", s.issues());
+        assert_eq!(s.set_line_with_trains(sl0, &[ss0a, ss0b, ss0c], 6, 4, 2, 4, 0xff0000, "SL0".into()), 0, "{}", s.issues());
         let sl1 = s.new_line_id();
-        assert_eq!(s.set_line_with_trains(sl1, &[ss1a, ss1b, ss1c], 6, 4, 2, 30.0, 180.0, 4, 0x00ff00, "SL1".into()), 0, "{}", s.issues());
+        assert_eq!(s.set_line_with_trains(sl1, &[ss1a, ss1b, ss1c], 6, 4, 2, 4, 0x00ff00, "SL1".into()), 0, "{}", s.issues());
         assert_eq!(s.construct_all(), 0, "{}", s.issues());
         let sisl = s.demand_islands();
         let sid = |line: u32, place: u32| -> Option<u32> {

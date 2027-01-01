@@ -2,18 +2,17 @@
 // figures it puts on screen (T-4650, split from demandClient.ts).
 
 import { activeCity, viewedZone, type CityId } from "../game/cities";
-import { type DayDemand, type DemandView, demandView, focusZones } from "../game/demand";
-import { FOCUS_WORKERS, FocusPool } from "./demandFocus";
+import { type DayDemand, type DemandView, demandView, focusZones, roughZones } from "../game/demand";
+import { FocusPool } from "./demandFocus";
 import { addressLimited, smallDevice } from "./deviceMemory";
 import { gameLoadArmed, markStep } from "../game/loading";
-import { perfOff } from "../perfFlags";
+import { isMemoryFailure } from "../game/loadText";
 import { zonesLoadForView } from "../game/zones";
-import { LOD_COARSE, LOD_FINE } from "./demandLod";
+import { LOD_COARSE } from "./demandLod";
 import type { FromDemand } from "./demandProtocol";
-import { addParts } from "./demandSums";
 import { CACHE_VERSION } from "./demandCache";
 import { ROUNDS } from "./demandLoadModel";
-import { packService, periodsOfWorker } from "./demandPack";
+import { packService } from "./demandPack";
 import type { DemandClient, Result, Service, Solve } from "./demandClient";
 import { newGot, replaceSolve } from "./solveGot";
 
@@ -26,11 +25,11 @@ export class DemandAside {
 
   constructor(private h: DemandClient) {}
 
-  /** ms until the edit held behind the running whole solve may be refined aside (0 or less: now); null with none held
+  /** ms until the edit held behind the running whole solve (a load's too) may be refined aside (0 or less: now); null with none held
    * there, or one taken to go at that solve's local result (`quickHold`) */
   private refineIn(): number | null {
     const s = this.h.cur, w = this.h.waiting;
-    if (!s || !w || w.svc === s.svc || this.h.hold || gameLoadArmed() || !this.h.solver.firm() || this.h.solver.quickHold(s)) return null;
+    if (!s || !w || w.svc === s.svc || gameLoadArmed() || !this.h.solver.firm() || this.h.solver.quickHold(s)) return null;
     return this.h.pub.editAt + REFINE_QUIET_MS - performance.now();
   }
 
@@ -50,7 +49,7 @@ export class DemandAside {
   /** One pool for the zone in view and the city view's zone, shared with refinement. */
   fpool: FocusPool | null = null;
   private focusInHand: Solve | null = null;
-  /** its solve in hand, the only one of the focus pool's that holds what its workers sent (`replaceSolve`) */
+  /** its solve in hand, the only one of the focus pool's that holds what its worker sent (`replaceSolve`) */
   get fsolve(): Solve | null { return this.focusInHand; }
   set fsolve(s: Solve | null) { this.focusInHand = replaceSolve(this.focusInHand, s); }
   /** per zone, the focus solve its figures are shown from and those figures (its lines alone, for
@@ -67,24 +66,27 @@ export class DemandAside {
   fdlog: { id: CityId; at: number; got: number }[] = [];
   /** A reopened pack no longer holds the solve shown before eviction. */
   fopened = new Map<CityId, number>();
-  /** T-2605: the zone the focus pool refines aside (outside a load), or null */
+  /** T-2605: the zone the focus pool refines aside, or null */
   frefine: CityId | null = null;
+  /** the line figures shown that came from a zone refined aside, which a later round or network of it may replace */
+  private put = new WeakSet<object>();
 
   /**
-   * T-2605: the zone in view went fine while a whole solve without the barrier runs, which solves it coarse; the
+   * T-2605: the zone in view went fine while a whole solve runs, which solves it coarse; the
    * main pool's refine of it waits for that solve's final (`firm`), a minute or more on a big game. So a focus
    * pool solves the zone alone at fine level meanwhile, and its figures and bubbles stand for the zone (its lines
    * keep the shown ones) until a solve of the main pool covers it fine. The same for an edit of the zone in view held
-   * behind that solve, once edits are quiet (`refineIn`).
+   * behind that solve, once edits are quiet (`refineIn`), also while a load's card is up.
    */
   refineAside() {
     const id = activeCity.peek(), s = this.h.cur, svc = this.h.latest();
-    if (this.h.levels.lod !== "auto" || this.h.failed || this.h.hold || gameLoadArmed() || this.refineTimer || (this.fpool?.alive && !this.frefine)) return;
-    if (!s || !svc || !this.h.solver.firm() || !this.h.packs.solveNeed(svc)?.has(id)) return;
-    // the zone gone fine, which the solve in hand covers coarse; or an edit of the zone held behind that solve
-    const relevel = this.h.levels.levelPosted.has(id) && this.h.levels.levelFor(id) === LOD_FINE && s.cities.includes(id) && this.coarseIn(s, id);
+    if (this.h.levels.lod !== "auto" || this.h.failed || gameLoadArmed() || this.refineTimer || (this.fpool?.alive && !this.frefine)) return;
+    if (!s || !svc || !this.h.solver.firm()) return;
+    // A quiet refresh can already cover the zone fine while the player still sees coarse figures.
+    const relevel = !this.h.hold && this.h.levels.refining(id) && s.cities.includes(id)
+      && (this.coarseIn(s, id) || (s.refresh && roughZones.peek().has(id) && this.h.levels.isLookedAt(id)));
     const edit = (this.refineIn() ?? Infinity) <= 0 && (this.h.levels.edited.get(id) ?? -Infinity) > Date.now() - (performance.now() - s.arrivedAt);
-    if (!relevel && !edit) return;
+    if ((!relevel && !edit) || !this.h.packs.solveNeed(svc)?.has(id)) return;
     if (this.fpool?.alive && this.frefine === id && (this.fsolve?.svc ?? svc) === svc) return;
     this.endFocus();
     this.startFocus();
@@ -123,14 +125,13 @@ export class DemandAside {
   }
 
   private startFocus() {
-    // (none on a small device: its workers would be a second copy of the zone in the tab's memory, T-2122)
-    if (this.fpool || perfOff("focus") || smallDevice() || addressLimited() || this.h.failed) return;
-    // (at most FOCUS_WORKERS solving workers: each worker is memory of its own, T-2045's follow-up)
-    const n = Math.max(1, Math.min(this.h.computeN, Number(new URLSearchParams(location.search).get("focusWorkers")) || FOCUS_WORKERS));
-    this.fpool = new FocusPool(n, Array.from({ length: n }, (_, i) => periodsOfWorker(i, n)), {
-      message: (i, msg) => this.focusMessage(i, msg),
+    // (none on a small device: its worker would be a second copy of the zone in the tab's memory, T-2122)
+    // (nor once the page has run out of memory: a pool that did would start again at the next edit)
+    if (this.fpool || smallDevice() || addressLimited() || this.h.memCtrl.ranOut || this.h.failed) return;
+    this.fpool = new FocusPool({
+      message: (msg) => this.focusMessage(msg),
       opened: (id) => { this.fopened.set(id, performance.now()); this.focusSoon(); },
-      failed: (why) => { console.warn(`demand: the focus pool stopped (${why})`); this.h.memCtrl.lastTrouble = `focus pool stopped: ${why}`; this.endFocus(); }, // i18n-ignore
+      failed: (why) => { if (isMemoryFailure(why)) this.h.memCtrl.ranOut = true; console.warn(`demand: the focus pool stopped (${why})`); this.h.memCtrl.lastTrouble = `focus pool stopped: ${why}`; this.endFocus(); }, // i18n-ignore
     }, this.h.viewMsg());
   }
 
@@ -190,7 +191,7 @@ export class DemandAside {
     return f && this.fpool?.alive && f.cities[0] === zone && this.cached(zone) && f.svc === this.h.log.find((s) => s.version === CACHE_VERSION)?.svc ? f : null;
   }
 
-  /** The pool's workers go (their WASM memory with them); questions still waiting on them get no answer. */
+  /** Pending questions cannot get an answer once the worker stops. */
   private stopFocusPool() {
     this.fpool?.end();
     this.fpool = this.fsolve = this.frefine = null;
@@ -262,12 +263,12 @@ export class DemandAside {
       this.ffetching.add(id);
       const fl = { id, at: performance.now(), got: 0 };
       this.fdlog.push(fl);
-      void this.h.packs.downloadPack(id).then(([header, bin]) => {
+      void this.h.packs.downloadPack(id).then(([header, bin, attractions]) => {
         this.ffetching.delete(id);
         fl.got = performance.now();
         if (this.fpool !== p) return;
         const own = bin.byteOffset === 0 && bin.byteLength === bin.buffer.byteLength ? bin.buffer as ArrayBuffer : bin.slice().buffer;
-        p.post({ id, header: new TextDecoder().decode(header), bin: own, level: this.h.levels.levelFor(id) });
+        p.post({ id, header: new TextDecoder().decode(header), bin: own, level: this.h.levels.levelFor(id), attractions });
       }, () => this.ffetching.delete(id));
       return;
     }
@@ -280,13 +281,13 @@ export class DemandAside {
     this.fversions.add(version);
     this.h.pub.noteSolve(s);
     this.flog.push({ version, zone: id, sentAt: now, openAt: this.fopened.get(id), roundAt: [] });
-    p.solve({ kind: "solve", version, net, rounds: ROUNDS, barrier: true, first: id, only: [id], keep: true, ids });
+    p.send({ kind: "solve", version, net, rounds: ROUNDS, barrier: true, first: id, only: [id], keep: true, ids });
     this.wakeFocusAsks();
     this.h.pub.lengthsAhead(); // T-2476: the city view's graph of the zone, of round 0
   }
 
-  private focusMessage(i: number, msg: FromDemand) {
-    if (this.h.solver.reply(i, msg)) return;
+  private focusMessage(msg: FromDemand) {
+    if (this.h.solver.reply(0, msg)) return;
     markStep();
     if (msg.kind === "sums") {
       if (!this.fversions.has(msg.version)) return;
@@ -300,18 +301,6 @@ export class DemandAside {
     if (msg.kind !== "result" || !s || msg.version !== s.version) return;
     if (msg.onlyLines && !s.onlyLines) s.onlyLines = msg.onlyLines;
     const round = msg.summary[0], got = s.got;
-    if (msg.part) {
-      // T-1543's parts, added up as the main pool's are
-      const key = `:${round}:${msg.period}`;
-      const m = (got.partsIn ??= new Map());
-      const list = m.get(key) ?? [];
-      m.set(key, list);
-      list[msg.part[0]] = msg;
-      if (list.filter(Boolean).length < msg.part[1]) return;
-      m.delete(key);
-      if (!got.byRound[round]?.[msg.period]) this.focusMessage(i, addParts(list));
-      return;
-    }
     const results = got.byRound[round];
     if (!results || round <= s.published) return;
     results[msg.period] = msg;
@@ -374,19 +363,22 @@ export class DemandAside {
   private publishRefine(s: Solve, round: number, res: Result[]) {
     const id = s.cities[0], final = round >= ROUNDS;
     this.h.pub.inOrder(s, async () => {
-      if (this.frefine !== id || !this.h.pub.days[0]?.view) return;
-      // (the main pool's own solve of the network, sent since, has shown the zone)
+      // (a later edit has the same zone refined aside again, by another solve)
+      if (this.fsolve !== s || !this.gameShown()) return;
+      // A quiet solve sent earlier can finish the zone fine before the first side round arrives.
       const w = this.h.cur;
-      if (w && w.svc === s.svc && w.version > s.version && (this.h.pub.cityVersion.get(id) === w.version || w.published >= ROUNDS)) return void this.endFocus();
-      // (T-2793: only lines the shown figures have none for: on any other, its stops changed or not, its riders from
-      // this zone alone would read far below the shown ones)
+      if (w && w.svc === s.svc && (w.version > s.version || !this.coarseIn(w, id))
+        && (this.h.pub.cityVersion.get(id) === w.version || w.published >= ROUNDS)) return void this.endFocus();
+      // (T-2793: only lines the main pool's shown figures have none for: on any other, its stops changed or not, its
+      // riders from this zone alone would read far below the shown ones)
       const dv = demandView.peek();
-      const lines = (s.onlyLines ? Array.from(s.onlyLines, (l) => s.layout[l]).filter(Boolean) : s.layout).filter((l) => !dv?.lines.has(l.id));
+      const lines = (s.onlyLines ? Array.from(s.onlyLines, (l) => s.layout[l]).filter(Boolean) : s.layout).filter((l) => !dv || this.takesAside(dv, l.id));
       const days = await this.h.pub.daysOf(s, lines, round, false, res, true);
-      if (this.frefine !== id) return;
+      if (this.fsolve !== s) return;
       const ests = lines.length ? days : days.map((d) => (d.view ? { ...d, view: { ...d.view, lines: new Map(), stations: new Map(), purposes: new Map() } } : d));
       this.fshown.set(id, { s, ests, round });
       this.h.pub.days = this.withZone(this.h.pub.days, ests, [id], false, new Set(s.layout.map((l) => l.id)), true);
+      for (const d of ests) for (const l of d.view?.lines.values() ?? []) this.put.add(l);
       focusZones.value = new Map(focusZones.peek()).set(id, final);
       this.h.pub.askTurn();
       const l = this.flog.find((x) => x.version === s.version);
@@ -395,11 +387,29 @@ export class DemandAside {
     });
   }
 
+  /** `view` has no figures of line `id`, or only a zone's refined aside */
+  private takesAside(view: DemandView, id: string): boolean {
+    const l = view.lines.get(id);
+    return !l || this.put.has(l);
+  }
+
+  /** Figures of this game are on screen, the load's or its cached result's, to put the zone refined aside into */
+  private gameShown(): boolean {
+    const v = this.h.pub.days[0]?.view;
+    return !!v && (v.version > this.h.versionBeforeGame || this.h.cache.cacheShown());
+  }
+
+  /** The zone refined aside before anything of the game was shown goes in once the load's first figures are. */
+  refineShown() {
+    const s = this.fsolve;
+    if (s && this.frefine === s.cities[0] && s.published >= 0 && !this.fshown.has(this.frefine)) this.publishRefine(s, s.published, s.got.results as Result[]);
+  }
+
   /** The load's own estimates of a round, with the zones shown from the focus pool put back in where
    * the focus solve is as far on (or settled); T-2605: and the zone refined aside over a solve of it coarse,
    * its final too. */
   withFocus(days: DayDemand[], s: Solve, round: number, final = false): DayDemand[] {
-    // (T-2495: also once the pool's workers have ended, `retireFocus`)
+    // (T-2495: also once the worker has ended, `retireFocus`)
     if (!this.fshown.size) return days;
     days = this.refineOver(days, s);
     if (final) return days;
@@ -421,7 +431,7 @@ export class DemandAside {
 
   /** `days` with the figures of `ests` put in for `zones` (their views) and the market's if `market`. Lines the
    * network no longer has (`ids`) go. T-2793: `ests` is a solve of these zones alone, so its riders on a line are only
-   * theirs (a long line's a few percent of its own): a line goes in only where `days` has none, whatever its stops
+   * theirs (a long line's a few percent of its own): a line goes in only where `days` has none (`takesAside`), whatever its stops
    * were solved on (`lineLoadsFor` carries them). Stations likewise when `aside` (a zone refined aside, T-2605); the
    * load's focus zones keep their stations' figures. */
   private withZone(days: DayDemand[], ests: DayDemand[], zones: CityId[], market: boolean, ids: Set<string>, aside = false): DayDemand[] {
@@ -430,7 +440,8 @@ export class DemandAside {
       const est = ests[k];
       const lines = new Map(d.view.lines), stations = new Map(d.view.stations);
       for (const id of lines.keys()) if (!ids.has(id)) lines.delete(id);
-      for (const [id, l] of est.view!.lines) if (!lines.has(id)) lines.set(id, l);
+      const takes = new Set([...est.view!.lines.keys()].filter((id) => this.takesAside(d.view!, id)));
+      for (const id of takes) lines.set(id, est.view!.lines.get(id)!);
       for (const [id, v] of est.view!.stations) if (!aside || !stations.has(id)) stations.set(id, v);
       let purposes = d.view.purposes;
       if (est.view!.purposes) {
@@ -438,7 +449,7 @@ export class DemandAside {
         for (const [key, p] of est.view!.purposes) {
           const old = purposes.get(key);
           const pl = new Map(old?.lines), ps = new Map(old?.stations);
-          for (const [id, l] of p.lines) if (!pl.has(id)) pl.set(id, l);
+          for (const [id, l] of p.lines) if (takes.has(id) || !pl.has(id)) pl.set(id, l);
           for (const [id, v] of p.stations) if (!aside || !ps.has(id)) ps.set(id, v);
           purposes.set(key, { lines: pl, stations: ps });
         }

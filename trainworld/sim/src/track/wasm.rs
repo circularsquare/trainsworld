@@ -16,17 +16,20 @@ use super::bridge;
 use super::ends::LaidEnds;
 use super::cost::{BlockIndex, ClassGrid, GeoMask, MaskSet, NoWater, RunMask, TransformedMask, UnionMask, WaterMask, WorldWater};
 use super::frame::FrameKind;
-use super::geom::{self, design_radii, GeomIssue, Lv, Pi, Ramps};
-use super::net::{app_path, path_edge, CrossKind, Bundle, EdgeData, EndShift, GroupLook, Issue, Join, Tracks, OuterGroup, LineData, LoopKind, Network, NodeData, RailEnd, StationData, StopRules, Weekend, Where, CUT_ROOM, SPLIT_ROOM};
+use super::geom::{self, design_radii, Corner, GeomIssue, Lv, Pi, Ramps, Vertex};
+use super::heights::{self, LaidRamp, Line, Room};
+use super::net::{app_path, path_edge, CrossKind, Bundle, EdgeData, EndShift, GroupLook, HeldMoved, Issue, Join, Placing, Tracks, OuterGroup, LineData, LoopKind, Network, NodeData, RailEnd, Shown, StationData, StopRules, Weekend, Where, CUT_ROOM, SPLIT_ROOM};
 use super::params::*;
 use super::profile;
 use super::roads::{self, RoadTile, Roads};
 use super::save;
 use super::streets::StreetGrid;
 use super::throat::Fit;
-use super::world::join::{concat_part_pis, line_beside, vertices_of};
-use super::world::{auto_trains, ChargeError, EditResult, KeptTrial, Local, Op, TrackWorld};
-use std::collections::{HashMap, HashSet};
+use super::world::join::{line_beside, line_of, vertices_of, Beside};
+#[cfg(test)]
+use super::world::auto_trains;
+use super::world::{ChargeError, EditResult, KeptTrial, Local, Op, Sketch, TrackWorld};
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::f64::consts::PI;
 use std::sync::Arc;
 use wasm_bindgen::prelude::*;
@@ -76,8 +79,8 @@ pub struct TrackApi {
     removal_done: Vec<f64>,
     /// The last route the drawing tool asked about: (cost, length, issues), and its vertices.
     route_vertices: Vec<Pi>,
-    /// The express pair of the last quad route asked about (T-255), else empty.
-    route_express: Vec<Pi>,
+    /// The express pair of the last quad route asked about (T-255), else None.
+    route_express: Option<Line>,
     /// T-4776: how many tracks each piece of the last route asked about has (`route_tracks`).
     route_tracks: u8,
     /// T-4865: centre-to-centre spacing between parallel tracks of routes laid by the drawing tool, m (`set_track_spacing`).
@@ -101,10 +104,11 @@ pub struct TrackApi {
     crossover_offer: Option<crossovers::OfferState>,
     /// T-5475: active during a dry run (`edits::dry`), holding the rollback stack for trial commits.
     dry: Option<edits::DryRun>,
-    /// T-3092: the crossing legs of the flyovers the last route asked about lays, each with its ramps.
-    route_legs: Vec<(Vec<Pi>, geom::Ramps)>,
-    /// T-5770: per-track platform polylines of the last station preview (`preview_platform_way`).
-    preview_way: Vec<f64>,
+    /// T-3092: the crossing legs of the flyovers the last route asked about lays.
+    route_legs: Vec<Line>,
+    /// The last station preview's boxes (`preview_boxes`) and island (`preview_island`).
+    preview_boxes: Vec<f64>,
+    preview_island: Vec<f64>,
     /// `rail_polylines` of the last open-ground station preview's piece (`preview_rails`).
     preview_rails: Vec<f64>,
     /// `station_slot_offs` of the last open-ground station preview's station (`preview_slot_offs`).
@@ -121,13 +125,16 @@ pub struct TrackApi {
     rebuild_looks: Vec<f64>,
     /// T-3092: how many junctions of the last route asked about fell back to flat for want of room.
     flyover_fell_back: u32,
-    /// T-656: the last route's alignment once bridged over water (what is built and drawn), else
-    /// empty; `route_vertices` stays the shape the player drew.
-    route_bridged: Vec<Pi>,
-    /// T-656: the last route crossed water and had no room for a bridge's ramps.
-    bridge_refused: bool,
-    /// T-2414: what the refusal names, `BridgeNoRoom` or the end short of room.
-    bridge_short: Issue,
+    /// The last route as it is laid (`shaped`); None where it is laid beside track there already. `route_vertices` keeps
+    /// the levels the player drew.
+    route_line: Option<Line>,
+    /// Whether the line just shaped is a bridge over water (`bridged`), and the drawing's pieces that are.
+    route_on_bridge: bool,
+    route_bridges: Vec<u32>,
+    /// T-656: the line just shaped crosses water with no room for a bridge's ramps, so other ways are tried.
+    bridge_failed: bool,
+    /// T-8272: why the last route is refused, where it lies too low over water (`low_over_water`).
+    water_refused: Option<Issue>,
     /// T-418: a route from a heading to a free end is one tangent arc (`set_route_tangent`).
     route_tangent: bool,
     /// T-5417: true when the op returned by `route_op_at` is a player-drawn crossover (`crossover_ops`).
@@ -192,9 +199,6 @@ pub struct TrackApi {
     route_slot_ways: Vec<u8>,
     /// T-6080: first piece of a two-pair quad's express pair and whether it sits on the left (`side > 0.0`).
     route_express_first: Option<(u32, bool)>,
-    /// T-6186 (R70): `(new_slot, rev)` when the last route joined an existing piece as one more track, so `route_slot_ways`
-    /// reports only the new track's way in stroke order.
-    route_added_slot: Option<(usize, bool)>,
     /// T-5171: whether the last route preview drew individual tracks of a 3+ track or wide/spread double piece (`F_MEMBER`).
     preview_member: bool,
     preview_off_line: bool,
@@ -216,6 +220,10 @@ pub struct TrackApi {
     route_arc: Vec<f64>,
     /// The end node of the last route asked about (new or existing).
     route_end: u32,
+    /// Where a run drawn on from it starts (`route_next`), set with it (`ended_at`).
+    route_next: u32,
+    /// Its first and last node, each where the player picked the track it joins there.
+    route_picked: [Option<u32>; 2],
     /// Per rendered segment of the last route/edge preview, authoritative geometry speed km/h.
     preview_speeds: Vec<f32>,
     /// Per rendered segment of the last route/edge/node preview, its track as `Strokes.lane`: 0 single, 255 double (T-3134).
@@ -264,10 +272,11 @@ pub struct TrackApi {
     last_port: u32,
     /// T-3378: the node the last `add_brt_station` added, `u32::MAX` if it was refused.
     last_brt_station: u32,
-    /// T-4080: the kept stop the last `name_keep` or `connect_keep` left (`last_keep`).
-    last_keep: u32,
     /// T-3647: the save level of the game the next `load` opens (`set_load_level`), else this build's.
     load_level: u32,
+    load_names: Option<saves::LoadNames>,
+    /// The stations the next `load` leaves out (`set_load_drop`).
+    load_drop: Vec<f64>,
     /// What the last `load`'s one-time cycle mend did (`mend.rs`).
     pub(super) mend: mend::MendOut,
     /// T-3759: new stations start bound to their complex's name (the game's setting, sent by the app).
@@ -314,6 +323,11 @@ fn pis_from(flat: &[f64]) -> Vec<Pi> {
     flat.chunks_exact(4).map(|c| Pi::new(c[0], c[1], c[2], Lv::of_levels(c[3])).quantised()).collect()
 }
 
+/// The corners of a reshape: x, y, radius (0 = auto) each.
+fn corners_from(flat: &[f64]) -> Vec<Corner> {
+    flat.chunks_exact(3).map(|c| Pi::new(c[0], c[1], c[2], Lv::GROUND).quantised().corner()).collect()
+}
+
 /// Where a drawn route starts or ends.
 #[derive(Clone, Copy, Debug)]
 enum End {
@@ -348,12 +362,12 @@ struct Resolved {
     ops: Vec<Op>,
 }
 
-/// A reshape of a blueprint edge (`TrackApi::reshaped`): the edit, the edge's vertices after it,
+/// A reshape of a blueprint edge (`TrackApi::reshaped`): the edit, the edge's line after it,
 /// and the neighbouring pieces whose joint moves with it (T-244), in the stroke's order: `before`
 /// ends at the edge's a node, `after` starts at its b node (`None` where none moves).
 struct Reshape {
     op: Op,
-    verts: Vec<Pi>,
+    line: Line,
     tracks: u8,
     kind: TrackKind,
     before: Option<u32>,
@@ -399,7 +413,7 @@ impl TrackApi {
             last_trains: 0.0,
             removal_done: vec![],
             route_vertices: vec![],
-            route_express: vec![],
+            route_express: None,
             route_tracks: 2,
             route_pitch: TRACK_PITCH_M,
             route_laid_ways: vec![],
@@ -413,7 +427,8 @@ impl TrackApi {
             crossover_offer: None,
             dry: None,
             route_legs: vec![],
-            preview_way: vec![],
+            preview_boxes: vec![],
+            preview_island: vec![],
             preview_rails: vec![],
             preview_slot_offs: vec![],
             route_flyover_edges: vec![],
@@ -422,9 +437,11 @@ impl TrackApi {
             preview_corners: vec![],
             rebuild_looks: vec![],
             flyover_fell_back: 0,
-            route_bridged: vec![],
-            bridge_refused: false,
-            bridge_short: Issue::BridgeNoRoom,
+            route_line: None,
+            route_on_bridge: false,
+            route_bridges: vec![],
+            bridge_failed: false,
+            water_refused: None,
             route_tangent: false,
             route_is_crossover: false,
             impact: vec![],
@@ -449,7 +466,6 @@ impl TrackApi {
             route_ways: vec![],
             route_slot_ways: vec![],
             route_express_first: None,
-            route_added_slot: None,
             preview_member: false,
             preview_off_line: false,
             preview_start_rows: vec![],
@@ -461,6 +477,8 @@ impl TrackApi {
             ramp_last: true,
             route_arc: vec![],
             route_end: u32::MAX,
+            route_next: u32::MAX,
+            route_picked: [None; 2],
             preview_speeds: vec![],
             preview_lanes: vec![],
             preview_marks: vec![],
@@ -483,8 +501,9 @@ impl TrackApi {
             link_charge: 0.0,
             last_port: u32::MAX,
             last_brt_station: u32::MAX,
-            last_keep: u32::MAX,
             load_level: save::LEVEL,
+            load_names: None,
+            load_drop: vec![],
             mend: Default::default(),
             bind_new: true,
             level_reach: BASE_REACH,
@@ -520,9 +539,11 @@ mod end_join;
 mod route;
 mod bridges;
 mod stations;
+mod station_hover;
 mod across;
 mod layout;
 mod flyover;
+use bridges::RampsLaid;
 use draw::Ramp;
 use money::{
     bus_upkeep_with, cars_needed, edge_upkeep, fleet_kind,
@@ -539,18 +560,21 @@ pub use stroke::ghost_tangent;
 pub use edits::EDGE_PI_N;
 pub(crate) use edits::EditMode;
 #[cfg(any(test, not(target_arch = "wasm32")))]
-pub use mend::cycle_line;
+pub use mend::{cycle_line, cycle_new_line};
 #[cfg(test)]
 use world_data::pack_mask_in;
 mod beside;
 mod crossings;
 mod crossovers;
+mod delete_stretches;
 mod links;
 mod oneway;
 mod limits;
 mod flip;
 mod rebuild;
+mod click_path;
 mod lines;
+mod hop_way;
 mod schedule;
 mod groups;
 mod gap;
@@ -560,8 +584,12 @@ pub use snapshot::{EDGE_INFO_STRIDE, LINE_INFO_STRIDE};
 mod runrows;
 mod demand;
 mod stopchip;
+mod slot_price;
 mod stop_places;
+mod passed_end;
 mod platpic;
+mod join;
+pub use join::NetworkJoin;
 mod joins;
 mod service;
 mod upgrades;
@@ -590,6 +618,9 @@ mod onetrack;
 mod touched;
 mod kept;
 mod copy;
+mod cut;
+pub use cut::Cut;
+pub use saves::stations_at;
 mod trip_memo;
 pub(super) mod platforms;
 pub(super) mod vias;
@@ -609,14 +640,17 @@ fn issue_kind(net: &Network, i: &Issue) -> String {
             GeomIssue::RampTooShort(_, m) => format!("Geom:RampTooShort:{m}"),
             GeomIssue::LevelRange(_) => "Geom:LevelRange".into(),
         },
+        Issue::DailyTaken { sec, .. } => format!("DailyTaken:{sec}"),
         Issue::Crossing { overlap: true, .. } => "CrossingOverlap".into(),
-        Issue::Crossing { overlap: false, ramp, .. } => format!("Crossing:{ramp}"),
+        Issue::Crossing { overlap: false, .. } => "Crossing".into(),
+        Issue::SplitRamp { what, .. } => format!("SplitRamp:{what:?}"),
         Issue::NeedCrossovers { line } => format!("NeedCrossovers:{line}"),
         Issue::NoRoomForCrossovers { line, from, to } => format!("NoRoomForCrossovers:{line}:{from}:{to}"),
         // T-3964: the station panel names the line
         Issue::OneTrackStop { line, .. } => format!("OneTrackStop:{line}"),
         Issue::JoinsOwnOnly { kind, .. } => format!("JoinsOwnOnly:{kind:?}"),
         Issue::KeepsKind { kind, .. } => format!("KeepsKind:{kind:?}"),
+        Issue::Cable { why, .. } => format!("Cable:{why}"),
         Issue::AddTrack { why, .. } => format!("AddTrack:{why}"),
         Issue::NoRoomToSpread { split: true, .. } => "NoRoomToSpread:Split".into(),
         // T-6067: what the platform meets, the node it meets it at (-1 for none), and m of room (-1: moving fits)
@@ -645,7 +679,7 @@ impl RouteTrace {
         self.t.step()
     }
 
-    /// `trace_route`'s result: [worst, mean distance (m), corner count, then each corner's x, y,
+    /// The traced corners: [worst, mean distance (m), corner count, then each corner's x, y,
     /// radius (0 auto), level], or empty if it cannot be fitted.
     pub fn result(&mut self) -> Vec<f64> {
         let Some(t) = self.t.take() else { return vec![] };
@@ -675,19 +709,22 @@ impl TrackApi {
         if self.w.net.edge_ok(id) && self.w.net.edge_built[id as usize] {
             return self.refuse(Issue::NoSuchEdge { edge: id });
         }
-        self.run(Op::Batch(Op::lay(id, EdgeData { a, b, tracks: Tracks::new(tracks), pis: pis_from(pis), built: false, off: false, kind: TrackKind::Regular, sep: false, day: 0, limit: 0, ramp: 0, bundle: Default::default(), shift: Default::default() }).to_vec()))
+        let net = &self.w.net;
+        let pis = pis_from(pis);
+        let ramps = if net.node_ok(a) && net.node_ok(b) { net.drawn_ramps([a, b], &pis, Ramps::of(0, TrackKind::Regular)) } else { vec![] };
+        self.run(Op::Batch(Op::lay(id, EdgeData { a, b, tracks: Tracks::new(tracks), pis: geom::corners(&pis), ramps, built: false, off: false, kind: TrackKind::Regular, sep: false, day: 0, limit: 0, ramp: 0, bundle: Default::default(), shift: Default::default() }).to_vec()))
     }
     pub fn set_station(&mut self, node: u32, platform: u16, name: String) -> u32 {
         self.run(Op::Station { node, data: Some(StationData { platform, name, named: false, built: false, off: false, upgrades: 0, berth: None, day: 0, one: 0, fare: 0, own: String::new(), road: None, at: Default::default(), id: None }) })
     }
-    /// The most cars `line`'s shortest platform fits, and the station with that platform (T-733).
+    /// The most cars `line`'s trains can have, by its shortest platform and its type, and the station with that platform (T-733).
     pub fn line_cars_cap(&self, line: u32) -> Vec<u32> {
         let net = &self.w.net;
         if !net.line_ok(line) {
             return vec![];
         }
         let Some(&s) = net.line_stops(line).iter().min_by_key(|&&s| net.platform_len(s)) else { return vec![] };
-        vec![((net.platform_len(s) as f64 / CAR_LEN).floor().max(1.0)) as u32, s]
+        vec![net.cars_fit([s]).min(net.line_type(line).spec().max_cars as u32), s]
     }
     /// Per row (high, medium, low): round trip s, trains needed, delay s.
     pub fn line_summary(&self, line: u32) -> Vec<f64> {
@@ -695,11 +732,11 @@ impl TrackApi {
         (0..ROWS).map(|row| self.w.net.row_slot(line as usize, row)).flat_map(|k| [l.round_trip[k], l.trains[k] as f64, l.delay[k]]).collect()
     }
     fn stop_seconds(&self, line: usize) -> f64 {
-        self.w.svc.lines[line].dwell_stops as f64 * self.w.net.line_dwell[line] as f64
+        let ls = &self.w.svc.lines[line];
+        ls.dwell_seconds
     }
     /// Capacity holds are delay. A reversal covered by an end turnaround counts only once.
     pub fn line_dwell_split(&self, line: u32) -> Vec<f64> {
-        let n = &self.w.net;
         let Some(ls) = self.svc_line(line) else { return vec![0.0, 0.0] };
         let mut turns = 0.0;
         for r in 0..ls.live_runs() {
@@ -708,7 +745,7 @@ impl TrackApi {
             let mid_ends = run.ends.iter().filter(|x| !x.3).count();
             turns += (mid_stops + mid_ends + usize::from(!ls.carries_on[r])) as f64;
         }
-        vec![self.stop_seconds(line as usize), turns * n.line_turn[line as usize] as f64]
+        vec![self.stop_seconds(line as usize), turns * ls.stand.terminus_s]
     }
 }
 

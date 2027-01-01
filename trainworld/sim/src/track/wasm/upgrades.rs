@@ -9,8 +9,35 @@ use crate::track::upgrades;
 /// drawn far out of the area does not.
 pub(super) const NEIGHBOUR_FARE_M: f64 = 2000.0;
 
+impl TrackApi {
+    /// T-3332: a one-track station has no terminal, nor a cable's, whose cabins need no other platform to turn.
+    pub(super) fn no_terminal(&self, node: u32, d: &StationData) -> bool {
+        d.one != 0 || self.w.net.node_kind(node).spec().ring
+    }
+}
+
 #[wasm_bindgen]
 impl TrackApi {
+    /// [line, outward reason, return reason] for each running line after building the Terminals together.
+    pub fn terminal_whys(&mut self, nodes: &[u32], lines: &[u32]) -> Vec<f64> {
+        use crate::track::net::EndWhy;
+        self.dry(true, |a| {
+            let mut rows = vec![];
+            if a.set_station_upgrade(nodes, upgrades::TERMINAL, true) != 0 {
+                return rows;
+            }
+            for &line in lines {
+                let ls = crate::track::service::build_line(&a.w.net, line);
+                // Match line_run_rows: a missing line must not count as a turn using both platforms.
+                if ls.ok && !ls.runs[0].segs.is_empty() {
+                    let back = ls.live_runs() > 1 && !ls.runs[1].segs.is_empty();
+                    rows.extend([line as f64, EndWhy::code(ls.ends[0].why), EndWhy::code(if back { ls.ends[1].why } else { None })]);
+                }
+            }
+            rows
+        }).value
+    }
+
     /// Add or remove one station upgrade (`upgrades::TERMINAL` and the like) at each of `nodes`, in
     /// one edit. On a constructed station it is paid at once and final, and removing one refunds
     /// nothing; at blueprint stations only it is an undoable blueprint edit. 1 when nothing changed.
@@ -25,8 +52,7 @@ impl TrackApi {
         let (mut ops, mut built, mut quoted) = (vec![], false, 0.0);
         for node in self.stop_nodes(nodes) {
             let Some(mut d) = self.w.net.station_data(node) else { return self.refuse(Issue::NoSuchNode { node }) };
-            // T-3332: a one-track station has no terminal
-            if on && d.one != 0 && bit == upgrades::TERMINAL {
+            if on && bit == upgrades::TERMINAL && self.no_terminal(node, &d) {
                 return self.refuse(Issue::OneTrackHere { node });
             }
             // T-3419: a port takes the waiting room and nothing else
@@ -55,13 +81,30 @@ impl TrackApi {
             self.issues.clear();
             return 1;
         }
-        // T-5049, T-5350: turning Terminal on lays the opposing crossover of the two-way (scissors) crossover
-        // for any line already terminating here (built on built station+track at the quoted upgrade price,
-        // blueprint on blueprint, degrading cleanly if room only allows one leg); turning it off cleans up
-        // unused blueprint facing crossovers.
+        // (trains turn back on several platforms only at a Terminal, E30)
+        if bit == upgrades::TERMINAL && !on {
+            let gone: Vec<u32> = ops.iter().filter_map(|op| if let Op::Station { node, .. } = op { Some(*node) } else { None }).collect();
+            for l in self.rail_lines() {
+                let listed = |s: &crate::track::runs::RunStop| s.lit != 0 && gone.contains(&s.node);
+                if self.w.net.line_runs(l).iter().flatten().any(listed) {
+                    let mut d = self.w.net.line_data(l).unwrap();
+                    d.circuit.each_stop(|s| if listed(s) { s.lit = 0 });
+                    ops.push(Op::Line { id: l, data: Some(d) });
+                }
+            }
+        }
+        if bit == upgrades::TERMINAL && on {
+            if let Ok(inv) = self.w.sketch(Op::Batch(ops.clone()), false) {
+                ops.extend(self.second_platforms(&self.stop_nodes(nodes)));
+                self.w.unsketch(inv);
+            }
+        }
+        // T-5049, T-5350: turning Terminal on lays the crossovers any line already terminating here lacks for its
+        // platforms (built on built station+track at the quoted upgrade price, blueprint on blueprint, and those that fit
+        // where not all do); turning it off cleans up blueprint ones no line uses.
         if bit == upgrades::TERMINAL && self.turnbacks_enabled() {
             let stops = self.stop_nodes(nodes);
-            let (extra_ops, alloc_nodes, alloc_edges, placed) = self.plan_terminal_scissors_ops(&ops, &stops, on);
+            let (extra_ops, alloc_nodes, alloc_edges, placed) = self.plan_terminal_turns_ops(&ops, &stops, on);
             if !extra_ops.is_empty() {
                 let mut all = ops.clone();
                 all.extend(extra_ops);
@@ -82,19 +125,6 @@ impl TrackApi {
         }
         let op = if ops.len() == 1 { ops.pop().unwrap() } else { Op::Batch(ops) };
         if built { self.commit(op, EditMode::charged()) } else { self.run(op) }
-    }
-
-    #[cfg(test)]
-    pub(crate) fn apply_terminal_with_scissors(w: &mut crate::track::world::TrackWorld, n: u32, on: bool) {
-        let mut d = w.net.station_data(n).unwrap();
-        d.upgrades = if on { d.upgrades | upgrades::TERMINAL } else { d.upgrades & !upgrades::TERMINAL };
-        let base = Op::Station { node: n, data: Some(d) };
-        let mut a = TrackApi::of_world(std::mem::replace(w, crate::track::world::TrackWorld::new(crate::track::net::Network::new(0.0, 0.0, true))));
-        let (extra, _, _, _) = a.plan_terminal_scissors_ops(std::slice::from_ref(&base), &[n], on);
-        *w = a.into_world();
-        let mut all = vec![base];
-        all.extend(extra);
-        w.apply(if all.len() == 1 { all.pop().unwrap() } else { Op::Batch(all) }).unwrap();
     }
 
     fn node_upgrade_price(&self, node: u32, bit: u8) -> f64 {
@@ -119,67 +149,16 @@ impl TrackApi {
             .sum()
     }
 
-    /// T-3972 (notes/T-4758.md "Passing tracks as real track"; `track::passing`): passing tracks at each station of
-    /// `nodes` as real track, one more track each way outside its tracks with a platform, in one undoable edit; on
-    /// constructed track the new tracks wait in the blueprint for Construct. A station they can't go at is skipped, and
-    /// with none left the edit is refused with the first one's reason.
-    pub fn add_passing_tracks(&mut self, nodes: &[u32]) -> u32 {
-        match self.passing_plan(nodes) {
-            Ok((ops, fresh)) => {
-                let r = self.run(Op::Batch(ops));
-                if r != 0 {
-                    self.release(&fresh.0, &fresh.1);
-                }
-                r
-            }
-            Err(i) => self.refuse(i),
-        }
-    }
-
-    /// T-3972: read-only quote of what `add_passing_tracks` at `nodes` adds to the blueprint, US$M. Where refused,
-    /// infinity if a station lacks only the room to join the line (`Network::passing_no_room`), else NaN.
-    pub fn passing_cost(&mut self, nodes: &[u32]) -> f64 {
-        let (mut sum, mut any, mut no_room) = (0.0, false, false);
-        for node in self.stop_nodes(nodes) {
-            let c = if self.w.net.node_tracks(node) == 1 {
-                // Single-track stations can change base station price (loop vs 2-track), so price via the edit's own dry run.
-                match self.w.passing_ops(node, false) {
-                    Ok((ops, fresh)) => {
-                        let c = self.w.trial(Op::Batch(ops)).map_or(f64::NAN, |r| (r.cost_after - r.built_after) - (r.cost_before - r.built_before));
-                        self.release(&fresh.0, &fresh.1);
-                        c
-                    }
-                    Err(_) => f64::NAN,
-                }
-            } else {
-                self.w.net.passing_quote(node)
-            };
-            if c.is_finite() {
-                sum += c;
-                any = true;
-            } else {
-                no_room |= self.w.net.passing_no_room(node);
-            }
-        }
-        if any { sum } else if no_room { f64::INFINITY } else { f64::NAN }
-    }
-
     /// T-3972: whether station `node` already has passing tracks: 0 = none, 1 = planned in the blueprint, 2 = built.
     pub fn station_passing_state(&self, node: u32) -> u8 {
         self.w.net.station_passing_state(node)
     }
 
-    /// T-2231: where `line` (all shares, T-3335) waits for faster trains at passing stations at a demand level
-    /// (resource kind 13): per station, direction and faster line, `[station, faster line, wait per train s]`,
-    /// flat, largest first.
-    pub fn line_waits(&self, line: u32, level: usize) -> Vec<f64> {
-        self.line_waits_at(line, self.w.net.row_slot(line as usize, level.min(crate::track::params::ROWS - 1)))
-    }
-    /// T-3542: `line_waits` in demand period `period` (0-4), at the slot serving it.
+    /// T-2231: where `line` (all shares, T-3335) waits for faster trains at passing stations in demand period
+    /// `period` (0-4, T-3542), at the slot serving it (resource kind 13): per station, direction and faster line,
+    /// `[station, faster line, wait per train s]`, flat, largest first.
     pub fn line_waits_in(&self, line: u32, period: usize) -> Vec<f64> {
-        self.line_waits_at(line, self.w.net.period_slot()[period.min(4)])
-    }
-    fn line_waits_at(&self, line: u32, lev: usize) -> Vec<f64> {
+        let lev = self.w.net.period_slot()[period.min(4)];
         let cap = &self.w.svc.cap;
         let mut v: Vec<[f64; 3]> = (0..cap.res.len())
             .filter_map(|r| {
@@ -290,6 +269,51 @@ impl TrackApi {
 }
 
 impl TrackApi {
+    /// T-3972 (notes/T-4758.md "Passing tracks as real track"; `track::passing`): passing tracks at each station of
+    /// `nodes` as real track, one more track each way outside its tracks with a platform, in one undoable edit; on
+    /// constructed track the new tracks wait in the blueprint for Construct. A station they can't go at is skipped, and
+    /// with none left the edit is refused with the first one's reason.
+    pub fn add_passing_tracks(&mut self, nodes: &[u32]) -> u32 {
+        match self.passing_plan(nodes) {
+            Ok((ops, fresh)) => {
+                let r = self.run(Op::Batch(ops));
+                if r != 0 {
+                    self.release(&fresh.0, &fresh.1);
+                }
+                r
+            }
+            Err(i) => self.refuse(i),
+        }
+    }
+
+    /// T-3972: read-only quote of what `add_passing_tracks` at `nodes` adds to the blueprint, US$M. Where refused,
+    /// infinity if a station lacks only the room to join the line (`Network::passing_no_room`), else NaN.
+    pub fn passing_cost(&mut self, nodes: &[u32]) -> f64 {
+        let (mut sum, mut any, mut no_room) = (0.0, false, false);
+        for node in self.stop_nodes(nodes) {
+            let c = if self.w.net.node_tracks(node) == 1 {
+                // Single-track stations can change base station price (loop vs 2-track), so price via the edit's own dry run.
+                match self.w.passing_ops(node, false) {
+                    Ok((ops, fresh)) => {
+                        let c = self.trial(Op::Batch(ops)).map_or(f64::NAN, |r| (r.cost_after - r.built_after) - (r.cost_before - r.built_before));
+                        self.release(&fresh.0, &fresh.1);
+                        c
+                    }
+                    Err(_) => f64::NAN,
+                }
+            } else {
+                self.w.net.passing_quote(node)
+            };
+            if c.is_finite() {
+                sum += c;
+                any = true;
+            } else {
+                no_room |= self.w.net.passing_no_room(node);
+            }
+        }
+        if any { sum } else if no_room { f64::INFINITY } else { f64::NAN }
+    }
+
     /// T-3972: `add_passing_tracks`' ops and the node and edge ids they take: each station's laid on the network as the
     /// ones before it leave it (sketched, so stations on one piece each cut it as it then is), refused stations skipped.
     fn passing_plan(&mut self, nodes: &[u32]) -> Result<(Vec<Op>, (Vec<u32>, Vec<u32>)), Issue> {
@@ -318,7 +342,7 @@ impl TrackApi {
             self.w.unsketch(inv);
         }
         match (ops.is_empty(), why) {
-            (true, Some(i)) => Err(i),
+            (true, Some(i)) => Err(i.placing(Placing::Station)),
             (true, None) => Err(Issue::NoSuchNode { node: nodes.first().copied().unwrap_or(u32::MAX) }),
             _ => Ok((ops, fresh)),
         }

@@ -37,7 +37,6 @@ import question  # noqa: E402
 import reports  # noqa: E402
 import run_history  # noqa: E402
 import twpaths  # noqa: E402
-import win_pin  # noqa: E402
 import worker_allowlist  # noqa: E402
 import worker_clock  # noqa: E402
 import worker_messages  # noqa: E402
@@ -52,6 +51,7 @@ def runs_dir():
 
 
 MARK = "END OF REPORT"
+TURN_EXIT_GRACE_S = 30
 RULES_REL = Path(".codex") / "rules" / "astra.rules"
 _NOTES_HEADING = re.compile(r"(?im)^##\s+Notes\s*$")
 
@@ -183,7 +183,20 @@ def limit_report_text(hit, name):
     )
 
 
-def _summary(tree, minutes, calls=None, tokens=None, rate_str="", refused=(), undelivered=0, questions=None):
+def _turn_finished(log_path, last_path):
+    """True once codex.jsonl records turn.completed and last.md holds non-empty text."""
+    if not last_path.is_file():
+        return False
+    try:
+        if not last_path.read_text(encoding="utf-8", errors="replace").strip():
+            return False
+    except OSError:
+        return False
+    return codex_audit.read_events(log_path)["completed"]
+
+
+def _summary(tree, minutes, calls=None, tokens=None, rate_str="", refused=(), undelivered=0, questions=None,
+             other_games=None):
     parts = ["%s files changed in its tree" % claude_agent._changed_file_count(tree), "%d min" % minutes]
     if calls:
         parts.append("%d calls" % calls)
@@ -191,6 +204,11 @@ def _summary(tree, minutes, calls=None, tokens=None, rate_str="", refused=(), un
         parts.append("%dk peak tokens" % round(tokens / 1000))
     if rate_str:
         parts.append(rate_str)
+    for flag, verb in ((True, "closed"), (False, "could not close")):
+        ports = sorted(p for p, ok in (other_games or {}).items() if ok is flag)
+        if ports:
+            label = "port" if len(ports) == 1 else "ports"
+            parts.append("%s game %s %s" % (verb, label, ", ".join(":%d" % p for p in ports)))
     parts.extend(worker_messages.footer_parts(refused, undelivered, questions))
     return ", ".join(parts)
 
@@ -256,45 +274,12 @@ def run(a):
 
     node, codex_js = codex_audit.find_codex()
 
-    win_pin.pin_self()
-    run_dir = Path(a.run_dir) if a.run_dir else runs_dir() / ("%s-%s" % (a.name, time.strftime("%Y%m%d-%H%M%S")))
-    run_dir.mkdir(parents=True, exist_ok=True)
-    state_path = run_dir / "state.json"
-    state = {
-        "name": a.name,
-        "pid": os.getpid(),
-        "born": run_history.born(os.getpid()),
-        "status": "running",
-        "started": gemini_agent.now(),
-        "tree": a.tree,
-        "task": a.task,
-        "model": a.model,
-        "effort": a.effort or None,
-        "timeout": a.timeout,
-        "game_arg": a.game,
-        "banner_task": getattr(a, "banner_task", None),
-        "pool": getattr(a, "pool", None),
-    }
-    changed_before = []
-    if a.resume:
-        old = gemini_agent.load_json(state_path, {})
-        changed_before = old.get("changed")
-        state = {**gemini_agent.continued(old, a.note, gemini_agent.now()), "timeout": a.timeout}
-        gemini_agent.set_aside(
-            run_dir, len(state["continued"]),
-            ("codex.jsonl", "codex-stderr.txt", "last.md", "codex-wrapup.jsonl", "codex-wrapup-last.md",
-             "codex-wrapup-stderr.txt", "codex-perm.jsonl", "codex-perm-stderr.txt", "codex-perm-last.md",
-             "report.md", question.QUESTION, question.REPLY),
-        )
-    state["hook"] = True
-    gemini_agent.save_json(state_path, state)
-    runner_log = open(run_dir / "runner.txt", "a", encoding="utf-8")
-
-    def say(msg):
-        runner_log.write("%s %s\n" % (gemini_agent.now(), msg))
-        runner_log.flush()
-
-    t0 = time.time()
+    ctx = gemini_agent.open_run(
+        a, runs_dir(), ("codex.jsonl", "codex-stderr.txt", "last.md", "codex-wrapup.jsonl", "codex-wrapup-last.md",
+                        "codex-wrapup-stderr.txt", "codex-perm.jsonl", "codex-perm-stderr.txt", "codex-perm-last.md"),
+        hook=True,
+    )
+    run_dir, state_path, state, say, t0 = ctx.run_dir, ctx.state_path, ctx.state, ctx.say, ctx.t0
     started_iso = _iso_utc(t0)
     brief = ""
     text, status = "", "failed"
@@ -305,6 +290,11 @@ def run(a):
     before, started = None, False
     rollout = None
     notes_before = gemini_agent.rerun_notes(tree, a.task, a.name)
+    other_games = {}
+
+    def close_extra_games():
+        for port, ok in gemini_agent.close_other_games(tree, (state.get("game") or {}).get("port"), say):
+            other_games[port] = ok
 
     try:
         brief, game_text = gemini_agent.prepare_run(a, tree, run_dir, state, state_path, say)
@@ -369,6 +359,7 @@ def run(a):
             gemini_agent.pump_spinning(run_dir, tree, a.name, a.task)
 
         while True:
+            last_path.unlink(missing_ok=True)
             cmd = build_codex_cmd(
                 node, codex_js, last_path, tree, run_dir, model=a.model, effort=a.effort,
                 resume=thread_id if resume_now else None,
@@ -377,6 +368,12 @@ def run(a):
                 cmd, prompt, tree, run_env, run_dir, until,
                 tick=tick,
                 out_name="codex.jsonl", err_name="codex-stderr.txt",
+                done_check=lambda: _turn_finished(log_path, last_path),
+                grace=TURN_EXIT_GRACE_S,
+                on_grace_end=lambda waited: say(
+                    "codex stayed alive %d s after turn.completed and last.md; ended its process tree" % round(waited)
+                ),
+                before_end_job=close_extra_games,
             )
             events_info = codex_audit.read_events(log_path)
             remember_thread(events_info)
@@ -442,15 +439,11 @@ def run(a):
         text = text or ("Failed before finishing: %s" % ex)
     finally:
         cleanup_rules(tree)
-        gemini_agent.close_game(tree, state.get("game"), say)
-        gemini_agent.release_cores(a.tree, say)
-        state["changed"] = gemini_agent.all_changed(
-            changed_before, run_history.changed_since(tree, before) if started else [],
-        )
+        minutes = gemini_agent.end_work(ctx, a, tree, before, started)
+        close_extra_games()
         if thread_id and rollout is None:
             rollout = codex_audit.read_rollout_stats(thread_id, since=started_iso)
         rate_str = codex_audit.format_rate_limits(rollout["rate_limits"] if rollout else None)
-        minutes = round((time.time() - t0) / 60)
         agent_id = "codex-%s-%s" % (a.name, thread_id or run_dir.name)
         _record_tokens(a, brief, thread_id, agent_id, rollout, t0, started_iso, state["changed"], say)
         foot = "(Astra agent %s, %s, tree %s: %s. Log: %s)" % (
@@ -465,33 +458,14 @@ def run(a):
                 refused=rollout["refused"] if rollout else [],
                 undelivered=len(worker_messages.unread(run_dir, state)),
                 questions=state.get("questions"),
+                other_games=other_games,
             ),
             log_path,
         )
-        report, status = gemini_agent.runner_report(text, status, foot, notes_before, tree, a.task, a.name)
-        claude_audit.write_utf8(run_dir / "report.md", report + "\n")
-        box = reports.Box(str(twpaths.main()))
-        rec = box.add(
-            a.name,
-            report,
-            task=a.task,
-            tree=a.tree,
-            kind="codex",
-            session="codex",
-            model=a.model,
-            agent_id=agent_id,
-            description="Astra agent %s in tree %s" % (a.name, a.tree),
+        status = gemini_agent.finish_run(
+            ctx, a, tree, text, status, foot, notes_before, kind="codex", agent_id=agent_id,
+            description="Astra agent %s in tree %s" % (a.name, a.tree), thread_id=thread_id or None,
         )
-        state.update(
-            status=status,
-            ended=gemini_agent.now(),
-            report=rec["id"],
-            thread_id=thread_id or None,
-        )
-        gemini_agent.save_json(state_path, state)
-        box.announce(rec, status)
-        say("report %s, status %s" % (rec["id"], status))
-        runner_log.close()
 
     return 0 if status == "done" else (3 if status == "limit" else 1)
 
@@ -518,9 +492,14 @@ def resume(a):
     )
 
 
+def _on_stop(tree):
+    cleanup_rules(tree)
+    gemini_agent.close_other_games(tree, None, print)
+
+
 def stop(a):
     return gemini_agent.stop_runs(runs_dir(), a.name, "codex", "codex.jsonl", "Astra",
-                                  session="codex", on_stop=cleanup_rules)
+                                  session="codex", on_stop=_on_stop)
 
 
 def _add_codex_args(s):
@@ -531,16 +510,8 @@ def main():
     a = gemini_agent.parse_agent_cli(
         __doc__, default_model=codex_audit.DEFAULT_MODEL, add_extra=_add_codex_args, say=True, diagnosis_models=(),
     )
-    if a.cmd in ("start", "run"):
-        return start(a) if a.cmd == "start" else run(a)
-    if a.cmd == "resume":
-        return resume(a)
-    if a.cmd == "stop":
-        return stop(a)
-    if a.cmd == "say":
-        return worker_messages.say_cmd(a, runs_dir(), "Astra")
-    gemini_agent.list_runs(runs_dir(), a.all)
-    return 0
+    return gemini_agent.dispatch(a, start, run, resume, stop,
+                                 lambda args: worker_messages.say_cmd(args, runs_dir(), "Astra"), runs_dir)
 
 
 if __name__ == "__main__":

@@ -1,24 +1,27 @@
 use super::*;
-use crate::demand::network::{route_nodes, RealNet, PERIODS};
+use crate::demand::api::NetIn;
+use crate::demand::network::{LineKind, PERIODS};
 use crate::demand::everyday::KIND_COUNT;
 use crate::demand::purpose::{ev, ERRANDS, MEDICAL, SCHOOL};
 use crate::demand::{kernel, pack, synth};
 
 /// The synthetic city's inner 12 km with two crossing lines (as api.rs's tests).
-fn small() -> (DemandApi, Vec<f32>) {
+fn small() -> (DemandApi, Vec<f32>) { small_with(vec![]) }
+
+fn small_with(kind: Vec<u8>) -> (DemandApi, Vec<f32>) {
     let (h, b, n) = small_pack();
     let mut api = DemandApi::new(&h, &b).unwrap();
     // T-854: parking at home from none to most, cell by cell
     api.params_mut().home_dens = Some(std::sync::Arc::new((0..n).map(|c| (c % 5) as f32 * 10_000.0).collect()));
     let (xy, stops, times, km) = small_net();
-    api.set_network(&xy, &[17, 17], &stops, &times, &[20.0, 10.0, 4.0, 12.0, 6.0, 0.0], &[10.0, 8.0]).unwrap();
+    api.set_network(&xy, &[17, 17], &stops, &times, &[20.0, 10.0, 4.0, 12.0, 6.0, 0.0], &[10.0, 8.0], NetIn { kind, ..Default::default() }).unwrap();
     api.set_fares(2.9, 0.1, &km).unwrap();
     (api, xy)
 }
 
 /// The same city and network for the everyday purposes (T-586).
 fn small_everyday() -> EverydayApi {
-    small_everyday_with(&[])
+    small_everyday_with(&[], vec![])
 }
 
 /// School pupils (children in every cell, a school every 17th), whose car counts twice (T-3624).
@@ -27,7 +30,7 @@ const PUPILS: [(&str, fn(usize) -> f32); 2] = [("school_children", |c| (c % 3) a
 const DOCTORS: [(&str, fn(usize) -> f32); 1] = [("medical_visits", |c| (c % 11) as f32)];
 
 /// With `more` arrays, each a figure per cell.
-fn small_everyday_with(more: &[(&'static str, fn(usize) -> f32)]) -> EverydayApi {
+fn small_everyday_with(more: &[(&'static str, fn(usize) -> f32)], kind: Vec<u8>) -> EverydayApi {
     let (h, mut b, n) = small_pack();
     // errand and leisure attractors, uneven from cell to cell
     let jobs: Vec<f32> = (0..n).map(|c| ((c * 7919) % 13) as f32).collect();
@@ -42,7 +45,7 @@ fn small_everyday_with(more: &[(&'static str, fn(usize) -> f32)]) -> EverydayApi
     let mut e = EverydayApi::new(&h.to_string(), &b).unwrap();
     e.params_mut().home_dens = Some(std::sync::Arc::new((0..n).map(|c| (c % 5) as f32 * 10_000.0).collect()));
     let (xy, stops, times, km) = small_net();
-    e.set_network(&xy, &[17, 17], &stops, &times, &[20.0, 10.0, 4.0, 12.0, 6.0, 0.0], &[10.0, 8.0]).unwrap();
+    e.set_network(&xy, &[17, 17], &stops, &times, &[20.0, 10.0, 4.0, 12.0, 6.0, 0.0], &[10.0, 8.0], NetIn { kind, ..Default::default() }).unwrap();
     e.set_fares(2.9, 0.1, &km).unwrap();
     e
 }
@@ -95,7 +98,7 @@ fn small_net() -> (Vec<f32>, Vec<u32>, Vec<f32>, Vec<f32>) {
 #[test]
 fn everyday_choice_reproduces_the_pass() {
     // T-3624: and with school pupils, whose car counts twice in both
-    let mut with_school = small_everyday_with(&PUPILS);
+    let mut with_school = small_everyday_with(&PUPILS, vec![]);
     for q in [0usize, 2] {
         assert!(with_school.solve(q));
         reproduces_the_pass(&with_school, q, &[SCHOOL]);
@@ -106,8 +109,7 @@ fn everyday_choice_reproduces_the_pass() {
         reproduces_the_pass(&e, q, &[]);
     }
     // with line B a ferry, for a purpose of each share of ferry fans
-    let mut f = small_everyday_with(&DOCTORS);
-    f.set_ferry(&[0, 1]).unwrap();
+    let mut f = small_everyday_with(&DOCTORS, vec![0, LineKind::Ferry as u8]);
     for q in [0usize, 2] {
         assert!(f.solve(q));
         let moved = reproduces_the_pass(&f, q, &[ERRANDS, MEDICAL]);
@@ -138,7 +140,7 @@ fn reproduces_the_pass(e: &EverydayApi, q: usize, kinds: &[usize]) -> [usize; KI
         let (sk, fans) = {
             let ev = e.trip_inputs(k0, q, c0, d0).unwrap();
             let sk = kernel::skims(ev.g, ev.p);
-            let fans = FanCosts::new(ev.g, ev.p, &sk, ev.ferry, |x| ev.searched[x]);
+            let fans = FanCosts::new(ev.g, ev.p, &sk, ev.engine.ferry_lines(), &Places::all(ev.g.n_st), |x| ev.searched[x]);
             (sk, fans)
         };
         for &(kind, c, d, pr) in &samples {
@@ -174,10 +176,7 @@ fn pair_choice_reproduces_mode_choice() {
 }
 
 fn pairs_reproduce_mode_choice(ferry: bool) {
-    let (mut api, _) = small();
-    if ferry {
-        api.set_ferry(&[0, 1]).unwrap();
-    }
+    let (mut api, _) = small_with(if ferry { vec![0, LineKind::Ferry as u8] } else { vec![] });
     // every pair solved, none dealt in chunks (T-874), so each one's trips are its own
     api.params_mut().set_extra("commute_chunk", 0.0).unwrap();
     for q in [0usize, 2] {
@@ -193,11 +192,11 @@ fn pairs_reproduce_mode_choice(ferry: bool) {
             let sz = api.sz.as_ref().unwrap();
             let s = g.n_st;
             let sk = kernel::skims(g, p);
-            let er = kernel::station_exp(&sk, p);
-            let cf = CommuteFans::new(g, p, &sk, &api.ferry, |x| api.want[x]);
+            let all = Places::all(s);
+            let cf = CommuteFans::new(g, p, &sk, api.ferry_lines(), &all, |x| api.want[x]);
             assert_eq!(cf.is_some(), ferry);
             let fans = cf.as_ref().map(|c| &c.fc);
-            let mo = kernel::mode_choice_fans(&api.z, &api.gr, sz, &er, &sk.walk, &sk.walk_max, s, p, &api.nr, (0, 1), cf.as_ref());
+            let mo = kernel::mode_choice(&api.z, &api.gr, sz, &sk, &all, p, &api.nr, cf.as_ref());
             let od_want = |k: usize| mo.od[k] as f64 + mo.od_fan.get(k).copied().unwrap_or(0.0) as f64;
             let (z, gr) = (&api.z, &api.gr);
             let share = p.period_share as f64;
@@ -295,8 +294,8 @@ fn a_train_slower_than_walking_gets_no_riders_and_a_quicker_one_all() {
             for ka in ru {
                 for kb in sz.walk(v) {
                     let (a, b) = (sz.acc_st[ka] as usize, sz.acc_st[kb] as usize);
-                    if a != b && sk.r[a * s + b].is_finite() {
-                        t.push(kernel::walked(sz, p, u, ka) + sk.walk[a * s + b] as f32 + sz.acc_d[kb]);
+                    if a != b && sk.cost(a, b).is_finite() {
+                        t.push(kernel::walked(sz, p, u, ka) + sk.walked(a, b) as f32 + sz.acc_d[kb]);
                     }
                 }
             }
@@ -335,7 +334,7 @@ fn a_train_slower_than_walking_gets_no_riders_and_a_quicker_one_all() {
 /// A port no commute's strategy is searched to gives the solve no ferry way on from it
 /// (`commute_fans_go_back_by_stations_searched_to`), so the explorer's commute has none either,
 /// though the ferry fans' costs alone would: its chances are those of a city with no ferry
-/// (docs/demand-mode.md "Weights, ferry fans, driving and parking").
+/// (docs/demand-runtime.md "Ferry fans").
 #[test]
 fn a_port_no_commute_is_searched_to_gives_the_explorer_no_ferry_way() {
     let two = |t: f32| [t, 0.0, t, 0.0, t, 0.0, 0.0, t, 0.0, t, 0.0, t];
@@ -359,7 +358,8 @@ fn no_way_by_the_port(more: &[f32], ends: [u32; 4], hops: [[f32; 12]; 2], port: 
     stops.extend(ends);
     times.extend(hops.concat());
     api.params_mut().ride_lines = 0;
-    api.set_network(&xy, &[17, 17, 2, 2], &stops, &times, &[20.0, 10.0, 4.0, 12.0, 6.0, 0.0, 30.0, 30.0, 30.0, 30.0, 30.0, 30.0], &[10.0, 8.0, 2.0, 8.0]).unwrap();
+    let kind = vec![0, 0, LineKind::Ferry as u8, 0];
+    api.set_network(&xy, &[17, 17, 2, 2], &stops, &times, &[20.0, 10.0, 4.0, 12.0, 6.0, 0.0, 30.0, 30.0, 30.0, 30.0, 30.0, 30.0], &[10.0, 8.0, 2.0, 8.0], NetIn { kind, ..Default::default() }).unwrap();
     let port = api.svc.as_ref().unwrap().st_map[port] as usize;
     assert!(!api.want[port], "the port is searched to by no strategy");
     assert!(api.solve(0));
@@ -371,17 +371,18 @@ fn no_way_by_the_port(more: &[f32], ends: [u32; 4], hops: [[f32; 12]; 2], port: 
     let ends = api.cell_subzones(&st.p, d, v, d, v);
     assert_eq!(ends.walk(1).any(|k| ends.acc_st[k] as usize == port), walked);
     let sk = kernel::skims(&st.g, &st.p);
-    let fc = FanCosts::new(&st.g, &st.p, &sk, &[false, false, true, false], |_| true).unwrap();
+    let fc = FanCosts::new(&st.g, &st.p, &sk, &[LineKind::Train, LineKind::Train, LineKind::Ferry, LineKind::Train], &Places::all(st.g.n_st), |_| true).unwrap();
     let r = |fans: Option<&FanCosts>, u: usize| pair_choice(&api, sz, &st.p, &sk, fans, u, v).r;
     let cells: Vec<usize> = (0..sz.n).filter(|&u| r(Some(&fc), u) > r(None, u) + 1e-4).map(|u| sz.mem[sz.mem_off[u] as usize] as usize).collect();
     assert!(cells.len() > 5, "trips the fans' costs alone put on the ferry: {}", cells.len());
     let at = |c: usize| (api.city.x[c], api.city.y[c]);
     let from: Vec<(f32, f32)> = cells.iter().map(|&c| at(c)).collect();
     let answers = |api: &DemandApi| from.iter().map(|o| api.trip(0, o.0, o.1, x, 0.0)).collect::<Vec<_>>();
-    let plain = answers(&api);
-    api.set_ferry(&[0, 0, 1, 0]).unwrap();
-    assert!(api.solve(0));
-    assert_eq!(answers(&api), plain);
+    let fans = answers(&api);
+    // the same solved period, asked with no fans: the explorer takes the ferries from the service, the ride's costs from
+    // the period
+    api.svc.as_mut().unwrap().kind.clear();
+    assert_eq!(fans, answers(&api));
 }
 
 /// The query: a trip along one line rides it with no change; one between the two lines changes
@@ -494,96 +495,61 @@ fn ride_parts_add_up() {
     }
 }
 
-/// The real New York pack and network (nyc_real_track.json), free flow in the morning peak:
-/// for each origin of three trips, its rail trips over every destination add up to the solve's
-/// own for that origin subzone; prints the three trips as the explorer reads them.
-/// `cargo test --release --features demand trip_real_network -- --ignored --nocapture`
+/// A trip from a cell where nobody lives takes its subzone's drives to a station without their
+/// parking at home.
+// docs/ui-trip-explorer.md "Effective time"
 #[test]
-#[ignore]
-fn trip_real_network() {
-    let root = concat!(env!("CARGO_MANIFEST_DIR"), "/..");
-    let (h, b) = pack::load_raw(&format!("{root}/data/packs/nyc.json")).unwrap();
-    let mut a = DemandApi::new(&h, &b).unwrap();
-    let (RealNet { st_xy, line_n, stops, times, tph, cars }, j) = RealNet::load(&format!("{root}/data/work/realnet/nyc_real_track.json"));
-    let names: Vec<String> = j["stations"].as_array().unwrap().iter().map(|s| s["name"].as_str().unwrap().to_string()).collect();
-    let lines: Vec<String> = j["lines"].as_array().unwrap().iter().map(|l| format!("{} {}", l["feed"].as_str().unwrap(), l["name"].as_str().unwrap())).collect();
-    let (rn_st, _, hop_km) = route_nodes(&st_xy, &line_n, &stops);
-    a.set_network(&st_xy, &line_n, &stops, &times, &tph, &cars).unwrap();
-    a.set_fares(2.9, 0.1, &hop_km).unwrap();
-    a.solve(0);
-    // lon/lat to the pack's equirectangular frame (origin -73.985, 40.758)
-    const R: f64 = 6371008.8;
-    let rad = std::f64::consts::PI / 180.0;
-    let at = |lon: f64, lat: f64| ((R * (lon + 73.985) * rad * (40.758 * rad).cos()) as f32, (R * (lat - 40.758) * rad) as f32);
-    let trips = [
-        ("Park Slope to Midtown", at(-73.978, 40.672), at(-73.981, 40.757)),
-        ("Jersey City to Wall St", at(-74.063, 40.733), at(-74.009, 40.706)),
-        ("Mineola to Hicksville", at(-73.640, 40.749), at(-73.525, 40.768)),
-    ];
-    let st = a.period(0).unwrap();
-    let line_of = |rn: f64| lines[st.g.rn_line[rn as usize] as usize].clone();
-    let name_of = |rn: f64| if rn < 0.0 { "?".to_string() } else { names[rn_st[rn as usize]].clone() };
-    let sz = a.sz.as_ref().unwrap();
-    let sk = kernel::skims_for(&st.g, &st.p, &kernel::egress_stations(sz, st.g.n_st));
-    let (z, gr) = (&a.z, &a.gr);
-    // TW_TRIP_DUMP=<file>: the three answers, to compare with the WASM worker's
-    let mut dump = serde_json::Map::new();
-    for (what, o, dd) in trips {
-        let v = a.trip(0, o.0, o.1, dd.0, dd.1);
-        dump.insert(what.to_string(), serde_json::json!({ "from": [o.0, o.1], "to": [dd.0, dd.1], "answer": v }));
-        println!("\n{what}: cells {} -> {}, subzones {} -> {}, {:.1} km ({:.1} km between the subzones' centres)", v[2], v[3], v[4], v[5], v[6] / 1000.0, v[7] / 1000.0);
-        println!("  walk {:.1}%, train {:.1}%, drive {:.1}% (rail {:.1}% of those not walking; utility {:.2})", 100.0 * v[17], 100.0 * v[18], 100.0 * v[19], 100.0 * v[15], v[16]);
-        println!("  drive {:.1} min (x1.33 = {:.1}) + parking {:.1} = {:.1} perceived; rail {:.1} perceived (walks {:.1} + {:.1}, base fare {:.1})", v[9], v[10], v[11], v[12], v[14], v[20], v[21], v[22]);
-        let np = v[24] as usize;
-        for k in 0..np.min(4) {
-            let p = &v[HEAD + k * PAIR_LEN..HEAD + (k + 1) * PAIR_LEN];
-            println!("  pair {:.1}%: {} ({:.0} m, {:.1}) to {} ({:.0} m, {:.1}), strategy {:.1}", 100.0 * p[9], name_of(p[2]), p[4], p[5], name_of(p[3]), p[6], p[7], p[8]);
-        }
-        let mut o2 = HEAD + np * PAIR_LEN;
-        for _ in 0..v[25] as usize {
-            let (share, n) = (v[o2 + 1], v[o2 + 2] as usize);
-            let legs: Vec<String> = (0..n)
-                .map(|k| {
-                    let l = &v[o2 + 3 + k * LEG_LEN..o2 + 3 + (k + 1) * LEG_LEN];
-                    if l[0] == 1.0 {
-                        format!("{} {} to {} ({} stops, wait {:.1}, ride {:.1})", line_of(l[1]), name_of(l[1]), name_of(l[2]), l[10], l[8], l[5])
-                    } else {
-                        format!("walk to {} ({:.1} min)", name_of(l[2]), l[5])
-                    }
-                })
-                .collect();
-            println!("  route {:.1}%: {}", 100.0 * share, legs.join("; "));
-            o2 += 3 + n * LEG_LEN;
-        }
-        // the check: this origin's rail trips over every destination are the solve's own
-        if v[4] < 0.0 {
-            continue;
-        }
-        let u = v[4] as usize;
-        let i = sz.zone[u] as usize;
-        let ou = sz.origin_weight(u, z, gr, st.p.period_share as f64);
-        let mut rail = 0f64;
-        for w in 0..sz.n {
-            let jz = sz.zone[w] as usize;
-            if sz.jobs[w] <= 0.0 || z.jobs[jz] <= 0.0 {
-                continue;
-            }
-            let pc = pair_choice(&a, sz, &st.p, &sk, None, u, w);
-            // (T-3888: the walk tier rides where the rule refuses every station pair, so `why` is not the test)
-            if pc.r <= 0.0 {
-                continue;
-            }
-            let dv = (gr.col[jz] * sz.jobs[w] as f64 / z.jobs[jz]) as f32;
-            let f = gr.ftab[(gr.base(z, i) + gr.key(z, jz)) as usize] * gr.k(z, i, jz);
-            rail += (ou * f * dv * pc.r) as f64;
-        }
-        let want = st.sub.rail_home[u] as f64;
-        println!("  check: origin subzone {u}'s rail trips over every destination {rail:.3}, the solve's {want:.3} (off by {:.1e})", (rail - want).abs() / want.max(1e-9));
-        assert!((rail - want).abs() <= 1e-4 * want.max(1.0));
-    }
-    if let Ok(path) = std::env::var("TW_TRIP_DUMP") {
-        std::fs::write(&path, serde_json::to_string(&dump).unwrap()).unwrap();
-        println!("dumped to {path}");
+fn drives_to_a_station_charge_no_home_parking_where_nobody_lives() {
+    let (mut api, _) = small();
+    api.solve(0);
+    let p = api.period(0).unwrap().p.clone();
+    let sz = api.sz.as_ref().unwrap();
+    let u = (0..sz.n).find(|&u| !sz.ride(u).is_empty() && sz.home_park[u] > 0.0).unwrap();
+    let o = sz.cell.iter().position(|&s| s as usize == u).unwrap();
+    let (hp, want): (f32, Vec<f32>) = (sz.home_park[u], sz.ride(u).map(|k| sz.acc_w[k]).collect());
+    let rides = |api: &DemandApi| {
+        let cz = api.cell_subzones(&p, o, u, o, u);
+        cz.ride(0).map(|k| cz.acc_w[k]).collect::<Vec<_>>()
+    };
+    assert_eq!(rides(&api), want);
+    std::sync::Arc::get_mut(&mut api.city).unwrap().pop[o] = 0.0;
+    assert_eq!(rides(&api), want.iter().map(|w| w - hp).collect::<Vec<_>>());
+}
+
+/// A short trip from a cell where nobody lives walks against a drive with no parking at home, with
+/// a station in reach or without, as a commute and as an errand.
+// docs/ui-trip-explorer.md "Effective time"
+#[test]
+fn walking_from_where_nobody_lives_weighs_no_home_parking() {
+    let (mut api, _) = small();
+    let mut e = small_everyday();
+    // a cell whose zone's parking at home is the most (`small_with`), near the crossing
+    let from_centre = |c: &usize| (api.city.x[*c] - 500.0).hypot(api.city.y[*c] - 500.0);
+    let o = (4..api.city.len()).step_by(5).min_by(|a, b| from_centre(a).total_cmp(&from_centre(b))).unwrap();
+    let d = api.nearest_cell(api.city.x[o] + 500.0, api.city.y[o]).unwrap();
+    assert_ne!(o, d);
+    std::sync::Arc::get_mut(&mut api.city).unwrap().pop[o] = 0.0;
+    std::sync::Arc::get_mut(&mut e.engine.city).unwrap().pop[o] = 0.0;
+    let trips = |api: &mut DemandApi, e: &mut EverydayApi| {
+        api.solve(0);
+        e.solve(0);
+        [api.trip_cells(0, o as u32, d as u32), e.trip_cells(ERRANDS as u32, 0, o as u32, d as u32)]
+    };
+    let no_network = |api: &mut DemandApi, e: &mut EverydayApi| {
+        api.set_network(&[], &[], &[], &[], &[], &[], NetIn::default()).unwrap();
+        e.set_network(&[], &[], &[], &[], &[], &[], NetIn::default()).unwrap();
+        trips(api, e)
+    };
+    let with = trips(&mut api, &mut e);
+    let bare = no_network(&mut api, &mut e);
+    api.params_mut().home_dens = None;
+    e.params_mut().home_dens = None;
+    let free = no_network(&mut api, &mut e);
+    for ((with, bare), free) in with.iter().zip(&bare).zip(&free) {
+        assert!(with[4] >= 0.0 && with[5] >= 0.0, "a station in reach of both ends");
+        assert!(bare[4] < 0.0 || bare[5] < 0.0, "an end without a station");
+        assert!(bare[17] > 0.0 && (bare[17] - free[17]).abs() < 1e-6, "walk {} with no parking at home {}", bare[17], free[17]);
+        assert!((with[17] - bare[17] * (1.0 - with[18])).abs() < 1e-5, "walk {} of {} with rail {}", with[17], bare[17], with[18]);
     }
 }
 

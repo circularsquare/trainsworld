@@ -5,7 +5,7 @@ use super::draw::{TEMPLATE_SIDE, TEMPLATE_SINGLE};
 use super::*;
 use crate::track::geom;
 use crate::track::net::PlatformAt;
-use crate::track::wasm::test_util::{api_rich as api, hover_is_click, pick_rows};
+use crate::track::wasm::test_util::{api_rich as api, hover_is_click, pick_rows, via_at};
 
 /// A straight piece of `tracks` along y = `y` (ground m left of y = 0) from x = 0 to 4,000, its id.
 fn route(a: &mut TrackApi, tracks: u8, y: f64) -> u32 {
@@ -240,7 +240,7 @@ fn t5066_blueprint_platform_keeps_one_way_partner_pick_until_construct() {
     assert_eq!(a.link_stations(m1, m2), 0, "{}", a.issues());
 
     let l1 = a.new_line_id();
-    assert_eq!(a.set_line_with_trains(l1, &[sa, m1, sb], 4, 2, 0, 30.0, 180.0, 0, 0, "L1".into()), 0, "{}", a.issues());
+    assert_eq!(a.set_line_with_trains(l1, &[sa, m1, sb], 4, 2, 0, 0, 0, "L1".into()), 0, "{}", a.issues());
     super::test_util::store_stand_in(&mut a, l1, m1, m2);
     assert_eq!(a.construct_all(), 0, "{}", a.issues());
     let one_side_before = a.w.net.one_side(m1);
@@ -398,9 +398,9 @@ fn t6318_tram_beside_train_joins_one_station_and_shared_strip() {
     let (ta, tb) = (find_at(train, 600.0), find_at(train, 3400.0));
     let (ma, mb) = (find_at(tram, 600.0), find_at(tram, 3400.0));
     let lt = a.new_line_id();
-    assert_eq!(a.set_line_with_trains(lt, &[ta, train_mid, tb], 4, 2, 0, 30.0, 180.0, 0, 0, "Train".into()), 0, "{}", a.issues());
+    assert_eq!(a.set_line_with_trains(lt, &[ta, train_mid, tb], 4, 2, 0, 0, 0, "Train".into()), 0, "{}", a.issues());
     let lm = a.new_line_id();
-    assert_eq!(a.set_line_with_trains(lm, &[ma, tram_mid, mb], 4, 2, 0, 20.0, 180.0, 0, 0, "Tram".into()), 0, "{}", a.issues());
+    assert_eq!(a.set_line_with_trains(lm, &[ma, tram_mid, mb], 4, 2, 0, 0, 0, "Tram".into()), 0, "{}", a.issues());
     assert_eq!(a.construct_all(), 0, "{}", a.issues());
     assert!(!a.line_tram(lt) && a.line_tram(lm));
 
@@ -416,18 +416,27 @@ fn t6318_tram_beside_train_joins_one_station_and_shared_strip() {
     // A rail platform can stand in for the listed tram stop without changing the line's train type.
     use crate::track::net::{CycleInput, View};
     let net = &mut a.w.net;
-    let mut d = net.line_data(lt).unwrap();
-    for run in &mut d.runs {
+    let was = net.line_data(lt);
+    // T-8203: a line that stands at the tram platform is a tram line, whichever of the two is listed.
+    let mut d = was.clone().unwrap();
+    d.circuit.update_runs(&*net, |runs| for run in runs {
+        run[1].node = tram_mid;
+    });
+    net.set_line(lt, Some(d)).unwrap();
+    assert_eq!((net.line_stops(lt), net.line_type(lt)), (&[ta, train_mid, tb][..], TrainType::Tram));
+    net.put_line_with_service(lt, was.clone(), true).unwrap();
+    let mut d = was.unwrap();
+    d.circuit.update_runs(&*net, |runs| for run in runs {
         run[1].serves = tram_mid;
-    }
+    });
     d.sync_stops(net);
     let input = CycleInput::of(net, lt, &d, View::AsBuilt).unwrap();
     let cycle = net.route_cycle(&input.runs()).unwrap();
-    assert!(CycleInput::put_on(net, lt, &mut d, cycle.runs));
+    assert!(CycleInput::put_on(net, &mut d, cycle.runs));
     net.set_line(lt, Some(d)).unwrap();
     let stored = net.line_data(lt).unwrap();
     assert_eq!(stored.stops, [ta, tram_mid, tb]);
-    assert!(stored.runs.iter().all(|run| run[1].node == train_mid));
+    assert!(stored.circuit.runs().iter().all(|run| run[1].node == train_mid));
     assert_eq!(net.line_type(lt), TrainType::Tram);
     let motion = net.line_type(lt).spec().motion();
     assert_eq!(input.runs().motion, motion);
@@ -437,6 +446,23 @@ fn t6318_tram_beside_train_joins_one_station_and_shared_strip() {
     for run in &line.runs {
         assert_eq!(run.motion, motion);
     }
+
+    // T-7805: a monorail platform joined to the station doesn't take the tram line off its tram track.
+    a.set_route_kind(5);
+    let mono = route(&mut a, 2, 14.0);
+    a.set_route_kind(0);
+    let mono_y = 14.0 * k;
+    assert_eq!(a.add_station_as(3, mono, 2000.0, mono_y, 120, "MidMono".into(), TEMPLATE_SIDE, 2, 2000.0, mono_y), 0, "{}", a.issues());
+    assert_eq!(a.construct_all(), 0, "{}", a.issues());
+    let mono_mid = anchors(&a).into_iter().find(|&m| a.w.net.anchor_of(m).unwrap().0 == mono).unwrap();
+    assert_eq!(a.join_station(mono_mid, tram_mid), 0, "{}", a.issues());
+    let net = &a.w.net;
+    assert!(net.stand_nodes(tram_mid).iter().any(|&n| net.stop_family(n) == 3), "premise: one joined station");
+    let apart = route(&mut a, 2, -2000.0);
+    assert_eq!(a.add_line_via(lm, apart, 0, 0.5), 0, "{}", a.issues());
+    assert!(a.line_broken(lm), "premise: no way to the waypoint");
+    assert_eq!(a.put_via(lm, tram, 0, 0.25, Some(via_at(&a, lm, 0)), None, false), 0, "{}", a.issues());
+    assert!(!a.line_broken(lm), "{:?}", a.w.net.check_line(lm));
 }
 
 /// T-6318: clicking a train track beside a tram track stays in the clicked kind (both ghost rows and placed platforms).
@@ -461,4 +487,45 @@ fn t6318_click_stays_in_its_kind() {
     assert_eq!(ms.len(), 1, "only one anchor (on train)");
     assert_eq!(a.w.net.anchor_of(ms[0]).unwrap().0, train);
     assert_eq!(slots(&a, ms[0]), vec![0, 1]);
+}
+
+/// T-8479: a click short of a loose end slides onto the station there and joins it on the same piece;
+/// a shorter platform whose slid middle is past 12%, and a separate double ending level beside it, stay their own stations.
+#[test]
+fn t8479_a_click_short_of_the_end_joins_the_station_there() {
+    // a. quad, 300 m station on one pair against the end, click for the other pair 30 m from the end
+    let mut a = api();
+    let e = route(&mut a, 4, 0.0);
+    let k = a.w.net.k_at(0.0);
+    assert_eq!(a.add_station_as(3, e, 30.0, 0.0, 300, "A".into(), TEMPLATE_SIDE, 2, 30.0, 4.0 * k), 0, "{}", a.issues());
+    let s0 = anchors(&a)[0];
+    assert_eq!(slots(&a, s0), vec![0, 1]);
+    let pick = pick_rows(&mut a, e, 30.0, 0.0, 300, TEMPLATE_SIDE, 2, 30.0, -10.0 * k);
+    assert_eq!(pick[0], s0 as f64, "hover joins the station at the end: {pick:?}");
+    assert_eq!(a.add_station_as(3, e, 30.0, 0.0, 300, "B".into(), TEMPLATE_SIDE, 2, 30.0, -10.0 * k), 0, "{}", a.issues());
+    let ms = anchors(&a);
+    assert_eq!(ms.len(), 1, "one anchor: {ms:?}");
+    assert_eq!(ms[0], s0);
+    assert_eq!(slots(&a, s0), vec![0, 1, 2, 3]);
+
+    // b. 200 m platform beside a 300 m one at the end: 50 m between middles (> 12%), still two stations
+    let mut b = api();
+    let eb = route(&mut b, 4, 0.0);
+    let kb = b.w.net.k_at(0.0);
+    assert_eq!(b.add_station_as(3, eb, 30.0, 0.0, 300, "A".into(), TEMPLATE_SIDE, 2, 30.0, 4.0 * kb), 0, "{}", b.issues());
+    assert_eq!(side(&mut b, eb, 30.0, -10.0, "B"), 0, "{}", b.issues());
+    let mb = anchors(&b);
+    assert_eq!(mb.len(), 2, "200 m beside 300 m stays two stations");
+    assert_ne!(b.w.net.station_of(mb[0]), b.w.net.station_of(mb[1]));
+
+    // c. a double beside it, ending level: two anchors, as today
+    let mut c = api();
+    let d1 = route(&mut c, 2, 0.0);
+    let d2 = route(&mut c, 2, -14.0);
+    let kc = c.w.net.k_at(0.0);
+    assert_eq!(side(&mut c, d1, 30.0, 0.0, "A"), 0, "{}", c.issues());
+    assert_eq!(c.add_station_as(3, d2, 30.0, -14.0 * kc, 200, "B".into(), TEMPLATE_SIDE, 2, 30.0, -14.0 * kc), 0, "{}", c.issues());
+    let mc = anchors(&c);
+    assert_eq!(mc.len(), 2, "double beside ending level keeps two anchors");
+    assert_ne!(c.w.net.station_of(mc[0]), c.w.net.station_of(mc[1]));
 }

@@ -26,7 +26,10 @@ export function gateDeletes(dir, tasks) {
 const py = 'venv/Scripts/python.exe';
 const cargo = 'trainworld/tools/agent_cargo.py';
 const wasm = `${py} ${cargo} wasm`;
-const checkTools = new Set([cargo, 'trainworld/tools/twpaths.py', 'trainworld/tools/progress.py', 'trainworld/tools/win_pin.py']);
+const checkInputs = new Set([
+  cargo, 'trainworld/tools/twpaths.py', 'trainworld/tools/progress.py', 'trainworld/tools/win_pin.py',
+  'trainworld/pipeline/readsave.py', 'trainworld/docs/demand-rules.md',
+]);
 const appFile = f => f.startsWith('trainworld/app/');
 const pipelineFile = f => f.startsWith('trainworld/pipeline/');
 
@@ -45,11 +48,11 @@ export function restarts(paths, own, tables, deletes = false) {
   return paths.find(file => {
     if (own.includes(file) || (deletes && deletionSource(file))) return true;
     if (file === TRACK_RULES) return checksTrackRules(own);
-    if (simFile(file) || checkTools.has(file) || file === 'trainworld/pipeline/readsave.py') return true;
+    if (simFile(file) || checkInputs.has(file)) return true;
     if (file.endsWith('.md') || /^trainworld\/(notes|docs|wiki|changelog)\//.test(file)) return false;
     if (!file.startsWith('trainworld/')) return !file.includes('/');
     if (tables.has(file)) return pipeline || (app && appFile(file));
-    if (/^trainworld\/(tools|board|mcp|research)\//.test(file) || (pipelineFile(file) && /\.(py|ps1)$/.test(file))) return tooling;
+    if (/^trainworld\/(tools|board|research)\//.test(file) || (pipelineFile(file) && /\.(py|ps1)$/.test(file))) return tooling;
     return true;
   });
 }
@@ -102,6 +105,7 @@ export function landingChecks({ dir, files, compile = false, deferRust = false, 
   const tests = ['-m', 'unittest', 'discover', '-s', 'trainworld/pipeline', '-p', 'test_*.py'];
   const saves = ['trainworld/checks/held-saves.mjs', '--landing'];
   const appDir = path.join(dir, 'trainworld/app');
+  const vite = 'trainworld/checks/vite-config.mjs';
   const row = (label, when, why, worker, cmd, args, cwd = dir) =>
     ({ label, when, why: why || '', worker, cmd, args, cwd });
   const gate = row('gates', 'preparing to report', present && 'every landing',
@@ -113,6 +117,7 @@ export function landingChecks({ dir, files, compile = false, deferRust = false, 
     gate,
     deferRust ? compiles
       : row('rust tests', 'sim/ changed', sim, [`${py} ${rust.join(' ')}`], pythonExe(), [script, ...rust.slice(1), '--force']),
+    row('Vite config', 'app/ changed', app, [`node ${vite}`], process.execPath, [vite]),
     row('typecheck', 'app/ changed (build WASM first if sim/ also changed)', app,
       [...(sim ? [wasm] : []), 'npm run check --prefix trainworld/app'],
       process.execPath, [path.join(appDir, 'node_modules/typescript/bin/tsc'), '--noEmit'], appDir),

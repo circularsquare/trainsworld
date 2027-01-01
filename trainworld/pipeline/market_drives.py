@@ -1,4 +1,4 @@
-﻿"""T-279: routed drives between the market's places (docs/regional.md 5.1, research/routed-drives.md).
+﻿"""T-279: routed drives between the market's places (docs/country-data.md "Road inputs", research/routed-drives.md).
 
 A least-cost path on a world lattice of 1/60 degree cells, as the world water mask: each cell's speed
 from GRIP4 road density and GEDTM30 slope, open water at a swimmer's 6 km/h (bridges the mask misses)
@@ -229,10 +229,10 @@ def burn_links(water):
 def fetch_ferries():
     """Fetch QLever's ferry TSV when missing or from another query."""
     import requests
-    ua = {"User-Agent": "trainworld-pipeline/0.1 (rail game data build; python-requests)"}
+    from netget import UA
     if not FERRIES_SRC.exists() or FERRIES_SRC.open(encoding="utf-8").readline().rstrip("\n") != FERRIES_HEAD:
         for attempt in range(3):  # a gateway error (502, 504) is the server's, and passes
-            r = requests.post(FERRIES_URL, data={"query": FERRIES_Q}, headers={**ua, "Accept": "text/tab-separated-values"}, timeout=900)
+            r = requests.post(FERRIES_URL, data={"query": FERRIES_Q}, headers={**UA, "Accept": "text/tab-separated-values"}, timeout=900)
             if r.status_code < 500 or attempt == 2:
                 break
             log(f"car ferries: QLever said {r.status_code}; again in 30 s")
@@ -687,7 +687,24 @@ def read_zones(args):
     return k, {"key": key, "lon": lon, "lat": lat, "hash": h}
 
 
-def zone_centres(rows, work: Path, packs: Path, jobs: int):
+def keep_centres(row, source, zones, previous):
+    """Measure from the last routed points so a series of small moves cannot accumulate."""
+    if gc_km((row["lon"], row["lat"]), (source["lon"], source["lat"])) >= 1:
+        return False
+    if zones is not None:
+        if previous is None or len(zones["lon"]) != len(previous["lon"]):
+            return False
+        if any(gc_km((x, y), (u, v)) >= 1 for x, y, u, v in
+               zip(zones["lon"], zones["lat"], previous["lon"], previous["lat"])):
+            return False
+        zones.update(lon=previous["lon"], lat=previous["lat"], hash=previous["hash"])
+    elif previous is not None:
+        return False
+    row.update(lon=source["lon"], lat=source["lat"])
+    return True
+
+
+def zone_centres(rows, work: Path, packs: Path, jobs: int, sources=None):
     """{place: (lon list, lat list, hash)} of each place's market zones, cached by file in the work
     folder (zones.json)."""
     cpath = work / "zones.json"
@@ -704,7 +721,7 @@ def zone_centres(rows, work: Path, packs: Path, jobs: int):
             continue
         st = f.stat()
         key = [st.st_mtime_ns, st.st_size]
-        if k in old and old[k]["key"] == key:
+        if k in old and old[k]["key"] == key and (sources is None or k in sources):
             out[k] = old[k]
         else:
             todo.append((k, str(f), key))
@@ -713,6 +730,11 @@ def zone_centres(rows, work: Path, packs: Path, jobs: int):
         with ProcessPoolExecutor(jobs) as ex:
             for k, z in ex.map(read_zones, todo, chunksize=16):
                 out[k] = z
+    if sources is not None:
+        for k in list(sources):
+            if not keep_centres(rows[k], sources[k], out.get(k), old.get(k)):
+                del sources[k]
+    if todo:
         shared_lock.write_atomic(cpath, json.dumps(out))
     bad = [k for k in out if len(out[k]["lon"]) != rows[k].get("zones", len(out[k]["lon"]))]
     if bad:
@@ -728,7 +750,27 @@ def build(a):
     log(f"{len(rows)} places from {a.rows}")
     make_slope(work, a.jobs)
     recipe = RECIPE + " ferries " + hashlib.md5(ferry_cells(work).read_bytes()).hexdigest()[:10]
-    zones = zone_centres(rows, work, Path(a.packs), a.jobs)
+    # cached paths: each source's by its centre and the recipe
+    cdir = work / "sources"
+    cdir.mkdir(exist_ok=True)
+    sources, old = {}, 0
+    for k, r in rows.items():
+        f = cdir / f"{k}.json"
+        if f.exists():
+            try:
+                c = json.loads(f.read_text(encoding="utf-8"))
+                old += c.get("recipe") != recipe
+                if c.get("recipe") == recipe:
+                    sources[k] = {p: c[p] for p in ("lon", "lat", "res")}
+            except (OSError, ValueError, KeyError, TypeError) as e:
+                log(f"drives cache: ignoring unreadable {f.name} ({e})")
+    # a new recipe re-searches every place, hours; inside a run's step (a join, its time limit an hour) that spent the
+    # hour and wrote nothing, every join, until the full build ran
+    if old and os.environ.get("TW_STEP_LOG"):
+        raise SystemExit(f"{old} places' searches are of an older recipe: the old table stays (a missing place takes the "
+                         f"drive rule) until a full build (market_drives.py build, its own queue job) routes them all")
+    zones = zone_centres(rows, work, Path(a.packs), a.jobs, sources)
+    cache = {k: c["res"] for k, c in sources.items()}
     if not (work / WATER_FILE).exists():
         water = read_water()
         log(f"water: {burn_sea(water)} sea cells burnt in")
@@ -750,25 +792,6 @@ def build(a):
     tg = targets_of(rows)
     npairs = sum(len(v) for v in tg.values()) // 2
     log(f"{npairs} place pairs within {MAX_KM:.0f} km on one landmass")
-    # cached paths: each source's by its centre and the recipe
-    cdir = work / "sources"
-    cdir.mkdir(exist_ok=True)
-    cache, old = {}, 0
-    for k, r in rows.items():
-        f = cdir / f"{k}.json"
-        if f.exists():
-            try:
-                c = json.loads(f.read_text(encoding="utf-8"))
-                old += c.get("recipe") != recipe
-                if c.get("recipe") == recipe and abs(c["lon"] - r["lon"]) < 1e-7 and abs(c["lat"] - r["lat"]) < 1e-7:
-                    cache[k] = c["res"]
-            except (OSError, ValueError, KeyError, TypeError) as e:
-                log(f"drives cache: ignoring unreadable {f.name} ({e})")
-    # a new recipe re-searches every place, hours; inside a run's step (a join, its time limit an hour) that spent the
-    # hour and wrote nothing, every join, until the full build ran
-    if old and os.environ.get("TW_STEP_LOG"):
-        raise SystemExit(f"{old} places' searches are of an older recipe: the old table stays (a missing place takes the "
-                         f"drive rule) until a full build (market_drives.py build, its own queue job) routes them all")
     # T-2424: every place is searched from (its search gives its partners' zones' detours towards
     # it), again when a partner within ZONE_MAX_KM is new or its zones moved (a farther one's pair
     # comes from its own search)

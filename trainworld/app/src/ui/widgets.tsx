@@ -1,22 +1,23 @@
 // Small shared pieces: line chip, stepper, segmented buttons, checkbox; the icons are map/icons.tsx's.
 
-import type { ComponentChildren, JSX } from "preact";
-import { useEffect, useRef, useState } from "preact/hooks";
+import type { ComponentChildren, JSX, TargetedEvent } from "preact";
+import { useEffect, useLayoutEffect, useRef, useState } from "preact/hooks";
+import { twoLines } from "./twoLines";
+import { clearHeads, fitHeads } from "./headWidths";
 import { levelLabel } from "../game/format";
 import { iconInk, inkOn, levelColour, MODE_ICON_COLOURS } from "../game/palette";
-import { MODES } from "../game/modes";
+import { MODES, modeShown, TRACK_BUTTONS } from "../game/modes";
 import { IDLE_TIP, isIdleLine } from "../game/lineRunning";
 import { Icon } from "../map/icons";
-import { BULLET_WRAP_W, bulletDraw, bulletEpoch, bulletText, bulletTextSoon, type BulletDraw, type BulletSize } from "../game/bullet";
+import { BULLET_WRAP_W, chipClass, bulletDraw, bulletEpoch, bulletText, bulletTextSoon, type BulletDraw, type BulletSize } from "../game/bullet";
 import { shapeOf } from "../game/lineShapeState";
 import { LINE_SHAPES, type LineShape, type PickShape } from "../game/lineShape";
 import { fifths, LEVEL_CAP, LEVEL_MAX, type Level, type LineInput } from "../game/types";
 import { display, pickLevels, selection, uiScale, type ListSort } from "../game/ui";
-import { TRACK_TYPES } from "../game/trackKinds";
 import { knock } from "../game/world";
 import { transitName, transitParts, type TransitMode, type TransitShares } from "../game/transitModes";
 import type { Signal } from "@preact/signals";
-import { t, type MessageKey } from "../i18n";
+import { t, tNumber, type MessageKey } from "../i18n";
 import { tipKeys } from "./tip";
 import { mobileDevice } from "../workers/deviceMemory";
 import { composing, LEVEL_DOWN_KEY, LEVEL_UP_KEY } from "../game/keys";
@@ -41,7 +42,7 @@ export function Chip({ line, size = "", plain, pick, gone, tip, rim }: { line: L
   const wrap = !!b && b.w > BULLET_WRAP_W[size];
   const idle = isIdleLine(line.id);
   return (
-    <span ref={zoom.ref} class={"chip " + size + (plain ? "" : " link") + (shape === "square" ? " square" : "") + (shape === "outline" ? " ring" : "") + (idle ? " idle" : "") + (rim ? " rimmed" : "") + (wrap ? " wrap" : "")} style={{ "--c": line.colour, "--ct": inkOn(line.colour), "--chip-max": wrap ? BULLET_WRAP_W[size] + "px" : undefined, visibility: gone ? "hidden" : undefined }}
+    <span ref={zoom.ref} class={"chip " + size + (plain ? "" : " link") + chipClass(shape, wrap) + (idle ? " idle" : "") + (rim ? " rimmed" : "")} style={{ "--c": line.colour, "--ct": inkOn(line.colour), "--chip-max": wrap ? BULLET_WRAP_W[size] + "px" : undefined, visibility: gone ? "hidden" : undefined }}
       data-tip={plain ? undefined : (tip ?? line.name) + (idle ? "\n" + IDLE_TIP : "")} onClick={click}>
       {b && !wrap ? (
         <svg style={{ width: b.w + "px", height: b.h + "px" }}>
@@ -61,6 +62,12 @@ export function ShapeIcon({ shape }: { shape: LineShape }) {
   return <svg class="shape-icon" style={{ width: b.w + "px", height: b.h + "px" }} aria-hidden="true"><BulletOutline b={b} /></svg>;
 }
 
+export function BoardingsHeader({ compact = false }: { compact?: boolean }) {
+  return <span class={compact ? "val" : "right muted small"} data-tip={t("stationsTab.ridersWhat", { mode: "total", when: "" })}>
+    {compact ? t("stationInspector.today") : t("cityDetails.boardingsToday")}
+  </span>;
+}
+
 const SHAPE_NAME: Record<PickShape, MessageKey> = { circle: "widgets.circle", square: "widgets.square", diamond: "widgets.diamond", outline: "widgets.outline" };
 
 /** T-3319: a row of the bullet shapes to pick from, drawn in `colour` (the text's when absent); `tips` for a hover on some. */
@@ -68,7 +75,7 @@ export function ShapePicker({ value, onChange, colour, tips }: { value: LineShap
   return (
     <div class="group shapes" role="radiogroup" style={colour ? { "--c": colour } : undefined}>
       {LINE_SHAPES.map((s) => (
-        <button class={"btn" + (s === value ? " on" : "")} role="radio" aria-checked={s === value} aria-label={t(SHAPE_NAME[s])} data-tip={tips?.(s)} onClick={() => onChange(s)}>
+        <button class={"btn" + (s === value ? " on" : "")} role="radio" aria-checked={s === value} aria-label={t(SHAPE_NAME[s])} data-tip={tips?.(s)} onClick={() => { if (s !== value) onChange(s); }}>
           <ShapeIcon shape={s} />
         </button>
       ))}
@@ -120,10 +127,11 @@ export function shakeEl(el: HTMLElement | null) {
  * starts with, `tip` the value's hover. `onStep` returns false for a step refused (T-1844): the
  * stepper shakes and the refusal knock plays; a promise of false is an edit the worker refused.
  * `sizes`: the values it steps through, the box then as wide as the widest of them. */
-export function Stepper(p: { value: ComponentChildren; sizes?: readonly string[]; onStep: (d: number) => boolean | void | Promise<boolean>; wide?: boolean; label: string; jump?: boolean; jumpUnit?: string; type?: { text: string; set: (v: number) => void | boolean | Promise<boolean>; parse?: (s: string) => number | null; tip?: string }; tipDown?: string; tipUp?: string; tipValue?: string; count?: boolean; steps?: { by: [number, number, number]; tip: string }; disabled?: boolean }) {
+export function Stepper(p: { value: ComponentChildren; sizes?: readonly string[]; onStep: (d: number) => boolean | void | Promise<boolean>; wide?: boolean; label: string; jump?: boolean; jumpUnit?: string; jumpDiv?: number; type?: { text: string; set: (v: number) => void | boolean | Promise<boolean>; parse?: (s: string) => number | null; tip?: string }; spent?: "down" | "up"; tipDown?: string; tipUp?: string; tipValue?: string; count?: boolean; steps?: { by: [number, number, number]; tip: string }; disabled?: boolean }) {
   // T-3742: `steps`: a click's step, with Shift and with Ctrl, and the hover's line saying so
   const by = (e: MouseEvent) => (p.steps ? p.steps.by[e.ctrlKey ? 2 : e.shiftKey ? 1 : 0] : p.jump ? (e.ctrlKey ? 20 : e.shiftKey ? 5 : 1) : 1);
-  const jump = mobileDevice() ? undefined : p.steps ? p.steps.tip : p.jump ? (p.jumpUnit ? t("widgets.jumpUnit", { unit: p.jumpUnit }) : t("widgets.jump")) : undefined;
+  const d = p.jumpDiv ?? 1;
+  const jump = mobileDevice() ? undefined : p.steps ? p.steps.tip : p.jump ? (p.jumpUnit ? t("widgets.jumpUnit", { shift: tNumber(5 / d), ctrl: tNumber(20 / d), unit: p.jumpUnit }) : t("widgets.jump")) : undefined;
   const tip = (own?: string) => (own && jump ? own + "\n" + jump : own ?? jump);
   const box = useRef<HTMLSpanElement>(null);
   // T-1844: a step that returns false was refused (a limit, or no money): the stepper shakes and the
@@ -139,7 +147,7 @@ export function Stepper(p: { value: ComponentChildren; sizes?: readonly string[]
   const value = p.sizes ? <span class="v-fit" data-sizes={p.sizes.join("\n")}>{p.value}</span> : p.value;
   return (
     <span ref={box} class={"stepper" + (p.wide ? " wide" : "") + (p.disabled ? " dim" : "")} onAnimationEnd={() => box.current?.classList.remove("shake")}>
-      <button class="btn" aria-label={t(p.count ? "widgets.fewer" : "widgets.less", { label: p.label })} data-tip={tip(p.tipDown)} disabled={p.disabled} onClick={(e) => step(-by(e))}>
+      <button class="btn" aria-label={t(p.count ? "widgets.fewer" : "widgets.less", { label: p.label })} data-tip={tip(p.tipDown)} aria-disabled={p.spent === "down" || undefined} disabled={p.disabled} onClick={(e) => step(-by(e))}>
         <Icon.minus />
       </button>
       {p.type ? <TypedValue label={p.label} type={{ ...p.type, set: (v) => {
@@ -147,44 +155,65 @@ export function Stepper(p: { value: ComponentChildren; sizes?: readonly string[]
         if (r === false) { knock(); shake(); }
         else if (r instanceof Promise) void r.then((ok) => { if (ok === false) shake(); });
       } }}>{value}</TypedValue> : <span class="v" data-tip={p.tipValue}>{value}</span>}
-      <button class="btn" aria-label={t("widgets.more", { label: p.label })} data-tip={tip(p.tipUp)} disabled={p.disabled} onClick={(e) => step(by(e))}>
+      <button class="btn" aria-label={t("widgets.more", { label: p.label })} data-tip={tip(p.tipUp)} aria-disabled={p.spent === "up" || undefined} disabled={p.disabled} onClick={(e) => step(by(e))}>
         <Icon.plus />
       </button>
     </span>
   );
 }
 
-/** A stepper's value that opens a box on a click (T-626); also alone, a typed value with no steps. */
-export function TypedValue(p: { label: string; type: { text: string; set: (v: number) => void | boolean | Promise<boolean>; parse?: (s: string) => number | null; tip?: string }; children: ComponentChildren }) {
+/** Gives the focus back to the window a box is in as its typing ends: from the page, the next key
+ * would reach the map. */
+export function focusWindow(box: HTMLElement) {
+  box.closest("dialog")?.focus();
+}
+
+/** A box opened on a value to type it: Enter or leaving it applies the text typed, Escape cancels and
+ * stops there, so the window around it stays open. `box` holds the input's props, null while shut. */
+export function useTyped(apply: (typed: string) => void) {
   const [draft, setDraft] = useState<string | null>(null);
   const done = useRef(false);
   const fresh = useRef(false);
-  // focused as the box appears, so what is typed next goes into it
-  const open = (el: HTMLInputElement | null) => {
-    if (!el || !fresh.current) return;
-    fresh.current = false;
-    el.focus();
-    el.select();
-  };
+  const open = (text: string) => { done.current = false; fresh.current = true; setDraft(text); };
+  if (draft === null) return { open, box: null };
   const commit = () => {
     if (done.current) return;
     done.current = true;
-    const v = p.type.parse ? p.type.parse(draft ?? "") : parseFloat((draft ?? "").replace(/[^0-9.\-]/g, ""));
     setDraft(null);
-    if (v !== null && Number.isFinite(v)) p.type.set(v);
+    apply(draft);
   };
-  if (draft === null) {
-    return <button class="v typed" data-tip={p.type.tip} aria-label={t("widgets.type", { label: p.label })} onClick={() => { done.current = false; fresh.current = true; setDraft(p.type.text); }}>{p.children}</button>;
+  const box = {
+    // focused as the box appears, so what is typed next goes into it
+    ref: (el: HTMLInputElement | null) => {
+      if (!el || !fresh.current) return;
+      fresh.current = false;
+      el.focus();
+      el.select();
+    },
+    value: draft,
+    onInput: (e: TargetedEvent<HTMLInputElement>) => setDraft(e.currentTarget.value),
+    onBlur: commit,
+    onKeyDown: (e: KeyboardEvent) => {
+      if (composing(e) || (e.key !== "Enter" && e.key !== "Escape")) return;
+      e.stopPropagation();
+      if (e.key === "Enter") commit();
+      else { e.preventDefault(); done.current = true; setDraft(null); }
+      focusWindow(e.currentTarget as HTMLElement);
+    },
+  };
+  return { open, box };
+}
+
+/** A stepper's value that opens a box on a click (T-626); also alone, a typed value with no steps. */
+export function TypedValue(p: { label: string; type: { text: string; set: (v: number) => void | boolean | Promise<boolean>; parse?: (s: string) => number | null; tip?: string }; children: ComponentChildren }) {
+  const typed = useTyped((s) => {
+    const v = p.type.parse ? p.type.parse(s) : parseFloat(s.replace(/[^0-9.\-]/g, ""));
+    if (v !== null && Number.isFinite(v)) p.type.set(v);
+  });
+  if (!typed.box) {
+    return <button class="v typed" data-tip={p.type.tip} aria-label={t("widgets.type", { label: p.label })} onClick={() => typed.open(p.type.text)}>{p.children}</button>;
   }
-  return (
-    <input class="v typing" ref={open} value={draft} inputMode={p.type.parse ? "text" : "decimal"} aria-label={p.label}
-      onInput={(e) => setDraft(e.currentTarget.value)} onBlur={commit}
-      onKeyDown={(e) => {
-        if (composing(e)) return;
-        if (e.key === "Enter") { e.stopPropagation(); commit(); }
-        if (e.key === "Escape") { e.stopPropagation(); e.preventDefault(); done.current = true; setDraft(null); }
-      }} />
-  );
+  return <input class="v typing" {...typed.box} inputMode={p.type.parse ? "text" : "decimal"} aria-label={p.label} />;
 }
 
 /** Buttons sharing borders, one of them on. `tips`: a hover for the options that have one;
@@ -207,7 +236,7 @@ export function Segmented<T>(p: {
           aria-label={p.labels?.(v)}
           data-tip={p.tips?.(v)}
           disabled={p.disabled?.(v)}
-          onClick={() => p.onChange(v)}
+          onClick={() => { if (v !== p.value) p.onChange(v); }}
         >
           {label}
         </button>
@@ -220,7 +249,7 @@ export function Segmented<T>(p: {
 export function Check(p: { checked: boolean; onChange: (v: boolean) => void; children?: ComponentChildren; label?: string; tip?: string }) {
   return (
     <label class="check" data-tip={p.tip}>
-      <input type="checkbox" checked={p.checked} aria-label={p.label} onChange={(e) => p.onChange((e.target as HTMLInputElement).checked)} />
+      <input type="checkbox" checked={p.checked} aria-label={p.label} onChange={(e) => p.onChange(e.currentTarget.checked)} />
       {p.children}
     </label>
   );
@@ -232,23 +261,52 @@ export function Check(p: { checked: boolean; onChange: (v: boolean) => void; chi
  * over the figures. */
 /** `hand` (T-1813): the list is in the player's own order, so no column is on; a click sorts again
  * and calls it to drop the order. */
-/** `beside` (T-3798): a header with no column under it, set right after the first one's label. */
-export function SortHead<K extends string>({ sort, cols, hand }: { sort: Signal<ListSort<K>>; cols: { key: K; label: string; tip: string; first: 1 | -1; cls?: string; left?: boolean; beside?: boolean }[]; hand?: () => void }) {
+/** `beside` (T-3798): a header with no column under it, set right after the first one's label.
+ * `wrap`: a label of several words goes on two lines, in a column sized by its widest cell.
+ * The columns' widths for their headings are `fitHeads`'; `drop` is the list's hiding of columns, run before it. */
+export function SortHead<K extends string>({ sort, cols, hand, drop }: { sort: Signal<ListSort<K>>; cols: { key: K; label: string; tip: string; first: 1 | -1; cls?: string; left?: boolean; beside?: boolean; wrap?: boolean }[]; hand?: () => void; drop?: () => void }) {
   const s = sort.value;
+  const ref = useRef<HTMLDivElement>(null);
+  /** what the widths were last worked out for, and at what width */
+  const fitted = useRef({ key: "", width: 0 });
+  const fit = () => {
+    const head = ref.current;
+    if (!head) return;
+    fitted.current.width = head.clientWidth;
+    fitHeads(head, drop);
+  };
+  useLayoutEffect(() => {
+    const head = ref.current!, list = head.parentElement!;
+    const key = [list.className, ...[...head.querySelectorAll(".sort-btn")].map((b) => b.className + b.textContent)].join("|");
+    if (key === fitted.current.key) return;
+    fitted.current.key = key;
+    fit();
+    // a language's own font may still be loading
+    if (document.fonts.status !== "loaded") void document.fonts.ready.then(fit);
+  });
+  useEffect(() => {
+    const list = ref.current!.parentElement!;
+    // only a new width: fitting changes the head's height when a heading takes two lines
+    const ro = typeof ResizeObserver === "undefined" ? null : new ResizeObserver(() => { if (ref.current && ref.current.clientWidth !== fitted.current.width) fit(); });
+    ro?.observe(ref.current!);
+    // a window's new height alone can make it a phone's, whose lists drop other columns
+    addEventListener("resize", fit);
+    return () => { ro?.disconnect(); removeEventListener("resize", fit); clearHeads(list); };
+  }, []);
   const btn = (c: (typeof cols)[number]) => {
     const on = !hand && s.key === c.key;
     const arrow = <i class={"sort-arrow" + (on ? (s.dir > 0 ? " up" : " down") : "")} />;
     return (
       <button key={c.key} class={"sort-btn" + (c.beside ? (c.cls ? " " + c.cls : "") : c.cls ? " val " + c.cls : " grow") + (on ? " on" : "")} data-tip={c.tip}
         onClick={() => { hand?.(); sort.value = on ? { key: c.key, dir: s.dir === 1 ? -1 : 1 } : { key: c.key, dir: c.first }; }}>
-        {c.cls && !c.left && !c.beside && arrow}{c.label}{(!c.cls || c.left || c.beside) && arrow}
+        {c.cls && !c.left && !c.beside && arrow}<span class={"sort-label" + (c.wrap ? " wrap" : "")}>{c.wrap ? twoLines(c.label).join("") : c.label}</span>{(!c.cls || c.left || c.beside) && arrow}
       </button>
     );
   };
   const beside = cols.filter((c) => c.beside);
-  if (!beside.length) return <div class="sort-head">{cols.map(btn)}</div>;
+  if (!beside.length) return <div class="sort-head" ref={ref}>{cols.map(btn)}</div>;
   return (
-    <div class="sort-head">
+    <div class="sort-head" ref={ref}>
       <span class="sort-lead">{btn(cols[0])}{beside.map(btn)}</span>
       {cols.slice(1).filter((c) => !c.beside).map(btn)}
     </div>
@@ -295,20 +353,20 @@ export function SegBar({ parts, kind, label }: { parts: { share: number; cls?: s
   );
 }
 
-/** T-3695: a mode split bar's transit part, `train` % wide: one segment, or with `shares` one per kind of line. */
+/** T-3695: a mode split bar's transit part, `train` % wide: one segment, or with `shares` one per type of line. */
 export function TransitSegs({ train, shares }: { train: number; shares: TransitShares | null }) {
   if (!shares) return <i class="seg seg-train" style={{ width: train + "%" }} />;
   return <>{transitParts(train, shares).map((p) => <i key={p.mode} class="seg" style={{ width: p.n + "%", background: p.colour }} />)}</>;
 }
 
 /** The elevation buttons in the level colours, `value` on; `tip` words each hover; `levels`, only those (the
- * levels Settings offers, T-3691). T-4711: with Settings' Any level, `LevelStepper`. `close`: after a button's pick
- * (a pop-up that closes then). */
-export function LevelButtons({ value, onPick, tip, levels, close }: { value: Level | null; onPick: (l: Level) => void; tip: (l: Level) => string; levels?: readonly Level[]; close?: () => void }) {
-  if (!levels && display.value.trackLevels === "any") return <LevelStepper value={value} onPick={onPick} tip={tip} />;
+ * levels Settings offers, T-3691); none under `lowest`. T-4711: with Settings' Any level, `LevelStepper`. `close`:
+ * after a button's pick (a pop-up that closes then). */
+export function LevelButtons({ value, onPick, tip, levels, lowest = -LEVEL_CAP, close }: { value: Level | null; onPick: (l: Level) => void; tip: (l: Level) => string; levels?: readonly Level[]; lowest?: number; close?: () => void }) {
+  if (!levels && display.value.trackLevels === "any") return <LevelStepper value={value} onPick={onPick} tip={tip} lowest={lowest} />;
   return (
     <div class="group levels">
-      {(levels ?? pickLevels.value).map((l) => (
+      {(levels ?? pickLevels.value).filter((l) => l >= lowest).map((l) => (
         <button class={"btn lv" + (l === value ? " on" : "")} style={{ "--lc": levelColour(l), "--lk": inkOn(levelColour(l)) }}
           data-tip={tip(l)} aria-label={t("widgets.level", { level: levelLabel(l) })} aria-pressed={l === value} onClick={() => { onPick(l); close?.(); }}>
           {levelLabel(l)}
@@ -316,6 +374,12 @@ export function LevelButtons({ value, onPick, tip, levels, close }: { value: Lev
       ))}
     </div>
   );
+}
+
+/** T-8494: selection bar controls that change whole pieces, greyed while a piece is only partly picked. The wrapper
+ * takes the pointer then (style-main.css), so its hover shows in place of theirs. */
+export function WholeOnly({ off, children }: { off: boolean; children: ComponentChildren }) {
+  return off ? <fieldset class="bp-whole" disabled data-tip={t("blueprint.wholeOnly")}>{children}</fieldset> : <>{children}</>;
 }
 
 /** T-5174: parse a typed numeric track level (accepting ASCII `-`, Unicode `−`, or `+`). */
@@ -326,38 +390,26 @@ function parseLevel(s: string): number | null {
   return Number.isFinite(n) ? n : null;
 }
 
-/** T-4711, T-5174: Any level's control: the level in its colour between Down a level and Up a level, to `LEVEL_CAP`
- * either way (a step past it refused as a stepper's is); from 0 while `value` is null (a pick of track at mixed
- * levels). Clicking the level opens a box to type a numeric level directly, clamped to ±LEVEL_CAP and rounded to 0.2. */
-function LevelStepper({ value, onPick, tip }: { value: Level | null; onPick: (l: Level) => void; tip: (l: Level) => string }) {
+/** T-4711, T-5174: Any level's control: the level in its colour between Down a level and Up a level, from `lowest` to
+ * `LEVEL_CAP` (a step past either refused as a stepper's is); from 0 while `value` is null (a pick of track at mixed
+ * levels). Clicking the level opens a box to type a numeric level directly, clamped to those and rounded to 0.2. */
+function LevelStepper({ value, onPick, tip, lowest }: { value: Level | null; onPick: (l: Level) => void; tip: (l: Level) => string; lowest: number }) {
   const box = useRef<HTMLDivElement>(null);
   const latest = useRef(value);
   latest.current = value;
-  const [draft, setDraft] = useState<string | null>(null);
-  const done = useRef(false);
-  const fresh = useRef(false);
-  const open = (el: HTMLInputElement | null) => {
-    if (!el || !fresh.current) return;
-    fresh.current = false;
-    el.focus();
-    el.select();
-  };
-  const commit = () => {
-    if (done.current) return;
-    done.current = true;
-    const n = parseLevel(draft ?? "");
-    setDraft(null);
+  const typed = useTyped((s) => {
+    const n = parseLevel(s);
     if (n === null) return;
-    const to = Math.max(-LEVEL_CAP, Math.min(LEVEL_CAP, fifths(n))) || 0;
+    const to = Math.max(lowest, Math.min(LEVEL_CAP, fifths(n))) || 0;
     if (to !== latest.current) {
       latest.current = to;
       onPick(to);
     }
-  };
+  });
   // T-4754: Shift-click moves 0.2 of a level
   const step = (d: number, e: MouseEvent) => {
     const to = fifths((latest.current ?? 0) + (e.shiftKey ? d / 5 : d));
-    if (Math.abs(to) > LEVEL_CAP) { knock(); shakeEl(box.current); }
+    if (to > LEVEL_CAP || to < lowest) { knock(); shakeEl(box.current); }
     else onPick(to);
   };
   const c = value === null ? null : levelColour(value);
@@ -366,20 +418,14 @@ function LevelStepper({ value, onPick, tip }: { value: Level | null; onPick: (l:
   return (
     <div ref={box} class="group levels level-step" onAnimationEnd={() => box.current?.classList.remove("shake")}>
       <button class="btn icon" aria-label={down} data-tip={downTip} onClick={(e) => step(-1, e)}><Icon.arrowDown /></button>
-      {draft === null ? (
+      {!typed.box ? (
         <button class={c ? "btn lv on" : "btn"} style={c ? { "--lc": c, "--lk": inkOn(c) } : undefined} data-tip={value === null ? t("blueprint.levelMixed") : tip(value)}
           aria-label={value === null ? t("widgets.type", { label: levelAria }) : t("widgets.level", { level: levelLabel(value) })}
-          onClick={() => { done.current = false; fresh.current = true; setDraft(value === null ? "" : String(fifths(value))); }}>
+          onClick={() => typed.open(value === null ? "" : String(fifths(value)))}>
           {value === null ? <Icon.autoLevel /> : levelLabel(value)}
         </button>
       ) : (
-        <input class="btn level-input" ref={open} value={draft} inputMode="text" aria-label={levelAria}
-          onInput={(e) => setDraft(e.currentTarget.value)} onBlur={commit}
-          onKeyDown={(e) => {
-            if (composing(e)) return;
-            if (e.key === "Enter") { e.stopPropagation(); commit(); }
-            if (e.key === "Escape") { e.stopPropagation(); e.preventDefault(); done.current = true; setDraft(null); }
-          }} />
+        <input class="btn level-input" {...typed.box} inputMode="text" aria-label={levelAria} />
       )}
       <button class="btn icon" aria-label={up} data-tip={upTip} onClick={(e) => step(1, e)}><Icon.arrowUp /></button>
     </div>
@@ -411,16 +457,16 @@ export function LevelToggles({ hidden, onToggle }: { hidden: ReadonlySet<Level>;
   );
 }
 
-/** T-4400, T-4423, T-4479: the kinds of line in the Lines tab's Type order, with its icons and station/track-tool mode colours */
-export const SHOW_MODES: [TransitMode, () => JSX.Element, string][] =
+/** T-4400, T-4423, T-4479: the modes in Type order, with their icons and station/track-tool colours */
+const SHOW_MODES: [TransitMode, () => JSX.Element, string][] =
   MODES.map((m) => [m.id, Icon[m.icon], m.colour]);
 
-/** T-4400, T-4406, T-4423, T-6091: a button per kind of line, whether or not the game has any, lit in the mode's colour
+/** T-4400, T-4406, T-4423, T-6091: a button per kind of line offered or hidden now (T-4334), lit in the mode's colour
  * like the level buttons while drawn, pale while hidden; a click hides or shows it. */
 export function ModeToggles({ hidden, onToggle }: { hidden: ReadonlySet<TransitMode>; onToggle: (m: TransitMode) => void }) {
   return (
     <div class="group mode-toggles">
-      {SHOW_MODES.map(([m, I, c]) => {
+      {SHOW_MODES.filter(([m]) => modeShown(m) || hidden.has(m)).map(([m, I, c]) => {
         const shown = !hidden.has(m);
         return (
           <button key={m} class={"btn icon" + (shown ? " on" : "")}
@@ -450,15 +496,19 @@ export interface ModeIconOption<T> {
   icon: () => JSX.Element;
   colour?: string;
   tip?: string;
+  /** greyed, `tip` saying why */
+  off?: boolean;
 }
 
-/** Coloured mode-icon button group shared by the station bar, track bar (desktop and phone) and selection bar. */
-export function ModeIcons<T>({ options, isOn, onPick, label, cls = "" }: {
+/** Coloured mode-icon button group shared by the station bar, track bar (desktop and phone), selection bar and Lines gear. */
+export function ModeIcons<T>({ options, isOn, onPick, label, cls = "", children }: {
   options: readonly ModeIconOption<T>[];
   isOn: (v: T) => boolean;
   onPick: (v: T) => void;
   label: string;
   cls?: string;
+  /** buttons after the last option, in the same group */
+  children?: ComponentChildren;
 }) {
   return (
     <div class={"group" + (cls ? " " + cls : "")} role="group" aria-label={label}>
@@ -466,17 +516,18 @@ export function ModeIcons<T>({ options, isOn, onPick, label, cls = "" }: {
         const on = isOn(o.value);
         return (
           <button class={"btn icon" + (on ? " on" : "")} aria-label={o.label} aria-pressed={on} data-tip={o.tip ?? o.label}
-            style={o.colour ? { color: iconInk(o.colour) } : undefined} onClick={() => onPick(o.value)}>
+            style={o.colour ? { color: iconInk(o.colour) } : undefined} disabled={o.off} onClick={() => onPick(o.value)}>
             <o.icon />
           </button>
         );
       })}
+      {children}
     </div>
   );
 }
 
 /** One table of track types with their mode icons and colours, shared by the track bar and selection bar. */
-export const trackTypeIcons = () => Object.values(TRACK_TYPES).map((row) => ({
+export const trackTypeIcons = () => TRACK_BUTTONS.map((row) => ({
   value: row.type, kind: row.type === 2 ? "regular" as const : row.type, label: t(row.name), icon: Icon[row.icon], colour: MODE_ICON_COLOURS[row.colour],
 }));
 
@@ -509,16 +560,4 @@ export function SwapLabel({ on, off, onText }: { on: boolean; off: string; onTex
 /** A "Blueprint" note under an inspector's header until what it shows is constructed. */
 export function Built({ built }: { built: boolean }) {
   return built ? null : <p class="blueprint-tag">{t("widgets.blueprint")}</p>;
-}
-
-/** Construct (while a blueprint) on the left and Remove on the right of one row. */
-export function ConstructRemove({ built, construct, constructLabel, remove, removeLabel, removeTip }: {
-  built: boolean; construct: () => void; constructLabel: string; remove: () => void; removeLabel: string; removeTip: string;
-}) {
-  return (
-    <Actions>
-      {!built ? <button class="btn text" onClick={construct}>{constructLabel}</button> : <span />}
-      <button class="btn text" onClick={remove} data-tip={removeTip}>{removeLabel}</button>
-    </Actions>
-  );
 }

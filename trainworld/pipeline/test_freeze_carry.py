@@ -32,7 +32,9 @@ def make_drives(ids):
     for z in ids:
         enc = z.encode("utf-8")
         b += struct.pack("<B", len(enc)) + enc
-    return bytes(b + struct.pack(f"<{len(ids)}H", *([0] * len(ids))) + struct.pack("<I", 0))
+    b += struct.pack(f"<{len(ids)}H", *([0] * len(ids))) + struct.pack("<I", 0)
+    # an index of an empty market-zones.bin
+    return bytes(b + struct.pack(f"<I{2 * len(ids)}II", 0, *[0] * (2 * len(ids)), 0) + hashlib.sha256(b"").digest())
 
 
 class Root:
@@ -71,8 +73,10 @@ class Root:
 
     def registry(self, ids):
         order = [z for z in "abcdefgh" if z in ids]
-        self.write("app/src/game/registry.json", {"cities": [city(z, i) for i, z in enumerate("abcdefgh") if z in ids]})
-        self.write("app/src/game/market-rows.json", {z: {"zone": z, "place": i, "zones": 0, "lon": i, "lat": 0.0}
+        self.write("app/src/game/registry.json", {"market": {"rule": {"border_table": {"GB": "0"}}},
+                                                  "cities": [city(z, i) for i, z in enumerate("abcdefgh") if z in ids]})
+        self.write("app/src/game/market-rows.json", {z: {"zone": z, "place": i, "zones": 0, "lon": i, "lat": 0.0,
+                                                         "country": "GB", "near_open": 1, "fx": 1, "tx": 1}
                                                      for i, z in enumerate("abcdefgh") if z in ids})
         for i, z in enumerate("abcdefgh"):
             if z not in ids:
@@ -81,6 +85,7 @@ class Root:
                 body = json.dumps({"zone": z, "place": i, "zones": []}) if x == ".market.json" else "{}"
                 (self.p / "data/packs" / (z + x)).write_text(body, encoding="utf-8")
         (self.p / "data/packs/market-drives.bin").write_bytes(make_drives(order))
+        (self.p / "data/packs/market-zones.bin").write_bytes(b"")
 
     def plan(self, rows):
         self.write("pipeline/world_plan.json", {"metros": [{"id": z, "status": s, "units": {"u": 1}} for z, s in rows.items()]})
@@ -106,6 +111,45 @@ class Root:
 
     def classify(self):
         return freeze.classify(self.have(), self.p, freeze.baseline(self.p))
+
+
+class CountryArcs(unittest.TestCase):
+    def test_a_freeze_makes_the_table_of_trips_between_countries(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            r = Root(tmp, self)
+            reg, rows = r.read("app/src/game/registry.json"), r.read("app/src/game/market-rows.json")
+            reg["market"]["rule"] = {"A": 1, "onset_km": [25, 50], "d0_km": 50, "tail_onset_km": [400, 800], "near_km": 250, "near_abroad": 1,
+                                     "domestic_fall": 1, "border_table": {"FR": "0 0.5", "GB": "0.5 0"}}
+            reg["cities"][0]["country"] = "FR"
+            for c in reg["cities"][1:]:
+                c["country"] = "GB"
+            # a and b are 111 km apart, 50 trips each way
+            rows["a"].update(country="FR", g=1, a=1, pop=10, near=[[1, 50]], commute=[[1, 7]])
+            rows["b"].update(g=1, a=1, pop=10, near=[[0, 50]])
+            r.write("app/src/game/registry.json", reg)
+            r.write("app/src/game/market-rows.json", rows)
+            r.write("data/packs/outlines.json", {"q": 1, "zones": {"a": [[0, 0, 1, 0, 0, 1, -1, 0]]}})
+            r.write("app/src/game/country-arcs.json", "older")
+            with mock.patch("realms.countries_ne", return_value={}):
+                path = r.freeze()
+            self.assertEqual(r.read("app/src/game/country-arcs.json"), "older")
+            got = json.loads((path / "game/country-arcs.json").read_text(encoding="utf-8"))
+            self.assertEqual(got["pairs"], [["FR|GB", 100, 7, 0.5]])
+            self.assertEqual([c[0] for c in got["countries"]], ["FR", "GB"])
+            self.assertIn(1, got["grid"]["runs"][::2])
+            self.assertIn("game/country-arcs.json", json.loads((path / "manifest.json").read_text(encoding="utf-8"))["files"])
+            self.assertEqual(freeze.check(path), [])
+
+    def test_no_older_table_comes_along(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            r = Root(tmp, self)
+            r.write("app/src/game/country-arcs.json", "older")
+            path = r.freeze()  # one country
+            self.assertFalse((path / "game/country-arcs.json").exists())
+            self.assertNotIn("game/country-arcs.json", json.loads((path / "manifest.json").read_text(encoding="utf-8"))["files"])
+            with mock.patch("country_arcs.table", side_effect=ValueError("no table")), self.assertRaises(ValueError):
+                r.freeze()
+            self.assertEqual([p.name for p in path.parent.iterdir() if p.is_dir()], [path.name])
 
 
 def carried_by(path):
@@ -272,15 +316,14 @@ class Publishable(Scratch):
         self.assertIn("no intercity drive table", self.refused_build(path))
 
     def test_a_table_that_indexes_the_zones_file_freezes_only_with_it(self):
-        packs, zones = self.r.p / "data/packs", b"detours"
-        table = make_drives("abcd") + struct.pack("<I8II", 0, *[0] * 8, len(zones)) + hashlib.sha256(zones).digest()
-        (packs / "market-drives.bin").write_bytes(table)
+        packs = self.r.p / "data/packs"
+        (packs / "market-zones.bin").unlink()
         with self.assertRaisesRegex(SystemExit, "market-zones.bin is missing"):
             self.frozen()
         self.assertIn("market-zones.bin is missing", " ".join(freeze.publishable_at(self.frozen(force=True))))
-        (packs / "market-zones.bin").write_bytes(zones)
+        (packs / "market-zones.bin").write_bytes(b"")
         path = self.frozen()
-        self.assertEqual((path / "packs/market-zones.bin").read_bytes(), zones)
+        self.assertEqual((path / "packs/market-zones.bin").read_bytes(), b"")
         self.assertEqual(freeze.publishable_at(path), [])
 
     def test_forced_freeze_records_dropped_zones_and_is_refused(self):
@@ -494,7 +537,8 @@ class Publishable(Scratch):
         self.assertNotIn("vite-early-line", msg)
         self.assertEqual(json.loads((out / "frozen.json").read_text(encoding="utf-8")), {"check": True})
 
-    def test_only_a_check_build_tells_vite_so(self):
+    def test_every_build_links_its_packs_and_only_a_check_build_tells_vite_so(self):
+        """docs/orchestrator/publish.md "Publishing the game"."""
         path = self.frozen()
         tree = self._build_stubs(
             "import fs from 'node:fs';\n"
@@ -503,6 +547,7 @@ class Publishable(Scratch):
             "const out = process.argv[process.argv.indexOf('--outDir') + 1];\n"
             "const set = process.env.TW_CHECK_BUILD;\n"
             "console.error('check build: ' + (set === undefined ? 'no' : set === out ? 'yes' : set));\n"
+            "console.error('links: ' + process.env.TW_LINK_PACKS);\n"
             "process.exit(1);\n",
         )
         (tree / "trainworld/app/src/game").mkdir(parents=True, exist_ok=True)
@@ -510,8 +555,10 @@ class Publishable(Scratch):
             with mock.patch.dict(os.environ), contextlib.redirect_stdout(io.StringIO()), \
                     self.assertRaises(SystemExit) as x:
                 os.environ.pop("TW_CHECK_BUILD", None)
+                os.environ.pop("TW_LINK_PACKS", None)
                 freeze.build(path, tree, self.r.p / "env-check/dist", for_check=for_check)
             self.assertIn(said, str(x.exception.code))
+            self.assertIn("links: 1", str(x.exception.code))
 
     def test_deploy_refuses_a_freeze_not_publishable(self):
         path = self.frozen(carried={"ang": {"name": "Angeles", "country": "PH", "status": "parked"}})
@@ -541,8 +588,8 @@ class Publishable(Scratch):
         self.inside(app)
         d = self.dist()
         deploy = self.deploy()
-        on_r2 = {z + x for z in "ab" for x in freeze.ZONE_FILES} | {"outlines.json", "market-drives.bin"}
-        served = mock.patch.object(deploy, "served_zones_index", lambda base: None)
+        on_r2 = {z + x for z in "ab" for x in freeze.ZONE_FILES} | {"outlines.json", "market-drives.bin", "market-zones.bin"}
+        served = mock.patch.object(deploy, "served_zones_index", lambda base: {})
         served.start()
         self.addCleanup(served.stop)
         with mock.patch.object(deploy, "r2_files", lambda v: on_r2):
@@ -561,12 +608,9 @@ class Publishable(Scratch):
         d = self.dist()
         deploy = self.deploy()
         on_r2 = {z + x for z in "ab" for x in freeze.ZONE_FILES} | {"outlines.json", "market-drives.bin"}
-        # (the build's own file, the served table's index, the served files, refused): only the served ones count
-        for here, index, live, refused in ((True, None, on_r2, False), (False, {"a": (0, 9)}, on_r2, True),
-                                           (False, {"a": (0, 9)}, on_r2 | {"market-zones.bin"}, False)):
-            zones = d / "packs/market-zones.bin"
-            zones.write_bytes(b"") if here else zones.unlink(missing_ok=True)
-            with self.subTest(here=here, index=index), mock.patch.object(deploy, "r2_files", lambda v: live), \
+        # (the served table's index, the served files, refused)
+        for index, live, refused in (({"a": (0, 9)}, on_r2, True), ({"a": (0, 9)}, on_r2 | {"market-zones.bin"}, False)):
+            with self.subTest(refused=refused), mock.patch.object(deploy, "r2_files", lambda v: live), \
                     mock.patch.object(deploy, "served_zones_index", lambda base: index):
                 problems = deploy.preflight(str(d), allow_dirty=True, app=str(app), r2_version="v-test")[0]
                 self.assertEqual(any("market-zones.bin" in p for p in problems), refused, problems)

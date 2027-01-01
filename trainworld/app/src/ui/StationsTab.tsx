@@ -1,14 +1,15 @@
 // The Stations tab: station ridership setting and the list of stations and complexes.
 
 import { memo } from "preact/compat";
-import { signal, untracked } from "@preact/signals";
+import { signal } from "@preact/signals";
+import { sameNumbers } from "../same";
 import { demandView } from "../game/demand";
 import { stationUse, useFigure } from "../game/stationUse";
-import { useLayoutEffect, useRef, useState } from "preact/hooks";
+import { useMemo, useRef, useState } from "preact/hooks";
 import { count } from "../game/format";
 import { type LineInput, type StationInput } from "../game/types";
 import { complexes } from "../game/complexView";
-import { membersOf } from "../game/complexes";
+import { membersOf, type Complexes } from "../game/complexes";
 import { complexTitle, leadOf } from "../game/complexLead";
 import type { EditOp } from "../workers/protocol";
 import { edit, lineIndicesAt, stationsById } from "../game/world";
@@ -16,14 +17,13 @@ import { display, selection, shownDayPhrase, stationSort, uiScale, type StationU
 import { listStats, listWorld, scopedLists } from "../game/listScope";
 import { accountVersion } from "../game/boarding";
 import { stationsToday, today, todayLoaded, useToday } from "../game/today";
-import { Chip, Icon, SortHead } from "./widgets";
-import { GroupPill } from "./GroupPill";
+import { Icon, SortHead } from "./widgets";
+import { StationChips, type StationBullet } from "./StationChips";
 import { locateStation } from "./locate";
-import { byNear, ListFind, ListFindButton, MoreRows, nameHas, natural, Near, ScopeToggle, stationsFind, stationsFindOpen, useRowLimit } from "./listParts";
+import { byNear, ListFind, ListFindButton, ListNameEdit, MoreRows, nameHas, natural, Near, ScopeToggle, stationsFind, stationsFindOpen, useRowLimit } from "./listParts";
 import { stationLineOrder, type StationLineOrder } from "./stationLines";
 import { byHand, handOrder, setHandOrder } from "../game/handOrder";
 import { t } from "../i18n";
-import { composing } from "../game/keys";
 import { normalise } from "../game/nameMatch";
 
 /** how far a row is dragged before it counts as a drag, not a click (px) */
@@ -34,16 +34,18 @@ interface Drag { id: string; x0: number; y0: number; x: number; y: number; on: b
 
 /** T-905: a station's or complex's riders: under the map's Origins or Transfers, the circle's own
  * figure (the demand solve's, game/stationUse.ts); otherwise its boardings in the past 24 hours (T-446). */
-function stationRiders(ids: string[], mode: StationUseMode): number | null {
+function stationRiders(mode: StationUseMode) {
   const split = mode === "origins" || mode === "transfers";
-  const by = stationsToday.value, dv = demandView.value;
+  const by = split ? null : stationsToday.value, dv = split ? demandView.value : null;
   if (split) void stationUse.value;
-  let n: number | null = null;
-  for (const id of ids) {
-    const v = split ? useFigure(dv, mode, id) : by.get(id);
-    if (v !== undefined) n = (n ?? 0) + v;
-  }
-  return n;
+  return (r: StationRow) => {
+    let n: number | null = null;
+    for (const id of r.members) {
+      const v = by ? by.get(id) : useFigure(dv, mode, id);
+      if (v !== undefined) n = (n ?? 0) + v;
+    }
+    return n;
+  };
 }
 function stationRidersTip(n: number, mode: StationUseMode): string {
   return t("stationsTab.ridersTip", { mode, count: count(n), when: shownDayPhrase.value });
@@ -51,22 +53,6 @@ function stationRidersTip(n: number, mode: StationUseMode): string {
 function StationToday({ n, mode }: { n: number | null; mode: StationUseMode }) {
   return <span class="val w-num" data-tip={n !== null ? stationRidersTip(n, mode) : undefined}>{n !== null ? count(n) : ""}</span>;
 }
-
-/** Width kept for the "+" after a row's last whole bullet, px. */
-const PLUS_W = 10;
-const fitters = new WeakMap<Element, () => void>();
-let chipsObserver: ResizeObserver | null = null;
-/** Calls `f` once a frame while any of `els` changes size: a row narrowing, or a bullet drawn wider once
- * its symbol is measured (plain text until then, game/bullet.ts `bulletTextSoon`), reshaped or renamed. */
-function watchSize(els: Element[], f: () => void) {
-  chipsObserver ??= new ResizeObserver((es) => { for (const g of new Set(es.map((e) => fitters.get(e.target)))) g?.(); });
-  for (const el of els) { fitters.set(el, f); chipsObserver.observe(el); }
-  return () => { for (const el of els) { chipsObserver?.unobserve(el); fitters.delete(el); } };
-}
-
-type StationBullet =
-  | { kind: "line"; line: LineInput }
-  | { kind: "group"; g: number; ls: LineInput[]; here: LineInput[] };
 
 function rowBullets(lines: readonly LineInput[], order: StationLineOrder, collapse: boolean): StationBullet[] {
   if (!collapse) return lines.map((line) => ({ kind: "line", line }));
@@ -86,56 +72,6 @@ function rowBullets(lines: readonly LineInput[], order: StationLineOrder, collap
   return out;
 }
 
-/** T-521, T-530: a station row's bullets, laid out with the row's name (`.grow > span`, its sibling)
- * in the room the fixed columns leave (Anita: the name comes first). Every bullet shows when the
- * whole name fits beside them; otherwise as many as fit beside the whole name, never fewer than 3,
- * and only then is the name cut. Bullets left out sit behind a "+" whose hover names their lines;
- * they stay in the box, clipped, so their widths can be measured. */
-function Chips({ bullets, name }: { bullets: StationBullet[]; name: string }) {
-  const ref = useRef<HTMLSpanElement>(null);
-  const [fit, setFit] = useState<{ shown: number; width: number }>({ shown: bullets.length, width: -1 });
-  const key = bullets.map((b) => (b.kind === "line" ? b.line.id : "g:" + b.g)).join(",");
-  useLayoutEffect(() => {
-    const el = ref.current, row = el?.parentElement;
-    if (!el || !row) return;
-    const bullets = () => el.querySelectorAll<HTMLElement>(":scope > :is(.chip, .group-pill)");
-    const measure = () => {
-      const chips = bullets();
-      const n = chips.length;
-      const right = (i: number) => chips[i].offsetLeft + chips[i].offsetWidth;
-      const cs = getComputedStyle(row);
-      const gap = parseFloat(cs.columnGap) || 0;
-      let room = row.clientWidth - parseFloat(cs.paddingLeft) - parseFloat(cs.paddingRight) - gap * (row.children.length - 1);
-      let nameW = 0;
-      for (const c of row.children) {
-        if (c === el) continue;
-        if (c.classList.contains("grow")) nameW = (c.firstElementChild as HTMLElement | null)?.offsetWidth ?? 0;
-        else room -= (c as HTMLElement).offsetWidth;
-      }
-      let shown = n;
-      if (n && nameW + right(n - 1) > room) {
-        shown = Math.min(3, n);
-        for (let k = n - 1; k > 3; k--) if (nameW + right(k - 1) + 2 + PLUS_W <= room) { shown = k; break; }
-      }
-      const width = n ? right(Math.max(shown, 1) - 1) + (shown < n ? 2 + PLUS_W : 0) : 0;
-      setFit((f) => (f.shown === shown && f.width === width ? f : { shown, width }));
-    };
-    measure();
-    return watchSize([row, ...bullets()], measure);
-  }, [key, name]);
-  const shown = Math.min(fit.shown, bullets.length);
-  return (
-    <span class="chips" ref={ref} style={{ width: fit.width >= 0 ? `${fit.width}px` : undefined }}>
-      {bullets.map((b, i) => b.kind === "line"
-        ? <Chip key={b.line.id} line={b.line} size="sm" gone={i >= shown} />
-        : <GroupPill key={"g:" + b.g} ls={b.ls} g={b.g} gone={i >= shown} tip={b.here.map((l) => l.name).join("\n")}
-            onClick={(e) => { e.stopPropagation(); selection.value = { kind: "group", group: b.g }; }} />)}
-      {shown < bullets.length && <span class="chips-more" style={{ left: `${fit.width - PLUS_W}px` }}
-        data-tip={[...new Set(bullets.slice(shown).flatMap((b) => (b.kind === "line" ? [b.line.name] : b.here.map((l) => l.name))))].join("\n")}>+</span>}
-    </span>
-  );
-}
-
 /** A Stations tab row: a station complex (T-530), or a station on its own. */
 interface StationRow {
   /** the member a click selects (`leadOf`: a typed name, then most lines) */
@@ -152,9 +88,8 @@ interface StationRow {
 
 /** The Stations tab's rows: one per complex with a member in `stations` (T-530, Anita: Times Sq's
  * platforms were rows of one bullet each), its lines and numbers over the whole complex. */
-function stationRows(stations: readonly StationInput[], all: readonly StationInput[], lines: readonly LineInput[], lineIdx: Map<string, number[]>, dist: Map<string, number>, apart = false, sortLines: (ls: readonly LineInput[]) => LineInput[] = (ls) => [...ls]): StationRow[] {
-  const cx = complexes.value;
-  const byId = new Map(all.map((s) => [s.id, s]));
+function stationRows(stations: readonly StationInput[], byId: ReadonlyMap<string, StationInput>, lines: readonly LineInput[], lineIdx: Map<string, number[]>, dist: Map<string, number>, cx: Complexes, apart = false): StationRow[] {
+  if (import.meta.env.DEV) listStats.stationBuilds++;
   const seen = new Set<number | string>();
   const rows: StationRow[] = [];
   for (const s of stations) {
@@ -175,7 +110,7 @@ function stationRows(stations: readonly StationInput[], all: readonly StationInp
       if (dm !== undefined && (d === undefined || dm < d)) d = dm;
     }
     const lead = present.length ? leadOf(present, (id) => lineIdx.get(id)?.length ?? 0) : s;
-    rows.push({ lead, name: apart ? lead.name : complexTitle(lead), apart, members, lines: sortLines([...at].map((i) => lines[i])), built, dist: d });
+    rows.push({ lead, name: apart ? lead.name : complexTitle(lead), apart, members, lines: [...at].map((i) => lines[i]), built, dist: d });
   }
   return rows;
 }
@@ -210,15 +145,12 @@ const StationItem = memo(function StationItem({ r, cls, near, renaming, setRenam
     <li class={cls} data-drop={r.members[0]} onPointerDown={(e) => down.current(e, r.members[0])}
       onClick={() => { if (!dragged.current) selection.value = { kind: "station", station: r.lead.id }; }} onDblClick={() => locateStation(r.lead.lng, r.lead.lat)}>
       {renaming ? (
-        <input class="name-edit grow" value={r.name} aria-label={t("stationsTab.stationName")} ref={(el) => { if (el && document.activeElement !== el) { el.focus(); el.select(); } }}
-          onClick={(e) => e.stopPropagation()} onDblClick={(e) => e.stopPropagation()} onPointerDown={(e) => e.stopPropagation()}
-          onBlur={(e) => { const n = e.currentTarget.value.trim(); setRenamingStation(null); if (n && n !== r.name) void edit(rowName(r, n)); }}
-          onKeyDown={(e) => { if (composing(e)) return; if (e.key === "Enter") e.currentTarget.blur(); if (e.key === "Escape") setRenamingStation(null); }} />
+        <ListNameEdit name={r.name} label={t("stationsTab.stationName")} onRename={(n) => void edit(rowName(r, n))} onClose={() => setRenamingStation(null)} />
       ) : (
         // T-2786: a triple click renames (a double click snaps the camera)
         <span class={"grow" + (r.built ? "" : " muted")}><span onClick={(e) => { if (e.detail === 3) { e.stopPropagation(); setRenamingStation(r.lead.id); } }}>{r.name}</span></span>
       )}
-      <Chips bullets={bullets} name={r.name} />
+      <StationChips bullets={bullets} name={r.name} />
       {r.built ? <StationToday n={n} mode={mode} /> : <span class="val w-num">{t("stationsTab.plan")}</span>}
       {near && <Near m={r.dist} />}
     </li>
@@ -252,34 +184,48 @@ export function StationsTab() {
   const key = hand.length ? null : stationSort.value.key, dir = stationSort.value.dir;
   const d = display.value;
   const near = key === "near";
-  const sc = w ? scopedLists(w.save.stations, w.save.lines, "station", sel?.kind === "station" ? sel.station : null, near) : null;
+  const selected = sel?.kind === "station" ? sel.station : null;
+  const sc = w ? scopedLists(w.save.stations, w.save.lines, "station", selected, near) : null;
   const [limit, more] = useRowLimit(sc?.zone ?? null);
-  if (!w || !sc) return null;
-  // re-sorted each game hour (the past 24 hours), or as the split for the map's mode arrives
-  const riders = (r: StationRow) => untracked(() => stationRiders(r.members, d.stationUse)) ?? 0;
-  const split = d.stationUse === "origins" || d.stationUse === "transfers";
-  if (split) void stationUse.value;
-  const order = (a: StationRow, b: StationRow) =>
-    (key === "riders" ? (riders(a) - riders(b)) * dir
-      : key === "near" ? byNear(a.dist, b.dist, dir) : 0)
-    || natural(a.name, b.name) * (key === "name" ? dir : 1);
-  const inOrder = (rows: StationRow[]) => (hand.length ? byHand(rows.sort(order), (r) => r.members, hand) : rows.sort(order));
+  const cx = complexes.value, separate = apart.value;
+  const lineIdx = w && lineIndicesAt(w), byId = w && stationsById(w);
+  const lines = w?.save.lines;
+  // The complex index can patch in place. A new station list still invalidates the rows.
+  const scoped = useMemo(() => sc && byId && lines && lineIdx
+    ? stationRows(sc.stations, byId, lines, lineIdx, sc.stationDist, cx, separate) : [],
+    [sc?.stations, sc?.stationDist, w?.save.stations, byId, lines, lineIdx, cx, separate]);
+  const q = normalise(stationsFind.value);
+  const filtered = useMemo(() => q && byId ? scoped.filter((r) =>
+    nameHas(r.name, q) || r.members.some((id) => nameHas(byId.get(id)?.name ?? "", q)) ||
+    (selected !== null && r.members.includes(selected))) : scoped, [scoped, q, selected, byId]);
+
+  const riders = stationRiders(d.stationUse);
+  const sortValues = (rows: StationRow[]) => key === "riders" ? rows.map((r) => riders(r) ?? 0) : [];
+  // Fares and train counts can change without any change to station boardings.
+  const previous = useRef<number[]>([]);
+  const counts = sortValues(filtered);
+  if (!sameNumbers(previous.current, counts)) previous.current = counts;
+  const inOrder = (rows: StationRow[], values: number[]) => {
+    if (import.meta.env.DEV) listStats.stationSorts++;
+    const sorted = rows.map((_, i) => i).sort((a, b) =>
+      (key === "riders" ? (values[a] - values[b]) * dir
+        : key === "near" ? byNear(rows[a].dist, rows[b].dist, dir) : 0)
+      || natural(rows[a].name, rows[b].name) * (key === "name" ? dir : 1)
+    ).map((i) => rows[i]);
+    return hand.length ? byHand(sorted, (r) => r.members, hand) : sorted;
+  };
+  const st = useMemo(() => inOrder(filtered, previous.current), [filtered, key, dir, hand, previous.current]);
+  if (!w || !sc || !byId || !lineIdx) return null;
   const tod = today.value;
   const lineOrder = stationLineOrder(w, near ? sc.lineDist : undefined);
   const sortRowLines = (ls: readonly LineInput[]) => lineOrder.sortLines(ls, (l) => tod.get(l.id)?.riders ?? 0);
-  const lineIdx = lineIndicesAt(w);
-  const scoped = stationRows(sc.stations, w.save.stations, w.save.lines, lineIdx, sc.stationDist, apart.value, sortRowLines);
-  // the name filter: a row whose name or a member station's holds what is typed, and the selected one, as the scope keeps it
-  const q = normalise(stationsFind.value);
-  const byId = stationsById(w);
-  const named = (r: StationRow) => nameHas(r.name, q) || r.members.some((id) => nameHas(byId.get(id)?.name ?? "", q)) || (sel?.kind === "station" && r.members.includes(sel.station));
-  const st = inOrder(q ? scoped.filter(named) : scoped);
   // T-1813: a row dragged into the gap above or below another goes there; the order then covers
   // every station, the viewed place's or not
   const dropRow = (d: Drag) => {
     const from = st.find((r) => r.members[0] === d.id), to = st.find((r) => r.members[0] === d.over);
     if (!from || !to || from === to) return;
-    const all = inOrder(stationRows(w.save.stations, w.save.stations, w.save.lines, lineIdx, sc.stationDist)).flatMap((r) => r.members);
+    const rows = stationRows(w.save.stations, byId, w.save.lines, lineIdx, sc.stationDist, cx);
+    const all = inOrder(rows, sortValues(rows)).flatMap((r) => r.members);
     const rest = all.filter((id) => !from.members.includes(id));
     const anchor = d.after ? to.members[to.members.length - 1] : to.members[0];
     const i = rest.indexOf(anchor) + (d.after ? 1 : 0);
@@ -333,20 +279,23 @@ export function StationsTab() {
       </div>
       {findOpen && <ListFind text={stationsFind} open={stationsFindOpen} />}
       {st.length === 0 && <p class="muted">{w.save.stations.length === 0 ? t("stationsTab.none") : scoped.length ? t("stationsTab.noMatch") : t("stationsTab.noneHere")}</p>}
+      {/* the header's column widths are written on this box */}
+      <div>
       {st.length > 0 && <SortHead sort={stationSort} hand={hand.length ? () => setHandOrder("stations", []) : undefined} cols={[
         { key: "name", label: t("stationsTab.name"), tip: t("stationsTab.sortName"), first: 1 },
         { key: "riders", label: t("stationsTab.riders"), tip: t("stationsTab.sortRiders", { what: ridersWhat }), first: -1, cls: "w-num" },
-        { key: "near", label: t("stationsTab.near"), tip: t("stationsTab.sortNear"), first: 1, cls: key === "near" ? "w-near" : "near-off" },
+        { key: "near", label: t("stationsTab.near"), tip: t("stationsTab.sortNear"), first: 1, ...(key === "near" ? { cls: "w-near" } : { cls: "near-off", beside: true }) },
       ]} />}
       <ul class={"rows pick stations" + (drag?.on ? " dragging" : "")}>
         {st.slice(0, limit).map((r) => (
           <StationItem key={r.members[0]} r={r} cls={(sel?.kind === "station" && r.members.includes(sel.station) ? "on" : "") + mark(r)}
             near={near} renaming={renamingStation === r.lead.id} setRenamingStation={setRenamingStation}
-            down={down} dragged={dragged} mode={d.stationUse} n={r.built ? stationRiders(r.members, d.stationUse) : null}
-            bullets={rowBullets(r.lines, lineOrder, collapseGroups.value)} />
+            down={down} dragged={dragged} mode={d.stationUse} n={r.built ? riders(r) : null}
+            bullets={rowBullets(sortRowLines(r.lines), lineOrder, collapseGroups.value)} />
         ))}
         {st.length > limit && <MoreRows key={limit} more={more} />}
       </ul>
+      </div>
       {ghost && drag && (
         // the dock is zoomed by the UI scale, the pointer is not
         <div class="row-ghost" style={{ left: (drag.x + 12) / uiScale.value + "px", top: (drag.y + 8) / uiScale.value + "px" }}><span>{ghost.name}</span></div>

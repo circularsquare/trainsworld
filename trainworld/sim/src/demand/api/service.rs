@@ -2,6 +2,7 @@
 //! carried over to the demand stations, and which periods a new snapshot leaves as they were.
 
 use super::*;
+use crate::demand::network::{LineKind, Plane};
 
 /// One demand station for snapshot stations within `merge_m` of each other (single linkage), or
 /// sharing a non-zero island platform id (`islands`, T-5166: long overhanging islands whose centres
@@ -11,7 +12,7 @@ use super::*;
 /// without a walk. Two stations next to each other on one line are never merged, nor two the player
 /// separated (`apart`, snapshot station pairs, flat; T-4048), even through a third near both.
 /// Returns the merged positions (means) and the map snapshot station -> demand station.
-pub(crate) fn merge_stations(st_xy: &[f32], line_off: &[u32], stops: &[u32], merge_m: f32, apart: &[u32], back: &[u32], islands: &[u32]) -> (Vec<f32>, Vec<f32>, Vec<u32>) {
+pub(crate) fn merge_stations(plane: Plane, st_xy: &[f32], line_off: &[u32], stops: &[u32], merge_m: f32, apart: &[u32], back: &[u32], islands: &[u32]) -> (Vec<f32>, Vec<f32>, Vec<u32>) {
     let n = st_xy.len() / 2;
     let mut parent: Vec<usize> = (0..n).collect();
     fn find(p: &mut [usize], mut i: usize) -> usize {
@@ -51,7 +52,6 @@ pub(crate) fn merge_stations(st_xy: &[f32], line_off: &[u32], stops: &[u32], mer
             parent[a.max(b)] = a.min(b);
         };
         if merge_m > 0.0 {
-            // a grid of merge_m cells: candidates are in the 3 x 3 block around a station
             let mut cells: std::collections::HashMap<(i32, i32), Vec<usize>> = std::collections::HashMap::new();
             let key = |i: usize| ((st_xy[2 * i] / merge_m).floor() as i32, (st_xy[2 * i + 1] / merge_m).floor() as i32);
             for i in 0..n {
@@ -59,15 +59,17 @@ pub(crate) fn merge_stations(st_xy: &[f32], line_off: &[u32], stops: &[u32], mer
             }
             let m2 = merge_m * merge_m;
             for i in 0..n {
-                let (cx, cy) = key(i);
-                for dx in -1..=1 {
+                let (_, cy) = key(i);
+                let a = (st_xy[2 * i], st_xy[2 * i + 1]);
+                for cx in plane.columns(a.0, a.1, 0., merge_m) {
                     for dy in -1..=1 {
-                        let Some(js) = cells.get(&(cx + dx, cy + dy)) else { continue };
+                        let Some(js) = cells.get(&(cx, cy + dy)) else { continue };
                         for &j in js {
                             if j <= i || adjacent.contains(&(i as u32, j as u32)) {
                                 continue;
                             }
-                            let d2 = (st_xy[2 * i] - st_xy[2 * j]).powi(2) + (st_xy[2 * i + 1] - st_xy[2 * j + 1]).powi(2);
+                            let (dx, dy) = plane.step(a, (st_xy[2 * j], st_xy[2 * j + 1]));
+                            let d2 = dx.powi(2) + dy.powi(2);
                             if d2 <= m2 {
                                 try_merge(&mut parent, &mut foes, i, j);
                             }
@@ -118,7 +120,7 @@ pub(crate) fn merge_stations(st_xy: &[f32], line_off: &[u32], stops: &[u32], mer
         }
         let k = id[r] as usize;
         map[i] = k as u32;
-        sx[k] += st_xy[2 * i];
+        plane.add_x(&mut sx[k], cnt[k], st_xy[2 * i]);
         sy[k] += st_xy[2 * i + 1];
         cnt[k] += 1.0;
     }
@@ -214,6 +216,7 @@ pub(crate) fn demand_catches(st_map: &[u32], n: usize, stops: &[u32], catch_n: &
 
 /// The network as the snapshot packs it (`set_network`).
 pub(crate) struct Service {
+    pub(crate) plane: Plane,
     /// Demand stations: the snapshot's stations, those within `Params::station_merge_m` of each
     /// other merged into one (`st_map`: snapshot station -> demand station).
     pub(crate) st_x: Vec<f32>,
@@ -248,69 +251,101 @@ pub(crate) struct Service {
     /// `Network::catches` and `Network::st_bus` (`demand_catches`, T-1464).
     pub(crate) catches: Vec<Catch>,
     pub(crate) st_bus: Vec<bool>,
-    /// `Network::st_tram` (`set_tram_lines`, T-2926).
+    /// `Network::st_tram` (`NetIn::kind`, T-2926).
     pub(crate) st_tram: Vec<bool>,
-    /// `Network::back_stops` (`set_back_stops`, T-3348), demand stations; empty where every
+    /// `Network::back_stops` (`NetIn::back`, T-3348), demand stations; empty where every
     /// reverse stop is the listed stop's.
     pub(crate) back: Vec<u32>,
-    /// `Network::line_on` (`set_runs_on`, T-6632); empty where no run carries on.
+    /// `Network::line_on` (`NetIn::on`, T-6632); empty where no run carries on.
     pub(crate) on: Vec<[u32; 2]>,
-    /// `Network::line_pier` and `Network::stop_street` (`set_stairs`, T-3888, T-4041).
-    pub(crate) pier: Vec<bool>,
+    pub(crate) kind: Vec<LineKind>,
     pub(crate) street: Vec<bool>,
     /// T-4094: the bus stops merged along lines (`busmerge`); None where nothing merged, and the demand
     /// network is the snapshot's.
     pub(crate) fold: Option<Fold>,
 }
 
-/// The per-station, per-line and per-stop inputs of a `set_network` (`set_complexes`, `set_upgrades`,
-/// `set_bus`, `set_tram_lines`, `set_stairs`, `set_back_stops`, `set_span`), each empty (none) or of the
-/// length its network wants; any other length is an error, since the page's copy of a field for a
-/// view that misses an item would otherwise be read as none (T-3903).
-pub(crate) struct NetInputs<'a> {
-    pub stations: usize,
-    pub lines: usize,
-    pub stops: usize,
-    pub complex: &'a [u32],
-    pub ups: &'a [u8],
-    pub bus_n: &'a [u32],
-    pub tram: &'a [u8],
-    pub pier: &'a (Vec<u8>, Vec<u8>),
-    pub back: &'a [u32],
-    pub on: &'a [u32],
-    pub span: &'a [f32],
-    pub gaps: &'a [f32],
-    pub islands: &'a [u32],
+/// What a network holds besides its stations, lines, stops, times, trains and cars: `set_network`'s last argument, taken
+/// whole and dropped with the call. Each array is empty (none) or of the length its network wants (`check`); "a route
+/// node" is as `hopKm`, each line's stops in order then reversed.
+#[wasm_bindgen(getter_with_clone)]
+#[derive(Default, Clone)]
+pub struct NetIn {
+    /// Per station, its complex (T-161): equal numbers are one complex (sim/src/track/complexes.rs, with the player's
+    /// links). Riders change between any two stations of a complex on foot, the walk costed by distance like any
+    /// walking transfer. Empty: no complexes, only the walks within `xfer_walk_m`.
+    pub complex: Vec<u32>,
+    /// Per station, its `track::upgrades` bits (T-1281).
+    pub ups: Vec<u8>,
+    /// Station pairs joined by a passage, flat (T-1281): a change between the two walks the straight line at
+    /// `PASSAGE_MPS`.
+    pub passages: Vec<u32>,
+    /// Station pairs the player separated, flat (T-4048): never one demand station, and no walk joins them (a
+    /// complex's do only where a passage or building still joins it).
+    pub apart: Vec<u32>,
+    /// Per stop (parallel to `stops`), the points of its stretch of bus route, 0 for a stop with none (T-1464).
+    pub bus_n: Vec<u32>,
+    /// Those points' x, y after one another, in the units of the call's stations: the pack's plane, or longitude and
+    /// latitude (`set_network_ll`).
+    pub bus_pts: Vec<f64>,
+    /// LineKind codes, empty for all trains.
+    pub kind: Vec<u8>,
+    /// Per stop, 1 for a street tram stop (docs/demand-rules.md M117).
+    pub street: Vec<u8>,
+    /// Per stop, the station the line's reverse run stops at, the stop's own where it is the same (T-3348). Empty:
+    /// every reverse stop is the listed stop.
+    pub back: Vec<u32>,
+    /// Per line and direction (2 per line), the packed `2 * line + dir` whose first stop trains carry on into from
+    /// this direction's last stop, or `u32::MAX` where they turn back (T-6632).
+    pub on: Vec<u32>,
+    /// Per period and route node (`q * 2 x stops + r`), the share of the period's riders there with a train due within
+    /// their tolerance (`track::span`, T-842). Empty: 1 everywhere.
+    pub span: Vec<f32>,
+    /// Per period and route node as `span`, the shared stretches' factors on their evenly spaced waits (T-4514,
+    /// `Network::gap_f`). Empty: 1 everywhere.
+    pub gaps: Vec<f32>,
+    /// Per route node, its island platform id (`Network::rn_island`, 0 for none, T-3978).
+    pub islands: Vec<u32>,
 }
 
-impl NetInputs<'_> {
-    pub(crate) fn check(&self) -> Result<(), String> {
-        let bad: Vec<String> = [
-            ("complexes", self.complex.len(), self.stations, "station"),
-            ("upgrades", self.ups.len(), self.stations, "station"),
-            ("bus stretches", self.bus_n.len(), self.stops, "stop"),
-            ("tram lines", self.tram.len(), self.lines, "line"),
-            ("ferry lines", self.pier.0.len(), self.lines, "line"),
-            ("stops at grade", self.pier.1.len(), self.stops, "stop"),
-            ("back stops", self.back.len(), self.stops, "stop"),
-            ("runs on", self.on.len(), 2 * self.lines, "line and direction"),
-            ("span", self.span.len(), PERIODS * 2 * self.stops, "period and route node"),
-            ("gaps", self.gaps.len(), PERIODS * 2 * self.stops, "period and route node"),
-            ("islands", self.islands.len(), 2 * self.stops, "route node"),
+#[wasm_bindgen]
+impl NetIn {
+    /// A network with none of them.
+    pub fn none() -> NetIn {
+        NetIn::default()
+    }
+}
+
+impl NetIn {
+    /// Any length but none or the network's is an error, since the page's copy of a field for a view that misses an
+    /// item would otherwise be read as none (T-3903).
+    pub(crate) fn check(&self, stations: usize, off: &[u32]) -> Result<Vec<LineKind>, String> {
+        let lines = off.len() - 1;
+        let stops = off[lines] as usize;
+        let mut bad: Vec<String> = [
+            ("complexes", self.complex.len(), stations, "station"),
+            ("upgrades", self.ups.len(), stations, "station"),
+            ("bus stretches", self.bus_n.len(), stops, "stop"),
+            ("line kinds", self.kind.len(), lines, "line"),
+            ("stops at grade", self.street.len(), stops, "stop"),
+            ("back stops", self.back.len(), stops, "stop"),
+            ("runs on", self.on.len(), 2 * lines, "line and direction"),
+            ("span", self.span.len(), PERIODS * 2 * stops, "period and route node"),
+            ("gaps", self.gaps.len(), PERIODS * 2 * stops, "period and route node"),
+            ("islands", self.islands.len(), 2 * stops, "route node"),
         ]
         .iter()
         .filter(|&&(_, got, want, _)| got != 0 && got != want)
         .map(|&(what, got, want, per)| format!("{what}: {got} entries, one per {per} wants {want}"))
         .collect();
-        let mut bad = bad;
-        if self.on.len() == 2 * self.lines {
-            let mut seen = vec![false; 2 * self.lines];
-            for &v in self.on {
+        if self.on.len() == 2 * lines {
+            let mut seen = vec![false; 2 * lines];
+            for &v in &self.on {
                 if v == u32::MAX {
                     continue;
                 }
-                if (v as usize) >= 2 * self.lines {
-                    bad.push(format!("runs on: target {v} out of range for {} lines", self.lines));
+                if (v as usize) >= 2 * lines {
+                    bad.push(format!("runs on: target {v} out of range for {lines} lines"));
                     break;
                 }
                 if seen[v as usize] {
@@ -320,74 +355,70 @@ impl NetInputs<'_> {
                 seen[v as usize] = true;
             }
         }
-        if bad.is_empty() { Ok(()) } else { Err(format!("network inputs disagree ({})", bad.join("; "))) }
+        if !bad.is_empty() {
+            return Err(format!("network inputs disagree ({})", bad.join("; ")));
+        }
+        let kind = self.kind.iter().map(|&code| LineKind::from_code(code).ok_or_else(|| format!("unknown line kind {code}"))).collect::<Result<Vec<_>, _>>()?;
+        if !self.bus_n.is_empty() {
+            for (l, ends) in off.windows(2).enumerate() {
+                if kind.get(l) != Some(&LineKind::Bus) && self.bus_n[ends[0] as usize..ends[1] as usize].iter().any(|&n| n >= 2) {
+                    return Err(format!("bus stretch on non-bus line {l}"));
+                }
+            }
+        }
+        Ok(kind)
     }
 }
 
-/// T-3888: one flag per item (line or stop) from `set_stairs`' input, or none where it has another
-/// length or no item is flagged.
-/// The per-station, per-line and per-stop inputs a `Service` is built from besides the network itself, as
-/// each population holds them (`set_complexes` and the rest); `tram` already one flag per line or empty.
-pub(crate) struct SvcInputs<'a> {
-    pub complex: &'a [u32],
-    pub ups: &'a [u8],
-    pub passages: &'a [u32],
-    /// T-4048: station pairs the player separated, flat (`DemandApi::set_apart`)
-    pub apart: &'a [u32],
-    pub bus: (&'a [u32], &'a [f32]),
-    pub tram: &'a [bool],
-    pub pier: &'a (Vec<u8>, Vec<u8>),
-    pub back: &'a [u32],
-    pub on: &'a [u32],
-    pub span: &'a [f32],
-    pub gaps: &'a [f32],
-    pub islands: &'a [u32],
-}
-
 impl Service {
-    /// The demand network of a snapshot (checked): stations within `merge.0` one place, a line's runs of bus
-    /// places within `merge.1` one station (T-4094, `busmerge`; its stops weighed equally until `Fold::weigh`).
+    /// The demand network of a snapshot, `bus_pts` being `net`'s bus points in the frame of `st_xy`:
+    /// stations within `merge.0` one place, a line's runs of bus places within `merge.1` one station (T-4094,
+    /// `busmerge`; its stops weighed equally until `Fold::weigh`).
     #[allow(clippy::too_many_arguments)]
-    pub(crate) fn build(st_xy: &[f32], line_off: Vec<u32>, stops: &[u32], times: Vec<f32>, tph: Vec<[f32; PERIODS]>, cars: &[f32], i: &SvcInputs, merge: (f32, f32)) -> Service {
+    pub(crate) fn build(plane: Plane, st_xy: &[f32], line_off: Vec<u32>, stops: &[u32], times: Vec<f32>, tph: Vec<[f32; PERIODS]>, cars: &[f32], net: &NetIn, bus_pts: &[f32], merge: (f32, f32)) -> Result<Service, String> {
+        let kind = net.check(st_xy.len() / 2, &line_off)?;
+        // every field by name, so a new one doesn't compile until it is read
+        let NetIn { complex, ups, passages, apart, bus_n, bus_pts: _, kind: _, street, back, on, span, gaps, islands } = net;
         let nl = line_off.len() - 1;
         let nstops = stops.len();
-        let (px, py, places) = merge_stations(st_xy, &line_off, stops, merge.0, i.apart, i.back, i.islands);
-        let ok = if merge.1 > 0.0 && !i.bus.0.is_empty() {
+        let (px, py, places) = merge_stations(plane, st_xy, &line_off, stops, merge.0, apart, back, islands);
+        let ok = if merge.1 > 0.0 && !bus_n.is_empty() {
             let n = px.len();
-            let (_, bus) = demand_catches(&places, n, stops, i.bus.0, i.bus.1);
-            let tram = tram_stops(&places, n, stops, &line_off, i.tram, i.ups);
-            let mut ok = busmerge::places_ok(&places, n, &line_off, stops, &bus, &tram, &demand_ups(&places, n, i.ups), i.back, i.span);
-            busmerge::unmerge_connected(&mut ok, &places, i.complex);
+            let (_, bus) = demand_catches(&places, n, stops, bus_n, bus_pts);
+            let tram = tram_stops(&places, n, stops, &line_off, &kind, ups);
+            let mut ok = busmerge::places_ok(&places, n, &line_off, stops, &bus, &tram, &demand_ups(&places, n, ups), back, span);
+            busmerge::unmerge_connected(&mut ok, &places, complex);
             ok
         } else {
             vec![]
         };
-        let on = runs_on_for(i.on, nl);
-        let real = busmerge::Real { st_xy, off: &line_off, stops, times: &times, st_map: &places, px: &px, py: &py, place_ok: &ok, on: &on };
+        let on = runs_on_for(on, nl);
+        let real = busmerge::Real { plane, st_xy, off: &line_off, stops, times: &times, st_map: &places, px: &px, py: &py, place_ok: &ok, on: &on };
         let busmerge::Layout { st_x, st_y, st_map, line_off: d_off, stops: d_stops, times: d_times, stop_xy, fold } = busmerge::layout(&real, merge.1);
         let n = st_x.len();
-        let back = demand_back(&st_map, stops, i.back);
-        let street = pier_lines(&i.pier.1, nstops);
-        let span = span_for(i.span, nstops);
-        let gaps = gaps_for(i.gaps, nstops);
-        let islands = islands_for(i.islands, nstops);
+        let back = demand_back(&st_map, stops, back);
+        let street = flags_for(street, nstops);
+        let span = span_for(span, nstops);
+        let gaps = gaps_for(gaps, nstops);
+        let islands = islands_for(islands, nstops);
         let (back, street, span, gaps, islands) = match &fold {
             Some(f) => (f.in_stops(&back), f.in_stops(&street), f.in_max(&span), f.in_max(&gaps), f.in_first_u32(&islands)),
             None => (back, street, span, gaps, islands),
         };
-        let (catches, st_bus) = demand_catches(&st_map, n, stops, i.bus.0, i.bus.1);
-        Service {
+        let (catches, st_bus) = demand_catches(&st_map, n, stops, bus_n, bus_pts);
+        Ok(Service {
+            plane,
             catches,
             st_bus,
-            st_tram: tram_stops(&st_map, n, stops, &line_off, i.tram, i.ups),
+            st_tram: tram_stops(&st_map, n, stops, &line_off, &kind, ups),
             back,
             on,
-            pier: pier_lines(&i.pier.0, nl),
+            kind,
             street,
-            group: demand_groups(&st_map, n, i.complex),
-            ups: demand_ups(&st_map, n, i.ups),
-            passages: demand_passages(&st_map, i.passages),
-            apart: demand_passages(&st_map, i.apart),
+            group: demand_groups(&st_map, n, complex),
+            ups: demand_ups(&st_map, n, ups),
+            passages: demand_passages(&st_map, passages),
+            apart: demand_passages(&st_map, apart),
             st_x,
             st_y,
             st_map,
@@ -396,16 +427,17 @@ impl Service {
             stop_xy,
             times: d_times,
             tph,
-            cars: cars.iter().enumerate().map(|(l, &c)| if i.tram.get(l).copied().unwrap_or(false) { c * TRAM_CARS } else { c }).collect(),
+            cars: cars.to_vec(),
             span,
             gaps,
             islands,
             fold,
-        }
+        })
     }
 }
 
-pub(crate) fn pier_lines(flags: &[u8], n: usize) -> Vec<bool> {
+/// One flag per stop from a `NetIn` byte array, or none where it has another length or no item is flagged.
+pub(crate) fn flags_for(flags: &[u8], n: usize) -> Vec<bool> {
     if flags.len() == n && flags.iter().any(|&f| f != 0) { flags.iter().map(|&f| f != 0).collect() } else { vec![] }
 }
 
@@ -444,7 +476,8 @@ impl Service {
     /// Stations, lines, stops, cars and complexes equal: station access, subzones and the
     /// served pairs come out the same, since they never read run times or trains an hour.
     pub(crate) fn same_layout(&self, o: &Service) -> bool {
-        same_bits(&self.st_x, &o.st_x)
+        self.plane == o.plane
+            && same_bits(&self.st_x, &o.st_x)
             && same_bits(&self.st_y, &o.st_y)
             && self.st_map == o.st_map
             && self.line_off == o.line_off
@@ -460,7 +493,7 @@ impl Service {
             && self.st_tram == o.st_tram
             && self.back == o.back
             && self.on == o.on
-            && self.pier == o.pier
+            && self.kind == o.kind
             && self.street == o.street
             && self.islands == o.islands
             && match (&self.fold, &o.fold) {
@@ -491,6 +524,10 @@ impl Service {
     }
     pub(crate) fn out_copy(&self, v: Vec<u32>) -> Vec<u32> {
         match &self.fold { Some(f) => f.out_copy(&v), None => v }
+    }
+    /// Loads per route node of every population together, as a crowding round takes them.
+    pub(crate) fn in_total<'a>(svc: &Option<Service>, v: &'a [f32]) -> std::borrow::Cow<'a, [f32]> {
+        match svc.as_ref().and_then(|s| s.fold.as_ref()) { Some(f) => f.in_total(v).into(), None => v.into() }
     }
     pub(crate) fn in_hop(&self, v: &[f32]) -> Vec<f32> {
         match &self.fold { Some(f) => f.in_hop(v), None => v.to_vec() }
@@ -574,15 +611,15 @@ pub(crate) fn demand_back(st_map: &[u32], stops: &[u32], back: &[u32]) -> Vec<u3
 /// Per merged station, whether only tram lines serve it (`Service::st_tram`); empty with no tram lines and no
 /// BRT station. T-3378: a stop at a BRT station (`upgrades::BRT_STATION` in `ups`, per snapshot station) counts
 /// as a tram line's, so a station of BRT stations alone takes a tram stop's slot.
-pub(crate) fn tram_stops(st_map: &[u32], n: usize, stops: &[u32], line_off: &[u32], tram_line: &[bool], ups: &[u8]) -> Vec<bool> {
+pub(crate) fn tram_stops(st_map: &[u32], n: usize, stops: &[u32], line_off: &[u32], kind: &[LineKind], ups: &[u8]) -> Vec<bool> {
     let brt = |s: u32| ups.get(s as usize).is_some_and(|&u| u & crate::shared::BRT_STATION != 0);
     let nl = line_off.len().saturating_sub(1);
-    if !tram_line.iter().any(|&t| t) && !stops.iter().any(|&s| brt(s)) {
+    if !kind.contains(&LineKind::Tram) && !stops.iter().any(|&s| brt(s)) {
         return vec![];
     }
     let (mut tram, mut other) = (vec![false; n], vec![false; n]);
     for l in 0..nl {
-        let t = tram_line.get(l).copied().unwrap_or(false);
+        let t = kind.get(l) == Some(&LineKind::Tram);
         for &s in &stops[line_off[l] as usize..line_off[l + 1] as usize] {
             let m = st_map[s as usize] as usize;
             if t || brt(s) { tram[m] = true } else { other[m] = true }

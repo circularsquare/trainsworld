@@ -17,9 +17,8 @@
 //! or sends one away.
 
 use super::gap_pass::Hypo;
-use super::moves::{self, Move, MoveKind, MAX_MOVE_S, MIN_MOVE_S};
+use super::moves::{self, Move, MoveKind, Train, MAX_MOVE_S, MIN_MOVE_S};
 use super::service::move_dep;
-use super::params::TURN_MIN_S;
 use super::net::LoopKind;
 use super::params::WEEKDAYS;
 use std::collections::BTreeMap;
@@ -73,9 +72,9 @@ pub struct Range {
 pub struct Room {
     group: Vec<(u32, u8, f64, Range)>,
     pub lo: f64,
-    lo_why: Why,
+    pub lo_why: Why,
     pub hi: f64,
-    hi_why: Why,
+    pub hi_why: Why,
 }
 
 impl Room {
@@ -107,29 +106,35 @@ impl TrackWorld {
     }
 
     /// Where the train of line `line` leaving at `dep` (its pattern's time, `Trip::dep`) running `run` may be moved to, and
-    /// what stops it each way (rules 1 to 4).
+    /// what stops it each way (rules 1 to 4). A move runs on every day of its kind, so the room is that kind of day's, as
+    /// `clamped` holds it, whatever the days next to it are.
     pub fn move_range(&self, line: u32, run: u8, dep: f64) -> Result<Range, Refused> {
+        let row = self.svc.lattice(&self.net, line as usize).map(|lat| lat.row_at(dep));
+        match self.range_on(line, run, dep, row) {
+            // a train of the next day's timetable leaves up to `lead` before midnight: next to a day of the other kind, only
+            // the calendar has it
+            Err(Refused { why: Why::NoTrain, .. }) => self.range_on(line, run, dep, None),
+            r => r,
+        }
+    }
+
+    /// `move_range` with every day of kind `row` when given, whatever the line's calendar says.
+    fn range_on(&self, line: u32, run: u8, dep: f64, row: Option<usize>) -> Result<Range, Refused> {
         let net = &self.net;
         let l = line as usize;
-        let ls = self.svc.lines.get(l).filter(|x| x.ok && x.running && !x.is_bus() && x.kind != LoopKind::Circle && (run as usize) < x.live_runs());
+        let ls = self.svc.lines.get(l).filter(|x| x.ok && x.running && x.holds_track() && x.kind != LoopKind::Circle && (run as usize) < x.live_runs());
         let ls = match ls {
             Some(x) if net.line_ok(line) && !net.is_ferry(line) && net.daily_of(l).is_none() => x,
             _ => return Err(none(Why::NoTimetable)),
         };
         let (dur, hcap) = self.svc.reach(net, l);
-        let (earlier, later) = self.svc.move_reach(l, self.svc.eras_of(l), false);
-        let trips = self.svc.line_trips(net, l, dep - dur - hcap - earlier - 120.0, dep + 2.0 * hcap + later + 120.0);
+        let (earlier, later) = self.svc.move_reach(l, &[], false);
+        let trips = self.svc.line_trips_stored(net, l, row, dep - dur - hcap - earlier - 120.0, dep + 2.0 * hcap + later + 120.0);
         let Some(me) = trips.iter().find(|t| t.run == run && (t.dep - dep).abs() < 0.5) else { return Err(none(Why::NoTrain)) };
         let base = me.draw - me.moved as f64;
-        // the game's own moves (the gap's, auto-space's) are not the player's: a step starts from the player's
-        let cur = match self.svc.moves_of(l).iter().any(|m| m.kind.derived()).then(|| self.svc.lattice(net, l)).flatten() {
-            Some(lat) => {
-                let ng = moves::player(&self.svc.moves_of(l));
-                moves::secs(&ng, run as usize, me.dep, me.hw, lat.shift + lat.lead, lat.row_at(me.dep))
-            }
-            None => me.moved as f64,
-        };
-        let stand = |r: u8| ls.close_stand(net, line, r as usize).min(TURN_MIN_S);
+        // a step starts from the player's stored move, not the game's own (the gap's, auto-space's)
+        let cur = self.svc.lattice(net, l).map_or(me.moved as f64, |lat| lat.secs_now(&moves::player(&self.svc.moves_of(l)), me, row));
+        let stand = |r: u8| ls.min_stand(r as usize);
         let stops = net.line_stops(line);
         let (first, last) = if run == 0 { (stops.first(), stops.last()) } else { (stops.last(), stops.first()) };
         let (first, last) = (first.copied().unwrap_or(u32::MAX), last.copied().unwrap_or(u32::MAX));
@@ -158,7 +163,7 @@ impl TrackWorld {
         let mut next_same = trips.iter().filter(same).filter(|t| t.dep > me.dep).min_by(|a, b| a.dep.total_cmp(&b.dep)).copied();
         if prev_same.is_none() || next_same.is_none() {
             let span = MAX_MOVE_S + dur + hcap + earlier.max(later) + 120.0;
-            let wide = self.svc.line_trips(net, l, dep - span, dep + span);
+            let wide = self.svc.line_trips_stored(net, l, row, dep - span, dep + span);
             if prev_same.is_none() {
                 prev_same = wide.iter().filter(same).filter(|t| t.dep < me.dep).max_by(|a, b| a.dep.total_cmp(&b.dep)).copied();
             }
@@ -219,8 +224,8 @@ impl TrackWorld {
             let ofs = pl.shift + pl.lead;
             // the partner's departure nearest this one's, on the same day
             let g = dep + (k - ofs - dep + 0.5 * DAY).rem_euclid(DAY) - 0.5 * DAY;
-            let (pe, pl_later) = self.svc.move_reach(p.line as usize, self.svc.eras_of(p.line as usize), false);
-            let trips = self.svc.line_trips(net, p.line as usize, g - 7200.0 - pe, g + 7200.0 + pl_later);
+            let (pe, pl_later) = self.svc.move_reach(p.line as usize, &[], false);
+            let trips = self.svc.line_trips_stored(net, p.line as usize, None, g- 7200.0 - pe, g + 7200.0 + pl_later);
             let Some(t) = trips.iter().filter(|t| t.run == p.run && moves::apart(moves::key_of(t.dep, ofs), k) < 0.5 * t.hw).min_by(|a, b| moves::apart(moves::key_of(a.dep, ofs), k).total_cmp(&moves::apart(moves::key_of(b.dep, ofs), k))) else { continue };
             if let Ok(r) = self.move_range(p.line, p.run, t.dep) {
                 out.push((p.line, p.run, t.dep, r));
@@ -250,43 +255,6 @@ impl TrackWorld {
     /// T-4548: the trains timed with it move by the same seconds (stored as moves of their lines marked `With`), the step
     /// ending at the tightest of their ranges, and a train back at 0 takes its partners back to where they were.
     pub fn move_op(&self, line: u32, run: u8, dep: f64, by: f64) -> Result<Option<Op>, Refused> {
-        // T-5116: an exact daily line's trains move freely anywhere in the 24-hour day, directly updating its departure list
-        if let Some(daily) = self.net.daily_of(line as usize) {
-            if by.abs() < MIN_MOVE_S {
-                return Ok(None);
-            }
-            let Some(ls) = self.svc.lines.get(line as usize).filter(|x| x.ok && x.running && !x.is_bus() && (run as usize) < x.live_runs()) else {
-                return Err(none(Why::NoTimetable));
-            };
-            let Some(lat) = self.svc.lattice(&self.net, line as usize) else {
-                return Err(none(Why::NoTimetable));
-            };
-            let row = if daily.has_weekend() { lat.row_at(dep) } else { WEEKDAYS };
-            let local_sec = ((dep + ls.shift).rem_euclid(DAY)).round() as u32 % 86400;
-            let list = &daily.deps_on(row)[run as usize];
-            let Some((idx, &old_sec)) = list.iter().enumerate().min_by_key(|(_, &s)| {
-                let d = (s as i64 - local_sec as i64).abs();
-                d.min(86400 - d)
-            }) else {
-                return Err(none(Why::NoTrain));
-            };
-            let diff = (old_sec as i64 - local_sec as i64).abs();
-            if diff.min(86400 - diff) > 2 {
-                return Err(none(Why::NoTrain));
-            }
-            let new_sec = (old_sec as i64 + by.round() as i64).rem_euclid(86400) as u32;
-            if new_sec == old_sec {
-                return Ok(None);
-            }
-            if list.iter().enumerate().any(|(i, &s)| i != idx && s == new_sec) {
-                return Err(Refused { limit: 0.0, why: Why::Close { line, at: dep + by } });
-            }
-            let mut next = (**daily).clone();
-            let target = &mut next.deps_on_mut(row)[run as usize];
-            target[idx] = new_sec;
-            next.normalize(ls.one_way);
-            return Ok(Some(Op::DailySchedule { id: line, daily: Some(std::rc::Rc::new(next)) }));
-        }
         let Room { group, lo, lo_why, hi, hi_why } = self.move_room(line, run, dep)?;
         if by.abs() < MIN_MOVE_S {
             return Ok(None);
@@ -347,35 +315,33 @@ impl TrackWorld {
         self.net.stored_moves(l as usize).iter().filter(|m| matches!(m.kind, MoveKind::Own | MoveKind::With)).count()
     }
 
-    /// T-4612: the one edit that takes every train the player moved on line `line` back to its pattern: each train it moved
-    /// goes to 0 through `move_op` (so the trains timed with it go back too, on their lines), and the moves waiting for a
-    /// train and those made with a partner go with them. None for a line with none.
+    /// T-4612: the one edit that takes every train the player moved on line `line` back to its pattern, moves waiting for a train
+    /// included, and with them the player's moves of the trains timed with its own moved ones, on their lines. It only takes
+    /// moves away, so it asks no date and no room. None for a line with none.
     pub fn reset_moves_op(&self, line: u32) -> Option<Op> {
+        let player = |m: &Move| matches!(m.kind, MoveKind::Own | MoveKind::With);
         let stored = self.net.stored_moves(line as usize);
-        if !stored.iter().any(|m| matches!(m.kind, MoveKind::Own | MoveKind::With)) {
+        if !stored.iter().any(player) {
             return None;
         }
-        let mut kept: BTreeMap<u32, Vec<Move>> = BTreeMap::new();
-        kept.insert(line, stored.to_vec());
-        let Some(lat) = self.svc.lattice(&self.net, line as usize) else {
-            let list: Vec<Move> = stored.iter().copied().filter(|m| !matches!(m.kind, MoveKind::Own | MoveKind::With)).collect();
-            return Some(Op::MoveTrain { line, moves: list });
-        };
-        let mut buf = vec![];
-        for m in stored.iter().filter(|m| m.kind == MoveKind::Own) {
-            let Some(d) = move_dep(&lat, m, self.svc.ref_day_row(line as usize, m.row as usize), &mut buf) else { continue };
-            let Ok(r) = self.move_range(line, m.run, d.0) else { continue };
-            // a move only ever takes moves away: what an op leaves of a line's list is what stays
-            if let Ok(Some(op)) = self.move_op(line, m.run, d.0, -r.now) {
-                let ops = match op { Op::Batch(v) => v, o => vec![o] };
-                for o in ops {
-                    if let Op::MoveTrain { line: l, moves } = o {
-                        kept.entry(l).or_insert_with(|| self.net.stored_moves(l as usize).to_vec()).retain(|x| moves.contains(x));
-                    }
-                }
+        let exact = |l: u32| self.net.daily_of(l as usize).is_some();
+        // timed pairs are worked out on a weekday only
+        let train = |l: u32, m: &Move| if m.row as usize == WEEKDAYS { self.svc.train_at(&self.net, l as usize, m.run, m.at) } else { None };
+        let mut timed: BTreeMap<u32, Vec<Train>> = BTreeMap::new();
+        for me in stored.iter().filter(|m| m.kind == MoveKind::Own && !exact(line)).filter_map(|m| train(line, m)) {
+            for p in self.svc.partners(me).into_iter().filter(|p| p.line != line && !exact(p.line)) {
+                timed.entry(p.line).or_default().push(p);
             }
         }
-        kept.get_mut(&line).unwrap().retain(|m| !matches!(m.kind, MoveKind::Own | MoveKind::With));
+        let mut kept: BTreeMap<u32, Vec<Move>> = BTreeMap::new();
+        kept.insert(line, stored.iter().copied().filter(|m| !player(m)).collect());
+        for (l, trains) in timed {
+            let all = self.net.stored_moves(l as usize);
+            let left: Vec<Move> = all.iter().copied().filter(|m| !(player(m) && train(l, m).is_some_and(|t| trains.contains(&t)))).collect();
+            if left.len() < all.len() {
+                kept.insert(l, left);
+            }
+        }
         let mut ops: Vec<Op> = kept.into_iter().map(|(line, moves)| Op::MoveTrain { line, moves }).collect();
         Some(if ops.len() == 1 { ops.pop().unwrap() } else { Op::Batch(ops) })
     }
@@ -389,7 +355,7 @@ impl TrackWorld {
 
     /// T-4547: each line's stored moves clamped to the room its trains have now (`Range::raw_lo`, `raw_hi`; a train is always
     /// let stay unmoved), as they run (`Service::moves`). A move with no departure to take it, or on a line that runs no
-    /// timetable, runs as stored. Run before `retime`, which reads what runs; a train's room depends on its neighbours'
+    /// timetable, runs as stored. The room is read on a day of the move's own kind, whatever date that is. Run before `retime`, which reads what runs; a train's room depends on its neighbours'
     /// moves, so it goes round until they stop changing (three times at most, the next edit that reaches a line goes on from there).
     pub(super) fn clamp_moves(&mut self) {
         if self.net.line_moves.iter().all(|s| s.is_empty()) {
@@ -420,7 +386,7 @@ impl TrackWorld {
         let l = line as usize;
         let Some(lat) = self.svc.lattice(&self.net, l) else { return m.secs };
         let Some((d, ..)) = move_dep(&lat, m, self.svc.ref_day_row(l, m.row as usize), &mut vec![]) else { return m.secs };
-        match self.move_range(line, m.run, d) {
+        match self.range_on(line, m.run, d, Some(m.row as usize)) {
             Ok(r) => (m.secs as f64).max(r.raw_lo.min(0.0)).min(r.raw_hi.max(0.0)) as f32,
             Err(_) => m.secs,
         }

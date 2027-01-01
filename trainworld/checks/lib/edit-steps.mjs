@@ -25,6 +25,7 @@ export async function bundleWorker(appDir) {
     `export { movedPaths, NEED_SETTLE } from '${app}/src/workers/clockPatchLines.ts';`,
     `export { makeFrame } from '${app}/src/game/frame.ts';`,
     `export { EDGE_COL, EDGE_INFO_STRIDE, LINE_COL, LINE_INFO_STRIDE, NODE_COL, NODE_INFO_STRIDE } from '${app}/src/workers/infoRows.ts';`,
+    `export { ROW, runRowsOf } from '${app}/src/map/runRows.ts';`,
   ].join('\n');
   const bundle = await build({
     configFile: false, logLevel: 'silent',
@@ -68,7 +69,7 @@ export function terrainBlock(lon, lat, cls) {
  * blueprint piece 200 km from every line before the line, platform and level edits. */
 export function runCity({ TrackApi, saveBytes, loadLevel, mod, measure, playerSave }) {
   const { StateRows, PlatformLines, movedPaths, NEED_SETTLE, makeFrame,
-    EDGE_COL, EDGE_INFO_STRIDE, LINE_COL, LINE_INFO_STRIDE, NODE_COL, NODE_INFO_STRIDE } = mod;
+    EDGE_COL, EDGE_INFO_STRIDE, LINE_COL, LINE_INFO_STRIDE, NODE_COL, NODE_INFO_STRIDE, ROW, runRowsOf } = mod;
 
   const api = new TrackApi(-73.985, 40.758, true);
   if (loadLevel !== undefined) api.set_load_level(loadLevel);
@@ -155,7 +156,8 @@ export function runCity({ TrackApi, saveBytes, loadLevel, mod, measure, playerSa
     edit(`${name}-undo`, a => a.undo());
   };
   const trial = (name, hover, op) => {
-    if (hover) measure(`${name}-hover`, () => hover(api));
+    // (a tree from before hovers paused has no `pointer_paused`)
+    if (hover) measure(`${name}-hover`, () => { do hover(api); while (api.pointer_paused?.()); });
     editAndUndo(name, op);
     edit(`${name}-redo`, a => a.redo());
     if (api.undo() !== 0) throw new Error(`${name} restore undo: ${api.issue_kinds()}`);
@@ -325,7 +327,7 @@ export function runCity({ TrackApi, saveBytes, loadLevel, mod, measure, playerSa
   route('busway', straight(5000), 2, false);
   api.set_route_kind(0);
   trial('drag', a => a.preview_move_node(end, x + 5100, y), a => a.move_node(end, x + 5100, y));
-  trial('delete', a => a.removal_spans(Uint32Array.of(main), new Uint32Array(), new Uint32Array(), false), a => a.delete_edge(main));
+  trial('delete', a => a.removal_report(Uint32Array.of(main), new Uint8Array(), new Uint32Array(), new Uint32Array(), 0xffffffff), a => a.delete_edge(main));
 
   const ly = y + 7000;
   const beforeLine = live();
@@ -348,7 +350,7 @@ export function runCity({ TrackApi, saveBytes, loadLevel, mod, measure, playerSa
   }
   syncState(false);
   const line = api.new_line_id();
-  const make = a => a.set_line_with_trains(line, Uint32Array.of(stops[0], stops[2]), 2, 2, 1, 20, 120, 4, 0xcc3333, 'Local');
+  const make = a => a.set_line_with_trains(line, Uint32Array.of(stops[0], stops[2]), 2, 2, 1, 4, 0xcc3333, 'Local');
   trial('planned', null, make);
   if (make(api) !== 0) throw new Error(api.issue_kinds());
   syncState(false);
@@ -361,7 +363,7 @@ export function runCity({ TrackApi, saveBytes, loadLevel, mod, measure, playerSa
   let next = 0xffffffff;
   edit('new-line', a => {
     next = a.new_line_id();
-    return a.set_line_with_trains(next, Uint32Array.from(stops), 2, 2, 1, 20, 120, 4, 0xcc3333, 'Express');
+    return a.set_line_with_trains(next, Uint32Array.from(stops), 2, 2, 1, 4, 0xcc3333, 'Express');
   });
   edit('delete-line', a => a.remove_line(next));
   edit('copy-line', a => a.copy_line(line, a.new_line_id(), 'Copy', undefined, undefined, undefined));
@@ -394,8 +396,10 @@ export function runCity({ TrackApi, saveBytes, loadLevel, mod, measure, playerSa
     syncState(false);
     for (const [name, id] of [['busy-waypoint', busyLine], ['long-waypoint', longest.line], ['loop-waypoint', longestLoop.line]]) {
       if (id < 0) continue;
-      const p = api.line_path(id), i = p.length >> 1, w = api.line_path_windows(id);
-      const via = [id, p[i] >> 1, api.line_path_tracks(id)[i] ?? 0, (w[2 * i] + w[2 * i + 1]) / 2];
+      const own = runRowsOf(api.line_run_rows(id))?.own ?? [];
+      if (!own.length) throw new Error(`${name}: no run rows for line ${id}`);
+      const i = ((own.length / ROW) >> 1) * ROW;
+      const via = [id, own[i], own[i + 1], (own[i + 2] + own[i + 3]) / 2];
       trial(name, a => a.via_path(...via), a => a.add_line_via(...via));
     }
     const blueprint = lay([...free(farX, farY), ...free(farX + 3000, farY)], 2);

@@ -5,7 +5,7 @@ import { CITIES, type CityId } from "../game/cities";
 import { EMPTY_ATTRACTIONS, type AttractionPoints } from "../game/attractions";
 import { PERIODS } from "../game/periods";
 import { type BareFigures, type ClusterFacts, type DemandNetwork, type FromDemand, type Heap, type MarketRows, type ToDemand } from "./demandProtocol";
-import { LOAD_SCALE, addInto, stepOf, toF32 } from "./exactSum";
+import { addInto, toF32 } from "./exactSum";
 import { cellBox, periodSigs, type Box, type Cluster, type PopView } from "./demandClusters";
 import { allocFailed } from "./deviceMemory";
 
@@ -32,14 +32,6 @@ export const state = {
   /** the market's open 6 km zones' world ids and boxes (`IntercityApi.zone_boxes`) */
   marketZones: null as Float64Array | null,
   mine: [] as number[],
-  /** T-1607: the periods whose market this worker solves in a solve with the barrier, when `share` */
-  mkt: [] as number[],
-  shareMarkets: false,
-  /** T-3373 B stage 2 (`init.exactSum`): sums across populations in whole steps; `reverseSums` (dev): reverse order */
-  exactSums: false,
-  reverseSums: false,
-  /** the periods the solve in hand has this worker solve anything of: `mine`, and with `share` `mkt` */
-  units: [] as number[],
   /** T-3373 B: each zone's everyday purposes in the solve in hand's plan (`SplitPlan.cities`), empty without one */
   planKinds: new Map<CityId, number>(),
   pending: null as SolveJob | null,
@@ -68,9 +60,8 @@ export const state = {
   groupMasks: [] as number[],
   /** T-1205: the periods the pool dealt this worker when it shrank, taken up between solves */
   dealt: null as Extract<ToDemand, { kind: "periods" }> | null,
-  /** `debugPanic` (dev server only): the next step of a solve panics / stalls / OOMs */
+  /** `debugPanic` (dev server only): the next step of a solve panics / OOMs */
   panicInSolve: false,
-  stallInSolve: false,
   oomPanic: false,
   work: null as Work | null,
   /** T-263: the world's attractions, loaded with the WASM */
@@ -94,16 +85,12 @@ export const everyday = new Map<CityId, EverydayApi>();
 export const marketParts = new Map<string, IntercityApi>();
 /** T-1198: the market packs (places, in order) each composition and its parts were made of */
 export const composedOf = new WeakMap<IntercityApi, string>();
-/** T-1607: the other side's loads of a shared period, by `${version}:${cluster}:${period}:${round}` */
-/** another worker's partial sum: whole steps in an f64 under `exactSums` */
-export type PartSum = Float32Array | Float64Array;
+export type PartSum = Float64Array;
 export const inbox = new Map<string, PartSum>();
 /** T-3373 B: the market's zones its holder composed for a version (`zones`), for a worker holding no market */
 export const zonesIn = new Map<number, Float64Array>();
 /** T-3373 B stage 6: other holders' `facts`, by `version:key:from` */
 export const factsIn = new Map<string, (ClusterFacts | null)[] | number>();
-/** T-1607: market parts last solved sharing (their shared periods held by two workers) */
-export const sharedParts = new WeakSet<IntercityApi>();
 /** the round each of this worker's periods has reached; -1 before a result, -2 while a stage runs */
 export const roundsHeld: number[] = [];
 /**
@@ -133,8 +120,7 @@ export function keepSums(version: number, rounds: number[], id: CityId, a: Deman
 }
 export const sumsDays = (id: CityId) => (state.viewDay !== 0 && state.viewZones.has(id) ? [0, state.viewDay] : [state.viewDay]);
 export function sumsNow(id: CityId, a: DemandApi, day: number): Sums {
-  return day === 0 ? { mask: a.solved_mask(), sums: a.sub_sums(), everyday: everydayModes(everyday.get(id), 0) }
-    : { mask: a.solved_mask(), sums: a.sub_sums_day(day), everyday: everydayModes(everyday.get(id), day) };
+  return { mask: a.solved_mask(), sums: a.sub_sums_day(day), everyday: everydayModes(everyday.get(id), day) };
 }
 /** T-2215: six mode blocks per cell with the two No route blocks (trips no way serves, home end
  * and far end, T-2214) after them: the eight blocks every `cellModes`-like answer carries */
@@ -158,11 +144,8 @@ export const cityGroup = (city: CityId) => { const c = state.jobClusters.find((c
 export type Population = DemandApi | EverydayApi | IntercityApi;
 export const isEveryday = (p: Population): p is EverydayApi => p instanceof EverydayApi;
 export const kindOf = (p: Population): "commute" | "everyday" | "market" => (p instanceof IntercityApi ? "market" : isEveryday(p) ? "everyday" : "commute");
-/** T-1607: which of a cluster's populations a worker solves a period of: all, the cities' alone
- * (the market's in another worker) or the market's alone */
 /** (T-3373 B "held": under `solve.split`, every population this worker holds, with the cluster's others elsewhere) */
-export type Side = "all" | "cities" | "market" | "held";
-export const onSide = (side: Side, a: Population) => side === "all" || side === "held" || (side === "market") === (kindOf(a) === "market");
+export type Side = "all" | "held";
 /** T-326: the network in hand's clusters, each with its populations (cities, their everyday
  * layers, the market: the order their loads are added in), and the whole network's route nodes */
 /** `pops` in the order their figures are added up; `solveOrder` the same populations in the order
@@ -195,7 +178,6 @@ export interface HeldLocal {
 export interface Agreed { dirty: boolean; noise: boolean; kept: number; holders: number[]; edit?: { zones: CityId[]; window: boolean; locals: number[]; touchedLocals: number[]; intercity: boolean; whole: boolean; en: number }; refine?: { zones: CityId[]; locals: number[] } }
 /** T-3373 B: this worker's sum and the other holders', each whole steps (exact sums), so in any order */
 export const heldSum = (own: PartSum, others: PartSum[]): Float32Array => {
-  if (!(own instanceof Float64Array)) { const t = own.slice(); for (const o of others) for (let k = 0; k < t.length; k++) t[k] += o[k]; return asF32(t); }
   const t = own.slice();
   for (const o of others) addInto(t, o);
   return toF32(t);
@@ -380,7 +362,7 @@ export function boxesOf(cityInfo: Record<CityId, number[]>): { boxes: Record<Cit
 /** T-392: the clusters of the last few networks, so a question about a shown result whose cluster
  * this worker still holds is answered at once, whatever else is being solved. `railed`: the network
  * has stations and lines (a population set on it then has subzones). */
-/** `markets` (T-1607): the periods whose market this worker solved for it; `split` (T-3373 B): solved under a
+/** `markets`: the periods whose market this worker solved for it; `split` (T-3373 B): solved under a
  * holding plan, `market` whether this worker held the market in it */
 export interface Version { clusters: JobCluster[]; stations: number; railed: boolean; nodes: number; rounds: number; markets: number[]; split?: { market: boolean } }
 export const maskOf = (qs: number[]) => qs.reduce((m, q) => m | (1 << q), 0);
@@ -412,12 +394,6 @@ export const squares = new Map<CityId, Squares>();
 /** A zone's place in the world market (T-377: every zone has one). */
 export const MARKET_OF: Record<CityId, number> = Object.fromEntries(CITIES.map(c => [c.id, c.place]));
 export const CITY_ORDER = new Map(CITIES.map((c, i) => [c.id, i]));
-
-export const newSum = (n: number): PartSum => (state.exactSums ? new Float64Array(n) : new Float32Array(n));
-export const termOf = (x: number, scale = LOAD_SCALE) => (state.exactSums ? stepOf(x, scale) : x);
-export const inOrder = <T>(xs: readonly T[]): readonly T[] => (state.reverseSums ? xs.slice().reverse() : xs);
-/** a sum as the kernel and the results take it: rounded to f32 once */
-export const asF32 = (a: PartSum): Float32Array => (a instanceof Float32Array ? a : toF32(a));
 
 /** a zone the job in hand solves: a close of it, or an open at another level, waits for the job to end */
 export const inHand = (id: CityId) => state.busy && state.jobCities.has(id);
@@ -452,8 +428,6 @@ export function died(err: unknown) {
 export const heap = (): Heap => [wasm_heap_bytes(), wasm_heap_peak(false)];
 export function deal() {
   state.mine = state.dealt!.periods;
-  state.mkt = state.dealt!.markets ?? state.mine;
-  state.shareMarkets = !!state.dealt!.share;
   state.groupMasks = (state.dealt!.groups ?? []).map((g) => g.reduce((m, q) => m | (1 << q), 0));
   state.dealt = null;
   held.clear();
@@ -509,13 +483,6 @@ export class Work {
   private sized: [number, number] = [0, 0];
   private sizedMs: [number, number] = [0, 0];
   private blindRan: [boolean, boolean] = [false, false];
-  /** T-4343: the crowding rounds after the first, apart: the part of `blind` and `viewBlind` they are, the unit in hand being one, and
-   * their own ms a population once one has ended (a round's pace is its own: New York's later rounds ran at 0.4 of the first) */
-  private blindLate: [number, number] = [0, 0];
-  private viewBlindLate: [number, number] = [0, 0];
-  private curLate = false;
-  private sizedLate: [number, number] = [0, 0];
-  private sizedLateMs: [number, number] = [0, 0];
   /** this solve's units with an expected ms ended so far: their ms as run and as expected */
   private ran: [number, number] = [0, 0];
   private ranExp: [number, number] = [0, 0];
@@ -546,19 +513,18 @@ export class Work {
   constructor(readonly version: number) {}
   /** `exp`: the units' expected ms in all, null when they have none (negative units, `exp` too, take
    * back units planned that will not run); `q` the units' period; `size` each one's populations */
-  plan(stage: 0 | 1, units: number, exp: number | null, view: boolean, q: number, size: number, late = false) {
+  plan(stage: 0 | 1, units: number, exp: number | null, view: boolean, q: number, size: number) {
     this.of[stage] += units;
     this.nLeft[stage] = Math.max(0, this.nLeft[stage] + units);
     if (view || (this.viewAll && stage === 1)) this.viewNLeft[stage] = Math.max(0, this.viewNLeft[stage] + units);
-    if (exp === null) { this.blind[stage] += units * size; if (late) this.blindLate[stage] += units * size; } else this.left[stage] += exp;
-    if (view || (this.viewAll && stage === 1)) { if (exp === null) { this.viewBlind[stage] += units * size; if (late) this.viewBlindLate[stage] += units * size; } else this.viewLeft[stage] += exp; }
+    if (exp === null) this.blind[stage] += units * size; else this.left[stage] += exp;
+    if (view || (this.viewAll && stage === 1)) { if (exp === null) this.viewBlind[stage] += units * size; else this.viewLeft[stage] += exp; }
     if (stage === 1 && q >= 0 && exp !== null) this.leftQ[q] += exp;
   }
-  begin(stage: 0 | 1, exp: number | null, view: boolean, q: number, size: number, late = false) {
+  begin(stage: 0 | 1, exp: number | null, view: boolean, q: number, size: number) {
     this.stage = stage;
     this.cur = exp;
     this.curSize = size;
-    this.curLate = late;
     this.curView = view || (this.viewAll && stage === 1);
     this.curQ = stage === 1 ? q : -1;
     this.t0 = performance.now();
@@ -572,10 +538,7 @@ export class Work {
       this.ms[s] += took;
       unitMsLast[s] = this.ms[s] / ++this.done[s];
     } else this.done[s]++;
-    if (ran && this.curSize > 0 && this.cur === null && this.curLate) {
-      this.sizedLate[s] += this.curSize;
-      this.sizedLateMs[s] += took;
-    } else if (ran && this.curSize > 0 && (this.cur === null || !this.blindRan[s])) {
+    if (ran && this.curSize > 0 && (this.cur === null || !this.blindRan[s])) {
       if (this.cur === null && !this.blindRan[s]) { this.blindRan[s] = true; this.sized[s] = this.sizedMs[s] = 0; }
       this.sized[s] += this.curSize;
       this.sizedMs[s] += took;
@@ -583,10 +546,6 @@ export class Work {
     if (this.cur === null) {
       this.blind[s] = Math.max(0, this.blind[s] - this.curSize);
       if (this.curView) this.viewBlind[s] = Math.max(0, this.viewBlind[s] - this.curSize);
-      if (this.curLate) {
-        this.blindLate[s] = Math.max(0, this.blindLate[s] - this.curSize);
-        if (this.curView) this.viewBlindLate[s] = Math.max(0, this.viewBlindLate[s] - this.curSize);
-      }
     } else {
       this.left[s] = Math.max(0, this.left[s] - this.cur);
       if (this.curView) this.viewLeft[s] = Math.max(0, this.viewLeft[s] - this.cur);
@@ -603,7 +562,6 @@ export class Work {
     this.endedStage = s;
     this.cur = null;
     this.curSize = 0;
-    this.curLate = false;
     this.curView = false;
     this.curQ = -1;
     this.send(false);
@@ -628,7 +586,7 @@ export class Work {
       return s[(s.length - 1) >> 1];
     };
     const gapLeft = (n: [number, number], inHand: boolean) => [0, 1].map((s) => gapOf(this.gaps[s]) * Math.max(0, n[s] - (inHand && this.stage === s ? 1 : 0))) as [number, number];
-    sendMessage({ kind: "work", version: this.version, stage: this.stage, busy, done: [...this.done], of: [...this.of], unitMs: [...unitMsLast], left: [...this.left], blind: [...this.blind], cur: busy ? this.cur : null, curSize: busy ? this.curSize : 0, sizeMs: [0, 1].map((s) => (this.sized[s] > 0 ? this.sizedMs[s] / this.sized[s] : 0)) as [number, number], blindLate: [...this.blindLate], viewBlindLate: [...this.viewBlindLate], curLate: busy && this.curLate, sizeMsLate: [0, 1].map((s) => (this.sizedLate[s] > 0 ? this.sizedLateMs[s] / this.sizedLate[s] : 0)) as [number, number], sizedLate: [...this.sizedLate], ran: [...this.ran], ranExp: [...this.ranExp], ranN: [...this.ranN], viewLeft: [...this.viewLeft], viewBlind: [...this.viewBlind], curView: busy && this.curView, leftQ: [...this.leftQ], ranQ: [...this.ranQ], expQ: [...this.expQ], nQ: [...this.nQ], curQ: busy ? this.curQ : -1, gapLeft: gapLeft(this.nLeft, busy), viewGapLeft: gapLeft(this.viewNLeft, busy && this.curView) });
+    sendMessage({ kind: "work", version: this.version, stage: this.stage, busy, done: [...this.done], of: [...this.of], unitMs: [...unitMsLast], left: [...this.left], blind: [...this.blind], cur: busy ? this.cur : null, curSize: busy ? this.curSize : 0, sizeMs: [0, 1].map((s) => (this.sized[s] > 0 ? this.sizedMs[s] / this.sized[s] : 0)) as [number, number], ran: [...this.ran], ranExp: [...this.ranExp], ranN: [...this.ranN], viewLeft: [...this.viewLeft], viewBlind: [...this.viewBlind], curView: busy && this.curView, leftQ: [...this.leftQ], ranQ: [...this.ranQ], expQ: [...this.expQ], nQ: [...this.nQ], curQ: busy ? this.curQ : -1, gapLeft: gapLeft(this.nLeft, busy), viewGapLeft: gapLeft(this.viewNLeft, busy && this.curView) });
   }
 }
 

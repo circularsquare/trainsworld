@@ -1,7 +1,4 @@
-// The synthesised building voice (T-1413), made with WebAudio and no files: "bung" (a plucked string);
-// and `sampleVoice`, which plays a recorded sound (T-1474). Pure functions of a context, so the same
-// code plays in the game. `level` is the master
-// level the sound sits under (buildSound.ts).
+import { sample } from "./samples";
 
 /** A sine or triangle that jumps up and dies away exponentially, its pitch gliding down. */
 function thunk(ctx: BaseAudioContext, dest: AudioNode, t: number, o: {
@@ -94,3 +91,153 @@ export function bung(ctx: BaseAudioContext, dest: AudioNode, t: number, level: n
   src.start(t);
   thunk(ctx, dest, t, { type: "sine", f: 115, fTo: 108, glide: 0.1, peak: 0.18 * level, decay: 0.16 });
 }
+
+export type ArrivalVoice = (dest: AudioNode, t: number, level: number, f: number, crowded: boolean, len: number) => boolean;
+
+/** One soft sine note, the line's own. At a crowded platform it is a minor third lower, softer,
+ * and sags a little as it fades. `len` scales how long it rings. */
+export const chime: ArrivalVoice = (dest, t, level, f, crowded, len) => {
+  const ctx = dest.context;
+  const o = ctx.createOscillator(), g = ctx.createGain();
+  const end = (crowded ? 0.9 : 0.7) * len;
+  o.type = "sine";
+  o.frequency.setValueAtTime(f, t);
+  if (crowded) o.frequency.exponentialRampToValueAtTime(f * 0.96, t + end - 0.1);
+  g.gain.setValueAtTime(0.0001, t);
+  g.gain.exponentialRampToValueAtTime((crowded ? 0.22 : 0.32) * level, t + 0.015);
+  g.gain.exponentialRampToValueAtTime(0.0001, t + end);
+  o.connect(g).connect(dest);
+  o.start(t);
+  o.stop(t + end + 0.05);
+  return true;
+};
+
+export const mutedString: ArrivalVoice = (dest, t, level, f, crowded, len) => {
+  const ctx = dest.context, end = (crowded ? 0.58 : 0.38) * len;
+  // Upper harmonics die away first so overlapping notes keep a clear pitch.
+  for (const [multiple, weight, life] of [[1, 1, 1], [3, 0.43, 0.42], [5, 0.17, 0.27]]) {
+    const o = ctx.createOscillator(), g = ctx.createGain();
+    const duration = end * life, top = 0.22465 * 0.35 * level * (crowded ? 0.22 / 0.32 : 1) * weight;
+    o.frequency.setValueAtTime(f * multiple, t);
+    if (crowded) o.frequency.exponentialRampToValueAtTime(f * multiple * 0.96, t + end - 0.1);
+    g.gain.setValueAtTime(0, t);
+    g.gain.linearRampToValueAtTime(top, t + 0.009 * life);
+    g.gain.linearRampToValueAtTime(top * 0.9, t + (0.009 + 0.006 * len) * life);
+    g.gain.exponentialRampToValueAtTime(top * 0.0006, t + duration - 0.006);
+    g.gain.linearRampToValueAtTime(0, t + duration);
+    o.connect(g).connect(dest);
+    o.start(t);
+    o.stop(t + duration);
+  }
+  return true;
+};
+
+type Stroke = (seconds: number) => number;
+type MakeTone = (rate: number, f: number, touch: number, stroke: Stroke) => (seconds: number, fraction: number) => number;
+
+function renderTone(ctx: BaseAudioContext, make: MakeTone, seconds: number, f: number, v: number, crowded = false) {
+  const rate = ctx.sampleRate;
+  const buf = sample("marimba")?.buf;
+  if (!buf) return null;
+  const pcm = buf.getChannelData(0);
+  const stroke = (s: number) => {
+    const pos = s * buf.sampleRate, i = Math.floor(pos);
+    return i + 1 < pcm.length ? pcm[i] + (pos - i) * (pcm[i + 1] - pcm[i]) : 0;
+  };
+  const tone = make(rate, f * 2 ** (0.024 * v / 12), v, stroke);
+  const buffer = ctx.createBuffer(1, Math.round(rate * seconds), rate);
+  const data = buffer.getChannelData(0), k = 1 - Math.exp(-2 * Math.PI * 1150 / rate);
+  let sum = 0, low = 0;
+  for (let i = 0; i < data.length; i++) {
+    const s = i / rate, x = i / (data.length - 1), y = tone(s, x);
+    low += k * (y - low);
+    data[i] = (crowded ? low : y) * Math.min(1, s / 0.0015) * Math.min(1, (1 - x) * 5) ** 2;
+    sum += data[i] ** 2;
+  }
+  // Match energy even when the decay changes with pitch.
+  if (!sum) return null;
+  return { buffer, scale: Math.sqrt(rate / sum) };
+}
+
+function strikes(): () => number {
+  let last: number | undefined;
+  return () => {
+    last = last === undefined ? Math.floor(Math.random() * 3) : (last + 1 + Math.floor(Math.random() * 2)) % 3;
+    return last - 1;
+  };
+}
+
+const marimbaTone: MakeTone = (rate, f, v, stroke) => {
+  let low = 0;
+  const k = 1 - Math.exp(-2 * Math.PI * 5700 / rate);
+  return (s, x) => {
+    // The recorded E4 sounds an octave below the line's note.
+    low += k * (stroke(s * f / (2 * 329.5)) - low);
+    return low * Math.exp(-(1.8 + 0.09 * v) * x);
+  };
+};
+
+const marimbaStrike = strikes();
+export const dryMarimba: ArrivalVoice = (dest, t, level, f, crowded, len) => {
+  const ctx = dest.context, v = marimbaStrike();
+  const tone = renderTone(ctx, marimbaTone, 0.28 * len, f, v, crowded);
+  if (!tone) return false;
+  const gain = ctx.createGain(), source = ctx.createBufferSource();
+  gain.gain.value = 0.03348 * 0.6 * level * (1 + 0.027 * v) * (crowded ? 0.69 : 1) * tone.scale * Math.sqrt(len);
+  source.buffer = tone.buffer;
+  source.connect(gain).connect(dest);
+  source.start(t);
+  return true;
+};
+
+const bellTone: MakeTone = (rate, f, v, stroke) => {
+  const delay = new Float32Array(Math.round(rate * (0.018 + 0.0007 * v))), near = Math.round(rate * 0.0073);
+  let phase = 0, i = 0, low = 0;
+  return (s, x) => {
+    const drift = 0.0018 * Math.sin(2 * Math.PI * (3.4 + 0.25 * v) * s) - 0.009 * Math.exp(-s * 41);
+    phase += 2 * Math.PI * f * (1 + drift) / rate;
+    const env = (1 - Math.exp(-s / (0.005 * (1 + 0.08 * v)))) * Math.exp(-5.8 * Math.max(0, x - 0.014));
+    const y = env * (Math.sin(phase) + 0.28 * Math.sin(phase * (2.012 + 0.002 * v)) * Math.exp(-7 * s)
+      + 0.13 * Math.sin(phase * 2.71) * Math.exp(-19 * s) + 1.7 * stroke(s) * Math.exp(-96 * s));
+    const wet = 0.115 * delay[(i + near) % delay.length] + 0.067 * delay[i];
+    low += 0.28 * (y - low);
+    delay[i] = low;
+    i = (i + 1) % delay.length;
+    return y + wet;
+  };
+};
+
+const BELL_SECONDS = 1.2;
+export const arrivalHz = (note: number) => 523.25 * 2 ** (note / 12);
+export const CROWDED_RATIO = 0.84;
+const bells = new Map<number, NonNullable<ReturnType<typeof renderTone>>>();
+const bellStrike = strikes();
+
+export function warmBells(ctx: BaseAudioContext, idle: (f: () => void) => void) {
+  if (!sample("marimba")) return;
+  let note = 0;
+  const next = () => {
+    const f = arrivalHz(note++);
+    const tone = renderTone(ctx, bellTone, BELL_SECONDS, f, 0);
+    if (tone) bells.set(f, tone).set(f * CROWDED_RATIO, tone);
+    if (note < 12) idle(next);
+  };
+  idle(next);
+}
+
+export const harborBell: ArrivalVoice = (dest, t, level, f, crowded, len) => {
+  const tone = bells.get(f);
+  if (!tone) return false;
+  const ctx = dest.context, source = ctx.createBufferSource(), gain = ctx.createGain();
+  const v = bellStrike(), end = t + BELL_SECONDS * len;
+  source.buffer = tone.buffer;
+  source.playbackRate.value = (crowded ? CROWDED_RATIO : 1) * 2 ** (0.024 * v / 12);
+  const peak = 0.0526 * level * tone.scale * (1 + 0.027 * v) * (crowded ? 0.69 : 1);
+  gain.gain.setValueAtTime(peak, t);
+  if (peak > 0) gain.gain.exponentialRampToValueAtTime(peak * Math.exp(-5.8 * (1 - len)), end - 0.04);
+  gain.gain.linearRampToValueAtTime(0, end);
+  source.connect(gain).connect(dest);
+  source.start(t);
+  source.stop(end);
+  return true;
+};

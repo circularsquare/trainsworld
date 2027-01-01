@@ -2,28 +2,28 @@
 
 import { specOf, TRACK_SPECS } from "../game/trackKinds";
 import { TRAIN_TYPES } from "../game/trackSpecs";
+import { headwayKind, trainTypeCode, trainTypeOf, type HeadwayKind } from "../game/trainTypes";
 import { TrackApi } from "../wasm/track/sim"; // the track model only (T-051)
 import { isCity } from "../game/cities";
-import { headwaysFor, NEW_LINE } from "../game/newLine";
+import { applyModeDefault, headwaysFor, NEW_LINE } from "../game/newLine";
 import { zonesOf } from "../game/fareZones";
 import { letterOf } from "../game/lineLetter";
 import { cloneName, cloneSymbol, editedSymbol } from "../game/cloneNames";
-import { capTransfer, faresOf, FERRY_FARE_KEYS, kindFares, MEDIUM, tidyHsr, tidyTransfer } from "../game/fareCurve";
+import { capTransfer, faresOf, FERRY_FARE_KEYS, MEDIUM, tidyHsr, tidyPerStop, tidyTransfer } from "../game/fareCurve";
 import { FARE_BASELINE, FARE_E, keepOwn } from "../game/income";
 import { hexInt } from "../game/palette";
 import { type Clip, type SaveHeader } from "./saveFile";
-import { MAX_TRACKS, type CrossoverFinalize, type EditOp, type PaidFor, type PiInput, type RouteAsk, type RouteEnd, type RouteTrackPick, type StationAt } from "./protocol";
+import { MAX_TRACKS, type CornerInput, type CrossoverFinalize, type EditOp, type PaidFor, type PiInput, type RouteAsk, type RouteEnd, type RouteTrackPick, type StationAt } from "./protocol";
 
 /** `add_station`'s kind for a station placed on an edge, the click and its ghost alike: 2 places it off the track as an
  * anchor, the edge left whole (T-4037); 4 would split the edge, as stations were placed before. */
 export const STATION_KIND = 2;
-import { saves } from "./slots";import { addPorts, connectBusStop, newLineRows, newLineWeekends, nextBusName, renameBusStop, renameComplex, renameStation, renameStations } from "./clockDemand";
-import { cityFares, goneLineFares, setLineFare } from "./clockFares";
+import { saves } from "./slots";
+import { connectBusStop, newLineRows, newLineWeekends, nextBusName, renameBusStop, renameComplex, renameStation, renameStations } from "./clockDemand";
+import { goneLineFares, setLineFare } from "./clockFares";
 import { stateRows } from "./clockMain";
-import { settleOwedNow } from "./clockFollowUp";
 import { gameNow, renumberLineDays } from "./clockMoney";
 import { cs, freezeCheckpoint, loanOp, send } from "./clockState";
-import { EDGE_COL, EDGE_INFO_STRIDE } from "./infoRows";
 import { TRAITS } from "./editTraits";
 
 // ---------------------------------------------------------------- edits
@@ -54,7 +54,10 @@ function setTrack(a: TrackApi, req: (RouteAsk & { op?: "route"; kind?: "preview"
   }
   const id = req.track === undefined ? TRACK_SPECS.regular.id : req.track;
   if (!Number.isInteger(id)) throw new Error(`Invalid track kind ${id}`);
-  const spec = specOf(id);
+  return setRouteKind(a, specOf(id));
+}
+
+function setRouteKind(a: TrackApi, spec: ReturnType<typeof specOf>) {
   a.set_route_kind(spec.id);
   a.set_route_hsr(spec === TRACK_SPECS.highSpeed);
   return spec;
@@ -67,20 +70,8 @@ export function freeEnds(a: TrackApi, at: FreeStation): Float64Array {
 export function pisArr(p: PiInput[]): Float64Array {
   return new Float64Array(p.flatMap((v) => [v.x, v.y, v.radius ?? 0, v.level]));
 }
-
-/** T-1899: the share of a line's route km on high-speed track, 0 with no route. */
-function hsrShare(a: TrackApi, line: number): number {
-  const path = a.line_path(line);
-  if (!path.length) return 0;
-  const hsr = new Set(a.hsr_edges()), len = new Map<number, number>(), info = a.edges_info();
-  for (let i = 0; i < info.length; i += EDGE_INFO_STRIDE) len.set(info[i], info[i + EDGE_COL.length]);
-  let all = 0, fast = 0;
-  for (const p of path) {
-    const m = len.get(p >> 1) ?? 0;
-    all += m;
-    if (hsr.has(p >> 1)) fast += m;
-  }
-  return all > 0 ? fast / all : 0;
+export function cornersArr(p: CornerInput[]): Float64Array {
+  return new Float64Array(p.flatMap((v) => [v.x, v.y, v.radius ?? 0]));
 }
 
 /** `why`: the edit's reasons where they are not the track model's own (`issues`) */
@@ -101,31 +92,6 @@ const dropWhy = () => ["DropStop"];
 function pickChanged(a: TrackApi, r: number): Applied {
   const skipped = a.last_skipped();
   return { r, skipped, why: r === 0 && skipped ? issues() : undefined };
-}
-
-/** T-1899: a new line's stop edit (`edit`), its trains then high-speed when more than half its
- * route's km is high-speed track and ordinary otherwise. The type is set before the stops in the undo
- * history (an undo takes the stop back first), and nothing the first try bought is kept. T-4272: what answered edits
- * owe is worked out and paid before the cash and fleets are read, as the follow-up would, so putting them back keeps the
- * trains those services bought. */
-function withAutoFast(a: TrackApi, line: number, edit: () => number): Applied {
-  settleOwedNow();
-  const cash = a.cash(), fleets = a.fleets();
-  const back = () => (a.take_back(), a.set_cash(cash), a.set_fleets(fleets));
-  const r = edit();
-  if (r !== 0 || !a.line_path(line).length) return { r };
-  const fast = hsrShare(a, line) > 0.5;
-  if (fast === a.line_fast(line)) return { r };
-  back();
-  if (a.set_line_fast(line, fast) !== 0) return { r: edit() };
-  const charge = a.last_charge(), trainCharge = a.last_train_charge();
-  a.join_edit(true); // T-4185: the stops edit takes back with the type, one undo
-  if (edit() !== 0) {
-    a.join_edit(false);
-    back();
-    return { r: edit() };
-  }
-  return { r: 0, charge: charge + a.last_charge(), trainCharge: trainCharge + a.last_train_charge() };
 }
 
 /** T-4713: a header record kept by line id, written under the ids the load will give, of the lines there are
@@ -188,29 +154,33 @@ export function copyLineShape(from: number, copy: number) {
   send({ kind: "lineShapes", shapes: Object.fromEntries(cs.lineShapes) });
 }
 
-type RailKind = "rail" | "fast" | "tram";
-function railKind(a: TrackApi, id: number): RailKind | null {
+function railKind(a: TrackApi, id: number): HeadwayKind | null {
   if (a.line_period_count(id) === 0 || a.is_bus(id) || a.is_ferry(id)) return null;
-  return a.line_tram(id) ? "tram" : a.line_fast(id) ? "fast" : "rail";
+  return headwayKind(trainTypeOf(a.line_type(id)));
 }
 
-/** T-4104: an edit that changes a rail line's kind (high-speed, tram) moves its headways to the new kind's
- * default when they are still the old kind's default; ones the player set stay. It is part of the edit for
- * undo and redo (`set_line_row_headways_with_edit`). */
+/** A stopless line has no mode yet. Its first stop and a new line created on track take the
+ * same default. Later mode changes follow it only while the player has kept the previous default. */
 function withKindHeadways(op: EditOp, run: () => Applied): Applied {
-  const a = cs.api!;
-  const line = "line" in op && typeof op.line === "number" ? op.line : null;
-  const was = line === null ? null : railKind(a, line);
-  if (line === null || !was) return run();
-  const rowsWas = a.line_period_count(line), had = [...a.line_row_headways(line)];
+  const a = cs.api!, defaults = cs.newLineHeadway;
+  const existing = "line" in op && typeof op.line === "number" ? op.line : null;
+  if (existing === null && op.op !== "addLine") return run();
+  if (!Object.keys(defaults).length) return run();
+  const kind = existing === null ? null : railKind(a, existing);
+  if (existing !== null && !kind) return run();
+  const had = existing === null ? null : a.line_row_headways(existing);
+  const was = existing !== null && a.line_stops(existing).length ? kind : null;
+  const rows = existing === null ? 0 : a.line_period_count(existing);
   const out = run();
-  if (out.r !== 0) return out;
-  const now = railKind(a, line), rows = a.line_period_count(line);  if (!now || now === was || rows !== rowsWas || !had.length) return out;
-  const old = headwaysFor(was, cs.newLineHeadway, rows), wanted = headwaysFor(now, cs.newLineHeadway, rows);
-  if (!old || !wanted || old.length !== had.length || old.some((s, i) => s !== had[i])) return out;
+  const line = existing ?? out.line;
+  if (out.r !== 0 || line === undefined) return out;
+  const n = a.line_period_count(line);
+  if (!n || (existing !== null && rows !== n)) return out;
+  const now = a.line_stops(line).length ? railKind(a, line) : null;
+  if (now === was) return out;
   const charge = out.charge ?? a.last_charge(), trainCharge = out.trainCharge ?? a.last_train_charge();
-  if (a.set_line_row_headways_with_edit(line, Uint32Array.from(wanted)) !== 0) return out;
-  return { ...out, charge: charge + a.last_charge(), trainCharge: trainCharge + a.last_train_charge() };
+  const applied = applyModeDefault(a, line, defaults, n, was, now, had);
+  return applied ? { ...out, charge: charge + a.last_charge(), trainCharge: trainCharge + a.last_train_charge() } : out;
 }
 
 /** T-4185: the edits after a player action's first one (a new line's headways) join it, so one undo takes
@@ -227,45 +197,80 @@ export function apply(op: EditOp): Applied {
   // an Exact line's Simple schedule comes back as it was left: no edit reaches it, nor a change of train kind
   const exact = "line" in op && typeof op.line === "number" && cs.api!.line_daily_mode(op.line);
   try {
+    if ("autoFast" in op && op.autoFast && "line" in op) cs.api!.auto_type(op.line);
     if (exact) return TRAITS[op.op].simple ? { r: 0, noop: true } : applyInner(op);
     return withKindHeadways(op, () => applyInner(op));
   }
   finally {
     cs.api?.join_edit(false);
+    cs.api?.auto_type();
     const rounds = (cs.api?.settle_rounds() ?? 0) - rounds0;
     if (rounds > 0) freezeCheckpoint("settle", { op: op.op, rounds, ms: performance.now() - start }); // T-4194: ms is the whole edit's
     freezeCheckpoint("apply-end", { op: op.op, ms: performance.now() - start });
   }
 }
+function saveFerry(a: TrackApi, op: Extract<EditOp, { op: "addFerryLine" | "ferryRoute" }>): Applied {
+  const ports = new Uint32Array(op.ports.length);
+  let added = 0;
+  const refuse = (r: number): Applied => {
+    const why = issues(); // Taking the ports back replaces the refusal.
+    for (; added > 0; added--) a.take_back();
+    return { r, why };
+  };
+  for (const [i, p] of op.ports.entries()) {
+    if ("node" in p) ports[i] = p.node;
+    else if ("again" in p) ports[i] = ports[p.again];
+    else {
+      const r = a.add_port(p.x, p.y, p.bx, p.by, p.name);
+      if (r !== 0) return refuse(r);
+      added++;
+      ports[i] = a.last_port();
+    }
+  }
+  const route = Float64Array.from(op.route);
+  if (op.op === "ferryRoute") {
+    const r = a.set_ferry_route(op.line, ports, route);
+    return r === 0 ? { r } : refuse(r);
+  }
+  const id = a.new_line_id();
+  // A long crossing starts at the long ferry's headways, as in the tool's quote.
+  const km = a.ferry_quote(0xffffffff, ports, route, 0)[0] / 1000;
+  const [h, m, l] = headwaysFor("ferry", cs.newLineHeadway, 3, km)!;
+  const r = a.set_ferry_line(id, ports, route, h, m, l, hexInt(op.colour), op.name || nextBusName(a, "Ferry ")); // i18n-ignore: a line's saved name
+  if (r !== 0) return refuse(r);
+  return newLineWeekends(a, newLineRows(a, joinAfter(a, r), id, "ferry", km));
+}
+
 function applyInner(op: EditOp): Applied {
   const a = cs.api!;
+  const result = (r: number) => ({ r, noop: r === 0 && a.last_noop() });
   a.set_game_day(Math.floor(gameNow() / 86400)); // T-2871: what this edit constructs is dated today
   switch (op.op) {
     case "route": {
       const r = a.add_route(...routeArgs(a, op));
-      return { r, node: r === 0 ? a.route_end() : undefined };
+      return { r, node: r === 0 ? a.route_next() : undefined };
     }
     case "edgePis": {
       reshapeFor(a, op);
-      const r = a.set_edge_pis(op.edge, pisArr(op.pis));
-      return { r, noop: r === 0 && a.last_noop() };
+      const r = a.set_edge_pis(op.edge, cornersArr(op.pis));
+      return result(r);
     }
     case "moveNode": {
       reshapeFor(a, op);
       const r = a.move_node(op.node, op.x, op.y);
-      return { r, noop: r === 0 && a.last_noop() };
+      return result(r);
     }
     case "addPoint":
       return { r: a.add_point(op.edge, op.x, op.y) };
     case "moveNodes": {
       reshapeFor(a, op);
       const r = a.move_nodes(new Uint32Array(op.nodes), op.dx, op.dy);
-      return { r, noop: r === 0 && a.last_noop() };
+      return result(r);
     }
     case "edgesLevel":
       return pickChanged(a, a.set_edges_level(new Uint32Array(op.edges), op.level));
     case "edgesKind":
-      return pickChanged(a, a.set_edges_kind(new Uint32Array(op.edges), op.kind));
+      return pickChanged(a, a.set_edges_kind(new Uint32Array(op.edges), op.kind, new Uint32Array(op.tracks ?? [])));
     case "rebuild": {
       const r = a.rebuild_pieces(...rebuildArgs(op));
       return { r, skipped: a.last_skipped() };
@@ -371,9 +376,8 @@ function applyInner(op: EditOp): Applied {
       return { r: a.construct_line(op.line) };
     case "addBusLine": {
       const id = a.new_line_id();
-      const { dwellS, turnaroundS } = NEW_LINE.bus;
       const [h, m, l] = headwaysFor("bus", cs.newLineHeadway)!;
-      return newLineWeekends(a, newLineRows(a, joinAfter(a, a.set_bus_line(id, Float64Array.from(op.route), h, m, l, dwellS, turnaroundS, hexInt(op.colour), op.name || nextBusName(a))), id, "bus"));
+      return newLineWeekends(a, newLineRows(a, joinAfter(a, a.set_bus_line(id, Float64Array.from(op.route), h, m, l, hexInt(op.colour), op.name || nextBusName(a))), id, "bus"));
     }
     case "busRoute":
       return { r: a.set_bus_route(op.line, Float64Array.from(op.route)) };
@@ -386,23 +390,11 @@ function applyInner(op: EditOp): Applied {
     case "busHand":
       return { r: a.set_bus_hand(op.line) };
     case "busHandStop":
-      if (op.on && op.exact) return { r: a.set_bus_stop_exact(op.line, op.x, op.y) };
-      if (op.on && op.station !== undefined) return { r: a.set_bus_stop_at(op.line, op.x, op.y, op.station) };
-      return { r: a.set_bus_stop(op.line, op.x, op.y, op.on) };
-    case "addFerryLine": {
-      const ports = addPorts(a, op.ports);
-      if (!ports) return { r: 1 };
-      const id = a.new_line_id();
-      const { dwellS, turnaroundS } = NEW_LINE.ferry;
-      // T-3892: a long crossing starts at the long ferry's headways (its route's km, as the tool's quote has them)
-      const route = Float64Array.from(op.route), km = a.ferry_quote(0xffffffff, ports, route, 0)[0] / 1000;
-      const [h, m, l] = headwaysFor("ferry", cs.newLineHeadway, 3, km)!;
-      return newLineWeekends(a, newLineRows(a, joinAfter(a, a.set_ferry_line(id, ports, route, h, m, l, dwellS, turnaroundS, hexInt(op.colour), op.name || nextBusName(a, "Ferry "))), id, "ferry", km)); // i18n-ignore: a line's saved name
-    }
-    case "ferryRoute": {
-      const ports = addPorts(a, op.ports);
-      return ports ? { r: a.set_ferry_route(op.line, ports, Float64Array.from(op.route)) } : { r: 1 };
-    }
+      if (op.on) return { r: a.put_bus_stop(op.line, op.x, op.y, !!op.exact, op.station, op.shift ? op.toward ?? 0 : undefined) };
+      return { r: op.shift ? a.turn_bus_stop(op.line, op.x, op.y) : a.remove_bus_stop(op.line, op.x, op.y) };
+    case "addFerryLine":
+    case "ferryRoute":
+      return saveFerry(a, op);
     case "ferryBoat":
       return { r: a.set_ferry_boat(op.line, op.boat) };
     case "addLine": {
@@ -410,23 +402,10 @@ function applyInner(op: EditOp): Applied {
       const [h, m, l] = NEW_LINE.train.trains;
       const tram = a.stops_tram(new Uint32Array(op.stops)); // T-3889: any tram stop
       const type = tram ? TRAIN_TYPES.tram : TRAIN_TYPES.train;
-      const r = joinAfter(a, a.set_line_with_trains(id, new Uint32Array(op.stops), h, m, l, type.dwellS, type.turnaroundS, type.newCars ?? cs.newLineCars, hexInt(op.colour), op.name || a.next_line_name()));
+      if (op.autoFast) a.auto_type(id);
+      const r = joinAfter(a, a.set_line_with_trains(id, new Uint32Array(op.stops), h, m, l, type.newCars ?? cs.newLineCars, hexInt(op.colour), op.name || a.next_line_name()));
       if (r !== 0) return { r, line: id };
-      // T-1899: a line started on high-speed track (a track's New line) runs high-speed trains
       let charge = a.last_charge(), trainCharge = a.last_train_charge();
-      let fast = false;
-      if (op.autoFast && hsrShare(a, id) > 0.5 && a.set_line_fast(id, true) === 0) {
-        fast = true;
-        charge += a.last_charge();
-        trainCharge += a.last_train_charge();
-      }
-      // T-3543, T-3588: the headways the player made the default for this kind of line; a refused edit (cash) leaves it on its counts
-      // T-3767: one for each of the line's rows
-      const wanted = headwaysFor(tram ? "tram" : fast ? "fast" : "rail", cs.newLineHeadway, a.line_period_count(id));
-      if (wanted && a.set_line_row_headways(id, Uint32Array.from(wanted)) === 0) {
-        charge += a.last_charge();
-        trainCharge += a.last_train_charge();
-      }
       // T-3588: the weekend percent "Apply to all lines" set for new lines
       if (cs.newLineWeekendShare !== null && cs.newLineWeekendShare !== 100 && a.set_line_weekend_share(id, cs.newLineWeekendShare) === 0) {
         charge += a.last_charge();
@@ -467,39 +446,30 @@ function applyInner(op: EditOp): Applied {
       if (r === 0) cs.madeSymbols.set(String(id), symbol);
       return { r, line: id };
     }
-    case "setStops": {
-      const set = () => a.set_stops(op.line, new Uint32Array(op.stops));
-      return op.autoFast ? withAutoFast(a, op.line, set) : { r: set() };
-    }
+    case "setStops":
+      return { r: a.set_stops(op.line, new Uint32Array(op.stops)) };
     case "toggleStop":
-    case "toggleStops":
-    case "oneWayStop": {
-      const set = () => {
-        switch (op.op) {
-          case "toggleStop": return a.toggle_stop(op.line, op.station);
-          case "toggleStops": return a.toggle_stops(op.line, new Uint32Array(op.stations));
-          case "oneWayStop": return a.one_way_stop(op.line, op.station);
-        }
-      };
-      const out = op.autoFast ? withAutoFast(a, op.line, set) : { r: set() };
-      if (op.op === "toggleStops" && out.r === FOLD_SPLIT) return out;
-      if (op.op === "toggleStops" && out.r === STOP_NOOP) return { r: 0, noop: true };
-      return withClickTier(a, out);
+      return withClickTier(a, { r: a.toggle_stop(op.line, op.station) });
+    case "toggleStops": {
+      const r = a.toggle_stops(op.line, new Uint32Array(op.stations));
+      if (r === FOLD_SPLIT) return { r };
+      if (r === STOP_NOOP) return { r: 0, noop: true };
+      return withClickTier(a, { r });
     }
-    case "platformStop": {
-      const set = () => a.platform_stop(op.line, op.station, op.side, op.place);
-      return withClickTier(a, op.autoFast ? withAutoFast(a, op.line, set) : { r: set() });
-    }
+    case "oneWayStop":
+      return withClickTier(a, { r: a.one_way_stop(op.line, op.station) });
+    case "platformStop":
+      return withClickTier(a, { r: a.platform_stop(op.line, op.station, op.side, op.place) });
     case "dropStop":
-      return refusedAs(a.drop_stop(op.line, op.index), dropWhy);
+      return refusedAs(a.take_stop(op.line, op.station), dropWhy);
     case "endLineAt":
       return refusedAs(a.end_line_at(op.line, op.index), dropWhy);
     case "lineExact":
       return { r: a.set_line_exact(op.line, op.on) };
-    case "dropExactStop":
-      return refusedAs(a.remove_exact_stop(op.line, op.run, op.index), dropWhy);
-    case "addExactStopAfter":
-      return { r: a.add_exact_stop_after(op.line, op.run, op.after, op.station, op.side, op.place, op.insert) };
+    case "linePlace":
+      if ("station" in op) return withClickTier(a, { r: a.put_stop_by(op.line, op.by, !!op.before, op.station, op.side, op.place) });
+      if ("edge" in op) return withClickTier(a, { r: a.put_via(op.line, op.edge, op.slot, op.at, op.out, op.by, !!op.before) });
+      return { r: a.take_place(op.line, op.out) };
     case "finalizeLineCrossovers": {
       const res = a.finalize_line_crossovers(op.line);
       const crossovers = res.length >= 6 ? { built: res[0], cost: res[1], unpaid: res[2], unpaidCost: res[3] } : undefined;
@@ -511,17 +481,6 @@ function applyInner(op: EditOp): Applied {
       return { r: a.accept_crossover_offer() };
     case "dropCrossover":
       return { r: a.drop_auto_crossover(op.line, op.at[0], op.at[1]) };
-    case "lineVia": {
-      const r = op.after !== undefined
-        ? a.add_line_via_at(op.line, op.edge, op.slot, op.at, op.run ?? 0, op.after, op.from ?? -1, op.to ?? -1, op.insert)
-        : a.add_line_via(op.line, op.edge, op.slot, op.at);
-      const k = r === 0 ? "" : a.issue_kinds();
-      return k.includes("NeedCrossovers:") || k.includes("NoRoomForCrossovers:") ? { r } : refusedAs(r, viaWhy);
-    }
-    case "dropVia":
-      return refusedAs(a.drop_line_via(op.line, op.index), viaWhy);
-    case "moveVia":
-      return refusedAs(a.move_line_via(op.line, op.index, op.edge, op.slot, op.at), viaWhy);
     case "turnEnd":
       return { r: a.turn_end(op.line, op.station) };
     case "openLoop":
@@ -557,24 +516,26 @@ function applyInner(op: EditOp): Applied {
       const autoSpaceWhy = r === 0 && op.on ? a.autospace_noop_reason(op.line) : "";
       return autoSpaceWhy ? { r, autoSpaceWhy } : { r };
     }
+    case "setStopTime":
+      return result(a.set_stop_time(op.line, op.run, op.stop, op.seconds));
     case "setDailyMode":
-      return { r: a.set_line_daily_mode(op.line, op.on) };
+      return result(a.set_line_daily_mode(op.line, op.on));
     case "setDailyCount":
-      return { r: a.set_line_daily_count(op.line, op.count, !!op.weekend) };
+      return result(a.set_line_daily_count(op.line, op.run, op.count, !!op.weekend));
     case "stepDailyCount":
-      return { r: a.step_line_daily_count(op.line, op.by, !!op.weekend) };
+      return result(a.step_line_daily_count(op.line, op.run, op.by, !!op.weekend));
     case "addDailyTrain":
-      return { r: a.add_daily_train(op.line, op.run, op.sec, !!op.weekend) };
+      return result(a.add_daily_train(op.line, op.run, op.sec, !!op.weekend));
     case "removeDailyTrain":
-      return { r: a.remove_daily_train(op.line, op.run, op.sec, !!op.weekend) };
+      return result(a.remove_daily_train(op.line, op.run, op.sec, !!op.weekend));
     case "moveDailyTrain":
-      return { r: a.move_daily_train(op.line, op.run, op.fromSec, op.toSec, !!op.weekend) };
+      return result(a.move_daily_train(op.line, op.run, op.fromSec, op.toSec, !!op.weekend));
     case "setDailyWeekendSame":
-      return { r: a.set_daily_weekend_same(op.line, op.same) };
+      return result(a.set_daily_weekend_same(op.line, op.same));
     case "moveTrain": {
       const r = a.move_train(op.line, op.run, op.dep, op.by);
       const why = r === 0 ? "" : a.move_refusal(op.line, op.run, op.dep, op.by);
-      return why ? { r, why: [why] } : { r };
+      return why ? { r, why: [why] } : result(r);
     }
     case "lineLook": {
       const name = op.name ?? a.line_name(op.line), col = op.colour === undefined ? a.line_colour(op.line) : hexInt(op.colour);
@@ -591,8 +552,10 @@ function applyInner(op: EditOp): Applied {
       if (r === 0 && !tram) cs.newLineCars = cars;
       return { r };
     }
-    case "lineFast":
-      return { r: a.set_line_fast(op.line, op.fast) };
+    case "lineType":
+      return { r: a.set_line_type(op.line, trainTypeCode(op.type)) };
+    case "lineTypes":
+      return { r: a.set_line_types(new Uint32Array(op.lines), trainTypeCode(op.type)) };
     case "lineOneWay":
       return { r: a.set_line_one_way(op.line, op.oneWay) };
     case "lineLimit":
@@ -600,9 +563,7 @@ function applyInner(op: EditOp): Applied {
     case "lineFareDist":
       return { r: a.set_line_fare_dist(op.line, op.dist) };
     case "stopOnly":
-      return { r: a.set_stop_only(op.line, op.station, op.kind) };
-    case "stationOnly":
-      return { r: a.set_station_only(op.line, op.station, op.run, op.kind) };
+      return { r: a.set_stop_only(op.line, op.station, op.run, op.kind) };
     case "stopPick":
       return { r: a.set_stop_pick(op.line, op.station, op.heading, op.at) };
     case "groupMembers":
@@ -612,7 +573,13 @@ function applyInner(op: EditOp): Applied {
     case "groupLook":
       return { r: a.set_line_group_look(op.group, op.symbol.trim(), op.colour === null ? -1 : hexInt(op.colour)) };
     case "fares":
-      cs.fares = capTransfer({ ...(op.nodes ? faresOf({ nodes: op.nodes }, cs.fares) : faresOf({ base: op.base, perKm: op.perKm }, cs.fares)), scales: cs.fares.scales, baseline: FARE_BASELINE, basis: "usd", income: FARE_E, ...kindFares(cs.fares), ...(cs.fares.transfer !== undefined ? { transfer: cs.fares.transfer } : {}), ...(cs.fares.ref ? { ref: cs.fares.ref } : {}), ...(cs.fares.lines ? { lines: cs.fares.lines } : {}), ...zonesOf(cs.fares), ...cityFares(cs.fares) });
+      if (op.perStop !== undefined) {
+        const { perStop: _, ...rest } = cs.fares, perStop = tidyPerStop(op.perStop);
+        cs.fares = perStop ? { ...rest, perStop } : rest;
+      } else {
+        const curve = faresOf(op.nodes ? { nodes: op.nodes } : op, cs.fares);
+        cs.fares = capTransfer({ ...cs.fares, ...curve, baseline: FARE_BASELINE, basis: "usd", income: FARE_E });
+      }
       return { r: 0 };
     case "fareZones": {
       // T-3740: the fare areas as a whole; an id is never used twice
@@ -624,9 +591,9 @@ function applyInner(op: EditOp): Applied {
       return { r: a.set_station_fares(new Uint32Array(op.nodes), new Uint32Array(op.codes)) };
     case "fareLine":
       return { r: Number.isFinite(op.mul) && setLineFare(a, op.line, op.mul) ? 0 : 1 };
-    case "fareHsr":
+    case "fareRail":
       if (!Number.isFinite(op.mul)) return { r: 1 };
-      cs.fares = { ...cs.fares, hsr: tidyHsr(op.mul) };
+      cs.fares = { ...cs.fares, [op.railFare]: tidyHsr(op.mul) };
       return { r: 0 };
     case "fareFerry":
       if (!Number.isFinite(op.mul)) return { r: 1 };
@@ -754,13 +721,6 @@ function stepPastedNames(a: TrackApi, pasted: number[]) {
 export const FOLD_SPLIT = 0xffffffff;
 const STOP_NOOP = 0xfffffffe;
 
-/** T-4929: why a lineVia or dropVia was refused: "ViaRoute" where the line has no route through the waypoint, else the track
- * model's own reason (a one-track stop the new route would pass, `OneTrackStop`) */
-function viaWhy(): string[] {
-  const own = issues().filter((i) => !i.startsWith("LinePath"));
-  return own.length ? own : ["ViaRoute"];
-}
-
 export function issues(): string[] {
   return cs.api!.issue_kinds().split("\n").filter(Boolean);
 }
@@ -773,13 +733,13 @@ export function buildingQuoteAnswer(id: number | null, corners: number[]): Float
   return new Float64Array([...q, ...Array.from(kinds, (c) => c.charCodeAt(0))]);
 }
 
-export function rebuildArgs({ edges, stations, level, kind }: { edges: number[]; stations: number[]; level: number | null; kind: number }) {
-  return [new Uint32Array(edges), new Uint32Array(stations), level ?? 99, kind] as const;
+export function rebuildArgs({ edges, stations, level, kind, tracks }: { edges: number[]; stations: number[]; level: number | null; kind: number; tracks?: number[] }) {
+  return [new Uint32Array(edges), new Uint32Array(stations), level ?? 99, kind, new Uint32Array(tracks ?? [])] as const;
 }
 
 /** The quote and its length prefix, refusal codes, then edge looks and their length suffix. */
-export function rebuildQuoteAnswer(edges: number[], stations: number[], level: number | null, kind: number): Float64Array {
-  const q = cs.api!.rebuild_quote(...rebuildArgs({ edges, stations, level, kind }));
+export function rebuildQuoteAnswer(edges: number[], stations: number[], level: number | null, kind: number, tracks?: number[]): Float64Array {
+  const q = cs.api!.rebuild_quote(...rebuildArgs({ edges, stations, level, kind, tracks }));
   const kinds = cs.api!.issue_kinds();
   const looks = cs.api!.rebuild_quote_looks();
   const out = new Float64Array(2 + q.length + kinds.length + looks.length);
@@ -803,25 +763,15 @@ export function addTrackAnswer(edges: number[], side: number, station?: number):
   return new Float64Array([...head, skipped.length, ...skipped, ...Array.from(kinds, (c) => c.charCodeAt(0))]);
 }
 
-/** T-4870: what the delete tool's click would remove, for its ghost (`removal_spans`): (piece, from m, to m) triples of
- * the track that goes, or `[-1, ...]` and the refusal's kinds as character codes, joined by newlines. With `slots`, the
- * station of `stations` is the one clicked at, whose stretch the tracks go through (T-5430). */
-export function removalSpansAnswer(edges: number[], parts: number[], stations: number[], one: boolean, slots?: number[]): Float64Array {
-  const s = slots?.length
-    ? cs.api!.station_track_removal_spans(new Uint32Array(edges), new Uint8Array(slots), new Uint32Array(parts), stations[0] ?? 0xffffffff)
-    : cs.api!.removal_spans(new Uint32Array(edges), new Uint32Array(parts), new Uint32Array(stations), one);
-  return s.length ? Float64Array.from(s) : new Float64Array([-1, ...Array.from(cs.api!.issue_kinds(), (c) => c.charCodeAt(0))]);
-}
-
 /** T-1685: the pieces a route beside track runs along, for `set_route_beside` (none: u32::MAX) */
 const besideOf = (r: { beside?: [number, number] }): [number, number] => r.beside ?? [0xffffffff, 0xffffffff];
 /** The design speed new track is laid for, km/h, where the request names none */
 export const designOf = (r: { design?: number }) => r.design ?? TRACK_SPECS.regular.vCapKmh;
 /** T-4701, T-4870: the target speed and the kind of track a reshape (a corner or node dragged) lays its corners for,
  * set alike for its preview while dragging and its edit at the drop */
-export function reshapeFor(a: TrackApi, r: { design?: number; hsr?: boolean }) {
+export function reshapeFor(a: TrackApi, r: { design?: number; track?: number }) {
   a.set_design_speed(designOf(r));
-  a.set_route_hsr(!!r.hsr);
+  setRouteKind(a, specOf(r.track ?? TRACK_SPECS.regular.id));
 }
 /** `r`'s settings set on the track model, and its ends, points and tracks as `TrackApi.add_route`
  * and `preview_route` take them. */

@@ -8,6 +8,7 @@ import { anchor, kAtY, simplifyLine, type Anchor } from "../map/geo";
 import { SAMPLE_M, type EdgeSamples, type RawBeside } from "../map/corridors";
 import { runWindowsOf } from "../map/lineRows";
 import type { RunRows } from "../map/runRows";
+import type { TrainType } from "../game/trainTypes";
 
 /** a platform this close to a line's track (m), and parallel to it, is passed by the line */
 export const NEAR_M = 35;
@@ -36,7 +37,7 @@ function below(c: Float64Array, v: number): number {
 
 /** `runRows` / `windows`: per entry of `path`, the stretch of its piece the line runs; `stopS`:
  * run 0's metres along `path` to each stop (protocol.ts `ClockLine`) */
-export interface GraphLine { id: number; ok: boolean; bus?: unknown; path: number[]; stops: number[]; colour: string; fast?: boolean; tram?: boolean; oneWay?: boolean; loopKind?: number; from?: number; cutA?: [number, number]; cutB?: [number, number]; runRows?: RunRows; windows?: number[]; stopS?: [number[], number[]] }
+export interface GraphLine { id: number; ok: boolean; bus?: unknown; path: number[]; stops: number[]; colour: string; type: TrainType | undefined; tram?: boolean; oneWay?: boolean; loopKind?: number; from?: number; cutA?: [number, number]; cutB?: [number, number]; runRows?: RunRows; windows?: number[]; stopS?: [number[], number[]] }
 export interface GraphEdge { id: number; a: number; b: number; lengthM?: number }
 
 export interface DiagramGraph {
@@ -71,13 +72,14 @@ const SHARE_EPS = 1e-4;
 /** a hop's track is kept to within this of the ground's, metres */
 const HOP_TOL_M = 15;
 
+/** what marks a line's kind on the schematic (draw.ts); an ordinary train line has none */
+export type DiagramLook = "hsr" | "maglev" | "rubber" | "monorail" | "cable" | "tram";
+const TYPE_LOOKS: Readonly<Partial<Record<TrainType, DiagramLook>>> = { highSpeed: "hsr", maglev: "maglev", rubberTyred: "rubber", monorail: "monorail", cabin: "cable" };
+
 export interface DiagramLine {
   id: number;
   colour: string;
-  /** high-speed trains (T-817), drawn with a centre stripe (T-2272) */
-  fast?: boolean;
-  /** a tram line (T-3008): drawn thinner, with two wires */
-  tram?: boolean;
+  look?: DiagramLook;
   /** a loop run one way (T-2981), drawn with chevrons */
   oneWay?: boolean;
   /** T-3360: a bus or ferry line of a network with no rail near it, laid out as a rail line is and drawn thin */
@@ -125,8 +127,7 @@ export function drawsBus(ok: boolean, bus: { stops: readonly unknown[] }): boole
   return ok && bus.stops.length >= 2;
 }
 
-/** The rail lines' edges in the order `lineBands` hands them to `besideSamples`, so a call with
- * them is answered from the table the bands just built. */
+/** The rail lines' edges, for `besideSamples`. */
 export function bandEdges(lines: readonly GraphLine[]): number[] {
   const seen = new Set<number>();
   const rail = lines.filter((l) => l.ok && !l.bus && l.path.length).sort((a, b) => a.id - b.id);
@@ -282,7 +283,7 @@ export function diagramGraph(lines: readonly GraphLine[], edges: readonly GraphE
   const rail = lines.filter((l) => !l.bus && drawsRail(l.ok, l.path, l.stops));
   /** per line: its chain, and per chain entry the range of its path the hops either side run on: the hop
    * from entry i to i + 1 runs on path[lo[i]] to path[hi[i + 1]] */
-  type Out = { id: number; colour: string; fast: boolean; tram: boolean; oneWay: boolean; path: number[]; chain: number[]; stop: number[]; lo: number[]; hi: number[]; at: number[]; cut: Pick<DiagramLine, "from" | "stubA" | "stubB"> };
+  type Out = { id: number; colour: string; look?: DiagramLook; oneWay: boolean; path: number[]; chain: number[]; stop: number[]; lo: number[]; hi: number[]; at: number[]; cut: Pick<DiagramLine, "from" | "stubA" | "stubB"> };
   const out: Out[] = [];
   /** met: arc, node, lo, hi */
   const met: number[] = [];
@@ -370,7 +371,8 @@ export function diagramGraph(lines: readonly GraphLine[], edges: readonly GraphE
     let i0 = stop.indexOf(1), i1 = stop.lastIndexOf(1);
     if (i0 < 0) continue;
     const cut = <T>(v: T[]) => v.slice(i0, i1 + 1);
-    out.push({ id: l.id, colour: l.colour.toLowerCase(), fast: !!l.fast, tram: !!l.tram, oneWay: !!l.oneWay && l.loopKind === 1, path: l.path, chain: cut(chain), stop: cut(stop), lo: cut(lo), hi: cut(hi), at: cut(at), cut: cutOf(l) });
+    const look: DiagramLook | undefined = l.tram ? "tram" : l.type && TYPE_LOOKS[l.type];
+    out.push({ id: l.id, colour: l.colour.toLowerCase(), look, oneWay: !!l.oneWay && l.loopKind === 1, path: l.path, chain: cut(chain), stop: cut(stop), lo: cut(lo), hi: cut(hi), at: cut(at), cut: cutOf(l) });
   }
 
   // nodes on some kept chain only, numbered again in order of their keys
@@ -397,7 +399,7 @@ export function diagramGraph(lines: readonly GraphLine[], edges: readonly GraphE
     // local y points south
     y[i] = -(py[i] - my) / k;
   });
-  const dl: DiagramLine[] = out.map((l) => ({ id: l.id, colour: l.colour, ...(l.fast ? { fast: true } : {}), ...(l.tram ? { tram: true } : {}), ...(l.oneWay ? { oneWay: true } : {}), chain: Int32Array.from(l.chain, (g) => renum.get(g)!), stop: Uint8Array.from(l.stop), ...l.cut }));
+  const dl: DiagramLine[] = out.map((l) => ({ id: l.id, colour: l.colour, ...(l.look ? { look: l.look } : {}), ...(l.oneWay ? { oneWay: true } : {}), chain: Int32Array.from(l.chain, (g) => renum.get(g)!), stop: Uint8Array.from(l.stop), ...l.cut }));
   const em = new Map<number, number[]>();
   /** per edge, per line on it, the track edges its hops there run on */
   const runs = new Map<number, Map<number, Set<number>>>();
@@ -441,7 +443,7 @@ export function diagramGraph(lines: readonly GraphLine[], edges: readonly GraphE
     const find = (q: number): number => (up[q] === q ? q : (up[q] = find(up[q])));
     for (let a = 0; a < here.length; a++) for (let b = a + 1; b < here.length; b++) {
       const la = dl[here[a]], lb = dl[here[b]];
-      if (la.colour !== lb.colour || !!la.fast !== !!lb.fast || !!la.tram !== !!lb.tram || !!la.oneWay !== !!lb.oneWay || !sameTrack(r.get(here[a])!, r.get(here[b])!)) continue;
+      if (la.colour !== lb.colour || la.look !== lb.look || !!la.oneWay !== !!lb.oneWay || !sameTrack(r.get(here[a])!, r.get(here[b])!)) continue;
       const ra = find(a), rb = find(b);
       if (ra !== rb) up[Math.max(ra, rb)] = Math.min(ra, rb);
     }

@@ -1,33 +1,28 @@
-// A station's suggested names (T-065, T-534): a real station it stands on (T-3571), the nearest cross street on the basemap, a small
-// neighbourhood from the city's place list (game/placeList.ts), and the city or town. A new
-// station takes the first there is; the station inspector's cycle button steps through them.
-// Worked out when asked, never stored. Each is in the player's script where it can be (T-3631).
-
 import type { Geometry } from "geojson";
 import type { Map as MlMap } from "maplibre-gl";
 import { compass } from "../game/places";
-import { M_PER_DEG, M_PER_DEG_LAT } from "../game/frame";
-import { countryAt, hoodsNear, placesNear, stationPlaceName, townsNear, type NearPlace } from "../game/placeList";
-import { display } from "../game/ui";
+import { boxesMeet, lonGap, M_PER_DEG, M_PER_DEG_LAT } from "../game/frame";
+import { countryAt, hoodsNear, placesNear, stationPlaceName, type NearPlace } from "../game/placeList";
+import type { City } from "../game/cities";
+import { display, STATION_NAME_SOURCES, type StationKind } from "../game/ui";
 import { language, type Lang } from "../i18n";
 import { countryNativeLang, isLatin, nativeCompass, nativeLang, nativeNumbered, nativeStation, readable, stationForm, type NativeLang } from "../i18n/nativeNames";
-import { toLngLat, toLocal } from "./geo";
+import { toLngLat, toLocal, viewBox } from "./geo";
 import type { NetworkBuffers } from "./networkTypes";
 import { edgesNear } from "./snapIndex";
 import { whenIdle } from "./cellIndex";
-import { realStationName } from "./realStations";
+import { NAME_M, realStationName } from "./realStations";
+import { busStreets, PARALLEL_SIN } from "./streetNames";
+import { roadTileTemplate } from "./busRoads";
+import { patientFetch } from "../workers/patientFetch";
 
 /** From this zoom the basemap's tiles carry street names. */
 export const STREET_NAME_ZOOM = 13;
 const STREET_M = 400;
-/** A street within this angle of the track's direction runs along it, and never names a station on
- * it (DECISIONS 2026-10-16). */
-const PARALLEL_DEG = 30;
 /** A taken nearest place gives way to an untaken one at most this much further away. */
 const PLACE_SLACK_M = 800;
 
 export interface Suggestions {
-  /** T-3571: the real station within NAME_M (map/realStations.ts), the first choice */
   real: string | null;
   street: string | null;
   hood: string | null;
@@ -52,7 +47,7 @@ export function trackDirection(net: NetworkBuffers | null, lx: number, ly: numbe
     }
   if (!seg) return null;
   const [a0, a1] = toLngLat(seg[0], seg[1], net.anchor), [b0, b1] = toLngLat(seg[2], seg[3], net.anchor);
-  const ex = (b0 - a0) * Math.cos((a1 * Math.PI) / 180), ny = b1 - a1, l = Math.hypot(ex, ny);
+  const ex = lonGap(a0, b0) * Math.cos((a1 * Math.PI) / 180), ny = b1 - a1, l = Math.hypot(ex, ny);
   return l ? [ex / l, ny / l] : null;
 }
 
@@ -156,8 +151,8 @@ export function warmStreetNames(map: MlMap) {
   }
   const tm = src?.tm;
   if (!tm) return;
-  const b = map.getBounds();
-  const todo = tilesOf(tm).filter(({ tile, box }) => box[0] <= b.getEast() && box[2] >= b.getWest() && box[1] <= b.getNorth() && box[3] >= b.getSouth() && !tileFeats.get(tile)?.layers.has("transportation_name"));
+  const view = viewBox(map);
+  const todo = tilesOf(tm).filter(({ tile, box }) => boxesMeet(box, view) && !tileFeats.get(tile)?.layers.has("transportation_name"));
   const next = () => {
     const t = todo.pop();
     if (!t) return void (warming = false);
@@ -253,24 +248,28 @@ function nearestOn(g: Geometry, lng: number, lat: number): { d: number; dir: [nu
   return { d: best, dir };
 }
 
-/** The nearest named street within STREET_M that crosses the track (more than PARALLEL_DEG off
+function streetName(props: Record<string, any>) {
+  const raw = nameOf(props);
+  // A station's own footbridge or exit (保土ヶ谷駅東口歩道橋) is no street to name one after.
+  if (!raw || props.class === "motorway" || endsInStation(raw.name) || /[駅驛站].*(歩道橋|陸橋|天桥|天橋|通路|口)$/.test(raw.name)) return null;
+  return raw.native ? raw.name : shorten(raw.name);
+}
+
+/** The nearest named street within STREET_M that crosses the track (more than 30 degrees off
  * its direction where it comes nearest), shortened; any street when the direction is unknown. */
-function crossStreet(map: MlMap, lng: number, lat: number, track: [number, number] | null, taken: Set<string>): string | null {
-  if (map.getZoom() < STREET_NAME_ZOOM) return null; // further out the tiles hold only the bigger roads
+function crossStreets(map: MlMap, lng: number, lat: number, track: [number, number] | null): string[] {
+  if (map.getZoom() < STREET_NAME_ZOOM) return []; // further out the tiles hold only the bigger roads
   const best = new Map<string, { d: number; dir: [number, number] | null }>();
   for (const f of features(map, "transportation_name", lng, lat, STREET_M)) {
-    const raw = nameOf(f.properties);
-    // a station's own footbridge or exit (保土ヶ谷駅東口歩道橋) is no street to name one after
-    if (!raw || f.properties?.class === "motorway" || endsInStation(raw.name) || /[駅驛站].*(歩道橋|陸橋|天桥|天橋|通路|口)$/.test(raw.name)) continue;
-    const name = raw.native ? raw.name : shorten(raw.name), n = nearestOn(f.geometry, lng, lat);
+    const name = streetName(f.properties);
+    if (!name) continue;
+    const n = nearestOn(f.geometry, lng, lat);
     if (n.d <= STREET_M && n.d < (best.get(name)?.d ?? Infinity)) best.set(name, n);
   }
-  const sinMax = Math.sin((PARALLEL_DEG * Math.PI) / 180);
   return [...best]
-    .filter(([, n]) => !track || !n.dir || Math.abs(track[0] * n.dir[1] - track[1] * n.dir[0]) > sinMax)
+    .filter(([, n]) => !track || !n.dir || Math.abs(track[0] * n.dir[1] - track[1] * n.dir[0]) > PARALLEL_SIN)
     .sort((a, b) => a[1].d - b[1].d)
-    .map((e) => e[0])
-    .find((n) => !taken.has(n)) ?? null;
+    .map((e) => e[0]);
 }
 
 /** A place on the loaded tiles within 1.2 km, for where the place list has nothing. */
@@ -289,42 +288,72 @@ function tilePlace(map: MlMap, lng: number, lat: number, taken: Set<string>): st
   return [...best].sort((a, b) => a[1] - b[1]).map((e) => e[0]).find((n) => !taken.has(n)) ?? null;
 }
 
-/** The suggestions for a station at (lng, lat) whose track runs along `track`; `taken` holds the
- * other stations' names, which each suggestion avoids. `real`: look for a real station (not for a
- * ferry port); `waitReal`: fetch the region's real stations first rather than use only those loaded. */
-export async function suggestNames(map: MlMap, lng: number, lat: number, track: [number, number] | null, taken: () => Set<string>, real = true, waitReal = false): Promise<Suggestions> {
-  const street = crossStreet(map, lng, lat, track, taken());
-  const [listed, listedTowns, realName] = await Promise.all([
-    placesNear(lng, lat).catch(() => []),
-    townsNear(lng, lat).catch(() => []),
-    real ? realStationName(lng, lat, taken(), waitReal).catch(() => null) : null,
+export type NamedPoint = { name: string; lng: number; lat: number };
+export type ChooseName = (stations: Iterable<NamedPoint>) => string;
+
+type NameKind = StationKind | { routeLL: number[]; zones: City[]; old?: Set<string> };
+export function nameSource(kind: NameKind) {
+  const d = display.peek();
+  if (typeof kind === "object") return d.busNameSource;
+  if (kind === "bus" || kind === "port") return d.busNameSource === "street" ? "real" : d.busNameSource;
+  return kind === "tram" ? d.tramNameSource : d.railNameSource;
+}
+
+// A hover may finish before an earlier click gets its name. Check availability only at assignment.
+export async function suggestNames(map: MlMap, lng: number, lat: number, track: [number, number] | null, kind: NameKind | null) {
+  const stop = typeof kind === "object" ? kind : null;
+  const bus = !!stop || kind === "bus";
+  const reach = !kind || bus || kind === "tram" ? NAME_M : 300;
+  const real = kind === "port" || stop?.old ? null : realStationName(lng, lat, reach, bus || kind === null);
+  const [{ near: listed, towns: listedTowns }, candidate, streets] = await Promise.all([
+    placesNear(lng, lat, stop?.zones),
+    bus ? real : real?.catch(() => null),
+    !stop ? crossStreets(map, lng, lat, track) : stop.old ? [] :
+      roadTileTemplate(map).then(url => {
+        if (!url) throw new Error("No road tile source");
+        return busStreets(url, lng, lat, stop.routeLL, patientFetch, streetName);
+      }),
   ]);
   const keep = (n: NearPlace) => !endsInStation(n.place.name, n.place.kind);
   const near = listed.filter(keep), towns = listedTowns.filter(keep);
-  const t = taken(); // a station added meanwhile counts
-  return { real: realName && !t.has(realName) ? realName : null, street, hood: placeName(hoodsNear(near), t), town: placeName(towns, t), near };
+  return (taken: Set<string>, stations?: Iterable<NamedPoint>): Suggestions => {
+    let shared = false;
+    if (stations) for (const st of stations) {
+      taken.add(st.name);
+      if (!stop && !shared && candidate && st.name === candidate.name) shared = candidate.shares(st);
+    }
+    return {
+      real: candidate && (shared || !taken.has(candidate.name)) ? candidate.name : null,
+      street: streets.find((name) => !taken.has(name)) ?? null,
+      hood: placeName(hoodsNear(near), taken, stop?.old), town: placeName(towns, taken, stop?.old), near,
+    };
+  };
 }
 
-/** A new station's name: the real station it stands on (T-3571), else the cross street, else a small
- * neighbourhood, else the nearest place on the list, else a place on the tiles, else "Station N".
- * `real` false for a ferry port, which a railway station's name would not fit. */
-export async function newStationName(map: MlMap, lng: number, lat: number, track: [number, number] | null, taken: () => Set<string>, real = true): Promise<string> {
-  const s = await suggestNames(map, lng, lat, track, taken, real);
-  if (s.real) return s.real;
-  if (s.street) return s.street;
-  if (s.hood) return s.hood;
-  const t = taken();
-  const listed = placeName(s.near, t) ?? s.town ?? tilePlace(map, lng, lat, t);
-  if (listed) return listed;
+export function numberedStation(taken: Set<string>) {
   // i18n-ignore: the default name is saved with the station
-  for (let k = 1; ; k++) if (!t.has(`Station ${k}`)) return `Station ${k}`;
+  for (let k = 1; ; k++) if (!taken.has(`Station ${k}`)) return `Station ${k}`;
+}
+
+export async function newStationName(map: MlMap, lng: number, lat: number, track: [number, number] | null, kind: NameKind): Promise<ChooseName> {
+  const first = nameSource(kind);
+  const suggest = await suggestNames(map, lng, lat, track, kind);
+  return (stations) => {
+    const taken = new Set<string>();
+    const s = suggest(taken, stations);
+    if (s[first]) return s[first];
+    for (const source of STATION_NAME_SOURCES) if (source !== first && s[source]) return s[source];
+    const stop = typeof kind === "object" ? kind : null;
+    return placeName(s.near, taken, stop?.old) ?? s.town ?? (stop ? "" : tilePlace(map, lng, lat, taken) ?? numberedStation(taken));
+  };
 }
 
 /** The suggestion after `current` for a station at (lng, lat), wrapping round (the first when
  * `current` is none of them); null when there is nothing else to offer. */
 export async function nextSuggestion(map: MlMap, lng: number, lat: number, current: string, taken: () => Set<string>, net: NetworkBuffers | null): Promise<string | null> {
   const [lx, ly] = toLocal(lng, lat, net?.anchor);
-  const s = await suggestNames(map, lng, lat, trackDirection(net, lx, ly), taken, true, true);
+  const suggest = await suggestNames(map, lng, lat, trackDirection(net, lx, ly), null);
+  const s = suggest(taken());
   const list = [...new Set([s.real, s.street, s.hood, s.town].filter((n): n is string => !!n))];
   if (!list.length) return null;
   const next = list[(list.indexOf(current) + 1) % list.length];
@@ -336,11 +365,12 @@ export async function nextSuggestion(map: MlMap, lng: number, lat: number, curre
  * another within PLACE_SLACK_M further, or the first with the way the station lies from it
  * ("North Williamsburg"), or with a number ("Williamsburg 2"). Null when no place is near.
  */
-export function placeName(near: NearPlace[], taken: Set<string>): string | null {
+export function placeName(near: NearPlace[], taken: Set<string>, reserved?: Set<string>): string | null {
+  const used = (name: string) => taken.has(name) || reserved?.has(name);
   const namedList = near.map((n) => ({ n, name: stationPlaceName(n.place) })).filter((x): x is { n: NearPlace; name: string } => !!x.name);
   if (!namedList.length) return null;
   const { n: first, name } = namedList[0];
-  const free = namedList.find((x) => x.n.d <= first.d + PLACE_SLACK_M && !taken.has(x.name));
+  const free = namedList.find((x) => x.n.d <= first.d + PLACE_SLACK_M && !used(x.name));
   if (free) return free.name;
   const mode = display.peek().stationNameLang;
   const asked = mode === "local" ? countryNativeLang(countryAt(first.place.lng, first.place.lat)) : mode === "auto" ? nativeLang(language.peek()) : null;
@@ -348,10 +378,10 @@ export function placeName(near: NearPlace[], taken: Set<string>): string | null 
   if (first.d > 150) {
     const way = compass(first.dx, first.dy);
     const named = lang ? nativeCompass(name, first.dx, first.dy, lang) : `${way[0].toUpperCase()}${way.slice(1)} ${name}`;
-    if (named && !taken.has(named)) return named;
+    if (named && !used(named)) return named;
   }
   const numbered = (k: number) => (lang ? nativeNumbered(name, k) : `${name} ${k}`);
-  for (let k = 2; ; k++) if (!taken.has(numbered(k))) return numbered(k);
+  for (let k = 2; ; k++) if (!used(numbered(k))) return numbered(k);
 }
 
 /** "West 42nd Street" -> "W 42nd St". */

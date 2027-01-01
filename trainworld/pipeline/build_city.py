@@ -40,6 +40,7 @@ import shared_lock
 from country_rules import PACK_COUNTRY, admin_totals_source
 import group_quarters
 import netget
+from netget import UA
 import packio
 import regions
 import simbin
@@ -50,7 +51,6 @@ ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 RAW = os.path.join(ROOT, "data", "raw")
 WORK = os.path.join(ROOT, "data", "work")
 PACKS = os.path.join(ROOT, "data", "packs")
-UA = {"User-Agent": "trainworld-pipeline/0.1 (rail game data build; python-requests)"}
 R_EARTH = 6371008.8
 FORMAT = 1
 
@@ -243,7 +243,7 @@ CITIES = {
     },
     # T-277: the first pack outside the US, built by pipeline/canada.py from Statistics Canada's
     # 2021 census. "counties" are census divisions (4 digits): the Greater Toronto and Hamilton
-    # Area. One province, so one region and no border factor (SPEC 4, "Borders outside the US").
+    # Area. One province, so one region and no border factor (docs/demand-rules.md M8).
     "tor": {
         "country": "ca",
         "origin": (-79.3832, 43.6534),  # Toronto City Hall
@@ -557,6 +557,8 @@ def fetch(url, name=None):
     path = os.path.join(RAW, name or url.rsplit("/", 1)[1])
     if os.path.exists(path):
         return path
+    netget.require_download(url, path, f"build_city.fetch({url!r}, {name!r})")
+    os.makedirs(os.path.dirname(path), exist_ok=True)
     print(f"  downloading {url}", flush=True)
     tmp = f"{path}.{os.getpid()}.part"  # builds at once may fetch the same file (T-1065)
     with netget.request(url, headers=UA, timeout=300, stream=True) as r:

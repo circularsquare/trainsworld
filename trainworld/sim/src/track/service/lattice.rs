@@ -1,6 +1,6 @@
 //! Departure patterns (`Lattice`, `Hours`, `Cal`), stretches, and departure generation.
 
-use super::Service;
+use super::{Service, Trip};
 use crate::track::daily::DailySchedule;
 use crate::track::moves::{self, Move, Moves};
 use crate::track::net::{DayFleet, Network};
@@ -28,8 +28,8 @@ pub struct Lattice {
     pub rest_off: [f64; SLOTS],
     pub rest_phase: [f64; SLOTS],
     pub rest_on: bool,
-    /// The line's own calendar around now (holidays, its country's weekend): the kind of those days.
-    /// `Cal::NONE` without `rest_on`, so the pattern is the same whatever day it is.
+    /// The line's own calendar around now (holidays, its country's weekend): the kind of those days. The pattern reads it
+    /// under `rest_on` alone, moves on every line (`row_at`).
     pub cal: Cal,
     /// T-3542: the slot serving each period (`Network::period_slot`): the periods of one slot
     /// join into one stretch of departures.
@@ -46,6 +46,14 @@ impl Lattice {
     /// which moves on day by day without changing a weekday's departures.
     pub fn timing_key(&self, moves: &Moves) -> TimingKey {
         TimingKey { lat: Lattice { cal: Cal::NONE, ..self.clone() }, moves: moves.clone() }
+    }
+
+    /// Whether any train leaves on any day, in the line's own hours included.
+    pub fn has_trains(&self) -> bool {
+        let own = self.hours.own_on.iter().zip(&self.hours.own).take(self.hours.n as usize);
+        self.tph.iter().any(|&t| t > 0.0)
+            || self.rest_on && self.rest_tph.iter().any(|&t| t > 0.0)
+            || own.filter(|(on, _)| **on).any(|(_, rows)| rows[WEEKDAYS].0 > 0.0 || self.rest_on && rows[WEEKEND].0 > 0.0)
     }
 }
 
@@ -140,6 +148,10 @@ impl Lattice {
     /// (`cal`, the week where it has none); what a move's kind is checked against. Not gated by `rest_on`.
     pub fn row_at(&self, g: f64) -> usize {
         self.cal.row(((g + self.shift) / DAY_S).floor() as i64)
+    }
+    /// The seconds `moves` give `t`'s departure on this pattern; `row`: the kind of day, the departure's own when None.
+    pub(crate) fn secs_now(&self, moves: &[Move], t: &Trip, row: Option<usize>) -> f64 {
+        moves::secs(moves, t.run as usize, t.dep, t.hw, self.shift + self.lead, row.unwrap_or_else(|| self.row_at(t.dep)))
     }
     /// A slot's trains an hour, offset and phase (`levels_on`).
     pub fn slot(&self, s: usize) -> (f32, f64, f64) {
@@ -498,17 +510,17 @@ impl Service {
     /// (1e-3 trains: what a settle leaves of a round trip that is whole headways); 0 for a fleet set by count and a loop.
     pub fn spare(&self, net: &Network, l: usize, lev: usize) -> f64 {
         let t = net.line_tph.get(l).map_or(0.0, |x| x[lev] as f64);
-        self.spare_with(net, l, lev, t, net.auto_at(l, lev))
+        self.spare_with(l, lev, t, net.auto_at(l, lev))
     }
     /// `spare` at `t` trains an hour for a place keeping headway `auto` (T-3542: a row's own rate in
     /// a slot its hours share with another).
-    pub fn spare_with(&self, net: &Network, l: usize, lev: usize, t: f64, auto: Option<u32>) -> f64 {
+    pub fn spare_with(&self, l: usize, lev: usize, t: f64, auto: Option<u32>) -> f64 {
         let Some(ls) = self.lines.get(l) else { return 0.0 };
         if t <= 0.0 || ls.is_loop() || !auto.is_some_and(|a| a > 0) {
             return 0.0;
         }
         let h = 3600.0 / t;
-        let trip = ls.trip_len(net, l as u32, 0, lev) + ls.trip_len(net, l as u32, 1, lev);
+        let trip = ls.trip_len(0, lev) + ls.trip_len(1, lev);
         ((trip / h - 1e-3).ceil() * h - trip).clamp(0.0, h)
     }
 
@@ -554,33 +566,42 @@ impl Service {
     /// turn, less what the turn may be cut by (`LineSvc::exact_early_s`).
     pub(crate) fn exact_turn<'a>(&'a self, net: &'a Network, l: usize) -> impl Fn(usize, u32) -> f64 + 'a {
         let ls = &self.lines[l];
-        let (lead, ps, early) = (ls.exact_lead(), net.period_slot(), ls.exact_early_s(net, l as u32));
+        let (lead, ps, early) = (ls.exact_lead(), net.period_slot(), ls.exact_early_s());
         move |r, sec| ls.trip_len_var(net, l as u32, r, DailySchedule::slot_of(sec, lead, &ps), 0) - early[r]
     }
     /// The trains an exact daily line `l` runs on kind of day `row` (`DailySchedule::fleet_needed`); 0 for a line not ok or
     /// not daily.
     pub fn daily_fleet(&self, net: &Network, l: usize, row: usize) -> u32 {
-        let (Some(daily), Some(ls)) = (net.daily_of(l), self.lines.get(l).filter(|ls| ls.ok)) else { return 0 };
+        net.daily_of(l).map_or(0, |daily| self.daily_fleet_for(net, l, daily, row))
+    }
+    fn daily_fleet_for(&self, net: &Network, l: usize, daily: &DailySchedule, row: usize) -> u32 {
+        let Some(ls) = self.lines.get(l).filter(|ls| ls.ok) else { return 0 };
         daily.fleet_needed(row, self.exact_turn(net, l), ls.one_way, ls.is_loop())
     }
     /// T-6278: `daily_fleet` on whichever kind of day needs more (the trains bought and the timetable's figure).
     pub fn daily_fleet_most(&self, net: &Network, l: usize) -> u32 {
-        let wk = self.daily_fleet(net, l, WEEKDAYS);
-        if net.daily_of(l).is_some_and(|d| d.has_weekend()) { wk.max(self.daily_fleet(net, l, WEEKEND)) } else { wk }
+        net.daily_of(l).map_or(0, |daily| self.daily_fleet_most_for(net, l, daily))
+    }
+    pub(crate) fn daily_fleet_most_for(&self, net: &Network, l: usize, daily: &DailySchedule) -> u32 {
+        let wk = self.daily_fleet_for(net, l, daily, WEEKDAYS);
+        if daily.has_weekend() { wk.max(self.daily_fleet_for(net, l, daily, WEEKEND)) } else { wk }
     }
 
-    /// T-4227: line `l`'s weekend fleet: its weekend trains at each place (`Network::weekend_places_by`;
-    /// a headway line at a percent the trains its weekend headway takes over the round trip, not cut
-    /// to what the track lets run, which cuts the slot's rate instead), its weekend headways, and its
-    /// settled weekend rates.
-    pub fn rest_fleet(&self, net: &Network, l: usize) -> Option<DayFleet> {
+    /// A row needs enough trains for its longest slot, in both directions on a paired loop.
+    pub(crate) fn weekend_trains(&self, net: &Network, l: usize) -> Option<[u32; 5]> {
         let ls = self.lines.get(l);
-        let trains = net.weekend_places_by(l, |slots, h| {
+        net.weekend_places_by(l, |slots, h| {
             let ls = ls?;
+            // A neighbor can bring this line into a settle before its saved end waits are timed.
+            // An inactive line reserves its last fleet until the city is active again.
+            if (net.end_k_old || ls.inactive()) && net.line_weekend[l].counts.is_some() { return None; }
             let each = if ls.paired() { 2 } else { 1 };
-            use crate::track::world::{fleet_for, AUTO_SLACK};
-            Some(slots.iter().map(|&s| fleet_for(ls.round_trip[s], each, h, AUTO_SLACK)).max().unwrap_or(0))
-        })?;
+            use crate::track::world::{fleet_estimate, AUTO_SLACK};
+            slots.iter().filter_map(|&s| fleet_estimate(ls.round_trip[s], each, h, AUTO_SLACK)).max()
+        })
+    }
+    pub fn rest_fleet(&self, net: &Network, l: usize) -> Option<DayFleet> {
+        let trains = self.weekend_trains(net, l)?;
         Some(DayFleet { trains, auto: net.weekend_auto(l), tph: std::array::from_fn(|s| net.line_tph_on(l, WEEKEND, s)) })
     }
 
@@ -591,12 +612,12 @@ impl Service {
             return None;
         }
         let lead = ls.lead(net, l);
+        let cal = self.cal.get(l).copied().unwrap_or(Cal::NONE);
         if let Some(daily) = net.daily_of(l) {
             let off = if ls.one_way { [f64::INFINITY; SLOTS] } else { [0.0; SLOTS] };
             let tph = net.line_tph[l];
             let rest_on = daily.has_weekend();
             let rest_tph = if rest_on && net.rest_solved { std::array::from_fn(|lev| net.line_tph_on(l, WEEKEND, lev)) } else { tph };
-            let cal = if rest_on { self.cal.get(l).copied().unwrap_or(Cal::NONE) } else { Cal::NONE };
             return Some(Lattice {
                 tph,
                 off,
@@ -630,7 +651,7 @@ impl Service {
             if net.line_trains[l].is_none() {
                 return 0.0;
             }
-            let (h, there) = (3600.0 / t, ls.trip_len(net, l as u32, 0, lev));
+            let (h, there) = (3600.0 / t, ls.trip_len(0, lev));
             // T-2607, T-2972: a headway line's trains wait out the time its round trip leaves them,
             // the share the spacing chose at its last stop, the rest at its first
             (there + split[lev] as f64 * spare(lev, t)) % h
@@ -659,7 +680,7 @@ impl Service {
         // T-4227: a slot its hours share between rows shares its weekend rate out by the weekend's
         // trains (`fleet_on`), so a row with none there on weekdays runs its weekend ones
         let fleet_r = net.mix(l).and_then(|_| self.fleet_on(net, l, WEEKEND));
-        let spare_r = |lev: usize, t: f64| self.spare_with(net, l, lev, t, auto_r.map(|a| a[net.place(l, lev)]));
+        let spare_r = |lev: usize, t: f64| self.spare_with(l, lev, t, auto_r.map(|a| a[net.place(l, lev)]));
         // T-3542: pieces of a slot the line's hours share between rows run each row's own rate
         let hours_of = |rest: &[f32; SLOTS]| -> Hours {
             let Some(m) = net.mix(l) else { return Hours::NONE };
@@ -676,13 +697,13 @@ impl Service {
                 let k = pc.k as usize;
                 let (a, ar) = (auto.map(|a| a[k]), auto_r.map(|a| a[k]));
                 let tk = net.place_tph(l, s, k, tph[s], ls.round_trip[s]);
-                h.own[i][WEEKDAYS] = (tk, off_at(sr, tk, &split, &|lev, t| self.spare_with(net, l, lev, t, a)), phase_in(&p, sr, tk));
+                h.own[i][WEEKDAYS] = (tk, off_at(sr, tk, &split, &|lev, t| self.spare_with(l, lev, t, a)), phase_in(&p, sr, tk));
                 let tk = fleet_r.as_ref().map_or(rest[s], |f| net.place_tph_in(l, s, k, rest[s], ls.round_trip[s], f));
-                h.own[i][WEEKEND] = (tk, off_at(sr, tk, &split_r, &|lev, t| self.spare_with(net, l, lev, t, ar)), phase_in(&p_r, sr, tk));
+                h.own[i][WEEKEND] = (tk, off_at(sr, tk, &split_r, &|lev, t| self.spare_with(l, lev, t, ar)), phase_in(&p_r, sr, tk));
             }
             h
         };
-        let week = Lattice { tph, off, lead, shift: ls.shift, phase, rest_tph: tph, rest_off: off, rest_phase: phase, rest_on: false, cal: Cal::NONE, period_slot: net.period_slot(), hours: hours_of(&tph), daily: None };
+        let week = Lattice { tph, off, lead, shift: ls.shift, phase, rest_tph: tph, rest_off: off, rest_phase: phase, rest_on: false, cal, period_slot: net.period_slot(), hours: hours_of(&tph), daily: None };
         // T-3521: no line runs other trains on weekends: every day the weekdays' pattern, at no cost
         if !net.rest_solved && !net.any_offset_rest(l as u32) {
             return Some(self.joined(net, l, week));
@@ -692,12 +713,9 @@ impl Service {
         // rates equal to the weekdays' run the weekdays' pattern, so they keep `rest_on` off and the
         // lattice equal to one read back from a save, whose eras keep no weekend rates
         if rest_tph == tph && rest_off == off && rest_phase == phase {
-            // T-4549: a line with moves carries its calendar (without `rest_on`) so a move runs on its own kind of day only
-            let cal = if self.moves.get(l).is_some_and(|m| !m.is_empty()) { self.cal.get(l).copied().unwrap_or(Cal::NONE) } else { Cal::NONE };
-            return Some(self.joined(net, l, Lattice { cal, ..week }));
+            return Some(self.joined(net, l, week));
         }
-        let cal = self.cal.get(l).copied().unwrap_or(Cal::NONE);
-        Some(self.joined(net, l, Lattice { rest_tph, rest_off, rest_phase, rest_on: true, cal, hours: hours_of(&rest_tph), ..week }))
+        Some(self.joined(net, l, Lattice { rest_tph, rest_off, rest_phase, rest_on: true, hours: hours_of(&rest_tph), ..week }))
     }
 
     /// T-3542: `lat` with the day's periods of one row of line `l` that run alike joined into one

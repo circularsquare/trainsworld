@@ -6,16 +6,26 @@ import type { DemandView, LineDemand } from "./demand";
 import type { WorldView } from "./types";
 import type { Fares } from "./fareCurve";
 
+import table from "./countryIncome.json";
 import "./testBrowser";
 
-const { meanScale } = await import("./fareDefault");
-const { EVERY } = await import("./income");
+const { meanScale, roundedDefault, startNodesAt } = await import("./fareDefault");
+const { EVERY, START, fareScale, defaultScale } = await import("./income");
 const { fedLine } = await import("./demandFeed");
 const { baseTrips, incomeFor, lineBaseScale, lineGeo } = await import("./moneyRules");
 
 function assert(cond: unknown, msg: string): asserts cond {
   if (!cond) throw new Error(msg);
 }
+
+// track-and-service.md "Fares by country": a saved start scale fixes the curve units, not the national defaults.
+for (const key of ["usd", "gdp"] as const) {
+  const below = Object.entries(table[key]).filter(([, value]) => value < 0.02 * table[key].US);
+  assert(!below.length, `${key} below 2% of US income: ${below.map(([country]) => country)}`);
+}
+const saved = { nodes: startNodesAt(1.5), scales: { [START]: 1.5 } };
+assert(roundedDefault(saved, "PK")?.base === 0.35, "saved Pakistani default base");
+assert(fareScale("PK", { ...saved.scales, PK: 2 }) === 2 * defaultScale("PK", saved.scales), "saved Pakistani multiple");
 
 const scales = [1, 19.9];
 const want = meanScale(1, 19.9);
@@ -105,7 +115,10 @@ for (const cut of [0, -25]) {
   const pool = baseTrips(world, { lines: demand, railTripsPerDay: 100 } as DemandView, fares, Symbol());
   for (const id of demand.keys()) assert(Object.is(pool.get(id), 50 + cut / fares.base), "base pool includes the limit even at 1x");
 }
-const { passesLimit } = await import("./fareCurve");
+const { breakEvenLoad, passesLimit } = await import("./fareCurve");
+// $2.50 + 20c a km, 100 km at 1.25x above the base: $27.50 a trip, so $55 a vehicle-km needs 100 places 200% full
+assert(Math.abs(breakEvenLoad([[0, 2.5], [20, 6.5]], 1.25, 100, 55, 100)! - 2) < 1e-9, "a kind's multiple leaves the base alone");
+assert(breakEvenLoad([[0, 0]], 1, 10, 55, 100) === null, "a free fare never breaks even");
 assert(!passesLimit([[0, 101]], 1, 5), "high speed leaves the base alone");
 assert(passesLimit([[0, 101], [10, 115]], 1, 5), "the last stretch can cross the limit");
 
@@ -154,7 +167,7 @@ const upkeep = { economy: 1, upkeepStation: 100, upkeepStationUnder: 300, upkeep
 const [one, ...others] = stations.map((s) => stationZone(s as never)!);
 assert(new Set([one, ...others]).size === 3, "each station is in a city of its own");
 setInactive([one]);
-assert(near(upkeepSharesFor(built, upkeep).reduce((n, [z, v]) => n + (z === one ? NaN : v), 0), 1), "the active cities share all that is charged");
+assert(near(upkeepSharesFor(built, upkeep).shares.reduce((n, [z, v]) => n + (z === one ? NaN : v), 0), 1), "the active cities share all that is charged");
 // a city with only a bus line in it, built or blueprint, still has something in it, so an inactive one stays on the list
 const { placesUsed } = await import("./regionRules");
 const { lngLatToPack } = await import("./coords");
@@ -191,4 +204,102 @@ for (const [id, want] of [["past", one], ["short", ""]]) {
   const { stops, all } = lineCities(tracked, { id, stops: [] as string[] } as Parameters<typeof lineCities>[1]);
   assert(stops.size === 0 && [...all].join() === want, `the ${id} line's cities by its track: ${[...all]}`);
 }
+// T-7983: upkeep follows the country's prices, France paying the world price
+const { upkeepScale } = await import("./income");
+const { boughtUpkeep } = await import("./regionRules");
+// docs/track-and-service.md "Track upkeep by trains": a km of each kind of track on the ground, on a viaduct, in cut and cover
+// and bored, US$k a day, as the track model's t7997_track_upkeep_by_kind_and_level has it, and what 100 trains a day over 10 km
+// of it add for their line
+const { edgeUpkeepAt, nodeUpkeepOf, upkeepFactorOver } = await import("./regionRules");
+const { TRACK_SPECS } = await import("./trackSpecs");
+const { wearShare } = await import("./runningCost");
+const rates = { economy: 100, upkeepTrackKm: 350, upkeepViaductKm: 500, upkeepCutKm: 1000, upkeepBoredKm: 1300, upkeepSingle: 0.6 };
+const uncut = [35, 50, 100, 130], cut = [15, 30, 80, 110];
+const stationRates = { ...rates, upkeepStation: 100, upkeepStationUnder: 400, upkeepStop: 20, upkeepBusStation: 10, upkeepPort: 20, upkeepOnePlatform: 0.6 };
+for (const level of [1, 3, 5]) {
+  const kind = TRACK_SPECS.cable.id;
+  assert(edgeUpkeepAt({ built: true, tracks: 2, kind, lengthM: 1000, levelMin: level, levelMax: level }, rates) === 10000, `cable at +${level}`);
+  assert(nodeUpkeepOf(stationRates, { level, kind }) === 2000, `cable station at +${level}`);
+}
+assert(nodeUpkeepOf(stationRates, { level: 1 }) === 10000, "train station");
+assert(nodeUpkeepOf(stationRates, { level: 0, tram: true }) === 2000, "tram stop");
+assert(nodeUpkeepOf(stationRates, { level: 0, port: true }) === 2000, "port");
+const kindRates = { regular: cut, highSpeed: [32.5, 55, 130, 175], streetTram: [11, 20, 50, 68], tram: [25, 40, 90, 120], busway: uncut, monorail: cut, rubberTyred: cut, cable: [7, 10, 20, 26], maglev: [85, 130, 280, 370] };
+for (const [name, want] of Object.entries(kindRates)) [0, 1, -1, -2].forEach((level, k) => {
+  for (const [tracks, share] of [[2, 1], [1, 0.6]]) {
+    const got = edgeUpkeepAt({ built: true, tracks, kind: TRACK_SPECS[name as keyof typeof TRACK_SPECS].id, lengthM: 1000, levelMin: level, levelMax: level }, rates) / 1000;
+    assert(Math.abs(got - want[k] * share) < 1e-9, `${name} at ${level} on ${tracks} tracks costs ${got}, want ${want[k] * share}`);
+  }
+});
+{
+  const [lng, lat] = CITIES.find((c) => c.country === "IN")!.center, india = stationZone({ ...stations[0], lng, lat } as never)!;
+  // docs/track-and-service.md "Blueprint, trains and running costs"
+  const { lineRunFactorOf, runFactorOf } = await import("./income");
+  const shares: [string, number][] = [[india, 1]], country = () => "IN";
+  assert(Math.abs(lineRunFactorOf("maglev", shares, country) - 0.585) < 1e-9,"half of maglev's running cost uses local prices");
+  assert(lineRunFactorOf("train", shares, country) === runFactorOf(shares, country), "ordinary trains use local prices");
+  // trains of 8 cars at $4 a km and $2.50 a car-km, day money, by the hour
+  const km = 100 * 10, anHour = km * (4 + 2.5 * 8) * 100 / 24;
+  for (const [type, perKm] of [["train", 50], ["tram", 25], [undefined, 0]] as const) {
+    const got = weekdayCost(Array(5).fill(anHour), upkeepFactorOver([[india, 1]])) * wearShare(type, 8);
+    const want = km * perKm * upkeepScale("IN");
+    assert(Math.abs(got - want) < 1e-6, `the trains of a ${type} line pay the track ${got}, want ${want}`);
+    const limited = weekdayCost(Array(5).fill(anHour * 0.9), upkeepFactorOver([[india, 1]])) * wearShare(type, 8, 0.1);
+    assert(Math.abs(limited - want) < 1e-6, "a line speed limit leaves wear per train-km unchanged");
+  }
+}
+setInactive([]);
+const pair = ["FR", "IN"].map((country) => {
+  const c = CITIES.find((x) => x.country === country)!;
+  return { id: country, lng: c.center[0], lat: c.center[1], level: 0, built: true };
+});
+const two = { ...built, save: { stations: pair, lines: [] } } as unknown as WorldView;
+const { shares: [[, fr], [, india]], factor } = upkeepSharesFor(two, upkeep);
+assert([fr, india, factor].every((v, i) => Math.abs(v - [0.8132, 0.1868, 0.6149][i]) < 1e-4), `upkeep in France, in India and over world prices ${[fr, india, factor]}`);
+// an upgrade at both, $10M in France and $30M in India: each at its own rate, the city there inactive or not
+for (const off of [[], [stationZone(pair[1] as never)!]]) {
+  setInactive(off);
+  const got = boughtUpkeep(pair as never, (s) => (s.id === "FR" ? 10 : 30), { upkeepUpgradeShare: 0.002 });
+  assert(Math.abs(got - (20000 + 60000 * 17 / 74)) < 1e-6, `upgrades in two countries, ${off.length} inactive: ${got}`);
+}
+setInactive([]);
+assert(upkeepScale("XX") === 1 && upkeepScale(null) === 1, "no income figure, no scale");
+// docs/track-and-service.md "Station upkeep by riders": each rider boarding or disembarking costs by the
+// kind of station at its country's prices, a bus's riders only at a bus station, nothing in an inactive city
+const { PERIOD_HOURS } = await import("./periods");
+const { CITIES: all } = await import("./cities");
+const inIndia = all.filter((c) => c.country === "IN"), idle = inIndia[1];
+const kinds = [["train", {}], ["under", { level: -1 }], ["tram", { tram: true }], ["port", { port: true }], ["brt", { brt: true }], ["idle", {}]] as const;
+const stops = kinds.map(([id, kind]) => {
+  const [lng, lat] = (id === "idle" ? idle : inIndia[0]).center;
+  return { id, lng, lat, level: 0, built: true, ...kind };
+});
+const ids = stops.map((s) => s.id), n = ids.length;
+// in the first period 100 riders board at every stop each way, and 50 get off
+const each = (v: number) => [new Float32Array(2 * n).fill(v)];
+const both: LineDemand = { ridersPerDay: 1200, fullestPct: 10, boardings: ids.map(() => 200), loads: [new Float32Array(2 * n - 2).fill(1)], board: each(100), alight: each(50) };
+const along = ids.map((_, k) => k * 1000);
+const mixedLine = (id: string, bus?: object) => ({
+  save: { lines: [{ id, stops: ids }], stations: stops },
+  lineStats: { [id]: { status: "running", stopS: [along, along], bus } },
+} as unknown as WorldView);
+setInactive([stationZone(stops[5] as never)!]);
+const m = { ...terms, upkeepRider: 0.1, upkeepRiderStop: 0.05, upkeepRiderBus: 0.02, economy: 100 };
+const useOf = (id: string, dm: LineDemand, bus?: object) => {
+  const got = incomeFor(mixedLine(id, bus), m, { lines: new Map([[id, dm]]), railTripsPerDay: 1200 } as unknown as DemandView, undefined, Symbol() as never);
+  const line = got.lines.get(id)!.use;
+  assert(line.every((v, p) => near(v, got.use[p])), "the network's is its lines'");
+  return line.reduce((s, v, p) => s + v * PERIOD_HOURS[p], 0) * 1e6;
+};
+const scale = 100 * upkeepScale("IN");
+const close = (got: number, want: number, what: string) => assert(Math.abs(got - want) < 1e-6, `${what} ${got}, want ${want}`);
+assert(upkeepScale("IN") < 1, "India's prices are under the world's");
+close(useOf("rail", both), 300 * (0.1 + 0.1 + 0.05 + 0.1 + 0.1) * scale, "a train's riders");
+close(useOf("bus", both, { stops: [] }), 300 * 0.02 * scale, "a bus's riders");
+close(useOf("cached", { ...both, alight: undefined }), 400 * (0.1 + 0.1 + 0.05 + 0.1 + 0.1) * scale, "as many get off as on where a result has no alightings");
+const { useByStop } = await import("./moneyRules");
+const cableWorld = mixedLine("cable");
+const cableStops = cableWorld.save.stations.map(s => ({ ...s, kind: TRACK_SPECS.cable.id, level: 3, tram: undefined, brt: undefined, port: undefined }));
+const use = useByStop(cableWorld, cableWorld.save.lines[0], both, m, new Map(cableStops.map(s => [s.id, s])));
+close(use[0].per[0] * m.economy, 300 * 10 * upkeepScale("IN"), "a cable station's riders");
 console.log("moneyRules.test: ok");

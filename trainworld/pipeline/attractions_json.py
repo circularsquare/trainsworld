@@ -1,4 +1,4 @@
-"""Attractions for the game's attractions purpose (T-263 stage 2, notes/T-263.md, docs/demand-sources.md).
+"""Attractions for the game's attractions purpose (T-263 stage 2, notes/T-263.md, docs/demand-rules.md M31).
 
 Writes app/src/game/attractions.json from Wikidata through QLever (qlever.dev; query.wikidata.org
 rate-limits and times out on queries this size). An attraction is an item that is an instance of
@@ -12,18 +12,21 @@ reserve that Wikidata also gives a class under "tourist attraction" (West Lake, 
 spite of its nature class. Kept at
 `MIN_VISITORS` or more. Where one attraction lies inside another
 (P276 location or P361 part of: the Louvre Museum in the Louvre Palace) or two sit within `SAME_M`
-of each other, only the larger is kept: they draw the same visitors. A place demolished, or closed and not a
-ruin, is left out (T-6986, `gone_ids`).
+of each other, only the larger is kept: they draw the same visitors. A place that Wikidata or OSM says is gone,
+shut, never built or a government office is left out (`gone_ids`), and so is a bank or an uncounted wreck out
+at sea (`out_at_sea`). A place whose Wikidata point is out in the water is moved to where its visitors go (`SPOTS`).
+Famous mountains, lakes, parks and the like come from a rule of their own (`famous_nature`), on top of the rest.
 Output: {"rows": [[qid, name, lon, lat, visitors a year, source, icon], ...]}, source 0 a visitor
 figure, 1 the estimate, 2 an OSM place; icon one of `ICONS`; rows with a figure first, each part by visitors,
 largest first. Wikidata rows without an English article append a fallback Wikipedia language or null
 for no article. Names are the English label, else the multilingual one, else the label most languages share.
 
 Run from the maps root (`--fetch` asks QLever again; otherwise its last answers, kept in
-data/built/attractions/wikidata.json and gone.json, are reused unless the query changed; page views and the World Bank's
+data/built/attractions/wikidata.json, gone.json and nature.json, are reused unless the query changed; page views and the World Bank's
 tables are kept in data/built/attractions/views/, and only what is missing there is asked for):
-    venv/Scripts/python.exe trainworld/pipeline/attractions_json.py [--fetch] [--report] [--out <path>]
-`--out` writes the rows there instead of app/src/game/attractions.json.
+    venv/Scripts/python.exe trainworld/pipeline/attractions_json.py [--fetch] [--report] [--no-osm] [--out <path>]
+`--out` writes the rows there instead of app/src/game/attractions.json. `--no-osm` reads no OSM places file: no OSM
+rows, and government offices stay in, since only OSM's tag tells them.
 """
 
 import json
@@ -38,6 +41,8 @@ import urllib.request
 sys.path.insert(0, str(pathlib.Path(__file__).resolve().parent))
 import attractions_osm as aosm  # noqa: E402
 import built_dirs  # noqa: E402
+import hotel_rooms  # noqa: E402
+from netget import UA  # noqa: E402
 
 ROOT = pathlib.Path(__file__).resolve().parents[1]
 OUT = ROOT / "app" / "src" / "game" / "attractions.json"
@@ -45,7 +50,6 @@ OUT = ROOT / "app" / "src" / "game" / "attractions.json"
 # neither shared nor writable by a worker.
 CACHE = ROOT / built_dirs.ATTRACTIONS / "wikidata.json"
 EP = "https://qlever.dev/api/wikidata"
-UA = "trainworld-attractions/1.0 (game data script)"
 
 MIN_SITELINKS = 5
 MIN_VISITORS = 100_000
@@ -56,6 +60,20 @@ POP_CACHE = ROOT / built_dirs.ATTRACTIONS / "pop25.json"
 # Figures for 2020 and 2021 are the pandemic's: an older figure is taken over them.
 PANDEMIC = {2020, 2021}
 
+# A place that is nothing else counts only within aosm.REACH_M of a pack's homes or jobs: most are banks out at sea (Dogger Bank), which would
+# take a share of their country's tourists and draw nobody.
+SHOALS = {"Q28337": "shoal", "Q217101": "spit", "Q498274": "tombolo"}
+# With its subclasses (fetch_gone). Only divers go to a wreck this far from every home and job.
+SHIPWRECK = "Q852190"
+# Wrecks that stay: aground and seen from the shore.
+ASHORE = {
+    "Q3841717": "MV Panagiotis, on Navagio beach",
+    "Q117086872": "Demetrios II, at Paphos",
+    "Q5277621": "the Dimitrios, at Gytheio",
+    "Q2877353": "SS Oakburn and Bos 400, near Cape Town",
+}
+# Further than this from every home and job is out in the water.
+OFFSHORE_M = 600.0
 # With their subclasses.
 KINDS = {
     "Q33506": "museum", "Q43501": "zoo", "Q2281788": "aquarium", "Q194195": "amusement park",
@@ -69,6 +87,12 @@ KINDS = {
     # Pamukkale, the Sydney Opera House, the London Eye); a show cave is a subclass of cave
     "Q34038": "waterfall", "Q35509": "cave", "Q177380": "hot spring", "Q153562": "opera house",
     "Q202570": "Ferris wheel",
+    # a wat is not under Buddhist temple in Wikidata
+    "Q427287": "wat",
+    # Landforms people travel to stand in front of. Not cape, cliff, valley, bay, peninsula or forest: those are
+    # mostly articles about geography.
+    "Q25391": "dune", "Q150784": "canyon", "Q83471": "geyser", "Q954501": "natural arch",
+    "Q631305": "rock formation", **SHOALS,
 }
 # T-2666: a casino counts even when it is also a hotel (the Las Vegas resorts, Marina Bay Sands),
 # unless Wikidata has it demolished or closed (the Stardust, the Riviera).
@@ -103,8 +127,7 @@ NOT_UNLESS_FIGURE = {"Q1021645"}
 NOT_UNLESS_RUIN = {"Q483110", "Q641226", "Q1076486"}
 RUIN = "Q839954"
 NOT_UNLESS_CASINO = {"Q27686"}
-# and a park or protected land that is also one of the kinds (Park Güell's museum, Jurong Bird Park, Carlsbad
-# Caverns): people go there for the museum, zoo or cave (T-6922)
+# and a park or protected land that is also one of the kinds (Park Güell's museum, Carlsbad Caverns): people go there for the museum, zoo or cave (T-6922)
 NOT_UNLESS_KIND = {"Q22698", "Q22746", "Q46169", "Q473972"}
 # Found by reading the largest: figures that count passers-by, and places whose visitors another
 # row counts already (the resort beside its parks, a statue inside its monument). Left out.
@@ -117,10 +140,27 @@ LEFT_OUT = {
     "Q11482253": "Statue of Peace, Seoul: a statue on a pavement, passers-by",
     "Q151952": "Venus de Milo: in the Louvre, which counts its visitors (its location is a Louvre department, not listed)",
     "Q2943": "Sistine Chapel: in the Vatican Museums, which count its visitors (it is part of the Apostolic Palace, not listed)",
-    # gone, and Wikidata has no end date for them (T-6986)
+    # gone, and Wikidata has no sign of it (T-6986)
     "Q586568": "Church of the Holy Apostles, Istanbul: pulled down in 1461, the Fatih Mosque stands there",
     "Q2008622": "Oatlands Palace: demolished in the 1650s",
     "Q812569": "Baynard's Castle: burnt in 1666; its remains are underground",
+    "Q7662965": "Syonan Jinja, Singapore: destroyed in 1945",
+    "Q940892": "Guaira Falls: under the Itaipu reservoir",
+    "Q28059934": "Shiv Smarak: not built, the state halted the work in January 2019 and no opening date is set",
+    # famous nature (T-8634)
+    "Q216894": "Mount Arafat: its pilgrims are in the mosques' counts",
+    "Q970717": "Kathmandu Valley: a region people live in",
+    "Q2361576": "Kashmir Valley: a region people live in",
+    "Q1137542": "Fuji-Hakone-Izu National Park: Mount Fuji is a row of its own, and this one's point is about 80 km from it, in Izu",
+}
+# Wikidata's point is out in the water: where visitors go instead, (lon, lat, the sight).
+SPOTS = {
+    "Q4921017": (120.68029, 31.31143, "Jinji Lake, Suzhou: its scenic area's park on the west shore"),
+    "Q2470528": (119.0333, 29.6020, "Qiandao Lake: the lake town"),
+    "Q3595346": (79.84188, 10.81825, "Nagore Dargah: the shrine itself"),
+    "Q12603151": (128.87855, 35.23527, "Suro Tomb: in Gimhae"),
+    "Q839287": (117.27015, 34.68471, "Nansi Lake: the Weishan Lake visitor centre at the boat pier"),
+    "Q835789": (124.42243, 45.20767, "Chagan Lake: the fishing museum in its tourist area"),
 }
 # A figure above this is a whole institution's (the Smithsonian's 30M) or a slip (281M for the
 # Royal Ontario Museum): the place is sized by the budget instead, which stops here too. The largest
@@ -141,13 +181,28 @@ TOURIST = "Q570116"
 SCENIC = {"Q23397": "lake", "Q8502": "mountain", "Q23442": "island", "Q4022": "river", "Q40080": "beach",
           "Q473972": "protected area", "Q46169": "national park", "Q131681": "reservoir", "Q54050": "hill"}
 
+# Famous nature (T-8634, `famous_nature`), with its subclasses, from NATURE_EDITIONS Wikipedia editions.
+NATURE_EDITIONS = 20
+MOUNTAIN, NATIONAL_PARK, BAY, ISLAND = "Q8502", "Q46169", "Q39594", "Q23442"
+NATURE = {MOUNTAIN: "mountain", NATIONAL_PARK: "national park", "Q23397": "lake", BAY: "bay", "Q150784": "canyon", "Q39816": "valley",
+          "Q1139493": "inselberg", "Q1138494": "monolith", "Q40080": "beach", "Q45776": "fjord", "Q35666": "glacier",
+          "Q631305": "rock formation"}
+# Hotels all over them already stand for these. A mountain in one of them still counts, but not an island that is a mountain.
+REGIONS = {ISLAND: "island", "Q33837": "archipelago", "Q46831": "mountain range", "Q8514": "desert", "Q4421": "forest"}
+BUILT = {"Q486972": "human settlement", "Q44782": "port", "Q811979": "architectural structure"}
+# Nobody stands at a park's own point, which is out in the wild: its visitors go to another sight or its hotels.
+PARKS = {NATIONAL_PARK: "national park", "Q473972": "protected area"}
+# Sights of KINDS that can take a famous sight's visitors, when as famous themselves (Yosemite Falls).
+ALSO_SIGHTS = {"Q34038", "Q35509", "Q177380"}
+WORLD_HERITAGE = "Q9259"
+
 # The map's icon of a place (T-7064), the last column of its row: the first group here that one of its kinds,
 # direct classes or OSM tag (tourism=*, historic=*) falls in, "other" where none does.
 ICONS = {
     "mosque": {"Q32815"},
     "church": {"Q16970", "Q2977", "Q163687"},
     "synagogue": {"Q34627"},
-    "temple": {"Q44539", "Q5393308", "Q845945", "Q842402"},
+    "temple": {"Q44539", "Q5393308", "Q845945", "Q842402", "Q427287"},
     "casino": {"Q133215"},
     "amusement": {"Q194195", "Q2416723", "Q740326", "Q43501", "Q2281788", "theme_park", "zoo", "aquarium"},
     "theatre": {"Q153562"},
@@ -156,7 +211,7 @@ ICONS = {
     "ruins": {"Q839954", "archaeological_site"},
     "museum": {"Q33506", "Q148319", "museum"},
     "monument": {"Q4989906", "Q179700"},
-    "nature": {"Q34038", "Q35509", "Q177380", "Q167346", *SCENIC},
+    "nature": {"Q34038", "Q35509", "Q177380", "Q167346", "Q25391", "Q150784", "Q83471", "Q954501", *SHOALS, *SCENIC, *NATURE},
     "other": set(),
 }
 
@@ -177,7 +232,7 @@ PREFIX rdfs: <http://www.w3.org/2000/01/rdf-schema#>
 
 def run(query):
     body = urllib.parse.urlencode({"query": PREFIX + query}).encode()
-    req = urllib.request.Request(EP, data=body, headers={"User-Agent": UA, "Accept": "application/sparql-results+json", "Content-Type": "application/x-www-form-urlencoded"})
+    req = urllib.request.Request(EP, data=body, headers={**UA, "Accept": "application/sparql-results+json", "Content-Type": "application/x-www-form-urlencoded"})
     for attempt in range(6):
         try:
             with urllib.request.urlopen(req, timeout=900) as r:
@@ -210,6 +265,18 @@ PATTERN = f"""{{ VALUES ?k {{ {" ".join("wd:" + k for k in KINDS)} }} ?s wdt:P31
   FILTER(?sl >= {MIN_SITELINKS} || EXISTS {{ ?s wdt:P1174 ?any }})"""
 
 
+def figures_query(pattern):
+    return f"SELECT DISTINCT ?s ?v ?t ?r WHERE {{ {pattern} ?s p:P1174 ?st . ?st ps:P1174 ?v ; wikibase:rank ?r . OPTIONAL {{ ?st pq:P585 ?t }} }}"
+
+
+def countries_query(pattern):
+    return f"SELECT DISTINCT ?s ?cc WHERE {{ {pattern} ?s wdt:P17 ?c . ?c wdt:P297 ?cc }}"
+
+
+def labels_query(ids):
+    return f"SELECT ?s ?l WHERE {{ VALUES ?s {{ {' '.join('wd:' + s for s in ids)} }} ?s rdfs:label ?l FILTER(LANG(?l) IN ({LANGS})) }}"
+
+
 def fetch(raw):
     """Asks for each part `raw` lacks, keeping the answers after each. Answers kept for another PATTERN
     are not reused."""
@@ -219,9 +286,9 @@ def fetch(raw):
     for name, query in [
         ("items", f"SELECT DISTINCT ?s ?k ?g ?sl WHERE {{ {PATTERN} }}"),
         ("classes", f"SELECT DISTINCT ?s ?c WHERE {{ {PATTERN} ?s wdt:P31 ?c }}"),
-        ("figures", f"SELECT DISTINCT ?s ?v ?t ?r WHERE {{ {PATTERN} ?s p:P1174 ?st . ?st ps:P1174 ?v ; wikibase:rank ?r . OPTIONAL {{ ?st pq:P585 ?t }} }}"),
+        ("figures", figures_query(PATTERN)),
         ("links", f"SELECT DISTINCT ?s ?o WHERE {{ {PATTERN} {{ ?s wdt:P276 ?o }} UNION {{ ?s wdt:P361 ?o }} }}"),
-        ("countries", f"SELECT DISTINCT ?s ?cc WHERE {{ {PATTERN} ?s wdt:P17 ?c . ?c wdt:P297 ?cc }}"),
+        ("countries", countries_query(PATTERN)),
     ]:
         if name in raw:
             continue
@@ -235,8 +302,7 @@ def fetch(raw):
     raw.setdefault("labelled", 0)
     for at in range(raw["labelled"], len(ids), LABEL_BATCH):
         print(f"labels {at}...", end=" ", flush=True)
-        values = " ".join("wd:" + s for s in ids[at : at + LABEL_BATCH])
-        rows = run(f"SELECT ?s ?l WHERE {{ VALUES ?s {{ {values} }} ?s rdfs:label ?l FILTER(LANG(?l) IN ({LANGS})) }}")
+        rows = run(labels_query(ids[at : at + LABEL_BATCH]))
         print(len(rows), flush=True)
         raw["labels"] += rows
         raw["labelled"] = at + LABEL_BATCH
@@ -258,51 +324,102 @@ def fetch(raw):
     return raw
 
 
-# T-6986: places no longer there. Wikidata's dissolved date (P576) and state of use (P5817), kept apart from
-# CACHE so they can be asked for without asking the rest again.
+# What says a place can't be visited (gone_ids): Wikidata's dissolved (P576) and official closing (P3999) dates and
+# state of use (P5817), kept apart from CACHE so they can be asked for without asking the rest again.
 GONE_CACHE = ROOT / built_dirs.ATTRACTIONS / "gone.json"
 RUINS = "Q109607"
-# "demolished or destroyed"; "permanently closed" is not one: Alcatraz and the Berlin Wall have it
-GONE_STATES = {"Q56556915"}
+GONE_STATES = {"Q56556915": "demolished or destroyed"}
+# These take out only a BUSINESS, which nobody visits once it is shut: ruined castles, Alcatraz and the Berlin Wall
+# have them too.
+CLOSED_STATES = {"Q104664889": "permanently closed", "Q63065035": "abandoned", "Q55570340": "closed to the public",
+                 "Q56651571": "out of service"}
+BUSINESS = {"Q33506", "Q43501", "Q2281788", "Q194195", "Q2416723", "Q740326", "Q148319", "Q133215", "Q153562", "Q202570",
+            "Q1440300"}
+# Not "under construction": Legoland Shanghai has it and is open.
+PROPOSED_STATES = {"Q811683": "proposed building or structure"}
+DESTROYED = "Q19860854"  # the class "destroyed building or structure"
 # Found by reading the largest left out as gone: a closed prison or camp that is now a museum or memorial, and
-# places that stand, with an end date and none of gone_ids' signs.
+# places that stand, with a closing sign and nothing gone_ids would spare them for.
 STILL_STANDING = {
     "Q1142661": "Alcatraz", "Q850268": "Tuol Sleng", "Q1359941": "Hoa Lo Prison", "Q152802": "Buchenwald",
     "Q190497": "Ulucanlar Prison Museum", "Q968028": "Tomb of the Virgin Mary", "Q425622": "St. Nicholas Church, Hamburg",
 }
 
 
-def fetch_gone(fresh):
-    have = {} if fresh or not GONE_CACHE.exists() else json.loads(GONE_CACHE.read_text(encoding="utf-8"))
-    if have.get("pattern") != PATTERN:
-        have = {"pattern": PATTERN}
-    for name, query in [
-        ("dissolved", f"SELECT DISTINCT ?s ?t WHERE {{ {PATTERN} ?s wdt:P576 ?t }}"),
-        ("state", f'SELECT DISTINCT ?s ?u ?l WHERE {{ {PATTERN} ?s wdt:P5817 ?u OPTIONAL {{ ?u rdfs:label ?l FILTER(LANG(?l) = "en") }} }}'),
-        ("standing", f"SELECT DISTINCT ?s WHERE {{ {PATTERN} ?s wdt:P576 ?t . {{ ?s wdt:P31/wdt:P279* wd:{RUINS} }} UNION {{ ?s wdt:P1435 ?h }} }}"),
-    ]:
+def ask_kept(path, pattern, fresh, queries):
+    """The answers to `queries` [(name, query)] kept in `path`, asking for those it lacks; all of them when `fresh` or
+    when it was kept for another pattern."""
+    have = {} if fresh or not path.exists() else json.loads(path.read_text(encoding="utf-8"))
+    if have.get("pattern") != pattern:
+        have = {"pattern": pattern}
+    for name, query in queries:
         if name in have:
             continue
         print(f"{name}...", end=" ", flush=True)
         have[name] = run(query)
         print(len(have[name]), flush=True)
-        GONE_CACHE.write_text(json.dumps(have), encoding="utf-8")
+        path.write_text(json.dumps(have), encoding="utf-8")
     return have
 
 
-def gone_ids(have, by):
-    """The places that are no longer there: demolished or destroyed (P5817), or dissolved (P576) with nothing to say
-    they still stand to visit. P576 is also a closed prison's, a castle's last lord's, a church's earlier building's
-    (Alcatraz, Osaka Castle, Hagia Sophia), so a dissolved place stays if it is a ruin or archaeological site (Pompeii,
-    the Old Summer Palace), has a heritage designation (P1435), or a visitor figure from after its date."""
+def fetch_gone(fresh):
+    return ask_kept(GONE_CACHE, PATTERN, fresh, [
+        ("dissolved", f"SELECT DISTINCT ?s ?t WHERE {{ {PATTERN} ?s wdt:P576|wdt:P3999 ?t }}"),
+        ("state", f'SELECT DISTINCT ?s ?u ?l WHERE {{ {PATTERN} ?s wdt:P5817 ?u OPTIONAL {{ ?u rdfs:label ?l FILTER(LANG(?l) = "en") }} }}'),
+        ("wrecks", f"SELECT ?s WHERE {{ ?s wdt:P279* wd:{SHIPWRECK} }}"),
+        ("standing", f"""SELECT DISTINCT ?s WHERE {{ {PATTERN}
+  {{ ?s wdt:P576|wdt:P3999 ?t }} UNION {{ ?s wdt:P31 wd:{DESTROYED} }} UNION {{ VALUES ?u {{ {" ".join("wd:" + u for u in CLOSED_STATES)} }} ?s wdt:P5817 ?u }}
+  {{ ?s wdt:P31/wdt:P279* wd:{RUINS} }} UNION {{ ?s wdt:P1435 ?h }} }}"""),
+    ])
+
+
+NATURE_CACHE = ROOT / built_dirs.ATTRACTIONS / "nature.json"
+NATURE_PATTERN = f"""VALUES ?n {{ {" ".join("wd:" + k for k in NATURE)} }} ?s wdt:P31/wdt:P279* ?n ; wdt:P625 ?g ; wikibase:sitelinks ?sl .
+  FILTER(?sl >= {NATURE_EDITIONS})"""
+NATURE_CLASSES = " ".join("wd:" + k for k in (*{**NATURE, **REGIONS, **BUILT, **PARKS}, RUIN))
+
+
+def fetch_nature(fresh):
+    pattern = f"{NATURE_PATTERN} {NATURE_CLASSES}"
+    have = ask_kept(NATURE_CACHE, pattern, fresh, [
+        ("items", f"SELECT DISTINCT ?s ?k ?g ?sl WHERE {{ {{ SELECT DISTINCT ?s ?g ?sl WHERE {{ {NATURE_PATTERN} }} }} VALUES ?k {{ {NATURE_CLASSES} }} ?s wdt:P31/wdt:P279* ?k }}"),
+        ("heritage", f"SELECT DISTINCT ?s WHERE {{ {NATURE_PATTERN} ?s wdt:P1435 wd:{WORLD_HERITAGE} }}"),
+        ("figures", figures_query(NATURE_PATTERN)),
+        ("countries", countries_query(NATURE_PATTERN)),
+    ])
+    # by id: QLever fails on the pattern joined with every label
+    return ask_kept(NATURE_CACHE, pattern, False, [("labels", labels_query(sorted({qid(r["s"]) for r in have["items"]})))])
+
+
+def gone_ids(have, by, offices):
+    """{place: the sign that it can't be visited}, for the places with one and nothing to say they are visited all the
+    same. An end date is also a closed prison's, a castle's last lord's, a church's earlier building's (Alcatraz, Osaka
+    Castle, Hagia Sophia), so a place that ended, was destroyed or closed stays if it is a ruin or archaeological site
+    (Pompeii, the Old Summer Palace), has a heritage designation (P1435), or a visitor figure (from after the date,
+    where there is one); a date in a year to come is no sign yet. None of that opens a government office (the Istana is a listed monument): only a museum in it
+    does. `offices`: the Q-ids OSM tags as one."""
     standing = {qid(r["s"]) for r in have["standing"]} | STILL_STANDING.keys()
-    out = {qid(r["s"]) for r in have["state"] if qid(r["u"]) in GONE_STATES}
+    states, ended = {}, {}
+    for r in have["state"]:
+        states.setdefault(qid(r["s"]), set()).add(qid(r["u"]))
     for r in have["dissolved"]:
-        s = qid(r["s"])
-        if s not in by or s in standing or RUIN in by[s]["kinds"]:
-            continue
-        if not any(year_of(f.get("t")) > year_of(r["t"]) for f in by[s]["figs"]):
-            out.add(s)
+        if year_of(r["t"]) <= time.localtime().tm_year:
+            ended.setdefault(qid(r["s"]), []).append(year_of(r["t"]))
+    out = {}
+    for s, it in by.items():
+        state = states.get(s, set())
+        stands = s in standing or RUIN in it["kinds"]
+        counted = figure(it["figs"])[0] is not None
+        signs = {
+            "demolished": state & GONE_STATES.keys(),
+            "end or closing date": not stands and any(all(year_of(f.get("t")) <= y for f in it["figs"]) for y in ended.get(s, ())),
+            "destroyed": not (stands or counted) and DESTROYED in it["classes"],
+            "closed business": not (stands or counted) and state & CLOSED_STATES.keys() and it["kinds"] & BUSINESS,
+            "proposed": state & PROPOSED_STATES.keys(),
+            "government office": s in offices and MUSEUM not in it["kinds"],
+        }
+        if sign := next((k for k, hit in signs.items() if hit), None):
+            out[s] = sign
     return out
 
 
@@ -339,7 +456,6 @@ LABEL_BATCH = 2000
 # Page views (T-1766): each place's article in English and in its country's own languages, kept
 # in data/built/attractions/views/ (hours to fetch: a wipe of data/work must not lose them).
 PV_DIR = ROOT / built_dirs.ATTRACTIONS / "views"
-PV_UA = "trainworld-pipeline/1.0 (game data script)"
 PV_DUMP = "https://dumps.wikimedia.org/other/pageview_complete/monthly/2026/2026-09/pageviews-202609-user.bz2"
 # A country's own Wikipedia editions; English for every place besides.
 LANG_OF = {
@@ -402,7 +518,7 @@ def pageviews(articles):
     got = dict.fromkeys(want.values(), 0)
     dec, at, tail, t0 = bz2.BZ2Decompressor(), 0, b"", time.time()
     while not dec.eof:
-        req = urllib.request.Request(PV_DUMP, headers={"User-Agent": PV_UA, "Range": f"bytes={at}-"})
+        req = urllib.request.Request(PV_DUMP, headers={**UA, "Range": f"bytes={at}-"})
         try:
             with urllib.request.urlopen(req, timeout=120) as r:
                 while chunk := r.read(1 << 20):
@@ -433,7 +549,7 @@ def world_bank(ind, year):
     """A World Bank indicator by ISO2 country for one year, kept in PV_DIR/<ind>-<year>.json."""
     path = PV_DIR / f"{ind}-{year}.json"
     if not path.exists():
-        req = urllib.request.Request(WB_API.format(ind=ind, year=year), headers={"User-Agent": PV_UA})
+        req = urllib.request.Request(WB_API.format(ind=ind, year=year), headers=UA)
         with urllib.request.urlopen(req, timeout=120) as r:
             data = json.load(r)[1]
         PV_DIR.mkdir(parents=True, exist_ok=True)
@@ -598,7 +714,7 @@ def article_column(cc, links, editions):
 
 def views_of(todo):
     """Each place's page views a year: English and its country's own editions summed."""
-    links = sitelinks(sorted(it["id"] for it in todo))
+    links = sitelinks(sorted({it["id"] for it in todo}))
     editions = game_editions()
     for it in todo:
         it["article"] = article_column(it["cc"], links.get(it["id"], {}), editions)
@@ -734,30 +850,124 @@ def osm_budget(places, todo):
         p["est"] = p["v"] = min(OUTINGS * p["pop"] * share / (1 + share / SHARE_HALF), OSM_MAX)
 
 
-def osm_rows(by, todo, final):
-    """The OSM-only rows [id, name, lon, lat, visitors, 2] kept at MIN_VISITORS: ids are negative, 2 x the node's
-    number or 2 x the way's and one more."""
-    ids = set(by)
-    places, dropped = aosm.osm_places(ids, [(it["lon"], it["lat"]) for it in by.values()])
+def osm_rows(places, todo):
+    """The OSM-only places kept at MIN_VISITORS, largest first, and how many there were to choose from."""
     places = osm_dedupe(places)
     osm_budget(places, todo)
     rows = [p for p in places if p["est"] >= MIN_VISITORS]
     rows.sort(key=lambda p: (-p["est"], p["id"]))
-    return rows, dropped, len(places)
+    return rows, len(places)
 
 
-def build(raw, gone_raw):
+# A famous natural sight's visitors are shared among the hotels within HOTEL_KM, a nearer hotel taking more, and each
+# hotel's share goes to the nearest sight of the group that people live or work by, or stays at the hotels where there is
+# none (M31a; how the constants were picked: notes/T-8634-plan.md).
+HOTEL_KM = 25
+# A hotel's weight falls from its rooms to this part of them at HOTEL_KM.
+FAR_HOTEL = 0.02
+# An uncounted sight's visits a year at most, for each hotel room past what the people there explain: page views alone
+# send millions to remote peaks (Cho Oyu, Mount Kailash).
+ROOM_VISITS = 2000.0
+# Hotel rooms a resident, for a country whose hotels were not read (hotel_rooms.rates).
+USUAL_ROOMS = 0.01
+# People and jobs within aosm.AROUND_M of a sight that takes visitors: the Grand Canyon's would land at Phantom Ranch on the
+# canyon floor, and Fuji's on the summit.
+SIGHT_PEOPLE = 100
+
+
+def is_famous(it, heritage):
+    """Whether a place of fetch_nature counts as famous nature, by its classes (`kinds`) and the World Heritage ids."""
+    k = it["kinds"]
+    if NATIONAL_PARK in k:
+        return True
+    if k & BUILT.keys() or ISLAND in k or (BAY in k and it["id"] not in heritage):
+        return False
+    return MOUNTAIN in k or not k & REGIONS.keys()
+
+
+def nature_places(raw, no_more, hotels):
+    """The famous natural sights with a hotel within HOTEL_KM, whose numbers in `hotels` are in "hotels"."""
+    import numpy as np
+
+    heritage = {qid(r["s"]) for r in raw["heritage"]}
+    out = [it for it in places_of(raw).values() if is_famous(it, heritage) and it["id"] not in LEFT_OUT and it["id"] not in no_more]
+    tree = aosm.tree_of(aosm.metres_xyz(hotels[:, 0], hotels[:, 1]))
+    at = aosm.metres_xyz([it["lon"] for it in out], [it["lat"] for it in out])
+    for it, near in zip(out, tree.query_ball_point(at, HOTEL_KM * 1000.0)):
+        it["hotels"] = np.array(near, int)
+        it["fig"], it["year"] = counted(it)
+        it["name"] = name_of(it["labels"])
+    return [it for it in out if len(it["hotels"]) and it["name"]]
+
+
+def famous_nature(nature, listed, todo, hotels, usual, cells):
+    """The rows famous nature adds or grows, and its groups, each the most read sight with every one within HOTEL_KM of it
+    in "members": one visit, so one total. `listed`: the ids the list counts already, where a ruin stays what it is (Qumran, a
+    park too); one it doesn't count is nature like the rest (Lake Bled). `todo`: the other candidates, which keep their own figures. `hotels`: [lon, lat,
+    rooms], those near homes or jobs. `usual`: hotel rooms a resident by country."""
+    import numpy as np
+
+    nature = [it for it in nature if RUIN not in it["kinds"] or it["id"] not in listed]
+    grid, heads, ids = aosm.Grid(HOTEL_KM * 1000.0), [], {it["id"] for it in nature}
+    for it in sorted(nature, key=lambda it: (-it["pv"], it["id"])):
+        near = list(grid.near(it["lon"], it["lat"], HOTEL_KM * 1000.0))
+        if near:
+            max(near, key=lambda h: h["pv"])["members"].append(it)
+        else:
+            it["members"], it["also"] = [it], []
+            heads.append(it)
+            grid.add(it["lon"], it["lat"], it)
+    also = [it for it in todo if it["kinds"] & ALSO_SIGHTS and it["sl"] >= NATURE_EDITIONS and it["id"] not in ids]
+    for it in also:
+        for h in grid.near(it["lon"], it["lat"], HOTEL_KM * 1000.0):
+            h["also"].append(it)
+    sights = nature + also
+    people = dict(zip((it["id"] for it in sights), aosm.people_near(cells, [it["lon"] for it in sights], [it["lat"] for it in sights])))
+    # on copies: nature takes its part of each country's tourists, and the others' figures stay as they were
+    lead = {h["id"] for h in heads}
+    budget([dict(it) for it in todo if it["id"] not in lead] + heads)
+    rows = {}
+
+    def give(h, it, lon, lat, share):
+        row = rows.setdefault(it["id"], {**it, "lon": lon, "lat": lat, "v": 0.0, "src": 1})
+        row["v"] += share * h["total"]
+        row["src"] = min(row["src"], h["src"])
+        h["at"].append((it["id"], it["name"] if lon == it["lon"] and lat == it["lat"] else "its hotels", share))
+
+    for h in heads:
+        figs = [it["fig"] for it in h["members"] if it["fig"] is not None]
+        near = hotels[h["hotels"]]
+        h["rooms"] = float(near[:, 2].sum())
+        h["limit"] = ROOM_VISITS * max(0.0, h["rooms"] - usual.get(h["pool"], USUAL_ROOMS) * h["pop"])
+        h["total"], h["src"], h["at"] = (max(figs), 0, []) if figs else (min(h["est"], h["limit"]), 1, [])
+        at = aosm.metres_xyz(near[:, 0], near[:, 1])
+        weight = near[:, 2] * np.maximum(FAR_HOTEL, 1 - np.linalg.norm(at - aosm.metres_xyz(h["lon"], h["lat"]), axis=1) / (HOTEL_KM * 1000.0))
+        spots = [it for it in h["members"] + h["also"] if people[it["id"]] >= SIGHT_PEOPLE and not it["kinds"] & PARKS.keys()]
+        if spots:
+            to = aosm.metres_xyz([it["lon"] for it in spots], [it["lat"] for it in spots])
+            nearest = np.argmin(np.linalg.norm(at[:, None] - to[None], axis=2), axis=1)
+            for it, w in zip(spots, np.bincount(nearest, weight, minlength=len(spots))):
+                if w > 0:
+                    give(h, it, it["lon"], it["lat"], float(w / weight.sum()))
+        else:
+            town = int(np.argmax([weight[q].sum() for q in aosm.tree_of(at).query_ball_point(at, aosm.AROUND_M)]))
+            give(h, h, float(near[town, 0]), float(near[town, 1]), 1.0)
+    return list(rows.values()), heads
+
+
+def places_of(raw):
+    """{id: place} of an answer's items, with its figures, countries, labels and, where asked for, classes and links."""
     by = {}
     for r in raw["items"]:
         s = qid(r["s"])
         if s not in by:
             if not (at := point(r["g"])):
                 continue
-            lon, lat = at
+            lon, lat = SPOTS.get(s, at)[:2]
             by[s] = {"id": s, "lon": lon, "lat": lat, "sl": int(r["sl"]), "kinds": set(), "classes": set(), "figs": [], "labels": {}, "links": set(), "cc": ""}
         by[s]["kinds"].add(qid(r["k"]))
     for key, field in (("classes", "c"), ("links", "o")):
-        for r in raw[key]:
+        for r in raw.get(key, ()):
             if (s := qid(r["s"])) in by:
                 by[s][key].add(qid(r[field]))
     for r in raw["figures"]:
@@ -769,17 +979,50 @@ def build(raw, gone_raw):
     for r in raw["labels"]:
         if (s := qid(r["s"])) in by:
             by[s]["labels"].setdefault(r.get("l_lang", ""), r["l"])
+    return by
+
+
+def counted(it):
+    """A place's visitors a year by count and the count's year, FIGURES' first, or (None, 0)."""
+    v, year = figure(it["figs"])
+    if v is not None and v > MAX_FIGURE:
+        v, year = None, 0
+    return FIGURES.get(it["id"], (v, year))[:2]
+
+
+def rank(it):
+    """A place with a figure keeps its row against an estimated neighbour of any size."""
+    return it["src"], -it["v"]
+
+
+def out_at_sea(it, v, wrecks, cells):
+    """Whether a place is a bank, or a wreck with no visitor figure `v`, too far from homes and jobs to be visited."""
+    if it["kinds"] <= SHOALS.keys():
+        reach = aosm.REACH_M
+    elif v is None and it["classes"] & wrecks and it["id"] not in ASHORE:
+        reach = OFFSHORE_M
+    else:
+        return False
+    return aosm.nearest(cells, it["lon"], it["lat"])[1] > reach
+
+
+def build(raw, gone_raw, nature_raw):
+    import numpy as np
+
+    by = places_of(raw)
     # The candidate rule, on figure() so that a deprecated figure (the query's `wdt` skips only some) is none.
     by = {s: it for s, it in by.items() if figure(it["figs"])[0] is not None or it["sl"] >= MIN_SITELINKS}
-    kept, dropped = [], {"not": [], "gone": [], "figure": 0, "small": 0, "unnamed": 0}
+    kept, dropped = [], {"not": [], "gone": [], "sea": [], "figure": 0, "small": 0, "unnamed": 0}
     todo = []
     nots, museums = not_classes(raw)
-    no_more = gone_ids(gone_raw, by)
+    osm_places, osm_dropped, offices = [], {}, set()
+    if "--no-osm" not in sys.argv:
+        osm_places, osm_dropped, offices = aosm.osm_places(set(by), [(it["lon"], it["lat"]) for it in by.values()])
+    no_more = gone_ids(gone_raw, by, offices)
+    cells = aosm.pack_cells()
+    wrecks = {qid(r["s"]) for r in gone_raw["wrecks"]}
     for it in by.values():
-        v, year = figure(it["figs"])
-        if v is not None and v > MAX_FIGURE:
-            v, year = None, 0
-        v, year = FIGURES.get(it["id"], (v, year))[:2]
+        v, year = counted(it)
         museum = bool(it["classes"] & museums)
         it["not"] = bad = set().union(*(nots[c][0] | (set() if museum else nots[c][1]) for c in it["classes"] if c in nots))
         if v is not None:
@@ -801,17 +1044,26 @@ def build(raw, gone_raw):
             dropped["not"].append(it)
             continue
         if it["id"] in no_more:
+            it["sign"] = no_more[it["id"]]
             dropped["gone"].append(it)
+            continue
+        if out_at_sea(it, v, wrecks, cells):
+            dropped["sea"].append(it)
             continue
         if v is None and (it["kinds"] <= NEEDS_FIGURE or it["classes"] & RESTRICTED.keys()):
             dropped["figure"] += 1
             continue
         it["fig"], it["year"] = v, year
         todo.append(it)
-    # visitors: the figure, else the budget's estimate
-    for it, pop in zip(todo, people_within([(it["lon"], it["lat"]) for it in todo])):
+    rooms = hotel_rooms.read()
+    hotels = np.array(rooms["cells"], float)
+    hotels = hotels[aosm.people_near(cells, hotels[:, 0], hotels[:, 1]) > 0]
+    nature = nature_places(nature_raw, no_more, hotels)
+    # visitors: the figure, else the budget's estimate. Nature's views are asked for with the rest: one pass of the dump
+    both = todo + nature
+    for it, pop in zip(both, people_within([(it["lon"], it["lat"]) for it in both])):
         it["pop"] = pop
-    views_of(todo)
+    views_of(both)
     budget(todo)
     for it in todo:
         it["v"], it["src"] = (it["fig"], 0) if it["fig"] is not None else (it["est"], 1)
@@ -825,8 +1077,6 @@ def build(raw, gone_raw):
             continue
         kept.append(it)
     # one of a pair that lies in the other, or within SAME_M of it: the larger stays
-    # a place with a figure keeps its row against an estimated neighbour of any size
-    rank = lambda it: (it["src"], -it["v"])
     kept.sort(key=lambda it: (*rank(it), it["id"]))
     ids = {it["id"]: it for it in kept}
     gone = set()
@@ -850,14 +1100,29 @@ def build(raw, gone_raw):
         grid.add(it["lon"], it["lat"], it)
     merged = [it for it in kept if it["id"] in gone]
     final = [it for it in kept if it["id"] not in gone]
-    dropped["osm"] = osm_rows(by, todo, final) if "--no-osm" not in sys.argv else ([], {}, 0)
-    osm, osm_dropped, osm_seen = dropped["osm"]
+    osm, osm_seen = osm_rows(osm_places, todo) if osm_places else ([], 0)
     area_limit(final + osm)
     dropped["limited"] = [it for it in final + osm if it["v"] < MIN_VISITORS]
     final = sorted((it for it in final if it["v"] >= MIN_VISITORS), key=lambda it: (*rank(it), it["id"]))
     osm = sorted((p for p in osm if p["v"] >= MIN_VISITORS), key=lambda p: (-p["v"], p["id"]))
     dropped["osm"] = (osm, osm_dropped, osm_seen)
+    grown, heads = famous_nature(nature, {it["id"] for it in final + merged}, todo, hotels, {c: r["usual"] for c, r in rooms["countries"].items()}, cells)
+    dropped["nature"] = (with_nature(final, grown, heads), heads)
     return final, dropped, merged
+
+
+def with_nature(listed, rows, heads):
+    """The list with famous nature's rows of MIN_VISITORS or more in it. A group is one visit: a sight given a share keeps
+    the larger of it and its own figure, and the group's other members leave, their visitors being counted where the
+    group's go. They stay where the group is too small for the list, or none of those places is in it."""
+    own = {it["id"]: it["v"] for it in listed}
+    new = {it["id"]: it for it in rows if it["v"] >= MIN_VISITORS and it["v"] > own.get(it["id"], 0.0)}
+    out = set(new)
+    for h in heads:
+        to = {s for s, _, _ in h["at"]}
+        if h["total"] >= MIN_VISITORS and to & (own.keys() | new.keys()):
+            out |= {it["id"] for it in h["members"]} - to
+    return sorted([it for it in listed if it["id"] not in out] + list(new.values()), key=lambda it: (*rank(it), it["id"]))
 
 
 # Attraction visits a year per resident within POP_KM at most (Anita 12-18: attractions never really over 10% of
@@ -887,18 +1152,60 @@ def main():
     out_path = pathlib.Path(sys.argv[sys.argv.index("--out") + 1]) if "--out" in sys.argv else OUT
     raw = {} if "--fetch" in sys.argv or not CACHE.exists() else json.loads(CACHE.read_text(encoding="utf-8"))
     raw = fetch(raw)
-    rows, dropped, merged = build(raw, fetch_gone("--fetch" in sys.argv))
+    rows, dropped, merged = build(raw, fetch_gone("--fetch" in sys.argv), fetch_nature("--fetch" in sys.argv))
     osm, osm_dropped, osm_seen = dropped["osm"]
-    out = {"rows": [[int(it["id"][1:]), it["name"], round(it["lon"], 5), round(it["lat"], 5), int(round(it["v"])), it["src"], icon(it["kinds"] | it["classes"]), *it["article"]] for it in rows]
+    wikidata, _ = dropped["nature"]
+    out = {"rows": [[int(it["id"][1:]), it["name"], round(it["lon"], 5), round(it["lat"], 5), int(round(it["v"])), it["src"], icon(it["kinds"] | it["classes"]), *it["article"]] for it in wikidata]
            + [[-(2 * it["id"] + (it["t"] == "w")), it["name"], round(it["lon"], 5), round(it["lat"], 5), int(round(it["v"])), 2, icon({it["kind"]})] for it in osm]}
     out_path.parent.mkdir(parents=True, exist_ok=True)
     out_path.write_text(json.dumps(out, ensure_ascii=False, separators=(",", ":")), encoding="utf-8")
-    print(f"{len(rows)} Wikidata attractions ({sum(1 for it in rows if it['src'] == 0)} by visitor figure) and {len(osm)} OSM ones, {out_path.stat().st_size / 1e6:.2f} MB")
+    print(f"{len(wikidata)} Wikidata attractions ({sum(1 for it in wikidata if it['src'] == 0)} by visitor figure; {len(rows)} before famous nature) and {len(osm)} OSM ones, {out_path.stat().st_size / 1e6:.2f} MB")
     print(f"OSM: {osm_seen} places left after {osm_dropped}, {len(osm)} at {MIN_VISITORS:,} or more")
-    print(f"dropped: {len(dropped['not'])} of a class never counted, {len(dropped['gone'])} no longer there, {dropped['figure']} towers with no figure, {dropped['small']} under {MIN_VISITORS:,}, {dropped['unnamed']} unnamed; {len(merged)} inside or beside a larger one; {len(dropped['limited'])} under {MIN_VISITORS:,} after the area limit")
+    print(f"dropped: {len(dropped['not'])} of a class never counted, {len(dropped['gone'])} gone, shut or an office, {len(dropped['sea'])} shoals and wrecks away from homes and jobs, {dropped['figure']} towers with no figure, {dropped['small']} under {MIN_VISITORS:,}, {dropped['unnamed']} unnamed; {len(merged)} inside or beside a larger one; {len(dropped['limited'])} under {MIN_VISITORS:,} after the area limit")
     if "--report" in sys.argv:
         report(rows, dropped, merged)
+        nature_report(rows, *dropped["nature"])
 
+
+LAKES = {"Q23397", "Q131681"}  # lake, reservoir
+# A lake with this many visits a day whose point is out in the water is named by the report, for SPOTS.
+LAKE_LOOK_UP = 1000
+
+
+def offshore_lakes(places, cells):
+    return [it for it in places if (it["kinds"] | it["classes"]) & LAKES and it["v"] >= 365 * LAKE_LOOK_UP
+            and it["id"] not in SPOTS and aosm.nearest(cells, it["lon"], it["lat"])[1] > OFFSHORE_M]
+
+
+# A group the report asks to look up: uncounted, over this many visits with under this many hotel rooms within HOTEL_KM.
+LOOK_UP_VISITS, LOOK_UP_ROOMS = 1_000_000, 2000
+
+
+def nature_report(before, after, heads):
+    """Famous nature, which the report above leaves out: what it changes in the list, its groups by total and where each
+    one's visitors go, and the estimates against the counts."""
+    heads = sorted((h for h in heads if h["total"] >= MIN_VISITORS), key=lambda h: -h["total"])
+    own, now = ({it["id"]: it["v"] for it in places} for places in (before, after))
+    left = sorted((it for it in before if it["id"] not in now), key=lambda it: -it["v"])
+    added = {}
+    for sign, places in ((1, after), (-1, before)):
+        for it in places:
+            added[it["cc"]] = added.get(it["cc"], 0.0) + sign * it["v"]
+    print(f"\nfamous nature: {len(heads)} groups at {MIN_VISITORS:,} or more, {sum(h['src'] == 0 for h in heads)} counted; {len(now.keys() - own.keys())} new rows, "
+          f"{sum(own[s] < now[s] for s in own.keys() & now.keys())} that grow; {sum(added.values()) / 1e6:.0f}M visits a year on top of {sum(own.values()) / 1e6:,.0f}M")
+    print("added by country, M: " + ", ".join(f"{cc or '--'} {v / 1e6:.1f}" for cc, v in sorted(added.items(), key=lambda kv: -kv[1])[:30]))
+    print(f"listed sights that leave, their group's visitors being elsewhere: {len(left)}, {sum(it['v'] for it in left) / 1e6:.1f}M; "
+          + ", ".join(f"{it['name']} {it['v'] / 1e6:.2f}M" for it in left[:40]))
+    r = sorted((math.log(h["est"] / h["total"]), math.log(max(min(h["est"], h["limit"]), 1.0) / h["total"])) for h in heads if h["src"] == 0)
+    for k, what in enumerate(("before the room limit", "with it")):
+        x = sorted(p[k] for p in r)
+        if x:
+            print(f"estimate against {len(x)} counts, {what}: median x{math.exp(x[len(x) // 2]):.2f}, {100 * sum(abs(v) < math.log(3) for v in x) / len(x):.0f}% within 3x")
+    print(f"by total (c counted, ? to look up: uncounted, over {LOOK_UP_VISITS:,} with under {LOOK_UP_ROOMS:,} rooms):")
+    for h in heads:
+        mark = "c" if h["src"] == 0 else "?" if h["total"] > LOOK_UP_VISITS and h["rooms"] < LOOK_UP_ROOMS else " "
+        to = ", ".join(f"{name} {100 * share:.0f}%" for _, name, share in sorted(h["at"], key=lambda a: -a[2]))
+        print(f"  {h['id']:>11} {h['cc']:2} {h['total'] / 1e6:6.2f}M{mark} rooms {h['rooms']:7,.0f}  {h['name']} -> {to}")
 
 
 def osm_report(rows, osm):
@@ -1009,7 +1316,8 @@ def report(rows, dropped, merged):
              "Nara": (34.65, 34.72, 135.78, 135.87), "Leeds": (53.70, 53.90, -1.70, -1.40), "Bangkok": (13.6, 13.95, 100.35, 100.75), "Pittsburgh": (40.35, 40.55, -80.1, -79.85),
              "Bruges": (51.17, 51.24, 3.17, 3.28), "Luoyang": (34.55, 34.75, 112.3, 112.6), "Rome": (41.8, 42.0, 12.35, 12.6),
              "Istanbul": (40.95, 41.15, 28.85, 29.1), "Venice": (45.40, 45.47, 12.28, 12.38), "Macau": (22.10, 22.22, 113.52, 113.61),
-             "Mecca": (21.35, 21.48, 39.75, 39.9), "Medina": (24.4, 24.55, 39.55, 39.7)}
+             "Mecca": (21.35, 21.48, 39.75, 39.9), "Medina": (24.4, 24.55, 39.55, 39.7),
+             "Tottori": (35.45, 35.6, 134.1, 134.35), "Singapore": (1.2, 1.48, 103.6, 104.05)}
     print("\ncity boxes (attractions, visits a day on average, largest):")
     for city, (la0, la1, lo0, lo1) in boxes.items():
         inside = [it for it in rows if la0 <= it["lat"] <= la1 and lo0 <= it["lon"] <= lo1]
@@ -1028,6 +1336,19 @@ def report(rows, dropped, merged):
     for cc in sorted(by_cc, key=lambda c: -by_cc[c][2])[:30]:
         n, f, v = by_cc[cc]
         print(f"  {cc or '--'} {n:6} {f:5} {v / 1e6:8.1f}")
+    print("\nby kind (a place can have several), largest:")
+    for k, name in {**KINDS, **CASINO, **DIRECT}.items():
+        some = sorted((it for it in rows if k in it["kinds"]), key=lambda it: -it["v"])
+        print(f"  {name}: {len(some)}, {sum(it['v'] for it in some) / 1e6:.1f}M; " + ", ".join(f"{it['name']} {it['v'] / 1e6:.2f}M" for it in some[:30]))
+    print("\nleft out as gone, shut, an office or away from homes and jobs, by sign, most Wikipedia editions first:")
+    signs = {}
+    for it in dropped["gone"]:
+        signs.setdefault(it["sign"], []).append(it)
+    for sign, some in {**signs, "shoal or wreck away from homes and jobs": dropped["sea"]}.items():
+        some = sorted(some, key=lambda it: -it["sl"])
+        print(f"  {sign}: {len(some)}; " + ", ".join(f"{name_of(it['labels'])} ({it['id']})" for it in some[:30]))
+    print(f"\nlakes with {LAKE_LOOK_UP:,} or more visits a day out in the water (look up, for SPOTS): "
+          + ", ".join(f"{it['name']} ({it['id']})" for it in offshore_lakes(dropped["nature"][0], aosm.pack_cells())))
     print("\nlargest dropped by class:")
     for it in sorted(dropped["not"], key=lambda it: -it["sl"])[:25]:
         print(f"  {it['id']:>11} sl {it['sl']:4} {name_of(it['labels'])} {sorted(NOT[c] for c in it['not'])}")

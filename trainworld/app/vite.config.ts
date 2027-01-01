@@ -1,3 +1,4 @@
+import { pageLogo } from "./src/map/pageLogo";
 import { copyFileSync, createReadStream, existsSync, linkSync, mkdirSync, readdirSync, readFileSync, statSync, unlinkSync, writeFileSync } from "node:fs";
 import { execSync } from "node:child_process";
 import type { IncomingMessage, ServerResponse } from "node:http";
@@ -6,7 +7,11 @@ import { createHash } from "node:crypto";
 import { dirname, join, relative, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
 import { defineConfig, type Plugin } from "vite";
+import { safePath } from "../checks/static-serve.mjs";
+import { maps } from "../checks/twpaths.mjs";
+import { packsForTree } from "../checks/lib/packs-for-tree.mjs";
 import { oneNear } from "./src/game/oneNear";
+import { isRtl, LANGS } from "./src/i18n/intl";
 
 const here = dirname(fileURLToPath(import.meta.url));
 // TW_PACKS: a frozen copy instead (pipeline/freeze.py build, T-928)
@@ -22,14 +27,17 @@ const CITIES = REGISTRY.cities.map((c) => c.id);
 const TERRAIN_WORLD = process.env.TW_TERRAIN_WORLD ? resolve(process.env.TW_TERRAIN_WORLD) : resolve(here, "../data/terrain-world-v2");
 /** T-1285: the world's coarse water (pipeline/world_water.py), served at `packs/world.water`; TW_WORLD_WATER: another copy. */
 const WORLD_WATER = process.env.TW_WORLD_WATER ? resolve(process.env.TW_WORLD_WATER) : resolve(here, "../data/terrain/world.water");
-/** T-279: the market's routed drives (pipeline/market_drives.py), served at `packs/market-drives.bin`; TW_MARKET_DRIVES: another copy. */
-const MARKET_DRIVES = process.env.TW_MARKET_DRIVES ? resolve(process.env.TW_MARKET_DRIVES) : join(PACKS, "market-drives.bin");
-/** T-7520: the zones' detours the drives table indexes, a gzip block per zone, always from the table's own folder;
- * none while the table holds them itself. */
-const MARKET_ZONES = join(dirname(MARKET_DRIVES), "market-zones.bin");
-/** T-3958: TW_PACKS_REAL, the real network starts (`packs/real/<id>.save`) from another folder, served and built: a release's,
- * converted to its own format (pipeline/freeze.py build), or rebuilt ones tried before they replace data/packs/real. */
-const PACKS_REAL = process.env.TW_PACKS_REAL ? resolve(process.env.TW_PACKS_REAL) : null;
+
+function packPaths() {
+  const root = !process.env.TW_PACKS && resolve(here, "../../..") === join(maps(), ".tw-trees") ? packsForTree(here) : PACKS;
+  const drives = process.env.TW_MARKET_DRIVES ? resolve(process.env.TW_MARKET_DRIVES) : join(root, "market-drives.bin");
+  // The drive table indexes the detours in its own folder, even when served from another copy.
+  const zones = join(dirname(drives), "market-zones.bin");
+  // A release can use starts converted to its own save format.
+  const real = process.env.TW_PACKS_REAL ? resolve(process.env.TW_PACKS_REAL) : join(root, "real");
+  return { root, drives, zones, real };
+}
+
 /** TW_CHECK_BUILD, set only by `pipeline/freeze.py build --check`, names its out folder: that build compares figures
  * with an older freeze, so data lacking only what the map draws doesn't stop it. A build into any other folder still
  * stops, whatever its environment holds. */
@@ -59,11 +67,19 @@ function sendFile(res: ServerResponse, file: string, range?: { start: number; en
 /** `file`, or the part of it a Range request asks for */
 function sendRanged(req: IncomingMessage, res: ServerResponse, file: string): void {
   const size = statSync(file).size;
-  const range = /bytes=(\d+)-(\d*)/.exec(req.headers.range ?? "");
+  // one range, `a-b`, `a-` or the last `-n` bytes; anything else gets the whole file, as serve.py answers it
+  const range = /^bytes=(\d*)-(\d*)$/.exec(req.headers.range?.trim() ?? "");
   res.setHeader("Accept-Ranges", "bytes");
   res.setHeader("Content-Type", file.endsWith(".geojson") ? "application/geo+json" : file.endsWith(".json") ? "application/json" : "application/octet-stream");
-  if (range) {
-    const a = Number(range[1]), b = range[2] ? Math.min(Number(range[2]), size - 1) : size - 1;
+  if (range && (range[1] || range[2])) {
+    const a = range[1] ? Number(range[1]) : Math.max(0, size - Number(range[2]));
+    const b = range[1] && range[2] ? Math.min(Number(range[2]), size - 1) : size - 1;
+    if (a > b) {
+      res.statusCode = 416;
+      res.setHeader("Content-Range", `bytes */${size}`);
+      res.end();
+      return;
+    }
     res.statusCode = 206;
     res.setHeader("Content-Range", `bytes ${a}-${b}/${size}`);
     res.setHeader("Content-Length", b - a + 1);
@@ -82,49 +98,55 @@ function sendRanged(req: IncomingMessage, res: ServerResponse, file: string): vo
  * shared by every zone.
  */
 function packs(): Plugin {
+  // Module runners also configure a server. Only a page, a pack request or a build needs city data.
+  let selected: ReturnType<typeof packPaths> | undefined;
+  const paths = () => selected ??= packPaths();
   return {
     name: "trainworld-packs",
+    transformIndexHtml: {
+      order: "pre",
+      handler(_html, ctx) {
+        if (ctx.server) paths();
+      },
+    },
     configureServer(server) {
       server.middlewares.use("/packs/market-drives.bin", (_req, res) => {
+        const { drives } = paths();
         // missing, a 404: every drive in the market is then the rule's
-        if (!existsSync(MARKET_DRIVES)) {
+        if (!existsSync(drives)) {
           res.statusCode = 404;
           res.end();
           return;
         }
         res.setHeader("Content-Type", "application/octet-stream");
-        res.setHeader("Content-Length", statSync(MARKET_DRIVES).size);
-        sendFile(res, MARKET_DRIVES);
+        res.setHeader("Content-Length", statSync(drives).size);
+        sendFile(res, drives);
       });
       server.middlewares.use("/packs/market-zones.bin", (req, res) => {
-        if (existsSync(MARKET_ZONES)) return sendRanged(req, res, MARKET_ZONES);
+        const { zones } = paths();
+        if (existsSync(zones)) return sendRanged(req, res, zones);
         res.statusCode = 404;
         res.end();
       });
-      if (PACKS_REAL) {
-        server.middlewares.use("/packs/real", (req, res, next) => {
-          const file = join(PACKS_REAL, (req.url ?? "").split("?")[0].replace(/^\/+/, ""));
-          if (!file.startsWith(PACKS_REAL) || !existsSync(file)) return next();
+      for (const path of ["real", "terrain-world"]) {
+        server.middlewares.use(`/packs/${path}`, (req, res) => {
+          const root = path === "real" ? paths().real : TERRAIN_WORLD;
+          const file = join(root, (req.url ?? "").split("?")[0].replace(/^\/+/, ""));
+          // Missing packs must not fall through to the HTML page.
+          if (!file.startsWith(root) || !existsSync(file) || !statSync(file).isFile()) {
+            res.statusCode = 404;
+            res.end();
+            return;
+          }
           res.setHeader("Content-Type", "application/octet-stream");
           res.setHeader("Content-Length", statSync(file).size);
           sendFile(res, file);
         });
       }
-      server.middlewares.use("/packs/terrain-world", (req, res) => {
-        const file = join(TERRAIN_WORLD, (req.url ?? "").split("?")[0].replace(/^\/+/, ""));
-        // never a 200 with the page for a file that is not there: the clock worker reads a failure as a failure
-        if (!file.startsWith(TERRAIN_WORLD) || !existsSync(file) || !statSync(file).isFile()) {
-          res.statusCode = 404;
-          res.end();
-          return;
-        }
-        res.setHeader("Content-Type", "application/octet-stream");
-        res.setHeader("Content-Length", statSync(file).size);
-        sendFile(res, file);
-      });
       server.middlewares.use("/packs", (req, res, next) => {
-        const file = join(PACKS, (req.url ?? "").split("?")[0].replace(/^\/+/, ""));
-        if (!file.startsWith(PACKS) || !existsSync(file)) return next();
+        const { root } = paths();
+        const file = join(root, (req.url ?? "").split("?")[0].replace(/^\/+/, ""));
+        if (!file.startsWith(root) || !existsSync(file)) return next();
         sendRanged(req, res, file);
       });
       server.middlewares.use("/packs/world.water", (_req, res) => {
@@ -140,12 +162,13 @@ function packs(): Plugin {
       });
     },
     writeBundle(opts) {
+      const { root, drives, zones, real } = paths();
       const dist = resolve(opts.dir ?? join(here, "dist"));
       const out = join(dist, "packs");
       mkdirSync(out, { recursive: true });
       for (const c of CITIES)
         for (const ext of [".json", ".bin", ".boundary.geojson", ".places.json", ".market.json"]) {
-          const src = join(PACKS, c + ext);
+          const src = join(root, c + ext);
           if (existsSync(src)) put(src, join(out, c + ext));
           else if (ext === ".places.json") this.warn(`place list missing: ${src} (build it with pipeline/places.py ${c})`);
           else if (ext === ".market.json") this.warn(`market pack missing: ${src} (build it with pipeline/market_zones.py ${c})`);
@@ -162,11 +185,11 @@ function packs(): Plugin {
       } else this.warn("terrain blocks missing: run pipeline/world_terrain.py build");
       if (existsSync(WORLD_WATER)) put(WORLD_WATER, join(out, "world.water"));
       else this.warn("world water mask missing: run pipeline/world_water.py build");
-      if (existsSync(MARKET_DRIVES)) put(MARKET_DRIVES, join(out, "market-drives.bin"));
+      if (existsSync(drives)) put(drives, join(out, "market-drives.bin"));
       else this.warn("market drives missing: run pipeline/market_drives.py build");
-      if (existsSync(MARKET_ZONES)) put(MARKET_ZONES, join(out, "market-zones.bin"));
+      if (existsSync(zones)) put(zones, join(out, "market-zones.bin"));
       // T-800, T-984: coarse zone outlines, whole (fallback / release tools) and per-realm (packs/outlines/<realm>.json)
-      const outlines = join(PACKS, "outlines.json");
+      const outlines = join(root, "outlines.json");
       if (!existsSync(outlines)) this.warn("coarse zone outlines missing: run pipeline/zone_outlines.py");
       // T-5907: without its clear shapes the map would shade the whole world
       else if (!readFileSync(outlines, "utf8").includes('"shapes":{"')) {
@@ -177,7 +200,7 @@ function packs(): Plugin {
         // through a link to the source: emptyOutDir has removed any earlier copy)
         writeFileSync(join(out, "outlines.json"), JSON.stringify({ ...JSON.parse(readFileSync(outlines, "utf8")), shapes: {} }), { flag: "wx" });
       } else put(outlines, join(out, "outlines.json"));
-      const outlinesDir = join(PACKS, "outlines");
+      const outlinesDir = join(root, "outlines");
       const outRealms = join(out, "outlines");
       if (existsSync(outlinesDir)) {
         const files = readdirSync(outlinesDir).filter((f) => f.endsWith(".json"));
@@ -187,19 +210,18 @@ function packs(): Plugin {
         }
       } else this.warn("per-realm outlines missing: run pipeline/zone_outlines.py");
       // T-731: the real networks a sandbox can start from (pipeline/realnet.py ship)
-      const real = PACKS_REAL ?? join(PACKS, "real");
       if (existsSync(real)) {
         mkdirSync(join(out, "real"), { recursive: true });
-        for (const f of readdirSync(real)) if (f.endsWith(".save")) put(join(real, f), join(out, "real", f));
+        for (const f of readdirSync(real)) if ([".save", ".names.json", ".regions.json"].some((end) => f.endsWith(end))) put(join(real, f), join(out, "real", f));
       } else this.warn("real networks missing: run pipeline/realnet.py ship");
       // T-727: the real network's routing graphs the track tool snaps along (pipeline/realgraph.py)
-      const graphs = join(PACKS, "realgraph");
+      const graphs = join(root, "realgraph");
       if (existsSync(graphs)) {
         mkdirSync(join(out, "realgraph"), { recursive: true });
         for (const f of readdirSync(graphs)) if (f.endsWith(".rgr") || f === "index.json") put(join(graphs, f), join(out, "realgraph", f));
       } else this.warn("real-network graphs missing: run pipeline/realgraph.py <regions>");
       // T-4004: the world name index the search box finds far towns with (pipeline/place_index.py); without it only near ones
-      const index = join(PACKS, "place-index");
+      const index = join(root, "place-index");
       if (existsSync(join(index, "index.json"))) {
         mkdirSync(join(out, "place-index"), { recursive: true });
         put(join(index, "index.json"), join(out, "place-index", "index.json"));
@@ -209,6 +231,27 @@ function packs(): Plugin {
           for (const f of readdirSync(join(index, tier.name))) put(join(index, tier.name, f), join(out, "place-index", tier.name, f));
         }
       } else this.warn("place name index missing: run pipeline/place_index.py");
+    },
+  };
+}
+
+/** noritetsu's data beside the game (map/realNetwork.ts), from its own folder: 8800 has it too, but a dev server that
+ * passed the path on to 8800 failed a gate whenever 8800 restarted (T-5885). */
+function noritetsu(): Plugin {
+  const dir = join(maps(), "noritetsu/dist");
+  return {
+    name: "tw-noritetsu",
+    configureServer(server) {
+      server.middlewares.use("/noritetsu", (req, res) => {
+        const file = safePath(dir, decodeURIComponent((req.url ?? "").split("?")[0]));
+        // never the page for a file that is not there
+        if (!file) {
+          res.statusCode = 404;
+          res.end();
+          return;
+        }
+        sendRanged(req, res, file);
+      });
     },
   };
 }
@@ -390,6 +433,33 @@ function asciiWorkerAssets(): Plugin {
   };
 }
 
+/** page-start.js inline at index.html's marker, with the menu logo and translated startup messages. */
+function pageStart(): Plugin {
+  const marker = "<!--page-start-->";
+  return {
+    name: "tw-page-start",
+    transformIndexHtml: {
+      order: "pre",
+      handler(html) {
+        const texts = Object.fromEntries(LANGS.map((lang) => {
+          const m = JSON.parse(readFileSync(resolve(here, `src/i18n/messages/${lang}.json`), "utf8")) as Record<string, string | undefined>;
+          const said = m["clockClient.startTimeout"], button = m["demandStopped.reload"], loading = m["loadBar.game"];
+          if (!said || !button || !loading) throw new Error(`page-start.js: ${lang}.json lacks a start text`);
+          return [lang, [said, button, isRtl(lang) ? "rtl" : "ltr", loading]];
+        }));
+        const script = readFileSync(resolve(here, "page-start.js"), "utf8").replace(/^\s*\/\/.*\r?\n/gm, "")
+          .replace("__TEXTS__", () => JSON.stringify(texts).replace(/</g, "\\u003c"));
+        if (!html.includes(marker)) throw new Error(`page-start.js: index.html has no ${marker}`);
+        // the website's Jekyll reads these as its own
+        if (/\{\{|\{%/.test(script)) throw new Error("page-start.js: the inline script holds {{ or {%");
+        const logo = pageLogo();
+        return html.replace(marker, () => `<script>\n${script}</script>`)
+          .replace("<!--page-logo-->", () => logo);
+      },
+    },
+  };
+}
+
 /**
  * trainsworld public copy: the game's data (city packs, terrain, outlines, real networks) is 6 GB and is not in git.
  * With no local `data/packs` folder, the dev server answers every `/packs/...` and `/noritetsu/...` request itself
@@ -440,12 +510,8 @@ export default defineConfig({
   // Served under /trainworld/ by maps/serve.py, so every URL in the build must be relative.
   base: "./",
   worker: { format: "es", plugins: () => [sharedRegistry(), demandWorkerGraph()], rolldownOptions: { output: { minify: ASCII_JS } } },
-  // TW_CHANNEL=track: the track branch's build on 8800 (T-4126, game/trackBuild.ts, tools/ops/snaptrack.py)
-  // TW_CHANNEL=beta: the 0.5 beta channel (/trainsworld/beta/, T-5215, deploy.py --channel beta)
-  define: { __TW_SAVE_LEVEL__: JSON.stringify(saveLevel()), __TW_BUILD__: JSON.stringify(BUILD), __TW_VERSION__: JSON.stringify(VERSION), __TW_UNOFFICIAL__: JSON.stringify(UNOFFICIAL), __TW_TRACK__: JSON.stringify(process.env.TW_CHANNEL === "track"), __TW_BETA__: JSON.stringify(process.env.TW_CHANNEL === "beta") },
+  // TW_CHANNEL=beta: the beta channel (/trainsworld/beta/, T-5215, deploy.py --channel beta)
+  define: { __TW_SAVE_LEVEL__: JSON.stringify(saveLevel()), __TW_BUILD__: JSON.stringify(BUILD), __TW_VERSION__: JSON.stringify(VERSION), __TW_UNOFFICIAL__: JSON.stringify(UNOFFICIAL), __TW_BETA__: JSON.stringify(process.env.TW_CHANNEL === "beta") },
   build: { outDir: "dist", target: "es2022", rolldownOptions: { output: { minify: ASCII_JS } } },
-  // T-682: the real-network layer reads noritetsu's tiles beside the game (map/realNetwork.ts); 8800 serves them
-  // at /noritetsu/ and sends no CORS headers, so the dev server passes the path through
-  server: { proxy: { "/noritetsu": "http://localhost:8800" } },
-  plugins: [dataFallback(), packs(), buildStamp(), demandKey(), sharedRegistry(), marketAssets(), asciiWorkerAssets()],
+  plugins: [dataFallback(), packs(), noritetsu(), pageStart(), buildStamp(), demandKey(), sharedRegistry(), marketAssets(), asciiWorkerAssets()],
 });

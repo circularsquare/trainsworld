@@ -9,19 +9,22 @@
 // those near the pointer in local units (T-180, T-724), so a pick costs well under a millisecond.
 
 import { clock } from "../game/clock";
-import { world } from "../game/world";
+import { display } from "../game/ui";
+import { linesByNum, stationsById, world } from "../game/world";
 import { edgeOf } from "../game/worldDiff";
 import type { Selection } from "../game/types";
-import { profileS, trainCarAt, trainFrame, tripAt } from "./networkEval";
-import { LANE_ONE, vehicleLengthM, LANE_HALF_M, F_BLUEPRINT, F_TRAM, type NetworkBuffers } from "./networkTypes";
+import { backBaseOf, profileS, trainCarAt, trainFrame, tripAt } from "./networkEval";
+import { LANE_ONE, lookWidth, trainsDrawn, vehicleMetres, LANE_HALF_M, F_BLUEPRINT, type NetworkBuffers } from "./networkTypes";
 import { BAY_STRIDE } from "./terminalBays";
 import type { Overlay } from "./overlay";
 import { CellLevels } from "./cellIndex";
+import { pointerLocal, pointsAt, pointsNear } from "./pointGrid";
+export { pointerLocal } from "./pointGrid";
 import { unitPerPxAt } from "./geo";
 import { LOT_STRIDE } from "./facilityPlace";
-import { acrossAt, BAND_SHARE, bandBounds, bandAt, bandCount, lineShiftPx, placeRow, RAIL_OFF_RANGE_M, readRailOff } from "./bandConstants";
+import { acrossAt, BAND_SHARE, bandCount, placeRow } from "./bandConstants";
 import { placeAt } from "./linePlace";
-import { LINE_K, lineGrowth, lineWidthEased, trafficWidth, TRAM_WIDTH } from "./strokeWidth";
+import { LINE_K, lineWidthEased, trafficWidth } from "./strokeWidth";
 import { floorAt } from "./buildingFloors";
 import { buildingMembersById } from "../game/buildingView";
 import { hidden, nodeOff, pickSkip } from "./visibility";
@@ -42,35 +45,26 @@ export function lineSlop2(ov: Overlay) {
 /** projected points, reused (topSeg runs over every segment on each pointer move) */
 const SCRATCH = new Float64Array(6);
 
-/**
- * The pointer in local units, and local units per CSS px with a quarter to spare (T-180), when the
- * camera has no perspective: local units are mercator, so screen position is then an affine
- * function of them, the same scale every way. Null with perspective (the map cannot be pitched
- * now) or no camera; `topSeg` then projects every segment.
- */
-export function pointerLocal(ov: Overlay, px: number, py: number): [number, number, number] | null {
-  const m = ov.camMatrix;
-  if (!m) return null;
-  // on the globe (T-033) the camera is affine only near a point: taken round the pointer's own
-  // place, close enough for the narrowing within a few slops
-  let x0 = 0, y0 = 0;
-  if (ov.globe) {
-    const at = ov.screenToLocal(px, py);
-    if (!at) return null;
-    [x0, y0] = at;
-  } else if (m[3] !== 0 || m[7] !== 0) return null;
-  const L = 1000, p = SCRATCH;
-  ov.toScreenInto(x0, y0, p, 0);
-  ov.toScreenInto(x0 + L, y0, p, 2);
-  ov.toScreenInto(x0, y0 + L, p, 4);
-  const a = (p[2] - p[0]) / L, d = (p[3] - p[1]) / L, b = (p[4] - p[0]) / L, e = (p[5] - p[1]) / L;
-  const det = a * e - b * d;
-  const pxPerUnit = Math.min(Math.hypot(a, d), Math.hypot(b, e));
-  if (!det || !Number.isFinite(det) || !(pxPerUnit > 0)) return null;
-  const sx = px - p[0], sy = py - p[1];
-  return [x0 + (e * sx - b * sy) / det, y0 + (a * sy - d * sx) / det, 1.25 / pxPerUnit];
+// Only synchronous hover readers may give an incomplete answer while the grid builds.
+let hover: "ready" | "pending" | null = null;
+
+let hoverMove: Event | undefined;
+let lastPick: { move: Event; ov: Overlay; px: number; py: number; trainsShown: boolean; sel: Selection } | undefined;
+
+export function hoverOnly<T>(fn: () => T, move?: Event): T {
+  const previous = hover;
+  const previousMove = hoverMove;
+  hoverMove = move;
+  hover ??= "ready";
+  try {
+    return fn();
+  } finally {
+    hover = previous;
+    hoverMove = previousMove;
+  }
 }
 
+export const cacheableHover = () => hover === "ready";
 
 const grids = new WeakMap<Float32Array, CellLevels>();
 /** the candidate indices of the last `segsNear`, highest first */
@@ -83,12 +77,19 @@ let MARK = new Uint8Array(0);
 /** the widest drawn line of a width array (topSeg's reach), worked out once per array */
 const widest = new WeakMap<Float32Array, number>();
 
+const pickReach = (zoom: number) => (SLOP_PX + 1) * 1.25 * unitPerPxAt(zoom);
+
+export function warmLines(n: NetworkBuffers, zoom: number) {
+  // A level carried over edits while lines were hidden can need rebuilding on first use.
+  if (n.lines.count) grids.get(n.lines.seg)?.for(pickReach(zoom));
+}
+
 /** T-1030: the grids built for the network drawn before an edit, carried over to the one after it
  * (posted as changes to it, `NetPatch`) instead of built again. */
 export function carryGrids(was: NetworkBuffers | null, n: NetworkBuffers, check = false) {
   const patch = was && was.serial === n.patch?.base ? n.patch : null;
   const zoom = live.map?.getZoom();
-  const reach = zoom !== undefined ? (SLOP_PX + 1) * 1.25 * unitPerPxAt(zoom) : undefined;
+  const reach = zoom !== undefined ? pickReach(zoom) : undefined;
   for (const name of ["track", "lines"] as const) timed("net.grids." + name, () => {
     const a = was?.[name], { seg, count } = n[name];
     if (grids.has(seg)) return;
@@ -104,7 +105,7 @@ export function carryGrids(was: NetworkBuffers | null, n: NetworkBuffers, check 
 
 /** Every segment whose box comes within `reach` (local units) of (lx, ly), into NEAR highest index
  * first; their number, or -1 when the caller is to scan them all. */
-function segsNear(seg: Float32Array, count: number, lx: number, ly: number, reach: number): number {
+function segsNear(seg: Float32Array, count: number, lx: number, ly: number, reach: number, network: boolean): number {
   const was = lastNear.get(seg);
   if (was && was.count === count && was.lx === lx && was.ly === ly && was.reach === reach) {
     if (NEAR.length < was.m) NEAR = new Int32Array(was.idx.length);
@@ -114,7 +115,11 @@ function segsNear(seg: Float32Array, count: number, lx: number, ly: number, reac
   let lv = grids.get(seg);
   if (!lv || lv.count !== count) grids.set(seg, (lv = new CellLevels(seg, count)));
   const grid = timed("pick.level", () => lv.for(reach));
-  if (!grid) return -1;
+  if (!grid) {
+    if (!hover || !network || CellLevels.levelFor(reach) < 0) return -1;
+    hover = "pending";
+    return 0;
+  }
   let n = 0;
   const x0 = lx - reach, x1 = lx + reach, y0 = ly - reach, y1 = ly + reach;
   grid.near(lx, ly, reach, (i) => {
@@ -147,14 +152,13 @@ function segsNear(seg: Float32Array, count: number, lx: number, ly: number, reac
 
 /** The segment of a stroke set under the pointer, topmost first, else the nearest within the slop: [index, squared px
  * distance, whether it is drawn under the pointer]. `band` and
- * `slot`: line segments shifted sideways as the renderer draws lines sharing track side by side
- * (`Strokes.band`, `slot` CSS px a shift of one line width; T-1799), the network's lines at their stored places where
- * they are drawn at those (`NetworkRenderer.place`). Also used by the track tooltip (trackHover.ts, T-157) to
+ * `slot`: the lines' `Strokes.band` and CSS px a place's move of one line width is drawn (T-1799), the network's lines at
+ * their stored places where they are drawn at those (`NetworkRenderer.place`). Also used by the track tooltip (trackHover.ts, T-157) to
  * find the segment `pick` hit. `wide` and `widePx`: per segment, the drawn width as a multiple of
  * `widePx` (line widths by riders, T-227); a segment drawn wider than the slop is hit anywhere across it, a Traffic line at its
  * stored place across the wider of its solid line and the pale band behind it. The network's
  * track, once double track's two tracks are drawn apart (`laneOffPx`), is near by its nearer drawn track (T-5460). */
-export function topSeg(ov: Overlay, seg: Float32Array, count: number, px: number, py: number, best: number, band?: { band?: Int16Array; bends?: Float32Array } | null, slot = 0, accept?: (index: number) => boolean, wide?: Float32Array | null, widePx = 0, only?: Int32Array): [number, number, boolean?] {
+export function topSeg(ov: Overlay, seg: Float32Array, count: number, px: number, py: number, best: number, band?: { band?: Int16Array } | null, slot = 0, accept?: (index: number) => boolean, wide?: Float32Array | null, widePx = 0, only?: Int32Array): [number, number, boolean?] {
   // T-180: a segment whose box, grown by the slop and its sideways shift (and a pixel to spare),
   // misses the pointer cannot be within the slop, so it is skipped before the exact sum: first in
   // local units without projecting it (the pointer taken into local units once), then on screen.
@@ -170,21 +174,13 @@ export function topSeg(ov: Overlay, seg: Float32Array, count: number, px: number
   const source = line ? net.lines : !bands && net?.track.seg === seg ? net.track : undefined;
   const rails = line ? ov.renderer.stationStyle.halfPitchPx : source ? ov.renderer.laneOffPx : 0;
   const lane = source?.lane;
-  const bandOn = ov.renderer.bandOn ?? 0, closed = ov.renderer.placesClosed ?? -1;
-  const G = line ? 2 * (ov.renderer.stationStyle?.halfPitchPx ?? 0) : 0;
-  const rawMPx = G > 0 ? G / (2 * LANE_HALF_M) : (bandOn > 0 ? ov.renderer.bandMPx / bandOn : 0);
-  const slotUnit = bandOn > 0 ? slot / bandOn : 0;
+  const closed = ov.renderer.placesClosed ?? 0;
   const lineW = ov.renderer.slotPx, pe = ov.renderer.pickEase;
-  const traffic = ov.renderer.trafficWidths, ridersAlone = traffic && closed < 0; // view: ridersWidth
-  const thins = line && traffic && !ridersAlone;
+  const traffic = ov.renderer.trafficWidths; // view: ridersWidth
+  const thins = line && traffic;
   const place = line && bands ? ov.renderer.place : null;
   // the most any segment is moved, CSS px
-  let maxShift = 0;
-  if (place) maxShift = ov.renderer.placeReach * ov.renderer.bandPx + RAIL_OFF_RANGE_M * rawMPx;
-  else if (bands) {
-    const had = bandBounds(bands, band?.bends);
-    maxShift = had[0] * slot + had[1] * (bandOn * rawMPx) + had[2] * rawMPx;
-  }
+  let maxShift = place ? ov.renderer.placeReach * ov.renderer.bandPx : 0;
   let near: Int32Array | null = null, nearCount = 0;
   // T-3420: what the player hid is passed over
   const skip = pickSkip.get(seg);
@@ -205,7 +201,7 @@ export function topSeg(ov: Overlay, seg: Float32Array, count: number, px: number
     if (line && lane) maxShift += rails * 255 / LANE_ONE;
     const solidMost = thins ? Math.max(LINE_K * lineW + (pe?.extra ?? 0), pe?.lt ?? 0) : 0;
     const reachMax = (Math.max(slop, 0.5 * maxWide * widePx, 0.5 * solidMost) + maxShift + 1) * perPx;
-    nearCount = segsNear(seg, count, lx, ly, reachMax);
+    nearCount = segsNear(seg, count, lx, ly, reachMax, line || net?.track.seg === seg || ov.renderer.buses?.pickSegments === seg);
     if (nearCount >= 0) near = NEAR;
   }
   for (let k = near ? 0 : count - 1, end = near ? nearCount : -1; k !== end; k += near ? 1 : -1) {
@@ -213,8 +209,8 @@ export function topSeg(ov: Overlay, seg: Float32Array, count: number, px: number
     if (accept && !accept(i)) continue;
     if (skip?.(i)) continue;
     const flags = line ? net.lines.flags[i] : 0;
-    const tw = !ridersAlone && (flags & F_TRAM) !== 0 ? TRAM_WIDTH : 1;
-    const kindK = ridersAlone ? 1 : LINE_K * tw, riders = wide ? wide[i] : 1;
+    const tw = lookWidth(flags);
+    const kindK = LINE_K * tw, riders = wide ? wide[i] : 1;
     const col = line ? net.lines.colour[i] : -1;
     const isSel = !!pe && (col === pe.selLine || !!pe.selLines?.includes(col));
     const baseW = lineW * (traffic ? trafficWidth(kindK, riders, closed) : riders * kindK); // view: ridersWidth
@@ -225,13 +221,6 @@ export function topSeg(ov: Overlay, seg: Float32Array, count: number, px: number
     const a = rails && lane ? rails * lane[2 * i] / LANE_ONE : rails;
     const b = rails && lane ? rails * lane[2 * i + 1] / LANE_ONE : rails;
     const reach = half + 1 + (line ? Math.max(a, b) : 0);
-    const bent = place ? null : bands;
-    const start = bent && bandAt(bent, i, 0, band?.bends, ov.renderer.bandPitch), finish = bent && bandAt(bent, i, 1, band?.bends, ov.renderer.bandPitch);
-    const growth = !line || (!place && (flags & F_BLUEPRINT) !== 0) ? 1 : closed >= 0 ? 1 - closed : lineGrowth(G, loneW);
-    const d0 = bands ? readRailOff(bands, i, 0) * rawMPx : 0, d1 = bands ? readRailOff(bands, i, 1) * rawMPx : 0;
-    const o0 = start || d0 ? lineShiftPx(bandOn, (start?.slot ?? 0) * slotUnit, (start?.metres ?? 0) * rawMPx, lineW, 0, 1, d0, growth, loneW, start?.n) : 0;
-    const o1 = finish || d1 ? lineShiftPx(bandOn, (finish?.slot ?? 0) * slotUnit, (finish?.metres ?? 0) * rawMPx, lineW, 0, 1, d1, growth, loneW, finish?.n) : 0;
-    const om = Math.max(Math.abs(o0), Math.abs(o1));
     let ax = seg[i * 4], ay = seg[i * 4 + 1], bx = seg[i * 4 + 2], by = seg[i * 4 + 3];
     // how far each end is narrowed into a slot there, 0-1
     let share0 = 0, share1 = 0;
@@ -241,27 +230,21 @@ export function topSeg(ov: Overlay, seg: Float32Array, count: number, px: number
       share0 = m0[2] * place.closed, share1 = m1[2] * place.closed;
     }
     if (at) {
-      const rl = (reach + om) * perPx;
+      const rl = reach * perPx;
       if ((ax > lx + rl && bx > lx + rl) || (ax < lx - rl && bx < lx - rl) || (ay > ly + rl && by > ly + rl) || (ay < ly - rl && by < ly - rl)) continue;
     }
     ov.toScreenInto(ax, ay, p, 0);
     ov.toScreenInto(bx, by, p, 2);
     let x0 = p[0], y0 = p[1], x1 = p[2], y1 = p[3];
-    const r = reach + om;
-    if ((x0 > px + r && x1 > px + r) || (x0 < px - r && x1 < px - r) || (y0 > py + r && y1 > py + r) || (y0 < py - r && y1 < py - r)) continue;
+    if ((x0 > px + reach && x1 > px + reach) || (x0 < px - reach && x1 < px - reach) || (y0 > py + reach && y1 > py + reach) || (y0 < py - reach && y1 < py - reach)) continue;
     // square to the track itself, as the stroke shader parts its rails
     if (place) ov.toScreenInto(seg[i * 4], seg[i * 4 + 1], p, 0), ov.toScreenInto(seg[i * 4 + 2], seg[i * 4 + 3], p, 2);
     const dx = p[2] - p[0], dy = p[3] - p[1];
-    if (om) {
-      const u = acrossAt(bands!, i, 0, seg, dx, dy), v = acrossAt(bands!, i, 1, seg, dx, dy);
-      x0 += u.x * o0, y0 += u.y * o0, x1 += v.x * o1, y1 += v.y * o1;
-    }
     const d = segD2(px, py, x0, y0, x1, y1);
     if (!line && !(d < Math.max(best, half * half))) continue;
     // T-5460: parted double track is still hit anywhere across its pair, but ranks by its nearer drawn track, so a
     // crossover drawn between the two is picked where it is the nearer
     let near2 = d;
-    if (line && bandOn === 1 && start && finish && (start.widthLoss > 0 || finish.widthLoss > 0)) share0 = share1 = 1;
     const a1 = a * (1 - share0), b1 = b * (1 - share1);
     if (a1 || b1) {
       const u = acrossAt(source!.band, i, 0, seg, dx, dy), v = acrossAt(source!.band, i, 1, seg, dx, dy);
@@ -272,8 +255,7 @@ export function topSeg(ov: Overlay, seg: Float32Array, count: number, px: number
     // the stroke drawn under the pointer, topmost first; else the nearest (the third value: under it). Bare track's
     // drawn width is not known here, so it goes by its centre line: raised track clicked on is not lost to a tunnel
     // drawn after it a few px off (T-5823)
-    const loss = place ? (ov.renderer.trafficWidths ? 0 : (share0 + share1) / 2 * (1 - BAND_SHARE)) // view: ridersRibbon
-      : start && finish ? Math.min(1, slot / Math.max(widePx, 1e-9)) * (start.widthLoss + finish.widthLoss) / 2 : 0;
+    const loss = traffic ? 0 : (share0 + share1) / 2 * (1 - BAND_SHARE); // view: ridersRibbon
     const bw = 0.5 * hitW * (1 - loss);
     if (near2 <= bw * bw) return [i, near2, true];
     if (near2 < bestD) (bestI = i), (bestD = near2);
@@ -329,13 +311,13 @@ function tripMayBeNear(n: NetworkBuffers, lb: LineBlocks, profile: number, dep: 
   const tau = t - dep;
   if (!tripDrawn(tau) || !phaseCount(n.meta, metaAt(n.meta, profile))) return false;
   const line = profileLine(profile);
-  if (line * 4 + 3 >= n.lineTable.length) return true;
+  if (line >= backBaseOf(n.lineTable)) return true;
   // (a return run on its own way back is placed along its own slot, T-3250)
   const { geo, d } = trainFrame(n, profile, profileS(n, profile, tau));
   const count = n.lineTable[geo * 4 + 1], len = n.lineTable[geo * 4 + 2], step = n.lineTable[geo * 4 + 3];
   const f = lb.first[geo], nb = lb.first[geo + 1] - f;
   if (!(step > 0) || count < 2) return lb.mark[f] === 1;
-  const margin = vehicleLengthM(n.lineCars?.[line] ?? 8) + 30;
+  const margin = vehicleMetres(n, line) + 30;
   const blockAt = (dd: number) => Math.min(nb - 1, Math.floor(Math.min(Math.floor(Math.max(0, Math.min(len, dd)) / step), count - 2) / LINE_BLOCK));
   for (let b = blockAt(d - margin), hi = blockAt(d + margin); b <= hi; b++) if (lb.mark[f + b]) return true;
   return false;
@@ -480,7 +462,10 @@ function cycleShared(ov: Overlay, n: NetworkBuffers, px: number, py: number, slo
 export function pick(ov: Overlay, px: number, py: number, trainsShown: boolean, current: Selection = null, chooseShared = false, size?: (num: number, seg: number) => number, narrows?: (edge: number) => boolean): Selection {
   // Only the live map can show track before its state has arrived.
   if (ov === live.overlay && ov.renderer.netVersion < 0) return null;
+  const move = !current && !chooseShared && !size && !narrows && cacheableHover() && hoverMove;
+  if (move && lastPick?.move === move && lastPick.ov === ov && lastPick.px === px && lastPick.py === py && lastPick.trainsShown === trainsShown) return lastPick.sel;
   const sel = pickHere(ov, px, py, trainsShown, current, chooseShared, size, narrows);
+  if (move && cacheableHover()) lastPick = { move, ov, px, py, trainsShown, sel };
   if (chooseShared) noteTrackClick(ov, px, py, sel?.kind === "track" ? sel.edge : -1);
   return sel;
 }
@@ -515,9 +500,9 @@ function pickHere(ov: Overlay, px: number, py: number, trainsShown: boolean, cur
 
   // trains are not drawn zoomed far out (T-205)
   if (trainsShown && !ov.renderer.trainsHidden) {
-    const t = clock.now();
+    const t = clock.pictureTime(ov);
     const r = ov.renderer;
-    const trips = r.trips, look = r.trainLook;
+    const trips = r.trips, look = r.place;
     // the selected train is drawn over the others (T-242), so it is tried first
     const first = current?.kind === "train" ? r.tripIndex(current.profile, current.dep - r.tripsEpoch) : -1;
     const at = pointerLocal(ov, px, py);
@@ -528,11 +513,12 @@ function pickHere(ov: Overlay, px: number, py: number, trainsShown: boolean, cur
       if (k < r.tripCount && i === first) continue;
       // drawn where the guard holds it (T-1965); the selection keeps the timetable's departure, which its readers find
       // the trip by and add the lag to
-      const prof = trips[i * 2], sel = trips[i * 2 + 1] + r.tripsEpoch, dep = sel + r.tripLag(i);
-      if (marked && !tripMayBeNear(n, marked, prof, dep, t)) continue;
+      const prof = trips[i * 2], dep = trips[i * 2 + 1] + r.tripsEpoch, lag = r.tripLag(i);
+      if (marked && !tripMayBeNear(n, marked, prof, dep + lag, t)) continue;
       const owner = profileLine(prof);
       if (hidden.lines.has(owner)) continue; // T-3420
-      const at = tripAt(n, prof, dep, t, r.tripEnds ? r.tripEnds[i] + r.tripsEpoch : -Infinity, look, r.tripBays ?? undefined, i * BAY_STRIDE);
+      if (!trainsDrawn(n, owner, r.detailedTrains)) continue;
+      const at = tripAt(n, prof, dep, t, r.tripEnds ? r.tripEnds[i] + r.tripsEpoch : -Infinity, look, r.tripBays ?? undefined, i * BAY_STRIDE, lag);
       if (!at || r.tripOnOffLevel(at)) continue; // T-3560
       if (r.detailedTrains) {
         for (let car = 0; car < at.count; car++) {
@@ -542,7 +528,7 @@ function pickHere(ov: Overlay, px: number, py: number, trainsShown: boolean, cur
           const u = Math.max(0, Math.min(1, ((px - x0) * dx + (py - y0) * dy) / (len * len)));
           const d = (x0 + u * dx - px) ** 2 + (y0 + u * dy - py) ** 2;
           if (d < best) {
-            return { kind: "train", line: String(owner), profile: prof, dep: sel };
+            return { kind: "train", line: String(owner), profile: prof, dep };
           }
         }
         continue;
@@ -550,7 +536,7 @@ function pickHere(ov: Overlay, px: number, py: number, trainsShown: boolean, cur
       const [x, y] = ov.toScreen(at.x, at.y);
       const d = (x - px) ** 2 + (y - py) ** 2;
       if (d < best) {
-        return { kind: "train", line: String(owner), profile: prof, dep: sel };
+        return { kind: "train", line: String(owner), profile: prof, dep };
       }
     }
   }
@@ -593,7 +579,9 @@ function pickHere(ov: Overlay, px: number, py: number, trainsShown: boolean, cur
   }
   if (lineHit && !(current?.kind === "line" && current.line === lineHit)) return { kind: "line", line: lineHit };
 
-  for (let i = n.junctionIds.length - 1; i >= 0; i--) {
+  const near = pointsAt(ov, n.junctions, 2, px, py, Math.sqrt(best));
+  for (let j = (near ?? n.junctionIds).length - 1; j >= 0; j--) {
+    const i = near?.[j] ?? j;
     if (nodeOff(n.junctionIds[i])) continue;
     ov.toScreenInto(n.junctions[i * 2], n.junctions[i * 2 + 1], SCRATCH, 0);
     const d = (SCRATCH[0] - px) ** 2 + (SCRATCH[1] - py) ** 2;
@@ -606,7 +594,7 @@ function pickHere(ov: Overlay, px: number, py: number, trainsShown: boolean, cur
   // a bus line has no strokes in the buffers (map/busLayer.ts); drawn under the track, so picked after it (its stops
   // are badges)
   if (ov.renderer.busesShown) {
-    const bus = ov.renderer.buses.lineAt(ov, px, py);
+    const bus = ov.renderer.buses.lineAt(ov, px, py, undefined, !chooseShared && display.peek().trackColour === "direction");
     if (bus >= 0) return (chooseShared && cycleShared(ov, n, px, py, slop, current, size)) || { kind: "line", line: String(bus) };
   }
   if (lineHit) return { kind: "line", line: lineHit };
@@ -620,13 +608,14 @@ function pickHere(ov: Overlay, px: number, py: number, trainsShown: boolean, cur
   return null;
 }
 
-/** Profit belongs to the bus route between stops. A click still opens the busway inspector. */
+/** Direction and Profit belong to the route. A click still opens the busway inspector. */
 export function hoverPick(ov: Overlay, px: number, py: number, trainsShown: boolean): Selection {
   const hit = pick(ov, px, py, trainsShown);
-  if (hit?.kind !== "track" || !ov.renderer.profit || !ov.renderer.busesShown) return hit;
+  const direction = display.peek().trackColour === "direction";
+  if (hit?.kind !== "track" || (!direction && !ov.renderer.profit) || !ov.renderer.busesShown) return hit;
   const w = world.peek(), e = w && edgeOf(w, hit.edge);
   if (e?.kind !== 4 || !e.built || !e.lines.length) return hit;
-  const bus = ov.renderer.buses.lineAt(ov, px, py, e.lines);
+  const bus = ov.renderer.buses.lineAt(ov, px, py, e.lines, direction);
   return bus < 0 ? hit : { kind: "line", line: String(bus) };
 }
 
@@ -640,7 +629,11 @@ export function badgeAt(ov: Overlay, px: number, py: number): Selection {
   if (n && i >= 0) {
     const x = n.marks![i], y = n.marks![i + 1], level = n.marks![i + 5], J = n.junctionIds, P = n.junctions, nodes = world.peek()?.nodes;
     // (a mark is placed at its node's point and level, `networkMarks.ts`; junctions at two levels can share a point)
-    for (let k = 0; k < J.length; k++) if (P[k * 2] === x && P[k * 2 + 1] === y && nodes?.get(J[k])?.level === level && !nodeOff(J[k])) return { kind: "junction", node: J[k] };
+    const near = pointsNear(P, 2, x, y, 0);
+    for (let j = 0; j < (near ?? J).length; j++) {
+      const k = near?.[j] ?? j;
+      if (P[k * 2] === x && P[k * 2 + 1] === y && nodes?.get(J[k])?.level === level && !nodeOff(J[k])) return { kind: "junction", node: J[k] };
+    }
   }
   return ov.renderer.busesShown ? busStopHit(ov, px, py) : null;
 }
@@ -650,9 +643,9 @@ export function badgeAt(ov: Overlay, px: number, py: number): Selection {
 export function busStopHit(ov: Overlay, px: number, py: number): Selection {
   const hit = ov.renderer.buses.stopAt(ov, px, py), w = world.peek();
   if (!hit || hit.id === undefined || hit.id < 0 || !w) return null;
-  const l = w.save.lines.find((x) => x.num === hit.line);
+  const l = linesByNum(w).get(hit.line);
   const s = l && w.lineStats[l.id]?.bus?.stops.find((x) => x.id === hit.id);
   if (!s) return null;
-  if (s.station >= 0) return w.save.stations.some((x) => x.id === String(s.station)) ? { kind: "station", station: String(s.station) } : null;
+  if (s.station >= 0) return stationsById(w).has(String(s.station)) ? { kind: "station", station: String(s.station) } : null;
   return { kind: "busStop", stop: String(s.id), at: [s.lng, s.lat] };
 }

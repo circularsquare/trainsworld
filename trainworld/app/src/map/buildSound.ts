@@ -1,95 +1,64 @@
-// The building sounds (T-1282, T-1413, T-1474, T-1532), under the same volume as the
-// station sounds. They play at the player's click (T-1474), not when the clock worker answers the edit:
-// "bung" (synthesised) when an upgrade or a passage is built, and three recordings: a finger snap when
-// track or a station is placed or blueprint is constructed, a quiet cork pop for a panel click that
-// changes the world (the snap and the pop each in four slight variants, T-1658), and a wood knock for a
-// refused action (T-1659). A soft two-note chime (synthesised) when a game load that took over 30 s
-// finishes (T-1655). Not tied to the zoom: the player made them happen. One sound per click, however
-// many pieces it places.
-
 import { setLoadChimeHook } from "../game/loading";
-import { setAfterEdit, setBeforeEdit, setRefuseHook, world, type Intent } from "../game/world";
+import { setAfterEdit, setRefuseHook, world } from "../game/world";
 import type { EditOp } from "../workers/protocol";
 import type { EditAnswer } from "../workers/clockClient";
 import { audioOut } from "./audioOut";
 import { loadChime, sampleVoice } from "./buildVoices";
 import { sample, type SampleName } from "./samples";
 
-/** The sound an edit makes at the click, or null for a silent one. Track and stations placed are
- * played by the tools themselves (map/tools.ts), which know whether the ghost refuses the click. */
-function soundOf(i: Intent): BuildSound | null {
-  switch (i.op) {
-    case "stationUpgrade": case "link":
-      return i.on ? null : "pop"; // building one sounds when the worker accepts it (afterEditSound)
-    case "separate": case "joinStation": case "separateStation":
-      return "pop";
-    case "stationProps": {
-      // a new platform length changes the stop; a new name does not
-      const s = world.peek()?.save.stations.find((x) => x.num === i.node);
-      return s && s.length !== i.platform ? "pop" : null;
-    }
-    case "setTrainCount": case "setHeadway": case "nudgeRow": case "resetMoves": case "lineCars": case "lineFast": case "lineOneWay": case "lineExact": case "lineLimit":
-    case "setStops": case "toggleStop": case "oneWayStop": case "platformStop": case "dropExactStop": case "addExactStopAfter": case "dropStop": case "endLineAt": case "stopPassed": case "turnEnd": case "openLoop": case "removeLine": case "copyLine": case "groupMembers":
-    case "busSpacing": case "busHand": case "busHandStop": case "busBrt": case "busSize": // T-2940: a bus line's stops, as a train line's
-    case "addTrack": case "addPoint": case "edgesLevel": case "edgesKind": case "flying": case "discardMoveGroup":
-      return "pop";
-    case "rebuild": return null; // sounds once the worker has accepted it (afterEditSound)
-    default:
-      return null;
-  }
-}
+// The drawing tools already sound each placement, before the worker answers.
+export const soundOf: Record<EditOp["op"], BuildSound | null> = {
+  route: null, addStation: null, addBrtStation: null, addPort: null, acceptCrossoverOffer: null,
+  renameStation: null, renameStations: null, renameBusStop: null, renameComplex: null, renameBuilding: null,
+  bindStation: null, bindAll: null, unbindAll: null, movePlanOff: null, blueprintOff: null,
+  groupName: null, undo: null, redo: null, borrow: null, repay: null,
+  addTrack: "snap", addPoint: "snap", edgePis: "snap", moveNode: "snap", moveNodes: "snap",
+  edgesLevel: "snap", edgesKind: "snap", pasteClip: "snap", flying: "snap", stationProps: "snap",
+  separate: "snap", joinStation: "snap", separateStation: "snap", addBuilding: "snap", reshapeBuilding: "snap",
+  removeEdge: "delete", removeStation: "delete", removePieces: "delete", deleteTracks: "delete", removeBuilding: "delete",
+  discardMoveGroup: "delete",
+  construct: "construct", constructAll: "construct", constructLine: "construct", rebuild: "construct", constructMoveGroup: "construct",
+  finalizeLineCrossovers: "construct", stationTracks: "construct", stationWay: "construct", platformEdges: "construct", upgradeLegacyStation: "construct",
+  upgradeAllLegacyStations: "construct", stationUpgrade: "construct", link: "construct",
+  lineLook: null, groupLook: null, lineFareDist: null, fares: null, fareScale: null,
+  fareCityScale: null, fareByCity: null, fareRef: null, fareRail: null, fareFerry: null,
+  fareBus: null, fareLine: null, fareTransfer: null, border: null, fareZones: null,
+  stationFares: null,
+  oneWays: "pop", trackWays: "pop", pieceLimit: "pop", connectBusStop: "pop", disconnectBusStop: "pop",
+  addBusLine: "pop", busRoute: "pop", busSpacing: "pop", busHand: "pop", busBrt: "pop",
+  busSize: "pop", busHandStop: "pop", addFerryLine: "pop", ferryRoute: "pop", ferryBoat: "pop",
+  addLine: "pop", copyLine: "pop", setStops: "pop", oneWayStop: "pop", linePlace: "pop",
+  platformStop: "pop", toggleStop: "pop", toggleStops: "pop", stopOnly: "pop", stopPick: "pop",
+  dropStop: "pop", endLineAt: "pop", stopPassed: "pop", lineExact: "pop", dropCrossover: "pop",
+  turnEnd: "pop", openLoop: "pop", setTrainCount: "pop", setHeadway: "pop", weekendShare: "pop",
+  weekendShareAll: "pop", setPeriods: "pop", setRowTrains: "pop", setRowHeadways: "pop", setHours: "pop",
+  rowWeekend: "pop", nudgeRow: "pop", moveTrain: "pop", resetMoves: "pop", autoSpace: "pop",
+  setStopTime: "pop", setDailyMode: "pop", setDailyCount: "pop", stepDailyCount: "pop", addDailyTrain: "pop", removeDailyTrain: "pop",
+  moveDailyTrain: "pop", setDailyWeekendSame: "pop", removeLine: "pop", lineCars: "pop", lineType: "pop",
+  lineTypes: "pop", lineOneWay: "pop", lineLimit: "pop", groupMembers: "pop",
+};
 
-/** T-5203: waypoint snapshot before a via edit, so "pop" only plays when the worker confirms a waypoint changed. */
-const viaBefore = new Map<number, string>();
-const viasSig = (vias?: readonly { edge: number; slot: number; at: number; run: number; gap: number }[]): string =>
-  (vias ?? []).map((v) => `${v.edge}:${v.slot}:${Math.round(v.at * 1e4)}:${v.run}:${v.gap}`).join("|");
-
-/** T-1683: a construct and a built station upgrade or passage sound once the worker has accepted
- * them; one added only to the blueprint (no charge) gets the quiet pop. */
 function afterEditSound(op: EditOp, a: EditAnswer) {
+  const sound = soundOf[op.op];
+  if (a.noop || !sound) return;
   switch (op.op) {
-    case "construct": case "constructAll": case "constructLine": case "constructMoveGroup": case "rebuild":
-      playBuild("construct");
-      break;
     case "stationUpgrade": case "link":
-      if (op.on) playBuild(a.charge > 0 ? "construct" : "pop");
+      if (!op.on || a.charge <= 0) return playBuild("pop");
       break;
     case "stationTracks": case "stationWay": case "platformEdges": case "upgradeLegacyStation":
-      // T-3332: a built station's change is construction, whatever it charges; a blueprint's is a pop
-      playBuild(world.peek()?.save.stations.find((x) => x.num === op.node)?.built ? "construct" : "pop");
-      break;
-    case "upgradeAllLegacyStations":
-      playBuild("construct");
+      if (!world.peek()?.save.stations.find((x) => x.num === op.node)?.built) return playBuild("pop");
       break;
     case "finalizeLineCrossovers":
-      if (a.ok && (a.crossovers?.built ?? 0) > 0) playBuild("construct");
+      if (!a.crossovers?.built) return;
       break;
-    case "lineVia": case "dropVia": case "moveVia": {
-      const prev = viaBefore.get(op.line);
-      viaBefore.delete(op.line);
-      if (!a.ok) break;
-      const now = viasSig(world.peek()?.lineStats[String(op.line)]?.vias);
-      if (prev === undefined || now !== prev) playBuild("pop");
-      break;
-    }
     case "autoSpace":
-      if (a.ok && !a.autoSpaceWhy) playBuild("pop");
-      break;
-    case "moveTrain": case "moveDailyTrain": case "oneWays": case "trackWays": case "stopOnly": case "stationOnly": case "dropCrossover":
-      if (a.ok) playBuild("pop"); // a refused or unchanged edit gets the notice/knock, not a pop
+      if (a.autoSpaceWhy) return;
       break;
   }
+  playBuild(sound);
 }
 
-/** Plays the building sounds as the player's edits are sent. */
 export function startBuildSounds() {
-  setBeforeEdit((i) => {
-    if (i.op === "lineVia" || i.op === "dropVia" || i.op === "moveVia") {
-      viaBefore.set(i.line, viasSig(world.peek()?.lineStats[String(i.line)]?.vias));
-    }
-    const k = soundOf(i);
-    if (k) playBuild(k);
-  });
   setAfterEdit(afterEditSound);
   setRefuseHook(() => playBuild("knock")); // T-1659
   setLoadChimeHook(() => playBuild("chime")); // T-1655
@@ -123,12 +92,14 @@ export function pickVariant(kind: SampleName, r = Math.random()): number {
 const MASTER = 0.5;
 
 /** "station" (T-1698) is the snap three semitones lower, so a station placed sounds unlike track. */
-export type BuildSound = "chime" | "station" | SampleName;
-const STATION_RATE = 2 ** (-3 / 12);
+export type BuildSound = "delete" | "chime" | "station" | "achievement" | "goal" | SampleName;
+const SNAP_RATE = { station: 2 ** (-3 / 12), delete: 2 ** (-4 / 12) };
 
 /** The same sound twice within this many seconds plays once: a drag that places track several times. */
-const GAP_S: Record<BuildSound, number> = { chime: 1, snap: 0.15, station: 0.15, pop: 0.05, knock: 0.25, construct: 0.3 };
-const last: Record<BuildSound, number> = { chime: -1, snap: -1, station: -1, pop: -1, knock: -1, construct: -1 };
+type SoundKey = Exclude<BuildSound, "goal">;
+const GAP_S: Record<SoundKey, number> = { delete: 0.15, achievement: 2.5, chime: 1, snap: 0.15, station: 0.15, pop: 0.05, knock: 0.25, construct: 0.3 };
+const last: Partial<Record<SoundKey, number>> = {};
+const RISING_PEAK = 0.048;
 
 /** The last sounds asked for, whether or not they were heard (checks read it as `tw.soundLog`). */
 export const soundLog: BuildSound[] = [];
@@ -139,17 +110,22 @@ export function playBuild(kind: BuildSound) {
   const o = audioOut();
   if (!o) return;
   const { ctx, out } = o, t = ctx.currentTime;
-  if (t - last[kind] < GAP_S[kind]) return;
-  if (kind !== "chime") {
-    const file = kind === "station" ? "snap" : kind;
+  const key = kind === "goal" ? "achievement" : kind;
+  if (t - (last[key] ?? -Infinity) < GAP_S[key]) return;
+  if (kind === "achievement" || kind === "goal") {
+    const s = sample("rising");
+    if (!s) return;
+    sampleVoice(ctx, out, t, s, kind === "goal" ? RISING_PEAK / 2 : RISING_PEAK);
+  } else if (kind === "chime") {
+    loadChime(ctx, out, t, 0.35 * MASTER);
+  } else {
+    const pitched = kind === "station" || kind === "delete";
+    const file = pitched ? "snap" : kind;
     // a file still decoding stays silent, without using up the gap
     const s = sample(file);
     if (!s) return;
-    last[kind] = t;
-    const v = kind === "knock" ? { rate: 1, gain: 1 } : variantsOf(file)[pickVariant(kind === "station" ? "snap" : kind)];
-    sampleVoice(ctx, out, t, s, PEAK[file] * v.gain, v.rate * (kind === "station" ? STATION_RATE : 1));
-    return;
+    const v = kind === "knock" ? { rate: 1, gain: 1 } : variantsOf(file)[pickVariant(file)];
+    sampleVoice(ctx, out, t, s, PEAK[file] * v.gain, v.rate * (pitched ? SNAP_RATE[kind] : 1));
   }
-  last[kind] = t;
-  loadChime(ctx, out, t, 0.35 * MASTER);
+  last[key] = t;
 }

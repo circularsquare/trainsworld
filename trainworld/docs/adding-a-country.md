@@ -134,7 +134,9 @@ In this order:
 3. **Extracts**: `world_run.py build T-### XX --dry` lists the rows and their OSM extracts. A row given a whole continent
    gets its country's extract by hand.
 4. **Names and realm** (who and how: the table at the top). A zone named after a rural unit takes its town's name, with the
-   unit's name as an alias. Give the country a line in `realms.json`. The browser check waits for the shown name, so
+   unit's name as an alias. A unit named with its kind of authority ("District", "Okrug") gets its town's name by itself
+   after the solve (`zone-shown.json`, zones.md "Names"); set one by hand only where that rule can't know it. Give the
+   country a line in `realms.json`. The browser check waits for the shown name, so
    a rename after the build makes it fail.
 5. **`pipeline/borders.json`.** Each value goes in the task's note with its reason. The rules are in
    `docs/orchestrator-world.md` "Choosing world work" (commute reach; farm and family workers).
@@ -221,7 +223,9 @@ Done when: `world_run.py status` shows the gated rows shipped.
    `docs/orchestrator-world.md` "Before a region's run". Until a miss is accepted the country is held, and no freeze
    that has it can be published. If the reach was a guess, look at it first. Taking a new country out again has no
    standing command, so that goes to the orchestrator.
-2. `<tc>\stale.py`: 0 market packs name a freed place. `checks\market_check.py`: no problem.
+2. After the new country's market rows are in, run `pipeline/border_fit.py` and then
+   `pipeline/market_zones.py --rows` again. The first pass supplies places to fit, the second applies their border numbers.
+   `<tc>\stale.py`: 0 market packs name a freed place. `checks\market_check.py`: no problem.
 3. `checks\zone_origins.py`: none of the country's rows, and no "centre outside its outline". Fix a wrong centre for that
    row alone; `checks/town_centres.py --apply` rewrites the whole world's.
 4. With census totals, `admin_totals.py shipped <ISO2>`: units held whole sit near 1.00x.
@@ -234,7 +238,7 @@ Done when: `world_run.py status` shows the gated rows shipped.
    orchestrator the server needs a deploy.
 9. **Docs**: the register row, `DECISIONS.md` for a new kind of relaxation or hand patch, a changelog item
    (`tools/changelog.py add`), the entries used up in `notes/zone-fixes-by-country.md`.
-10. **Hotels** (`docs/regional.md` "Holiday places"): `attractions_osm.py run` reads the new extracts, `hotel_rooms.py` makes
+10. **Hotels** ([Holiday places](country-data.md#holiday-places)): `attractions_osm.py run` reads the new extracts, `hotel_rooms.py` makes
     the rooms again, `market_zones.py --holidays --workers N` puts them in every zone file (about 20 minutes on 4 cores)
     and `--rows` redoes the rows. Several countries can share one go. Until then the country's places get no extra people
     from hotel rooms, and `market_zones.py` names it.

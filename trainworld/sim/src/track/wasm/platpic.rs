@@ -4,7 +4,7 @@
 
 use super::*;
 use crate::track::compile::{TrackId, WAY_AB, WAY_BA};
-use crate::track::net::{face_blueprint, face_plan, face_planned, face_use, path_dir, path_edge, with_face_plan, with_face_use, LoopKind, PlatformAt, PlatformId, FACE_BLUEPRINT, FACE_LEFT, FACE_RIGHT, FACE_SIDES};
+use crate::track::net::{face_blueprint, face_plan, face_planned, face_use, with_face_plan, with_face_use, LoopKind, PlatformAt, PlatformId, FACE_BLUEPRINT, FACE_LEFT, FACE_RIGHT, FACE_SIDES};
 
 pub(crate) const PICTURE_ROW: usize = 11;
 
@@ -203,7 +203,7 @@ impl TrackApi {
                 net.lay_blueprint_platforms(node, &mut at, i..i + 1);
             }
             let op = Op::Station { node, data: Some(StationData { at, one: 0, ..old }) };
-            return if matches!(w, Where::End(_)) && old.built { self.commit(op, EditMode::charged()) } else { self.run(op) };
+            return self.commit_platform_edit(node, vec![op], matches!(w, Where::End(_)) && old.built);
         }
         self.refuse(Issue::NoSuchNode { node })
     }
@@ -450,53 +450,43 @@ impl TrackApi {
             // the passing loop (drawn, not yet track): a row each way, trains keeping to the running side
             let r = rows.pop().unwrap();
             let k = net.k_at(r.y);
+            let keep_right = net.station_sides(n).near;
             for (way, side) in [(1u8, -1.0), (2, 1.0)] {
-                let side = if net.right_hand { side } else { -side };
+                let side = if keep_right { side } else { -side };
                 let (x, y) = (r.x - right.sin() * side * 2.0 * k, r.y + right.cos() * side * 2.0 * k);
                 rows.push(Row { t: r.t, piece: r.piece, key: r.key, way, platform: by_axis(heading(way)), x, y, lat: lat(x, y), edges: 0, edge_price: 0.0, lines: vec![] });
             }
         }
-        // the lines stopping here, each beside the platform it stops at (its stop point, found as `run_passes` finds
-        // it); in a passing loop, on the loop track its way takes
+        // the lines stopping here, each beside the platforms its trains stand at (`LineSvc::stop_platform`); in a
+        // passing loop, on the loop track its way takes
         for (l, ls) in self.w.svc.lines.iter().enumerate() {
             if !self.svc_live(l as u32, ls) || !net.line_ok(l as u32) {
                 continue;
             }
             let circle = ls.kind == LoopKind::Circle;
-            for run in ls.runs.iter().take(ls.live_runs()) {
-                for visit in run.visits() {
-                    let (j, i) = (visit.row, visit.idx as usize);
-                    // (a stop its trains pass on a track with no platform, T-3332)
-                    if run.nodes.get(i) != Some(&n) || run.segs.is_empty() || run.pass.get(j) == Some(&true) {
+            for (r, run) in ls.runs.iter().enumerate().take(ls.live_runs()) {
+                for (_, i) in run.stands() {
+                    if run.nodes.get(i) != Some(&n) || run.segs.is_empty() {
                         continue;
                     }
-                    let last = *run.segs.last().unwrap();
-                    let (side, x) = if i > 0 {
-                        (net.d_arrive_side(run.segs[i - 1]), run.segs[i - 1])
-                    } else if circle {
-                        (net.d_arrive_side(last), last)
-                    } else {
-                        let p = net.d_pentry(run.segs[0]);
-                        (net.port_side(path_edge(p), path_dir(p)), run.segs[0])
-                    };
                     let row = if looped {
+                        let x = if i > 0 { run.segs[i - 1] } else if circle { *run.segs.last().unwrap() } else { run.segs[0] };
                         let (_, _, th) = geom::pos_at(net.edge_pieces(e), s);
                         let travel = th + if x.dir() == 1 { PI } else { 0.0 };
                         let way = if (travel - right).cos() > 0.0 { 1 } else { 2 };
                         rows.iter_mut().find(|r| r.way == way)
                     } else {
-                        let side = if net.d_inner_to(x) { Some(0) } else { side };
-                        let sp = if i == 0 && !circle { net.first_stop_point(n, net.d_path_entry(x)) } else { side.and_then(|sd| net.stop_point(n, sd, net.d_track(x.edge()))) };
-                        sp.and_then(|sp| rows.iter_mut().find(|r| r.platform == sp.platform.0 as f64))
+                        let plat = ls.stop_platform(net, r, i, ls.running);
+                        plat.and_then(|p| rows.iter_mut().find(|row| row.platform == p.0 as f64))
                     };
-                    if let Some(r) = row {
-                        if !r.lines.contains(&(l as u32)) {
-                            r.lines.push(l as u32);
+                    if let Some(row) = row {
+                        if !row.lines.contains(&(l as u32)) {
+                            row.lines.push(l as u32);
                         }
                     }
                 }
             }
-            // T-5350, T-7000: alternate platform from `LineSvc::ends` (`terminal_alt_ends`).
+            // T-5350, T-7000: the other platforms an end uses, from `LineSvc::ends` (`terminal_alt_ends`).
             if !looped {
                 for alt in self.terminal_alt_ends(l as u32) {
                     if alt.station == n {
@@ -519,8 +509,9 @@ impl TrackApi {
                     _ => None,
                 });
                 if let Some((piece, key, mid, face)) = at {
-                    // Blueprint platforms are never built yet, even when their sides are laid for blueprint track spread.
-                    let laid = if face_blueprint(face) {
+                    // Blueprint platforms are never built yet, even when their sides are laid for blueprint track spread;
+                    // an unbuilt station with held planned sides and no laid sides has nothing laid yet either.
+                    let laid = if face_blueprint(face) || (!net.station_built(n) && face & FACE_SIDES == 0 && face_plan(face) != 0) {
                         0
                     } else if face & FACE_SIDES != 0 {
                         face
@@ -532,7 +523,7 @@ impl TrackApi {
                     let f = if face_plan(face) != 0 { face_planned(face) } else { laid };
                     let up_is_left = up_is_piece_left(net, piece, mid, right);
                     let held = |right_side: bool| {
-                        net.station_built(n) && face_plan(face) != 0 && (edge_state(f, right_side) == 0) != (edge_state(laid, right_side) == 0)
+                        face_plan(face) != 0 && (edge_state(f, right_side) == 0) != (edge_state(laid, right_side) == 0)
                     };
                     r.edges = edge_state(f, !up_is_left) + 4 * edge_state(f, up_is_left) + 16 * held(!up_is_left) as u8 + 32 * held(up_is_left) as u8;
                     if net.station_built(n) && (f & FACE_SIDES) != FACE_SIDES {

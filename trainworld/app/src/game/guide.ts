@@ -18,6 +18,7 @@ import { saveGuide } from "../workers/clockClient";
 import { t } from "../i18n";
 import { tPlace } from "../i18n/places";
 import type { GuideSave } from "../workers/saveFile";
+import { mobileDevice } from "../workers/deviceMemory";
 
 export type GuideId = "zoom" | "track" | "stations" | "construct" | "line" | "stops" | "trains" | "crowd" | "levels"
   | "play" | "destinations" | "bubble" | "trip" | "star" | "split" | "traffic";
@@ -45,18 +46,18 @@ export const GUIDE_TRACK_M = 5000, GUIDE_STATIONS = 3, GUIDE_APART_M = 500;
 export const GUIDE_SHARE = 1;
 const WORDS: Record<Exclude<GuideId, "star">, string> = {
   get zoom() { return t("guide.zoom"); },
-  get split() { return t("guide.split"); },
-  get destinations() { return t("guide.destinations"); },
-  get bubble() { return t("guide.bubble"); },
-  get trip() { return t("guide.trip"); },
+  get split() { return t(mobileDevice() ? "guide.splitTouch" : "guide.split"); },
+  get destinations() { return t(mobileDevice() ? "guide.destinationsTouch" : "guide.destinations"); },
+  get bubble() { return t(mobileDevice() ? "guide.bubbleTouch" : "guide.bubble"); },
+  get trip() { return t(mobileDevice() ? "guide.tripTouch" : "guide.trip"); },
   get track() { return t("guide.track"); },
   get stations() { return t("guide.stations"); },
   get construct() { return t("guide.construct"); },
   get line() { return t("guide.line"); },
-  get stops() { return t("guide.stops"); },
+  get stops() { return t(mobileDevice() ? "guide.stopsTouch" : "guide.stops"); },
   get trains() { return t("guide.trains"); },
   get play() { return t("guide.play"); },
-  get crowd() { return t("guide.crowd"); },
+  get crowd() { return t(mobileDevice() ? "guide.crowdTouch" : "guide.crowd"); },
   get levels() { return t("guide.levels"); },
   get traffic() { return t("guide.traffic"); },
 };

@@ -10,20 +10,28 @@
 export const SLOTS = 5;
 /** The sim's `timing::PROFILE_VARS` (checked against `TrackApi.profile_vars`). */
 export const PROFILE_VARS = 256;
+/** The sim's `service::LATE_MAX_S` (checked against `TrackApi.late_max_s`), how far back an hour's list of trips
+ * reaches. No train is held further behind its timetable than this, s: past it the timetable is too far from what
+ * can be drawn (a pattern the following loss does not foresee) and it is let through. */
+export const LATE_MAX_S = 1200;
 /** Profile indices a run takes: its slots' and their variants'. */
 export const PROFILES_PER_RUN = SLOTS * PROFILE_VARS;
 /** Profile indices a line takes: both runs'. */
 export const PROFILES_PER_LINE = 2 * PROFILES_PER_RUN;
 /** A trip time within this of a profile phase's start is in that phase, s: trainEval.ts `phaseAt` and `TRAIN_EVAL_GLSL`
- * (`trainDist`). The shader works trip time out in float32, off by up to about 2.5
- * float32 steps of its largest operand: 2^-9 s below 2^15 s (9 h), 2^-8 s up to 2^16 s (18 h), so under 0.01 s. A train
+ * (`trainDist`). The shader counts time from the hour's epoch in float32, off by well under 0.01 s however long the trip
+ * has run. A train
  * the guard holds at a jump (a turn's zero stand, whose far side starts the instant its braking ends) then lands on the
  * far side every frame instead of flipping between the two; a moving train changes phase this much early, which nobody
  * can see. Kept in a module importing nothing so `trainEval.ts`, `terminalBays.ts`, and `rendererShaders.ts` stay acyclic. */
 export const PHASE_EPS_S = 1 / 32;
 /** Allow for the same float32 rounding at both ends of a trip. */
 export const TRAIN_TIME_EPS_S = 0.01;
-/** As in trainDist, a train may stand past its run until its next departure. */
+/** How long a trip lasts on screen, s: its timetabled run and turnaround `seconds`, or up to when its train leaves on its next
+ * trip (`end`, on the clock of its timetabled departure `dep`) where that is sooner: past it the train would be drawn twice.
+ * A list with no ends has them far before any departure. A late trip (the guard's lag) lasts as long, later. As in trainDist. */
+export const shownSeconds = (seconds: number, dep: number, end = -Infinity): number => (end > dep ? Math.min(seconds, end - dep) : seconds);
+/** As in trainDist, a train may stand past its trip (`duration`: `shownSeconds`) until its next departure. */
 export function tripDrawn(tau: number, duration = Infinity, time = Infinity, end = -Infinity) {
   return tau >= -TRAIN_TIME_EPS_S && (tau <= duration + TRAIN_TIME_EPS_S || time <= end + TRAIN_TIME_EPS_S);
 }

@@ -1,6 +1,7 @@
 import type { CityId } from "../game/cities";
 import type { CorridorBook, CorridorRows } from "../game/demand";
 import type { FareArea } from "../game/fareCurve";
+import type { PieceId } from "../game/loadLeft";
 import type { AttractionPoints } from "../game/attractions";
 import { PERIODS } from "../game/periods";
 import type { PurposeKey } from "../game/purposes";
@@ -8,9 +9,10 @@ import type { PurposeKey } from "../game/purposes";
 /** `DemandApi.trip`'s answer layout (sim/src/demand/trip.rs `HEAD`, `PAIR_LEN`, `LEG_LEN`). */
 export const TRIP_LAYOUT = { HEAD: 48, PAIR_LEN: 20, LEG_LEN: 16 } as const;
 /** `IntercityApi::market_trip`'s answer: `MT_HEAD` and `MT_PAIR_LEN` in market_trip.rs. */
-export const MARKET_TRIP_LAYOUT = { HEAD: 29, PAIR_LEN: 7 } as const;
+export const MARKET_TRIP_LAYOUT = { HEAD: 30, PAIR_LEN: 7 } as const;
 /** T-2879: the crowding round shown early before refining to `ROUNDS` (3). */
 export const EARLY_ROUND = 2;
+
 // Messages between the main thread and the demand workers (T-026, T-021; notes/T-026.md).
 //
 // Each worker owns a copy of the city (parsed from the pack it is sent once) and a fixed set of
@@ -22,6 +24,10 @@ export const EARLY_ROUND = 2;
 // the running one at the next period boundary: the old version's remaining results are never
 // sent.
 
+/** What is left of an object once its fields are taken apart by name: anything left fails the typecheck, so a new
+ * field can't be left out of the list unseen */
+export const allNamed = (_rest: Record<string, never>) => {};
+
 /**
  * The network packed for `DemandApi.set_network` (sim/src/demand/api.rs). Stations are indices
  * into the snapshot's station list; lines are in the snapshot's order.
@@ -29,22 +35,22 @@ export const EARLY_ROUND = 2;
 export interface DemandNetwork {
   /** x, y per station in world metres; each pack receives a copy in its own frame */
   stXY: Float32Array;
-  /** each station's complex (T-161, `DemandApi.set_complexes`): equal numbers are one complex */
+  /** each station's complex (T-161, `NetIn.complex`): equal numbers are one complex */
   complex: Uint32Array;
-  /** each station's upgrades (T-1281, `DemandApi.set_upgrades`), absent where none has any */
+  /** each station's upgrades (T-1281, `NetIn.ups`), absent where none has any */
   ups?: Uint8Array;
-  /** station pairs joined by a passage, flat (T-1281, `DemandApi.set_passages`), absent where none */
+  /** station pairs joined by a passage, flat (T-1281, `NetIn.passages`), absent where none */
   passages?: Uint32Array;
-  /** station pairs the player separated, flat (T-4048, `DemandApi.set_apart`), absent where none */
+  /** station pairs the player separated, flat (T-4048, `NetIn.apart`), absent where none */
   apart?: Uint32Array;
   /** stops per line */
   lineN: Uint32Array;
   /** station index of every stop, line after line */
   stops: Uint32Array;
-  /** T-3348 (`DemandApi.set_back_stops`): parallel to `stops`, the station run 1 stops at there (the
+  /** T-3348 (`NetIn.back`): parallel to `stops`, the station run 1 stops at there (the
    * stop's own where it is the same); absent where every line stops alike both ways */
   back?: Uint32Array;
-  /** T-6632 (`DemandApi.set_runs_on`): two entries per line (dir 0, dir 1), each `2 * line + dir`
+  /** T-6632 (`NetIn.on`): two entries per line (dir 0, dir 1), each `2 * line + dir`
    * whose first stop trains carry on into from this direction's last stop, or `0xFFFFFFFF`; absent when none */
   on?: Uint32Array;
   /**
@@ -66,22 +72,24 @@ export interface DemandNetwork {
     byCity?: boolean;
     cityScales?: Record<string, number>;
     hsr?: number;
+    maglev?: number;
     ferry?: number;
     ferrySmall?: number;
     ferryLarge?: number;
     bus?: number;
     brt?: number;
     transfer?: number;
+    perStop?: number;
     lines?: Record<string, number>;
     zones?: FareArea[];
   };
   /** T-4632: a sandbox's border table (game/borderTable.ts `bordersJson`), which every market part is composed with;
    * absent where it is empty */
   borders?: string;
-  /** T-3740 (`DemandApi.set_fare_zones`): each station's fare zone code (game/fareZones.ts, the fare area's id), 0
+  /** T-3740 (`FareIn`): each station's fare zone code (game/fareZones.ts, the fare area's id), 0
    * for none; absent where none has one */
   fz?: Uint32Array;
-  /** T-3758 (`set_fare_zones`): per route node (as `hopKm`) 1 where its line pays the distance fare; absent with no
+  /** T-3758 (`FareIn`): per route node (as `hopKm`) 1 where its line pays the distance fare; absent with no
    * `fz` or none */
   fzDist?: Uint8Array;
   /** T-3758: per route node the fare zone codes of the stations its trains pass to the next stop without stopping,
@@ -90,33 +98,31 @@ export interface DemandNetwork {
   fzPass?: Uint32Array;
   /** km per route node: each line's forward stops then reverse stops, 0 at each end */
   hopKm: Float32Array;
-  /** T-1626 (`DemandApi.set_fare_mul`): each route node's fare multiplier, as `hopKm`; absent: all 1 */
+  /** T-1626 (`FareIn.mul`): each route node's fare multiplier, as `hopKm`; absent: all 1 */
   fareW?: Float32Array;
-  /** T-3578 (`DemandApi.set_base_mul`): each route node's line's own fare multiplier, which the base takes
+  /** T-3578 (`FareIn.base_mul`): each route node's line's own fare multiplier, which the base takes
    * too, as `hopKm`; absent: all 1 */
   baseW?: Float32Array;
   /** T-6525: per station (parallel to `stXY`), the stop's rate and base fare multiples (`cityFareScales`),
    * used by `setUpPops` so riders weigh the exact fares charged at each stop; absent: all 1 */
   fareS?: Float32Array;
   baseS?: Float32Array;
-  /** T-842 (`DemandApi.set_span`): per period and route node (`q * route nodes + r`, route nodes
+  /** T-842 (`NetIn.span`): per period and route node (`q * route nodes + r`, route nodes
    * as `hopKm`), the share of riders with a train due within their tolerance; empty or absent:
    * 1 everywhere */
   span?: Float32Array;
-  /** T-4514 (`DemandApi.set_gaps`): per period and route node as `span`, the factor on the evenly spaced wait of the
+  /** T-4514 (`NetIn.gaps`): per period and route node as `span`, the factor on the evenly spaced wait of the
    * shared stretch the route node leaves on; absent: 1 everywhere */
   gaps?: Float32Array;
-  /** T-3978 (`DemandApi.set_islands`): per route node as `hopKm`, its island platform id (0 for none); absent: none */
+  /** T-3978 (`NetIn.islands`): per route node as `hopKm`, its island platform id (0 for none); absent: none */
   islands?: Uint32Array;
-  /** T-1464 (`DemandApi.set_bus`): per stop (parallel to `stops`) the points of its stretch of
+  /** T-1464 (`NetIn.bus_n` and `bus_pts`): per stop (parallel to `stops`) the points of its stretch of
    * bus route, 0 for none, and their x, y after one another in world metres; absent with no buses */
   catchN?: Uint32Array;
   catchXY?: Float32Array;
-  /** T-2196, T-3888 (`EverydayApi.set_ferry`, `set_stairs`): 1 for each ferry line (whose trips pay no stairs), 0 for the rest; absent with none */
-  ferry?: Uint8Array;
-  /** T-2926 (`DemandApi.set_tram_lines`): 1 for each tram line, 0 for the rest; absent with none */
-  tram?: Uint8Array;
-  /** T-4041 (`set_stairs`): per stop (as `stops`), 1 at a tram stop on the street, where a trip pays no boarding cost; absent with none */
+  /** LineKind per line, omitted for trains alone. */
+  kind?: Uint8Array;
+  /** T-4041 (`NetIn.street`): per stop (as `stops`), 1 at a tram stop on the street, where a trip pays no boarding cost; absent with none */
   streetStops?: Uint8Array;
 }
 
@@ -137,15 +143,10 @@ export function comeMax(free: Float32Array, rounds: Float32Array): Float32Array 
   for (let k = 0; k < free.length; k++) free[k] = Math.max(free[k], rounds[k]);
   return free;
 }
-/**
- * T-1607: one side of a period shared by two workers (its cities' populations in one, its market
- * in the other): that side's segment loads, boardings and alightings after `round`, summed on the
- * whole network's route nodes (3 x nodes), for cluster `cluster` (index in the job's clusters).
- * The page passes it on to the other side's worker.
- */
-export type Loads = { kind: "loads"; version: number; cluster: number; period: number; round: number; side: "cities" | "market" | "held"; loads: Float32Array | Float64Array;
-  /** T-3373 B (`solve.split`, side "held"): the sending worker, and the workers holding the cluster's other populations */
-  from?: number; to?: number[];
+/** A holder's segment loads, boardings and alightings on the whole network for the cluster's other holders. */
+export type Loads = { kind: "loads"; version: number; cluster: number; period: number; round: number; loads: Float64Array;
+  /** T-3373 B (`solve.split`): the sending worker, and the workers holding the cluster's other populations */
+  from: number; to: number[];
   /** T-3373 B stage 6: loads of an edit's local solve or a refine's, not the whole solve's (`local`, `refine`); the
    * riders coming to the platforms, free flow then the last round, 2 x nodes (`come`); a window's final (`window`) */
   tag?: "local" | "refine" | "come" | "window" };
@@ -172,7 +173,7 @@ export interface ClusterFacts {
 /** T-3373 B (`solve.split`): the market's 6 km zones as its holder composed them for `version` (`IntercityApi.zone_boxes`,
  * empty: no market), which the workers holding no market split their clusters by. The page passes it on. */
 export type Zones = { kind: "zones"; version: number; zones: Float64Array };
-/** T-3373 B stage 3/8: a solve's holding plan (`?split=1`). Every zone the solve covers in the registry's order with
+/** T-3373 B stage 3/8: a solve's holding plan. Every zone the solve covers in the registry's order with
  * its cells' box, its primary solving holder (`by`) and optional per-period solver array (`solver`, length 5, when copied),
  * where an edit left its periods off that (`now`, `evenOut`),
  * the market's primary holder (`market`, null: no market open) and optional `marketSolver`, the workers that
@@ -205,7 +206,7 @@ const LOCAL_SELECTION = ["flowRail", "flows", "purposes"] as const;
 const KEPT_SELECTION = [...LOCAL_SELECTION, "icSel", "bareSquares", "subSums", "cellModes", "purposeModes", "airLegs", "regLegs"] as const;
 export const isKeptSelection = <T extends { kind: QueryKind }>(m: T): m is Extract<T, { kind: typeof KEPT_SELECTION[number] }> => KEPT_SELECTION.some(k => k === m.kind);
 /** The questions for the demand views, `ToDemand`'s and `FromDemand`'s kinds alike */
-const QUERY_KIND_LIST = ["cells", "subSums", "cellModes", "station", ...LOCAL_SELECTION, "icSel", "icStation", "purposeModes", "transfers", "trip", "icTrip", "bare", "bareFlows", "bareSquares", "tripLengths", "airLegs", "zoneSquares", "regLegs", "icEveryday", "icZone"] as const;
+const QUERY_KIND_LIST = ["cells", "travel", "subSums", "cellModes", "station", ...LOCAL_SELECTION, "icSel", "icStation", "purposeModes", "transfers", "trip", "icTrip", "bare", "bareFlows", "bareSquares", "tripLengths", "airLegs", "zoneSquares", "regLegs", "icEveryday", "icZone"] as const;
 export type QueryKind = (typeof QUERY_KIND_LIST)[number];
 const QUERY_KINDS: ReadonlySet<string> = new Set(QUERY_KIND_LIST);
 export const isQuery = <T extends { kind: string }>(m: T): m is Extract<T, { kind: QueryKind }> => QUERY_KINDS.has(m.kind);
@@ -216,15 +217,39 @@ export const isQuery = <T extends { kind: string }>(m: T): m is Extract<T, { kin
  * question the page names a worker for (the aux worker's), go as without the split.
  */
 export const ZONE_QUERIES: ReadonlySet<QueryKind> = new Set<QueryKind>(["subSums", "station", ...LOCAL_SELECTION, "purposeModes", "trip", "tripLengths", "bareSquares"]);
+
+export interface TravelPoint { x: number; y: number; city: CityId }
+export interface TravelPin extends TravelPoint {
+  cell: number;
+  /** Whole-network snapshot order, or empty for walks alone. */
+  times: Float32Array;
+  /** perceived minutes to park there, as the trip explorer's */
+  park: number;
+}
+export interface TravelArea {
+  /** minutes by car with the trip explorer's Parking, in place of the network's and a walk's: for the pin's own city */
+  byCar?: true;
+  pin: TravelPin;
+  res: number;
+  west: number; south: number; east: number; north: number;
+  road: number; pinRoad: number;
+}
+export type TravelRequest = TravelPoint | TravelArea;
+/** Longitude, latitude, minutes and travelKey (commutersProtocol.ts) per visible group. */
+export type TravelAnswer = TravelPin | "noCell" | Float64Array;
 export const MARKET_QUERIES: ReadonlySet<QueryKind> = new Set<QueryKind>(["icSel", "icStation", "icTrip", "airLegs", "regLegs", "icEveryday", "icZone"]);
 /** T-3373 B: an answer about a split solve lists the populations it covers (`pops`): zone ids, and this for the
  * market (every cluster's part), each over the periods of the answer's `mask` */
 export const MARKET_POP = "market";
 
+/** A zone's pack as the page sends it: at level of detail `level`, with the rows of the world's attractions that are the
+ * zone's (`zoneAttractions`). Every worker must get the same rows, as they number the zone's last cells. */
+export interface CityPack { id: CityId; header: string; bin: ArrayBuffer; level?: number; attractions: Uint32Array }
+
 export type ToDemand =
   /** start the WASM with the periods this worker solves; city packs (header text and .bin) and
    * zones' market packs may come here or in `open`s after it (T-149) */
-  | { kind: "init"; packs: { id: CityId; header: string; bin: ArrayBuffer }[]; intercity?: MarketPack[]; rows?: MarketRows; periods: number[]; aux?: boolean;
+  | { kind: "init"; packs: CityPack[]; intercity?: MarketPack[]; rows?: MarketRows; periods: number[]; aux?: boolean;
       /** T-173: open a small synthetic everyday layer first (`everyday_warm_up`), before `ready` */
       warmEveryday?: boolean;
       /** T-2802: the least the WASM memory grows by, bytes (`heapStep` in deviceMemory.ts) */
@@ -238,13 +263,7 @@ export type ToDemand =
       groups?: number[][];
       /** T-4103: a solving worker that also holds the zones open bare and answers the aux worker's questions (a phone's
        * pool has no aux worker, `phoneLoad`); `groups` as for the aux worker */
-      bareToo?: boolean;
-      /** T-1607: the periods whose market this worker solves in a solve with the barrier (`share`
-       * true in every solving worker when any market sits apart from its period's cities) */
-      markets?: number[]; share?: boolean;
-      /** T-3373 B stage 2 `?exactSum=1`: sums across populations in whole steps (`exactSum.ts`); dev
-       * `?sumOrder=reverse` (`reverseSums`): their populations taken in reverse order */
-      exactSum?: boolean; reverseSums?: boolean }
+      bareToo?: boolean }
   /** open more city packs and/or zones' market packs (T-149, T-377); answered by `opened`. A
    * market pack is its text or, from the page, its UTF-8 bytes (T-180: decoded in the worker; the
    * aux worker, which never opens one, gets empty bytes). `bare` (T-325, aux worker only): a zone
@@ -256,7 +275,7 @@ export type ToDemand =
    * (once the solve in hand ends, if it covers the zone); the aux worker opens every zone fine */
   | {
       kind: "open";
-      packs: { id: CityId; header: string; bin: ArrayBuffer; level?: number }[];
+      packs: CityPack[];
       intercity?: MarketPack[];
       rows?: MarketRows;
       drives?: Uint8Array;
@@ -272,8 +291,7 @@ export type ToDemand =
   | { kind: "close"; ids: CityId[]; markets?: CityId[]; bare?: boolean }
   /** solve every period of this worker on `net`: free flow, then `rounds` crowding rounds */
   | { kind: "solve"; version: number; net: DemandNetwork; rounds: number;
-      /** T-4343: a load's crowding rounds each take this much of the first round's time (the browser's last measured ratio), sizing the units no passes time yet */
-      later?: number;
+      looks?: boolean;
       /** T-327: start each crowding round only once `go` allows it */
       barrier?: boolean;
       /** T-409: the market's zones as one, so its clusters merge through it */
@@ -294,11 +312,6 @@ export type ToDemand =
       /** T-2045: the focus pool's solve of `only`: kept once solved, though its free flow was
        * estimated (no whole solve ever reuses it there), so its zone answers after the next solve */
       keep?: boolean;
-      /** T-1543: this solving worker's part k of n: a free-flow round shown before it is solved (a
-       * rough solve's, the zone in view's preview after an edit) is one period solved in n parts of
-       * its origins, every period estimated from each part, sent as `result`s with `part` that the
-       * page adds up */
-      part?: [number, number];
       /** T-1862: a cluster keeps its result only on exactly the network it solved */
       exactKeep?: boolean;
       /** T-2624: no free-flow preview after the edit: every line has the stops the shown
@@ -310,7 +323,7 @@ export type ToDemand =
       /** T-1733: the network's line ids (`lineN` order) and station ids (`stXY` order), so a worker
        * can carry what it holds solved over to the next network's route nodes */
       ids?: { lines: string[]; stations: string[] };
-      /** T-3373 B stage 3 (`?split=1`): this worker solves only the zones and market it holds, every period, and
+      /** T-3373 B stage 3: this worker solves only the zones and market it holds, every period, and
        * trades each round's loads with the other holders of a cluster through the page */
       split?: SplitPlan;
       /** T-2188: the idle refresh, a whole solve of the network solved last: the clusters holding a period from a
@@ -345,12 +358,11 @@ export type ToDemand =
   | { kind: "rows"; id: number; key: string; place: number }
   /** T-1174, dev server only (`twDemand.client.debugPanic`): make this worker's WASM panic, `now`
    * or in the running solve's next step */
-  | { kind: "debugPanic"; when: "now" | "solve" | "stall"; oom?: boolean }
+  | { kind: "debugPanic"; when: "now" | "solve"; oom?: boolean }
   /** T-4696, T-3160: the world's attractions as typed columns (`init`'s `attractionsFollow`) */
   | { kind: "attractions"; rows: AttractionPoints }
   /** T-1205: the pool has shrunk: this worker's periods from now on (`init`'s `periods`, `groups`) */
-  | { kind: "periods"; periods: number[]; groups?: number[][]; markets?: number[]; share?: boolean }
-  /** T-1607: a period's loads from the worker solving the other side of it (`FromDemand` "loads") */
+  | { kind: "periods"; periods: number[]; groups?: number[][] }
   | Loads
   | Zones
   | Facts
@@ -363,27 +375,28 @@ export type ToDemand =
   // has, just before that round's last `result`.
   /** the city's cells and zones (static; any worker) in world metres */
   | { kind: "cells"; id: number; city: CityId }
-  /** rail trips by subzone over this worker's periods (`DemandApi.sub_sums`) */
+  | { kind: "travel"; id: number; city: CityId; version: number; round: number; request: TravelRequest | null; bare: boolean }
+  /** rail trips by subzone over this worker's periods (`DemandApi.sub_sums_day`) */
   | { kind: "subSums"; id: number; city: CityId; version: number; round: number }
   /** commuters a day per cell by mode from every worker's `subSums` added up (one worker) */
   | { kind: "cellModes"; id: number; city: CityId; version: number; round: number; sums: Float32Array }
-  /** one station's riders over this worker's periods (`DemandApi.station_riders`); `station`
+  /** one station's riders over this worker's periods (`DemandApi.station_riders_day`); `station`
    * indexes the solve's station list (`DemandNetwork.stXY`) */
   | { kind: "station"; id: number; city: CityId; version: number; round: number; station: number }
-  /** a selection's rail trips over this worker's periods (`DemandApi.flow_rail`, T-098); `end`
+  /** a selection's rail trips over this worker's periods (`DemandApi.flow_rail_day`, T-098); `end`
    * 0 homes, 1 jobs; `cells` pack cell ids */
   | { kind: "flowRail"; id: number; city: CityId; version: number; round: number; end: number; cells: Uint32Array }
   | { kind: "purposes"; id: number; city: CityId; version: number; round: number; end: number; cells: Uint32Array }
   /** the selection's commuters by mode spread over the far end, from every worker's `flowRail`
-   * added up (`DemandApi.flows`, one worker) */
+   * added up (`DemandApi.flows_day`, one worker) */
   | { kind: "flows"; id: number; city: CityId; version: number; round: number; end: number; cells: Uint32Array; sums: Float32Array }
   /** longer trips (T-118) of a bubble selection's cells over this worker's periods
-   * (`IntercityApi.selection_flows`); `end` 0 homes, 1 jobs; `cells` pack cell ids of `city` */
+   * (`IntercityApi.selection_all_day` + `selection_rail_day`); `end` 0 homes, 1 jobs; `cells` pack cell ids of `city` */
   | { kind: "icSel"; id: number; city: CityId; version: number; round: number; end: number; cells: Uint32Array;
       /** T-336: the selection's squares, from the aux worker's `bareSquares`, for a zone open bare
        * there (this worker does not hold it); `cells` and `end` are then unread */
       sq?: SelSquares }
-  /** a station's longer-trip rail riders over this worker's periods (`IntercityApi.station_flows`) */
+  /** a station's longer-trip rail riders over this worker's periods (`IntercityApi.station_flows_day`) */
   | { kind: "icStation"; id: number; city: CityId; version: number; round: number; station: number }
   /** one everyday purpose's local trip legs per cell by mode over this worker's periods
    * (`EverydayApi.cell_modes_of`, T-158); `purpose` indexes `EVERYDAY_KEYS` (game/purposes.ts) */
@@ -396,7 +409,8 @@ export type ToDemand =
   /** the trip explorer (T-195): one trip from `from` to `to` (world metres) in every period this
    * worker holds, as a commute (`DemandApi.trip`), or with `purpose` (T-586: an index into
    * `EVERYDAY_KEYS`) as that everyday purpose (`EverydayApi.trip`; answers 0 for a city without it) */
-  | { kind: "trip"; id: number; city: CityId; version: number; round: number; from: [number, number]; to: [number, number]; purpose?: number }
+  /** `cells`: the two cells where known, asked about in place of the points */
+  | { kind: "trip"; id: number; city: CityId; version: number; round: number; from: [number, number]; to: [number, number]; purpose?: number; cells?: [number, number] }
   /** T-866: the trip explorer between zones, in every period this worker holds
    * (`IntercityApi.market_trip`): the longer trips of a selection's cells (as `icSel`) with place
    * `far`, or its 6 km zone `farGid` (-1 the whole place) */
@@ -423,7 +437,8 @@ export type ToDemand =
   | { kind: "zoneSquares"; id: number; city: CityId; version: number; round: number }
   /** T-3503: the regional layer's legs with other places at the zone's squares (market metres) over
    * this worker's periods (`IntercityApi.zone_legs_day`); `kinds`: bit 0 longer trips, bit 1
-   * commutes, bit 2 + k everyday kind k */
+   * commutes, bit 2 + k everyday kind k, and past those (selection.rs `LONG_HOLIDAYS`, `LONG_REST`) bit 9 only the
+   * holidays of the longer trips, bit 10 only the rest */
   | { kind: "regLegs"; id: number; city: CityId; version: number; round: number; xy: Float32Array; kinds: number }
   /** T-4610: a zone place's everyday outings across its lines by partner place over this worker's periods
    * (`IntercityApi.everyday_partner_legs`) */
@@ -444,6 +459,7 @@ export type Heap = [live: number, peak: number];
 export interface BareFigures { summary: number[][]; parts: number[][]; keys: string[] }
 
 export type FromDemand =
+  | { kind: "look"; version: number; city: CityId; figures: BareFigures; days: { day: number; mask: number; sums: Float32Array; everyday: Float32Array | null }[] }
   | {
       kind: "ready";
       cityInfo: Record<CityId, number[]>;
@@ -486,7 +502,7 @@ export type FromDemand =
   | { kind: "dead"; error: string; panic: string; memBytes: number }
   /** T-7173: a crowding or capacity call was refused and recovered in place; English line for twstats */
   | { kind: "recovered"; line: string }
-  | {
+  | ({
       kind: "result";
       version: number;
       period: number;
@@ -543,7 +559,7 @@ export type FromDemand =
        * `lean` (T-1373): the longer trips times their pair's lean, a block each of seg, board and
        * alight; a going-out day's longer trips are theirs plus it, a coming-back day's less it. Then
        * (T-5958) the same three blocks times their pair's touristiness, which a day's longer trips
-       * add times its tilt (`dayWeights`).
+       * add times its tilt (`dayWeights`). Then (T-7842) the same three times their pair's holiday share.
        */
       parts?: { keys: string[]; seg: Float32Array; board: Float32Array; alight: Float32Array; lean?: Float32Array };
       /** this stage in the worker, ms, and set_network's ms when this was the version's first stage */
@@ -562,15 +578,12 @@ export type FromDemand =
       cluster?: { cities: CityId[]; market: boolean; lines: Uint32Array; local?: boolean; step?: boolean };
       /** T-2045: in a solve of `only` zones, the lines it gives figures (indices into the network's) */
       onlyLines?: Uint32Array;
-      /** T-1543: one worker's part k of n of the period's origins (`solve.part`): every figure is the
-       * part's, to be added to the other parts', the market's only in the worker holding the period.
-       * `fareRaw`: the sums `fareSense`'s local reach is worked out from (rail trips per curve
-       * dollar, the same times km, rail trips, their km), which add up where reaches do not */
-      part?: [number, number];
-      fareRaw?: [number, number, number, number];
-      /** T-3373 B stage 2 (`exactSum`): with `part`, the part's sums before rounding */
-      exact?: ExactParts;
-    }
+    } & (
+      | { part?: never; exact?: never; fareRaw?: never }
+      /** Add unrounded sums across workers before rounding once. Fare reach needs the raw
+       * local totals (rail trips per curve dollar, those times km, rail trips, their km). */
+      | { part: [number, number]; exact: ExactParts; fareRaw: [number, number, number, number] }
+    ))
   | Loads
   | Zones
   | Facts
@@ -591,13 +604,21 @@ export type FromDemand =
    * stage's mean unit time, ms (0: not known). T-3599: `left`, each stage's units not ended by their
    * expected ms from the last passes; `blind`, the size (populations) of those with none; `cur`, the unit
    * in hand's (null: none), `curSize` its size; `sizeMs`, this solve's ms a population (from its units with
-   * none once one has ended); T-4343: `blindLate`, `viewBlindLate`, `curLate` and `sizeMsLate` the same for the units of the crowding rounds after the first, each timed by its own round once one has ended, `sizedLate` their size ended (T-4211); `ran`, `ranExp` and `ranN`, this solve's units ended with one, their ms as run
+   * none once one has ended); `ran`, `ranExp` and `ranN`, this solve's units ended with one, their ms as run
    * and as expected and how many; `viewLeft`, `viewBlind` and `curView` the same for the units before the
    * zone in view's figures; `leftQ`, `ranQ`, `expQ`, `nQ` and `curQ` the whole solve's by period; T-4361: `gapLeft` and `viewGapLeft`, the ms between units still to come
    * (those to the end and to the view's figures), at the mean gap this solve's units had in their stage so far (0 before one has shown) */
   /** T-3781: a barrier solve's period `period` of round `round` started here (its `result` ends it); a report's
    * diagnosis names the period a quiet worker is in */
   | { kind: "unit"; version: number; round: number; period: number }
+  /** T-7916: a whole solve in step's time left (game/loadLeft.ts): every piece this worker will calculate each pass, in
+   * order; each cluster's number, stations and line stops; and the number of the one solved ahead (`plan.ahead`) */
+  | { kind: "pieces"; version: number; pieces: PieceId[]; groups: [number, number, number][]; ahead: number | null }
+  /** one of them run in round `round`, in `ms` */
+  | { kind: "pass"; version: number; round: number; piece: PieceId; ms: number }
+  /** after `round` of a cluster's period, which of its pieces here the next rounds would skip (`rests`), maybe none;
+   * round -1: kept from an earlier solve, so never run */
+  | { kind: "rests"; version: number; round: number; cluster: number; period: number; pieces: PieceId[] }
   | {
       kind: "work";
       version: number;
@@ -611,11 +632,6 @@ export type FromDemand =
       cur: number | null;
       curSize: number;
       sizeMs: [number, number];
-      blindLate: [number, number];
-      viewBlindLate: [number, number];
-      curLate: boolean;
-      sizeMsLate: [number, number];
-      sizedLate: [number, number];
       ran: [number, number];
       ranExp: [number, number];
       ranN: [number, number];
@@ -633,10 +649,12 @@ export type FromDemand =
   /** `localHeld` (T-2188): a cluster here holds a period from a local solve no whole solve has replaced since;
    * `unitMs` (T-3373 B stage 8): measured pass ms per period for each unit this worker solved (-1 for periods not solved or not timed here) */
   | { kind: "done"; version: number; memBytes: number; heap?: Heap; clusters?: [number, number]; periods?: [number, number]; local?: CityId[]; localHeld?: boolean; unitMs?: Record<string, number[]> }
-  /** a worker's `sub_sums` for one city once all its periods have `round` (sent unasked, T-119);
+  /** a worker's `sub_sums_day` for one city once all its periods have `round` (sent unasked, T-119);
    * `local` (T-2532): an edit's local result's, which its whole solve's of the same round replace */
   | { kind: "sums"; version: number; round: number; city: CityId; mask: number; sums: Float32Array; everyday: Float32Array | null; day?: number; local?: true }
-  | { kind: "cells"; id: number; city: CityId; xy: Float32Array; h3: BigUint64Array; zone: Uint32Array; zoneXY: Float32Array }
+  /** `attractions`: for each of the last cells, its attraction's row in the world's list */
+  | { kind: "cells"; id: number; city: CityId; xy: Float32Array; h3: BigUint64Array; zone: Uint32Array; zoneXY: Float32Array; attractions: Uint32Array }
+  | { kind: "travel"; id: number; city: CityId; answer: TravelAnswer | null }
   /** T-2136: null when this worker holds no market with that book */
   | { kind: "rows"; id: number; rows: CorridorRows | null }
   /** `mask`: bit q set for each period included; null sums: no network, or not `version` */
@@ -651,16 +669,16 @@ export type FromDemand =
   | { kind: "flowRail"; id: number; city: CityId; version: number; mask: number; sums: Float32Array | null }
   /** `[rail, walk, drive, cut rail, cut walk, cut drive, n, n cells.., rail.., walk.., drive.., none, cut none, none..]` */
   | { kind: "flows"; id: number; city: CityId; version: number; packed: Float32Array | null }
-  /** `mask` as `subSums`; `packed` as `IntercityApi.selection_flows` (null: no network, or not `version`) */
+  /** `mask` as `subSums`; `packed` as `IntercityApi.selection_all_day` / `selection_rail_day` (null: no network, or not `version`) */
   | { kind: "icSel"; id: number; city: CityId; version: number; mask: number; packed: Float64Array | null }
-  /** `packed` as `IntercityApi.station_flows` */
+  /** `packed` as `IntercityApi.station_flows_day` */
   | { kind: "icStation"; id: number; city: CityId; version: number; mask: number; packed: Float64Array | null }
   /** eight blocks of one value per cell as `cellModes`, trip legs; empty when the city has no such
    * purpose; null: no network, or not `version` and `round` */
   | { kind: "purposeModes"; id: number; city: CityId; version: number; mask: number; modes: Float32Array | null }
   /** triples (route node arriving, route node leaving, riders), each pair once, summed over this
-   * worker's periods (f64 in whole steps with `exactSum`); null: no network, or not `version` and `round` */
-  | { kind: "transfers"; id: number; city: CityId; version: number; mask: number; pairs: Float32Array | Float64Array | null }
+   * worker's periods (f64 in whole steps); null: no network, or not `version` and `round` */
+  | { kind: "transfers"; id: number; city: CityId; version: number; mask: number; pairs: Float64Array | null }
   /** one `DemandApi.trip` answer per period in `periods` (the cells' x, y turned into world
    * metres); null: no network, or not `version` and `round` */
   | { kind: "trip"; id: number; city: CityId; version: number; mask: number; periods: number[]; answers: Float64Array[] | null }
@@ -696,6 +714,8 @@ export type FromDemand =
   /** T-2365: eight blocks of `trip_length_edges` bins each (trips, rail, walking, no way, then their
    * km); null: not `version` and `round` (or not held here); `everyday` null for a zone without the layer */
   | { kind: "tripLengths"; id: number; city: CityId; version: number; mask: number; edges: Float32Array; commute: Float64Array | null; everyday: Float64Array | null; kinds: Float64Array | null };
+export type ResultPart = Extract<FromDemand, { kind: "result"; exact: ExactParts }>;
+
 /** T-3373 B: a question's answer as it arrives, with the populations it covers when the solve asked about was split
  * (`MARKET_POP`); transfers' also every population of the clusters holding a route node asked about (`of`), a cluster's
  * market part as `market:<cluster>`, and `popMasks` when a worker holds populations with different period masks */

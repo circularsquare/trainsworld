@@ -7,11 +7,12 @@
 // the track, as the trains stop at its middle there (sim service.rs). Its width is fixed on the
 // ground too (T-204), so the box keeps one shape at every zoom. Zoomed out (below
 // STATION_BOX_ZOOM) every station is its own dot instead, a complex's dots joined by connectors under
-// one outline (T-313, renderer.ts), and below STATIONS_ZOOM stations are not drawn (T-205, T-542).
+// one outline (T-313, renderer.ts), and below STATIONS_ZOOM ordinary dots are hidden (T-205, T-542).
 // Selection never changes the size: a selected station gets an outline and a glow (T-189). The
 // player's links are drawn as thin bridges between two platforms (T-217, `bridgeEnds`,
 // `bridgeShape`).
 
+import { isTram, specOf, TRACK_SPECS } from "../game/trackKinds";
 import { unitPerPxAt } from "./geo";
 import { interp } from "./gl";
 import { LINE_PX } from "./strokeWidth";
@@ -193,6 +194,7 @@ export interface PlatformLine {
   lineOffs?: Float32Array;
 }
 
+// Stored push ends can drift by 6.4 mm when a track is fitted again.
 export const LAYOUT_EPS_M = 0.01;
 const ROW = PLATFORM_POINTS + 1;
 
@@ -421,11 +423,22 @@ export function shiftedPlatform(sh: PlatformShape, by: number): PlatformShape {
   return { mx: sh.mx + uy * by, my: sh.my - ux * by, ax: sh.ax, ay: sh.ay, phi: sh.phi, pts };
 }
 
+/** Platform `sh` straight, from one end towards the other through its middle. */
+const straightPlatform = ({ mx, my, ax, ay }: PlatformShape): PlatformShape => ({ mx, my, ax, ay, phi: 0 });
+
 /** T-4857: a station's platform `sh` and its box's true half width, local units (`perM` a metre): over the tracks of
  * `span` where it has one, else on the line `sh` follows. Every box drawn (network.ts, the ghost, a box drawn ahead)
- * comes from here. */
-export function spanBox(sh: PlatformShape, perM: number, span?: PlatformSpan | null): { sh: PlatformShape; half: number } {
+ * comes from here. `look`: its `stationLook`; a cable station's box is straight where its cable turns in it. */
+export function spanBox(sh: PlatformShape, perM: number, span: PlatformSpan | null, look: number): { sh: PlatformShape; half: number } {
+  if (look & ST_CABLE) sh = straightPlatform(sh);
   return span ? { sh: shiftedPlatform(sh, span.off * perM), half: span.half * perM } : { sh, half: PLATFORM_HALF_M * perM };
+}
+
+/** `spanBox` with the box's line: what a platform box is drawn along, and what an island's sides run on (their
+ * tracks' offsets count from it). */
+export function spanLine(sh: PlatformShape, perM: number, span: PlatformSpan | null, look: number): { sh: PlatformShape; half: number; line: ArrayLike<number> } {
+  const box = spanBox(sh, perM, span, look);
+  return { ...box, line: platformPoints(box.sh) };
 }
 
 /** Dots are this much wider in radius than T-189's (T-313, T-322). */
@@ -473,6 +486,7 @@ export interface StationStyle {
   boxes: boolean;
   /** dot radius: ordinary, transfer */
   radius: [number, number];
+  fades: number[];
   /** a line's width (Height and Max speed show the track at it) */
   linePx: number;
   ringPx: number;
@@ -480,7 +494,7 @@ export interface StationStyle {
   boxLinePx: number;
   boxRingPx: number;
   halfPitchPx: number;
-  /** zoomed out below STATIONS_ZOOM: only selected stations are drawn and picked (T-205) */
+  /** zoomed out below STATIONS_ZOOM: only selected, kept and hovered stations are drawn and picked (T-205) */
   hidden?: boolean;
   /** T-5253: single-track drawn half width and unspread double-track outer edge (CSS px), matching PLATFORM_VS */
   trackHalfPx?: number;
@@ -562,6 +576,8 @@ export interface StationShape {
   ny: number;
   halfLength: number;
   halfWidth: number;
+  /** how far its corners are rounded, 0 square (`cornerOf`) */
+  corner: number;
   /** Across offset baked into pts, so strips can still follow the tracks. */
   shift: number;
   /** > 0: drawn as a dot of this radius at (x, y) */
@@ -644,20 +660,12 @@ export function stationShape(x: number, y: number, sh: PlatformShape, halfWidth:
   return {
     x: cx, y: cy, ux, uy, nx, ny,
     halfLength,
-    halfWidth: hw, shift,
+    halfWidth: hw, corner: cornerOf(kind.flags, hw), shift,
     dot: st.boxes ? 0 : Math.max(st.radius[transfer ? 1 : 0] * (kind.flags & ST_TRAM ? TRAM_DOT : 1), dotCoverPx(st)),
     ...(st.boxes ? { pts } : {}),
     ...(st.boxes && kind.flags & ST_ROOM ? { room: roomSize(perLoc, mPx, st) } : {}),
     ...(depth ? { bulge: { cy: one * 0.5 * depth, hl: ONE_BULGE_K * halfLength, hw: hw + 0.5 * depth } } : {}),
   };
-}
-
-/** At least how far, CSS px, a station's shape reaches beyond its centre line's points: its half
- * width or dot, with `halfWidth` its true half width (local units) and `perLoc` CSS px per local
- * unit. A pick skips a station whose node is further than this plus its line's reach (T-724). */
-export function stationReachPx(st: StationStyle, halfWidth: number, perLoc: number): number {
-  const hw = Math.max(boxHalfLoc(st, halfWidth) * perLoc, boxHalfPxAtBoxZoom(st));
-  return 2 * Math.max(hw, st.radius[0], st.radius[1], dotCoverPx(st));
 }
 
 /** Screen-space CSS px margin beyond a station's ground AABB (platform + 4x halfWidth) for view culling and picking. */
@@ -682,12 +690,12 @@ export function stationCoords(s: StationShape, px: number, py: number): [number,
 export function stationDistance(s: StationShape, px: number, py: number): number {
   if (s.dot > 0) return Math.hypot(px - s.x, py - s.y) - s.dot;
   const [a, b] = stationCoords(s, px, py);
-  const box = (hl: number, hw: number, cy: number) => {
-    const dx = Math.abs(a) - hl, dy = Math.abs(b - cy) - hw;
-    return Math.hypot(Math.max(dx, 0), Math.max(dy, 0)) + Math.min(Math.max(dx, dy), 0);
+  const box = (hl: number, hw: number, cy: number, r: number) => {
+    const dx = Math.abs(a) - hl + r, dy = Math.abs(b - cy) - hw + r;
+    return Math.hypot(Math.max(dx, 0), Math.max(dy, 0)) + Math.min(Math.max(dx, dy), 0) - r;
   };
-  const d = box(s.halfLength, s.halfWidth, 0);
-  return s.bulge ? Math.min(d, box(s.bulge.hl, s.bulge.hw, s.bulge.cy)) : d;
+  const d = box(s.halfLength, s.halfWidth, 0, s.corner);
+  return s.bulge ? Math.min(d, box(s.bulge.hl, s.bulge.hw, s.bulge.cy, 0)) : d;
 }
 
 export function insideStation(s: StationShape, x: number, y: number, padding = 0) {
@@ -713,6 +721,8 @@ export function pointInPoly(poly: ArrayLike<number>, px: number, py: number, pro
   }
   return inside || (padding > 0 && minD2 <= padding * padding);
 }
+/** ST_SHARED enlarges the dot where multiple lines stop. ST_DOUBLE draws both sides of double track. */
+export const ST_SHARED = 1, ST_BLUEPRINT = 2, ST_OFF = 8, ST_DOUBLE = 16;
 
 /** A station's upgrades as drawn, in its flags (network.ts, T-1416): its complex's waiting room on
  * this box, on the + side of the platform with ST_FLIP (facilityPlace.ts, T-1528), park and ride
@@ -723,6 +733,16 @@ export const ST_ROOM = 32, ST_FLIP = 64, ST_PARK = 128, ST_TERMINAL = 256, ST_BU
 export const ST_BUILDING = 2048;
 /** a tram stop (T-2926): its dot is smaller */
 export const ST_TRAM = 4096;
+/** a cable station (T-8213): its box is straight, with round corners and no gray platforms */
+export const ST_CABLE = 32768;
+/** The look a station gets from its own track, one of its flags; 0 for the plain one. */
+export const ST_LOOK = ST_TRAM | ST_CABLE;
+export const stationLook = (n: { kind?: number }, brt?: unknown): number =>
+  brt || isTram(n) ? ST_TRAM : specOf(n) === TRACK_SPECS.cable ? ST_CABLE : 0;
+/** A cable station's corners, as a share of its box's half width. */
+const CABLE_CORNER = 0.42;
+export const cornerOf = (flags: number, halfWidth: number): number => (flags & ST_CABLE ? CABLE_CORNER * halfWidth : 0);
+export const CORNER_GLSL = `float cornerOf(int flags, float halfWidth) { return (flags & ${ST_CABLE}) != 0 ? ${CABLE_CORNER.toFixed(2)} * halfWidth : 0.0; }`;
 /** T-3332, T-5891: a one-platform station (`oneBox`), its platform on the + side of its box's axis, or with ST_ONE_NEG
  * the other: its bulge on that side, its riders filling the whole box */
 export const ST_ONE = 8192, ST_ONE_NEG = 16384;
@@ -750,11 +770,32 @@ float boxSidePx(float truePx, float perLoc, float mPx, int flags, int side, bool
 }
 `;
 export const DOT_GLSL = `
+int dotRank(int flags) {
+  return ((flags & ${ST_TRAM}) != 0 ? 0 : 2) + ((flags & ${ST_SHARED}) != 0 ? 1 : 0);
+}
 float dotRadius(int flags, vec2 radius, float line, float ring, float pixel) {
-  float r = ((flags & 1) != 0 ? radius.y : radius.x) * ((flags & ${ST_TRAM}) != 0 ? ${TRAM_DOT.toFixed(2)} : 1.0);
+  float r = ((flags & ${ST_SHARED}) != 0 ? radius.y : radius.x) * ((flags & ${ST_TRAM}) != 0 ? ${TRAM_DOT.toFixed(2)} : 1.0);
   return max(r, ${(0.5 * PLAIN_COVER).toFixed(2)} * line + ring + pixel);
 }
 `;
+export function dotRank(flags: number) {
+  return (flags & ST_TRAM ? 0 : 2) + (flags & ST_SHARED ? 1 : 0);
+}
+
+export function dotFades(zoom: number, [single, shared]: StationStyle["radius"], ringPx: number) {
+  // Test the unexpanded radius so the minimum drawn size doesn't override the slider.
+  const minimum = interp(zoom, [[12.8, 0], [13, 1]]);
+  const fade = (r: number) => zoom < STATIONS_ZOOM ? 0 : Math.min(1, Math.max(minimum, (r - ringPx - 1) / 0.15));
+  // One value per kind, so a whole line's dots go together. Trams take their smallest dot, which hides a
+  // dense network's unreadable ones; trains their largest, which keeps them from STATIONS_ZOOM at size 1.
+  const tram = fade(single * TRAM_DOT), rail = fade(shared);
+  return [tram, tram, rail, rail, 1];
+}
+
+export function dotPickable(style: StationStyle, flags: number) {
+  return style.fades[dotRank(flags)] >= 0.5;
+}
+
 /** The annex joined to a box (T-1416): the waiting room. */
 export const ANNEX_ROOM = 1;
 /** A terminal's box end where the track ends is a dark bar this many rims thick (T-1416, T-1527), a
@@ -829,7 +870,7 @@ export function stationAnnexes(s: StationShape, flags: number, ring: number): { 
   return [{ kind: ANNEX_ROOM, shape: {
     x: s.x + fx * s.ux + fy * s.nx, y: s.y + fx * s.uy + fy * s.ny,
     ux: dx * s.ux + dy * s.nx, uy: dx * s.uy + dy * s.ny, nx: nx * s.ux + ny * s.nx, ny: nx * s.uy + ny * s.ny,
-    halfLength: hl, halfWidth: hw, shift: 0, dot: 0,
+    halfLength: hl, halfWidth: hw, corner: 0, shift: 0, dot: 0,
   } }];
 }
 
@@ -928,6 +969,38 @@ export function spanningPairs(p: [number, number][], skip?: (a: number, b: numbe
   return out;
 }
 
+/** One platform of a joined island: its centre line (PLATFORM_POINTS offsets from `(x, y)`), the stretch of it the
+ * island lies along (fractions; `from > to` where the legs run opposite ways) and its track's offset from the box, m. */
+export interface IslandSide { x: number; y: number; line: ArrayLike<number>; from: number; to: number; shiftM: number }
+
+/** The island between two platforms (`station_islands`), local units: its outline, `a`'s line then `b`'s back, and the
+ * grey platform inset from both tracks. */
+export function islandOutline(a: IslandSide, b: IslandSide, perM: number): { outer: Float64Array; inner: Float64Array } {
+  const P = PLATFORM_POINTS;
+  const sample = ({ x, y, line, from, to }: IslandSide): Float64Array => {
+    const out = new Float64Array(2 * P);
+    for (let k = 0; k < P; k++) {
+      const pos = Math.max(0, Math.min(1, from + (to - from) * (k / (P - 1)))) * (P - 1);
+      const j = Math.min(P - 2, Math.floor(pos)), t = pos - j;
+      out[k * 2] = x + line[j * 2] + (line[(j + 1) * 2] - line[j * 2]) * t;
+      out[k * 2 + 1] = y + line[j * 2 + 1] + (line[(j + 1) * 2 + 1] - line[j * 2 + 1]) * t;
+    }
+    return out;
+  };
+  const pa = sample(a), pb = sample(b), outer = new Float64Array(4 * P), inner = new Float64Array(4 * P);
+  const insetA = (Math.abs(a.shiftM) + 2.2) * perM, insetB = (Math.abs(b.shiftM) + 2.2) * perM;
+  for (let i = 0; i < P; i++) {
+    const ax = pa[i * 2], ay = pa[i * 2 + 1], bx = pb[i * 2], by = pb[i * 2 + 1];
+    outer[i * 2] = ax; outer[i * 2 + 1] = ay;
+    outer[(2 * P - 1 - i) * 2] = bx; outer[(2 * P - 1 - i) * 2 + 1] = by;
+    const dx = bx - ax, dy = by - ay, d = Math.hypot(dx, dy) || 1;
+    const tA = Math.min(0.4, insetA / d), tB = Math.min(0.4, insetB / d);
+    inner[i * 2] = ax + dx * tA; inner[i * 2 + 1] = ay + dy * tA;
+    inner[(2 * P - 1 - i) * 2] = bx - dx * tB; inner[(2 * P - 1 - i) * 2 + 1] = by - dy * tB;
+  }
+  return { outer, inner };
+}
+
 /** A bridge on screen as a straight box (CSS px), or null when its ends meet: the CPU twin of
  * BRIDGE_VS, for the selection's outline and the cut-out above the bubbles. */
 export function bridgeShape(px: number, py: number, qx: number, qy: number, project: Project, st: StationStyle): StationShape | null {
@@ -936,7 +1009,7 @@ export function bridgeShape(px: number, py: number, qx: number, qy: number, proj
   if (len < 1e-3) return null;
   const ux = (bx - ax) / len, uy = (by - ay) / len;
   const perLoc = Math.hypot(ox - ax, oy - ay);
-  return { x: (ax + bx) / 2, y: (ay + by) / 2, ux, uy, nx: -uy, ny: ux, halfLength: len / 2, halfWidth: BRIDGE_HALF_PX * BOX_UNIT * perLoc + st.ringPx, shift: 0, dot: 0 };
+  return { x: (ax + bx) / 2, y: (ay + by) / 2, ux, uy, nx: -uy, ny: ux, halfLength: len / 2, halfWidth: BRIDGE_HALF_PX * BOX_UNIT * perLoc + st.ringPx, corner: 0, shift: 0, dot: 0 };
 }
 
 /** An SVG path of a station's outline grown by `grow` px, relative to its middle (the placement
@@ -980,6 +1053,20 @@ export function stationPath(s: StationShape, grow = 0): string {
       left.push(xy(cx + n[0] * hl2, cy + n[1] * hl2));
       right.unshift(xy(cx - n[0] * hr2, cy - n[1] * hr2));
     };
+    if (s.corner > 0) {
+      // (a cable station: each side comes in to the flat ends round a quarter circle)
+      const r = Math.max(0, s.corner + grow), step = total / (P - 1);
+      const turn = Array.from({ length: 9 }, (_, j) => (j * Math.PI) / 16).map((a) => [hl - r + r * Math.sin(a), r - r * Math.cos(a)]);
+      const inner = Array.from({ length: P }, (_, i) => [arc(i), 0]).filter(([a]) => Math.abs(a) < hl - r);
+      for (const [a, less] of [...turn.map(([x, y]) => [-x, y]).reverse(), ...inner, ...turn]) {
+        const i = Math.max(0, Math.min(P - 2, Math.floor((a + total / 2) / step))), t = (a - arc(i)) / step, tn = Math.max(0, Math.min(1, t));
+        const n = [0, 1].map((k) => side[i][k] + (side[i + 1][k] - side[i][k]) * tn);
+        const [cx, cy] = [0, 1].map((k) => q[i * 2 + k] + (q[i * 2 + 2 + k] - q[i * 2 + k]) * t);
+        left.push(xy(cx + n[0] * (hw - less), cy + n[1] * (hw - less)));
+        right.unshift(xy(cx - n[0] * (hw - less), cy - n[1] * (hw - less)));
+      }
+      return `M${left.concat(right).join("L")}Z`;
+    }
     for (let i = 0; i < P; i++) {
       const [cx, cy] = place(i);
       if (bg) {
@@ -1047,10 +1134,10 @@ vec2 arc(vec2 p, float k) {
   vec2 q = p - vec2(0.0, R);
   return vec2(atan(q.x, -sg * q.y) * abs(R), R - sg * length(q));
 }
-// Signed distance from a box of half size b centred on the origin.
-float boxSdf(vec2 p, vec2 b) {
-  vec2 d = abs(p) - b;
-  return length(max(d, 0.0)) + min(max(d.x, d.y), 0.0);
+// Signed distance from a box of half size b centred on the origin, its corners rounded by r.
+float boxSdf(vec2 p, vec2 b, float r) {
+  vec2 d = abs(p) - b + r;
+  return length(max(d, 0.0)) + min(max(d.x, d.y), 0.0) - r;
 }
 // A point p in a platform's frame as arc length along its centre line q (${PLATFORM_POINTS} points in
 // the same frame) from the line's middle, and signed distance across it; the end stretches run

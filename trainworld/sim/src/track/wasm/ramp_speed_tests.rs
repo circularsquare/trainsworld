@@ -27,6 +27,8 @@ fn slowest_preview(a: &TrackApi) -> f64 {
 
 #[test]
 fn high_speed_track_at_320_gets_400_m_ramps_and_keeps_its_speed() {
+    assert_eq!(super::bridges::stored_ramp(200, TrackKind::Regular), 0);
+    assert_eq!(super::bridges::stored_ramp(200, TrackKind::Maglev), 200);
     // T-8009: a target over the track's top speed lays the same ramp
     for kmh in [320.0, 1000.0] {
         let mut a = api();
@@ -60,11 +62,29 @@ fn high_speed_track_at_320_gets_400_m_ramps_and_keeps_its_speed() {
     assert!(longer > long + 1000.0, "long legs: {long} m at 320, {longer} m at 1000");
     let (short, same) = (widest(320.0, 1000.0), widest(1000.0, 1000.0));
     assert!((same - short).abs() < 1e-6, "short legs: {short} m at 320, {same} m at 1000");
+
+    // A full-speed maglev ramp and a short one use the same fourth kind bit in a save.
+    for (kmh, length) in [(160.0, 200), (600.0, 750)] {
+        let mut a = api();
+        a.set_route_kind(TrackKind::Maglev as u8);
+        a.set_design_speed(kmh);
+        let route = ends(&a, 0.0, 2000.0, 0, 1);
+        assert_eq!(a.add_route(&route, &[], 2, false), 0, "{}", a.issue_kinds());
+        let bytes = a.save();
+        let mut b = api();
+        assert!(b.load(&bytes));
+        assert_eq!(TrackApi::save_unread(&bytes), 0);
+        assert_eq!(b.w.net.edge_kind[alive(&b)[0] as usize], TrackKind::Maglev);
+        let (speed, ramps) = built(&b);
+        assert_eq!(ramps, vec![length]);
+        assert!((speed - kmh).abs() < 1e-6);
+        assert_eq!(b.save(), bytes);
+    }
 }
 
 #[test]
-fn t4484_monorail_ramps_aim_for_135_m_down_to_100() {
-    for room in [600.0, 100.0] {
+fn t4484_monorail_ramps_aim_for_135_m_down_to_86() {
+    for (room, kmh) in [(600.0, 80.0), (86.0, 68.8)] {
         let mut a = api();
         a.set_route_kind(5);
         let e = ends(&a, 0.0, room, 0, 1);
@@ -73,13 +93,13 @@ fn t4484_monorail_ramps_aim_for_135_m_down_to_100() {
         if room == 600.0 {
             assert_eq!(ramps, vec![135]);
         }
-        assert!((slow - 80.0).abs() < 1e-6, "{slow}");
+        assert!((slow - kmh).abs() < 1e-6, "{slow}");
     }
     let mut a = api();
     a.set_route_kind(5);
-    let e = ends(&a, 0.0, 95.0, 0, 1);
+    let e = ends(&a, 0.0, 81.0, 0, 1);
     assert_eq!(a.preview_route(&e, &[], 2, false)[0], 0.0);
-    assert!(a.issue_kinds().contains("Geom:RampTooShort:100"), "{}", a.issue_kinds());
+    assert!(a.issue_kinds().contains("Geom:RampTooShort:86"), "{}", a.issue_kinds());
 }
 
 #[test]
@@ -118,7 +138,7 @@ fn a_short_ramp_is_steeper_and_slower_down_to_the_floor() {
     let (slow, ramps) = built(&a);
     assert_eq!(ramps, vec![TRAM_RAMP_AIM_FLOOR as u16]);
     assert!((slow - 75.0).abs() < 1e-6);
-    // tram track where room is tight: shrinks to 80 m (64 km/h); 75 m is refused naming 80
+    // tram track where room is tight: shrinks to 75 m (60 km/h); 70 m is refused naming 75
     let mut a = api();
     a.set_route_kind(3);
     let e = ends(&a, 0.0, TRAM_RAMP_FLOOR, 0, 1);
@@ -128,7 +148,7 @@ fn a_short_ramp_is_steeper_and_slower_down_to_the_floor() {
     a.set_route_kind(3);
     let e = ends(&a, 0.0, TRAM_RAMP_FLOOR - 5.0, 0, 1);
     assert_eq!(a.preview_route(&e, &[], 2, false)[0], 0.0);
-    assert!(a.issue_kinds().contains("Geom:RampTooShort:80"), "{}", a.issue_kinds());
+    assert!(a.issue_kinds().contains("Geom:RampTooShort:75"), "{}", a.issue_kinds());
 }
 
 #[test]
@@ -141,7 +161,8 @@ fn old_track_keeps_its_ramps_and_their_speed_through_a_save() {
     let e0 = alive(&a)[0];
     // a piece from before T-3027 (ramp 0): 200 m, no limit on high-speed track
     let d = a.w.net.edge_data(e0).unwrap();
-    a.w.net.set_edge(e0, Some(EdgeData { ramp: 0, ..d.clone() })).unwrap();
+    let ramps = heights::lay_again(Lv::GROUND, &d.ramps, a.w.net.edge_len[e0 as usize], geom::Ramps::of(0, d.kind));
+    a.w.net.set_edge(e0, Some(EdgeData { ramp: 0, ramps, ..d.clone() })).unwrap();
     a.w.reload();
     let spans: Vec<(f64, f64, f64)> = geom::ramp_spans(a.w.net.edge_vert(e0)).collect();
     assert!((spans[0].1 - spans[0].0 - 200.0).abs() < 1e-6, "{spans:?}");
@@ -205,8 +226,8 @@ fn ramp_ends_laid_by_bridges_and_crossings_hold_no_train() {
     }
     assert_eq!(a.construct_all(), 0, "{}", a.issue_kinds());
     let line = a.new_line_id();
-    assert_eq!(a.set_line_with_trains(line, &st, 2, 1, 0, 30.0, 180.0, 0, 0, "Test".into()), 0, "{}", a.issue_kinds());
-    assert_eq!(a.set_line_fast(line, true), 0, "{}", a.issue_kinds());
+    assert_eq!(a.set_line_with_trains(line, &st, 2, 1, 0, 0, 0, "Test".into()), 0, "{}", a.issue_kinds());
+    assert_eq!(a.set_line_type(line, TrainType::HighSpeed as u8), 0, "{}", a.issue_kinds());
     let lims = &a.w.svc.lines[line as usize].runs[0].limits;
     // Exclude terminus turnback crossover switches at either end; the bridge ramps in the middle keep 320 km/h.
     assert!(lims.iter().filter(|l| l[0] > 500.0 && l[0] < 5500.0).all(|l| l[1] * 3.6 > 319.0), "{lims:?}");
@@ -232,7 +253,7 @@ fn a_curve_on_a_ramp_shows_the_lower_of_the_two() {
     // the curve's row in a preview (`preview_route`'s vertex rows) and in the built piece's `edge_pis`
     let curve_kmh = |pv: &[f64]| pv[5..5 + 4 * pv[3] as usize].chunks_exact(4).find(|r| r[2] > 0.0).map(|r| r[3]).unwrap();
     let ramp_kmh = |a: &TrackApi| a.preview_ramp_labels().chunks_exact(3).map(|r| r[2]).collect::<Vec<_>>();
-    let built_kmh = |a: &TrackApi| a.edge_pis(alive(a)[0])[5];
+    let built_kmh = |a: &TrackApi| a.edge_pis(alive(a)[0])[4];
     for (b, c, r, want, ramp) in [
         // 90 degrees at 700 m: the 188 m ramp lies on the curve
         ((1000.0, 0.0), (1000.0, 1000.0), 700.0, (1.1f64 * 700.0).sqrt() * 3.6, vec![]),

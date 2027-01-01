@@ -1,12 +1,14 @@
 //! Boarding account exports (T-164): riders, arrivals, transfers, holidays, per-hour loads and stepping.
 
 use super::*;
+use crate::track::service::hour_window;
 
 #[wasm_bindgen]
 impl TrackApi {
     /// Demand's riders for the boarding account (T-164), as `Boarding::set_riders` reads them:
-    /// 5 busiest-hour factors, then per line its id, run 0 and run 1 stop counts `n0`, `n1`, and
-    /// per period boardings then alightings at each of its `n0 + n1` route nodes. One kind of day's
+    /// 5 busiest-hour factors, then per line its id, run 0 and run 1 stop counts `n0`, `n1`, per period the
+    /// riders aboard as each run's trains reach its first stop, and per period boardings then alightings at
+    /// each of its `n0 + n1` route nodes. One kind of day's
     /// (T-260, T-262: 0 weekday, 1 Saturday, 2 Sunday; a train reads the day whose timetable it runs, `Boarding::trip_kind`, a platform the hour's, `Boarding::kind_at`).
     pub fn set_riders(&mut self, packed: Vec<f32>, day: u32) {
         self.boarding.set_riders_day(&packed, day as usize);
@@ -66,10 +68,6 @@ impl TrackApi {
     pub fn line_alight(&self, line: u32, run: u8, departure: f64) -> Vec<f64> {
         self.boarding.line_alight(&self.w.net, &self.w.svc, line as usize, run as usize, departure)
     }
-    /// Every line's day so far at game time `t` (T-293, `Boarding::today` has the layout).
-    pub fn today(&self, t: f64) -> Vec<f64> {
-        self.boarding.today(&self.w.net, &self.w.svc, t)
-    }
     /// Every line's past 24 hours at game time `t` (T-446, `Boarding::past_day`).
     pub fn past_day(&self, t: f64) -> Vec<f64> {
         self.boarding.past_day(&self.w.net, &self.w.svc, t)
@@ -85,22 +83,17 @@ impl TrackApi {
     pub fn has_riders(&self) -> bool {
         self.boarding.has_riders()
     }
-    /// The hour `[epoch, epoch + 3600)` of the boarding account, lined up with `trips(epoch)`
-    /// (`Boarding::hour` has the layout). Brings the account up to date first.
-    pub fn boarding_hour(&mut self, epoch: f64) -> Vec<f32> {
-        let (trips, vers) = self.trip_memo.get_mut().hour_with_versions(&self.w.net, &self.w.svc, epoch);
-        self.boarding.hour_with(&self.w.net, &self.w.svc, epoch, trips, vers)
-    }
     /// T-4456: `boarding_hour_kept` in one walk with nothing kept per line, for `?patch=check`.
     pub fn boarding_hour_whole(&self, epoch: f64) -> Vec<f32> {
-        self.boarding.hour_whole(&self.w.net, &self.w.svc, epoch, &self.w.svc.trips(&self.w.net, epoch, epoch + 3600.0))
+        let (t0, t1) = hour_window(epoch);
+        self.boarding.hour_whole(&self.w.net, &self.w.svc, epoch, &self.w.svc.trips(&self.w.net, t0, t1))
     }
     /// Work out at most `max_lines` out-of-date lines of the account; true if more remain. The
     /// clock worker steps through new riders this way between messages (T-164).
     pub fn boarding_step(&mut self, max_lines: u32) -> bool {
         self.boarding.ensure_some(&self.w.net, &self.w.svc, max_lines as usize)
     }
-    /// T-4240: `boarding_hour`, bringing up to date only the accounts of lines whose service changed (an edit's,
+    /// The boarding hour lined up with `trips(epoch)`, updating only accounts of lines whose service changed (an edit's,
     /// `Boarding::hour_kept`): a line out of date for new riders alone gives its last loads until `boarding_step`
     /// reaches it, so an edit's trips never wait for every line's account after new riders.
     pub fn boarding_hour_kept(&mut self, epoch: f64) -> Vec<f32> {
@@ -126,5 +119,13 @@ impl TrackApi {
     /// Lines whose account was worked out again since the last call.
     pub fn boarding_redone(&mut self) -> u32 {
         self.boarding.take_redone() as u32
+    }
+}
+
+#[cfg(test)]
+impl TrackApi {
+    /// Every line's day so far at game time `t` (T-293, `Boarding::today` has the layout).
+    pub fn today(&self, t: f64) -> Vec<f64> {
+        self.boarding.today(&self.w.net, &self.w.svc, t)
     }
 }

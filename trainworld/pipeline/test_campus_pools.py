@@ -11,6 +11,7 @@ from shapely.geometry import MultiPolygon, box
 
 import campus_pools as cp
 import osm_features
+import outlines
 import tier0
 
 
@@ -81,13 +82,13 @@ class CampusPools(unittest.TestCase):
         self.assertEqual(list(doua.wikidata), ["Q3208343", lyon.wikidata])
 
     def test_registered_sites(self):
-        # docs/demand-worldwide.md "Universities": overlapping extract boxes must not double a site's share.
+        # docs/country-data.md "Universities": overlapping extract boxes must not double a site's share.
         rows = sites([("university", "Ming Chuan Kinmen", 24.5, 118.4, 5e4, "Q3"),
                       ("college", "National Open University Kinmen", 24.4, 118.3, 1e4, "Q6"),
                       ("university", "Kennesaw State University", 34.0, -84.6, 8e5, "Q2"),
                       ("school", "School", 24.4, 118.3, 1e4, "")])
         with patch.object(tier0, "osm_education", side_effect=[rows, rows, None]) as read, \
-                patch.object(cp.market_pull, "outlines", side_effect=[
+                patch.object(outlines, "outlines", side_effect=[
                     ([box(118, 24, 119, 25)], ["west"], None), ([box(119, 24, 120, 25)], ["east"], None)]):
             result = cp.world_sites(["west", "east", "missing"])
         read.assert_called_with("missing")

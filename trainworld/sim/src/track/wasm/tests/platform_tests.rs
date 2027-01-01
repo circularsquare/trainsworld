@@ -69,7 +69,7 @@ fn t6492_lengthen_over_new_legs_and_run_both_ways() {
     }
     let l = a.new_line_id();
     let stops = [station_named(&a, "A"), p, station_named(&a, "B")];
-    assert_eq!(a.set_line_with_trains(l, &stops, 4, 2, 1, 30.0, 180.0, 0, 0, "L".into()), 0, "{}", a.issues());
+    assert_eq!(a.set_line_with_trains(l, &stops, 4, 2, 1, 0, 0, "L".into()), 0, "{}", a.issues());
     assert_eq!(a.construct_all(), 0, "{}", a.issues());
     assert!(!a.line_broken(l));
     let net = &a.w.net;
@@ -144,6 +144,36 @@ fn t6492_node_station_names_the_far_joint_or_switch() {
     assert!(issues.iter().any(|i| matches!(i, Issue::PlatformRoom { meets: Meets::Junction, at, .. } if *at == joint)), "{issues:?}");
 }
 
+#[test]
+fn a_platform_already_too_long_takes_no_new_switch() {
+    use crate::track::{net::Issue, tests::station_data, world::Op};
+    // The station's joint has 940 m of track to the west and 60 m to the east.
+    let (mut a, west, east) = doubles(1000.0, 3000.0);
+    legs(&mut a, west, east, 2000.0, 75.0, [0, 0]);
+    let siding = |a: &mut TrackApi| {
+        a.set_route_join(&[1000.0, 2.0, f64::NAN, f64::NAN]);
+        a.add_route(&ends(at_node(a, west), free(1600.0, 250.0)), &[], 1, false)
+    };
+    assert_eq!(siding(&mut a), 0, "{}", a.issues());
+    let end = a.route_end();
+    let laid = a.w.net.node_ports[end as usize].ends()[0] >> 1;
+    assert_eq!(a.construct_all(), 0, "{}", a.issues());
+    let home = edge_under(&a, 500.0, 0.0);
+    let (node, new_edge, cut) = a.w.net.plan_cut(home, 940.0, &mut vec![], &mut vec![]);
+    let station = Op::Station { node, data: Some(station_data(node, 100)) };
+    a.w.apply(Op::Batch(vec![Op::Split { edge: home, s: 940.0, node, new_edge, ends: cut }, station])).unwrap();
+    a.w.net.set_platform_len(node, 200);
+
+    assert_eq!(a.delete_pieces(&[laid], &[]), 0, "{}", a.issues());
+    assert_ne!(siding(&mut a), 0, "a switch at the joint");
+    assert!(a.issue_kinds().contains(&format!("PlatformRoom:Junction:{west}:")), "{}", a.issues());
+    // 80 m from the station, so the shorter side stays the other one and the room the same
+    // (the track tool moves a switch drawn there out past the platform, so the piece is cut directly)
+    let (at, new_edge, cut) = a.w.net.plan_cut(home, 860.0, &mut vec![], &mut vec![]);
+    let issues = a.w.trial(Op::Split { edge: home, s: 860.0, node: at, new_edge, ends: cut }).err().expect("a joint on the other side");
+    assert!(issues.iter().any(|i| matches!(i, Issue::PlatformRoom { node: n, at: new, .. } if *n == node && *new == at)), "{issues:?}");
+}
+
 /// What `preview_station` says at (x, y) on the track along y = 0: its issue kinds, and whether
 /// `add_station` agrees (undone again).
 fn platform_at(a: &mut TrackApi, x: f64, plat: u16) -> String {
@@ -194,7 +224,7 @@ fn joint_scan(setup: &dyn Fn(&mut TrackApi, u32, u32), levels: [i8; 3], tracks: 
 #[test]
 fn t6661_type_and_spacing_joints_never_refuse() {
     for east in [false, true] {
-        never(&joint_scan(&|a, l, r| assert_eq!(a.set_edges_kind(&[if east { r } else { l }], 2), 0), [0; 3], [2; 2]));
+        never(&joint_scan(&|a, l, r| assert_eq!(a.set_edges_kind(&[if east { r } else { l }], 2, &[]), 0), [0; 3], [2; 2]));
     }
     for built in [false, true] {
         let setup = |a: &mut TrackApi, l, r| {
@@ -225,7 +255,7 @@ fn t6661_a_joint_changes_no_answer() {
         }
         if high_speed {
             let east = piece_near(&a, 2000.0, 0.0);
-            assert_eq!(a.set_edges_kind(&[east], 2), 0);
+            assert_eq!(a.set_edges_kind(&[east], 2, &[]), 0);
         }
         for template in [TEMPLATE_SIDE, TEMPLATE_ISLAND] {
             for x in (1300..=1700).step_by(20) {
@@ -356,6 +386,7 @@ fn t6945_an_old_crossing_under_a_platform_blocks_nothing() {
             b: nb,
             tracks: Tracks::new(1),
             pis: vec![],
+            ramps: vec![],
             built: false,
             off: false,
             kind: TrackKind::Regular,

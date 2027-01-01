@@ -25,7 +25,7 @@ impl DemandApi {
         }
         let stops: Vec<u32> = (0..13).chain(b).collect();
         let times: Vec<f32> = (0..2).flat_map(|_| (0..6).flat_map(|r| (0..13).map(move |k| if (r < 3 && k == 12) || (r >= 3 && k == 0) { 0.0 } else { 90.0 }))).collect();
-        if self.set_network(&xy, &[13, 13], &stops, &times, &[12.0, 6.0, 3.0, 12.0, 6.0, 3.0], &[8.0, 8.0]).is_ok() {
+        if self.set_network(&xy, &[13, 13], &stops, &times, &[12.0, 6.0, 3.0, 12.0, 6.0, 3.0], &[8.0, 8.0], NetIn::none()).is_ok() {
             self.solve(0);
             self.crowd(0);
         }
@@ -46,11 +46,7 @@ impl DemandApi {
         let p = self.params(q);
         let trips = self.gr.total * p.period_share as f64;
         let walk0 = self.walk_all * p.period_share as f64;
-        let net = Self::period_net(svc, q);
-        let mut g = build_graph(&net, &p);
-        self.fares.put(&mut g, &self.base);
-        let no_crowding = vec![1.0; g.rn_ride.len()];
-        set_crowding(&mut g, &no_crowding);
+        let (net, g, no_crowding) = self.fares.free_flow(svc, &p, &self.base);
         let xi = xfer_index(&g);
         let mut xfer = vec![0.0; xi.len];
         let (rail, rail_walk, avg, pairs, sub, rail_d, len) = if self.sz.is_some() {
@@ -58,10 +54,9 @@ impl DemandApi {
         } else {
             (0.0, 0.0, Loads::zero(g.n_st, g.n - g.n_st), 0, SubOut::empty(), FareSense::default(), LenOut::zero())
         };
-        let walk0 = if self.part.0 == 0 { walk0 } else { 0.0 };
-        let unr0 = if self.part.0 == 0 { self.unr_all * p.period_share as f64 } else { 0.0 };
+        let unr0 = self.unr_all * p.period_share as f64;
         let unr = unr0 - sub.unr_rail();
-        self.per[q] = Some(Period { net, p, g, avg, rail, rail_d, len, walk: walk0 - rail_walk, unr, trips, round: 0, ms: now_ms() - t0, pairs, sub: Arc::new(sub), fac: no_crowding, uniform: true, seen: vec![], xi, xfer, part: self.part });
+        self.per[q] = Some(Period { net, p, g, avg, rail, rail_d, len, walk: walk0 - rail_walk, unr, trips, round: 0, ms: now_ms() - t0, pairs, sub: Arc::new(sub), fac: no_crowding, uniform: true, seen: vec![], xi, xfer });
         true
     }
 
@@ -79,7 +74,7 @@ impl DemandApi {
         let trips = self.gr.total * p.period_share as f64;
         let k = if src.trips > 0.0 { trips / src.trips } else { 0.0 };
         let net = Self::period_net(svc, to);
-        let mut g = build_graph(&net, &p);
+        let mut g = self.fares.graph(&net, &p, svc);
         if g.rn_ride.len() != src.g.rn_ride.len() || g.n != src.g.n {
             return false;
         }
@@ -92,29 +87,14 @@ impl DemandApi {
         rail_d.scale(k);
         let mut len = src.len.clone();
         len.scale(k, k, k);
-        let est = Period { avg: src.avg.scaled(k as f32), rail: src.rail * k, rail_d, len, walk: src.walk * k, unr: src.unr * k, trips, round: 0, ms: 0.0, pairs: src.pairs, sub: Arc::new(src.sub.scaled(k as f32)), fac: no_crowding, uniform: true, seen: vec![], net, p, g, xi, xfer, part: src.part };
+        let est = Period { avg: src.avg.scaled(k as f32), rail: src.rail * k, rail_d, len, walk: src.walk * k, unr: src.unr * k, trips, round: 0, ms: 0.0, pairs: src.pairs, sub: Arc::new(src.sub.scaled(k as f32)), fac: no_crowding, uniform: true, seen: vec![], net, p, g, xi, xfer };
         self.per[to] = Some(est);
         true
     }
 
-    /// T-1543: the next `solve`s cover part `k` of `n` of the origins (`kernel::mode_choice_part`),
-    /// so that copies in `n` workers solve one period together, the page adding their figures up;
-    /// `set_part(0, 1)` all of them again. Such a period is for figures shown before the period is
-    /// solved whole (it is never crowded on), as `estimate`'s.
-    pub fn set_part(&mut self, k: u32, n: u32) {
-        self.part = if n > 1 && k < n { (k, n) } else { (0, 1) };
-    }
-
-    /// T-1543: drop period `q`'s result (a part's, held for a period this worker does not solve).
-    pub fn forget_period(&mut self, q: usize) {
-        if let Some(p) = self.per.get_mut(q) {
-            *p = None;
-        }
-    }
-
     /// One crowding round for period `q` (a penalty per segment from the averaged loads, then
     /// search, mode choice and assignment again, averaged in). False if `q` has no solve yet.
-    pub fn crowd(&mut self, q: usize) -> bool {
+    pub(super) fn crowd(&mut self, q: usize) -> bool {
         let Some(Some(st)) = self.per.get(q) else { return false };
         let total = [&st.avg.seg[..], &st.avg.rn_board[..], &st.avg.rn_alight[..]].concat();
         self.crowd_in(q, &total)
@@ -125,8 +105,12 @@ impl DemandApi {
     /// per route node, then the boardings and then the alightings per route node (riders left
     /// behind, T-188, `kernel::round_costs`); the segment loads alone price crowding only.
     pub fn crowd_with_external(&mut self, q: usize, total: &[f32]) -> bool {
-        let t = self.svc.as_ref().and_then(|s| s.fold.as_ref()).map(|f| f.in_total(total));
-        self.crowd_in(q, t.as_deref().unwrap_or(total))
+        self.crowd_in(q, &Service::in_total(&self.svc, total))
+    }
+    /// T-7916: whether `crowd_with_external` on `total` would skip its pass (`kernel::rests`).
+    pub fn rests(&self, q: usize, total: &[f32]) -> bool {
+        let Some(Some(st)) = self.per.get(q) else { return false };
+        self.sz.is_none() || rests(&st.g, &st.net, &st.p, &st.seen, st.uniform, &st.fac, &Service::in_total(&self.svc, total))
     }
     /// `crowd_with_external` on totals in the demand network's route nodes (T-4094).
     pub(crate) fn crowd_in(&mut self, q: usize, total: &[f32]) -> bool {
@@ -135,9 +119,7 @@ impl DemandApi {
         let t0 = now_ms();
         let Some(mut st) = self.per.get_mut(q).and_then(|p| p.take()) else { return false };
         if self.sz.is_some() {
-            if settled(&mut st.seen, &total[..st.g.rn_line.len()]) || (st.uniform && fac == st.fac && left == st.g.rn_left) {
-                // The period's loads have settled (T-434), or nothing is crowded enough to change a
-                // cost, so this round would solve what the round before did (T-119).
+            if settled(&mut st.seen, &total[..st.g.rn_line.len()]) || same_costs(&st.g, st.uniform, &st.fac, &fac, &left) {
                 st.round += 1;
                 st.ms = now_ms() - t0;
                 self.per[q] = Some(st);
@@ -178,8 +160,7 @@ impl DemandApi {
     /// the riders coming to each platform; those turned away go by car or on foot as the pair's
     /// other riders do. False if `q` has no solve or `total` another layout.
     pub fn cap_with_external(&mut self, q: usize, total: &[f32]) -> bool {
-        let t = self.svc.as_ref().and_then(|s| s.fold.as_ref()).map(|f| f.in_total(total));
-        self.cap_in(q, t.as_deref().unwrap_or(total))
+        self.cap_in(q, &Service::in_total(&self.svc, total))
     }
     /// `cap_with_external` on totals in the demand network's route nodes (T-4094).
     pub(crate) fn cap_in(&mut self, q: usize, total: &[f32]) -> bool {
@@ -260,14 +241,13 @@ impl DemandApi {
     /// subzone pairs, segments over seats at the busiest hour, worst load as a share of crush,
     /// rider-weighted p50 and p90 crowding penalty, (T-1300) the fare sensitivity
     /// (`FareSense`: d, d_km, km) and (T-2214) the trips no way serves (between two land parts,
-    /// not by rail; driving is trips less rail, walking and these). Empty if `q` has no solve. A part of the origins (T-1543) has
-    /// the trips only in its first part and no crowding figures, which would not add up.
+    /// not by rail; driving is trips less rail, walking and these). Empty if `q` has no solve.
     pub fn summary(&self, q: usize) -> Vec<f64> {
         let Some(Some(st)) = self.per.get(q) else { return vec![] };
-        let (_, cs) = if st.part.1 > 1 { (vec![], CrowdStats { segs_over_seats: 0, segs: 0, max_load_of_crush: 0.0, p50: 0.0, p90: 0.0 }) } else { crowd_factors(&st.g, &st.net, &st.avg, &st.p) };
+        let (_, cs) = crowd_factors(&st.g, &st.net, &st.avg, &st.p);
         vec![
             st.round as f64,
-            if st.part.0 == 0 { st.trips } else { 0.0 },
+            st.trips,
             st.rail,
             st.walk,
             st.ms,
@@ -283,37 +263,6 @@ impl DemandApi {
         ]
     }
 
-    /// T-3923: trips in period `q` taken towards a station the strategy search never reached, so
-    /// walked nowhere (0 when none; they are still in the entries and exits). 0 if `q` has no solve.
-    pub fn dropped(&self, q: usize) -> f64 {
-        self.per.get(q).and_then(|p| p.as_ref()).map_or(0.0, |st| st.avg.dropped)
-    }
-
-    /// Riders in period `q` on the segment leaving each route node (0 at a run's last stop).
-    pub fn seg(&self, q: usize) -> Vec<f32> {
-        self.per.get(q).and_then(|p| p.as_ref()).map_or(vec![], |st| self.svc().out_load(st.avg.seg.clone()))
-    }
-    /// Riders in period `q` boarding at each route node.
-    pub fn board(&self, q: usize) -> Vec<f32> {
-        self.per.get(q).and_then(|p| p.as_ref()).map_or(vec![], |st| self.svc().out_split(st.avg.rn_board.clone()))
-    }
-    /// Riders in period `q` leaving the train at each route node.
-    pub fn alight(&self, q: usize) -> Vec<f32> {
-        self.per.get(q).and_then(|p| p.as_ref()).map_or(vec![], |st| self.svc().out_split(st.avg.rn_alight.clone()))
-    }
-    /// Distance and zone adjustments including the fare limit, plus transfers, in US$ per route node.
-    pub fn fare_extra(&self, q: usize) -> Vec<f32> {
-        self.per.get(q).and_then(|p| p.as_ref()).map_or(vec![], |st| self.svc().out_split(fare_extra_usd(&st.avg.rn_fare_x, &st.p, &st.g, &st.xi, &st.xfer)))
-    }
-    /// Line multiples and the fare limit adjust the shared base pool, in US$ per route node.
-    pub fn base_extra(&self, q: usize) -> Vec<f32> {
-        self.per.get(q).and_then(|p| p.as_ref()).map_or(vec![], |st| self.svc().out_split(fare_x_usd(&st.avg.rn_base_x, st.p.fare_w)))
-    }
-    /// Riders in period `q` boarding at each route node after changing lines (T-1530); empty when
-    /// the period has no result.
-    pub fn transfers_in(&self, q: usize) -> Vec<f32> {
-        self.per.get(q).and_then(|p| p.as_ref()).map_or(vec![], |st| self.svc().out_split(transfers_in(&st.g, &st.xi, &st.xfer)))
-    }
     /// `transfers` on a kind of day (T-260): each period's riders times the commute's load factor.
     pub fn transfers_day(&self, sel: &[u8], day: u32) -> Vec<f32> {
         let Some(svc) = self.svc.as_ref() else { return vec![] };
@@ -327,19 +276,67 @@ impl DemandApi {
         }
         svc.out_pairs(out, sel)
     }
-    /// Load at the period's busiest hour on the segment leaving each route node, as a share of
-    /// the crush capacity of the trains running then (0 where none run).
-    pub fn load_of_crush(&self, q: usize) -> Vec<f32> {
-        let Some(Some(st)) = self.per.get(q) else { return vec![] };
-        self.svc().out_load(
-            (0..st.avg.seg.len())
-                .map(|r| {
-                    let l = st.g.rn_line[r] as usize;
-                    let tph = st.net.line_tph(l, q);
-                    let crush = tph * st.net.line_crush[l];
-                    if crush > 0.0 { st.avg.seg[r] / st.p.period_hours * st.p.peak_hour_factor / crush } else { 0.0 }
-                })
-                .collect(),
-        )
-    }
 }
+
+macro_rules! period_readers {
+    ($api:ident, $loads:ident) => {
+        #[wasm_bindgen]
+        impl $api {
+            pub fn forget_period(&mut self, q: usize) {
+                if let Some(p) = self.per.get_mut(q) {
+                    *p = None;
+                }
+            }
+
+            pub fn solved_mask(&self) -> u32 {
+                self.per.iter().enumerate().fold(0, |m, (q, p)| m | ((p.is_some() as u32) << q))
+            }
+
+            /// Riders whose destination station the strategy search never reached.
+            pub fn dropped(&self, q: usize) -> f64 {
+                self.per.get(q).and_then(Option::as_ref).map_or(0.0, |st| st.$loads.dropped)
+            }
+
+            pub fn seg(&self, q: usize) -> Vec<f32> {
+                self.per.get(q).and_then(Option::as_ref).map_or(vec![], |st| self.svc().out_load(st.$loads.seg.clone()))
+            }
+
+            pub fn board(&self, q: usize) -> Vec<f32> {
+                self.per.get(q).and_then(Option::as_ref).map_or(vec![], |st| self.svc().out_split(st.$loads.rn_board.clone()))
+            }
+
+            pub fn alight(&self, q: usize) -> Vec<f32> {
+                self.per.get(q).and_then(Option::as_ref).map_or(vec![], |st| self.svc().out_split(st.$loads.rn_alight.clone()))
+            }
+
+            /// Distance and zone adjustments including the fare limit, plus transfers, in US$ per route node.
+            pub fn fare_extra(&self, q: usize) -> Vec<f32> {
+                let Some(Some(st)) = self.per.get(q) else { return vec![] };
+                self.svc().out_split(crate::demand::api::fare_extra_usd(&st.$loads.rn_fare_x, &st.p, &st.g, &st.xi, &st.xfer))
+            }
+
+            /// Line multiples and the fare limit adjust the shared base pool, in US$ per route node.
+            pub fn base_extra(&self, q: usize) -> Vec<f32> {
+                let Some(Some(st)) = self.per.get(q) else { return vec![] };
+                self.svc().out_split(crate::demand::api::fare_x_usd(&st.$loads.rn_base_x, st.p.fare_w))
+            }
+
+            pub fn transfers_in(&self, q: usize) -> Vec<f32> {
+                let Some(Some(st)) = self.per.get(q) else { return vec![] };
+                self.svc().out_split(transfers_in(&st.g, &st.xi, &st.xfer))
+            }
+
+            pub fn load_of_crush(&self, q: usize) -> Vec<f32> {
+                let Some(Some(st)) = self.per.get(q) else { return vec![] };
+                self.svc().out_load(st.$loads.seg.iter().enumerate().map(|(r, &v)| {
+                    let l = st.g.rn_line[r] as usize;
+                    let cap = st.net.line_tph(l, q) * st.net.line_crush[l];
+                    if cap > 0.0 { v / st.p.period_hours * st.p.peak_hour_factor / cap } else { 0.0 }
+                }).collect())
+            }
+        }
+    };
+}
+pub(crate) use period_readers;
+
+period_readers!(DemandApi, avg);

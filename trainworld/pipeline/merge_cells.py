@@ -160,14 +160,10 @@ def _place(header, a, e, cells, inv, cand=None):
     first = np.full(ng, len(cells), np.int64)
     np.minimum.at(first, inv, np.arange(len(cells)))
     first = cells[first]
-    # the gravity's own square test, in f32 as read_pack.py makes it
-    g = header["gravity"]
-    zm, (x0, y0) = g["zone_m"], g["grid_origin_m"]
     zg = a["zone"].astype(np.int64)[first]
     gx, gy = a["zone_gx"].astype(np.int64)[zg], a["zone_gy"].astype(np.int64)[zg]
     side = read_pack.zone_side(a, header["zones"])[zg]  # T-852: a block's four squares
-    cx = ((mx32 - np.float32(x0)) / np.float32(zm)).astype(np.int64)
-    cy = ((my32 - np.float32(y0)) / np.float32(zm)).astype(np.int64)
+    cx, cy = read_pack.grid_square(header["gravity"], mx32, my32)
     off_sq = (cx < gx) | (cx >= gx + side) | (cy < gy) | (cy >= gy + side)
     wet = np.zeros(ng, bool)
     idx = np.nonzero(~off_sq & (True if cand is None else cand))[0]
@@ -329,7 +325,7 @@ def _floor(a, e, h3, head, nx, ny, floor):
 
 
 def merge(header, a, threshold=THRESHOLD, child=None, floor=None):
-    """The merged pack's cell arrays {name: array} and a summary. Three rules (docs/demand.md 4.1):
+    """The merged pack's cell arrays {name: array} and a summary. Three rules (docs/demand-runtime.md "The cells"):
     a res-8 parent under `threshold` trip ends merges its children within each zone (T-044);
     in a busier parent, children under `child` trip ends that touch merge among themselves
     (T-466), the merged cell keeping the index of its busiest child; such a child left alone
@@ -515,10 +511,14 @@ def write_stamp(city, packs=PACKS, res9=None):
     shared_lock.write_atomic(os.path.join(res9, f"{city}.merged.json"), json.dumps(stamp(packs, city)))
 
 
-def run(city, stats=False, child=None, floor=None):
+def run(city, stats=False, child=None, floor=None, unsolved=False):
     src = res9_copy(city, copy=not stats)
     header, a = load_pack(city, src)
     cells, info = merge(header, a, child=child, floor=floor)
+    # The solve's margins belong to the fine pack's zones, even after the cells move.
+    before, after = (np.bincount(v["zone"], v["jobs"], header["zones"]) for v in (a, cells))
+    if not np.allclose(before, after, rtol=np.finfo(np.float32).eps, atol=0):
+        raise ValueError(f"{city}: merging changed a zone's jobs by more than rounding")
     line = (f"{city}: {info['cells_before']:,} -> {info['cells']:,} cells ({1 - info['cells'] / info['cells_before']:.0%} fewer), "
             f"{info['parents']:,} merged parents from {info['cells_merged']:,}, {info['sparse_groups']:,} merged siblings "
             f"from {info['sparse_cells_merged']:,}; of {info['lone']:,} lone sparse cells {info['lone_joined']:,} joined a "
@@ -557,7 +557,7 @@ def run(city, stats=False, child=None, floor=None):
     size = write_pack(os.path.join(staged, city), header, a, cells, block)
     try:
         with contextlib.redirect_stdout(io.StringIO()):
-            read_pack.check(city, staged)
+            read_pack.check(city, staged, unsolved=unsolved)
     except Exception as e:  # as the gate's read_pack check counts it
         sys.exit(f"{city}: the merged pack fails read_pack ({type(e).__name__}: {e}); data/packs left as it was, "
                  f"the merged one in {staged}")
@@ -581,26 +581,55 @@ def undo(city, force=False):
     print(f"{city}: res-9 pack back in data/packs")
 
 
+IN_PLACE = {("tier0", "{id}", "--airports"), ("tier0", "{id}", "--universities"),
+            ("enrich_medical", "{id}")}
+
+
+def allows_in_place(template):
+    import shlex
+    return tuple(shlex.split(template)) in IN_PLACE
+
+
+def _in_place_merged(cid, packs=None):
+    """True when the merged pack has no res-9 copy in its own tree."""
+    stem = os.path.join(packs or PACKS, cid)
+    if not os.path.exists(stem + ".json"):
+        return False
+    with open(stem + ".json", encoding="utf-8") as f:
+        header = json.load(f)
+    return packio.in_place_merged(stem, header)
+
+
 def through(ids, template, workers=1, force=False, keep_going=False):
     """Per id: --undo, the step `template` names ("<module> {id} <args>", run through world_run.py
-    step), then merge again; on a failure no new id starts (with keep_going the others go on), and the
-    failed pack's res-9 version stays in data/packs. Returns the failed ids."""
+    step), then merge again. For IN_PLACE steps a merged pack with no res-9 copy
+    runs in place on data/packs (every other template keeps --undo and its refusal). On a failure
+    no new id starts (with keep_going the others go on); a failed pack whose --undo succeeded stays
+    res-9 in data/packs, any other stays merged. Returns the failed ids."""
     import shlex
     import subprocess
     import threading
     import time
     from concurrent.futures import ThreadPoolExecutor
     runner = os.path.join(os.path.dirname(os.path.abspath(__file__)), "world_run.py")
+    allowed = allows_in_place(template)
     stop, lock, failed = threading.Event(), threading.Lock(), []
+    in_place_n, left_res9 = 0, []
 
     def one(cid):
+        nonlocal in_place_n
         if stop.is_set():
             return
         t, out = time.time(), []
-        steps = [["merge_cells", cid, "--undo"] + (["--force"] if force else []),
-                 [x.replace("{id}", cid) for x in shlex.split(template)],
-                 ["merge_cells", cid]]
-        for st in steps:
+        in_place = allowed and _in_place_merged(cid)
+        step_cmd = [x.replace("{id}", cid) for x in shlex.split(template)]
+        steps = [step_cmd] if in_place else [
+            ["merge_cells", cid, "--undo"] + (["--force"] if force else []),
+            step_cmd,
+            ["merge_cells", cid],
+        ]
+        undone = False
+        for i, st in enumerate(steps):
             r = subprocess.run([sys.executable, "-I", runner, "step"] + st, capture_output=True, text=True,
                                encoding="utf-8", errors="replace")
             out.append(f"$ {' '.join(st)}\n{r.stdout}{r.stderr}")
@@ -608,17 +637,32 @@ def through(ids, template, workers=1, force=False, keep_going=False):
                 if not keep_going:
                     stop.set()
                 break
+            if not in_place and i == 0:
+                undone = True
         ok = not r.returncode
         with lock:
+            if in_place:
+                in_place_n += 1
             if not ok:
                 failed.append(cid)
-            print("".join(out).rstrip() + f"\n{'DONE' if ok else 'FAILED'} {cid} {time.time() - t:.0f}s", flush=True)
+                if undone:
+                    left_res9.append(cid)
+            tag = f"DONE {cid} {time.time() - t:.0f}s" if ok else f"FAILED {cid} {time.time() - t:.0f}s {'res9' if undone else 'merged'}"
+            print("".join(out).rstrip() + "\n" + tag, flush=True)
 
     with ThreadPoolExecutor(workers) as pool:
         list(pool.map(one, ids))
-    print(f"through: {len(ids)} ids, {len(failed)} failed {' '.join(failed)}"
-          + ("; stopped at the first failure, ids not yet started left as they were" if failed and not keep_going
-             else "; each failed pack left res-9 in data/packs until it is run again" if failed else ""), flush=True)
+    if failed and not keep_going:
+        tail = "; stopped at the first failure, ids not yet started left as they were"
+    elif failed:
+        n_res9 = len(left_res9)
+        tail = ("; each failed pack left res-9 in data/packs until it is run again" if n_res9 == len(failed) else
+                "; each failed pack stayed merged in data/packs" if not n_res9 else
+                f"; {n_res9} failed pack(s) left res-9 in data/packs, {len(failed) - n_res9} stayed merged")
+    else:
+        tail = ""
+    in_place_note = f", {in_place_n} in place on merged pack" if in_place_n else ""
+    print(f"through: {len(ids)} ids{in_place_note}, {len(failed)} failed {' '.join(failed)}{tail}", flush=True)
     return failed
 
 
@@ -628,7 +672,7 @@ def registered():
     return [c["id"] for c in reg["cities"] if os.path.exists(os.path.join(PACKS, f"{c['id']}.bin"))]
 
 
-def run_many(ids, undo_mode=False, force=False, stats=False, child=None, floor=None):
+def run_many(ids, undo_mode=False, force=False, stats=False, child=None, floor=None, unsolved=False):
     """Run merge or --undo over `ids`, keeping going past a failing pack so one bad id never hides the rest."""
     failed = {}
     for cid in ids:
@@ -636,7 +680,7 @@ def run_many(ids, undo_mode=False, force=False, stats=False, child=None, floor=N
             if undo_mode:
                 undo(cid, force=force)
             else:
-                run(cid, stats=stats, child=child, floor=floor)
+                run(cid, stats=stats, child=child, floor=floor, unsolved=unsolved)
         except (Exception, SystemExit) as x:
             if isinstance(x, SystemExit) and x.code in (0, None):
                 continue
@@ -678,5 +722,6 @@ if __name__ == "__main__":
         sys.exit("--child is for --stats")
     if floor is not None and "--stats" not in args and floor != (FLOOR or 0):
         sys.exit("--floor other than FLOOR is for --stats: every written pack merges by FLOOR")
-    if run_many(ids, undo_mode="--undo" in args, force="--force" in args, stats="--stats" in args, child=child, floor=floor):
+    if run_many(ids, undo_mode="--undo" in args, force="--force" in args, stats="--stats" in args, child=child, floor=floor,
+                unsolved="--unsolved" in args):
         sys.exit(1)

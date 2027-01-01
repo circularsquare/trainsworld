@@ -1,5 +1,5 @@
 import { t } from "../i18n";
-import { edit, lineById, linesById, queueStopEdit, refusalText, say, stationsById, stationsByNum, world } from "./world";
+import { edit, lineById, linesById, queueStopEdit, say, stationsById, world } from "./world";
 import { gameStamp, type EditAnswer } from "../workers/clockClient";
 import type { EditOp } from "../workers/protocol";
 import { closeNetworkView, inClickOrder, lineDraft, newLine, renameLinePrompt, selection, tool } from "./ui";
@@ -11,7 +11,6 @@ import { money } from "./format";
 import { metresBetween } from "./frame";
 import { viewedZone, type CityId } from "./cities";
 import { stationZone } from "./listScope";
-import { nodesOfStations } from "./links";
 import type { ConstructSelection } from "./blueprintPick";
 import { refreshBlueprintQuote } from "./quotes";
 import { pickColour } from "./colourPick";
@@ -117,7 +116,7 @@ export async function createLine(on?: Pick<TrackEdge, "a" | "b">) {
     renameLinePrompt.value = String(line);
     selection.value = { kind: "line", line: String(line) };
     tool.value = "line";
-    newLine.value = { line, fast: !!world.peek()?.lineStats[String(line)]?.fast };
+    newLine.value = { line };
     rememberPicked(line, colour);
     void settleNewLineColour(line);
   });
@@ -207,14 +206,14 @@ export function toggleEditStopsSelected() {
 type Passed = LineStats["passed"];
 
 // Map clicks, the panel and G must all build from the stops the preceding edit left.
-export function queueLineStopEdit(id: string, build: (cur: string[], passed: Passed, line: number) => EditOp | null) {
+export function queueLineStopEdit(id: string, build: (cur: string[], st: LineStats, line: number) => EditOp | null) {
   const game = gameStamp.peek();
   return queueStopEdit(async () => {
     const w = world.peek();
     if (!w || game !== gameStamp.peek()) return;
     const l = linesById(w).get(id);
     if (!l) return;
-    const op = build(l.stops, w.lineStats[id].passed, l.num);
+    const op = build(l.stops, w.lineStats[id], l.num);
     if (!op || !(await edit(op, false, false, false, game)).ok) return;
     const now = lineById(id);
     if (now && lineDraft.peek().line === l.num) lineDraft.value = { line: l.num, stops: now.stops.map(Number) };
@@ -222,8 +221,8 @@ export function queueLineStopEdit(id: string, build: (cur: string[], passed: Pas
 }
 
 export function addPassedStops(id: string, choose: (cur: string[], passed: Passed) => Passed = (_, passed) => passed) {
-  return queueLineStopEdit(id, (cur, current, line) => {
-    const passed = choose(cur, current);
+  return queueLineStopEdit(id, (cur, st, line) => {
+    const passed = choose(cur, st.passed);
     if (!passed.length) return null;
     // Passes arrive in path order. One setStops lets the loop rule fill return visits in the same undo step.
     const stops: number[] = [];
@@ -245,17 +244,7 @@ export async function addAllPassedSelected() {
 
 export async function constructPieces(edges: number[], stations: number[]) {
   const a = await edit({ op: "construct", edges, stations }, false, false, "click");
-  const w = world.peek();
-  if (a.ok && stations.length && w) {
-    const byNum = stationsByNum(w), byId = stationsById(w);
-    const ids = stations.flatMap(n => byNum.get(n)?.id ?? []);
-    for (const id of nodesOfStations(ids)) {
-      const s = byId.get(id);
-      if (s) live.overlay?.renderer.setHeldStation(s.num, null);
-    }
-    live.overlay?.invalidate();
-    refreshBlueprintQuote();
-  }
+  if (a.ok && stations.length && world.peek()) refreshBlueprintQuote();
   return a;
 }
 
@@ -272,16 +261,10 @@ export async function constructPick({ edges, stations }: ConstructSelection) {
 export async function constructBlueprints() {
   if (!world.peek()) return;
   const hadFree = freeStarted();
-  const op = { op: "constructAll" } as const;
-  // Pass quiet=true so NothingToConstruct stays silent; any other refusal still shows.
-  const a = await edit(op, true, false, "click");
+  const a = await edit({ op: "constructAll" }, false, false, "click");
   if (a.ok) {
     if (hadFree) live.tools?.cancelFreeStation();
-    live.overlay?.renderer.clearHeldStations();
-    live.overlay?.invalidate();
     refreshBlueprintQuote();
     sayConstructed(a);
-  } else if (a.issues.length && !(a.issues.length === 1 && a.issues[0] === "NothingToConstruct")) {
-    say(refusalText(op, a.issues), true);
   }
 }

@@ -3,6 +3,7 @@
 //! `realsave`, which lays its bundles by the same run rule (`lay_bundles`).
 
 use super::geom;
+use super::heights;
 use super::net::{Bundle, EdgeData, Network, Tracks};
 use super::world::Op;
 use std::collections::{HashMap, HashSet};
@@ -245,9 +246,6 @@ pub enum Unmerged {
     /// The joined piece's upkeep rate (its dearest structure, `cost::upkeep_km_along`) is not both pieces': a ramped
     /// piece meeting a flat one would bill the flat one's length at the ramp's dearer rate.
     Upkeep,
-    /// The joined piece's price, its water, terrain and roads read again along it, is more than what the tolerance's
-    /// length of it costs off the two pieces'.
-    Price,
     /// The platform would reach a station or joint at the joined piece's ends, or an anchor on it.
     Reach,
     /// A passing loop on single track (two platforms beside one track), or a platform past the two of its axis
@@ -337,7 +335,7 @@ pub fn station_merge_within(net: &Network, n: u32, tol: f64, pins: &HashSet<u32>
     let Some(eases) = net.join_across(keep, end as usize, gone, which as usize).filter(|_| od.sep == d.sep && net.line_step(n, keep << 1 | end, gone << 1 | which) == 0.0) else { return Err(Unmerged::Unlike) };
     let oriented = |e: u32, rev: bool| {
         let mut v = net.edge_vertices(e);
-        let mut r = net.fit(&v).radius;
+        let mut r = net.fit_shape(&v).radius;
         if rev {
             v.reverse();
             r.reverse();
@@ -350,13 +348,13 @@ pub fn station_merge_within(net: &Network, n: u32, tol: f64, pins: &HashSet<u32>
     let parts = if before { [theirs, mine] } else { [mine, theirs] };
     let (v0, v1) = (&parts[0].0, &parts[1].0);
     let (prev, joint, next) = (v0[v0.len() - 2], v1[0], v1[1]);
-    if !(prev.level == joint.level && joint.level == next.level) || !geom::near_straight(prev, joint, next) {
+    if !geom::near_straight(prev, joint, next) {
         return Err(Unmerged::Kink);
     }
-    let mut verts: Vec<(geom::Pi, f64)> = parts[0].0.iter().copied().zip(parts[0].1.iter().copied()).take(v0.len() - 1).collect();
+    let mut verts: Vec<(geom::Corner, f64)> = parts[0].0.iter().copied().zip(parts[0].1.iter().copied()).take(v0.len() - 1).collect();
     verts.extend(parts[1].0.iter().copied().zip(parts[1].1.iter().copied()).skip(1));
-    let mut pis: Vec<geom::Pi> = verts.iter().map(|v| v.0).collect();
-    let f = net.fit(&pis);
+    let mut pis: Vec<geom::Corner> = verts.iter().map(|v| v.0).collect();
+    let f = net.fit_shape(&pis);
     for j in 1..pis.len() - 1 {
         let want = verts[j].1;
         if want > 0.0 && (f.radius[j] - want).abs() > 0.01 {
@@ -364,18 +362,20 @@ pub fn station_merge_within(net: &Network, n: u32, tol: f64, pins: &HashSet<u32>
         }
     }
     let (lk, lg) = (net.edge_len[keep as usize], net.edge_len[gone as usize]);
-    let fit = net.fit_edge(keep, &pis);
+    let gone_ramps = if flip { heights::flip(net.node_level[od.a as usize], &od.ramps, lg) } else { od.ramps.clone() };
+    let own = (lk, &d.ramps[..]);
+    let ramps = heights::concat(if before { [(lg, &gone_ramps[..]), own] } else { [own, (lg, &gone_ramps[..])] });
+    let from = net.node_level[if before { net.end_node(gone, 1 - which) } else { d.a } as usize];
+    let line = heights::Line { v: pis, from, ramps };
+    let fit = net.fit_line(&line);
     if (fit.len - (lk + lg)).abs() > tol {
         return Err(Unmerged::Length);
     }
-    // a merge changes no money: the day's upkeep (a piece's whole length at its dearest structure) and the price
+    // a merge leaves the day's upkeep (a piece's whole length at its dearest structure). The price isn't tested: it reads
+    // the ground, and which of its files are in must not change how a save converts
     let rate = super::cost::upkeep_km_along(&fit.vert);
     if rate != super::cost::upkeep_km_along(net.edge_vert(keep)) || rate != super::cost::upkeep_km_along(net.edge_vert(gone)) {
         return Err(Unmerged::Upkeep);
-    }
-    let was = net.edge_cost[keep as usize] + net.edge_cost[gone as usize];
-    if (net.price_of_fit(keep, &fit) - was).abs() > was / (lk + lg).max(1.0) * tol + 1e-9 {
-        return Err(Unmerged::Price);
     }
     let mid = ((if before { lg } else { lk }) * 1000.0).round() / 1000.0;
     // the platform needs its half length clear of the stations at the joined piece's ends and of anchors on it
@@ -416,7 +416,7 @@ pub fn station_merge_within(net: &Network, n: u32, tol: f64, pins: &HashSet<u32>
     } else {
         joined.b = net.end_node(gone, 1 - which);
     }
-    joined.pis = pis[1..pis.len() - 1].to_vec();
+    (joined.pis, joined.ramps) = (line.corners(), line.ramps);
     joined.day = super::net::earliest_day(d.day, od.day);
     let th = geom::pos_at(&fit.pieces, mid).2;
     Ok(Merge { node: n, keep, gone, flip, before, joined, mid, th })

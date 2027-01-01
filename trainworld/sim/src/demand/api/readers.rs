@@ -289,24 +289,10 @@ impl DemandApi {
             per: (0..PERIODS).map(|_| None).collect(),
             fares: FareInputs::default(),
             open_ms: 0.0,
-            complex_in: vec![],
-            ups_in: vec![],
-            passages_in: vec![],
-            apart_in: vec![],
-            span_in: vec![],
-            gaps_in: vec![],
-            islands_in: vec![],
-            bus_in: (vec![], vec![]),
-            tram_in: vec![],
-            back_in: vec![],
-            on_in: vec![],
-            pier_in: (vec![], vec![]),
-            ferry: vec![],
             same: 0,
             layout_same: false,
             reusable: false,
             lod: self.lod,
-            part: (0, 1),
             len_base: std::cell::OnceCell::new(),
         }
     }
@@ -334,29 +320,6 @@ impl DemandApi {
             transfer_pairs(&st.g, &st.xi, &st.xfer, &dsel, &mut out);
         }
         svc.out_pairs(out, sel)
-    }
-    /// Step 1, every worker: the selected cells' rail trips over this worker's solved periods,
-    /// three blocks of `n_subzones`: by subzone at the far end; and for the selected subzones at
-    /// their own end, rail trips and the walkers rail takes (whole subzones, not
-    /// scaled to the selection; `flows` does that per cell, as `cell_modes` does). Trips, both
-    /// directions: add every worker's blocks and pass the sum to `flows`. Riders boarding at a
-    /// station are assumed to spread over the stations they ride to like all its riders, and
-    /// riders leaving at a station over the places they walk to like all of them (as
-    /// `station_riders`): exact at the near end, a little blurred at the far end. Empty with no
-    /// network.
-    pub fn flow_rail(&self, end: u32, cells: &[u32]) -> Vec<f32> {
-        self.flow_rail_day(end, cells, WEEKDAY as u32)
-    }
-    /// One station's riders over this worker's solved periods, commuters a day, packed (`station`
-    /// is an index into `set_network`'s station list; stations merged for demand answer as one):
-    /// `[n_home, n_work, walked, rode, home cells.., their riders.., work cells.., their riders..,
-    /// work zones of the home riders (one per zone).., home zones of the work riders (one per
-    /// zone)..]`. Home riders live in those cells and use this station at the home end of their
-    /// commute, `walked` of them on foot and `rode` by a ride (T-371, T-374; commutes only, the
-    /// same unit as the riders); work riders work there and use it at the work end. Cell and zone indices are exact in f32
-    /// (under 2^24). Empty if there is no network or no such station.
-    pub fn station_riders(&self, station: u32) -> Vec<f32> {
-        self.station_riders_day(station, WEEKDAY as u32)
     }
     /// Total residents of the pack (the pack's `pop` array, not `city.pop` which holds
     /// `commute_home` when present).

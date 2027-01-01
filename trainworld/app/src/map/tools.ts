@@ -22,28 +22,28 @@
 // Everything drawn is blueprint until constructed (SPEC 6.4).
 
 import { t as tr } from "../i18n";
-import { effect } from "@preact/signals";
+import { effect, untracked } from "@preact/signals";
 import { type Map as MlMap, type MapMouseEvent } from "maplibre-gl";
 import { lngLatToPack } from "../game/coords";
 import { buildMode } from "../game/buildMode";
 import { metresBetween } from "../game/frame";
 import { reachOn, reachPointer, toggleReach } from "./trackReach";
-import { ask, autoRamp, buildLevel, buildPlatform, buildTramPlatform, buildWays, designSpeed, stopRowAdd, flyoverSpeed, highSpeed, inClickOrder, lineDraft, moreTracks, newLine, quadTrack, selection, singleTrack, besideOn, snapMode, snapRealTram, snapRoads, snapStreets, stationChoice, stationKind, stationOnTram, stationTemplate, stationTracks, TEMPLATE_CODE, tool, trackSpacing, trackSettings, type RailAddPosition, type Tool } from "../game/ui";
+import { ask, autoRamp, buildLevel, levelReach, buildWays, designSpeed, stopRowAdd, flyoverSpeed, highSpeed, inClickOrder, lineDraft, moreTracks, newLine, quadTrack, selection, singleTrack, besideOn, snapMode, snapRealTram, snapRoads, snapStreets, STATION_TRACKS, stationChoice, stationKind, stationLength, stationTemplate, stationTracks, TEMPLATE_CODE, tool, drawingSpacing, trackSettings, type Tool } from "../game/ui";
 import { type Removable } from "../game/remove";
 import { loadPlacesAt } from "../game/placeList";
-import { warmStreetNames } from "./stationNames";
+import { warmStreetNames, type ChooseName } from "./stationNames";
+import type { PlaceRef } from "../game/exactRows";
 import { loadRealStationsAt } from "./realStations";
 import { clickNet, clickWorld, plannedMap, type ToolMap } from "./clickMap";
 import { afterStopEdits, clearBadNotice, edit, stopsQueued, world } from "../game/world";
 import { hideBusy, showBusy } from "../game/busy";
-import { type RouteEnd, type RouteTrackPick } from "../workers/protocol";
+import { type PreviewBox, type RouteEnd, type RouteTrackPick, type StationBox } from "../workers/protocol";
 import { gameStamp, onRoadsLanded, type ClockClient, type PreviewAnswer } from "../workers/clockClient";
 import { roadTileTemplate } from "./busRoads";
-import { toLngLat, toLocal } from "./geo";
+import { toLngLat } from "./geo";
 import type { Level, TrackEdge } from "../game/types";
 import { setRunBreak } from "../game/pending";
 import { warmGhostLocal, type Leave } from "./ghostLocal";
-import { type PlatformSpan } from "./stationGeometry";
 import { type Overlay } from "./overlay";
 import { marksLayer } from "./screenPlace";
 import { type StopMarkers, type StopTier } from "./stopMarkers";
@@ -59,9 +59,9 @@ import { BuildingDraw } from "./buildingDraw";
 import type { DrawTool } from "./drawTool";
 import { startBuildingFloors } from "./buildingFloors";
 import { type LngLatish, type Snap, type Spot, type Verdict, type Placed } from "./toolParts";
-import { nearTouch, touchConfirm, touchBack, touchStop, dragHandle, placeTouch } from "./toolTouch";
+import { nearTouch, touchConfirm, touchStation, touchBack, touchStop, dragHandle, placeTouch } from "./toolTouch";
 import { autoPick } from "./stationAuto";
-import { checkGhost, nameAhead, stationClick, placePending, layout } from "./stationTool";
+import { checkGhost, nameAhead, stationClick, stationRings, layout } from "./stationTool";
 import { onLegsReady } from "./cellLegs";
 import { freeCancel, freeStarted } from "./stationFree";
 import { clearDelHover, deleteHover, deleteClick } from "./toolDelete";
@@ -69,10 +69,10 @@ import { hoverPath } from "./lineToolAhead";
 import { clearXoHover, hasXoHover, xoHover, xoHoverVersion } from "./xoDrop";
 import { dropClicks, startClickWait, tryClicks, waitClick, waitSpin, type WaitingClick } from "./toolWait";
 import { drawBand, placeMarks } from "./toolMarks";
-import { besideFor, joinPoint, pxPerMetre, snap, trackEndPts, tramSpot } from "./trackSnap";
+import { besideFor, joinPoint, onStart, pxPerMetre, snap, spotFamily, trackEndPts } from "./trackSnap";
 import { pointClick, pointHover } from "./toolPoint";
-import { cameraMoved, clearPreview, clickEnd, drawOnward, dropRun, endNode, ghostStrokes, ownTrackOut, realReq, requestPreview, schedulePaint, segmentClick, showPreview, standIn, straight, streetMove, streetReq, takeBackSegment, tooFar, trackClick, waitFrom, waiting } from "./trackDraw";
-import { addVia, autoFast, dropVia, lineClick, loopStop, moveVia, noteFast, platformStop, queueStop, toggleStop, viaTrack } from "./lineTool";
+import { cameraMoved, clearPreview, clickEnd, drawOnward, dropRun, endNode, ghostStrokes, ownTrackOut, requestPreview, schedulePaint, segmentClick, showPreview, snapMove, snapReq, standIn, straight, takeBackSegment, tooFar, trackClick, waitFrom, waiting } from "./trackDraw";
+import { addVia, aimAt, autoFast, lineClick, loopStop, moveVia, platformStop, queueStop, toggleStop, viaTrack } from "./lineTool";
 
 export class Tools {
   start: Placed | null = null;
@@ -95,6 +95,7 @@ export class Tools {
   earlyNode = -1;
   /** a double click's second click came while the segment was still being placed (T-445) */
   endRun = false;
+  hoverMouse: MouseEvent | null = null;
   hover: Snap | null = null;
   /** the track the pointer is beside, while drawing from beside track (T-1685) */
   hoverBeside: { edge: number; lx: number; ly: number } | null = null;
@@ -163,23 +164,12 @@ export class Tools {
   /** T-1260, on touch: the tap whose preview waits to be confirmed (the track's end, a station's
    * spot, what the delete tool would remove) */
   touchAt: LngLatish | null = null;
-  /** a station just placed by touch: no ghost at that point until the finger moves or taps elsewhere (T-1756) */
-  ghostSpent = false;
   /** the touch control bar's host (ui/TouchBar.tsx draws into it), and the drag handle on `touchAt` */
   readonly touchHost: HTMLDivElement;
   handle: HTMLDivElement;
   touchKey = "";
 
   constructor(readonly map: MlMap, readonly overlay: Overlay, readonly client: ClockClient) {
-    for (const k of ["keydown", "keyup"] as const) window.addEventListener(k, (e) => this.noSnapFrom(e));
-    window.addEventListener("blur", () => this.noSnapFrom({ ctrlKey: false, metaKey: false }));
-    // T-4871, T-5164: Ctrl pressed or let go over a track the delete tool shows toggles one-track preview, with no pointer move
-    for (const k of ["keydown", "keyup", "blur"] as const) window.addEventListener(k, (e) => {
-      if (tool.peek() === "delete" && this.delHover && !touchInput.peek()) {
-        const ke = e as KeyboardEvent;
-        deleteHover(this, ...this.delAt, k !== "blur" && (ke.ctrlKey || ke.metaKey));
-      }
-    });
     this.box = marksLayer(map);
     this.tag = document.createElement("div");
     this.tag.className = "tool-tag build-tag";
@@ -190,7 +180,9 @@ export class Tools {
     // outside the marks' layer, so no demand tag covers it (T-526)
     map.getContainer().appendChild(this.tag);
     // T-1464: drawing a bus line (map/busDraw.ts); it uses this tag, and the touch bar below
-    this.bus = new BusDraw(map, this.box, this.tag, client, overlay, { exit: () => this.exit() });
+    this.bus = new BusDraw(map, this.box, this.tag, client, overlay, {
+      exit: () => this.exit(), rings: this.busStopRings,
+    });
     this.ferry = new FerryDraw(map, this.box, this.tag, overlay, { exit: () => this.exit() });
     this.building = new BuildingDraw(map, this.box, this.tag, overlay, { exit: () => this.exit() });
     for (const k of ["bus", "ferry", "building"] as const) effect(() => { if (tool.value !== k) this.drawTool(k)!.clear(); });
@@ -204,14 +196,18 @@ export class Tools {
     // T-1777: a pointer gone off the map leaves no ghost, ring or tag where it was; T-3130: a segment being
     // drawn keeps its ghost, and so its tag with the price or why it can't be built
     map.getContainer().addEventListener("mouseleave", () => {
+      const t = tool.peek();
+      const keep = t === "track" && this.start && !reachOn.peek();
+      if (!keep && !this.drawTool(t)) this.hoverMouse = null;
       if (reachOn.peek()) {
         this.pointer = null;
         return reachPointer(this, null, false);
       }
       if (tool.peek() === "line") this.stops?.leaveMap();
+      if (t === "bus") this.bus.leaveMap();
       hoverPath(null);
       if (touchInput.peek() || (!this.hover && !this.hoverBeside && !this.delHover && tool.peek() !== "point" && !hasXoHover())) return;
-      if (tool.peek() === "track" && this.start) return;
+      if (keep) return;
       this.hover = this.hoverBeside = null;
       this.pointSpot = null;
       if (tool.peek() === "point") this.pointer = null;
@@ -220,13 +216,13 @@ export class Tools {
       this.place();
     });
     effect(() => {
-      buildPlatform.value; buildTramPlatform.value; stationKind.value; stationTemplate.value; stationTracks.value;
+      stationLength.value; stationKind.value; stationTemplate.value; stationTracks.value;
       this.hoverInput = null;
       this.stationKept = null;
       if (tool.value === "station") this.place();
     });
     // T-3999: an open-ground station's first end goes with the tool or the kind; Auto never starts one
-    effect(() => { if (tool.value !== "station" || (stationChoice.value !== "rail" && stationChoice.value !== "tram")) this.cancelFreeStation(); });
+    effect(() => { if (tool.value !== "station" || stationChoice.value === "auto" || !STATION_TRACKS[stationChoice.value].track) this.cancelFreeStation(); });
     // the place lists name stations where the tiles have no streets (T-065); the view's zones' are
     // fetched when the station tool is picked, not at startup (T-400)
     // and the real stations of the view's region, which name a station on one (T-3571)
@@ -264,7 +260,18 @@ export class Tools {
       if (this.start) this.reset();
       else this.exit();
     });
-    effect(() => { buildLevel.value; autoRamp.value; trackSettings.value; quadTrack.value; moreTracks.value; singleTrack.value; designSpeed.value; flyoverSpeed.value; trackSpacing.value; buildWays.value; if (tool.peek() === "track" && this.start) this.real?.active ? this.real.again() : this.street?.active ? this.street.again() : requestPreview(this); });
+    effect(() => {
+      buildLevel.value; levelReach.value;
+      if (tool.value === "track") {
+        autoRamp.value; trackSettings.value; quadTrack.value; moreTracks.value; singleTrack.value;
+        designSpeed.value; flyoverSpeed.value; drawingSpacing.value; buildWays.value;
+      }
+      untracked(() => {
+        if (tool.peek() === "track" && this.real?.active) this.real.again();
+        else if (tool.peek() === "track" && this.street?.active) this.street.again();
+        else if (this.hover || freeStarted()) this.refreshBuildHover();
+      });
+    });
     // T-1929: the worker prices road crossings from the basemap's own zoom 14 tiles; the ghost is
     // asked again when more of them land
     let roadsSent = false;
@@ -278,7 +285,7 @@ export class Tools {
     sendRoadTiles();
     onRoadsLanded(() => { if (tool.peek() === "track" && this.start) this.real?.active ? this.real.roadsLanded() : requestPreview(this); });
     // T-727d: the snap switch's routes along the real network
-    this.real = new RealSnap(map, overlay, client, (r) => realReq(this, r), (a, req) => {
+    this.real = new RealSnap(map, overlay, client, (r, at) => snapReq(this, r, at), (a, req) => {
       if (a) return this.start && this.showPreview(a, req ? JSON.stringify(req) : "");
       this.lastPreview = null;
       this.clearPreview();
@@ -287,7 +294,7 @@ export class Tools {
     }, () => this.place(), () => this.freeLevel());
     effect(() => this.real.setOn(snapMode.value));
     // T-2927: the street snap for tram track, its own route and preview as the real snap's
-    this.street = new StreetSnap(map, overlay, client, (r) => streetReq(this, r), (a, req) => {
+    this.street = new StreetSnap(map, overlay, client, (r, at) => snapReq(this, r, at), (a, req) => {
       if (a) return this.start && this.showPreview(a, req ? JSON.stringify(req) : "");
       // T-2996: an ordinary segment's ghost asked for replaces the street route's when it comes
       if (this.snapped || !requestPreview(this)) {
@@ -295,7 +302,7 @@ export class Tools {
         this.clearPreview();
       }
       this.place();
-    }, () => this.place(), () => this.freeLevel(), () => ({ design: designSpeed.peek(), hsr: highSpeed.peek(), tracks: buildMode(true).count, spacing: trackSpacing.peek() }));
+    }, () => this.place(), () => this.freeLevel(), () => ({ design: designSpeed.peek(), hsr: highSpeed.peek(), tracks: buildMode(true).count, spacing: drawingSpacing.peek() }));
     effect(() => { tool.value; trackSettings.value; snapStreets.value; snapRoads.value; snapRealTram.value; this.streetSwitch(); });
     effect(() => { besideOn.value; this.place(); });
     // T-1260: the touch control bar and the handle that drags the point being previewed
@@ -315,18 +322,21 @@ export class Tools {
     Object.assign(touchActions, { confirm: () => { if (!waitClick(this, "confirm", null)) this.carrying(touchConfirm(this)); }, back: () => touchBack(this), stop: () => touchStop(this), drawn: () => placeTouch(this) });
     startClickWait(this);
     setRunBreak(() => dropRun(this));
+    effect(() => { tool.value; touchInput.value; this.hoverMouse = null; });
     effect(() => {
       tool.value;
       touchInput.value;
-      this.touchAt = null;
-      this.ghostSpent = false;
-      if (tool.value !== "delete") clearDelHover(this);
-      if (tool.value !== "point" || touchInput.peek()) this.pointSpot = null;
-      if (tool.value !== "line") {
-        clearXoHover(this);
-        hoverPath(null);
-      }
-      this.place();
+      // untracked: what drawing the marks reads (the realms shown change with a station placed) must not run this again
+      untracked(() => {
+        this.touchAt = null;
+        if (tool.value !== "delete") clearDelHover(this);
+        if (tool.value !== "point" || touchInput.peek()) this.pointSpot = null;
+        if (tool.value !== "line") {
+          clearXoHover(this);
+          hoverPath(null);
+        }
+        this.place();
+      });
     });
     // T-1039: a run ends with the track tool however it is left (a game loaded sets the tool directly)
     effect(() => { if (tool.value !== "track" && this.start) setTimeout(() => tool.peek() !== "track" && this.start && this.reset()); });
@@ -391,15 +401,16 @@ export class Tools {
    * put a click past a dead end onto that end (`danglingEndSnap`). */
   noSnap = false;
 
-  /** Follow Ctrl or Cmd from a pointer or key event; a change redraws the ghost where the pointer is. */
-  noSnapFrom(e: { ctrlKey: boolean; metaKey: boolean }) {
-    const on = e.ctrlKey || e.metaKey;
-    if (on === this.noSnap) return;
+  noSnapFrom(e?: MouseEvent | KeyboardEvent) {
+    const on = !!(e?.ctrlKey || e?.metaKey);
+    if (this.noSnap === on) return;
     this.noSnap = on;
     this.streetSwitch();
+  }
+
+  private refreshBuildHover() {
     const p = this.pointer;
-    if (tool.peek() === "line" && this.busStops?.active && p) this.busStops.hover(p.px, p.py, on); // T-4069
-    if ((tool.peek() === "track" || tool.peek() === "station") && p) this.move({ point: { x: p.px, y: p.py }, lngLat: { lng: p.lng, lat: p.lat }, originalEvent: e } as unknown as MapMouseEvent);
+    if ((tool.peek() === "track" || tool.peek() === "station") && p) this.move({ point: { x: p.px, y: p.py }, lngLat: { lng: p.lng, lat: p.lat } } as MapMouseEvent);
   }
 
   /** T-2927: Ctrl is the free click only for rail; with Tram it flips the street snap */
@@ -421,6 +432,8 @@ export class Tools {
     if (!on && this.start) requestPreview(this);
   }
 
+  readonly busStopRings = (merc: [number, number] | null) => stationRings(this, merc && { kind: "busStop", merc });
+
   screen(lx: number, ly: number) {
     return this.overlay.toScreen(lx, ly);
   }
@@ -438,17 +451,15 @@ export class Tools {
 
   snap(px: number, py: number, lngLat: { lng: number; lat: number }, nodes = true): Snap { return snap(this, px, py, lngLat, nodes); }
   joinPoint(hit: Extract<Spot, { kind: "node" }>, px: number, py: number): { pick?: RouteTrackPick; dot?: [number, number]; dots?: [number, number][]; connect?: true } | undefined { return joinPoint(this, hit, px, py); }
-  edgeById_: { edges: unknown; map: Map<number, TrackEdge> } | null = null;
   edgesAt_: { edges: unknown; at: Map<number, TrackEdge[]> } | null = null;
   trackEndPts(n: NonNullable<Tools["pickNet"]>, e: Pick<TrackEdge, "id" | "a" | "lengthM">, node: number): { x: number; y: number; slot: number; idx: number; s: number }[] { return trackEndPts(n, e, node); }
   pxPerMetre(lx: number, ly: number): number { return pxPerMetre(this, lx, ly); }
-  doubleIndex: { edges: unknown; ids: Set<number>; byNode: Map<number, number[]>; loose: Map<number, { edge: number; fromA: boolean }>; singles: Set<number> } | null = null;
-  /** T-4105: set while Auto's probe snaps, so the nearest track of either kind answers */
-  autoProbe = false;
+  /** T-4105: set while Auto's probe snaps: the track families it may answer with */
+  autoProbe: ReadonlySet<number> | null = null;
   autoPick(at?: { px: number; py: number; lng: number; lat: number }) { return autoPick(this, at); }
-  tramSpot(s: Snap | null | undefined): boolean { return tramSpot(this, s); }
-  /** the platform length a new station gets at a spot: tram stops have their own (T-2926) */
-  platFor(_s?: Snap | null): number { return stationOnTram.peek() ? buildTramPlatform.peek() : buildPlatform.peek(); }
+  spotFamily(s: Snap): number | undefined { return spotFamily(this, s); }
+  /** the platform length a new station gets at a spot, held to the track's range */
+  platFor(_s?: Snap | null): number { return stationLength.peek(); }
 
   /** what the station tool would try at the pointer, in order (T-671) */
   alts: Spot[] = [];
@@ -517,12 +528,11 @@ export class Tools {
     if (s.kind === "node") return { kind: "node", node: s.node };
     const p = this.pack(s.lx, s.ly);
     if (s.kind === "edge") return { kind: "edge", edge: s.edge, x: p.x, y: p.y };
-    return { kind: "free", x: p.x, y: p.y, level: this.freeLevel() };
+    return { kind: "free", x: p.x, y: p.y, level: this.freeLevel(s) };
   }
 
-  /** The elevation of a segment's end on open ground: the one picked. */
-  freeLevel(): Level {
-    return buildLevel.peek();
+  freeLevel(s?: Snap | null): Level {
+    return s?.kind === "free" && s.level !== undefined ? s.level : buildLevel.peek();
   }
 
   drawTool(t: Tool): DrawTool | undefined {
@@ -541,14 +551,15 @@ export class Tools {
     if (t === "delete") return deleteHover(this, e.point.x, e.point.y, !!(e.originalEvent?.ctrlKey || e.originalEvent?.metaKey));
     const d = this.drawTool(t);
     if (d) return d.move(e);
-    if (e.originalEvent) this.noSnap = e.originalEvent.ctrlKey || e.originalEvent.metaKey;
+    if (e.originalEvent) this.noSnapFrom(e.originalEvent);
     if (t === "line") {
       const bus = this.busStops?.active;
-      const hit = !bus && this.stops?.hover(e.point.x, e.point.y, !!e.originalEvent?.shiftKey);
+      const aim = bus ? null : aimAt(this, e.point.x, e.point.y, !!e.originalEvent?.shiftKey);
+      const hit = !bus && this.stops?.hover(aim, e.point.x, e.point.y);
       if (bus || hit) clearXoHover(this);
       hoverPath(typeof hit === "object" ? hit : null);
-      if (bus) this.busStops!.hover(e.point.x, e.point.y, this.noSnap);
-      else if (!hit) xoHover(this, e.point.x, e.point.y);
+      if (bus) this.busStops!.hover(e.point.x, e.point.y, this.noSnap, !!e.originalEvent?.shiftKey);
+      else if (!hit) xoHover(this, e.point.x, e.point.y, aim);
     }
     this.pointer = { px: e.point.x, py: e.point.y, lng: e.lngLat.lng, lat: e.lngLat.lat };
     this.hoverInput = {
@@ -556,8 +567,6 @@ export class Tools {
       zoom: this.map.getZoom(), pitch: this.map.getPitch(), bearing: this.map.getBearing(),
     };
     if (t === "track" && reachOn.peek()) return reachPointer(this, e.point, false);
-    this.streetSwitch();
-    this.ghostSpent = false;
     if (t === "point") {
       this.pointSpot = pointHover(this, e.point.x, e.point.y);
       return schedulePaint(this, false);
@@ -565,8 +574,7 @@ export class Tools {
     const picked = t === "station" ? this.autoPick() : null;
     this.hover = t === "line" ? null : picked ?? this.snap(e.point.x, e.point.y, e.lngLat);
     if (t === "track" && this.hover) this.hover = this.straight(this.hover);
-    if (t === "track") streetMove(this, e.point.x, e.point.y);
-    if (t === "track") this.real.move(e.point.x, e.point.y);
+    if (t === "track") snapMove(this, e.point.x, e.point.y);
     // T-1721: from any start, and before the first click for the ring
     this.hoverBeside = t === "track" && this.hover ? besideFor(this, this.hover,e.point.x, e.point.y, this.real.ringAt) : null;
     let ghost = false;
@@ -580,7 +588,7 @@ export class Tools {
       // Let input delivered with the move start its edit before the hover check.
       setTimeout(() => {
         const k = stationKind.peek();
-        if (tool.peek() === "station" && (k === "rail" || k === "tram") && !freeStarted()) checkGhost(this);
+        if (tool.peek() === "station" && k && STATION_TRACKS[k].track && !freeStarted()) checkGhost(this);
       }, 0);
       nameAhead(this, e.point.x, e.point.y);
     }
@@ -596,14 +604,13 @@ export class Tools {
     const t = tool.peek();
     if (t === "track" && reachOn.peek()) return reachPointer(this, e.point, true);
     if (t === "track") {
-      this.noSnap = e.originalEvent.ctrlKey || e.originalEvent.metaKey;
-      this.streetSwitch();
+      this.noSnapFrom(e.originalEvent);
       trackClick(this, e);
     } else if (t === "station") {
-      this.noSnap = e.originalEvent.ctrlKey || e.originalEvent.metaKey;
+      this.noSnapFrom(e.originalEvent);
       this.carrying(stationClick(this, e));
     }
-    else if (t === "line") lineClick(this, e);
+    else if (t === "line") this.carrying(lineClick(this, e));
     else if (t === "point") this.carrying(pointClick(this, e.point.x, e.point.y));
     else if (t === "delete") this.carrying(deleteClick(this, e));
     else this.drawTool(t)?.click(e);
@@ -633,16 +640,15 @@ export class Tools {
         return;
       }
       // the start tapped with nothing waiting ends the run, as a click on it does (T-707)
-      const [sx, sy] = this.screen(...toLocal(this.start.lng, this.start.lat));
-      if (!this.touchAt && Math.hypot(sx - e.point.x, sy - e.point.y) < SAME_TAP_PX) return this.reset();
-      this.touchAt = ll;
       this.move(e);
+      if (!this.touchAt && this.hover && onStart(this, e.point.x, e.point.y, this.hover, SAME_TAP_PX)) return this.reset();
+      this.touchAt = ll;
     } else if (t === "station") {
       this.move(e);
       const k = stationKind.peek();
-      if ((k !== "rail" && k !== "tram") || freeStarted() || this.hover?.kind === "free") {
+      if (!k || !STATION_TRACKS[k].track || freeStarted() || this.hover?.kind === "free") {
         this.touchAt = null;
-        this.carrying(stationClick(this, e));
+        this.carrying(touchStation(this, e));
         return;
       }
       this.touchAt = ll;
@@ -657,7 +663,7 @@ export class Tools {
   }
 
   /** T-4214: a click is being carried out until `p` settles (its edit sent, or none): the clicks after it wait. */
-  carrying(p: Promise<unknown> | undefined) {
+  carrying(p: Promise<unknown> | void) {
     if (!p) return;
     this.clicksOut++;
     void p.finally(() => {
@@ -773,7 +779,7 @@ export class Tools {
   waitSpinTimer = 0;
   waitFrom(click: boolean) { waitFrom(this, click); }
   waiting(): boolean { return waiting(this); }
-  tooFar(s: Snap, from: { lng: number; lat: number } | null = this.start): boolean { return tooFar(this, s, from); }
+  tooFar(s: Snap, from: { lng: number; lat: number } | null = this.start) { return tooFar(s, from); }
   /** T-4142: coalesce ghost GL rebuilds and DOM mark updates from move() / showPreview() to once per animation frame */
   paintRaf = 0;
   paintGhost = false;
@@ -786,7 +792,7 @@ export class Tools {
   /** The name a station placed where the pointer rests would get, worked out while it rests, so a
    * click does not wait 10-20 ms for it (T-496); used only if the view, world and tiles are as they
    * were, so it is the name the click would have found. */
-  named: { key: string; name: Promise<string> } | null = null;
+  named: { key: string; name: Promise<ChooseName> } | null = null;
   namedTimer = 0;
   nearKept: { revision: number; lng: number; lat: number; r: number; out: { text: string; legs: number; coming: boolean } | null } | null = null;
   lastKept: { at: [number, number]; world: ReturnType<typeof clickWorld>; out: { name: string; lng: number; lat: number } | null } | null = null;
@@ -796,25 +802,20 @@ export class Tools {
   // ---------------------------------------------------------------- lines
 
   viaTrack(px: number, py: number): { edge: number; slot: number; at: number } | null { return viaTrack(this, px, py); }
-  addVia(at: { edge: number; slot: number; at: number }, after?: RailAddPosition) { addVia(this, at, after); }
-  dropVia(index: number) { dropVia(this, index); }
-  moveVia(index: number, at: { edge: number; slot: number; at: number }) { moveVia(this, index, at); }
+  addVia(at: { edge: number; slot: number; at: number }) { addVia(this, at); }
+  moveVia(via: PlaceRef, to: { edge: number; slot: number; at: number }) { moveVia(this, via, to); }
   toggleStop(station: number, oneWay = false) { toggleStop(this, station, oneWay); }
   loopStop(station: number, tier: StopTier) { loopStop(this, station, tier); }
   queueStop(station: number, tier?: StopTier, oneWay = false) { queueStop(this, station, tier, oneWay); }
   platformStop(station: number, side: number, place: number) { platformStop(this, station, side, place); }
   autoFast(id: number): boolean { return autoFast(id); }
-  noteFast(id: number) { noteFast(id); }
 
   // ---------------------------------------------------------------- markers
 
-  /** T-2763: the box of the ghost last drawn, kept for a click to stand in for the station it places */
-  lastBox: { lx: number; ly: number; ways: ArrayLike<number>[]; perM: number; plat: number; side: number; tram: boolean; span: PlatformSpan | null; spans?: readonly PlatformSpan[]; way?: ArrayLike<number> } | null = null;
+  /** T-2763: the boxes of the ghost last drawn, kept for a click to stand in for the station it places */
+  lastBox: StationBox[] = [];
   /** T-4214 stage E: the spot `lastBox` was laid at (a station clicked before its ghost's verdict is drawn from it) */
   lastBoxAt: Snap | null = null;
-  /** T-2763: stations clicked and not yet in the world (the worker takes 0.3 to 3 s on a big network),
-   * drawn where they were clicked; the worker's answer takes them away, and a refusal leaves none */
-  pendingSt: { b: NonNullable<Tools["lastBox"]>; el: SVGSVGElement }[] = [];
   /** The placement ghost: the platform as it will be drawn, at the configured length along the
    * snapped track and curved with it, as built stations are (T-144, T-189). */
   ghost: SVGSVGElement | null = null;
@@ -825,8 +826,6 @@ export class Tools {
   hoverInput: { lng: number; lat: number; tool: Tool; world: ReturnType<typeof clickWorld>;
     zoom: number; pitch: number; bearing: number } | null = null;
 
-  /** Faint rings 1 and 2 km, or miles in US units (ground distance), round the station being placed (T-312), under the
-   * ghost, labelled at their tops; 0.5 and 1 for a tram stop, spaced closer (T-3001). */
   rings: SVGSVGElement | null = null;
   /** Where a station would go and whether a click there is taken (T-311, T-671, T-695). `guess`
    * comes at once from the track's layout (`likelyFirst`), so the first frame is right; `answer`
@@ -838,14 +837,14 @@ export class Tools {
   shown: Verdict | null = null;
   /** the worker's last answer for each track or node (null: taken; undefined: refused for what the layout finds at
    * each spot itself) and where it was tried, for this network and platform length (T-695) */
-  tried: { scope: string; at: Map<string, { issues?: string[] | null; lx: number; ly: number; pick?: number[]; way?: Float32Array; wayAt?: [number, number]; pk?: string }> } = { scope: "", at: new Map() };
+  tried: { scope: string; at: Map<string, { issues?: string[] | null; lx: number; ly: number; pick?: number[]; boxes?: PreviewBox[]; island?: number[]; pk?: string }> } = { scope: "", at: new Map() };
   /** the track's layout as `layoutIssues` reads it, for the world it was made from, with the flat
    * crossings on each edge from the map's marks */
   lay: (Layout & { version: number }) | null = null;
   /** the spots the pointer's candidates (`alts`) are tried at, and the world and platform they were tried in */
   altsKey(h: Spot | null = this.hover as Spot | null) {
     const spots=this.alts.length?this.alts:h?[h]:[];
-    return spots.map((h)=>`${h.kind==="node"?`n${h.node}`:`e${h.edge}`}:${h.lx.toFixed(1)}:${h.ly.toFixed(1)}`).join("|")+`:${buildPlatform.peek()}:${buildTramPlatform.peek()}:${this.pickScope()}:${this.pickKey()}:${clickWorld()?.version}:${this.noSnap}`;
+    return spots.map((h)=>`${h.kind==="node"?`n${h.node}`:`e${h.edge}`}:${h.lx.toFixed(1)}:${h.ly.toFixed(1)}`).join("|")+`:${this.platFor()}:${this.pickScope()}:${this.pickKey()}:${clickWorld()?.version}:${this.noSnap}`;
   }
 
   /** the worker's answer for the pointer's candidates, else the layout's guess */
@@ -886,7 +885,6 @@ export class Tools {
     }
     placeMarks(this);
     waitSpin(this);
-    if (this.pendingSt.length) placePending(this);
     placeTouch(this);
     drawBand(this);
   }

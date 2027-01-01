@@ -32,11 +32,11 @@ impl TrackApi {
         }
         // the way a trial takes without refusal, else the first way's refusal
         let first = self.station_for_one(node, &d, 1);
-        if self.w.trial(Op::Station { node, data: Some(first.clone()) }).is_ok() {
+        if self.w.trial_check(Op::Station { node, data: Some(first.clone()) }, |_| ()).is_ok() {
             return self.station_one_op(node, first);
         }
         let second = self.station_for_one(node, &d, 2);
-        if self.w.trial(Op::Station { node, data: Some(second.clone()) }).is_ok() {
+        if self.w.trial_check(Op::Station { node, data: Some(second.clone()) }, |_| ()).is_ok() {
             return self.station_one_op(node, second);
         }
         self.station_one_op(node, first)
@@ -166,15 +166,20 @@ impl TrackApi {
     pub(super) fn run_station_platform_edit(&mut self, node: u32, d: StationData, charged: bool) -> u32 {
         let station_op = Op::Station { node, data: Some(d) };
         let line_ops = self.adjust_lines_for_platform_change(node, &station_op);
-        let op = if line_ops.is_empty() {
-            station_op
+        let mut ops = vec![station_op];
+        ops.extend(line_ops);
+        self.commit_platform_edit(node, ops, charged)
+    }
+
+    pub(super) fn commit_platform_edit(&mut self, node: u32, ops: Vec<Op>, charged: bool) -> u32 {
+        let commit = |a: &mut Self, op| if charged { a.commit(op, EditMode::charged()) } else { a.run(op) };
+        if self.turnbacks_enabled() {
+            let home = self.w.net.home_of(node).map(|(piece, _)| piece);
+            let waited = self.waited_crossovers(self.w.net.lines_over(home.as_slice()));
+            self.commit_station_relay(ops, home.as_slice(), &waited, &[], commit)
         } else {
-            let mut batch = Vec::with_capacity(1 + line_ops.len());
-            batch.push(station_op);
-            batch.extend(line_ops);
-            Op::Batch(batch)
-        };
-        if charged { self.commit(op, EditMode::charged()) } else { self.run(op) }
+            commit(self, Op::Batch(ops))
+        }
     }
 
     /// T-5249: sketch `station_op` on `node` and compute ops for affected rail lines: re-assigning to
@@ -190,8 +195,7 @@ impl TrackApi {
                         && !net.is_bus(l)
                         && !net.is_ferry(l)
                         && (net.line_stops(l).contains(&node)
-                            || net.line_runs(l).iter().any(|r| r.iter().any(|s| s.node == node || s.serves == node))
-                            || net.line_back.get(l as usize).and_then(|b| b.as_ref()).is_some_and(|b| b.stops.contains(&node)))
+                            || net.line_runs(l).iter().any(|r| r.iter().any(|s| s.node == node || s.serves == node)))
                 })
                 .filter_map(|l| net.line_data(l).map(|d| (l, d, net.line_constructed(l))))
                 .collect()
@@ -206,8 +210,14 @@ impl TrackApi {
         let cx = crate::track::complexes::ComplexesOnce::new();
         for (l, mut d, running) in affected {
             let net = &self.w.net;
+            let old_runs = d.circuit.runs().clone();
+            if net.by_track(node) {
+                let there = net.station_places(node).into_iter().fold(0, |keys, p| keys | 1u16 << p);
+                d.circuit.each_stop(|s| if s.node == node { s.keep_listed(there) });
+            }
             // Q1 (notes/T-5416.md §2.3): a stop whose run's arrival side has no platform left leaves that run, Auto or
             // Pinned; a Pinned stop also goes with its own platform, while an Auto one is settled again (stale place cleared).
+            // One with a list to choose from goes when trains can come to none of its platforms from either side.
             let stop_valid = |rs: &crate::track::runs::RunStop| -> bool {
                 if rs.node != node {
                     return true;
@@ -215,34 +225,36 @@ impl TrackApi {
                 if !net.node_ok(node) || !net.is_station(node) {
                     return false;
                 }
+                if rs.listed().is_some() && net.by_track(node) {
+                    return (0..2).any(|side| net.reachable_places(node, side).into_iter().any(|p| rs.lights(p)));
+                }
                 if rs.side >= 2 {
                     return true;
                 }
                 if net.by_track(node) {
                     let sp = net.reachable_places(node, rs.side);
-                    !sp.is_empty() && (!rs.is_pinned() || rs.place.map_or(true, |p| sp.contains(&p)))
+                    !sp.is_empty() && (!rs.is_pinned() || rs.place.is_none_or(|p| sp.contains(&p)))
                 } else {
                     net.one_side(node).map_or(true, |w| w == rs.side)
                 }
             };
             // a simple line whose route still holds keeps it and its return run: only its runs settle again, as after
             // a track edit (`plat_ops`), where re-routing would lose the turn it already has
-            let pinned_ok = d.runs.iter().all(|r| r.iter().all(|s| (!s.is_pinned() && !s.one) || stop_valid(s)));
+            let pinned_ok = d.circuit.runs().iter().all(|r| r.iter().all(|s| (!s.is_pinned() && !s.one) || stop_valid(s)));
             if pinned_ok && super::platforms::routes_simply(&d) && !d.path.is_empty() {
                 let once = net.runs_once(l, &d.stops, &d.path);
                 let back = net.line_back[l as usize].as_ref();
                 let back_path = net.back_path(l).unwrap_or_default();
-                let old_runs = d.runs.clone();
-                let hint = crate::track::runs::PathHint::Run0(&d.path, (!back_path.is_empty() && net.path_runs(&back_path)).then_some(&back_path));
-                let next_runs = crate::track::runs::autofill_in(net, &d.runs, &d.stops, d.one_way, hint, &cx);
+                let hint = crate::track::runs::PathHint::Run0(&d.path, (!back_path.is_empty() && net.path_runs(&back_path, &crate::track::net::run_stop_nodes(&d))).then_some(&back_path));
+                let next_runs = crate::track::runs::autofill_in(net, d.circuit.runs(), &d.stops, d.one_way, hint, &cx);
                 if net.check_route_with(l, &d.stops, &d.path, once, back, net.line_rules(l), &next_runs).is_ok() {
-                    d.runs = next_runs;
+                    d.circuit.set_runs(net, next_runs);
                     d.sync_stops(net);
                     let balloon = d.balloon();
-                    crate::track::runs::settle_auto(net, &mut d.runs, &[d.path.clone(), back_path.clone()], balloon, d.exact, &d.vias);
-                    d.sync_kept(net);
-                    if !net.runs_off_path(&d.runs, [&d.path, &back_path], balloon) {
-                        if d.runs != old_runs {
+                    d.circuit.settle_auto(net, &[d.path.clone(), back_path.clone()], balloon, d.exact);
+                    d.sync_stops(net);
+                    if !net.runs_off_path(d.circuit.runs(), [&d.path, &back_path]) {
+                        if *d.circuit.runs() != old_runs {
                             ops.push(Op::Line { id: l, data: Some(d) });
                         }
                         continue;
@@ -250,25 +262,23 @@ impl TrackApi {
                 }
             }
             d.drop_stops(net, |_, _, s| stop_valid(s));
-            for run in &mut d.runs {
-                for rs in run.iter_mut() {
-                    if rs.node == node && !rs.is_pinned() && rs.side < 2 {
-                        let stale = if net.by_track(node) {
-                            let sp = net.reachable_places(node, rs.side);
-                            sp.is_empty() || rs.place.is_some_and(|p| !sp.contains(&p))
-                        } else {
-                            net.one_side(node).is_some_and(|w| w != rs.side)
-                        };
-                        if stale {
-                            if rs.pin == crate::track::runs::Pin::Auto {
-                                rs.side = crate::track::runs::EXACT_ONLY;
-                            }
-                            rs.place = None;
-                        }
+            d.circuit.each_stop(|rs| {
+                if rs.node == node && !rs.picked() && rs.side < 2 {
+                    let stale = if net.by_track(node) {
+                        let sp = net.reachable_places(node, rs.side);
+                        sp.is_empty() || rs.place.is_some_and(|p| !sp.contains(&p))
+                    } else {
+                        net.one_side(node).is_some_and(|w| w != rs.side)
+                    };
+                    if stale {
+                        // (a list waits for the new route)
+                        let listed = rs.lit;
+                        rs.put(node, crate::track::runs::EXACT_ONLY, None);
+                        rs.light(listed);
                     }
                 }
-            }
-            let view = crate::track::net::View::of_built(running);
+            });
+            let view = crate::track::net::View::of_built(running).with_pick(d.pick);
             let mut planned = self.plan_removal_ops(l, d.clone(), view);
             // If an Auto stop at `node` made the line unroutable or fail `check_route_with` (e.g. `OneTrackStop`
             // after removing its only serving platform), drop it and re-plan.
@@ -283,12 +293,12 @@ impl TrackApi {
                     Some(ld) => {
                         let once = net.runs_once(l, &ld.stops, &ld.path);
                         let rr = ld.run_rules(net);
-                        net.check_route_with(l, &ld.stops, &ld.path, once, ld.back.as_ref(), ld.rules(&rr, l), &ld.runs).is_err()
+                        net.check_route_with(l, &ld.stops, &ld.path, once, ld.back.as_ref(), ld.rules(&rr, l), ld.circuit.runs()).is_err()
                     }
                 }
             };
             let auto_here = |s: &crate::track::runs::RunStop| s.node == node && s.pin == crate::track::runs::Pin::Auto;
-            if plan_bad && d.runs.iter().flatten().any(auto_here) && d.drop_stops(&self.w.net, |_, _, s| !auto_here(s)) {
+            if plan_bad && d.circuit.runs().iter().flatten().any(auto_here) && d.drop_stops(&self.w.net, |_, _, s| !auto_here(s)) {
                 planned = self.plan_removal_ops(l, d, view);
             }
             ops.extend(planned);

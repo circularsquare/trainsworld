@@ -3,12 +3,12 @@
 // 4:3) and the server's list of codes it accepts. Pictures, never emoji: Windows draws flag emoji as letters.
 
 import flagsJson from "./flags.json";
+import tzCountry from "./tzCountry.json";
 import { accountConfig, accountState, api, boardSetting, boards, type BoardSetting } from "./account";
 import { language, t, tCountry } from "../i18n";
 
 interface Place { code: string; country?: string; set?: number; name?: string; ja?: string; "zh-Hans"?: string; "zh-TW"?: string }
 const LIST = flagsJson as { countries: string[]; places: Place[]; more: { code: string }[] };
-export const FLAG_COUNTRIES: readonly string[] = LIST.countries;
 const PLACES = new Map(LIST.places.map((p) => [p.code, p]));
 const KNOWN = new Set([...LIST.countries, ...PLACES.keys(), ...LIST.more.map((m) => m.code)]);
 
@@ -53,10 +53,10 @@ export const flagsOn = () => accountState.value === "on" && accountConfig.value?
 
 /** The country the player is probably in: the browser's time zone (Asia/Tokyo is Japan), else the region of its first
  * language that has one (en-GB). Time zone first, since many people anywhere keep an en-US browser. */
-export async function homeCountry(): Promise<string> {
+export function homeCountry(): string {
   try {
     const zone = Intl.DateTimeFormat().resolvedOptions().timeZone;
-    const table = (await import("./tzCountry.json")).default as Record<string, string>;
+    const table = tzCountry as Record<string, string>;
     if (zone && table[zone]) return table[zone];
   } catch { /* no time zone: the languages below */ }
   for (const l of navigator.languages?.length ? navigator.languages : [navigator.language ?? ""]) {

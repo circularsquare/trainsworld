@@ -13,7 +13,7 @@ import { GAME_NAVIGATION, launchChrome, importSave, ANGLE, ARTIFACTS } from './l
 const SAVE = process.argv[2];
 const BASE = process.argv[3] ?? 'http://localhost:6103/';
 const ONLY = process.argv[4]?.split(',') ?? ['headwayFast', 'headwayLong', 'trains', 'dropStop', 'headwayCity', 'twoEdits', 'zone', 'openZone'];
-const WORKERS = process.env.TW_WORKERS ?? '3'; // as on a 16-thread desktop, where the market periods are shared between workers (T-1607)
+const WORKERS = process.env.TW_WORKERS ?? '3'; // as on a 16-thread desktop
 const OUT = ARTIFACTS + `t2793/${process.env.TW_TAG ?? 'run'}-`;
 await mkdir(OUT, { recursive: true });
 
@@ -126,7 +126,7 @@ try {
       const running = w().save.lines.filter((l) => w().lineStats[l.id]?.status === 'running' && !w().lineStats[l.id]?.bus);
       const rid = (l) => td.today.value.get(l.id)?.riders ?? 0;
       const byKm = [...running].sort((a, b) => w().lineStats[b.id].km - w().lineStats[a.id].km);
-      const fast = running.filter((l) => w().lineStats[l.id].fast).sort((a, b) => rid(b) - rid(a));
+      const fast = running.filter((l) => w().lineStats[l.id].type === 'highSpeed').sort((a, b) => rid(b) - rid(a));
       const pick = { headwayFast: fast[0] ?? byKm[0], headwayLong: byKm[0], trains: byKm[1], dropStop: byKm.find((l) => l.stops.length > 6) ?? byKm[2], headwayCity: running.filter((l) => w().lineStats[l.id].km < 40).sort((a, b) => rid(b) - rid(a))[0] }[name];
       const headwayOp = (l, f = 1.15) => {
         const tph = [l.tph.high, l.tph.medium, l.tph.low];
@@ -134,9 +134,9 @@ try {
       };
       let ops = [], note;
       if (name === 'trains') { const t = w().lineStats[pick.id].trainsNeeded; ops = [{ op: 'setTrainCount', line: Number(pick.num), trains: t.map((n) => (n > 0 ? n + 1 : 0)) }]; note = `${pick.name} ${w().lineStats[pick.id].km | 0} km`; }
-      else if (name === 'dropStop') { ops = [{ op: 'dropStop', line: Number(pick.num), index: pick.stops.length >> 1 }]; note = `${pick.name} ${w().lineStats[pick.id].km | 0} km, stops ${pick.stops.length}`; }
+      else if (name === 'dropStop') { ops = [{ op: 'dropStop', line: Number(pick.num), station: Number(pick.stops[pick.stops.length >> 1]) }]; note = `${pick.name} ${w().lineStats[pick.id].km | 0} km, stops ${pick.stops.length}`; }
       else if (name === 'twoEdits') { ops = [headwayOp(byKm[2]), headwayOp(byKm[4])]; note = `${byKm[2].name}, ${byKm[4].name}`; }
-      else if (!['zone', 'openZone', 'roughView', 'forceRough', 'restart', 'restartEdit', 'editDuring', 'stopThenSchedule', 'lod', 'lodEdit', 'fast', 'lineKind', 'lineCars'].includes(name) && !name.startsWith('burst')) { ops = [headwayOp(pick)]; note = `${pick.name} ${w().lineStats[pick.id].km | 0} km fast=${w().lineStats[pick.id].fast}`; }
+      else if (!['zone', 'openZone', 'roughView', 'forceRough', 'restart', 'restartEdit', 'editDuring', 'stopThenSchedule', 'lod', 'lodEdit', 'fast', 'lineKind', 'lineCars'].includes(name) && !name.startsWith('burst')) { ops = [headwayOp(pick)]; note = `${pick.name} ${w().lineStats[pick.id].km | 0} km type=${w().lineStats[pick.id].type}`; }
       const base = R.snap(), samples = [];
       R.pubs = []; R.calls = []; R.t0 = performance.now(); R.baseDays = R.dayRiders(dm.demandByDay.value);
       const views = [];
@@ -202,7 +202,7 @@ try {
         // a stop dropped, the timetable of the same line changed while its riders are worked out
         const l = byKm.find((x) => x.stops.length > 6) ?? byKm[0];
         out.note = `${l.name} ${w().lineStats[l.id].km | 0} km`;
-        out.answers = [(await tw.client.edit({ op: 'dropStop', line: Number(l.num), index: l.stops.length >> 1 }))?.ok];
+        out.answers = [(await tw.client.edit({ op: 'dropStop', line: Number(l.num), station: Number(l.stops[l.stops.length >> 1]) }))?.ok];
         await sleep(4000);
         out.answers.push((await tw.client.edit(headwayOp(w().save.lines.find((x) => x.id === l.id), 1.1)))?.ok);
       } else if (name === 'lod') {
@@ -213,7 +213,7 @@ try {
       } else if (name === 'lineKind' || name === 'lineCars') {
         // the run times of a whole long line change, so the local solve opens a window of the market (T-1735): the train kind flipped; or its cars
         const l = fast[0] ?? byKm[0], st = w().lineStats[l.id];
-        const op = name === 'lineKind' ? { op: 'lineFast', line: Number(l.num), fast: !st.fast } : { op: 'lineCars', line: Number(l.num), cars: st.cars + 2 };
+        const op = name === 'lineKind' ? { op: 'lineType', line: Number(l.num), type: st.type === 'highSpeed' ? 'train' : 'highSpeed' } : { op: 'lineCars', line: Number(l.num), cars: st.cars + 2 };
         out.note = `${l.name} ${st.km | 0} km ${JSON.stringify(op)}`;
         out.answers = [(await tw.client.edit(op))?.ok];
       } else if (name === 'lodEdit') {
@@ -224,7 +224,7 @@ try {
           const id = l.stops[Math.floor(k * l.stops.length)];
           views.push(stations.get(id));
         }
-        out.answers = [(await tw.client.edit({ op: 'dropStop', line: Number(l.num), index: l.stops.length >> 1 }))?.ok];
+        out.answers = [(await tw.client.edit({ op: 'dropStop', line: Number(l.num), station: Number(l.stops[l.stops.length >> 1]) }))?.ok];
         if (!out.answers[0]) throw Error('lodEdit: stop removal failed');
         out.note = `${l.name} ${w().lineStats[l.id].km | 0} km, then zoomed to its stops`;
       } else if (name === 'fast') {

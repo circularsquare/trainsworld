@@ -2,7 +2,7 @@
 //! final track count, and passes the rule checks (`track/invariants.rs`: I0-I4) as it is built; a test takes a scene and
 //! its named handles instead of building its own.
 
-use super::{api_rich, at_node, ends, free, node_near, tool_station};
+use super::{api_rich, at_node, ends, free, light_all_ends, node_near, tool_station};
 use crate::track::params::PLATFORM_MIN;
 use crate::track::upgrades::TERMINAL;
 pub(crate) use crate::track::wasm::stations::{TEMPLATE_ISLAND, TEMPLATE_SIDE, TEMPLATE_SINGLE};
@@ -72,8 +72,9 @@ impl Build {
 
     fn line(&mut self, name: &str, stops: &[u32]) -> u32 {
         let l = self.a.new_line_id();
-        let r = self.a.set_line_with_trains(l, stops, 4, 2, 1, 30.0, 180.0, 0, 0, name.into());
+        let r = self.a.set_line_with_trains(l, stops, 4, 2, 1, 0, 0, name.into());
         self.ok(r, &format!("line {name}"));
+        light_all_ends(&mut self.a);
         l
     }
 
@@ -85,6 +86,7 @@ impl Build {
     fn terminals(&mut self, at: &[u32]) {
         let r = self.a.set_station_upgrade(at, TERMINAL, true);
         self.ok(r, "Terminals");
+        light_all_ends(&mut self.a);
     }
 
     /// The rule checks on the scene as built: nothing noted while laying it (I0, I3, I4), and each of `lines` running,
@@ -421,9 +423,12 @@ pub(crate) fn pick_leg(a: &mut TrackApi, west: u32, east: u32, y: f64) {
     a.set_route_join(&[a.w.net.node_x[west as usize], offset, a.w.net.node_x[east as usize], offset]);
 }
 
+/// Two singles from `west` to `east`, round `gap` to the north and the south; each picks the track running its way,
+/// one that runs both ways the track on its side.
 pub(crate) fn legs(a: &mut TrackApi, west: u32, east: u32, x: f64, gap: f64, ways: [u8; 2]) {
     for (y, way) in [(gap, ways[0]), (-gap, ways[1])] {
-        pick_leg(a, west, east, y);
+        let right = if a.w.net.right_hand { 1.0 } else { -1.0 };
+        pick_leg(a, west, east, [y, -right, right, y][way as usize]);
         if way == 0 {
             a.set_route_ways(&[]);
         } else {
@@ -450,7 +455,8 @@ pub(crate) fn teardrop(shape: TeardropShape) -> TeardropTail {
     // (the legs leave the junction straight, apart, as a branch leaves `y_junction`'s trunk; the arc is tangent to both)
     for (y, way) in [(400.0, 1), (-400.0, 2)] {
         if loop_tracks == 1 {
-            b.a.set_route_join(&[jx, y, f64::NAN, f64::NAN]);
+            // (the track running the leg's way, right-hand: the one on the other side)
+            b.a.set_route_join(&[jx, -y, f64::NAN, f64::NAN]);
             b.a.set_route_ways(&[way]);
         }
         b.route(at_node(&b.a, junction), free(jx + 1000.0 * s, y * s), &[], loop_tracks);
@@ -495,18 +501,24 @@ pub(crate) struct DoubleRing {
 }
 
 pub(crate) fn double_ring() -> DoubleRing {
+    ring_of_tracks(2)
+}
+
+/// `double_ring` on `tracks` tracks, with islands across more than 2.
+pub(crate) fn ring_of_tracks(tracks: u8) -> DoubleRing {
     let mut b = Build::new("double_ring");
-    b.route(free(-2000.0, 0.0), free(0.0, 1500.0), &[-2000.0, 1500.0, 400.0, 0.0], 2);
+    b.route(free(-2000.0, 0.0), free(0.0, 1500.0), &[-2000.0, 1500.0, 400.0, 0.0], tracks);
     let (west, north) = (node_near(&b.a, -2000.0, 0.0), node_near(&b.a, 0.0, 1500.0));
-    b.route(at_node(&b.a, north), free(2000.0, 0.0), &[2000.0, 1500.0, 400.0, 0.0], 2);
+    b.route(at_node(&b.a, north), free(2000.0, 0.0), &[2000.0, 1500.0, 400.0, 0.0], tracks);
     let east = node_near(&b.a, 2000.0, 0.0);
-    b.route(at_node(&b.a, east), free(0.0, -1500.0), &[2000.0, -1500.0, 400.0, 0.0], 2);
+    b.route(at_node(&b.a, east), free(0.0, -1500.0), &[2000.0, -1500.0, 400.0, 0.0], tracks);
     let south = node_near(&b.a, 0.0, -1500.0);
-    b.route(at_node(&b.a, south), at_node(&b.a, west), &[-2000.0, -1500.0, 400.0, 0.0], 2);
-    let st_a = b.station("A", -800.0, 1500.0, 120, TEMPLATE_SIDE, 2, 0.0);
-    let st_b = b.station("B", 800.0, 1500.0, 120, TEMPLATE_SIDE, 2, 0.0);
-    let st_c = b.station("C", 800.0, -1500.0, 120, TEMPLATE_SIDE, 2, 0.0);
-    let st_d = b.station("D", -800.0, -1500.0, 120, TEMPLATE_SIDE, 2, 0.0);
+    b.route(at_node(&b.a, south), at_node(&b.a, west), &[-2000.0, -1500.0, 400.0, 0.0], tracks);
+    let template = if tracks > 2 { TEMPLATE_ISLAND } else { TEMPLATE_SIDE };
+    let st_a = b.station("A", -800.0, 1500.0, 120, template, tracks, 0.0);
+    let st_b = b.station("B", 800.0, 1500.0, 120, template, tracks, 0.0);
+    let st_c = b.station("C", 800.0, -1500.0, 120, template, tracks, 0.0);
+    let st_d = b.station("D", -800.0, -1500.0, 120, template, tracks, 0.0);
     b.construct_all();
     let a = b.finish(&[]);
     DoubleRing { a, st_a, st_b, st_c, st_d }
@@ -514,8 +526,17 @@ pub(crate) fn double_ring() -> DoubleRing {
 
 /// `straight` laid on `a`, for a test that needs the other running side.
 pub(crate) fn straight_on(a: TrackApi, tracks: u8, len: f64, stations: &[(f64, &str)]) -> Straight {
+    straight_in_parts(a, tracks, &[len], stations)
+}
+
+/// `straight_on` drawn as one route up to each x of `parts` in turn, with a plain joint between two.
+pub(crate) fn straight_in_parts(a: TrackApi, tracks: u8, parts: &[f64], stations: &[(f64, &str)]) -> Straight {
     let mut b = Build::on(a, "straight");
-    b.route(free(0.0, 0.0), free(len, 0.0), &[], tracks);
+    let mut from = free(0.0, 0.0);
+    for &x in parts {
+        b.route(from, free(x, 0.0), &[], tracks);
+        from = at_node(&b.a, node_near(&b.a, x, 0.0));
+    }
     let template = if tracks > 2 { TEMPLATE_ISLAND } else { TEMPLATE_SIDE };
     let stations = stations.iter().map(|&(x, name)| b.station(name, x, 0.0, 120, template, tracks, 0.0)).collect();
     Straight { a: b.finish(&[]), stations }

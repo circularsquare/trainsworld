@@ -1,46 +1,48 @@
 // The blueprint tool (T-333): a drag draws a box on the map, and the blueprint track with both ends
 // inside it and the blueprint stations inside it are picked (game/blueprintPick.ts, T-2019);
 // dragging the pick moves the nodes that were inside the box (T-1898). Shift adds to what is picked.
-// A click picks the piece under the pointer, a click on nothing clears. Shift+click adds the track on
-// the shortest way there from the pick, or takes a picked piece out; by default a double click picks the run
+// A click picks the piece under the pointer, a click on nothing clears. Shift+click, and a finger's tap, adds the track
+// on the shortest way there from the pick, or takes a picked piece out; by default a double click picks the run
 // junction to junction (T-1680). The bar's One track, flipped by Ctrl, takes one track in each (T-5542).
 //
 // Why a tool: a plain drag on the map is the map's pan and shift+drag is MapLibre's zoom box, so a
 // box needs a mode of its own. While the tool is on the left button draws the box; the right or
 // middle button drags the map instead (the wheel and the arrow keys work as always). A finger pans
-// as always; a tap adds or takes out a piece, a hold then drag adds a box (T-1260).
+// as always; a tap is a Shift+click, a hold then drag adds a box (T-1260).
 // Construct and the quote leave out switched-off pieces; they are drawn grey (renderer.ts).
 
 import { t } from "../i18n";
 import { bpHover } from "../game/blueprintStretches";
 import { rebuildQuote } from "../game/rebuild";
-import { addPath, bpPicked, dragNodes, oneAsked, onlyOneKind, pathTo, pickedTracks, removePicked, traceTrack, trackPathTo, runOf, togglePicked, unionPicked, withoutPicked, type BpPicked } from "../game/blueprintPick";
-import type { TrackEdge, WorldView } from "../game/types";
+import { addPath, bpPicked, dragNodes, oneAsked, onlyOneKind, pathTo, pickedTracks, placesOf, removePicked, toggleTrack, traceTrack, tracksTo, runOf, togglePicked, unionPicked,withoutPicked, type BpPicked } from "../game/blueprintPick";
+import type { WorldView } from "../game/types";
+import type { NetworkBuffers } from "./networkTypes";
 import type { PickShape } from "./rendererParts";
 import { trimPolyline } from "./toolParts";
 import { SWITCH_PICK_KEY } from "../game/keys";
 import { pointClick } from "./toolPoint";
-import { designSpeed, display, highSpeed, selection, selectMode, tool } from "../game/ui";
+import { reshapeSettings, display, selection, selectMode, tool } from "../game/ui";
 import { lngLatToPack } from "../game/coords";
 import { describeIssues } from "../game/issues";
 import { touchInput } from "./touch";
+import { worldStep } from "../game/frame";
 import { edit, say, stationsByNum, world } from "../game/world";
 import { dragAhead } from "../game/pieceAhead";
 import { effect } from "@preact/signals";
 import { kAtY, simplifyLine, toLocal } from "./geo";
-import { isNodeInMovePlan, nodeHandleLocal, plannedNodeLocal, plannedNodePack } from "./movePlan";
-import { drawnEach, midOf, previewStrokes, slotLines, strokesFromEdges } from "./trackStrokes";
-import { edgeOf } from "../game/worldDiff";
+import { isNodeInMovePlan, movePlanStationAt, plannedNodePack } from "./movePlan";
+import { drawnEach, midOf, dragTrack, previewStrokes, slotLines, strokesFromEdges } from "./trackStrokes";
+import { areaPoints, freshArea, freshPick, pickPoints } from "./areaPoints";
+import { checkPatches, edgeOf, sameBuilt } from "../game/worldDiff";
 import { endDrag, setGrabbing } from "./nodeDrag";
 import type { Tools } from "./tools";
 import { SLOP_PX, topSeg, trackAt } from "./pick";
 import { directionClick } from "./directionClicks";
-import { STATIONS_ZOOM } from "./stationGeometry";
 import { packToLngLat } from "../game/coords";
 import type { PreviewAnswer } from "../workers/clockClient";
 import { MARKS_ZOOM, NODE_HIT_PX } from "./dragHandles";
 import { marksLayer, onScreen, placeAt } from "./screenPlace";
-import { edgeOff, hidden, nodeOff, onBlueprintsHidden, stationOff } from "./visibility";
+import { hidden, nodeOff, onBlueprintsHidden, stationOff } from "./visibility";
 import { clickTracks, narrowsAt, onePick, pickAt, traceAt, trackUnder, type TrackPick } from "./trackPick";
 import { curveLabels, CurveLabelPool, rampLabels, slowestFirst } from "./trackTagRows";
 import { CLICK_PX, type DragBox, insideBox, type Rect } from "./dragBox";
@@ -78,7 +80,7 @@ export class BlueprintBox {
   private pan: { x0: number; y0: number; x: number; y: number; moved: boolean; right: boolean } | null = null;
   /** T-475: a press on a picked node or picked track moves every movable node of the pick; `px, py`
    * the pointer, `preview` the last answer (T-1869: its curve speeds and why not are shown) */
-  private move: { x0: number; y0: number; nodes: number[]; at: { x: number; y: number }; dx: number; dy: number; moved: boolean; ok: boolean; issues: string[]; px?: number; py?: number; preview?: PreviewAnswer } | null = null;
+  private move: { x0: number; y0: number; nodes: number[]; at: { x: number; y: number }; dx: number; dy: number; moved: boolean; ok: boolean; issues: string[]; px?: number; py?: number; preview?: PreviewAnswer; track?: ReturnType<typeof dragTrack> } | null = null;
   /** T-1869: a square on every movable node of the pick, following a drag; the curves' speeds and
    * why it cannot be moved while dragging */
   private marks: HTMLDivElement;
@@ -120,10 +122,11 @@ export class BlueprintBox {
     onBlueprintsHidden(() => this.place());
     // the highlight follows the pick and the world (a new network has new buffers)
     effect(() => {
-      bpPicked.value;
+      const pick = bpPicked.value;
       bpHover.value;
       rebuildQuote.value;
-      world.value;
+      const w = world.value;
+      if (this.movableOf && (!w || this.movableOf.pick !== pick || !this.movableOf.points.current(w, overlay.renderer.net))) this.movableOf = null;
       tool.value;
       this.refreshHighlight();
       this.place();
@@ -136,10 +139,11 @@ export class BlueprintBox {
     const nodes = w && tool.peek() === "blueprint" && this.map.getZoom() >= MARKS_ZOOM ? this.movable() : [];
     const m = this.move?.moved ? this.move : null;
     const cw = this.overlay.cssW, ch = this.overlay.cssH;
+    const check = w && nodes.length ? this.checkPick(w, nodes) : undefined;
     let k = 0;
     for (const id of nodes) {
       if (k >= MAX_SQUARES) break;
-      const point = this.handle(w!, id, m);
+      const point = this.handle(w!, id, check, m);
       if (!point) continue;
       const [x, y] = point;
       if (!onScreen(x, y, cw, ch, 8)) continue;
@@ -149,7 +153,7 @@ export class BlueprintBox {
     }
     for (let i = k; i < this.squares.length; i++) this.squares[i].style.display = "none";
     const pv = m?.preview;
-    this.labels.place(pv ? slowestFirst(rampLabels(pv.ramps), curveLabels(pv.verts)) : [],(x, y) => this.overlay.toScreen(x, y), cw, ch);
+    this.labels.place(pv ? slowestFirst(rampLabels(pv.ramps), curveLabels(pv.verts, m.track!.vCapKmh)) : [],(x, y) => this.overlay.toScreen(x, y), cw, ch);
     if (m && pv && !pv.ok && m.px !== undefined) {
       this.tag.textContent = describeIssues(pv.issues) || t("blueprintBox.cannotMove");
       this.tag.style.display = "";
@@ -168,18 +172,15 @@ export class BlueprintBox {
     return e;
   }
 
-  private movableOf = {
-    pick: null as BpPicked | null, version: -1, visV: -1,
-    nodes: [] as number[], byNode: new Map<number, TrackEdge[]>(),
-  };
+  private movableOf: { pick: BpPicked; nodes: number[]; points: ReturnType<typeof pickPoints> } | null = null;
   /** The pick's nodes that can move: blueprint or built track/stations (excluding trackless bus/port/BRT;
    * built items enter MovePlan, T-4864). */
   private movable(): number[] {
     const w = world.peek(), p = bpPicked.peek();
     if (!w || (!p.edges.length && !p.stations.length)) return [];
-    const was = this.movableOf;
-    if (was.pick === p && was.version === w.version && was.visV === hidden.v) return was.nodes;
-    const ids = dragNodes(p), byNode = new Map<number, TrackEdge[]>();
+    const was = this.movableOf, net = this.overlay.renderer.net;
+    if (was?.pick === p && was.points.current(w, net)) return was.nodes;
+    const ids = dragNodes(p);
     const stByNum = stationsByNum(w);
     const nodes: number[] = [];
     for (const id of ids) {
@@ -188,15 +189,8 @@ export class BlueprintBox {
       const st = stByNum.get(id);
       if (st ? stationOff(st.id, st.built) : nodeOff(id, n.builtPorts)) continue;
       nodes.push(id);
-      byNode.set(id, []);
     }
-    for (const id of p.edges) {
-      const e = edgeOf(w, id);
-      if (!e) continue;
-      byNode.get(e.a)?.push(e);
-      if (e.b !== e.a) byNode.get(e.b)?.push(e);
-    }
-    this.movableOf = { pick: p, version: w.version, visV: hidden.v, nodes, byNode };
+    this.movableOf = { pick: p, nodes, points: pickPoints(w, net, nodes, p.edges) };
     return nodes;
   }
 
@@ -216,23 +210,33 @@ export class BlueprintBox {
     return null;
   }
 
-  private handle(w: WorldView, id: number, move?: { dx: number; dy: number } | null) {
+  private checkPick(w: WorldView, nodes: number[]) {
+    return checkPatches() ? freshPick(w, this.overlay.renderer.net, nodes, bpPicked.peek().edges) : undefined;
+  }
+
+  private handle(w: WorldView, id: number, check: ReturnType<typeof freshPick> | undefined, move?: { dx: number; dy: number } | null) {
     const n = w.nodes.get(id);
     if (!n) return null;
-    const [bx, by] = plannedNodeLocal(w.movePlan, id, n);
+    const { points } = this.movableOf!;
+    const xy = points.base(id);
+    check?.base(id, xy);
+    const [bx, by] = xy;
     const base = move && plannedNodePack(w.movePlan, id, n);
     const [lx, ly] = base && move ? toLocal(...packToLngLat(base.x + move.dx, base.y + move.dy)) : [bx, by];
     const point = this.overlay.toScreen(lx, ly);
     // Leave room for handles shifted from the node to the drawn track.
     if (!onScreen(point[0], point[1], this.overlay.cssW, this.overlay.cssH, NODE_HIT_PX * 2)) return null;
-    const [hx, hy] = nodeHandleLocal(w, this.overlay.renderer.net, id, n, this.movableOf.byNode.get(id));
+    const handle = points.handle(id);
+    check?.handle(id, handle);
+    const [, , hx, hy] = handle;
     return hx === bx && hy === by ? point : this.overlay.toScreen(lx + (hx - bx), ly + (hy - by));
   }
 
   private nodeAt(w: WorldView, nodes: number[], x: number, y: number): number | null {
     let best = NODE_HIT_PX * NODE_HIT_PX, hit: number | null = null;
+    const check = this.checkPick(w, nodes);
     for (const id of nodes) {
-      const point = this.handle(w, id);
+      const point = this.handle(w, id, check);
       if (!point) continue;
       const [sx, sy] = point;
       const d = (sx - x) ** 2 + (sy - y) ** 2;
@@ -271,7 +275,8 @@ export class BlueprintBox {
     // T-3956: one track picked (T-3957: or a traced track): that track alone, on its own track of each piece; T-4847: a
     // piece of more than two tracks, each of its tracks
     const tracks = picked ? pickedTracks(p) : null;
-    const side = new Map(tracks?.map((o) => [o.edge, o.slot]));
+    const side = new Map<number, Set<number>>();
+    for (const o of tracks ?? []) side.set(o.edge, (side.get(o.edge) ?? new Set()).add(o.slot));
     const wv = world.peek();
     // A hover shows all tracks even when the pick is narrowed.
     const pickedLines = (e: number, whole = false) => {
@@ -282,7 +287,7 @@ export class BlueprintBox {
       const all = each ?? [d ? midOf(d) : a];
       const on: Float32Array[] = [], off: Float32Array[] = [];
       all.forEach((l, k) => {
-        (s !== undefined && each && k !== s ? off : on).push(l);
+        (s !== undefined && each && !s.has(k) ? off : on).push(l);
       });
       return { on, off, ones: !!each };
     };
@@ -313,7 +318,7 @@ export class BlueprintBox {
         const e = edgeOf(wv, b.edge), a = n.edgePts.get(b.edge);
         if (a && e && e.lengthM > 0) pts.push(e.a === b.from ? spanOf(a, 0, b.m, e.lengthM) : spanOf(a, e.lengthM - b.m, e.lengthM, e.lengthM));
       }
-      this.overlay.renderer.setHighlight(strokesFromEdges([...ones, ...pts], ones.length));
+      this.overlay.renderer.setHighlight({ ...strokesFromEdges([...ones, ...pts], ones.length), tracks: !hover && !!tracks });
     }
     // T-3059: the pieces a rebuild would refuse, in red over the pick (T-3088)
     const refused = quote?.refused ?? [];
@@ -329,11 +334,20 @@ export class BlueprintBox {
 
   private startBox(e: PointerEvent, x: number, y: number, add: boolean) {
     const base = add ? bpPicked.peek() : { edges: [], stations: [] };
-    const pick = (rect: Rect) => { bpPicked.value = unionPicked(base, this.within(rect)); };
+    let points: ReturnType<typeof areaPoints> | undefined;
+    const update = (next: BpPicked) => {
+      if (!sameBuilt(bpPicked.peek(), next)) bpPicked.value = next;
+    };
+    const pick = (rect: Rect) => {
+      const w = world.peek(), net = this.overlay.renderer.net;
+      if (!w || !net) return update(unionPicked(base, { edges: [], stations: [], nodes: [] }));
+      if (!points?.current(w, net)) points = areaPoints(w, net);
+      update(unionPicked(base, this.within(rect, points, w, net)));
+    };
     this.box.start(e, {
       preview: pick, finish: pick,
       click: (up) => this.click(up, add),
-      cancel: () => { bpPicked.value = base; },
+      cancel: () => update(base),
     }, [x, y]);
   }
 
@@ -341,7 +355,7 @@ export class BlueprintBox {
   private hold: { x0: number; y0: number; timer: number } | null = null;
   private fingers = new Set<number>();
 
-  /** A finger on the map with the tool on: a tap adds or takes out the piece under it, a hold then
+  /** A finger on the map with the tool on: a tap is a Shift+click there, a hold then
    * drag adds what a box holds, a press on the pick drags it, anything else pans or zooms. */
   private touchDown(e: PointerEvent) {
     this.fingers.add(e.pointerId);
@@ -376,9 +390,7 @@ export class BlueprintBox {
     const h = this.hold;
     if (h && e.type === "pointerup") {
       this.dropHold();
-      const [x, y] = this.box.point(e);
-      const hit = this.scoped(this.under(x, y, true), this.overlay.screenToLocal(x, y), oneAsked(false));
-      if (hit.edges.length || hit.stations.length) this.toggle(hit);
+      this.click(e, true);
       return true;
     }
     this.dropHold();
@@ -441,11 +453,14 @@ export class BlueprintBox {
 
   private moveTo(m: NonNullable<BlueprintBox["move"]>, x: number, y: number) {
     if (!m.moved && Math.hypot(x - m.x0, y - m.y0) < CLICK_PX) return;
-    if (!m.moved) setGrabbing(true);
+    if (!m.moved) {
+      setGrabbing(true);
+      m.track = dragTrack(world.peek()?.edges ?? [], m.nodes);
+    }
     m.moved = true;
     const ll = this.map.unproject([x, y]);
     const p = lngLatToPack(ll.lng, ll.lat);
-    m.dx = p.x - m.at.x;
+    m.dx = worldStep(p.x - m.at.x);
     m.dy = p.y - m.at.y;
     m.px = x;
     m.py = y;
@@ -454,7 +469,7 @@ export class BlueprintBox {
       m.ok = a.ok;
       m.issues = a.issues;
       m.preview = a;
-      this.overlay.renderer.setPreview(previewStrokes(a, !!world.peek()?.edges.some((x) => x.hsr && (m.nodes.includes(x.a) || m.nodes.includes(x.b)))));
+      this.overlay.renderer.setPreview(previewStrokes(a, m.track!));
       this.overlay.invalidate();
       this.place();
     });
@@ -472,13 +487,13 @@ export class BlueprintBox {
       } else {
         this.client.dropPreview();
         const w = world.peek(), touching = w?.edges.filter((x) => m.nodes.includes(x.a) || m.nodes.includes(x.b)) ?? [];
-        const strokes = m.preview?.ok ? previewStrokes(m.preview, touching.some((x) => x.hsr)) : null;
+        const strokes = m.preview?.ok ? previewStrokes(m.preview, m.track!) : null;
         const stByNum = w ? stationsByNum(w) : null;
         const usesPlan = !!w && m.nodes.some((id) => {
           const nd = w.nodes.get(id);
           return !!(nd && (nd.builtPorts > 0 || stByNum?.get(id)?.built || isNodeInMovePlan(w.movePlan, id)));
         });
-        const a = await dragAhead(strokes, usesPlan ? [] : touching.map((x) => x.id), () => edit({ op: "moveNodes", nodes: m.nodes, dx: m.dx, dy: m.dy, design: designSpeed.peek(), hsr: highSpeed.peek() }));
+        const a = await dragAhead(strokes, usesPlan ? [] : touching.map((x) => x.id), () => edit({ op: "moveNodes", nodes: m.nodes, dx: m.dx, dy: m.dy, ...reshapeSettings() }));
         if (!a.ok && !a.issues.length) say(m.issues.length ? describeIssues(m.issues) : t("blueprintBox.cannotMoveThis"), true);
         this.endMove();
         return;
@@ -524,19 +539,18 @@ export class BlueprintBox {
   }
 
   /** T-1680: Shift+click on track adds the shortest way there from the pick; on a picked piece or a station it
-   * takes it out or adds it. A pick narrowed to tracks stays on its rail (T-5542), the clicked track alone where
-   * the rail does not get there. */
+   * takes it out or adds it. A pick narrowed to tracks takes in or out a track at its own places (T-8494), and further
+   * along stays on its rails (T-5542), the clicked track alone where none gets there. */
   private shiftAdd(raw: BpPicked, at: [number, number] | null, ctrl: boolean) {
     const cur = bpPicked.peek(), tracks = pickedTracks(cur);
     const hit = this.scoped(raw, at, !!tracks || oneAsked(ctrl)), edge = hit.edges[0];
-    if (edge !== undefined && !cur.edges.includes(edge)) {
-      const way = tracks && trackPathTo(cur, tracks, edge);
-      if (way) bpPicked.value = unionPicked(cur, { edges: way.map((o) => o.edge), stations: [], tracks: way });
-      else if ((tracks && hit.tracks) || !cur.edges.length) bpPicked.value = unionPicked(cur, hit);
-      else bpPicked.value = addPath(cur, [...pathTo(cur, edge), ...hit.edges.slice(1)]);
-      return;
-    }
-    this.toggle(hit);
+    if (edge === undefined) return this.toggle(hit);
+    const there = pickAt(edge, at), places = tracks ? placesOf(cur.edges) : new Set(cur.edges);
+    if ((tracks ? there : [edge]).some((id) => places.has(id))) return this.toggle(hit, there);
+    const way = tracks && tracksTo(cur, there);
+    if (way) bpPicked.value = unionPicked(cur, { edges: way.map((o) => o.edge), stations: [], tracks: way });
+    else if ((tracks && hit.tracks) || !cur.edges.length) bpPicked.value = unionPicked(cur, hit);
+    else bpPicked.value = addPath(cur, [...pathTo(cur, edge), ...hit.edges.slice(1)]);
   }
 
   /** T-3746: Shift+click while plain selecting, on the same pick by the tool's own rule (main.ts). False with
@@ -597,51 +611,32 @@ export class BlueprintBox {
     this.dblClickAt(x, y, e.shiftKey, e.ctrlKey || e.metaKey);
   }
 
-  /** The piece hit added to the pick, or taken out if it is in it. */
-  private toggle(hit: BpPicked) {
-    const cur = bpPicked.peek();
+  /** The piece or, on a narrowed pick, the track hit added to the pick, or taken out if it is in it. `there`: the
+   * pieces level with the hit. */
+  private toggle(hit: BpPicked, there: readonly number[] = hit.edges) {
+    const cur = bpPicked.peek(), track = hit.tracks?.[0];
+    if (cur.tracks && track) {
+      bpPicked.value = toggleTrack(cur, track, there);
+      return;
+    }
     const has = hit.edges.length ? cur.edges.includes(hit.edges[0]) : cur.stations.includes(hit.stations[0]);
     bpPicked.value = has ? withoutPicked(cur, hit) : unionPicked(cur, hit);
   }
 
-  /** What a box holds: the track with both its ends inside it and the stations (drawn, so zoomed in
-   * enough) inside it; the blueprint ones if there are any, else the constructed ones (T-829). Track
+  /** An area must cost the same even when zoomed out past the station drawing threshold. Track
    * only partly inside is not picked (T-2019, Anita), so the pick shows what a drag moves: the
    * nodes inside the box (T-1898, "only move the waypoints that are in the selection box"). */
-  private within(r: Rect): BpPicked {
-    const n = this.overlay.renderer.net, w = world.peek();
-    const out: BpPicked = { edges: [], stations: [], nodes: [] };
-    if (!n || !w) return out;
+  private within(r: Rect, points: ReturnType<typeof areaPoints>, w: WorldView, n: NetworkBuffers): BpPicked {
+    const stations: number[] = [];
     const p = new Float64Array(4);
-    if (this.map.getZoom() >= STATIONS_ZOOM) {
-      for (let i = 0; i < n.stationCount; i++) {
-        if (this.overlay.renderer.stationHidden(i)) continue;
-        this.overlay.toScreenInto(n.stations[i * 3], n.stations[i * 3 + 1], p, 0);
-        if (insideBox(r, p[0], p[1])) out.stations.push(Number(n.stationIds[i]));
-      }
+    for (let i = 0; i < n.stationCount; i++) {
+      if (this.overlay.renderer.stationHidden(i)) continue;
+      this.overlay.toScreenInto(n.stations[i * 3], n.stations[i * 3 + 1], p, 0);
+      if (insideBox(r, p[0], p[1])) stations.push(Number(n.stationIds[i]));
     }
-    const inside = new Set(out.stations);
-    const held = new Map<number, boolean>();
-    const holds = (id: number) => {
-      let v = held.get(id);
-      if (v === undefined) {
-        const node = w.nodes.get(id);
-        if (!node) v = false;
-        else {
-          const [x, y] = this.overlay.toScreen(...nodeHandleLocal(w, n, id, node));
-          v = insideBox(r, x, y);
-        }
-        held.set(id, v);
-      }
-      return v;
-    };
-    for (const e of w.edges) {
-      if (edgeOff(e) || !holds(e.a) || !holds(e.b) || !n.edgePts.has(e.id)) continue;
-      out.edges.push(e.id);
-      inside.add(e.a);
-      inside.add(e.b);
-    }
-    out.nodes = [...inside];
+    const out = points.within(r, this.overlay, stations);
+    if (checkPatches() && !sameBuilt(out, freshArea(w, n, r, this.overlay, stations)))
+      console.error("T-8364 check: box pick differs from a fresh walk");
     return onlyOneKind(out);
   }
 
@@ -652,10 +647,13 @@ export class BlueprintBox {
     const none: BpPicked = { edges: [], stations: [] };
     if (!n || !w) return none;
     const hits: BpPicked[] = [];
-    if (this.map.getZoom() >= STATIONS_ZOOM) {
-      const i = this.overlay.renderer.stationAt(x, y, (a, b) => this.overlay.toScreen(a, b), SLOP_PX);
-      if (i >= 0) hits.push({ edges: [], stations: [Number(n.stationIds[i])] });
+    const r = this.overlay.renderer, project = (a: number, b: number) => this.overlay.toScreen(a, b);
+    if (!hidden.blueprints && r.movePlanStCount > 0) {
+      const station = movePlanStationAt(r.movePlanStSrc, r.movePlanStIds, x, y, project, r.stationStyle, SLOP_PX);
+      if (station >= 0) hits.push({ edges: [], stations: [station] });
     }
+    const i = r.stationAt(x, y, project, SLOP_PX);
+    if (i >= 0) hits.push({ edges: [], stations: [Number(n.stationIds[i])] });
     const at = this.overlay.screenToLocal(x, y), cur = bpPicked.peek();
     const edge = trackAt(this.overlay, x, y, click ? (e) => cur.edges.includes(e) && !narrowsAt(cur, e, at) : undefined, click);
     if (edge >= 0) hits.push({ edges: [edge], stations: [] });
